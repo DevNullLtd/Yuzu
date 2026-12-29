@@ -85,7 +85,7 @@ The schema carries no percentage encrypted, recovery protector, TPM or LUKS deta
 | `PERMISSION_DENIED` | `PARTIAL` | `bitlocker:access_denied` | Windows: the WMI namespace refused the caller |
 | `UNAVAILABLE` | `PARTIAL` | `bitlocker:wmi_query_failed` | Windows: the volume query failed for another reason |
 | `UNAVAILABLE` | `PARTIAL` | `bitlocker:deadline_exceeded` | Windows: the volume query hit the WMI deadline; no row |
-| `CONSTRAINED` | `PARTIAL` | `bitlocker:deadline_exceeded` | Windows: a per-volume method call hit the WMI deadline; the rows that were read are reported |
+| `CONSTRAINED` | `PARTIAL` | `bitlocker:deadline_exceeded` | Windows: a per-volume method call hit the WMI deadline and no further one is made; every volume keeps its row, `unknown` or `-` where not read |
 | `PERMISSION_DENIED` | `PARTIAL` | `bitlocker:block_devices_unreadable` | Linux: the OS refused a read-only open of a block device |
 | `CONSTRAINED` | `PARTIAL` | `bitlocker:block_listing_failed` | Linux: opening or walking `/sys/class/block` failed (a missing directory included), so the device list may be short |
 | `CONSTRAINED` | `PARTIAL` | `bitlocker:device_open_failed` | Linux: a listed block device could not be opened or read (an error other than `EACCES` or `EPERM`, a missing `/dev` node included), so it was not probed |

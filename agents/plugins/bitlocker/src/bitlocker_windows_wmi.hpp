@@ -279,4 +279,14 @@ query_failure(const std::optional<std::string>& error) {
     return rows.front();
 }
 
+/// method_row() of @p call's result (`error`, `rows`). Once a call has been cut by the WMI
+/// deadline no further one is made: every later volume would wait out the same deadline.
+template <typename Call>
+[[nodiscard]] inline std::optional<WmiRow> bounded_method_row(Call&& call, bool& deadline_hit) {
+    if (deadline_hit)
+        return std::nullopt;
+    const auto result = call();
+    return method_row(result.error, result.rows, deadline_hit);
+}
+
 } // namespace yuzu::bitlocker::windows

@@ -215,6 +215,31 @@ EncryptableVolume volume(std::string drive, std::string protection, std::string 
 
 } // namespace
 
+TEST_CASE("after one method call is cut by the deadline, no further call is made",
+          "[agent][bitlocker_windows_wmi]") {
+    struct Result {
+        std::optional<std::string> error;
+        std::vector<WmiRow> rows;
+    };
+    int calls = 0;
+    bool deadline_hit = false;
+    const auto answer = [&](std::optional<std::string> error) {
+        return bounded_method_row(
+            [&] {
+                ++calls;
+                return Result{error, {{{"ReturnValue", "0"}}}};
+            },
+            deadline_hit);
+    };
+    CHECK(answer(std::nullopt).has_value());
+    CHECK_FALSE(answer("wmi_next_failed_0x80041001").has_value()); // another failure stops nothing
+    CHECK_FALSE(answer("wmi_deadline_exceeded").has_value());
+    CHECK(deadline_hit);
+    CHECK(calls == 3);
+    CHECK_FALSE(answer(std::nullopt).has_value());
+    CHECK(calls == 3);
+}
+
 TEST_CASE("acquire_volume_row: calls both methods by their documented names, on the volume's path",
           "[agent][bitlocker_windows_wmi]") {
     const auto vol = volume("C:", "1");

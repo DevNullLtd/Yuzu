@@ -129,13 +129,17 @@ void report_bitlocker_status(yuzu::CommandContext& ctx) {
         yuzu::bitlocker::windows::parse_encryptable_volumes(query.rows),
         [&](const std::string& object_path,
             const std::string& method_name) -> std::optional<yuzu::bitlocker::windows::WmiRow> {
-            auto call = yuzu::shared::wmi::exec_object_method(
-                kBitlockerWmiNamespace, yuzu::win::to_wide(object_path),
-                yuzu::win::to_wide(method_name), {});
-            // A failed call degrades only that volume's one field.
-            if (call.error.has_value())
-                spdlog::warn("bitlocker: {} failed: {}", method_name, *call.error);
-            return yuzu::bitlocker::windows::method_row(call.error, call.rows, deadline_hit);
+            return yuzu::bitlocker::windows::bounded_method_row(
+                [&] {
+                    auto call = yuzu::shared::wmi::exec_object_method(
+                        kBitlockerWmiNamespace, yuzu::win::to_wide(object_path),
+                        yuzu::win::to_wide(method_name), {});
+                    // A failed call degrades only that volume's one field.
+                    if (call.error.has_value())
+                        spdlog::warn("bitlocker: {} failed: {}", method_name, *call.error);
+                    return call;
+                },
+                deadline_hit);
         },
         constraint);
     // Added last, so the reason ends in the cause the daily sync skips on.
