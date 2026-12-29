@@ -635,6 +635,48 @@ struct ThrowsOnCopy {
     std::uint32_t operator()(const std::string&, win::UsnJournalPosition&) const { return 0; }
 };
 
+/// The output of one journal read: the next USN, then one version 2 record named "a".
+std::vector<std::byte> journal_output(std::uint64_t next_usn) {
+    namespace ntfs = yuzu::shared::ntfs;
+    std::vector<std::byte> out(8 + 64);
+    const auto put = [&](std::size_t at, std::uint64_t value, std::size_t bytes) {
+        for (std::size_t i = 0; i < bytes; ++i)
+            out[at + i] = static_cast<std::byte>(value >> (8 * i));
+    };
+    put(0, next_usn, 8);
+    put(8 + ntfs::kUsnLengthOffset, 64, 4);
+    put(8 + ntfs::kUsnMajorOffset, 2, 2);
+    put(8 + ntfs::kUsnV2FrnOffset, 41, 8);
+    put(8 + ntfs::kUsnV2ParentOffset, 5, 8);
+    put(8 + ntfs::kUsnV2UsnOffset, 150, 8);
+    put(8 + ntfs::kUsnV2ReasonOffset, ntfs::kUsnReasonFileCreate, 4);
+    put(8 + ntfs::kUsnV2NameLengthOffset, 2, 2);
+    put(8 + ntfs::kUsnV2NameOffsetOffset, ntfs::kUsnV2HeaderSize, 2);
+    put(8 + ntfs::kUsnV2HeaderSize, u'a', 2);
+    return out;
+}
+
+using JournalReadCall = std::function<std::uint32_t(std::uint64_t, std::uint64_t,
+                                                    std::span<std::byte>, std::uint32_t&)>;
+
+/// A journal read that answers `page` and `code`, reporting `got` bytes (else the page's size).
+JournalReadCall journal_records(std::vector<std::byte> page, std::uint32_t code = 0,
+                                std::optional<std::uint32_t> got = std::nullopt) {
+    return [page = std::move(page), code, got](std::uint64_t, std::uint64_t, std::span<std::byte> out,
+                                               std::uint32_t& n) -> std::uint32_t {
+        std::copy(page.begin(), page.end(), out.begin());
+        n = got.value_or(static_cast<std::uint32_t>(page.size()));
+        return code;
+    };
+}
+
+/// One batch read of journal 7 from `start`, over journal_query() and `read`.
+win::UsnJournalBatch journal_batch(const JournalReadCall& read, std::uint64_t start = 100,
+                                   std::uint64_t journal_id = 7, std::uint32_t query_code = 0) {
+    return win::read_usn_journal_for_test(kVolume, journal_id, start, 5000ms,
+                                          journal_query(query_code), read);
+}
+
 } // namespace
 
 TEST_CASE("journal position: the answer carries the id, first and next USN", "[bounded_os_call][agent]") {
@@ -714,6 +756,87 @@ TEST_CASE("journal position: a refused volume name is win_error 87 with no call"
     CHECK(r.win_error == 87);
     CHECK(win::read_usn_journal_position("C", 5000ms).win_error == 87);
     CHECK(calls->load() == 0);
+}
+
+TEST_CASE("journal batch: the records, the next start and whether more are held",
+          "[bounded_os_call][agent]") {
+    auto asked = std::make_shared<std::vector<std::uint64_t>>();
+    const auto read = journal_records(journal_output(400));
+    const JournalReadCall watching = [asked, read](std::uint64_t id, std::uint64_t start,
+                                                   std::span<std::byte> out, std::uint32_t& got) {
+        *asked = {id, start, out.size()};
+        return read(id, start, out, got);
+    };
+    const auto r = journal_batch(watching, 120);
+    CHECK(*asked == std::vector<std::uint64_t>{7, 120, 64 * 1024});
+    CHECK(r.status == BoundedStatus::Completed);
+    CHECK(r.end == win::UsnJournalEnd::ok);
+    CHECK(r.win_error == 0);
+    CHECK(r.next_usn == 400);
+    CHECK(r.more); // the journal stood at 900 when it was asked
+    REQUIRE(r.records.size() == 1);
+    CHECK(r.records[0].usn == 150);
+    CHECK(r.records[0].name == u"a");
+
+    // Caught up: the answer is the next USN alone.
+    std::vector<std::byte> none = journal_output(900);
+    none.resize(8);
+    const auto last = journal_batch(journal_records(none), 900);
+    CHECK(last.end == win::UsnJournalEnd::ok);
+    CHECK(last.next_usn == 900);
+    CHECK_FALSE(last.more);
+    CHECK(last.records.empty());
+}
+
+TEST_CASE("journal batch: another journal or a dropped start is answered without a read",
+          "[bounded_os_call][agent]") {
+    auto reads = std::make_shared<std::atomic<int>>(0);
+    const JournalReadCall counting = [reads](std::uint64_t, std::uint64_t, std::span<std::byte>,
+                                             std::uint32_t&) -> std::uint32_t {
+        ++*reads;
+        return 0;
+    };
+    CHECK(journal_batch(counting, 120, 8).end == win::UsnJournalEnd::id_mismatch);
+    CHECK(journal_batch(counting, 99).end == win::UsnJournalEnd::entry_deleted); // first is 100
+    const auto refused = journal_batch(counting, 120, 7, 1179);
+    CHECK(refused.end == win::UsnJournalEnd::not_active);
+    CHECK(refused.win_error == 1179);
+    CHECK(reads->load() == 0);
+}
+
+TEST_CASE("journal batch: a failed, short or undecodable read gives its end and no records",
+          "[bounded_os_call][agent]") {
+    using End = win::UsnJournalEnd;
+    const std::vector<std::pair<std::uint32_t, End>> cases{
+        {1181, End::entry_deleted}, {1178, End::delete_in_progress}, {1179, End::not_active},
+        {5, End::access_denied},    {1, End::failed}};
+    for (const auto& [code, end] : cases) {
+        INFO("code " << code);
+        const auto r = journal_batch(journal_records(journal_output(400), code), 120);
+        CHECK(r.status == BoundedStatus::Completed);
+        CHECK(r.end == end);
+        CHECK(r.win_error == code);
+        CHECK(r.records.empty());
+        CHECK(r.next_usn == 0);
+    }
+    std::vector<std::byte> cut = journal_output(400);
+    cut.resize(cut.size() - 8); // the record runs past the answer
+    for (const auto& read :
+         {journal_records(journal_output(400), 0, 4), journal_records(cut),
+          journal_records(journal_output(400), 0, 64 * 1024 + 1)}) {
+        const auto r = journal_batch(read, 120);
+        CHECK(r.end == End::failed);
+        CHECK(r.win_error == 13);
+        CHECK(r.records.empty());
+        CHECK(r.next_usn == 0);
+    }
+}
+
+TEST_CASE("journal batch: a setup that throws answers Rejected", "[bounded_os_call][agent]") {
+    const std::function<std::uint32_t(const std::string&, win::UsnJournalPosition&)> query{
+        ThrowsOnCopy{}};
+    CHECK(win::read_usn_journal_for_test("T:", 7, 120, 5000ms, query, journal_records({})).status ==
+          BoundedStatus::Rejected);
 }
 
 // ---- this OS's answer ----------------------------------------------------------------------

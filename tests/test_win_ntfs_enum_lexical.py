@@ -15,10 +15,11 @@ splice hides neither a token nor a directive:
     whether that is a splice). The scanner misreads each, and text it takes for a comment is
     hidden from every pin below;
   - the set of FSCTL_ and IOCTL_ names is exactly FSCTL_GET_NTFS_VOLUME_DATA,
-    FSCTL_QUERY_USN_JOURNAL, IOCTL_STORAGE_QUERY_PROPERTY and FSCTL_ENUM_USN_DATA;
-  - the only way a control code leaves the file is DeviceIoControl, at exactly four call sites whose
-    first argument is spelled `h` or `dev.get()` and whose second is those four names, each once:
-    a fifth call, a duplicate, a code held in a variable or spelled as a number (the site's second
+    FSCTL_QUERY_USN_JOURNAL, IOCTL_STORAGE_QUERY_PROPERTY, FSCTL_ENUM_USN_DATA and
+    FSCTL_READ_USN_JOURNAL;
+  - the only way a control code leaves the file is DeviceIoControl, at exactly five call sites whose
+    first argument is spelled `h` or `dev.get()` and whose second is those five names, each once:
+    a sixth call, a duplicate, a code held in a variable or spelled as a number (the site's second
     argument is then not a name), anything else in the handle slot (a comma expression or a call
     there would shift which argument is read) and a DeviceIoControl named without a call all fail
     the site pin;
@@ -105,7 +106,8 @@ _ID = r"(?<![A-Za-z0-9_])"
 _END = r"(?![A-Za-z0-9_])"
 
 ALLOWED_CODES = frozenset({"FSCTL_GET_NTFS_VOLUME_DATA", "FSCTL_QUERY_USN_JOURNAL",
-                           "IOCTL_STORAGE_QUERY_PROPERTY", "FSCTL_ENUM_USN_DATA"})
+                           "IOCTL_STORAGE_QUERY_PROPERTY", "FSCTL_ENUM_USN_DATA",
+                           "FSCTL_READ_USN_JOURNAL"})
 CODE = re.compile(_ID + r"(?:FSCTL|IOCTL)_[A-Za-z0-9_]+")
 CREATE_FILE = re.compile(_ID + r"CreateFileW\(")
 GENERIC_READ = re.compile(_ID + r"GENERIC_READ" + _END)
@@ -195,7 +197,7 @@ def problems(raw: str | None) -> list[tuple[str, str]]:
                       f"{sorted(ALLOWED_CODES)} are allowed{HINT}"))
     sites = DEVICE_IO_SITE.findall(text)
     if len(DEVICE_IO.findall(text)) != len(sites) or sorted(sites) != sorted(ALLOWED_CODES):
-        found.append(("device-io-control", f"{TARGET} must spell DeviceIoControl at exactly four call sites whose "
+        found.append(("device-io-control", f"{TARGET} must spell DeviceIoControl at exactly five call sites whose "
                       f"second argument is, once each, {sorted(ALLOWED_CODES)}; found second arguments "
                       f"{sorted(sites)} among {len(DEVICE_IO.findall(text))} occurrence(s){HINT}"))
     procs = GET_PROC_SITE.findall(text)

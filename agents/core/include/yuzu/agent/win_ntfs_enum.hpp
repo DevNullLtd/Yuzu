@@ -2,15 +2,16 @@
 
 /**
  * win_ntfs_enum.hpp -- bounded NTFS metadata reads: the facts of one volume, one page of its file
- * records, every name of a batch of files by id, and the change journal's current position.
+ * records, every name of a batch of files by id, and the change journal's current position and
+ * one batch of its records.
  *
  * WHY THIS LIVES IN AGENT-CORE
  * ----------------------------
  * Each read is a DeviceIoControl or an open-by-id with no deadline of its own. Bounding the wait
  * needs a detached worker, whose code must not live in a plugin the agent can unload (ADR-3008,
  * bounded_single_flight.hpp). A plugin calls the exported functions below and spells no volume
- * open and no control code. Every function has its own process-wide slot (the journal position
- * read one per volume): one read in flight, a
+ * open and no control code. Every function has its own process-wide slot (each journal read one
+ * per volume): one read in flight, a
  * second caller waits for a healthy read inside its own deadline, and after a deadline hit callers
  * are answered Abandoned until the blocked worker returns. Every field of a result other than
  * `status` is meaningful only when status == Completed.
@@ -20,9 +21,10 @@
  * tests; the sharing mode of the opens is pinned by neither.
  *   - The volume argument must pass ntfs::valid_volume_name ("C:" or "Volume{guid}") or the answer
  *     is win_error 87 with no call. 87 is not reserved to that refusal (see OTHER VOLUMES).
- *   - read_ntfs_volume, read_usn_enum_page and read_usn_journal_position open the volume device
- *     GENERIC_READ with full sharing and use it for FSCTL_GET_NTFS_VOLUME_DATA,
- *     FSCTL_QUERY_USN_JOURNAL, IOCTL_STORAGE_QUERY_PROPERTY and FSCTL_ENUM_USN_DATA only. They never read file data from
+ *   - read_ntfs_volume, read_usn_enum_page, read_usn_journal_position and read_usn_journal open the
+ *     volume device GENERIC_READ with full sharing and use it for FSCTL_GET_NTFS_VOLUME_DATA,
+ *     FSCTL_QUERY_USN_JOURNAL, IOCTL_STORAGE_QUERY_PROPERTY, FSCTL_ENUM_USN_DATA and
+ *     FSCTL_READ_USN_JOURNAL only. No journal is created, resized or deleted. They never read file data from
  *     it. That open needs an administrator: an unprivileged caller is answered Completed with
  *     win_error 5 and decides for itself what that means.
  *   - read_file_names_by_id never opens the volume device. It opens the volume root directory as
@@ -45,6 +47,7 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -105,6 +108,18 @@ struct UsnJournalPosition {
     std::uint64_t journal_id = 0; ///< changes when the journal is deleted and made again
     std::uint64_t first_usn = 0;  ///< the oldest record the journal still holds
     std::uint64_t next_usn = 0;   ///< where the next record will be written
+};
+
+/// One journal read: the records from a start USN, as many as one 64 KiB answer holds. The call
+/// does not wait for a record to be written. records, next_usn and more are set only when `end` is
+/// ok; a page the decoder refuses is `failed` with win_error 13 and no records.
+struct UsnJournalBatch {
+    BoundedStatus status = BoundedStatus::Rejected;
+    UsnJournalEnd end = UsnJournalEnd::failed;
+    std::uint32_t win_error = 0; ///< the failing call's code; 0 when none failed
+    std::uint64_t next_usn = 0;  ///< the start of the next read
+    bool more = false;           ///< the journal held records past next_usn when it was queried
+    std::vector<yuzu::shared::ntfs::UsnJournalRecord> records;
 };
 
 /// The most ids one read_file_names_by_id call takes. More is refused with win_error 87.
@@ -244,6 +259,14 @@ YUZU_EXPORT FileNames read_file_names_by_id(std::string_view volume,
 YUZU_EXPORT UsnJournalPosition read_usn_journal_position(std::string_view volume,
                                                          std::chrono::milliseconds deadline);
 
+/// The records of `volume` from `start_usn` on, from the journal `journal_id` names: one
+/// FSCTL_QUERY_USN_JOURNAL and at most one FSCTL_READ_USN_JOURNAL. Another journal id is
+/// id_mismatch and a start below the first USN held is entry_deleted, both without a journal read.
+/// One read in flight per volume.
+YUZU_EXPORT UsnJournalBatch read_usn_journal(std::string_view volume, std::uint64_t journal_id,
+                                             std::uint64_t start_usn,
+                                             std::chrono::milliseconds deadline);
+
 /// Test seams: same driver, same slot, injected reader (it receives the validated name and the
 /// copied arguments, and must own everything it touches). The name and id count are validated
 /// before the reader is called. No default arguments (see keychain_read.hpp).
@@ -265,5 +288,14 @@ YUZU_EXPORT FileNames read_file_names_by_id_for_test(
 YUZU_EXPORT UsnJournalPosition read_usn_journal_position_for_test(
     std::string_view volume, std::chrono::milliseconds deadline,
     const std::function<std::uint32_t(const std::string&, UsnJournalPosition&)>& query);
+
+/// `read(journal_id, start_usn, out, got)` stands for the one journal read: it fills `out`, sets
+/// `got` to the bytes it wrote and returns the call's win_error.
+YUZU_EXPORT UsnJournalBatch read_usn_journal_for_test(
+    std::string_view volume, std::uint64_t journal_id, std::uint64_t start_usn,
+    std::chrono::milliseconds deadline,
+    const std::function<std::uint32_t(const std::string&, UsnJournalPosition&)>& query,
+    const std::function<std::uint32_t(std::uint64_t, std::uint64_t, std::span<std::byte>,
+                                      std::uint32_t&)>& read);
 
 } // namespace yuzu::agent::win
