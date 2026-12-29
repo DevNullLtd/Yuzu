@@ -4294,8 +4294,9 @@ TEST_CASE("imprint baseline: a position is captured before a volume is walked an
         const int walked = r.stamp_calls;
         r.now += kReconcileIntervalSeconds;
         walk_to_end(r);
-        CHECK(stamped_before == std::vector<int>{walked});
-        CHECK(position_of(r, r.unit.volume_key) == "p1");
+        // one before the first listing of the volume the store already held, one before the reconcile walk
+        CHECK(stamped_before == std::vector<int>{0, walked});
+        CHECK(position_of(r, r.unit.volume_key) == "p2");
         CHECK(r.progress().pass == 2);
     }
 }
@@ -4317,7 +4318,7 @@ TEST_CASE("imprint baseline: a volume with no journal is walked, reads current a
         walk_to_end(r);
     }
     log.stop();
-    CHECK(captures == 2);
+    CHECK(captures == 3); // asked once before each walk
     CHECK(position_of(r, r.unit.volume_key) == "none");
     CHECK(r.coverage_of_volume().empty());
     CHECK(r.volume_state(r.unit.volume_key) == "current");
@@ -4789,14 +4790,14 @@ TEST_CASE("imprint baseline: a change made after the capture is read from the ca
     r.listing_ids["/r"] = 77;
     r.add_file("/r/d/a", 11);
     Journal journal{r};
-    walk_to_end(r);                     // the baseline of a volume the store already held
-    r.now += kReconcileIntervalSeconds; // the pass captures a position, then walks
+    walk_to_end(r);                     // the baseline of a volume the store already held: captured, then walked
+    r.now += kReconcileIntervalSeconds; // the next pass captures a position of its own, then walks
     walk_to_end(r);
-    REQUIRE(journal.captures == 1);
+    REQUIRE(journal.captures == 2);
     r.add_file("/r/d/b", 12);
     journal.queue({{"d", false}}, "n1");
     (void)r.step();
-    CHECK(journal.asked.back() == "c1");
+    CHECK(journal.asked.back() == "c2");
     CHECK(*r.db->entry_count() == 2);
     CHECK(position_of(r, r.unit.volume_key) == "n1");
 }
