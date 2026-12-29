@@ -617,8 +617,10 @@ inline constexpr BodyCapEntry kBodyCapTable[] = {
     {kBodyCapAnyMethod, "/api/v1/guaranteed-state/policy-generation", 1u * 1024, false,
      "guardian_policy_generation", kJsonValuesOff},
 
-    // /api/v1/guaranteed-state/baselines: the Guardian Baseline create (POST) and update
-    // (PUT .../{baseline_id}) routes (rest_api_v1.cpp). The largest legitimate body is a name of
+    // /api/v1/guaranteed-state/baselines: the Guardian Baseline create (POST), update
+    // (PUT .../{baseline_id}), deploy (POST .../{baseline_id}/deploy) and delete (DELETE
+    // .../{baseline_id}) routes (rest_api_v1.cpp). The deploy body is at most 1 KiB and a delete
+    // takes none; both handlers enforce those bounds themselves after the buffer below. The largest legitimate body is a name of
     // 200 bytes, a description of 2048 bytes and 500 member rule ids of 256 bytes each, about
     // 131 KB in the plain form and under 150 KB with worst-case string escaping; 256 KiB leaves
     // framing headroom, so a legitimate request is never refused here and a flood is held 16x
