@@ -159,13 +159,8 @@ inline ProcessDescriptors assemble_linux_mapped(std::uint32_t pid, const LinuxMa
             MappedFile file = **parsed;
             if (file.path && file.path->size() >= kDescriptorNameCap)
                 file.path = std::unexpected(FieldCause::oversized);
-            const auto added = account.add(std::move(file), out.rows);
-            if (added == MappedAccount::Added::process_cap) {
-                note_cut(partial_descriptor_cap);
-                break;
-            }
-            if (added == MappedAccount::Added::list_cap) {
-                note_cut(partial_list_cap);
+            if (const auto full = account.add(std::move(file), out.rows); full != complete) {
+                note_cut(full);
                 break;
             }
         }

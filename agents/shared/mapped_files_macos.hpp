@@ -124,13 +124,8 @@ inline ProcessDescriptors assemble_macos_mapped(std::uint32_t pid, const MacRegi
                         .link = region.nlink == 0 ? LinkState::unlinked : LinkState::linked};
         if (region.path_full)
             file.path = std::unexpected(FieldCause::oversized);
-        const auto added = account.add(std::move(file), out.rows);
-        if (added == MappedAccount::Added::process_cap) {
-            note_cut(partial_descriptor_cap);
-            break;
-        }
-        if (added == MappedAccount::Added::list_cap) {
-            note_cut(partial_list_cap);
+        if (const auto full = account.add(std::move(file), out.rows); full != complete) {
+            note_cut(full);
             break;
         }
     }

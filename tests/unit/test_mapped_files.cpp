@@ -11,7 +11,7 @@
 #include <vector>
 
 namespace sh = yuzu::shared;
-using Added = sh::MappedAccount::Added;
+using enum sh::ProcessOutcome;
 
 namespace {
 
@@ -30,11 +30,12 @@ TEST_CASE("mapped account: one file is one device, id and name", "[mapped_files]
     sh::DescriptorBudget budget;
     sh::MappedAccount account{budget};
     std::vector<sh::OpenDescriptor> rows;
-    CHECK(account.add(file("/lib/a.so", 10), rows) == Added::added);
-    CHECK(account.add(file("/lib/a.so", 10), rows) == Added::duplicate);
-    CHECK(account.add(file("/lib/a.so", 11), rows) == Added::added);
-    CHECK(account.add(file("/lib/a.so", 10, 2), rows) == Added::added);
-    CHECK(account.add(file("/lib/b.so", 10), rows) == Added::added);
+    CHECK(account.add(file("/lib/a.so", 10), rows) == complete);
+    CHECK(account.add(file("/lib/a.so", 10), rows) == complete); // the same file again
+    CHECK(rows.size() == 1);
+    CHECK(account.add(file("/lib/a.so", 11), rows) == complete);
+    CHECK(account.add(file("/lib/a.so", 10, 2), rows) == complete);
+    CHECK(account.add(file("/lib/b.so", 10), rows) == complete);
     REQUIRE(rows.size() == 4);
     CHECK(account.size() == 4);
     CHECK(rows[0].kind == sh::DescriptorKind::mapped);
@@ -50,11 +51,11 @@ TEST_CASE("mapped account: a duplicate and a refused candidate leave its size un
     budget.per_process = 2;
     sh::MappedAccount account{budget};
     std::vector<sh::OpenDescriptor> rows;
-    REQUIRE(account.add(file("/a", 1), rows) == Added::added);
-    REQUIRE(account.add(file("/b", 2), rows) == Added::added);
+    REQUIRE(account.add(file("/a", 1), rows) == complete);
+    REQUIRE(account.add(file("/b", 2), rows) == complete);
     const auto left = budget.name_bytes_left;
-    CHECK(account.add(file("/a", 1), rows) == Added::duplicate);
-    CHECK(account.add(file("/c", 3), rows) == Added::process_cap);
+    CHECK(account.add(file("/a", 1), rows) == complete);
+    CHECK(account.add(file("/c", 3), rows) == partial_descriptor_cap);
     CHECK(account.size() == 2);
     CHECK(rows.size() == 2);
     CHECK(budget.name_bytes_left == left);
@@ -66,11 +67,11 @@ TEST_CASE("mapped account: the list's row and name-byte caps answer list_cap",
     sh::DescriptorBudget no_rows;
     no_rows.rows_left = 0;
     sh::MappedAccount first{no_rows};
-    CHECK(first.add(file("/a", 1), rows) == Added::list_cap);
+    CHECK(first.add(file("/a", 1), rows) == partial_list_cap);
     sh::DescriptorBudget no_bytes;
     no_bytes.name_bytes_left = 1;
     sh::MappedAccount second{no_bytes};
-    CHECK(second.add(file("/a", 1), rows) == Added::list_cap);
+    CHECK(second.add(file("/a", 1), rows) == partial_list_cap);
     CHECK(first.size() + second.size() == 0);
     CHECK(rows.empty());
 }
@@ -80,10 +81,10 @@ TEST_CASE("mapped account: a cut name is noted, and give_back restores the budge
     sh::DescriptorBudget budget;
     sh::MappedAccount account{budget};
     std::vector<sh::OpenDescriptor> rows;
-    REQUIRE(account.add(file("/a", 1), rows) == Added::added);
+    REQUIRE(account.add(file("/a", 1), rows) == complete);
     CHECK_FALSE(account.name_cap());
     sh::MappedFile cut{.path = std::unexpected(sh::FieldCause::oversized), .dev = 1, .ino = 2};
-    REQUIRE(account.add(cut, rows) == Added::added);
+    REQUIRE(account.add(cut, rows) == complete);
     CHECK(account.name_cap());
     account.give_back();
     CHECK(account.size() == 0);

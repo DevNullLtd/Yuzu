@@ -38,17 +38,16 @@ struct MappedFile {
 /// name). A candidate that is a duplicate or is refused retains nothing.
 class MappedAccount {
 public:
-    enum class Added : std::uint8_t { added, duplicate, process_cap, list_cap };
-
     explicit MappedAccount(DescriptorBudget& budget) : account_{budget} {}
 
-    Added add(MappedFile file, std::vector<OpenDescriptor>& rows) {
+    /// The cut this candidate makes: `complete` when it got a row or is a duplicate.
+    ProcessOutcome add(MappedFile file, std::vector<OpenDescriptor>& rows) {
         const auto key =
             std::make_tuple(file.dev, file.ino, file.path ? *file.path : std::string{});
         if (seen_.contains(key))
-            return Added::duplicate;
+            return ProcessOutcome::complete;
         if (seen_.size() >= std::min(account_.budget.per_process, kMaxMappedFilesPerProcess))
-            return Added::process_cap;
+            return ProcessOutcome::partial_descriptor_cap;
         OpenDescriptor row;
         row.kind = DescriptorKind::mapped;
         row.name = std::move(file.path);
@@ -56,12 +55,12 @@ public:
         row.object_id = file.ino;
         row.link_state = file.link;
         if (!account_.take(row))
-            return Added::list_cap;
+            return ProcessOutcome::partial_list_cap;
         if (!row.name && row.name.error() == FieldCause::oversized)
             account_.name_cap = true;
         seen_.insert(key);
         rows.push_back(std::move(row));
-        return Added::added;
+        return ProcessOutcome::complete;
     }
 
     /// A process that returns no rows leaves the budget as it found it.
