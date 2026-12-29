@@ -41,7 +41,9 @@
 ///
 /// Declared facts are never deleted here, so a superseded date stays in `lifecycle_declared` (a few
 /// rows per product version). The evaluator decides which row wins; the store keeps both, each
-/// with its own `last_seen`. Retention ships with the first producer of declared facts.
+/// with its own `last_seen`. There is no prune, because the evaluator uses a stale declared fact
+/// when nothing else is known. The table is bounded instead: `upsert_declared` adds no new distinct
+/// fact once it holds 20,000 rows (docs/clock-guarded-retention.md).
 ///
 /// Time: `loaded_at` is the database clock, authored in-SQL. Shipped rows are re-inserted at every
 /// start, so `loaded_at` (and `rule_id`) is when this server last loaded the rule, not when its
@@ -110,7 +112,9 @@ public:
 
     /// Record host-declared facts: one row per distinct (product_key, version, event, date); a
     /// repeat keeps the newest `last_seen`. At most `kLifecycleDeclaredBatchMax` facts, each
-    /// passing `validate_declared_fact`. False = nothing was written.
+    /// passing `validate_declared_fact`. At 20,000 stored rows a new distinct fact is refused
+    /// (`row_cap` on the write-degrade counter) while a stored fact still has its `last_seen`
+    /// advanced. False = at least one fact was not recorded.
     [[nodiscard]] bool upsert_declared(const std::vector<DeclaredFact>& facts);
 
     /// Every rule of the given product keys (at most `kLifecycleBatchMax`; more is refused).

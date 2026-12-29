@@ -456,6 +456,48 @@ TEST_CASE("SoftwareLifecycleStore: a declared read over the row cap is a degrade
     CHECK(row_cap() == 2.0);
 }
 
+TEST_CASE("SoftwareLifecycleStore: at the row cap a new declared fact is refused and a stored one is touched",
+          "[pg][store][lifecycle]") {
+    LIFECYCLE_STORE(store);
+    yuzu::MetricsRegistry metrics;
+    store.set_metrics(&metrics);
+    const auto refused = [&] {
+        return metrics
+            .counter("yuzu_server_software_lifecycle_store_write_degrade_total",
+                     {{"reason", "row_cap"}})
+            .value();
+    };
+    const auto rows = [&] {
+        return scalar(lifecycle_db_fx_.dsn(),
+                      "SELECT count(*) FROM software_lifecycle_store.lifecycle_declared");
+    };
+    // One row short of the cap.
+    exec_sql(lifecycle_db_fx_.dsn(),
+             "INSERT INTO software_lifecycle_store.lifecycle_declared (product_key, version, event, "
+             "event_date, last_seen) SELECT '" +
+                 kKey + "', '16', 'end_of_life', DATE '2000-01-01' + g, 1 "
+                        "FROM generate_series(1, 19999) g");
+
+    // Two new facts, room for one.
+    CHECK_FALSE(store.upsert_declared(
+        {fact("17", LifecycleEvent::end_of_support, "2030-01-01", 5),
+         fact("18", LifecycleEvent::end_of_support, "2030-01-01", 5)}));
+    CHECK(rows() == "20000");
+    CHECK(refused() == 1.0);
+
+    // A stored fact is still touched while a new one is refused.
+    CHECK_FALSE(store.upsert_declared(
+        {fact("16", LifecycleEvent::end_of_life, "2000-01-02", 9),
+         fact("19", LifecycleEvent::end_of_support, "2030-01-01", 9)}));
+    CHECK(rows() == "20000");
+    CHECK(refused() == 2.0);
+    CHECK(scalar(lifecycle_db_fx_.dsn(),
+                 "SELECT last_seen FROM software_lifecycle_store.lifecycle_declared "
+                 "WHERE version = '16' AND event_date = DATE '2000-01-02'") == "9");
+    CHECK(store.upsert_declared({fact("16", LifecycleEvent::end_of_life, "2000-01-02", 11)}));
+    CHECK(refused() == 2.0);
+}
+
 TEST_CASE("SoftwareLifecycleStore: a failed replace_rules rolls back and leaves the stored rows alone",
           "[pg][store][lifecycle]") {
     LIFECYCLE_STORE(store);
