@@ -33,7 +33,6 @@
 #include <fstream>
 #include <functional>
 #include <string>
-#include <string_view>
 #include <system_error>
 #include <vector>
 
@@ -139,14 +138,13 @@ inline constexpr int kNoMedium = 123;
 inline constexpr int kCdNoDisc = 1;
 inline constexpr int kCdTrayOpen = 2;
 
-/// Whether a read of @p name that failed with @p error is a drive with no medium, which holds
-/// nothing. A CD drive with no disc or an open tray (@p drive_status, the CDROM_DRIVE_STATUS
-/// answer; -1 where the device is no CD drive) and a removable floppy drive fail the read with EIO.
-inline bool is_empty_drive(std::string_view name, bool removable, int error, int drive_status) {
+/// Whether a read that failed with @p error is a drive with no medium, which holds nothing. A CD
+/// drive with no disc or an open tray fails the read with EIO; @p drive_status is the
+/// CDROM_DRIVE_STATUS answer, -1 where the device is no CD drive.
+inline bool is_empty_drive(int error, int drive_status) {
     if (error == kNoMedium)
         return true;
-    return error == EIO && (drive_status == kCdNoDisc || drive_status == kCdTrayOpen ||
-                            (removable && name.starts_with("fd")));
+    return error == EIO && (drive_status == kCdNoDisc || drive_status == kCdTrayOpen);
 }
 
 /// The verdict on an opened device over its pread-shaped @p read. @p empty_drive(error) says

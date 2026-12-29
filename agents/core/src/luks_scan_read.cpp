@@ -105,9 +105,8 @@ LuksProbe probe_block_device(const std::string& name) {
             const ssize_t got = ::pread(fd.get(), out, size, static_cast<off_t>(offset));
             return got >= 0 ? static_cast<long>(got) : -static_cast<long>(errno);
         },
-        [&fd, &name](int error) {
-            std::ifstream removable("/sys/class/block/" + name + "/removable");
-            return detail::is_empty_drive(name, removable.get() == '1', error,
+        [&fd](int error) {
+            return detail::is_empty_drive(error,
                                           ::ioctl(fd.get(), CDROM_DRIVE_STATUS, CDSL_CURRENT));
         },
         [&name] { return detail::held_by_md_array("/sys/class/block", name); });

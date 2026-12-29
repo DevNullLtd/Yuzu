@@ -142,14 +142,12 @@ TEST_CASE("luks scan: which failed read is a drive with no medium", "[luks_scan_
     using yuzu::agent::detail::kCdNoDisc;
     using yuzu::agent::detail::kCdTrayOpen;
     using yuzu::agent::detail::kNoMedium;
-    CHECK(is_empty_drive("sda", false, kNoMedium, -1));
-    CHECK(is_empty_drive("sr0", true, EIO, kCdNoDisc));
-    CHECK(is_empty_drive("sr0", true, EIO, kCdTrayOpen));
-    CHECK(is_empty_drive("fd0", true, EIO, -1));
-    CHECK_FALSE(is_empty_drive("sr0", true, EIO, 4)); // a disc is in the drive
-    CHECK_FALSE(is_empty_drive("sdb", true, EIO, -1)); // a failing removable disk
-    CHECK_FALSE(is_empty_drive("fd0", false, EIO, -1));
-    CHECK_FALSE(is_empty_drive("sr0", true, ENXIO, kCdNoDisc));
+    CHECK(is_empty_drive(kNoMedium, -1));
+    CHECK(is_empty_drive(EIO, kCdNoDisc));
+    CHECK(is_empty_drive(EIO, kCdTrayOpen));
+    CHECK_FALSE(is_empty_drive(EIO, 4)); // a disc is in the drive
+    CHECK_FALSE(is_empty_drive(EIO, -1)); // not a CD drive: a failing disk or an empty floppy
+    CHECK_FALSE(is_empty_drive(ENXIO, kCdNoDisc));
 }
 
 TEST_CASE("luks scan: an empty drive and a running array's member hold nothing",
