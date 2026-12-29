@@ -17,7 +17,8 @@
 -include_lib("eunit/include/eunit.hrl").
 
 %% cert-mint helpers shared with yuzu_gw_authz_rpc_tests and the
-%% connection-binding transport tests
+%% connection-binding transport tests; temp_base/0 is also used by
+%% yuzu_gw_app_tests
 -export([setup_certs/0, setup_certs/1, cleanup_certs/1, der/2,
          certs_unavailable/2, openssl/1, temp_base/0]).
 

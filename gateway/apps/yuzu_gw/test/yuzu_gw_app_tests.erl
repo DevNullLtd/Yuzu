@@ -134,8 +134,9 @@ agent_entry() ->
       services => #{'yuzu.agent.v1.AgentService' => yuzu_gw_agent_service},
       listen => #{port => 50051, ip => {0, 0, 0, 0}}}.
 
-%% A per-case 0700 directory, named like the openssl fixture's (yuzu_test_
-%% prefix, random salt), removed by yuzu_gw_authz_tests:cleanup_certs/1.
+%% A per-case directory, salted like the openssl fixture's (yuzu_test_ prefix,
+%% random hex) and set to mode 0700 (ignored on Windows), removed by
+%% yuzu_gw_authz_tests:cleanup_certs/1.
 ca_dir() ->
     Salt = binary_to_list(binary:encode_hex(crypto:strong_rand_bytes(12))),
     Dir = filename:join(filename:absname(yuzu_gw_authz_tests:temp_base()),
@@ -409,9 +410,9 @@ check_mgmt_auth_config_test_() ->
     Pins = [{cert_file, "srv.pem"}],
     %% Each case gets a fresh single-certificate CA file, minted in-process. These
     %% cases run under the EUnit 5 s default and the identity is only the digest
-    %% of the CA's DER, so they need no openssl: the openssl fixture spawned 16
-    %% processes per case, which took 1.7 to 3 s on Windows CI and timed out
-    %% under load.
+    %% of the CA's DER, so they need no openssl. The openssl fixture spawned 16
+    %% processes per case (17 in the two-identity case, which took 1.7 to 3 s on
+    %% Windows CI and timed out under load).
     WithCa = fun(Body) ->
                  Dir = ca_dir(),
                  try Body(mint_ca_file(Dir, "ca.pem"))
