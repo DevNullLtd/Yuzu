@@ -657,7 +657,7 @@ and 0x1E-terminated. A blob whose first byte is not `0x02` parses exactly as bef
 | `scalar_record` | positions 0-21 = the frozen v1 fields (unchanged order); positions 22-32 appended: `chassis_type`, `chassis_serial`, `chassis_asset_tag`, `chassis_source`, `board_vendor`, `board_product`, `board_serial`, `board_source`, `machine_id_hash`, `machine_id_algorithm`, `machine_id_source`. Missing trailing positions stay blank; extras are ignored. |
 | status record | `status` 1F `<section>` 1F `<level>` 1F `<reason>` — one per registered section, including the three status-only ones (`chassis`, `baseboard`, `machine_id`, whose values are the appended scalars). Last wins. An unregistered section is ignored. |
 | list row | `<kind>` 1F `<c1>` ... `<cn>` — columns per kind below. A short row is padded blank, extra fields are ignored, an unknown kind is ignored. Each blob's ignored tokens (unknown kinds and sections, the scalar record, status records or kinds that carried extra fields) are named in one debug log line, so version skew is diagnosable. |
-| blob ceiling | 96 KiB (98,304 bytes) total, on the server and, equal by contract, on the agent (`kDeviceCiMaxBlobBytes` in `device_ci_kinds.hpp` and in `sync_source_device_ci.hpp`; the two binaries share no header, so each side's test pins its own constant to the literal 98304). Derived from the section registry below, not from a transport limit: a p99 large host is about 25 KiB, and every kind at its row cap with a p99.9-wide row sums to about 77 KiB (table below). A conforming sender never reaches the ceiling (see "A host over the caps"). Every field is clamped to 1,024 bytes. |
+| blob ceiling | 100 KiB (102,400 bytes) total, on the server and, equal by contract, on the agent (`kDeviceCiMaxBlobBytes` in `device_ci_kinds.hpp` and in `sync_source_device_ci.hpp`; the two binaries share no header, so each side's test pins its own constant to the literal 102400). Derived from the section registry below, not from a transport limit: a p99 large host is about 25 KiB, and every kind at its row cap with a p99.9-wide row sums to about 77 KiB (table below). A conforming sender never reaches the ceiling (see "A host over the caps"). Every field is clamped to 1,024 bytes. |
 
 Section registry (one declaration, `server/core/src/device_ci_kinds.hpp`, shared by the
 parser and the store; the agent-side v2 writer MUST apply the same caps). The row budget is the
@@ -667,7 +667,7 @@ ceiling bounds the blob.
 
 | Section / row kind | Columns | Row cap | Row budget (B) | Cap x budget (B) |
 |---|---|---|---|---|
-| `chassis`, `baseboard`, `machine_id` | status only | n/a | n/a | n/a |
+| `chassis`, `baseboard`, `machine_id`, `os_display_version`, `timezone`, `last_boot`, `install_date`, `site`, `encryption`, `mgmt`, `virt` | status only | n/a | n/a | n/a |
 | `cpu` | idx, model, cores, threads, clock_mhz, socket_designation, stepping | 32 | 96 | 3,072 |
 | `dimm` | slot, size_mb, type, speed_mhz, manufacturer, part_number, serial | 64 | 96 | 6,144 |
 | `disk` | idx, model, size_gb, media_type, interface | 128 | 64 | 8,192 |
@@ -678,8 +678,8 @@ ceiling bounds the blob.
 | `fc_hba` | port_wwn, node_wwn, model, driver, source | 8 | 96 | 768 |
 | `iscsi` | initiator_name, target, portal, source | 6 | 200 | 1,200 |
 | rows subtotal | | | | 75,568 |
-| scalar record + status records | declared budget | | | 3,072 |
-| registry-derived total | 76.8 KiB, 79.99% of the 98,304-byte ceiling | | | 78,640 |
+| scalar record + status records | declared budget | | | 4,096 |
+| registry-derived total | 77.8 KiB, 77.80% of the 102,400-byte ceiling | | | 79,664 |
 
 A `static_assert` in `device_ci_kinds.hpp` holds that total to at most 80% of the ceiling, so
 changing a cap or a budget fails the build until the ceiling is reconsidered on both the server
@@ -871,7 +871,7 @@ carries two. The token is distinct from the server's own `server_cap:<n>`. `swap
 `used_mb` (volatile); the hardware disk sentinel row and the `disk_actions` volume
 placeholder (volume name `-`) are not rows.
 
-**Ceiling trim.** If the blob still exceeds the 96 KiB ceiling, tail rows are popped kind by
+**Ceiling trim.** If the blob still exceeds the 100 KiB ceiling, tail rows are popped kind by
 kind in the order `topology`, `partition`, `volume`, `iscsi`, `fc_hba`, `dimm`, `disk`, `cpu`,
 `swap`, each trimmed
 kind `constrained` with its final kept-of-total. This clarifies the order recorded
@@ -2370,6 +2370,53 @@ A sixth sync source, **`protection`**, reports what the `antivirus` and `bitlock
 **Data class.** What software protects a device and which volumes are encrypted is device configuration, not user behaviour: no user name, path or file content is in the report. Per column: a product name is the name of installed software, and a product state, the real-time state, the definitions date (a date, never a time), an encryption state and a method are configuration values from closed vocabularies or grammars; a volume is a drive or device identifier whose grammar refuses a path, a label or a mount point. It is read at the same tier as the other device configuration sources; no read route ships with this change, so the record is reachable only through the store.
 
 **Status map.** Ingest counts `yuzu_inventory_ingest_total{source="protection",outcome}` (stored, touched, need_full, dropped, rejected, error) and times it in `yuzu_inventory_ingest_duration_seconds`; `yuzu_inventory_stale_agents{source="protection"}` counts records older than two days; `yuzu_fleet_inventory_sync_skipping{source="protection"}` counts agents whose skip streak is above zero; a degraded read counts on `yuzu_inventory_read_degrade_total{source="protection"}`. `/readyz` reports `protection_store`, and the server does not start when the store does not open.
+
+### 2026-12-29 — `device_ci`: OS and posture scalars
+
+**Scalars.** The scalar record has 43 positions. Positions 33 to 42 are, in this order,
+`os_display_version`, `timezone`, `last_boot`, `os_install_date`, `directory_site`,
+`encryption_summary`, `mdm_enrolled`, `mdm_provider`, `vm_flag` and `hypervisor`. Store migration 9
+adds them to `device_ci` as `TEXT NOT NULL DEFAULT ''` columns.
+
+**Reads.** Each value comes from a section action on a bounded worker: `os_info`
+`os_display_version`, `timezone`, `last_boot` and `install_date`, `device_identity` `site`,
+`bitlocker` `state`, `mgmt_posture` `posture` and `virtualization` `host`. Each read has one
+status-only section (`os_display_version`, `timezone`, `last_boot`, `install_date`, `site`,
+`encryption`, `mgmt`, `virt`), so the registry has 20 sections. None of the eight is a required
+action: a read that answers with a failure, a truncation or an absent plugin sends the record with
+that value blank and a typed section status. The server stores what the report says, so the blank
+replaces the stored value. A read that did not complete (timed out, busy, rejected, a bounded cause,
+or `subprocess_runner:deadline`) skips the cycle and the stored record stands.
+
+**Value rules.** A value the answer does not hold is blank. `last_boot` and `os_install_date` are
+decimal unix seconds as text, and `last_boot` is floored to a whole minute before hashing.
+`mdm_enrolled` is `true`, `false` or blank. `vm_flag` is `yes`, `no` or blank. `hypervisor` is taken
+from a `guest` or `host_with_hypervisor` row only, because on other rows that cell is the hardware
+maker. `encryption_summary` is `full`, `partial` or `none`: FileVault on or off gives `full` or
+`none`, Windows volumes give `full` when every volume reads `Protection On`, `none` when every volume
+reads `Protection Off` and `partial` otherwise, and a listing with no encrypted volume gives `none`.
+An answer that does not say leaves it blank and the `encryption` section reads
+`constrained|agent:encryption_unknown`; a listing of encrypted containers only (Linux) leaves it
+blank and the section reads `unavailable|agent:encryption_summary_not_derivable`.
+
+**Fleet switches.** `mgmt_posture`, `virtualization` and `bitlocker`, on by default, gate their
+reads: a switched-off plugin is not dispatched and its section reads `disabled|switched_off`. The
+settings delivered to agents carry all three switches.
+
+**Derived role.** `vm_role` is derived when the record is served, is not stored and is outside the
+content hash: `physical` for `vm_flag` `no`, `cloud_pc` for `vm_flag` `yes` with a `model` that
+contains `Cloud PC` or `Windows 365`, `vm` for any other `yes`, and `unknown` for a blank flag. The
+two model names follow the vendor's device-filter guide and were not captured on such a host.
+
+**Ceiling and budget.** The blob ceiling is 100 KiB (102,400 bytes), equal on the agent and the
+server. The declared budget of the scalar record and status records is 4 KiB. Their clamp-bound
+worst case is 85,380 bytes, held under the ceiling by a `static_assert` on each side.
+
+**Bounds per cycle.** `device_ci` has 17 section actions at 60 seconds each, so a reconnect waits at
+most 1,020 seconds for a collection whose every section answers just inside its limit. They take the
+single-flight keys `hardware`, `disk_actions`, `san_inventory`, `os_info`, `device_identity`,
+`bitlocker`, `mgmt_posture` and `virtualization`; `bitlocker` is also the key of the `protection`
+source, so a stuck `bitlocker` worker of either source makes the other skip its cycle.
 
 ## Routed-concern invariants
 

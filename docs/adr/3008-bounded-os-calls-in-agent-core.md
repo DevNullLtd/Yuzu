@@ -151,8 +151,9 @@ call together.
   same cause token through their own status writers.
 - Echo skips the tick on a user or mapped-drive read that did not complete, and keeps its baseline.
 - The `device_ci` daily-sync source skips the cycle on a section action whose answer's provenance ends
-  in one of these causes (`carries_bounded_cause()`), and on the required `memory` action whose answer's
-  provenance ends in one, and the stored record stands (ADR-0016).
+  in one of these causes (`carries_bounded_cause()`) or reads `subprocess_runner:deadline`, and on the
+  required `memory` action whose answer's provenance ends in one, and the stored record stands
+  (ADR-0016).
 - The `CONSTRAINED` rule above covers reporting actions. A dispatched Echo collect reports the
   events it recorded and sets no status; the skip shows in `echo.status` health and in `snapshot`.
 - The return code follows each plugin's existing convention: an unanswered read returns 1 in
@@ -698,6 +699,13 @@ for the duty percent of the time (Imprint passes 50), which is why the deadline 
 deadline stretched by 100/duty. The deadline and the stretch come from one pace limit, so a change to the duty
 changes both. Owner ruling 2026-12-18: the walk and hash deadlines on a real rotating disk, and on a Windows
 cold cache, stay unmeasured and are recorded as such; the D6 four-times rule is not shown for them.
+
+**`device_ci` OS and posture reads (2026-12-29).** The `device_ci` daily-sync source reads `os_info`
+`os_display_version`, `timezone`, `last_boot` and `install_date`, `device_identity` `site`,
+`bitlocker` `state`, `mgmt_posture` `posture` and `virtualization` `host` as section actions under
+`kDeviceCiSectionLimit` (60 s, `agents/core/src/sync_source_device_ci.hpp`), with no new constant and
+no new slot; the bounds inside each plugin are as they are for a dispatch. The worst healthy time of
+these eight reads is not recorded here.
 
 ### D7. Not covered; stays in #3925
 
