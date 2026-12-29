@@ -2646,7 +2646,7 @@ TEST_CASE("openapi documents: every operation has a unique, well-formed and pinn
     // docs/user-manual/upgrading.md and in the change's changelog fragment. The count is
     // derived from the document (it is the number of operations); the one hand-kept number
     // for it lives in the typed-response test's exclusion list, not here.
-    static const std::string kOperationIdChecksum = "\"3aef5b7ef0ad6af0\"";
+    static const std::string kOperationIdChecksum = "\"99888e8b86c7c28b\"";
     static const std::regex kShape("^[a-z][A-Za-z0-9]*$");
     for (const bool with_guides : {false, true}) {
         INFO("form: " << form_name(with_guides));
@@ -4126,6 +4126,96 @@ TEST_CASE("openapi_spec_json(): the compliance schemas and the status table decl
     const auto& with_guides = yuzu::server::openapi_spec_with_guides_json();
     CHECK(with_guides.find("[\"blocked\", \"Policy evaluation refused to dispatch") !=
           std::string::npos);
+}
+
+// The Baseline deploy and delete operations: the version token on the deploy answer, the query
+// and header parameters, the result schemas' keys (against what the handlers write), and a 413
+// that claims nothing about when the body is read.
+TEST_CASE(
+    "openapi documents: the Guardian Baseline deploy and delete operations match their handlers",
+    "[openapi][structure][envelope][guardian_baseline][baseline_lifecycle]") {
+    using json = nlohmann::json;
+    for (const bool with_guides : {false, true}) {
+        INFO("form: " << form_name(with_guides));
+        const json spec = json::parse(document_text(with_guides));
+        const json& paths = spec["paths"];
+        const json& deploy =
+            paths.at("/guaranteed-state/baselines/{baseline_id}/deploy").at("post");
+        const json& del = paths.at("/guaranteed-state/baselines/{baseline_id}").at("delete");
+        CHECK(deploy.at("operationId") == "postGuaranteedStateBaselinesByBaselineIdDeploy");
+        CHECK(del.at("operationId") == "deleteGuaranteedStateBaselinesByBaselineId");
+
+        // The deploy answer carries the token the deploy produced.
+        CHECK(deploy.at("responses").at("200").at("headers").contains("ETag"));
+        CHECK(deploy.at("responses").at("200").at("headers").contains("Sec-Audit-Failed"));
+        CHECK(del.at("responses").at("200").at("headers").contains("Sec-Audit-Failed"));
+
+        const auto param_names = [](const json& op) {
+            std::set<std::string> out;
+            for (const auto& prm : op.at("parameters"))
+                out.insert(prm.at("in").get<std::string>() + ":" +
+                           prm.at("name").get<std::string>());
+            return out;
+        };
+        CHECK(param_names(deploy) == std::set<std::string>{"path:baseline_id", "header:If-Match"});
+        CHECK(param_names(del) == std::set<std::string>{"path:baseline_id", "header:If-Match",
+                                                        "query:acknowledge_empty_rule_set"});
+        // The acknowledgement is a body field on the deploy and a query parameter on the DELETE,
+        // which takes no body.
+        CHECK(deploy.at("requestBody").at("required") == false);
+        CHECK(key_set(deploy.at("requestBody")
+                          .at("content")
+                          .at("application/json")
+                          .at("schema")
+                          .at("properties")) ==
+              std::set<std::string>{"acknowledge_empty_rule_set"});
+        CHECK_FALSE(del.contains("requestBody"));
+
+        // Every status the handlers answer is declared, and none claims the cap acts before the
+        // body is read.
+        for (const char* code : {"200", "400", "401", "403", "404", "412", "500", "503"})
+            CHECK(deploy.at("responses").contains(code));
+        for (const char* code : {"200", "400", "401", "403", "404", "412", "503"})
+            CHECK(del.at("responses").contains(code));
+        CHECK(deploy.at("responses")
+                  .at("413")
+                  .at("description")
+                  .get<std::string>()
+                  .find("before the body is read") == std::string::npos);
+
+        // The deploy result is the write-result keys plus the deploy block.
+        const json deploy_result = resolve_ref(spec, deploy.at("responses")
+                                                         .at("200")
+                                                         .at("content")
+                                                         .at("application/json")
+                                                         .at("schema")
+                                                         .at("properties")
+                                                         .at("data"));
+        CHECK(key_set(deploy_result.at("properties")) ==
+              std::set<std::string>{"baseline_id", "name", "description", "lifecycle", "updated_at",
+                                    "member_rule_ids", "members_changed_since_deploy",
+                                    "redeploy_required", "deploy", "audit_persisted"});
+        CHECK(key_set(deploy_result.at("properties").at("deploy").at("properties")) ==
+              std::set<std::string>{"was_deployed", "member_count", "fan_out", "agents",
+                                    "generation_bump"});
+        CHECK(
+            deploy_result.at("properties").at("deploy").at("properties").at("fan_out").at("enum") ==
+            json::array({"dispatched", "not_dispatched", "deferred"}));
+        const json delete_result = resolve_ref(spec, del.at("responses")
+                                                         .at("200")
+                                                         .at("content")
+                                                         .at("application/json")
+                                                         .at("schema")
+                                                         .at("properties")
+                                                         .at("data"));
+        CHECK(key_set(delete_result.at("properties")) ==
+              std::set<std::string>{"baseline_id", "name", "was_deployed", "fan_out", "agents",
+                                    "generation_bump", "audit_persisted"});
+        CHECK(delete_result.at("properties").at("generation_bump").at("enum") ==
+              json::array({"applied", "failed"}));
+        CHECK(delete_result.at("properties").at("fan_out").at("enum") ==
+              json::array({"dispatched", "not_dispatched", "deferred", "not_applicable"}));
+    }
 }
 
 // The Baseline detail schema is an allOf (the summary plus the detail members), so the generic

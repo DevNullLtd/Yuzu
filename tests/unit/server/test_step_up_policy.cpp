@@ -63,10 +63,10 @@ TEST_CASE("step-up policy: kExempt and kOwnGate rows carry a reason, kRequired a
     }
 }
 
-TEST_CASE("step-up policy: the gated set is exactly the 55 kRequired and 2 kFactorCredential "
+TEST_CASE("step-up policy: the gated set is exactly the 57 kRequired and 2 kFactorCredential "
           "routes with an in-handler call",
           "[stepup][policy]") {
-    CHECK(count_class(StepUpClass::kRequired) == 55);
+    CHECK(count_class(StepUpClass::kRequired) == 57);
     CHECK(count_class(StepUpClass::kFactorCredential) == 2);
     CHECK(count_class(StepUpClass::kOwnGate) == 3);
     CHECK(count_class(StepUpClass::kStrong) == 0);
@@ -103,9 +103,25 @@ TEST_CASE("step-up policy: kFactorCredential is exactly the two factor-credentia
     CHECK(step_up_policy_for_label("POST /no/such/label") == nullptr);
 }
 
+TEST_CASE(
+    "step-up policy: the Baseline deploy and delete routes are kRequired rows under their labels",
+    "[stepup][policy]") {
+    const auto* deploy =
+        step_up_policy_for("POST", R"(/api/v1/guaranteed-state/baselines/([^/]+)/deploy)");
+    const auto* del = step_up_policy_for("DELETE", R"(/api/v1/guaranteed-state/baselines/([^/]+))");
+    REQUIRE(deploy != nullptr);
+    REQUIRE(del != nullptr);
+    CHECK(deploy->cls == StepUpClass::kRequired);
+    CHECK(del->cls == StepUpClass::kRequired);
+    CHECK(step_up_policy_for_label(
+              "POST /api/v1/guaranteed-state/baselines/{baseline_id}/deploy") == deploy);
+    CHECK(step_up_policy_for_label("DELETE /api/v1/guaranteed-state/baselines/{baseline_id}") ==
+          del);
+}
+
 TEST_CASE("step-up policy: the table's total and per-class row counts are pinned",
           "[stepup][policy]") {
-    // Executable pins for the table counts (284 mutating REST routes: 55 required, 2
+    // Executable pins for the table counts (286 mutating REST routes: 57 required, 2
     // factor-credential, 3 own-gate, 151 exempt, 73 pending; #2146 batch C added the eight v1
     // instruction-definition and instruction-set authoring rows (create, update, delete, import,
     // yaml, validate-yaml, set create, set delete); #2146 batch B added the two v1 execution
@@ -121,10 +137,10 @@ TEST_CASE("step-up policy: the table's total and per-class row counts are pinned
     // role unassign added its DELETE row, and the policy fragment re-approve route added its POST
     // row, the DEX per-device perf and procperf reads added two read-shaped POST rows, the file
     // search job routes added the create and cancel POST rows, the v1 tag query added one
-    // read-shaped POST row, and the Guardian Baseline create and update routes added two required
-    // rows). A row added or reclassified without these numbers moving together fails here.
+    // read-shaped POST row, and the Guardian Baseline create, update, deploy and delete routes added
+    // four required rows). A row added or reclassified without these numbers moving together fails here.
     // The product governance route added one exempt PUT row.
-    CHECK(kStepUpPolicyCount == 284);
+    CHECK(kStepUpPolicyCount == 286);
     CHECK(count_class(StepUpClass::kExempt) == 151);
     CHECK(count_class(StepUpClass::kPendingRuling) == 73);
     CHECK(count_class(StepUpClass::kRequired) + count_class(StepUpClass::kFactorCredential) +
