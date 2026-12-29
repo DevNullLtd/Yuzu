@@ -1240,7 +1240,7 @@ by each handler.
   `kPendingRuling`, none `kRequired`), which is data only and changes no MCP
   behaviour. The exempt rows draw on a closed list of 11 reasons; the two newest
   (`kLifecycleRules`, `kReferenceDataReplace`) are the REST twins' own reasons,
-  carried by the five software lifecycle-rule and curation writes (SAM-29), whose
+  carried by six software lifecycle-rule, curation and product-governance writes, whose
   REST rows are exempt pending an owner ruling on MFA step-up: when it comes, the
   REST and MCP rows move together. The pending rows are a frozen baseline of 44 whose count only goes down,
   plus a separate list of tools added after it (today thirteen), legal only for a tool
