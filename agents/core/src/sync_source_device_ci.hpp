@@ -342,12 +342,11 @@ YUZU_EXPORT CiVmFacts ci_vm_facts(std::string_view captured);
 
 /// The bitlocker `state` answer in one word. A `filevault|enabled` / `disabled` row gives `full` /
 /// `none`. Otherwise the Windows six-cell `volume` rows give `full` when every volume reads
-/// `Protection On`, `none` when every volume reads `Protection Off` and `partial` otherwise, and
-/// `volume|none|no_encrypted_volumes` gives `none`. `summary` is "" with `reason`
-/// `agent:encryption_unknown` when the answer does not say (a `Protection Unknown` volume, a
-/// `partial_answer` volume listing, a `filevault|unknown` row, no usable row), and with
-/// `agent:encryption_summary_not_derivable` for four-cell `volume` rows with no filevault row
-/// (they list encrypted containers only).
+/// `Protection On`, `none` when every volume reads `Protection Off` and `partial` otherwise.
+/// `summary` is "" with `reason` `agent:encryption_unknown` when the answer does not say (a
+/// `Protection Unknown` volume, a `partial_answer` volume listing, a `filevault|unknown` row, no
+/// usable row), and with `agent:encryption_summary_not_derivable` for a Linux answer, four-cell
+/// `volume` rows or `volume|none|no_encrypted_volumes`: it lists encrypted containers only.
 struct CiEncryption {
     std::string summary;
     std::string reason;

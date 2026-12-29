@@ -1528,7 +1528,7 @@ TEST_CASE("device_ci value rules: encryption summary", "[sync][device_ci][values
         {on + off, false, "partial", ""},
         {on + row("Protection Unknown"), false, "", unknown},
         {on, true, "", unknown}, // a truncated volume listing is not the whole machine
-        {"volume|none|no_encrypted_volumes", false, "none", ""},
+        {"volume|none|no_encrypted_volumes", false, "", underivable}, // a Linux empty listing
         {"volume|none|no_encryptable_volumes", false, "", unknown},
         {"volume|sda3|crypto_LUKS|active", false, "", underivable},
         {"error|permission_denied: administrator privilege required", false, "", unknown},

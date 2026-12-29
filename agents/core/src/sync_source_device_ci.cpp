@@ -595,7 +595,7 @@ CiVmFacts ci_vm_facts(std::string_view captured) {
 CiEncryption ci_encryption_summary(std::string_view captured, bool partial_answer) {
     const CiEncryption unknown{{}, std::string(kReasonEncryptionUnknown)};
     std::size_t on = 0, off = 0, other = 0;
-    bool containers = false, no_encrypted = false;
+    bool containers = false;
     for (auto line : split_lines(captured)) {
         const auto t = split_pipe(line, /*unescaped_only=*/true);
         if (t.size() >= 2 && t[0] == "filevault") { // the macOS answer, whatever the volume rows
@@ -614,10 +614,8 @@ CiEncryption ci_encryption_summary(std::string_view captured, bool partial_answe
                 ++off;
             else
                 ++other;
-        } else if (t.size() == 4) {
-            containers = true;
-        } else if (t.size() == 3 && t[2] == "no_encrypted_volumes") {
-            no_encrypted = true;
+        } else if (t.size() == 4 || (t.size() == 3 && t[2] == "no_encrypted_volumes")) {
+            containers = true; // a Linux listing: encrypted containers only, an empty one included
         }
     }
     if (on + off + other > 0) {
@@ -627,8 +625,6 @@ CiEncryption ci_encryption_summary(std::string_view captured, bool partial_answe
     }
     if (containers)
         return {{}, std::string(kReasonEncryptionUnderivable)};
-    if (no_encrypted)
-        return {"none", {}};
     return unknown;
 }
 
