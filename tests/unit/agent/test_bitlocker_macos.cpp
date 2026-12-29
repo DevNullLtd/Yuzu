@@ -117,6 +117,31 @@ TEST_CASE("parse_diskutil_apfs_list reads the encryption values exactly", "[bitl
     CHECK(record("|   Encrypted: Yes\n") == std::pair{std::string("encrypted"), false});
 }
 
+TEST_CASE("parse_diskutil_apfs_list reads a converting volume from its progress line",
+          "[bitlocker][macos]") {
+    // The record `diskutil apfs list` prints on macOS 27 for a disk-image volume part-way through
+    // a conversion: a progress line stands where `FileVault:` does.
+    const auto record = [](const std::string& progress) {
+        const auto volumes = parse_diskutil_apfs_list(
+            "    +-> Volume disk6s1 4371AD61-8706-4F65-9675-1C8A6EDFA0A4\n"
+            "        ---------------------------------------------------\n"
+            "        APFS Volume Disk (Role):   disk6s1 (No specific role)\n"
+            "        Name:                      yzconv (Case-insensitive)\n"
+            "        Mount Point:               /Volumes/yzconv\n"
+            "        Capacity Consumed:         1786880000 B (1.8 GB)\n"
+            "        Sealed:                    No\n"
+            "        " + progress + "\n");
+        REQUIRE(volumes.size() == 1);
+        return std::pair{volumes[0].encrypted_state, volumes[0].unreadable};
+    };
+    CHECK(record("Encryption Progress:       10.0% (Unlocked)") ==
+          std::pair{std::string("encrypting"), false});
+    CHECK(record("Encryption Progress:       55.0% (Paused) (Locked)") ==
+          std::pair{std::string("encrypting"), false});
+    CHECK(record("Decryption Progress:       10.0% (Unlocked)") ==
+          std::pair{std::string("decrypting"), false});
+}
+
 TEST_CASE("parse_diskutil_apfs_list on empty/garbled input yields an empty vector, "
           "never a fabricated record",
           "[bitlocker][macos]") {
@@ -274,9 +299,10 @@ TEST_CASE("APFS rows: FileVault Yes is encrypted, No is not_encrypted",
                                    "encryption|disk5s2|not_encrypted|-"});
 }
 
-TEST_CASE("APFS rows: the Preboot, Recovery and VM volumes are support volumes in any case",
+TEST_CASE("APFS rows: the system volume roles are support volumes in any case",
           "[bitlocker][macos][apfs]") {
-    for (const char* role : {"Preboot", "Recovery", "VM", "preboot", "RECOVERY", "vm"}) {
+    for (const char* role :
+         {"Preboot", "Recovery", "VM", "xART", "Hardware", "preboot", "RECOVERY", "vm", "XART"}) {
         ApfsVolumeStatus v;
         v.role = role;
         CAPTURE(role);

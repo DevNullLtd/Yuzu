@@ -35,7 +35,7 @@ namespace yuzu::bitlocker::macos {
 struct ApfsVolumeStatus {
     std::string disk_id;         // e.g. "disk3s1"
     std::string role;            // e.g. "Data", "System", "Preboot" (raw case)
-    std::string encrypted_state; // "encrypted" | "not_encrypted" | "unknown"
+    std::string encrypted_state; // encrypted, not_encrypted, encrypting, decrypting or unknown
     bool unreadable = false;     // the record was not read in full; the answer must say so
 };
 
@@ -127,7 +127,7 @@ inline std::string classify_yes_no(std::string_view value) {
 /// unreadable instead of the listing silently lacking it.
 ///
 /// A record is `unreadable` when it has no role or no recognised encryption value, repeats
-/// `FileVault:`, or starts with no volume header (a role line naming another disk, or a role or
+/// `FileVault:` (or a progress line), or starts with no volume header (a role line naming another disk, or a role or
 /// `FileVault:` line outside any record).
 inline std::vector<ApfsVolumeStatus> parse_diskutil_apfs_list(const std::string& output) {
     std::vector<ApfsVolumeStatus> volumes;
@@ -186,11 +186,17 @@ inline std::vector<ApfsVolumeStatus> parse_diskutil_apfs_list(const std::string&
             auto role = detail::extract_parenthetical(value);
             if (!role.empty())
                 current.role = role;
-        } else if (key == "FileVault") {
+        } else if (key == "FileVault" || key == "Encryption Progress" ||
+                   key == "Decryption Progress") {
+            // A volume part-way through a conversion prints a progress line in place of
+            // `FileVault:`, running or paused.
             if (!have_current || have_filevault)
                 open_headerless();
             have_filevault = true;
-            current.encrypted_state = detail::classify_yes_no(value); // the verdict, even if unread
+            current.encrypted_state = // the verdict, even if unread
+                key == "FileVault"             ? detail::classify_yes_no(value)
+                : key == "Encryption Progress" ? "encrypting"
+                                               : "decrypting";
         } else if (key == "Encrypted" && have_current && !have_filevault) {
             current.encrypted_state = detail::classify_yes_no(value);
         }
@@ -204,11 +210,13 @@ inline std::vector<ApfsVolumeStatus> parse_diskutil_apfs_list(const std::string&
     return volumes;
 }
 
-/// Preboot, Recovery and VM volumes hold no user data and read `FileVault: No` on an encrypted
-/// Mac, so reporting them would show the device as partly unencrypted. Compared without case.
+/// Preboot, Recovery, VM, xART and Hardware volumes are the system's own, hold no user data and
+/// read `FileVault: No` on an encrypted Mac, so reporting them would show the device as partly
+/// unencrypted. Compared without case.
 [[nodiscard]] inline bool is_support_volume(const ApfsVolumeStatus& vol) {
     const std::string role = detail::to_lower(vol.role);
-    return role == "preboot" || role == "recovery" || role == "vm";
+    return role == "preboot" || role == "recovery" || role == "vm" || role == "xart" ||
+           role == "hardware";
 }
 
 /// The AM-12 row of one APFS volume, keyed by its disk id (`disk3s5`); the schema has no slot for
