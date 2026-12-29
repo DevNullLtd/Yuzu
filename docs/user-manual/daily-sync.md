@@ -195,8 +195,10 @@ that never answers leaves a device with no record until it does (a record alread
 Mac `system_profiler` run that completes and fails (a non-zero exit, a cut-short output or JSON that
 does not parse) is not a skip: the `memory` row is still sent, its section is `constrained` with the
 cause, and the type reads `unknown`. A section
-whose action answers with a failure, a truncation or an absent plugin is sent as a section status
-(`unavailable` with its reason), and the rest of the record is unaffected.
+whose action answers with a failure or a truncation, or whose optional plugin (`disk_actions`,
+`san_inventory`, `bitlocker`, `mgmt_posture` or `virtualization`) is absent, is sent as a section
+status (`unavailable` with its reason), and the rest of the record is unaffected. Without the
+`hardware`, `device_identity`, `os_info` or `network_config` plugin, `device_ci` is not collected.
 
 The flag is per plugin and shared across sources. A stuck `hardware` section worker makes the
 `hardware.drivers_inventory` action of installed software report `timeout` with the token `busy`,
