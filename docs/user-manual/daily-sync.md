@@ -743,19 +743,35 @@ this is the agent's side.
   (one row per product: name and state), `antivirus.status` for `av_status` (the real-time
   protection state and the definitions date, or `-` when the plugin reports none),
   `bitlocker.state` for `encryption` (one row per volume: volume, state, method) and
-  `services.list` for `service` (one row per watched name). The rows of the first three are read
-  only from an answer in the protection row schema. The source adds no collector of its own.
-  Definition versions, scan timestamps and the percentage encrypted are not carried.
+  `services.list` for `service` (one row per watched name). Rows are read only from an answer the
+  plugin declares `OK` with `FULL` completeness; the first three also need the answer in the
+  protection row schema, and `services.list` declares that result on a clean, complete read. The
+  source adds no collector of its own. Definition versions, scan timestamps and the percentage
+  encrypted are not carried.
 - **Watched services.** The settings document that applies to the device may list up to 16 names in
   `watched_services` ([REST API](rest-api.md#software-collection-settings)). A name is 1 to 96 bytes
   of letters, digits, space and `. _ @ : $ -`, with no space at either end. For each name the report
-  holds `running`, `stopped` or `not_found`; no other service is reported. With no name listed,
-  `services.list` is not called and the section is `ok` with no rows.
+  holds `running`, `stopped` or `not_found`, and the agent sends a row only for a listed name. The
+  server stores the rows a valid report carries; it does not compare them with the device's list.
+  With an applied document that lists no name, `services.list` is not called and the section is `ok`
+  with no rows. A change to the list takes effect at the device's next `protection` collection, not
+  when the settings arrive.
 - **How a name matches.** Windows: the service name, not the display name, without regard to case.
-  Linux: the unit name, with or without `.service`. macOS: the exact launchd label, `running` when
-  the job has a process id. On Linux `not_found` means the unit is not loaded: a unit file that
-  exists and was never loaded reads the same. On Windows the plugin does not report a partly failed
-  enumeration, so a listed service can then read `not_found`.
+  Linux: the unit's own name as `systemctl list-units --type=service` prints it, with or without
+  `.service` (`systemd-journald`, say). An alias is not matched and reads `not_found`: on Debian and
+  Ubuntu the SSH server's unit is `ssh.service` and `sshd` is an alias. macOS: the exact launchd
+  label. The plugin lists only labels made of letters, digits, `-`, `_`, `.` and `@`, so a watched
+  name holding a space, `:` or `$` matches no listed job and reads `not_found`. The agent sees only
+  the launchd domain it runs in (as the packaged root daemon, the system domain: LaunchDaemons), so
+  a per-user LaunchAgent is not in that list and reads `not_found` even while it runs.
+- **What the states mean.** `running`: on Windows and Linux the plugin's status field is exactly
+  `running`; on macOS the job has a process id. On Linux that field is systemd's SUB state, so a
+  finished oneshot unit (`active (exited)`) reads `stopped`. `stopped`: the service is listed and is
+  not running; on Windows that covers every other state (stopped, paused, start or stop pending).
+  `not_found`: no listed service has that name. On Linux the list holds the units systemd has
+  loaded: a unit file that exists and was never loaded reads `not_found`, and so does a name that
+  another unit only refers to (not found, inactive). On Windows kernel and file-system drivers are
+  not listed, so a driver name reads `not_found`.
 - **A status per section.** The report holds one status record per section, with a level (`ok`,
   `constrained`, `unsupported`, `unavailable`, `permission_denied` or `disabled`) and a short
   reason token, and rows only at level `ok`. A section that is not `ok` is status only: the server
@@ -765,10 +781,24 @@ this is the agent's side.
   whole cycle (`skip_backoff`, a retry one hour later), and the skip is counted on
   `yuzu_fleet_inventory_sync_skipping{source="protection"}`. A plugin that is not loaded is not a
   skip: its section reads `unavailable` and the report is still sent.
-- **The `service` section's levels.** A cut list (more than 512 jobs on macOS, or an answer over the
-  capture limit) is `constrained` with `agent:truncated`; a row that cannot be read is
-  `unavailable` with `agent:rows_dropped=<n>`; a list with no service row at all is `unavailable`
-  with `agent:empty_list`.
+- **The `service` section's levels.** Only `ok` carries rows.
+  - No settings document applied yet: `unavailable` with `agent:awaiting_settings`, and
+    `services.list` is not called. A device that holds no settings document and whose effective
+    settings equal the built-in fleet default is sent none, so its section stays at this level.
+  - An applied document that lists no name: `ok`, whatever the switch or the plugin says.
+  - A name is listed and the `services` switch is off: `disabled` with `switched_off`; the plugin is
+    not loaded: `unavailable` with `agent:plugin_not_loaded`.
+  - `unavailable` with `agent:rc=<n>`: the plugin's read failed. `systemctl` or `launchctl` could
+    not run or exited non-zero, its output was cut or could not be trusted, or the Windows
+    enumeration failed.
+  - `constrained` with `services:row_cap`: more than 512 jobs on macOS. `constrained` with
+    `agent:truncated`: the plugin's answer is over the agent's capture limit.
+  - `unavailable` with `agent:result_undeclared` (the plugin declared no result),
+    `agent:rows_dropped=<n>` (a row of the wrong shape) or `agent:empty_list` (no service row at
+    all).
+
+  A `systemctl` or `launchctl` run that hits the plugin's 20 second deadline skips the whole cycle,
+  as a call with no answer does.
 - **Where it runs.** Where the `antivirus`, `bitlocker` and `services` plugins are loaded. A plugin
   that is not loaded gives its section the level `unavailable` and the reason
   `agent:plugin_not_loaded`. In this build neither the `antivirus` nor the `bitlocker` plugin
@@ -779,16 +809,18 @@ this is the agent's side.
   section only while a name is listed). Only the
   plugin-wide, all-OS switch is carried. `--inventory-disable` stops the whole daily sync. A device
   that has not yet received its settings document reads every switch as on, so its first collection
-  reads both plugins even when they are switched off fleet-wide (see "The first collection of a
-  new device"; delivering the switches at registration is not built, #9054). The watched names
-  arrive the same way, so that first collection reads no service.
+  reads the `antivirus` and `bitlocker` plugins even when they are switched off fleet-wide (see "The
+  first collection of a new device"; delivering the switches at registration is not built, #9054).
+  The watched names arrive the same way, so until a document is applied no service is read.
 - **On demand.** `POST /api/v1/hardware/{id}/sync` with `source` set to `protection` or `all` arms
   the source on one device to collect and send at once. A forced pass that
   cannot read a plugin sends nothing, records no skip and retries on the next tick.
 - **Bounds.** The blob is capped at 16 KiB; the schema's caps keep the widest possible report
   within 80 % of it, and the server refuses a larger one. Equal sections give equal bytes, so an
   unchanged state sends a content hash only, and a full report goes at least every 7 days.
-- **Privacy.** Machine scope only: no user name, file path or process id is read or sent.
+- **Privacy.** Machine scope only. The agent reads the plugin's service list (on macOS each line
+  carries the job's process id) and sends only each watched name and its state. No user name, file
+  path or process id is sent or stored.
 
 ## App usage inventory (`app_usage`)
 
