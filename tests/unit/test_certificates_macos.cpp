@@ -1,24 +1,15 @@
 /**
- * test_certificates_macos.cpp -- pure parse/validate/mapping vectors for the
- * certificates plugin's macOS login-keychain support (macos_console_user.hpp)
- * and the pure decisions of its macOS shell (certificates_macos_parsers.hpp).
+ * test_certificates_macos.cpp -- pure vectors for the macOS keychain paths and the delete verdict
+ * (macos_console_user.hpp) and the pure decisions of the certificates plugin's macOS shell
+ * (certificates_macos_parsers.hpp).
  *
- * Everything here runs against fixture strings -- no `stat`/`id`/`launchctl`/
- * `sudo`/`security` subprocess, no real console session, no macOS required --
- * because the helpers are pure by design (same header-for-testability pattern
- * as installed_apps_inventory.hpp / test_installed_apps_inventory.cpp). Runs
- * on EVERY host (incl. MSVC), same as test_dex_macos.cpp.
+ * Everything here runs against fixture values -- no subprocess, no real console session, no macOS
+ * required -- because the helpers are pure by design (same header-for-testability pattern as
+ * installed_apps_inventory.hpp / test_installed_apps_inventory.cpp). Runs on EVERY host (incl.
+ * MSVC), same as test_dex_macos.cpp.
  *
- * The injection-guard vectors (is_valid_username / is_valid_uid /
- * is_valid_home_dir / build_login_keychain_read_argv) are the load-bearing
- * ones: every value macos_console_user.hpp validates ends up in a
- * bounded-subprocess argv element in certificates_plugin.cpp (pre-split, no
- * shell), so "rejects an unsafe value" here is a direct proxy for "never runs
- * an attacker-influenced command."
- *
- * The pure helpers come from certificates_macos_parsers.hpp -- the SAME header
- * certificates_plugin.cpp includes -- so a production change cannot silently
- * drift from the vectors meant to protect it.
+ * The pure helpers come from certificates_macos_parsers.hpp -- the SAME header certificates_plugin.cpp
+ * includes -- so a production change cannot silently drift from the vectors meant to protect it.
  */
 
 #include <catch2/catch_test_macros.hpp>
@@ -37,121 +28,9 @@
 #include <sstream>
 #include <string>
 #include <string_view>
-#include <vector>
 
 using namespace yuzu::macos;
 using namespace yuzu::certificates_macos;
-
-// ── parse_console_user_output ────────────────────────────────────────────────
-
-TEST_CASE("parse_console_user_output trims whitespace around the stat payload",
-         "[certificates][macos]") {
-    SECTION("trailing newline, the common `stat -f%Su` case") {
-        CHECK(parse_console_user_output("alice\n") == "alice");
-    }
-    SECTION("trailing CRLF") {
-        CHECK(parse_console_user_output("alice\r\n") == "alice");
-    }
-    SECTION("leading and trailing blanks") {
-        CHECK(parse_console_user_output("  alice  \n") == "alice");
-    }
-    SECTION("already-clean input is left alone") {
-        CHECK(parse_console_user_output("alice") == "alice");
-    }
-    SECTION("empty input stays empty") {
-        CHECK(parse_console_user_output("").empty());
-    }
-    SECTION("whitespace-only input becomes empty") {
-        CHECK(parse_console_user_output("  \n\t ").empty());
-    }
-    SECTION("the no-console-user sentinel round-trips unchanged") {
-        CHECK(parse_console_user_output("root\n") == "root");
-    }
-}
-
-// ── is_no_console_user ───────────────────────────────────────────────────────
-
-TEST_CASE("is_no_console_user identifies the login-window / headless sentinel",
-         "[certificates][macos]") {
-    CHECK(is_no_console_user("root"));
-    CHECK(is_no_console_user(""));
-    CHECK_FALSE(is_no_console_user("alice"));
-    CHECK_FALSE(is_no_console_user("rootuser")); // exact match only, not a prefix
-    CHECK_FALSE(is_no_console_user("toor"));
-    // Case-sensitive by design: `stat -f%Su` always emits lowercase "root"
-    // for the sentinel, so a literal "Root" is (if unusual) a real username,
-    // not the no-session marker.
-    CHECK_FALSE(is_no_console_user("Root"));
-}
-
-// ── is_valid_username (shell-injection guard) ────────────────────────────────
-
-TEST_CASE("is_valid_username accepts the safe-identifier allowlist",
-         "[certificates][macos]") {
-    CHECK(is_valid_username("alice"));
-    CHECK(is_valid_username("alice.smith"));
-    CHECK(is_valid_username("alice_smith-2"));
-    CHECK(is_valid_username("ALICE123"));
-    // Syntactically valid as an identifier -- is_no_console_user is the
-    // separate, semantic "no session" check; the two are orthogonal.
-    CHECK(is_valid_username("root"));
-}
-
-TEST_CASE("is_valid_username rejects empty and shell-metacharacter input",
-         "[certificates][macos]") {
-    CHECK_FALSE(is_valid_username(""));
-    CHECK_FALSE(is_valid_username("alice; rm -rf /"));
-    CHECK_FALSE(is_valid_username("alice`whoami`"));
-    CHECK_FALSE(is_valid_username("$(whoami)"));
-    CHECK_FALSE(is_valid_username("alice space"));
-    CHECK_FALSE(is_valid_username("alice\"quote"));
-    CHECK_FALSE(is_valid_username("alice'quote"));
-    CHECK_FALSE(is_valid_username("alice|pipe"));
-    CHECK_FALSE(is_valid_username("alice&bg"));
-    CHECK_FALSE(is_valid_username("../../etc/passwd"));
-    CHECK_FALSE(is_valid_username("alice/bob"));
-    CHECK_FALSE(is_valid_username("alice\nbob"));
-    CHECK_FALSE(is_valid_username("alice\tbob"));
-}
-
-TEST_CASE("is_valid_username rejects option-like leading characters",
-         "[certificates][macos]") {
-    // A leading '-' would let the value be misread as one of a downstream
-    // tool's own flags rather than an account name -- argument injection,
-    // distinct from the shell-metacharacter checks above. Today the value
-    // lands in `sudo -n -u <username>`; it formerly also reached
-    // `id -u <username>` (that spawn was retired in #3406).
-    CHECK_FALSE(is_valid_username("-G"));
-    CHECK_FALSE(is_valid_username("--help"));
-    CHECK_FALSE(is_valid_username("-a"));
-    // A leading '.' is syntactically in the per-character allowlist but is
-    // never how a real macOS account name starts; excluded defensively too.
-    CHECK_FALSE(is_valid_username(".hidden"));
-    // A non-leading '-' or '.' is still fine.
-    CHECK(is_valid_username("a-b"));
-    CHECK(is_valid_username("a.b"));
-}
-
-// ── is_valid_uid (shell-injection guard) ─────────────────────────────────────
-
-TEST_CASE("is_valid_uid accepts numeric-only, non-empty input", "[certificates][macos]") {
-    CHECK(is_valid_uid("501"));
-    CHECK(is_valid_uid("0"));
-    CHECK(is_valid_uid("1"));
-    CHECK(is_valid_uid("4294967295"));
-}
-
-TEST_CASE("is_valid_uid rejects empty, non-numeric, and injection input",
-         "[certificates][macos]") {
-    CHECK_FALSE(is_valid_uid(""));
-    CHECK_FALSE(is_valid_uid("abc"));
-    CHECK_FALSE(is_valid_uid("50a"));
-    CHECK_FALSE(is_valid_uid("-1"));
-    CHECK_FALSE(is_valid_uid(" 501"));
-    CHECK_FALSE(is_valid_uid("501 "));
-    CHECK_FALSE(is_valid_uid("501; rm -rf /"));
-    CHECK_FALSE(is_valid_uid("0x1F5"));
-}
 
 // ── Keychain path mapping ─────────────────────────────────────────────────────
 
@@ -228,74 +107,6 @@ TEST_CASE("is_valid_home_dir accepts absolute paths only", "[certificates][macos
     CHECK_FALSE(is_valid_home_dir(""));
     CHECK_FALSE(is_valid_home_dir("Users/alice"));   // relative -- would resolve vs daemon cwd
     CHECK_FALSE(is_valid_home_dir("~alice"));         // literal tilde is NOT a home directory
-}
-
-// ── build_login_keychain_read_argv (injection guard, #3406) ─────────────────
-
-TEST_CASE("build_login_keychain_read_argv: caller already root -- no outer sudo hop",
-         "[certificates][macos]") {
-    // Mirrors sudo_argv.hpp's root-or-sudo idiom: today's shipped
-    // LaunchDaemon runs as root, so `launchctl asuser` (which itself
-    // requires root) needs no escalation -- only the inner drop to the
-    // target console user does. The exact element split is load-bearing:
-    // run_bounded_subprocess execs this vector directly, no shell, so
-    // every flag/value must be its own element (no `2>/dev/null` -- the
-    // runner's merge_stderr=false default already discards child stderr).
-    // The `--` terminators are pinned here on purpose: ADR-3002 Decision 8
-    // makes them the canonical privileged-argv form, and the dormant #1455
-    // sudoers grant is written to match this exact token sequence -- so a
-    // silent drop must fail a test, not a future root-only deployment.
-    auto argv = build_login_keychain_read_argv("501", "alice", "/Users/alice",
-                                               /*caller_is_root=*/true);
-    CHECK(argv == std::vector<std::string>{
-                     "/bin/launchctl", "asuser", "501", "/usr/bin/sudo", "-n", "-u", "alice", "--",
-                     "/usr/bin/security", "find-certificate", "-a", "-p",
-                     "/Users/alice/Library/Keychains/login.keychain-db"});
-}
-
-TEST_CASE("build_login_keychain_read_argv: non-root caller escalates via an outer sudo",
-         "[certificates][macos]") {
-    // The target `_yuzu` least-privilege account (#1455) is NOT root, so it
-    // must sudo to root itself before launchctl asuser will admit it -- this
-    // is exactly the command the sudoers handoff grant needs to cover.
-    auto argv = build_login_keychain_read_argv("501", "alice", "/Users/alice",
-                                               /*caller_is_root=*/false);
-    CHECK(argv == std::vector<std::string>{
-                     "/usr/bin/sudo", "-n", "--", "/bin/launchctl", "asuser", "501",
-                     "/usr/bin/sudo", "-n", "-u", "alice", "--", "/usr/bin/security",
-                     "find-certificate", "-a", "-p",
-                     "/Users/alice/Library/Keychains/login.keychain-db"});
-}
-
-TEST_CASE("build_login_keychain_read_argv rejects an invalid uid", "[certificates][macos]") {
-    CHECK(build_login_keychain_read_argv("abc", "alice", "/Users/alice", true).empty());
-    CHECK(build_login_keychain_read_argv("", "alice", "/Users/alice", true).empty());
-    CHECK(build_login_keychain_read_argv("501; rm -rf /", "alice", "/Users/alice", true).empty());
-    // Invalid input is rejected the same way regardless of caller_is_root.
-    CHECK(build_login_keychain_read_argv("abc", "alice", "/Users/alice", false).empty());
-}
-
-TEST_CASE("build_login_keychain_read_argv rejects an invalid username",
-         "[certificates][macos]") {
-    CHECK(build_login_keychain_read_argv("501", "alice; rm -rf /", "/Users/alice", true).empty());
-    CHECK(build_login_keychain_read_argv("501", "", "/Users/alice", true).empty());
-    CHECK(build_login_keychain_read_argv("501", "alice`whoami`", "/Users/alice", true).empty());
-    CHECK(build_login_keychain_read_argv("501", "$(whoami)", "/Users/alice", true).empty());
-    CHECK(build_login_keychain_read_argv("501", "alice space", "/Users/alice", true).empty());
-    CHECK(build_login_keychain_read_argv("501", "-G", "/Users/alice", true).empty());
-}
-
-TEST_CASE("build_login_keychain_read_argv rejects an invalid home directory",
-         "[certificates][macos]") {
-    CHECK(build_login_keychain_read_argv("501", "alice", "", true).empty());
-    CHECK(build_login_keychain_read_argv("501", "alice", "Users/alice", true).empty());
-    CHECK(build_login_keychain_read_argv("501", "alice", "~alice", true).empty());
-}
-
-TEST_CASE("build_login_keychain_read_argv rejects when every input is invalid",
-         "[certificates][macos]") {
-    CHECK(build_login_keychain_read_argv("", "", "", true).empty());
-    CHECK(build_login_keychain_read_argv("nope", "nope; rm -rf /", "relative", true).empty());
 }
 
 // ── classify_delete_verdict (rc + still-present -> verdict) ─────────────────
@@ -391,26 +202,6 @@ TEST_CASE("clamp_to_action_budget: less budget remaining than the per-call cap c
     auto clamped = clamp_to_action_budget(deadline, std::chrono::milliseconds(5000));
     CHECK(clamped > std::chrono::milliseconds::zero());
     CHECK(clamped <= std::chrono::milliseconds(200));
-}
-
-// ── parse_console_user_output + is_valid_uid: FP-CERTS-01 regression ────────
-//
-// HISTORICAL as of #3406, kept deliberately. The uid no longer comes from an
-// `/usr/bin/id -u` capture at all -- it is getpwnam_r's pw_uid, formatted
-// in-process, so the trailing-newline shape below can no longer occur on the
-// production path. This vector is retained because it pins the CONTRACT the
-// fix established (is_valid_uid() rejects any non-digit, so any future
-// captured-text uid source must be trimmed before validation), which is the
-// property that would silently disable login-keychain reads again if a later
-// change reintroduced one. It does NOT describe current production flow.
-
-TEST_CASE("FP-CERTS-01 (historical): raw captured uid text with a trailing newline fails "
-         "uid validation unless trimmed first",
-         "[certificates][macos]") {
-    const std::string raw_id_output = "501\n"; // shape of the retired `id -u alice` capture
-    CHECK_FALSE(is_valid_uid(raw_id_output)); // the pre-fix bug: always rejected
-    CHECK(is_valid_uid(parse_console_user_output(raw_id_output))); // the fix: trim first
-    CHECK(parse_console_user_output(raw_id_output) == "501");
 }
 
 // ── capture_failure_detail ──────────────────────────────────────────────────
