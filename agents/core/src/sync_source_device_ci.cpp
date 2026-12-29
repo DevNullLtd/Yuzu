@@ -511,6 +511,80 @@ std::string redact_mount_points(std::string_view csv, bool& redacted) {
     return out;
 }
 
+std::string ci_fact_value(std::string_view captured, std::string_view key) {
+    const auto t = first_row(captured, key);
+    if (t.size() < 2 || t[1] == "-" || t[1] == "N/A")
+        return {};
+    return unescape_pipes(t[1]);
+}
+
+std::string ci_epoch_value(std::string_view captured, std::string_view key,
+                           std::int64_t step_seconds) {
+    const std::string v = ci_fact_value(captured, key);
+    std::int64_t n = 0;
+    const auto [end, ec] = std::from_chars(v.data(), v.data() + v.size(), n);
+    if (v.empty() || ec != std::errc{} || end != v.data() + v.size() || n < 0)
+        return {};
+    return std::to_string(n - n % step_seconds);
+}
+
+std::string ci_mdm_enrolled(std::string_view captured) {
+    std::string v = ci_fact_value(captured, "mdm_enrolled");
+    return v == "true" || v == "false" ? v : std::string{};
+}
+
+CiVmFacts ci_vm_facts(std::string_view captured) {
+    CiVmFacts facts;
+    const auto t = first_row(captured, "host");
+    if (t.size() < 4)
+        return facts;
+    if (t[1] == "yes" || t[1] == "no")
+        facts.vm_flag = std::string(t[1]);
+    if ((t[2] == "guest" || t[2] == "host_with_hypervisor") && t[3] != "-")
+        facts.hypervisor = unescape_pipes(t[3]);
+    return facts;
+}
+
+CiEncryption ci_encryption_summary(std::string_view captured, bool partial_answer) {
+    const CiEncryption unknown{{}, "agent:encryption_unknown"};
+    std::size_t on = 0, off = 0, other = 0;
+    bool containers = false, no_encrypted = false;
+    for (auto line : split_lines(captured)) {
+        const auto t = split_pipe(line, /*unescaped_only=*/true);
+        if (t.size() >= 2 && t[0] == "filevault") { // the macOS answer, whatever the volume rows
+            if (t[1] == "enabled")
+                return {"full", {}};
+            if (t[1] == "disabled")
+                return {"none", {}};
+            return unknown;
+        }
+        if (t[0] != "volume")
+            continue;
+        if (t.size() == 6) {
+            if (t[5] == "Protection On")
+                ++on;
+            else if (t[5] == "Protection Off")
+                ++off;
+            else
+                ++other;
+        } else if (t.size() == 4) {
+            containers = true;
+        } else if (t.size() == 3 && t[2] == "no_encrypted_volumes") {
+            no_encrypted = true;
+        }
+    }
+    if (on + off + other > 0) {
+        if (other > 0 || partial_answer)
+            return unknown;
+        return {off == 0 ? "full" : on == 0 ? "none" : "partial", {}};
+    }
+    if (containers)
+        return {{}, "agent:encryption_summary_not_derivable"};
+    if (no_encrypted)
+        return {"none", {}};
+    return unknown;
+}
+
 bool core_identity_unavailable(const CiRecord& rec) {
     // Both "unknown" ⇒ the identity subsystem was unavailable for this collection.
     // Windows: manufacturer + model BOTH come from one Win32_ComputerSystem query

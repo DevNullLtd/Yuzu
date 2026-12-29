@@ -1290,6 +1290,94 @@ TEST_CASE("device_ci dirty-input canonical hash matches the cross-pin",
     CHECK(sha256_hex(device_ci_canonical_blob(dirty())) == kDirtyCrossPinHash);
 }
 
+// Fixtures are the bytes the plugin formatters write (fact_row, site_answer, posture_row,
+// format_host_row, the bitlocker rows).
+TEST_CASE("device_ci value rules: fact rows", "[sync][device_ci][values]") {
+    using yuzu::agent::ci_epoch_value;
+    using yuzu::agent::ci_fact_value;
+    CHECK(ci_fact_value("os_display_version|23H2", "os_display_version") == "23H2");
+    CHECK(ci_fact_value("timezone|GMT Standard Time", "timezone") == "GMT Standard Time");
+    CHECK(ci_fact_value("timezone|-", "timezone").empty());
+    CHECK(ci_fact_value("site|N/A", "site").empty());
+    CHECK(ci_fact_value("site|-", "site").empty());
+    CHECK(ci_fact_value("site|HQ\\|North", "site") == "HQ|North");
+    CHECK(ci_fact_value("status|site|constrained|x", "site").empty());
+    CHECK(ci_fact_value("", "site").empty());
+    CHECK(ci_epoch_value("install_date_epoch|1650000001", "install_date_epoch", 1) == "1650000001");
+    // One second apart, inside one minute: the same text.
+    CHECK(ci_epoch_value("last_boot_epoch|1700000041", "last_boot_epoch", 60) == "1700000040");
+    CHECK(ci_epoch_value("last_boot_epoch|1700000042", "last_boot_epoch", 60) == "1700000040");
+    for (const char* bad :
+         {"last_boot_epoch|-", "last_boot_epoch|-60", "last_boot_epoch|17e8",
+          "last_boot_epoch|1700000040s", "last_boot_epoch|99999999999999999999"}) {
+        CAPTURE(bad);
+        CHECK(ci_epoch_value(bad, "last_boot_epoch", 60).empty());
+    }
+}
+
+TEST_CASE("device_ci value rules: MDM and virtualization rows", "[sync][device_ci][values]") {
+    using yuzu::agent::ci_mdm_enrolled;
+    using yuzu::agent::ci_vm_facts;
+    const std::string mdm = "status|posture|supported|-\nplane|-\nmdm_enrolled|true\n"
+                            "mdm_provider|mdm.example.com\ntenant_id|-";
+    CHECK(ci_mdm_enrolled(mdm) == "true");
+    CHECK(yuzu::agent::ci_fact_value(mdm, "mdm_provider") == "mdm.example.com");
+    CHECK(ci_mdm_enrolled("mdm_enrolled|false") == "false");
+    CHECK(ci_mdm_enrolled("mdm_enrolled|-").empty());
+    CHECK(ci_mdm_enrolled("mdm_enrolled|yes").empty());
+
+    const auto guest = ci_vm_facts("host|yes|guest|vmware|VMware7,1|smbios|high");
+    CHECK(guest.vm_flag == "yes");
+    CHECK(guest.hypervisor == "vmware");
+    const auto root = ci_vm_facts("host|no|host_with_hypervisor|hyperv|Latitude|cpuid|high");
+    CHECK(root.vm_flag == "no");
+    CHECK(root.hypervisor == "hyperv");
+    const auto metal = ci_vm_facts("host|no|bare_metal|Dell Inc.|Latitude|cpuid|high");
+    CHECK(metal.vm_flag == "no");
+    CHECK(metal.hypervisor.empty()); // that cell is the manufacturer here
+    const auto unknown = ci_vm_facts("host|unknown|unknown|Dell Inc.|-|x|low");
+    CHECK(unknown.vm_flag.empty());
+    CHECK(unknown.hypervisor.empty());
+    CHECK(ci_vm_facts("").vm_flag.empty());
+}
+
+TEST_CASE("device_ci value rules: encryption summary", "[sync][device_ci][values]") {
+    const auto row = [](const char* protection) {
+        return std::string("volume|C:|FullyEncrypted|100|XTS_AES_128|") + protection + "\n";
+    };
+    const std::string on = row("Protection On");
+    const std::string off = row("Protection Off");
+    const std::string unknown = "agent:encryption_unknown";
+    const std::string underivable = "agent:encryption_summary_not_derivable";
+    struct Case {
+        std::string captured;
+        bool partial;
+        std::string summary;
+        std::string reason;
+    };
+    const Case cases[] = {
+        {"filevault|enabled\nvolume|Data|APFS|encrypted", false, "full", ""},
+        {"filevault|disabled", false, "none", ""},
+        {"filevault|unknown|", false, "", unknown},
+        {on + on, false, "full", ""},
+        {off + off, false, "none", ""},
+        {on + off, false, "partial", ""},
+        {on + row("Protection Unknown"), false, "", unknown},
+        {on, true, "", unknown}, // a truncated volume listing is not the whole machine
+        {"volume|none|no_encrypted_volumes", false, "none", ""},
+        {"volume|none|no_encryptable_volumes", false, "", unknown},
+        {"volume|sda3|crypto_LUKS|active", false, "", underivable},
+        {"error|permission_denied: administrator privilege required", false, "", unknown},
+        {"", false, "", unknown},
+    };
+    for (const auto& c : cases) {
+        CAPTURE(c.captured);
+        const auto got = yuzu::agent::ci_encryption_summary(c.captured, c.partial);
+        CHECK(got.summary == c.summary);
+        CHECK(got.reason == c.reason);
+    }
+}
+
 TEST_CASE("core_identity_unavailable: AND of manufacturer+model unknown", "[sync][device_ci]") {
     CiRecord r = sample();
     CHECK(!core_identity_unavailable(r)); // both real

@@ -23,6 +23,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <iterator>
 #include <memory>
 #include <string>
@@ -274,6 +275,47 @@ YUZU_EXPORT std::string device_ci_canonical_blob_v2(const CiRecord& rec,
 /// genuinely serial-less host (a VM with real manufacturer/model) is NOT skipped;
 /// its stable `"unknown"` serial persists. Pure/deterministic — unit-tested.
 YUZU_EXPORT bool core_identity_unavailable(const CiRecord& rec);
+
+// ── OS and posture scalar values ────────────────────────────────────────────
+//
+// Each is a pure function of one plugin action's captured output. "" means the answer holds no
+// value: the scalar is sent blank and the action's section status says why.
+
+/// The value of the row `<key>|<value>`, with its pipes unescaped. "" for no such row and for the
+/// plugins' no-value cells `-` and `N/A`. Reads the os_info fact rows, the device_identity `site`
+/// row and the mgmt_posture `mdm_provider` row.
+YUZU_EXPORT std::string ci_fact_value(std::string_view captured, std::string_view key);
+
+/// A decimal unix-seconds fact, floored to a multiple of `step_seconds` (at least 1). "" unless the
+/// whole value is a non-negative decimal number. `last_boot` uses 60, so a one-second clock
+/// adjustment does not change the record.
+YUZU_EXPORT std::string ci_epoch_value(std::string_view captured, std::string_view key,
+                                       std::int64_t step_seconds);
+
+/// mgmt_posture `mdm_enrolled|<true|false|->`: "true", "false" or "".
+YUZU_EXPORT std::string ci_mdm_enrolled(std::string_view captured);
+
+/// virtualization `host|<yes|no|unknown>|<kind>|<vendor>|...`.
+struct CiVmFacts {
+    std::string vm_flag;    ///< "yes", "no" or "" (unknown)
+    std::string hypervisor; ///< the vendor cell of a `guest` or `host_with_hypervisor` row only:
+                            ///< on a bare_metal or unknown row that cell is the manufacturer
+};
+YUZU_EXPORT CiVmFacts ci_vm_facts(std::string_view captured);
+
+/// The bitlocker `state` answer in one word. A `filevault|enabled` / `disabled` row gives `full` /
+/// `none`. Otherwise the Windows six-cell `volume` rows give `full` when every volume reads
+/// `Protection On`, `none` when every volume reads `Protection Off` and `partial` otherwise, and
+/// `volume|none|no_encrypted_volumes` gives `none`. `summary` is "" with `reason`
+/// `agent:encryption_unknown` when the answer does not say (a `Protection Unknown` volume, a
+/// `partial_answer` volume listing, a `filevault|unknown` row, no usable row), and with
+/// `agent:encryption_summary_not_derivable` for four-cell `volume` rows with no filevault row
+/// (they list encrypted containers only).
+struct CiEncryption {
+    std::string summary;
+    std::string reason;
+};
+YUZU_EXPORT CiEncryption ci_encryption_summary(std::string_view captured, bool partial_answer);
 
 /// The limit of one device_ci section action (chassis, baseboard, swap, machine_id, volumes,
 /// partitions, topology, fc_hba, iscsi). The 15 required actions have none.
