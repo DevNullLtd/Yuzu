@@ -1687,6 +1687,15 @@ TEST_CASE("v2 round trip: every scalar and every list column reads back exactly;
     // Nothing of generation A lingers in any child table.
     CHECK(count_rows(pool, count_sql("device_inventory_store.device_ci_dimm WHERE agent_id = "
                                      "'agent-rt' AND slot LIKE 'A-%'")) == 0);
+
+    // A blank OS or posture value replaces the stored one.
+    DeviceCiRecord c = b;
+    for (std::string* v : {&c.os_display_version, &c.timezone, &c.last_boot, &c.os_install_date,
+                           &c.directory_site, &c.encryption_summary, &c.mdm_enrolled,
+                           &c.mdm_provider, &c.vm_flag, &c.hypervisor})
+        v->clear();
+    REQUIRE(put(c) == InventoryIngestOutcome::kStored);
+    verify(c);
 }
 
 TEST_CASE("a swap row whose total is `-` is stored and read back as the literal `-`",
