@@ -1253,7 +1253,8 @@ strong as the Windows session and pipe-ownership guarantees.
 Residual risks on macOS: the trigger runs as root (`launchctl kickstart` into another user's login
 session needs root, `docs/agent-privilege-model.md`); a form can be spoofed by a program that draws a
 look-alike; whether `launchctl kickstart` starts the helper in the graphical session of a user who is
-not on the console, and whether the helper's Mach dial from there is accepted, are not measured:
+not on the console, whether the helper's Mach dial from there is accepted, and whether a
+`certificates.login_keychain` call naming that user reads their login keychain, are not measured:
 no real-Mac run with a second signed-in user has been taken, and the unit tests do not decide them
 (section 15). A plugin file that root rewrites in place between the hash and the map is not stopped,
 by the daemon's scan or by the helper's load (#10073, open: `docs/darwin-compat.md`).
@@ -1625,8 +1626,9 @@ agent library's own wait driven by a small program in place of the daemon, and a
   hardened runtime with notarization (no signing identity was available; `release.yml`'s verify step
   is the first to evaluate them); fast user switching, one user id with two audit sessions, and XPC from
   a second user's helper (unit-tested only); `kickstart` into the graphical session of a user who is
-  not on the console and that helper's Mach dial (the unit tests cover the listing, the target rule
-  and the routing; no real-Mac run with a second signed-in user has been taken); uninstall with a
+  not on the console, that helper's Mach dial and a `certificates.login_keychain` call naming that user
+  (the unit tests cover the listing, the target rule and the routing; no real-Mac run with a second
+  signed-in user has been taken); uninstall with a
   directory account signed in (a stubbed process table only); the login-window state; and any macOS other than the one measured (the floor is 13.3: the three
   Objective-C++ binaries are inspected for a 13.3 deployment target, none was run there).
 - **Proved by unit tests only, not on a real host:** several users signed in at once, sign-out and
