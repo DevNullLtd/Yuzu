@@ -2608,6 +2608,20 @@ struct SliceEnv {
     CarrySlot* carry = nullptr;
 };
 
+/// What one slice of a paged action may spend: the time budget its deadline is taken from, the row bytes of the slice
+/// and the part of them kept for the cursor row and the trailer.
+struct SliceLimits {
+    std::chrono::milliseconds budget;
+    std::size_t slice_bytes = sc::kSliceBytes;
+    std::size_t tail_reserve = sc::kTailReserve;
+};
+
+/// The row bytes of `limits` onto `env`.
+inline void apply_limits(SliceEnv& env, const SliceLimits& limits) {
+    env.slice_bytes = limits.slice_bytes;
+    env.tail_reserve = limits.tail_reserve;
+}
+
 struct SliceResult {
     int exit_code = 0; ///< 1 for `invalid`, 0 for every answered slice
     std::string status;

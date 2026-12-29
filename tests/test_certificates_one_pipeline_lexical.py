@@ -29,6 +29,8 @@ reached by indirection is not caught):
      called once under the plugin's src, in certificates_delete.hpp; certificates_delete.hpp never names `discover_carry`
      (it resolves an occurrence live, never from a carried walker); and the plugin's actions() lists exactly discover,
      protocols, scan, walk and delete.
+  6. a paged action's slice limits come from its caller: run_plan_slice takes `limits` with no default, its deadline
+     from limits.budget, calls cd::apply_limits(env, limits) and does not name kDiscoverActionBudget.
 A definition is a function named so whose parameter list is followed by a body.
 The self-test plants each forbidden spelling, each second definition, each second act and a table token with no emit site
 and requires each be named.
@@ -163,6 +165,45 @@ def delete_errors(files: list[pathlib.Path], read=lambda p: p.read_text(errors="
     return errs
 
 
+def _closing(text: str, i: int, opener: str, closer: str) -> int:
+    """The index after the closer matching the opener at text[i]."""
+    depth = 0
+    for j in range(i, len(text)):
+        depth += {opener: 1, closer: -1}.get(text[j], 0)
+        if not depth:
+            return j + 1
+    return len(text)
+
+
+def _function(text: str, name: str) -> tuple[str, str] | None:
+    """The parameter list and body of the function named `name` that has a body in the lexed text."""
+    for m in re.finditer(rf"(?<![\w.>:]){name}\s*\(", text):
+        end = _closing(text, m.end() - 1, "(", ")")
+        brace = re.match(r"\s*\{", text[end:])
+        if brace:
+            start = end + brace.end() - 1
+            return text[m.end() : end - 1], text[start : _closing(text, start, "{", "}")]
+    return None
+
+
+def limits_errors(plugin_text: str) -> list[str]:
+    """Check 6, over the lexed plugin translation unit."""
+    found = _function(plugin_text, "run_plan_slice")
+    if not found:
+        return [f"{PLUGIN_TU}: no run_plan_slice definition found"]
+    params, body = found
+    errs = []
+    if not re.search(r"\bSliceLimits\s*&\s*limits\s*(?:,|$)", params):
+        errs.append("run_plan_slice must take `const cd::SliceLimits& limits` with no default")
+    if not re.search(r"now\(\)\s*\+\s*limits\.budget\b", body):
+        errs.append("run_plan_slice must take its deadline from limits.budget")
+    if not re.search(r"\bapply_limits\(\s*env\s*,\s*limits\s*\)", body):
+        errs.append("run_plan_slice must call cd::apply_limits(env, limits)")
+    if re.search(r"\bkDiscoverActionBudget\b", body):
+        errs.append("run_plan_slice must not name kDiscoverActionBudget: the caller names its budget")
+    return errs
+
+
 _TABLE = re.compile(r"kReasons\s*=\s*\{\{?([^}]*)\}\}?\s*;")
 _CONSTANT = re.compile(r'inline constexpr Reason (\w+) = "(\w+)";')
 
@@ -228,7 +269,8 @@ def scan() -> list[str]:
     plan = lexh.lex(PLAN_REASONS.read_text(errors="replace"))
     tests = {p.name: lexh.lex(p.read_text(errors="replace")) for p in sorted((ROOT / "tests/unit").glob("test_cert*.cpp"))}
     return (check(_paths([AGENTS]), _cert_sources()) + delete_errors(_paths([AGENTS])) + unemitted_reasons(texts, plan)
-            + unlisted_reasons({**texts, **tests}, texts["cert_coverage.hpp"]))
+            + unlisted_reasons({**texts, **tests}, texts["cert_coverage.hpp"])
+            + limits_errors(lexh.lex((ROOT / PLUGIN_TU).read_text(errors="replace"))))
 
 
 def self_check() -> list[str]:
@@ -291,6 +333,27 @@ def self_check() -> list[str]:
     if unlisted_reasons({"user.hpp": lexh.lex('// Reason{"bogus_token"}\nint x;\n')}, table):
         errs.append("self-check: named a token in a comment")
     errs += _delete_self_check()
+    errs += _limits_self_check()
+    return errs
+
+
+def _limits_self_check() -> list[str]:
+    """Each planted breach of check 6 is named; the clean shape is not."""
+    clean = ('R run_plan_slice(const ActionCall& call, const cd::SliceLimits& limits, M make) {\n'
+             '    const auto deadline = std::chrono::steady_clock::now() + limits.budget;\n'
+             '    cd::apply_limits(env, limits);\n'
+             '}\n'
+             'R run_discover(C c) { return run_plan_slice(c, cd::SliceLimits{kDiscoverActionBudget}, m); }\n')
+    errs = [f"self-check: flagged the clean limits shape: {e}" for e in limits_errors(clean)]
+    mutants = [("run_plan_slice without the apply_limits call", "    cd::apply_limits(env, limits);\n", "", "apply_limits"),
+               ("run_plan_slice reading kDiscoverActionBudget", "now() + limits.budget", "now() + kDiscoverActionBudget",
+                "kDiscoverActionBudget"),
+               ("a default argument on limits", "SliceLimits& limits", "SliceLimits& limits = cd::SliceLimits{}", "no default")]
+    for name, old, new, expect in mutants:
+        if not any(expect in e for e in limits_errors(clean.replace(old, new, 1))):
+            errs.append(f"self-check: did not name {name}")
+    if not limits_errors("int x;\n"):
+        errs.append("self-check: did not name an absent run_plan_slice")
     return errs
 
 

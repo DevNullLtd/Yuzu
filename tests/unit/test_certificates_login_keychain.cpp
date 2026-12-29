@@ -1,12 +1,14 @@
 /**
  * test_certificates_login_keychain.cpp -- the pure parts of certificates.login_keychain: the keychain page mapping
- * (certificates_keychain_page.hpp) over pages built by hand. No OS call, no file, no process.
+ * (certificates_keychain_page.hpp) over pages built by hand and the limits one slice runs under. No OS call, no file,
+ * no process.
  */
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <certificates_keychain_page.hpp>
 
+#include <chrono>
 #include <string>
 #include <vector>
 
@@ -81,4 +83,16 @@ TEST_CASE("keychain page mapping: a completed page keeps its certificates, marks
     CHECK(page.items[0].occ.source_id == "mac:login");
     CHECK(page.items[0].occ.store_or_path == "/Users/sam/Library/Keychains/login.keychain-db");
     CHECK(page.items[0].occ.alias == "one");
+}
+
+TEST_CASE("slice limits: a budget alone carries the default row bytes and apply_limits sets both", "[certificates][login_keychain]") {
+    const cd::SliceLimits defaults{std::chrono::seconds{60}};
+    CHECK(defaults.budget == std::chrono::seconds{60});
+    CHECK(defaults.slice_bytes == cd::sc::kSliceBytes);
+    CHECK(defaults.tail_reserve == cd::sc::kTailReserve);
+
+    cd::SliceEnv env;
+    cd::apply_limits(env, {std::chrono::seconds{1}, 4096, 512});
+    CHECK(env.slice_bytes == 4096);
+    CHECK(env.tail_reserve == 512);
 }
