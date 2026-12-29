@@ -214,7 +214,8 @@ interval later.
 
 **Reconnect wait.** The sync thread is joined when the agent reconnects, so a reconnect waits for a
 `device_ci` collection in progress. A section that does not answer ends the collection after its own
-60-second limit; when every section answers just inside its limit the wait is at most 1,020 seconds. A `protection`
+60-second limit; when every section answers just inside its limit the section reads take at most
+1,020 seconds, and the fifteen required actions are not in that figure. A `protection`
 collection in progress is waited out too: at most 180 seconds, three calls of 60 seconds.
 These figures come on top of the installed-software collection: the
 `hardware` flag is shared by both sources, so one stalled `hardware` worker is waited out once per
