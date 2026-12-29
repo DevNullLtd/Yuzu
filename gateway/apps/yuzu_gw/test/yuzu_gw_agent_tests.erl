@@ -1549,6 +1549,9 @@ start_session(AgentId, SessionId, StreamPid) ->
              peer_addr  => <<"127.0.0.1">>},
     {ok, Pid} = yuzu_gw_agent:start_link(Args),
     unlink(Pid),
+    %% The same barrier as start_agent/2: the session has run its state-enter before the test
+    %% marks a row.
+    {ok, _} = yuzu_gw_agent:get_info(Pid),
     Pid.
 
 mark_row_for(AgentId, SessionId) ->
@@ -2040,6 +2043,11 @@ start_agent(AgentId, StreamPid) ->
              peer_addr  => <<"127.0.0.1">>},
     {ok, Pid} = yuzu_gw_agent:start_link(Args),
     unlink(Pid),
+    %% Barrier: start_link/1 returns when init/1 has run, but the state-enter of `streaming'
+    %% runs after, in the agent's own process. Without this call a row the test marks next can
+    %% land before that entry, which then writes a hold to the stream (this test process) that
+    %% no test reads, and the next test's "nothing written" receive takes it.
+    {ok, _} = yuzu_gw_agent:get_info(Pid),
     {Pid, AgentId}.
 
 %% Poll meck history until at least N notify_stream_status calls for AgentId
