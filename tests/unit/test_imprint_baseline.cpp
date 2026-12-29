@@ -4917,13 +4917,17 @@ TEST_CASE("imprint baseline: records of the store's own directory, or of attribu
             excluded, out_of_time);
     };
     REQUIRE(r.db->begin_pass(r.fence, r.volume_id, "", r.now, held).value() == FencedWrite::stored);
+    yuzu::test::LogCapture log;
     for (int i = 0; i < 20 && r.step() == TickOutcome::more; ++i) {
     }
     CHECK(r.step() == TickOutcome::idle);
     CHECK(position_of(r, r.unit.volume_key) == held);
     r.tree.clock += kNotifyPersistInterval;
     CHECK(r.step() == TickOutcome::idle);
-    CHECK(position_of(r, r.unit.volume_key) != held); // noise is written, at most once an interval
+    log.stop();
+    CHECK(position_of(r, r.unit.volume_key) == encode_notify_position({7, 200})); // noise, at most once an interval
+    CHECK(r.text("SELECT count(*) FROM paths WHERE name = 'imprint.db'") == "0");
+    CHECK(log.text().find("imprint.db") == std::string::npos);
 }
 
 TEST_CASE("imprint baseline: lost change records are one coverage row and one pass an hour, and the row stands until "
