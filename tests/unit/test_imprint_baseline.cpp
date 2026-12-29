@@ -4778,6 +4778,31 @@ TEST_CASE("imprint baseline: a directory the walk reaches after a change listing
     CHECK(counted(r, "entry_unreadable", "/r/top/d") == "3");
 }
 
+TEST_CASE("imprint baseline: a walk that lists a directory's parent leaves a change listing counting it",
+          "[imprint][baseline][notify]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    for (std::uint64_t i = 0; i < kSliceEntries + 200; ++i)
+        r.add_file("/r/a/f" + std::to_string(1000 + i), 100 + i);
+    for (std::uint64_t i = 0; i < 4 * kSliceEntries; ++i)
+        r.add_file("/r/top/a/f" + std::to_string(1000 + i), 1000 + i);
+    for (std::uint64_t i = 0; i < 2 * kSliceEntries + 200; ++i)
+        r.add_file("/r/top/d/f" + std::to_string(1000 + i), 4000 + i);
+    for (const char* bad : {"/r/top/d/f1100_bad", "/r/top/d/f1500_bad", "/r/top/d/f1900_bad"})
+        r.tree.add_file(bad, "");
+    Journal journal{r};
+    REQUIRE(r.db->begin_pass(r.fence, r.volume_id, "", r.now, "p0").value() == FencedWrite::stored);
+    (void)r.step(); // the walk stops inside `a`, before `top`
+    journal.queue({{"top/d", false}}, "p1");
+    for (int i = 0; i < 20 && position_of(r, r.unit.volume_key) != "p1"; ++i) {
+        cut_after(r, kSliceEntries);
+        (void)r.step(); // the walk lists `top` from its start and is still in `top/a` when the listing ends
+    }
+    REQUIRE(position_of(r, r.unit.volume_key) == "p1");
+    REQUIRE(r.progress().phase == BaselinePhase::enumerating);
+    CHECK(counted(r, "entry_unreadable", "/r/top/d") == "3");
+}
+
 TEST_CASE("imprint baseline: a directory the journal names is listed again and the position moves past it",
           "[imprint][baseline][notify]") {
     Rig r;

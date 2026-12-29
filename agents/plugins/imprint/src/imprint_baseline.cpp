@@ -120,12 +120,13 @@ std::optional<std::string_view> counted_through(const fsr::Position& at, std::st
     return level < at.dirs.size() ? std::string_view{at.dirs[level].name} : std::string_view{at.after};
 }
 
-/// The walk stored its own counts of each of `scopes` from the start of the directory: a change listing partway
-/// through one at or under it counts no more of it.
-void walk_counts_on(NotifyState& state, std::span<const std::string> scopes) {
+/// The walk stored its own counts from the start of each directory in `listed`, and of each in `recount` with what is
+/// under it, as the store replaces them: a change listing partway through one of those counts no more of it.
+void walk_counts_on(NotifyState& state, std::span<const std::string> recount, std::span<const std::string> listed) {
     for (NotifyListing& listing : state.pending)
         for (auto& [dir, to] : listing.counts_to)
-            if (std::ranges::any_of(scopes, [&](const std::string& scope) { return at_or_under(dir, scope); }))
+            if (std::ranges::find(listed, dir) != listed.end() ||
+                std::ranges::any_of(recount, [&](const std::string& scope) { return at_or_under(dir, scope); }))
                 to = std::string{};
 }
 
@@ -473,8 +474,7 @@ SliceOutcome enumerate_slice(const StepCtx& ctx, int64_t volume_id, const Imprin
     }
     switch (*result) {
     case EnumerationStore::stored:
-        walk_counts_on(notify, rows.recount);
-        walk_counts_on(notify, rows.listed);
+        walk_counts_on(notify, rows.recount, rows.listed);
         return outcome;
     case EnumerationStore::stale:
         return SliceOutcome::stale;
