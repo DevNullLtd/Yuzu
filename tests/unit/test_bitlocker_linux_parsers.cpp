@@ -105,7 +105,7 @@ TEST_CASE("scan_refusal: a scan that did not complete or was refused yields no r
     using yuzu::bitlocker::linux_dm::ScanRefusal;
     for (const std::string failure :
          {"luks:deadline_exceeded", "luks:call_in_progress", "luks:abandoned_call_pending",
-          "luks:unreadable", "luks:unsupported"}) {
+          "luks:unsupported"}) {
         CAPTURE(failure);
         yuzu::shared::ConstraintAccumulator constraint;
         CHECK(scan_refusal(failure, false, {}, constraint) ==

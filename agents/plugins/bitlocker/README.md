@@ -90,10 +90,9 @@ The schema carries no percentage encrypted, recovery protector, TPM or LUKS deta
 | `CONSTRAINED` | `PARTIAL` | `bitlocker:block_listing_failed` | Linux: opening or walking `/sys/class/block` failed (a missing directory included), so the device list may be short |
 | `CONSTRAINED` | `PARTIAL` | `bitlocker:device_open_failed` | Linux: a listed block device could not be opened or read (an error other than `EACCES` or `EPERM`, a missing `/dev` node included), so it was not probed |
 | `CONSTRAINED` | `PARTIAL` | `bitlocker:luks_primary_header_invalid` | Linux: a device has a LUKS signature and no valid primary header (version 1, or version 2 naming offset 0), so its row is `unknown`: a damaged LUKS volume, or a leftover of one |
-| `CONSTRAINED` | `PARTIAL` | `luks:deadline_exceeded` | Linux: the scan did not end within 9.5 seconds, or could not be started; no row |
+| `CONSTRAINED` | `PARTIAL` | `luks:deadline_exceeded` | Linux: the scan did not end within 9.5 seconds, threw, or could not be started; no row |
 | `CONSTRAINED` | `PARTIAL` | `luks:call_in_progress` | Linux: another scan held the one scan slot past the deadline; no row |
 | `CONSTRAINED` | `PARTIAL` | `luks:abandoned_call_pending` | Linux: an earlier scan is still blocked on a device; no row. It lasts until that device answers or the agent restarts |
-| `CONSTRAINED` | `PARTIAL` | `luks:unreadable` | Linux: the scan failed part way; no row |
 | `CONSTRAINED` | `PARTIAL` | `filevault:change_in_progress` | macOS: `fdesetup status` reports a pending restart or an encryption or decryption in progress; the volumes are still read |
 | `CONSTRAINED` | `PARTIAL` | `filevault:status_unreadable` | macOS: `fdesetup status` printed an error or a line this plugin does not know; the volumes are still read |
 | `CONSTRAINED` | `PARTIAL` | `diskutil:no_volumes_parsed`, `diskutil:output_truncated` or `diskutil:exit_nonzero` | macOS: the `diskutil` listing held no volume, was cut off, or `diskutil` exited with a non-zero code; the volumes it did print are still reported |

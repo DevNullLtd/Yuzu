@@ -299,14 +299,14 @@ TEST_CASE("luks scan: a listing cut short is reported with what was collected",
     CHECK(r.devices == std::vector<std::string>{"sda"});
 }
 
-TEST_CASE("luks scan: a throwing read is a Completed luks:unreadable failure",
+TEST_CASE("luks scan: a throwing read is TimedOut, so the daily sync skips its cycle",
           "[luks_scan_read][agent]") {
     REQUIRE(slot_recovers());
     auto ops = ops_over({"sda"});
     ops.probe = [](const std::string&) -> LuksProbe { throw std::runtime_error("boom"); };
     const auto r = read_luks_devices_bounded_for_test(5000ms, ops);
-    CHECK(r.status == BoundedStatus::Completed);
-    CHECK(r.failure == "luks:unreadable");
+    CHECK(r.status == BoundedStatus::TimedOut);
+    CHECK(r.failure == "luks:deadline_exceeded");
     CHECK(r.devices.empty());
 }
 

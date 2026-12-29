@@ -73,16 +73,8 @@ LuksScan bounded_scan(std::chrono::milliseconds deadline, LuksScanOps ops) {
     LuksScan out = bounded_run::run_bounded_read<LuksScan>(
         g_luks_scan_slot, deadline, "luks scan",
         // Every capture is by value: the worker can outlive this call.
-        [until, ops = std::move(ops)]() -> LuksScan {
-            try {
-                return scan(ops, until);
-            } catch (...) {
-                spdlog::warn("luks scan: a read threw");
-                LuksScan failed;
-                failed.failure = "luks:unreadable";
-                return failed;
-            }
-        });
+        // A throw reaches the driver, which reads it as TimedOut (ADR-3008 D2).
+        [until, ops = std::move(ops)]() -> LuksScan { return scan(ops, until); });
     if (out.status != BoundedStatus::Completed)
         out.failure = cause_token(out.status);
     return out;
