@@ -2375,7 +2375,7 @@ A sixth sync source, **`protection`**, reports what the `antivirus` and `bitlock
 
 Every `install_date` in the `installed_software` report is a real calendar date written `YYYY-MM-DD`, with a year from 1970 to 2999, or empty.
 
-**Producers.** Windows converts the Uninstall key's eight-digit `InstallDate`. A Linux rpm row, a macOS installer receipt (`pkgutil`) and a Homebrew formula row give the UTC date of the recorded install time. A macOS application row is empty: `system_profiler`'s Last Modified is a modification time, not an install time. A driver row keeps the driver date the `hardware` plugin reports. Every other row is empty.
+**Producers.** Windows converts the Uninstall key's eight-digit `InstallDate`. A Linux rpm row, a macOS installer receipt (`pkgutil`) and a Homebrew formula row give the UTC date of the recorded install time. A macOS application row is empty: `system_profiler`'s Last Modified is a modification time, not an install time. A driver row carries the driver date the `hardware` plugin reports when it is a real date from 1970 on, otherwise it is empty. Every other row is empty.
 
 **Lockstep.** The agent's writer (`v3_normal_form`) and the server (`normalize` in `software_inventory_store.cpp`) both blank an `install_date` outside this form before they sort, deduplicate and hash, so the two section digests agree. The agent's `is_iso_date` (`agents/shared/iso_date.hpp`) and the server's `is_lifecycle_date` accept the same strings; change them together.
 

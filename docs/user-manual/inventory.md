@@ -108,7 +108,7 @@ cadences.
   | `release` | ✓ | ✓ (empty for native pkgs) | ✓ (pkgrel) | ✓ | — | — | — | — | — | — | revision | commit | — | — | — | — | — | — | — | — | — |
   | `arch` | ✓ | ✓ | — | — | — | — | — | — | — | — | — | ✓ | — | — | — | — | — | — | — | ✓ | — |
   | `publisher` | VENDOR, else PACKAGER, else `via:rpm` | Maintainer, else `via:deb` | `via:apk` | `via:pacman` | Publisher, else `via:windows` | signing leaf CN, else `via:macos` | `via:macos_pkgutil` | `via:brew` | `via:brew` | `Microsoft` | `via:snap` | `via:flatpak` | `Publisher`, else `via:msi` | the `PythonCore` registry tag (Windows), else `via:python` (always on Linux and macOS) | `IBM` | `Microsoft` | the build's self-reported `IMPLEMENTOR`, else `via:jvm` | `via:chocolatey` | `via:winget` | `via:appx` | provider, else signer, else `via:windows`; Linux `via:kernel_module` |
-  | `install_date` | ✓ | — | — | — | ✓ | — | ✓ (receipt's install time) | ✓ (receipt's install time; formulae only) | — | — | — | — | — | — | — | — | — | — | — | — | ✓ (Windows driver date) |
+  | `install_date` | ✓ | — | — | — | ✓ | — | ✓ (receipt's install time) | ✓ (receipt's install time; formulae only) | — | — | — | — | — | — | — | — | — | — | — | — | ✓ (Windows driver date, real and from 1970 on) |
   | `signature_status` | `signed`/`unsigned` (stored header tags) | — | — | — | — | `signed`/`unsigned`; empty = not read | — | — | — | — | — | — | — | — | — | — | — | — | — | — | `signed`/`unsigned`; empty = unknown |
   | `distro_id` / `distro_version` | ✓ | ✓ | ✓ | ✓ | — | — | — | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
 
@@ -116,10 +116,10 @@ cadences.
   `InstallDate` (eight digits). An rpm row, a macOS installer receipt and a Homebrew formula
   row give the UTC date of the recorded install time, so an install near midnight can read a
   day earlier or later than the device's local calendar. A device driver row gives the
-  driver date. Every other row is empty, macOS application, dpkg, apk and pacman rows among
-  them, as is any value that is not a date: the agent and the server both blank it. A macOS
-  application row is empty because `system_profiler`'s Last Modified is a modification time,
-  not an install time.
+  driver date when it is a real date from 1970 on, otherwise empty. Every other row is empty,
+  macOS application, dpkg, apk and pacman rows among them, as is any value that is not a date:
+  the agent and the server both blank it. A macOS application row is empty because
+  `system_profiler`'s Last Modified is a modification time, not an install time.
 
   **`publisher` is never empty.** It is the vendor the source itself declares; when a
   source declares none, it is the label `via:<ecosystem>` (`via:brew`, `via:snap`,

@@ -19,7 +19,7 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 
 **What this build does.**
 
-- **Inventory rows.** `install_date` is `YYYY-MM-DD` or empty. Windows converts the registry `InstallDate`; rpm, macOS installer receipts and Homebrew formulae give the UTC date of the recorded install time; a device driver row gives the driver date; dpkg, apk, pacman and the other sources are empty. The agent and the server blank any other value.
+- **Inventory rows.** `install_date` is `YYYY-MM-DD` or empty. Windows converts the registry `InstallDate`; rpm, macOS installer receipts and Homebrew formulae give the UTC date of the recorded install time; a device driver row gives the driver date when it is a real date from 1970 on, otherwise empty; dpkg, apk, pacman and the other sources are empty. The agent and the server blank any other value.
 - **macOS applications.** A macOS application row has an empty `install_date`: `system_profiler`'s Last Modified is a modification time, not an install time.
 
 **Who is affected.** Scripts, reports and integrations that read or compare `install_date`.
