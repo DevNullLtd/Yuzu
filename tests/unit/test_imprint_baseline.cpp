@@ -4489,6 +4489,32 @@ TEST_CASE("imprint baseline: a directory listed alone keeps a real gap past a th
     CHECK_FALSE(has(rows, "gap gaps_dropped /r"));
 }
 
+TEST_CASE("imprint baseline: a volume the list stops covering reads its journal from before it is walked again",
+          "[imprint][baseline][notify]") {
+    Rig r{rig_root()};
+    r.listing_ids[r.root] = 77;
+    r.add_file(r.at("/a"), 1);
+    std::vector<int> stamped_before;
+    r.boundary.notify_capture = [&](const ImprintUnit&) {
+        stamped_before.push_back(r.stamp_calls);
+        return NotifyCapture{NotifyCapture::Kind::captured, "p" + std::to_string(stamped_before.size()), {}};
+    };
+    const auto run = [&] {
+        for (int i = 0; i < 20 && r.step() == TickOutcome::more; ++i) {
+        }
+    };
+    run();
+    REQUIRE(stamped_before == std::vector<int>{0});
+    set_excluded(r, {r.root});
+    run();
+    CHECK(position_of(r, r.unit.volume_key) == "none");
+    const int walked = r.stamp_calls;
+    set_excluded(r, {});
+    run();
+    CHECK(stamped_before == std::vector<int>{0, walked}); // taken before the first listing of the walk that follows
+    CHECK(position_of(r, r.unit.volume_key) == "p2");
+}
+
 TEST_CASE("imprint baseline: a change listing from another device stores nothing and records the records as lost",
           "[imprint][baseline][notify]") {
     Rig r;

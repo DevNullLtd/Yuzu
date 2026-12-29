@@ -999,8 +999,11 @@ SyncResult sync_volumes(const StepCtx& ctx, const ImprintPlan& plan, const std::
             sync.progress = std::move(learned);
         }
         // A walk that starts over reads the journal from here on: the position is taken before its first listing, in
-        // the write that starts it. A volume held whole has none.
-        if (ctx.boundary.notify_capture && (restart || whole))
+        // the write that starts it. A volume held whole has none. So is one whose pass has listed nothing yet and holds
+        // none: a list change began it, or the volume came back.
+        const bool unlisted = held && held->phase == BaselinePhase::enumerating && held->walk_cursor.empty() &&
+                              !known->notify_position_set;
+        if (ctx.boundary.notify_capture && (restart || whole || unlisted))
             sync.notify_position = whole ? std::string{} : capture_position(ctx, unit);
         const auto synced = ctx.db.apply_volume_sync(ctx.fence, sync, ctx.now);
         if (!synced)
