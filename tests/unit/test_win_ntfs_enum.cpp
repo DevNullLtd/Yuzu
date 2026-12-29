@@ -736,6 +736,33 @@ TEST_CASE("journal position: a parked read holds its own volume's slot and no ot
     CHECK(first.get().status == BoundedStatus::Completed);
 }
 
+TEST_CASE("a never-returning journal position read times out, then Abandoned, then recovers",
+          "[bounded_os_call][agent]") {
+    stall_then_recover<win::UsnJournalPosition>(
+        [](std::chrono::milliseconds deadline, const std::function<void()>& body) {
+            return win::read_usn_journal_position_for_test(
+                "U:", deadline, [body](const std::string&, win::UsnJournalPosition&) -> std::uint32_t {
+                    body();
+                    return 0;
+                });
+        });
+}
+
+TEST_CASE("a never-returning journal batch read times out with no records, then Abandoned, then recovers",
+          "[bounded_os_call][agent]") {
+    const auto first = stall_then_recover<win::UsnJournalBatch>(
+        [](std::chrono::milliseconds deadline, const std::function<void()>& body) {
+            const JournalReadCall answer = journal_records(journal_output(400));
+            return win::read_usn_journal_for_test(
+                "V:", 7, 120, deadline, journal_query(),
+                [body, answer](std::uint64_t id, std::uint64_t start, std::span<std::byte> out, std::uint32_t& got) {
+                    body();
+                    return answer(id, start, out, got);
+                });
+        });
+    CHECK(first.records.empty());
+}
+
 TEST_CASE("journal position: a setup that throws answers Rejected", "[bounded_os_call][agent]") {
     const std::function<std::uint32_t(const std::string&, win::UsnJournalPosition&)> query{
         ThrowsOnCopy{}};
