@@ -19,6 +19,7 @@
 #include <set>
 #include <tuple>
 #include <unordered_map>
+#include <utility>
 
 namespace yuzu::server {
 
@@ -69,6 +70,14 @@ const std::vector<pg::PgMigration>& migrations() {
          "  event_date  DATE NOT NULL,"
          "  last_seen   BIGINT NOT NULL,"
          "  PRIMARY KEY (product_key, version, event, event_date));"},
+        // A declared fact belongs to the endpoint that reported it, so a row with no reporter
+        // cannot be kept. One row per endpoint per event.
+        // ponytail: one fact per endpoint per event; a product-level producer widens the key.
+        {2,
+         "DELETE FROM lifecycle_declared;"
+         "ALTER TABLE lifecycle_declared DROP CONSTRAINT lifecycle_declared_pkey;"
+         "ALTER TABLE lifecycle_declared ADD COLUMN agent_id TEXT NOT NULL;"
+         "ALTER TABLE lifecycle_declared ADD PRIMARY KEY (agent_id, event);"},
     };
     return kMigrations;
 }
@@ -131,7 +140,7 @@ SoftwareLifecycleStore::SoftwareLifecycleStore(pg::PgPool& pool) : pool_(pool) {
     static constexpr Projection kProjections[] = {
         {"lifecycle_rule",
          "rule_id, product_key, version_prefix, event, event_date, source, source_ref, loaded_at"},
-        {"lifecycle_declared", "product_key, version, event, event_date, last_seen"},
+        {"lifecycle_declared", "agent_id, product_key, version, event, event_date, last_seen"},
     };
     for (const auto& p : kProjections) {
         const std::string sql = std::string("SELECT ") + p.columns + " FROM " + kStoreName + "." +
@@ -241,24 +250,26 @@ bool SoftwareLifecycleStore::upsert_declared(const std::vector<DeclaredFact>& fa
                      facts.size(), kLifecycleDeclaredBatchMax);
         return false;
     }
-    // One row per distinct fact, newest last_seen: a repeated key in one INSERT ... ON CONFLICT
-    // statement is an error in Postgres.
-    std::map<std::tuple<std::string, std::string, LifecycleEvent, std::string>, std::int64_t> distinct;
+    // One fact per (agent_id, event), the newest last_seen: a repeated key in one
+    // INSERT ... ON CONFLICT statement is an error in Postgres.
+    std::map<std::pair<std::string, LifecycleEvent>, const DeclaredFact*> newest;
     for (const auto& f : facts) {
         if (const auto bad = validate_declared_fact(f)) {
             spdlog::warn("SoftwareLifecycleStore: upsert_declared refused a fact: {}", *bad);
             return false;
         }
-        auto& seen = distinct[{f.product_key, f.version, f.event, f.date}];
-        seen = std::max(seen, f.last_seen);
+        auto& kept = newest[{f.agent_id, f.event}];
+        if (!kept || f.last_seen >= kept->last_seen)
+            kept = &f;
     }
-    std::vector<std::string> keys, versions, events, dates, seens;
-    for (const auto& [k, last_seen] : distinct) {
-        keys.push_back(std::get<0>(k));
-        versions.push_back(std::get<1>(k));
-        events.push_back(event_text(std::get<2>(k)));
-        dates.push_back(std::get<3>(k));
-        seens.push_back(std::to_string(last_seen));
+    std::vector<std::string> agents, keys, versions, events, dates, seens;
+    for (const auto& [k, f] : newest) {
+        agents.push_back(f->agent_id);
+        keys.push_back(f->product_key);
+        versions.push_back(f->version);
+        events.push_back(event_text(f->event));
+        dates.push_back(f->date);
+        seens.push_back(std::to_string(f->last_seen));
     }
     auto lease = pool_.try_acquire_for(timeout_);
     if (!lease) {
@@ -267,16 +278,20 @@ bool SoftwareLifecycleStore::upsert_declared(const std::vector<DeclaredFact>& fa
                          pool_.last_error());
         return false;
     }
+    // An endpoint's newer declaration replaces its older one; an older one changes nothing.
     pg::PgResult res = pg::exec_params(
         lease.get(),
         "INSERT INTO software_lifecycle_store.lifecycle_declared "
-        "(product_key, version, event, event_date, last_seen) "
-        "SELECT k, v, e, d::date, s::bigint "
-        "FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[]) "
-        "  AS t(k, v, e, d, s) "
-        "ON CONFLICT (product_key, version, event, event_date) DO UPDATE SET "
-        "  last_seen = GREATEST(lifecycle_declared.last_seen, EXCLUDED.last_seen)",
-        std::vector<std::string>{pg::to_text_array(views(keys)), pg::to_text_array(views(versions)),
+        "(agent_id, product_key, version, event, event_date, last_seen) "
+        "SELECT a, k, v, e, d::date, s::bigint "
+        "FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[]) "
+        "  AS t(a, k, v, e, d, s) "
+        "ON CONFLICT (agent_id, event) DO UPDATE SET product_key = EXCLUDED.product_key, "
+        "  version = EXCLUDED.version, event_date = EXCLUDED.event_date, "
+        "  last_seen = EXCLUDED.last_seen "
+        "WHERE EXCLUDED.last_seen >= lifecycle_declared.last_seen",
+        std::vector<std::string>{pg::to_text_array(views(agents)), pg::to_text_array(views(keys)),
+                                 pg::to_text_array(views(versions)),
                                  pg::to_text_array(views(events)), pg::to_text_array(views(dates)),
                                  pg::to_text_array(views(seens))});
     if (res.status() != PGRES_COMMAND_OK) {
@@ -429,7 +444,8 @@ SoftwareLifecycleStore::declared_for(const std::vector<LifecycleLookup>& lookups
         return std::nullopt;
     }
     const std::string sql =
-        "SELECT d.product_key, d.version, d.event, to_char(d.event_date, 'YYYY-MM-DD'), d.last_seen "
+        "SELECT d.agent_id, d.product_key, d.version, d.event, "
+        "to_char(d.event_date, 'YYYY-MM-DD'), d.last_seen "
         "FROM software_lifecycle_store.lifecycle_declared d "
         "JOIN (SELECT DISTINCT k, v FROM unnest($1::text[], $2::text[]) AS t(k, v)) q "
         "  ON d.product_key = q.k AND d.version = q.v "
@@ -454,16 +470,17 @@ SoftwareLifecycleStore::declared_for(const std::vector<LifecycleLookup>& lookups
     }
     out.reserve(static_cast<std::size_t>(n));
     for (int i = 0; i < n; ++i) {
-        const auto ev = parse_lifecycle_event(PQgetvalue(res.get(), i, 2));
+        const auto ev = parse_lifecycle_event(PQgetvalue(res.get(), i, 3));
         if (!ev) {
             if (note_degrade(metrics_, kReadFamily, kReasonCorruptRow))
                 spdlog::error("SoftwareLifecycleStore: declared_for found a row with an unknown "
                               "event for {}",
-                              PQgetvalue(res.get(), i, 0));
+                              PQgetvalue(res.get(), i, 1));
             return std::nullopt;
         }
-        out.push_back(DeclaredFact{PQgetvalue(res.get(), i, 0), PQgetvalue(res.get(), i, 1), *ev,
-                                   PQgetvalue(res.get(), i, 3), cell_i64(res, i, 4)});
+        out.push_back(DeclaredFact{PQgetvalue(res.get(), i, 0), PQgetvalue(res.get(), i, 1),
+                                   PQgetvalue(res.get(), i, 2), *ev, PQgetvalue(res.get(), i, 4),
+                                   cell_i64(res, i, 5)});
     }
     return out;
 }

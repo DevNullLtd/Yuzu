@@ -152,13 +152,15 @@ struct LifecycleRule {
     bool operator==(const LifecycleRule&) const = default;
 };
 
-/// A date a host reported about one exact (product_key, version). Global, never per host.
+/// A date one endpoint reported about one exact (product_key, version). It is evidence about that
+/// endpoint and about no other.
 struct DeclaredFact {
+    std::string agent_id; ///< the authenticated id of the reporting endpoint
     std::string product_key;
     std::string version;
     LifecycleEvent event{LifecycleEvent::end_of_life};
     std::string date; ///< YYYY-MM-DD
-    std::int64_t last_seen{0}; ///< epoch seconds a host last repeated it
+    std::int64_t last_seen{0}; ///< epoch seconds the endpoint last repeated it
     bool operator==(const DeclaredFact&) const = default;
 };
 
@@ -217,6 +219,8 @@ inline constexpr std::string_view kKeyShapeRefusal =
 /// First defect of a declared fact, or nullopt; the key shape rule is the rule's.
 [[nodiscard]] inline std::optional<std::string> validate_declared_fact(const DeclaredFact& f) {
     using lifecycle_detail::text_ok;
+    if (f.agent_id.empty() || !text_ok(f.agent_id))
+        return "agent_id is empty, too long or not printable text";
     if (f.product_key.empty() || !text_ok(f.product_key))
         return "product_key is empty, too long or not printable text";
     if (!lifecycle_detail::key_shape_ok(f.product_key))

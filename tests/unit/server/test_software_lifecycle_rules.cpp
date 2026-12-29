@@ -30,7 +30,7 @@ LifecycleRule rule(LifecycleSource src, std::string prefix, LifecycleEvent ev, s
 }
 
 DeclaredFact fact(std::string version, LifecycleEvent ev, std::string date, std::int64_t seen) {
-    return DeclaredFact{kKey, std::move(version), ev, std::move(date), seen};
+    return DeclaredFact{"agent-a", kKey, std::move(version), ev, std::move(date), seen};
 }
 
 LifecycleEvaluation eval(const std::string& version, const std::vector<LifecycleRule>& rules,
@@ -264,7 +264,7 @@ TEST_CASE("lifecycle: a stored key has the shape the key helpers build", "[lifec
                              "ref", 0};
     };
     const auto fact_with = [](std::string key) {
-        return DeclaredFact{std::move(key), "16", kEol, "2026-02-01", 1};
+        return DeclaredFact{"agent-a", std::move(key), "16", kEol, "2026-02-01", 1};
     };
     for (const std::string& key :
          {product_lifecycle_key("postgresql:postgresql"), os_lifecycle_key("linux", "Ubuntu"),

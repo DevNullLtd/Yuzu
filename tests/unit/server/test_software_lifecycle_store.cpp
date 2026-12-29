@@ -1,7 +1,7 @@
 /**
  * test_software_lifecycle_store.cpp - SoftwareLifecycleStore (born-on-Postgres, schema
- * `software_lifecycle_store`): migration, source-scoped idempotent rule replacement, distinct
- * declared facts with the newest last_seen, authoritative reads (a degrade is never an empty
+ * `software_lifecycle_store`): migration, source-scoped idempotent rule replacement, one declared
+ * fact per endpoint per event, authoritative reads (a degrade is never an empty
  * answer), the 500-lookup bound, the declared-read row cap and exact-pair selection, the
  * replace_rules rollback and advisory-lock serialisation, and agreement between evaluate_batch and
  * the pure evaluator.
@@ -53,8 +53,9 @@ LifecycleRule rule(LifecycleSource src, std::string key, std::string prefix, Lif
 }
 
 DeclaredFact fact(std::string version, LifecycleEvent ev, std::string date, std::int64_t seen,
-                  std::string key = kKey) {
-    return DeclaredFact{std::move(key), std::move(version), ev, std::move(date), seen};
+                  std::string key = kKey, std::string agent = "agent-a") {
+    return DeclaredFact{std::move(agent), std::move(key), std::move(version), ev, std::move(date),
+                        seen};
 }
 
 // Direct SQL against the clone for the shapes the store API cannot produce.
@@ -94,7 +95,12 @@ TEST_CASE("SoftwareLifecycleStore: migration creates both tables and is a no-op 
     CHECK(scalar(db.dsn(), "SELECT count(*) FROM information_schema.tables WHERE table_schema = "
                            "'software_lifecycle_store'") == "2");
     CHECK(scalar(db.dsn(), "SELECT version FROM public.schema_meta WHERE store = "
-                           "'software_lifecycle_store'") == "1");
+                           "'software_lifecycle_store'") == "2");
+    CHECK(scalar(db.dsn(),
+                 "SELECT string_agg(a.attname::text, ',' ORDER BY a.attname) FROM pg_index i "
+                 "JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) "
+                 "WHERE i.indisprimary AND i.indrelid = "
+                 "'software_lifecycle_store.lifecycle_declared'::regclass") == "agent_id,event");
     SoftwareLifecycleStore again{pool};
     CHECK(again.is_open());
 }
@@ -168,56 +174,64 @@ TEST_CASE("SoftwareLifecycleStore: replace_rules is idempotent and replaces only
     }
 }
 
-TEST_CASE("SoftwareLifecycleStore: upsert_declared dedups to distinct facts and keeps the newest last_seen",
+TEST_CASE("SoftwareLifecycleStore: upsert_declared keeps one fact per endpoint per event, the newest",
           "[pg][store][lifecycle]") {
     LIFECYCLE_STORE(store);
     REQUIRE(store.upsert_declared({fact("16", LifecycleEvent::end_of_life, "2027-01-01", 100),
                                    fact("16", LifecycleEvent::end_of_life, "2027-01-01", 300),
                                    fact("16", LifecycleEvent::end_of_support, "2026-06-01", 100)}));
-    // A later, older report of the same fact never moves last_seen back.
-    REQUIRE(store.upsert_declared({fact("16", LifecycleEvent::end_of_life, "2027-01-01", 200)}));
+    // An older report never replaces a newer one.
+    REQUIRE(store.upsert_declared({fact("15", LifecycleEvent::end_of_life, "2029-01-01", 200)}));
     const auto got = store.declared_for({{kKey, "16"}});
     REQUIRE(got.has_value());
     REQUIRE(got->size() == 2);
-    for (const auto& f : *got)
-        if (f.event == LifecycleEvent::end_of_life)
-            CHECK(f.last_seen == 300);
-        else
-            CHECK(f.last_seen == 100);
+    for (const auto& f : *got) {
+        CHECK(f.agent_id == "agent-a");
+        CHECK(f.last_seen == (f.event == LifecycleEvent::end_of_life ? 300 : 100));
+    }
     CHECK(scalar(lifecycle_db_fx_.dsn(),
                  "SELECT count(*) FROM software_lifecycle_store.lifecycle_declared") == "2");
 
+    SECTION("two endpoints with one fact are two rows") {
+        REQUIRE(store.upsert_declared({fact("16", LifecycleEvent::end_of_life, "2027-01-01", 300,
+                                            kKey, "agent-b")}));
+        CHECK(scalar(lifecycle_db_fx_.dsn(),
+                     "SELECT count(*) FROM software_lifecycle_store.lifecycle_declared") == "3");
+    }
     SECTION("an invalid fact refuses the whole batch") {
         CHECK_FALSE(store.upsert_declared(
-            {fact("17", LifecycleEvent::end_of_life, "2028-01-01", 1),
-             fact("17", LifecycleEvent::end_of_life, "not-a-date", 1)}));
+            {fact("17", LifecycleEvent::end_of_life, "2028-01-01", 500),
+             fact("17", LifecycleEvent::end_of_support, "not-a-date", 500)}));
         CHECK(store.declared_for({{kKey, "17"}})->empty());
     }
-    SECTION("a negative last_seen or an empty version is refused") {
+    SECTION("a negative last_seen, an empty version or an empty agent_id is refused") {
         CHECK_FALSE(
             store.upsert_declared({fact("17", LifecycleEvent::end_of_life, "2028-01-01", -1)}));
         CHECK_FALSE(store.upsert_declared({fact("", LifecycleEvent::end_of_life, "2028-01-01", 1)}));
+        CHECK_FALSE(store.upsert_declared(
+            {fact("17", LifecycleEvent::end_of_life, "2028-01-01", 500, kKey, "")}));
         CHECK(scalar(lifecycle_db_fx_.dsn(),
                      "SELECT count(*) FROM software_lifecycle_store.lifecycle_declared") == "2");
     }
     SECTION("an empty batch is a successful no-op") { CHECK(store.upsert_declared({})); }
 }
 
-TEST_CASE("SoftwareLifecycleStore: a corrected date keeps both rows, each with its own last_seen",
+TEST_CASE("SoftwareLifecycleStore: an endpoint's later declaration replaces its earlier one",
           "[pg][store][lifecycle]") {
     LIFECYCLE_STORE(store);
-    REQUIRE(store.upsert_declared({fact("16", LifecycleEvent::end_of_life, "2026-08-01", 1000)}));
-    REQUIRE(store.upsert_declared({fact("16", LifecycleEvent::end_of_life, "2026-12-01", 9'900'000)}));
-    const auto got = store.declared_for({{kKey, "16"}});
-    REQUIRE(got.has_value());
-    REQUIRE(got->size() == 2); // the store keeps both; the evaluator supersedes
-    // The old date is stale at kNow and the corrected one is current: the corrected date wins.
-    const auto ev = store.evaluate_batch({{kKey, "16"}}, kToday, kNow);
-    REQUIRE(ev.has_value());
-    REQUIRE(ev->size() == 1);
-    CHECK((*ev)[0].end_of_life->date == "2026-12-01");
-    CHECK_FALSE((*ev)[0].conflict);
-    CHECK((*ev)[0].status == LifecycleStatus::current);
+    const auto first = fact("16", LifecycleEvent::end_of_life, "2026-08-01", 1000);
+    const auto later = fact("17", LifecycleEvent::end_of_life, "2026-12-01", 9'900'000);
+    SECTION("written in report order") {
+        REQUIRE(store.upsert_declared({first}));
+        REQUIRE(store.upsert_declared({later}));
+    }
+    SECTION("written in the other order") {
+        REQUIRE(store.upsert_declared({later}));
+        REQUIRE(store.upsert_declared({first}));
+    }
+    CHECK(scalar(lifecycle_db_fx_.dsn(),
+                 "SELECT version || ' ' || event_date || ' ' || last_seen "
+                 "FROM software_lifecycle_store.lifecycle_declared") == "17 2026-12-01 9900000");
 }
 
 TEST_CASE("SoftwareLifecycleStore: reads are empty VALUES on no rows and nullopt on a degrade",
@@ -284,9 +298,9 @@ TEST_CASE("SoftwareLifecycleStore: reads are empty VALUES on no rows and nullopt
                  "event, event_date, source, source_ref, loaded_at) VALUES "
                  "('product:corrupt', '', 'not_an_event', DATE '2030-01-01', 'shipped', 'r', 1)");
         exec_sql(lifecycle_db_fx_.dsn(),
-                 "INSERT INTO software_lifecycle_store.lifecycle_declared (product_key, version, "
-                 "event, event_date, last_seen) VALUES "
-                 "('product:corrupt', '1', 'not_an_event', DATE '2030-01-01', 1)");
+                 "INSERT INTO software_lifecycle_store.lifecycle_declared (agent_id, product_key, "
+                 "version, event, event_date, last_seen) VALUES "
+                 "('agent-a', 'product:corrupt', '1', 'not_an_event', DATE '2030-01-01', 1)");
         CHECK_FALSE(store.rules_for({"product:corrupt"}).has_value());
         CHECK_FALSE(store.declared_for({{"product:corrupt", "1"}}).has_value());
         CHECK(metrics
@@ -378,8 +392,8 @@ TEST_CASE("SoftwareLifecycleStore: a store whose schema drifted does not open an
         REQUIRE(fresh.is_open());
     }
     yuzu::MetricsRegistry metrics;
-    // schema_meta says v1 is applied, so the runner skips it; the projection check catches the
-    // drift.
+    // schema_meta says the migrations are applied, so the runner skips them; the projection check
+    // catches the drift.
     exec_sql(db.dsn(), "ALTER TABLE software_lifecycle_store.lifecycle_rule "
                        "RENAME COLUMN source_ref TO source_ref_gone");
     SoftwareLifecycleStore closed{pool};
@@ -408,7 +422,7 @@ TEST_CASE("SoftwareLifecycleStore: declared_for selects exact (key, version) pai
     const std::string a = kKey;
     const std::string b = "product:other:thing";
     REQUIRE(store.upsert_declared({fact("1", LifecycleEvent::end_of_life, "2027-01-01", 100, a),
-                                   fact("2", LifecycleEvent::end_of_life, "2028-01-01", 100, b)}));
+                                   fact("2", LifecycleEvent::end_of_support, "2028-01-01", 100, b)}));
     // Each key is stored under the other's version only: a read by key alone, or by the two
     // lists as a cross product, would return both rows.
     const auto crossed = store.declared_for({{a, "2"}, {b, "1"}});
@@ -433,8 +447,8 @@ TEST_CASE("SoftwareLifecycleStore: a declared read over the row cap is a degrade
     // 20,001 distinct dates for one (key, version, event): one row past the 20,000 cap, in one
     // statement.
     exec_sql(lifecycle_db_fx_.dsn(),
-             "INSERT INTO software_lifecycle_store.lifecycle_declared (product_key, version, event, "
-             "event_date, last_seen) SELECT '" +
+             "INSERT INTO software_lifecycle_store.lifecycle_declared (agent_id, product_key, "
+             "version, event, event_date, last_seen) SELECT 'a' || g, '" +
                  kKey + "', '16', 'end_of_life', DATE '2000-01-01' + g, 1 "
                         "FROM generate_series(0, 20000) g");
     REQUIRE(scalar(lifecycle_db_fx_.dsn(),
@@ -546,12 +560,12 @@ TEST_CASE("SoftwareLifecycleStore: every write and read enforces its own cap",
     SECTION("upsert_declared takes kLifecycleDeclaredBatchMax facts and refuses one more") {
         std::vector<DeclaredFact> facts;
         for (std::size_t i = 0; i < kLifecycleDeclaredBatchMax; ++i)
-            facts.push_back(fact("1", LifecycleEvent::end_of_life, "2030-01-01", 1,
-                                 "product:k" + std::to_string(i)));
+            facts.push_back(fact("1", LifecycleEvent::end_of_life, "2030-01-01", 1, kKey,
+                                 "agent-" + std::to_string(i)));
         REQUIRE(store.upsert_declared(facts));
         CHECK(count("lifecycle_declared") == std::to_string(kLifecycleDeclaredBatchMax));
-        facts.push_back(fact("1", LifecycleEvent::end_of_life, "2030-01-01", 1,
-                             "product:one-too-many"));
+        facts.push_back(fact("1", LifecycleEvent::end_of_life, "2030-01-01", 1, kKey,
+                             "one-too-many"));
         CHECK_FALSE(store.upsert_declared(facts));
         CHECK(count("lifecycle_declared") == std::to_string(kLifecycleDeclaredBatchMax));
     }
@@ -613,7 +627,7 @@ TEST_CASE("SoftwareLifecycleStore: evaluate_batch equals the pure evaluator on t
         {rule(LifecycleSource::external, kKey, "14", LifecycleEvent::end_of_life, "2027-01-01", "x14")}));
     REQUIRE(store.upsert_declared({fact("14.2", LifecycleEvent::end_of_life, "2026-09-01", kNow - 5),
                                    fact("16.1", LifecycleEvent::end_of_life, "2026-01-01",
-                                        kNow - 200'000)}));
+                                        kNow - 200'000, kKey, "agent-b")}));
 
     const std::vector<LifecycleLookup> lookups{{kKey, "14.2"}, {kKey, "14.9"}, {kKey, "16.1"},
                                                {other, "22.04"}, {other, "99.1"}, {"product:none", "1"}};
