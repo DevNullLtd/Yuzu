@@ -135,6 +135,14 @@ struct Connection {
     std::int64_t revision = 0;   ///< moves with every update; update takes the one the caller read
     std::int64_t created_at = 0; ///< seconds since the epoch, written by the database
     std::int64_t updated_at = 0;
+    /// When a next credential was staged, in seconds since the epoch (database clock); empty when
+    /// none is staged. The next credential itself is never part of a connection.
+    std::optional<std::int64_t> next_staged_at;
+    /// Moves with every stage, discard and promote, and with every update that drops a staged
+    /// credential. No call moves it back, so a caller acts only on the staged credential it read; a
+    /// database restored from a backup does, so numbers read before a restore are not to be used.
+    /// Staging does not move `revision`.
+    std::int64_t next_revision = 0;
 
     /// `host:port`, with an IPv6 literal in brackets.
     [[nodiscard]] std::string host_port() const;
@@ -172,17 +180,41 @@ enum class ConnectionError : std::uint8_t {
     SlugImmutable,
     TooManyConnections,
     NotFound,
-    Changed, ///< an update committed since the caller read the row (its revision moved); pause and
-             ///< resume also change the row but do not move the revision
+    Changed, ///< an update committed since the caller read the row (its revision moved), or, for
+             ///< the next credential, its `next_revision` moved; pause and resume also change the
+             ///< row but do not move the revision
     StoreUnavailable,
     DbError,
     CredentialUnavailable, ///< the sealed credential could not be opened (decrypt failure)
     CredentialMismatch,    ///< opened, but sealed for another destination than the row names
     CredentialMissing,     ///< a scheme other than none, and no sealed credential in the row
+    NextMissing,           ///< promote or discard, and no next credential is staged
+    NextUnusable, ///< promote, and the staged credential does not open, is not sealed for the row's
+                  ///< destination, or is not valid for the row: one answer for every cause
+    CurrentUnusable, ///< stage, and the current credential is missing, does not open, or was sealed
+                     ///< for another destination than the row names: one answer for the three
+                     ///< causes
     kCount,
 };
 
-/// Stable snake_case name of an error, for logs. "unknown" for kCount and beyond.
+/// The two numbers a stage, promote or discard committed: the row's `revision` and `next_revision`
+/// as that call's own UPDATE left them (read with RETURNING in the same transaction). They are
+/// never read by a later statement, so another call's write cannot change them.
+struct CredentialNumbers {
+    std::int64_t revision = 0;
+    std::int64_t next_revision = 0;
+    bool operator==(const CredentialNumbers&) const = default;
+};
+
+/// What a successful update did besides replacing the specification.
+struct UpdateResult {
+    /// A staged next credential existed and the update dropped it, because the update did not keep
+    /// the stored credential.
+    bool staged_dropped = false;
+};
+
+/// Stable snake_case name of an error, for logs, audit rows and the public `error.reason` of the
+/// REST answers, so a name is not to be changed. "unknown" for kCount and beyond.
 [[nodiscard]] constexpr std::string_view connection_error_name(ConnectionError error) noexcept {
     using E = ConnectionError;
     switch (error) {
@@ -236,6 +268,12 @@ enum class ConnectionError : std::uint8_t {
         return "credential_mismatch";
     case E::CredentialMissing:
         return "credential_missing";
+    case E::NextMissing:
+        return "next_missing";
+    case E::NextUnusable:
+        return "next_unusable";
+    case E::CurrentUnusable:
+        return "current_unusable";
     case E::kCount:
         break;
     }
