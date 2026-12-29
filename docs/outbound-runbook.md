@@ -999,8 +999,9 @@ and the rows of any attempt that was made).
   shipped. A list that shows fewer requests than you expect, or none, has the same cause.
 - **Giving a role the wider read.** No route, tool or page edits the permissions of a custom
   role. Adding `OutboundRequestAll:Read` to one is a direct database write to the role, followed by a
-  restart of every server, and the write leaves no audit row. The statement and the check are under
-  "Custom Roles" in the [RBAC guide](user-manual/rbac.md#custom-roles-planned). If the Administrator
+  restart of every server, and the write leaves no audit row. An added grant row shows at once for a list or
+  get; the health read, the panel and engine principals need the restart. The statement and the check are
+  under "Custom Roles" in the [RBAC guide](user-manual/rbac.md#custom-roles-planned). If the Administrator
   role itself lacks the grant, restart that server and then every other server: the start-up seed adds
   it again unless it was recorded as revoked, and a server that already answered "no grant" keeps that
   answer until it restarts. A grant recorded as revoked is restored with the same statement, using
@@ -1017,14 +1018,20 @@ and the rows of any attempt that was made).
   parsed: cancel or abandon still reaches such a row by id.
 - **Repeated `503`s on a list or get that are not a store outage**: the stored RBAC setting may not read
   as on (turned off elsewhere and not yet adopted here, or missing or non-canonical), or the token owner's
-  role may not be readable. Read `GET /api/v1/rbac/enforcement` (`unconfirmed`),
-  `yuzu_server_rbac_read_degrade_total` by `reason` and `yuzu_auth_get_user_role_store_error_total`. A token
+  role may not be readable. Read `GET /api/v1/rbac/enforcement` on each server (`unconfirmed` reports that
+  server's cached view, so it can read `false` while the stored setting is not on; compare `enabled` between
+  servers), `yuzu_server_rbac_read_degrade_total` by `reason`, `yuzu_server_rbac_breaker_open`, the
+  `YuzuRbacReadDegraded` alert and `yuzu_auth_get_user_role_store_error_total`. If the `503`s continue after
+  a database promotion or restore, restart every server. A token
   caller also leaves audit rows that begin `RBAC enforcement unconfirmed denied:` or
   `account role unread denied:`; a cookie session leaves none.
 - **A request that stays held with `authority_unavailable`** (counted under that reason in
   `yuzu_server_outbound_authorization_refused_total`): the sender could not confirm that its submitter may
-  still send. Read `GET /api/v1/rbac/enforcement` (`unconfirmed`) and repair what it points to: the stored
-  `rbac_enabled` setting, or the store that holds the account and its grants. The request is tried again
+  still send. Read `GET /api/v1/rbac/enforcement` on each server (`unconfirmed` reports that server's cached
+  view, so it can read `false`; compare `enabled` between servers), check `yuzu_server_rbac_breaker_open` and
+  the `YuzuRbacReadDegraded` alert, and repair what they point to: the stored `rbac_enabled` setting, or the
+  store that holds the account and its grants. If the hold continues after a database promotion or restore,
+  restart every server. The request is tried again
   once the check answers, and it still expires at its own expiry time, so a long hold ends it `expired`.
 
 ## Known limits

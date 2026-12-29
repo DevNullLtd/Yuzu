@@ -93,7 +93,7 @@ they submitted; ownership is the account name stored at submit. A caller who als
 enforcement off, administrators read all. The get answers another submitter's id exactly as it
 answers an unknown id (`404`, not found), and the `422` unreadable-row answer is given only for a
 row the caller may read. The scope is part of the store's `get`, `list` and `head_of` queries, so a
-hidden row is not read. A scope that cannot be decided answers `503` with a retry hint and no row is read: the authorization store cannot be read, this server cannot confirm whether RBAC enforcement is on, or, with RBAC off, the role of the token's owner cannot be read. With RBAC off and the account store failing, the first permission check of the route can answer `403` before the scope is decided. A scope
+hidden row is not read. A scope that cannot be decided answers `503` with a retry hint and no row is read: the authorization store cannot be read, this server cannot confirm whether RBAC enforcement is on (the stored setting, read with the grant, is not on), or, with RBAC off, the role of the token's owner cannot be read. With RBAC off and the account store failing, the first permission check of the route can answer `403` before the scope is decided. A scope
 that is decided as own by a token caller writes an audit row: an API token, an MCP token or an engine
 principal without `OutboundRequestAll:Read` leaves one `auth.permission_required` row with result
 `denied`, naming `OutboundRequestAll:Read`, on each list or get, and the read succeeds. This is

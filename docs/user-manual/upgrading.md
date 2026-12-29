@@ -635,8 +635,9 @@ Administrator role holds it, so the default stays administrator-only. See
 **Giving a role the wider read.** Only the Administrator role holds `OutboundRequestAll:Read` as shipped.
 No REST route, MCP tool or dashboard page edits the permissions of a custom role. Adding
 `OutboundRequestAll:Read` to one is a direct database write, followed by a restart of every server, and
-the write leaves no audit row. The statement, its prerequisite and the check are under "Custom Roles" in
-[RBAC](rbac.md#custom-roles-planned).
+the write leaves no audit row. An added grant row shows at once for a list or get; the health read, the
+panel and engine principals need the restart. The statement, its prerequisite and the check are under
+"Custom Roles" in [RBAC](rbac.md#custom-roles-planned).
 
 **The Administrator grant.** The first start of this build adds it. If that start could not write it,
 restart that server, then restart every other server: the seed adds the row and does not bump the
@@ -645,6 +646,11 @@ restarts. A grant recorded as revoked (in `revoked_seed_defaults`) is not added 
 `role_permissions` row for `Administrator` with the statement under "Custom Roles".
 
 **Limits.**
+- The scope check of a list or get, the other three reads that answer a retryable `503` (the Forensics
+  tier, the approval reads and the software collection settings of one group) and the sender's check of
+  the submitter read the grant and the stored RBAC setting in one database query and do not use the
+  permission cache. That is one query per check while RBAC is on; during a short database fault a busy pool
+  answers `503` (or holds the request) after 250 ms, and the failure counts toward the shared breaker.
 - Ownership is the account name, so an account that is deleted and created again under the
   same name reads the earlier account's requests.
 - While servers of one deployment run different builds, the answers differ by server. A server without
@@ -809,7 +815,7 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 - Every approval ticket is now returned at one of two read tiers. A **full** row goes to a caller whose credential passes `Approval:Approve`, and to the submitter of the ticket. Every other reader who passes `Approval:Read` gets a **reduced** row: `review_comment`, `scope_expression`, `request` and `excluded_roots` are absent and `redacted` is `true`; a bound ticket carries `request_digest` and `target_count` instead. Id, definition, status, submitter, reviewer and timestamps are unchanged, and the tier never removes a row from a list. This applies to `GET /api/approvals`, `GET /api/v1/approvals`, `GET /api/v1/approvals/{id}`, MCP `list_pending_approvals`, the Approvals page and the Instructions tab.
 - The tier follows the credential in use, not the account behind it: a readonly or operator-tier MCP token is reduced on other people's tickets even when its owner is an approver.
 - The Approvals page and the tab show `(redacted - confined view)` where a reduced row's scope would be, and offer no Approve or Reject on a reduced row.
-- If the permission store cannot be read, the permission check cannot confirm the caller's session (it expired, or the session store is degraded, between authentication and the check), this server cannot confirm whether RBAC enforcement is on, or, with RBAC off, the role of the token's owner cannot be read, these routes answer `503` `approval read tier unavailable` (MCP: an internal error, `retry_after_ms` 5000) and return no rows, instead of picking a tier or admitting an owner view. The REST routes and the MCP tools each write an `approval.read` (MCP: `mcp.<tool>`) audit row with result `failure` for that refusal. The navigation badge polls `GET /api/approvals/pending/count` every 30 seconds in each open, visible browser tab, so during a long permission-store outage each tab adds about 120 such rows per hour.
+- If the permission store cannot be read, the permission check cannot confirm the caller's session (it expired, or the session store is degraded, between authentication and the check), this server cannot confirm whether RBAC enforcement is on (the stored setting, read with the grant, is not on), or, with RBAC off, the role of the token's owner cannot be read, these routes answer `503` `approval read tier unavailable` (MCP: an internal error, `retry_after_ms` 5000) and return no rows, instead of picking a tier or admitting an owner view. The REST routes and the MCP tools each write an `approval.read` (MCP: `mcp.<tool>`) audit row with result `failure` for that refusal. The navigation badge polls `GET /api/approvals/pending/count` every 30 seconds in each open, visible browser tab, so during a long permission-store outage each tab adds about 120 such rows per hour.
 - A caller who does not hold `Approval:Read` is no longer refused `403` on the list and count routes. They are served as the owner of their own tickets: `GET /api/v1/approvals/{id}` answers `200` for their own id, the legacy and v1 lists and MCP `list_pending_approvals` list only their own tickets, and the three pending-count routes answer their own pending count. A caller who has submitted nothing receives `200` with an empty list or a count of `0`. Every owner-admitted answer carries a top-level `"admission": "owner"` field (`structuredContent` only for `list_pending_approvals`, whose text stays the bare array; both channels for `get_pending_approval_count`), and an `Approval:Read` holder's answer never does, so a caller can tell their own tickets from the queue. Another caller's ticket id, and an id that does not exist, answer `403`. The Approvals page and the tab do not do this. An ordinary user API or MCP token is admitted this way; service-scoped tokens and engine principals are refused as before.
 - Audit: `approval.read` now records `full=` and `reduced=` counts on the lists, `tier=full` or `tier=reduced` on the single read, and ` admission=owner` for an owner-admitted read. The tier check writes no `auth.permission_required` row for any credential, so a token that reads reduced rows no longer leaves a denial row for it, and a caller without `Approval:Read` who is served as the owner is recorded as a successful read with `admission=owner`, not as a denial. The legacy `GET /api/approvals/pending/count` writes no row on a successful read.
 

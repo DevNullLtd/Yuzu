@@ -5243,8 +5243,11 @@ the read finds no grant while this server cannot confirm that RBAC enforcement i
 label chooses the branch; a missing grant is settled by `RbacStore::check_permission_confirmed`,
 which reads the stored RBAC setting in one statement with the caller's roles and their effects, without
 the permission cache, so a role change shows at once: a found grant admits, and a missing grant is a
-`403` only when that stored setting is on, otherwise the `503`; a setting that is off, missing or not
-exactly `true` or `false` is unconfirmed, and a stale cached view alone is not); and,
+`403` only when that stored setting is on, otherwise the `503`. A setting that is off, missing or not
+exactly `true` or `false` is unconfirmed; so is RBAC off on a server that has gone about 5 seconds without
+reading the setting, for a request that overlaps the refresh (the retry succeeds). While the stored setting
+is on, a stale cached view alone gives no `503`. An engine principal is not one of these callers: its check
+is `engine_grant_checked`, through the permission cache, and a stale view refuses it); and,
 with RBAC off, the account role of an API or MCP token's owner could not be read, so the session
 holds the user floor and the legacy rule refuses for lack of the administrator role. A grant that is
 found admits in every case. It exists for the consumers whose correctness depends on telling
@@ -6954,7 +6957,14 @@ A refresh failure inside the bound therefore keeps trusting the
 last-known-good `rbac_enabled` state exactly as it keeps trusting cached
 permission verdicts; only past the bound does the view count as degraded
 and `rbac_enforcement_in_effect()` fail closed (treats degraded the same as
-enabled) regardless of what the raw flag last read.
+enabled) regardless of what the raw flag last read. **Two callers answer from one statement instead of
+the permission cache:** the retryable-503 mapping of `require_permission_impl` (the Forensics tier, the
+approval read tier, the software collection settings of one group and the outbound request reads) and
+the outbound sender's check of the submitter call `RbacStore::check_permission_confirmed`, which reads
+the caller's roles, their effects and the stored RBAC setting together. During a short database fault
+they do not serve a cached verdict inside the 5 s bound: a busy pool answers `503` (or holds the
+request) after 250 ms and the failure counts toward the shared breaker. The cost is one database query
+per check while RBAC is on. Engine principals (`engine_grant_checked`) keep the permission cache.
 
 **Terminology note:** every "the bound" reference in this paragraph and the
 ones above it means `kRbacStaleServeBoundMs` (~5 s, the trust/staleness

@@ -2399,11 +2399,14 @@ groups:
         # outbound request reads, software collection settings of one group)
         # answer 503 to a caller without the grant only when the stored
         # rbac_enabled row, read in the same statement as the grant, is not
-        # exactly true: off and not yet adopted here, or missing or
+        # exactly true: off and not yet adopted here, missing or
         # non-canonical until repaired (rbac_enabled_non_canonical, not
-        # alerted). A stale cached view alone gives no 503 while the database
-        # answers; a refresh that keeps failing is generation_refresh_failed,
-        # which this alert covers.
+        # alerted), or RBAC off with a server that has gone about 5 s without
+        # reading the setting and a request that overlaps the refresh (the
+        # retry succeeds). While the stored setting is on, a stale cached view
+        # alone gives no 503, except for an engine principal (its check is
+        # engine_grant_checked, through the permission cache). A refresh that
+        # keeps failing is generation_refresh_failed, which this alert covers.
         # generation_refresh_failed_within_bound in
         # particular exists BECAUSE of this exclusion rule: once the bounded
         # ~5s stale-serve window (ADR-0041 Update) let a failed refresh keep
