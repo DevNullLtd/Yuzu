@@ -642,7 +642,9 @@ TEST_CASE("session helper: login_keychain with no time left answers a cursor and
         return row.starts_with("coverage|") || row.starts_with("cursor|") || row.starts_with("discover|");
     }));
 }
-#else
+#elif defined(_WIN32)
+// Not on Linux: load_listed loads through /proc/self/fd/N there, glibc finds a mapped image by that name, and
+// this library stays mapped, so it would answer a later load pass in this test process.
 TEST_CASE("session helper: certificates declares nothing for this OS, so login_keychain is refused",
           "[session_helper][certificates_login_keychain]") {
     Run run;
