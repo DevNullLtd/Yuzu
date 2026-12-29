@@ -127,8 +127,8 @@ inline std::string classify_yes_no(std::string_view value) {
 /// unreadable instead of the listing silently lacking it.
 ///
 /// A record is `unreadable` when it has no role or no recognised encryption value, repeats
-/// `FileVault:` (or a progress line), or starts with no volume header (a role line naming another disk, or a role or
-/// `FileVault:` line outside any record).
+/// `FileVault:` (or a progress line), or starts with no volume header (a role line naming another
+/// disk, or a role or `FileVault:` line outside any record).
 inline std::vector<ApfsVolumeStatus> parse_diskutil_apfs_list(const std::string& output) {
     std::vector<ApfsVolumeStatus> volumes;
     ApfsVolumeStatus current;
@@ -251,7 +251,7 @@ namespace detail {
         return false;
     line.remove_prefix(kBase.size());
     return line == "." || (line.starts_with(" for user '") && line.size() > 13 &&
-                           line.substr(line.size() - 2) == "'.");
+                            line.substr(line.size() - 2) == "'.");
 }
 
 } // namespace detail
