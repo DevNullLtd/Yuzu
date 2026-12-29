@@ -36,6 +36,8 @@ if host_machine.system() == 'linux'
     message('libsystemd not used (systemd_guard != enabled, and not found) — Linux '
           + 'systemd service guard built as a no-op stub')
   endif
+  # luks_scan_read.cpp: libblkid (util-linux), a system pkg-config library, not vcpkg.
+  agent_platform_deps += dependency('blkid', required: true)
 elif host_machine.system() == 'darwin'
   # macOS agent-owned mTLS client identity (roadmap 1.20): --cert-store
   # keychain identity is intentionally NOT implemented here. The macOS agent
@@ -127,6 +129,7 @@ endif
 # read_process_image_path, compiled on every platform (the proc_pidpath call is macOS only). On its
 # own line, not in the files() list below, so an entry added to that list does not conflict with it.
 agent_core_mm_sources += files('src/process_image_path_read.cpp')
+agent_core_mm_sources += files('src/luks_scan_read.cpp')
 
 yuzu_agent_core_lib = shared_library(
   'yuzu_agent_core',

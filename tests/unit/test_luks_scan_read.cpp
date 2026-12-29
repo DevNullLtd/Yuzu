@@ -1,0 +1,129 @@
+/**
+ * test_luks_scan_read.cpp -- yuzu::agent::read_luks_devices_bounded
+ * (agents/core/include/yuzu/agent/luks_scan_read.hpp) over its _for_test seam: injected listing,
+ * probe and still-listed reads, so no device, filesystem or process is touched.
+ *
+ * TEST-EFFICIENCY JUSTIFICATION (runtime depends on a clock and on thread creation): a deadline on a
+ * detached worker is the property under test. One case waits out one short deadline. Anything an
+ * abandonable read touches is captured BY VALUE.
+ */
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <yuzu/agent/luks_scan_read.hpp>
+
+#include "test_helpers.hpp"
+
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <future>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+using namespace std::chrono_literals;
+using yuzu::agent::BoundedStatus;
+using yuzu::agent::LuksProbe;
+using yuzu::agent::LuksProbeResult;
+using yuzu::agent::LuksScanOps;
+using yuzu::agent::read_luks_devices_bounded_for_test;
+
+namespace {
+
+LuksScanOps ops_over(std::vector<std::string> names) {
+    return {[names](std::vector<std::string>& out) {
+                out = names;
+                return true;
+            },
+            [](const std::string&) { return LuksProbe{LuksProbeResult::not_luks, 0}; },
+            [](const std::string&) { return true; }};
+}
+
+/// True once the process-wide slot admits and completes a call again.
+bool slot_recovers() {
+    return yuzu::test::spin_until([] {
+        return read_luks_devices_bounded_for_test(5000ms, ops_over({})).status ==
+               BoundedStatus::Completed;
+    });
+}
+
+} // namespace
+
+TEST_CASE("luks scan: every listed device is probed, and each one not probed is reported",
+          "[luks_scan_read][agent]") {
+    REQUIRE(slot_recovers());
+    auto ops = ops_over({"sda", "sda1", "sdb", "sdc", "gone", "dm-0"});
+    ops.probe = [](const std::string& name) {
+        if (name == "sda1" || name == "dm-0")
+            return LuksProbe{LuksProbeResult::luks, 0};
+        if (name == "sdb")
+            return LuksProbe{LuksProbeResult::unread, ENOENT}; // listed, but no /dev node
+        if (name == "sdc")
+            return LuksProbe{LuksProbeResult::unread, 0};
+        if (name == "gone")
+            return LuksProbe{LuksProbeResult::unread, ENXIO};
+        return LuksProbe{LuksProbeResult::not_luks, 0};
+    };
+    ops.listed = [](const std::string& name) { return name != "gone"; };
+    const auto r = read_luks_devices_bounded_for_test(5000ms, ops);
+    REQUIRE(r.status == BoundedStatus::Completed);
+    CHECK(r.failure.empty());
+    CHECK_FALSE(r.listing_failed);
+    CHECK(r.devices == std::vector<std::string>{"sda1", "dm-0"});
+    CHECK(r.unread == std::vector<int>{ENOENT, 0}); // "gone" left the list, so it is not counted
+}
+
+TEST_CASE("luks scan: a listing cut short is reported with what was collected",
+          "[luks_scan_read][agent]") {
+    REQUIRE(slot_recovers());
+    auto ops = ops_over({});
+    ops.list = [](std::vector<std::string>& out) {
+        out = {"sda"};
+        return false;
+    };
+    ops.probe = [](const std::string&) { return LuksProbe{LuksProbeResult::luks, 0}; };
+    const auto r = read_luks_devices_bounded_for_test(5000ms, ops);
+    CHECK(r.listing_failed);
+    CHECK(r.devices == std::vector<std::string>{"sda"});
+}
+
+TEST_CASE("luks scan: a throwing read is a Completed luks:unreadable failure",
+          "[luks_scan_read][agent]") {
+    REQUIRE(slot_recovers());
+    auto ops = ops_over({"sda"});
+    ops.probe = [](const std::string&) -> LuksProbe { throw std::runtime_error("boom"); };
+    const auto r = read_luks_devices_bounded_for_test(5000ms, ops);
+    CHECK(r.status == BoundedStatus::Completed);
+    CHECK(r.failure == "luks:unreadable");
+    CHECK(r.devices.empty());
+}
+
+TEST_CASE("luks scan: a probe that outlives the deadline is TimedOut, the next call starts nothing, "
+          "and the abandoned scan probes no further device",
+          "[luks_scan_read][agent]") {
+    REQUIRE(slot_recovers());
+    auto gate = std::make_shared<std::promise<void>>();
+    const std::shared_future<void> opened = gate->get_future().share();
+    auto probes = std::make_shared<std::atomic<int>>(0);
+    auto ops = ops_over({"sda", "sdb"});
+    ops.probe = [opened, probes](const std::string&) {
+        probes->fetch_add(1);
+        opened.wait();
+        return LuksProbe{LuksProbeResult::luks, 0};
+    };
+    {
+        const yuzu::test::ScopeExit release{[gate] { gate->set_value(); }};
+        const auto first = read_luks_devices_bounded_for_test(100ms, ops);
+        CHECK(first.status == BoundedStatus::TimedOut);
+        CHECK(first.failure == "luks:timeout");
+        CHECK(first.devices.empty());
+
+        const auto second = read_luks_devices_bounded_for_test(100ms, ops_over({}));
+        CHECK(second.status == BoundedStatus::Abandoned);
+        CHECK(second.failure == "luks:busy");
+    }
+    CHECK(slot_recovers());
+    CHECK(probes->load() == 1);
+}
