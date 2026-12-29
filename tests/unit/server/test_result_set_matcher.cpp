@@ -1637,8 +1637,14 @@ TEST_CASE("matcher: encryption columns bind on the rows the plugin writes",
     CHECK(response_matches(encryption_matcher("state", "not_encrypted"), kOk, rows));
     CHECK(response_matches(encryption_matcher("method", "xts_aes_128"), kOk, rows));
     CHECK_FALSE(response_matches(encryption_matcher("state", "suspended"), kOk, rows));
-    // the status row is as wide as a volume row, so its cells are readable too
-    CHECK(response_matches(encryption_matcher("state", "supported"), kOk, rows));
+    // the status row is as wide as a volume row: only the discriminator column reads it
+    CHECK(response_matches(encryption_matcher("row_kind", "status"), kOk, rows));
+    CHECK_FALSE(response_matches(encryption_matcher("state", "supported"), kOk, rows));
+    CHECK_FALSE(response_matches(encryption_matcher("volume", "state"), kOk, rows));
+    CHECK_FALSE(response_matches(encryption_matcher("method", "-"), kOk,
+                                 "status|state|supported|-\nencryption|C:|encrypted|xts_aes_128"));
+    // a `status` row of another shape is data
+    CHECK(response_matches(encryption_matcher("volume", "E:"), kOk, "status|E:|other|-"));
     CHECK(constrained_answer_is_unresolved(encryption_matcher("state", "not_encrypted"),
                                            kPluginResultConstrained));
 }
