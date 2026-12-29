@@ -24,6 +24,13 @@ namespace {
 constexpr const char* kPgrep = "/usr/bin/pgrep";
 constexpr const char* kSysextCtl = "/usr/bin/systemextensionsctl";
 
+/// The lines of /proc/<pid>/status the leg reads.
+std::string proc_status(char state, unsigned euid = 0) {
+    const std::string uid = std::to_string(euid);
+    return std::string("Name:\tvendor\nState:\t") + state + " (x)\nUid:\t1000\t" + uid + "\t" + uid +
+           "\t" + uid + "\n";
+}
+
 struct Rig {
     std::map<std::string, yuzu::agent::SubprocessResult> answers; // joined argv -> answer
     std::set<std::string> present;                                // existing paths
@@ -31,17 +38,17 @@ struct Rig {
     std::map<std::string, std::int64_t> times;                    // path -> epoch seconds
     std::map<std::string, yuzu::agent::BoundedStatus> unanswered; // path -> a stat that did not answer
     std::vector<std::string> calls;                               // every joined argv, in order
-    std::map<std::string, std::string> stats;                     // pid -> /proc stat text
+    std::map<std::string, std::string> stats;                     // pid -> /proc status text
     std::set<std::string> stat_failures;                          // pids whose stat cannot be read
 
     Host host() {
         Host h;
         h.pgrep = kPgrep;
-        h.read_stat = [this](const std::string& pid) -> std::optional<std::string> {
+        h.read_status = [this](const std::string& pid) -> std::optional<std::string> {
             if (stat_failures.count(pid) > 0)
                 return std::nullopt;
             const auto it = stats.find(pid);
-            return it != stats.end() ? it->second : pid + " (vendor) S 1";
+            return it != stats.end() ? it->second : proc_status('S');
         };
         h.run = [this](const std::vector<std::string>& argv, const yuzu::agent::SubprocessOptions&) {
             std::string key;
@@ -220,17 +227,54 @@ TEST_CASE("linux products: a defunct process is not a running product", "[antivi
     Rig rig;
     rig.runs(std::string(kPgrep) + " -x falcon-sensor", Rig::exited("4242\n4243\n"));
     rig.present.insert("/opt/CrowdStrike");
-    rig.stats["4242"] = "4242 (falcon-sensor) Z 1";
+    rig.stats["4242"] = proc_status('Z');
     rig.stats["4243"] = ""; // exited since pgrep listed it
     CHECK(linux_products(rig.host()).rows ==
           std::vector<std::string>{"av_product|CrowdStrike Falcon|installed"});
 
-    rig.stats["4243"] = "4243 (falcon-sensor) S 1";
+    rig.stats["4243"] = proc_status('S');
     CHECK(linux_products(rig.host()).rows ==
           std::vector<std::string>{"av_product|CrowdStrike Falcon|active"});
 }
 
-TEST_CASE("linux products: a process stat that cannot be read is a failed read, not an exit",
+TEST_CASE("linux products: only a root or system account's process is a vendor's",
+          "[antivirus][legs]") {
+    Rig rig;
+    rig.runs(std::string(kPgrep) + " -x falcon-sensor", Rig::exited("4242\n"));
+    rig.present.insert("/opt/CrowdStrike");
+    const auto row = [&](unsigned euid) {
+        rig.stats["4242"] = proc_status('S', euid);
+        return linux_products(rig.host()).rows;
+    };
+    CHECK(row(999) == std::vector<std::string>{"av_product|CrowdStrike Falcon|active"});
+    CHECK(row(1000) == std::vector<std::string>{"av_product|CrowdStrike Falcon|installed"});
+
+    rig.present.clear();
+    CHECK(row(1000).empty());
+}
+
+TEST_CASE("linux products: a process status without its lines is a failed read",
+          "[antivirus][legs]") {
+    for (const char* text : {"Name:\tvendor\n", "Name:\tvendor\nState:\tS (x)\n",
+                             "Name:\tvendor\nState:\tS (x)\nUid:\t0\n"}) {
+        CAPTURE(text);
+        Rig rig;
+        rig.runs(std::string(kPgrep) + " -x falcon-sensor", Rig::exited("4242\n"));
+        rig.stats["4242"] = text;
+        check_failed_read(linux_products(rig.host()), "av_product", "products");
+    }
+}
+
+TEST_CASE("macos products: pgrep is asked for root's processes only", "[antivirus][legs]") {
+    Rig rig;
+    auto host = rig.host();
+    host.read_status = nullptr; // as the plugin builds it on macOS
+    (void)macos_products(host);
+    const auto want = std::string(kPgrep) + " -x -u 0 falcond";
+    CHECK(std::find(rig.calls.begin(), rig.calls.end(), want) != rig.calls.end());
+}
+
+TEST_CASE("linux products: a process status that cannot be read is a failed read, not an exit",
           "[antivirus][legs]") {
     Rig rig;
     rig.runs(std::string(kPgrep) + " -x falcon-sensor", Rig::exited("4242\n"));
@@ -275,7 +319,7 @@ TEST_CASE("linux products: a capped pgrep listing with no live pid is a failed r
     auto capped = Rig::exited("4242\n");
     capped.output_truncated = true;
     rig.runs(std::string(kPgrep) + " -x clamd", capped);
-    rig.stats["4242"] = "4242 (clamd) Z 1";
+    rig.stats["4242"] = proc_status('Z');
     check_failed_read(linux_products(rig.host()), "av_product", "products");
 }
 

@@ -10,8 +10,9 @@
  * mean, so the POSIX legs run in the unit suites over fixture runners and file times (RunFn, the
  * remote_access_audit_legs.hpp precedent). A leg never runs a vendor binary: a product is
  * `active` when its process runs and one of its install paths exists, `installed` when only the
- * files exist, and `unknown` when a process of that name runs with no install path there. The
- * process is not tied to the file: the name and the install are checked separately.
+ * files exist, and `unknown` when a process of that name runs with no install path there. A
+ * process counts only when it runs as root or a system account (Linux, uid below 1000) or as root
+ * (macOS). The process is not tied to the file: the name and the install are checked separately.
  *
  * A runner that did not finish (deadline, cancelled, signaled, spawn_error, line_limit) makes the
  * answer `constrained`; the worst one is forwarded, once, whatever order the tools failed in. So
@@ -34,7 +35,6 @@
 #include <yuzu/agent/subprocess_runner.hpp>
 
 #include <inventory_status_row.hpp>
-#include <proc_stat.hpp>
 #include <wmi_error_token.hpp>
 
 #include <algorithm>
@@ -108,9 +108,10 @@ struct Host {
     RunFn run;
     std::function<FileStat(const std::string& path)> probe_file;
     std::string pgrep; ///< pgrep's path
-    /// The /proc/<pid>/stat text of a process: empty when the process has exited, nullopt when the
-    /// file could not be read. Unset on macOS, where pgrep lists no defunct process.
-    std::function<std::optional<std::string>(const std::string& pid)> read_stat;
+    /// The /proc/<pid>/status text of a process: empty when the process has exited, nullopt when
+    /// the file could not be read. Unset on macOS, where pgrep lists no defunct process and is
+    /// asked for root's processes only.
+    std::function<std::optional<std::string>(const std::string& pid)> read_status;
 };
 
 inline constexpr std::chrono::seconds kToolDeadline{5};
@@ -178,14 +179,20 @@ public:
 
     /// True when a process named exactly `name` runs. pgrep exits 0 when one does and 1 when none
     /// does; any other outcome did not answer: the read failed and the product is not reported.
-    /// Linux pgrep lists defunct processes too, so one of the listed pids must also be alive.
+    /// Any account can start a process with a vendor's name, so only a system process counts: on
+    /// macOS pgrep filters to root (the one process probed there runs as root), on Linux each
+    /// listed pid's status is read. Linux pgrep also lists defunct processes.
     bool running(std::string_view name) {
-        const auto res = run({h_.pgrep, "-x", std::string(name)});
+        std::vector<std::string> argv{h_.pgrep, "-x"};
+        if (!h_.read_status)
+            argv.insert(argv.end(), {"-u", "0"});
+        argv.emplace_back(name);
+        const auto res = run(std::move(argv));
         const auto code = exit_code(res);
         if (!code || *code > 1)
             fail();
-        const bool alive = code == 0 && any_alive(res.output);
-        // A capped listing with no live pid in it may have left the live one out.
+        const bool alive = code == 0 && any_counted(res.output);
+        // A capped listing with no counted pid in it may have left that one out.
         if (code == 0 && !alive && res.output_truncated)
             fail();
         return alive;
@@ -240,10 +247,10 @@ public:
     }
 
 private:
-    /// True when a listed pid is neither defunct (Z) nor dead (X). A pid that has exited is not
-    /// alive; a stat that could not be read is a failed read.
-    [[nodiscard]] bool any_alive(std::string_view pids) {
-        if (!h_.read_stat)
+    /// True when a listed pid is a live system process. A pid that has exited is not; a status
+    /// that could not be read or understood is a failed read.
+    [[nodiscard]] bool any_counted(std::string_view pids) {
+        if (!h_.read_status)
             return true;
         while (!pids.empty()) {
             const auto nl = pids.find('\n');
@@ -251,13 +258,13 @@ private:
             pids.remove_prefix(nl == std::string_view::npos ? pids.size() : nl + 1);
             if (pid.empty() || pid.find_first_not_of("0123456789") != std::string::npos)
                 continue;
-            const auto stat = h_.read_stat(pid);
-            if (!stat) {
-                fail();
+            const auto status = h_.read_status(pid);
+            if (status && status->empty())
                 continue;
-            }
-            const auto state = yuzu::shared::parse_stat_state(*stat);
-            if (state && *state != 'Z' && *state != 'X')
+            const auto counted = status ? is_live_system_process(*status) : std::nullopt;
+            if (!counted)
+                fail();
+            else if (*counted)
                 return true;
         }
         return false;
@@ -317,7 +324,7 @@ inline void probe_vendors(Tools& tools, std::span<const Probe> table,
         const bool installed = std::ranges::any_of(p.paths, [&](std::string_view path) {
             return !path.empty() && tools.file(std::string(path)).presence == Presence::present;
         });
-        // Any process can take a vendor's process name, so a name with no install is not `active`.
+        // The process is not tied to the files, so a name with no install is not `active`.
         const bool running = !p.process.empty() && tools.running(p.process);
         if (running || installed)
             found.push_back({std::string(p.name),

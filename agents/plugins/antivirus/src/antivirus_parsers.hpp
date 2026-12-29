@@ -41,6 +41,29 @@
 
 namespace yuzu::antivirus {
 
+/// The first uid an ordinary account can have (login.defs SYS_UID_MAX + 1).
+inline constexpr unsigned kFirstOrdinaryUid = 1000;
+
+/// /proc/<pid>/status: true when the process is neither defunct (Z) nor dead (X) and its effective
+/// uid is root or a system account. nullopt when the State or Uid line is not there.
+[[nodiscard]] inline std::optional<bool> is_live_system_process(std::string_view status) {
+    constexpr std::string_view kState = "\nState:\t", kUid = "\nUid:\t";
+    const auto state = status.find(kState);
+    auto uid = status.find(kUid);
+    if (state == std::string_view::npos || state + kState.size() >= status.size() ||
+        uid == std::string_view::npos)
+        return std::nullopt;
+    uid = status.find('\t', uid + kUid.size()); // past the real uid, to the effective one
+    if (uid == std::string_view::npos)
+        return std::nullopt;
+    unsigned euid = 0;
+    const char* const end = status.data() + status.size();
+    if (std::from_chars(status.data() + uid + 1, end, euid).ec != std::errc{})
+        return std::nullopt;
+    const char letter = status[state + kState.size()];
+    return letter != 'Z' && letter != 'X' && euid < kFirstOrdinaryUid;
+}
+
 /// Parse PlistBuddy's `Print :CFBundleShortVersionString` output: on success
 /// it is exactly the version token (e.g. "5351", "1.93"). Anything containing
 /// whitespace (a second line included), quotes, or colons is not a version — returns an

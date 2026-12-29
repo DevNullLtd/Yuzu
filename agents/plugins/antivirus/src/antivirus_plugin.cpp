@@ -229,8 +229,8 @@ yuzu::antivirus::Host posix_host() {
     };
 #if defined(__linux__)
     // A kernel file, which ADR-3008 D7 lets a plugin read itself.
-    h.read_stat = [](const std::string& pid) -> std::optional<std::string> {
-        auto r = yuzu::shared::read_file_no_follow("/proc/" + pid + "/stat", 4096);
+    h.read_status = [](const std::string& pid) -> std::optional<std::string> {
+        auto r = yuzu::shared::read_file_no_follow("/proc/" + pid + "/status", 65536);
         if (r.ok())
             return std::move(r.data);
         if (r.err == ENOENT || r.err == ESRCH) // the process exited since pgrep listed it
