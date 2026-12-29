@@ -13,7 +13,7 @@ kind: InstructionDefinition
 metadata:
   id: security.encryption.state
   displayName: Disk Encryption Status
-  version: 1.1.0
+  version: 2.0.0
   description: >
     Query disk encryption status on the endpoint. One row per volume:
     the volume, its encryption state and its encryption method. On
