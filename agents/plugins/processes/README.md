@@ -124,7 +124,7 @@ Account-name lookups go through the OS resolver (`getpwuid_r`, `LookupAccountSid
 | `crossplatform.process.list_tree` | `path` | string | no | - | maxLength 4096 | Only processes whose image path contains this text, compared without regard to ASCII case, e.g. "/usr/sbin". A process whose image path cannot be read is left out and makes the answer partial. |
 | `crossplatform.process.list_tree` | `sha256` | string | no | - | pattern: ^[0-9A-Fa-f]{64}$ | Only processes whose image has this SHA-256, 64 hexadecimal digits in either case. A process whose image could not be hashed is left out and makes the answer partial. |
 | `crossplatform.process.open_files` | `pid` | int64 | no | - | minimum 0 · maximum 4294967295 | Only the descriptors of the process with this numeric identifier, e.g. 1936. Unset covers every process. |
-| `crossplatform.process.open_files` | `path` | string | no | - | maxLength 4096 | Only descriptors whose path contains this text, compared without regard to ASCII case, e.g. "/var/log". On Windows the path is under its drive letter when a volume maps it, and a value in device form does not match such a path. The text is matched against the path before and after the row rewrites it (CR, LF and NUL as a space, a trailing `\` as `/`). A descriptor whose path could not be read is left out and makes the answer partial. A mapped file that was deleted reads on Linux with " (deleted)" after its path. |
+| `crossplatform.process.open_files` | `path` | string | no | - | maxLength 4096 | Only descriptors whose path contains this text, compared without regard to ASCII case, e.g. "/var/log". On Windows the path is under its drive letter when a volume maps it, and a value in device form does not match such a path. The text is matched against the path before and after the row rewrites it (CR, LF and NUL as a space, a trailing `\` as `/`). On Windows a file on a share also matches its `\\server\share` spelling. A descriptor whose path could not be read is left out and makes the answer partial. A mapped file that was deleted reads on Linux with " (deleted)" after its path. |
 | `crossplatform.process.open_files` | `sha256` | string | no | - | pattern: ^[0-9A-Fa-f]{64}$ | Only regular files whose content has this SHA-256, 64 hexadecimal digits in either case. Anonymous memory and objects that are not regular files never match. A file whose content could not be hashed is left out and makes the answer partial. Mapped files are searched only with kind mapped. |
 | `crossplatform.process.open_files` | `kind` | string | no | - | enum: file, directory, pipe, socket, device, other, mapped | Only descriptors of this kind: file, directory, pipe, socket, device or other. mapped lists, in place of descriptors, the files a process has mapped as code; no mapped row appears without it. Any other value is refused. |
 | `crossplatform.process.query` | `name` | string | yes | - | minLength 1 · maxLength 256 | Case-insensitive substring to match against process names, 1-256 characters, e.g. "svchost" or "launchd". All processes whose name contains this string are returned; an empty string is rejected by the plugin as a missing parameter. On Linux and macOS the kernel cuts a long name (on Linux to 15 bytes), so the agent reads the whole name from the process's image path when it can and matches against that. A process whose name may have been cut and does not contain this text, and whose image path cannot be read or does not name it whole, cannot be judged: beside a match the answer is partial, and with no match it is the one row error\|filter_unevaluated\|name; beside a match on Linux, when the image path of another user's process was refused, the provenance reads processes:exe_unreadable,filter_unevaluated. A Linux kernel thread has no image: it cannot be judged only when its cut name ends with the start of this text, and text that lies wholly after its cut is not matched. |
@@ -249,8 +249,8 @@ Pipe-delimited rows via `write_output()`, one line per process (or, for `query`,
 | `processes` | int64 | - | Windows, Linux, macOS | `212` | summary row: processes the listing returned, before filters. Values: integer; empty on descriptor rows. |
 | `processes_unread` | int64 | - | Windows, Linux, macOS | `0` | summary row: processes the OS gave no descriptor list for. Values: integer; empty on descriptor rows. |
 | `descriptors` | int64 | - | Windows, Linux, macOS | `1840` | summary row: descriptors the listing returned, before filters. Values: integer; empty on descriptor rows. |
-| `descriptors_unread` | int64 | - | Windows, Linux, macOS | `0` | summary row: descriptors that vanished or whose read failed; those never reached because a cap or the time budget stopped the walk are named by the process_* and list_* causes and are not counted. Values: integer; empty on descriptor rows. |
-| `hash_unavailable` | int64 | - | Windows, Linux, macOS | `0` | summary row: file rows whose digest could not be obtained. Values: integer; empty on descriptor rows. |
+| `descriptors_unread` | int64 | - | Windows, Linux, macOS | `0` | summary row: descriptors that vanished or whose read failed; those never reached because a cap or the time budget stopped the walk are named by the process_* and list_* causes and are not counted. Under kind mapped, the mappings that could not be read or named. Values: integer; empty on descriptor rows. |
+| `hash_unavailable` | int64 | - | Windows, Linux, macOS | `0` | summary row: file and mapped rows whose digest could not be obtained. Values: integer; empty on descriptor rows. |
 | `filter_unevaluated` | int64 | - | Windows, Linux, macOS | `0` | summary row: rows a set filter could not be checked against; they have no row. Values: integer; empty on descriptor rows. |
 
 **`crossplatform.process.query` — `row_kind|pid|name`**
@@ -405,7 +405,7 @@ The plugin declares a typed status in five cases: on every OS, `list`, `list_has
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Microsoft Windows NT 10.0.26200.0 x64 · bare-metal · 2026-09-07 · SYSTEM; the detail block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-17, interactive user (elevated), filtered to a process of a well-known system account, so it holds no personal name or id; the open_files block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-24, interactive user (elevated), one process of a system service, so it holds no personal name or id · leg-hash f9f75e676050
+**Windows** — captured: windows Microsoft Windows NT 10.0.26200.0 x64 · bare-metal · 2026-09-07 · SYSTEM; the detail block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-17, interactive user (elevated), filtered to a process of a well-known system account, so it holds no personal name or id; the open_files block: Windows 10.0.26300 x86_64, bare-metal, 2026-12-29, interactive user (elevated), one process of a system service, so it holds no personal name or id · leg-hash da4cac95a1a7
 
 ```
 == action=list
@@ -477,13 +477,14 @@ process|9400|7204|winlogon.exe|S-1-5-18|NT AUTHORITY\SYSTEM|ok|unsupported|17969
 summary||||||||||||||||||||||||complete||226|1|1|0|0|0|0|0|0
 [result_status] UNDECLARED / UNKNOWN
 
-== action=open_files pid=9400
-descriptor|9400|88|directory|C:\Windows\System32|linked||none||||||||||||||
-descriptor|9400|552|device|\Device\CNG|unknown||none||||||||||||||
-descriptor|9400|568|device|\Device\KsecDD|unknown||none||||||||||||||
-descriptor|9400|872|device|\Device\KsecDD|unknown||none||||||||||||||
-descriptor|9400|952|file|C:\Windows\System32\en-US\user32.dll.mui|linked|d976de1dd1704b48f0ae28ba6c2ec3e0c47fa4aacdbd25f2320dae86c4eecd21|none||||||||||||||
-summary||||||||||||||complete||1|0|5|0|0|0
+== action=open_files pid=4036
+descriptor|4036|92|directory|C:\Windows\System32|linked||none||||||||||||||
+descriptor|4036|304|device|\Device\CNG|unknown||none||||||||||||||
+descriptor|4036|352|file|C:\Windows\System32\en-US\svchost.exe.mui|linked|52bec445d9e2d9ece5478a5a5586fd4adbde22e75179a6d1db49f0d03a5b6d45|none||||||||||||||
+descriptor|4036|592|file|C:\Windows\Registration\R000000000002.clb|linked|1d9a8b2bd5507443b53f0e5d1f9f6246a7d54417af5252098c51a20c1c9c33cb|none||||||||||||||
+descriptor|4036|612|file|C:\Windows\System32\es.dll|linked|4d856b8a94abd0ce998e14119c56d74fd9c0d6c10155157ba63651ecbd1366ce|none||||||||||||||
+descriptor|4036|672|file|C:\Windows\System32\stdole2.tlb|linked|815d6c50ad934a42800e52faef5207dd9352ab8c386793422682084c8f604c5d|none||||||||||||||
+summary||||||||||||||complete||1|0|6|0|0|0
 [result_status] UNDECLARED / UNKNOWN
 ```
 
@@ -557,7 +558,7 @@ summary||||||||||||||complete||1|0|4|0|0|0
 [result_status] UNDECLARED / UNKNOWN
 ```
 
-**Linux** — captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-09-06 · euid 0; the detail block: Ubuntu 26.04.1 LTS x86_64, vm, 2026-12-17, euid 0, with uids, account names, start times and start tokens replaced by placeholders; the open_files block: Ubuntu 26.04.1 LTS x86_64, vm, 2026-12-24, euid 0, with the lane's log and working paths replaced by placeholders · leg-hash f9f75e676050
+**Linux** — captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-09-06 · euid 0; the detail block: Ubuntu 26.04.1 LTS x86_64, vm, 2026-12-17, euid 0, with uids, account names, start times and start tokens replaced by placeholders; the open_files block: Ubuntu 26.04.1 LTS x86_64, vm, 2026-12-29, uid 990 with CAP_DAC_READ_SEARCH and CAP_SYS_PTRACE, private PID namespace, with the lane's log and working paths replaced by placeholders · leg-hash da4cac95a1a7
 
 ```
 == action=list
@@ -587,19 +588,21 @@ process|3|1|plugin-capture|<uid>|<account>|ok|<uid>|<start-ms>|0|sleeping|400000
 summary||||||||||||||||||||||||complete||3|3|3|0|0|0|0|0|0
 [result_status] UNDECLARED / UNKNOWN
 
-== action=open_files pid=8683
-descriptor|8683|0|pipe|pipe:[95617677]|linked||none||||||||||||||
-descriptor|8683|1|file|/mnt/c/lane/capture.log|linked|hash_unavailable:unverifiable_filesystem|none||||||||||||||
-descriptor|8683|2|file|/mnt/c/lane/capture.log|linked|hash_unavailable:unverifiable_filesystem|none||||||||||||||
-descriptor|8683|3|file|/var/tmp/capture/held.log|linked|ba8b22dd0d5397b17ffd605cde668d40929fced62697b44d90beaac07459c0f7|none||||||||||||||
-descriptor|8683|4|pipe|/var/tmp/capture/fifo|linked||none||||||||||||||
-descriptor|8683|5|socket|socket:[95617682]|linked||joined|tcp|127.0.0.1|33583|0.0.0.0|0|LISTEN||||||||
-descriptor|8683|6|socket|socket:[95617683]|linked||not_in_tables||||||||||||||
-descriptor|8683|7|file|net:[4026531833]|linked|hash_unavailable:unverifiable_filesystem|none||||||||||||||
-descriptor|8683|8|file|mnt:[4026532213]|linked|hash_unavailable:unverifiable_filesystem|none||||||||||||||
-descriptor|8683|9|file|/root/lane.lock|linked|e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855|none||||||||||||||
-summary||||||||||||||partial|hash_unavailable|1|0|10|0|4|0
-[result_status] CONSTRAINED / PARTIAL / processes:open_files:hash_unavailable
+== action=open_files pid=2
+descriptor|2|0|device|/dev/null|linked||none||||||||||||||
+descriptor|2|1|device|/dev/null|linked||none||||||||||||||
+descriptor|2|2|device|/dev/null|linked||none||||||||||||||
+descriptor|2|3|file|/var/tmp/capture/held.log|linked|ba8b22dd0d5397b17ffd605cde668d40929fced62697b44d90beaac07459c0f7|none||||||||||||||
+descriptor|2|4|file|/var/tmp/capture/big.so|linked|hash_unavailable:too_large|none||||||||||||||
+descriptor|2|5|file|/var/tmp/capture/with space.so|linked|913a39cd38f353497086bcf317b12f91f93c23b51869cea763b8340b4f84cfd3|none||||||||||||||
+descriptor|2|6|file|/var/tmp/capture/gone.so (deleted)|unlinked|913a39cd38f353497086bcf317b12f91f93c23b51869cea763b8340b4f84cfd3|none||||||||||||||
+descriptor|2|7|file|net:[4026531833]|linked|hash_unavailable:unverifiable_filesystem|none||||||||||||||
+descriptor|2|8|file|mnt:[4026532213]|linked|hash_unavailable:unverifiable_filesystem|none||||||||||||||
+descriptor|2|9|file|/root/lane.lock|linked|e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855|none||||||||||||||
+descriptor|2|10|pipe|/var/tmp/capture/fifo|linked||none||||||||||||||
+descriptor|2|11|socket|socket:[117510753]|linked||joined|tcp|127.0.0.1|45433|0.0.0.0|0|LISTEN||||||||
+… 12 of 15 rows shown
+[result_status] CONSTRAINED / PARTIAL / processes:open_files:hash_unavailable,hash_budget
 ```
 <!-- END GENERATED -->
 
