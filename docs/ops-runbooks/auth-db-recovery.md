@@ -319,8 +319,9 @@ The RBAC setting, roles and grants can come back older too (a whole-database res
 failover). Do step 1 of
 "RBAC after a restore or promotion" in
 [Server administration](../user-manual/server-admin.md#backing-up-postgresql-state) before the
-restarts below: a restarted server takes the stored RBAC setting, and a stored setting that is off
-leaves enforcement off.
+restarts below, and its steps 3 and 4 after them: a restarted server takes the stored RBAC setting,
+and a stored setting that is off leaves enforcement off. If that step has you start or restart a
+server, check the two binding triggers first, as for the restarts below.
 
 After any restore of the auth schema, or such a failover:
 
