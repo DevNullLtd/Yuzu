@@ -320,23 +320,26 @@ void OutboundRequestRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         return true;
     };
 
-    // The answer of a store that is unavailable: 503 with the store wait.
-    const auto answer_unavailable = [count](httplib::Response& res) {
-        count(ob::kRefusedUnavailable);
+    // The answer of a store that is unavailable: 503 with the store wait. It counts under the
+    // submit-refused metric unless `counted` is false: a read whose scope could not be decided
+    // is not a refused submit, so it is answered and not counted.
+    const auto answer_unavailable = [count](httplib::Response& res, bool counted = true) {
+        if (counted)
+            count(ob::kRefusedUnavailable);
         rest_error(res, 503, ob::request_error_message(ob::RequestError::Unavailable),
                    ob::request_error_name(ob::RequestError::Unavailable), {},
                    ob::kStoreUnavailableRetrySeconds);
     };
 
     // The service and its stores are open (and, for a read, the scope closure is wired). 503 with
-    // the store wait when not.
+    // the store wait when not. Only a submit is counted: the metric counts refused submits.
     const auto ready = [this, answer_unavailable](httplib::Response& res, bool reading) {
         const bool wired =
             reading ? static_cast<bool>(deps_.get_fn && deps_.list_fn && deps_.read_scope_fn)
                     : static_cast<bool>(deps_.submit_fn);
         if (wired && deps_.ready_fn && deps_.ready_fn())
             return true;
-        answer_unavailable(res);
+        answer_unavailable(res, /*counted=*/!reading);
         return false;
     };
 
@@ -358,7 +361,7 @@ void OutboundRequestRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             return std::nullopt;
         auto scope = deps_.read_scope_fn(req, session->username);
         if (!scope) {
-            answer_unavailable(res);
+            answer_unavailable(res, /*counted=*/false);
             return std::nullopt;
         }
         return std::move(*scope);

@@ -597,8 +597,9 @@ TEST_CASE("submit: a service that is not open answers 503 with the 5 second hint
     CHECK(res->get_header_value("Retry-After") == "5");
     CHECK(body_of(*res)["error"]["retry_after_ms"] == 5000);
     CHECK(h.submitted.empty());
+    // A read that is not served is not a refused submit: only the submit above counts.
     CHECK(h.call("GET", kBase)->status == 503);
-    CHECK(has(h.counters(), "yuzu_server_outbound_submit_refused_total{reason=\"unavailable\"} 2"));
+    CHECK(has(h.counters(), "yuzu_server_outbound_submit_refused_total{reason=\"unavailable\"} 1"));
 }
 
 // --- the strict parser ------------------------------------------------------------------------
@@ -1678,6 +1679,21 @@ TEST_CASE("read scope: a scope that cannot be decided answers the store-unavaila
         CHECK(h.get_calls == 0);
         CHECK(h.head_calls == 0);
     }
+}
+
+TEST_CASE("read scope: a read whose scope is undecided does not count as a refused submit",
+          "[outbound_request_routes][scope][metrics]") {
+    Harness h;
+    h.scope_answer = std::unexpected(RequestError::Unavailable);
+    h.start();
+    CHECK(h.call("GET", kBase)->status == 503);
+    CHECK(h.call("GET", path_of(kAliceId))->status == 503);
+    const auto text = h.counters();
+    CHECK(has(text, "yuzu_server_outbound_submit_refused_total{reason=\"unavailable\"} 0"));
+    // A submit that is not served still counts.
+    h.ready = false;
+    CHECK(h.post(valid_body().dump())->status == 503);
+    CHECK(has(h.counters(), "yuzu_server_outbound_submit_refused_total{reason=\"unavailable\"} 1"));
 }
 
 TEST_CASE("read scope: a route with no scope closure answers the store-unavailable 503 and reads "

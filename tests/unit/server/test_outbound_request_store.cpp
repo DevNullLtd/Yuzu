@@ -32,7 +32,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
-#include <cstdio>
+#include <format>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -2238,9 +2238,8 @@ std::string enqueue_at(Fixture& f, const std::string& submitter, const std::stri
                        int second) {
     const auto out = f.store->enqueue(make(key, submitter));
     REQUIRE(out.has_value());
-    char stamp[48];
-    std::snprintf(stamp, sizeof stamp, "2026-12-01 10:00:%02d+00", second);
-    f.sql("UPDATE outbound_request_store.request SET created_at = '" + std::string{stamp} +
+    const std::string stamp = std::format("2026-12-01 10:00:{:02d}+00", second);
+    f.sql("UPDATE outbound_request_store.request SET created_at = '" + stamp +
           "', expires_at = '2027-01-01 00:00:00+00' WHERE id = '" + out->id + "'");
     return out->id;
 }
@@ -2337,6 +2336,31 @@ TEST_CASE("request store[pg]: an own scope pages only that submitter's rows, in 
     REQUIRE(walked.size() == 16);
     for (std::size_t i = 0; i < walked.size(); ++i)
         CHECK(walked[i] == everything->rows[i].id);
+}
+
+TEST_CASE("request store[pg]: rows of two submitters with the same creation time page without a "
+          "gap or a repeat",
+          "[pg][outbound_request][outbound_scope]") {
+    Fixture f;
+    // Each second holds one request of each submitter, so the order inside a second is the id's.
+    for (int i = 0; i < 5; ++i) {
+        enqueue_at(f, "alice", "t-a-" + std::to_string(i), 1 + i);
+        enqueue_at(f, "bob", "t-b-" + std::to_string(i), 1 + i);
+    }
+    const auto everything = f.store->list(RequestReadScope::all(), {}, std::nullopt, 100);
+    REQUIRE(everything.has_value());
+    REQUIRE(everything->rows.size() == 10);
+    std::vector<std::string> alice_ids;
+    std::vector<std::string> bob_ids;
+    for (const auto& r : everything->rows)
+        (r.submitter == "alice" ? alice_ids : bob_ids).push_back(r.id);
+    REQUIRE(alice_ids.size() == 5);
+    REQUIRE(bob_ids.size() == 5);
+    for (const std::size_t size : {std::size_t{1}, std::size_t{2}, std::size_t{3}}) {
+        INFO("page size " << size);
+        CHECK(walk_pages(f, RequestReadScope::own("alice"), {}, size, 5) == alice_ids);
+        CHECK(walk_pages(f, RequestReadScope::own("bob"), {}, size, 5) == bob_ids);
+    }
 }
 
 TEST_CASE("request store[pg]: list filters on state and connection inside one submitter's rows",

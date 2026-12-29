@@ -279,6 +279,16 @@ struct Session {
     /// Never infer principal kind from the shape of `username`.
     std::string principal_kind{"human"};
 
+    /// True when `role` is the user floor because the account's role could not be read (the auth
+    /// store failed), not because the account holds that role. Set only by
+    /// `AuthRoutes::synthesize_token_session`, only for a human token session whose
+    /// `AuthManager::get_user_role` answered `DbError`; never set for a missing or invalid
+    /// account, and never persisted (token sessions are synthesized per request). The floor stays
+    /// in force. Its one reader is the legacy branch of `AuthRoutes::require_permission_impl`,
+    /// which answers a retryable 503 instead of a 403 when this is set and the admin role it
+    /// would have refused for was the thing that could not be read.
+    bool role_unread{false};
+
     /// True iff this session authenticates as an ADR-0031 engine principal.
     /// The canonical engine-session discriminator (#2343): every decision, gate
     /// and audit-class site on a `Session` uses this, so a session classified as

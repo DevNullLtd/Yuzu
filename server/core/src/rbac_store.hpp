@@ -771,10 +771,11 @@ public:
     /// before the breaker, exactly as for `check_permission`. A real role-query failure is counted
     /// under `yuzu_server_rbac_read_degrade_total{reason="query_error"}` and booked as a breaker
     /// FAILURE; a healthy empty role set is neither. Only a caller that can act on "unavailable"
-    /// differently from "denied" (the Forensics-tier resolver and the software collection settings
-    /// per-group routes, both through `AuthRoutes::probe_permission_unavailable_aware`) should use
-    /// this; every other caller uses
-    /// the Boolean wrapper. The list-read gates (`authorize_list_read`, via
+    /// differently from "denied" (the Forensics-tier resolver, the software collection settings
+    /// per-group routes and the outbound request read scope, through
+    /// `AuthRoutes::probe_permission_unavailable_aware`, and the approval read tier, through
+    /// `AuthRoutes::probe_permission_for_read_tier`) should use this; every other caller uses the
+    /// Boolean wrapper. The list-read gates (`authorize_list_read`, via
     /// `ListReadAuthorization::read_failed`) and `engine_grant_checked` also use it.
     [[nodiscard]] std::expected<bool, std::string>
     check_permission_checked(const std::string& username, const std::string& securable_type,
@@ -1179,6 +1180,20 @@ private:
 /// hiccup, exactly the failure mode this enum exists to let a caller avoid.
 /// Neither read ever returns `kAdmin` by itself — an actual grant/role match
 /// is still required on every path.
+///
+/// SECOND sanctioned non-export use, satisfying the same test:
+/// `AuthRoutes::require_permission_impl`, ordinary RBAC branch, under its opt-in
+/// `RbacDegradeMapping::UnavailableAs503` (`probe_permission_unavailable_aware`). It reads the
+/// label ONCE and chooses the branch from it (`!= kDisabled`, the routing decision
+/// `rbac_enforcement_in_effect()` makes, so no input that admits changes). It then reads
+/// `rbac_enabled_view_degraded()` ONCE, before the permission check. A definitive "no grant" is
+/// answered as the retryable 503 `respond_rbac_unavailable` writes when the label was `kDegraded`
+/// or that view read was degraded (the second covers a `kEnabled` label taken from a cached flag
+/// that could not be refreshed). Both outcomes are refusals, so the choice is between two
+/// non-admitting answers; a grant that is found still admits and a failed check keeps its own
+/// 503. Neither value is read again after the check: a view that recovers during it would turn
+/// that refusal into a definitive one. Under the default `DenyAs403` mapping the label only
+/// routes the branch and every status, body and audit text is the one `require_permission` gives.
 enum class RbacEnforcementLabel {
     kEnabled,  ///< store open, `is_rbac_enabled() == true`.
     kDisabled, ///< store open, `is_rbac_enabled() == false`, view FRESH — the

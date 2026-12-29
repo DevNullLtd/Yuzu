@@ -38,6 +38,11 @@ tests/unit/server/mutants/outbound_read_scope_mutants.py.
      the MCP tool, which checks the tier and the permission) and never `"OutboundRequest"`.
   7. The securable exists on all three catalogues: the topology floor entry, the seed array of
      rbac_store.cpp and the `kRbacSecurables` mirror of mcp_server.cpp.
+  8. A public method of the request store that returns a `RequestRecord` or a `ListPage` takes a
+     `RequestReadScope`. The two that do not are frozen: `claim_next` (the sender's own claim) and
+     `list_by_state` (the held-request list of the administrator panel), and `list_by_state` is
+     called from one place, the panel closure in server.cpp. A new unscoped read, or a new caller
+     of `list_by_state`, is added here on purpose.
 
 Each check has a planted-bad case in the self-test, which mutates synthetic in-memory copies of the
 real files only; the real-tree test runs the live checks over the tree this file sits in.
@@ -67,6 +72,8 @@ MCPSRV_CPP = SRC + "mcp_server.cpp"
 RESOLUTION_CPP = SRC + "outbound_resolution_service.cpp"
 
 ALL_SITES = {VIS_CPP: 1, RESOLUTION_CPP: 3}
+UNSCOPED_RETURNERS = ("claim_next", "list_by_state")
+LIST_BY_STATE_CALLERS = {SERVER_CPP: 1}
 SECURABLE = "OutboundRequestAll"
 OWN_SECURABLE = "OutboundRequest"
 RESOLVER = "resolve_request_read_scope"
@@ -390,9 +397,50 @@ def check7(files):
     return probs
 
 
+# --- check 8 -----------------------------------------------------------------------------------
+def check8(files):
+    probs = []
+    toks = tokenize(files[STORE_HPP])
+    for i, t in enumerate(toks):
+        if not (t.kind == "id" and i + 1 < len(toks) and toks[i + 1].text == "("):
+            continue
+        start = i
+        while start > 0 and toks[start - 1].text not in (";", "{", "}", ":"):
+            start -= 1
+        if any(x.text == "(" for x in toks[start:i]):
+            continue  # not the name of a declaration: a call or a nested expression
+        returns = [base(x.text) for x in toks[start:i]
+                   if x.kind == "id" and base(x.text) in ("RequestRecord", "ListPage")]
+        if not returns:
+            continue
+        close = match_close(toks, i + 1)
+        takes_scope = any(x.kind == "id" and base(x.text) == "RequestReadScope"
+                          for x in toks[i + 2:close])
+        if not takes_scope and base(t.text) not in UNSCOPED_RETURNERS:
+            probs.append(f"{STORE_HPP}: {base(t.text)} returns a {returns[0]} and takes no "
+                         "RequestReadScope")
+    seen = {}
+    for rel, text in files.items():
+        if not (rel.startswith(SRC) and rel.endswith((".hpp", ".cpp"))):
+            continue
+        if rel in (STORE_HPP, STORE_CPP) or "list_by_state" not in text:
+            continue
+        ftoks = tokenize(text)
+        n = sum(1 for i, x in enumerate(ftoks)
+                if x.kind == "id" and base(x.text) == "list_by_state"
+                and i + 1 < len(ftoks) and ftoks[i + 1].text == "(")
+        if n:
+            seen[rel] = n
+    for rel in sorted(set(seen) | set(LIST_BY_STATE_CALLERS)):
+        if seen.get(rel, 0) != LIST_BY_STATE_CALLERS.get(rel, 0):
+            probs.append(f"{rel}: list_by_state( is called {seen.get(rel, 0)} time(s), the frozen "
+                         f"count is {LIST_BY_STATE_CALLERS.get(rel, 0)}")
+    return probs
+
+
 def problems(files):
     out = []
-    for check in (check1, check2, check3, check4, check5, check6, check7):
+    for check in (check1, check2, check3, check4, check5, check6, check7, check8):
         out += check(files)
     return out
 
@@ -580,6 +628,36 @@ class SelfTest(unittest.TestCase):
         self.flagged(got, "is not named exactly once as a securable")
         got = self.mutate(MCPSRV_CPP, lambda t: replace_once(t, '"OutboundRequestAll"', '"OutboundRequestAl"'))
         self.flagged(got, "is not named exactly once as a securable")
+
+    # check 8
+    def test_a_new_unscoped_store_read_is_flagged(self):
+        got = self.mutate(STORE_HPP, lambda t: replace_once(
+            t, "    [[nodiscard]] Result<QueueCounts> count_queue() const;",
+            "    [[nodiscard]] Result<RequestRecord> get_any(std::string_view id) const;\n"
+            "    [[nodiscard]] Result<QueueCounts> count_queue() const;"))
+        self.flagged(got, "get_any returns a RequestRecord and takes no RequestReadScope")
+        got = self.mutate(STORE_HPP, lambda t: replace_once(
+            t, "    [[nodiscard]] Result<QueueCounts> count_queue() const;",
+            "    [[nodiscard]] Result<ListPage> list_all(std::size_t limit) const;\n"
+            "    [[nodiscard]] Result<QueueCounts> count_queue() const;"))
+        self.flagged(got, "list_all returns a ListPage and takes no RequestReadScope")
+
+    def test_a_scoped_store_read_is_not_flagged(self):
+        got = self.mutate(STORE_HPP, lambda t: replace_once(
+            t, "    [[nodiscard]] Result<QueueCounts> count_queue() const;",
+            "    [[nodiscard]] Result<RequestRecord> get_other(std::string_view id,\n"
+            "                                                  const RequestReadScope& scope) const;\n"
+            "    [[nodiscard]] Result<QueueCounts> count_queue() const;"))
+        self.assertEqual(got, [])
+
+    def test_a_new_list_by_state_caller_is_flagged(self):
+        got = self.mutate(ROUTES_CPP, lambda t: t + "\nvoid f() { store.list_by_state(s, 1); }\n")
+        self.flagged(got, f"{ROUTES_CPP}: list_by_state( is called 1 time(s), the frozen count is 0")
+
+    def test_a_removed_list_by_state_caller_is_flagged(self):
+        got = self.mutate(SERVER_CPP, lambda t: replace_once(
+            t, "outbound_request_store_->list_by_state(", "outbound_request_store_->list_held("))
+        self.flagged(got, f"{SERVER_CPP}: list_by_state( is called 0 time(s), the frozen count is 1")
 
 
 if __name__ == "__main__":

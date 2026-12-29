@@ -18,9 +18,14 @@
 #include "management_group_store.hpp"
 #include "oidc_provider.hpp"
 #include "outbound_request_read_scope.hpp"
+#include "pg/pg_exec.hpp"
+#include "pg/pg_raii.hpp"
 #include "rbac_store.hpp"
 #include "test_api_token_pg_helper.hpp"
+#include "test_auth_db_pg_helper.hpp"
+#include "test_auth_db_rbac_pg_template.hpp"
 #include "test_mgmt_group_pg_helper.hpp"
+#include "test_principal_lock_gate.hpp" // SqlFault: a REAL table moved aside in the database
 #include "test_rbac_store_pg_helper.hpp"
 
 #include "../test_helpers.hpp"
@@ -29,6 +34,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include <httplib.h>
+#include <libpq-fe.h>
 #include <yuzu/metrics.hpp>
 #include <yuzu/server/auth.hpp>
 #include <yuzu/server/server.hpp>
@@ -485,4 +491,293 @@ TEST_CASE("request read scope: an authorization store that cannot answer is Unav
     REQUIRE(raw.has_value());
     auto engine_req = rig.bearer_request(*raw);
     CHECK(is_unavailable(resolve_request_read_scope(&bad_ar, engine_req, "engine:outboundvis2")));
+}
+
+// ---- an unconfirmed enforcement view, an unread account role ------------------------------------
+//
+// These cases make the answer of the gate that `resolve_request_read_scope` asks differ from the
+// healthy one while every other store keeps working. Each REQUIRE on the label pins the state the
+// case claims to be in, so a case cannot pass in a state it was not meant to test.
+
+namespace {
+
+// Deletes the stored enforcement flag, so a refresh can never confirm it, and ages the store's
+// refresh state past the stale-serve bound. The grants and roles still read.
+void make_enforcement_view_unconfirmed(RbacStore& rbac, const std::string& dsn) {
+    {
+        yuzu::server::pg::PgConn c{PQconnectdb(dsn.c_str())};
+        REQUIRE(PQstatus(c.get()) == CONNECTION_OK);
+        yuzu::server::pg::PgResult dr{
+            PQexec(c.get(), "DELETE FROM rbac_store.rbac_meta WHERE key = 'rbac_enabled'")};
+        REQUIRE(dr.ok());
+    }
+    rbac.age_refresh_state_for_test(std::chrono::milliseconds(5200));
+}
+
+// The details of every `auth.permission_required` row that names OutboundRequestAll:Read.
+std::vector<std::string> permission_row_details(AuditStore& audit) {
+    AuditQuery q;
+    q.action = "auth.permission_required";
+    q.limit = 1000;
+    const auto rows = audit.query(q);
+    REQUIRE(rows.has_value());
+    std::vector<std::string> out;
+    for (const auto& row : *rows) {
+        if (row.detail.find("OutboundRequestAll:Read") != std::string::npos)
+            out.push_back(row.detail);
+    }
+    return out;
+}
+
+constexpr const char* kUnconfirmedRow =
+    "RBAC enforcement unconfirmed denied: RBAC unavailable resolving OutboundRequestAll:Read";
+constexpr const char* kRoleUnreadRow =
+    "account role unread denied: RBAC unavailable resolving OutboundRequestAll:Read";
+constexpr const char* kPlainRbacRow = "RBAC denied OutboundRequestAll:Read";
+constexpr const char* kPlainFloorRow =
+    "topology floor: non-admin role denied OutboundRequestAll:Read";
+
+constexpr const char* kRoleReads = "yuzu_auth_get_user_role_store_error_total";
+
+// A real AuthDB, RbacStore and AuditStore on one database, wired into the AuthManager the way the
+// server wires them, so `get_user_role` reads the stored account. Tokens come from a store of
+// their own.
+struct AuthDbRig {
+    yuzu::test::AuthDbPg db{0, false, &yuzu::test::auth_db_rbac_pg_template};
+    RbacStore rbac{db.pool()};
+    AuditStore audit{db.pool()};
+    yuzu::test::ManagementGroupStorePg mgmt_bundle;
+    ManagementGroupStore& mgmt = *mgmt_bundle;
+    yuzu::test::ApiTokenStorePg api_tokens;
+    Config cfg{};
+    yuzu::MetricsRegistry metrics;
+    auth::AuthManager auth_mgr{};
+    std::shared_mutex oidc_mu;
+    std::unique_ptr<oidc::OidcProvider> oidc_provider; // empty
+    std::unique_ptr<AuthRoutes> ar;
+
+    AuthDbRig() {
+        REQUIRE(rbac.is_open());
+        REQUIRE(audit.is_open());
+        rbac.use_no_session_store_for_test();
+        auth_mgr.set_auth_db(db.get());
+        auth_mgr.set_metrics_registry(&metrics);
+        ar = std::make_unique<AuthRoutes>(cfg, auth_mgr, &rbac, api_tokens.get(), &audit, &mgmt,
+                                          /*tag_store=*/nullptr, /*analytics_store=*/nullptr,
+                                          oidc_mu, oidc_provider);
+    }
+    ~AuthDbRig() {
+        ar.reset();
+        auth_mgr.set_metrics_registry(nullptr);
+        auth_mgr.set_auth_db(nullptr);
+    }
+    AuthDbRig(const AuthDbRig&) = delete;
+    AuthDbRig& operator=(const AuthDbRig&) = delete;
+
+    void seed_account(const std::string& name, auth::Role role) {
+        REQUIRE(db->upsert_user(name, "hash", "salt", role).has_value());
+    }
+
+    // A bearer request of a plain token, or of an MCP-tier (readonly) token, of `owner`.
+    httplib::Request token_request(const std::string& owner, bool mcp_tier) {
+        auto raw =
+            mcp_tier ? api_tokens->create_token("mcp", owner, now_seconds() + 3600, "", "readonly")
+                     : api_tokens->create_token("plain", owner, now_seconds() + 3600);
+        REQUIRE(raw.has_value());
+        httplib::Request req;
+        req.headers.emplace("Authorization", "Bearer " + *raw);
+        return req;
+    }
+
+    Scope resolve(const httplib::Request& req, const std::string& username) {
+        return resolve_request_read_scope(ar.get(), req, username);
+    }
+
+    double role_read_errors() { return metrics.counter(kRoleReads).value(); }
+};
+
+} // namespace
+
+TEST_CASE("request read scope: an enforcement view this server cannot confirm is Unavailable, "
+          "whatever the caller would read once it is confirmed",
+          "[pg][outbound_request_visibility][unconfirmed_view]") {
+    VisibilityRig rig;
+
+    SECTION("RBAC off: a legacy administrator with no grant row reads all while the view is "
+            "fresh, and is Unavailable once it is not") {
+        REQUIRE_FALSE(rig.rbac.is_rbac_enabled());
+        auto cookie = rig.cookie_request("admin_v1", auth::Role::admin);
+        REQUIRE(rig.auth_mgr.upsert_user("admin_v1_tok", "password1234", auth::Role::admin));
+        auto raw = rig.api_tokens->create_token("plain", "admin_v1_tok", now_seconds() + 3600);
+        REQUIRE(raw.has_value());
+        auto token = rig.bearer_request(*raw);
+        CHECK_FALSE(rig.rbac.check_permission("admin_v1", "OutboundRequestAll", "Read"));
+        CHECK_FALSE(rig.rbac.check_permission("admin_v1_tok", "OutboundRequestAll", "Read"));
+
+        REQUIRE(rbac_enforcement_label(&rig.rbac) == RbacEnforcementLabel::kDisabled);
+        CHECK(is_all(rig.resolve(cookie, "admin_v1")));
+        CHECK(is_all(rig.resolve(token, "admin_v1_tok")));
+        CHECK(permission_row_details(*rig.audit).empty());
+
+        make_enforcement_view_unconfirmed(rig.rbac, rig.rbac_bundle.dsn());
+        REQUIRE(rbac_enforcement_label(&rig.rbac) == RbacEnforcementLabel::kDegraded);
+        // The token's refusal is one row that says the enforcement state was not confirmed.
+        CHECK(is_unavailable(rig.resolve(token, "admin_v1_tok")));
+        CHECK(permission_row_details(*rig.audit) == std::vector<std::string>{kUnconfirmedRow});
+        CHECK(is_unavailable(rig.resolve(cookie, "admin_v1")));
+    }
+
+    SECTION("RBAC off: an account that reads own while the view is fresh is Unavailable, not own, "
+            "once it is not") {
+        auto plain = rig.cookie_request("plain_v1", auth::Role::user);
+        REQUIRE(is_own(rig.resolve(plain, "plain_v1"), "plain_v1"));
+        make_enforcement_view_unconfirmed(rig.rbac, rig.rbac_bundle.dsn());
+        REQUIRE(rbac_enforcement_label(&rig.rbac) == RbacEnforcementLabel::kDegraded);
+        CHECK(is_unavailable(rig.resolve(plain, "plain_v1")));
+    }
+
+    SECTION("control: RBAC on and the view fresh, an account without the grant reads own") {
+        rig.rbac.set_rbac_enabled(true);
+        auto plain = rig.cookie_request("plain_v1c", auth::Role::user);
+        REQUIRE(rbac_enforcement_label(&rig.rbac) == RbacEnforcementLabel::kEnabled);
+        REQUIRE_FALSE(rig.rbac.rbac_enabled_view_degraded());
+        CHECK(is_own(rig.resolve(plain, "plain_v1c"), "plain_v1c"));
+    }
+
+    SECTION("control: a stored OutboundRequestAll:Read grant still reads all on the unconfirmed "
+            "view") {
+        auto wide = rig.cookie_request("wide_v1", auth::Role::user);
+        REQUIRE(rig.rbac.assign_role({"user", "wide_v1", "OutboundAllReader"}).has_value());
+        make_enforcement_view_unconfirmed(rig.rbac, rig.rbac_bundle.dsn());
+        REQUIRE(rbac_enforcement_label(&rig.rbac) == RbacEnforcementLabel::kDegraded);
+        CHECK(is_all(rig.resolve(wide, "wide_v1")));
+    }
+}
+
+TEST_CASE("request read scope: RBAC on in the cached flag with a view that cannot be refreshed is "
+          "Unavailable for an account without the grant",
+          "[pg][outbound_request_visibility][unconfirmed_view]") {
+    VisibilityRig rig;
+    rig.rbac.set_rbac_enabled(true);
+    auto plain = rig.cookie_request("plain_v2", auth::Role::user);
+    auto wide = rig.cookie_request("wide_v2", auth::Role::user);
+    REQUIRE(rig.rbac.assign_role({"user", "wide_v2", "OutboundAllReader"}).has_value());
+    REQUIRE(is_own(rig.resolve(plain, "plain_v2"), "plain_v2")); // sanity: healthy first
+
+    make_enforcement_view_unconfirmed(rig.rbac, rig.rbac_bundle.dsn());
+    // The label reads the cached flag, so it still says enabled; only the view says otherwise.
+    REQUIRE(rbac_enforcement_label(&rig.rbac) == RbacEnforcementLabel::kEnabled);
+    REQUIRE(rig.rbac.rbac_enabled_view_degraded());
+    CHECK(is_unavailable(rig.resolve(plain, "plain_v2")));
+    // A grant that is found still admits.
+    CHECK(is_all(rig.resolve(wide, "wide_v2")));
+}
+
+TEST_CASE("request read scope: an account role that cannot be read is Unavailable, never own",
+          "[pg][outbound_request_visibility][unread_role]") {
+    AuthDbRig rig;
+    rig.seed_account("v3admin", auth::Role::admin);
+    rig.seed_account("v3plain", auth::Role::user);
+    REQUIRE_FALSE(rig.rbac.is_rbac_enabled());
+    REQUIRE(rbac_enforcement_label(&rig.rbac) == RbacEnforcementLabel::kDisabled);
+
+    for (const bool mcp_tier : {false, true}) {
+        SECTION(mcp_tier ? "an MCP-tier token" : "a plain API token") {
+            auto admin = rig.token_request("v3admin", mcp_tier);
+            auto plain = rig.token_request("v3plain", mcp_tier);
+            auto ghost = rig.token_request("v3ghost", mcp_tier); // an account with no row
+            CHECK(rig.role_read_errors() == 0);
+            CHECK(is_all(rig.resolve(admin, "v3admin")));
+            CHECK(is_own(rig.resolve(plain, "v3plain"), "v3plain"));
+            // An account the store does not hold is a miss: it reads own, and is not a fault.
+            CHECK(is_own(rig.resolve(ghost, "v3ghost"), "v3ghost"));
+            CHECK(rig.role_read_errors() == 0);
+            CHECK(permission_row_details(rig.audit).size() == 2);
+
+            const auto before = permission_row_details(rig.audit).size();
+            yuzu::test::SqlFault accounts(rig.db.pool(),
+                                          "ALTER TABLE auth.users RENAME TO users_gone",
+                                          "ALTER TABLE auth.users_gone RENAME TO users");
+            accounts.arm();
+            // The role of the token owner cannot be read: neither all nor own is decided. Each
+            // read counts at least one role-read error (the audit row reads the role again), which
+            // a 401 would not.
+            double errors = rig.role_read_errors();
+            CHECK(is_unavailable(rig.resolve(admin, "v3admin")));
+            CHECK(rig.role_read_errors() > errors);
+            errors = rig.role_read_errors();
+            CHECK(is_unavailable(rig.resolve(plain, "v3plain")));
+            CHECK(rig.role_read_errors() > errors);
+            errors = rig.role_read_errors();
+            CHECK(is_unavailable(rig.resolve(ghost, "v3ghost")));
+            CHECK(rig.role_read_errors() > errors);
+            const auto rows = permission_row_details(rig.audit);
+            REQUIRE(rows.size() == before + 3);
+            // Newest first: the three rows of the faulted reads lead the list.
+            for (std::size_t i = 0; i < 3; ++i)
+                CHECK(rows[i] == kRoleUnreadRow);
+
+            // Repaired, the same requests read as they did, with no restart.
+            accounts.repair();
+            CHECK(is_all(rig.resolve(admin, "v3admin")));
+            CHECK(is_own(rig.resolve(plain, "v3plain"), "v3plain"));
+            CHECK(is_own(rig.resolve(ghost, "v3ghost"), "v3ghost"));
+        }
+    }
+}
+
+TEST_CASE("request read scope: an account role that cannot be read is Unavailable when the "
+          "enforcement view is also unconfirmed",
+          "[pg][outbound_request_visibility][unread_role][unconfirmed_view]") {
+    AuthDbRig rig;
+    rig.seed_account("v3badmin", auth::Role::admin);
+    auto admin = rig.token_request("v3badmin", false);
+    REQUIRE(is_all(rig.resolve(admin, "v3badmin")));
+
+    make_enforcement_view_unconfirmed(rig.rbac, rig.db.dsn());
+    REQUIRE(rbac_enforcement_label(&rig.rbac) == RbacEnforcementLabel::kDegraded);
+    yuzu::test::SqlFault accounts(rig.db.pool(), "ALTER TABLE auth.users RENAME TO users_gone",
+                                  "ALTER TABLE auth.users_gone RENAME TO users");
+    accounts.arm();
+    CHECK(is_unavailable(rig.resolve(admin, "v3badmin")));
+    const double errors = rig.role_read_errors();
+    CHECK(errors > 0); // the role was read and failed, so this was not a 401
+    // The account store recovers; the unconfirmed view alone keeps the answer Unavailable.
+    accounts.repair();
+    CHECK(is_unavailable(rig.resolve(admin, "v3badmin")));
+    CHECK(rig.role_read_errors() == errors);
+    CHECK(permission_row_details(rig.audit) ==
+          std::vector<std::string>{kUnconfirmedRow, kUnconfirmedRow});
+}
+
+TEST_CASE("require_permission keeps its 403 and its plain audit detail on the same faults",
+          "[pg][outbound_request_visibility][unconfirmed_view][unread_role]") {
+    SECTION("an unconfirmed enforcement view") {
+        VisibilityRig rig;
+        REQUIRE(rig.auth_mgr.upsert_user("admin_v4", "password1234", auth::Role::admin));
+        auto raw = rig.api_tokens->create_token("plain", "admin_v4", now_seconds() + 3600);
+        REQUIRE(raw.has_value());
+        auto token = rig.bearer_request(*raw);
+        make_enforcement_view_unconfirmed(rig.rbac, rig.rbac_bundle.dsn());
+        REQUIRE(rbac_enforcement_label(&rig.rbac) == RbacEnforcementLabel::kDegraded);
+
+        httplib::Response res;
+        CHECK_FALSE(rig.ar->require_permission(token, res, "OutboundRequestAll", "Read"));
+        CHECK(res.status == 403);
+        CHECK(permission_row_details(*rig.audit) == std::vector<std::string>{kPlainRbacRow});
+    }
+
+    SECTION("an account role that cannot be read") {
+        AuthDbRig rig;
+        rig.seed_account("v4admin", auth::Role::admin);
+        auto token = rig.token_request("v4admin", false);
+        yuzu::test::SqlFault accounts(rig.db.pool(), "ALTER TABLE auth.users RENAME TO users_gone",
+                                      "ALTER TABLE auth.users_gone RENAME TO users");
+        accounts.arm();
+        httplib::Response res;
+        CHECK_FALSE(rig.ar->require_permission(token, res, "OutboundRequestAll", "Read"));
+        CHECK(res.status == 403);
+        CHECK(rig.role_read_errors() > 0);
+        CHECK(permission_row_details(rig.audit) == std::vector<std::string>{kPlainFloorRow});
+    }
 }

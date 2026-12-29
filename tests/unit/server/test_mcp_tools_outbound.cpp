@@ -1440,6 +1440,11 @@ TEST_CASE("outbound request tools: the read descriptions say whose rows the call
         CHECK(description.find("OutboundRequest:Read") != std::string::npos);
         CHECK(description.find("OutboundRequestAll:Read") != std::string::npos);
     }
+    // An empty list is empty for the caller's own view of the queue.
+    const auto list_description = h.served_tool(kList)["description"].get<std::string>();
+    CHECK(list_description.find("An empty list means no request you may read matches the filter "
+                                "now; it does not mean none was ever queued.") !=
+          std::string::npos);
 }
 
 // ---- the approval ticket, against a real approval store ----------------------------------------
@@ -2374,6 +2379,19 @@ TEST_CASE("outbound resolution tools: the descriptions and schemas answer the ag
         for (const char* key : {"request_id", "state", "generation", "repeat"})
             CHECK(std::find(out["required"].begin(), out["required"].end(), key) !=
                   out["required"].end());
+    }
+}
+
+TEST_CASE("outbound resolution tools: the attempt number comes from a read that shows another "
+          "submitter's request only with OutboundRequestAll:Read",
+          "[mcp][outbound_resolution][outbound_read_scope]") {
+    Harness h;
+    for (const char* tool : {kResolve, kReplay}) {
+        INFO(tool);
+        const auto description = h.served_tool(tool)["description"].get<std::string>();
+        CHECK(description.find("pass the attempt_no that get_outbound_request showed (it shows "
+                               "another submitter's request only to a caller who holds "
+                               "OutboundRequestAll:Read)") != std::string::npos);
     }
 }
 

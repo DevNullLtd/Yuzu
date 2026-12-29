@@ -36,10 +36,12 @@
 #include <functional>
 #include <string>
 
-#include <httplib.h>
-
 #include "outbound_request.hpp"
 #include "outbound_request_read_scope.hpp"
+
+namespace httplib {
+struct Request;
+} // namespace httplib
 
 namespace yuzu::server {
 

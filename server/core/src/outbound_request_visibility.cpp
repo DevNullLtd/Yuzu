@@ -1,5 +1,6 @@
 #include "outbound_request_visibility.hpp"
 
+#include <httplib.h>
 #include <spdlog/spdlog.h>
 
 #include "auth_routes.hpp"

@@ -597,9 +597,13 @@ std::optional<auth::Session> AuthRoutes::synthesize_token_session(const ApiToken
             // case, and a 503 on every token request during a PG blip is a much
             // larger behaviour change. A DbError is still signalled by
             // `yuzu_auth_get_user_role_store_error_total` (incremented inside
-            // get_user_role()).
+            // get_user_role()). The floor is kept; `role_unread` records that a store error
+            // (never a missing account) produced it, for the one gate that answers a retryable
+            // 503 when the admin role it would refuse for could not be read.
             auto legacy_role = auth_mgr_.get_user_role(api_token.principal_id);
             synth.role = legacy_role.value_or(auth::Role::user);
+            synth.role_unread =
+                !legacy_role && legacy_role.error() == auth::AuthManager::GetUserRoleError::DbError;
         }
 
         return synth;
@@ -1511,13 +1515,33 @@ bool AuthRoutes::require_permission_impl(const httplib::Request& req, httplib::R
     // a wholly unwired store (`rbac_store_==nullptr` → short-circuits to legacy).
     // This is the SAME predicate the ADR-0017 per-row scope filters key on, so the
     // gate and the filter can never disagree on a corrupt store.
-    if (rbac_store_ && rbac_enforcement_in_effect(rbac_store_)) {
+    //
+    // The branch is chosen from ONE read of the label: `rbac_enforcement_in_effect` is
+    // `label != kDisabled`, so the branch is the one that predicate gives, for every caller.
+    const RbacEnforcementLabel enforcement = rbac_enforcement_label(rbac_store_);
+    if (rbac_store_ && enforcement != RbacEnforcementLabel::kDisabled) {
+        // Only the opt-in 503 mapping reads the cached view's state, and it reads it ONCE, here,
+        // before the permission check. A view that recovers while the check runs must not turn a
+        // refusal that was unconfirmed into a definitive one, so neither the label nor the view
+        // is read again below. The view matters when the label is `kEnabled`: that label comes
+        // from the cached flag, which can stay `true` when the view could not be refreshed.
+        const bool enforcement_unconfirmed = degrade == RbacDegradeMapping::UnavailableAs503 &&
+                                             (enforcement == RbacEnforcementLabel::kDegraded ||
+                                              rbac_store_->rbac_enabled_view_degraded());
         const auto checked =
             rbac_store_->check_permission_checked(session->username, securable_type, operation);
         if (!checked && degrade == RbacDegradeMapping::UnavailableAs503) {
             // Opt-in only (probe_permission_unavailable_aware): a read that could not be completed
             // is a retryable outage, not a missing grant. Every other route takes the 403 below.
             respond_rbac_unavailable(req, res, securable_type, operation, "RBAC");
+            return false;
+        }
+        if (checked && !*checked && enforcement_unconfirmed) {
+            // A definitive "no grant" read while this server could not confirm that RBAC is on
+            // (or could not refresh its view of that flag): the refusal is the retryable outage
+            // it is, not a missing grant. A grant that is found admits, below. Opt-in only.
+            respond_rbac_unavailable(req, res, securable_type, operation,
+                                     "RBAC enforcement unconfirmed");
             return false;
         }
         if (!checked.value_or(false)) {
@@ -1557,6 +1581,13 @@ bool AuthRoutes::require_permission_impl(const httplib::Request& req, httplib::R
         !floored && legacy_self_service_allow(securable_type, operation);
     if ((operation != "Read" || floored) && !self_service_exempt &&
         auth::effective_role(*session) != auth::Role::admin) {
+        if (degrade == RbacDegradeMapping::UnavailableAs503 && session->role_unread) {
+            // Opt-in only. The admin role this refusal is for could not be read (the session
+            // holds the user floor because the account's role read failed), so the refusal is
+            // the retryable outage it is, not a definitive "not an administrator".
+            respond_rbac_unavailable(req, res, securable_type, operation, "account role unread");
+            return false;
+        }
         const std::string reason =
             (floored ? std::string("topology floor: non-admin role denied ")
                      : std::string("non-admin role denied ")) +

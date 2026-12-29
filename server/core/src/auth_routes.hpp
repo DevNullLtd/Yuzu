@@ -548,12 +548,19 @@ public:
                                         const std::string& securable_type,
                                         const std::string& operation);
 
-    /// `probe_permission` with ONE difference: an RBAC read that could not be completed (store not
-    /// open, circuit breaker open, pool acquire timeout, a failed role or permission query) is
-    /// answered with a retryable 503 (`retry_after_ms`, no `permission` field) instead of the
-    /// fail-closed 403 that `require_permission` gives every route (ADR-0041). Same decision path
-    /// otherwise (elevation, engine principals, MCP tier, service scope, RBAC, legacy floor), same
-    /// `AuditProbeScope`. NOT a parallel evaluator and NOT a gate: it exists for the consumers
+    /// `probe_permission` with ONE difference: an answer that could not be completed is a
+    /// retryable 503 (`retry_after_ms`, no `permission` field) instead of the fail-closed 403 that
+    /// `require_permission` gives every route (ADR-0041). Three things count as not completed:
+    /// an RBAC read that failed (store not open, circuit breaker open, pool acquire timeout, a
+    /// failed role or permission query); a definitive "no grant" read while this server could
+    /// not confirm that RBAC is on (the enforcement label is degraded, or the cached enforcement
+    /// flag could not be refreshed): with RBAC off an administrator holds the permission without a
+    /// grant row, so the missing grant is not yet a refusal; and, when RBAC is off, a refusal for
+    /// lack of the admin role where the token owner's role could not be read
+    /// (`Session::role_unread`).
+    /// A grant that is found still admits. Same decision path otherwise (elevation, engine
+    /// principals, MCP tier, service scope, RBAC, legacy floor), same `AuditProbeScope`. NOT a
+    /// parallel evaluator and NOT a gate: it exists for the consumers
     /// whose correctness depends on telling "could not determine" from "definitively denied": the
     /// Forensics-tier resolver (`resolve_forensics_visible`), where a collapsed answer would
     /// silently serve a 200 with the Forensics rows missing, and the collection settings authority
@@ -561,7 +568,7 @@ public:
     /// audited refusal and re-checks the write grant behind its `requested` audit row, where a
     /// collapsed answer would record an RBAC outage as a refused or withdrawn grant instead of
     /// answering 503, and the outbound request read scope (`resolve_request_read_scope`), where a
-    /// collapsed answer would narrow or widen whose requests a read returns. A new caller needs
+    /// collapsed answer would narrow whose requests a read returns. A new caller needs
     /// the same justification;
     /// do not switch `require_permission` itself (about a hundred routes document the 403).
     [[nodiscard]] bool probe_permission_unavailable_aware(const httplib::Request& req,
@@ -1584,9 +1591,11 @@ private:
         UnavailableAs503 ///< opt-in (`probe_permission_unavailable_aware`): retryable 503
     };
 
-    /// The body of `require_permission`. `degrade` only changes the answer for an RBAC read that
-    /// could not be completed (the engine branch and the ordinary RBAC branch); the service-scoped
-    /// branch, the legacy fallback and every definitive outcome are identical in both modes.
+    /// The body of `require_permission`. `degrade` only changes the answer for a read that could
+    /// not be completed: a failed RBAC read (the engine branch and the ordinary RBAC branch), a
+    /// definitive "no grant" read while RBAC enforcement is unconfirmed (the ordinary RBAC branch),
+    /// and a refusal of an account whose role could not be read (the legacy fallback). The
+    /// service-scoped branch and every definitive outcome are identical in both modes.
     bool require_permission_impl(const httplib::Request& req, httplib::Response& res,
                                  const std::string& securable_type, const std::string& operation,
                                  RbacDegradeMapping degrade);

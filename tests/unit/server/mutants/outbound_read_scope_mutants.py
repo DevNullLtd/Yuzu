@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Mutation suite for whose outbound requests a read returns: the read scope type, the one resolver
 that decides it, the store's scoped reads, the REST and MCP request reads, the REST health read, the
-topology floor entry and the seeded grant of `OutboundRequestAll`.
+topology floor entry and the seeded grant of `OutboundRequestAll`, and the two answers of the
+permission gate that make a scope Unavailable instead of own (an enforcement view this server
+cannot confirm, an account role that could not be read).
 
 Each mutant is one patch (or a few, in one file) applied to a COPY of the server sources in a fresh
 temporary directory. The sources under test and the test files that judge them are compiled with the
@@ -24,6 +26,10 @@ Every patch names an anchor that must occur exactly once in its region (a whole 
 function it names), or the mutant is an ERROR.
 
 Left out, and why:
+  * The arm of the gate's `enforcement_unconfirmed` that reads the enforcement label
+    (`enforcement == kDegraded`): while the store is open, a degraded label implies a degraded
+    view, which the other arm reads, so dropping it changes no answer unless the view recovers
+    between the two reads. No test can make that happen, so the mutant would be equivalent.
   * mcp_server.cpp (the `kRbacSecurables` mirror): too large to build standalone. The mirror is
     pinned by the securable-count case of test_mcp_server.cpp, by the case of
     test_rbac_store.cpp that holds the seeded catalogue equal to the mirror, and by
@@ -98,6 +104,7 @@ GROUPS = {
     "health": (("outbound_connection_routes.cpp",), _tests("test_outbound_connection_routes.cpp")),
     "floor": ((), _tests("test_authz_topology_floor.cpp")),
     "seed": (("rbac_store.cpp",), _tests("test_rbac_store.cpp")),
+    "gate": (("auth_routes.cpp",), _tests("test_outbound_request_visibility.cpp")),
 }
 RUNNER = "tests/unit/test_runner_main.cpp"
 # Postgres cases are left out of the filter when there is no database; with one, every case runs.
@@ -258,6 +265,47 @@ MUTANTS = [
         ("rbac_store.cpp", replace_once(
             '"ProductPack"})\n        grant("Viewer", t, "Read");',
             '"ProductPack", "OutboundRequestAll"})\n        grant("Viewer", t, "Read");'))]),
+    # --- a fetched row that cannot be parsed is told apart from a failed query
+    ("22-get-answers-an-unparsable-row-as-a-failed-query", ("store",), [
+        ("outbound_request_store.cpp", replace_once(
+            "PQnfields(res.get()) != 30) {\n"
+            "        spdlog::error(\"outbound_request_store: a request row is not what the schema "
+            "promises\");\n"
+            "        count_degrade(metrics_, kReasonQueryError);\n"
+            "        return std::unexpected(Error::UnreadableRow);",
+            "PQnfields(res.get()) != 30) {\n"
+            "        spdlog::error(\"outbound_request_store: a request row is not what the schema "
+            "promises\");\n"
+            "        count_degrade(metrics_, kReasonQueryError);\n"
+            "        return std::unexpected(Error::DbError);"))]),
+    ("23-rest-unreadable-row-answer-accepts-a-failed-query", ("rest",), [
+        ("outbound_request_routes.cpp", replace_once(
+            "if (found.error() == ob::RequestError::UnreadableRow && deps_.head_fn &&",
+            "if ((found.error() == ob::RequestError::UnreadableRow ||\n"
+            "                          found.error() == ob::RequestError::DbError) &&\n"
+            "                         deps_.head_fn &&"))]),
+    ("24-rest-reads-all-when-the-scope-is-undecided", ("rest",), [
+        ("outbound_request_routes.cpp", replace_once(
+            "        if (!scope) {\n            answer_unavailable(res, /*counted=*/false);\n"
+            "            return std::nullopt;\n        }",
+            "        if (!scope)\n            return ob::RequestReadScope::all();"))]),
+    # --- the permission gate's two Unavailable answers
+    ("25-gate-ignores-an-unconfirmed-enforcement-view", ("gate",), [
+        ("auth_routes.cpp", replace_once(
+            "(enforcement == RbacEnforcementLabel::kDegraded ||\n"
+            "                                              "
+            "rbac_store_->rbac_enabled_view_degraded());",
+            "(enforcement == RbacEnforcementLabel::kDegraded);"))]),
+    ("26-gate-ignores-an-unread-account-role", ("gate",), [
+        ("auth_routes.cpp", replace_once(
+            "if (degrade == RbacDegradeMapping::UnavailableAs503 && session->role_unread) {",
+            "if (degrade == RbacDegradeMapping::UnavailableAs503 && false) {"))]),
+    ("27-a-missing-account-reads-as-an-unread-role", ("gate",), [
+        ("auth_routes.cpp", replace_once(
+            "            synth.role_unread =\n"
+            "                !legacy_role && legacy_role.error() == "
+            "auth::AuthManager::GetUserRoleError::DbError;",
+            "            synth.role_unread = !legacy_role;"))]),
 ]
 ALL_GROUPS = tuple(GROUPS)
 
@@ -265,6 +313,7 @@ ALL_GROUPS = tuple(GROUPS)
 def hashes():
     files = sorted((REPO / SRC).glob("outbound_*")) + [REPO / SRC / "mcp_tools_outbound.cpp",
                                                        REPO / SRC / "rbac_store.cpp",
+                                                       REPO / SRC / "auth_routes.cpp",
                                                        REPO / SRC / "authz_topology_floor.hpp"]
     for _src, tst in GROUPS.values():
         files += [REPO / t for t in tst]
