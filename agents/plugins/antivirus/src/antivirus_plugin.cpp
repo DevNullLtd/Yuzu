@@ -58,6 +58,9 @@
 #include <win_reg_handle.hpp> // yuzu::win::RegKey (PR1.7)
 #include <win_profiles.hpp>   // yuzu::win::enumerate_value_names (PR1.7)
 #include <wmi_bounded.hpp>    // yuzu::shared::wmi::run_bounded_wmi_query (WP-A, wave 3)
+// antivirus_legs.hpp spells this token out: it builds where wmi_bounded.hpp does not.
+static_assert(std::string_view{yuzu::shared::wmi::error_tokens::kWmiDeadlineExceeded} ==
+              "wmi_deadline_exceeded");
 #endif
 
 namespace {
