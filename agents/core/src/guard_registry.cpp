@@ -78,6 +78,12 @@ namespace {
 // healthy absent state never uses this — it stays fully event-driven (no poll).
 constexpr std::uint64_t kArmFailRetryMs = 30000;
 
+// How often one reconcile() re-resolves the ancestor when the key it just opened was deleted
+// before its notify was armed (#9617). Each retry opens what still exists, so a chain that is
+// being deleted bottom-up ends at a live ancestor (at the latest the hive root). The bound only
+// stops a spin against a chain that is recreated and deleted all the time.
+constexpr int kAncestorArmAttempts = 16;
+
 // The hive tokens here are the canonical agent-supported set, declared once as
 // registry_support::kHives (guard_registry.hpp) and cross-checked against the
 // published /schemas enum by a server unit test (H2). Add a hive here AND there,
@@ -432,12 +438,24 @@ void RegistryGuard::run() try {
 
     // (Re)resolve the nearest existing ancestor from scratch and arm its NAME watch
     // on `ancestor_event`. Armed whenever the target is absent so a (re)creation
-    // re-fires — robust to atomic whole-chain creation.
+    // re-fires — robust to atomic whole-chain creation. An ancestor deleted between its
+    // open and its arm answers ERROR_KEY_DELETED: resolve again at once, because giving up
+    // here would leave the guard without any watch until the degraded re-arm (#9617).
     auto arm_ancestor = [&]() -> bool {
-        return open_nearest_ancestor(root, cfg_.key, ancestor, ancestor_path) &&
-               RegNotifyChangeKeyValue(ancestor.get(), FALSE, REG_NOTIFY_CHANGE_NAME,
-                                       ancestor_event.get(),
-                                       /*async=*/TRUE) == ERROR_SUCCESS;
+        for (int attempt = 0; attempt < kAncestorArmAttempts; ++attempt) {
+            if (!open_nearest_ancestor(root, cfg_.key, ancestor, ancestor_path))
+                return false;
+            if (ancestor_opened_hook_for_test_)
+                ancestor_opened_hook_for_test_(ancestor_path);
+            const LSTATUS rc =
+                RegNotifyChangeKeyValue(ancestor.get(), FALSE, REG_NOTIFY_CHANGE_NAME,
+                                        ancestor_event.get(), /*async=*/TRUE);
+            if (rc == ERROR_SUCCESS)
+                return true;
+            if (rc != ERROR_KEY_DELETED)
+                return false;
+        }
+        return false;
     };
 
     // Single source of truth. Re-resolve from scratch; ARM each subscription BEFORE
@@ -474,10 +492,10 @@ void RegistryGuard::run() try {
         // writes the value (C2); in audit it just reports the absence. If emit
         // restored the key, arm the value/deletion watch on it immediately.
         emit("<absent>", 0);
-        if (target) {
-            RegNotifyChangeKeyValue(target.get(), FALSE, kNotifyFilter, target_event.get(),
-                                    /*async=*/TRUE);
-        } else if (!ancestor_armed && !next_wake_ms) {
+        const bool target_armed =
+            target && RegNotifyChangeKeyValue(target.get(), FALSE, kNotifyFilter,
+                                              target_event.get(), /*async=*/TRUE) == ERROR_SUCCESS;
+        if (!target_armed && !ancestor_armed && !next_wake_ms) {
             // Neither a target nor an ancestor watch could be armed (rare notify
             // failure) and the strategy scheduled no wake — schedule a bounded
             // degraded re-arm so the guard self-heals instead of blocking forever.

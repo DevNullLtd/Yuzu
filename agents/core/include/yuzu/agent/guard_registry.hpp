@@ -21,12 +21,14 @@
 #include <yuzu/agent/resilience_strategy.hpp>  // ResilienceConfig (C3 retry policy)
 
 #include <atomic>
+#include <cassert>
 #include <cstdint>
 #include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 
 namespace yuzu::agent {
 
@@ -106,11 +108,21 @@ public:
 
     const std::string& rule_id() const override { return cfg_.rule_id; }
 
+    /// Test-only. Called on the watch thread with the path of an ancestor that was just
+    /// opened, BEFORE its notify is armed, so a test can delete that key in exactly this
+    /// window. No-op when unset (default; production is unaffected). Set before start().
+    void set_ancestor_opened_hook_for_test(std::function<void(const std::string&)> hook) {
+        assert((!hook || !thread_.joinable()) &&
+               "set_ancestor_opened_hook_for_test: arm before start()");
+        ancestor_opened_hook_for_test_ = std::move(hook);
+    }
+
 private:
     void run();
 
     Config cfg_;
     Sink sink_;
+    std::function<void(const std::string&)> ancestor_opened_hook_for_test_; ///< see setter doc
     std::atomic<bool> stop_{false};
     std::thread thread_;
     void* stop_event_{nullptr};  ///< HANDLE (void* keeps windows.h out of this header)

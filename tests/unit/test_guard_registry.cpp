@@ -456,6 +456,60 @@ TEST_CASE("RegistryGuard resilience: survives whole-chain delete + atomic recrea
     guard.stop();
 }
 
+// #9617: every ancestor is deleted in the window between the guard's open of it and the arm of
+// its notify, which the whole-chain case above hits only by chance. The guard must climb to the
+// next live ancestor at once. Without the re-resolve it holds no watch for 30 s, and the
+// recreate below is not seen within the wait.
+TEST_CASE("RegistryGuard resilience: an ancestor deleted before its watch is armed does not leave "
+          "the guard deaf (#9617)",
+          "[guardian][guard][registry][resilience][9617]") {
+    const auto tag = next_unique_tag();
+    const std::string top = "SOFTWARE\\YuzuGuardRearm_" + std::to_string(tag.salt) + "_" +
+                            std::to_string(tag.n);
+    const std::string mid = top + "\\Mid";
+    const std::string leaf = mid + "\\K"; // absent when the guard starts
+    struct Cleanup {
+        const std::string& top;
+        ~Cleanup() { RegDeleteTreeA(HKEY_CURRENT_USER, top.c_str()); }
+    } cleanup{top};
+    const auto set_flag = [](const std::string& path, DWORD v) {
+        return RegSetKeyValueA(HKEY_CURRENT_USER, path.c_str(), "Flag", REG_DWORD, &v, sizeof(v));
+    };
+    HKEY made{};
+    REQUIRE(RegCreateKeyExA(HKEY_CURRENT_USER, mid.c_str(), 0, nullptr, 0, KEY_READ, nullptr, &made,
+                            nullptr) == ERROR_SUCCESS);
+    RegCloseKey(made);
+
+    RegistryGuard::Config cfg;
+    cfg.rule_id = "rearm-test";
+    cfg.hive = "HKCU";
+    cfg.key = leaf;
+    cfg.value_name = "Flag";
+    cfg.value_type = "REG_DWORD";
+    cfg.expected = "1";
+    cfg.enforce = false;
+    cfg.event_debounce_ms = 0;
+
+    std::atomic<int> deleted{0}; // before the guard: its watch thread writes it
+    DriftCollector col;
+    RegistryGuard guard(std::move(cfg), [&col](const RegistryDrift& d) { col(d); });
+    guard.set_ancestor_opened_hook_for_test([&](const std::string& opened) {
+        // Mid first, then its parent; SOFTWARE itself is left alone.
+        if ((opened == mid || opened == top) && deleted.load() < 2 &&
+            RegDeleteKeyA(HKEY_CURRENT_USER, opened.c_str()) == ERROR_SUCCESS)
+            deleted.fetch_add(1);
+    });
+    REQUIRE(guard.start());
+    using namespace std::chrono_literals;
+    REQUIRE(col.wait_detected_after(0, "<absent>", 5s)); // emitted after the arm was decided
+    CHECK(deleted.load() == 2); // the window really was hit, twice
+    const auto n = col.size();
+
+    REQUIRE(set_flag(leaf, 0) == ERROR_SUCCESS); // recreates the whole chain, drifted
+    CHECK(col.wait_detected_after(n, "0", 5s));
+    guard.stop();
+}
+
 TEST_CASE("RegistryGuard resilience: absent state is quiescent (no busy-spin)",
           "[guardian][guard][registry][resilience][quiescent]") {
     TempRegKey key;
