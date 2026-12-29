@@ -276,7 +276,7 @@ struct Probe {
 };
 
 inline constexpr std::array<Probe, 5> kLinuxProbes = {{
-    {"ClamAV", "clamd", {}, {}},
+    {"ClamAV", "clamd", {"/usr/sbin/clamd", "/usr/local/sbin/clamd"}, {}},
     {"CrowdStrike Falcon", "falcon-sensor", {"/opt/CrowdStrike"}, {}},
     {"Sophos", "sophos_watchdog", {"/opt/sophos-av", "/opt/sophos-spl/bin/wdctl"}, {}},
     {"SentinelOne", {}, {"/opt/sentinelone/bin/sentinelctl"}, {}},

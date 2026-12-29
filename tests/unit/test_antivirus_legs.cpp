@@ -327,7 +327,8 @@ TEST_CASE("linux products: nothing found is supported with zero rows", "[antivir
 
 TEST_CASE("linux products: every install path probe yields installed and runs only pgrep",
           "[antivirus][legs]") {
-    for (const char* path : {"/opt/CrowdStrike", "/opt/sophos-av", "/opt/sophos-spl/bin/wdctl",
+    for (const char* path : {"/usr/sbin/clamd", "/usr/local/sbin/clamd", "/opt/CrowdStrike",
+                             "/opt/sophos-av", "/opt/sophos-spl/bin/wdctl",
                              "/opt/sentinelone/bin/sentinelctl", "/opt/eset/efs/sbin/lic"}) {
         CAPTURE(path);
         Rig rig;
