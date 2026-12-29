@@ -29,6 +29,7 @@
 #include <nlohmann/json.hpp>
 
 #include <cstdint>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <set>
@@ -133,6 +134,20 @@ struct OpsHarness {
         REQUIRE(guards->create_rule(make_rule(id, "Guard " + id)));
     }
 
+    // A Guard an agent can arm: a recognised spark and assertion that fit together. `mode` is its
+    // enforcement mode ("enforce" or "audit"); a disabled Guard is one no push sends.
+    void seed_armable_guard(const std::string& id, const std::string& mode = "enforce",
+                            bool enabled = true) {
+        auto rule = make_rule(id, "Guard " + id);
+        rule.enforcement_mode = mode;
+        rule.enabled = enabled;
+        rule.spec_json =
+            R"({"spark":{"type":"registry-change","params":{"hive":"HKLM"}},)"
+            R"("assertion":{"type":"registry-value-equals","params":{"value_name":"Start",)"
+            R"("expected":"4"}},"remediation":{"type":"alert-only"}})";
+        REQUIRE(guards->create_rule(rule));
+    }
+
     std::string seed_baseline(const std::string& name,
                               const std::vector<std::string>& members = {}) {
         Baseline b;
@@ -150,6 +165,13 @@ struct OpsHarness {
 
     void bl_exec(const std::string& sql) {
         yuzu::server::pg::PgConn conn{PQconnectdb(bl_db->dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        yuzu::server::pg::PgResult r{PQexec(conn.get(), sql.c_str())};
+        REQUIRE(r.ok());
+    }
+
+    void gs_exec(const std::string& sql) {
+        yuzu::server::pg::PgConn conn{PQconnectdb(gs_db->dsn().c_str())};
         REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
         yuzu::server::pg::PgResult r{PQexec(conn.get(), sql.c_str())};
         REQUIRE(r.ok());
@@ -175,6 +197,21 @@ BaselineWriteInput named(std::string n) {
     BaselineWriteInput in;
     in.name = std::move(n);
     return in;
+}
+
+// The acknowledgement a deploy of a Baseline that arms nothing, and the delete of a deployed
+// Baseline, need.
+BaselineLifecycleInput acked() {
+    BaselineLifecycleInput in;
+    in.acknowledge_empty_rule_set = true;
+    return in;
+}
+
+// The member-state digest a deploy of this Baseline would read now.
+std::string mixed_digest_of(OpsHarness& h, const std::string& id) {
+    auto p = probe_baseline_deploy(h.deps(), id);
+    REQUIRE(p.has_value());
+    return p->member_state_sha256;
 }
 
 } // namespace
@@ -362,7 +399,9 @@ TEST_CASE("baseline_op_status_name gives each status its own token",
          {Status::Ok, Status::StoreUnavailable, Status::ReadDegraded, Status::MemberReadDegraded,
           Status::NotFound, Status::Invalid, Status::Conflict, Status::StoreFailure,
           Status::ActorUnavailable, Status::AuditRefused, Status::PreconditionFailed,
-          Status::OutcomeUnconfirmed, Status::PreconditionRequired}) {
+          Status::OutcomeUnconfirmed, Status::PreconditionRequired,
+          Status::EmptyRuleSetNotAcknowledged, Status::MemberSetChanged,
+          Status::ApprovalNowRequired}) {
         const auto n = baseline_op_status_name(s);
         CHECK_FALSE(n.empty());
         CHECK(n != "unknown");
@@ -889,8 +928,8 @@ TEST_CASE("update_baseline: actor and attempt hooks run after the reads and befo
 TEST_CASE("deploy_baseline snapshots the members, marks deployed, bumps the generation and pushes",
           "[pg][guardian_baseline_ops][deploy]") {
     OpsHarness h;
-    h.seed_guard("g1");
-    h.seed_guard("g2");
+    h.seed_armable_guard("g1");
+    h.seed_armable_guard("g2");
     const auto id = h.seed_baseline("Core", {"g2", "g1"});
     const auto gen = h.generation();
 
@@ -899,6 +938,13 @@ TEST_CASE("deploy_baseline snapshots the members, marks deployed, bumps the gene
     CHECK(r.name == "Core");
     CHECK(r.push_result == 3);
     CHECK(r.member_count == 2);
+    CHECK(r.effective_rules == 2);
+    CHECK(r.enforcing_members == 2);
+    CHECK(r.observing_members == 0);
+    CHECK_FALSE(r.member_state_sha256.empty());
+    CHECK_FALSE(r.members_sha256.empty());
+    REQUIRE(r.updated_at.has_value());
+    CHECK(*r.updated_at == h.baselines->get_baseline(id)->updated_at);
     const auto b = *h.baselines->get_baseline(id);
     CHECK(b.lifecycle == kBaselineDeployed);
     CHECK(b.deployed_snapshot == R"(["g1","g2"])");
@@ -919,13 +965,14 @@ TEST_CASE("deploy_baseline: a push that did not run still deploys",
     const auto id = h.seed_baseline("Core");
     auto d = h.deps();
     d.push_fn = nullptr;
-    auto r = deploy_baseline(d, id);
+    // An empty member set deploys only with the acknowledgement.
+    auto r = deploy_baseline(d, id, acked());
     REQUIRE(r.status == Status::Ok);
     CHECK(r.push_result == -1);
-    CHECK(h.baselines->get_baseline(id)->deployed_snapshot == "[]"); // an empty set deploys
+    CHECK(h.baselines->get_baseline(id)->deployed_snapshot == "[]");
 
     h.push_result = -2;
-    r = deploy_baseline(h.deps(), id);
+    r = deploy_baseline(h.deps(), id, acked());
     CHECK(r.status == Status::Ok);
     CHECK(r.push_result == -2);
 }
@@ -966,13 +1013,13 @@ TEST_CASE("deploy_baseline: no principal, a refused attempt row and a refused wr
     const auto gen = h.generation();
 
     h.actor = std::nullopt;
-    CHECK(deploy_baseline(h.deps(), id).status == Status::ActorUnavailable);
+    CHECK(deploy_baseline(h.deps(), id, acked()).status == Status::ActorUnavailable);
     h.actor = "alice";
     h.attempt_ok = false;
-    CHECK(deploy_baseline(h.deps(), id).status == Status::AuditRefused);
+    CHECK(deploy_baseline(h.deps(), id, acked()).status == Status::AuditRefused);
     h.attempt_ok = true;
     h.refuse_baseline_writes("UPDATE");
-    const auto r = deploy_baseline(h.deps(), id);
+    const auto r = deploy_baseline(h.deps(), id, acked());
     CHECK(r.status == Status::StoreFailure);
     CHECK(r.error.find("yuzu_test_refused") != std::string::npos);
 
@@ -1009,7 +1056,7 @@ TEST_CASE("delete_baseline of a deployed baseline converges the fleet",
     REQUIRE(h.baselines->mark_deployed(id, "[]", "bob").has_value());
     const auto gen = h.generation();
     h.push_result = 2;
-    const auto r = delete_baseline(h.deps(), id);
+    const auto r = delete_baseline(h.deps(), id, acked());
     REQUIRE(r.status == Status::Ok);
     CHECK(r.was_deployed);
     CHECK(r.push_result == 2);
@@ -1024,9 +1071,11 @@ TEST_CASE("delete_baseline of a deployed baseline converges the fleet",
     auto d = h.deps();
     d.push_fn = nullptr;
     d.guards = nullptr; // and no Guard store to bump
-    const auto r2 = delete_baseline(d, id2);
+    const auto r2 = delete_baseline(d, id2, acked());
     CHECK(r2.status == Status::Ok);
     CHECK(r2.push_result == -1);
+    // With no Guard store nothing raised the generation, so the answer says so.
+    CHECK(r2.generation_bump_failed);
 }
 
 TEST_CASE("delete_baseline: statuses and a refused attempt row write nothing",
@@ -1059,6 +1108,1031 @@ TEST_CASE("delete_baseline: a degraded Baseline read is ReadDegraded",
     const auto id = h.seed_baseline("B");
     h.bl_db->drop_now();
     CHECK(delete_baseline(h.deps(), id).status == Status::ReadDegraded);
+}
+
+// ── deploy and delete: the empty-rule-set interlock, the version token, the approval digest ──────
+
+TEST_CASE("deploy_baseline: a Baseline no agent can arm is refused without the acknowledgement",
+          "[pg][guardian_baseline_ops][deploy][interlock]") {
+    OpsHarness h;
+    h.seed_guard("plain");                                // enabled, but no structured spec
+    h.seed_armable_guard("off", "enforce", /*enabled=*/false);
+    const auto none = h.seed_baseline("None");            // no member at all
+    const auto plain = h.seed_baseline("Plain", {"plain"});
+    const auto off = h.seed_baseline("Off", {"off"});
+    const auto dangling = h.seed_baseline("Dangling", {"no.such.rule"});
+    const auto gen = h.generation();
+
+    for (const auto& id : {none, plain, off, dangling}) {
+        h.events.clear();
+        const auto r = deploy_baseline(h.deps(), id);
+        INFO(id);
+        CHECK(r.status == Status::EmptyRuleSetNotAcknowledged);
+        CHECK(r.effective_rules == 0);
+        CHECK(r.baseline_id == id);
+        CHECK_FALSE(r.name.empty());
+        // The refusal precedes both hooks and the first write.
+        CHECK(h.events.empty());
+        CHECK(h.baselines->get_baseline(id)->lifecycle == kBaselineDraft);
+    }
+    CHECK(h.generation() == gen);
+    CHECK(h.pushes.empty());
+    CHECK(h.mutations == 0);
+
+    // The counts of the refusal: members, Guard rows and armable members.
+    const auto r = deploy_baseline(h.deps(), plain);
+    CHECK(r.member_count == 1);
+    CHECK(r.rules_total == 2);
+    CHECK(r.effective_rules == 0);
+    CHECK(r.rules_read);
+    CHECK(baseline_rules_figure(r) == "2");
+    // A deploy with no member reads no Guard row, and the refusal says so rather than printing a
+    // zero that reads as "the store holds none".
+    const auto none_result = deploy_baseline(h.deps(), none);
+    CHECK(none_result.rules_total == 0);
+    CHECK_FALSE(none_result.rules_read);
+    CHECK(baseline_rules_figure(none_result) == "unread");
+    REQUIRE(none_result.status == Status::EmptyRuleSetNotAcknowledged);
+    const auto none_failure = baseline_lifecycle_failure(
+        BaselineSurface::Rest, BaselineLifecycleAction::Deploy, none, none_result);
+    REQUIRE(none_failure.has_value());
+    CHECK(none_failure->message.find("rules=unread, members=0, effective=0") != std::string::npos);
+    CHECK(none_failure->audit_detail ==
+          "empty rule set not acknowledged rules=unread members=0 effective=0");
+}
+
+TEST_CASE("deploy_baseline: the acknowledgement lets an empty rule set deploy, and is never "
+          "needed with an armable member",
+          "[pg][guardian_baseline_ops][deploy][interlock]") {
+    OpsHarness h;
+    h.seed_guard("plain");
+    h.seed_armable_guard("live");
+    const auto empty = h.seed_baseline("Empty", {"plain"});
+    const auto mixed = h.seed_baseline("Mixed", {"plain", "live"});
+
+    const auto r = deploy_baseline(h.deps(), empty, acked());
+    REQUIRE(r.status == Status::Ok);
+    CHECK(h.baselines->get_baseline(empty)->lifecycle == kBaselineDeployed);
+    CHECK(h.baselines->get_baseline(empty)->deployed_snapshot == R"(["plain"])");
+
+    // One armable member among others is enough: no acknowledgement is asked for.
+    const auto m = deploy_baseline(h.deps(), mixed);
+    REQUIRE(m.status == Status::Ok);
+    CHECK(m.effective_rules == 1);
+    CHECK(m.member_count == 2);
+}
+
+TEST_CASE("deploy_baseline: an unreadable Guard list is a read fault, never an empty rule set",
+          "[pg][guardian_baseline_ops][deploy][interlock]") {
+    OpsHarness h;
+    h.seed_armable_guard("live");
+    const auto id = h.seed_baseline("Core", {"live"});
+
+    // No Guard store while there are members to resolve: refused, with or without the
+    // acknowledgement.
+    auto d = h.deps();
+    d.guards = nullptr;
+    CHECK(deploy_baseline(d, id).status == Status::StoreUnavailable);
+    CHECK(deploy_baseline(d, id, acked()).status == Status::StoreUnavailable);
+    CHECK(h.events.empty());
+
+    // A Guard store that cannot list its rows.
+    h.gs_db->drop_now();
+    const auto r = deploy_baseline(h.deps(), id, acked());
+    CHECK(r.status == Status::ReadDegraded);
+    CHECK_FALSE(r.error.empty());
+    CHECK(h.events.empty());
+    CHECK(h.baselines->get_baseline(id)->lifecycle == kBaselineDraft);
+
+    // With no member there is nothing to resolve, so a missing Guard store is not a fault: the
+    // acknowledgement decides.
+    OpsHarness h2;
+    const auto empty = h2.seed_baseline("Empty");
+    auto d2 = h2.deps();
+    d2.guards = nullptr;
+    CHECK(deploy_baseline(d2, empty).status == Status::EmptyRuleSetNotAcknowledged);
+    const auto deployed_empty = deploy_baseline(d2, empty, acked());
+    CHECK(deployed_empty.status == Status::Ok);
+    // With no Guard store nothing raised the generation, so the answer says so.
+    CHECK(deployed_empty.generation_bump_failed);
+}
+
+TEST_CASE("probe_baseline_deploy: counts, observe-only and the member-state digest",
+          "[pg][guardian_baseline_ops][deploy][probe]") {
+    OpsHarness h;
+    h.seed_armable_guard("a.audit", "audit");
+    h.seed_armable_guard("b.audit", "audit");
+    h.seed_armable_guard("c.enforce", "enforce");
+    h.seed_armable_guard("d.off", "enforce", /*enabled=*/false);
+    const auto audit_only = h.seed_baseline("AuditOnly", {"a.audit", "b.audit"});
+    const auto audit_and_off = h.seed_baseline("AuditAndOff", {"a.audit", "d.off"});
+    const auto mixed = h.seed_baseline("Mixed", {"a.audit", "c.enforce"});
+    const auto dangling = h.seed_baseline("Dangling", {"a.audit", "no.such.rule"});
+    const auto disabled_only = h.seed_baseline("DisabledOnly", {"d.off"});
+    const auto empty = h.seed_baseline("Empty");
+
+    const auto ao = probe_baseline_deploy(h.deps(), audit_only);
+    REQUIRE(ao.has_value());
+    CHECK(ao->name == "AuditOnly");
+    CHECK_FALSE(ao->was_deployed);
+    CHECK(ao->member_count == 2);
+    CHECK(ao->rules_total == 4);
+    CHECK(ao->observing_members == 2);
+    CHECK(ao->enforcing_members == 0);
+    CHECK(ao->effective_rules == 2);
+    CHECK(ao->observe_only);
+    CHECK(ao->dropped_members == 0);
+    CHECK(ao->member_state_sha256.size() == 64);
+
+    // A disabled member in another mode is not observe-only: enabling it later makes agents
+    // enforce it. It counts by its mode and is not armable.
+    const auto off = probe_baseline_deploy(h.deps(), audit_and_off);
+    REQUIRE(off.has_value());
+    CHECK(off->observing_members == 1);
+    CHECK(off->enforcing_members == 1);
+    CHECK(off->effective_rules == 1);
+    CHECK_FALSE(off->observe_only);
+
+    const auto mx = probe_baseline_deploy(h.deps(), mixed);
+    REQUIRE(mx.has_value());
+    CHECK(mx->observing_members == 1);
+    CHECK(mx->enforcing_members == 1);
+    CHECK_FALSE(mx->observe_only);
+
+    // A member that names no Guard is never observe-only.
+    const auto dg = probe_baseline_deploy(h.deps(), dangling);
+    REQUIRE(dg.has_value());
+    CHECK(dg->observing_members == 1);
+    CHECK(dg->enforcing_members == 1);
+    CHECK_FALSE(dg->observe_only);
+
+    // No member: vacuously observe-only (the interlock, not the approval, covers it).
+    const auto none = probe_baseline_deploy(h.deps(), empty);
+    REQUIRE(none.has_value());
+    CHECK(none->observe_only);
+    CHECK(none->effective_rules == 0);
+    // A disabled member that is not in audit mode is not observe-only, whatever it arms.
+    const auto dis = probe_baseline_deploy(h.deps(), disabled_only);
+    REQUIRE(dis.has_value());
+    CHECK_FALSE(dis->observe_only);
+    CHECK(dis->enforcing_members == 1);
+    CHECK(dis->effective_rules == 0);
+
+    // The digest follows the members' enabled flag and mode, not only their ids.
+    const auto before = mixed_digest_of(h, mixed);
+    auto read = h.guards->get_rule("c.enforce");
+    REQUIRE((read.has_value() && read->has_value()));
+    auto flip = **read;
+    flip.enforcement_mode = "audit";
+    REQUIRE(h.guards->update_rule(flip));
+    CHECK(mixed_digest_of(h, mixed) != before);
+    flip.enforcement_mode = "enforce";
+    REQUIRE(h.guards->update_rule(flip));
+    CHECK(mixed_digest_of(h, mixed) == before);
+    flip.enabled = false;
+    REQUIRE(h.guards->update_rule(flip));
+    CHECK(mixed_digest_of(h, mixed) != before);
+    // Two Baselines with different members have different digests.
+    CHECK(probe_baseline_deploy(h.deps(), audit_only)->member_state_sha256 !=
+          probe_baseline_deploy(h.deps(), dangling)->member_state_sha256);
+
+    CHECK(probe_baseline_deploy(h.deps(), "000000000000").error().status == Status::NotFound);
+}
+
+namespace {
+
+// Rewrite a seeded Guard's mode and enabled flag through the store, as an operator's edit would.
+void edit_guard(OpsHarness& h, const std::string& id, const std::string& mode, bool enabled = true) {
+    auto read = h.guards->get_rule(id);
+    REQUIRE((read.has_value() && read->has_value()));
+    auto row = **read;
+    row.enforcement_mode = mode;
+    row.enabled = enabled;
+    REQUIRE(h.guards->update_rule(row));
+}
+
+// Deploy a Baseline whose members are `previous`, then set its live members to `next` (the
+// deployed snapshot keeps `previous`), so the next deploy is a redeploy that drops the difference.
+std::string redeploy_candidate(OpsHarness& h, const std::string& name,
+                               const std::vector<std::string>& previous,
+                               const std::vector<std::string>& next) {
+    const auto id = h.seed_baseline(name, previous);
+    REQUIRE(deploy_baseline(h.deps(), id, acked()).status == Status::Ok);
+    REQUIRE(h.baselines->set_members(id, next).has_value());
+    h.events.clear();
+    h.mutations = 0;
+    return id;
+}
+
+BaselineLifecycleInput waived_call() {
+    BaselineLifecycleInput in;
+    in.require_observe_only = true;
+    return in;
+}
+
+} // namespace
+
+TEST_CASE("probe_baseline_deploy: a redeploy that drops an enforcing member is not observe-only",
+          "[pg][guardian_baseline_ops][deploy][probe][waiver]") {
+    OpsHarness h;
+    h.seed_armable_guard("a.audit", "audit");
+    h.seed_armable_guard("b.audit", "audit");
+    h.seed_armable_guard("c.enforce", "enforce");
+    h.seed_armable_guard("d.off", "enforce", /*enabled=*/false);
+
+    SECTION("dropping only audit members is waived, whatever else the set holds") {
+        const auto id = redeploy_candidate(h, "AuditDrop", {"a.audit", "b.audit"}, {"a.audit"});
+        const auto p = probe_baseline_deploy(h.deps(), id);
+        REQUIRE(p.has_value());
+        CHECK(p->was_deployed);
+        CHECK(p->dropped_members == 1);
+        CHECK(p->dropped_unaudited == 0);
+        CHECK_FALSE(p->previous_snapshot_unreadable);
+        CHECK(p->observe_only);
+        CHECK(deploy_baseline(h.deps(), id, waived_call()).status == Status::Ok);
+    }
+    SECTION("an all-audit redeploy that keeps every previous member is waived") {
+        const auto id = redeploy_candidate(h, "AuditKeep", {"a.audit"}, {"a.audit", "b.audit"});
+        const auto p = probe_baseline_deploy(h.deps(), id);
+        REQUIRE(p.has_value());
+        CHECK(p->dropped_members == 0);
+        CHECK(p->observe_only);
+        CHECK(deploy_baseline(h.deps(), id, waived_call()).status == Status::Ok);
+    }
+    SECTION("dropping an enforcing member needs an approval") {
+        const auto id = redeploy_candidate(h, "EnforceDrop", {"a.audit", "c.enforce"}, {"a.audit"});
+        const auto p = probe_baseline_deploy(h.deps(), id);
+        REQUIRE(p.has_value());
+        CHECK(p->dropped_members == 1);
+        CHECK(p->dropped_unaudited == 1);
+        CHECK(p->enforcing_members == 0); // the new set itself is audit-only
+        CHECK_FALSE(p->observe_only);
+        const auto before = *h.baselines->get_baseline(id);
+        const auto r = deploy_baseline(h.deps(), id, waived_call());
+        CHECK(r.status == Status::ApprovalNowRequired);
+        CHECK(r.dropped_unaudited == 1);
+        CHECK(h.events.empty());
+        CHECK(h.baselines->get_baseline(id)->deployed_snapshot == before.deployed_snapshot);
+        // The same deploy under an approval for these members proceeds.
+        BaselineLifecycleInput ticketed;
+        ticketed.expected_member_digest = p->member_state_sha256;
+        CHECK(deploy_baseline(h.deps(), id, ticketed).status == Status::Ok);
+    }
+    SECTION("dropping a disabled enforcing member needs an approval") {
+        const auto id = redeploy_candidate(h, "OffDrop", {"a.audit", "d.off"}, {"a.audit"});
+        const auto p = probe_baseline_deploy(h.deps(), id);
+        REQUIRE(p.has_value());
+        CHECK(p->dropped_unaudited == 1);
+        CHECK_FALSE(p->observe_only);
+        CHECK(deploy_baseline(h.deps(), id, waived_call()).status == Status::ApprovalNowRequired);
+    }
+    SECTION("dropping a member whose Guard no longer exists needs an approval") {
+        const auto id = redeploy_candidate(h, "GoneDrop", {"a.audit", "b.audit"}, {"a.audit"});
+        REQUIRE(h.guards->delete_rule("b.audit"));
+        const auto p = probe_baseline_deploy(h.deps(), id);
+        REQUIRE(p.has_value());
+        CHECK(p->dropped_unaudited == 1);
+        CHECK_FALSE(p->observe_only);
+        CHECK(deploy_baseline(h.deps(), id, waived_call()).status == Status::ApprovalNowRequired);
+    }
+    SECTION("emptying the member set of an enforcing Baseline needs an approval; of an audit one it does not") {
+        const auto enforcing = redeploy_candidate(h, "EmptyEnforce", {"c.enforce"}, {});
+        const auto pe = probe_baseline_deploy(h.deps(), enforcing);
+        REQUIRE(pe.has_value());
+        CHECK(pe->member_count == 0);
+        CHECK(pe->dropped_unaudited == 1);
+        CHECK_FALSE(pe->observe_only);
+        const auto audit = redeploy_candidate(h, "EmptyAudit", {"a.audit"}, {});
+        const auto pa = probe_baseline_deploy(h.deps(), audit);
+        REQUIRE(pa.has_value());
+        CHECK(pa->observe_only);
+        // The waiver still leaves the empty-rule-set interlock in force.
+        auto in = waived_call();
+        CHECK(deploy_baseline(h.deps(), audit, in).status == Status::EmptyRuleSetNotAcknowledged);
+        in.acknowledge_empty_rule_set = true;
+        CHECK(deploy_baseline(h.deps(), audit, in).status == Status::Ok);
+    }
+    SECTION("an unreadable previous snapshot needs an approval") {
+        const auto id = h.seed_baseline("BadSnapshot", {"a.audit"});
+        REQUIRE(h.baselines->mark_deployed(id, "not json", "bob").has_value());
+        const auto p = probe_baseline_deploy(h.deps(), id);
+        REQUIRE(p.has_value());
+        CHECK(p->previous_snapshot_unreadable);
+        CHECK_FALSE(p->observe_only);
+        CHECK(deploy_baseline(h.deps(), id, waived_call()).status == Status::ApprovalNowRequired);
+    }
+    SECTION("a first deploy has no previous snapshot to drop") {
+        const auto id = h.seed_baseline("First", {"a.audit", "b.audit"});
+        const auto p = probe_baseline_deploy(h.deps(), id);
+        REQUIRE(p.has_value());
+        CHECK_FALSE(p->was_deployed);
+        CHECK(p->dropped_members == 0);
+        CHECK(p->observe_only);
+        const auto empty = h.seed_baseline("FirstEmpty");
+        CHECK(probe_baseline_deploy(h.deps(), empty)->observe_only);
+    }
+}
+
+TEST_CASE("probe_baseline_deploy: the digest binds a member Guard's content, not other Guards'",
+          "[pg][guardian_baseline_ops][deploy][probe][digest_content]") {
+    OpsHarness h;
+    h.seed_armable_guard("a.audit", "audit");
+    h.seed_armable_guard("b.audit", "audit");
+    h.seed_armable_guard("other", "enforce");
+    const auto id = h.seed_baseline("Content", {"a.audit", "b.audit"});
+    const auto base = mixed_digest_of(h, id);
+    REQUIRE(base.size() == 64);
+
+    const auto edit_field = [&](const std::string& rule, auto&& change) {
+        auto read = h.guards->get_rule(rule);
+        REQUIRE((read.has_value() && read->has_value()));
+        auto row = **read;
+        change(row);
+        REQUIRE(h.guards->update_rule(row));
+    };
+
+    // A Guard that is not a member: the digest does not move.
+    edit_field("other", [](GuaranteedStateRuleRow& r) { r.enforcement_mode = "audit"; });
+    CHECK(mixed_digest_of(h, id) == base);
+
+    // Each field an agent enforces from moves it, one at a time.
+    std::string previous = base;
+    const auto expect_moved = [&](const char* what, auto&& change) {
+        INFO(what);
+        edit_field("a.audit", change);
+        const auto now = mixed_digest_of(h, id);
+        CHECK(now != previous);
+        previous = now;
+    };
+    expect_moved("spec_json", [](GuaranteedStateRuleRow& r) {
+        const auto at = r.spec_json.find("\"4\"");
+        REQUIRE(at != std::string::npos);
+        r.spec_json.replace(at, 3, "\"5\"");
+    });
+    expect_moved("scope_expr", [](GuaranteedStateRuleRow& r) { r.scope_expr = "tag:tier == 'prod'"; });
+    expect_moved("os_target", [](GuaranteedStateRuleRow& r) { r.os_target = "linux"; });
+    expect_moved("yaml_source", [](GuaranteedStateRuleRow& r) { r.yaml_source += "\n# edited"; });
+    expect_moved("prerequisites", [](GuaranteedStateRuleRow& r) { r.prerequisites = "[\"edited\"]"; });
+    expect_moved("enforcement_mode", [](GuaranteedStateRuleRow& r) { r.enforcement_mode = "enforce"; });
+
+    // An approval granted for the digest read before the spec edit no longer matches.
+    BaselineLifecycleInput approved;
+    approved.expected_member_digest = base;
+    h.events.clear();
+    CHECK(deploy_baseline(h.deps(), id, approved).status == Status::MemberSetChanged);
+    CHECK(h.events.empty());
+    CHECK(h.baselines->get_baseline(id)->lifecycle == kBaselineDraft);
+    approved.expected_member_digest = previous;
+    CHECK(deploy_baseline(h.deps(), id, approved).status == Status::Ok);
+}
+
+TEST_CASE("probe_baseline_deploy: the digest moves on a member added, removed or replaced by an id that "
+          "extends it",
+          "[pg][guardian_baseline_ops][deploy][probe][digest_members]") {
+    OpsHarness h;
+    h.seed_armable_guard("a.audit", "audit");
+    h.seed_armable_guard("b.audit", "audit");
+    const auto one = h.seed_baseline("One", {"a.audit"});
+    const auto two = h.seed_baseline("Two", {"a.audit", "b.audit"});
+    const auto three = h.seed_baseline("Three", {"b.audit"});
+    const auto d_one = mixed_digest_of(h, one);
+    const auto d_two = mixed_digest_of(h, two);
+    const auto d_three = mixed_digest_of(h, three);
+    CHECK(d_one != d_two);
+    CHECK(d_one != d_three);
+    CHECK(d_two != d_three);
+    // The same member set digests the same whichever Baseline holds it.
+    const auto again = h.seed_baseline("One again", {"a.audit"});
+    CHECK(mixed_digest_of(h, again) == d_one);
+    // A member id that merely extends another is a different member, so the digest differs.
+    h.seed_armable_guard("a.audit.x", "audit");
+    const auto longer = h.seed_baseline("Longer", {"a.audit.x"});
+    CHECK(mixed_digest_of(h, longer) != d_one);
+}
+
+TEST_CASE("deploy_baseline: a waived call that finds the previous members changed is refused",
+          "[pg][guardian_baseline_ops][deploy][probe][waiver]") {
+    OpsHarness h;
+    h.seed_armable_guard("a.audit", "audit");
+    h.seed_armable_guard("b.audit", "audit");
+    const auto id = redeploy_candidate(h, "Race", {"a.audit", "b.audit"}, {"a.audit"});
+    const auto waived = probe_baseline_deploy(h.deps(), id);
+    REQUIRE(waived.has_value());
+    REQUIRE(waived->observe_only);
+
+    // The dropped member moves to enforce after the gate read the Baseline.
+    edit_guard(h, "b.audit", "enforce");
+    const auto before = *h.baselines->get_baseline(id);
+    const auto r = deploy_baseline(h.deps(), id, waived_call());
+    CHECK(r.status == Status::ApprovalNowRequired);
+    CHECK(h.events.empty());
+    CHECK(h.baselines->get_baseline(id)->deployed_snapshot == before.deployed_snapshot);
+    CHECK(h.baselines->get_baseline(id)->updated_at == before.updated_at);
+    CHECK(h.mutations == 0);
+}
+
+TEST_CASE("probe_baseline_deploy: the digest follows the state that decides the waiver",
+          "[pg][guardian_baseline_ops][deploy][probe][waiver]") {
+    OpsHarness h;
+    h.seed_armable_guard("a.audit", "audit");
+    h.seed_armable_guard("b.audit", "audit");
+    h.seed_armable_guard("z.audit", "audit");
+    const auto id = redeploy_candidate(h, "Digest", {"a.audit", "b.audit"}, {"a.audit"});
+    const auto base = mixed_digest_of(h, id);
+    // A dropped member changing mode changes what was dropped.
+    edit_guard(h, "b.audit", "enforce");
+    const auto enforcing = mixed_digest_of(h, id);
+    CHECK(enforcing != base);
+    // A dropped member disabled in audit mode is a different state again.
+    edit_guard(h, "b.audit", "audit", /*enabled=*/false);
+    CHECK(mixed_digest_of(h, id) != base);
+    CHECK(mixed_digest_of(h, id) != enforcing);
+    // A Guard the Baseline neither holds nor dropped is not part of it.
+    edit_guard(h, "z.audit", "enforce");
+    edit_guard(h, "b.audit", "audit");
+    CHECK(mixed_digest_of(h, id) == base);
+    // The deploy of the same members with nothing dropped digests differently from one that drops.
+    const auto keep = h.seed_baseline("Keep", {"a.audit"});
+    CHECK(mixed_digest_of(h, keep) != mixed_digest_of(h, id));
+}
+
+TEST_CASE("deploy_baseline: an approval digest and the observe-only condition are checked before "
+          "any write",
+          "[pg][guardian_baseline_ops][deploy][approval]") {
+    OpsHarness h;
+    h.seed_armable_guard("a.audit", "audit");
+    h.seed_armable_guard("c.enforce", "enforce");
+    const auto audit = h.seed_baseline("Audit", {"a.audit"});
+    const auto mixed = h.seed_baseline("Mixed", {"a.audit", "c.enforce"});
+
+    const auto digest = probe_baseline_deploy(h.deps(), audit)->member_state_sha256;
+    BaselineLifecycleInput in;
+    in.expected_member_digest = digest;
+    in.require_observe_only = true;
+    const auto ok = deploy_baseline(h.deps(), audit, in);
+    CHECK(ok.status == Status::Ok);
+
+    // A digest for other members: the members changed since the approval.
+    h.events.clear();
+    BaselineLifecycleInput stale;
+    stale.expected_member_digest = digest;
+    const auto changed = deploy_baseline(h.deps(), mixed, stale);
+    CHECK(changed.status == Status::MemberSetChanged);
+    CHECK(h.events.empty());
+    CHECK(h.baselines->get_baseline(mixed)->lifecycle == kBaselineDraft);
+    // An empty digest never matches, whatever the members.
+    BaselineLifecycleInput blank;
+    blank.expected_member_digest = "";
+    CHECK(deploy_baseline(h.deps(), audit, blank).status == Status::MemberSetChanged);
+
+    // Observe-only is required but an enforcing member exists.
+    BaselineLifecycleInput observe;
+    observe.require_observe_only = true;
+    const auto now = deploy_baseline(h.deps(), mixed, observe);
+    CHECK(now.status == Status::ApprovalNowRequired);
+    CHECK(now.enforcing_members == 1);
+    CHECK(h.events.empty());
+    CHECK(h.baselines->get_baseline(mixed)->lifecycle == kBaselineDraft);
+    // Neither condition applies to a delete.
+    const auto dr = delete_baseline(h.deps(), mixed, observe);
+    CHECK(dr.status == Status::Ok);
+}
+
+TEST_CASE("deploy_baseline and delete_baseline: the version token is checked before the hooks and "
+          "inside the write",
+          "[pg][guardian_baseline_ops][deploy][delete][precondition]") {
+    OpsHarness h;
+    h.seed_armable_guard("live");
+    const auto id = h.seed_baseline("Core", {"live"});
+    const auto token = h.baselines->get_baseline(id)->updated_at;
+
+    BaselineLifecycleInput stale;
+    stale.expected_updated_at = token + 1;
+    h.events.clear();
+    auto r = deploy_baseline(h.deps(), id, stale);
+    CHECK(r.status == Status::PreconditionFailed);
+    CHECK(h.events.empty()); // no actor, no attempt row, no write
+    CHECK(h.baselines->get_baseline(id)->lifecycle == kBaselineDraft);
+    CHECK(delete_baseline(h.deps(), id, stale).status == Status::PreconditionFailed);
+    CHECK(h.baselines->get_baseline(id).has_value());
+
+    // A token that is stale only by the time of the write (the Baseline moved while the attempt
+    // row was being written) is refused by the write's own compare, and nothing is written.
+    BaselineLifecycleInput held;
+    held.expected_updated_at = token;
+    auto d = h.deps();
+    d.attempt_fn = [&] {
+        REQUIRE(h.baselines->set_members(id, {"live", "other"}).has_value()); // moves the token
+        return true;
+    };
+    r = deploy_baseline(d, id, held);
+    CHECK(r.status == Status::PreconditionFailed);
+    CHECK(h.baselines->get_baseline(id)->lifecycle == kBaselineDraft);
+    CHECK(h.pushes.empty());
+    CHECK(delete_baseline(d, id, held).status == Status::PreconditionFailed);
+    CHECK(h.baselines->get_baseline(id).has_value());
+
+    // The Baseline removed after the compare: a row-gone refusal, not a stale one.
+    const auto id2 = h.seed_baseline("Other", {"live"});
+    BaselineLifecycleInput held2;
+    held2.expected_updated_at = h.baselines->get_baseline(id2)->updated_at;
+    auto d2 = h.deps();
+    d2.attempt_fn = [&] {
+        REQUIRE(h.baselines->delete_baseline(id2).has_value());
+        return true;
+    };
+    const auto gone = deploy_baseline(d2, id2, held2);
+    CHECK(gone.status == Status::StoreFailure);
+    CHECK(gone.error.starts_with(kBaselineRowGonePrefix));
+
+    // The current token deploys, answers the token the write produced, and a delete with the
+    // fresh token deletes.
+    BaselineLifecycleInput fresh;
+    fresh.expected_updated_at = h.baselines->get_baseline(id)->updated_at;
+    const auto ok = deploy_baseline(h.deps(), id, fresh);
+    REQUIRE(ok.status == Status::Ok);
+    REQUIRE(ok.updated_at.has_value());
+    CHECK(*ok.updated_at == h.baselines->get_baseline(id)->updated_at);
+    BaselineLifecycleInput del;
+    del.expected_updated_at = *ok.updated_at;
+    del.acknowledge_empty_rule_set = true;
+    CHECK(delete_baseline(h.deps(), id, del).status == Status::Ok);
+}
+
+TEST_CASE("deploy_baseline: a Guard edit does not move the version token",
+          "[pg][guardian_baseline_ops][deploy][precondition]") {
+    OpsHarness h;
+    h.seed_armable_guard("live", "enforce");
+    const auto id = h.seed_baseline("Core", {"live"});
+    const auto token = h.baselines->get_baseline(id)->updated_at;
+    auto read = h.guards->get_rule("live");
+    REQUIRE((read.has_value() && read->has_value()));
+    auto rule = **read;
+    rule.enforcement_mode = "audit";
+    REQUIRE(h.guards->update_rule(rule));
+    CHECK(h.baselines->get_baseline(id)->updated_at == token);
+    BaselineLifecycleInput in;
+    in.expected_updated_at = token;
+    CHECK(deploy_baseline(h.deps(), id, in).status == Status::Ok);
+}
+
+TEST_CASE("deploy_baseline and delete_baseline: a change between the read and the write is a stale "
+          "refusal even when the caller sent no token",
+          "[pg][guardian_baseline_ops][deploy][delete][precondition]") {
+    OpsHarness h;
+    h.seed_armable_guard("live");
+    h.seed_armable_guard("other");
+
+    // A deploy: the member list changes after the operation read it, so the snapshot it was about
+    // to store is not the Baseline's members any more. The write compares the token it read.
+    const auto draft = h.seed_baseline("Core", {"live"});
+    auto d = h.deps();
+    d.attempt_fn = [&] {
+        REQUIRE(h.baselines->set_members(draft, {"live", "other"}).has_value());
+        return true;
+    };
+    h.pushes.clear();
+    const auto gen = h.generation();
+    const auto deployed = deploy_baseline(d, draft);
+    CHECK(deployed.status == Status::PreconditionFailed);
+    CHECK(deployed.error.starts_with(kBaselineStalePrefix));
+    CHECK(h.baselines->get_baseline(draft)->lifecycle == kBaselineDraft);
+    CHECK(h.pushes.empty());
+    CHECK(h.generation() == gen);
+    // The same classification on both transports.
+    for (const auto surface : {BaselineSurface::Rest, BaselineSurface::Mcp}) {
+        const auto f = baseline_lifecycle_failure(surface, BaselineLifecycleAction::Deploy, draft,
+                                                  deployed);
+        REQUIRE(f.has_value());
+        CHECK(f->kind == BaselineFailureKind::PreconditionFailed);
+    }
+    // Read again, the deploy applies the members it now sees.
+    CHECK(deploy_baseline(h.deps(), draft).status == Status::Ok);
+
+    // A delete of a deployed Baseline: acknowledged, but the row changed after it was read, so it
+    // stays and nothing is converged.
+    const auto live = h.seed_baseline("Live", {"live"});
+    REQUIRE(h.baselines->mark_deployed(live, "[\"live\"]", "bob").has_value());
+    auto dd = h.deps();
+    dd.attempt_fn = [&] {
+        REQUIRE(h.baselines->set_members(live, {"live", "other"}).has_value());
+        return true;
+    };
+    h.pushes.clear();
+    const auto gen2 = h.generation();
+    const auto removed = delete_baseline(dd, live, acked());
+    CHECK(removed.status == Status::PreconditionFailed);
+    CHECK(removed.error.starts_with(kBaselineStalePrefix));
+    CHECK(h.baselines->get_baseline(live).has_value());
+    CHECK(h.pushes.empty());
+    CHECK(h.generation() == gen2);
+    for (const auto surface : {BaselineSurface::Rest, BaselineSurface::Mcp}) {
+        const auto f = baseline_lifecycle_failure(surface, BaselineLifecycleAction::Delete, live,
+                                                  removed);
+        REQUIRE(f.has_value());
+        CHECK(f->kind == BaselineFailureKind::PreconditionFailed);
+    }
+    // A Baseline removed after the read is a row-gone refusal on both operations, token or not.
+    const auto vanish = h.seed_baseline("Vanish", {"live"});
+    auto dv = h.deps();
+    dv.attempt_fn = [&] {
+        REQUIRE(h.baselines->delete_baseline(vanish).has_value());
+        return true;
+    };
+    const auto gone = deploy_baseline(dv, vanish);
+    CHECK(gone.status == Status::StoreFailure);
+    CHECK(gone.error.starts_with(kBaselineRowGonePrefix));
+}
+
+TEST_CASE("delete_baseline: a deployed Baseline needs the acknowledgement, a draft does not",
+          "[pg][guardian_baseline_ops][delete][interlock]") {
+    OpsHarness h;
+    const auto draft = h.seed_baseline("Draft");
+    const auto live = h.seed_baseline("Live");
+    REQUIRE(h.baselines->mark_deployed(live, "[]", "bob").has_value());
+    const auto gen = h.generation();
+    h.mutations = 0;
+
+    h.events.clear();
+    const auto refused = delete_baseline(h.deps(), live);
+    CHECK(refused.status == Status::EmptyRuleSetNotAcknowledged);
+    CHECK(refused.was_deployed);
+    CHECK(refused.name == "Live");
+    CHECK(h.events.empty());
+    CHECK(h.baselines->get_baseline(live).has_value());
+    CHECK(h.generation() == gen);
+    CHECK(h.pushes.empty());
+    CHECK(h.mutations == 0);
+
+    // A draft needs none, and does not converge the fleet.
+    CHECK(delete_baseline(h.deps(), draft).status == Status::Ok);
+    CHECK(h.pushes.empty());
+    // An acknowledgement that is not needed is harmless.
+    const auto draft2 = h.seed_baseline("Draft2");
+    CHECK(delete_baseline(h.deps(), draft2, acked()).status == Status::Ok);
+
+    const auto ok = delete_baseline(h.deps(), live, acked());
+    CHECK(ok.status == Status::Ok);
+    CHECK(ok.was_deployed);
+    CHECK(h.pushes.size() == 1);
+}
+
+TEST_CASE("precheck_baseline_lifecycle: the refusals of the operations, without a write or a hook",
+          "[pg][guardian_baseline_ops][deploy][delete][precheck]") {
+    OpsHarness h;
+    h.seed_armable_guard("live", "audit");
+    const auto armed = h.seed_baseline("Armed", {"live"});
+    const auto empty = h.seed_baseline("Empty");
+    const auto live = h.seed_baseline("Live");
+    REQUIRE(h.baselines->mark_deployed(live, "[]", "bob").has_value());
+    h.mutations = 0;
+    h.events.clear();
+
+    const auto ok = precheck_baseline_lifecycle(h.deps(), BaselineLifecycleAction::Deploy, armed, {});
+    REQUIRE(ok.has_value());
+    CHECK(ok->name == "Armed");
+    CHECK(ok->probe.observe_only);
+    CHECK(ok->probe.observing_members == 1);
+    CHECK(ok->probe.member_state_sha256 ==
+          probe_baseline_deploy(h.deps(), armed)->member_state_sha256);
+    CHECK(ok->updated_at == h.baselines->get_baseline(armed)->updated_at);
+
+    CHECK(precheck_baseline_lifecycle(h.deps(), BaselineLifecycleAction::Deploy, empty, {})
+              .error()
+              .status == Status::EmptyRuleSetNotAcknowledged);
+    CHECK(precheck_baseline_lifecycle(h.deps(), BaselineLifecycleAction::Deploy, empty, acked())
+              .has_value());
+    CHECK(precheck_baseline_lifecycle(h.deps(), BaselineLifecycleAction::Delete, live, {})
+              .error()
+              .status == Status::EmptyRuleSetNotAcknowledged);
+    const auto del = precheck_baseline_lifecycle(h.deps(), BaselineLifecycleAction::Delete, live,
+                                                 acked());
+    REQUIRE(del.has_value());
+    CHECK(del->was_deployed);
+    // A delete reports the digest of the snapshot it would remove; a draft's is that of "".
+    CHECK(del->deployed_snapshot_sha256 == *sha256_hex("[]"));
+    const auto draft_del =
+        precheck_baseline_lifecycle(h.deps(), BaselineLifecycleAction::Delete, armed, {});
+    REQUIRE(draft_del.has_value());
+    CHECK(draft_del->deployed_snapshot_sha256 == *sha256_hex(""));
+    CHECK(ok->deployed_snapshot_sha256.empty()); // a deploy carries none
+    BaselineLifecycleInput stale;
+    stale.expected_updated_at = 1;
+    CHECK(precheck_baseline_lifecycle(h.deps(), BaselineLifecycleAction::Deploy, armed, stale)
+              .error()
+              .status == Status::PreconditionFailed);
+    CHECK(precheck_baseline_lifecycle(h.deps(), BaselineLifecycleAction::Deploy, "000000000000", {})
+              .error()
+              .status == Status::NotFound);
+
+    // Nothing was written and no hook ran.
+    CHECK(h.events.empty());
+    CHECK(h.mutations == 0);
+    CHECK(h.baselines->get_baseline(armed)->lifecycle == kBaselineDraft);
+}
+
+// ── the closing-row text, the fan-out vocabulary and the failure classifier ─────────────────────
+
+TEST_CASE("baseline_lifecycle_request_summary names only the fields sent",
+          "[guardian_baseline_ops][lifecycle_text]") {
+    CHECK(baseline_lifecycle_request_summary({}).empty());
+    BaselineLifecycleInput in;
+    in.expected_updated_at = 17;
+    CHECK(baseline_lifecycle_request_summary(in) == "if_match=17");
+    in.acknowledge_empty_rule_set = true;
+    CHECK(baseline_lifecycle_request_summary(in) == "if_match=17 ack_empty_rule_set=true");
+    CHECK(baseline_lifecycle_request_summary(acked()) == "ack_empty_rule_set=true");
+}
+
+TEST_CASE("baseline_deploy_audit and baseline_delete_audit word every outcome as the dashboard does",
+          "[guardian_baseline_ops][lifecycle_text]") {
+    BaselineOpResult r;
+    r.name = "Core";
+    r.member_count = 4;
+    r.push_result = 3;
+    auto a = baseline_deploy_audit(r);
+    CHECK(a.result == "success");
+    CHECK(a.detail == "Core deployed fleet-wide (agents=3, members=4)");
+    r.members_sha256 = "abc";
+    CHECK(baseline_deploy_audit(r, true).detail ==
+          "Core deployed fleet-wide (agents=3, members=4) members_sha256=abc");
+    CHECK(baseline_deploy_audit(r).detail == a.detail);
+    r.push_result = -2;
+    a = baseline_deploy_audit(r);
+    CHECK(a.result == "degraded");
+    CHECK(a.detail == "Core deployed fleet-wide (a store read degraded - fan-out deferred to "
+                      "reconcile, members=4)");
+    r.push_result = -1;
+    a = baseline_deploy_audit(r);
+    CHECK(a.result == "success");
+    CHECK(a.detail == "Core deployed fleet-wide (push not wired/failed, members=4)");
+
+    BaselineOpResult d;
+    d.name = "Core";
+    CHECK(baseline_delete_audit(d).detail == "Core (draft)");
+    d.was_deployed = true;
+    d.push_result = 2;
+    CHECK(baseline_delete_audit(d).detail == "Core (was deployed; reconciled agents=2)");
+    d.push_result = -2;
+    a = baseline_delete_audit(d);
+    CHECK(a.result == "degraded");
+    CHECK(a.detail ==
+          "Core (was deployed; a store read degraded - fan-out deferred to reconcile)");
+    d.push_result = -1;
+    a = baseline_delete_audit(d);
+    CHECK(a.result == "success");
+    CHECK(a.detail == "Core (was deployed; push not wired or failed; fleet not re-converged)");
+}
+
+TEST_CASE("the closing rows name the Baseline through audit_token, and a delete or a redeploy adds "
+          "its evidence",
+          "[guardian_baseline_ops][lifecycle_text][audit_evidence]") {
+    BaselineOpResult r;
+    r.name = "Core set=1,x\ny";
+    r.push_result = 3;
+    r.member_count = 2;
+    r.members_sha256 = "abc";
+    // The stored name cannot spell a field of the row: a space, `=`, `,` or a control byte is `_`.
+    CHECK(baseline_deploy_audit(r).detail ==
+          "Core_set_1_x_y deployed fleet-wide (agents=3, members=2)");
+    CHECK(baseline_deploy_audit(r, true).detail ==
+          "Core_set_1_x_y deployed fleet-wide (agents=3, members=2) members_sha256=abc");
+    // A first deploy drops nothing and says nothing about it; a redeploy names the count.
+    r.was_deployed = true;
+    r.dropped_members = 1;
+    CHECK(baseline_deploy_audit(r, true).detail ==
+          "Core_set_1_x_y deployed fleet-wide (agents=3, members=2) members_sha256=abc dropped=1");
+    CHECK(baseline_deploy_audit(r).detail ==
+          "Core_set_1_x_y deployed fleet-wide (agents=3, members=2)");
+
+    BaselineOpResult d;
+    d.name = "A B";
+    d.was_deployed = true;
+    d.push_result = 2;
+    d.member_count = 2;
+    d.members_sha256 = "def";
+    CHECK(baseline_delete_audit(d).detail == "A_B (was deployed; reconciled agents=2)");
+    CHECK(baseline_delete_audit(d, true).detail ==
+          "A_B (was deployed; reconciled agents=2) members=2 members_sha256=def");
+    d.members_sha256.clear();
+    CHECK(baseline_delete_audit(d, true).detail ==
+          "A_B (was deployed; reconciled agents=2) members_sha256=unavailable");
+    d.was_deployed = false;
+    CHECK(baseline_delete_audit(d, true).detail == "A_B (draft)");
+}
+
+TEST_CASE("delete_baseline: a deployed Baseline reports the member count and digest of the snapshot "
+          "it withdrew, a draft and an unreadable snapshot report none",
+          "[pg][guardian_baseline_ops][delete][audit_evidence]") {
+    OpsHarness h;
+    h.seed_armable_guard("g.a", "audit");
+    h.seed_armable_guard("g.b", "audit");
+    const auto id = h.seed_baseline("Dep", {"g.b", "g.a"});
+    REQUIRE(deploy_baseline(h.deps(), id, acked()).status == Status::Ok);
+    // The live members move after the deploy; the delete reports what was deployed.
+    REQUIRE(h.baselines->set_members(id, {"g.a"}).has_value());
+    auto r = delete_baseline(h.deps(), id, acked());
+    REQUIRE(r.status == Status::Ok);
+    CHECK(r.member_count == 2);
+    const auto digest = yuzu::server::sha256_hex("g.a\ng.b");
+    REQUIRE(digest.has_value());
+    CHECK(r.members_sha256 == *digest);
+    CHECK(baseline_delete_audit(r, true).detail.ends_with(" members=2 members_sha256=" + *digest));
+
+    const auto draft = h.seed_baseline("Draft", {"g.a"});
+    auto dr = delete_baseline(h.deps(), draft, {});
+    REQUIRE(dr.status == Status::Ok);
+    CHECK(dr.members_sha256.empty());
+    CHECK(baseline_delete_audit(dr, true).detail == "Draft (draft)");
+
+    const auto broken = h.seed_baseline("Broken", {"g.a"});
+    REQUIRE(deploy_baseline(h.deps(), broken, acked()).status == Status::Ok);
+    h.bl_exec("UPDATE baseline_store.baselines SET deployed_snapshot = 'not json' WHERE baseline_id = '" +
+              broken + "'");
+    auto br = delete_baseline(h.deps(), broken, acked());
+    REQUIRE(br.status == Status::Ok);
+    CHECK(br.members_sha256.empty());
+    CHECK(baseline_delete_audit(br, true).detail.ends_with(" members_sha256=unavailable"));
+}
+
+TEST_CASE("deploy_baseline: a redeploy that drops members reports how many in the closing evidence",
+          "[pg][guardian_baseline_ops][deploy][audit_evidence]") {
+    OpsHarness h;
+    h.seed_armable_guard("a.audit", "audit");
+    h.seed_armable_guard("b.audit", "audit");
+    const auto id = redeploy_candidate(h, "Drop", {"a.audit", "b.audit"}, {"a.audit"});
+    const auto r = deploy_baseline(h.deps(), id, waived_call());
+    REQUIRE(r.status == Status::Ok);
+    CHECK(r.dropped_members == 1);
+    CHECK(baseline_deploy_audit(r, true).detail.ends_with(" dropped=1"));
+}
+
+TEST_CASE("baseline_fan_out is one vocabulary for both twins", "[guardian_baseline_ops][lifecycle_text]") {
+    BaselineOpResult r;
+    r.push_result = 5;
+    auto f = baseline_fan_out(BaselineLifecycleAction::Deploy, r);
+    CHECK(f.token == "dispatched");
+    CHECK(f.agents == 5);
+    r.push_result = 0;
+    CHECK(baseline_fan_out(BaselineLifecycleAction::Deploy, r).token == "dispatched");
+    r.push_result = -1;
+    f = baseline_fan_out(BaselineLifecycleAction::Deploy, r);
+    CHECK(f.token == "not_dispatched");
+    CHECK_FALSE(f.agents.has_value());
+    r.push_result = -2;
+    CHECK(baseline_fan_out(BaselineLifecycleAction::Deploy, r).token == "deferred");
+    // A delete of a draft converges nothing; a delete of a deployed Baseline reports the push.
+    r.push_result = -1;
+    CHECK(baseline_fan_out(BaselineLifecycleAction::Delete, r).token == "not_applicable");
+    r.was_deployed = true;
+    CHECK(baseline_fan_out(BaselineLifecycleAction::Delete, r).token == "not_dispatched");
+    r.push_result = 2;
+    f = baseline_fan_out(BaselineLifecycleAction::Delete, r);
+    CHECK(f.token == "dispatched");
+    CHECK(f.agents == 2);
+}
+
+namespace {
+
+constexpr BaselineOpStatus kAllStatuses[] = {
+    Status::Ok,
+    Status::StoreUnavailable,
+    Status::ReadDegraded,
+    Status::MemberReadDegraded,
+    Status::NotFound,
+    Status::Invalid,
+    Status::Conflict,
+    Status::StoreFailure,
+    Status::ActorUnavailable,
+    Status::AuditRefused,
+    Status::PreconditionFailed,
+    Status::OutcomeUnconfirmed,
+    Status::PreconditionRequired,
+    Status::EmptyRuleSetNotAcknowledged,
+    Status::MemberSetChanged,
+    Status::ApprovalNowRequired,
+};
+// A status added to the enum must be added to the list above, and to the table below.
+static_assert(static_cast<std::size_t>(Status::ApprovalNowRequired) + 1 == std::size(kAllStatuses));
+
+BaselineOpResult result_of(Status s, std::string error = {}) {
+    BaselineOpResult r;
+    r.status = s;
+    r.error = std::move(error);
+    r.rules_total = 7;
+    r.rules_read = true;
+    r.member_count = 3;
+    r.effective_rules = 0;
+    return r;
+}
+
+struct LifecycleRow {
+    Status status;
+    std::string error;
+    BaselineFailureKind kind;
+    bool retryable;
+    const char* audit_result;
+};
+
+} // namespace
+
+TEST_CASE("baseline_lifecycle_failure classifies every status for both transports and both actions",
+          "[guardian_baseline_ops][classifier]") {
+    const std::vector<LifecycleRow> table = {
+        // A read that faulted before any write: nothing was changed, so a retry is safe.
+        {Status::StoreUnavailable, "Baseline store unavailable.", BaselineFailureKind::StoreFault,
+         true, "failure"},
+        {Status::ReadDegraded, "baseline read degraded", BaselineFailureKind::StoreFault, true,
+         "failure"},
+        {Status::MemberReadDegraded, "no database connection: x", BaselineFailureKind::StoreFault,
+         true, "failure"},
+        {Status::NotFound, "no such baseline", BaselineFailureKind::NotFound, false, "denied"},
+        {Status::StoreFailure, std::string(kBaselineRowGonePrefix) + " 'x'",
+         BaselineFailureKind::NotFound, false, "denied"},
+        {Status::StoreFailure, "update failed: boom", BaselineFailureKind::StoreFault, false,
+         "failure"},
+        {Status::ActorUnavailable, "no acting principal", BaselineFailureKind::ActorUnavailable,
+         false, "failure"},
+        {Status::PreconditionFailed, std::string(kBaselineStalePrefix) + " baseline_id 'x'",
+         BaselineFailureKind::PreconditionFailed, false, "denied"},
+        {Status::OutcomeUnconfirmed, std::string(kBaselineOutcomeUnconfirmedPrefix) + " x",
+         BaselineFailureKind::OutcomeUnconfirmed, false, "failure"},
+        {Status::PreconditionRequired, "precondition required",
+         BaselineFailureKind::PreconditionRequired, false, "denied"},
+        {Status::EmptyRuleSetNotAcknowledged, "x", BaselineFailureKind::InvalidInput, false,
+         "denied"},
+        {Status::MemberSetChanged, "x", BaselineFailureKind::InvalidInput, false, "denied"},
+        {Status::ApprovalNowRequired, "x", BaselineFailureKind::InvalidInput, false, "denied"},
+        {Status::Invalid, "bad", BaselineFailureKind::InvalidInput, false, "denied"},
+        {Status::Conflict, std::string(kConflictPrefix) + " taken", BaselineFailureKind::Conflict,
+         false, "failure"},
+    };
+    for (const auto surface : {BaselineSurface::Rest, BaselineSurface::Mcp})
+        for (const auto action : {BaselineLifecycleAction::Deploy, BaselineLifecycleAction::Delete})
+            for (const auto& row : table) {
+                INFO(baseline_op_status_name(row.status) << " rest=" << (surface == BaselineSurface::Rest)
+                                                         << " deploy="
+                                                         << (action == BaselineLifecycleAction::Deploy));
+                const auto f = baseline_lifecycle_failure(surface, action, "0123456789ab",
+                                                          result_of(row.status, row.error));
+                REQUIRE(f.has_value());
+                CHECK(f->kind == row.kind);
+                // Only a read that faulted before any write carries retry advice (the table's
+                // `retryable`): a refused or unconfirmed write may have taken effect, and a
+                // ticketed call has spent its approval, so the caller reads the Baseline first.
+                CHECK(f->retryable == row.retryable);
+                CHECK(f->audit_result == row.audit_result);
+                CHECK(f->audit_target == "0123456789ab");
+                CHECK_FALSE(f->message.empty());
+                CHECK_FALSE(f->audit_detail.empty());
+                // A store's own text never reaches the caller of a fault.
+                if (f->kind == BaselineFailureKind::StoreFault) {
+                    CHECK(f->message.find("boom") == std::string::npos);
+                    CHECK(f->message.find("no database connection") == std::string::npos);
+                }
+            }
+}
+
+TEST_CASE("baseline_lifecycle_failure leaves no status unclassified",
+          "[guardian_baseline_ops][classifier]") {
+    for (const auto status : kAllStatuses) {
+        const auto name = std::string(baseline_op_status_name(status));
+        CHECK(name != "unknown");
+        for (const auto surface : {BaselineSurface::Rest, BaselineSurface::Mcp})
+            for (const auto action : {BaselineLifecycleAction::Deploy,
+                                      BaselineLifecycleAction::Delete}) {
+                const auto f = baseline_lifecycle_failure(surface, action, "", result_of(status));
+                // Only a success and an attempt row the caller already answered have no failure.
+                CHECK(f.has_value() == (status != Status::Ok && status != Status::AuditRefused));
+            }
+    }
+}
+
+TEST_CASE("baseline_lifecycle_failure words the interlock refusal for the action and the surface",
+          "[guardian_baseline_ops][classifier]") {
+    const auto r = result_of(Status::EmptyRuleSetNotAcknowledged);
+    const auto rest_deploy =
+        *baseline_lifecycle_failure(BaselineSurface::Rest, BaselineLifecycleAction::Deploy, "id", r);
+    CHECK(rest_deploy.message.find("rules=7, members=3, effective=0") != std::string::npos);
+    CHECK(rest_deploy.remediation.find("acknowledge_empty_rule_set: true") != std::string::npos);
+    CHECK(rest_deploy.audit_detail == "empty rule set not acknowledged rules=7 members=3 effective=0");
+    const auto mcp_deploy =
+        *baseline_lifecycle_failure(BaselineSurface::Mcp, BaselineLifecycleAction::Deploy, "id", r);
+    CHECK(mcp_deploy.remediation.find("acknowledge_empty_rule_set true") != std::string::npos);
+    const auto rest_delete =
+        *baseline_lifecycle_failure(BaselineSurface::Rest, BaselineLifecycleAction::Delete, "id", r);
+    CHECK(rest_delete.message.find("deployed") != std::string::npos);
+    CHECK(rest_delete.remediation.find("acknowledge_empty_rule_set=true") != std::string::npos);
+    CHECK(rest_delete.audit_detail == "deployed baseline delete not acknowledged");
+    const auto mcp_delete =
+        *baseline_lifecycle_failure(BaselineSurface::Mcp, BaselineLifecycleAction::Delete, "id", r);
+    CHECK(mcp_delete.remediation.find("acknowledge_empty_rule_set true") != std::string::npos);
+    // The stale-token advice names the surface's own read and header.
+    const auto stale = result_of(Status::PreconditionFailed, std::string(kBaselineStalePrefix));
+    CHECK(baseline_lifecycle_failure(BaselineSurface::Rest, BaselineLifecycleAction::Deploy, "id", stale)
+              ->remediation.find("If-Match") != std::string::npos);
+    CHECK(baseline_lifecycle_failure(BaselineSurface::Mcp, BaselineLifecycleAction::Delete, "id", stale)
+              ->remediation.find("if_match") != std::string::npos);
 }
 
 // ── read_baseline_view / baseline_view_json ────────────────────────────────────────────────────
@@ -1101,7 +2175,7 @@ TEST_CASE("read_baseline_view: a deployed Baseline whose members changed needs a
     h.seed_guard("g.a");
     h.seed_guard("g.b");
     const auto id = h.seed_baseline("Core", {"g.a"});
-    REQUIRE(deploy_baseline(h.deps(), id).status == Status::Ok);
+    REQUIRE(deploy_baseline(h.deps(), id, acked()).status == Status::Ok);
 
     auto in_sync = read_baseline_view(h.deps(), id);
     REQUIRE(in_sync.has_value());
@@ -1551,6 +2625,11 @@ TEST_CASE("baseline_failure: each status maps to one kind, row result and retry 
         {Status::StoreFailure, "insert member failed: boom", K::StoreFault, "failure", true},
         {Status::PreconditionRequired, "precondition required", K::PreconditionRequired, "denied",
          false},
+        // Statuses of a deploy and a delete: a create and an update never return them, and
+        // `baseline_lifecycle_failure` describes them. They still classify as a refusal.
+        {Status::EmptyRuleSetNotAcknowledged, "x", K::InvalidInput, "denied", false},
+        {Status::MemberSetChanged, "x", K::InvalidInput, "denied", false},
+        {Status::ApprovalNowRequired, "x", K::InvalidInput, "denied", false},
     };
     // Every status and every kind has a row: a new enumerator that names a token (see
     // baseline_op_status_name, baseline_failure_kind_name) fails here until the table covers it.
@@ -1882,4 +2961,394 @@ TEST_CASE("read_baseline_view: a Baseline with no members reads back with an emp
     REQUIRE(v->has_value());
     CHECK((*v)->member_rule_ids.empty());
     CHECK((*v)->name == "Empty");
+}
+
+// ── A deploy or a delete whose outcome is unknown, and one whose generation did not move ─────────
+
+namespace {
+
+constexpr const char* kNotConfirmedRest =
+    "the outcome is not confirmed; read the Baseline before repeating.";
+constexpr const char* kNotConfirmedMcp =
+    "the outcome is not confirmed; read the Baseline before repeating. A ticketed call has spent "
+    "its approval: request a new one before repeating.";
+
+} // namespace
+
+TEST_CASE("baseline_lifecycle_failure words an unknown outcome for both transports",
+          "[guardian_baseline_ops][classifier][unconfirmed]") {
+    for (const auto action : {BaselineLifecycleAction::Deploy, BaselineLifecycleAction::Delete}) {
+        // A lost reply and a refused write: the write was sent, so the caller reads first.
+        for (const auto status : {Status::OutcomeUnconfirmed, Status::StoreFailure}) {
+            INFO(baseline_op_status_name(status));
+            const auto rest = baseline_lifecycle_failure(
+                BaselineSurface::Rest, action, "0123456789ab",
+                result_of(status, std::string(kBaselineOutcomeUnconfirmedPrefix) + " x"));
+            const auto mcp = baseline_lifecycle_failure(
+                BaselineSurface::Mcp, action, "0123456789ab",
+                result_of(status, std::string(kBaselineOutcomeUnconfirmedPrefix) + " x"));
+            REQUIRE(rest.has_value());
+            REQUIRE(mcp.has_value());
+            // The exact words, with no blind-retry advice and never "nothing was changed".
+            CHECK(rest->remediation == kNotConfirmedRest);
+            CHECK(mcp->remediation == kNotConfirmedMcp);
+            for (const auto* f : {&*rest, &*mcp}) {
+                CHECK_FALSE(f->retryable);
+                CHECK(f->message.find("nothing was changed") == std::string::npos);
+                CHECK(f->remediation.find("retry shortly") == std::string::npos);
+                CHECK(f->remediation.find("only if") == std::string::npos);
+                CHECK(f->audit_result == "failure");
+            }
+        }
+    }
+}
+
+TEST_CASE("baseline_lifecycle_failure words a read that faulted before any write as safe to retry",
+          "[guardian_baseline_ops][classifier][unconfirmed]") {
+    for (const auto action : {BaselineLifecycleAction::Deploy, BaselineLifecycleAction::Delete}) {
+        for (const auto status :
+             {Status::StoreUnavailable, Status::ReadDegraded, Status::MemberReadDegraded}) {
+            INFO(baseline_op_status_name(status));
+            const auto rest = baseline_lifecycle_failure(BaselineSurface::Rest, action, "0123456789ab",
+                                                         result_of(status, "store text"));
+            const auto mcp = baseline_lifecycle_failure(BaselineSurface::Mcp, action, "0123456789ab",
+                                                        result_of(status, "store text"));
+            REQUIRE(rest.has_value());
+            REQUIRE(mcp.has_value());
+            for (const auto* f : {&*rest, &*mcp}) {
+                CHECK(f->kind == BaselineFailureKind::StoreFault);
+                CHECK(f->retryable);
+                CHECK(f->message == "Guardian Baseline store unavailable; nothing was changed");
+                CHECK(f->message.find("store text") == std::string::npos);
+                CHECK(f->audit_result == "failure");
+                CHECK(f->audit_detail == "store unavailable");
+            }
+            CHECK(rest->remediation == "retry shortly");
+            // A ticketed MCP call may have spent its approval before the read faulted.
+            CHECK(mcp->remediation ==
+                  "retry shortly; if the call carried an approval_id and the retry is refused for "
+                  "it, request a new approval");
+        }
+    }
+}
+
+TEST_CASE("deploy_baseline: a connection lost after the write is an unconfirmed outcome",
+          "[pg][guardian_baseline_ops][deploy][unconfirmed]") {
+    OpsHarness h;
+    h.seed_guard("g1");
+    const auto id = h.seed_baseline("Core", {"g1"});
+    const auto gen = h.generation();
+    yuzu::test::install_baseline_connection_drop(h.bl_db->dsn(), "UPDATE");
+    const auto r = deploy_baseline(h.deps(), id, acked());
+    CHECK(r.status == Status::OutcomeUnconfirmed);
+    CHECK(r.error.starts_with(kBaselineOutcomeUnconfirmedPrefix));
+    // The closing row keeps what the call read before it wrote: the name and the member set it
+    // tried to deploy, which a lost reply leaves nowhere else.
+    REQUIRE_FALSE(r.members_sha256.empty());
+    for (const auto surface : {BaselineSurface::Rest, BaselineSurface::Mcp}) {
+        const auto f = baseline_lifecycle_failure(surface, BaselineLifecycleAction::Deploy, id, r);
+        REQUIRE(f.has_value());
+        CHECK(f->audit_detail ==
+              "outcome unconfirmed name=Core members=1 members_sha256=" + r.members_sha256);
+    }
+    // Nothing converged: no hook, no push, no generation bump.
+    CHECK(h.mutations == 0);
+    CHECK(h.pushes.empty());
+    CHECK(h.generation() == gen);
+    for (const auto surface : {BaselineSurface::Rest, BaselineSurface::Mcp}) {
+        const auto f = baseline_lifecycle_failure(surface, BaselineLifecycleAction::Deploy, id, r);
+        REQUIRE(f.has_value());
+        CHECK(f->kind == BaselineFailureKind::OutcomeUnconfirmed);
+        CHECK_FALSE(f->retryable);
+        CHECK(f->remediation == (surface == BaselineSurface::Rest ? kNotConfirmedRest
+                                                                  : kNotConfirmedMcp));
+    }
+}
+
+TEST_CASE("delete_baseline: a connection lost after the write is an unconfirmed outcome",
+          "[pg][guardian_baseline_ops][delete][unconfirmed]") {
+    OpsHarness h;
+    const auto id = h.seed_baseline("Live");
+    REQUIRE(h.baselines->mark_deployed(id, R"(["r1"])", "bob").has_value());
+    h.mutations = 0;
+    const auto gen = h.generation();
+    yuzu::test::install_baseline_connection_drop(h.bl_db->dsn(), "DELETE");
+    const auto r = delete_baseline(h.deps(), id, acked());
+    CHECK(r.status == Status::OutcomeUnconfirmed);
+    // The name and the snapshot the delete tried to withdraw are read before the write and kept.
+    CHECK(r.name == "Live");
+    REQUIRE_FALSE(r.members_sha256.empty());
+    for (const auto surface : {BaselineSurface::Rest, BaselineSurface::Mcp}) {
+        const auto f = baseline_lifecycle_failure(surface, BaselineLifecycleAction::Delete, id, r);
+        REQUIRE(f.has_value());
+        CHECK(f->audit_detail ==
+              "outcome unconfirmed name=Live members=1 members_sha256=" + r.members_sha256);
+    }
+    CHECK(h.mutations == 0);
+    CHECK(h.pushes.empty());
+    CHECK(h.generation() == gen);
+    for (const auto surface : {BaselineSurface::Rest, BaselineSurface::Mcp}) {
+        const auto f = baseline_lifecycle_failure(surface, BaselineLifecycleAction::Delete, id, r);
+        REQUIRE(f.has_value());
+        CHECK(f->kind == BaselineFailureKind::OutcomeUnconfirmed);
+        CHECK_FALSE(f->retryable);
+    }
+}
+
+TEST_CASE("deploy_baseline: a generation that cannot be raised is reported, not hidden",
+          "[pg][guardian_baseline_ops][deploy][generation_bump]") {
+    OpsHarness h;
+    const auto id = h.seed_baseline("Core");
+    // The generation row is gone, so the bump statement matches nothing.
+    h.gs_exec("DELETE FROM guaranteed_state_store.guardian_meta WHERE key = 'policy_generation'");
+    const auto r = deploy_baseline(h.deps(), id, acked());
+    // The Baseline is deployed and the push still ran for the agents that are connected.
+    REQUIRE(r.status == Status::Ok);
+    CHECK(h.baselines->get_baseline(id)->lifecycle == kBaselineDeployed);
+    CHECK(r.generation_bump_failed);
+    CHECK(h.pushes.size() == 1);
+    CHECK(r.push_result == 3);
+    // The fan-out stays inside its closed vocabulary and says nothing was dispatched.
+    const auto fan = baseline_fan_out(BaselineLifecycleAction::Deploy, r);
+    CHECK(fan.token == "not_dispatched");
+    CHECK_FALSE(fan.agents.has_value());
+    const auto audit = baseline_deploy_audit(r, /*with_member_digest=*/true);
+    CHECK(audit.result == "degraded");
+    CHECK(audit.detail.find(" generation_bump=failed") != std::string::npos);
+}
+
+TEST_CASE("deploy_baseline: a raised generation leaves the audit row and the fan-out as they were",
+          "[pg][guardian_baseline_ops][deploy][generation_bump]") {
+    OpsHarness h;
+    const auto id = h.seed_baseline("Core");
+    const auto r = deploy_baseline(h.deps(), id, acked());
+    REQUIRE(r.status == Status::Ok);
+    CHECK_FALSE(r.generation_bump_failed);
+    CHECK(baseline_fan_out(BaselineLifecycleAction::Deploy, r).token == "dispatched");
+    const auto audit = baseline_deploy_audit(r, true);
+    CHECK(audit.result == "success");
+    CHECK(audit.detail.find("generation_bump") == std::string::npos);
+}
+
+TEST_CASE("delete_baseline: a generation that cannot be raised is reported for a deployed Baseline only",
+          "[pg][guardian_baseline_ops][delete][generation_bump]") {
+    OpsHarness h;
+    const auto live = h.seed_baseline("Live");
+    REQUIRE(h.baselines->mark_deployed(live, "[]", "bob").has_value());
+    h.gs_exec("DELETE FROM guaranteed_state_store.guardian_meta WHERE key = 'policy_generation'");
+    const auto r = delete_baseline(h.deps(), live, acked());
+    REQUIRE(r.status == Status::Ok);
+    CHECK(r.generation_bump_failed);
+    CHECK(baseline_fan_out(BaselineLifecycleAction::Delete, r).token == "not_dispatched");
+    const auto audit = baseline_delete_audit(r);
+    CHECK(audit.result == "degraded");
+    CHECK(audit.detail.find(" generation_bump=failed") != std::string::npos);
+    // A draft needs no convergence: the bump is not attempted and nothing is reported.
+    const auto draft = h.seed_baseline("Draft");
+    const auto d = delete_baseline(h.deps(), draft);
+    REQUIRE(d.status == Status::Ok);
+    CHECK_FALSE(d.generation_bump_failed);
+    CHECK(baseline_fan_out(BaselineLifecycleAction::Delete, d).token == "not_applicable");
+}
+
+TEST_CASE("deploy_baseline and delete_baseline: a push that throws after the write is a failed push",
+          "[pg][guardian_baseline_ops][deploy][delete][generation_bump]") {
+    OpsHarness h;
+    const auto id = h.seed_baseline("Core");
+    auto d = h.deps();
+    d.push_fn = [](const std::string&, bool) -> int { throw std::runtime_error("push boom"); };
+    const auto deployed = deploy_baseline(d, id, acked());
+    REQUIRE(deployed.status == Status::Ok);
+    CHECK(deployed.push_result == -1);
+    CHECK_FALSE(deployed.generation_bump_failed);
+    CHECK(baseline_fan_out(BaselineLifecycleAction::Deploy, deployed).token == "not_dispatched");
+    CHECK(h.baselines->get_baseline(id)->lifecycle == kBaselineDeployed);
+    const auto removed = delete_baseline(d, id, acked());
+    REQUIRE(removed.status == Status::Ok);
+    CHECK(removed.push_result == -1);
+    CHECK_FALSE(h.baselines->get_baseline(id).has_value());
+}
+
+TEST_CASE("deploy_baseline: the member count is the one the deploy read before it wrote",
+          "[pg][guardian_baseline_ops][deploy][member_count]") {
+    OpsHarness h;
+    h.seed_armable_guard("g1");
+    h.seed_armable_guard("g2");
+    const auto id = h.seed_baseline("Pair", {"g1", "g2"});
+    auto d = h.deps();
+    // A store that stops answering member reads once the write is in: the result must not read it.
+    d.push_fn = [&](const std::string&, bool) {
+        h.bl_exec("ALTER TABLE baseline_store.baseline_rules RENAME TO yuzu_test_gone");
+        return 1;
+    };
+    const auto r = deploy_baseline(d, id);
+    REQUIRE(r.status == Status::Ok);
+    CHECK(r.member_count == 2);
+    CHECK(baseline_deploy_audit(r).detail.find("members=2") != std::string::npos);
+}
+
+TEST_CASE("deploy_baseline: the empty-set refusal of a redeploy that drops members counts the Guards",
+          "[pg][guardian_baseline_ops][deploy][probe]") {
+    OpsHarness h;
+    h.seed_armable_guard("a.audit", "audit");
+    h.seed_armable_guard("b.audit", "audit");
+    const auto id = redeploy_candidate(h, "EmptyAudit", {"a.audit"}, {});
+    const auto r = deploy_baseline(h.deps(), id, waived_call());
+    REQUIRE(r.status == Status::EmptyRuleSetNotAcknowledged);
+    CHECK(r.rules_total == 2);
+    CHECK(r.dropped_members == 1);
+    const auto f = baseline_lifecycle_failure(BaselineSurface::Rest, BaselineLifecycleAction::Deploy,
+                                              id, r);
+    REQUIRE(f.has_value());
+    CHECK(f->message.find("rules=2, members=0, effective=0") != std::string::npos);
+}
+
+// -- the lifecycle counting hook: ONE call per deploy or delete attempt ------------------------
+
+namespace {
+
+using LifecycleCall = std::pair<BaselineLifecycleAction, BaselineLifecycleResult>;
+
+// The deps of the harness with a hook that records every call it receives.
+BaselineOpsDeps counted_deps(OpsHarness& h, std::vector<LifecycleCall>& calls) {
+    auto d = h.deps();
+    d.lifecycle_result_fn = [&calls](BaselineLifecycleAction a, BaselineLifecycleResult r) {
+        calls.emplace_back(a, r);
+    };
+    return d;
+}
+
+} // namespace
+
+TEST_CASE("lifecycle hook: a refused deploy and a refused delete are each counted once",
+          "[pg][guardian_baseline_ops][deploy][delete][lifecycle_result]") {
+    OpsHarness h;
+    std::vector<LifecycleCall> calls;
+    const auto empty = h.seed_baseline("Empty");
+    // No acknowledgement for a deploy that arms nothing.
+    CHECK(deploy_baseline(counted_deps(h, calls), empty).status ==
+          Status::EmptyRuleSetNotAcknowledged);
+    REQUIRE(calls.size() == 1);
+    CHECK(calls[0] == LifecycleCall{BaselineLifecycleAction::Deploy, BaselineLifecycleResult::Refused});
+
+    // A missing Baseline is a refusal too.
+    CHECK(deploy_baseline(counted_deps(h, calls), "000000000000", acked()).status ==
+          Status::NotFound);
+    REQUIRE(calls.size() == 2);
+    CHECK(calls[1].second == BaselineLifecycleResult::Refused);
+
+    // The delete of a deployed Baseline without the acknowledgement.
+    const auto live = h.seed_baseline("Live");
+    REQUIRE(h.baselines->mark_deployed(live, "[]", "bob").has_value());
+    calls.clear();
+    CHECK(delete_baseline(counted_deps(h, calls), live).status ==
+          Status::EmptyRuleSetNotAcknowledged);
+    REQUIRE(calls.size() == 1);
+    CHECK(calls[0] == LifecycleCall{BaselineLifecycleAction::Delete, BaselineLifecycleResult::Refused});
+    CHECK(h.baselines->get_baseline(live).has_value());
+}
+
+TEST_CASE("lifecycle hook: an applied deploy and an applied delete are each counted once",
+          "[pg][guardian_baseline_ops][deploy][delete][lifecycle_result]") {
+    OpsHarness h;
+    std::vector<LifecycleCall> calls;
+    const auto id = h.seed_baseline("Core");
+    REQUIRE(deploy_baseline(counted_deps(h, calls), id, acked()).status == Status::Ok);
+    REQUIRE(calls.size() == 1);
+    CHECK(calls[0] == LifecycleCall{BaselineLifecycleAction::Deploy, BaselineLifecycleResult::Applied});
+
+    REQUIRE(delete_baseline(counted_deps(h, calls), id, acked()).status == Status::Ok);
+    REQUIRE(calls.size() == 2);
+    CHECK(calls[1] == LifecycleCall{BaselineLifecycleAction::Delete, BaselineLifecycleResult::Applied});
+
+    // A draft's delete changes nothing the fleet enforces and is applied as well.
+    const auto draft = h.seed_baseline("Draft");
+    REQUIRE(delete_baseline(counted_deps(h, calls), draft).status == Status::Ok);
+    REQUIRE(calls.size() == 3);
+    CHECK(calls[2].second == BaselineLifecycleResult::Applied);
+}
+
+TEST_CASE("lifecycle hook: a deploy whose generation cannot be raised is counted as bump_failed",
+          "[pg][guardian_baseline_ops][deploy][lifecycle_result][generation_bump]") {
+    OpsHarness h;
+    std::vector<LifecycleCall> calls;
+    const auto id = h.seed_baseline("Core");
+    h.gs_exec("DELETE FROM guaranteed_state_store.guardian_meta WHERE key = 'policy_generation'");
+    const auto r = deploy_baseline(counted_deps(h, calls), id, acked());
+    REQUIRE(r.status == Status::Ok);
+    CHECK(r.generation_bump_failed);
+    REQUIRE(calls.size() == 1);
+    CHECK(calls[0] ==
+          LifecycleCall{BaselineLifecycleAction::Deploy, BaselineLifecycleResult::BumpFailed});
+}
+
+TEST_CASE("lifecycle hook: a deploy whose commit is not confirmed is counted as unconfirmed",
+          "[pg][guardian_baseline_ops][deploy][lifecycle_result][unconfirmed]") {
+    OpsHarness h;
+    std::vector<LifecycleCall> calls;
+    h.seed_guard("g1");
+    const auto id = h.seed_baseline("Core", {"g1"});
+    yuzu::test::install_baseline_connection_drop(h.bl_db->dsn(), "UPDATE");
+    CHECK(deploy_baseline(counted_deps(h, calls), id, acked()).status ==
+          Status::OutcomeUnconfirmed);
+    REQUIRE(calls.size() == 1);
+    CHECK(calls[0] ==
+          LifecycleCall{BaselineLifecycleAction::Deploy, BaselineLifecycleResult::Unconfirmed});
+}
+
+TEST_CASE("lifecycle hook: a store that is not open is counted as failed, and no hook is a no-op",
+          "[pg][guardian_baseline_ops][deploy][lifecycle_result]") {
+    OpsHarness h;
+    std::vector<LifecycleCall> calls;
+    auto d = counted_deps(h, calls);
+    d.baselines = nullptr;
+    CHECK(deploy_baseline(d, "000000000000", acked()).status == Status::StoreUnavailable);
+    REQUIRE(calls.size() == 1);
+    CHECK(calls[0] == LifecycleCall{BaselineLifecycleAction::Deploy, BaselineLifecycleResult::Failed});
+
+    // No hook installed: the operation behaves as it always did.
+    const auto id = h.seed_baseline("Core");
+    CHECK(deploy_baseline(h.deps(), id, acked()).status == Status::Ok);
+    // A hook that throws never changes the answer.
+    auto throwing = h.deps();
+    throwing.lifecycle_result_fn = [](BaselineLifecycleAction, BaselineLifecycleResult) {
+        throw std::runtime_error("hook failed");
+    };
+    CHECK(delete_baseline(throwing, id, acked()).status == Status::Ok);
+}
+
+TEST_CASE("lifecycle hook: an operation that throws is counted as failed once and the exception stands",
+          "[pg][guardian_baseline_ops][deploy][delete][lifecycle_result]") {
+    OpsHarness h;
+    std::vector<LifecycleCall> calls;
+    const auto id = h.seed_baseline("Core");
+    auto d = counted_deps(h, calls);
+    // The attempt hook runs before the first write: a throw there escapes the operation.
+    d.attempt_fn = []() -> bool { throw std::runtime_error("attempt boom"); };
+    CHECK_THROWS_AS(deploy_baseline(d, id, acked()), std::runtime_error);
+    REQUIRE(calls.size() == 1);
+    CHECK(calls[0] == LifecycleCall{BaselineLifecycleAction::Deploy, BaselineLifecycleResult::Failed});
+    CHECK_THROWS_AS(delete_baseline(d, id), std::runtime_error);
+    REQUIRE(calls.size() == 2);
+    CHECK(calls[1] == LifecycleCall{BaselineLifecycleAction::Delete, BaselineLifecycleResult::Failed});
+    // Nothing was written.
+    CHECK(h.baselines->get_baseline(id)->lifecycle == kBaselineDraft);
+}
+
+TEST_CASE("lifecycle result classification maps every status to one result",
+          "[guardian_baseline_ops][lifecycle_result]") {
+    using R = BaselineLifecycleResult;
+    CHECK(classify_baseline_lifecycle_result(Status::Ok, false) == R::Applied);
+    CHECK(classify_baseline_lifecycle_result(Status::Ok, true) == R::BumpFailed);
+    CHECK(classify_baseline_lifecycle_result(Status::OutcomeUnconfirmed, false) == R::Unconfirmed);
+    for (const auto s : {Status::StoreUnavailable, Status::ReadDegraded, Status::MemberReadDegraded,
+                         Status::StoreFailure, Status::AuditRefused})
+        CHECK(classify_baseline_lifecycle_result(s, false) == R::Failed);
+    for (const auto s : {Status::NotFound, Status::Invalid, Status::Conflict,
+                         Status::ActorUnavailable, Status::PreconditionFailed,
+                         Status::PreconditionRequired, Status::EmptyRuleSetNotAcknowledged,
+                         Status::MemberSetChanged, Status::ApprovalNowRequired})
+        CHECK(classify_baseline_lifecycle_result(s, false) == R::Refused);
+    // A bump failure only matters on an applied write.
+    CHECK(classify_baseline_lifecycle_result(Status::NotFound, true) == R::Refused);
 }

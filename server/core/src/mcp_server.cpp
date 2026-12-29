@@ -21,6 +21,7 @@
 #include "mcp_orientation.hpp" // shared initialize.instructions / yuzu://about source (2g PR 1)
 #include "me_response.hpp" // shared get_me body builder (REST /api/v1/me + legacy /api/me twin)
 #include "rbac_enforcement_read.hpp" // shared builder behind get_rbac_enforcement (REST twin: GET /api/v1/rbac/enforcement, #6033)
+#include "mcp_baseline_lifecycle_gate.hpp" // the Baseline lifecycle tools' approval gate
 #include "mcp_policy.hpp"
 #include "request_credential_pin.hpp" // request_pin::refused_principal
 #include "hardware_routes.hpp"   // HardwareRoutes::*Fn: the static_asserts pinning ToolDeps
@@ -11488,6 +11489,16 @@ McpServer::HandlerFn McpServer::build_handler(
             // and handed to the handler in the context. Empty for every other call.
             std::optional<std::chrono::seconds> submit_remaining_ttl;
 
+            // deploy_guardian_baseline / delete_guardian_baseline only: what the Baseline lifecycle
+            // gate (mcp_baseline_lifecycle_gate.hpp) settled, handed to the handler in the context.
+            // `baseline_gate` is its verdict; `baseline_effect_digest` is the member-state digest
+            // the call may deploy (set at a waiver and on a bound ticket); `baseline_ticket_consumed`
+            // is set only after consume_ticket spent an approved ticket for this call.
+            BaselineGateVerdict baseline_gate;
+            std::string baseline_effect_digest;
+            bool baseline_ticket_consumed = false;
+            std::optional<std::int64_t> baseline_approved_updated_at;
+
             // ── C8: Generic tier + approval checks via catalogue().security ──
             // Look up the tool's (securable_type, operation) pair and run
             // tier_allows() / requires_approval() generically.  This fires
@@ -11544,10 +11555,36 @@ McpServer::HandlerFn McpServer::build_handler(
                     return;
                 }
 
+                // Guardian Baseline deploy and delete: the tool's own permission, then the checks the
+                // operation would refuse anyway, BEFORE any ticket is minted, recalled or spent
+                // (order: tier -> RBAC -> probe -> mint, as execute_workflow below). A refused call
+                // mints and spends nothing and a caller without the permission learns nothing about
+                // the Baseline. A deploy that is observe-only (every member and every dropped
+                // previous member in audit mode) is waived: no ticket for this call.
+                if (is_baseline_lifecycle_tool(tool_name)) {
+                    if (!perm_fn(req, res, std::string(sec_type), std::string(sec_op)))
+                        return;
+                    baseline_gate = evaluate_baseline_lifecycle_gate(
+                        tool_name, args, req, tool_deps_);
+                    if (baseline_gate.kind == BaselineGateVerdict::Kind::Refuse) {
+                        const bool audit_ok =
+                            mcp_audit(baseline_gate.audit_result, baseline_gate.audit_detail) &&
+                            baseline_gate.domain_row_persisted;
+                        res.set_content(a4_error(baseline_gate.code, baseline_gate.message,
+                                                 baseline_gate.remediation,
+                                                 baseline_gate.retry_after_ms, {}, audit_ok),
+                                        "application/json");
+                        return;
+                    }
+                    if (baseline_gate.kind == BaselineGateVerdict::Kind::Waive)
+                        baseline_effect_digest = baseline_gate.digest;
+                }
+
                 // requires_approval_for_tool: false for the closed mcp_policy.hpp
-                // kApprovalExemptTools list (each name and its owner ruling are recorded there);
-                // every other tool is unchanged.
-                if (requires_approval_for_tool(tier, tool_name, sec_type, sec_op)) {
+                // kApprovalExemptTools list (each name and its owner ruling are recorded there),
+                // true for the kApprovalForcedTools list; every other tool is unchanged.
+                if (baseline_gate.kind != BaselineGateVerdict::Kind::Waive &&
+                    requires_approval_for_tool(tier, tool_name, sec_type, sec_op)) {
                     // A service-scoped session can never run execute_instruction or
                     // create_result_set_from_echo_query: each handler's first gate is the global
                     // Execution:Execute check, which refuses it (the pair is not on the empty
@@ -11625,6 +11662,15 @@ McpServer::HandlerFn McpServer::build_handler(
                     }
                     const std::string args_canon = *args_canon_opt;
                     std::string canon = args_canon;
+                    // A deploy's ticket is bound to the member state and content the gate read (the
+                    // Baseline, each member's id, enabled flag, mode and definition, and for a
+                    // redeploy the dropped previous members); a delete's to the Baseline it names
+                    // (lifecycle, version token and snapshot digest). An approval covers exactly
+                    // what the approver saw; a call the gate could not read carries the arguments
+                    // alone.
+                    if (baseline_gate.kind == BaselineGateVerdict::Kind::Bind &&
+                        !baseline_gate.canon_prefix.empty())
+                        canon = baseline_gate.canon_prefix + args_canon;
                     // The continuation parameter of a covered read (approval_continuation.hpp),
                     // else empty. Set below, for execute_instruction only, once the row is
                     // classified; read again at the recall's cover arm.
@@ -12675,6 +12721,10 @@ McpServer::HandlerFn McpServer::build_handler(
                     const std::string mint_remediation =
                         tool_name == "submit_outbound_request"
                             ? std::string{yuzu::server::outbound::kApproverRemediation}
+                        : tool_name == "deploy_guardian_baseline"
+                            ? std::string{yuzu::server::outbound::kBaselineDeployApproverRemediation}
+                        : tool_name == "delete_guardian_baseline"
+                            ? std::string{yuzu::server::outbound::kBaselineDeleteApproverRemediation}
                         : (tool_name == "cancel_outbound_request" ||
                            tool_name == "resolve_outbound_request" ||
                            tool_name == "replay_outbound_request" ||
@@ -13571,6 +13621,11 @@ McpServer::HandlerFn McpServer::build_handler(
                         // set AFTER the "approved" row above so that row itself (result
                         // "approved", not "failure") never counts.
                         approval_ticket_just_consumed = true;
+                        if (baseline_gate.kind == BaselineGateVerdict::Kind::Bind) {
+                            baseline_ticket_consumed = true;
+                            baseline_effect_digest = baseline_gate.digest;
+                            baseline_approved_updated_at = baseline_gate.updated_at;
+                        }
                     }
                     // Ticket consumed → fall through to the tool handler below.
                     // NOTE: the per-handler perm_fn (real RBAC op) has not run
@@ -13641,7 +13696,10 @@ McpServer::HandlerFn McpServer::build_handler(
                                           ctx_a4_error,
                                           &tool_result,
                                           &tool_deps_,
-                                          submit_remaining_ttl};
+                                          submit_remaining_ttl,
+                                          baseline_effect_digest,
+                                          baseline_ticket_consumed,
+                                          baseline_approved_updated_at};
                 dispatch_registry_handler(registry_handler, tool_name, ctx);
                 return;
             }

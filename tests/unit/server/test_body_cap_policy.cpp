@@ -229,12 +229,14 @@ constexpr ExpectedResolution kExpected[] = {
     // lookalike sibling nor the guardian_rule_authoring prefix swallows it.
     {"POST",   "/api/v1/guaranteed-state/policy-generation/raise",     1u * 1024, false, "guardian_policy_generation"},
     {"POST",   "/api/v1/guaranteed-state/policy-generation-evil/raise", 4u * 1024 * 1024, false, "default"},
-    // body_cap_policy.hpp guardian_baseline row: the Guardian Baseline create and update routes
-    // (rest_api_v1.cpp). ANY method. A name, a description and up to 500 rule ids: 256 KiB. A
+    // body_cap_policy.hpp guardian_baseline row: the Guardian Baseline create, update, deploy and
+    // delete routes (rest_api_v1.cpp). ANY method. A name, a description and up to 500 rule ids: 256 KiB. A
     // segment-boundary probe proves a lookalike sibling does not inherit it.
     {"POST",   "/api/v1/guaranteed-state/baselines",                   256u * 1024, false, "guardian_baseline"},
     {"PUT",    "/api/v1/guaranteed-state/baselines/0123456789ab",      256u * 1024, false, "guardian_baseline"},
     {"GET",    "/api/v1/guaranteed-state/baselines/0123456789ab",      256u * 1024, false, "guardian_baseline"},
+    {"POST",   "/api/v1/guaranteed-state/baselines/0123456789ab/deploy", 256u * 1024, false, "guardian_baseline"},
+    {"DELETE", "/api/v1/guaranteed-state/baselines/0123456789ab",      256u * 1024, false, "guardian_baseline"},
     {"POST",   "/api/v1/guaranteed-state/baselines-evil",              4u * 1024 * 1024, false, "default"},
     // body_cap_policy.hpp users row — the /api/v1/users REST v1 subtree
     // (#5342 password routes + unlock + elevation-eligibility). ANY method;
