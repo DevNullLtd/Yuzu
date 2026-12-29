@@ -45,12 +45,14 @@
 /// or an earlier attempt, and Yuzu does not check that it created nothing before it answered.
 /// `outcome` shows only the last settled attempt (a throttle can be followed by a send that did not
 /// go out), so the texts tell the operator to search the vendor for the record before a replay or a
-/// new request unless `attempt_no` is 0 or 1, `outcome` is absent or `not_sent` and the request was
-/// never in `needs_resolution` (a claim lost after the send intent writes no outcome). A replay needs the token of a preview the operator read
-/// (the service recomputes it and refuses a stale one) and the attempt number the operator saw. A
-/// replay sends with a new idempotency key. The preview shows the request as the next send would
-/// render it, with personal values masked, the credential header named without a value, and a
-/// `preview_token`. Neither route opens a credential or sends anything.
+/// new request unless `attempt_no` is 0 or 1, `generation` is 1, `outcome` is absent or `not_sent`
+/// and the state is not `needs_resolution` or `abandoned`. A claim lost after the send intent
+/// writes no outcome, and a `send_again` then raises only `generation`. A replay needs the token of
+/// a preview the operator read (the service recomputes it and refuses a stale one) and the attempt
+/// number the operator saw. A replay sends with a new idempotency key. The preview shows the
+/// request as the next send would render it, with personal values masked, the credential
+/// header named without a value, and a `preview_token`. Neither route opens a
+/// credential or sends anything.
 ///
 /// BODIES. Cancel: empty, or one JSON object `{note?}`. Resolve: one JSON object
 /// `{action, expected_attempt_no, external_ref?, confirm_duplicate_risk?, preview_token?, note?}`;
@@ -194,9 +196,10 @@ struct ResolutionRefusal {
         return fault(409, "the request's data was removed when its retention period ended, so it "
                           "cannot be sent again. Submit a new request, but first search the vendor "
                           "for the record unless this one shows that nothing was sent: attempt_no "
-                          "is 0 or 1, outcome is absent or not_sent, and it was never in "
-                          "needs_resolution. If you cannot read it, search. Do not submit if the record is there; a "
-                          "search that finds nothing is not proof that it is not");
+                          "is 0 or 1, generation is 1, outcome is absent or not_sent, and state is "
+                          "not needs_resolution or abandoned. If you cannot read it, search. Do "
+                          "not submit if the record is there; a search that finds nothing is not "
+                          "proof that it is not");
     case ResolutionError::PreviewStale:
         return fault(409, "the request or its connection's settings (revision) changed after the "
                           "preview was made; read the preview again and repeat the call with the "
@@ -208,10 +211,11 @@ struct ResolutionRefusal {
                           "be corrected: submit a new request, after cancelling this one if it is "
                           "dead with an ordering key, which releases its key. Before the new "
                           "request, search the vendor for the record unless this one shows "
-                          "that nothing was sent: attempt_no is 0 or 1, outcome is absent or "
-                          "not_sent (a cancel keeps both and replaces the reason), and it was "
-                          "never in needs_resolution. If you cannot read it, search. Do not submit if the record is there; a search that finds "
-                          "nothing is not proof that it is not");
+                          "that nothing was sent: attempt_no is 0 or 1, generation is 1, outcome "
+                          "is absent or not_sent (a cancel keeps all three and replaces the "
+                          "reason), and state is not needs_resolution or abandoned. If you cannot "
+                          "read it, search. Do not submit if the record is there; a search that "
+                          "finds nothing is not proof that it is not");
     case ResolutionError::EffectUnknown:
         return fault(409, "the attempt of the request's latest claim may have reached the vendor, "
                           "so it is not replayed; check the vendor, and submit a new request if "

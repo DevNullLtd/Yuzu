@@ -91,10 +91,10 @@
 /// does not ask for a duplicate-risk confirmation: Yuzu treats a `dead` request as having had no
 /// effect in its current generation. The vendor may have answered this or an
 /// earlier attempt, and Yuzu does not check that it created nothing before it answered, so the
-/// operator searches the vendor first unless the request shows that nothing was sent. `send_again` accepts the
-/// same token and checks it the same way when it is given. The service writes no audit row for a
-/// preview; the REST route writes only the denied `outbound.request.preview` row of an engine
-/// principal's refused call.
+/// operator searches the vendor first unless the request shows that nothing was sent. `send_again`
+/// accepts the same token and checks it the same way when it is given. The service writes no audit
+/// row for a preview; the REST route writes only the denied `outbound.request.preview` row of an
+/// engine principal's refused call.
 ///
 /// DUPLICATE RISK. `send_again` is the one place the engine knowingly allows a second effect: the
 /// vendor may already have acted on the earlier send. It is refused unless the caller sets

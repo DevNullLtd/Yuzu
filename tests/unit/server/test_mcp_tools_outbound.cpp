@@ -3034,7 +3034,7 @@ void check_cancel_text(const std::string& text) {
     check_search_before_new_submit(text);
     const auto replaced = text.find("replaces outcome_reason with " +
                                     std::string{ob::reason::kOperatorCancelled} +
-                                    " and keeps outcome and attempt_no");
+                                    " and keeps outcome, attempt_no and generation");
     const auto after = text.find("After the cancel and before that new");
     const auto search = text.find("search the vendor for the record");
     REQUIRE(replaced != std::string::npos);
@@ -3046,6 +3046,9 @@ void check_cancel_text(const std::string& text) {
     // The condition is not the reason, which the cancel has replaced.
     CHECK_FALSE(has_text(text, ob::reason::kRejectedByVendor));
     CHECK_FALSE(has_text(text, ob::reason::kThrottleBeyondHorizon));
+    // A send_again after a lost claim leaves attempt_no and outcome as they were and raises only
+    // the generation, and the request can then be cancelled before its next claim.
+    CHECK(has_text(text, "generation is 1"));
     CHECK(has_text(text, "If you cannot read the request, search"));
 }
 
@@ -3071,7 +3074,10 @@ TEST_CASE("outbound resolution tools: the replay, preview and cancel description
         return h.served_tool(tool)["description"].get<std::string>();
     };
     check_replay_text(description_of(kReplay));
-    check_search_before_new_submit(description_of(kPreview));
+    const auto preview = description_of(kPreview);
+    check_search_before_new_submit(preview);
+    CHECK(has_text(preview, "generation is 1"));
+    CHECK(has_text(preview, "state is not needs_resolution or abandoned"));
     check_cancel_text(description_of(kCancel));
 }
 

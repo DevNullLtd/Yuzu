@@ -54,7 +54,7 @@ read the earlier attempts first.
 | `needs_resolution` | the outcome is unknown: the request may or may not have reached the vendor | decide, then `resolve` (below). The one thing that moves it on without you is the sender's check of a class C request, which marks it `delivered` when it finds one row; every other request in this state waits for you. If it has an ordering key, the later requests of the key wait until it is resolved. A request that shows a `check` object (class C) is waiting for the sender's check: see [a request waits for its check](#a-request-waits-for-its-check). `send_again` is refused for it until the check ends |
 | `delivered` | finished: sent, or marked delivered by an operator | none |
 | `dead` | finished: refused by the vendor or ended by a send-time check | `preview`, then `replay` it to send it again as the same request ([A `dead` request is to be sent again](#a-dead-request-is-to-be-sent-again)), or leave it. A `replay` is refused `409` `duplicate_found` when a check found more than one row for the request ([a request waits for its check](#a-request-waits-for-its-check)). Or submit a new request with a new caller key. Search the vendor for the record before either, unless [the request shows that nothing was sent](#when-to-search-the-vendor-first). A `dead` request that has an ordering key still holds its key: `replay` it (it is then sent in its place and holds the key until it ends), or `cancel` it to release the key and let the later requests be sent ([A key is blocked](#a-key-is-blocked)) |
-| `expired` | finished undelivered: it ran out of life before it was delivered | none. Submit again with a new caller key |
+| `expired` | finished undelivered: it ran out of life before it was delivered | none. Submit again with a new caller key, but first search the vendor for the record unless [the request shows that nothing was sent](#when-to-search-the-vendor-first) |
 | `cancelled` | finished: an operator cancelled it while it was queued and not being sent, or released it from `dead` with an ordering key | none |
 | `abandoned` | finished: an operator decided it was not delivered and should not be sent again | none |
 
@@ -392,7 +392,7 @@ request is not sent and is not repeated, so decide first whether the work it ask
 it does, submit it again with a new caller key, and it will queue behind the requests already waiting. Search
 the vendor for the record before you submit the work again, unless
 [the request shows that nothing was sent](#when-to-search-the-vendor-first) (the cancel replaces the
-reason with `operator_cancelled` and keeps `outcome` and `attempt_no`).
+reason with `operator_cancelled` and keeps `outcome`, `attempt_no` and `generation`).
 If you need the work done before the requests that waited, cancel those waiting requests too and submit
 them again in the order you want.
 
@@ -495,18 +495,22 @@ it a second time.
 ### When to search the vendor first
 
 Search the vendor for the record before you replay a request or submit its work again, unless the request
-shows that nothing was sent. It shows that only when all three are true:
+shows that nothing was sent. It shows that only when all four are true:
 
 - `attempt_no` is 0 or 1;
+- `generation` is 1;
 - `outcome` is absent or `not_sent`;
-- the request was never in `needs_resolution` (its state is not `needs_resolution` or `abandoned`).
+- `state` is not `sending`, `needs_resolution`, `delivered` or `abandoned`.
 
 If you cannot read the request, search. `outcome` shows only the last settled attempt: a request that the
-vendor throttled, that then could not be sent, and that a check then refused reads `not_sent` with
-`attempt_no` 3. `attempt_no` also counts claims that sent nothing, so the search is sometimes not needed.
+vendor throttled, that then could not be sent, and that a send-time check then refused reads `not_sent` with
+`attempt_no` 3. `generation` matters because a claim that was lost after the send started leaves no
+`outcome`: if an operator then used `send_again` and the request was cancelled or expired before the next
+claim, `attempt_no` is still 1, but the vendor may have the record. `attempt_no` also counts claims that sent
+nothing, and a replay raises `generation` too, so the rule sometimes asks for a search that was not needed.
 The `outbound.request.outcome` audit rows of the request can show what each attempt did, but a missing row
-does not show that nothing was sent. A cancel replaces the reason and keeps `outcome` and `attempt_no`. A
-search that finds nothing is not proof that the record is not there.
+does not show that nothing was sent. A cancel replaces the reason and keeps `outcome`, `attempt_no` and
+`generation`. A search that finds nothing is not proof that the record is not there.
 
 ### Pauses and refusals
 

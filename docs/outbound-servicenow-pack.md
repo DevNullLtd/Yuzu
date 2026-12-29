@@ -314,7 +314,7 @@ to ServiceNow, because a class D definition carries none.
   `dead`. A `403` or `404` is read as ambiguous and waits for an operator. Whether ServiceNow, or a
   gateway in front of it, can send any of these after the record was created is not confirmed
   against a live instance, so search ServiceNow by `correlation_id` before you replay, or submit again,
-  a request that such an answer ended.
+  a request, unless [the request shows that nothing was sent](outbound-runbook.md#when-to-search-the-vendor-first).
 - Restoring a backup or promoting a lagging standby can bring back a request that was already sent
   (see [the sender's operator notes](outbound-sender.md#for-the-operator)); check ServiceNow before
   sending such a request again.

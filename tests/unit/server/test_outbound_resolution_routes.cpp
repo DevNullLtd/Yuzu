@@ -798,7 +798,8 @@ TEST_CASE("every refusal that advises a new request asks for the vendor search f
         // attempt number, because the outcome shows only the last settled attempt.
         CHECK(has(advice, "attempt_no is 0 or 1"));
         CHECK(has(advice, "outcome is absent or not_sent"));
-        CHECK(has(advice, "never in needs_resolution"));
+        CHECK(has(advice, "generation is 1"));
+        CHECK(has(advice, "state is not needs_resolution or abandoned"));
         CHECK(has(advice, "If you cannot read it, search"));
         CHECK_FALSE(has(text, reason::kRejectedByVendor));
         CHECK_FALSE(has(text, reason::kThrottleBeyondHorizon));

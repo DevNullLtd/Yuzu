@@ -973,10 +973,10 @@ constexpr ToolRecord kToolRecords[] = {
      "ends, and a request already cancelled answers success with repeat true and changes "
      "nothing. The caller_key of a cancelled request stays used: to ask for the same call "
      "again, submit with a new caller_key. The cancel replaces outcome_reason with "
-     "operator_cancelled and keeps outcome and attempt_no. After the cancel and before that new "
-     "submit, search the vendor for the record unless the request shows that nothing was sent: "
-     "attempt_no is 0 or 1 and outcome is absent or not_sent. If you cannot read the request, "
-     "search. If the record is there, do not submit again; "
+     "operator_cancelled and keeps outcome, attempt_no and generation. After the cancel and before "
+     "that new submit, search the vendor for the record unless the request shows that nothing was "
+     "sent: attempt_no is 0 or 1, generation is 1 and outcome is absent or not_sent. If you cannot "
+     "read the request, search. If the record is there, do not submit again; "
      "a search that finds nothing is not proof that it is not. "
      "Cancelling does not undo a send that already happened and "
      "it cannot end a needs_resolution request (use resolve_outbound_request). At the "
@@ -1087,14 +1087,14 @@ constexpr ToolRecord kToolRecords[] = {
      "Errors: a bad argument, an unknown id, wrong_state, check_open, duplicate_found, "
      "payload_expired (the request's data was "
      "removed when its retention period ended; submit a new request, but first search the vendor "
-     "for the record unless the request shows that nothing was sent: attempt_no is 0 or 1, outcome "
-     "is absent or not_sent, and it was never in needs_resolution; do not submit if the record is "
-     "there, and a search that finds nothing is not proof that it is not) or not_replayable (it "
-     "fails a check the preview runs; the remediation names the refusal) is invalid params with no "
-     "retry hint; a store fault, or a read scope that cannot be decided, carries retry_after_ms "
-     "5000. An approved call that itself fails as unavailable has used its ticket and needs a new "
-     "approval; an answer that says the approval was not consumed leaves it valid. Requires "
-     "OutboundRequest:Write.",
+     "for the record unless the request shows that nothing was sent: attempt_no is 0 or 1, "
+     "generation is 1, outcome is absent or not_sent, and state is not needs_resolution or "
+     "abandoned; do not submit if the record is there, and a search that finds nothing is not "
+     "proof that it is not) or not_replayable (it fails a check the preview runs; the remediation "
+     "names the refusal) is invalid params with no retry hint; a store fault, or a read scope that "
+     "cannot be decided, carries retry_after_ms 5000. An approved call that itself fails as "
+     "unavailable has used its ticket and needs a new approval; an answer that says the approval "
+     "was not consumed leaves it valid. Requires OutboundRequest:Write.",
      kPreviewInputSchema, kPreviewOutputSchema, "OutboundRequest", "Write",
      ServiceScopeClass::denied, ToolEffect::Additive, true, "Preview outbound request",
      &handle_preview_outbound_request},
