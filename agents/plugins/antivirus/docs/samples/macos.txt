@@ -1,4 +1,4 @@
-captured: macos macOS 27.3.1 arm64 · bare-metal · 2026-12-28 · euid 501 (interactive user) · leg-hash ec6dfbddbc01
+captured: macos macOS 27.3.1 arm64 · bare-metal · 2026-12-29 · euid 501 (interactive user) · leg-hash c9afa7068bfb
 == action=products
 status|products|supported|-
 av_product|XProtect|active
