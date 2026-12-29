@@ -87,7 +87,7 @@ std::string rel_time(std::int64_t now_secs, std::int64_t then_secs) {
 std::string unconfirmed_pill(std::int64_t last_seen_ms, std::int64_t now_ms) {
     if (derive_device_status(last_seen_ms, now_ms) == "current")
         return {};
-    return "<span class=\"pill warn\" title=\"no report for 72 h\">unconfirmed</span>";
+    return "<span class=\"pill warn\" title=\"not seen for 72 h\">unconfirmed</span>";
 }
 
 bool is_numeric_dec(const std::string& s) {
@@ -1062,7 +1062,7 @@ std::string render_hardware_ci_fragment(const std::string& agent_id, const Hardw
         h += "<span class=\"os-tag\">" + os_label(os) + "</span>";
     h += "<span class=\"hw-mono\">" + esc(agent_id) + "</span>";
     h += "<span class=\"hw-lab\">last seen " + esc(last_seen.empty() ? "?" : last_seen) + "</span>";
-    // An unreadable roster says nothing about silence; its banner reports the failure.
+    // An unreadable roster says nothing about silence, so the header carries no pill.
     if (!detail.identity_degraded)
         h += unconfirmed_pill(detail.identity ? detail.identity->last_seen_ms : -1, now_secs * 1000);
     h += "<span style=\"flex:1\"></span>";

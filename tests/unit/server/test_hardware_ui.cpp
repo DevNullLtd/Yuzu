@@ -332,7 +332,7 @@ TEST_CASE("hardware row: status pill — online ok and stale warn and offline ne
 
     const std::string stale = "<span class=\"pill warn\">stale</span>";
     const std::string both =
-        stale + " <span class=\"pill warn\" title=\"no report for 72 h\">unconfirmed</span>";
+        stale + " <span class=\"pill warn\" title=\"not seen for 72 h\">unconfirmed</span>";
     const auto cell_at = [&](std::int64_t last_seen_ms) {
         row.stale = true;
         row.last_seen_ms = last_seen_ms;
@@ -665,7 +665,7 @@ TEST_CASE("hardware CI fragment: header reads unconfirmed past 72 h of silence o
           "[hardware][ui]") {
     constexpr std::int64_t kNowS = 1'000'000;
     const std::string pill =
-        "<span class=\"pill warn\" title=\"no report for 72 h\">unconfirmed</span>";
+        "<span class=\"pill warn\" title=\"not seen for 72 h\">unconfirmed</span>";
     HardwareCiDetail d;
     d.ci = std::expected<std::optional<DeviceCiRecord>, CiReadError>(
         std::optional<DeviceCiRecord>(DeviceCiRecord{}));
