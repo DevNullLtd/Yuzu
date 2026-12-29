@@ -746,7 +746,12 @@ def main() -> int:
             # testlog-absent has no junit file: the import must skip it.
             logbase=["testlog-nonpg", "testlog-absent", "testlog-pg"],
         )
-        check(telemetry.finish(finish_args, env) == 0, "logbase finish failed", failures)
+        noise = io.StringIO()
+        with redirect_stdout(noise), redirect_stderr(noise):
+            finish_rc = telemetry.finish(finish_args, env)
+        check(finish_rc == 0, "logbase finish failed", failures)
+        check("::warning" not in noise.getvalue(),
+              f"logbase finish warned: {noise.getvalue()}", failures)
         with closing(sqlite3.connect(db)) as conn:
             suites = conn.execute(
                 "SELECT suite_name FROM ci_test_suites ORDER BY suite_name"

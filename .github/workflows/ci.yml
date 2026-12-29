@@ -2049,8 +2049,8 @@ jobs:
             # Selection is by exclusion, so an entry that stops being registered
             # would just not run. `meson test --list <name>` fails on an unknown
             # name, so list these first: the server-suite entries this run
-            # selects that carry no docs or platform suite label. The dual
-            # labelled ones are not listed.
+            # selects that carry no docs or platform suite label. Server entries also
+            # labelled docs or platform are not listed.
             meson test -C "$BUILDDIR" --no-rebuild --list "server unit tests shard A" "server unit tests shard B" "server unit tests shard C" "server unit tests shard D" "mcp bridge teardown allocation budget" "guardian cache allocation-failure sweep" "outbound credential injection freed blocks" "server pg shard partition invariant" "dex link no presentation symbols" "drogon build canary" "reregistration audit budget allocation failure"
             python3 scripts/ci/flake-retry.py --builddir "$BUILDDIR" -- --no-rebuild --logbase testlog-nonpg --print-errorlogs --num-processes 8 --no-suite server-pg --no-suite server-pg-smoke
             python3 scripts/ci/test-durations-summary.py --builddir "$BUILDDIR" --label "Linux non-pg" --logbase testlog-nonpg

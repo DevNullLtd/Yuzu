@@ -3912,13 +3912,15 @@ the non-pg width history and Push 2c already treat as revert-grade.
    the switch keeps the 8-wide run and the new start order.
 
 This change also moved meson `priority:` values, which set start order in the
-nightly ASan, TSan and coverage runs and in `sanitizer-tests.yml` too. Those run plain `meson test`, not
+nightly ASan, TSan and coverage runs, `sanitizer-tests.yml` and
+`fork-dynamic-review.yml` too. Those run plain `meson test`, not
 this step, so neither the switch nor the width affects them. Watch the same
 triggers on those runs; one there that comes from start order is a reason to
 revert the change.
 
-Also revert the change if the Linux test step is not measurably shorter than in
-the runs before it.
+Also revert the change if the Linux test step on `gcc-15`/`debug` is not at
+least 10% shorter in median than in the 12 or more dev-push runs before it.
+"The change" in this block means the 2026-12-29 one-run change.
 
 **Slot-gate sizing.** `with-test-slot.sh 3` was sized for a slot holder that
 runs only pg shards. A job holding a slot now also runs up to 8 non-pg

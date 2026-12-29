@@ -190,7 +190,7 @@ check "preflight arguments, exactly (all names, in order)" \
   "$(cat "$TMP/stub/meson-args")"
 
 echo "-- a server entry is not registered --"
-run_step STUB_MESON_RC=1
+run_step STUB_MESON_RC=1 STUB_SLEEP_testlog_pg=7
 check "rc 1" 1 "$rc"
 check "non-pg run not started" no "$(yes_no grep -q 'start testlog-nonpg' "$TMP/stub/order")"
 check "pg half still ran to completion" yes "$(yes_no grep -q 'end testlog-pg' "$TMP/stub/order")"
