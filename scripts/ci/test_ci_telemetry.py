@@ -722,7 +722,7 @@ def main() -> int:
             encoding="utf-8",
         )
         for base, name, secs in (
-            ("testlog-nonpg-cheap", "echo - yuzu:echo unit tests", "11.0"),
+            ("testlog-nonpg", "echo - yuzu:echo unit tests", "11.0"),
             ("testlog-pg", "server-pg - yuzu:server pg unit tests shard A", "400.0"),
             ("testlog", "x - yuzu:stale entry", "1.0"),
         ):
@@ -743,7 +743,7 @@ def main() -> int:
         finish_args = argparse.Namespace(
             job_name="Linux gcc-15 debug", triplet="x64-linux",
             builddir=str(builddir), conclusion="success",
-            logbase=["testlog-nonpg-cheap", "testlog-nonpg-server", "testlog-pg"],
+            logbase=["testlog-nonpg", "testlog-pg"],
         )
         check(telemetry.finish(finish_args, env) == 0, "logbase finish failed", failures)
         with closing(sqlite3.connect(db)) as conn:

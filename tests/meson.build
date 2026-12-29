@@ -3518,7 +3518,7 @@ if build_server
   # Ranking basis (2026-12-29): median per-shard seconds on the Linux gcc-15
   # debug leg over 159 full-suite jobs from 2026-12-22: F 436, C 311, I 205,
   # A 180, M 152, H 150, D 137, E 119, O 114, G 108, B 94, N 88, L 63, K 42.
-  # Sparse scale, above the non-pg entries. Re-rank from fresh measurements when
+  # Sparse scale. Re-rank from fresh measurements when
   # a shard is rebalanced; priority only orders starts, it moves no case.
   test('server pg unit tests shard A', server_test_exe,
        args: ['[pg][routes]~[scim]~[dex]~[mfa],[pg][store],[pg][token]~[rotation]', '--durations=yes'],

@@ -818,9 +818,9 @@ if _gw_otp_bin != ''
   # priority 120 (342ae2efe): gateway eunit is the longest entry of
   # the Linux cheap-suites invocation (about 111 to 122 s unsharded over eleven
   # runs on the self-hosted Linux runner, 2026-10-24) and, defined last, it used
-  # to start last. 120 sits between the pg shards (160-260, a sparse rank
-  # scale) and the non-pg shards (10-50) in tests/meson.build, so the eunit
-  # shards start first and overlap the other entries instead of trailing them.
+  # to start last. 120 sits above server shards C and D (45, 10) and below
+  # A and B (140-150) in tests/meson.build, so at the current
+  # non-pg width the eunit shards still start at once, not last.
   # Priority only orders starts: it moves no case and cannot change the total
   # work (at --num-processes 1 the order changes, the wall time does not).
   # `gateway ct` below carries the same priority for the same reason.

@@ -734,9 +734,9 @@ class WorkflowWiringTests(unittest.TestCase):
     def test_per_leg_suite_selectors_and_platform_entries(self) -> None:
         """docs runs on the Linux leg only; the OS-contract entries live in suite
         `platform` and run on every leg (#4884)."""
-        self.assertIn(
-            "--num-processes 8 --no-suite server-pg --no-suite server-pg-smoke",
+        self.assertRegex(
             self.job("ci.yml", "linux"),
+            r"--num-processes 8 --no-suite server-pg --no-suite server-pg-smoke\n",
         )
         self.assertIn("--no-suite docs", self.job("ci.yml", "macos"))
         # A dual label ('healthcheck CLI contract' is ['server', 'platform']) counts too.

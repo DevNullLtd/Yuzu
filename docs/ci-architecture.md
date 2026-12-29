@@ -3476,7 +3476,7 @@ sleeping, which the 2026-10-11 pairings could not foresee, so it became the
 natural receiver for M's heaviest clause, a pairing that rule does not name.
 No shard count changes (14 pg, 4 non-pg), the `[pg]` and non-pg populations
 are exact partitions before and after (5792 and 6732 cases on the binary measured
-before dev was merged; 5832 and 6867 after), and pg B's priority is now 186. Windows MSVC measurements of this
+before dev was merged; 5832 and 6867 after), and pg B's priority was then 186. Windows MSVC measurements of this
 change (kingsley, one process per shard, one sample, not a like-for-like
 comparison with the CI shard times): non-pg A 67.0 s, B 142.2 s, C 91.1 s,
 D 0.55 s (D was 124-131 s on the Windows build host before the scan change, per #4882); `[oidc]` alone is 61.5 s
@@ -3825,7 +3825,7 @@ Running two `meson test` processes in one build directory needs four kinds of
 isolation, all in the step:
 
 1. **Log names.** Every invocation passes its own meson `--logbase`
-   (`testlog-nonpg-cheap`, `testlog-nonpg-server`, `testlog-pg`), so none
+   (`testlog-nonpg`, `testlog-pg`), so none
    overwrites another's `testlog.{txt,json,junit.xml}`. `flake-retry.py` reads
    the `--logbase` back from its passthrough arguments and uses it for the junit
    it classifies, its retry report (`<logbase>-flake-retry.json`) and its
@@ -3834,7 +3834,8 @@ isolation, all in the step:
    path keeps its old name. `test-durations-summary.py` and the telemetry
    finalizer (`ci-telemetry.py finish`, one `--logbase` per base) take the same
    names. First thing in the step, before the `pg_mode` check and the
-   `meson-test-prereq` build, it deletes all three bases' files left by an
+   `meson-test-prereq` build, it deletes both bases' files (and the retired `testlog-nonpg-cheap` and
+   `testlog-nonpg-server` names) left by an
    earlier run in the persistent build directory, and the legacy default
    `testlog.{txt,json,junit.xml}` from before the per-invocation names, so an
    invocation that never ran this time (or a step that failed before either half
@@ -3887,6 +3888,16 @@ stay concurrent. It is read when a job starts, so it applies to runs that start
 after it is set, not to runs already in progress. It needs no code change, so
 use it first; a revert of the change is the fallback.
 
+**Width (since 2026-12-29).** The non-pg half is one run at
+`--num-processes 8`; the full pg half is unchanged at 4. The switch above does
+not change the width. If a trigger below persists, also lower it in `ci.yml`
+and change its pins in the same edit:
+`tests/shell/test_linux_concurrent_step.sh` and
+`scripts/ci/test_runner_health_check.py`. The 8-wide run has not been measured
+on the CI runners yet. The measurement plan below was written for the 4 + 4
+shape; apply its per-entry checks, with the last 12 or more dev-push runs
+before this change as the baseline.
+
 **Revert triggers.** Set `YUZU_CI_SEQUENTIAL_HALVES=1` on any of these on the
 `gcc-15`/`debug` leg after the change: a spark or guardian `spin_until` (or
 `ArmOutcomeKind`/`ReceiptStatus`) failure; a `blocked log sink SIGTERM
@@ -3897,7 +3908,7 @@ red that also occurs at a comparable rate with the switch set is recorded,
 not a reason to keep the switch on.
 
 **Slot-gate sizing.** `with-test-slot.sh 3` was sized for a slot holder that
-runs only pg shards. A job holding a slot now also runs up to 4 non-pg
+runs only pg shards. A job holding a slot now also runs up to 8 non-pg
 workers at the same time, so each slot carries more load than when the count
 was chosen. Nothing changes the count here; watch the triggers above, which
 are where the extra load would show.
@@ -3906,8 +3917,8 @@ are where the extra load would show.
 `pg_mode=full` leg (`gcc-15`/`debug`) only: on the smoke legs the pg half takes
 seconds, so the step lasts about as long as the non-pg half, as before. On the
 full leg the step should last about as long as the longer half, the pg half.
-Both halves share the job's 16 CPUs (up to 4 non-pg workers: 4 for the cheap
-suites, 2 for the server-shard invocation; beside up to 4 pg shards), so the
+Both halves share the job's 16 CPUs (at introduction, up to 4 non-pg workers
+beside up to 4 pg shards; 8 non-pg since 2026-12-29), so the
 saving is an estimate until measured:
 
 - Baseline: the `gcc-15`/`debug` job wall time (`started_at` to
@@ -4004,7 +4015,8 @@ before bundling it with a width push.
 
 Until Push 2a (below), and for the pg-shards step until Push 2c, Linux ran
 `--num-processes 2` on every test invocation since #3443; the server-shard
-invocation stays at 2. The
+invocation stayed at 2 until 2026-12-29, when both non-pg invocations became
+one 8-wide run. The
 2026-10-20 baseline at that width: the 14 pg shards were 1,778 serial-s over
 907 s wall (sum/wall 1.96, so both workers were busy throughout); the non-pg
 step was 678 serial-s over 5.4 min; the worst shard, M, took 244 s, 35% of its
@@ -4183,8 +4195,8 @@ written and are brought forward by the width commit, not before.
 
 **Push 2b (`gateway eunit` starts first, `priority: 120`).** A meson `priority:`
 on the `gateway eunit` test in the root `meson.build` (about the entry's measured
-seconds; the non-pg server shards use 10 to 50 and the pg shards a sparse rank
-scale of 160 to 260). It only orders starts: the entry that ran last at np=4 now
+seconds; when added, the non-pg server shards used 10 to 50 and the pg shards a
+sparse rank scale of 160 to 260; see `tests/meson.build` for current values). It only orders starts: the entry that ran last at np=4 now
 starts first, so its 120 s overlaps the other entries instead of trailing them.
 The 105 entries, the suites and the width are unchanged, and at
 `--num-processes 1` the order changes but the wall time cannot. Meson sorts the

@@ -86,6 +86,7 @@ esac
 base=""; prev=""
 for a in "$@"; do [ "$prev" = "--logbase" ] && base="$a"; prev="$a"; done
 [ -n "$base" ] || { echo "python3 stub: no --logbase" >&2; exit 98; }
+printf '%s\n' "$*" >> "$STUB_DIR/args-$base"
 var="STUB_SLEEP_${base//-/_}"
 # STUB_TERM_DELAY: on SIGTERM, become a sleep of that many seconds (same PID)
 # before exiting — a test runner that takes a while to write its logs.
@@ -106,10 +107,18 @@ echo "end $base" >> "$STUB_DIR/order"
 case " ${STUB_FAIL:-} " in *" $base "*) echo "flake-retry stub FAILING $base"; exit 3 ;; esac
 exit 0
 STUB
-chmod +x "$TMP/bin/ninja" "$TMP/bin/python3"
+# meson: only the `meson test --list <names>` preflight runs it. STUB_MESON_RC
+# stands in for "a listed name is not registered".
+cat > "$TMP/bin/meson" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$STUB_DIR/meson-args"
+exit "${STUB_MESON_RC:-0}"
+STUB
+chmod +x "$TMP/bin/ninja" "$TMP/bin/python3" "$TMP/bin/meson"
 mkdir -p "$TMP/work/scripts/ci"
 cat > "$TMP/work/scripts/ci/with-test-slot.sh" <<'STUB'
 #!/usr/bin/env bash
+printf '%s\n' "$1" >> "$STUB_DIR/slot-width"
 while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done
 shift
 exec "$@"
@@ -163,6 +172,21 @@ check "both invocations ran" "2" "$(grep -c '^end ' "$TMP/stub/order")"
 check "non-pg wall seconds printed" yes "$(yes_no grep -qE 'non-pg half: exit 0 in [0-9]+s' "$TMP/stub/stdout")"
 check "pg wall seconds printed" yes "$(yes_no grep -qE 'pg half \(pg_mode=full\): exit 0 in [0-9]+s' "$TMP/stub/stdout")"
 check "job summary has the timing table" yes "$(yes_no grep -qF '| Linux test half | result | wall s |' "$TMP/summary.md")"
+
+check "non-pg arguments, exactly" \
+  "scripts/ci/flake-retry.py --builddir build -- --no-rebuild --logbase testlog-nonpg --print-errorlogs --num-processes 8 --no-suite server-pg --no-suite server-pg-smoke" \
+  "$(cat "$TMP/stub/args-testlog-nonpg")"
+check "pg arguments, exactly" \
+  "scripts/ci/flake-retry.py --builddir build -- --no-rebuild --logbase testlog-pg --print-errorlogs --num-processes 4 --suite server-pg" \
+  "$(cat "$TMP/stub/args-testlog-pg")"
+check "pg slot width" "3" "$(cat "$TMP/stub/slot-width")"
+check "server entries listed before the run" "9" "$(grep -F 'meson test -C "$BUILDDIR" --no-rebuild --list' "$TMP/step.sh" | grep -oE '"(server|mcp|guardian|outbound|dex) [^"]*"' | sort -u | wc -l | tr -d ' ')"
+check "preflight ran" yes "$(yes_no grep -qF 'server unit tests shard D' "$TMP/stub/meson-args")"
+
+echo "-- a server entry is not registered --"
+run_step STUB_MESON_RC=1
+check "rc 1" 1 "$rc"
+check "non-pg run not started" no "$(yes_no grep -q 'start testlog-nonpg' "$TMP/stub/order")"
 
 echo "-- non-pg half fails while the pg half is still running --"
 run_step STUB_FAIL=testlog-nonpg STUB_SLEEP_testlog_pg=7

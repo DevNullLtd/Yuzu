@@ -1536,12 +1536,9 @@ jobs:
           echo "PGCONNECT_TIMEOUT=30" >> "$GITHUB_ENV"
           echo "PGCONNECT_TIMEOUT=30 appended to GITHUB_ENV for the later steps"
 
-      # Verified NOT to select the #3443 Phase 2 'server pg smoke' entry in the
-      # NON-PG half: its --suite list omits server-pg-smoke, and the by-name
-      # line matches none of its six names against it — meson's positional
-      # test-name matching is an EXACT match (fnmatch with no glob characters
-      # in a literal name, mtest.py's tests_from_args), not a substring one.
-      # The pg half (below, in the same step) selects it by name on smoke legs.
+      # The NON-PG half does not select the #3443 Phase 2 'server pg smoke' entry:
+      # `--no-suite server-pg-smoke` excludes it. The pg half (below, in the same
+      # step) selects it by name on smoke legs.
       - name: Test (non-pg + pg halves, concurrent)
         # ═══ CONCURRENCY (this step's shape) ═══
         # Until this change the Linux leg ran three steps back to back:
@@ -1628,7 +1625,9 @@ jobs:
         # gcc-15/debug jobs from 2026-12-22). --no-suite selection also runs two
         # entries the old name lists omitted ('drogon build canary',
         # 'reregistration audit budget allocation failure'). Watch the revert
-        # triggers in docs/ci-architecture.md; the width is this one number.
+        # triggers in docs/ci-architecture.md; the width is this one number, plus its pins in
+        # scripts/ci/test_runner_health_check.py and
+        # tests/shell/test_linux_concurrent_step.sh.
         # The history below describes the two-invocation shape.
         #
         # ═══ NON-PG half: history (carried over from 'Test (non-pg suites)') ═══
@@ -1677,8 +1676,8 @@ jobs:
         # above; do not read it as a fix for the classifier cascade.
         #
         # Width history (the Linux push ladder in docs/ci-architecture.md): the
-        # FIRST invocation below (cheap suites) runs --num-processes 4; the second
-        # (server shards) stays at 2. The cap of 2 was set against an UNCAPPED
+        # first invocation (cheap suites) ran --num-processes 4 and the second
+        # (server shards) 2, until 2026-12-29. The cap of 2 was set against an UNCAPPED
         # meson pool sized from cpu_count() on a job confined to 16 logical CPUs;
         # 4 workers is not that oversubscription, but the timing-assertion flakes
         # that cap was meant to stop were never isolated, so watch for them.
@@ -2047,6 +2046,10 @@ jobs:
             # above, so a run that selects no tests warns and skips). On a red
             # invocation bash -e stops before it; use the uploaded meson-logs
             # artifact locally (#4884).
+            # Selection is by exclusion, so a server entry that stops being
+            # registered would just not run. `meson test --list <name>` fails on
+            # an unknown name; assert the server entries exist first.
+            meson test -C "$BUILDDIR" --no-rebuild --list "server unit tests shard A" "server unit tests shard B" "server unit tests shard C" "server unit tests shard D" "mcp bridge teardown allocation budget" "guardian cache allocation-failure sweep" "outbound credential injection freed blocks" "server pg shard partition invariant" "dex link no presentation symbols"
             python3 scripts/ci/flake-retry.py --builddir "$BUILDDIR" -- --no-rebuild --logbase testlog-nonpg --print-errorlogs --num-processes 8 --no-suite server-pg --no-suite server-pg-smoke
             python3 scripts/ci/test-durations-summary.py --builddir "$BUILDDIR" --label "Linux non-pg" --logbase testlog-nonpg
           }
