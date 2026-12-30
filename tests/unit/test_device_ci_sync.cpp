@@ -1612,23 +1612,25 @@ TEST_CASE("device_ci value rules: a failed FileVault read gives no encryption su
         for (const auto& row : leg.rows)
             answer += row + "\n";
         // The plugin marks an answer with any constraint PARTIAL.
-        return yuzu::agent::ci_encryption_summary(answer, leg.constraint.any_failure(), false)
-            .summary;
+        return yuzu::agent::ci_encryption_summary(answer, leg.constraint.any_failure(), false);
     };
     const auto exited = TerminationReason::exited;
     const auto on = ran("FileVault is On.\n", exited, 0, false);
     const auto volumes = ran(apfs, exited, 0, false);
-    CHECK(summary(on, volumes) == "full");
+    CHECK(summary(on, volumes).summary == "full");
+    CHECK(summary(on, volumes).reason.empty());
 
     for (const auto& bad : {ran(on.output, TerminationReason::signaled, 0, false),
                             ran(on.output, exited, 1, false), ran(on.output, exited, 0, true)}) {
         CAPTURE(bad.exit_code, bad.output_truncated);
-        CHECK(summary(bad, volumes).empty());
+        CHECK(summary(bad, volumes).summary.empty());
+        CHECK(summary(bad, volumes).reason == "agent:encryption_unknown");
     }
     for (const auto& bad : {ran(apfs, TerminationReason::signaled, 0, false),
                             ran(apfs, exited, 1, false), ran(apfs, exited, 0, true)}) {
         CAPTURE(bad.exit_code, bad.output_truncated);
-        CHECK(summary(on, bad).empty());
+        CHECK(summary(on, bad).summary.empty());
+        CHECK(summary(on, bad).reason == "agent:encryption_unknown");
     }
 }
 
