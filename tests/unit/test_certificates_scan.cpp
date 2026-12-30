@@ -6908,3 +6908,92 @@ TEST_CASE("scan parser: a PEM certificate behind a UTF-8 byte order mark is foun
     // three other octets before the marker are not a line start
     CHECK_FALSE(scan::sniff_hit("abc" + pem_of(leaf)));
 }
+
+namespace {
+
+/// `text` as a UTF-16 file of the byte order `little` names, its mark first.
+std::string utf16_file(std::u16string_view text, bool little) {
+    std::string out = little ? "\xFF\xFE" : "\xFE\xFF";
+    for (const char16_t unit : text) {
+        const char low = static_cast<char>(unit & 0xFF);
+        const char high = static_cast<char>(unit >> 8);
+        out += little ? low : high;
+        out += little ? high : low;
+    }
+    return out;
+}
+
+std::u16string utf16_text(std::string_view ascii) {
+    return std::u16string(ascii.begin(), ascii.end());
+}
+
+} // namespace
+
+TEST_CASE("scan parser: PEM certificates are read from UTF-16 text of either byte order", "[certificates_scan][parser][pem]") {
+    const std::string leaf = raw_of(corpus::kRsaLeafHex);
+    const std::u16string block = utf16_text(pem_of(leaf));
+    const std::u16string prose = u"# \u8a3c\u660e\u66f8 caf\u00e9 \U0001F512\n"; // other scripts and a surrogate pair
+    for (const bool little : {true, false}) {
+        INFO("little " << little);
+        std::string alone = utf16_file(block, little);
+        CHECK(scan::sniff_hit(alone));
+        const auto one = scan::parse_scan_file("a.pem", alone);
+        CHECK(one.gaps.empty());
+        REQUIRE(one.objects.size() == 1);
+        CHECK(bytes_of_object(one.objects[0]) == leaf);
+        CHECK(one.objects[0].offset == std::optional<std::uint64_t>{2});
+
+        std::string two = utf16_file(prose + block + prose + block, little);
+        two += 'x'; // an odd trailing byte is left out
+        CHECK(scan::sniff_hit(two));
+        const auto both = scan::parse_scan_file("b.pem", two);
+        CHECK(both.gaps.empty());
+        REQUIRE(both.objects.size() == 2);
+        CHECK(both.objects[0].offset == std::optional<std::uint64_t>{2 + 2 * prose.size()});
+        CHECK(both.objects[1].offset == std::optional<std::uint64_t>{2 + 2 * (2 * prose.size() + block.size())});
+        CHECK(bytes_of_object(both.objects[1]) == leaf);
+
+        // a unit outside ASCII inside a block's own lines: the block is malformed, as its ASCII twin with a bad octet is
+        std::string broken_ascii = pem_of(leaf);
+        broken_ascii[40] = '!';
+        const auto twin = scan::parse_scan_file("t.pem", broken_ascii);
+        std::u16string broken = block;
+        broken[40] = u'\u00e9';
+        std::string bad = utf16_file(broken, little);
+        const auto refused = scan::parse_scan_file("c.pem", bad);
+        CHECK(refused.objects.empty());
+        REQUIRE(refused.gaps.size() == 1);
+        REQUIRE(twin.gaps.size() == 1);
+        CHECK(refused.gaps[0].state == twin.gaps[0].state);
+        CHECK(refused.gaps[0].reason.view() == twin.gaps[0].reason.view());
+    }
+}
+
+TEST_CASE("scan relatives: a key block in UTF-16 text is never read", "[certificates_scan][parser][pem]") {
+    const std::u16string key = utf16_text("-----BEGIN PRIVATE KEY-----\nU0VOVElORUxTRU5USU5FTA==\n-----END PRIVATE KEY-----\n");
+    for (const bool little : {true, false}) {
+        INFO("little " << little);
+        const std::string file = utf16_file(u"# \u9375\n" + key, little);
+        CHECK_FALSE(scan::sniff_hit(file));
+        FakeTree tree;
+        tree.files["/r/k.pem"] = file;
+        const Slice slice = run_slice_rows(one_root(tree), request_with({}, cd::kScanSourceKinds));
+        REQUIRE(slice.exit_code == 0);
+        CHECK_FALSE(has_row(slice, "cert|"));
+        for (const std::string& row : slice.rows) {
+            CHECK(row.find("U0VOVElORUxTRU5USU5FTA") == std::string::npos);
+            CHECK(row.find("SENTINELSENTINEL") == std::string::npos);
+        }
+    }
+}
+
+TEST_CASE("scan parser: a certificate block over the object bound in UTF-16 text is partial, never delivered in pieces",
+          "[certificates_scan][parser][pem][budget]") {
+    const std::string body(((sc::kMaxObjectBytes / 3) + 2) * 4, 'A');
+    std::string file = utf16_file(utf16_text("-----BEGIN CERTIFICATE-----\n" + body + "\n-----END CERTIFICATE-----\n"), true);
+    const auto got = scan::parse_scan_file("big.pem", file);
+    CHECK(got.objects.empty());
+    REQUIRE(got.gaps.size() == 1);
+    CHECK(got.gaps[0].state == cd::CoverageState::partial);
+    CHECK(got.gaps[0].reason.view() == "resource_exhausted");
+}

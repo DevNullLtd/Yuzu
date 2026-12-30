@@ -218,6 +218,8 @@ enum class Magic { none, pem, der, jks, jceks, sqlite, keybox, openpgp, ssh, pe,
 /// sniff. An executable image is no hit either: it is read by range, never whole. The sniff parses nothing: it looks at
 /// the first 64 KiB of a file and decides whether the file is read.
 [[nodiscard]] inline bool sniff_hit(std::string_view first_bytes) {
+    if (shc::utf16_bom(first_bytes))
+        return has_certificate_pem(shc::narrow_utf16(first_bytes).view());
     const Magic m = sniff_magic(first_bytes);
     if (m == Magic::pem)
         return has_certificate_pem(first_bytes);
@@ -703,6 +705,20 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
             return detail::parse_jwk_text(bytes, budget);
         if (detail::is_profile_name(lower))
             return detail::parse_profile_file(name, bytes, budget, scratch);
+    }
+    // PEM text saved as UTF-16 is narrowed into a wiping buffer and read as the PEM file it is. Its offsets are mapped
+    // back to the file's; an object over the bound is not delivered in pieces, which are cut from the file's own bytes
+    if (shc::utf16_bom(bytes)) {
+        const yuzu::shared::SecretBytes text = shc::narrow_utf16(bytes);
+        if (text.view().find(kPemMarker) != std::string_view::npos) {
+            out = parse_scan_file(name, text.view(), budget, scratch, operator_password);
+            if (std::erase_if(out.objects, [](const cd::FileObject& o) { return o.over_bound.has_value(); }) != 0)
+                cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "resource_exhausted"});
+            for (cd::FileObject& o : out.objects)
+                if (o.offset)
+                    o.offset = 2 + 2 * *o.offset;
+            return out;
+        }
     }
 
     // the DER of a relative that no decoder before it claimed: the object of the first of `kinds` whose decoder accepts
