@@ -2201,7 +2201,7 @@ TEST_CASE("collector: Linux store_packages rows are collected, and a degraded ro
     const auto got = collect_with(all_plugins());
     REQUIRE(got.has_value());
     const auto recs = plus_records(got->first);
-    CHECK(recs.size() == 393 + 69 + 1 + 3);
+    CHECK(recs.size() == 419 + 69 + 1 + 3);
     std::map<std::string, std::string> eco_by_name;
     std::size_t store = 0;
     for (const auto& rec : recs) {
@@ -2628,7 +2628,7 @@ TEST_CASE("collector: Mac-shaped run merges apps, brew packages and the presence
     const auto got = collect_with(all_plugins());
     REQUIRE(got.has_value());
     const auto recs = plus_records(got->first);
-    CHECK(recs.size() == 393 + 69 + 1);
+    CHECK(recs.size() == 419 + 69 + 1);
     const std::set<std::string> sources = {"installed_apps.list_inventory",
                                            "pkg_inventory.packages", "pkg_inventory.managers"};
     std::map<std::string, std::size_t> per_source;
@@ -2639,7 +2639,7 @@ TEST_CASE("collector: Mac-shaped run merges apps, brew packages and the presence
         CHECK(sources.count(f[15]) == 1);
         ++per_source[f[15]];
     }
-    CHECK(per_source["installed_apps.list_inventory"] == 393);
+    CHECK(per_source["installed_apps.list_inventory"] == 419);
     CHECK(per_source["pkg_inventory.packages"] == 69);
     CHECK(per_source["pkg_inventory.managers"] == 1);
     // The claimed report hash is the v3 hash over the facets the call holds: one full section each
@@ -2665,7 +2665,7 @@ TEST_CASE("collector: an absent plugin is reported not_collected, the others are
     const auto got = collect_with(m);
     REQUIRE(got.has_value());
     const auto recs = plus_records(got->first);
-    CHECK(recs.size() == 393);
+    CHECK(recs.size() == 419);
     for (const auto& rec : recs)
         CHECK(fields_of(rec)[15] == "installed_apps.list_inventory");
     const auto secs = sections_of(got->first);
@@ -2784,7 +2784,7 @@ TEST_CASE("collector: successful-empty answers are honest-empty full sections",
         const auto got = collect_with(all_plugins());
         REQUIRE(got.has_value());
         const auto recs = plus_records(got->first);
-        CHECK(recs.size() == 393);
+        CHECK(recs.size() == 419);
         for (const auto& rec : recs)
             CHECK(fields_of(rec)[15] == "installed_apps.list_inventory");
         const auto secs = sections_of(got->first);
@@ -2932,7 +2932,7 @@ TEST_CASE("collector: a constrained managers answer is status-only, even beside 
     CHECK(m->status == "constrained");
     CHECK(m->token == "macos:homebrew_taps:permission_denied");
     CHECK(m->adds.empty());
-    CHECK(plus_records(got->first).size() == 393 + 69); // no managers row
+    CHECK(plus_records(got->first).size() == 419 + 69); // no managers row
     // The facet is not held: it is absent from the claimed report hash.
     std::vector<std::pair<std::string, std::string>> held;
     for (const auto& sec : secs) {
@@ -3438,11 +3438,11 @@ TEST_CASE("characterisation: collector section digests are byte-pinned",
         fake_mac();
         const auto [hashes, report] = digests("mac");
         REQUIRE(hashes.size() == 6);
-        CHECK(hashes.at("installed_apps.list_inventory") == "546307e2d30e39fe69f3390362e4db9a0aa27c5e471bd80f182b8e5ed61b6a8f");
+        CHECK(hashes.at("installed_apps.list_inventory") == "7f6ab928ffd3a55da28fccb937c17502b81cc0b1407e88c1b1337b9432c89e86");
         CHECK(hashes.at("pkg_inventory.packages") == "5f2253ea65deddf2253a7ddf4ca4cce6df17b1c21baf9150da1ceeaa9b2c782a");
         CHECK(hashes.at("pkg_inventory.managers") == "e3131d004316be18633e1e86d3d625fe525ccbe1b8a78b221f0aae3f700adcae");
         check_empty_runtimes(hashes);
-        CHECK(report == "v3:342764ad78e5626949a1085e39f523425b6ed34a4bb41884e7225a27de1862a4");
+        CHECK(report == "v3:d8a8d7cd7d8556ee447690f9410435545062cd8c2f742bbc5908e3570b183470");
     }
 #if defined(_WIN32)
     SECTION("Windows-shaped run") {
@@ -3604,7 +3604,7 @@ TEST_CASE("collector: runtimes.python contributes sourced rows; a constrained or
         const auto got = collect_with(all_plugins());
         REQUIRE(got.has_value());
         CHECK(python_records(got->first) == 1);
-        CHECK(plus_records(got->first).size() == 393 + 69 + 1 + 1);
+        CHECK(plus_records(got->first).size() == 419 + 69 + 1 + 1);
     }
     SECTION("escaped pipes in the free-text fields do not cost the sourced row") {
         // Built by the real producer: vendor and install_path go through safe_output_field, so a
@@ -3621,14 +3621,14 @@ TEST_CASE("collector: runtimes.python contributes sourced rows; a constrained or
         const auto got = collect_with(all_plugins());
         REQUIRE(got.has_value());
         CHECK(python_records(got->first) == 1);
-        CHECK(plus_records(got->first).size() == 393 + 69 + 1 + 1);
+        CHECK(plus_records(got->first).size() == 419 + 69 + 1 + 1);
     }
     SECTION("a clean empty read contributes nothing and does not skip the cycle") {
         fake_mac();
         const auto got = collect_with(all_plugins());
         REQUIRE(got.has_value());
         CHECK(python_records(got->first) == 0);
-        CHECK(plus_records(got->first).size() == 393 + 69 + 1);
+        CHECK(plus_records(got->first).size() == 419 + 69 + 1);
     }
     SECTION("a constrained status reports the python facet status-only, even one that carries a row") {
         fake_mac();
@@ -3641,7 +3641,7 @@ TEST_CASE("collector: runtimes.python contributes sourced rows; a constrained or
         const auto got = collect_with(all_plugins());
         REQUIRE(got.has_value());
         CHECK(python_records(got->first) == 0);
-        CHECK(plus_records(got->first).size() == 393 + 69 + 1); // every other source's rows survive
+        CHECK(plus_records(got->first).size() == 419 + 69 + 1); // every other source's rows survive
         const auto secs = sections_of(got->first);
         const V3Sec* py = find_sec(secs, "runtimes.python");
         REQUIRE(py != nullptr);
