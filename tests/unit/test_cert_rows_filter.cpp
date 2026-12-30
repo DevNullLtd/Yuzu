@@ -870,6 +870,43 @@ TEST_CASE("cert_filter: the dynamic key families are accepted, typed, and refuse
     CHECK(cert::parse_where("nope eq x").error == "unknown_key");
 }
 
+TEST_CASE("cert_filter: an OID or property id no decode writes is refused in every family that holds one",
+          "[cert_filter]") {
+    // one family per row; `%` stands for the OID, each beside the canonical control
+    const std::string_view families[] = {"ext.%",           "ext.%.critical",  "name.subject.%",
+                                         "name.issuer.%",   "x509.ext.aia.%",  "x509.ext.sia.%"};
+    const auto where = [](std::string_view family, std::string_view oid) {
+        std::string key(family);
+        key.replace(key.find('%'), 1, oid);
+        return key + " exists";
+    };
+    for (const auto family : families) {
+        for (const std::string_view bad : {"3.1", "01.2", "1.02", "1.40.3", "0.40", "1", "1.100"}) {
+            INFO(family << " " << bad);
+            CHECK(cert::parse_where(where(family, bad)).error == "unknown_key");
+        }
+        for (const std::string_view good : {"1.39.3", "0.0", "2.40", "1.3.6.1", "2.25.329800735698586629295641978511506172918"}) {
+            INFO(family << " " << good);
+            CHECK(cert::parse_where(where(family, good)).error.empty());
+        }
+    }
+    for (const std::string_view bad : {"4294967296", "007", "00"}) {
+        INFO(bad);
+        CHECK(cert::parse_where("win.prop." + std::string(bad) + " exists").error == "unknown_key");
+    }
+    for (const std::string_view good : {"0", "7", "4294967295"}) {
+        INFO(good);
+        CHECK(cert::parse_where("win.prop." + std::string(good) + " exists").error.empty());
+    }
+    // the eku convenience holds its OID to the same form
+    using Given = std::vector<std::pair<std::string, std::string>>;
+    for (const std::string_view bad : {"3.1", "01.2", "1.40.3", "1", "1..2"}) {
+        INFO(bad);
+        CHECK(cert::expand_convenience(Given{{"eku", std::string(bad)}}).error == "bad_value");
+    }
+    CHECK(cert::expand_convenience(Given{{"eku", "1.39.3"}}).error.empty());
+}
+
 TEST_CASE("cert_filter: more than 16 predicates and an unknown operator are refused with their own token",
           "[cert_filter]") {
     std::string sixteen, seventeen;
