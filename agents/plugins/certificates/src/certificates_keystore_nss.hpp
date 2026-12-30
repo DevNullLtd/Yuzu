@@ -13,7 +13,8 @@
 // stops a statement when the action's read budget halts (its stop or its deadline) or the read's own time budget is
 // spent. The handler cannot throw (a C callback): a stop that throws counts as a stop. The budget is also asked
 // between two rows, since a small table never reaches the handler's step interval. `nssPublic` must be a plain table in the
-// image's own schema, never a view or a virtual table.
+// image's own schema, never a view or a virtual table: the data query is prepared with SQLITE_PREPARE_NO_VTAB, so no
+// virtual-table module is ever connected.
 //
 // WHAT IS READ. The certificate rows (CKA_CLASS CKO_CERTIFICATE: the DER in `a11`, the nickname in `a3`) and the
 // trust rows (`a62c` server, `a62d` client, `a62e` code signing, `a62f` e-mail), joined by issuer and serial. Key
@@ -209,12 +210,12 @@ struct Cutoff {
         return out;
     }
 
-    // nssPublic is a table of the image's own schema, never a view or a virtual table
+    // nssPublic is a table of the image's own schema, never a view or a virtual table (the data query below is
+    // prepared with virtual tables refused)
     sqlite3_stmt* raw_check = nullptr;
-    const bool prepared = sqlite3_prepare_v2(db.get(),
-                                             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'nssPublic' "
-                                             "AND sql NOT LIKE 'CREATE VIRTUAL%'",
-                                             -1, &raw_check, nullptr) == SQLITE_OK;
+    const bool prepared =
+        sqlite3_prepare_v2(db.get(), "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'nssPublic'", -1,
+                           &raw_check, nullptr) == SQLITE_OK;
     const std::unique_ptr<sqlite3_stmt, nss_detail::StmtFinalizer> check(raw_check);
     if (!prepared || sqlite3_step(check.get()) != SQLITE_ROW) {
         out.end = NssEnd::unreadable; // not an NSS certificate database
@@ -222,8 +223,8 @@ struct Cutoff {
     }
 
     sqlite3_stmt* raw_stmt = nullptr;
-    const int prepare_rc = sqlite3_prepare_v2(db.get(), kNssDataQuery.data(), static_cast<int>(kNssDataQuery.size()),
-                                              &raw_stmt, nullptr);
+    const int prepare_rc = sqlite3_prepare_v3(db.get(), kNssDataQuery.data(), static_cast<int>(kNssDataQuery.size()),
+                                              SQLITE_PREPARE_NO_VTAB, &raw_stmt, nullptr);
     const std::unique_ptr<sqlite3_stmt, nss_detail::StmtFinalizer> stmt(raw_stmt); // owned from the call on
     if (prepare_rc != SQLITE_OK) {
         out.end = NssEnd::unreadable; // not an NSS certificate database, or one SQLite will not plan

@@ -29,6 +29,7 @@
 #include <sqlite3.h>
 
 #include <algorithm>
+#include <atomic>
 #include <map>
 #include <string>
 #include <vector>
@@ -102,7 +103,79 @@ std::string certificate_rows(int n) {
            ") INSERT INTO nssPublic SELECT i, x'00000001', x'6e', x'3003020100', x'aa', x'bb', NULL, NULL, NULL, NULL FROM n;";
 }
 
+// A virtual-table module that only counts its connects, loaded into every connection opened while the guard lives.
+std::atomic<int> g_vtab_connects{0};
+
+int counting_connect(sqlite3* db, void*, int, const char* const*, sqlite3_vtab** out, char**) {
+    ++g_vtab_connects;
+    const int rc = sqlite3_declare_vtab(db, "CREATE TABLE x (id, a0, a3, a11, a81, a82, a62c, a62d, a62e, a62f)");
+    if (rc == SQLITE_OK)
+        *out = new sqlite3_vtab{};
+    return rc;
+}
+
+const sqlite3_module kCountingModule = [] {
+    sqlite3_module m{};
+    m.xCreate = counting_connect;
+    m.xConnect = counting_connect;
+    m.xBestIndex = [](sqlite3_vtab*, sqlite3_index_info*) { return SQLITE_OK; };
+    m.xDisconnect = [](sqlite3_vtab* t) {
+        delete t;
+        return SQLITE_OK;
+    };
+    m.xDestroy = m.xDisconnect;
+    m.xOpen = [](sqlite3_vtab*, sqlite3_vtab_cursor** out) {
+        *out = new sqlite3_vtab_cursor{};
+        return SQLITE_OK;
+    };
+    m.xClose = [](sqlite3_vtab_cursor* c) {
+        delete c;
+        return SQLITE_OK;
+    };
+    m.xFilter = [](sqlite3_vtab_cursor*, int, const char*, int, sqlite3_value**) { return SQLITE_OK; };
+    m.xNext = [](sqlite3_vtab_cursor*) { return SQLITE_OK; };
+    m.xEof = [](sqlite3_vtab_cursor*) { return 1; };
+    m.xColumn = [](sqlite3_vtab_cursor*, sqlite3_context*, int) { return SQLITE_OK; };
+    m.xRowid = [](sqlite3_vtab_cursor*, sqlite3_int64* id) {
+        *id = 0;
+        return SQLITE_OK;
+    };
+    return m;
+}();
+
+int load_counting_module(sqlite3* db, char**, const sqlite3_api_routines*) {
+    return sqlite3_create_module(db, "yz_counting", &kCountingModule, nullptr);
+}
+
+struct CountingModuleLoaded {
+    CountingModuleLoaded() { sqlite3_auto_extension(reinterpret_cast<void (*)()>(load_counting_module)); }
+    ~CountingModuleLoaded() { sqlite3_cancel_auto_extension(reinterpret_cast<void (*)()>(load_counting_module)); }
+    CountingModuleLoaded(const CountingModuleLoaded&) = delete;
+    CountingModuleLoaded& operator=(const CountingModuleLoaded&) = delete;
+};
+
 } // namespace
+
+TEST_CASE("cert9: a virtual table named nssPublic is never connected", "[certificates_keystore][cert9][bounds]") {
+    const CountingModuleLoaded loaded;
+    const std::string virt = image_of("CREATE VIRTUAL TABLE nssPublic USING yz_counting");
+    // the control for the counter: a statement prepared without the refusal does connect the module
+    g_vtab_connects = 0;
+    CHECK(plan_of("CREATE VIRTUAL TABLE nssPublic USING yz_counting", std::string(ks::kNssDataQuery)).size() > 0);
+    CHECK(g_vtab_connects > 0);
+    g_vtab_connects = 0;
+    const auto got = ks::read_cert9(virt, sc::kMaxCertsPerSource);
+    REQUIRE(got.has_value());
+    CHECK(got->end == ks::NssEnd::unreadable);
+    CHECK(got->certs.empty());
+    CHECK(g_vtab_connects == 0);
+    // the control: the same column names as an ordinary table read
+    const std::string plain = certificate_rows(1);
+    const auto ok = ks::read_cert9(image_of(plain.c_str()), sc::kMaxCertsPerSource);
+    REQUIRE(ok.has_value());
+    CHECK(ok->end == ks::NssEnd::complete);
+    CHECK(ok->certs.size() == 1);
+}
 
 TEST_CASE("cert9: the certificates, their nicknames and the trust flags of a database written by NSS", "[certificates_keystore][cert9]") {
     std::string bytes = cert9();
