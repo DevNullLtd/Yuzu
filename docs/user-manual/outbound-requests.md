@@ -141,6 +141,8 @@ was given, never its value.
   [the request shows that nothing was sent](../outbound-runbook.md#when-to-search-the-vendor-first).
 - **Resolve** acts on a request in `needs_resolution` (the outcome is unknown). Choose `delivered`
   (you found the record in the vendor; give its reference if you have it), `send_again` or `abandon`.
+  The vendor may have done only part of the work: see
+  [how to decide](../outbound-runbook.md#how-to-decide-delivered-or-not-delivered).
   Every resolve names the attempt number you read (`expected_attempt_no`), so a request that has moved
   on since you looked is refused, not changed.
 - **A class C request checks first.** A request of a pack that declares guarantee class C

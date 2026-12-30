@@ -10,10 +10,10 @@
 // evaluator tells apart. Nothing here is guarded: neither the parser nor the evaluator may throw on
 // any bytes. Checked besides memory safety and UB: the same input gives the same answer; an answer
 // that could not be decided is never "delivered" or "rejected" and never a record count, and on a
-// mutation it is ambiguous when a rule for the status has conditions; a rule whose conditions are in
-// doubt, reached first, stops the evaluation; and one whose conditions hold, reached first, is the
-// rule that decides. The last two are held against conditions_hold, so they check how its answer is
-// used, not the comparison itself: the unit tests check that.
+// mutation it is ambiguous when a rule for the status has conditions; a rule whose conditions are
+// in doubt, reached first, stops the evaluation; and one whose conditions hold, reached first, is
+// the rule that decides. The last two are held against conditions_hold, so they check how its
+// answer is used, not the comparison itself: the unit tests check that.
 //
 // Registered in tests/fuzz/meson.build AND .clusterfuzzlite/build.sh, with the OpenSSL stand-in
 // headers of tests/fuzz/openssl_stub first on the include path. Keep the two in sync.

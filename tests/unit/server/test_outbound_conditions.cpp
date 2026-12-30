@@ -145,8 +145,13 @@ TEST_CASE("T-COND condition op: missing is false and another type is doubt",
         }
     }
     // An operator outside the enum answers nothing.
-    for (const auto bad : {Op::kCount, static_cast<Op>(77)})
-        CHECK(eval(on("/n", bad, {num(5)}), R"({"n":5})") == Truth::Doubt);
+    for (const auto bad : {Op::kCount, static_cast<Op>(77)}) {
+        for (const char* body : {R"({"n":5})", R"({"n":null})", "{}"}) {
+            INFO(body);
+            CHECK(eval(on("/n", bad, {num(5)}), body) == Truth::Doubt);
+            CHECK(eval(count(match("/items", "/s", "b"s), bad, 0), body) == Truth::Doubt);
+        }
+    }
 }
 
 TEST_CASE("condition: a path the document does not have is false or doubt by its shape",
@@ -353,7 +358,7 @@ TEST_CASE("conditions: false wins over doubt, doubt over true, in any order",
     CHECK(eval(std::vector{t, d, f}, doc) == Truth::False);
 }
 
-TEST_CASE("condition: no subject or two, no literal or an unknown operator is doubt",
+TEST_CASE("condition: no subject or two, or a literal the operator does not take, is doubt",
           "[outbound_conditions]") {
     const char* body = R"({"n":5,"items":[]})";
     auto both = on("/n", Op::Equal, {num(5)});

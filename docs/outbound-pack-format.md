@@ -171,8 +171,8 @@ is tried. Otherwise one is in doubt, and no later rule, not-processed status or 
 used: a mutation is `ambiguous`, whatever the status, and a read is `read_failed`. A body that cannot be read as JSON
 does the same when a rule for that status has `when`, even if a rule with only a `pointer` is reached
 first. When no rule for the status has `when`, such a body on a 2xx is `effect_assumed`. An
-`ambiguous` mutation waits for an operator, or for its check request when it is class C, and is not sent again by itself. For class C the check then decides: it
-can end the request `delivered` when the vendor has the record, whatever the answer said of the items.
+`ambiguous` mutation waits for an operator, or for its check request when it is class C, and is not
+sent again by itself. For class C the check then decides: it can end the request `delivered` when the vendor has the record, whatever the answer said of the items.
 A read that failed is asked again after the backoff.
 
 The rules judge only an answer the transport read as complete. When the whole request was written, a
