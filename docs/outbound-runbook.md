@@ -1010,23 +1010,26 @@ when it began.
   sealed credential was sealed for a different destination than the connection now names. The
   last is the one that can mean a tampered or mis-restored connection. For a send its requests end `dead`. The automatic check of an
   unclear send that meets one of the last two ends instead, and its request waits in `needs_resolution` with
-  `probe_credential_problem`.
+  `probe_credential_problem`. A duplicate look that meets one of the last two ends as `not_checked`, and its
+  request stays `delivered`.
   The same mismatch is counted when a **stage** opens the current credential or a **promote** or a **test** opens the
   staged one: no request is involved, the stage, promote or test answers `409` and nothing is changed. The
-  `credential_unavailable` counter counts both the unopened and the missing case, for a send and the automatic check of an unclear send only; a stage,
+  `credential_unavailable` counter counts both the unopened and the missing case, for a send, the automatic check of an unclear send and the
+  duplicate look of a delivered request only; a stage,
   a promote and a test do not move it.
 - **Read.** `yuzu_server_outbound_retries_total{reason="auth_failed"}`,
   `yuzu_server_outbound_credential_unavailable_total` and
   `yuzu_server_outbound_credential_binding_mismatch_total` tell which; the connection's own record
   tells which connection. The `outbound_connection.credential.binding_mismatch` audit row names the
-  column: `credential` is a send or a stage, `next_credential` a promote or a test. Tell a send from a stage by the
+  column: `credential` is a send, its automatic check, a duplicate look or a stage, `next_credential` a promote
+  or a test. Tell a send from a stage by the
   audit log: a stage that was refused has an `outbound.connection.credential.stage` `failure` row with
   `reason=current_unusable`, and a refused promote an `outbound.connection.credential.promote` or `.test` `failure`
   row with `reason=next_unusable`; a send has neither. A stage row does not rule out sends: a send and a stage
   share one mismatch row per column and connection every 5 minutes on each server process, so also read
   `yuzu_server_outbound_authorization_refused_total`, which only sends move. A `secret.decrypt_failure` row for
-  `outbound_connection_store` comes from a send, a stage (current credential), a promote or a test (staged one) or a
-  re-wrap, and its `column` says which credential. A test moves none of the sender's counters, except
+  `outbound_connection_store` comes from a send, its automatic check, a duplicate look, a stage (current credential), a promote
+  or a test (staged one) or a re-wrap, and its `column` says which credential. A test moves none of the sender's counters, except
   that a staged value that does not decrypt moves the decrypt failure counter, and one sealed for another
   destination moves the mismatch counter; look in the audit log for a
   recent `outbound.connection.credential.test` row for the connection. A `refused` result of a test is not a

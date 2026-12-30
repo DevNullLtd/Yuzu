@@ -118,7 +118,7 @@ database. The sender opens the credential for one send (`open_credential`) and r
 destination is not the row's: that is audited as `outbound_connection.credential.binding_mismatch`
 (the connection id and the column, `credential` or `next_credential`) and counted, and the request ends
 `dead` (for the automatic check of an unclear send, the check ends and the request stays in
-`needs_resolution`). A stage opens the current credential, and a promote and a test the staged one, by the same check, and report
+`needs_resolution`; a duplicate look ends as `not_checked` and the request stays `delivered`). A stage opens the current credential, and a promote and a test the staged one, by the same check, and report
 a mismatch the same way. So that the sealed destination
 is the row's own, **a change to any of those five, or to the token host, port or path of an
 OAuth connection, needs the credential again** (a change to `none` drops the credential). A change
@@ -207,8 +207,8 @@ tool for them and never handles a credential.
   staged earlier does when the current one is missing or does not open, because it overwrites it. A binding
   mismatch is reported as for a send ([Credentials](#credentials)), a failure to decrypt writes the codec's
   own `secret.decrypt_failure` row, and the unavailable counter
-  `yuzu_server_outbound_credential_unavailable_total` counts sends and the automatic check of an
-  unclear send only, so a stage does not move it. A stage
+  `yuzu_server_outbound_credential_unavailable_total` counts sends, the automatic check of an
+  unclear send and the duplicate look of a delivered request only, so a stage does not move it. A stage
   on a server that has not seen a KEK rotation made through another can be refused the same way (see Key
   rotation below).
 - **Promote.** It reads the connection, opens the staged credential, checks that it is still sealed
