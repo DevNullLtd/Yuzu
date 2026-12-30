@@ -6891,3 +6891,20 @@ TEST_CASE("scan parser: a binary keyring that opens with a marker packet is an O
     CHECK(got.objects[0].kind == sc::Kind::openpgp);
     CHECK(got.objects[0].offset == std::optional<std::uint64_t>{5});
 }
+
+TEST_CASE("scan parser: a PEM certificate behind a UTF-8 byte order mark is found", "[certificates_scan][parser][pem]") {
+    const std::string leaf = raw_of(corpus::kRsaLeafHex);
+    std::string marked = "\xEF\xBB\xBF" + pem_of(leaf);
+    CHECK(scan::sniff_hit(marked));
+    const auto got = scan::parse_scan_file("marked.pem", marked);
+    CHECK(got.gaps.empty());
+    REQUIRE(got.objects.size() == 1);
+    CHECK(bytes_of_object(got.objects[0]) == leaf);
+    CHECK(got.objects[0].offset == std::optional<std::uint64_t>{3});
+    // the control: a key block behind a mark is no object, and no hit
+    std::string key = "\xEF\xBB\xBF-----BEGIN PRIVATE KEY-----\nQUJD\n-----END PRIVATE KEY-----\n";
+    CHECK_FALSE(scan::sniff_hit(key));
+    CHECK(scan::parse_scan_file("marked.pem", key).objects.empty());
+    // three other octets before the marker are not a line start
+    CHECK_FALSE(scan::sniff_hit("abc" + pem_of(leaf)));
+}

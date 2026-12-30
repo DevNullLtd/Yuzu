@@ -209,9 +209,9 @@ struct PemScan {
 };
 
 /// True when the BEGIN marker at `at` of `text` starts a line: the one line rule of the PEM readers and of the sniff
-/// that decides whether a file is read at all.
+/// that decides whether a file is read at all. The offset behind a UTF-8 byte order mark is the start of the first line.
 [[nodiscard]] inline bool pem_line_start(std::string_view text, std::size_t at) noexcept {
-    return at == 0 || text[at - 1] == '\n' || text[at - 1] == '\r';
+    return at == 0 || text[at - 1] == '\n' || text[at - 1] == '\r' || (at == 3 && text.starts_with("\xEF\xBB\xBF"));
 }
 
 namespace detail {
