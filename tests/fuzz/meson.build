@@ -193,6 +193,13 @@ fuzz_targets = {
     'deps': [spdlog_dep, fuzz_openssl_dep, libxml2_dep],
     'inc': cert_parser_inc,
   },
+  # The PKCS#12 and PKCS#7 reads of the scan (certificates_keystore_pkcs.hpp) over OpenSSL, with a small derivation
+  # budget.
+  'fuzz_cert_pkcs12': {
+    'sources': files('fuzz_cert_pkcs12.cpp'),
+    'deps': [spdlog_dep, fuzz_openssl_dep],
+    'inc': cert_parser_inc,
+  },
 }
 
 foreach name, spec : fuzz_targets

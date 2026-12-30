@@ -193,3 +193,9 @@ build_target fuzz_cert_profiles \
   $CERT_PARSER \
   "$SRC_DIR/tests/fuzz/fuzz_cert_profiles.cpp" \
   "$DEPS/lib/libxml2.a" -lm $CRYPTO
+
+# The PKCS#12 and PKCS#7 reads of the scan, over OpenSSL.
+build_target fuzz_cert_pkcs12 \
+  $CERT_PARSER \
+  "$SRC_DIR/tests/fuzz/fuzz_cert_pkcs12.cpp" \
+  $CRYPTO
