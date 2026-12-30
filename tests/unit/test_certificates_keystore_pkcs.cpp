@@ -372,24 +372,32 @@ TEST_CASE("pkcs12 budget: a key function whose cost cannot be read (scrypt) is f
     const std::string aes256 = oid(std::string("\x60\x86\x48\x01\x65\x03\x04\x01\x2A", 9));
     const std::string data_oid = oid(std::string("\x2A\x86\x48\x86\xF7\x0D\x01\x07\x01", 9));
     const std::string enc_oid = oid(std::string("\x2A\x86\x48\x86\xF7\x0D\x01\x07\x06", 9));
-    const auto pfx_with = [&](const std::string& key_function) {
+    const std::string rc2_cbc = oid(std::string("\x2A\x86\x48\x86\xF7\x0D\x03\x02", 8));
+    const auto pfx_with = [&](const std::string& key_function, const std::string& scheme) {
         const std::string alg = seq(pbes2 + seq(seq(key_function + seq(tlv(0x04, "saltsalt") + tlv(0x02, "\x10") +
                                                                        tlv(0x02, "\x08") + tlv(0x02, "\x01"))) +
-                                                seq(aes256 + tlv(0x04, std::string(16, 'i')))));
+                                                seq(scheme + tlv(0x04, std::string(16, 'i')))));
         const std::string enc_content = seq(tlv(0x02, std::string(1, '\0')) +
                                             seq(data_oid + alg + tlv(0x80, std::string(32, 'c'))));
         const std::string auth_safe = seq(seq(enc_oid + tlv(0xA0, enc_content)));
         return seq(tlv(0x02, "\x03") + seq(data_oid + tlv(0xA0, tlv(0x04, auth_safe))));
     };
-    const Read r = read_p12(pfx_with(scrypt));
+    const Read r = read_p12(pfx_with(scrypt, aes256));
     CHECK(r.file.objects.empty());
     CHECK(has_gap(r.file, "partial", "format_unsupported"));
     CHECK(r.derivations == 0);
     // the control: the same bytes with PBKDF2 named are a supported scheme, so the reader gets as far as a derivation
     const std::string pbkdf2 = oid(std::string("\x2A\x86\x48\x86\xF7\x0D\x01\x05\x0C", 9));
-    const Read supported = read_p12(pfx_with(pbkdf2));
+    const Read supported = read_p12(pfx_with(pbkdf2, aes256));
     CHECK_FALSE(has_gap(supported.file, "partial", "format_unsupported"));
     CHECK(supported.derivations >= 1);
+    // a legacy cipher decides the answer whatever key function it is paired with, and nothing is derived
+    for (const std::string& key_function : {scrypt, pbkdf2}) {
+        const Read legacy = read_p12(pfx_with(key_function, rc2_cbc));
+        CHECK(has_gap(legacy.file, "partial", "legacy_cipher_unavailable"));
+        CHECK_FALSE(has_gap(legacy.file, "partial", "format_unsupported"));
+        CHECK(legacy.derivations == 0);
+    }
     // the same rule on a PBMAC1 MAC: its key function is judged before the check, so scrypt is never run
     const std::string pbmac1 = oid(std::string("\x2A\x86\x48\x86\xF7\x0D\x01\x05\x0E", 9));
     const std::string hmac_sha256 = oid(std::string("\x2A\x86\x48\x86\xF7\x0D\x02\x09", 8));
