@@ -31,6 +31,8 @@ from the shell. This repeats the 100-agent and 300-agent cells of its failover t
   runs started between 1.8 and 11.2. What loaded the host was not established.
 - **Victim.** The three single-node runs forced `gateway-1` (`--victim gateway-1`); every other fault run killed or cut
   the node holding the most agents. Under the forced choice the victim held 86 to 124 of 300 agents (107-108 in 13.0).
+- **Address switch.** The first VIP run at each size and the 100-agent single-node run were started with
+  `SPIKE_ALLOW_SWITCH=1`, which lets the harness recreate the agents for a new address.
 - **Settle step.** The 100-agent runs used the harness's own settle. It restarts agents one at a time, about 25
   minutes at 300, so the 300-agent runs restarted them in parallel from an outer script (run `restore`, parallel
   `docker restart`, wait for 300 routable, 20 s, wait for load at or below 12) and passed `--no-settle`; their
@@ -41,7 +43,7 @@ from the shell. This repeats the 100-agent and 300-agent cells of its failover t
 
 ## Runs
 
-24 fault runs, all injected. (The batch was stopped once, during the settle before the first 300-agent run and before
+24 fault runs, all injected. (Besides the self-check stop below, the batch was stopped once, during the settle before the first 300-agent run and before
 any fault, to change the settle step.) 10 carry the harness's `INVALID` marker, every one for management
 placement: 6 "management holder changed" (in five, the node killed or cut was the one holding the server's
 management connection, so it moved; in `run-F1-dns-163824` it was not, and the end reading named two nodes, `gw1` and
@@ -72,6 +74,11 @@ delivered): the port-only fault was not repeated, and the only full-partition ru
 partitioned node was `run-F2p-vip-150234`, where the connection moved during the run.
 
 ## Tables: all 24 runs, including the placement-marked ones
+
+The exporter fills the fault table's non-routable and tombstoned columns only for F3 and F3x, so they show "-" here.
+`results.csv` does record such agents: all 42 in the graceful-stop run `run-F1g-dns-134534` (non-routable and tombstoned
+at +3 s), 3 non-routable at +61 s in `run-F2p-dns-140112`, and 1 and 2 (both) at +8 to +13 s in `run-F1-dns-161652`
+and `run-F1-dns-163824`. In every fault run all the victim's agents re-registered.
 
 Derived by exporting from a copy of the run directories with the `INVALID` files removed. The originals keep them.
 
