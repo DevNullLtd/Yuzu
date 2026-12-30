@@ -1,0 +1,94 @@
+// libFuzzer harness for the outbound REST engine's pack parser and response evaluator:
+// server/core/src/outbound_pack.cpp, outbound_request_definition.cpp, outbound_conditions.cpp and
+// outbound_outcome_rules.cpp. The body of a vendor's response arrives from the network; a pack is a
+// file the server reads at start.
+//
+// Input: a pack, a line holding only "%%", then a response body. Without that line the whole input
+// is a body, judged by the pack below, so the evaluator is reached from the first run.
+//
+// Every definition of an accepted pack judges the body under each status that has its own row in
+// the evaluator. Nothing here is guarded: neither the parser nor the evaluator may throw on any
+// bytes. Checked besides memory safety and UB: the same input gives the same answer, and an answer
+// that could not be decided is never "delivered" or "rejected".
+//
+// Registered in tests/fuzz/meson.build AND .clusterfuzzlite/build.sh, with the OpenSSL stand-in
+// headers of tests/fuzz/openssl_stub first on the include path. Keep the two in sync.
+
+#include "outbound_outcome_rules.hpp"
+#include "outbound_pack.hpp"
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <string_view>
+
+namespace {
+
+namespace ob = yuzu::server::outbound;
+
+constexpr std::string_view kPack = R"json({
+  "pack_format": 1, "registry_version": 7, "name": "fuzz_api", "version": 1,
+  "definitions": [
+   {"id": "create_record", "effect": "mutation", "method": "post", "path_segments": ["records"],
+    "rules": [
+      {"status_lo": 200, "status_hi": 200, "outcome": "rejected",
+       "when": [{"pointer": "/state", "op": "in", "values": ["failed", "void"]}]},
+      {"status_lo": 200, "status_hi": 200, "outcome": "delivered",
+       "when": [{"count": {"list": "/items", "field": "/state", "equals": "failed"},
+                 "op": "eq", "value": 0},
+                {"pointer": "/n", "op": "ge", "value": 1}]},
+      {"status_lo": 201, "status_hi": 201, "pointer": "/id", "outcome": "delivered",
+       "when": [{"count": {"list": "", "field": "/a/b", "equals": null}, "op": "lt", "value": 2}]}],
+    "extraction": [
+      {"name": "ref", "source": "first_element", "list": "/items", "field": "/state",
+       "equals": "new", "pointer": "/id", "is_reference": true},
+      {"name": "note", "source": "json_pointer", "pointer": "/note"}],
+    "guarantee": {"class": "none"}},
+   {"id": "get_record", "effect": "read", "method": "get", "path_segments": ["records"],
+    "rules": [{"status_lo": 200, "status_hi": 299, "outcome": "rejected",
+               "when": [{"pointer": "/error", "op": "eq", "value": true}]}]}
+  ]
+})json";
+
+void judge(const ob::RequestDefinition& def, std::string_view body) {
+    using Out = ob::ContractOutcome;
+    const std::chrono::system_clock::time_point now{std::chrono::seconds{1'000'000'000}};
+    const ob::EvalContext ctx{now, now + std::chrono::hours{1}};
+    for (const int status : {200, 201, 302, 400, 401, 404, 429, 500}) {
+        const ob::CompleteResponse response{status, {}, body, false};
+        const auto once = ob::evaluate_response(def, response, ctx);
+        const auto again = ob::evaluate_response(def, response, ctx);
+        if (once.evaluation.outcome != again.evaluation.outcome ||
+            once.evaluation.undecidable != again.evaluation.undecidable ||
+            once.extracted.reference != again.extracted.reference)
+            std::abort();
+        if (once.evaluation.undecidable && (once.evaluation.outcome == Out::Delivered ||
+                                            once.evaluation.outcome == Out::Rejected))
+            std::abort();
+        if (def.matches.has_value())
+            (void)ob::evaluate_probe(def, "abc123", response, ctx);
+    }
+}
+
+} // namespace
+
+extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size) {
+    static const auto built_in = ob::parse_pack(kPack);
+    if (!built_in.has_value())
+        std::abort(); // the pack above must stay valid, or the evaluator is not reached
+    const std::string_view in(reinterpret_cast<const char*>(data), size);
+    constexpr std::string_view kSplit = "\n%%\n";
+    const auto at = in.find(kSplit);
+    if (at == std::string_view::npos) {
+        for (const auto& def : built_in->definitions())
+            judge(def, in);
+        return 0;
+    }
+    const auto pack = ob::parse_pack(in.substr(0, at));
+    if (!pack.has_value())
+        return 0;
+    for (const auto& def : pack->definitions())
+        judge(def, in.substr(at + kSplit.size()));
+    return 0;
+}

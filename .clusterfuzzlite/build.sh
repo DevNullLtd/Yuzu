@@ -127,3 +127,17 @@ build_target fuzz_cert_keystore \
 build_target fuzz_cert_carried \
   "-I$SRC_DIR/sdk/include" \
   "$SRC_DIR/tests/fuzz/fuzz_cert_carried.cpp"
+
+# The outbound REST engine's pack parser and response evaluator. This container has no OpenSSL: the stand-in headers
+# of tests/fuzz/openssl_stub take the place of the SHA-256 calls two of its headers make. secure_zero.hpp is an SDK
+# header.
+build_target fuzz_outbound_response \
+  "-I$SRC_DIR/tests/fuzz/openssl_stub" \
+  "-I$SRC_DIR/sdk/include" \
+  "$SRC_DIR/tests/fuzz/fuzz_outbound_response.cpp" \
+  "$SRC_DIR/server/core/src/outbound_pack.cpp" \
+  "$SRC_DIR/server/core/src/outbound_request_definition.cpp" \
+  "$SRC_DIR/server/core/src/outbound_conditions.cpp" \
+  "$SRC_DIR/server/core/src/outbound_outcome_rules.cpp" \
+  "$SRC_DIR/server/core/src/outbound_strict_json.cpp" \
+  "$SRC_DIR/server/core/src/outbound_retry_after.cpp"
