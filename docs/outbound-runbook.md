@@ -1226,8 +1226,9 @@ when it began.
   the database outside the server. **Sends do not change because of the stored row**: the sender,
   the connection checks and the replay preview use the server's copy. A changed pack does change
   them: a request records the pack's digest when it is queued, and if the pack in the server has
-  another digest when the request's turn comes, the request ends `dead` with `pack_changed` and is
-  not sent (see [A request ended dead](#a-request-ended-dead)).
+  another digest when it is about to be sent, the request ends `dead` with `pack_changed` and is
+  not sent. A check of an earlier send ends in the same case with `probe_pack_changed`, and the
+  request stays in `needs_resolution` (see [A request ended dead](#a-request-ended-dead)).
 - **Read.** The server log at start has one error line for each such pack, naming the pack, its
   version, the server's digest and the stored digest. Two different digests mean the stored bytes
   differ from the server's. Two equal digests mean the bytes under that digest differ, which only
@@ -1252,11 +1253,12 @@ when it began.
      line, with both digests, to the project.
   2. A build whose pack file has a higher `version` stores the new version beside the old one, and
      its start reports 0. Installing it also changes the pack the sender uses, so every request
-     still queued for that pack ends `dead` (`pack_changed`) when its turn comes. Let the queue of
+     still to be sent for that pack ends `dead` (`pack_changed`). Let the queue of
      that pack empty first: list `GET /api/v1/outbound/requests?state=<state>` (or
      `list_outbound_requests`) for `pending`, `sending`, `retry_wait` and `needs_resolution`, and
-     wait until none names the pack. A `dead` request keeps its caller key (see [A key is
-     blocked](#a-key-is-blocked)).
+     wait until none names the pack. Use a role with `OutboundRequestAll:Read`, or the list shows only
+     your own requests, and read every page. A `dead` request keeps its caller key: to send the same
+     payload again, use a new one.
   3. In an evaluation or test database that holds nothing you need, create a new database and
      start the server on it.
   Each replica clears its own value when it restarts and finds no mismatch.
@@ -1273,16 +1275,19 @@ differs](#a-stored-pack-differs-from-the-servers-copy)).
 
 | Log line | Cause | Action |
 |---|---|---|
-| `OutboundPackStore: missing or altered (triggers): <table>:<name>:<type>:<state>:<flag>` with `D`, `A` or `R` as the fourth field, then `OutboundPackStore: the schema is not as the migration made it (triggers)` | A trigger is switched off (`D`), always on (`A`) or on for replica sessions only (`R`); a partial restore with triggers disabled can leave `D` | `ALTER TABLE outbound_pack_store.<table> ENABLE TRIGGER <name>;` as the role that owns the table, once for each trigger named, then start the server. Do not use `DISABLE`. |
-| `OutboundPackStore: found but not expected (triggers): <text>` | A trigger was added to `pack` or `definition`, or one of the expected triggers differs (the last field is `false`) | For a trigger someone added: `DROP TRIGGER <name> ON outbound_pack_store.<table>;` as the table owner, then start the server. For an expected trigger that differs, see the next row |
-| `OutboundPackStore: missing or altered (triggers)`, `(columns)` or `(keys and checks)` with no matching state `D`, `A` or `R`; or `PgMigrationRunner:` naming `outbound_pack_store` (version 0 with tables, a recorded migration that differs) | A table, column, key, check or expected trigger is missing or changed | The server repairs nothing. This needs a restore of the database as described in [server administration](user-manual/server-admin.md#backing-up-postgresql-state); a restore returns every store in the database to the state of the backup, so read what that takes back first. |
-| An `OutboundPackStore:` line that ends in a PostgreSQL message such as `canceling statement due to lock timeout` (`the schema cannot be read`, `look-up failed`, `pack insert failed`, `commit failed`), or `OutboundPackStore: ... no database connection` | No connection, a statement timeout (30 seconds) or a lock wait (10 seconds) | Find the session that holds the lock or end the outage (`pg_stat_activity`, `pg_locks`), then start the server. A lock held by DDL, a restore or `VACUUM FULL` is released when that work ends |
-| `OutboundPackStore: <pack> <version>: the insert stored no row, and no row holds this version or these bytes; check that the sequence of pack.id is not behind the stored ids` | The sequence of `pack.id` is behind the stored ids (as after a table-only or logical restore) | `SELECT setval('outbound_pack_store.pack_id_seq', (SELECT COALESCE(MAX(id), 0) + 1 FROM outbound_pack_store.pack), false);` as the role that owns the sequence, then start the server |
-| `OutboundPackStore: <file>: the pack is invalid` | The pack the server ships does not pass its own parser: a defect in the build | Install a build that starts, and report the line to the project |
+| `OutboundPackStore: found but not expected (triggers): <table>:<name>:<type>:<state>:<flag>`, where the name is `pack_no_change` or `pack_no_truncate` on `pack`, or `definition_no_change` or `definition_no_truncate` on `definition`, and the state is `D`, `A` or `R` | One of the store's own four triggers is switched off (`D`), always on (`A`) or on for replica sessions only (`R`). The log also has a `missing or altered (triggers)` line with the text the server expects | `ALTER TABLE outbound_pack_store.<table> ENABLE TRIGGER <name>;` as the role that owns the table, once for each trigger named, then start the server |
+| The same line with any other name | Someone added a trigger to `pack` or `definition` | `DROP TRIGGER <name> ON outbound_pack_store.<table>;` as the table owner, then start the server. Never drop one of the four triggers named above |
+| `OutboundPackStore: missing or altered (<columns, keys and checks, or triggers>): <text>`, with no line of the first kind for the same trigger; or one of the four triggers found with state `O` | A table, column, key, check or trigger is missing or changed. The check stops at the first of the three kinds that fails | The server repairs nothing. This needs a restore of the database as described in [server administration](user-manual/server-admin.md#backing-up-postgresql-state). A restore returns every store in the database to the state of the backup, so read what that takes back first |
+| A `PgMigrationRunner:` line that names `outbound_pack_store` and says `is at version 0 in schema_meta but its schema already contains tables`, or that a recorded migration has another SHA-256 | The migration record does not fit the tables | As the row above |
+| Any other `PgMigrationRunner:` line that names `outbound_pack_store`; it ends in the PostgreSQL message | The schema could not be created: a lock wait, a timeout, a lost connection, or a role that may not create the schema, a table or a trigger | Clear the cause the message gives, then start the server |
+| An `OutboundPackStore:` line with `no database connection`, `the schema cannot be read`, `begin failed`, `isolation level failed`, `look-up failed`, `look-up by digest failed`, `pack insert failed`, `definition insert failed` or `commit failed`; most end in the PostgreSQL message | No connection, a statement timeout (30 seconds by default), a lock wait (10 seconds by default), or another error the message names | Find the session that holds the lock (`pg_stat_activity`, `pg_locks`) or end the outage, then start the server. A lock held by DDL, a restore or `VACUUM FULL` is released when that work ends |
+| `OutboundPackStore: <pack> <version>: the insert stored no row, and no row holds this version or these bytes; check that the sequence of pack.id is not behind the stored ids` | The sequence of `pack.id` is behind the stored ids, as after a restore of the table's rows without its sequence | `SELECT setval('outbound_pack_store.pack_id_seq', (SELECT COALESCE(MAX(id), 0) + 1 FROM outbound_pack_store.pack), false);` as the role that owns the sequence, then start the server |
+| `OutboundPackStore: <pack> <version>: the insert returned a bad id`, or `the stored row differs from the one just written` | The sequence of `pack.id` gives a value below 1, or something in the database changes a row as it is written | For the id, the `setval` of the row above. For the second, find what changes the row (a rule, or a trigger added while the server was starting) and remove it |
 
 If the unit stops after the failures (`start-limit-hit`: three starts in 60 seconds), fix the cause
-first, then clear the state with `systemctl reset-failed yuzu-server` and start it again. Each repair
-above is safe to run once the replicas are stopped; none changes a stored pack.
+first, then clear the state with `systemctl reset-failed yuzu-server` and start it again. The
+`ENABLE TRIGGER`, `DROP TRIGGER` and `setval` statements above change no stored pack; run them with
+every replica stopped.
 
 ## What the audit trail records
 

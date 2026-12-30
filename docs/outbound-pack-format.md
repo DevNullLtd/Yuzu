@@ -74,15 +74,15 @@ send. A stored version cannot be changed or removed through the server.
 The comparison covers the bytes and digest of the versions this server ships, and nothing else.
 
 A pack whose bytes change under the same `version` is a different pack to the sender: a request
-records the pack's digest when it is queued, and a request whose pack has another digest when its
-turn comes ends `dead` with `pack_changed` and is not sent. This is why the digest list requires a
+records the pack's digest when it is queued, and a request whose pack has another digest when it is
+about to be sent ends `dead` with `pack_changed` and is not sent. This is why the digest list requires a
 new `version` for changed bytes, and why the requests queued for a pack should be sent before a
 build that changes it is installed.
 
 The server does not start when the pack store cannot be created or checked, or when a shipped pack
 cannot be recorded or read back. The log lines are `[PG] Refusing to start: outbound pack store
 migration/open failed` and `[PG] Refusing to start: a shipped outbound pack could not be recorded`;
-the `OutboundPackStore:` lines before them name the cause (see the [outbound
+the `OutboundPackStore:` and `PgMigrationRunner:` lines before them name the cause (see the [outbound
 runbook](outbound-runbook.md#the-server-refuses-to-start-on-the-pack-store)).
 
 ## Boot refusal

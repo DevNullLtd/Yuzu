@@ -11257,7 +11257,7 @@ groups:
         # it clears only on a restart that finds none. Each replica is read on its own, so the
         # alert names the replica that still holds the value. The stored row changes no send: the
         # sender, the connection checks and the replay preview use the server's copy. A pack whose
-        # bytes changed does end the requests queued for it (`pack_changed`). The server log names
+        # bytes changed does end the requests to be sent for it (`pack_changed`). The server log names
         # each pack, its version and both digests.
         expr: |
           max by (job, instance) (yuzu_server_outbound_stored_pack_mismatch) > 0
@@ -11269,7 +11269,7 @@ groups:
           description: >-
             On {{ $labels.instance }}, {{ $value | printf "%.0f" }} shipped outbound packs have no
             stored version equal to the server's copy, as found when it started. The stored row
-            changes no send. A pack with changed bytes ends the requests still queued for it
+            changes no send. A pack with changed bytes ends the requests still to be sent for it
             (`pack_changed`), so let that queue empty before installing a build that changes a pack.
             The server log names each pack, its version and both digests; the runbook says what to
             do. The value clears when that server restarts and finds none.

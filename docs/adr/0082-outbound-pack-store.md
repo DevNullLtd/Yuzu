@@ -36,7 +36,7 @@ that reads it. It claims no control: the store is a record, not an integrity con
    result is a mismatch with no stored digest. If neither exists, it inserts the pack and its
    definitions, then looks up again. So a start whose packs are all stored writes nothing, takes no
    row or insert lock and uses no identity value. Two servers that both find nothing both insert:
-   the second waits for the first to commit, normally milliseconds and at most the pool's 10 second
+   the second waits for the first to commit, at most the pool's 10 second
    lock timeout, then reads the committed row and compares. An insert that stored no row, when no
    row holds the version or the bytes, is a database fault and refuses the start (the sequence of
    `pack.id` is behind the stored ids). The file name and the server version are recorded with a new
@@ -77,8 +77,9 @@ that reads it. It claims no control: the store is a record, not an integrity con
    every table, column, key, CHECK and trigger is present and switched on. A migration that fails,
    a missing or disabled part, a failed statement or a pack the parser refuses refuses the whole
    server start, as for the other outbound stores. A read that fails is an error, never "not
-   stored". The log names each part that is missing or altered, and each trigger that is found
-   but not expected. A trigger stays in its ordinary state: `ALTER TABLE ... ENABLE TRIGGER` gives
+   stored". The check reads the columns, then the keys and checks, then the triggers, and stops at
+   the first kind that fails: the log names each part of that kind that is missing or altered, and
+   each trigger that is found but not expected. A CHECK is known by its name, not its expression. A trigger stays in its ordinary state: `ALTER TABLE ... ENABLE TRIGGER` gives
    that state.
 6. **A stored pack with different contents does not refuse the start.** When the stored row for a
    shipped name and version holds other bytes than the server's copy, or the server's bytes are
@@ -124,9 +125,9 @@ that reads it. It claims no control: the store is a record, not an integrity con
 - A shipped pack whose bytes change under an existing version makes every database that holds the
   stored bytes report a mismatch at each start, until a build with a new version is installed. The
   stored row changes no send. The pack does: a request records the pack's digest when it is queued,
-  and a request whose pack has another digest when its turn comes ends `dead` with `pack_changed`
+  and a request whose pack has another digest when it is about to be sent ends `dead` with `pack_changed`
   and is not sent. So installing a build that ships a pack with a new version also ends the requests
-  still queued for that pack; let that queue empty first. The digest list gate exists to keep a
+  still to be sent for that pack; let that queue empty first. The digest list gate exists to keep a
   changed pack from being shipped by accident.
 - A start is refused when the pack store cannot migrate or be checked, or a pack cannot be recorded
   or read back. There is no switch to skip it. The runbook lists the lines and the safe repairs.
@@ -136,7 +137,7 @@ that reads it. It claims no control: the store is a record, not an integrity con
 
 ## Alternatives considered
 
-- **Refuse the start on a mismatch.** Rejected: nothing reads the stored copy yet, so the refusal
+- **Refuse the start on a mismatch.** Rejected: nothing reads the stored copy, so the refusal
   protects nothing and a bad row would stop the whole server.
 - **Store only the digest.** Rejected: later work needs the exact bytes to show and to send from.
 - **Unique on name and version alone.** Rejected: an imported pack could then block a later release

@@ -24,14 +24,14 @@ This describes the build on a fresh database.
 - **A start that is refused.** The server does not start when the store cannot be created or
   checked: the migration fails, a table, column, key, check or trigger is missing or switched off,
   a statement fails, or a shipped pack cannot be recorded or read back. The log line begins
-  `[PG] Refusing to start`, and the lines before it, which begin `OutboundPackStore:`, name the
-  part. [The runbook](../outbound-runbook.md#the-server-refuses-to-start-on-the-pack-store) lists
+  `[PG] Refusing to start`, and the lines before it, which begin `OutboundPackStore:` or
+  `PgMigrationRunner:`, name the cause. [The runbook](../outbound-runbook.md#the-server-refuses-to-start-on-the-pack-store) lists
   each line, its cause and the safe repair.
 - **A start that is not refused.** If the database already holds a shipped pack's name and version
   with other bytes than the server's copy, the server logs an error that names the pack, the
   version and both digests, sets `yuzu_server_outbound_stored_pack_mismatch` to the number of such
   packs, and starts. The stored row changes no send, because sends use the packs in the server. A
-  pack whose bytes change does end the requests still queued for it (`pack_changed`), so let the
+  pack whose bytes change does end the requests still to be sent for it (`pack_changed`), so let the
   queue of that pack empty before you install a build that changes it. See [the
   runbook](../outbound-runbook.md#a-stored-pack-differs-from-the-servers-copy).
 - **What reads the store.** Nothing sends from it, and it has no route, tool or screen. A stored

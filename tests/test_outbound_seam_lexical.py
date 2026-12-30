@@ -1195,7 +1195,6 @@ class Check18(unittest.TestCase):
 """
 
     def test_the_pack_store_wiring_in_the_real_tree(self):
-        # Fails until server.cpp carries the wiring.
         text = (ROOT / SERVER_CPP).read_text(encoding="utf-8", errors="replace")
         self.assertEqual([], check18(text))
 
@@ -1265,7 +1264,7 @@ class Check19(unittest.TestCase):
                 files[p.relative_to(ROOT).as_posix()] = p.read_text(
                     encoding="utf-8", errors="replace")
         self.assertEqual([], check19(files))
-        # not vacuous: the program's own wiring file does include it (fails until it is wired)
+        # not vacuous: the server's own wiring file includes it
         self.assertIn(self.INC.strip(), files[SERVER_CPP])
 
     def test_check19_mutants(self):
