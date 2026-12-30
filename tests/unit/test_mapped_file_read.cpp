@@ -228,6 +228,7 @@ TEST_CASE("a real Windows mapped-file listing of this process holds its own exec
 TEST_CASE("a mapped image renamed and replaced is listed under its new name with its own identity",
           "[mapped_files][bounded_os_call][agent]") {
     const yuzu::test::ProgramDataScratch scratch; // the temp volume may not be one the hash trusts
+    INFO(scratch.note);
     const auto dir = scratch.dir() / yuzu::test::unique_temp_path("yuzu_test_mapped_").filename();
     REQUIRE(std::filesystem::create_directory(dir));
     yuzu::test::ScopeExit remove{[&] {

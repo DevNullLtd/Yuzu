@@ -1067,8 +1067,7 @@ struct WinFile {
     std::vector<unsigned char> bytes;
     explicit WinFile(unsigned char salt = 0, Volume volume = Volume::trusted_if_possible)
         : scratch(volume),
-          file((scratch.path.empty() ? std::filesystem::temp_directory_path() : scratch.path) /
-               yuzu::test::unique_temp_path("yuzu_test_descriptor_hash_").filename()),
+          file(scratch.dir() / yuzu::test::unique_temp_path("yuzu_test_descriptor_hash_").filename()),
           bytes(patterned(5000, salt)) {
         std::ofstream out(file.path, std::ios::binary);
         REQUIRE(out);

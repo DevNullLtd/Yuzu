@@ -194,6 +194,7 @@ DescriptorHashRead hashed(const MappedFileHashRequest& request) {
 TEST_CASE("the listed file is hashed by its NT name, and only while the name is that file",
           "[mapped_files][bounded_os_call][agent]") {
     const yuzu::test::ProgramDataScratch scratch; // the temp volume may not be one the hash trusts
+    INFO(scratch.note);
     yuzu::test::TempDir dir{"yuzu_test_mapped_"};
     dir.path = scratch.dir() / dir.path.filename();
     REQUIRE(std::filesystem::create_directory(dir.path));
