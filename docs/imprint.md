@@ -171,7 +171,7 @@ nor the digests.
   view of cloud files that shows a placeholder as one before it opens anything, and a worker that could not be
   given it reads nothing and answers `unsupported`.
 - **Retries.** A pass that ends with files still pending (a timeout, a file another process holds open, a
-  file that changed) is not begun again for an hour, unless a slice has stored entries since.
+  file that changed) is not begun again for an hour, unless entries were stored after that pass began.
 
 **Pace.** The baseline yields to the device. Before a step lists anything it reads the device's load, and a
 busy device ends the step; the check repeats during a walk and during a digest pass, and a device that stays
@@ -251,8 +251,10 @@ Linux capture no notifications.
   `reconciling` with its volume-wide gap, and the `coverage` row reads `partial` with
   `loss_unrecorded=<volumes>`. The mark is held in memory: after a restart the stored position is read again.
 - **Not available.** A volume whose journal cannot be read when its position is captured (it has none, or the
-  agent is not elevated) is kept by reconciliation only, and `status` says so (section 7.2). Imprint creates and
-  resizes no journal and enables no privilege.
+  open of its volume device is refused) is kept by reconciliation only, and `status` says so (section 7.2).
+  Windows decides the volume-device open per volume. Measured 2026-12-30 on one Windows 11 host: a standard-user
+  token was refused on the system drive and admitted on a VHDX data volume. A volume whose open is refused is
+  `reconcile_only`. Imprint creates and resizes no journal and enables no privilege.
 
 **Evidence that a file is unchanged.** One decision, `judge_unchanged`, is made by the walk, for each entry
 it lists, inside the slice's transaction, and by the digest batch, for the file it is about to hash, so the
