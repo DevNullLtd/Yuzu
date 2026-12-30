@@ -1197,3 +1197,18 @@ TEST_CASE("cert_openpgp: armor: a body line that is no base64 and a CRC line tha
         refused_leaves_nothing_unwiped(joined(bad));
     }
 }
+
+TEST_CASE("cert_openpgp: the bytes of a split certificate are wiped when the split is destroyed", "[cert_openpgp][wipe]") {
+    const Bytes alice = bytes_of(fx::kAlice.binary);
+    const yuzu::test::WipeProbe probe;
+    const char* block = nullptr;
+    std::size_t capacity = 0;
+    {
+        const auto split = cert::split_openpgp_keyring(sp(alice), 8);
+        REQUIRE(split.certs.size() == 1);
+        block = split.certs[0].bytes.data();
+        capacity = split.certs[0].bytes.capacity();
+        CHECK(yuzu::test::WipeProbe::records_of(block).empty()); // held while the split lives
+    }
+    CHECK(yuzu::test::WipeProbe::wiped_once(block, capacity));
+}

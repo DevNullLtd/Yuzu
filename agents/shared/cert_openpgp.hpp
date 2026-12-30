@@ -712,7 +712,7 @@ namespace detail {
 // ---- splitting a keyring ----
 
 struct PgpCertBytes {
-    std::string bytes;
+    SecretBytes bytes; ///< wiped when the split is destroyed: a keyring is read before it is known to hold no secret
     std::size_t offset{0}; ///< of the certificate's first packet in the stream
 };
 
@@ -763,7 +763,7 @@ struct OpenPgpSplit {
                 out.capped = true;
                 return false;
             }
-            out.certs.push_back({std::move(cur), cur_offset});
+            out.certs.push_back({SecretBytes(std::string_view(cur)), cur_offset});
         }
         return true;
     };

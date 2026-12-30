@@ -170,7 +170,7 @@ namespace detail {
 }
 
 struct KeyboxCert {
-    std::string bytes;
+    SecretBytes bytes; ///< wiped when the split is destroyed
     std::size_t offset{0}; ///< in the file: where the certificate's first packet starts
     std::size_t blob{0};   ///< the index of the blob in the file's blob order, the header being 0
 };
@@ -208,9 +208,9 @@ struct KeyboxSplit {
             ++out.unsupported;
             continue;
         }
-        const auto split = split_openpgp_keyring(in.subspan(b.offset + b.keyblock_off, b.keyblock_len), budget);
-        for (const auto& c : split.certs)
-            out.certs.push_back({c.bytes, b.offset + b.keyblock_off + c.offset, i});
+        auto split = split_openpgp_keyring(in.subspan(b.offset + b.keyblock_off, b.keyblock_len), budget);
+        for (auto& c : split.certs)
+            out.certs.push_back({std::move(c.bytes), b.offset + b.keyblock_off + c.offset, i});
         out.refused += split.refused;
         out.unsupported += split.unsupported;
         if (split.capped) {
