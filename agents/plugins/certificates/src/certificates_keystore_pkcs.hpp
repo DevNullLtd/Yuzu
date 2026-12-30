@@ -235,8 +235,11 @@ inline constexpr std::array<unsigned char, 9> kSignedDataOid = {0x2A, 0x86, 0x48
 /// before it kept. A certificate the caller admitted on `budget` already is listed without a second charge, a refusal
 /// notwithstanding. `admitted` names such certificates by their bytes, one entry per admission (signed_data_objects,
 /// whose walker passes over some entries of a set). `charged` counts them as the first entries of the set (the signed
-/// sniff of a DER file, parse_scan_file: its strict reader admits the outer set first and stops at the first entry it
-/// does not take).
+/// sniff of a DER file, parse_scan_file: its strict reader admits the certificates of the outer set first and in order;
+/// it passes over a choice that is not a certificate, and OpenSSL reads no set that holds one).
+/// EACH CERTIFICATE IS LISTED BY THE BYTES THE SignedData HOLDS for it, a non-canonical encoding included, so its
+/// digest is the file's own. Only a SignedData the framing cannot read (an indefinite length) has no such bytes, and
+/// its certificates are OpenSSL's re-encoding.
 /// THE SET IS COUNTED BEFORE OPENSSL SEES IT. A DER SignedData is framed first (detail::frame_pkcs7): over the budget's
 /// cap of certificates, the first kMaxCertsPerSource + 1 elements are listed by their framed bytes and the refusal of the
 /// budget is the file's gap; OpenSSL is never given the blob. A SignedData the framing cannot read is handed to OpenSSL only
@@ -287,11 +290,17 @@ parse_pkcs7_der(std::string_view bytes, std::uint64_t offset, sc::Budget& budget
         return std::nullopt;
     STACK_OF(X509)* certs = p7->d.sign->cert;
     const int n = certs ? sk_X509_num(certs) : 0;
+    const bool own = framing.kind == detail::Pkcs7Framing::Kind::framed && framing.certs.size() == static_cast<std::size_t>(n);
     for (int i = 0; i < n; ++i) {
+        cd::FileObject o;
+        if (own) {
+            o.der.assign(framing.certs[static_cast<std::size_t>(i)]);
+            admit(o, static_cast<std::size_t>(i), true, o.der.size());
+            continue;
+        }
         // sized first and encoded into the object's own buffer: no OpenSSL allocation is ever left to free by hand
         const X509* x = sk_X509_value(certs, i);
         const int len = i2d_X509(x, nullptr);
-        cd::FileObject o;
         if (len > 0)
             o.der.resize(static_cast<std::size_t>(len));
         unsigned char* at = o.der.data();

@@ -1199,3 +1199,31 @@ TEST_CASE("pkcs7: a signedData identifier of a non-minimal length is framed and 
     CHECK(parsed->objects.size() == sc::kMaxCertsPerSource);
     CHECK(has_gap(*parsed, "partial", "resource_exhausted"));
 }
+
+TEST_CASE("pkcs7: a certificate is listed by the bytes the SignedData holds, not by a re-encoding",
+          "[certificates_keystore][pkcs7][framing]") {
+    const auto reencoded = [](const std::string& der) {
+        const auto* p = reinterpret_cast<const unsigned char*>(der.data());
+        const std::unique_ptr<X509, decltype(&X509_free)> x(d2i_X509(nullptr, &p, static_cast<long>(der.size())), &X509_free);
+        REQUIRE(x);
+        std::string out(static_cast<std::size_t>(i2d_X509(x.get(), nullptr)), '\0');
+        auto* at = reinterpret_cast<unsigned char*>(out.data());
+        REQUIRE(i2d_X509(x.get(), &at) == static_cast<int>(out.size()));
+        return out;
+    };
+    const auto bytes_of = [](const cd::FileObject& o) { return std::string(o.der.begin(), o.der.end()); };
+    // the CA with its outer length in three octets instead of two: the same certificate, not its canonical bytes
+    REQUIRE(kCa.compare(0, 2, "\x30\x82") == 0);
+    const std::string loose = std::string("\x30\x83\x00", 3) + kCa.substr(2);
+    REQUIRE(reencoded(loose) == kCa); // OpenSSL reads it, and would write the canonical form
+    auto budget = sc::production_budget({});
+    const auto parsed = ks::parse_pkcs7_der(signed_data({loose, kLeaf}), 0, budget);
+    REQUIRE(parsed.has_value());
+    REQUIRE(parsed->objects.size() == 2);
+    CHECK(bytes_of(parsed->objects[0]) == loose);
+    CHECK(sha_of(parsed->objects[0]) == sc::object_id({reinterpret_cast<const unsigned char*>(loose.data()), loose.size()}));
+    // the differential on canonical fixtures: the framed bytes are what libcrypto itself writes for them
+    CHECK(bytes_of(parsed->objects[1]) == kLeaf);
+    CHECK(reencoded(kLeaf) == kLeaf);
+    CHECK(reencoded(kCa) == kCa);
+}
