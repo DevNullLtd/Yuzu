@@ -68,8 +68,8 @@ bound for that cell. With the management address on `gateway-1` and that node ki
 were delivered (25 "gateway unavailable", 5 accepted with no result), as 13.0 found (H7). All three of those runs carry
 the placement marker. With management behind the VIP, every +120 s probe was delivered; the undelivered ones were all
 at +10 s (13 in the kill runs returned a failure status, 21 in the full-partition runs were accepted with no result). This rerun does not test or retire finding 10 (commands accepted and never
-delivered): the only run that started with management on the node losing its agent path was `run-F2p-vip-150234`, and
-the connection moved during it.
+delivered): the port-only fault was not repeated, and the only full-partition run that started with management on the
+partitioned node was `run-F2p-vip-150234`, where the connection moved during the run.
 
 ## Tables: all 24 runs, including the placement-marked ones
 
