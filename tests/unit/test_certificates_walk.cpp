@@ -26,6 +26,7 @@
 #include <base64.hpp>
 
 #include "cert_corpus_fixtures.hpp"
+#include "certificates_counting_fakes.hpp"
 #include "cert_request_fixtures.hpp"
 #include "cert_revocation_fixtures.hpp"
 #include "cert_ssh_openpgp_fixtures.hpp"
@@ -3423,4 +3424,19 @@ TEST_CASE("walk pace: a paced source keeps the read it wraps and paces each call
     REQUIRE(paced.size() == 2);
     (void)paced[1].read("", 1, 1);
     CHECK(paces == 1); // the wrapper still paces
+}
+
+TEST_CASE("walk disk unit: the certificates of a provisioning profile and the key of a JWK file are objects",
+          "[certificates_walk]") {
+    std::string der;
+    for (std::size_t i = 0; i + 1 < std::string_view(corpus::kEd25519Hex).size(); i += 2)
+        der += static_cast<char>(std::stoi(std::string(corpus::kEd25519Hex).substr(i, 2), nullptr, 16));
+    yuzu::test::certcount::CountingFs tree;
+    tree.add("/r/a.mobileprovision", "<plist version=\"1.0\"><dict><key>DeveloperCertificates</key><array><data>" +
+                                         yuzu::shared::base64_encode(der) + "</data></array></dict></plist>");
+    tree.add("/r/b.jwk", "{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\"}");
+    const cd::Source source = cw::disk_source({"/r", "/r", {}}, tree.leg(), false);
+    const auto walked = yuzu::test::certcount::walk_source(source.read);
+    CHECK(walked.gaps.empty());
+    CHECK(walked.items.size() == 2);
 }

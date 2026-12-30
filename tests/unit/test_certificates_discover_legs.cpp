@@ -2624,3 +2624,17 @@ TEST_CASE("discover file leg: the refused-mount list is prepared once per leg ho
     CHECK(leg.read_chunk("/mnt/m7/x", 0, 16).status == cd::rd::ReadStatus::mount_refused);
 }
 #endif
+
+TEST_CASE("discover file leg: a file that only carries certificates is no certificate file, and says nothing",
+          "[certificates_discover_legs]") {
+    yuzu::test::certcount::CountingFs tree;
+    const std::string der = raw_of(corpus::kEd25519Hex);
+    tree.add("/r/a.mobileprovision", "<plist version=\"1.0\"><dict><key>DeveloperCertificates</key><array><data>" +
+                                         yuzu::shared::base64_encode(der) + "</data></array></dict></plist>");
+    tree.add("/r/b.jwk", "{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\"}");
+    tree.add("/r/c.pem", pem("CERTIFICATE", der)); // the control: the one file discover reads certificates from
+    const auto walked = yuzu::test::certcount::walk_source(
+        cd::file_reader(yuzu::test::certcount::counting_root("/r"), tree.leg()));
+    CHECK(walked.gaps.empty());
+    CHECK(walked.items.size() == 1);
+}

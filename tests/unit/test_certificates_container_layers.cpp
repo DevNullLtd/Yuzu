@@ -41,6 +41,7 @@
 
 #include "certificates_container_layers.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -683,7 +684,9 @@ TEST_CASE("a container's writable layer is read at the join bound and one step p
         const auto out = cl::resolve_layers(f.fs(), kStorage, cl::StoreKind::containers_storage);
         CHECK(out.state == (images == 1'024u ? "complete" : "partial"));
         CHECK(out.reason == (images == 1'024u ? "" : "walk_budget"));
-        CHECK(std::ranges::count_if(out.roots, [&](const auto& r) { return r.key == top && r.container == writer; }) == 1);
+        CHECK(std::ranges::count_if(out.roots, [&](const auto& r) {
+                  return r.key == top && r.container == writer;
+              }) == 1);
     }
 }
 
