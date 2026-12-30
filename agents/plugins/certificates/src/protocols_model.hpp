@@ -623,6 +623,10 @@ namespace detail {
 namespace detail {
 inline std::string join_args(const std::vector<std::string>& args, std::size_t from = 0) {
     std::string out;
+    std::size_t total = 0;
+    for (std::size_t i = from; i < args.size(); ++i)
+        total += args[i].size() + 1;
+    out.reserve(total); // grown once: a statement at the word bound is not held twice while it is joined
     for (std::size_t i = from; i < args.size(); ++i) {
         if (!out.empty())
             out += ' ';

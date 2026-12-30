@@ -10,6 +10,7 @@
 #include <cert_jwk.hpp>
 
 #include "protocols_parsers_ipsec.hpp"
+#include "protocols_parsers_servers.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -32,6 +33,10 @@ thread_local std::size_t g_fail_in = 0;
 // while set, every block freed on this thread is searched for the needle first
 thread_local std::string_view g_needle{};
 thread_local std::size_t g_needle_freed = 0;
+// while set, the bytes held by the blocks allocated and freed on this thread are followed, and their highest total kept
+thread_local bool g_measure = false;
+thread_local std::ptrdiff_t g_held = 0;
+thread_local std::ptrdiff_t g_peak = 0;
 
 /// The header that keeps a block's size, wide enough to keep the block aligned as operator new promises.
 constexpr std::size_t kHeader = alignof(std::max_align_t);
@@ -42,6 +47,8 @@ void release(void* p) noexcept {
     auto* base = static_cast<unsigned char*>(p) - kHeader;
     std::size_t n = 0;
     std::memcpy(&n, base, sizeof n);
+    if (g_measure)
+        g_held -= static_cast<std::ptrdiff_t>(n);
     if (!g_needle.empty() && std::string_view(static_cast<const char*>(p), n).find(g_needle) != std::string_view::npos)
         ++g_needle_freed;
     std::free(base);
@@ -53,6 +60,11 @@ void* operator new(std::size_t n) {
         throw std::bad_alloc{};
     if (auto* base = static_cast<unsigned char*>(std::malloc(kHeader + n))) {
         std::memcpy(base, &n, sizeof n);
+        if (g_measure) {
+            g_held += static_cast<std::ptrdiff_t>(n);
+            if (g_held > g_peak)
+                g_peak = g_held;
+        }
         return base + kHeader;
     }
     throw std::bad_alloc{};
@@ -136,4 +148,25 @@ TEST_CASE("cert alloc: a swanctl reference that names a PIN is copied into no bl
     g_needle = {};
     CHECK(g_needle_freed == 0);
     CHECK(bound == "pkcs11:");
+}
+
+TEST_CASE("cert alloc: the words of an nginx statement at the word bound are moved, never copied", "[cert_alloc]") {
+    namespace cp = yuzu::certificates_protocols;
+    // one directive of kMaxStatementWords words: the name and 1,023 arguments of 1,000 octets
+    std::string text = "ssl_ciphers";
+    for (std::size_t i = 1; i < cp::kMaxStatementWords; ++i)
+        text += " " + std::string(1000, 'a');
+    text += ";\n";
+    cp::ParseEnd end;
+    const cp::RowSink sink = [](const cp::Row&) { return true; };
+    cp::Emitter out(sink, end);
+    cp::NginxState state;
+    const cp::FileCtx file{"linux.nginx", "nginx", cp::Family::tls, "/etc/nginx/nginx.conf"};
+    g_held = g_peak = 0;
+    g_measure = true;
+    CHECK(cp::parse_nginx_conf(text, file, state, out, {}));
+    g_measure = false;
+    // the words once and their joined value once; a second copy of either takes the peak past the pin
+    CHECK(g_peak > static_cast<std::ptrdiff_t>(text.size()));
+    CHECK(g_peak < static_cast<std::ptrdiff_t>(text.size() * 9 / 4));
 }

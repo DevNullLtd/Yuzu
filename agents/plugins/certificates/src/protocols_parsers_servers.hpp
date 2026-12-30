@@ -166,23 +166,24 @@ public:
                 ++i_;
             return tok;
         }
+        const std::size_t from = i_; // an unquoted word is a run of the text: copied once, at its own size
         while (i_ < t_.size()) {
             const char d = t_[i_];
             if (std::isspace(static_cast<unsigned char>(d)) != 0 || d == ';' || d == '"' || d == '\'')
                 break;
             if (d == '{' || d == '}') {
-                if (tok.text.ends_with('$')) { // ${var}
+                if (i_ > from && t_[i_ - 1] == '$') { // ${var}
                     while (i_ < t_.size() && t_[i_] != '}')
-                        tok.text += t_[i_++];
+                        ++i_;
                     if (i_ < t_.size())
-                        tok.text += t_[i_++];
+                        ++i_;
                     continue;
                 }
                 break;
             }
-            tok.text += d;
             ++i_;
         }
+        tok.text = t_.substr(from, i_ - from);
         return tok;
     }
 
@@ -288,9 +289,10 @@ inline bool parse_nginx_conf(std::string_view text, const FileCtx& f, NginxState
         }
         const auto name = lower_ascii(stmt[0].text);
         const auto line = stmt[0].line;
-        std::vector<std::string> args;
+        std::vector<std::string> args; // the words are moved: a statement is held once
+        args.reserve(stmt.empty() ? 0 : stmt.size() - 1);
         for (std::size_t i = 1; i < stmt.size(); ++i)
-            args.push_back(stmt[i].text);
+            args.push_back(std::move(stmt[i].text));
         stmt.clear();
         if (tok.kind == K::open) {
             if (!detail::may_open(st.blocks.size(), name, out.end()))
