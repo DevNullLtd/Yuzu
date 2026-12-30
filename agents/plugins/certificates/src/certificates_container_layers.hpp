@@ -46,7 +46,8 @@
 // Every listing is asked for kListCap names; a cut listing is a gap. At most
 // kMaxLayersPerStore roots are kept, the lowest keys of what the bounds let the walk collect. The join of images to
 // layers is bounded as a whole: each layer an image visits and each tag it inserts count one step against
-// kMaxStoreJoinSteps, and the step that would pass it ends the join (walk_budget) with the roots joined so far. Reaching
+// kMaxStoreJoinSteps, and the step that would pass it ends the join (walk_budget) with the roots joined so far; the
+// containers' writable layers are read all the same, since what bounds them is the calls and the bytes. Reaching
 // a bound keeps the roots resolved from complete metadata. `stop` is asked before every call, once per image and once
 // per step of a parent chain in the join, and a read it cuts (ReadState::stopped) ends the resolve the same way: a true
 // answer ends it with `interrupted` and no root and notes no reason, because a cut resolve is retried whole and never
@@ -538,11 +539,11 @@ private:
     /// join ends (walk_budget) and the roots resolved so far are kept.
     void add_image(const std::string& root_id, const std::string& layer, const std::string& image_id,
                    const std::set<std::string>& names) {
-        if (ended())
+        if (ended() || join_full_)
             return;
         if (join_steps_ + 1 + names.size() > kMaxStoreJoinSteps) {
             note("walk_budget");
-            spent_ = true;
+            join_full_ = true; // the join alone ends: the writable layers are still read
             return;
         }
         join_steps_ += 1 + names.size();
@@ -659,7 +660,7 @@ private:
 
         const auto chains = list("image/overlay2/layerdb/sha256", true);
         for (const auto& chain : chains.value_or(std::vector<std::string>{})) {
-            if (ended())
+            if (ended() || join_full_)
                 break;
             if (!is_id(chain)) {
                 note("format_unsupported");
@@ -728,7 +729,7 @@ private:
                 return;
             }
             for (const auto& im : doc) {
-                if (!poll())
+                if (join_full_ || !poll())
                     return;
                 const auto id = string_member(im, "id");
                 const auto top = string_member(im, "layer");
@@ -746,7 +747,7 @@ private:
                     }
                 }
                 std::set<std::string> seen;
-                for (std::string cur = *top; !cur.empty();) {
+                for (std::string cur = *top; !cur.empty() && !join_full_;) {
                     if (!poll())
                         return;
                     const auto p = parents.find(cur);
@@ -803,6 +804,7 @@ private:
     std::size_t bytes_{};
     std::size_t join_steps_{};
     bool spent_{};    ///< the calls or the bytes are used up: nothing more is read
+    bool join_full_{}; ///< the join is at its step bound: no further image is joined
     bool interrupted_{};
 };
 

@@ -626,7 +626,25 @@ TEST_CASE("a join of more than 1,048,576 steps ends as partial|walk_budget and k
     REQUIRE(cut.roots.size() == 1'024); // the roots met so far are kept
     for (const auto& root : cut.roots)
         CHECK(root.image_id == shared);
-    CHECK(over.calls() == 4); // and no document after the join is read
+    CHECK(over.calls() == 5); // the containers document is read all the same
+}
+
+TEST_CASE("a container's writable layer is read at the join bound and one step past it [join]",
+          "[certificates][container_layers][cert_bounds]") {
+    // 1,024 layers in one chain and images with no tag: 1,024 images are exactly the bound, one more passes it
+    const std::string shared = hex64(0x4040);
+    const std::string writer = hex64(0x4050);
+    const std::string top = hex64(0x1000 + 1'023);
+    for (const unsigned images : {1'024u, 1'025u}) {
+        INFO("images " << images);
+        FakeFs f = storage_chain(1'024, images, [&](unsigned) { return shared; });
+        f.file(std::string{kStorage} + "/overlay-containers/containers.json",
+               "[{\"id\":\"" + writer + "\",\"layer\":\"" + top + "\"}]");
+        const auto out = cl::resolve_layers(f.fs(), kStorage, cl::StoreKind::containers_storage);
+        CHECK(out.state == (images == 1'024u ? "complete" : "partial"));
+        CHECK(out.reason == (images == 1'024u ? "" : "walk_budget"));
+        CHECK(std::ranges::count_if(out.roots, [&](const auto& r) { return r.key == top && r.container == writer; }) == 1);
+    }
 }
 
 TEST_CASE("each tag a join inserts counts a step, so tags reach the bound sooner [join]", "[certificates][container_layers][cert_bounds]") {
