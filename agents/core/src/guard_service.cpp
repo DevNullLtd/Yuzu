@@ -177,7 +177,7 @@ static_assert((kNotifyMask & (SERVICE_NOTIFY_CREATED | SERVICE_NOTIFY_DELETED |
 
 // Degraded re-arm cadence used ONLY while the watched service is absent (cannot arm
 // a service-level notify) or a notify could not be armed. The healthy watch stays
-// fully event-driven (no poll). Mirrors RegistryGuard's kArmFailRetryMs.
+// fully event-driven (no poll). Mirrors RegistryGuard's arm_fail_retry_ms_.
 constexpr std::uint64_t kAbsentRetryMs = 30000;
 
 bool is_pending(DWORD s) {

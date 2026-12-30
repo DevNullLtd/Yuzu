@@ -456,47 +456,57 @@ TEST_CASE("RegistryGuard resilience: survives whole-chain delete + atomic recrea
     guard.stop();
 }
 
-// #9617: every ancestor is deleted in the window between the guard's open of it and the arm of
-// its notify, which the whole-chain case above hits only by chance. The guard must climb to the
-// next live ancestor at once. Without the re-resolve it holds no watch for 30 s, and the
-// recreate below is not seen within the wait.
+// #9617: the parent chain changes in the window between the guard's open of an ancestor and the
+// arm of its notify, which the whole-chain case above hits only by chance. The hook acts in
+// exactly that window. K is absent when the guard starts.
+namespace {
+struct RearmRig {
+    std::string top;
+    std::string mid;
+    std::string leaf;
+
+    RearmRig() {
+        const auto tag = next_unique_tag();
+        top = "SOFTWARE\\YuzuGuardRearm_" + std::to_string(tag.salt) + "_" + std::to_string(tag.n);
+        mid = top + "\\Mid";
+        leaf = mid + "\\K";
+        REQUIRE(set_flag(mid, 0) == ERROR_SUCCESS); // creates Top and Mid
+    }
+    ~RearmRig() { RegDeleteTreeA(HKEY_CURRENT_USER, top.c_str()); }
+    RearmRig(const RearmRig&) = delete;
+    RearmRig& operator=(const RearmRig&) = delete;
+
+    static LSTATUS set_flag(const std::string& path, DWORD v) { // creates the whole path
+        return RegSetKeyValueA(HKEY_CURRENT_USER, path.c_str(), "Flag", REG_DWORD, &v, sizeof(v));
+    }
+    static bool remove(const std::string& path) {
+        return RegDeleteKeyA(HKEY_CURRENT_USER, path.c_str()) == ERROR_SUCCESS;
+    }
+    RegistryGuard::Config config(const char* rule_id) const {
+        RegistryGuard::Config cfg;
+        cfg.rule_id = rule_id;
+        cfg.hive = "HKCU";
+        cfg.key = leaf;
+        cfg.value_name = "Flag";
+        cfg.value_type = "REG_DWORD";
+        cfg.expected = "1";
+        cfg.enforce = false;
+        cfg.event_debounce_ms = 0;
+        return cfg;
+    }
+};
+} // namespace
+
 TEST_CASE("RegistryGuard resilience: an ancestor deleted before its watch is armed does not leave "
           "the guard deaf (#9617)",
           "[guardian][guard][registry][resilience][9617]") {
-    const auto tag = next_unique_tag();
-    const std::string top = "SOFTWARE\\YuzuGuardRearm_" + std::to_string(tag.salt) + "_" +
-                            std::to_string(tag.n);
-    const std::string mid = top + "\\Mid";
-    const std::string leaf = mid + "\\K"; // absent when the guard starts
-    struct Cleanup {
-        const std::string& top;
-        ~Cleanup() { RegDeleteTreeA(HKEY_CURRENT_USER, top.c_str()); }
-    } cleanup{top};
-    const auto set_flag = [](const std::string& path, DWORD v) {
-        return RegSetKeyValueA(HKEY_CURRENT_USER, path.c_str(), "Flag", REG_DWORD, &v, sizeof(v));
-    };
-    HKEY made{};
-    REQUIRE(RegCreateKeyExA(HKEY_CURRENT_USER, mid.c_str(), 0, nullptr, 0, KEY_READ, nullptr, &made,
-                            nullptr) == ERROR_SUCCESS);
-    RegCloseKey(made);
-
-    RegistryGuard::Config cfg;
-    cfg.rule_id = "rearm-test";
-    cfg.hive = "HKCU";
-    cfg.key = leaf;
-    cfg.value_name = "Flag";
-    cfg.value_type = "REG_DWORD";
-    cfg.expected = "1";
-    cfg.enforce = false;
-    cfg.event_debounce_ms = 0;
-
+    RearmRig rig;
     std::atomic<int> deleted{0}; // before the guard: its watch thread writes it
     DriftCollector col;
-    RegistryGuard guard(std::move(cfg), [&col](const RegistryDrift& d) { col(d); });
+    RegistryGuard guard(rig.config("rearm-test"), [&col](const RegistryDrift& d) { col(d); });
     guard.set_ancestor_opened_hook_for_test([&](const std::string& opened) {
         // Mid first, then its parent; SOFTWARE itself is left alone.
-        if ((opened == mid || opened == top) && deleted.load() < 2 &&
-            RegDeleteKeyA(HKEY_CURRENT_USER, opened.c_str()) == ERROR_SUCCESS)
+        if ((opened == rig.mid || opened == rig.top) && deleted.load() < 2 && rig.remove(opened))
             deleted.fetch_add(1);
     });
     REQUIRE(guard.start());
@@ -505,9 +515,120 @@ TEST_CASE("RegistryGuard resilience: an ancestor deleted before its watch is arm
     CHECK(deleted.load() == 2); // the window really was hit, twice
     const auto n = col.size();
 
-    REQUIRE(set_flag(leaf, 0) == ERROR_SUCCESS); // recreates the whole chain, drifted
+    REQUIRE(rig.set_flag(rig.leaf, 0) == ERROR_SUCCESS); // recreates the whole chain, drifted
     CHECK(col.wait_detected_after(n, "0", 5s));
     guard.stop();
+}
+
+// The arm on Top succeeds, but Mid is back by then: a NAME notify is not recursive, so that
+// watch never sees K. Without the re-check the guard waits for it with no time limit.
+TEST_CASE("RegistryGuard resilience: a lower ancestor recreated before the higher one is armed is "
+          "watched instead (#9617)",
+          "[guardian][guard][registry][resilience][9617]") {
+    RearmRig rig;
+    std::atomic<int> opens{0};
+    std::atomic<bool> recreated{false};
+    DriftCollector col;
+    RegistryGuard guard(rig.config("rearm-lower-test"), [&col](const RegistryDrift& d) { col(d); });
+    guard.set_ancestor_opened_hook_for_test([&](const std::string& opened) {
+        const int n = opens.fetch_add(1);
+        if (n == 0 && opened == rig.mid)
+            rig.remove(rig.mid);
+        else if (n == 1 && opened == rig.top)
+            recreated = rig.set_flag(rig.mid, 0) == ERROR_SUCCESS;
+    });
+    REQUIRE(guard.start());
+    using namespace std::chrono_literals;
+    REQUIRE(col.wait_detected_after(0, "<absent>", 5s));
+    CHECK(recreated.load());
+
+    // Dropping the watch on Top while it is pending must not make the guard reconcile in a loop.
+    std::this_thread::sleep_for(1000ms);
+    CHECK(opens.load() <= 4); // Mid, Top, Mid; at most one more reconcile
+    const auto n = col.size();
+
+    REQUIRE(rig.set_flag(rig.leaf, 0) == ERROR_SUCCESS); // only K is new
+    CHECK(col.wait_detected_after(n, "0", 5s));
+    guard.stop();
+}
+
+// A chain that changes on every try runs out of attempts, so the guard has no usable parent
+// watch. It must not spin, and it must look again after the degraded wait. Each event is
+// emitted on the watch thread after that round, so the sink ends the churn: no step depends on
+// how fast the test thread runs.
+TEST_CASE("RegistryGuard resilience: a parent chain that never settles falls back to the degraded "
+          "re-arm (#9617)",
+          "[guardian][guard][registry][resilience][9617]") {
+    RearmRig rig;
+    auto cfg = rig.config("rearm-exhaust-test");
+    bool drift_after_restore = false;
+    bool ends_unarmed = false;
+    std::size_t churn_rounds = 1; // rounds (one event each) before the chain settles
+    SECTION("audit") {}
+    SECTION("audit, and each round ends on a parent that was just deleted") {
+        REQUIRE(rig.remove(rig.mid)); // shifts the phase: the last try finds Mid, not Top
+        ends_unarmed = true;
+        churn_rounds = 3;
+    }
+    SECTION("enforce, with a backoff wake ten minutes away") {
+        cfg.enforce = true;
+        cfg.expected = "0x1"; // refused by the writer, so enforcement never creates K
+        cfg.resilience.mode = ResilienceMode::Backoff;
+        cfg.resilience.backoff_initial_ms = 600'000;
+        cfg.resilience.backoff_max_ms = 600'000;
+        churn_rounds = 2; // the policy schedules its long wake from the second round on
+    }
+    SECTION("enforce restores K, and the value drifts before K is watched") {
+        cfg.enforce = true;
+        drift_after_restore = true;
+    }
+    using namespace std::chrono_literals;
+    using clock = std::chrono::steady_clock;
+    int opens = 0; // these are used by the watch thread only, until stop() has joined it
+    int opens_at_first = 0;
+    bool churn = true;
+    std::vector<clock::time_point> at;
+    DriftCollector col;
+    RegistryGuard guard(std::move(cfg), [&](const RegistryDrift& d) {
+        if (at.empty()) {
+            opens_at_first = opens;
+            if (drift_after_restore) // after the write-back, before the arm on K
+                rig.set_flag(rig.leaf, 0);
+        }
+        at.push_back(clock::now());
+        if (at.size() == churn_rounds)
+            churn = false;
+        col(d);
+    });
+    guard.set_arm_fail_retry_ms_for_test(1000);
+    guard.set_ancestor_opened_hook_for_test([&](const std::string& opened) {
+        ++opens;
+        if (!churn)
+            return;
+        if (opened == rig.mid)
+            rig.remove(rig.mid);
+        else
+            rig.set_flag(rig.mid, 0);
+    });
+    REQUIRE(guard.start());
+    REQUIRE(col.wait_detected_after(0, "<absent>", 5s));
+    if (drift_after_restore) {
+        CHECK(col.at(0).remediation_success);
+        CHECK(col.wait_detected_after(1, "0", 5s));
+    } else {
+        // One more event after the chain settled: the degraded re-arm ran.
+        REQUIRE(col.wait_detected_after(churn_rounds, "<absent>", 10s));
+        const auto n = col.size();
+        REQUIRE(rig.set_flag(rig.leaf, 0) == ERROR_SUCCESS);
+        CHECK(col.wait_detected_after(n, "0", 5s)); // and it left a working watch
+    }
+    guard.stop();
+    CHECK(opens_at_first == 16); // bounded: one full round of attempts
+    REQUIRE(at.size() > churn_rounds);
+    // The timer woke it, not a stray signal. A round that ends unarmed may be followed by one
+    // early reconcile (see kAncestorArmAttempts), so no minimum holds there.
+    for (std::size_t i = 1; i <= churn_rounds && !ends_unarmed; ++i)
+        CHECK(at[i] - at[i - 1] >= 900ms);
 }
 
 TEST_CASE("RegistryGuard resilience: absent state is quiescent (no busy-spin)",

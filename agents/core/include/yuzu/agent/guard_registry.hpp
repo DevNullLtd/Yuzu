@@ -112,9 +112,14 @@ public:
     /// opened, BEFORE its notify is armed, so a test can delete that key in exactly this
     /// window. No-op when unset (default; production is unaffected). Set before start().
     void set_ancestor_opened_hook_for_test(std::function<void(const std::string&)> hook) {
-        assert((!hook || !thread_.joinable()) &&
-               "set_ancestor_opened_hook_for_test: arm before start()");
+        assert(!thread_.joinable() && "set_ancestor_opened_hook_for_test: set before start()");
         ancestor_opened_hook_for_test_ = std::move(hook);
+    }
+
+    /// Test-only. Shortens the degraded re-arm wait (30 s in production). Set before start().
+    void set_arm_fail_retry_ms_for_test(std::uint64_t ms) {
+        assert(!thread_.joinable() && "set_arm_fail_retry_ms_for_test: set before start()");
+        arm_fail_retry_ms_ = ms;
     }
 
 private:
@@ -122,6 +127,7 @@ private:
 
     Config cfg_;
     Sink sink_;
+    std::uint64_t arm_fail_retry_ms_{30000}; ///< re-arm wait when a watch is missing
     std::function<void(const std::string&)> ancestor_opened_hook_for_test_; ///< see setter doc
     std::atomic<bool> stop_{false};
     std::thread thread_;
