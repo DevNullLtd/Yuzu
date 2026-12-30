@@ -114,8 +114,8 @@ struct Host {
     /// the file could not be read. Unset on macOS, where pgrep lists no defunct process and is
     /// asked for root's processes only.
     std::function<std::optional<std::string>(const std::string& pid)> read_status;
-    /// The /proc/self/mountinfo text, nullopt when it could not be read. Linux only.
-    std::function<std::optional<std::string>()> read_mounts;
+    /// Whether /proc shows every account's processes to a caller that reads their files. Linux only.
+    std::function<yuzu::shared::ProcVisibility()> proc_visibility;
 };
 
 inline constexpr std::chrono::seconds kToolDeadline{5};
@@ -390,9 +390,8 @@ wmi_failure(std::string_view error, const char* unavailable, const char* denied)
     detail::Tools tools(h);
     std::vector<AvProduct> found;
     // pgrep reads each process's files, so a view that is not known to be open is a partial one.
-    const auto mounts = h.read_mounts ? h.read_mounts() : std::nullopt;
-    const bool hidden = !mounts || yuzu::shared::proc_visibility(*mounts, true) !=
-                                       yuzu::shared::ProcVisibility::visible;
+    const bool hidden =
+        !h.proc_visibility || h.proc_visibility() != yuzu::shared::ProcVisibility::visible;
     detail::probe_vendors(tools, detail::kLinuxProbes, {}, found, hidden);
     auto a = products_answer(found, tools.failure(), {});
     if (hidden && a.level == yuzu::shared::StatusLevel::supported) {

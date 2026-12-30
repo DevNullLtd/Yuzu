@@ -17,6 +17,7 @@
 
 using namespace yuzu::antivirus;
 using yuzu::agent::TerminationReason;
+using yuzu::shared::ProcVisibility;
 using yuzu::shared::StatusLevel;
 
 namespace {
@@ -31,10 +32,6 @@ std::string proc_status(char state, unsigned ruid = 0, unsigned euid = 0) {
            "\t" + e + "\t" + e + "\t" + e + "\n";
 }
 
-std::string proc_mounted(const std::string& options) {
-    return "22 28 0:21 / /proc rw,nosuid,nodev,noexec - proc proc " + options + "\n";
-}
-
 struct Rig {
     std::map<std::string, yuzu::agent::SubprocessResult> answers; // joined argv -> answer
     std::set<std::string> present;                                // existing paths
@@ -44,7 +41,7 @@ struct Rig {
     std::vector<std::string> calls;                               // every joined argv, in order
     std::map<std::string, std::string> stats;                     // pid -> /proc status text
     std::set<std::string> stat_failures;                          // pids whose stat cannot be read
-    std::optional<std::string> mounts = proc_mounted("rw");       // /proc/self/mountinfo
+    ProcVisibility visibility = ProcVisibility::visible;          // what /proc shows
 
     Host host() {
         Host h;
@@ -55,7 +52,7 @@ struct Rig {
             const auto it = stats.find(pid);
             return it != stats.end() ? it->second : proc_status('S');
         };
-        h.read_mounts = [this] { return mounts; };
+        h.proc_visibility = [this] { return visibility; };
         h.run = [this](const std::vector<std::string>& argv, const yuzu::agent::SubprocessOptions&) {
             std::string key;
             for (const auto& a : argv)
@@ -908,15 +905,11 @@ TEST_CASE("windows status: a truncated result or an unreadable realtime property
 
 TEST_CASE("linux products: a /proc that hides other accounts' processes constrains the answer",
           "[antivirus][legs]") {
-    const std::vector<std::optional<std::string>> restricted = {
-        proc_mounted("rw,hidepid=1"),         proc_mounted("rw,hidepid=noaccess"),
-        proc_mounted("rw,hidepid=2"),         proc_mounted("rw,hidepid=invisible"),
-        std::string("21 1 8:1 / / rw - ext4 /dev/sda1 rw\n"), std::nullopt};
-    for (const auto& mounts : restricted) {
-        CAPTURE(mounts.value_or("unread"));
+    for (const auto view : {ProcVisibility::hidden, ProcVisibility::unknown}) {
+        CAPTURE(static_cast<int>(view));
         Rig rig;
         rig.present = {"/usr/sbin/clamd", "/opt/sentinelone/bin/sentinelctl"};
-        rig.mounts = mounts;
+        rig.visibility = view;
         const auto a = linux_products(rig.host());
         CHECK(a.level == StatusLevel::constrained);
         CHECK(a.token == kTokenProcessesHidden);
@@ -924,13 +917,21 @@ TEST_CASE("linux products: a /proc that hides other accounts' processes constrai
         CHECK(a.rows == std::vector<std::string>{"av_product|ClamAV|unknown",
                                                  "av_product|SentinelOne|installed"});
     }
-    for (const char* options : {"rw", "rw,hidepid=0", "rw,hidepid=off"}) {
-        CAPTURE(options);
-        Rig rig;
-        rig.present = {"/usr/sbin/clamd"};
-        rig.mounts = proc_mounted(options);
-        const auto a = linux_products(rig.host());
-        CHECK(a.level == StatusLevel::supported);
-        CHECK(a.rows == std::vector<std::string>{"av_product|ClamAV|installed"});
-    }
+    // A process that is seen keeps its state; the answer stays constrained.
+    Rig seen;
+    seen.present = {"/usr/sbin/clamd"};
+    seen.visibility = ProcVisibility::hidden;
+    seen.answers["/usr/bin/pgrep -x clamd"] = Rig::exited("812\n");
+    const auto running = linux_products(seen.host());
+    CHECK(running.token == kTokenProcessesHidden);
+    CHECK(running.rows == std::vector<std::string>{"av_product|ClamAV|active"});
+    // A read that failed outranks the hidden view.
+    seen.answers["/usr/bin/pgrep -x clamd"] = Rig::exited("", 3);
+    CHECK(linux_products(seen.host()).token == kTokenProbeFailed);
+
+    Rig open;
+    open.present = {"/usr/sbin/clamd"};
+    const auto a = linux_products(open.host());
+    CHECK(a.level == StatusLevel::supported);
+    CHECK(a.rows == std::vector<std::string>{"av_product|ClamAV|installed"});
 }

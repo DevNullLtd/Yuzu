@@ -44,6 +44,7 @@
 #include <string_view>
 
 #if defined(__linux__)
+#include <mount_table_read.hpp>
 #include <posix_secure_read.hpp> // yuzu::shared::read_file_no_follow (byte-capped, link-refusing)
 #endif
 
@@ -240,11 +241,13 @@ yuzu::antivirus::Host posix_host() {
             return std::string{};
         return std::nullopt;
     };
-    h.read_mounts = []() -> std::optional<std::string> {
-        auto r = yuzu::shared::read_file_no_follow("/proc/self/mountinfo", std::size_t{4} << 20);
-        if (r.ok())
-            return std::move(r.data);
-        return std::nullopt;
+    // The shared mount-table reader (ADR-3020). pgrep reads each process's files.
+    h.proc_visibility = [] {
+        namespace walk = yuzu::shared::fs_walk;
+        const auto proc = yuzu::shared::open_dir_no_follow("/proc");
+        if (!proc.opened())
+            return yuzu::shared::ProcVisibility::unknown;
+        return walk::read_proc_visibility(proc.dir.fd(), walk::kMaxMountTable, true);
     };
 #else
     h.pgrep = "/usr/bin/pgrep";

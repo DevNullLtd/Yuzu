@@ -543,6 +543,16 @@ TEST_CASE("read_proc_visibility_stream: hidepid absent, 0, off, 1 and noaccess a
         CHECK(read_proc_visibility_stream(serve(kRoot + proc_line(v), 4096)) == ProcVisibility::visible);
 }
 
+TEST_CASE("read_proc_visibility_stream: a caller that reads process files counts hidepid 1 and noaccess as hidden",
+          "[mount_table_read][proc_visibility]") {
+    for (const char* v : {"rw,hidepid=1", "rw,hidepid=noaccess"})
+        CHECK(read_proc_visibility_stream(serve(kRoot + proc_line(v), 4096), kMaxMountTable, true) ==
+              ProcVisibility::hidden);
+    for (const char* v : {"rw", "rw,hidepid=0", "rw,hidepid=off"})
+        CHECK(read_proc_visibility_stream(serve(kRoot + proc_line(v), 4096), kMaxMountTable, true) ==
+              ProcVisibility::visible);
+}
+
 TEST_CASE("read_proc_visibility_stream: hidepid 2, invisible, 4, ptraceable and an unknown value are hidden",
           "[mount_table_read][proc_visibility]") {
     for (const char* v : {"rw,hidepid=2", "rw,hidepid=invisible", "rw,hidepid=4", "rw,hidepid=ptraceable",

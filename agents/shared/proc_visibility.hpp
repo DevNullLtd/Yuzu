@@ -73,8 +73,7 @@ enum class ProcVisibility { visible, hidden, unknown };
 /// A line counts when its mount point (field 5) is exactly `/proc` and the filesystem type after the ` - ` separator is
 /// `proc`. The LAST counting line decides (a later mount covers an earlier one) through hidepid_visibility over its
 /// super-options. No counting line -> unknown.
-[[nodiscard]] inline ProcVisibility proc_visibility(std::string_view mountinfo,
-                                                    bool needs_contents = false) {
+[[nodiscard]] inline ProcVisibility proc_visibility(std::string_view mountinfo) {
     std::optional<ProcVisibility> verdict;
     mount_text::for_each_line(mountinfo, [&](std::string_view line) {
         const std::size_t sep = line.find(" - ");
@@ -100,7 +99,7 @@ enum class ProcVisibility { visible, hidden, unknown };
             return;
         std::string_view opts = post.substr(t2 + 1);
         opts = opts.substr(0, opts.find(' '));
-        verdict = hidepid_visibility(opts, needs_contents);
+        verdict = hidepid_visibility(opts);
     });
     return verdict.value_or(ProcVisibility::unknown);
 }

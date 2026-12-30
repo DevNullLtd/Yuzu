@@ -250,14 +250,15 @@ read_strict_network_mounts_stream(const ReadChunk& read_chunk, std::size_t max_t
 /// table over `max_total`, a line over 1 MiB), when a row the parser cannot take is anywhere in it, when it yields no
 /// entry at all and when no entry is a /proc mount: a table read in part never answers visible or hidden.
 [[nodiscard]] inline ProcVisibility read_proc_visibility_stream(const ReadChunk& read_chunk,
-                                                                std::size_t max_total = kMaxMountTable) {
+                                                                std::size_t max_total = kMaxMountTable,
+                                                                bool needs_contents = false) {
     std::optional<ProcVisibility> verdict;
-    const bool ok = posix_detail::stream_mount_tables(read_chunk, max_total, [&verdict](const shared::MountTable& batch) {
+    const bool ok = posix_detail::stream_mount_tables(read_chunk, max_total, [&verdict, needs_contents](const shared::MountTable& batch) {
         if (batch.malformed != 0)
             return false; // a row the parser cannot take abandons the read
         for (const auto& e : batch.entries)
             if (e.mount_point == "/proc" && e.fstype == "proc")
-                verdict = hidepid_visibility(e.super_options);
+                verdict = hidepid_visibility(e.super_options, needs_contents);
         return true;
     });
     return ok ? verdict.value_or(ProcVisibility::unknown) : ProcVisibility::unknown;
@@ -351,11 +352,13 @@ read_strict_network_mounts(std::size_t max_total = kMaxMountTable) {
 
 /// Whether this process's /proc shows every account's processes: this process's mountinfo, reached from the open /proc
 /// directory `proc_fd`, through read_proc_visibility_stream. unknown when the table cannot be opened or read.
-[[nodiscard]] inline ProcVisibility read_proc_visibility(int proc_fd, std::size_t max_total = kMaxMountTable) {
-    return posix_detail::with_mountinfo_at(proc_fd,
-                                           [max_total](const ReadChunk& chunk) -> std::optional<ProcVisibility> {
-                                               return read_proc_visibility_stream(chunk, max_total);
-                                           })
+[[nodiscard]] inline ProcVisibility read_proc_visibility(int proc_fd, std::size_t max_total = kMaxMountTable,
+                                                         bool needs_contents = false) {
+    return posix_detail::with_mountinfo_at(
+               proc_fd,
+               [max_total, needs_contents](const ReadChunk& chunk) -> std::optional<ProcVisibility> {
+                   return read_proc_visibility_stream(chunk, max_total, needs_contents);
+               })
         .value_or(ProcVisibility::unknown);
 }
 
