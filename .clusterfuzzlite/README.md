@@ -67,6 +67,7 @@ the crash upload, a failed run uploads `out/artifacts` as the
 | `fuzz_cert_profiles` | the certificate payloads of configuration and provisioning profiles, through libxml2 | a planted profile reaches libxml2 and the walk over its tree; only certificate payloads may come out, inside every bound |
 | `fuzz_cert_pkcs12` | PKCS#12 (a fixed password and a small derivation budget) and DER and PEM PKCS#7, over OpenSSL, and the decode of each certificate | a planted keystore reaches OpenSSL and the safe walk; derivations stay inside the budget and a refused input derives nothing |
 | `fuzz_cert_nss` | the NSS `cert9.db` read over an in-memory SQLite image | a planted database supplies the schema, the pages and every value; only certificates and their trust may come out, inside the caps |
+| `fuzz_cert_protocols` | the nginx, Apache, java.security, swanctl, ipsec.conf, OpenVPN, NetworkManager, wpa_supplicant, ssh config, IIS and EAP profile parsers | the files can be written by a local account; every field must stay inside its bound and every partial answer must say why |
 
 The container needs no meson/vcpkg. A target compiles from in-tree sources, the STL and header-only nlohmann and
 spdlog; a full-parser target also links OpenSSL, SQLite or libxml2. `build.sh` compiles those three from the pinned

@@ -1,0 +1,3 @@
+[802-1x]
+eap=tls
+ca-cert=/etc/a.pem

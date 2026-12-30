@@ -205,3 +205,9 @@ build_target fuzz_cert_nss \
   $CERT_PARSER \
   "$SRC_DIR/tests/fuzz/fuzz_cert_nss.cpp" \
   "$DEPS/lib/libsqlite3.a"
+
+# The configuration parsers of the protocols action.
+build_target fuzz_cert_protocols \
+  $CERT_PARSER \
+  "$SRC_DIR/tests/fuzz/fuzz_cert_protocols.cpp" \
+  "$DEPS/lib/libxml2.a" -lm

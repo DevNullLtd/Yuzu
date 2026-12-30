@@ -208,6 +208,12 @@ fuzz_targets = {
     'deps': [sqlite3_dep],
     'inc': cert_parser_inc,
   },
+  # The configuration parsers of the protocols action (protocols_parsers_*.hpp); libxml2 for the two XML readers.
+  'fuzz_cert_protocols': {
+    'sources': files('fuzz_cert_protocols.cpp'),
+    'deps': [libxml2_dep],
+    'inc': cert_parser_inc,
+  },
 }
 
 foreach name, spec : fuzz_targets
