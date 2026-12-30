@@ -2248,13 +2248,28 @@ account policy)"* — this ships **both** halves.
   limiter and the PBKDF2 budget disagree about who a client is. The key for the limiter is
   built by ONE function (`limiter_key_for`, `client_key_http.hpp`) that the unit tests call and
   the lexical gate pins; the API and probe buckets use its pure `canonical_peer_key` (the /64
-  collapse, no trust logic, no header read). NOT closed: a flood from
-  many distinct keys fills the unauthenticated lane (#8307 remainder, and #8215).
+  collapse, no trust logic, no header read). A flood from many distinct keys still fills the
+  unauthenticated lane; a returning browser gets past it with the known-device cookie, below.
   The limiters' key space is client-influenced, so `RateLimiter::purge_stale()` runs from the
   15 s sweep in short batches (the mutex is released between them), and each limiter is capped
   at `kMaxBuckets` keys: an at-cap miss runs at most one batch per second, and a still-full
   map serves a NEW key from one shared overflow bucket (never an unconditional refusal of every new key, never
   a scan per miss). Counted in `yuzu_rate_limiter_overflow_total{limiter}`.
+- **Known-device cookie and lane (#8307).** `server/core/src/device_cookie.hpp` mints and
+  verifies `v1.<key_id>.<user_id>.<issued>.<pw_tag>.<mac>` (HMAC-SHA256; the username is not
+  signed, the body is unread before routing). Standing invariants: (1) it is never a credential:
+  `resolve_session` and the request credential pin do not read it; (2) it is set only where a
+  completed local sign-in sets the session cookie, never under sso-only or for the break-glass
+  account; (3) admission order is reserved lane, ordinary lane, device lane
+  (`Pbkdf2Budget::try_acquire_device`, outside the cap, one in flight and one admission per
+  second per account); (4) the database is read only after the device slot is held, and a
+  mismatch or read error answers exactly the ordinary `429`, so there is no name oracle;
+  (5) the limiter moves to the account's own instance only for `POST /login` and `/login/mfa`
+  with a verified MAC and expiry, no database; (6) lockout is unchanged; (7) the key is stored
+  only as a `SecretCodec` envelope (`auth.device_cookie_keys`, in the KEK scan), loaded once at
+  boot; a load failure turns the lane off and never fails boot. `pw_tag` is what makes a
+  password change or reset end the cookie. Operator text: `docs/user-manual/authentication.md`
+  "Known-device sign-ins during a login flood".
 - **Reserved sources: the break-glass path (#10879).** The pre-routing limiter cannot know the
   submitted name, and a path open to every address can be flooded, so admission that survives a
   flood has to depend on where the request comes from. `--auth-reserved-source-cidr` (default
