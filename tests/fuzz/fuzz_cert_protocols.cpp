@@ -2,9 +2,10 @@
 // protocols_parsers_{servers,tls,ssh,ipsec}.hpp. The files are the host's own configuration, but a local account can
 // write several of them.
 //
-// The first input byte modulo 11 picks the parser (0 nginx, 1 Apache, 2 java.security, 3 swanctl, 4 ipsec.conf,
-// 5 OpenVPN, 6 NetworkManager, 7 wpa_supplicant, 8 ssh config, 9 IIS XML, 10 EAP profile XML), the rest is the file. No
-// include is followed.
+// The first input byte modulo 16 picks the parser (0 nginx, 1 Apache, 2 java.security, 3 swanctl, 4 ipsec.conf,
+// 5 OpenVPN, 6 NetworkManager, 7 wpa_supplicant, 8 ssh config, 9 IIS XML, 10 EAP profile XML, 11 openssl.cnf, 12 GnuTLS,
+// 13 the crypto-policies policy name, 14 its opensslcnf back-end, 15 its nss back-end), the rest is the file.
+// openssl.cnf follows up to four includes, each handed the same file; no other include is followed.
 //
 // What must hold (the harness aborts otherwise): every field of an emitted row is within its bound; an end that is not
 // complete names a reason of the closed table; a second parse gives the same rows and end; and a sink that refuses the
@@ -16,6 +17,7 @@
 
 #include "../../agents/plugins/certificates/src/protocols_parsers_ipsec.hpp"
 #include "../../agents/plugins/certificates/src/protocols_parsers_ssh.hpp"
+#include "../../agents/plugins/certificates/src/protocols_parsers_tls.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -92,8 +94,29 @@ void parse(unsigned which, std::string_view text, pr::Emitter& out) {
     case 9:
         (void)pr::parse_iis_application_host(text, f, {}, {}, out);
         break;
-    default:
+    case 10:
         (void)pr::parse_eap_profile_xml(text, f, out);
+        break;
+    case 11: {
+        pr::OpensslState st;
+        int follows = 4;
+        const pr::IncludeFn inc = [&](std::string_view, const pr::IncludeParse& one) {
+            return follows-- <= 0 || one(text, "/etc/fuzz/included.cnf");
+        };
+        (void)(pr::parse_openssl_cnf(text, f, st, out, inc) && pr::finish_openssl_cnf(f, st, out));
+        break;
+    }
+    case 12:
+        (void)pr::parse_gnutls_config(text, f, "gnutls", out);
+        break;
+    case 13:
+        (void)pr::parse_crypto_policy_name(text, f, "policy", out);
+        break;
+    case 14:
+        (void)pr::parse_crypto_policy_opensslcnf(text, f, out);
+        break;
+    default:
+        (void)pr::parse_crypto_policy_nss(text, f, out);
         break;
     }
 }
@@ -126,7 +149,7 @@ Result run(unsigned which, std::string_view text) {
 extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size) {
     if (size == 0)
         return 0;
-    const unsigned which = data[0] % 11;
+    const unsigned which = data[0] % 16;
     const std::string_view text(reinterpret_cast<const char*>(data + 1), size - 1);
     const Result first = run(which, text);
     require(first == run(which, text));
