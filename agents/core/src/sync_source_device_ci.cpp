@@ -368,9 +368,8 @@ std::string device_ci_canonical_blob_v2(const CiRecord& rec, const CiSectionInpu
         {&in.mgmt, "posture", "mgmt", in.mgmt_posture_loaded},
         {&in.virt, "host", "virt", in.virtualization_loaded},
     };
-    const CiEncryption encryption =
-        ci_encryption_summary(in.encryption.captured, in.encryption.partial,
-                              in.encryption_containers_only);
+    const CiEncryption encryption = ci_encryption_summary(
+        in.encryption.captured, in.encryption.partial, in.encryption_containers_only);
     // A new reason leads the reason slot, so the clamp never drops it.
     const auto lead_reason = [](SectionStatus& st, std::string_view token) {
         st.reason = clamp_field(std::string(token) + (st.reason.empty() ? "" : ";" + st.reason),

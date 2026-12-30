@@ -1412,8 +1412,9 @@ TEST_CASE("device_ci collect(): a truncated volume listing gives no encryption s
     const auto p = parse_blob(r->first);
     CHECK(p.scalar.at(38).empty());
 #if defined(__linux__)
-    CHECK(p.status.at("encryption") == Rec{"unavailable", "agent:encryption_summary_not_derivable;"
-                                                          "bitlocker:volume_enumeration_truncated"});
+    CHECK(p.status.at("encryption") == Rec{"unavailable",
+                                           "agent:encryption_summary_not_derivable;"
+                                           "bitlocker:volume_enumeration_truncated"});
 #else
     CHECK(p.status.at("encryption") ==
           Rec{"constrained", "agent:encryption_unknown;bitlocker:volume_enumeration_truncated"});

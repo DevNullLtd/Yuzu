@@ -342,8 +342,8 @@ struct CiVmFacts {
 YUZU_EXPORT CiVmFacts ci_vm_facts(std::string_view captured);
 
 /// The bitlocker `state` answer in one word, from its `encryption|<volume>|<state>|<method>` rows
-/// (protection_row_schema.hpp): `full` when every volume is `encrypted`, `none` when every volume is
-/// `not_encrypted` or `suspended` (protection off) and `partial` otherwise. `summary` is "" with
+/// (protection_row_schema.hpp): `full` when every volume is `encrypted`, `none` when every volume
+/// is `not_encrypted` or `suspended` (protection off) and `partial` otherwise. `summary` is "" with
 /// `reason` `agent:encryption_unknown` when the answer does not say (an `encrypting`, `decrypting`
 /// or `unknown` volume, a `partial_answer`, no encryption row), and with
 /// `agent:encryption_summary_not_derivable` when `containers_only`: a Linux answer lists encrypted
