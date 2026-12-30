@@ -736,7 +736,7 @@ class WorkflowWiringTests(unittest.TestCase):
         `platform` and run on every leg (#4884)."""
         self.assertRegex(
             self.job("ci.yml", "linux"),
-            r"--num-processes 8 --no-suite server-pg --no-suite server-pg-smoke\n",
+            r"--num-processes 6 --no-suite server-pg --no-suite server-pg-smoke\n",
         )
         self.assertIn("--no-suite docs", self.job("ci.yml", "macos"))
         # A dual label ('healthcheck CLI contract' is ['server', 'platform']) counts too.

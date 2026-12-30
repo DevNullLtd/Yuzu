@@ -3800,11 +3800,11 @@ background halves and waits on both:
 
 | Half | What it runs | Slot gate |
 |---|---|---|
-| non-pg | `--num-processes 8 --no-suite server-pg --no-suite server-pg-smoke` (everything else, one run, start order from meson `priority:`; see below) | none, as before |
+| non-pg | `--num-processes 6 --no-suite server-pg --no-suite server-pg-smoke` (everything else, one run, start order from meson `priority:`; see below) | none, as before |
 | pg, `pg_mode=full` | `--num-processes 4 --suite server-pg` | `with-test-slot.sh 3`, as before |
 | pg, `pg_mode=smoke` | `"server pg smoke"` by name | none, as before |
 
-Since 2026-12-29 the non-pg half is one 8-wide run. Before that it was two runs
+Since 2026-12-29 the non-pg half is one 6-wide run. Before that it was two runs
 back to back (cheap suites 4 wide, then server shards 2 wide, cheap first), and
 it was the longer half: about 1,150 s against 730 s for the pg half on
 `gcc-15`/`debug` jobs from 2026-12-22. The sections below on Push 2a, 2b and 2d
@@ -3889,9 +3889,10 @@ after it is set, not to runs already in progress. It needs no code change, so
 use it first; a revert of the change is the fallback.
 
 **Width (since 2026-12-29).** The non-pg half is one run at
-`--num-processes 8`; the full pg half is unchanged at 4. The switch above does
-not change the width. The 8-wide run has not been measured on the CI runners
-yet. The measurement plan below was written for the 4 + 4 shape; apply its
+`--num-processes 6`; the full pg half is unchanged at 4. The switch above does
+not change the width. It was first tried 8 wide (PR #11236, job 163598272756):
+the non-pg half passed in 553 s but pg shards F and C timed out at 700 s. The
+6-wide run has not been measured on the CI runners yet. The measurement plan below was written for the 4 + 4 shape; apply its
 per-entry checks, with the last 12 or more dev-push runs before this change as
 the baseline.
 
@@ -3909,7 +3910,7 @@ the non-pg width history and Push 2c already treat as revert-grade.
    (`tests/shell/test_linux_concurrent_step.sh` and
    `scripts/ci/test_runner_health_check.py`). Judge this against runs from
    before this change, not only against the rate with the switch set, because
-   the switch keeps the 8-wide run and the new start order.
+   the switch keeps the 6-wide run and the new start order.
 
 This change also moved meson `priority:` values, which set start order in the
 nightly ASan, TSan and coverage runs, `sanitizer-tests.yml` and
@@ -3923,7 +3924,7 @@ least 10% shorter in median than in the 12 or more dev-push runs before it.
 "The change" in this block means the 2026-12-29 one-run change.
 
 **Slot-gate sizing.** `with-test-slot.sh 3` was sized for a slot holder that
-runs only pg shards. A job holding a slot now also runs up to 8 non-pg
+runs only pg shards. A job holding a slot now also runs up to 6 non-pg
 workers at the same time, so each slot carries more load than when the count
 was chosen. Nothing changes the count here; watch the triggers above, which
 are where the extra load would show.
@@ -3933,9 +3934,9 @@ are where the extra load would show.
 seconds, so the step lasts about as long as the non-pg half, as before. On the
 full leg the step should last about as long as the longer half. Before
 2026-12-29 that was the non-pg half (about 1,150 s against 730 s); which half
-is longer with the non-pg half 8 wide has not been measured.
+is longer with the non-pg half 6 wide has not been measured.
 Both halves share the job's 16 CPUs (at introduction, up to 4 non-pg workers
-beside up to 4 pg shards; 8 non-pg since 2026-12-29), so the
+beside up to 4 pg shards; 6 non-pg since 2026-12-29), so the
 saving is an estimate until measured:
 
 - Baseline: the `gcc-15`/`debug` job wall time (`started_at` to
@@ -4033,7 +4034,7 @@ before bundling it with a width push.
 Until Push 2a (below), and for the pg-shards step until Push 2c, Linux ran
 `--num-processes 2` on every test invocation since #3443; the server-shard
 invocation stayed at 2 until 2026-12-29, when both non-pg invocations became
-one 8-wide run. The
+one 6-wide run. The
 2026-10-20 baseline at that width: the 14 pg shards were 1,778 serial-s over
 907 s wall (sum/wall 1.96, so both workers were busy throughout); the non-pg
 step was 678 serial-s over 5.4 min; the worst shard, M, took 244 s, 35% of its

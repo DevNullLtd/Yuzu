@@ -179,7 +179,7 @@ check "pg wall seconds printed" yes "$(yes_no grep -qE 'pg half \(pg_mode=full\)
 check "job summary has the timing table" yes "$(yes_no grep -qF '| Linux test half | result | wall s |' "$TMP/summary.md")"
 
 check "non-pg arguments, exactly" \
-  "scripts/ci/flake-retry.py --builddir build -- --no-rebuild --logbase testlog-nonpg --print-errorlogs --num-processes 8 --no-suite server-pg --no-suite server-pg-smoke" \
+  "scripts/ci/flake-retry.py --builddir build -- --no-rebuild --logbase testlog-nonpg --print-errorlogs --num-processes 6 --no-suite server-pg --no-suite server-pg-smoke" \
   "$(cat "$TMP/stub/args-testlog-nonpg")"
 check "pg arguments, exactly" \
   "scripts/ci/flake-retry.py --builddir build -- --no-rebuild --logbase testlog-pg --print-errorlogs --num-processes 4 --suite server-pg" \

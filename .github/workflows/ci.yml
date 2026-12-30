@@ -1546,7 +1546,7 @@ jobs:
         # min, gcc-15/debug only) or 'Test (pg smoke)' (the other push legs).
         # They share no state but the build dir, so they now run as two
         # background halves of ONE step and the step `wait`s on both:
-        #   - NON-PG half: one flake-retry.py invocation, 8 wide, over everything
+        #   - NON-PG half: one flake-retry.py invocation, 6 wide, over everything
         #     but the server-pg suites, OUTSIDE with-test-slot.sh;
         #   - PG half: pg_mode=full -> with-test-slot.sh 3 + --suite server-pg at
         #     --num-processes 4 (unchanged); pg_mode=smoke -> 'server pg smoke' by
@@ -1556,7 +1556,7 @@ jobs:
         # (smoke legs' pg half takes seconds) — an estimate, not yet measured; the
         # measurement plan and the revert triggers are in docs/ci-architecture.md
         # "Linux test step: concurrent non-pg and pg halves". Both halves now
-        # share the job's 16 CPUs: up to 8 non-pg workers alongside up to 4 pg
+        # share the job's 16 CPUs: up to 6 non-pg workers alongside up to 4 pg
         # shards, where it used to be one or the other — watch the #2093 per-shard watchdog and
         # the spin_until timing flakes.
         #
@@ -1619,7 +1619,7 @@ jobs:
         #      'Upload meson-logs on test failure or cancel' artifact.
         #
         # ═══ NON-PG half ═══
-        # 2026-12-29: ONE invocation at --num-processes 8, replacing two run back
+        # 2026-12-29: ONE invocation at --num-processes 6, replacing two run back
         # to back (cheap suites 4 wide, then server shards 2 wide), which made
         # this half the longer one (about 1,150 s against 730 s for the pg half,
         # gcc-15/debug jobs from 2026-12-22). --no-suite selection also runs two
@@ -2036,7 +2036,7 @@ jobs:
             # and are not captured. Remove once #7872 is root-caused.
             export YUZU_TEST_CRASH_BACKTRACE=1
             rm -f "$YUZU_TEST_PROGRESS_FILE"
-            # One invocation for everything that is not a [pg] half entry, 8 wide,
+            # One invocation for everything that is not a [pg] half entry, 6 wide,
             # so long entries share the workers with short ones; start order comes
             # from the meson `priority:` values (tests/meson.build). docs suite is
             # OS-independent and runs on the Linux leg only; OS-contract entries
@@ -2052,7 +2052,7 @@ jobs:
             # selects that carry no docs or platform suite label. Server entries also
             # labelled docs or platform are not listed.
             meson test -C "$BUILDDIR" --no-rebuild --list "server unit tests shard A" "server unit tests shard B" "server unit tests shard C" "server unit tests shard D" "mcp bridge teardown allocation budget" "guardian cache allocation-failure sweep" "outbound credential injection freed blocks" "server pg shard partition invariant" "dex link no presentation symbols" "drogon build canary" "reregistration audit budget allocation failure"
-            python3 scripts/ci/flake-retry.py --builddir "$BUILDDIR" -- --no-rebuild --logbase testlog-nonpg --print-errorlogs --num-processes 8 --no-suite server-pg --no-suite server-pg-smoke
+            python3 scripts/ci/flake-retry.py --builddir "$BUILDDIR" -- --no-rebuild --logbase testlog-nonpg --print-errorlogs --num-processes 6 --no-suite server-pg --no-suite server-pg-smoke
             python3 scripts/ci/test-durations-summary.py --builddir "$BUILDDIR" --label "Linux non-pg" --logbase testlog-nonpg
           }
 
