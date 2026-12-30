@@ -2344,12 +2344,16 @@ TEST_CASE("outbound batch tool: classification, annotations and the approver row
     Harness h;
     const auto tool = h.served_tool("submit_outbound_request_batch");
     REQUIRE_FALSE(tool.empty());
-    // The annotations are the single tool's.
-    const auto single = h.served_tool(kSubmit);
+    // The hints are the single tool's; only the title differs.
+    auto hints = tool["annotations"];
+    auto single_hints = h.served_tool(kSubmit)["annotations"];
+    CHECK(hints["title"] == "Submit outbound request batch");
+    hints.erase("title");
+    single_hints.erase("title");
     CHECK(tool["annotations"]["readOnlyHint"] == false);
     CHECK(tool["annotations"]["destructiveHint"] == true);
     CHECK(tool["annotations"]["idempotentHint"] == false);
-    CHECK(tool["annotations"] == single["annotations"]);
+    CHECK(hints == single_hints);
 
     // Approval-gated at the supervised tier, and no tier below it may call it.
     CHECK(requires_approval_for_tool("supervised", "submit_outbound_request_batch",

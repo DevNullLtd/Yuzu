@@ -2087,7 +2087,7 @@ namespace {
 [[nodiscard]] json batch_item(int n, int variables = 1, bool ordering_key = false) {
     json vars = json::object();
     for (int i = 1; i <= variables; ++i) {
-        char name[8];
+        char name[16];
         std::snprintf(name, sizeof name, "v%02d", i);
         vars[name] = "value-" + std::to_string(n);
     }
