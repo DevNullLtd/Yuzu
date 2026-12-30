@@ -9,6 +9,7 @@
  * Output is pipe-delimited via write_output():
  *   Windows: svc|name|display_name|status|startup_type
  *   Linux:   svc|name|status|description
+ *            `list` with the `resolve` parameter also writes alias|name|unit
  *   macOS:   svc|label|pid|status|startup_type
  *   list / running result: OK/FULL on a clean, complete read; anything else is typed
  *   set_start_mode success: status|ok\nservice|<name>\nmode|<mode>
@@ -276,6 +277,29 @@ std::vector<ServiceInfo> enumerate_services_linux(bool running_only,
     auto outcome = run_tool(std::move(argv));
     out_res = outcome.res;
     return yuzu::services::parse_systemctl_list_units(outcome.output);
+}
+
+// The second read of `list`, for the names its `resolve` parameter carries: one `alias|<name>|<unit>`
+// row for each other name systemd gives a unit asked about. True when nothing was asked or the
+// answer is whole; false, with the result status set, when it is not.
+bool write_alias_rows(yuzu::CommandContext& ctx, std::string_view resolve) {
+    const auto units = yuzu::services::systemd_resolve_units(resolve);
+    if (units.empty())
+        return true;
+    // services/write_alias_rows#1 (docs/agent-spawn-sink-manifest.md)
+    auto systemctl_path = yuzu::agent::probe_tool_path({"/usr/bin/systemctl", "/bin/systemctl"});
+    auto outcome = run_tool(yuzu::services::systemctl_show_names_argv(systemctl_path, units));
+    if (forward_list_degrade(ctx, outcome.res))
+        return false;
+    const auto aliases = yuzu::services::parse_systemctl_show_names(outcome.output, units);
+    if (!aliases) {
+        ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                              "services:alias_read_incomplete");
+        return false;
+    }
+    for (const auto& a : *aliases)
+        ctx.write_output(yuzu::services::systemd_alias_row(a.name, a.unit));
+    return true;
 }
 
 #elif defined(__APPLE__)
@@ -641,7 +665,7 @@ public:
 
     int execute(yuzu::CommandContext& ctx, std::string_view action, yuzu::Params params) override {
         if (action == "list") {
-            return do_list(ctx, false);
+            return do_list(ctx, false, params.get("resolve"));
         }
         if (action == "running") {
             return do_list(ctx, true);
@@ -691,7 +715,9 @@ private:
 #endif
     }
 
-    int do_list(yuzu::CommandContext& ctx, bool running_only) {
+    // `resolve` is read by the Linux leg alone.
+    int do_list(yuzu::CommandContext& ctx, bool running_only,
+                [[maybe_unused]] std::string_view resolve = {}) {
 #ifdef _WIN32
         bool complete = false;
         auto services = enumerate_services_win(running_only, complete);
@@ -715,6 +741,8 @@ private:
             ctx.write_output(
                 yuzu::services::systemd_service_row(s.name, s.status, s.description));
         }
+        if (!degraded)
+            degraded = !write_alias_rows(ctx, resolve);
         if (degraded)
             return 1;
 #elif defined(__APPLE__)

@@ -27,8 +27,10 @@ removed first; tests/cpp_lex_helper.py) and that the plugin calls the body:
 
   5. `do_list` declares OK/FULL only after every read that is not the whole answer has left: the
      failed Windows enumeration and the degraded `systemctl`/`launchctl` reads return 1, and the
-     macOS row cap returns with its own typed status. The agent reads a watched service as absent
-     only from a list declared this way, and do_list itself runs in no unit suite.
+     macOS row cap returns with its own typed status. The Linux `systemctl show` read of unit
+     aliases (write_alias_rows) leaves the same way when it failed or its answer is not whole. The
+     agent reads a watched service as absent only from a list declared this way, and do_list itself
+     runs in no unit suite.
 
 The self-test mutates each pin (revert, hide in a block comment / string / `#if 0`) and requires
 a failure. Lexical only.
@@ -291,6 +293,12 @@ _LIST_PINS = {
         r'"services:enumeration_failed"\);\s*return 1;\s*\}',
     "the macOS row cap is typed and returns before the clean declaration":
         r'"services:row_cap"\);\s*return 0;\s*\}',
+    "a degraded alias read leaves before the clean declaration":
+        r'if \(!degraded\)\s*degraded = !write_alias_rows\(ctx, resolve\);\s*if \(degraded\)\s*return 1;',
+    "a failed alias read reports failure":
+        r'if \(forward_list_degrade\(ctx, outcome\.res\)\)\s*return false;',
+    "an alias answer that is not whole is typed and reports failure":
+        r'"services:alias_read_incomplete"\);\s*return false;\s*\}',
 }
 
 
@@ -309,6 +317,9 @@ def main():
     for anchor in ('ctx.set_result_status(YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_FULL, "");',
                    '"services:enumeration_failed");\n            return 1;',
                    '"services:row_cap");\n            return 0;',
+                   "degraded = !write_alias_rows(ctx, resolve);",
+                   "if (forward_list_degrade(ctx, outcome.res))\n        return false;",
+                   '"services:alias_read_incomplete");\n        return false;',
                    "if (degraded)\n            return 1;"):
         mutated = plug.replace(anchor, "", 1)
         if mutated == plug or not list_result_problems(mutated):
