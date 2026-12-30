@@ -6815,3 +6815,67 @@ TEST_CASE("scan relatives: a block over 4 MiB that is a request, a key under a l
         CHECK(has_gap(w, "partial", "unreadable_file"));
     }
 }
+
+namespace {
+
+/// `text` read through the scan parser under a budget whose stop fires on its `n`th ask; `fired` says it got that far.
+cd::ParsedFile parse_stopping_at(const std::string& name, const std::string& text, int n, bool& fired) {
+    int asked = 0;
+    auto budget = sc::production_budget([&] { return ++asked == n; });
+    yuzu::shared::SecretBytes scratch;
+    std::string bytes = text;
+    auto got = scan::parse_scan_file(name, bytes, budget, scratch, nullptr);
+    fired = asked >= n;
+    return got;
+}
+
+void check_stopped(const cd::ParsedFile& got) {
+    REQUIRE(got.gaps.size() == 1);
+    CHECK(got.gaps[0].state == cd::CoverageState::partial);
+    CHECK(got.gaps[0].reason.view() == "deadline_exceeded");
+}
+
+} // namespace
+
+TEST_CASE("scan parser: a stop between PEM blocks keeps the blocks already read", "[certificates_scan][parser][budget]") {
+    const std::string leaf = raw_of(corpus::kRsaLeafHex);
+    const std::string bundle = pem_of(leaf) + pem_of(leaf) + pem_of(leaf);
+    bool fired = false;
+    // one ask per certificate block: a stop on the nth keeps the n-1 blocks before it
+    for (int n = 1; n <= 3; ++n) {
+        INFO("ask " << n);
+        const auto got = parse_stopping_at("b.pem", bundle, n, fired);
+        CHECK(fired);
+        CHECK(got.objects.size() == static_cast<std::size_t>(n - 1));
+        check_stopped(got);
+    }
+    const auto whole = parse_stopping_at("b.pem", bundle, 1000, fired);
+    CHECK_FALSE(fired);
+    CHECK(whole.objects.size() == 3);
+    CHECK(whole.gaps.empty());
+}
+
+TEST_CASE("scan parser: a stop while an armored keyring is framed gives no key, and one while it is split keeps the keys split",
+          "[certificates_scan][parser][budget][openpgp]") {
+    const std::string ring = std::string(sfx::kCarol.armored) + std::string(sfx::kBob.armored);
+    const auto lines = std::ranges::count(ring, '\n');
+    bool fired = false;
+    std::vector<std::size_t> kept; // the objects of each stopped read, in ask order
+    for (int n = 1;; ++n) {
+        const auto got = parse_stopping_at("r.asc", ring, n, fired);
+        if (!fired) {
+            CHECK(got.objects.size() == 2);
+            CHECK(got.gaps.empty());
+            break;
+        }
+        INFO("ask " << n);
+        check_stopped(got);
+        kept.push_back(got.objects.size());
+    }
+    // every line of the armor is an ask, and no key leaves a text that was not read and framed whole
+    REQUIRE(kept.size() > static_cast<std::size_t>(lines));
+    CHECK(std::ranges::all_of(kept.begin(), kept.begin() + lines, [](std::size_t k) { return k == 0; }));
+    CHECK(std::ranges::is_sorted(kept));
+    CHECK(std::ranges::find(kept, 1u) != kept.end()); // the first key, kept when the second is cut
+    CHECK(kept.back() == 2); // the last ask falls inside the second key: both starts were seen
+}
