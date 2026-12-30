@@ -45,8 +45,8 @@ namespace yuzu::agent {
 /// second header, or a leftover of one), or a valid one beside another filesystem's signature or
 /// on a disk the kernel holds partitions of.
 /// `reencrypting` is a LUKS2 header that requires online re-encryption: the data can be part
-/// plaintext.
-enum class LuksProbeResult { unread, not_luks, luks, damaged, reencrypting };
+/// plaintext. `null_cipher` is a header that names the null cipher: the data is plaintext.
+enum class LuksProbeResult { unread, not_luks, luks, damaged, reencrypting, null_cipher };
 
 struct LuksProbe {
     LuksProbeResult result = LuksProbeResult::unread;
@@ -62,6 +62,7 @@ struct LuksScan {
     std::vector<std::string> devices; ///< names (`sda3`, `dm-0`) that hold a LUKS superblock
     std::vector<std::string> damaged; ///< names whose probe read `damaged`
     std::vector<std::string> reencrypting; ///< names whose probe read `reencrypting`
+    std::vector<std::string> null_cipher; ///< names whose probe read `null_cipher`
     std::vector<int> unread; ///< one LuksProbe::error per device not probed and still listed
 };
 
@@ -208,6 +209,22 @@ inline bool requires_reencryption(std::string_view json) {
     return json.substr(0, json.find('\0')).find("online-reencrypt") != std::string_view::npos;
 }
 
+/// Whether the header names the null cipher, which stores plaintext: version 1 in its cipher name
+/// (byte 8), version 2 in the JSON area @p json. `null` is cryptsetup's other spelling of it.
+/// ponytail: the JSON text is searched, so a key slot that alone names it reads the same: the safe
+/// side.
+inline bool has_null_cipher(const std::array<unsigned char, kLuksHeaderBytes>& header,
+                            std::string_view json) {
+    if (header[7] == 1) {
+        const std::string_view name{reinterpret_cast<const char*>(header.data()) + 8, 32};
+        const std::string_view cipher = name.substr(0, name.find('\0'));
+        return cipher == "cipher_null" || cipher == "null";
+    }
+    const std::string_view text = json.substr(0, json.find('\0'));
+    return text.find("cipher_null") != std::string_view::npos ||
+           text.find("\"null-") != std::string_view::npos;
+}
+
 /// Fills @p out from @p offset, over as many reads as it takes: the bytes read, short only at the
 /// end of the device, or -errno.
 template <class Read>
@@ -252,8 +269,12 @@ template <class Read> LuksProbe probe_luks_signature(Read&& read) {
                                      static_cast<std::size_t>(got)};
         if (shows_another_format(bytes))
             return {LuksProbeResult::damaged, 0, {}, true};
-        if (json_end != 0 && requires_reencryption(bytes.substr(4096, json_end - 4096)))
+        const std::string_view json =
+            json_end != 0 ? bytes.substr(4096, json_end - 4096) : std::string_view{};
+        if (requires_reencryption(json))
             return {LuksProbeResult::reencrypting, 0, {}, true};
+        if (has_null_cipher(header, json))
+            return {LuksProbeResult::null_cipher, 0, {}, true};
         return {LuksProbeResult::luks, 0, {}, true};
     }
     for (const std::uint64_t offset : kLuks2SecondaryOffsets) {

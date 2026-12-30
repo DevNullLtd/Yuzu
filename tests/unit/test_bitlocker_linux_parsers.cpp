@@ -31,16 +31,16 @@ TEST_CASE("format_state_row: a name the schema refuses gets no row", "[agent][bi
 TEST_CASE("luks_state_rows: rows in device order, a refused name skipped and the answer constrained",
           "[agent][bitlocker_linux_parsers]") {
     yuzu::shared::ConstraintAccumulator clean;
-    CHECK(luks_state_rows({"sda3", "dm-1"}, {}, {}, clean) ==
+    CHECK(luks_state_rows({"sda3", "dm-1"}, {}, {}, {}, clean) ==
           std::vector<std::string>{"encryption|sda3|encrypted|-", "encryption|dm-1|encrypted|-"});
     CHECK_FALSE(clean.any_failure());
 
     yuzu::shared::ConstraintAccumulator none;
-    CHECK(luks_state_rows({}, {}, {}, none).empty());
+    CHECK(luks_state_rows({}, {}, {}, {}, none).empty());
     CHECK_FALSE(none.any_failure());
 
     yuzu::shared::ConstraintAccumulator refused;
-    CHECK(luks_state_rows({"sda3", "/dev/x"}, {}, {}, refused) ==
+    CHECK(luks_state_rows({"sda3", "/dev/x"}, {}, {}, {}, refused) ==
           std::vector<std::string>{"encryption|sda3|encrypted|-"});
     CHECK(refused.reason() == "bitlocker:volume_id_unreadable");
 }
@@ -48,7 +48,7 @@ TEST_CASE("luks_state_rows: rows in device order, a refused name skipped and the
 TEST_CASE("luks_state_rows: a device with no valid primary header is an unknown row, constrained",
           "[agent][bitlocker_linux_parsers]") {
     yuzu::shared::ConstraintAccumulator damaged;
-    CHECK(luks_state_rows({"sda3"}, {"sdb"}, {}, damaged) ==
+    CHECK(luks_state_rows({"sda3"}, {"sdb"}, {}, {}, damaged) ==
           std::vector<std::string>{"encryption|sda3|encrypted|-", "encryption|sdb|unknown|-"});
     CHECK(damaged.reason() == "bitlocker:luks_primary_header_invalid");
 }
@@ -56,9 +56,17 @@ TEST_CASE("luks_state_rows: a device with no valid primary header is an unknown 
 TEST_CASE("luks_state_rows: a device under re-encryption is an unknown row, constrained",
           "[bitlocker_linux_parsers]") {
     yuzu::shared::ConstraintAccumulator constraint;
-    CHECK(luks_state_rows({"sda3"}, {}, {"sdb"}, constraint) ==
+    CHECK(luks_state_rows({"sda3"}, {}, {"sdb"}, {}, constraint) ==
           std::vector<std::string>{"encryption|sda3|encrypted|-", "encryption|sdb|unknown|-"});
     CHECK(constraint.reason() == "bitlocker:luks_reencryption_in_progress");
+}
+
+TEST_CASE("luks_state_rows: a device with the null cipher is an unknown row, constrained",
+          "[agent][bitlocker_linux_parsers]") {
+    yuzu::shared::ConstraintAccumulator constraint;
+    CHECK(luks_state_rows({"sda3"}, {}, {}, {"sdb"}, constraint) ==
+          std::vector<std::string>{"encryption|sda3|encrypted|-", "encryption|sdb|unknown|-"});
+    CHECK(constraint.reason() == "bitlocker:luks_null_cipher");
 }
 
 TEST_CASE("luks_state_rows: the row cap holds at the schema's limit and constrains past it",
@@ -70,12 +78,12 @@ TEST_CASE("luks_state_rows: the row cap holds at the schema's limit and constrai
         return v;
     };
     yuzu::shared::ConstraintAccumulator at_cap;
-    CHECK(luks_state_rows(names(yuzu::shared::kProtectionMaxVolumes), {}, {}, at_cap).size() ==
+    CHECK(luks_state_rows(names(yuzu::shared::kProtectionMaxVolumes), {}, {}, {}, at_cap).size() ==
           yuzu::shared::kProtectionMaxVolumes);
     CHECK_FALSE(at_cap.any_failure());
 
     yuzu::shared::ConstraintAccumulator over_cap;
-    CHECK(luks_state_rows(names(yuzu::shared::kProtectionMaxVolumes + 1), {}, {}, over_cap).size() ==
+    CHECK(luks_state_rows(names(yuzu::shared::kProtectionMaxVolumes + 1), {}, {}, {}, over_cap).size() ==
           yuzu::shared::kProtectionMaxVolumes);
     CHECK(over_cap.reason() == "bitlocker:volume_rows_capped");
 }

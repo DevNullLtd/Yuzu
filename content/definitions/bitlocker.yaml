@@ -69,8 +69,9 @@ spec:
           status and the protection status of Win32_EncryptableVolume
           (a fully encrypted volume with protection off is suspended). On
           Linux, a LUKS device is encrypted, except that one whose signature
-          does not show a volume by itself, or whose LUKS2 header requires
-          online re-encryption, is unknown; no other device has a row. On
+          does not show a volume by itself, whose LUKS2 header requires
+          online re-encryption or whose header names the null cipher, is
+          unknown; no other device has a row. On
           macOS, from the volume's FileVault line, or its conversion progress
           line.
         values: [encrypted, suspended, encrypting, decrypting, not_encrypted, unknown]

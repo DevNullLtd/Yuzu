@@ -171,7 +171,8 @@ void list_luks_volumes(yuzu::CommandContext& ctx) {
         return;
     }
     const auto rows = yuzu::bitlocker::linux_dm::luks_state_rows(scan.devices, scan.damaged,
-                                                                 scan.reencrypting, constraint);
+                                                                 scan.reencrypting,
+                                                                 scan.null_cipher, constraint);
     emit_state(ctx, rows, constraint);
 }
 

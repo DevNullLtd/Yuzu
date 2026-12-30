@@ -298,6 +298,31 @@ TEST_CASE("luks signature: a header that requires re-encryption is not a plain L
     }
 }
 
+TEST_CASE("luks signature: a header that names the null cipher is not a LUKS device",
+          "[luks_scan_read][agent]") {
+    using LR = LuksProbeResult;
+    constexpr std::size_t kDevice = 0x420000;
+    const auto version_1 = [](std::string_view cipher) {
+        Header h = luks_header(1, 0);
+        std::memcpy(h.data() + 8, cipher.data(), cipher.size());
+        return probe_holding(h, 0, {}, kDevice).result;
+    };
+    CHECK(version_1("cipher_null") == LR::null_cipher);
+    CHECK(version_1("null") == LR::null_cipher);
+    CHECK(version_1("aes") == LR::luks);
+    CHECK(version_1("nullx") == LR::luks);
+    const auto version_2 = [](std::string_view json) {
+        return probe_holding(luks_header(2, 0), 4096, json, kDevice);
+    };
+    const LuksProbe found = version_2(R"({"segments":{"0":{"encryption":"cipher_null-ecb"}}})");
+    CHECK(found.result == LR::null_cipher);
+    CHECK(found.full_header);
+    CHECK(version_2(R"({"segments":{"0":{"encryption":"null-ecb"}}})").result == LR::null_cipher);
+    CHECK(version_2(R"({"segments":{"0":{"encryption":"aes-xts-plain64"}}})").result == LR::luks);
+    using std::literals::string_view_literals::operator""sv;
+    CHECK(version_2("{}\0cipher_null"sv).result == LR::luks);
+}
+
 TEST_CASE("luks signature: a failed read is unread with its errno", "[luks_scan_read][agent]") {
     const auto probe = yuzu::agent::detail::probe_luks_signature(
         [](std::uint64_t, unsigned char*, std::size_t) -> long { return -EIO; });
@@ -429,7 +454,7 @@ TEST_CASE("luks scan: every listed device is probed, and each one not probed is 
           "[luks_scan_read][agent]") {
     REQUIRE(slot_recovers());
     auto ops = ops_over({"sda", "sda1", "sdb", "sdc", "gone", "sdd", "dm-0", "gone-luks",
-                         "gone-damaged", "sde"});
+                         "gone-damaged", "sde", "sdf"});
     ops.probe = [](const std::string& name) {
         if (name == "gone-damaged")
             return LuksProbe{LuksProbeResult::damaged, 0};
@@ -445,6 +470,8 @@ TEST_CASE("luks scan: every listed device is probed, and each one not probed is 
             return LuksProbe{LuksProbeResult::damaged, 0};
         if (name == "sde")
             return LuksProbe{LuksProbeResult::reencrypting, 0};
+        if (name == "sdf")
+            return LuksProbe{LuksProbeResult::null_cipher, 0};
         return LuksProbe{LuksProbeResult::not_luks, 0};
     };
     ops.listed = [](const std::string& name) { return !name.starts_with("gone"); };
@@ -455,6 +482,7 @@ TEST_CASE("luks scan: every listed device is probed, and each one not probed is 
     CHECK(r.devices == std::vector<std::string>{"sda1", "dm-0"});
     CHECK(r.damaged == std::vector<std::string>{"sdd"});
     CHECK(r.reencrypting == std::vector<std::string>{"sde"});
+    CHECK(r.null_cipher == std::vector<std::string>{"sdf"});
     CHECK(r.unread == std::vector<int>{ENOENT, 0}); // the "gone" ones left the list: not counted
 }
 
