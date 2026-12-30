@@ -447,6 +447,7 @@ agent_test_exe = executable(
     'unit/test_netprobe_destination.cpp',      # #8277: netprobe icmp/tcp destination guard via the real plugin (POSIX-only TU guard)
     'unit/test_outbound_sinks_dispatch.cpp',   # #8277: network_actions.ping / wol.check / discovery.scan_subnet guard via the real plugins (POSIX-only)
     'unit/test_antivirus_parsers.cpp',
+    'unit/test_antivirus_legs.cpp',        # antivirus: POSIX leg decisions over an injected runner and file probe; portable
     'unit/test_firewall_parsers.cpp',
     'unit/test_ioc_parsers.cpp',  # #7710: exact hostname-column match of /etc/hosts (pure)
     'unit/test_disk_actions_local_dispatcher.cpp', # Wave 6 PR6.1-a-1: real disk_actions dylib/.so/.dll
@@ -706,6 +707,7 @@ agent_test_exe = executable(
     'unit/test_bundle_id_read.cpp',            # #4710: agent-core bounded bundle-id pass driver (portable; the CF reader is injected)
     'unit/test_proc_snapshot_read.cpp',        # SRE-1: agent-core bounded process snapshot driver (portable; the reader is injected; one real-API case on Windows)
     'unit/test_macos_firmlinks_read.cpp',      # agent-core bounded read of the verified macOS firmlinks (portable; the reader is injected)
+    'unit/test_path_stat_read.cpp',           # agent-core bounded stat() of one path (portable; the reader is injected)
     'unit/test_process_detail_linux.cpp',      # process detail read: /proc parsers, row assembly over an injected source, pid list (agents/shared/process_detail.hpp), fixtures; [process_detail][agent]
     'unit/test_process_detail_win.cpp',        # process detail read: Windows snapshot walk, handle-facts settle and list over fixture buffers (agents/shared/process_detail_win.hpp), portable; [process_detail][agent]
     'unit/test_process_detail_macos.cpp',      # process detail read: libproc record mapping, rusage bracket, descriptor count and pid list over plain mirrors (agents/shared/process_detail.hpp), portable; [process_detail][agent]
@@ -2428,6 +2430,7 @@ if build_server
       'unit/server/test_outbound_request.cpp', # outbound REST engine (PR 1.5): request state table, refusals, digests (pure, no PG)
       'unit/server/test_outbound_enqueue_service.cpp', # outbound REST engine (PR 1.5): enqueue service over a fake backend (no PG)
       'unit/server/test_outbound_sender.cpp', # outbound REST engine (PR 1.6): the sender over fakes (no PG)
+      'unit/server/test_outbound_sender_duplicate.cpp', # outbound REST engine: the sender's duplicate look over fakes (no PG)
       'unit/server/test_outbound_sender_token.cpp', # outbound REST engine (PR 3.1): the sender with an OAuth2 token source over fakes (no PG)
       'unit/server/test_outbound_credential_rotation.cpp', # outbound REST engine: a credential switched while requests are sent
       'unit/server/test_outbound_submitter_authority.cpp', # outbound REST engine (PR 1.8): the send-time submitter check over fakes (no PG)
@@ -2443,6 +2446,7 @@ if build_server
       'unit/server/test_outbound_request_store_resolution.cpp', # outbound REST engine (PR 1.9): cancel, resolve, attempts, gauges, [pg][outbound_resolution]
       'unit/server/test_outbound_request_store_claim.cpp', # outbound REST engine (PR 1.6): claim, intent, settle, reclaim, [pg][outbound_claim]
       'unit/server/test_outbound_request_store_probe.cpp', # outbound REST engine: the check of an unclear send, [pg][outbound_request][outbound_probe]
+      'unit/server/test_outbound_request_store_duplicate.cpp', # outbound REST engine: the duplicate look, [pg][outbound_request][outbound_duplicate]
       'unit/server/test_outbound_request_store_ordering.cpp', # outbound REST engine (PR 2.3): ordering key claim rule, release, caps, [pg][outbound_ordering]
       'unit/server/test_outbound_ordering_property.cpp', # outbound REST engine (PR 2.3): ordering rule under random fault schedules, [pg][outbound_ordering_property]
       'unit/server/test_outbound_request_store.cpp', # outbound REST engine (PR 1.5): request store, [pg][outbound_request] (some cases need no PG)
@@ -2963,6 +2967,7 @@ if build_server
       'unit/server/test_certificate_inventory.cpp',  # slice-2 PR 2a-2a: store, ingest seam, lint
       'unit/server/test_app_usage_ingestion.cpp',   # Wave 7b PR7b.2
       'unit/server/test_protection_ingestion.cpp',  # protection daily-sync source: parser and ingest seam
+      'unit/server/test_protection_schema_parity.cpp',  # #11013: agents/shared/protection_row_schema.hpp against the server parser's caps, grammars and vocabularies
       'unit/server/test_app_usage_routes.cpp',      # Wave 7b PR7b.2
       'unit/server/test_device_inventory_store.cpp',
       'unit/server/test_device_ci_write_pause.cpp', # #7730: write pause + ingest-seam gate
@@ -5065,6 +5070,15 @@ test('middleware definition columns',
 test('wifi definition columns',
   _python3_test,
   args: [files('test_wifi_definition.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
+# The antivirus products and status definitions (content/definitions/antivirus.yaml): the columns a
+# result-set matcher binds, pinned to the av_product and av_status rows the plugin writes.
+test('antivirus definition columns',
+  _python3_test,
+  args: [files('test_antivirus_definition.py')],
   suite: 'docs',
   timeout: 30,
 )

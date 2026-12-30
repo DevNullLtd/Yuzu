@@ -4484,3 +4484,14 @@ TEST_CASE("openapi_spec_json(): the get of one outbound request declares its 422
     CHECK(responses["422"]["content"]["application/json"]["schema"]["$ref"] ==
           "#/components/schemas/A4ErrorEnvelope");
 }
+
+TEST_CASE("openapi_spec_json(): the check of an outbound request says only class C is looked at",
+          "[openapi][outbound_duplicate]") {
+    // The text of the `check` object, wherever the document keeps it. A caller must not read an
+    // unflagged request of another class as one that was looked at.
+    const std::string& spec = yuzu::server::openapi_spec_json();
+    CHECK(spec.find("Only a request of guarantee class C (a definition that declares "
+                    "probe_reconcile) is looked at") != std::string::npos);
+    CHECK(spec.find("A delivered request that was sent more than once is read once more") ==
+          std::string::npos);
+}
