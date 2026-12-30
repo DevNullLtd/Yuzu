@@ -1649,6 +1649,15 @@ TEST_CASE("protocols legs: an include that names a secret store is refused befor
     CHECK_FALSE(names_secret("/etc/ssl/Private/x", false)); // a case-sensitive volume: another directory
     CHECK(names_secret("/etc/ssl/Private/x", true));
 
+    // Windows ignores a component's trailing dots and spaces; elsewhere they are part of the name
+    for (const char* spelled : {"C:\\app\\x.key.", "C:\\app\\x.key ", "C:\\ssl\\private.\\x.pem", "C:\\ssl \\private\\x.pem",
+                                "C:\\ssh\\ssh_host_rsa_key. ."}) {
+        INFO(spelled);
+        CHECK(path_refused(spelled, false, true));
+        CHECK_FALSE(path_refused(spelled, false, false));
+    }
+    CHECK_FALSE(path_refused("C:\\app\\x.pem.", false, true));
+
     // macOS: the /private/etc form, the Homebrew prefix and a case-folded spelling; each include on its own,
     // so that every one is proved refused (and none merely dropped as unsupported)
     for (const char* inc : {"/private/etc/ssl/private/a.conf", "/opt/homebrew/etc/swanctl/private/b.conf",

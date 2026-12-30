@@ -242,20 +242,23 @@ struct SourceSpec {
 /// `/etc/ssl/private`, `/etc/pki/tls/private`, `/etc/ipsec.d/private` and their `/private/etc` and Homebrew
 /// forms all match), the swanctl key directories (`rsa`, `ecdsa`, `bliss`, `pkcs8`, `pkcs12`), and a leaf
 /// named `ssh_host_*_key` or `privkey*.pem`. Every component is judged, not only the leaf; `fold_case`
-/// compares ASCII case-insensitively (macOS and Windows volumes).
+/// compares ASCII case-insensitively (macOS and Windows volumes); `windows` first drops each component's trailing
+/// dots and spaces, which Windows ignores (`private.`, `x.key `).
 ///
 /// This is a list of SPELLINGS, not a proof that no key is named: 8.3 short names, Unicode look-alikes and
 /// any key store kept under another name are not caught. The control is each parser's allow-list, which
 /// copies only named settings and follows no key directive, and the reader's refusals; this list only stops
 /// the report from asking for the stores whose names give them away.
-[[nodiscard]] inline bool names_secret(std::string_view path, bool fold_case) {
+[[nodiscard]] inline bool names_secret(std::string_view path, bool fold_case, bool windows = false) {
     static constexpr std::array<std::string_view, 7> kKeyFileExtensions = {".key", ".p12", ".pfx", ".pkcs12", ".p8", ".jks", ".keystore"};
     std::string prev;
     std::size_t i = 0;
     while (i <= path.size()) {
         const auto j = path.find_first_of("/\\", i);
         const bool leaf = j == std::string_view::npos;
-        const auto raw = path.substr(i, leaf ? std::string_view::npos : j - i);
+        auto raw = path.substr(i, leaf ? std::string_view::npos : j - i);
+        if (windows)
+            raw = raw.substr(0, raw.find_last_not_of(". ") + 1); // npos + 1 == 0: a component of only those is empty
         const auto part = fold_case ? lower_ascii(raw) : std::string(raw);
         const bool key_dir = prev == "swanctl" && (part == "rsa" || part == "ecdsa" || part == "bliss" || part == "pkcs8" || part == "pkcs12");
         const bool private_dir = part == "private" && (prev == "swanctl" || prev == "ssl" || prev == "tls" || prev == "ipsec.d");
@@ -347,7 +350,7 @@ struct SourceSpec {
 /// (names_secret) or, on Windows, a data stream (names_stream) or a UNC, rooted or drive-relative spelling
 /// (names_windows_unrooted). The one refusal rule an include and a certificate reference share.
 [[nodiscard]] inline bool path_refused(std::string_view path, bool macos, bool windows) {
-    return has_dotdot_component(path) || names_secret(path, macos || windows) ||
+    return has_dotdot_component(path) || names_secret(path, macos || windows, windows) ||
            (windows && (names_stream(path) || names_windows_unrooted(path)));
 }
 
