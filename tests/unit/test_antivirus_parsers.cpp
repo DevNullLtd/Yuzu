@@ -111,6 +111,15 @@ TEST_CASE("sysext: malformed rows are skipped without throwing", "[antivirus]") 
                                   "*\t*\tonly-three-cols\n"
                                   "\t\n");
     CHECK(exts.empty());
+    // A cell of spaces names nothing, so it is no more evidence than an empty one.
+    for (const char* row : {"*\t*\t  \tcom.vendor.thing (1)\tThing\t[activated enabled]\n",
+                            "*\t*\tTEAM\t  \tThing\t[activated enabled]\n",
+                            "*\t*\tTEAM\tcom.vendor.thing (1)\tThing\t[  ]\n"}) {
+        CAPTURE(row);
+        CHECK(parse_sysext_list(std::string("--- com.apple.system_extension.endpoint_security\n") +
+                                row)
+                  .empty());
+    }
     // A bundle column without a version parenthesis keeps the whole token.
     auto no_ver = parse_sysext_list("--- com.apple.system_extension.endpoint_security\n"
                                     "*\t\tTEAM\tcom.vendor.thing\tVendor Thing\t[activated]\n");

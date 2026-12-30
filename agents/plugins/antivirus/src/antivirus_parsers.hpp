@@ -172,7 +172,10 @@ struct SysExtension {
         if (!state.empty() && state.back() == ']')
             state.remove_suffix(1);
         ext.state.assign(state);
-        if (ext.team_id.empty() || ext.bundle_id.empty() || ext.state.empty())
+        const auto blank = [](std::string_view cell) {
+            return cell.find_first_not_of(" \r") == std::string_view::npos;
+        };
+        if (blank(ext.team_id) || blank(ext.bundle_id) || blank(ext.state))
             continue; // a row with no identity or state was not read whole
         exts.push_back(std::move(ext));
     }
