@@ -15,6 +15,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -383,6 +384,48 @@ TEST_CASE("keep_mounts: the covered network points count against the bound on ev
     CHECK_FALSE(keep_mounts(insert, batch({mount("/b")}), {}, 2));
 }
 
+// ---- the stop poll of the listed stream reader ----
+
+TEST_CASE("read_mount_entries_stream: a stop set ends the read, with no further read made", "[mount_table_read][stop]") {
+    const std::string table = kLocal + kNfs;
+    int reads = 0;
+    bool stopped = false;
+    int stop_in_read = 0; // the read that sets the flag (0: none)
+    const auto counting = [&](std::size_t slice) -> ReadChunk {
+        return [&, inner = serve(table, slice)](char* buf, std::size_t len) -> ssize_t {
+            if (++reads == stop_in_read)
+                stopped = true;
+            return inner(buf, len);
+        };
+    };
+    const std::function<bool()> stop = [&stopped] { return stopped; };
+    const auto read = [&](std::size_t slice) {
+        reads = 0;
+        return read_mount_entries_stream(counting(slice), {}, kMaxMountTable, kMaxKeptMounts, stop);
+    };
+
+    // positive control: the flag is never set, and the table is read whole
+    const auto whole = read(16);
+    REQUIRE(whole.has_value());
+    REQUIRE(whole->entries.size() == 2);
+    CHECK(whole->entries[0].mount_point == "/");
+    CHECK(whole->entries[1].mount_point == "/mnt/nfs");
+
+    stopped = true; // set before the first read
+    CHECK_FALSE(read(16).has_value());
+    CHECK(reads == 0);
+
+    stopped = false;
+    stop_in_read = 2; // the second of several chunks
+    CHECK_FALSE(read(16).has_value());
+    CHECK(reads == 2);
+
+    stopped = false;
+    stop_in_read = 1; // in the middle of the first line
+    CHECK_FALSE(read(7).has_value());
+    CHECK(reads == 1);
+}
+
 // ---- the strict stream reader ----
 
 TEST_CASE("read_strict_network_mounts_stream: an overlay listed in an earlier chunk than its NFS backing mount is reported",
@@ -720,6 +763,32 @@ TEST_CASE("the listed read at the kept-mount cap: 16,384 network mounts are whol
     const auto mixed = listed_read_of(local + network_mount_lines(1));
     CHECK(mixed.complete);
     CHECK(mixed.mounts == std::vector<std::string>{"/mnt/n0"});
+}
+
+TEST_CASE("the kept-mount bound counts covered points: 16,384 covered shares are read, 16,385 are a failed read",
+          "[mount_table_read][network_mounts]") {
+    // each share is covered by a local mount the network-only keep rule refuses: nothing is kept but its point
+    const auto covered = [](std::size_t count) {
+        std::string text;
+        for (std::size_t i = 0; i < count; ++i) {
+            text += yuzu::test::network_mount_lines(1, i);
+            text += "22 1 8:1 / /mnt/n" + std::to_string(i) + " rw - ext4 /dev/sda1 rw\n";
+        }
+        return text;
+    };
+    const auto at = read_mount_entries_stream(serve(covered(kMaxKeptMounts), 65536), keeps_network_mount);
+    REQUIRE(at.has_value());
+    CHECK(at->entries.size() == 0);
+    CHECK(at->covered_network.size() == kMaxKeptMounts);
+    CHECK_FALSE(read_mount_entries_stream(serve(covered(kMaxKeptMounts + 1), 65536), keeps_network_mount).has_value());
+
+    // a point that is both kept and covered counts twice: one fills a bound of two
+    const std::string twice = kNfs + "22 1 8:1 / /mnt/nfs rw - ext4 /dev/sda1 rw\n";
+    const auto one = read_mount_entries_stream(serve(twice, 4096), {}, kMaxMountTable, 2);
+    REQUIRE(one.has_value());
+    CHECK(one->entries.size() == 1);
+    CHECK(one->covered_network == std::set<std::string>{"/mnt/nfs"});
+    CHECK_FALSE(read_mount_entries_stream(serve(twice + kLocal, 4096), {}, kMaxMountTable, 2).has_value());
 }
 
 TEST_CASE("both stream readers: a row that holds a NUL or a carriage return refuses the table",

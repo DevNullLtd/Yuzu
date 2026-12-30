@@ -4448,3 +4448,19 @@ TEST_CASE("openapi_spec_json(): the outbound credential routes name their 409 an
     const std::string notes = (*guide)["access"]["notes"].dump();
     CHECK(notes.find("outbound.connection.credential.*") != std::string::npos);
 }
+
+// The get of one outbound request declares the answer for a stored row that cannot be parsed.
+TEST_CASE("openapi_spec_json(): the get of one outbound request declares its 422 unreadable_row",
+          "[openapi][outbound]") {
+    const json spec = json::parse(openapi_spec_json(), nullptr, /*allow_exceptions=*/false);
+    REQUIRE_FALSE(spec.is_discarded());
+    REQUIRE(spec["paths"].contains("/outbound/requests/{id}"));
+    REQUIRE(spec["paths"]["/outbound/requests/{id}"].contains("get"));
+    const json& responses = spec["paths"]["/outbound/requests/{id}"]["get"]["responses"];
+    REQUIRE(responses.contains("422"));
+    const std::string text = responses["422"]["description"].get<std::string>();
+    CHECK(text.find("unreadable_row") != std::string::npos);
+    CHECK(text.find("cancel or abandon by id") != std::string::npos);
+    CHECK(responses["422"]["content"]["application/json"]["schema"]["$ref"] ==
+          "#/components/schemas/A4ErrorEnvelope");
+}

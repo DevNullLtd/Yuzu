@@ -141,6 +141,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <optional>
 #include <set>
@@ -337,7 +338,9 @@ struct Refused {
 };
 
 struct VolumePlan {
-    bool valid{false}; // false: no mount in the table contains the root
+    /// false, and nothing else is set, when no mount in the table contains the root, when judging the overlays needed
+    /// more steps than the plan's budget (yuzu::shared::kMaxOverlayJudgeSteps) or when the stop flag answered true.
+    bool valid{false};
     std::vector<Unit> units;
     std::vector<Refused> refused;
     std::size_t volumes_dropped{0};
@@ -598,8 +601,10 @@ firmlink_probe_for(std::string_view root, const yuzu::shared::MountTable& table)
 }
 
 /// Plans the search of `requested` over `table`. `requested` is absolute and normalised (request parser), or
-/// kAllVolumesRoot.
-[[nodiscard]] inline VolumePlan build_plan(const yuzu::shared::MountTable& table, const std::string& requested, Os os) {
+/// kAllVolumesRoot. `budget` is what the plan may spend judging its overlays, and its stop flag is asked at every
+/// charge and once per mount point; a cut budget answers an invalid plan, never one with an overlay left unjudged.
+[[nodiscard]] inline VolumePlan build_plan(const yuzu::shared::MountTable& table, const std::string& requested, Os os,
+                                           yuzu::shared::OverlayJudgeBudget& budget) {
     using yuzu::shared::MountEntry;
     VolumePlan plan;
 
@@ -705,7 +710,7 @@ firmlink_probe_for(std::string_view root, const yuzu::shared::MountTable& table)
     const auto backing_of = [&](const MountEntry& m) {
         const auto it = backings.find(&m);
         return it != backings.end() ? it->second
-                                    : backings.emplace(&m, yuzu::shared::overlay_backing(m, table)).first->second;
+                                    : backings.emplace(&m, yuzu::shared::overlay_backing(m, table, budget)).first->second;
     };
     // Whether a parent of the mount point `point` is an overlay that rests on a network mount (Linux).
     const auto under_network_overlay = [&](std::string_view point) {
@@ -753,6 +758,8 @@ firmlink_probe_for(std::string_view root, const yuzu::shared::MountTable& table)
     std::vector<const MountEntry*> candidates; // searchable so far
     std::vector<Refused> refused;
     for (const auto& point : by_point) {
+        if (!budget.take(0)) // one stop poll per mount point, and a cut budget ends the plan here
+            return VolumePlan{};
         const std::string& mp = point.first;
         const MountEntry* e = point.second;
         const bool is_containing = e == containing;
@@ -935,7 +942,16 @@ firmlink_probe_for(std::string_view root, const yuzu::shared::MountTable& table)
     plan.units_hash = units_hash(plan.units);
     plan.other_source_hash = other_source_hash(plan.units);
     plan.refused_hash = refused_hash(plan.refused);
+    if (budget.cut) // an unjudged overlay admits what is below it: fail closed
+        return VolumePlan{};
     return plan;
+}
+
+/// build_plan on a budget of its own, ended early when `stop` (when set) answers true.
+[[nodiscard]] inline VolumePlan build_plan(const yuzu::shared::MountTable& table, const std::string& requested, Os os,
+                                           const std::function<bool()>& stop = {}) {
+    yuzu::shared::OverlayJudgeBudget budget{.stop = stop};
+    return build_plan(table, requested, os, budget);
 }
 
 /// The unit a path belongs to: the one with the longest mount point on a component boundary above it.
