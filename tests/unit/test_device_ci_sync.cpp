@@ -15,6 +15,7 @@
 #include "test_bounded_return.hpp"                 // must_return_within
 #include "test_helpers.hpp"                        // spin_until, ScopeExit
 
+#include "bitlocker_macos_leg.hpp"      // the real macOS leg behind the encryption summary
 #include "disk_actions_volumes_win.hpp" // the portable volumes emitter the composed case runs
 #include "planned_leg.hpp"              // the planned reply the san_inventory legs write
 
@@ -1583,6 +1584,51 @@ TEST_CASE("device_ci value rules: encryption summary", "[sync][device_ci][values
             yuzu::agent::ci_encryption_summary(c.captured, c.partial, c.containers_only);
         CHECK(got.summary == c.summary);
         CHECK(got.reason == c.reason);
+    }
+}
+
+TEST_CASE("device_ci value rules: a failed FileVault read gives no encryption summary",
+          "[sync][device_ci][values]") {
+    using yuzu::agent::SubprocessResult;
+    using yuzu::agent::TerminationReason;
+    const std::string apfs = "+-- Container disk3 00000000-0000-0000-0000-000000000003\n"
+                             "    +-> Volume disk3s1 00000000-0000-0000-0000-000000000000\n"
+                             "    |   APFS Volume Disk (Role):   disk3s1 (Data)\n"
+                             "    |   FileVault:                 Yes (Unlocked)\n";
+    const auto ran = [](std::string output, TerminationReason reason, int rc, bool truncated) {
+        SubprocessResult r;
+        r.tool_ran = true;
+        r.output = std::move(output);
+        r.termination_reason = reason;
+        r.exit_code = rc;
+        r.output_truncated = truncated;
+        return r;
+    };
+    const auto summary = [](const SubprocessResult& fdesetup, const SubprocessResult& diskutil) {
+        int calls = 0;
+        const auto leg = yuzu::bitlocker::macos::run_state_leg(
+            [&](const std::vector<std::string>&) { return calls++ == 0 ? fdesetup : diskutil; });
+        std::string answer;
+        for (const auto& row : leg.rows)
+            answer += row + "\n";
+        // The plugin marks an answer with any constraint PARTIAL.
+        return yuzu::agent::ci_encryption_summary(answer, leg.constraint.any_failure(), false)
+            .summary;
+    };
+    const auto exited = TerminationReason::exited;
+    const auto on = ran("FileVault is On.\n", exited, 0, false);
+    const auto volumes = ran(apfs, exited, 0, false);
+    CHECK(summary(on, volumes) == "full");
+
+    for (const auto& bad : {ran(on.output, TerminationReason::signaled, 0, false),
+                            ran(on.output, exited, 1, false), ran(on.output, exited, 0, true)}) {
+        CAPTURE(bad.exit_code, bad.output_truncated);
+        CHECK(summary(bad, volumes).empty());
+    }
+    for (const auto& bad : {ran(apfs, TerminationReason::signaled, 0, false),
+                            ran(apfs, exited, 1, false), ran(apfs, exited, 0, true)}) {
+        CAPTURE(bad.exit_code, bad.output_truncated);
+        CHECK(summary(on, bad).empty());
     }
 }
 
