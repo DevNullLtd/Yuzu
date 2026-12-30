@@ -742,7 +742,7 @@ struct OpenPgpSplit {
         return out;
     }
 
-    std::string cur;
+    SecretBytes cur;
     std::size_t cur_offset = 0;
     std::size_t cur_packets = 0;
     bool in_cert = false;
@@ -763,7 +763,7 @@ struct OpenPgpSplit {
                 out.capped = true;
                 return false;
             }
-            out.certs.push_back({SecretBytes(std::string_view(cur)), cur_offset});
+            out.certs.push_back({std::move(cur), cur_offset});
         }
         return true;
     };
@@ -783,7 +783,7 @@ struct OpenPgpSplit {
             if (!finish())
                 return out;
             cur.clear();
-            cur.append(packet, packet_len);
+            cur.append({packet, packet_len});
             cur_offset = at;
             cur_packets = 1;
             in_cert = true;
@@ -800,12 +800,12 @@ struct OpenPgpSplit {
             if (p->tag == 13 || p->tag == 14) {
                 attr_run = false;
                 if (cur_packets <= kMaxCertPackets)
-                    cur.append(packet, packet_len);
+                    cur.append({packet, packet_len});
             } else if (p->tag == 17) {
                 attr_run = true;
             } else if (p->tag == 2) {
                 if (!attr_run && cur_packets <= kMaxCertPackets)
-                    cur.append(packet, packet_len);
+                    cur.append({packet, packet_len});
             } else if (p->tag != 10 && p->tag != 12) {
                 // a packet of another kind ends the walk; the certificate read so far is still judged
                 if (!finish())
@@ -867,14 +867,13 @@ template <class Pred>
                                                                                     const PgpKey& k,
                                                                                     const Sha1HexFn& sha1,
                                                                                     std::string& hex_out) {
-    std::vector<unsigned char> buf;
+    SecretOctets buf; // the reassembled packet: wiped on return and on a throw
     buf.reserve(3 + k.body_len);
     buf.push_back(0x99);
     buf.push_back(static_cast<unsigned char>((k.body_len >> 8) & 0xFF));
     buf.push_back(static_cast<unsigned char>(k.body_len & 0xFF));
-    buf.insert(buf.end(), bytes.begin() + static_cast<std::ptrdiff_t>(k.body_off),
-               bytes.begin() + static_cast<std::ptrdiff_t>(k.body_off + k.body_len));
-    const auto hex = sha1 ? sha1(buf) : std::nullopt;
+    buf.append(bytes.subspan(k.body_off, k.body_len));
+    const auto hex = sha1 ? sha1(buf.view()) : std::nullopt;
     if (!hex || hex->size() != 40)
         return std::nullopt;
     std::array<unsigned char, 20> raw{};

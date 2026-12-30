@@ -49,6 +49,7 @@
 #include <algorithm>
 #include <map>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -1211,4 +1212,29 @@ TEST_CASE("cert_openpgp: the bytes of a split certificate are wiped when the spl
         CHECK(yuzu::test::WipeProbe::records_of(block).empty()); // held while the split lives
     }
     CHECK(yuzu::test::WipeProbe::wiped_once(block, capacity));
+}
+
+TEST_CASE("cert_openpgp: the packet buffer the fingerprint is computed over is wiped on return and on a throw", "[cert_openpgp][wipe]") {
+    const Bytes alice = bytes_of(fx::kAlice.binary);
+    const yuzu::test::WipeProbe probe;
+    const unsigned char* held = nullptr;
+    std::size_t before = 0; // the block's address may have served an earlier buffer
+    const auto rec = cert::decode_openpgp(sp(alice), [&](std::span<const unsigned char> d) {
+        held = d.data();
+        before = yuzu::test::WipeProbe::records_of(held).size();
+        return std::optional<std::string>{std::string(40, 'a')};
+    });
+    CHECK(rec.decode == cert::DecodeStatus::ok);
+    CHECK(yuzu::test::WipeProbe::records_of(held).size() == before + 1);
+    CHECK(yuzu::test::WipeProbe::wiped(held));
+    const unsigned char* thrown = nullptr;
+    CHECK_THROWS_AS(cert::decode_openpgp(sp(alice),
+                                         [&](std::span<const unsigned char> d) -> std::optional<std::string> {
+                                             thrown = d.data();
+                                             before = yuzu::test::WipeProbe::records_of(thrown).size();
+                                             throw std::runtime_error("sha1");
+                                         }),
+                    std::runtime_error);
+    CHECK(yuzu::test::WipeProbe::records_of(thrown).size() == before + 1);
+    CHECK(yuzu::test::WipeProbe::wiped(thrown));
 }
