@@ -145,6 +145,42 @@ administrator, so it must not let the server be pointed at internal addresses.
     credential, so nothing is sealed and an edit made directly in the database to the settings of such
     a connection is not detected; an edit to the floor is not detected on any scheme.
 
+14. **A connection can present a client certificate, and its private key is a file on the server.** Schema
+    version 6 adds two columns to `connection_tls`, both `TEXT NOT NULL DEFAULT ''`: `client_cert_pem` (our
+    certificate, then its intermediates, in canonical form) and `client_key` (the name of the key file, never a
+    path and never the key). A CHECK keeps the two both empty or both set, and the check that refused a row of
+    defaults counts a row that holds only a client certificate as settings. The certificate text is read on the
+    first row of the connection only, as the CA bundle is. The sealed credential's layout does not change.
+
+    The key is one file per key, `<name>.key`, in the folder `outbound-client-keys` inside the server's CA
+    folder, read through a `FileKeyProvider` of its own so that a connection can never name the CA root key or
+    the keys that encrypt stored secrets. The operator puts the files there on every server that can send; the
+    server never creates the folder and never writes, copies or deletes a file in it. A read is strict and is
+    made on the opened file, not on its path: the folder is opened without following a link and is owned by the
+    server's account or root with no write for group or others; the file is a regular file owned by the
+    server's account with no permission for group or others, one hard link and a size of 1 byte to 1 MiB. A
+    Windows server refuses every client key. The bytes go straight into a wiping buffer and are parsed into one
+    key for one attempt: nothing is cached, and a key that needs a passphrase is refused, because the loader
+    answers every request for one with a refusal. Supported keys are RSA of at least 2048 bits, EC on P-256,
+    P-384 or P-521, and Ed25519.
+
+    The client certificate and the key name decide what the connection shows to the vendor and not who receives
+    the credential, so the sealed credential is not bound to them, and a change of them keeps the stored
+    credential and a staged one. They are part of the fingerprint of the connection, so a cached OAuth token is
+    dropped when either changes. A token endpoint at the connection's own host and port gets the client
+    certificate with the other settings, and any other host or port gets the floor only.
+
+    A create or a replace that names a client certificate loads the identity once, before the store is written
+    and before the host is looked up, and refuses `400` `bad_client_key` when the certificate is out of date or
+    the key cannot be used. The sender loads it for every attempt, after the credential step and before the
+    audit row that announces a send. A key that cannot be used or a certificate that is out of date is a hold
+    (`client_key_unavailable`, `client_certificate_expired`): nothing is sent, so the cause is the server's and
+    the request is not at fault. A connection that names a client certificate is never sent without it.
+
+    A vendor's refusal of our certificate is "not sent" under TLS 1.2, where it comes before any request byte,
+    and unclear under TLS 1.3, where it arrives after our side of the handshake has finished and the request
+    may have been written.
+
 ## Consequences
 
 - An operator changing a host must have the credential at hand.
@@ -172,6 +208,14 @@ administrator, so it must not let the server be pointed at internal addresses.
   (`next_staged_at`). Tracked in #10945. Stage, promote, discard and test are open to an API token with
   `OutboundConnection:Write`, which is not asked for MFA; this is accepted.
 - A network-specific NAT64 prefix inside `2000::/3` is not seen by the guard (accepted for now).
+- Anyone who is root on the server, or the account the server runs as, can read a client key. Anyone who may
+  write connections can point a connection at any key file in the folder by its name, but cannot read it; a
+  signature made in a handshake is good for that one connection only. A server that is not the vendor can see
+  our client certificate before it is refused; it never sees the key or any request byte.
+- Nothing warns before our client certificate expires; the read shows its dates. Only our own certificate's
+  dates are judged, not those of its intermediates. A direct database edit of the certificate or the key name
+  is not detected, because the credential is not bound to them. Hardware keys, keys sent over the API and
+  certificate signing requests are not supported.
 - Nothing is enforced at send time by this change. The sender, when it arrives, must check the
   allowed list and the pause flag, compare the sealed destination with the row (auditing a
   mismatch, and a missing blob as ADR-0010 asks), vet every resolved address under the connection's

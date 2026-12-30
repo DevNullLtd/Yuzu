@@ -17,17 +17,23 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <expected>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #ifndef _WIN32
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 using namespace yuzu::server;
@@ -399,3 +405,285 @@ TEST_CASE("FileKeyProvider: concurrent wrap vs delete_kek never resurrects a del
     REQUIRE_FALSE(r);
     REQUIRE(r.error() == yuzu::server::KekError::unresolvable);
 }
+
+// ── load_key_strict: the read of a key an operator supplied ─────────────────
+
+#include <catch2/catch_tostring.hpp>
+
+template <> struct Catch::StringMaker<yuzu::server::StrictKeyFault> {
+    static std::string convert(yuzu::server::StrictKeyFault f) {
+        static constexpr const char* kNames[] = {"BadName",    "Missing",    "Unsafe",
+                                                 "TooLarge",   "ReadFailed", "Unsupported"};
+        const auto i = static_cast<std::size_t>(f);
+        return i < std::size(kNames) ? kNames[i] : "StrictKeyFault(?)";
+    }
+};
+
+#ifdef _WIN32
+TEST_CASE("FileKeyProvider: load_key_strict is unsupported on Windows", "[key_provider][strict]") {
+    yuzu::test::TempDir dir{"yuzu_test_strict_"};
+    FileKeyProvider provider(dir.path);
+    auto r = provider.load_key_strict("k");
+    REQUIRE_FALSE(r);
+    CHECK(r.error() == StrictKeyFault::Unsupported);
+}
+#else
+namespace {
+
+namespace fs = std::filesystem;
+
+/// A private folder to hold key files, mode 0700.
+struct StrictDir {
+    yuzu::test::TempDir root{"yuzu_test_strict_"};
+    fs::path folder;
+    StrictDir() : folder(root.path / "keys") {
+        fs::create_directories(folder);
+        fs::permissions(folder, fs::perms::owner_all, fs::perm_options::replace);
+    }
+    [[nodiscard]] fs::path file(std::string_view name) const {
+        return folder / (std::string(name) + ".key");
+    }
+    /// Writes `bytes` to the key file `name` and sets its mode (the umask does not matter).
+    fs::path put(std::string_view name, std::string_view bytes, mode_t mode = 0600) const {
+        const auto p = file(name);
+        {
+            std::ofstream out(p, std::ios::binary | std::ios::trunc);
+            out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        }
+        REQUIRE(::chmod(p.c_str(), mode) == 0);
+        return p;
+    }
+    void folder_mode(mode_t mode) const { REQUIRE(::chmod(folder.c_str(), mode) == 0); }
+};
+
+std::string text_of(const SecureBuffer& b) {
+    return std::string(reinterpret_cast<const char*>(b.data()), b.size());
+}
+
+std::optional<StrictKeyFault> strict_fault(const FileKeyProvider& p, std::string_view id) {
+    auto r = p.load_key_strict(id);
+    if (r)
+        return std::nullopt;
+    return r.error();
+}
+
+} // namespace
+
+TEST_CASE("FileKeyProvider: load_key_strict reads a private file into a wiping buffer",
+          "[key_provider][strict]") {
+    static_assert(std::is_same_v<decltype(std::declval<const FileKeyProvider&>().load_key_strict(
+                                     std::string_view{})),
+                                 std::expected<SecureBuffer, StrictKeyFault>>);
+    StrictDir d;
+    FileKeyProvider provider(d.folder);
+    d.put("k", kSampleKey);
+    auto r = provider.load_key_strict("k");
+    REQUIRE(r);
+    CHECK(text_of(*r) == kSampleKey);
+
+    SECTION("a mode with fewer bits is as good") {
+        d.put("ro", kSampleKey, 0400);
+        CHECK(provider.load_key_strict("ro"));
+        d.put("exec", kSampleKey, 0700);
+        CHECK(provider.load_key_strict("exec"));
+    }
+    SECTION("a key the provider stored itself") {
+        auto ref = provider.store_key("stored", kSampleKey);
+        REQUIRE(ref);
+        auto again = provider.load_key_strict("stored");
+        REQUIRE(again);
+        CHECK(text_of(*again) == kSampleKey);
+    }
+    SECTION("one byte and exactly 1 MiB") {
+        d.put("one", "x");
+        auto one = provider.load_key_strict("one");
+        REQUIRE(one);
+        CHECK(one->size() == 1);
+        d.put("max", std::string(1024 * 1024, 'm'));
+        auto max = provider.load_key_strict("max");
+        REQUIRE(max);
+        CHECK(max->size() == 1024u * 1024u);
+    }
+}
+
+TEST_CASE("FileKeyProvider: load_key_strict refuses a size outside 1 byte to 1 MiB",
+          "[key_provider][strict]") {
+    StrictDir d;
+    FileKeyProvider provider(d.folder);
+    d.put("empty", "");
+    CHECK(strict_fault(provider, "empty") == StrictKeyFault::ReadFailed);
+    d.put("big", std::string(1024 * 1024 + 1, 'b'));
+    CHECK(strict_fault(provider, "big") == StrictKeyFault::TooLarge);
+}
+
+TEST_CASE("FileKeyProvider: load_key_strict refuses a name that is not one file name",
+          "[key_provider][strict][security]") {
+    StrictDir d;
+    FileKeyProvider provider(d.folder);
+    // The file a traversal would reach exists, and so does the one with no name.
+    d.put("k", kSampleKey);
+    std::ofstream(d.root.path / "outside.key") << kSampleKey;
+    const std::vector<std::string> bad_ids{"",      ".",   "..",  "a/b", "../outside", "/etc/passwd",
+                                           "a b",   "a\\b", "a:b", std::string(129, 'a')};
+    for (const auto& id : bad_ids)
+        CHECK(strict_fault(provider, id) == StrictKeyFault::BadName);
+    CHECK(strict_fault(provider, std::string_view("k\0x", 3)) == StrictKeyFault::BadName);
+}
+
+TEST_CASE("FileKeyProvider: load_key_strict says missing for a folder or file that is not there",
+          "[key_provider][strict]") {
+    StrictDir d;
+    SECTION("no such file") {
+        FileKeyProvider provider(d.folder);
+        CHECK(strict_fault(provider, "absent") == StrictKeyFault::Missing);
+    }
+    SECTION("no such folder") {
+        FileKeyProvider provider(d.root.path / "not-there");
+        CHECK(strict_fault(provider, "k") == StrictKeyFault::Missing);
+    }
+    SECTION("the folder is a file") {
+        const auto plain = d.root.path / "plain";
+        std::ofstream(plain) << "x";
+        FileKeyProvider provider(plain);
+        CHECK(strict_fault(provider, "k") == StrictKeyFault::Missing);
+    }
+}
+
+TEST_CASE("FileKeyProvider: load_key_strict refuses a link, however it points",
+          "[key_provider][strict][security]") {
+    StrictDir d;
+    FileKeyProvider provider(d.folder);
+
+    SECTION("a symbolic link to a good file") {
+        const auto real = d.root.path / "real.key";
+        std::ofstream(real) << kSampleKey;
+        REQUIRE(::chmod(real.c_str(), 0600) == 0);
+        fs::create_symlink(real, d.file("k"));
+        CHECK(strict_fault(provider, "k") == StrictKeyFault::Unsafe);
+    }
+    SECTION("a dangling symbolic link") {
+        fs::create_symlink(d.root.path / "nothing", d.file("k"));
+        CHECK(strict_fault(provider, "k") == StrictKeyFault::Unsafe);
+    }
+    SECTION("a second hard link to the file") {
+        const auto first = d.put("first", kSampleKey);
+        REQUIRE(::link(first.c_str(), d.file("k").c_str()) == 0);
+        CHECK(strict_fault(provider, "k") == StrictKeyFault::Unsafe);
+        CHECK(strict_fault(provider, "first") == StrictKeyFault::Unsafe);
+        REQUIRE(::unlink(d.file("k").c_str()) == 0);
+        CHECK(provider.load_key_strict("first"));
+    }
+    SECTION("the folder is a link") {
+        const auto link = d.root.path / "link";
+        fs::create_directory_symlink(d.folder, link);
+        d.put("k", kSampleKey);
+        FileKeyProvider through(link);
+        CHECK(strict_fault(through, "k") == StrictKeyFault::Unsafe);
+    }
+}
+
+TEST_CASE("FileKeyProvider: load_key_strict refuses a file that others can reach",
+          "[key_provider][strict][security]") {
+    StrictDir d;
+    FileKeyProvider provider(d.folder);
+    for (const mode_t mode : {0640, 0604, 0660, 0606, 0644, 0666, 0620, 0602, 0610, 0601, 0670}) {
+        CAPTURE(mode);
+        d.put("k", kSampleKey, mode);
+        CHECK(strict_fault(provider, "k") == StrictKeyFault::Unsafe);
+    }
+    d.put("k", kSampleKey, 0600);
+    CHECK(provider.load_key_strict("k"));
+    // The old read has no such rule.
+    d.put("old", kSampleKey, 0644);
+    CHECK(provider.load_key(d.file("old").string()));
+    CHECK(strict_fault(provider, "old") == StrictKeyFault::Unsafe);
+}
+
+TEST_CASE("FileKeyProvider: load_key_strict refuses a folder that others can write to",
+          "[key_provider][strict][security]") {
+    StrictDir d;
+    FileKeyProvider provider(d.folder);
+    d.put("k", kSampleKey);
+    for (const mode_t mode : {0770, 0707, 0777, 0720, 0702}) {
+        CAPTURE(mode);
+        d.folder_mode(mode);
+        CHECK(strict_fault(provider, "k") == StrictKeyFault::Unsafe);
+    }
+    // Others may look, not change.
+    for (const mode_t mode : {0750, 0755, 0700, 0500}) {
+        CAPTURE(mode);
+        d.folder_mode(mode);
+        CHECK(provider.load_key_strict("k"));
+    }
+    d.folder_mode(0700);
+}
+
+TEST_CASE("FileKeyProvider: load_key_strict refuses what is not a regular file, and does not wait",
+          "[key_provider][strict][security]") {
+    StrictDir d;
+    FileKeyProvider provider(d.folder);
+
+    SECTION("a named pipe nobody writes to") {
+        REQUIRE(::mkfifo(d.file("k").c_str(), 0600) == 0);
+        // A read that blocked would never return: the alarm ends the process instead.
+        ::alarm(20);
+        const auto fault = strict_fault(provider, "k");
+        ::alarm(0);
+        CHECK(fault == StrictKeyFault::Unsafe);
+    }
+    SECTION("a directory") {
+        fs::create_directory(d.file("k"));
+        fs::permissions(d.file("k"), fs::perms::owner_all, fs::perm_options::replace);
+        CHECK(strict_fault(provider, "k") == StrictKeyFault::Unsafe);
+    }
+    SECTION("a device") {
+        // A device can be named in the folder only through a link.
+        fs::create_symlink("/dev/null", d.file("k"));
+        CHECK(strict_fault(provider, "k") == StrictKeyFault::Unsafe);
+    }
+}
+
+TEST_CASE("FileKeyProvider: load_key_strict asks about the owner of the folder and of the file",
+          "[key_provider][strict][security]") {
+    if (::geteuid() != 0) {
+        // A file or a folder of another user cannot be made without privilege. The owner rules
+        // are exercised only when the suite runs as root.
+        WARN("owner cases not run: they need root to change an owner");
+        return;
+    }
+    StrictDir d;
+    FileKeyProvider provider(d.folder);
+    d.put("k", kSampleKey);
+    REQUIRE(provider.load_key_strict("k"));
+
+    SECTION("a file of another user") {
+        REQUIRE(::chown(d.file("k").c_str(), 65534, static_cast<gid_t>(-1)) == 0);
+        CHECK(strict_fault(provider, "k") == StrictKeyFault::Unsafe);
+    }
+    SECTION("a folder of another user") {
+        REQUIRE(::chown(d.folder.c_str(), 65534, static_cast<gid_t>(-1)) == 0);
+        CHECK(strict_fault(provider, "k") == StrictKeyFault::Unsafe);
+    }
+}
+
+TEST_CASE("FileKeyProvider: load_key_strict keeps nothing between two reads",
+          "[key_provider][strict]") {
+    StrictDir d;
+    FileKeyProvider provider(d.folder);
+    d.put("k", "first-key-bytes");
+    auto one = provider.load_key_strict("k");
+    REQUIRE(one);
+    CHECK(text_of(*one) == "first-key-bytes");
+
+    // Replaced in place: the next read is of the new file.
+    fs::remove(d.file("k"));
+    d.put("k", "second-key-bytes-longer");
+    auto two = provider.load_key_strict("k");
+    REQUIRE(two);
+    CHECK(text_of(*two) == "second-key-bytes-longer");
+    CHECK(text_of(*one) == "first-key-bytes");
+
+    fs::remove(d.file("k"));
+    CHECK(strict_fault(provider, "k") == StrictKeyFault::Missing);
+}
+#endif

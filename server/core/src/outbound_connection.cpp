@@ -421,6 +421,8 @@ std::string oauth_fingerprint(const Connection& connection) {
         for (const auto& pin : spec.tls->spki_pins)
             append_field(out, pin);
         append_field(out, name(spec.tls->min_version));
+        append_field(out, spec.tls->client_cert_pem);
+        append_field(out, spec.tls->client_key);
     }
     return out;
 }

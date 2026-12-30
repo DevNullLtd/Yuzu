@@ -691,6 +691,49 @@ bool use_pem_pair(SSL_CTX* ctx, const std::string& cert_pem, const std::string& 
            SSL_CTX_use_PrivateKey(ctx, k.get()) == 1 && SSL_CTX_check_private_key(ctx) == 1;
 }
 
+/// Makes the listener ask for a client certificate and trust the certificates of
+/// `o.client_ca_pem`, and no others. No CA name list is sent, so a client offers its certificate
+/// whoever issued it. False and `err` set on failure.
+bool use_client_authority(SSL_CTX* ctx, const ListenerOptions& o, std::string& err) {
+    namespace gp = yuzu::test::gwpeer::detail;
+    X509_STORE* store = SSL_CTX_get_cert_store(ctx);
+    const gp::BioU bio{
+        BIO_new_mem_buf(o.client_ca_pem.data(), static_cast<int>(o.client_ca_pem.size()))};
+    while (store != nullptr && bio) {
+        const gp::X509U x{PEM_read_bio_X509(bio.get(), nullptr, nullptr, nullptr)};
+        if (!x)
+            break;
+        if (X509_STORE_add_cert(store, x.get()) != 1) {
+            err = last_ssl_error("loading the client authority failed");
+            return false;
+        }
+    }
+    ERR_clear_error(); // the end of the bundle is the read that finds no certificate
+    int mode = SSL_VERIFY_PEER;
+    if (o.client_auth == ClientAuth::Required)
+        mode |= SSL_VERIFY_FAIL_IF_NO_PEER_CERT;
+    SSL_CTX_set_verify(ctx, mode, nullptr);
+    SSL_CTX_set_verify_depth(ctx, 4);
+    static constexpr unsigned char kSidCtx[] = "yuzu_test_fake_vendor";
+    if (SSL_CTX_set_session_id_context(ctx, kSidCtx, sizeof(kSidCtx) - 1) != 1) {
+        err = last_ssl_error("session id context setup failed");
+        return false;
+    }
+    return true;
+}
+
+/// SHA-256 of the DER of `x`, lowercase hex; empty when it cannot be made.
+std::string cert_sha256_hex(const X509* x) {
+    unsigned char md[EVP_MAX_MD_SIZE];
+    unsigned int n = 0;
+    if (x == nullptr || X509_digest(x, EVP_sha256(), md, &n) != 1)
+        return {};
+    std::string out;
+    for (unsigned int i = 0; i < n; ++i)
+        out += std::format("{:02x}", md[i]);
+    return out;
+}
+
 /// The server SSL_CTX for a profile. Empty pointer and `err` set on failure.
 std::unique_ptr<SSL_CTX, detail::SslCtxDel> make_server_ctx(const ListenerOptions& o,
                                                             const TestPki& p, std::string& err) {
@@ -730,13 +773,16 @@ std::unique_ptr<SSL_CTX, detail::SslCtxDel> make_server_ctx(const ListenerOption
             return ctx;
         }
     } else {
-        if (SSL_CTX_set_min_proto_version(ctx.get(), TLS1_2_VERSION) != 1 ||
+        const int min_version = o.tls_min_version != 0 ? o.tls_min_version : TLS1_2_VERSION;
+        if (SSL_CTX_set_min_proto_version(ctx.get(), min_version) != 1 ||
             SSL_CTX_set_max_proto_version(ctx.get(), o.tls_max_version) != 1) {
             err = last_ssl_error("TLS version setup failed");
             ctx.reset();
             return ctx;
         }
     }
+    if (o.client_auth != ClientAuth::None && !use_client_authority(ctx.get(), o, err))
+        ctx.reset();
     return ctx;
 }
 
@@ -1103,6 +1149,22 @@ private:
     }
 
     // ── phases ──
+    /// What the client showed: its own certificate, then the others of its chain (a server's
+    /// chain view leaves the client's own out, so a repeat is skipped either way).
+    void note_client_chain() {
+        const X509* leaf = SSL_get0_peer_certificate(ssl_.get());
+        if (leaf == nullptr)
+            return;
+        auto& out = rec_.client_chain_sha256;
+        out.push_back(cert_sha256_hex(leaf));
+        const STACK_OF(X509)* rest = SSL_get_peer_cert_chain(ssl_.get());
+        for (int i = 0; rest != nullptr && i < sk_X509_num(rest); ++i) {
+            auto d = cert_sha256_hex(sk_X509_value(rest, i));
+            if (d != out.front())
+                out.push_back(std::move(d));
+        }
+    }
+
     bool tls_accept() {
         ssl_.reset(SSL_new(core_->ctx.get()));
         if (!ssl_) {
@@ -1146,6 +1208,7 @@ private:
         rec_.tls_version = SSL_get_version(ssl_.get());
         const SSL_CIPHER* c = SSL_get_current_cipher(ssl_.get());
         rec_.tls_cipher = c != nullptr ? SSL_CIPHER_get_name(c) : "";
+        note_client_chain();
         publish();
         return true;
     }

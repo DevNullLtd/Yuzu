@@ -39,8 +39,8 @@ constexpr std::size_t kAuditSlugBytes = 64;
     return std::unexpected(BodyFault{message});
 }
 
-/// Zeroes every string of the parsed credential object, and the parsed `tls.ca_pem` text, when the
-/// read ends, whatever it answered.
+/// Zeroes every string of the parsed credential object, and the parsed `tls.ca_pem`,
+/// `tls.client_cert_pem` and `tls.client_key` text, when the read ends, whatever it answered.
 struct WipeCredential {
     json& doc;
     explicit WipeCredential(json& d) : doc(d) {}
@@ -51,9 +51,11 @@ struct WipeCredential {
         if (!doc.is_object())
             return;
         if (const auto tls = doc.find("tls"); tls != doc.end() && tls->is_object()) {
-            if (const auto pem = tls->find("ca_pem"); pem != tls->end()) {
-                if (auto* text = pem->get_ptr<std::string*>())
-                    ::yuzu::secure_zero(*text);
+            for (const char* member : {"ca_pem", "client_cert_pem", "client_key"}) {
+                if (const auto it = tls->find(member); it != tls->end()) {
+                    if (auto* text = it->get_ptr<std::string*>())
+                        ::yuzu::secure_zero(*text);
+                }
             }
         }
         const auto it = doc.find("credential");
@@ -257,6 +259,23 @@ static_assert(kMaxCaBundleBytes == 24u * 1024 && kMaxCaCertificates == 12 && kMa
                   kSpkiPinChars == 44,
               "the tls refusal texts state these limits");
 
+static_assert(kMaxClientChainBytes == 12u * 1024 && kMaxClientChainCertificates == 4 &&
+                  kMaxClientKeyNameChars == 64,
+              "the client certificate refusal texts state these limits");
+
+// The largest legal body, written compactly: the newline escapes of a PEM text add at most one byte
+// per 27 (the shortest line), a definition entry is 159 bytes (two 64-character names), the
+// credential and the OAuth values are counted at two bytes a character, and 2 KiB is left for keys
+// and punctuation. It must stay under the cap the pre-routing check applies.
+constexpr std::size_t kLargestLegalBodyBytes =
+    kMaxCaBundleBytes + kMaxCaBundleBytes / 27 + kMaxClientChainBytes + kMaxClientChainBytes / 27 +
+    kMaxSpkiPins * (kSpkiPinChars + 3) + kMaxClientKeyNameChars + 4 +
+    kMaxAllowedDefinitions * 159 + 2 * (kMaxCredentialUserBytes + kMaxCredentialSecretBytes) +
+    2 * kMaxHostBytes + kMaxPathPrefixBytes + kMaxTokenPathBytes + kMaxOAuthScopeBytes +
+    kMaxOAuthExtraFields * (kMaxOAuthFieldNameBytes + 2 * kMaxOAuthFieldValueBytes) + 384 + 2048;
+static_assert(kLargestLegalBodyBytes <= kConnectionBodyMaxBytes,
+              "the largest legal connection body must fit the body cap");
+
 /// The fixed text of a CA bundle that canonical_ca_bundle refused. It names the field and the rule,
 /// never the value.
 [[nodiscard]] std::string_view ca_fault_text(TlsFault fault) noexcept {
@@ -271,6 +290,13 @@ static_assert(kMaxCaBundleBytes == 24u * 1024 && kMaxCaCertificates == 12 && kMa
     case TlsFault::PinMalformed:
     case TlsFault::PinDuplicate:
     case TlsFault::PinsTooMany:
+    case TlsFault::ClientChainTooLarge:
+    case TlsFault::ClientChainNotCertificates:
+    case TlsFault::ClientChainTooMany:
+    case TlsFault::ClientCertificateUnusable:
+    case TlsFault::ClientChainOrder:
+    case TlsFault::ClientKeyName:
+    case TlsFault::ClientPairIncomplete:
     case TlsFault::NotCanonical:
     case TlsFault::Empty:
     case TlsFault::kCount:
@@ -291,6 +317,13 @@ static_assert(kMaxCaBundleBytes == 24u * 1024 && kMaxCaCertificates == 12 && kMa
     case TlsFault::CaTooMany:
     case TlsFault::CaNotAuthority:
     case TlsFault::PinMalformed:
+    case TlsFault::ClientChainTooLarge:
+    case TlsFault::ClientChainNotCertificates:
+    case TlsFault::ClientChainTooMany:
+    case TlsFault::ClientCertificateUnusable:
+    case TlsFault::ClientChainOrder:
+    case TlsFault::ClientKeyName:
+    case TlsFault::ClientPairIncomplete:
     case TlsFault::NotCanonical:
     case TlsFault::Empty:
     case TlsFault::kCount:
@@ -299,15 +332,43 @@ static_assert(kMaxCaBundleBytes == 24u * 1024 && kMaxCaCertificates == 12 && kMa
     return "tls.spki_pins entries must each be the Base64 text of a SHA-256 value (44 characters)";
 }
 
+/// The fixed text of a client certificate or key name that the text checks refused. It names the
+/// field and the limit, never the value.
+[[nodiscard]] std::string_view client_fault_text(TlsFault fault) noexcept {
+    switch (fault) {
+    case TlsFault::ClientChainTooLarge:
+        return "tls.client_cert_pem is limited to 12288 bytes";
+    case TlsFault::ClientChainTooMany:
+        return "tls.client_cert_pem is limited to 4 certificates";
+    case TlsFault::ClientCertificateUnusable:
+        return "tls.client_cert_pem: the first certificate must be allowed for client use and hold "
+               "an RSA key of 2048 bits or more, an EC key on P-256, P-384 or P-521, or an Ed25519 "
+               "key";
+    case TlsFault::ClientChainOrder:
+        return "tls.client_cert_pem must hold the certificate first, then each certificate "
+               "authority that issued the one before it";
+    case TlsFault::ClientKeyName:
+        return "tls.client_key must be a name of 1 to 64 characters from a-z, 0-9, - and _, "
+               "starting with a letter or a digit";
+    case TlsFault::ClientPairIncomplete:
+        return "tls.client_cert_pem and tls.client_key must be sent together";
+    default:
+        break;
+    }
+    return "tls.client_cert_pem must hold only PEM certificates";
+}
+
 /// The `tls` member of a body: nullopt for null (no settings), else the settings with the bundle
 /// and the pins in their canonical form. Whether at least one member differs from its default is
 /// validate_tls's to say. A refusal never repeats a value.
 [[nodiscard]] std::expected<std::optional<TlsSettings>, BodyFault> read_tls(const json& value) {
     if (value.is_null())
         return std::optional<TlsSettings>{};
-    if (!value.is_object() || !only_keys(value, {"ca_pem", "spki_pins", "min_version"}))
-        return std::unexpected(BodyFault{
-            "tls must be null or an object with optional ca_pem, spki_pins and min_version"});
+    if (!value.is_object() ||
+        !only_keys(value, {"ca_pem", "spki_pins", "min_version", "client_cert_pem", "client_key"}))
+        return std::unexpected(
+            BodyFault{"tls must be null or an object with optional ca_pem, spki_pins, min_version, "
+                      "client_cert_pem and client_key"});
     TlsSettings settings;
 
     if (value.contains("ca_pem")) {
@@ -350,7 +411,37 @@ static_assert(kMaxCaBundleBytes == 24u * 1024 && kMaxCaCertificates == 12 && kMa
             return std::unexpected(BodyFault{"tls.min_version must be 1.2 or 1.3"});
         settings.min_version = *floor;
     }
+
+    if (value.contains("client_cert_pem")) {
+        const auto* pem = string_at(value, "client_cert_pem");
+        if (pem == nullptr)
+            return std::unexpected(BodyFault{"tls.client_cert_pem must be a string"});
+        if (!pem->empty()) {
+            auto canonical = canonical_client_chain(*pem);
+            if (!canonical)
+                return std::unexpected(BodyFault{client_fault_text(canonical.error())});
+            settings.client_cert_pem = std::move(*canonical);
+        }
+    }
+    if (value.contains("client_key")) {
+        const auto* key = string_at(value, "client_key");
+        if (key == nullptr)
+            return std::unexpected(BodyFault{"tls.client_key must be a string"});
+        if (!key->empty() && !is_client_key_name(*key))
+            return std::unexpected(BodyFault{client_fault_text(TlsFault::ClientKeyName)});
+        settings.client_key = *key;
+    }
+    // Both or neither: a certificate with no key, or a key with no certificate, is no identity.
+    if (settings.client_cert_pem.empty() != settings.client_key.empty())
+        return std::unexpected(BodyFault{client_fault_text(TlsFault::ClientPairIncomplete)});
     return std::optional<TlsSettings>{std::move(settings)};
+}
+
+/// The client certificate of `tls`, or nullopt when it has none or it cannot be read.
+[[nodiscard]] std::optional<ClientCertificateInfo> client_info(const TlsSettings& tls) {
+    if (tls.client_cert_pem.empty())
+        return std::nullopt;
+    return describe_client_certificate(tls.client_cert_pem);
 }
 
 /// What a REST read shows of the settings: null for none, else the bundle (public data), one entry
@@ -361,33 +452,54 @@ static_assert(kMaxCaBundleBytes == 24u * 1024 && kMaxCaCertificates == 12 && kMa
     json certificates = json::array();
     for (const auto& info : describe_ca_bundle(tls->ca_pem))
         certificates.push_back(json{{"sha256", info.sha256}, {"not_after", info.not_after}});
+    const auto client = client_info(*tls);
     return json{{"ca_pem", tls->ca_pem},
                 {"ca_certificates", std::move(certificates)},
                 {"spki_pins", tls->spki_pins},
-                {"min_version", std::string{name(tls->min_version)}}};
+                {"min_version", std::string{name(tls->min_version)}},
+                {"client_cert_pem", tls->client_cert_pem},
+                {"client_certificate",
+                 client ? json{{"sha256", client->sha256},
+                               {"not_before", client->not_before},
+                               {"not_after", client->not_after}}
+                        : json(nullptr)},
+                {"client_key", tls->client_key}};
 }
 
-/// What the MCP projection shows: whether a custom bundle is set, how many pins, the floor. No
-/// certificate text and no pin.
+/// What the MCP projection shows: whether a custom bundle is set, how many pins, the floor, whether
+/// a client certificate is set and when it ends. No certificate text, key name and no pin.
 [[nodiscard]] json tls_projection(const std::optional<TlsSettings>& tls) {
     if (!tls)
         return json(nullptr);
+    const auto client = client_info(*tls);
     return json{{"custom_ca", !tls->ca_pem.empty()},
                 {"spki_pins", tls->spki_pins.size()},
-                {"min_version", std::string{name(tls->min_version)}}};
+                {"min_version", std::string{name(tls->min_version)}},
+                {"client_certificate", tls->has_client_certificate()},
+                {"client_certificate_not_after", client ? json(client->not_after) : json(nullptr)}};
 }
 
 /// `none`, or `ca:<n>,pins:<n>,min:<v>,trust:<16 hex>`: the certificate count, the pin count, the
 /// floor and the start of the trust digest, which moves with every change of the bundle or the
-/// pins. No certificate text and no pin. `unknown` stands for a digest that cannot be computed.
+/// pins. With a client certificate it ends `,client_cert:<16 hex>,client_key:<name>,
+/// client_cert_not_after:<epoch>`: the start of the certificate's SHA-256, the key's name and the
+/// expiry. No certificate text and no pin. `unknown` stands for a value that cannot be computed.
 [[nodiscard]] std::string tls_audit_words(const std::optional<TlsSettings>& tls) {
     if (!tls)
         return "none";
     const auto certificates = describe_ca_bundle(tls->ca_pem).size();
     const auto digest = tls_trust_digest(*tls);
-    return "ca:" + std::to_string(certificates) + ",pins:" + std::to_string(tls->spki_pins.size()) +
-           ",min:" + std::string{name(tls->min_version)} +
-           ",trust:" + (digest ? digest->substr(0, 16) : std::string{"unknown"});
+    std::string out = "ca:" + std::to_string(certificates) +
+                      ",pins:" + std::to_string(tls->spki_pins.size()) +
+                      ",min:" + std::string{name(tls->min_version)} +
+                      ",trust:" + (digest ? digest->substr(0, 16) : std::string{"unknown"});
+    if (tls->has_client_certificate()) {
+        const auto client = client_info(*tls);
+        out += ",client_cert:" + (client ? client->sha256.substr(0, 16) : std::string{"unknown"}) +
+               ",client_key:" + audit_token(tls->client_key) + ",client_cert_not_after:" +
+               (client ? std::to_string(client->not_after) : std::string{"unknown"});
+    }
+    return out;
 }
 
 [[nodiscard]] json definitions_json(const std::vector<DefinitionRef>& refs) {
@@ -600,6 +712,13 @@ std::expected<CredentialRequest, BodyFault> parse_credential_body(std::string_vi
     return out;
 }
 
+std::string_view client_identity_fault_text(ClientIdentityFault fault) noexcept {
+    return fault == ClientIdentityFault::CertificateExpired
+               ? "the client certificate is out of date: it has expired or is not yet valid"
+               : "the client key cannot be used: it is missing, unsafe, protected by a "
+                 "passphrase, not a supported key or not the key of the certificate";
+}
+
 Refusal refusal_of(ConnectionError error) noexcept {
     using E = ConnectionError;
     const auto caller = [](int status, std::string_view message,
@@ -646,6 +765,18 @@ Refusal refusal_of(ConnectionError error) noexcept {
     case E::TlsRequired:
         return caller(409, "the connection has TLS settings and the body does not state them",
                       "send tls with the settings to keep, or null to remove them");
+    case E::BadClientKey:
+        return caller(400, "the client certificate or key cannot be used on this server");
+    case E::ClientKeyUnavailable:
+        return {409,
+                "the client key of this connection cannot be used",
+                "put the key file the connection names on this server, readable by the server's "
+                "account only and matching the certificate, then test again",
+                false, false};
+    case E::ClientCertificateExpired:
+        return {409,
+                "the client certificate of this connection has expired or is not yet valid",
+                "replace the connection with a current certificate, then test again", false, false};
     case E::SlugImmutable:
         return caller(400, "slug cannot be changed");
     case E::SlugTaken:

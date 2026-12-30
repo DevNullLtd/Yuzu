@@ -14878,8 +14878,10 @@ prefix or vendor text is returned. How the figures are built:
 One connection. **Permission:** `OutboundConnection:Read`. Not audited. An
 `oauth2_client_credentials` connection also returns its `oauth` object; no view returns the client
 id, the client secret or an access token. `tls` is `null`, or `{ca_pem, ca_certificates, spki_pins,
-min_version}` (the settings are public, and `ca_certificates` lists each certificate's `sha256` and
-`not_after`). `ca_certificates` is read-only: leave it out of the `tls` of a replace.
+min_version, client_cert_pem, client_certificate, client_key}` (the settings are public, `ca_certificates`
+lists each certificate's `sha256` and `not_after`, and `client_certificate` is `null` or `{sha256, not_before,
+not_after}` for our own certificate; `client_key` is the key's name, never the key). `ca_certificates` and
+`client_certificate` are read-only: leave both out of the `tls` of a replace.
 
 #### `POST /api/v1/outbound/connections`
 
@@ -14905,8 +14907,15 @@ and `min_version` (`"1.2"` or `"1.3"`). Each key is optional and at least one mu
 (`400` `bad_tls` otherwise); a fault in a key is `400` `bad_body` with fixed text that never repeats the
 value. `null`, or leaving `tls` out, means no settings. For an `oauth2_client_credentials` connection the
 bundle and the pins apply to a token endpoint at the connection's own host and port only; a token endpoint at
-another host or port gets the version floor alone. Fields and rules:
-[TLS trust settings](outbound-connections.md#tls-trust-settings).
+another host or port gets the version floor alone. `client_cert_pem` (our certificate, then its
+intermediates: at most 4 certificates and 12 KiB) and `client_key` (the name of a key file in the server's
+`outbound-client-keys` folder, never a path or the key) are set together or not at all; a pair that names a
+client certificate is loaded once on the server that takes the call, before anything is stored, and a
+certificate that is out of date or a key that cannot be used on this server is `400` `bad_client_key`; a server
+with no key source answers `503`. The token endpoint gets the client certificate only when it is at the
+connection's own host and port. Fields and rules:
+[TLS trust settings](outbound-connections.md#tls-trust-settings) and [the client certificate and key
+file](outbound-connections.md#client-certificate-and-key-file).
 
 #### `PUT /api/v1/outbound/connections/{id}`
 
@@ -14914,9 +14923,9 @@ Replace everything but the slug and the pause flag; the body states the `revisio
 **Permission:** `OutboundConnection:Write`, MFA step-up. A replace that omits `credential` keeps the
 stored one, unless the host, port, path prefix, scheme or key header changed, the token host, port
 or path of an `oauth2_client_credentials` connection changed, or its client authentication moved
-to `basic`, or its CA bundle or pins changed: `400`, send the credential again. A replace must state `tls`
+to `basic`, or its CA bundle or pins changed: `400`, send the credential again (a change of the client certificate or its key name does not need it). A replace must state `tls`
 for a connection that has TLS settings: the object, or `null` to remove them; leaving it out is `409`
-`tls_required`. Leave `ca_certificates` out of it (it is only in the read; sending it is `400` `bad_body`). A replace that keeps the stored credential keeps a staged
+`tls_required`. Leave `ca_certificates` and `client_certificate` out of it (they are only in the read; sending either is `400` `bad_body`). A replace that keeps the stored credential keeps a staged
 one; a replace that carries a credential, or moves the connection to `none`, drops the staged credential and moves
 `next_revision` (the success audit row says `staged_credential=dropped`).
 
@@ -15009,7 +15018,9 @@ lifetime, scope, client id or secret, exact status, text from the endpoint or ad
 the resource accepts the token, that the new client has the same permissions, or that the connection's other
 settings let a send go out. Errors: `400`, `404`, `409`
 (`changed`; `next_missing`; `next_unusable`, one answer for every cause, with no call made; `test_not_supported`,
-the scheme is not `oauth2_client_credentials`), `429` (`test_too_soon`: this connection was tested in the last 60
+the scheme is not `oauth2_client_credentials`; `client_key_unavailable` or `client_certificate_expired`, for a
+connection that names a client certificate whose token endpoint is at its own host and port: the key cannot be
+used, or the certificate is out of date, and nobody is contacted), `429` (`test_too_soon`: this connection was tested in the last 60
 seconds or is being tested), `503` (`test_busy`: two tests are running; or the store or the audit log is unavailable,
 or the server is stopping; `test_failed` for an unexpected error, with no detail). The `429`, the `503` for
 `test_busy` and the `503` for `test_failed` carry `Retry-After` and `error.retry_after_ms`: for `test_too_soon` the

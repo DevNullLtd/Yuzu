@@ -411,6 +411,10 @@ TEST_CASE("connection store[pg]: a migrated database that lost a table or column
         run_sql(db.dsn(), "ALTER TABLE outbound_connection_store.connection_tls DROP COLUMN "
                           "min_version");
     }
+    SECTION("a client column of the TLS settings table") {
+        run_sql(db.dsn(), "ALTER TABLE outbound_connection_store.connection_tls DROP COLUMN "
+                          "client_key");
+    }
     SECTION("a column of the token endpoint table") {
         run_sql(db.dsn(), "ALTER TABLE outbound_connection_store.connection_oauth DROP COLUMN "
                           "client_auth");
@@ -4240,6 +4244,20 @@ ZhtPREiJaFeJWN0f8jZyC1gKz0E3bsT08P2e3AIhALU8c1qr5cH6p57O6LRuvC/1
 baC+7wbqc0volgEPcmoC
 -----END CERTIFICATE-----
 )pem";
+// A second leaf, with the client-authentication extended key usage. The key was thrown away.
+constexpr const char* kPemClient = R"pem(-----BEGIN CERTIFICATE-----
+MIIBtDCCAVmgAwIBAgIUKTaFjR0NtaGtTPgR9zlNFr430ZUwCgYIKoZIzj0EAwIw
+HTEbMBkGA1UEAwwSY2xpZW50LmV4YW1wbGUuY29tMCAXDTI2MTIzMDIwNDYwM1oY
+DzIxMjYxMjA2MjA0NjAzWjAdMRswGQYDVQQDDBJjbGllbnQuZXhhbXBsZS5jb20w
+WTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAASUvPQr2JUwYKpJGvZX/8nRhUFXw76t
+E/ihUIwD4Y0M3Onm56ZMJe0s4HEnqrkPEUNIqlZ4MUoYlGJEtfu1MtxVo3UwczAd
+BgNVHQ4EFgQUDlyVRQOiGo+Fl0J5T5YbyLyKnTUwHwYDVR0jBBgwFoAUDlyVRQOi
+Go+Fl0J5T5YbyLyKnTUwDAYDVR0TAQH/BAIwADAOBgNVHQ8BAf8EBAMCB4AwEwYD
+VR0lBAwwCgYIKwYBBQUHAwIwCgYIKoZIzj0EAwIDSQAwRgIhANZO4cQcPwWrbC0O
+VTIDlHsOz2ptmgl1M2R1D4dj+U3SAiEA6jCvF1qomEDgrdCztqs0yPwgbRtiG2ii
+yIvj7S/OBKs=
+-----END CERTIFICATE-----
+)pem";
 // SHA-256 of the key of each certificate above, in the order of the bytes of the text.
 constexpr const char* kPinA = "CT2N01CwGjf3/t9+b4mzsGHG11/LUiw2gnzalH/mJn8=";
 constexpr const char* kPinB = "IeLxxFsU5e8CeDtKR+W34Q4Zw3FkCyGTmECW7gCaS5A=";
@@ -4271,6 +4289,28 @@ TlsSettings tls_floor_only() {
     return tls_of("", {}, TlsFloor::Tls13);
 }
 
+/// The canonical client chain of `pem`: the text the store holds.
+std::string canonical_client(std::string_view pem) {
+    const auto chain = canonical_client_chain(pem);
+    REQUIRE(chain.has_value());
+    return *chain;
+}
+
+/// A client certificate and the name of its key, with the version floor and nothing else.
+TlsSettings tls_client(std::string_view pem = kPemLeaf, std::string key = "vendor-key") {
+    TlsSettings tls;
+    tls.client_cert_pem = canonical_client(pem);
+    tls.client_key = std::move(key);
+    return tls;
+}
+/// tls_full() with a client certificate.
+TlsSettings tls_full_client(std::string_view pem = kPemLeaf, std::string key = "vendor-key") {
+    auto tls = tls_full();
+    tls.client_cert_pem = canonical_client(pem);
+    tls.client_key = std::move(key);
+    return tls;
+}
+
 ConnectionSpec spec_with(ConnectionSpec spec, std::optional<TlsSettings> tls) {
     spec.tls = std::move(tls);
     return spec;
@@ -4295,16 +4335,19 @@ std::string pins_text(const std::vector<std::string>& pins) {
 /// Write the row of `tls` for connection `id` with a statement of its own.
 void put_tls(const Fixture& f, std::int64_t id, const TlsSettings& tls) {
     f.sql("INSERT INTO " + std::string{kTlsTable} +
-          " (connection_id, ca_pem, spki_pins, min_version) VALUES (" + std::to_string(id) + ", " +
-          lit(tls.ca_pem) + ", " + lit(pins_text(tls.spki_pins)) + ", " +
-          lit(name(tls.min_version)) + ")");
+          " (connection_id, ca_pem, spki_pins, min_version, client_cert_pem, client_key) VALUES (" +
+          std::to_string(id) + ", " + lit(tls.ca_pem) + ", " + lit(pins_text(tls.spki_pins)) +
+          ", " + lit(name(tls.min_version)) + ", " + lit(tls.client_cert_pem) + ", " +
+          lit(tls.client_key) + ")");
 }
 
 /// Make the row of `id` read as `tls`.
 void set_tls(const Fixture& f, std::int64_t id, const TlsSettings& tls) {
     f.sql("UPDATE " + std::string{kTlsTable} + " SET ca_pem = " + lit(tls.ca_pem) +
           ", spki_pins = " + lit(pins_text(tls.spki_pins)) +
-          ", min_version = " + lit(name(tls.min_version)) + tls_where(id));
+          ", min_version = " + lit(name(tls.min_version)) +
+          ", client_cert_pem = " + lit(tls.client_cert_pem) + ", client_key = " +
+          lit(tls.client_key) + tls_where(id));
 }
 
 std::string digest_of(const TlsSettings& tls) {
@@ -4352,7 +4395,8 @@ TEST_CASE("connection store[pg]: the TLS settings table has its columns, its CHE
     CHECK(f.value("SELECT column_name || ':' || data_type || ':' || is_nullable FROM "
                   "information_schema.columns WHERE table_schema = 'outbound_connection_store' "
                   "AND table_name = 'connection_tls' ORDER BY ordinal_position") ==
-          "connection_id:bigint:NO\nca_pem:text:NO\nspki_pins:text:NO\nmin_version:text:NO");
+          "connection_id:bigint:NO\nca_pem:text:NO\nspki_pins:text:NO\nmin_version:text:NO\n"
+          "client_cert_pem:text:NO\nclient_key:text:NO");
     const auto id = f.create(spec_for(AuthScheme::None, "tls_checks"));
     const auto other = f.create(spec_for(AuthScheme::None, "tls_other"));
     const std::string insert = "INSERT INTO " + std::string{kTlsTable} + " (connection_id" +
@@ -4376,10 +4420,23 @@ TEST_CASE("connection store[pg]: the TLS settings table has its columns, its CHE
     CHECK(sql_refused(f.dsn(), with(", ca_pem, min_version", ", NULL, '1.3'")));
     CHECK(sql_refused(f.dsn(), with(", spki_pins, min_version", ", NULL, '1.3'")));
     CHECK(f.value("SELECT count(*) FROM " + std::string{kTlsTable}) == "0");
+    // A client certificate and its key name come together or not at all.
+    CHECK(sql_refused(f.dsn(), with(", client_cert_pem, min_version", ", 'x', '1.3'")));
+    CHECK(sql_refused(f.dsn(), with(", client_key, min_version", ", 'k', '1.3'")));
+    CHECK(sql_refused(f.dsn(), with(", client_cert_pem, client_key", ", 'x', ''")));
+    CHECK(sql_refused(f.dsn(), with(", client_cert_pem, client_key", ", '', 'k'")));
+    CHECK(sql_refused(f.dsn(), with(", client_cert_pem, client_key", ", NULL, NULL")));
+    CHECK(sql_refused(f.dsn(), with(", client_cert_pem, client_key, min_version",
+                                    ", 'x', '', '1.3'")));
+    CHECK(f.value("SELECT count(*) FROM " + std::string{kTlsTable}) == "0");
+    // The pair alone is settings, at the default floor.
+    CHECK_FALSE(sql_refused(f.dsn(), with(", client_cert_pem, client_key", ", 'x', 'k'")));
+    f.sql("DELETE FROM " + std::string{kTlsTable});
     // Each member alone is enough, and the text members default to empty.
     CHECK_FALSE(sql_refused(f.dsn(), with(", min_version", ", '1.3'")));
-    CHECK(f.value("SELECT ca_pem || '|' || spki_pins || '|' || min_version FROM " +
-                  std::string{kTlsTable}) == "||1.3");
+    CHECK(f.value("SELECT ca_pem || '|' || spki_pins || '|' || min_version || '|' || "
+                  "client_cert_pem || '|' || client_key FROM " +
+                  std::string{kTlsTable}) == "||1.3||");
     // One row for a connection, and it must be a connection.
     CHECK(sql_refused(f.dsn(), with(", min_version", ", '1.3'")));
     CHECK(sql_refused(f.dsn(), "INSERT INTO " + std::string{kTlsTable} +
@@ -4410,6 +4467,8 @@ TEST_CASE("connection store[pg]: TLS settings round trip with each scheme, and a
         {"a CA bundle only", tls_ca_only()},
         {"pins only", tls_pins_only()},
         {"all three", tls_full()},
+        {"a client certificate only", tls_client()},
+        {"every member", tls_full_client()},
     };
     int n = 0;
     for (const auto& [what, tls] : cases) {
@@ -4427,6 +4486,10 @@ TEST_CASE("connection store[pg]: TLS settings round trip with each scheme, and a
                   pins_text(tls->spki_pins));
             CHECK(f.value("SELECT min_version FROM " + std::string{kTlsTable} + tls_where(id)) ==
                   name(tls->min_version));
+            CHECK(f.value("SELECT client_cert_pem FROM " + std::string{kTlsTable} +
+                          tls_where(id)) == tls->client_cert_pem);
+            CHECK(f.value("SELECT client_key FROM " + std::string{kTlsTable} + tls_where(id)) ==
+                  tls->client_key);
         }
         CHECK(f.store->open_credential(f.get(id)).has_value() == (auth != AuthScheme::None));
     }
@@ -4446,7 +4509,8 @@ TEST_CASE("connection store[pg]: a replace sets, changes and removes the TLS set
     const auto spec = spec_for(AuthScheme::None, "tls_replace");
     const auto id = f.create(spec);
     CHECK_FALSE(f.get(id).spec.tls.has_value());
-    for (const auto& tls : {tls_full(), tls_floor_only(), tls_ca_only(), tls_pins_only()}) {
+    for (const auto& tls : {tls_full(), tls_floor_only(), tls_ca_only(), tls_pins_only(),
+                            tls_client(), tls_full_client()}) {
         REQUIRE(f.update(id, spec_with(spec, tls), std::nullopt).has_value());
         CHECK(f.get(id).spec.tls == tls);
         CHECK(f.value("SELECT count(*) FROM " + std::string{kTlsTable}) == "1");
@@ -4470,9 +4534,9 @@ TEST_CASE("connection store[pg]: a read returns the settings of every connection
     Fixture f;
     // The join repeats a connection once for each allowed definition; the texts of the settings
     // come back on the first row only, so every shape of list must still read back whole.
-    auto big = spec_with(spec_for(AuthScheme::BearerStatic, "tls_big"), tls_full());
+    auto big = spec_with(spec_for(AuthScheme::BearerStatic, "tls_big"), tls_full_client());
     big.allowed = yuzu::test::bulk_refs(256);
-    auto few = spec_with(spec_for(AuthScheme::BearerStatic, "tls_few"), tls_pins_only());
+    auto few = spec_with(spec_for(AuthScheme::BearerStatic, "tls_few"), tls_client(kPemClient));
     auto none_allowed = spec_with(spec_for(AuthScheme::None, "tls_empty_list"), tls_ca_only());
     none_allowed.allowed.clear();
     auto plain = spec_for(AuthScheme::BearerStatic, "tls_plain");
@@ -4485,7 +4549,7 @@ TEST_CASE("connection store[pg]: a read returns the settings of every connection
     const auto one_id = f.create(one);
     std::sort(big.allowed.begin(), big.allowed.end());
     CHECK(f.get(big_id).spec == big);
-    CHECK(f.get(few_id).spec.tls == tls_pins_only());
+    CHECK(f.get(few_id).spec.tls == tls_client(kPemClient));
     CHECK(f.get(empty_id).spec.tls == tls_ca_only());
     CHECK(f.get(empty_id).spec.allowed.empty());
     CHECK(f.get(plain_id).spec.tls == std::nullopt);
@@ -4493,9 +4557,9 @@ TEST_CASE("connection store[pg]: a read returns the settings of every connection
     const auto listed = f.store->list();
     REQUIRE(listed.has_value());
     REQUIRE(listed->size() == 5);
-    CHECK((*listed)[0].spec.tls == tls_full());
+    CHECK((*listed)[0].spec.tls == tls_full_client());
     CHECK((*listed)[0].spec.allowed.size() == 256);
-    CHECK((*listed)[1].spec.tls == tls_pins_only());
+    CHECK((*listed)[1].spec.tls == tls_client(kPemClient));
     CHECK((*listed)[2].spec.tls == tls_ca_only());
     CHECK((*listed)[3].spec.tls == std::nullopt);
     CHECK((*listed)[4].spec.tls == tls_floor_only());
@@ -4610,6 +4674,34 @@ TEST_CASE("connection store[pg]: a TLS row the store did not write is a database
             nine += std::string{nine.empty() ? "" : ","} + std::string(1, c) +
                     std::string(42, 'A') + "=";
         f.sql(update + "spki_pins = " + lit(nine) + where);
+    }
+    SECTION("a client certificate that is no certificate") {
+        f.sql(update + "client_cert_pem = 'not a certificate', client_key = 'vendor-key'" + where);
+    }
+    SECTION("a client chain with text after it") {
+        f.sql(update + "client_cert_pem = " + lit(canonical_client(kPemLeaf) + "x") +
+              ", client_key = 'vendor-key'" + where);
+    }
+    SECTION("a client chain with Windows line ends") {
+        f.sql(update + "client_cert_pem = " + lit(canonical_client(kPemLeaf)) +
+              ", client_key = 'vendor-key'" + where);
+        f.sql(update + "client_cert_pem = replace(client_cert_pem, E'\\n', E'\\r\\n')" + where);
+    }
+    SECTION("a key name that is a path") {
+        f.sql(update + "client_cert_pem = " + lit(canonical_client(kPemLeaf)) +
+              ", client_key = '../vendor-key'" + where);
+    }
+    SECTION("a key name in capitals") {
+        f.sql(update + "client_cert_pem = " + lit(canonical_client(kPemLeaf)) +
+              ", client_key = 'Vendor-Key'" + where);
+    }
+    SECTION("half a pair, with the CHECKs gone") {
+        drop_checks();
+        f.sql(update + "client_cert_pem = " + lit(canonical_client(kPemLeaf)) + where);
+    }
+    SECTION("a key name and no certificate, with the CHECKs gone") {
+        drop_checks();
+        f.sql(update + "client_key = 'vendor-key'" + where);
     }
     SECTION("settings at their defaults, with the CHECKs gone") {
         drop_checks();
@@ -5091,6 +5183,109 @@ TEST_CASE("connection store[pg]: a change of the floor keeps the credential and 
     CHECK(f.store->open_credential(f.get(id)).has_value());
 }
 
+TEST_CASE("connection store[pg]: a change of the client certificate or the key keeps the "
+          "credential and the staged one, and moves the revision",
+          "[pg][outbound_connection][security]") {
+    const auto auth = GENERATE(AuthScheme::BearerStatic, AuthScheme::OAuth2ClientCredentials);
+    Fixture f;
+    INFO(name(auth));
+    const auto id = create_with(f, auth, tls_full());
+    stage_now(f, id, "next-secret", user_of(auth));
+    const auto blob_before = credential_hex(f, id);
+    const auto next_blob_before = next_hex(f, id);
+    const auto step = [&](const char* what, const TlsSettings& to) {
+        INFO(what);
+        const auto before = f.get(id);
+        REQUIRE(before.next_staged_at.has_value());
+        const auto done = f.update(id, spec_with(before.spec, to), std::nullopt);
+        REQUIRE(done.has_value());
+        CHECK_FALSE(done->staged_dropped);
+        const auto after = f.get(id);
+        CHECK(after.spec.tls == to);
+        CHECK(after.revision == before.revision + 1);
+        CHECK(after.next_staged_at == before.next_staged_at);
+        CHECK(after.next_revision == before.next_revision);
+        CHECK(credential_hex(f, id) == blob_before);
+        CHECK(next_hex(f, id) == next_blob_before);
+        CHECK(f.store->open_credential(after).has_value());
+    };
+    step("a client certificate added", tls_full_client(kPemLeaf, "key-one"));
+    // The sealed value holds the digest of the CA bundle and the pins, and nothing of the new
+    // members.
+    CHECK(sealed_fields(f, id, auth, true)[is_oauth(auth) ? 8 : 5] == digest_of(tls_full()));
+    step("the certificate changed", tls_full_client(kPemClient, "key-one"));
+    step("the key name changed", tls_full_client(kPemClient, "key-two"));
+    step("the certificate and the key name changed", tls_full_client(kPemLeaf, "key-three"));
+    step("the client certificate removed", tls_full());
+    // A client certificate on a connection whose trust is not narrowed seals no digest.
+    const auto open_id = create_with(f, auth, tls_client(), "tls_client_only");
+    CHECK(sealed_secret(f, open_id, auth, false) == "first-secret");
+    CHECK(sealed_fields(f, open_id, auth, false).size() == (is_oauth(auth) ? 10U : 7U));
+    const auto before = f.get(open_id);
+    REQUIRE(f.update(open_id, spec_with(before.spec, tls_client(kPemClient, "key-two")),
+                     std::nullopt)
+                .has_value());
+    CHECK(f.get(open_id).revision == before.revision + 1);
+    CHECK(f.store->open_credential(f.get(open_id)).has_value());
+    // The staged credential is still the one that was staged, and promotes.
+    CHECK(promote_as_read(f, id) == Err::kCount);
+    CHECK(sealed_secret(f, id, auth, true) == "next-secret");
+    CHECK(f.store->open_credential(f.get(id)).has_value());
+}
+
+TEST_CASE("connection store[pg]: a database at migration 5 keeps its rows and takes client "
+          "certificates at migration 6",
+          "[pg][outbound_connection]") {
+    Fixture f;
+    const auto id = create_with(f, AuthScheme::BearerStatic, tls_full());
+    const auto floor = f.create(spec_with(spec_for(AuthScheme::None, "tls_floor_old"),
+                                          tls_floor_only()));
+    // Make the schema the one migration 5 makes: no client columns, the original unnamed CHECK,
+    // and the version recorded as 5.
+    f.sql("ALTER TABLE " + std::string{kTlsTable} +
+          " DROP CONSTRAINT connection_tls_client_pair_check,"
+          " DROP CONSTRAINT connection_tls_not_default_check,"
+          " DROP COLUMN client_cert_pem, DROP COLUMN client_key");
+    f.sql("ALTER TABLE " + std::string{kTlsTable} +
+          " ADD CHECK (ca_pem <> '' OR spki_pins <> '' OR min_version <> '1.2')");
+    // The name migration 6 drops: the one a CHECK on several columns is given.
+    CHECK(f.value("SELECT conname FROM pg_constraint WHERE conrelid = '" + std::string{kTlsTable} +
+                  "'::regclass AND contype = 'c' AND conname NOT LIKE '%min_version%'") ==
+          "connection_tls_check");
+    f.sql("UPDATE public.schema_meta SET version = 5 WHERE store = 'outbound_connection_store'");
+    FileKeyProvider provider(f.keys.path);
+    SecretCodec codec(provider);
+    OutboundConnectionStore reopened{*f.pool, codec, catalogue()};
+    REQUIRE(reopened.is_open());
+    {
+        PgConn conn{PQconnectdb(f.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        REQUIRE(codec.init(conn.get()).has_value());
+    }
+    CHECK(f.value("SELECT version FROM public.schema_meta WHERE store = "
+                  "'outbound_connection_store'") == "6");
+    CHECK(f.value("SELECT client_cert_pem || '|' || client_key FROM " + std::string{kTlsTable} +
+                  tls_where(id)) == "|");
+    // The rows read as they did, without a client certificate, and the credential opens.
+    const auto read = reopened.get(id);
+    REQUIRE(read.has_value());
+    CHECK(read->spec.tls == tls_full());
+    CHECK(reopened.get(floor)->spec.tls == tls_floor_only());
+    CHECK(reopened.open_credential(*read).has_value());
+    // The migrated store writes a client certificate, with the credential kept.
+    REQUIRE(reopened
+                .update(id, read->revision, spec_with(read->spec, tls_full_client()), std::nullopt)
+                .has_value());
+    CHECK(reopened.get(id)->spec.tls == tls_full_client());
+    // The old CHECK is gone: a client certificate alone is a row.
+    const auto spec = reopened.get(floor)->spec;
+    REQUIRE(reopened
+                .update(floor, reopened.get(floor)->revision, spec_with(spec, tls_client()),
+                        std::nullopt)
+                .has_value());
+    CHECK(reopened.get(floor)->spec.tls == tls_client());
+}
+
 TEST_CASE("connection store[pg]: a connection without authentication takes TLS settings with no "
           "credential",
           "[pg][outbound_connection]") {
@@ -5245,7 +5440,7 @@ TEST_CASE("connection store[pg]: a database with the first four migrations gains
         REQUIRE(codec.init(conn.get()).has_value());
     }
     CHECK(f.value("SELECT version FROM public.schema_meta WHERE store = "
-                  "'outbound_connection_store'") == "5");
+                  "'outbound_connection_store'") == "6");
     CHECK(f.value("SELECT count(*) FROM " + std::string{kTlsTable}) == "0");
 
     // Nothing stored changed, and no connection has settings.

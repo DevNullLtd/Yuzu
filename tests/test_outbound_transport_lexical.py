@@ -58,6 +58,15 @@ holds the `#include` directive, so a commented-out include neither satisfies nor
      set_min_version(`).
  17. TLS refusal to apply. `if (!configure(...))` ends the attempt with LocalResourceUnavailable
      and a return, before `cli.send(`.
+ 18. Client identity, interface. outbound_transport.hpp itself names no httplib or OpenSSL type, and
+     neither outbound_client_identity.hpp nor outbound_tls.hpp includes an OpenSSL header.
+ 19. Client identity, use. outbound_transport.cpp calls `apply_client_identity(` exactly once, inside
+     `apply_tls`, with its result checked (`!apply_client_identity(...)` then `return false;`: a
+     request whose settings name a certificate is never sent without it). It calls
+     `client_identity_present(` exactly once, negated, as part of the condition that ends the call
+     NotSent InvalidRequest and before the first `vet_delivery_destination(` (no lookup for a
+     request whose identity and settings disagree). It puts no certificate or key on a context
+     itself (`SSL_CTX_use_*`, `SSL_use_*`, `SSL_CTX_add*chain*`): the identity module is the one site.
 
 Red until outbound_transport.cpp exists (rules 4, 5 and 7 report it missing). The self-test mutates
 in-memory copies (of the real tree, plus a synthetic transport .cpp while the real one is absent)
@@ -357,6 +366,76 @@ def tls_problems(b):
     return found
 
 
+LIB_TYPE = re.compile(r"\bhttplib\b|\b(?:ssl_ctx_st|ssl_st|x509_st|evp_pkey_st)\b|\b(?:SSL|X509|EVP|OPENSSL)\w*")
+IDENTITY_HEADERS = ("outbound_client_identity.hpp", "outbound_tls.hpp")
+APPLY_TLS_DEF = re.compile(r"\bapply_tls\s*\([^)]*\)\s*(?:noexcept\s*)?\{")
+APPLY_IDENTITY = re.compile(r"\bapply_client_identity\s*\(")
+PRESENT_CALL = re.compile(r"\bclient_identity_present\s*\(")
+CTX_PUT = re.compile(r"\bSSL_CTX_use_\w+|\bSSL_use_\w+|\bSSL_CTX_add\w*chain\w*|\bSSL_add\w*chain\w*")
+
+
+def identity_header_problems(srcs):
+    """Rule 18 over the interface header and the two TLS headers."""
+    found = []
+    for m in LIB_TYPE.finditer(blank(srcs[HPP])):
+        found.append(f"{HPP}: names a library type ({m.group()}): the interface keeps to plain types")
+    edges, _ = closure(srcs, HPP)
+    for name, target in sorted(edges):
+        if basename(name) in IDENTITY_HEADERS and target.startswith("openssl/"):
+            found.append(f"{name}: includes {target} (the identity and TLS headers include no OpenSSL header)")
+    return found
+
+
+def identity_problems(b):
+    """Rule 19 over the blanked transport .cpp."""
+    found = []
+    # the identity goes onto the context in apply_tls, and a failure ends the attempt
+    calls = list(APPLY_IDENTITY.finditer(b))
+    if len(calls) != 1:
+        found.append(f"{CPP}: expected exactly one apply_client_identity( call, found {len(calls)}")
+    else:
+        m = calls[0]
+        if not re.search(r"!\s*$", b[max(0, m.start() - 8):m.start()]):
+            found.append(f"{CPP}: the result of apply_client_identity( must be checked "
+                         "(`!apply_client_identity(`)")
+        close = matching_paren(b, m.end() - 1)
+        if not re.match(r"\s*\)\s*return\s+false\s*;", b[close + 1:]):
+            found.append(f"{CPP}: a failed apply_client_identity( must end apply_tls with `return false;`")
+        d = APPLY_TLS_DEF.search(b)
+        if not d:
+            found.append(f"{CPP}: no apply_tls definition")
+        else:
+            s0, e0 = brace_scope(b, d.end() - 1)
+            if not s0 < m.start() < e0:
+                found.append(f"{CPP}: apply_client_identity( must be called inside apply_tls")
+    # a request whose identity and settings disagree ends NotSent InvalidRequest before any lookup
+    pres = list(PRESENT_CALL.finditer(b))
+    if len(pres) != 1:
+        found.append(f"{CPP}: expected exactly one client_identity_present( call, found {len(pres)}")
+    else:
+        m = pres[0]
+        if not re.search(r"!\s*$", b[max(0, m.start() - 8):m.start()]):
+            found.append(f"{CPP}: client_identity_present( must be negated: a refusal when it is false")
+        close = matching_paren(b, m.end() - 1)
+        tail = re.match(r"([\s)]*)\{", b[close + 1:])
+        if not tail:
+            found.append(f"{CPP}: client_identity_present( must sit in the condition that ends the call")
+        else:
+            s0, e0 = brace_scope(b, close + 1 + tail.end() - 1)
+            block = b[s0:e0]
+            if (not re.search(r"\bOutcomeReason\s*::\s*InvalidRequest\b", block)
+                    or not re.search(r"\breturn\s*;", block)):
+                found.append(f"{CPP}: a request whose identity and settings disagree must end "
+                             "with InvalidRequest and a return")
+        vet = re.search(r"\bvet_delivery_destination\s*\(", b)
+        if not vet or vet.start() < m.start():
+            found.append(f"{CPP}: client_identity_present( must be checked before vet_delivery_destination(")
+    # the identity module is the one place that puts a certificate or key on a context
+    for m in CTX_PUT.finditer(b):
+        found.append(f"{CPP}: calls {m.group()}: only apply_client_identity puts a certificate or key on a context")
+    return found
+
+
 ENUM_BODY = re.compile(r"enum\s+class\s+OutboundBodyCap\b[^{]*\{(.*?)\};", re.S)
 
 
@@ -433,6 +512,8 @@ def problems(srcs):
             found.append(f"{HPP}: reaches httplib.h through {name}")
         if basename(target) == CLASSIFY:
             found.append(f"{HPP}: reaches {CLASSIFY} through {name}")
+    # 18. the interface names no library type
+    found.extend(identity_header_problems(srcs))
     # 2. classify header users
     for name, text in sorted(srcs.items()):
         if CLASSIFY not in text:  # raw prefilter: a file that never names it cannot include it
@@ -487,6 +568,8 @@ def problems(srcs):
         found.extend(interface_problems(b))
         # 14-17. the TLS trust settings of a request
         found.extend(tls_problems(b))
+        # 19. our certificate and key
+        found.extend(identity_problems(b))
     # 6. the helper installs no logger
     if HELPER not in srcs:
         found.append(f"{HELPER}: missing")
@@ -528,6 +611,9 @@ bool apply_tls(httplib::Client& cli, const Call& call) {
     }
     if (!version || !httplib::tls::set_min_version(ctx, *version))
         return false;
+    if (call.request.client_identity &&
+        !apply_client_identity(static_cast<ssl_ctx_st*>(ctx), *call.request.client_identity))
+        return false;
     if (!tls.spki_pins.empty()) {
         cli.set_session_verifier([&pins = tls.spki_pins](httplib::tls::session_t session) {
             if (peer_key_is_pinned(static_cast<const ssl_st*>(session), pins))
@@ -536,6 +622,14 @@ bool apply_tls(httplib::Client& cli, const Call& call) {
         });
     }
     return true;
+}
+void send_call(const PreparedRequest& request) {
+    if (!target || !allowed_method(request.method) ||
+        (target->scheme == "https" && !client_identity_present(request.tls, request.client_identity))) {
+        out.core = core_of(OutcomeReason::InvalidRequest);
+        return;
+    }
+    const auto vetted = vet_delivery_destination(request.url, request.policy);
 }
 bool configure(httplib::Client& cli, const Call& call) {
     const bool own_ca = tls_applies && !call.request.tls->ca_pem.empty();
@@ -801,6 +895,51 @@ class SelfTest(unittest.TestCase):
                                   "if (configure(cli, call, ip, st, guard), false) {")))
         self.assertTrue(probs(sub("OutcomeReason::LocalResourceUnavailable);\n        return;",
                                   "OutcomeReason::PreWriteError);\n        return;")))
+
+    def test_identity_rules_18_and_19_each_fire(self):
+        src = self.srcs[CPP]
+        hpp = self.srcs[HPP]
+        def probs(text):
+            return [p for p in self.mutated(CPP, text) if p.startswith(CPP) and p not in self.base]
+        def sub(old, new, count=1):
+            self.assertIn(old, src)
+            return src.replace(old, new, count)
+        # 18. a library type named in the interface, or an OpenSSL header behind the TLS headers
+        self.assertNew(self.mutated(HPP, hpp + "\nstruct ssl_ctx_st;\n"))
+        self.assertNew(self.mutated(HPP, hpp + "\nusing K = httplib::Headers;\n"))
+        self.assertNew(self.mutated(HPP, hpp + "\nusing K = X509*;\n"))
+        self.assertEqual(self.mutated(HPP, hpp + "\n// struct ssl_ctx_st; X509 httplib\n"), self.base)
+        tls_hpp = SRC + "outbound_tls.hpp"
+        self.assertNew(self.mutated(tls_hpp, "#include <openssl/evp.h>\n" + self.srcs[tls_hpp]))
+        ident = SRC + "outbound_client_identity.hpp"
+        if ident in self.srcs:
+            self.assertNew(self.mutated(ident, "#include <openssl/ssl.h>\n" + self.srcs[ident]))
+        # 19. the apply call removed, unchecked, a second one, outside apply_tls, or its failure
+        # not ending the attempt
+        m = re.search(r"if \(call\.request\.client_identity &&\s*!apply_client_identity\([^;]*\)\)\s*return false;", src)
+        self.assertTrue(m)
+        self.assertTrue(probs(src[:m.start()] + src[m.end():]))
+        self.assertTrue(probs(src[:m.start()] + m.group().replace("!apply_client_identity", "apply_client_identity")
+                              + src[m.end():]))
+        self.assertTrue(probs(src[:m.start()] + m.group().replace("return false;", "return true;")
+                              + src[m.end():]))
+        self.assertTrue(probs(src + "\nvoid w(ssl_ctx_st* c, const ClientIdentity& i) { (void)apply_client_identity(c, i); }\n"))
+        self.assertTrue(probs(src[:m.start()] + src[m.end():] +
+                              "\nbool w(ssl_ctx_st* c, const ClientIdentity& i) { if (!apply_client_identity(c, i)) return false; return true; }\n"))
+        self.assertTrue(probs(src[:m.start()] + "// " + m.group().replace("\n", "\n// ") + src[m.end():]))
+        # the presence check removed, not negated, after the lookup, or ending the call as another reason
+        p = re.search(r"\(target->scheme == \"https\" &&\s*!client_identity_present\([^;]*?\)\)\)", src)
+        self.assertTrue(p)
+        self.assertTrue(probs(src[:p.start()] + "(false))" + src[p.end():]))
+        self.assertTrue(probs(src.replace("!client_identity_present(", "client_identity_present(", 1)))
+        self.assertTrue(probs(src.replace("client_identity_present(", "client_identity_presnt(", 1)))
+        after = src.replace("OutcomeReason::InvalidRequest);\n        return;\n    }\n\n    // Step 2",
+                            "OutcomeReason::LocalResourceUnavailable);\n        return;\n    }\n\n    // Step 2", 1)
+        self.assertNotEqual(after, src)
+        self.assertTrue(probs(after))
+        # a certificate put on a context by the transport itself
+        self.assertTrue(probs(src + "\nvoid q(ssl_ctx_st* c, X509* x) { SSL_CTX_use_certificate(c, x); }\n"))
+        self.assertEqual(self.mutated(CPP, src + "\n// SSL_CTX_use_certificate is not called here\n"), self.base)
 
     def test_missing_cpp_is_reported(self):
         m = dict(self.srcs)

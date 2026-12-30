@@ -28,7 +28,9 @@
 /// WHAT A FAILURE LOOKS LIKE. Nothing is sent to the resource when no token can be had. A fault
 /// other than `Credential` is a hold on the request; a `Credential` fault gets the refusal the
 /// sender gives for that credential error, which ends the request when the credential is missing
-/// or does not match:
+/// or does not match. A call to an endpoint that has the connection's own host and port carries
+/// the connection's client certificate (its key file is read for each call, never cached); a call
+/// to any other endpoint carries none and reads no key:
 ///   - `Credential`: the sealed credential could not be opened; `credential_error` says why.
 ///   - `Unavailable`: the endpoint was unreachable or slow, answered 5xx, 408, 425 or 429, or the
 ///     call's outcome is not known. The wait is the engine's backoff (kBackoffBase doubling to
@@ -40,6 +42,9 @@
 ///   - `InvalidResponse`: a 200 whose body the parser refuses, or any other status the table does
 ///     not name (a 2xx other than 200, a 3xx). The wait is the backoff alone: the answer's
 ///     Retry-After is not read.
+///   - `ClientKeyUnavailable`, `ClientCertificateExpired`: our client key could not be loaded or
+///     our client certificate is out of date. No call is made, so there is no fetch note, no wait
+///     and nothing remembered: the next caller reads the key file again.
 /// A failure other than `Credential` is remembered per connection until its wait is over: a caller
 /// that arrives inside the wait is given the stored fault and the time left without any call, so a
 /// queue of requests behind a broken endpoint makes one call per wait, not one per request. A
@@ -81,6 +86,7 @@
 #include <utility>
 
 #include "outbound_backoff.hpp"
+#include "outbound_client_identity.hpp"
 #include "outbound_connection.hpp"
 #include "outbound_connection_store.hpp"
 #include "outbound_destination_guard.hpp"
@@ -121,6 +127,8 @@ enum class TokenFaultKind : std::uint8_t {
     Unavailable,
     Refused,
     InvalidResponse,
+    ClientKeyUnavailable,
+    ClientCertificateExpired,
     kCount
 };
 
@@ -135,6 +143,10 @@ enum class TokenFaultKind : std::uint8_t {
         return "refused";
     case TokenFaultKind::InvalidResponse:
         return "invalid_response";
+    case TokenFaultKind::ClientKeyUnavailable:
+        return "client_key_unavailable";
+    case TokenFaultKind::ClientCertificateExpired:
+        return "client_certificate_expired";
     case TokenFaultKind::kCount:
         break;
     }
@@ -290,13 +302,27 @@ struct TokenCall {
 /// the file comment says. The one place that sends a token request: the token source uses it for a
 /// send, and the test of a staged credential (outbound_credential_trial.hpp) uses it with a
 /// transport of its own. It holds no state and touches no cache. The request and the answer body
-/// are zeroed on every path. `tls` is what token_endpoint_tls gives for the connection.
+/// are zeroed on every path. `tls` is what token_endpoint_tls gives for the connection, and
+/// `identity` is what load_token_identity gave for that `tls` (empty when it names no client
+/// certificate).
 [[nodiscard]] TokenCall call_token_endpoint(OutboundTransport& transport,
                                             const OAuthSettings& oauth, std::string_view url_scheme,
                                             const DestinationPolicy& policy,
                                             const std::optional<TlsSettings>& tls,
                                             const OpenedCredential& credential,
-                                            std::chrono::milliseconds deadline);
+                                            std::chrono::milliseconds deadline,
+                                            const ClientIdentityPtr& identity = {});
+
+/// The identity one call carries: a fresh load from `source` when `tls` names a client
+/// certificate, an empty pointer when it names none. A certificate named with no source is
+/// `KeyUnavailable`: a call never goes out without the certificate its settings name.
+[[nodiscard]] std::expected<ClientIdentityPtr, ClientIdentityFault>
+load_client_identity(const ClientIdentitySource* source, const std::optional<TlsSettings>& tls);
+
+/// load_client_identity for a token call of `spec`: its token endpoint's settings
+/// (token_endpoint_tls), so a call to any host but the connection's own reads no key.
+[[nodiscard]] std::expected<ClientIdentityPtr, ClientIdentityFault>
+load_token_identity(const ClientIdentitySource* source, const ConnectionSpec& spec);
 
 // --- the source --------------------------------------------------------------------------------
 
@@ -328,6 +354,9 @@ public:
         /// Test seam: how long a caller waits for another caller's fetch (kTokenWaitTimeout in
         /// production).
         std::chrono::milliseconds wait_timeout{kTokenWaitTimeout};
+        /// Where the client key of a call to the connection's own host is read. May be null: a
+        /// call whose settings name a client certificate is then a `ClientKeyUnavailable` fault.
+        const ClientIdentitySource* client_identities = nullptr;
     };
 
     explicit OAuthTokenSource(Config config);

@@ -361,7 +361,7 @@ exec /usr/local/bin/yuzu-server "$@"
 
 ## Outbound connections
 
-[Outbound connections](outbound-connections.md) name the public HTTPS destinations the server may send to and hold their sealed credentials. Only `Administrator` manages them by default. Note that API tokens are not asked for MFA on any step-up route, these included: an administrator's API token can write a connection and its credential with no second factor, so scope and expire such tokens accordingly. The host check made when a connection is written is advisory; it is not a send-time egress control.
+[Outbound connections](outbound-connections.md) name the public HTTPS destinations the server may send to and hold their sealed credentials. Only `Administrator` manages them by default. Note that API tokens are not asked for MFA on any step-up route, these included: an administrator's API token can write a connection and its credential with no second factor, so scope and expire such tokens accordingly. The host check made when a connection is written is advisory; it is not a send-time egress control. A connection can present a client certificate whose private key is a file in the `outbound-client-keys` folder of `--ca-dir`: the account the server runs as and root can read it, and an administrator who may write connections can point a connection at any key in that folder by its name, so treat that right as the right to use every key there ([outbound connections](outbound-connections.md#client-certificate-and-key-file)).
 
 ## Random-number failure during MFA enrolment
 
@@ -596,7 +596,7 @@ Outbound connection credentials (`outbound_connection_store.connection.credentia
 `connection.next_credential`, ADR-0077) are `SecretCodec`-encrypted and follow the same
 pairing rule: restore the database dump together with the matching keys directory. After a restore, check
 each connection's current credential with the vendor, because a backup taken before a promote holds the old
-secret ([outbound connections](../outbound-connections.md#credential-rotation)).
+secret ([outbound connections](../outbound-connections.md#credential-rotation)). The private keys of outbound client certificates are not in the database: they are the files of `outbound-client-keys` inside `--ca-dir`, so they belong to the backup of that directory and are not in a dump ([outbound connections](../outbound-connections.md#client-certificate-and-key-file)).
 
 ## Plugin Allowlist
 

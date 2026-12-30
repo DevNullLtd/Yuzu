@@ -11,6 +11,7 @@
 #include "outbound_connection_pg_support.hpp"
 #include "outbound_credential_injection.hpp" // detail::append_base64 (leak scan)
 #include "outbound_credential_trial.hpp"
+#include "outbound_request_support.hpp" // the client key fixture
 #include "fake_vendor/fake_vendor.hpp"
 #include "outbound_transport.hpp"
 #include "test_route_sink.hpp"
@@ -41,6 +42,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 using namespace yuzu::server;
@@ -199,6 +201,8 @@ struct Harness {
 
     bool wire_auth{true};
     bool wire_store{true};
+    /// Where a write that names a client certificate loads its key. Null = not wired.
+    const ClientIdentitySource* identities{nullptr};
     /// When set, the routes' auth, permission and same-site session come from these real gates
     /// instead of the fakes.
     AuthRoutes* real_gates{nullptr};
@@ -330,6 +334,7 @@ struct Harness {
                                       it == answers_by_name.end() ? answers : it->second};
         };
         deps.resolver_pool = std::make_shared<net::ResolverPool>(pool_size);
+        deps.client_identities = identities;
         routes.register_routes(sink, std::move(deps));
     }
 
@@ -3485,6 +3490,10 @@ json tls_of(const Connection& c) {
     tls["ca_pem"] = c.spec.tls->ca_pem;
     tls["spki_pins"] = c.spec.tls->spki_pins;
     tls["min_version"] = std::string{name(c.spec.tls->min_version)};
+    if (c.spec.tls->has_client_certificate()) {
+        tls["client_cert_pem"] = c.spec.tls->client_cert_pem;
+        tls["client_key"] = c.spec.tls->client_key;
+    }
     return tls;
 }
 
@@ -3697,7 +3706,7 @@ TEST_CASE("outbound connection routes[pg]: the tls object as read is refused unt
     INFO(refused->body);
     CHECK(refused->status == 400);
     CHECK(reason_of(*refused) == "bad_body");
-    CHECK(message_of(*refused).find("optional ca_pem, spki_pins and min_version") !=
+    CHECK(message_of(*refused).find("min_version, client_cert_pem and client_key") !=
           std::string::npos);
     REQUIRE(h.audit.size() == 1);
     CHECK(h.audit[0].result == "denied");
@@ -3706,6 +3715,7 @@ TEST_CASE("outbound connection routes[pg]: the tls object as read is refused unt
     // The same object without it is accepted and keeps the settings.
     auto accepted = echoed;
     accepted["tls"].erase("ca_certificates");
+    accepted["tls"].erase("client_certificate");
     const auto done = h.call("PUT", path_of(id), accepted.dump());
     INFO(done->body);
     REQUIRE(done->status == 200);
@@ -3817,7 +3827,15 @@ TEST_CASE("outbound connection routes[pg]: a bad tls body is refused without ech
          "tls.spki_pins entries must each be the Base64 text of a SHA-256 value (44 characters)"},
         {json{{"min_version", "1.1"}}, "bad_body", "tls.min_version must be 1.2 or 1.3"},
         {json{{marker, 1}}, "bad_body",
-         "tls must be null or an object with optional ca_pem, spki_pins and min_version"},
+         "tls must be null or an object with optional ca_pem, spki_pins, min_version, "
+         "client_cert_pem and client_key"},
+        {json{{"client_cert_pem", key_block}, {"client_key", "vendor-a"}}, "bad_body",
+         "tls.client_cert_pem must hold only PEM certificates"},
+        {json{{"client_cert_pem", "x"}, {"client_key", key_block}}, "bad_body",
+         "tls.client_key must be a name of 1 to 64 characters from a-z, 0-9, - and _, starting "
+         "with a letter or a digit"},
+        {json{{"client_key", "vendor-a"}}, "bad_body",
+         "tls.client_cert_pem and tls.client_key must be sent together"},
         // Every member at its default: well formed, but no settings at all.
         {json::object(), "bad_tls",
          "tls settings are not valid: set a CA bundle, a pin or min_version 1.3, or send null"},
@@ -3878,4 +3896,281 @@ TEST_CASE("outbound connection routes[pg]: an oauth connection takes tls setting
     INFO(put->body);
     REQUIRE(put->status == 200);
     CHECK_FALSE(h.stored(id).spec.tls.has_value());
+}
+
+// ---- client certificate and key name ----
+namespace {
+
+/// The `tls` object that names the fixture's certificate and key.
+json client_tls_object(const yuzu::test::ClientIdentityFixture& fixture) {
+    const auto settings = fixture.settings();
+    return json{{"client_cert_pem", settings.client_cert_pem}, {"client_key", settings.client_key}};
+}
+
+/// Does any text of `texts` hold one of the fixture's secrets (the key's first Base64 line, the
+/// key folder) or a private key block?
+bool shows_secret(const yuzu::test::ClientIdentityFixture& fixture,
+                  const std::vector<std::string>& texts) {
+    for (const auto& text : texts) {
+        if (text.find("PRIVATE KEY") != std::string::npos)
+            return true;
+        for (const auto& secret : fixture.secrets())
+            if (text.find(secret) != std::string::npos)
+                return true;
+    }
+    return false;
+}
+
+} // namespace
+
+TEST_CASE("outbound connection routes[pg]: a client certificate is loaded once, before the host "
+          "lookup and the store write, then stored, shown and audited",
+          "[pg][outbound_connection_routes][outbound_tls][outbound_client_cert]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    LogCapture logs;
+    yuzu::test::ClientIdentityFixture fixture;
+    yuzu::test::CountingIdentitySource source{fixture.source()};
+    Harness h;
+    h.identities = &source;
+    h.start();
+    std::atomic<int> lookups_at_load{-1};
+    std::atomic<std::size_t> stored_at_load{99};
+    source.on_load = [&] {
+        lookups_at_load = h.lookups->load();
+        const auto rows = h.pg.store->list();
+        stored_at_load = rows ? rows->size() : 98;
+    };
+
+    auto body = create_body("mtls");
+    body["tls"] = client_tls_object(fixture);
+    const auto made = h.call("POST", kBase, body.dump());
+    INFO(made->body);
+    REQUIRE(made->status == 201);
+    CHECK(source.loads() == 1);
+    CHECK(lookups_at_load == 0);
+    CHECK(stored_at_load == 0);
+    CHECK(h.lookups->load() >= 1);
+    REQUIRE(source.asked().size() == 1);
+    CHECK(source.asked()[0].client_key == fixture.key_name());
+    CHECK(source.asked()[0].client_cert_pem == fixture.settings().client_cert_pem);
+
+    const auto data = json::parse(made->body)["data"];
+    const auto id = data.at("id").get<std::int64_t>();
+    const auto stored = h.stored(id).spec.tls;
+    REQUIRE(stored.has_value());
+    CHECK(stored->client_cert_pem == fixture.settings().client_cert_pem);
+    CHECK(stored->client_key == fixture.key_name());
+    const auto info = describe_client_certificate(stored->client_cert_pem);
+    REQUIRE(info.has_value());
+    const auto& view = data.at("tls");
+    CHECK(view.at("client_cert_pem") == stored->client_cert_pem);
+    CHECK(view.at("client_key") == fixture.key_name());
+    CHECK(view.at("client_certificate").at("sha256") == info->sha256);
+    CHECK(view.at("client_certificate").at("not_before") == info->not_before);
+    CHECK(view.at("client_certificate").at("not_after") == info->not_after);
+    CHECK(json::parse(h.get("/" + std::to_string(id))->body)["data"] == data);
+
+    // Both rows name the digest start, the key's name and the end; none holds the text.
+    REQUIRE(h.audit.size() == 2);
+    const std::string words = ",client_cert:" + info->sha256.substr(0, 16) + ",client_key:" +
+                              fixture.key_name() +
+                              ",client_cert_not_after:" + std::to_string(info->not_after) + " ";
+    std::vector<std::string> rows;
+    for (const auto& row : h.audit) {
+        CHECK(row.detail.find(words) != std::string::npos);
+        CHECK(row.detail.find("BEGIN") == std::string::npos);
+        rows.push_back(row.line());
+    }
+    CHECK_FALSE(shows_secret(fixture, rows));
+    CHECK_FALSE(shows_secret(fixture, {made->body, logs.text()}));
+}
+
+TEST_CASE("outbound connection routes[pg]: a client certificate whose key cannot be used is refused "
+          "before anything is looked up or stored",
+          "[pg][outbound_connection_routes][outbound_tls][outbound_client_cert]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    LogCapture logs;
+    yuzu::test::ClientIdentityFixture fixture;
+    yuzu::test::CountingIdentitySource source{fixture.source()};
+    Harness h;
+    h.identities = &source;
+    h.start();
+    const auto id = h.create(create_body("plain"));
+    const auto before = h.stored(id);
+
+    struct Case {
+        const char* what;
+        std::function<void()> break_it;
+        std::function<void()> mend_it;
+        ClientIdentityFault fault;
+    };
+    const std::vector<Case> cases{
+        {"the key file is missing", [&] { fixture.remove_key(); }, [&] { fixture.write_key(); },
+         ClientIdentityFault::KeyUnavailable},
+        {"the key file is open to its group", [&] { fixture.loosen_key(); },
+         [&] { fixture.write_key(); }, ClientIdentityFault::KeyUnavailable},
+        {"the certificate has expired", [&] { fixture.expire(); }, [&] { fixture.unexpire(); },
+         ClientIdentityFault::CertificateExpired},
+    };
+    for (const auto& c : cases) {
+        INFO(c.what);
+        c.break_it();
+        auto create = create_body("mtls");
+        create["tls"] = client_tls_object(fixture);
+        auto replace = replace_body(before);
+        replace["tls"] = client_tls_object(fixture);
+        struct Request {
+            std::string method;
+            std::string path;
+            json body;
+        };
+        const std::vector<Request> requests{{"POST", kBase, create}, {"PUT", path_of(id), replace}};
+        for (const auto& request : requests) {
+            INFO(request.method);
+            h.audit.clear();
+            const int loads = source.loads();
+            const int lookups = h.lookups->load();
+            const auto res = h.call(request.method, request.path, request.body.dump());
+            CHECK(res->status == 400);
+            CHECK(reason_of(*res) == "bad_client_key");
+            CHECK(message_of(*res) == client_identity_fault_text(c.fault));
+            CHECK(source.loads() == loads + 1);
+            CHECK(h.lookups->load() == lookups);
+            REQUIRE(h.audit.size() == 1);
+            CHECK(h.audit[0].result == "denied");
+            CHECK(h.audit[0].detail.find("reason=bad_client_key") != std::string::npos);
+            CHECK_FALSE(shows_secret(fixture, {res->body, h.audit[0].line(), logs.text()}));
+        }
+        c.mend_it();
+    }
+    CHECK(h.count() == 1);
+    CHECK(h.stored(id).spec == before.spec);
+    CHECK(h.stored(id).revision == before.revision);
+    // Mended, the same write goes through.
+    auto create = create_body("mtls");
+    create["tls"] = client_tls_object(fixture);
+    CHECK(h.call("POST", kBase, create.dump())->status == 201);
+}
+
+TEST_CASE("outbound connection routes[pg]: a client certificate with no key source is a 503 and "
+          "stores nothing",
+          "[pg][outbound_connection_routes][outbound_tls][outbound_client_cert]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    yuzu::test::ClientIdentityFixture fixture;
+    Harness h; // identities stays null
+    h.start();
+    auto body = create_body("mtls");
+    body["tls"] = client_tls_object(fixture);
+    const auto res = h.call("POST", kBase, body.dump());
+    INFO(res->body);
+    CHECK(res->status == 503);
+    CHECK(reason_of(*res) == "client_key_source_unavailable");
+    CHECK(h.count() == 0);
+    CHECK(h.lookups->load() == 0);
+    REQUIRE(h.audit.size() == 1);
+    CHECK(h.audit[0].result == "failure");
+    CHECK(h.audit[0].detail.find("reason=client_key_source_unavailable") != std::string::npos);
+    CHECK_FALSE(shows_secret(fixture, {res->body, h.audit[0].line()}));
+
+    // A write that names no client certificate needs no source.
+    CHECK(h.call("POST", kBase, create_body("plain").dump())->status == 201);
+    auto pins_only = create_body("pinned");
+    pins_only["tls"] = json{{"spki_pins", json::array({kTlsPinA})}};
+    CHECK(h.call("POST", kBase, pins_only.dump())->status == 201);
+}
+
+TEST_CASE("outbound connection routes[pg]: a replace says what becomes of a client certificate, "
+          "and null removes both parts",
+          "[pg][outbound_connection_routes][outbound_tls][outbound_client_cert]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    yuzu::test::ClientIdentityFixture fixture;
+    yuzu::test::CountingIdentitySource source{fixture.source()};
+    Harness h;
+    h.identities = &source;
+    h.start();
+    auto body = create_body("mtls");
+    body["tls"] = client_tls_object(fixture);
+    const auto id = h.create(body);
+    const auto before = h.stored(id);
+    const auto info = describe_client_certificate(before.spec.tls->client_cert_pem);
+    REQUIRE(info.has_value());
+    int loads = source.loads();
+    h.audit.clear();
+
+    // Left out: 409 tls_required, the key is not read, nothing changes.
+    const auto left_out = h.call("PUT", path_of(id), replace_body(before).dump());
+    CHECK(left_out->status == 409);
+    CHECK(reason_of(*left_out) == "tls_required");
+    CHECK(source.loads() == loads);
+    CHECK(h.stored(id).spec == before.spec);
+    CHECK(h.stored(id).revision == before.revision);
+
+    // Stated as it is: the key is read once and the credential is kept.
+    h.audit.clear();
+    const auto kept = h.call("PUT", path_of(id), tls_replace_body(before).dump());
+    INFO(kept->body);
+    REQUIRE(kept->status == 200);
+    CHECK(source.loads() == loads + 1);
+    CHECK(h.stored(id).spec.tls == before.spec.tls);
+    CHECK(h.audit.back().detail.find("credential=kept") != std::string::npos);
+    CHECK(h.audit.back().detail.find("tls_before") == std::string::npos);
+    loads = source.loads();
+
+    // Null removes the certificate and the key name together; no key is read, and the credential
+    // is not asked for again because a client certificate decides who we are, not who gets it.
+    auto remove = replace_body(h.stored(id));
+    remove["tls"] = nullptr;
+    h.audit.clear();
+    const auto put = h.call("PUT", path_of(id), remove.dump());
+    INFO(put->body);
+    REQUIRE(put->status == 200);
+    CHECK(source.loads() == loads);
+    CHECK_FALSE(h.stored(id).spec.tls.has_value());
+    CHECK(json::parse(put->body)["data"]["tls"].is_null());
+    REQUIRE_FALSE(h.audit.empty());
+    for (const auto& row : h.audit) {
+        CHECK(words_after(row.detail, " tls=") == "none");
+        CHECK(words_after(row.detail, " tls_before=").find("client_cert:" + info->sha256.substr(0, 16)) !=
+              std::string::npos);
+    }
+}
+
+TEST_CASE("outbound connection routes[pg]: a private key pasted into the client fields is refused "
+          "and never repeated",
+          "[pg][outbound_connection_routes][outbound_tls][outbound_client_cert][security]") {
+    LogCapture logs;
+    const std::string marker = "zzz-client-key-marker";
+    const std::string key_block =
+        "-----BEGIN PRIVATE KEY-----\n" + marker + "\n-----END PRIVATE KEY-----\n";
+    Harness h;
+    h.start();
+    const auto id = h.create(create_body("plain"));
+    const auto before = h.stored(id);
+    const std::vector<json> tls_objects{
+        json{{"client_cert_pem", key_block}, {"client_key", "vendor-a"}},
+        json{{"client_cert_pem", key_block + "\n"}, {"client_key", key_block}},
+        json{{"client_cert_pem", "x"}, {"client_key", key_block}},
+    };
+    for (const auto& tls : tls_objects) {
+        auto create = create_body("pasted");
+        create["tls"] = tls;
+        auto replace = replace_body(before);
+        replace["tls"] = tls;
+        for (const auto& [method, path, request] :
+             {std::tuple{std::string{"POST"}, std::string{kBase}, create},
+              std::tuple{std::string{"PUT"}, path_of(id), replace}}) {
+            h.audit.clear();
+            const auto res = h.call(method, path, request.dump());
+            CHECK(res->status == 400);
+            CHECK(reason_of(*res) == "bad_body");
+            CHECK(res->body.find(marker) == std::string::npos);
+            CHECK(res->body.find("BEGIN") == std::string::npos);
+            REQUIRE(h.audit.size() == 1);
+            CHECK(h.audit[0].line().find(marker) == std::string::npos);
+            CHECK(h.audit[0].line().find("BEGIN") == std::string::npos);
+        }
+    }
+    CHECK(logs.text().find(marker) == std::string::npos);
+    CHECK(h.count() == 1);
+    CHECK(h.stored(id).spec == before.spec);
 }

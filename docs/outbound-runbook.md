@@ -50,7 +50,7 @@ read the earlier attempts first.
 |---|---|---|
 | `pending` | queued, not yet claimed | `cancel` if it should not be sent |
 | `sending` | the sender holds it and is sending now | none. `cancel` is refused (`in_flight`); wait for the attempt to finish |
-| `retry_wait` | not sent or not delivered; the sender will try again | `cancel` if it should not be tried again. Otherwise wait, and fix the cause (a paused connection, a refused credential, a token endpoint that is down or refuses the client, a vendor that keeps failing: see "When a connection's breaker is open"). A vendor throttle or a quota group hold needs no fix: see "When the vendor throttles". A `pending` or `retry_wait` request behind an open breaker keeps its state until the breaker closes |
+| `retry_wait` | not sent or not delivered; the sender will try again | `cancel` if it should not be tried again. Otherwise wait, and fix the cause (a paused connection, a refused credential, a client key or certificate that cannot be used, a token endpoint that is down or refuses the client, a vendor that keeps failing: see "When a connection's breaker is open"). A vendor throttle or a quota group hold needs no fix: see "When the vendor throttles". A `pending` or `retry_wait` request behind an open breaker keeps its state until the breaker closes |
 | `needs_resolution` | the outcome is unknown: the request may or may not have reached the vendor | decide, then `resolve` (below). The one thing that moves it on without you is the sender's check of a class C request, which marks it `delivered` when it finds one row; every other request in this state waits for you. If it has an ordering key, the later requests of the key wait until it is resolved. A request that shows a `check` object (class C) is waiting for the sender's check: see [a request waits for its check](#a-request-waits-for-its-check). `send_again` is refused for it until the check ends |
 | `delivered` | finished: sent, or marked delivered by an operator | none, unless the single get shows `check.duplicate_found` true: see [a delivered request is flagged as a possible duplicate](#a-delivered-request-is-flagged-as-a-possible-duplicate) |
 | `dead` | finished: refused by the vendor or ended by a send-time check | `preview`, then `replay` it to send it again as the same request ([A `dead` request is to be sent again](#a-dead-request-is-to-be-sent-again)), or leave it. A `replay` is refused `409` `duplicate_found` when a check found more than one row for the request ([a request waits for its check](#a-request-waits-for-its-check)). Or submit a new request with a new caller key. Search the vendor for the record before either, unless [the request shows that nothing was sent](#when-to-search-the-vendor-first). A `dead` request that has an ordering key still holds its key: `replay` it (it is then sent in its place and holds the key until it ends), or `cancel` it to release the key and let the later requests be sent ([A key is blocked](#a-key-is-blocked)) |
@@ -712,6 +712,7 @@ What fails, and what to check:
 | The host name does not match, or the certificate is expired | These checks run whatever the bundle and the pins say. Fix them at the vendor |
 | The vendor offers less than the connection's floor | `min_version` is `"1.3"` and the vendor speaks TLS 1.2. Lower the floor to `"1.2"` or ask the vendor |
 | The settings cannot be applied | The TLS library could not load the stored bundle or set the floor. The request is not sent, and the settings are never dropped to reach the vendor on weaker terms. If the connection reads, replace its `tls` with a bundle that loads, with the credential. If the read itself fails, see [A connection's TLS settings cannot be read](#a-connections-tls-settings-cannot-be-read) |
+| Our client certificate and key cannot be put on the connection | The key file loaded, but the TLS library could not use the pair. The attempt is not sent and never goes without the certificate. Replace the connection with a certificate and key that work, as in [A client key or certificate is held or refused](#a-client-key-or-certificate-is-held-or-refused) |
 
 **To change the bundle or the pins**, send one replace (`PUT`) that carries the whole `tls` object and the
 credential. Leave out `tls.ca_certificates`: it is only in the read. A change to either the bundle or the
@@ -816,7 +817,8 @@ the pins, as well as the host and the token endpoint, before you send the creden
    `pins:` can show how (after a [repair](#a-connections-tls-settings-cannot-be-read) it means that the settings you
    put back are not the ones the credential was sealed with). If they
    agree, the bundle and the pins are as they were written, and the cause is another field. The floor
-   (`min:`) is not in `trust:`, so compare it by eye. The comparison is only as good as the audit rows: whoever
+   (`min:`) is not in `trust:`, so compare it by eye, and so are the client certificate and the key name
+   (`client_cert:`, `client_key:`): compare those by eye too. The comparison is only as good as the audit rows: whoever
    can edit the database can edit them, and a row that was not stored (`Sec-Audit-Failed`) or has
    passed audit retention cannot be compared.
 3. **Take `tls` from a trusted source:** the vendor's published root, your own record of the pins, or the
@@ -857,7 +859,7 @@ out `tls`, would seal the credential to the system trust store with no pins.
    `min:` by eye, with the last `success` create or update row of the broken connection. If they agree, these are
    the settings the credential was sealed with.
 3. As the database administrator, in one transaction, keep a copy of the broken row, pause the connection and
-   copy the three settings columns onto it. The pause comes first because the held requests are tried again as
+   copy the five settings columns onto it. The pause comes first because the held requests are tried again as
    soon as the row can be read. Run the statements one at a time: the `SELECT` must show the settings that cannot
    be read (note its `paused`), and each `UPDATE` must report one row. If not, run `ROLLBACK;` in place of
    `COMMIT;`:
@@ -869,7 +871,8 @@ out `tls`, would seal the credential to the system trust store with no pins.
     WHERE c.slug = '<broken slug>';
    UPDATE outbound_connection_store.connection SET paused = true WHERE slug = '<broken slug>';
    UPDATE outbound_connection_store.connection_tls AS broken
-      SET ca_pem = good.ca_pem, spki_pins = good.spki_pins, min_version = good.min_version
+      SET ca_pem = good.ca_pem, spki_pins = good.spki_pins, min_version = good.min_version,
+          client_cert_pem = good.client_cert_pem, client_key = good.client_key
      FROM outbound_connection_store.connection_tls AS good,
           outbound_connection_store.connection AS b,
           outbound_connection_store.connection AS g
@@ -888,6 +891,79 @@ out `tls`, would seal the credential to the system trust store with no pins.
 A direct database change leaves no audit row. Put in the change record who did it and when, the ids of both
 connections, the row you kept and the `trust:` values; the create and delete rows of the temporary connection
 are the audit rows that go with it.
+
+## A client key or certificate is held or refused
+
+This applies to a connection whose [TLS settings](outbound-connections.md#tls-trust-settings) name a client
+certificate (`tls.client_cert_pem` and `tls.client_key`). The key is a file that you put in the folder
+`outbound-client-keys` inside the server's CA folder, on every server that can send: Yuzu never creates,
+writes or deletes anything there. Read the rules in [the client certificate and key
+file](outbound-connections.md#client-certificate-and-key-file) first.
+
+**A hold is not a send.** The two holds below stop a request before the audit row that announces a send: no
+byte reaches the vendor, no `attempt` row is written, and the request is not ambiguous. It stays
+`retry_wait`, is tried again every 60 seconds and ends `expired` at its own expiry (24 hours by default) if the
+cause stays. You do not `resolve` it, and there is no duplicate risk. The sender reads the key file for every
+attempt, so a repair needs no restart.
+
+| Hold | What it means | What to do |
+|---|---|---|
+| `client_key_unavailable` | this server could not use the key file `<client_key>.key`: it is missing, the folder or the file is unsafe, it is too large (over 1 MiB), unreadable, protected by a passphrase, not a supported key, or does not match the first certificate of `client_cert_pem`; or this server has no key source; or this is a Windows server, which refuses every client key | Read the connection and note `tls.client_key`. On **this** server check: the file is there under that exact name; `stat -c '%U %a %h'` on it prints the account the server runs as, `600` or `400`, and `1`; it is a regular file and not a link; the folder is owned by that account or by root and no one else can write to it; the key has no passphrase; and its public key is that of the certificate (`openssl pkey -in <file> -pubout | openssl sha256` equals `openssl x509 -in cert.pem -noout -pubkey | openssl sha256`). A container secret mount that is a link, or is group-readable, or has another owner is refused: copy the file with `install -m 0600 -o <account>`. Never overwrite a key file in place under a certificate that still names the old key. The server log has one warning for each failed load, with the key's name and one fixed cause word (`missing`, `unsafe`, `too_large`, `unreadable`, `not_a_key`, `mismatch` or `unsupported`); no path and no library text |
+| `client_certificate_expired` | the time of the attempt is outside the validity of our own certificate: it has expired, or it is not yet valid. This is judged before the key file is opened | Read the connection: `tls.client_certificate.not_after` (and `not_before`). Replace the connection with a valid certificate, with its key named as in the rotation steps below; the replace needs no credential. A certificate that is not yet valid holds until its start time |
+
+A server that did not get a new key file holds only the requests it claims: another server sends. Compare the
+files on every server before you decide that the fault is the connection's.
+
+Where to look: `yuzu_server_outbound_authorization_refused_total{reason="client_key_unavailable"}` and
+`{reason="client_certificate_expired"}` count the holds, and the audit log has the held row of
+`outbound.request.authorization_revoked`, at most one per connection and reason every 5 minutes. No alert
+watches these holds: the first is `YuzuOutboundRequestExpiredUnsent`, when the held requests reach their
+expiry (`YuzuOutboundQueueNearCap` fires sooner if they fill the queue). For an `oauth2_client_credentials`
+connection whose token endpoint is at the connection's own host and port, a token call that cannot load the key gives
+the same two holds, and writes no `outbound.request.token_fetch` row and sets no wait for the connection. A
+token endpoint at another host or port is called without the client certificate.
+
+**A create or a replace is refused `400` `bad_client_key`.** This server could not use the pair: the text says
+either that the certificate is out of date or that the key cannot be used on this server. Nothing was stored.
+Check the same things as above on the server that took the call, and note that every server that can send needs
+the file too. A `503` means this server has no key source.
+
+**The vendor refuses our certificate.** What happens depends on the TLS version.
+
+- Under **TLS 1.2** the refusal comes before any request byte is written: the request is `retry_wait` with
+  `not_sent` and is tried again at the backoff, with no cap on attempts, until it is delivered or expires. No
+  `resolve` is needed.
+- Under **TLS 1.3** the refusal arrives after our side of the handshake has finished, when the request may
+  have been written. The sender cannot say it was not sent: the request is `needs_resolution` with
+  `ambiguous_send`. A class C request has its check; any other waits for you, so decide it as in [How to
+  decide](#how-to-decide-delivered-or-not-delivered), and nothing is sent again automatically. Repair the cause
+  first, or every request will end the same way.
+
+The checks before a send remove the common causes of a refusal (an expired certificate, a missing key, a key
+that does not match). What remains is on the vendor's side: it does not know our certificate or the CA that
+issued it, it has withdrawn it, or it expects another chain. Compare `tls.client_certificate.sha256` with what
+the vendor registered, and check that `client_cert_pem` holds our certificate first and then the intermediates
+the vendor needs.
+
+**Rotation without refusals.** Never overwrite a key file in place: the certificate would stop matching and
+every request would hold. Use a new name.
+
+1. Ask the vendor to accept the old and the new certificate for the time of the change.
+2. Put the new key in `outbound-client-keys` under a new name on **every** server that can send, with the
+   owner and mode above, and check it with `stat`.
+3. Send one replace that states the whole `tls` object with the new `client_cert_pem` and `client_key`. It
+   needs no credential and keeps a staged one. A `400` `bad_client_key` means the server that took the call
+   cannot use the pair.
+4. Sends that are already on the wire finish on the old pair; the next attempt uses the new one. Send one
+   request through the connection and see it delivered.
+5. After the vendor has stopped using the old certificate, delete the old key file from every server. A file
+   deleted before then holds a request that read the old row for about 60 seconds, after which it goes out on the
+   new pair.
+
+**Expiry.** Nothing warns before our client certificate expires: no metric, alert, log line or audit row. Read
+each connection that has one on a schedule and look at `tls.client_certificate.not_after` (the MCP reads show
+it as `tls.client_certificate_not_after`). Only our own certificate's dates are judged by Yuzu, not those of
+the intermediates in the chain.
 
 ## A vendor secret is to be changed
 
@@ -1595,6 +1671,11 @@ and the rows of any attempt that was made).
   nothing resolves one except the check of a class C request, which marks a request `delivered` when
   it finds one row and otherwise leaves the decision to you. Its finding of none is not proof that no record
   exists, and nothing is sent again by it.
+- Client certificate (see [A client key or certificate is held or refused](#a-client-key-or-certificate-is-held-or-refused)):
+  the key is a file you put on every server that can send; a Windows server refuses it; nothing warns before
+  our certificate expires and no alert watches the holds `client_key_unavailable` and
+  `client_certificate_expired`; a token endpoint at another host or port is called without it; a direct
+  database edit of the certificate or the key name is not detected, because the credential is not bound to them.
 - TLS trust settings (see [A vendor's certificate is refused](#a-vendors-certificate-is-refused)): nothing
   warns before a certificate in a bundle expires, and an expired bundle refuses every send until its requests
   expire; a pin is the server's own key and is no substitute for a revocation check, and none is made; a

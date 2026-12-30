@@ -4479,12 +4479,17 @@ TEST_CASE("openapi_spec_json(): the outbound connection routes document the tls 
         return text.get<std::string>().find(needle) != std::string::npos;
     };
 
-    // The read view: null or the four members, none required for a reply that holds only an id.
+    // The read view: null or the seven members, none required for a reply that holds only an id.
     const json& view = spec["components"]["schemas"]["OutboundConnection"]["properties"]["tls"];
     CHECK(view["type"] == "object");
     CHECK(view["nullable"] == true);
-    CHECK(view["properties"].size() == 4);
-    CHECK(view["required"] == json({"ca_pem", "ca_certificates", "spki_pins", "min_version"}));
+    CHECK(view["properties"].size() == 7);
+    CHECK(view["required"] == json({"ca_pem", "ca_certificates", "spki_pins", "min_version",
+                                    "client_cert_pem", "client_certificate", "client_key"}));
+    const json& client = view["properties"]["client_certificate"];
+    CHECK(client["nullable"] == true);
+    CHECK(client["required"] == json({"sha256", "not_before", "not_after"}));
+    CHECK(view["properties"]["client_key"]["type"] == "string");
     CHECK(view["properties"]["min_version"]["enum"] == json({"1.2", "1.3"}));
     const json& certificate = view["properties"]["ca_certificates"]["items"];
     CHECK(certificate["required"] == json({"sha256", "not_after"}));
@@ -4493,8 +4498,12 @@ TEST_CASE("openapi_spec_json(): the outbound connection routes document the tls 
     const json& input = spec["components"]["schemas"]["OutboundTlsInput"];
     CHECK(input["nullable"] == true);
     CHECK(input["additionalProperties"] == false);
-    CHECK(input["properties"].size() == 3);
+    CHECK(input["properties"].size() == 5);
     CHECK(input["properties"]["ca_pem"]["maxLength"] == 24576);
+    CHECK(input["properties"]["client_cert_pem"]["maxLength"] == 12288);
+    CHECK(input["properties"]["client_key"]["maxLength"] == 64);
+    CHECK(input["properties"]["client_key"]["pattern"] == "^[a-z0-9][a-z0-9_-]{0,63}$");
+    CHECK_FALSE(input["properties"].contains("client_certificate"));
     CHECK(input["properties"]["spki_pins"]["maxItems"] == 8);
     CHECK(input["properties"]["spki_pins"]["items"]["minLength"] == 44);
     CHECK(input["properties"]["spki_pins"]["items"]["maxLength"] == 44);
@@ -4502,6 +4511,8 @@ TEST_CASE("openapi_spec_json(): the outbound connection routes document the tls 
     CHECK(has(input["description"], "tls_required"));
     CHECK(has(input["description"], "credential_required"));
     CHECK(has(input["description"], "not a secret"));
+    CHECK(has(input["description"], "bad_client_key"));
+    CHECK(has(input["description"], "client_key_source_unavailable"));
 
     const auto body_schema = [&](const char* path, const char* method) -> const json& {
         REQUIRE(spec["paths"].contains(path));
@@ -4521,8 +4532,10 @@ TEST_CASE("openapi_spec_json(): the outbound connection routes document the tls 
     CHECK(has(put["responses"]["409"]["description"], "changed"));
     CHECK(has(put["responses"]["400"]["description"], "credential_required"));
     CHECK(has(put["responses"]["400"]["description"], "bad_tls"));
+    CHECK(has(put["responses"]["400"]["description"], "bad_client_key"));
     const json& post = spec["paths"]["/outbound/connections"]["post"];
     CHECK(has(post["responses"]["400"]["description"], "bad_tls"));
+    CHECK(has(post["responses"]["400"]["description"], "bad_client_key"));
     CHECK(has(spec["paths"]["/outbound/connections"]["get"]["description"], "TLS settings"));
     CHECK(has(spec["paths"]["/outbound/connections/{id}"]["get"]["description"], "TLS settings"));
 }

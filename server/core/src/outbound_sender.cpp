@@ -1232,6 +1232,18 @@ private:
         opened.reset(); // the credential bytes are wiped here; only the header value remains
         lease.reset();  // the token copy is wiped here too
 
+        // 7a. The client key, when the connection names a client certificate: read for this one
+        // attempt, after the credential and before anything is announced. A fault holds the
+        // request with no intent row and no attempt row, and the quota unit goes back.
+        {
+            auto identity = load_client_identity(deps_.client_identities, snapshot.spec.tls);
+            if (!identity)
+                return refuse(identity.error() == ClientIdentityFault::CertificateExpired
+                                  ? SendRefusal::ClientCertificateExpired
+                                  : SendRefusal::ClientKeyUnavailable);
+            prepared_->request.client_identity = std::move(*identity);
+        }
+
         // 8. A look has no intent: it writes its own audit row and sends the read.
         if (looking())
             return before_look_send();
@@ -1294,6 +1306,12 @@ private:
             break;
         case TokenFaultKind::Refused:
             r = SendRefusal::TokenRefused;
+            break;
+        case TokenFaultKind::ClientKeyUnavailable:
+            r = SendRefusal::ClientKeyUnavailable;
+            break;
+        case TokenFaultKind::ClientCertificateExpired:
+            r = SendRefusal::ClientCertificateExpired;
             break;
         case TokenFaultKind::Unavailable:
         case TokenFaultKind::InvalidResponse:
@@ -1876,7 +1894,8 @@ OutboundSender::OutboundSender(SenderDeps deps)
           .jitter = jitter_fn_,
           .metrics = deps_.metrics,
           .url_scheme = "https",
-          .policy = std::nullopt}) {}
+          .policy = std::nullopt,
+          .client_identities = deps_.client_identities}) {}
 
 Clock::time_point OutboundSender::now() const {
     return deps_.now ? deps_.now() : Clock::now();

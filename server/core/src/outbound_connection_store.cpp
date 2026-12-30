@@ -144,6 +144,20 @@ const std::vector<pg::PgMigration>& migrations() {
             "  min_version   TEXT   NOT NULL CHECK (min_version IN ('1.2','1.3')),"
             "  CHECK (ca_pem <> '' OR spki_pins <> '' OR min_version <> '1.2')"
             ");"},
+        // Our client certificate (with its chain) and the name of its key file. Both are empty or
+        // neither is. A row that holds only a client certificate is settings too, so the check of
+        // a row of defaults is replaced by one that counts it. The drop names the check migration 5
+        // made: if it were named otherwise the migration fails, and the old check is never left in
+        // force.
+        {6, "ALTER TABLE connection_tls"
+            "  DROP CONSTRAINT connection_tls_check,"
+            "  ADD COLUMN client_cert_pem TEXT NOT NULL DEFAULT '',"
+            "  ADD COLUMN client_key      TEXT NOT NULL DEFAULT '',"
+            "  ADD CONSTRAINT connection_tls_client_pair_check"
+            "    CHECK ((client_cert_pem = '') = (client_key = '')),"
+            "  ADD CONSTRAINT connection_tls_not_default_check"
+            "    CHECK (ca_pem <> '' OR spki_pins <> '' OR min_version <> '1.2'"
+            "           OR client_cert_pem <> '');"},
     };
     return kMigrations;
 }
@@ -239,7 +253,8 @@ bool schema_readable(PGconn* conn) {
         {"connection_definition", "connection_id, pack_name, definition_id"},
         {"connection_oauth", "connection_id, token_host, token_port, token_path, client_auth, "
                              "scope, extra"},
-        {"connection_tls", "connection_id, ca_pem, spki_pins, min_version"},
+        {"connection_tls", "connection_id, ca_pem, spki_pins, min_version, client_cert_pem, "
+                           "client_key"},
     }};
     for (const auto& probe : kProbes) {
         const std::string sql = std::string{"SELECT "} + probe.columns +
@@ -344,16 +359,16 @@ std::vector<std::string> split_pins(std::string_view text) {
 }
 
 /// The trust settings of a connection from the columns of its connection_tls row, which start at
-/// `first`: the row's key, then the CA bundle, the pins and the floor, the two texts present on the
-/// first row of a connection only. False when the row is not one the store wrote: a column that is
-/// NULL, a floor that is not a name, a CA bundle or a list of pins that is not in its canonical
-/// form, or settings that validate_tls refuses. `settings` stays empty when the connection has no
-/// row.
+/// `first`: the row's key, then the CA bundle, the pins, the floor, the client certificate and the
+/// key name, the CA bundle and the certificate present on the first row of a connection only.
+/// False when the row is not one the store wrote: a column that is NULL, a floor that is not a
+/// name, a CA bundle, a list of pins or a client chain that is not in its canonical form, or
+/// settings that validate_tls refuses. `settings` stays empty when the connection has no row.
 bool tls_at(const pg::PgResult& res, int row, int first, std::optional<TlsSettings>& settings) {
     settings.reset();
     if (PQgetisnull(res.get(), row, first) != 0)
         return true;
-    for (int column = first + 1; column <= first + 3; ++column) {
+    for (int column = first + 1; column <= first + 5; ++column) {
         if (PQgetisnull(res.get(), row, column) != 0)
             return false;
     }
@@ -364,7 +379,10 @@ bool tls_at(const pg::PgResult& res, int row, int first, std::optional<TlsSettin
     read.min_version = *floor;
     read.ca_pem = text_at(res, row, first + 1);
     read.spki_pins = split_pins(text_at(res, row, first + 2));
-    // validate_tls refuses a bundle or a pin list that is not in its canonical form.
+    read.client_cert_pem = text_at(res, row, first + 4);
+    read.client_key = text_at(res, row, first + 5);
+    // validate_tls refuses a bundle, a pin list or a client chain that is not in its canonical
+    // form, and half a pair.
     if (validate_tls(read))
         return false;
     settings = std::move(read);
@@ -375,9 +393,9 @@ bool tls_at(const pg::PgResult& res, int row, int first, std::optional<TlsSettin
 /// their token endpoints, and their TLS settings, in ONE statement, so a row and its list are read
 /// from the same snapshot. A connection of that scheme with no connection_oauth row, or of another
 /// scheme with one, is a read failure, and so is a connection_tls row that is not canonical. The
-/// join repeats a connection's columns on every one of its allowed definitions, so the two long
-/// texts of connection_tls (the CA bundle and the pins) come back on the first row of a connection
-/// only. Ordered by id, then pack, then definition id.
+/// join repeats a connection's columns on every one of its allowed definitions, so the long texts
+/// of connection_tls (the CA bundle, the pins and the client certificate) come back on the first
+/// row of a connection only. Ordered by id, then pack, then definition id.
 std::optional<std::vector<Connection>> read_connections(PGconn* conn,
                                                         std::optional<std::int64_t> id) {
     std::string sql =
@@ -391,7 +409,10 @@ std::optional<std::vector<Connection>> read_connections(PGconn* conn,
         "d.definition_id COLLATE \"C\") = 1 THEN t.ca_pem END, "
         "CASE WHEN row_number() OVER (PARTITION BY c.id ORDER BY d.pack_name COLLATE \"C\", "
         "d.definition_id COLLATE \"C\") = 1 THEN t.spki_pins END, "
-        "t.min_version "
+        "t.min_version, "
+        "CASE WHEN row_number() OVER (PARTITION BY c.id ORDER BY d.pack_name COLLATE \"C\", "
+        "d.definition_id COLLATE \"C\") = 1 THEN t.client_cert_pem END, "
+        "t.client_key "
         "FROM outbound_connection_store.connection c "
         "LEFT JOIN outbound_connection_store.connection_definition d ON d.connection_id = c.id "
         "LEFT JOIN outbound_connection_store.connection_oauth o ON o.connection_id = c.id "
@@ -510,9 +531,11 @@ std::expected<void, Error> insert_tls(PGconn* conn, std::int64_t id, const TlsSe
     const pg::PgResult res = pg::exec_params(
         conn,
         "INSERT INTO outbound_connection_store.connection_tls "
-        "(connection_id, ca_pem, spki_pins, min_version) VALUES ($1::bigint, $2, $3, $4)",
+        "(connection_id, ca_pem, spki_pins, min_version, client_cert_pem, client_key) "
+        "VALUES ($1::bigint, $2, $3, $4, $5, $6)",
         std::vector<std::string>{std::to_string(id), tls.ca_pem, join_pins(tls.spki_pins),
-                                 std::string{name(tls.min_version)}});
+                                 std::string{name(tls.min_version)}, tls.client_cert_pem,
+                                 tls.client_key});
     if (res.status() != PGRES_COMMAND_OK) {
         Error fault = Error::DbError;
         statement_failed(res, "TLS row insert failed", id, fault);
@@ -1060,7 +1083,8 @@ OutboundConnectionStore::update(std::int64_t id, std::int64_t revision, const Co
         if (keep) {
             // The CA bundle and the pins decide which server receives the credential, so a change
             // of either (added, removed or altered) is a new destination, like a moved host. The
-            // version floor is not compared: it narrows nothing the credential is bound to.
+            // version floor, the client certificate and the key name are not compared: they decide
+            // nothing about who receives the credential, so a change of them keeps it.
             const pg::PgResult trust = pg::exec_params(
                 conn,
                 "SELECT ca_pem, spki_pins FROM outbound_connection_store.connection_tls "

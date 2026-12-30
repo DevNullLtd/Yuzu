@@ -413,8 +413,8 @@ later; a sender must judge every address again when it sends.
 
 ### TLS trust settings
 
-A connection can name the certificate authorities it trusts, the server keys it accepts and the lowest TLS
-version it speaks, with any authentication scheme, `none` included. The rules, the limits and how a send
+A connection can name the certificate authorities it trusts, the server keys it accepts, the lowest TLS
+version it speaks and the client certificate it presents, with any authentication scheme, `none` included. The rules, the limits and how a send
 uses them are in [outbound-connections.md](../outbound-connections.md#tls-trust-settings). Only publicly
 addressed destinations are admitted, whatever the settings say, so a bundle is for a vendor at a public address
 whose chain ends in a root that is not in the server's trust store. A vendor on an internal address stays
@@ -425,10 +425,12 @@ unreachable: there is no private-network approval and no proxy. In short:
 | `ca_pem` | optional; PEM text of up to 12 certificate authority certificates, 24 KiB at most. For this connection it is the only trust: the operating system's trust store is not used, so it must hold the root the vendor's chain ends in |
 | `spki_pins` | optional; up to 8 pins. A pin is the Base64 SHA-256 of the server certificate's public key (44 characters, ending in `=`). The server's own certificate must match one of them, in addition to passing the chain and host name checks. A pin of an intermediate or of the root never matches |
 | `min_version` | optional; `"1.2"` (the default) or `"1.3"` |
+| `client_cert_pem` | optional, together with `client_key`; PEM text of our certificate for this vendor, then its intermediates: at most 4 certificates, 12 KiB. See [the client certificate and key file](#client-certificate-and-key-file) |
+| `client_key` | optional, together with `client_cert_pem`; the **name** of a key file in the server's `outbound-client-keys` folder. Never a path and never the key |
 
 Each key is optional and at least one must differ from its default: an object that sets nothing is `400`
-`bad_tls`. Unknown keys, a wrong type and a bundle or pin that fails its rules are `400` `bad_body` with
-fixed text that names the key and the rule. The settings are public: they are returned in full and are not a
+`bad_tls`. Unknown keys, a wrong type, a bundle, a pin or a client certificate that fails its rules and one of
+`client_cert_pem` and `client_key` without the other are `400` with fixed text that names the key and the rule. The settings are public: they are returned in full and are not a
 secret.
 
 ```json
@@ -493,7 +495,8 @@ one bundle, then the new root alone once the vendor has switched.
   `credential_mismatch` on the next send, and each request the sender claims then ends `dead` and needs a
   `replay`. Pause the connection first, and read [what to check before the credential is sent
   again](../outbound-runbook.md#before-you-send-the-credential-again).
-- A change of `min_version` alone keeps the stored credential and a staged one.
+- A change of `min_version` alone, or of the client certificate or its key name alone, keeps the stored
+  credential and a staged one.
 - A replace that leaves out `tls` on a connection that has settings is refused `409` `tls_required`:
   send the object, or `"tls": null` to remove the settings. Sending `null` for a connection that has a
   bundle or pins is a change to them, so it needs the credential too (not for scheme `none`).
@@ -501,9 +504,10 @@ one bundle, then the new root alone once the vendor has switched.
   directly in the database to the settings of such a connection is not detected. The floor is not sealed on
   any scheme.
 
-**For an `oauth2_client_credentials` connection** the token call uses all the settings when the token host
-and port are the connection's, and only the floor otherwise (public trust store, no pin). A change to any
-TLS setting drops the cached token, and the test of a staged credential follows the same rule.
+**For an `oauth2_client_credentials` connection** the token call uses all the settings, our client
+certificate included, when the token host and port are the connection's, and only the floor otherwise (public
+trust store, no pin, no client certificate). A change to any TLS setting drops the cached token, and the test
+of a staged credential follows the same rule.
 
 **What a refusal looks like.** A vendor certificate that fails the bundle, the host name or a pin, a server
 below the floor, or settings that cannot be applied ends the attempt before any request byte is written. The
@@ -519,14 +523,104 @@ leaves the request in `needs_resolution` (`probe_retry`, then `probe_timed_out` 
 |---|---|---|
 | `409` | `tls_required` | the connection has TLS settings and the body does not state them (hint: send tls with the settings to keep, or null to remove them) |
 | `400` | `bad_tls` | tls settings are not valid: set a CA bundle, a pin or min_version 1.3, or send null |
-| `400` | `bad_body` | fixed text that starts `tls.ca_pem`, `tls.spki_pins` or `tls.min_version` (for a wrong shape of the whole object, `tls must be null or an object ...`) and never holds a value |
+| `400` | `bad_body` | fixed text that starts `tls.ca_pem`, `tls.spki_pins`, `tls.min_version`, `tls.client_cert_pem` or `tls.client_key` (for a wrong shape of the whole object, `tls must be null or an object ...`) and never holds a value |
+| `400` | `bad_client_key` | a create or replace names a client certificate and this server cannot use it: fixed text that says either that the certificate is out of date (expired or not yet valid) or that the key cannot be used on this server (missing, unsafe, too large, unreadable, protected by a passphrase, not a supported key, or not matching the certificate) |
+| `409` | `client_key_unavailable`, `client_certificate_expired` | the test of a staged credential, for a connection that names a client certificate and whose token endpoint is at its own host and port: the key cannot be used, or the certificate is out of date. Nobody is contacted |
 
-**What a read shows.** `tls` is `null`, or `{ca_pem, ca_certificates, spki_pins, min_version}`, where
-`ca_certificates` holds each certificate's `sha256` (lower-case hex of the DER) and `not_after` (seconds
-since the epoch). `ca_pem` and the pins are returned as stored: canonical, one block per certificate, pins
-sorted. `ca_certificates` is read-only: send back the `tls` you read without it (a body that carries it is
-`400` `bad_body`). The MCP read shows `tls` as `null` or `{custom_ca, spki_pins, min_version}`: a boolean, a
-count and the floor, no certificate and no pin, so the certificates and the pins are read over REST.
+**What a read shows.** `tls` is `null`, or `{ca_pem, ca_certificates, spki_pins, min_version, client_cert_pem,
+client_certificate, client_key}`, where `ca_certificates` holds each certificate's `sha256` (lower-case hex of
+the DER) and `not_after` (seconds since the epoch), and `client_certificate` is `null` or `{sha256,
+not_before, not_after}` for our own certificate, in the same forms. `ca_pem`, `client_cert_pem` and the pins are
+returned as stored: canonical, one block per certificate, pins sorted. `client_key` is the key's name; it is
+empty when there is no client certificate. `ca_certificates` and `client_certificate` are read-only: send back the
+`tls` you read without them (a body that carries either is `400` `bad_body`). The MCP read shows `tls` as `null`
+or `{custom_ca, spki_pins, min_version, client_certificate, client_certificate_not_after}`: booleans, a count,
+the floor and the expiry as an integer or `null`, with no certificate, no pin and no key name, so the
+certificates, the pins and the key name are read over REST.
+
+### Client certificate and key file
+
+A vendor that wants to know who is calling can ask for a client certificate. Put our certificate for it in
+`tls.client_cert_pem` and the name of its private key file in `tls.client_key`. The rules, what each check
+does and what the holds mean are in [outbound-connections.md](../outbound-connections.md#client-certificate-and-key-file);
+this section is what you do.
+
+**Where the key goes.** One file per key, named `<name>.key`, in the folder `outbound-client-keys` inside the
+server's CA folder (`--ca-dir`). Yuzu never creates that folder and never writes, copies or deletes anything in
+it: you put the files there, on **every server that can send**, under the same name. A server without the file
+holds the requests it claims, and a create or a replace is judged on the server that takes it. The key must be
+an unencrypted PEM private key (RSA of at least 2048 bits, EC on P-256, P-384 or P-521, or Ed25519) that
+matches the first certificate of `client_cert_pem`. A key with a passphrase is refused, and Yuzu never asks
+for one.
+
+**Owner and mode.** The file must be a regular file owned by the account the server runs as, with no
+permission for group or others, one hard link, and a size from 1 byte to 1 MiB. The folder must be owned by
+that account or by root and not writable by group or others. A link, a hard link or a group-readable file is
+refused, so a container secret mount that presents a link or a group-readable file does not work: copy the
+file instead. With `SERVER_USER` the account the server runs as (the group may be any group you choose), and
+the folder and the file as `CA_DIR/outbound-client-keys/<name>.key`:
+
+```
+install -d -m 0700 -o SERVER_USER -g SERVER_GROUP "$CA_DIR/outbound-client-keys"
+install -m 0600 -o SERVER_USER -g SERVER_GROUP vendor_a.key "$CA_DIR/outbound-client-keys/vendor_a.key"
+stat -c '%U %a %h' "$CA_DIR/outbound-client-keys/vendor_a.key"
+```
+
+`install` writes a new regular file, so it also turns a mounted secret into a file that passes. `stat` must
+print the account, `600` (or `400`) and `1`. To take the passphrase off a key, write the plain key to a
+temporary file that only you can read, install it as above and delete the temporary file:
+`(umask 077; openssl pkey -in protected.key -out plain.key)` asks for the passphrase once. A Windows server
+refuses every client key, so a connection with a client certificate cannot be written on it and cannot send
+from it.
+
+**Check before you save, and after.** Make sure the certificate and the key go together:
+`openssl x509 -in client.pem -noout -pubkey | openssl sha256` and `openssl pkey -in vendor_a.key -pubout |
+openssl sha256` print the same value. Save the connection: a refusal is `400` `bad_client_key` and nothing is
+stored. Read it and compare `tls.client_certificate.sha256` with `openssl x509 -in client.pem -outform DER |
+openssl dgst -sha256 -hex`, look at `not_after`, and send one request.
+
+**Who can read the key.** Anyone who is root on the server, or the account the server runs as, can read the
+file. Anyone who may write connections can point a connection at any key file in this folder by its name, but
+cannot read it, and a signature made in a handshake is good for that one connection only, so naming a wrong
+host does not give the key away. Even so, a writer can make a connection use any key in the folder, so treat
+the right to write connections as the right to use every key there, and give each vendor its own key. A server
+that is not the vendor can see our client certificate before it is refused; it never sees the key or any
+request byte.
+
+**Rotate a certificate or a key.** Never overwrite a key file in place: the certificate would stop matching
+and every request would hold as `client_key_unavailable`. Use a new name.
+
+1. Get the new certificate and the new private key. Ask the vendor to accept both the old and the new
+   certificate for the time of the change.
+2. Put the new key in the folder under a new name (for example `vendor_a_2`), with the owner and mode above, on
+   **every** server that can send. Check it with `stat`.
+3. Send one replace (`PUT`) that states the whole `tls` object with the new `client_cert_pem` and the new
+   `client_key`. It needs no credential and keeps a staged one. A refusal `400` `bad_client_key` means this
+   server cannot use the pair; nothing was stored.
+4. Sends that are already on the wire finish on the old pair, and the next attempt of every request uses the
+   new one. Send one request through the connection and see it delivered. A server that has no copy of the new
+   file holds the requests it claims, as `client_key_unavailable`, until it has one.
+5. When the vendor has stopped using the old certificate, delete the old file from every server. If you delete
+   it before then, a request that read the old row is held for about 60 seconds and then goes out on the new pair.
+
+**When it holds.** A key that cannot be used holds the request as `client_key_unavailable`, and a certificate
+that is out of date or not yet valid holds it as `client_certificate_expired`. Nothing is sent, nothing is
+duplicated and there is nothing to resolve: the request is tried again every 60 seconds until it is
+delivered or expires. Put the file right and the next attempt works with no restart; for an expired
+certificate, replace the connection with a valid one. See [the runbook](../outbound-runbook.md#a-client-key-or-certificate-is-held-or-refused).
+
+**A vendor that refuses our certificate.** Under TLS 1.2 the refusal comes before any request byte is
+written and the request is "not sent": it waits in `retry_wait` and is tried again. Under TLS 1.3 the refusal
+arrives after our side of the handshake has finished, when the request may have been written, so Yuzu cannot
+say it was not sent: the request goes to `needs_resolution` as `ambiguous_send`. A class C request has its
+check, any other waits for you, and nothing is sent again automatically. Both sides use the highest version
+they share. The checks made before a send remove the common causes (an expired certificate, a missing
+or non-matching key).
+
+**Expiry.** Nothing warns you before our client certificate expires, apart from its date in the read
+(`tls.client_certificate.not_after`, or `tls.client_certificate_not_after` over MCP). Read each connection that
+has one on a schedule and renew well before the date. Only our own certificate's dates are judged; an
+intermediate that expires is not noticed by Yuzu.
 
 ### Errors
 
@@ -538,14 +632,14 @@ not configured.
 
 | Status | When |
 |---|---|
-| `400` | a bad body or value, an unknown definition, a changed slug, a missing credential, a refused destination, `oauth` settings that do not fit the scheme or fail their rules, `tls` settings that fail theirs, or a change to the CA bundle or the pins with no credential (`credential_required`) |
+| `400` | a bad body or value, an unknown definition, a changed slug, a missing credential, a refused destination, `oauth` settings that do not fit the scheme or fail their rules, `tls` settings that fail theirs, or a change to the CA bundle or the pins with no credential (`credential_required`), or a client certificate that this server cannot use (`bad_client_key`) |
 | `401` | not authenticated, or MFA step-up required |
 | `403` | missing permission, service-scoped or MCP-tier token, cross-site cookie write |
 | `404` | no such connection |
-| `409` | slug taken, connection limit reached, a stale `revision` or `next_revision` (`changed`), no staged credential to promote, discard or test (`next_missing`), a staged credential that cannot be used (`next_unusable`), on a stage, a current credential that cannot be used (`current_unusable`), or, on a test, a scheme with no token endpoint (`test_not_supported`), or, on a replace, a body that leaves out `tls` for a connection that has TLS settings (`tls_required`) |
+| `409` | slug taken, connection limit reached, a stale `revision` or `next_revision` (`changed`), no staged credential to promote, discard or test (`next_missing`), a staged credential that cannot be used (`next_unusable`), on a stage, a current credential that cannot be used (`current_unusable`), or, on a test, a scheme with no token endpoint (`test_not_supported`), or, on a replace, a body that leaves out `tls` for a connection that has TLS settings (`tls_required`), or, on a test, a client key that cannot be used or a client certificate that is out of date (`client_key_unavailable`, `client_certificate_expired`) |
 | `411` / `413` | no declared body length / body over 96 KiB |
 | `429` | a test of this connection ran in the last 60 seconds or is running (`test_too_soon`) |
-| `503` | store unavailable or failed, a KEK operation running during a credential write (create, replace with a credential, stage or promote), the audit log unavailable, too many host lookups in progress, two tests already running (`test_busy`), a test that ended in an unexpected error (`test_failed`), or a server that is stopping; retry after the time in `Retry-After` when the answer carries one. After a failed store write, read the connection to see whether it was applied |
+| `503` | store unavailable or failed, a KEK operation running during a credential write (create, replace with a credential, stage or promote), the audit log unavailable, too many host lookups in progress, two tests already running (`test_busy`), a test that ended in an unexpected error (`test_failed`), a create or replace that names a client certificate on a server that has no key source, or a server that is stopping; retry after the time in `Retry-After` when the answer carries one. After a failed store write, read the connection to see whether it was applied |
 
 ### Health
 
@@ -649,8 +743,9 @@ write route and writes no audit row of its own.
 
 `list_outbound_connections`, `get_outbound_connection` and `list_outbound_connection_health` only.
 The first two return `id`, `slug`, `paused`, `auth_scheme` (which may be `oauth2_client_credentials`),
-`origin` (scheme, host and port), `quota_group`, `tls` (`null`, or `{custom_ca, spki_pins, min_version}`:
-whether a custom CA bundle is set, the number of pins and the floor, never a certificate or a pin) and
+`origin` (scheme, host and port), `quota_group`, `tls` (`null`, or `{custom_ca, spki_pins, min_version, client_certificate, client_certificate_not_after}`:
+whether a custom CA bundle is set, the number of pins, the floor, whether a client certificate is set and its
+expiry as an integer or `null`, never a certificate, a pin or a key name) and
 `allowed_definitions`. No path prefix, header name, `has_credential`, token endpoint or credential. `list_outbound_connection_health` takes no
 arguments and answers the same body as the health route: per connection the queue depth, the
 circuit and one health word (see [Health](#health)); it needs `OutboundConnection:Read` and
@@ -671,7 +766,9 @@ of an attempted or success row holds the correlation id, slug, destination origi
 fingerprint of the full URL, scheme name, whether the credential was set, kept, removed (a delete of a connection that held one) or absent (`credential=set`, `kept`, `removed` or `none`), the number
 of definitions, the quota group (`quota_group=<name>`, empty when there is none), the TLS settings (`tls=none`, or
 `tls=ca:<certificates>,pins:<pins>,min:<version>,trust:<first 16 hex digits of the trust digest>`, or
-`tls=...,trust:unknown` when the digest cannot be computed; a
+`tls=...,trust:unknown` when the digest cannot be computed; with a client certificate the word also
+carries `client_cert:<first 16 hex digits of its SHA-256>,client_key:<name>,client_cert_not_after:<seconds since the epoch>`,
+which the `trust:` digest does not cover; a
 replace that changes them adds the value before the replace as `tls_before=...`; the words come after the
 authentication fields and before `credential=`, separated by one space) and, on a replace, up to eight added and eight removed. The delete, pause and resume rows carry the same `tls=` for the connection as it was. For an
 `oauth2_client_credentials` connection it also holds the token endpoint's origin with a fingerprint
@@ -697,7 +794,8 @@ store error or a stopping server; a number that changed after the route read the
 The outcome row of a test that ran holds the same detail and adds ` test_result=<result> status_class=<class>`, both
 fixed names, never a status code or any text from the token endpoint; any other outcome row holds the correlation
 id, the `reason=` and the slug only. A staged credential that cannot be used writes a `failure` row
-with `reason=next_unusable` and uses up no part of the minute. The rows name the connection, not the
+with `reason=next_unusable`, and a client key that cannot be used or a client certificate that is out of date writes one with
+`reason=client_key_unavailable` or `reason=client_certificate_expired`; neither makes a call or uses up any part of the minute. The rows name the connection, not the
 endpoint. To find the endpoint that was asked, read the `success` row of the last `create` or `update`
 with the same `target_id` that was written before the test's `attempted` row (by audit id): it holds the scheme
 and host of the token endpoint and a fingerprint of its full URL. The row
@@ -717,9 +815,14 @@ means that the result is not recorded and the call may have been made: treat the
 - Public HTTPS destinations only; no private-network approval and no proxy.
 - TLS settings are a CA bundle, pins and a version floor for one connection. Pins and the floor narrow what is
   accepted; a bundle replaces the server's trust store for the connection, so a server the store would refuse
-  is accepted when the bundle trusts it. There is no client certificate, and revocation (CRL, OCSP) is not
-  checked: a pin is the server's own key and is no substitute. An edit made directly in the database to the
-  settings of a `none` connection is not detected.
+  is accepted when the bundle trusts it. Revocation (CRL, OCSP) is not checked: a pin is the server's own
+  key and is no substitute. An edit made directly in the database to the settings of a `none` connection is
+  not detected, and an edit to the client certificate or the key name is not detected on any scheme, because
+  the sealed credential is not bound to them.
+- The client key is a file you put on every server that can send: Yuzu does not create it, copy it or delete
+  it, and a Windows server refuses it. Nothing warns before our client certificate expires; read
+  `tls.client_certificate.not_after` on a schedule. A token endpoint at another host or port is called without
+  the client certificate.
 - Nothing warns before a certificate in a bundle expires: no metric, alert or log line. An expired bundle
   refuses every send, and the queued requests end `expired` after their lifetime (24 hours by default). Read
   each connection that has a bundle on a schedule and look at `tls.ca_certificates[].not_after` (the

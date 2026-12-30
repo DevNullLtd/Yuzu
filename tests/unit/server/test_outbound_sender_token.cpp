@@ -16,6 +16,7 @@
 #include "outbound_credential_injection.hpp" // detail::append_base64
 #include "outbound_pack.hpp"
 #include "outbound_render.hpp"
+#include "outbound_request_support.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 #include <spdlog/sinks/ostream_sink.h>
@@ -349,7 +350,7 @@ struct Rig {
 
     /// `oauth`: the connection authenticates with the client credentials grant; false makes it a
     /// static bearer connection (the token endpoint is then never asked).
-    explicit Rig(bool oauth = true) {
+    explicit Rig(bool oauth = true, const ClientIdentitySource* identities = nullptr) {
         backend.log = &log;
         transport.log = &log;
         Connection c;
@@ -405,6 +406,7 @@ struct Rig {
                         }},
                         0ms,
                         1};
+        deps.client_identities = identities;
         sender = std::make_unique<OutboundSender>(std::move(deps));
         sender->seed_metrics();
     }
@@ -1073,4 +1075,140 @@ TEST_CASE("sender token tls: a settings change under an unchanged revision fetch
     REQUIRE(rig.transport.token_calls == 3);
     CHECK(rig.transport.token_requests[2].tls == std::optional<TlsSettings>{floor_only()});
     CHECK(rig.transport.resource_requests[3].tls->min_version == TlsFloor::Tls13);
+}
+
+// --- the client certificate of the connection ---------------------------------------------------
+
+namespace {
+
+constexpr const char* kFetches = "yuzu_server_outbound_token_fetches_total";
+
+using yuzu::test::CountingIdentitySource;
+
+/// A connection whose resource and token endpoint are one host and port, with the fixture's
+/// client certificate and the given floor.
+void own_token_host(Rig& rig, const yuzu::test::ClientIdentityFixture& ids,
+                    TlsFloor floor = TlsFloor::Tls12) {
+    rig.backend.conn->spec.host = "login.example.com";
+    TlsSettings settings = ids.settings();
+    settings.min_version = floor;
+    rig.backend.conn->spec.tls = settings;
+}
+
+} // namespace
+
+TEST_CASE("sender token client key: a token call to the connection's own host and port carries "
+          "the identity, as does the resource call",
+          "[outbound_sender][outbound_sender_token][outbound_client_key]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    yuzu::test::ClientIdentityFixture ids;
+    yuzu::test::CountingIdentitySource source{ids.source()};
+    Rig rig{true, &source};
+    own_token_host(rig, ids);
+    rig.queue(1);
+    CHECK(rig.tick() == 1);
+    REQUIRE(rig.transport.token_requests.size() == 1);
+    REQUIRE(rig.transport.resource_requests.size() == 1);
+    CHECK(rig.transport.token_requests[0].client_identity != nullptr);
+    CHECK(rig.transport.resource_requests[0].client_identity != nullptr);
+    CHECK(rig.transport.token_requests[0].tls ==
+          std::optional<TlsSettings>{rig.backend.conn->spec.tls});
+    // One read for the token call and one for the send: the key is never kept between them.
+    CHECK(source.loads() == 2);
+}
+
+TEST_CASE("sender token client key: a token call to another host or port reads no key and "
+          "carries none",
+          "[outbound_sender][outbound_sender_token][outbound_client_key]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    yuzu::test::ClientIdentityFixture ids;
+    for (const bool other_port : {false, true}) {
+        INFO(other_port ? "the same host, another port" : "another host");
+        CountingIdentitySource source{ids.source()};
+        Rig rig{true, &source};
+        own_token_host(rig, ids, TlsFloor::Tls13);
+        if (other_port)
+            rig.backend.conn->spec.oauth.token_port = 8443;
+        else
+            rig.backend.conn->spec.host = "records.example.com";
+        rig.queue(1);
+        CHECK(rig.tick() == 1);
+        REQUIRE(rig.transport.token_requests.size() == 1);
+        REQUIRE(rig.transport.resource_requests.size() == 1);
+        CHECK(rig.transport.token_requests[0].client_identity == nullptr);
+        CHECK(rig.transport.token_requests[0].tls == std::optional<TlsSettings>{floor_only()});
+        CHECK(rig.transport.resource_requests[0].client_identity != nullptr);
+        // The only read is the resource's.
+        REQUIRE(source.loads() == 1);
+        CHECK(source.asked()[0] == *rig.backend.conn->spec.tls);
+    }
+}
+
+TEST_CASE("sender token client key: a fault reading the key for the token call holds the request "
+          "with its own reason, no call, no fetch row and no pacer wait",
+          "[outbound_sender][outbound_sender_token][outbound_client_key]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    struct Fault {
+        const char* name;
+        const char* reason;
+        std::function<void(yuzu::test::ClientIdentityFixture&)> make;
+        std::function<void(yuzu::test::ClientIdentityFixture&)> fix;
+    };
+    const std::vector<Fault> faults{
+        {"missing", "client_key_unavailable",
+         [](yuzu::test::ClientIdentityFixture& f) { f.remove_key(); },
+         [](yuzu::test::ClientIdentityFixture& f) { f.write_key(); }},
+        {"expired", "client_certificate_expired",
+         [](yuzu::test::ClientIdentityFixture& f) { f.expire(); },
+         [](yuzu::test::ClientIdentityFixture& f) { f.unexpire(); }},
+    };
+    for (const auto& fault : faults) {
+        INFO(fault.name);
+        yuzu::test::ClientIdentityFixture ids;
+        CountingIdentitySource source{ids.source()};
+        Rig rig{true, &source};
+        own_token_host(rig, ids);
+        fault.make(ids);
+        rig.queue(3);
+        CHECK(rig.tick() == 3);
+        CHECK(rig.transport.token_calls == 0);
+        CHECK(rig.transport.resource_sends == 0);
+        CHECK(fetch_rows(rig) == 0);
+        for (const char* result : {"ok", "refused", "unavailable", "invalid_response"})
+            CHECK(rig.counter(kFetches, "result", result) == 0.0);
+        CHECK_FALSE(rig.logged("audit:outbound.request.send_intent"));
+        CHECK(rig.backend.settles.empty());
+        // Every request names the fault itself: nothing is paced or remembered.
+        CHECK(rig.release_reasons() == std::vector<std::string>(3, fault.reason));
+        CHECK(rig.counter(kRefused, "reason", fault.reason) == 3.0);
+        CHECK(rig.metrics.counter("yuzu_server_outbound_paced_total").value() == 0.0);
+        for (const auto& row : rig.rows)
+            CHECK(row.action == "outbound.request.authorization_revoked");
+        for (const auto& secret : ids.secrets())
+            CHECK(rig.metrics.serialize().find(secret) == std::string::npos);
+
+        // Fixed: the very next request fetches a token and sends.
+        fault.fix(ids);
+        rig.queue(1);
+        CHECK(rig.tick() == 1);
+        CHECK(rig.transport.token_calls == 1);
+        CHECK(rig.transport.resource_sends == 1);
+        CHECK(rig.transport.token_requests[0].client_identity != nullptr);
+    }
+}
+
+TEST_CASE("sender token client key: with no source a token call that names a certificate is "
+          "held",
+          "[outbound_sender][outbound_sender_token][outbound_client_key]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    yuzu::test::ClientIdentityFixture ids;
+    Rig rig; // no identity source
+    own_token_host(rig, ids);
+    rig.queue(1);
+    CHECK(rig.tick() == 1);
+    CHECK(rig.transport.token_calls == 0);
+    CHECK(rig.transport.resource_sends == 0);
+    REQUIRE(rig.backend.releases.size() == 1);
+    CHECK(rig.backend.releases[0].reason == "client_key_unavailable");
+    CHECK(fetch_rows(rig) == 0);
 }

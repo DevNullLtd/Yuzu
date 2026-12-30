@@ -145,6 +145,16 @@ public:
     virtual bool delete_kek(std::string_view key_ref) = 0;
 };
 
+/// Why load_key_strict refused a key. A fault carries no path and no text.
+enum class StrictKeyFault : std::uint8_t {
+    BadName,     ///< not a safe file name component
+    Missing,     ///< the folder or the file is not there
+    Unsafe,      ///< a link, a wrong owner, a mode or a folder others can use, a file that is not regular
+    TooLarge,    ///< over 1 MiB
+    ReadFailed,  ///< empty, short, longer than it was, or any other failure
+    Unsupported, ///< this platform does not check what the read needs
+};
+
 /// File-backed key store. Keys live as `<base_dir>/<key_id>.key` with mode 0600
 /// inside a 0700 directory (`store_named_file` writes an operator-named file the
 /// same way and leaves an existing directory's mode alone). `key_ref` is the
@@ -178,6 +188,17 @@ public:
     [[nodiscard]] std::optional<std::array<std::uint8_t, 32>>
     kek_check_value(std::string_view key_ref, std::string_view kcv_alg) override;
     bool delete_kek(std::string_view key_ref) override;
+
+    /// Reads `<base_dir>/<key_id>.key` for a private key that only an operator may supply, and
+    /// judges the file it OPENED, never its path a second time. The folder is opened without
+    /// following a link and must belong to this process's user or to root and allow no write to
+    /// group or others. The file is opened inside it without following a link and must be a regular
+    /// file of this process's user, with no access for group or others, one hard link, and 1 byte to
+    /// 1 MiB. The bytes go straight into a wiping buffer; a file longer or shorter than its size on
+    /// open is ReadFailed. Not on KeyProvider: the other callers keep load_key. POSIX only; on
+    /// Windows the answer is Unsupported.
+    [[nodiscard]] std::expected<SecureBuffer, StrictKeyFault>
+    load_key_strict(std::string_view key_id) const;
 
     /// Exposed for callers/tests that need the resolved on-disk location for a
     /// given id without storing anything.

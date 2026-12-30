@@ -34,13 +34,19 @@
 /// bundle's certificates. The version floor is set on the client's TLS context and the result is
 /// checked. Key pins use the one session verifier, which answers only "no decision" (the library's
 /// chain and host name checks then run) or "rejected": it never accepts, because an accept would
-/// skip those checks. A setting that cannot be applied ends the attempt NotSent
-/// `LocalResourceUnavailable`, before `send`: nothing falls back to other trust. A refusal by the
-/// chain, the host name, a pin or the floor ends the connection during or right after the
-/// handshake, before any request byte.
+/// skip those checks. Our own certificate and key, when the settings name them, come from the
+/// request's identity and go onto the client's context in the same step; an identity that cannot
+/// be applied is a setting that cannot be applied. A setting that cannot be applied ends the
+/// attempt NotSent `LocalResourceUnavailable`, before `send`: nothing falls back to other trust or
+/// to no certificate. A refusal by the chain, the host name, a pin or the floor ends the
+/// connection during or right after the handshake, before any request byte. A vendor's refusal of
+/// our certificate is a TLS alert and the transport adds no rule for it: under TLS 1.2 it comes
+/// before our side of the handshake ends (NotSent, no request byte); under TLS 1.3 it comes after,
+/// when the request may already be written (Ambiguous).
 
 #include "outbound_transport.hpp"
 
+#include "outbound_client_identity.hpp"
 #include "outbound_http_client.hpp"
 #include "outbound_send_classify.hpp"
 #include "outbound_tls.hpp"
@@ -479,6 +485,10 @@ private:
         const auto version = floor_version(tls.min_version);
         if (!version || !httplib::tls::set_min_version(ctx, *version))
             return false;
+        // Our certificate: a request whose settings name one is never sent without it.
+        if (call.request.client_identity &&
+            !apply_client_identity(static_cast<ssl_ctx_st*>(ctx), *call.request.client_identity))
+            return false;
         if (!tls.spki_pins.empty()) {
             // The only session verifier of this file. It answers "no decision" (the library's
             // chain and host name checks then run) or "rejected", never an accept.
@@ -819,7 +829,9 @@ void send_call(const TransportConfig& cfg, const net::LookupFn& lookup,
         return;
     }
     const auto target = parse_target(request.url);
-    if (!target || !allowed_method(request.method) || !headers_valid(request)) {
+    if (!target || !allowed_method(request.method) || !headers_valid(request) ||
+        (target->scheme == "https" &&
+         !client_identity_present(request.tls, request.client_identity))) {
         out.core = core_of(OutcomeReason::InvalidRequest);
         return;
     }

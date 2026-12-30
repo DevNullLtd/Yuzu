@@ -13,8 +13,9 @@
 /// connection that is still waiting gets the claim back unsent); the circuit check (a connection
 /// whose circuit is open gets the claim back unsent); reauthorise on one snapshot of the
 /// connection; re-validate the row; the quota admission (a quota group that is held or out of
-/// budget gets the claim back unsent); open the credential; render; prepare and inject; the intent
-/// audit row; the intent insert; the pre-send recheck; the send; wipe; classify; read the budget
+/// budget gets the claim back unsent); open the credential; render; prepare and inject; load the
+/// client key, when the connection names a client certificate (a fault holds the request, with no
+/// intent row and no attempt row); the intent audit row; the intent insert; the pre-send recheck; the send; wipe; classify; read the budget
 /// headers and apply the holds; settle; the outcome audit row. Nothing before the intent insert
 /// writes a byte to the network, and a refusal before it leaves no attempt row. An exception after
 /// the intent insert is ambiguous. A connection that authenticates with the OAuth 2.0 client
@@ -135,6 +136,8 @@ enum class SendRefusal : std::uint8_t {
     ClaimTooShort,         ///< hold: the claim has no room left for a whole send
     TokenUnavailable,      ///< hold: no access token now (the token endpoint is down or unusable)
     TokenRefused,          ///< hold: the token endpoint refused the connection's client credentials
+    ClientKeyUnavailable,  ///< hold: our client key file cannot be used now (a fix lets it send)
+    ClientCertificateExpired, ///< hold: our client certificate is out of date
     kCount,
 };
 
@@ -184,6 +187,10 @@ inline constexpr std::size_t kSendRefusalCount = static_cast<std::size_t>(SendRe
         return "token_unavailable";
     case SendRefusal::TokenRefused:
         return "token_refused";
+    case SendRefusal::ClientKeyUnavailable:
+        return "client_key_unavailable";
+    case SendRefusal::ClientCertificateExpired:
+        return "client_certificate_expired";
     case SendRefusal::kCount:
         break;
     }
@@ -203,6 +210,8 @@ inline constexpr std::size_t kSendRefusalCount = static_cast<std::size_t>(SendRe
     case SendRefusal::ClaimTooShort:
     case SendRefusal::TokenUnavailable:
     case SendRefusal::TokenRefused:
+    case SendRefusal::ClientKeyUnavailable:
+    case SendRefusal::ClientCertificateExpired:
         return true;
     default:
         return false;
@@ -408,6 +417,11 @@ struct SenderDeps {
     /// The per-connection circuit breaker. A test passes one with its own thresholds and reads it
     /// afterwards. Empty means no breaker: every send is admitted and no result is counted.
     std::shared_ptr<OutboundCircuitBreaker> circuit = std::make_shared<OutboundCircuitBreaker>();
+    /// Where the client key of a connection that names a client certificate is read, once for each
+    /// send, check and duplicate look (and for a token call to the connection's own host). May be
+    /// null: such a connection is then held with `client_key_unavailable`, never sent without its
+    /// certificate. Must outlive the sender.
+    const ClientIdentitySource* client_identities = nullptr;
 };
 
 class OutboundSender {

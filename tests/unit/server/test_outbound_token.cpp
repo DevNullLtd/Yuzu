@@ -18,6 +18,8 @@
 
 #include "outbound_encoders.hpp"
 #include "outbound_test_support.hpp"
+#define YUZU_TEST_NO_OUTBOUND_ALIAS
+#include "outbound_request_support.hpp"
 #include "secure_buffer.hpp"
 
 #include "../test_log_capture.hpp"
@@ -191,7 +193,8 @@ struct Rig {
     std::atomic<bool> open_throws{false};
     std::unique_ptr<OAuthTokenSource> source;
 
-    explicit Rig(std::chrono::milliseconds wait_timeout = 15s) {
+    explicit Rig(std::chrono::milliseconds wait_timeout = 15s,
+                 const ClientIdentitySource* identities = nullptr) {
         transport.handler = [](const PreparedRequest&) {
             return answer(200, token_json(kToken));
         };
@@ -211,7 +214,8 @@ struct Rig {
             .url_scheme = "https",
             .policy = std::nullopt,
             .fetch_deadline = 10s,
-            .wait_timeout = wait_timeout});
+            .wait_timeout = wait_timeout,
+            .client_identities = identities});
         source->seed_metrics();
     }
 
@@ -2185,4 +2189,183 @@ TEST_CASE("T-TOK tls source: a change to any TLS setting drops the cached token"
         REQUIRE(rig.source->acquire(changed).has_value());
         CHECK(rig.transport.calls == 2);
     }
+}
+
+// ==================================================================================================
+// Our client certificate on a token call
+// ==================================================================================================
+
+TEST_CASE("T-TOK client key: the identity is read for a call to the connection's own endpoint and "
+          "for no other",
+          "[outbound_token][outbound_client_key]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    yuzu::test::ClientIdentityFixture ids;
+    struct Row {
+        const char* name;
+        std::function<void(Connection&)> arrange;
+        bool carries;
+    };
+    const std::vector<Row> rows{
+        {"the token endpoint is the connection's own", [](Connection& c) { same_endpoint(c); },
+         true},
+        {"another host", [](Connection&) {}, false},
+        {"the same host and another port",
+         [](Connection& c) {
+             same_endpoint(c);
+             c.spec.oauth.token_port = 8443;
+         },
+         false},
+    };
+    for (const auto& row : rows) {
+        INFO(row.name);
+        yuzu::test::CountingIdentitySource counting{ids.source()};
+        Rig rig{15s, &counting};
+        Connection c = make_connection();
+        TlsSettings settings = ids.settings();
+        settings.min_version = TlsFloor::Tls13;
+        c.spec.tls = settings;
+        row.arrange(c);
+        REQUIRE(rig.source->acquire(c).has_value());
+        REQUIRE(rig.transport.requests.size() == 1);
+        CHECK((rig.transport.requests[0].client_identity != nullptr) == row.carries);
+        CHECK(counting.loads() == (row.carries ? 1 : 0));
+        if (row.carries) {
+            CHECK(rig.transport.requests[0].tls == std::optional<TlsSettings>{settings});
+        } else {
+            CHECK(rig.transport.requests[0].tls == std::optional<TlsSettings>{floor_only_for_test()});
+        }
+    }
+}
+
+TEST_CASE("T-TOK client key: a connection that names no client certificate never reads a key",
+          "[outbound_token][outbound_client_key]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    yuzu::test::ClientIdentityFixture ids;
+    yuzu::test::CountingIdentitySource counting{ids.source()};
+    Rig rig{15s, &counting};
+    Connection c = make_connection();
+    same_endpoint(c);
+    c.spec.tls = trust_for_test();
+    REQUIRE(rig.source->acquire(c).has_value());
+    CHECK(counting.loads() == 0);
+    CHECK(rig.transport.requests[0].client_identity == nullptr);
+}
+
+TEST_CASE("T-TOK client key: a fault reading the key ends the fetch with no call, no note and no "
+          "wait, and the next caller reads the key again",
+          "[outbound_token][outbound_client_key]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    struct Row {
+        const char* name;
+        ClientIdentityFault fault;
+        TokenFaultKind kind;
+    };
+    const std::vector<Row> rows{
+        {"key unavailable", ClientIdentityFault::KeyUnavailable,
+         TokenFaultKind::ClientKeyUnavailable},
+        {"certificate expired", ClientIdentityFault::CertificateExpired,
+         TokenFaultKind::ClientCertificateExpired},
+    };
+    for (const auto& row : rows) {
+        INFO(row.name);
+        yuzu::test::ClientIdentityFixture ids;
+        yuzu::test::CountingIdentitySource counting{ids.source()};
+        Rig rig{15s, &counting};
+        Connection c = make_connection();
+        same_endpoint(c);
+        c.spec.tls = ids.settings();
+        counting.fail_with(row.fault);
+        for (int attempt = 1; attempt <= 2; ++attempt) {
+            auto lease = rig.source->acquire(c);
+            REQUIRE_FALSE(lease.has_value());
+            const TokenFault& fault = lease.error();
+            CHECK(fault.kind == row.kind);
+            CHECK_FALSE(fault.fetch.has_value());
+            CHECK(fault.retry_in == 0s);
+            CHECK(counting.loads() == attempt);
+        }
+        CHECK(rig.transport.calls == 0);
+        for (const char* result : {"ok", "refused", "unavailable", "invalid_response"})
+            CHECK(rig.fetches(result) == 0.0);
+        // Fixed: the very next caller fetches, with the identity.
+        counting.fail_with(std::nullopt);
+        REQUIRE(rig.source->acquire(c).has_value());
+        CHECK(rig.transport.calls == 1);
+        CHECK(rig.transport.requests[0].client_identity != nullptr);
+    }
+    CHECK(token_fault_kind_name(TokenFaultKind::ClientKeyUnavailable) == "client_key_unavailable");
+    CHECK(token_fault_kind_name(TokenFaultKind::ClientCertificateExpired) ==
+          "client_certificate_expired");
+}
+
+TEST_CASE("T-TOK client key: a key file that is gone or a clock past the certificate gives the "
+          "same faults through the real source",
+          "[outbound_token][outbound_client_key]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    yuzu::test::ClientIdentityFixture ids;
+    Rig rig{15s, &ids.source()};
+    Connection c = make_connection();
+    same_endpoint(c);
+    c.spec.tls = ids.settings();
+    ids.remove_key();
+    auto missing = rig.source->acquire(c);
+    REQUIRE_FALSE(missing.has_value());
+    CHECK(missing.error().kind == TokenFaultKind::ClientKeyUnavailable);
+    ids.write_key();
+    ids.expire();
+    auto expired = rig.source->acquire(c);
+    REQUIRE_FALSE(expired.has_value());
+    CHECK(expired.error().kind == TokenFaultKind::ClientCertificateExpired);
+    ids.unexpire();
+    REQUIRE(rig.source->acquire(c).has_value());
+    CHECK(rig.transport.calls == 1);
+    for (const auto& secret : ids.secrets()) {
+        CHECK(fault_text(missing.error()).find(secret) == std::string::npos);
+        CHECK(rig.metrics.serialize().find(secret) == std::string::npos);
+    }
+}
+
+TEST_CASE("T-TOK client key: with no source a call that names a certificate is never made",
+          "[outbound_token][outbound_client_key]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    yuzu::test::ClientIdentityFixture ids;
+    Rig rig; // no identity source
+    Connection c = make_connection();
+    same_endpoint(c);
+    c.spec.tls = ids.settings();
+    auto lease = rig.source->acquire(c);
+    REQUIRE_FALSE(lease.has_value());
+    CHECK(lease.error().kind == TokenFaultKind::ClientKeyUnavailable);
+    CHECK(rig.transport.calls == 0);
+
+    // The shared helper: no settings and no certificate need no source; a certificate does.
+    const auto none = load_client_identity(nullptr, std::nullopt);
+    REQUIRE(none.has_value());
+    CHECK(*none == nullptr);
+    const auto floor = load_client_identity(nullptr, std::optional<TlsSettings>{floor_only_for_test()});
+    REQUIRE(floor.has_value());
+    CHECK(*floor == nullptr);
+    const auto named = load_client_identity(nullptr, std::optional<TlsSettings>{ids.settings()});
+    REQUIRE_FALSE(named.has_value());
+    CHECK(named.error() == ClientIdentityFault::KeyUnavailable);
+}
+
+TEST_CASE("T-TOK client key: a direct call puts the identity it is given on its one request",
+          "[outbound_token][outbound_client_key]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    yuzu::test::ClientIdentityFixture ids;
+    ScriptedTransport transport;
+    transport.handler = [](const PreparedRequest&) {
+        return answer(200, token_json(kToken));
+    };
+    const auto loaded = ids.source().load(ids.settings());
+    REQUIRE(loaded.has_value());
+    const OpenedCredential credential = opened(kClientId, kClientSecret);
+    const auto call = call_token_endpoint(transport, oauth_with(OAuthClientAuth::Basic), "https",
+                                          DestinationPolicy::public_only(),
+                                          std::optional<TlsSettings>{ids.settings()}, credential,
+                                          10s, *loaded);
+    REQUIRE(call.token.has_value());
+    REQUIRE(transport.requests.size() == 1);
+    CHECK(transport.requests[0].client_identity == *loaded);
 }

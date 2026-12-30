@@ -204,6 +204,9 @@ enum class ConnectionError : std::uint8_t {
     TestTooSoon,      ///< credential test, and one of this connection ran within the last minute or
                       ///< is running
     TestBusy,         ///< credential test, and the server already runs as many as it allows
+    BadClientKey,     ///< a write, and the key file or the certificate cannot be used on this server
+    ClientKeyUnavailable,     ///< credential test, and the client key file cannot be used
+    ClientCertificateExpired, ///< credential test, and our client certificate is out of date
     kCount,
 };
 
@@ -294,6 +297,12 @@ struct UpdateResult {
         return "test_too_soon";
     case E::TestBusy:
         return "test_busy";
+    case E::BadClientKey:
+        return "bad_client_key";
+    case E::ClientKeyUnavailable:
+        return "client_key_unavailable";
+    case E::ClientCertificateExpired:
+        return "client_certificate_expired";
     case E::kCount:
         break;
     }
@@ -324,9 +333,10 @@ validate_credential(AuthScheme scheme, const std::optional<CredentialInput>& cre
 [[nodiscard]] std::optional<ConnectionError>
 validate_credential(const ConnectionSpec& spec, const std::optional<CredentialInput>& credential);
 
-/// The TLS settings for the token endpoint of `spec`. The connection's own settings when the token
-/// host and port are the connection's; otherwise only its version floor (nullopt when that is the
-/// default), because the CA bundle and the pins describe the connection's host and no other.
+/// The TLS settings for the token endpoint of `spec`. The connection's own settings, client
+/// certificate included, when the token host and port are the connection's; otherwise only its
+/// version floor (nullopt when that is the default), because the CA bundle, the pins and the
+/// client certificate describe the connection's host and no other.
 [[nodiscard]] std::optional<TlsSettings> token_endpoint_tls(const ConnectionSpec& spec);
 
 /// The extra form fields as one canonical fragment, `a=b&c=d`, every name and value
@@ -340,7 +350,8 @@ validate_credential(const ConnectionSpec& spec, const std::optional<CredentialIn
 /// A string that is equal for two snapshots of a connection exactly when these are equal: id,
 /// revision, host, port, path prefix, token host, token port, token path and scheme name (the
 /// destination fields the sealed credential is bound to, plus the row's id and revision), and the
-/// TLS settings (the CA bundle, the pins and the version floor). Each is
+/// TLS settings (the CA bundle, the pins, the version floor, the client certificate and the key
+/// name). Each is
 /// written as its length, a colon and its bytes, so no two different sets of fields give the same
 /// string. Holds no secret.
 [[nodiscard]] std::string oauth_fingerprint(const Connection& connection);

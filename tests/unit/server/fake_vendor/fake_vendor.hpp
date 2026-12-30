@@ -169,6 +169,13 @@ enum class Continue100 {
     Always,
 };
 
+/// Whether a TLS listener asks the client for a certificate.
+enum class ClientAuth {
+    None,     ///< no CertificateRequest
+    Optional, ///< asks; a client with no certificate is served; one with a certificate must pass
+    Required, ///< asks; a client with no certificate, or one that does not pass, is refused
+};
+
 /// How a connection's TLS handshake goes. The two fault modes work on the raw socket (no OpenSSL
 /// on the server side) and run on a plain listener as well; after them the connection ends.
 enum class Handshake {
@@ -341,6 +348,9 @@ struct ConnectionRecord {
     int client_alert = -1;
     int server_alert = -1; ///< first alert this server sent, close_notify excluded
     bool client_close_notify = false;
+    /// SHA-256 of each certificate the client showed (lowercase hex of the DER): its own first,
+    /// then the rest of its chain. Empty when none was shown or the handshake did not finish.
+    std::vector<std::string> client_chain_sha256;
 
     // What arrived
     std::uint64_t app_bytes_received = 0;  ///< every application byte read, drain included
@@ -430,6 +440,11 @@ struct ListenerOptions {
     TlsProfile tls_profile = TlsProfile::Valid;
     const TestPki* pki = nullptr; ///< nullptr: shared_test_pki(); must outlive the constructor call
     int tls_max_version = 0;      ///< 0: library maximum (Valid / Untrusted / HostnameMismatch)
+    int tls_min_version = 0;      ///< 0: TLS 1.2 (Valid / Untrusted / HostnameMismatch)
+    /// Whether the listener asks for a client certificate, and the authority (PEM, one or more
+    /// certificates) it checks one against. Ignored on a plain listener. An empty `client_ca_pem` with a request for a certificate trusts nobody.
+    ClientAuth client_auth = ClientAuth::None;
+    std::string client_ca_pem;
     int rcvbuf = 0;               ///< SO_RCVBUF on the listening socket (inherited); 0: default
     int backlog = 64;
     Ms connection_cap{10000}; ///< hard bound on one connection's life, from accept

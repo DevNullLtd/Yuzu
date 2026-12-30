@@ -19,6 +19,7 @@
 #endif
 
 #include "fake_vendor/fake_vendor.hpp"
+#include "outbound_client_cert_support.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_tostring.hpp>
@@ -45,12 +46,16 @@
 
 namespace ob = yuzu::server::outbound;
 namespace fv = yuzu::test::fake_vendor;
+namespace oc = yuzu::test::outbound;
 
 template <> struct Catch::StringMaker<ob::TlsFault> {
     static std::string convert(ob::TlsFault f) {
         static constexpr const char* kNames[] = {
             "CaTooLarge",   "CaNotCertificates", "CaTooMany",    "CaNotAuthority", "PinMalformed",
-            "PinDuplicate", "PinsTooMany",       "NotCanonical", "Empty"};
+            "PinDuplicate", "PinsTooMany",       "NotCanonical", "Empty",
+            "ClientChainTooLarge", "ClientChainNotCertificates", "ClientChainTooMany",
+            "ClientCertificateUnusable", "ClientChainOrder", "ClientKeyName",
+            "ClientPairIncomplete"};
         const auto i = static_cast<std::size_t>(f);
         return i < std::size(kNames) ? kNames[i] : "TlsFault(?)";
     }
@@ -980,4 +985,375 @@ TEST_CASE("outbound_tls: a peer that sends only its own certificate, and the tes
     CHECK(ob::peer_key_is_pinned(ssl, {independent_pin(pki.leaf_cert_pem)}));
     CHECK_FALSE(ob::peer_key_is_pinned(ssl, {independent_pin(kCaA)}));
     CHECK_FALSE(ob::peer_key_is_pinned(ssl, {kPinA}));
+}
+
+// ── The client certificate ───────────────────────────────────────────────────
+
+namespace {
+
+std::optional<ob::TlsFault> chain_fault_of(std::string_view pem) {
+    auto r = ob::canonical_client_chain(pem);
+    if (r)
+        return std::nullopt;
+    return r.error();
+}
+
+ob::TlsSettings client_settings(std::string chain, std::string key) {
+    ob::TlsSettings s;
+    s.client_cert_pem = std::move(chain);
+    s.client_key = std::move(key);
+    return s;
+}
+
+/// Four certificates (ours, two intermediates, a root), each with `pad` bytes of subject text, made
+/// from keys the caller owns so the loop that sizes the chain does not generate new ones.
+struct FourKeys {
+    oc::PkeyPtr root = oc::make_key(oc::KeyKind::Ec256);
+    oc::PkeyPtr i1 = oc::make_key(oc::KeyKind::Ec256);
+    oc::PkeyPtr i2 = oc::make_key(oc::KeyKind::Ec256);
+    oc::PkeyPtr leaf = oc::make_key(oc::KeyKind::Ec256);
+};
+
+std::string four_chain(const FourKeys& k, std::size_t pad) {
+    oc::CertSpec authority;
+    authority.authority = true;
+    authority.pad_bytes = pad;
+    authority.cn = "Yuzu Test Root";
+    auto root = oc::make_cert(k.root.get(), authority);
+    authority.cn = "Yuzu Test I1";
+    authority.serial = 2;
+    auto i1 = oc::make_cert(k.i1.get(), authority, root.cert.get(), k.root.get());
+    authority.cn = "Yuzu Test I2";
+    authority.serial = 3;
+    auto i2 = oc::make_cert(k.i2.get(), authority, i1.cert.get(), k.i1.get());
+    auto leaf_spec = oc::client_leaf_spec();
+    leaf_spec.pad_bytes = pad;
+    leaf_spec.serial = 4;
+    auto leaf = oc::make_cert(k.leaf.get(), leaf_spec, i2.cert.get(), k.i2.get());
+    return leaf.pem + i2.pem + i1.pem + root.pem;
+}
+
+} // namespace
+
+TEST_CASE("outbound_tls: the limits of a client chain", "[outbound_tls]") {
+    static_assert(ob::kMaxClientChainBytes == 12u * 1024);
+    static_assert(ob::kMaxClientChainCertificates == 4);
+    static_assert(ob::kMaxClientKeyNameChars == 64);
+}
+
+TEST_CASE("outbound_tls: a self-signed CA:FALSE EC P-256 leaf with no extended key usage is accepted",
+          "[outbound_tls]") {
+    const auto key = oc::make_key(oc::KeyKind::Ec256);
+    const auto leaf = oc::make_cert(key.get(), oc::CertSpec{});
+    seed_error();
+    const auto chain = ob::canonical_client_chain(leaf.pem);
+    REQUIRE(chain);
+    CHECK(*chain == leaf.pem);
+    CHECK(queue_is_empty());
+}
+
+TEST_CASE("outbound_tls: a self-signed CA:FALSE EC P-256 leaf with clientAuth is accepted",
+          "[outbound_tls]") {
+    const auto key = oc::make_key(oc::KeyKind::Ec256);
+    oc::CertSpec spec;
+    spec.ext_key_usage = "clientAuth";
+    const auto plain = oc::make_cert(key.get(), spec);
+    const auto chain = ob::canonical_client_chain(plain.pem);
+    REQUIRE(chain);
+    CHECK(*chain == plain.pem);
+
+    SECTION("with a signing key usage as well") {
+        spec.key_usage = "critical,digitalSignature";
+        CHECK(ob::canonical_client_chain(oc::make_cert(key.get(), spec).pem));
+    }
+    SECTION("with server authentication beside it") {
+        spec.ext_key_usage = "clientAuth,serverAuth";
+        CHECK(ob::canonical_client_chain(oc::make_cert(key.get(), spec).pem));
+    }
+}
+
+TEST_CASE("outbound_tls: validate_tls accepts a client certificate and its key name alone",
+          "[outbound_tls]") {
+    const auto key = oc::make_key(oc::KeyKind::Ec256);
+    oc::CertSpec spec;
+    spec.ext_key_usage = "clientAuth";
+    const auto leaf = oc::make_cert(key.get(), spec);
+    // Every other member at its default: the settings are not Empty.
+    CHECK(ob::validate_tls(client_settings(leaf.pem, "vendor-a")) == std::nullopt);
+    CHECK(ob::validate_tls(client_settings(leaf.pem, "a")) == std::nullopt);
+    auto with_all = client_settings(leaf.pem, "vendor-a");
+    with_all.ca_pem = kCaA;
+    with_all.spki_pins = {kPinA};
+    with_all.min_version = ob::TlsFloor::Tls13;
+    CHECK(ob::validate_tls(with_all) == std::nullopt);
+    CHECK(ob::validate_tls(settings("", {})) == ob::TlsFault::Empty);
+}
+
+TEST_CASE("outbound_tls: validate_tls judges the client members", "[outbound_tls]") {
+    using F = ob::TlsFault;
+    const auto pki = oc::make_pki();
+    const std::string chain = pki.chain();
+
+    SECTION("both members or neither") {
+        CHECK(ob::validate_tls(client_settings(chain, "")) == F::ClientPairIncomplete);
+        CHECK(ob::validate_tls(client_settings("", "vendor-a")) == F::ClientPairIncomplete);
+        CHECK(ob::validate_tls(client_settings("", "")) == F::Empty);
+    }
+    SECTION("the key name") {
+        const std::vector<std::string> bad_names{
+            "Vendor", "a/b", "..", ".", "a b", "-a", "_a", "a.b",
+            std::string(ob::kMaxClientKeyNameChars + 1, 'a')};
+        for (const auto& bad : bad_names)
+            CHECK(ob::validate_tls(client_settings(chain, bad)) == F::ClientKeyName);
+        CHECK(ob::validate_tls(client_settings(chain, std::string(ob::kMaxClientKeyNameChars, 'a'))) ==
+              std::nullopt);
+    }
+    SECTION("the chain must be canonical") {
+        CHECK(ob::validate_tls(client_settings(replace_all(chain, "\n", "\r\n"), "k")) ==
+              F::NotCanonical);
+        CHECK(ob::validate_tls(client_settings("\n" + chain, "k")) == F::NotCanonical);
+    }
+    SECTION("a refusal of the chain is passed on") {
+        CHECK(ob::validate_tls(client_settings("x", "k")) == F::ClientChainNotCertificates);
+        CHECK(ob::validate_tls(client_settings(pki.inter.pem + pki.leaf.pem, "k")) ==
+              F::ClientChainOrder);
+    }
+    SECTION("the trust members are judged first") {
+        auto s = client_settings(chain, "k");
+        s.ca_pem = "x";
+        CHECK(ob::validate_tls(s) == F::CaNotCertificates);
+    }
+}
+
+TEST_CASE("outbound_tls: the client members take no part in the trust rules", "[outbound_tls]") {
+    const auto pki = oc::make_pki();
+    auto with_client = client_settings(pki.chain(), "vendor-a");
+    CHECK_FALSE(with_client.narrows_trust());
+    CHECK(with_client.has_client_certificate());
+    CHECK_FALSE(settings("", {}).has_client_certificate());
+    CHECK(client_settings("x", "").has_client_certificate());
+    CHECK(client_settings("", "x").has_client_certificate());
+    CHECK_FALSE(with_client == settings("", {}));
+    CHECK_FALSE(with_client == client_settings(pki.chain(), "vendor-b"));
+    CHECK(with_client == client_settings(pki.chain(), "vendor-a"));
+
+    SECTION("the trust digest ignores them") {
+        auto base = settings(kCaA, {kPinA});
+        auto more = base;
+        more.client_cert_pem = pki.chain();
+        more.client_key = "vendor-a";
+        REQUIRE(ob::tls_trust_digest(base));
+        CHECK(ob::tls_trust_digest(more) == ob::tls_trust_digest(base));
+    }
+}
+
+TEST_CASE("outbound_tls: what a client chain must be", "[outbound_tls]") {
+    using F = ob::TlsFault;
+    const auto pki = oc::make_pki();
+
+    SECTION("ours, then its intermediates, back as the same canonical text") {
+        const auto one = ob::canonical_client_chain(pki.leaf.pem);
+        REQUIRE(one);
+        CHECK(*one == pki.leaf.pem);
+        const auto two = ob::canonical_client_chain(pki.chain());
+        REQUIRE(two);
+        CHECK(*two == pki.chain());
+        const auto three = ob::canonical_client_chain(pki.chain() + pki.root.pem);
+        REQUIRE(three);
+        CHECK(*three == pki.chain() + pki.root.pem);
+        CHECK(queue_is_empty());
+    }
+    SECTION("white space around the blocks is dropped") {
+        const auto got = ob::canonical_client_chain("\n " + pki.leaf.pem + "\r\n\r\n" + pki.inter.pem + " \n");
+        REQUIRE(got);
+        CHECK(*got == pki.chain());
+    }
+    SECTION("four certificates are allowed and a fifth is not") {
+        const FourKeys keys;
+        const auto four = four_chain(keys, 0);
+        REQUIRE(ob::canonical_client_chain(four));
+        CHECK(chain_fault_of(four + oc::make_cert(keys.root.get(), oc::CertSpec{}).pem) ==
+              F::ClientChainTooMany);
+        CHECK(chain_fault_of(repeat(pki.leaf.pem, ob::kMaxClientChainCertificates + 1)) ==
+              F::ClientChainTooMany);
+    }
+    SECTION("the text is bounded before it is read, and so is its canonical form") {
+        CHECK(chain_fault_of(std::string(ob::kMaxClientChainBytes + 1, 'x')) == F::ClientChainTooLarge);
+        const FourKeys keys;
+        std::string canonical;
+        // The first padding at which the 64-column text is over the limit.
+        for (std::size_t pad = 1000; pad < 4000; ++pad) {
+            canonical = four_chain(keys, pad);
+            if (canonical.size() > ob::kMaxClientChainBytes)
+                break;
+        }
+        REQUIRE(canonical.size() > ob::kMaxClientChainBytes);
+        // The same four certificates on 76-column lines are under the limit as written.
+        std::string wide;
+        for (std::size_t at = 0; at < canonical.size();) {
+            const auto end = canonical.find("-----END CERTIFICATE-----\n", at);
+            REQUIRE(end != std::string::npos);
+            wide += rewrap(canonical.substr(at, end + 26 - at), 76);
+            at = end + 26;
+        }
+        REQUIRE(wide.size() <= ob::kMaxClientChainBytes);
+        CHECK(chain_fault_of(canonical) == F::ClientChainTooLarge);
+        CHECK(chain_fault_of(wide) == F::ClientChainTooLarge);
+    }
+    SECTION("only certificates") {
+        for (const std::string bad :
+             {std::string(), std::string("x"), std::string(" \n"), "text\n" + pki.leaf.pem,
+              pki.leaf.pem + "text\n", pki.leaf.pem + "-----BEGIN CERTIFICATE-----\n",
+              replace_all(pki.leaf.pem, "BEGIN CERTIFICATE", "BEGIN X509 CERTIFICATE"),
+              encrypted_under_empty_password(pki.leaf.pem)})
+            CHECK(chain_fault_of(bad) == F::ClientChainNotCertificates);
+    }
+    SECTION("a private key pasted in is refused, before, after and inside") {
+        const std::string key = oc::key_pem(pki.leaf_key.get());
+        CHECK(chain_fault_of(pki.chain() + key) == F::ClientChainNotCertificates);
+        CHECK(chain_fault_of(key + pki.chain()) == F::ClientChainNotCertificates);
+        CHECK(chain_fault_of(key) == F::ClientChainNotCertificates);
+        CHECK(chain_fault_of(oc::key_pem(pki.leaf_key.get(), "pw")) == F::ClientChainNotCertificates);
+        const auto head = pki.leaf.pem.substr(0, pki.leaf.pem.find('\n') + 1);
+        CHECK(chain_fault_of(head + key + "-----END CERTIFICATE-----\n") ==
+              F::ClientChainNotCertificates);
+    }
+    SECTION("a later certificate must be an authority that signed the one before") {
+        CHECK(chain_fault_of(pki.inter.pem + pki.leaf.pem) == F::ClientChainOrder);
+        CHECK(chain_fault_of(pki.leaf.pem + pki.root.pem) == F::ClientChainOrder);
+        CHECK(chain_fault_of(pki.leaf.pem + pki.leaf.pem) == F::ClientChainOrder);
+        const auto other = oc::make_pki();
+        CHECK(chain_fault_of(pki.leaf.pem + other.inter.pem) == F::ClientChainOrder);
+        // Named as the issuer, but its key did not sign the certificate.
+        const auto impostor_key = oc::make_key(oc::KeyKind::Ec256);
+        oc::CertSpec impostor;
+        impostor.cn = "Yuzu Test Intermediate";
+        impostor.authority = true;
+        CHECK(chain_fault_of(pki.leaf.pem + oc::make_cert(impostor_key.get(), impostor).pem) ==
+              F::ClientChainOrder);
+        // An issuer that is not an authority.
+        const auto plain_key = oc::make_key(oc::KeyKind::Ec256);
+        oc::CertSpec plain_issuer;
+        plain_issuer.cn = "Yuzu Test Plain";
+        const auto plain = oc::make_cert(plain_key.get(), plain_issuer);
+        const auto leaf_key = oc::make_key(oc::KeyKind::Ec256);
+        auto spec = oc::client_leaf_spec();
+        const auto under_plain = oc::make_cert(leaf_key.get(), spec, plain.cert.get(), plain_key.get());
+        CHECK(chain_fault_of(under_plain.pem + plain.pem) == F::ClientChainOrder);
+    }
+    SECTION("an expired or not yet valid certificate is not judged here") {
+        const auto key = oc::make_key(oc::KeyKind::Ec256);
+        oc::CertSpec old;
+        old.not_before = -2 * 86400L;
+        old.not_after = -86400L;
+        CHECK(ob::canonical_client_chain(oc::make_cert(key.get(), old).pem));
+        oc::CertSpec future;
+        future.not_before = 86400L;
+        future.not_after = 2 * 86400L;
+        CHECK(ob::canonical_client_chain(oc::make_cert(key.get(), future).pem));
+    }
+    SECTION("the error queue is clear after every way out") {
+        for (const std::string& text : {pki.chain(), std::string("x"), pki.inter.pem + pki.leaf.pem,
+                                        std::string(ob::kMaxClientChainBytes + 1, 'x')}) {
+            seed_error();
+            (void)ob::canonical_client_chain(text);
+            CHECK(queue_is_empty());
+        }
+    }
+}
+
+TEST_CASE("outbound_tls: our certificate must be allowed for client use and carry a sound key",
+          "[outbound_tls]") {
+    using F = ob::TlsFault;
+    const auto key = oc::make_key(oc::KeyKind::Ec256);
+
+    SECTION("extended key usage") {
+        oc::CertSpec spec;
+        spec.ext_key_usage = "serverAuth";
+        CHECK(chain_fault_of(oc::make_cert(key.get(), spec).pem) == F::ClientCertificateUnusable);
+        spec.ext_key_usage = "codeSigning,emailProtection";
+        CHECK(chain_fault_of(oc::make_cert(key.get(), spec).pem) == F::ClientCertificateUnusable);
+    }
+    SECTION("key usage") {
+        oc::CertSpec spec;
+        spec.key_usage = "critical,keyCertSign,cRLSign";
+        CHECK(chain_fault_of(oc::make_cert(key.get(), spec).pem) == F::ClientCertificateUnusable);
+        spec.key_usage = "critical,keyEncipherment";
+        CHECK(chain_fault_of(oc::make_cert(key.get(), spec).pem) == F::ClientCertificateUnusable);
+        spec.key_usage = "critical,digitalSignature";
+        CHECK(ob::canonical_client_chain(oc::make_cert(key.get(), spec).pem));
+    }
+    SECTION("RSA under 2048 bits is weak") {
+        const auto weak = oc::make_key(oc::KeyKind::Rsa1024);
+        CHECK(chain_fault_of(oc::make_cert(weak.get(), oc::CertSpec{}).pem) ==
+              F::ClientCertificateUnusable);
+        const auto sound = oc::make_key(oc::KeyKind::Rsa2048);
+        CHECK(ob::canonical_client_chain(oc::make_cert(sound.get(), oc::CertSpec{}).pem));
+    }
+    SECTION("the supported curves and Ed25519") {
+        for (const auto kind : {oc::KeyKind::Ec256, oc::KeyKind::Ec384, oc::KeyKind::Ec521,
+                                oc::KeyKind::Ed25519}) {
+            const auto k = oc::make_key(kind);
+            CHECK(ob::canonical_client_chain(oc::make_cert(k.get(), oc::CertSpec{}).pem));
+        }
+        const auto p224 = oc::make_key(oc::KeyKind::Ec224);
+        CHECK(chain_fault_of(oc::make_cert(p224.get(), oc::CertSpec{}).pem) ==
+              F::ClientCertificateUnusable);
+    }
+    SECTION("the leaf is judged before the order of the rest") {
+        const auto pki = oc::make_pki(oc::KeyKind::Rsa1024);
+        CHECK(chain_fault_of(pki.chain()) == F::ClientCertificateUnusable);
+    }
+}
+
+TEST_CASE("outbound_tls: a client key name", "[outbound_tls]") {
+    for (const std::string_view good : {"a", "0", "vendor-a", "vendor_a", "a-", "a_", "9z", "k1-2_3"})
+        CHECK(ob::is_client_key_name(good));
+    CHECK(ob::is_client_key_name(std::string(ob::kMaxClientKeyNameChars, 'a')));
+    for (const std::string_view bad :
+         {"", "-", "_", "-a", "_a", "A", "aB", "a.b", ".", "..", "a/b", "/a", "a\\b", "a b", "a\n",
+          "é", "../x", "a:b", "a*"})
+        CHECK_FALSE(ob::is_client_key_name(bad));
+    CHECK_FALSE(ob::is_client_key_name(std::string(ob::kMaxClientKeyNameChars + 1, 'a')));
+    CHECK_FALSE(ob::is_client_key_name(std::string_view("a\0b", 3)));
+    static_assert(std::is_nothrow_invocable_v<decltype(&ob::is_client_key_name), std::string_view>);
+}
+
+TEST_CASE("outbound_tls: describe_client_certificate", "[outbound_tls]") {
+    const auto pki = oc::make_pki();
+
+    SECTION("the first certificate: its digest and its validity") {
+        const auto got = ob::describe_client_certificate(pki.chain());
+        REQUIRE(got);
+        CHECK(got->sha256 == oc::der_sha256_hex(pki.leaf.cert.get()));
+        CHECK(got->sha256 != oc::der_sha256_hex(pki.inter.cert.get()));
+        CHECK(got->not_before == oc::epoch_of(X509_get0_notBefore(pki.leaf.cert.get())));
+        CHECK(got->not_after == oc::epoch_of(X509_get0_notAfter(pki.leaf.cert.get())));
+        CHECK(got->not_before < got->not_after);
+    }
+    SECTION("an expired certificate is described") {
+        const auto key = oc::make_key(oc::KeyKind::Ec256);
+        oc::CertSpec old;
+        old.not_before = -2 * 86400L;
+        old.not_after = -86400L;
+        const auto c = oc::make_cert(key.get(), old);
+        const auto got = ob::describe_client_certificate(c.pem);
+        REQUIRE(got);
+        CHECK(got->not_after == oc::epoch_of(X509_get0_notAfter(c.cert.get())));
+        CHECK(got->not_after < static_cast<std::int64_t>(::time(nullptr)));
+    }
+    SECTION("what cannot be read") {
+        CHECK_FALSE(ob::describe_client_certificate(""));
+        CHECK_FALSE(ob::describe_client_certificate("x"));
+        CHECK_FALSE(ob::describe_client_certificate(oc::key_pem(pki.leaf_key.get())));
+        CHECK_FALSE(ob::describe_client_certificate(pki.leaf.pem + "text"));
+    }
+    SECTION("the error queue is clear") {
+        seed_error();
+        (void)ob::describe_client_certificate(pki.chain());
+        CHECK(queue_is_empty());
+        seed_error();
+        (void)ob::describe_client_certificate("x");
+        CHECK(queue_is_empty());
+    }
 }

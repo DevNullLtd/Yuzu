@@ -27,6 +27,7 @@
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -125,6 +126,46 @@ std::string random_suffix() {
     return ok && off == n;
 #endif
 }
+
+#ifndef _WIN32
+/// Owns a file descriptor and closes it.
+class UniqueFd {
+public:
+    explicit UniqueFd(int fd) noexcept : fd_(fd) {}
+    ~UniqueFd() {
+        if (fd_ >= 0)
+            (void)::close(fd_);
+    }
+    UniqueFd(const UniqueFd&) = delete;
+    UniqueFd& operator=(const UniqueFd&) = delete;
+    [[nodiscard]] int get() const noexcept { return fd_; }
+    [[nodiscard]] bool ok() const noexcept { return fd_ >= 0; }
+
+private:
+    int fd_;
+};
+
+/// The fault for a failed open: a link is unsafe, an absent folder or file is missing.
+[[nodiscard]] StrictKeyFault open_fault(int error) noexcept {
+    if (error == ELOOP)
+        return StrictKeyFault::Unsafe;
+    return error == ENOENT || error == ENOTDIR ? StrictKeyFault::Missing : StrictKeyFault::ReadFailed;
+}
+
+/// Fills `buf` from `fd` until it is full or the file ends; the count read.
+[[nodiscard]] std::size_t read_into(int fd, SecureBuffer& buf) noexcept {
+    std::size_t off = 0;
+    while (off < buf.size()) {
+        const ssize_t r = ::read(fd, buf.data() + off, buf.size() - off);
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r <= 0)
+            break;
+        off += static_cast<std::size_t>(r);
+    }
+    return off;
+}
+#endif
 
 #ifdef _WIN32
 // Owner-only, PROTECTED DACL for the secrets KEK + CA key files and their
@@ -542,6 +583,51 @@ std::optional<std::string> FileKeyProvider::load_key(std::string_view key_ref) {
         return std::nullopt;
     }
     return pem;
+}
+
+std::expected<SecureBuffer, StrictKeyFault>
+FileKeyProvider::load_key_strict(std::string_view key_id) const {
+#ifdef _WIN32
+    (void)key_id;
+    return std::unexpected(StrictKeyFault::Unsupported);
+#else
+    if (!is_safe_key_id(key_id))
+        return std::unexpected(StrictKeyFault::BadName);
+    const UniqueFd dir{::open(base_dir_.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)};
+    if (!dir.ok())
+        return std::unexpected(open_fault(errno));
+    struct stat folder{};
+    if (::fstat(dir.get(), &folder) != 0)
+        return std::unexpected(StrictKeyFault::ReadFailed);
+    const uid_t self = ::geteuid();
+    if ((folder.st_uid != self && folder.st_uid != 0) || (folder.st_mode & (S_IWGRP | S_IWOTH)) != 0)
+        return std::unexpected(StrictKeyFault::Unsafe);
+
+    const std::string name = std::string(key_id) + ".key";
+    const UniqueFd file{
+        ::openat(dir.get(), name.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)};
+    if (!file.ok())
+        return std::unexpected(open_fault(errno));
+    struct stat seen{};
+    if (::fstat(file.get(), &seen) != 0)
+        return std::unexpected(StrictKeyFault::ReadFailed);
+    if (!S_ISREG(seen.st_mode) || seen.st_uid != self || (seen.st_mode & (S_IRWXG | S_IRWXO)) != 0 ||
+        seen.st_nlink != 1)
+        return std::unexpected(StrictKeyFault::Unsafe);
+    if (seen.st_size > static_cast<off_t>(kMaxKeyPemSize))
+        return std::unexpected(StrictKeyFault::TooLarge);
+    if (seen.st_size <= 0)
+        return std::unexpected(StrictKeyFault::ReadFailed);
+
+    SecureBuffer key{static_cast<std::size_t>(seen.st_size)};
+    if (read_into(file.get(), key) != key.size())
+        return std::unexpected(StrictKeyFault::ReadFailed);
+    // A byte more than the size on open: the file grew, so it is not the file that was judged.
+    SecureBuffer extra{1};
+    if (read_into(file.get(), extra) != 0)
+        return std::unexpected(StrictKeyFault::ReadFailed);
+    return key;
+#endif
 }
 
 bool FileKeyProvider::has_key(std::string_view key_ref) {
