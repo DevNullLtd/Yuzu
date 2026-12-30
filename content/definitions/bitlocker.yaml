@@ -68,10 +68,11 @@ spec:
           The volume's encryption state. On Windows, from the conversion
           status and the protection status of Win32_EncryptableVolume
           (a fully encrypted volume with protection off is suspended). On
-          Linux, every LUKS device is encrypted, a device whose LUKS
-          signature does not show a volume by itself is unknown, and no
-          other device has a row. On macOS, from the volume's FileVault line, or its
-          conversion progress line.
+          Linux, a LUKS device is encrypted, except that one whose signature
+          does not show a volume by itself, or whose LUKS2 header requires
+          online re-encryption, is unknown; no other device has a row. On
+          macOS, from the volume's FileVault line, or its conversion progress
+          line.
         values: [encrypted, suspended, encrypting, decrypting, not_encrypted, unknown]
         example: "encrypted"
         platforms: [windows, linux, darwin]
