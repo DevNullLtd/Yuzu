@@ -147,7 +147,10 @@ using WatchedServices = std::function<std::optional<std::vector<std::string>>()>
 /// `services.list` is not called, so the stored rows stand. A plugin the fleet settings switch off
 /// (`enabled`, keyed by plugin name; absent = on) is not dispatched and reads `disabled`; a plugin
 /// that is not loaded reads `unavailable|agent:plugin_not_loaded`, so a host without those plugins
-/// still sends a status-only report. `runner`, when set, replaces the real bounded call (a test
+/// still sends a status-only report. An antivirus or bitlocker call that gets no answer, or whose
+/// own bounded read did not complete, sends nothing (collect() returns nullopt and skip_reason
+/// names the call); the same from `services.list` makes the service section
+/// `unavailable|agent:no_answer` and the report is sent. `runner`, when set, replaces the real bounded call (a test
 /// seam). `workers`, `enabled` and `watched` must be non-null.
 YUZU_EXPORT SyncSource make_protection_source(ProtectionPlugins plugins,
                                               std::shared_ptr<CollectorWorkers> workers,

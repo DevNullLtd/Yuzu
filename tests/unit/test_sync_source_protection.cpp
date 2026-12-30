@@ -1094,7 +1094,7 @@ TEST_CASE("protection collect: a service read that cannot answer is status-only"
     CHECK(tail() == status("constrained", "agent:truncated"));
 }
 
-// ── a call that does not answer skips the cycle ─────────────────────────────
+// ── a call that does not answer ─────────────────────────────
 
 TEST_CASE("protection collect: an unanswered call skips the cycle and names the call",
           "[sync][protection][skip]") {
@@ -1109,6 +1109,7 @@ TEST_CASE("protection collect: an unanswered call skips the cycle and names the 
         CAPTURE(c.call);
         reset_protection_fakes();
         Rig rig;
+        rig.watched = {"sshd"};
         rig.calls.outcome[c.call] = c.status;
         auto src = rig.source();
         CHECK_FALSE(src.collect().has_value());
@@ -1176,22 +1177,60 @@ TEST_CASE("protection collect: a plugin subprocess that hit its deadline skips t
     }
 }
 
-TEST_CASE("protection collect: an unanswered service read skips the cycle, after an error too",
+TEST_CASE("protection collect: an unanswered service read marks only its own section",
           "[sync][protection][skip]") {
-    reset_protection_fakes();
-    Rig rig;
-    rig.watched = {"sshd"};
-    g_pa[0]["products"].rc = 1; // an earlier failed section does not hide a later unanswered call
-    rig.calls.outcome[4] = BoundedCallStatus::TimedOut;
-    auto src = rig.source();
-    CHECK_FALSE(src.collect().has_value());
-    CHECK(src.skip_reason() == "services.list:timed_out");
-
-    rig.calls.outcome.clear();
-    g_pa[2]["list"] = {"", YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL, 1,
-                       "subprocess_runner:deadline"};
-    CHECK_FALSE(src.collect().has_value());
-    CHECK(src.skip_reason() == "services.list:bounded");
+    // The three sections with their rows, then the service section as a status with none.
+    const std::string expected = "cfg\x1f"
+                                 "schema\x1f"
+                                 "2\x1e"
+                                 "st\x1f"
+                                 "av_product\x1f"
+                                 "ok\x1f"
+                                 "-\x1e"
+                                 "av_product\x1f"
+                                 "Acme Guard\x1f"
+                                 "active\x1e"
+                                 "st\x1f"
+                                 "av_status\x1f"
+                                 "ok\x1f"
+                                 "-\x1e"
+                                 "av_status\x1f"
+                                 "enabled\x1f"
+                                 "2026-12-01\x1e"
+                                 "st\x1f"
+                                 "encryption\x1f"
+                                 "ok\x1f"
+                                 "-\x1e"
+                                 "encryption\x1f"
+                                 "C:\x1f"
+                                 "encrypted\x1f"
+                                 "xts_aes_128\x1e"
+                                 "st\x1f"
+                                 "service\x1f"
+                                 "unavailable\x1f"
+                                 "agent:no_answer\x1e";
+    for (const char* how : {"timed_out", "rejected", "busy", "bounded"}) {
+        CAPTURE(how);
+        reset_protection_fakes();
+        Rig rig;
+        rig.watched = {"sshd"};
+        const std::string_view cause{how};
+        if (cause == "timed_out")
+            rig.calls.outcome[4] = BoundedCallStatus::TimedOut;
+        else if (cause == "rejected")
+            rig.calls.outcome[4] = BoundedCallStatus::Rejected;
+        else if (cause == "bounded")
+            g_pa[2]["list"] = {"", YUZU_RESULT_STATUS_CONSTRAINED,
+                               YUZU_RESULT_COMPLETENESS_PARTIAL, 1, "subprocess_runner:deadline"};
+        auto held = cause == "busy" ? CollectorWorkers::admit(rig.workers, "services")
+                                    : decltype(CollectorWorkers::admit(rig.workers, "services")){};
+        auto src = rig.source();
+        const auto got = src.collect();
+        REQUIRE(got.has_value());
+        CHECK(got->first == expected);
+        CHECK(got->second == yuzu::agent::sha256_hex(expected));
+        CHECK(src.skip_reason().empty());
+    }
 }
 
 TEST_CASE("protection collect: the teardown barrier waits for a parked protection worker",

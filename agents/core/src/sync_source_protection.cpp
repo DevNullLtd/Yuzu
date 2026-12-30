@@ -402,7 +402,9 @@ SyncSource make_protection_source(ProtectionPlugins plugins,
                     workers, leg.plugin, d, leg.action, std::move(params), kProtectionActionLimit,
                     LocalDispatcher::kCaptureMaxBytes, runner);
                 // A call that did not answer, or whose own bounded read did not complete, leaves
-                // the section unknown: nothing is sent and the stored report stands.
+                // the section unknown. For `services.list` that section alone reads not answered
+                // and the report is sent; for any other call nothing is sent and the stored report
+                // stands.
                 std::string_view outcome;
                 switch (call.outcome) {
                 case CollectorCall::Outcome::busy:
@@ -423,6 +425,13 @@ SyncSource make_protection_source(ProtectionPlugins plugins,
                         is_runner_deadline(call.result.result_provenance))
                         outcome = "bounded";
                     break;
+                }
+                if (!outcome.empty() && services) {
+                    spdlog::warn("sync: protection services.list did not answer ({}) — sending "
+                                 "the service section as not answered",
+                                 outcome);
+                    sections[i] = status_only("unavailable", "agent:no_answer");
+                    continue;
                 }
                 if (!outcome.empty()) {
                     *last_skip = std::string(leg.plugin) + '.' + std::string(leg.action) + ':' +
