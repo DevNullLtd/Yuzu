@@ -329,9 +329,9 @@ namespace detail {
             // every object's DER is a wiping buffer: a throw mid-loop leaves no rejected key body behind
             facts.undecodable_block = !parsed.gaps.empty();
             for (auto& object : parsed.objects) {
-                // the slice's clock is asked between two decodes: one step of the file's budget each. A stop keeps
-                // and applies nothing
-                if (!budget.step() && budget.stopped() == yuzu::shared::cert::BudgetStop::stop) {
+                // the slice's clock is asked between two decodes, directly: a file budget stopped for a cap asks it no
+                // more. A stop keeps and applies nothing
+                if (bd.out_of_time && bd.out_of_time()) {
                     res.out_of_time = true;
                     return res;
                 }

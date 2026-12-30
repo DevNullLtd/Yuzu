@@ -2420,6 +2420,36 @@ TEST_CASE("protocols resolver: the slice clock is asked between the decoded obje
     CHECK(f.calls.size() == reads + 1);
 }
 
+TEST_CASE("protocols resolver: the slice clock is asked between decodes of a file over the object cap",
+          "[protocols][action]") {
+    Fake f;
+    const std::string block = pem("CERTIFICATE", std::string("\x30\x00", 2));
+    std::string many;
+    for (std::size_t i = 0; i <= yuzu::shared::cert::kMaxCertsPerSource; ++i)
+        many += block;
+    f.files["/etc/ssl/many.pem"] = many;
+    int framing = 0; // the asks of the parse alone, which ends at the cap
+    {
+        auto budget = yuzu::shared::cert::production_budget([&] { return ++framing == 0; });
+        (void)yuzu::certificates_discover::parse_cert_file("many.pem", many, budget);
+        REQUIRE(budget.stopped() == yuzu::shared::cert::BudgetStop::objects);
+    }
+    const int stop_at = 1 + framing + 2; // on entry, the parse, then the ask before the second decode
+    int asks = 0;
+    auto bd = f.boundaries();
+    bd.out_of_time = [&] { return ++asks == stop_at; };
+    ResolveMemo memo(false, false);
+    auto b = path_binding("/etc/ssl/many.pem");
+    const auto resolve_before = b.resolve;
+    CHECK(resolve_binding(b, bd, memo).out_of_time);
+    CHECK(asks == stop_at);
+    CHECK(b.resolve == resolve_before);
+    CHECK(b.cert_id == "-");
+    // nothing was kept: the next call reads the file again
+    CHECK_FALSE(resolve_binding(b, bd, memo).out_of_time);
+    CHECK(f.calls.size() == 2);
+}
+
 TEST_CASE("protocols source: the digest of a mixed row set is pinned and a setting is delivered as the leg emitted it",
           "[protocols][source]") {
     auto script = std::make_shared<Script>();
