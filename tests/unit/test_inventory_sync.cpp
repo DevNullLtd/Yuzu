@@ -1673,6 +1673,13 @@ std::size_t msi_sample_mapped_rows() {
         .entries.size();
 }
 
+// The same for the installed_apps Windows sample.
+std::size_t ia_sample_mapped_rows() {
+    return parse_installed_apps_output(
+               capture_section("installed_apps", "windows.txt", "list_inventory"))
+        .size();
+}
+
 // One installed_software source wired the way the agent wires it, with a fake `__sync__` KV, a fake
 // clock for the cooldown and its own single-flight state. Not movable: the accessors capture `this`.
 struct Collector {
@@ -2802,7 +2809,7 @@ TEST_CASE("collector: successful-empty answers are honest-empty full sections",
         const auto got = collect_with(all_plugins());
         REQUIRE(got.has_value());
         const auto recs = plus_records(got->first);
-        CHECK(recs.size() == 241 + 137 + msi_sample_mapped_rows());
+        CHECK(recs.size() == ia_sample_mapped_rows() + 137 + msi_sample_mapped_rows());
         std::size_t disabled = 0;
         std::size_t enabled = 0;
         for (const auto& rec : recs) {
@@ -2840,7 +2847,7 @@ TEST_CASE("collector: Windows-shaped run with the real captures", "[sync][collec
     }();
     const auto got = collect_with(all_plugins());
     REQUIRE(got.has_value());
-    CHECK(plus_records(got->first).size() == 241 + 17 + msi_sample_mapped_rows());
+    CHECK(plus_records(got->first).size() == ia_sample_mapped_rows() + 17 + msi_sample_mapped_rows());
 }
 
 TEST_CASE(
@@ -3458,11 +3465,11 @@ TEST_CASE("characterisation: collector section digests are byte-pinned",
         fake_windows();
         const auto [hashes, report] = digests("windows");
         REQUIRE(hashes.size() == 6);
-        CHECK(hashes.at("installed_apps.list_inventory") == "183c7aa7db729e0ca1a6352faca7bee4f09a2f9018ad951b06da9cb873fd10d0");
+        CHECK(hashes.at("installed_apps.list_inventory") == "3a4d9e44e41fa7c91d2e07f2df0c687863bdc3fa42bd78d5914ac20d692cd5d0");
         CHECK(hashes.at("windows_optional_features.list") == "0087ac29fe70cd0b85a5cd15c0a9127fb03794965f04a88164d8536b30afdd23");
         CHECK(hashes.at("msi_packages.list_inventory") == "549d2fa0ebd33cf9ab881077fade8a0252ccf352d0e63c7d38760802afeed3ce");
         check_empty_runtimes(hashes);
-        CHECK(report == "v3:1284fe076e260646ebfcc3e72cd5fd6f50c5d5265c1ecea74c66d5a30528dd33");
+        CHECK(report == "v3:619940c261b1bc65615c6457e17158764a2d805cb48fc72dfd4ce12393ac66d1");
     }
 #endif
     SECTION("a constrained managers answer drops only the managers facet from the report") {
