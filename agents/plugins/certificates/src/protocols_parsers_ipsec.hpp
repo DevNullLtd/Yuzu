@@ -218,8 +218,10 @@ inline bool ipsec_conf_lines(std::string_view text, const FileCtx& f, Emitter& o
             return true;
         if (allow_listed(kIpsecConfKeys, kv->key))
             return out.emit(make_setting(f, Role::both, Origin::explicit_, no, scope, kv->key, std::string(kv->value)));
-        if (kv->key == "leftcert" || kv->key == "leftcert2") {
-            constexpr Use use = Use::presented;
+        const bool right = kv->key == "rightcert" || kv->key == "rightcert2";
+        if (right || kv->key == "leftcert" || kv->key == "leftcert2") {
+            // the peer's certificate is one the device trusts, not one it presents
+            const Use use = right ? Use::trust_anchor : Use::presented;
             return bind_list(
                 kv->value, out.end(),
                 [&](std::string_view ref) {
@@ -237,7 +239,8 @@ inline bool ipsec_conf_lines(std::string_view text, const FileCtx& f, Emitter& o
 
 } // namespace detail
 
-/// ipsec.conf: `conn` sections with their algorithm proposals, `leftcert` and `leftcert2` as bindings. A Libreswan
+/// ipsec.conf: `conn` sections with their algorithm proposals, `leftcert` and `leftcert2` as bindings, `rightcert`
+/// and `rightcert2` as trust anchors. A Libreswan
 /// `leftcert` is an NSS nickname, not a file: it is a binding whose resolve is `unsupported_ref`.
 /// ipsec.secrets is never opened. The value is a list, read by detail::bind_list. The section in force is shared
 /// across an `include` (detail::ipsec_conf_lines).

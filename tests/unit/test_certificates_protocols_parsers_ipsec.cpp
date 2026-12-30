@@ -989,3 +989,15 @@ TEST_CASE("protocols ipsec: a certificate list is split at commas first, one row
     }
     CHECK(refs(ipsec("leftcert2", "a.pem,b.pem")) == Refs{"/etc/ipsec.d/certs/a.pem", "/etc/ipsec.d/certs/b.pem"});
 }
+
+TEST_CASE("protocols ipsec: rightcert is read as a trust anchor beside the presented leftcert", "[protocols][ipsec]") {
+    const auto r = run([&](Emitter& out) {
+        REQUIRE(parse_ipsec_conf("conn a\n  leftcert=a.pem\n  rightcert=b.pem\n  rightcert2=c.pem\n",
+                                 ctx("linux.strongswan", "strongswan", Family::ipsec, "/etc/ipsec.conf"), out, nullptr));
+    });
+    REQUIRE(r.rows.size() == 3);
+    CHECK(B(r.rows[0]).use == Use::presented);
+    CHECK(B(r.rows[1]).use == Use::trust_anchor);
+    CHECK(B(r.rows[1]).ref == "/etc/ipsec.d/certs/b.pem");
+    CHECK(B(r.rows[2]).use == Use::trust_anchor);
+}
