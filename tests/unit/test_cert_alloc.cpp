@@ -1,6 +1,6 @@
 /**
- * test_cert_alloc.cpp -- what a certificate walk keeps and reports when an allocation fails, and what the certificates
- * plugin's configuration readers leave in freed memory.
+ * test_cert_alloc.cpp -- what a certificate walk keeps and reports when an allocation fails, what the certificates
+ * plugin's configuration readers leave in freed memory, and what its chunk reader keeps when a prepare throws.
  *
  * Separate executable: the failing and watching operator new replaces the global one, which is process-wide
  * (as in test_smbios_alloc_budget.cpp). Built on Linux and macOS; not under sanitizers and not
@@ -9,6 +9,7 @@
 #include <cert_cms.hpp>
 #include <cert_jwk.hpp>
 
+#include "certificates_file_leg.hpp"
 #include "protocols_parsers_ipsec.hpp"
 #include "protocols_parsers_servers.hpp"
 
@@ -20,6 +21,7 @@
 #include <new>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "cert_cms_signers_fixtures.hpp"
 
@@ -71,6 +73,39 @@ void* operator new(std::size_t n) {
 }
 void operator delete(void* p) noexcept { release(p); }
 void operator delete(void* p, std::size_t) noexcept { release(p); }
+
+#if !defined(_WIN32)
+// This binary does not link agent core: the two calls of the POSIX chunk reader are doubles here.
+namespace {
+std::vector<std::vector<std::string>> g_prepared_lists; // the list each prepare was given
+bool g_prepare_throws = false;
+} // namespace
+
+namespace yuzu::agent {
+std::shared_ptr<const RefusedMounts> prepare_refused_mounts(std::vector<std::string> mounts) {
+    g_prepared_lists.push_back(mounts);
+    if (g_prepare_throws)
+        throw std::bad_alloc{}; // after the argument was taken: the latest point a prepare can fail
+    return nullptr;
+}
+FileContentRead read_file_content_chunk(std::shared_ptr<const RefusedMounts>, const std::string&, std::uint64_t,
+                                        std::size_t, std::chrono::milliseconds) {
+    return {};
+}
+} // namespace yuzu::agent
+
+TEST_CASE("cert alloc: a refused-mount list whose prepare threw is handed whole to the next read", "[cert_alloc]") {
+    const std::vector<std::string> mounts{"/mnt/network-share-one", "/mnt/network-share-two"};
+    const auto read = yuzu::certificates_discover::bounded_chunk_reader(mounts);
+    g_prepare_throws = true;
+    CHECK_THROWS_AS(read("/etc/ssl/a.pem", 0, 16), std::bad_alloc);
+    g_prepare_throws = false;
+    (void)read("/etc/ssl/a.pem", 0, 16);
+    REQUIRE(g_prepared_lists.size() == 2);
+    CHECK(g_prepared_lists[0] == mounts);
+    CHECK(g_prepared_lists[1] == mounts);
+}
+#endif
 
 TEST_CASE("cert alloc: signer_roles keeps the certificates it listed before an allocation failure", "[cert_alloc]") {
     const cmsfx::CertSpec signer{"ca", "signer", {0x01}};
