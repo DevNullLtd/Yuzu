@@ -31,7 +31,11 @@
 ///     only ambiguous or an assumed effect. A rule whose range holds a status outside that list and
 ///     whose outcome is not ambiguous is refused. A "rejected" verdict on a success status needs a
 ///     pointer into the body to justify it: not the empty root pointer, unless the rule also
-///     compares a literal.
+///     compares a literal. An `eq` or `in` condition on a pointer justifies it too; a `ne`, an
+///     ordered comparison or a count does not.
+///   - a response condition (OutcomeRule::when) compares a pointer or a count with literals its
+///     operator takes, and one definition reads at most kMaxConditionListsPerDefinition lists, so
+///     its lists at their longest stay within the visit budget of one response.
 ///   - the wire key (the key a receiver-dedup mutation sends so the vendor can recognise a
 ///     repeat, and a probe-and-reconcile one so a check can find the record) appears only in a
 ///     mutation of one of those two classes whose key is carried in the body: as a whole path
@@ -126,8 +130,8 @@ enum class DefinitionFaultCode : std::uint8_t {
     WireKeyWithoutClass,   ///< a wire key where no keyed mutation carries it
     RepeatSafeOnRead,      ///< repeat_safe on a read
     LiteralWithoutPointer, ///< a rule compares a literal but names no pointer
-    RejectedOn2xxNeedsPointer, ///< "rejected" on a success status with no pointer, or the root one
-                               ///< and no literal
+    RejectedOn2xxNeedsPointer, ///< "rejected" on a success status with no pointer (or the root one
+                               ///< and no literal) and no `eq` or `in` condition on a pointer
     RuleOnAmbiguousOnlyStatus, ///< a mutation rule whose range holds a 1xx, 4xx or 5xx status not
                                ///< on the no-effect allow-list, and whose outcome is not ambiguous
     RuleOnRedirect,            ///< a mutation rule on 3xx that is neither ambiguous nor assumed
@@ -139,6 +143,8 @@ enum class DefinitionFaultCode : std::uint8_t {
     ProbeMatchFault,           ///< `matches` off a GET read with no variables, or a bad pointer
     KeyFilterFault,            ///< a key filter not in its one place, not once, or a bad field
     ProbeReferenceFault,       ///< a class ProbeReconcile `probe` that is no id or no probe read
+    ConditionFault,            ///< a response condition is not one the registry allows, a rule has
+                               ///< too many, or the definition reads too many lists
     Unimplemented,             ///< an enumerator with no validation case (the sweep catches this)
     kCount,
 };
@@ -229,6 +235,8 @@ enum class DefinitionFaultCode : std::uint8_t {
         return "key_filter_fault";
     case C::ProbeReferenceFault:
         return "probe_reference_fault";
+    case C::ConditionFault:
+        return "condition_fault";
     case C::Unimplemented:
         return "unimplemented";
     case C::kCount:
@@ -300,24 +308,47 @@ struct HeaderTemplate {
 /// What a rule's pointer value is compared with: JSON null, a string, an integer or a bool.
 using RuleLiteral = std::variant<std::monostate, std::string, std::int64_t, bool>;
 
+/// The elements of the list at `list` whose value at `field` (read from the element) equals
+/// `equals`.
+struct ElementMatch {
+    PackPointer list;
+    PackPointer field;
+    RuleLiteral equals;
+};
+
+/// One response condition: the value at a pointer, or the number of matching elements of a list,
+/// compared with a literal. Exactly one of `pointer` and `count` is set. `values` holds one
+/// literal, or for InSet 1 to kMaxConditionSetLiterals of one type. What each comparison means, and
+/// when one cannot be answered, is in outbound_conditions.hpp.
+struct Condition {
+    std::optional<PackPointer> pointer;
+    std::optional<ElementMatch> count;
+    ConditionOp op = ConditionOp::Equal;
+    std::vector<RuleLiteral> values;
+};
+
 /// One ordered rule: a status range (inclusive), optionally a pointer into the JSON body (and a
-/// literal the value there must equal), and the outcome when it matches.
+/// literal the value there must equal), the outcome when it matches, and optionally conditions that
+/// must all hold as well.
 struct OutcomeRule {
     std::uint16_t status_lo;
     std::uint16_t status_hi;
     std::optional<PackPointer> pointer;
     std::optional<RuleLiteral> literal;
     RuleOutcome outcome;
+    std::vector<Condition> when{};
 };
 
-/// One value to read from a response: a JSON pointer, or a response header kept as opaque text.
+/// One value to read from a response: a JSON pointer, a response header kept as opaque text, or a
+/// JSON pointer into the first element of a list that matches.
 /// At most one spec per definition is the reference to the vendor's record.
 struct ExtractionSpec {
     std::string name;
     ExtractionSource source = ExtractionSource::JsonPointer;
-    std::optional<PackPointer> pointer; ///< JsonPointer source only
+    std::optional<PackPointer> pointer; ///< JsonPointer: in the body; FirstElement: in the element
     std::string header;                 ///< ResponseHeader source only
     bool is_reference = false;
+    std::optional<ElementMatch> first; ///< FirstElement source only
 };
 
 /// Class ReceiverDedup: the vendor deduplicates on a key we send. The carrier says where.

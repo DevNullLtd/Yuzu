@@ -28,7 +28,8 @@
 /// (outbound_credential_injection.hpp). The renderer acts on `EncoderPosition` and
 /// `BodyEncoding`, and checks the auth header name for `AuthScheme`; the injector acts on
 /// `AuthScheme`; the Retry-After reader acts on `ThrottleSource` and `ResetForm`; the evaluator
-/// acts on `RuleOutcome` and `ExtractionSource`.
+/// acts on `RuleOutcome` and `ExtractionSource`, and the condition evaluator
+/// (outbound_conditions.hpp) on `ConditionOp`.
 
 #include <array>
 #include <chrono>
@@ -49,14 +50,18 @@ namespace yuzu::server::outbound {
 /// headers, and tightened what a definition may hold (see outbound_request_definition.hpp).
 /// Version 5 includes the throttle declaration: ResetForm, ThrottleScope and the two bounds that
 /// follow kMaxEvidenceNoteBytes. Version 6 includes the probe-and-reconcile guarantee class, its
-/// `OnAbsent` enum and the two settle-delay bounds that follow kMaxDedupWindow.
-inline constexpr std::uint32_t kOutboundRegistryVersion = 6;
+/// `OnAbsent` enum and the two settle-delay bounds that follow kMaxDedupWindow. Version 7 includes
+/// response conditions: `ConditionOp`, the extraction source `FirstElement` and the condition
+/// bounds that follow kMaxExtractionsPerDefinition.
+inline constexpr std::uint32_t kOutboundRegistryVersion = 7;
 /// The lowest registry version a pack may state. A pack that states a version from this one up to
 /// kOutboundRegistryVersion is read, and may use only what its own version has. This holds while a
 /// new version only adds: a change that refuses, renders or judges differently something an
 /// accepted version allows must raise this constant to the version that makes the change.
 inline constexpr std::uint32_t kMinOutboundRegistryVersion = 6;
 static_assert(kMinOutboundRegistryVersion <= kOutboundRegistryVersion);
+/// The registry version that has response conditions. A pack that states a lower one may use none.
+inline constexpr std::uint32_t kConditionsRegistryVersion = 7;
 
 /// Whether a request may change the vendor's state.
 enum class Effect : std::uint8_t { Read, Mutation, kCount };
@@ -122,8 +127,21 @@ enum class RuleOutcome : std::uint8_t {
     kCount
 };
 
-/// Where a value is read from in a response.
-enum class ExtractionSource : std::uint8_t { JsonPointer, ResponseHeader, kCount };
+/// Where a value is read from in a response. FirstElement reads it from the first element of a
+/// list whose field equals a literal.
+enum class ExtractionSource : std::uint8_t { JsonPointer, ResponseHeader, FirstElement, kCount };
+
+/// How a response condition compares. The four ordered ones take an integer; InSet takes a set.
+enum class ConditionOp : std::uint8_t {
+    Equal,
+    NotEqual,
+    Less,
+    LessOrEqual,
+    Greater,
+    GreaterOrEqual,
+    InSet,
+    kCount
+};
 
 /// Where a vendor's request to slow down is read from.
 enum class ThrottleSource : std::uint8_t { RetryAfter, kCount };
@@ -202,7 +220,10 @@ template <class E, std::size_t N> struct NameTable {
         {"delivered", "rejected", "auth_failed", "throttled", "ambiguous", "effect_assumed"}}(v);
 }
 [[nodiscard]] constexpr std::string_view name(ExtractionSource v) noexcept {
-    return NameTable<ExtractionSource, 2>{{"json_pointer", "response_header"}}(v);
+    return NameTable<ExtractionSource, 3>{{"json_pointer", "response_header", "first_element"}}(v);
+}
+[[nodiscard]] constexpr std::string_view name(ConditionOp v) noexcept {
+    return NameTable<ConditionOp, 7>{{"eq", "ne", "lt", "le", "gt", "ge", "in"}}(v);
 }
 [[nodiscard]] constexpr std::string_view name(ThrottleSource v) noexcept {
     return NameTable<ThrottleSource, 1>{{"retry_after"}}(v);
@@ -274,6 +295,16 @@ inline constexpr std::size_t kMaxVariablesPerDefinition = 32;
 /// Most status codes in a definition's list of "the vendor did not process this" statuses.
 inline constexpr std::size_t kMaxNotProcessed = 16;
 inline constexpr std::size_t kMaxExtractionsPerDefinition = 16;
+/// Most conditions in one rule's `when`, and most literals in one `in` set.
+inline constexpr std::size_t kMaxConditionsPerRule = 4;
+inline constexpr std::size_t kMaxConditionSetLiterals = 32;
+/// Longest response list a condition or a first-element extraction reads, in elements.
+inline constexpr std::size_t kMaxConditionListElements = 1000;
+/// Most list elements visited for one response, by all its conditions and extractions together.
+inline constexpr std::size_t kMaxConditionVisits = 10'000;
+/// Most lists one definition may read: with more, its longest lists could pass the visit budget.
+inline constexpr std::size_t kMaxConditionListsPerDefinition =
+    kMaxConditionVisits / kMaxConditionListElements;
 /// Most path segments, query parameters or headers in one definition.
 inline constexpr std::size_t kMaxTemplateEntries = 32;
 /// Longest rendered request target (path, then "?" and the query when there is one), in bytes.

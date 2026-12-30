@@ -30,6 +30,11 @@
 ///      is `EffectAssumed`, any other status on a mutation is `Ambiguous`, a read is `ReadFailed`,
 ///      and `undecidable` is set. A rule whose status range does not hold the status is skipped
 ///      and never stops the evaluation, whatever the body.
+///      A rule with `when` needs the body in the same way, and its conditions must hold as well as
+///      its pointer. A condition that is false makes the rule not match. A condition in doubt (see
+///      outbound_conditions.hpp) stops the evaluation exactly as an unusable body does: no later
+///      rule and no table row is consulted. A pointer condition of the rule that does not hold is
+///      read first, so such a rule does not match whatever its `when` says.
 ///   2. A mutation whose not-processed list holds the status is `NoEffect`.
 ///   3. Otherwise a fixed table by status. On a mutation only a rule can say `Delivered`: a 2xx or
 ///      3xx status no rule matched is `EffectAssumed`; 401 is `AuthFailed`; 429 is `Throttled`; any
@@ -89,6 +94,7 @@
 #include <utility>
 #include <vector>
 
+#include "outbound_conditions.hpp"
 #include "outbound_registry.hpp"
 #include "outbound_request_definition.hpp"
 #include "outbound_retry_after.hpp"
@@ -154,7 +160,8 @@ struct Evaluation {
     ContractOutcome outcome = ContractOutcome::Ambiguous;
     bool by_rule = false;                  ///< true only when a rule matched
     std::optional<std::size_t> rule_index; ///< set exactly when by_rule is
-    bool undecidable = false; ///< a rule needed the body and it was unusable, or fail closed
+    bool undecidable = false; ///< a rule needed the body and it was unusable, one of its
+                              ///< conditions was in doubt, or fail closed
     /// Set whenever a readable Retry-After header exists, whatever the outcome.
     std::optional<RetryAfter> retry_after;
 };
@@ -162,7 +169,8 @@ struct Evaluation {
 /// Why one extraction gave no value. `kCount` is the number of codes, not a code.
 enum class ExtractFault : std::uint8_t {
     Absent,      ///< no value there: a missing pointer, no usable body, a missing header, or a
-                 ///< reference whose text is empty
+                 ///< reference whose text is empty, or a list with no element that is known to
+                 ///< be the first match
     NotScalar,   ///< an object, an array, a float or null, or a boolean reference
     TooLong,     ///< more than kMaxExtractedBytes
     ControlByte, ///< a byte below 0x20 or DEL
@@ -198,10 +206,21 @@ struct ResponseVerdict {
 /// is also refused when it is a bool (NotScalar) or its text is empty (Absent): neither names a
 /// record. A ResponseHeader spec reads `headers` only, never `scope`: the first header whose name
 /// equals the spec's, ignoring case, as opaque text (never parsed as a URL or a date); none is
-/// Absent. A value is then refused as TooLong (over kMaxExtractedBytes), ControlByte (a byte below
+/// Absent. A FirstElement spec finds the first matching element of its list in `scope`
+/// (first_match, which takes its visits from `budget`) and reads `pointer` in that element by the
+/// JsonPointer rules; no match, and a match in doubt, are Absent. A value is then refused as
+/// TooLong (over kMaxExtractedBytes), ControlByte (a byte below
 /// 0x20 or DEL), or NotUtf8, in that order. A spec whose source is outside the enum gives Absent.
-[[nodiscard]] std::expected<std::string, ExtractFault>
-extract_one(const ExtractionSpec& spec, const nlohmann::json* scope, HeaderView headers);
+[[nodiscard]] std::expected<std::string, ExtractFault> extract_one(const ExtractionSpec& spec,
+                                                                   const nlohmann::json* scope,
+                                                                   HeaderView headers,
+                                                                   VisitBudget& budget);
+/// The same with a visit budget of its own, for a caller that reads one value.
+[[nodiscard]] inline std::expected<std::string, ExtractFault>
+extract_one(const ExtractionSpec& spec, const nlohmann::json* scope, HeaderView headers) {
+    VisitBudget budget;
+    return extract_one(spec, scope, headers, budget);
+}
 
 /// What a probe found: no row for our key, exactly one, or more than one.
 enum class ProbeFinding : std::uint8_t { None, One, Many, kCount };
@@ -295,6 +314,9 @@ inline constexpr ContractRow kRowsExtractionSource[] = {
      "T-SWEEP extraction source: every source extracts",
      "T-EXT extraction source: faults per source"},
     {static_cast<std::uint8_t>(ExtractionSource::ResponseHeader),
+     "T-SWEEP extraction source: every source extracts",
+     "T-EXT extraction source: faults per source"},
+    {static_cast<std::uint8_t>(ExtractionSource::FirstElement),
      "T-SWEEP extraction source: every source extracts",
      "T-EXT extraction source: faults per source"},
 };
