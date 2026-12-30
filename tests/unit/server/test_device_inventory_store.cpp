@@ -914,6 +914,14 @@ TEST_CASE("v2 OS and posture values are checked against their section and vocabu
             CHECK(s->reason == "agent:x;server:value_shape");
         }
     }
+    const auto last_boot_of = [](const std::string& value) {
+        auto f = v2_scalars();
+        f[35] = value;
+        return parse_device_ci_blob(build_blob_v2(f, {{"status", "last_boot", "ok", ""}}))
+            .last_boot;
+    };
+    CHECK(last_boot_of(std::string(19, '1')) == std::string(19, '1'));
+    CHECK(last_boot_of(std::string(20, '1')).empty());
 }
 
 TEST_CASE("v2 machine_id_hash must be hex or '-': anything else is blanked and disclosed",

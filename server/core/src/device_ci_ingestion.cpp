@@ -137,7 +137,8 @@ bool any_text(std::string_view) {
     return true;
 }
 bool epoch_text(std::string_view v) {
-    return std::ranges::all_of(v, [](char c) { return c >= '0' && c <= '9'; });
+    // At most 19 digits, the width of a 64-bit second count.
+    return v.size() <= 19 && std::ranges::all_of(v, [](char c) { return c >= '0' && c <= '9'; });
 }
 bool summary_word(std::string_view v) {
     return v == "full" || v == "partial" || v == "none";
