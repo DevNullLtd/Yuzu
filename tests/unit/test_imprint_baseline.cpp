@@ -599,7 +599,8 @@ struct Rig {
             for (const ImprintUnit& u : plan.units)
                 if (u.volume_key == v.volume_key && !unsynced.contains(v.volume_id))
                     synced.push_back({&u, v.volume_id, listing_dev});
-        return digest_batch(ctx(), synced, policy, limits, load.get());
+        bool pass_began = false;
+        return digest_batch(ctx(), synced, policy, limits, load.get(), pass_began);
     }
     /// Walks the whole volume, so every file is a pending row.
     void enumerate_all() {
@@ -5523,4 +5524,132 @@ TEST_CASE("imprint baseline: a named directory the list covers or no walk reache
     (void)r.step();
     CHECK(r.tree.page_calls.size() == listed);
     CHECK(position_of(r, r.unit.volume_key) == "p1");
+}
+
+// ---- entries stored while a digest pass runs ------------------------------------------------
+
+namespace {
+
+/// Files of size 100 up, one more than a batch holds, so a pass over them is part way after its first batch.
+void more_files_than_a_batch(Rig& r) {
+    r.listing_ids["/r"] = 77;
+    for (int i = 0; i <= kDigestBatchFiles; ++i)
+        r.add_file("/r/f" + std::to_string(i), 100 + i, 100 + i);
+}
+
+/// Steps while the step asks for another at once (bounded). No interval passes between them.
+void step_while_more(Rig& r) {
+    int steps = 0;
+    while (r.step() == TickOutcome::more)
+        REQUIRE(++steps < 20);
+}
+
+std::string digest_of_name(Rig& r, const std::string& name) {
+    return r.text(("SELECT hex(f.sha256) FROM files f JOIN paths p ON p.file_row = f.file_row WHERE p.name = '" +
+                   name + "'")
+                      .c_str());
+}
+
+void hash_as(Rig& r, std::uint8_t byte) {
+    r.hasher = [&r, byte](const std::string& path, std::chrono::milliseconds) {
+        HashAnswer a;
+        a.kind = HashKind::ok;
+        a.sha256.fill(byte);
+        a.before = a.after = r.stamps.at(path);
+        return a;
+    };
+}
+
+} // namespace
+
+TEST_CASE("imprint baseline: a file the journal stores behind a running pass is hashed by the next one",
+          "[imprint][baseline][digest][notify]") {
+    Rig r;
+    more_files_than_a_batch(r);
+    Journal journal{r};
+    REQUIRE(r.db->begin_pass(r.fence, r.volume_id, "", r.now, "p0").value() == FencedWrite::stored);
+    REQUIRE(r.step() == TickOutcome::more); // walked
+    REQUIRE(r.step() == TickOutcome::more); // the pass's first batch
+    REQUIRE(r.hashed_paths.size() == static_cast<std::size_t>(kDigestBatchFiles));
+
+    r.add_file("/r/z", 1, 1); // smaller than every file the pass has read
+    hash_as(r, 0x22);
+    journal.queue({{"", false}}, "p1");
+    step_while_more(r);
+    CHECK(file_state(r, "z") == "hashed//0");
+    CHECK(digest_of_name(r, "z") == std::string(64, '2'));
+}
+
+TEST_CASE("imprint baseline: a hashed file the journal stores again behind a running pass is hashed again",
+          "[imprint][baseline][digest][notify]") {
+    Rig r;
+    more_files_than_a_batch(r);
+    r.add_file("/r/a", 1, 1);
+    Journal journal{r};
+    REQUIRE(r.db->begin_pass(r.fence, r.volume_id, "", r.now, "p0").value() == FencedWrite::stored);
+    REQUIRE(r.step() == TickOutcome::more);
+    REQUIRE(r.step() == TickOutcome::more);
+    REQUIRE(digest_of_name(r, "a") == std::string(64, '1'));
+
+    r.stamps.at("/r/a").mtime_s += 60;
+    hash_as(r, 0x22);
+    journal.queue({{"", false}}, "p1");
+    step_while_more(r);
+    CHECK(file_state(r, "a") == "hashed//0");
+    CHECK(digest_of_name(r, "a") == std::string(64, '2'));
+}
+
+TEST_CASE("imprint baseline: a file a reconcile pass stores behind a running digest pass is hashed by the next one",
+          "[imprint][baseline][digest][step]") {
+    Rig r;
+    more_files_than_a_batch(r);
+    REQUIRE(r.step() == TickOutcome::more); // walked
+    REQUIRE(r.step() == TickOutcome::more); // the pass's first batch
+
+    r.add_file("/r/z", 1, 1);
+    hash_as(r, 0x22);
+    r.now += kReconcileIntervalSeconds; // the walk falls due with the digest position part way
+    step_while_more(r);
+    CHECK(file_state(r, "z") == "hashed//0");
+    CHECK(digest_of_name(r, "z") == std::string(64, '2'));
+}
+
+TEST_CASE("imprint baseline: a restart mid-pass hashes a pending file behind the stored position",
+          "[imprint][baseline][digest][step]") {
+    Rig r;
+    more_files_than_a_batch(r);
+    REQUIRE(r.step() == TickOutcome::more);
+    REQUIRE(r.step() == TickOutcome::more);
+    r.add_file("/r/z", 1, 1);
+    r.rewalk();
+    r.enumerate_all();
+    REQUIRE(file_state(r, "z") == "pending//1");
+
+    r.reopen();
+    r.step_state = StepState{};
+    step_while_more(r);
+    CHECK(file_state(r, "z") == "hashed//0");
+}
+
+TEST_CASE("imprint baseline: a long pass that leaves one file pending is not begun again inside the hour",
+          "[imprint][baseline][digest][step]") {
+    Rig r;
+    more_files_than_a_batch(r);
+    const auto plain = r.hasher;
+    r.hasher = [plain](const std::string& path, std::chrono::milliseconds d) {
+        HashAnswer a = plain(path, d);
+        if (path == "/r/f0")
+            a.kind = HashKind::timeout;
+        return a;
+    };
+    step_while_more(r); // walked, and one whole pass of two batches
+    const std::size_t read = r.hashed_paths.size();
+    REQUIRE(read == static_cast<std::size_t>(kDigestBatchFiles) + 1);
+    CHECK(r.step() == TickOutcome::idle);
+    r.tree.clock += 59min;
+    CHECK(r.step() == TickOutcome::idle);
+    CHECK(r.hashed_paths.size() == read);
+    r.tree.clock += 2min;
+    CHECK(r.step() == TickOutcome::idle);
+    CHECK(r.hashed_paths.size() == read + 1);
 }

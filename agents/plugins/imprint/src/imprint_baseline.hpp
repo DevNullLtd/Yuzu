@@ -693,11 +693,11 @@ enum class BatchOutcome {
 /// its own reads. A file the policy excludes, or whose volume is not in `synced`
 /// (the units this step confirmed against their stored identity), is passed over and stays pending. Every
 /// result is stored with the position in one fenced transaction after the filesystem scope is released; a hash
-/// a stop interrupted stores nothing. `load` may be null.
+/// a stop interrupted stores nothing. `load` may be null. `pass_began` is set when this call stamped a pass's start.
 [[nodiscard]] BatchOutcome digest_batch(const StepCtx& ctx, const std::vector<SyncedUnit>& synced,
                                         const ExclusionPolicy& policy,
                                         const yuzu::shared::file_search::GovernorLimits& limits,
-                                        yuzu::shared::file_search::LoadTracker* load);
+                                        yuzu::shared::file_search::LoadTracker* load, bool& pass_began);
 
 // ---- an exclusion change ----
 
@@ -730,8 +730,8 @@ enum class PolicyChange {
 
 // ---- one step of the baseline ----
 
-/// A digest pass that ended with files still pending is not begun again for this long, unless a slice
-/// has stored new entries since.
+/// A digest pass that ended with files still pending is not begun again for this long, unless entries
+/// were stored after it began.
 inline constexpr std::chrono::hours kDigestRetryInterval{1};
 
 /// What the baseline keeps between steps, in memory only: the device-load hysteresis, when a digest

@@ -827,7 +827,8 @@ std::optional<TickOutcome> drain_rehash_left(const StepCtx& ctx, const std::vect
 } // namespace
 
 BatchOutcome digest_batch(const StepCtx& ctx, const std::vector<SyncedUnit>& synced, const ExclusionPolicy& policy,
-                          const fsr::GovernorLimits& limits, fsr::LoadTracker* load) {
+                          const fsr::GovernorLimits& limits, fsr::LoadTracker* load, bool& pass_began) {
+    pass_began = false;
     if (ctx.stop())
         return BatchOutcome::more;
     const auto cursor = ctx.db.digest_cursor();
@@ -844,6 +845,7 @@ BatchOutcome digest_batch(const StepCtx& ctx, const std::vector<SyncedUnit>& syn
         }
         if (*began == FencedWrite::stale)
             return BatchOutcome::stale;
+        pass_began = true;
     }
     const auto pending = ctx.db.pending_batch(cursor->after_size, cursor->after_row, kDigestBatchFiles);
     if (!pending) {
@@ -1659,14 +1661,18 @@ TickOutcome walk_or_digest(const StepCtx& ctx, StepState& state, fsr::LoadTracke
     }
     if (!digest_due)
         return TickOutcome::idle;
-    switch (digest_batch(ctx, synced, policy, limits, &load)) {
+    bool pass_began = false;
+    const BatchOutcome batch = digest_batch(ctx, synced, policy, limits, &load, pass_began);
+    // Cleared as a pass begins, never as it ends: it reads past its position, so what is stored behind waits for the next.
+    if (pass_began)
+        state.entries_since_pass = false;
+    switch (batch) {
     case BatchOutcome::more:
     case BatchOutcome::stale:
         return TickOutcome::more;
     case BatchOutcome::pass_done:
-        state.entries_since_pass = false;
         state.pass_ended_at = ctx.boundary.now();
-        return TickOutcome::idle;
+        return state.entries_since_pass ? TickOutcome::more : TickOutcome::idle;
     case BatchOutcome::yielded:
         return TickOutcome::idle;
     case BatchOutcome::store_error:
@@ -1773,7 +1779,7 @@ TickOutcome step_with_load(const StepCtx& ctx, StepState& state, fsr::LoadTracke
     }
     if (synced.units.empty())
         return TickOutcome::idle;
-    // With nothing left to walk, a digest pass runs when a slice stored entries since the last one or the retry
+    // With nothing left to walk, a digest pass runs when entries were stored since the last one began or the retry
     // interval has passed.
     const bool digest_due = state.entries_since_pass || !state.pass_ended_at ||
                             ctx.boundary.now() - *state.pass_ended_at >= kDigestRetryInterval;
