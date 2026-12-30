@@ -65,6 +65,7 @@
 #include <openssl/crypto.h>
 
 #include <algorithm>
+#include <charconv>
 #include <array>
 #include <cctype>
 #include <chrono>
@@ -877,6 +878,13 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
 // the shells (certificates_scan_{linux,macos,win}.cpp) only resolve what the OS has to resolve (the mount table, the
 // known folders, the local users) and hand the roots to scan_source.
 
+/// Whether `X:/...` names an absolute path on this host. On a POSIX host it is a relative one.
+#ifdef _WIN32
+inline constexpr bool kDriveRoots = true;
+#else
+inline constexpr bool kDriveRoots = false;
+#endif
+
 /// One directory tree to walk: an absolute path in the walker's form (`/` separated, `X:/...` on Windows) and how
 /// many directory levels below it are walked.
 struct ScanRoot {
@@ -889,6 +897,8 @@ struct ScanRoot {
     std::function<cd::Admit(const std::string&)> admit{};
     bool key_sibling = false;
     std::optional<std::uint64_t> owner{};
+    /// Whether the path may be a drive form (`X:/...`): true for a Windows root, and on a Windows host for any.
+    bool drive_path = kDriveRoots;
 };
 
 struct RootSpec {
@@ -896,10 +906,11 @@ struct RootSpec {
     std::size_t depth;
 };
 
-/// A root is absolute, has no NUL, and no `.`, `..` or empty component (a trailing slash included): a table never
-/// holds one and a root spelled that way is never opened (scan_source).
-[[nodiscard]] inline bool valid_root(std::string_view p) noexcept {
-    const bool drive = p.size() >= 3 && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':' && p[2] == '/';
+/// A root is absolute on the platform it belongs to (`drive_paths`: a drive form is absolute there), has no NUL, and
+/// no `.`, `..` or empty component (a trailing slash included): a table never holds one and a root spelled that way is
+/// never opened (scan_source).
+[[nodiscard]] inline bool valid_root(std::string_view p, bool drive_paths = kDriveRoots) noexcept {
+    const bool drive = drive_paths && p.size() >= 3 && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':' && p[2] == '/';
     if (p.empty() || p.find('\0') != std::string_view::npos || p.size() > cd::kMaxPositionBytes || !(p[0] == '/' || drive))
         return false;
     if (p.size() > 1 && p.back() == '/') // a trailing slash is an empty component: `/a/b/` is not a root
@@ -1007,6 +1018,8 @@ inline constexpr std::size_t kMaxScanUsers = 64;
     if (system_drive)
         for (const RootSpec& r : kWindowsSystemDriveRoots)
             out.push_back({*system_drive + "/" + std::string(r.path), r.depth});
+    for (ScanRoot& r : out)
+        r.drive_path = true; // Windows roots, whatever host builds the plan
     return out;
 }
 
@@ -1065,11 +1078,13 @@ struct PasswdLine {
         line = line.substr(colon + 1);
     }
     PasswdLine out;
-    if (n < 7 || f[2].empty() || f[2].size() > 10 || !std::ranges::all_of(f[2], [](char c) { return c >= '0' && c <= '9'; }))
+    if (n < 7 || f[2].empty() || f[2].size() > 10)
+        return out;
+    const auto [end, ec] = std::from_chars(f[2].data(), f[2].data() + f[2].size(), out.uid);
+    if (ec != std::errc{} || end != f[2].data() + f[2].size())
         return out;
     out.parsed = true;
     out.name = f[0];
-    out.uid = std::stoull(std::string(f[2]));
     std::string_view home = f[5];
     if (home.size() > 1 && home.back() == '/')
         home.remove_suffix(1);
@@ -1350,7 +1365,7 @@ scan_dir_rule(const ScanRoot& root, const char* operator_password, std::shared_p
                                             std::shared_ptr<const Accounts> accounts = nullptr,
                                             std::shared_ptr<std::vector<cd::ReadRoot>> read_roots = nullptr) {
     const std::string id = "scan:" + root.path;
-    if (!valid_root(root.path))
+    if (!valid_root(root.path, root.drive_path))
         return cd::failed_source(id, kScanKind);
     // a user directory of Windows or macOS is never entered, whatever root reaches it (ADR-3010 D10a): not as a child of a
     // root, and not as the root itself

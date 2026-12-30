@@ -1716,14 +1716,29 @@ TEST_CASE("scan roots: every root of every OS table is a valid root, and the inv
     const auto windows = scan::windows_roots("C:/ProgramData", "C:/Program Files", "C:/Program Files (x86)", "C:");
     CHECK(windows.size() == 1 + 8 * 2 + 3);
     for (const auto& r : windows)
-        CHECK(scan::valid_root(r.path));
+        CHECK(scan::valid_root(r.path, r.drive_path));
     for (const char* bad : {"", "relative/path", "/a/../refused", "/a/./b", "/a//b", "/a/b/", "C:/", "C:/a/", "C:/a/../b", "C:relative"})
         CHECK_FALSE(scan::valid_root(std::string_view(bad, std::char_traits<char>::length(bad))));
     CHECK_FALSE(scan::valid_root(std::string_view("/a\0b", 4)));
     // the controls: ordinary roots, with a space and a dot inside a component, are valid
     CHECK(scan::valid_root("/Library/Application Support"));
     CHECK(scan::valid_root("/home/u/.mozilla/firefox"));
-    CHECK(scan::valid_root("D:/Program Files (x86)/Java"));
+    CHECK(scan::valid_root("D:/Program Files (x86)/Java", true));
+    // a drive form is a relative path on a POSIX host
+    CHECK_FALSE(scan::valid_root("D:/Program Files (x86)/Java", false));
+    CHECK(scan::valid_root("D:/Program Files (x86)/Java") == scan::kDriveRoots);
+}
+
+TEST_CASE("scan roots: a uid is at most ten digits and a number", "[certificates_scan][roots]") {
+    const auto line = [](std::string_view uid) {
+        return scan::parse_passwd_line("u:x:" + std::string(uid) + ":1::/home/u:/bin/sh"); // personal-data-ok: synthetic test path
+    };
+    CHECK(line("9999999999").parsed);
+    CHECK(line("9999999999").uid == 9999999999ULL);
+    for (const std::string_view bad : {"10000000000", "18446744073709551616", "99999999999999999999", "12a", "-1", "+1", " 1"}) {
+        INFO(bad);
+        CHECK_FALSE(line(bad).parsed);
+    }
 }
 
 TEST_CASE("scan roots: a root spelled /a/../refused opens nothing", "[certificates_scan][roots]") {
@@ -6100,7 +6115,8 @@ TEST_CASE("scan source: a root that is, or lies below, a user directory is not o
             ++root_states;
             return cd::fsw::RootState::ok;
         };
-        const cd::Source source = scan::scan_source({c.root, 3}, leg, nullptr, accounts);
+        const scan::ScanRoot root{.path = c.root, .depth = 3, .drive_path = c.os == scan::fsr::Os::windows};
+        const cd::Source source = scan::scan_source(root, leg, nullptr, accounts);
         const cd::Chunk chunk = source.read("", 256, 1u << 20);
         if (c.user) {
             CHECK_FALSE(chunk.ok);
