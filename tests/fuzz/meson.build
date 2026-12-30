@@ -23,6 +23,11 @@ fuzz_args = ['-fsanitize=fuzzer,address,undefined', '-fno-sanitize-recover=all']
 
 server_src_inc = include_directories('../../server/core/src', '../../agents/shared')
 
+# The full-parser certificate targets read through the plugin's own headers, which reach the SDK and agent-core headers.
+# Mirror these -I paths and libraries in .clusterfuzzlite/build.sh.
+cert_parser_inc = [include_directories('../../agents/plugins/certificates/src', '../../agents/core/include', '../../sdk/include')]
+fuzz_openssl_dep = dependency('openssl', version: '>=3.0', include_type: 'system')
+
 fuzz_targets = {
   'fuzz_preflight_parse': {
     'sources': files('fuzz_preflight_parse.cpp'),
@@ -156,6 +161,13 @@ fuzz_targets = {
     'sources': files('fuzz_cert_carried.cpp'),
     'deps': [nlohmann_dep],
     'inc': [include_directories('../../sdk/include')],
+  },
+  # The whole OpenPGP keyring read (parse_key_file and decode_object): certificates_ssh_openpgp.hpp and what it
+  # includes. libcrypto for the fingerprint digest.
+  'fuzz_cert_openpgp': {
+    'sources': files('fuzz_cert_openpgp.cpp'),
+    'deps': [spdlog_dep, fuzz_openssl_dep],
+    'inc': cert_parser_inc,
   },
 }
 

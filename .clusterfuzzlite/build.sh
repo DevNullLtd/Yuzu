@@ -158,3 +158,14 @@ build_target fuzz_cert_keystore \
 build_target fuzz_cert_carried \
   "-I$SRC_DIR/sdk/include" \
   "$SRC_DIR/tests/fuzz/fuzz_cert_carried.cpp"
+
+# The full-parser certificate targets: the plugin's own headers, which reach the SDK and agent-core headers, the three
+# libraries above and header-only spdlog.
+CERT_PARSER="-I$SRC_DIR/agents/plugins/certificates/src -I$SRC_DIR/agents/core/include -I$SRC_DIR/sdk/include -I$SRC/spdlog/include -I$DEPS/include -I$DEPS/include/libxml2"
+CRYPTO="$DEPS/lib/libcrypto.a -lpthread -ldl"
+
+# The whole OpenPGP keyring read (parse_key_file and decode_object).
+build_target fuzz_cert_openpgp \
+  $CERT_PARSER \
+  "$SRC_DIR/tests/fuzz/fuzz_cert_openpgp.cpp" \
+  $CRYPTO
