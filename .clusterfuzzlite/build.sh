@@ -199,3 +199,9 @@ build_target fuzz_cert_pkcs12 \
   $CERT_PARSER \
   "$SRC_DIR/tests/fuzz/fuzz_cert_pkcs12.cpp" \
   $CRYPTO
+
+# The NSS certificate database read (read_cert9), SQLite over an in-memory image.
+build_target fuzz_cert_nss \
+  $CERT_PARSER \
+  "$SRC_DIR/tests/fuzz/fuzz_cert_nss.cpp" \
+  "$DEPS/lib/libsqlite3.a"

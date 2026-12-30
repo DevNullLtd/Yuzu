@@ -200,6 +200,14 @@ fuzz_targets = {
     'deps': [spdlog_dep, fuzz_openssl_dep],
     'inc': cert_parser_inc,
   },
+  # The NSS certificate database read (read_cert9): SQLite over an in-memory image, no file.
+  'fuzz_cert_nss': {
+    'sources': files('fuzz_cert_nss.cpp'),
+    # a database is pages: the smoke run replays the seed whole
+    'max_len': '65536',
+    'deps': [sqlite3_dep],
+    'inc': cert_parser_inc,
+  },
 }
 
 foreach name, spec : fuzz_targets
@@ -220,7 +228,7 @@ foreach name, spec : fuzz_targets
     # entry under ASan/UBSan and exit — no mutation, so nothing is ever
     # written back into the source-tree corpus. Random exploration is
     # ClusterFuzzLite's job (cflite-pr.yml), not the unit suite's.
-    args: ['-runs=0', '-max_len=4096', corpus],
+    args: ['-runs=0', '-max_len=' + spec.get('max_len', '4096'), corpus],
     # detect_container_overflow=0: prebuilt libFuzzer runtimes (homebrew
     # LLVM on macOS, apt clang on Linux) are compiled without ASan
     # container annotations, so libFuzzer's OWN std::vector use trips a
