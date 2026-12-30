@@ -344,7 +344,8 @@ public:
     /// (option D): there is NO wedge escape any more - an outstanding wedge, a
     /// compensation-pending wedge, and every ordinary failure all hold the
     /// generation until a genuine recovery decrements resolved_failed (the runtime
-    /// adopted a late success) or a fresh successful application replaces this one.
+    /// adopted a late success, or the agent's own retry of a congestion expiry commits,
+    /// #10874) or a fresh successful application replaces this one.
     /// False, not vacuously true, when there is no current application at all
     /// (nothing to advance FOR is not the same question as "may advance").
     ///
