@@ -704,7 +704,7 @@ TEST_CASE("AuthRoutes /logout: success clears the cookie; a durable-delete failu
         CHECK(res->status == 503);
         CHECK(res->get_header_value("HX-Redirect").empty());  // no false clean-logout redirect
         CHECK(res->get_header_value("Set-Cookie").empty());   // cookie KEPT — still signed in
-        CHECK(res->body.find("still signed in") != std::string::npos);
+        CHECK(res->body.find("has signed this session out") != std::string::npos);
     }
 
     SECTION("durable-delete failure — non-HTMX fails CLOSED (503, cookie kept, partial)") {

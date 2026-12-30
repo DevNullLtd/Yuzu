@@ -1,26 +1,23 @@
-## Certificate Inventory and Management Definitions
-## Enumerates and manages certificates in system stores.
-## Windows: CryptoAPI (MY, ROOT, CA, Trust stores)
-## Linux: PEM files in /etc/ssl/certs/ parsed in-process via libcrypto
-##        (cert_x509.hpp); no subprocess
-## macOS: System.keychain and SystemRootCertificates.keychain read in-process
-##        via SecItemCopyMatching, plus the current console user's login
-##        keychain (store=login/all) via a bounded pre-split argv `launchctl
-##        asuser <uid> sudo -n -u <user> -- security find-certificate` (the
-##        LaunchDaemon has no login keychain of its own); delete uses
-##        `security delete-certificate` through the bounded subprocess runner.
-##
-## `security.certificates.protocols` (plugin action `protocols`) reports what a device is configured to speak
-## (TLS, SSH, IPsec and VPN settings, each scoped to the source it was read from) and the certificate each
-## service is configured to present, resolved to the id discover reports (ADR-3010). Read-only, key-free,
-## one source at a time under an agent-sealed cursor.
+## Certificate Definitions
+## `security.certificates.discover`, `protocols`, `scan`, `walk` and `delete` are the five actions of the
+## certificates plugin, one definition each.
 ##
 ## `security.certificates.discover` (plugin action `discover`) is the on-demand, filterable discovery
 ## of every certificate in the stores of one device, with every data point the certificate holds, the
 ## places it was found and the exact bytes (ADR-3010): Windows system stores of every location, Linux
 ## trust directories and p11-kit source files, macOS keychains and trust settings, and SSH and OpenPGP
 ## public keys. It is read-only, parses and returns no private key; one call is one slice, continued by
-## the cursor row.
+## the cursor row. It carries the certificates-by-issuer chart.
+##
+## `security.certificates.protocols` (plugin action `protocols`) reports what a device is configured to speak
+## (TLS, SSH, IPsec and VPN settings, each scoped to the source it was read from) and the certificate each
+## service is configured to present, resolved to the id discover reports (ADR-3010). Read-only, key-free,
+## one source at a time under an agent-sealed cursor.
+##
+## `security.certificates.delete` (plugin action `delete`) removes the one certificate a discover row names by
+## its occ_id, found again in the same call, from a system store, the System keychain or a trust directory file
+## that holds that certificate alone.
+##
 ## Every row any certificates action stores is readable only with a global Forensics:Read (the plugin's
 ## catalogue rows all carry StoredRowTier::ForensicsRead), so no definition or set under content/ may
 ## seed a result set from this plugin (tests/test_certificates_definition.py pins that).
@@ -29,277 +26,42 @@
 apiVersion: yuzu.io/v1alpha1
 kind: InstructionDefinition
 metadata:
-  id: security.certificates.list
-  displayName: List Certificates
-  version: 1.1.0
-  description: >
-    Enumerate certificates in system certificate stores. On Windows this
-    queries the CryptoAPI stores (MY, ROOT, CA, Trust). On Linux it parses
-    PEM files in /etc/ssl/certs/. On macOS it reads System.keychain and
-    SystemRootCertificates.keychain, plus the current console user's login
-    keychain when one is logged in. Results can be filtered by store name
-    and by expiration window. The certificates-by-issuer chart reads the
-    stored certificates results, which are served only with a global
-    Forensics:Read: a reader without it sees that chart empty.
-  tags: [security, certificates, compliance, inventory]
-
-spec:
-  type: question
-  platforms: [windows, linux, darwin]
-
-  execution:
-    plugin: certificates
-    action: list
-    concurrency: per-device
-
-  parameters:
-    type: object
-    properties:
-      store:
-        type: string
-        displayName: Certificate Store
-        description: >
-          Filter by store name. On Windows: MY, ROOT, CA, Trust, or "all"
-          for all stores. On macOS: "login" (the current console user's
-          login keychain -- returns not_available|no console session
-          when nobody is logged in at the console, or
-          not_available|<reason> when the console user could not be
-          determined, e.g. the directory lookup timed out; the two are
-          deliberately distinct, a degraded lookup is never reported as
-          an empty console), "System"
-          (/Library/Keychains/System.keychain), "root"
-          (SystemRootCertificates.keychain), or "all" (System and root,
-          plus login when a console user is present). Ignored on Linux,
-          which always enumerates every available certificate. Defaults
-          to "all".
-        default: "all"
-      expiring_within_days:
-        type: int32
-        displayName: Expiring Within Days
-        description: >
-          Only return certificates expiring within this many days. Set to
-          0 to return all certificates regardless of expiry. Useful for
-          compliance audits of soon-to-expire certificates.
-        default: 0
-        validation:
-          minimum: 0
-
-  result:
-    columns:
-      - name: subject
-        type: string
-        description: >-
-          The certificate's Subject distinguished name, rendered by the OS's own name printer (CryptoAPI simple display name on Windows, OpenSSL/libcrypto's default name rendering on Linux and macOS System/root reads, the `security find-certificate` subprocess's `subject=` line on the macOS login keychain). Values: free text (distinguished name).
-        example: "Logitech Inc"
-        platforms: [windows, linux, darwin]
-      - name: issuer
-        type: string
-        description: >-
-          The certificate's Issuer distinguished name, rendered the same way as subject. Values: free text (distinguished name).
-        example: "DigiCert Trusted G4 Code Signing RSA4096 SHA384 2021 CA1"
-        platforms: [windows, linux, darwin]
-      - name: thumbprint
-        type: string
-        description: >-
-          SHA-1 fingerprint of the certificate's DER encoding, uppercase hex with no separators -- the identifier `details`/`delete` match against (the request parameter is case-insensitive, this column is always uppercase). "(unknown)" when the row's identity could not be established (a failed/timed-out per-block parse) and "(skipped)" for a Linux file that could not be read at all. Values: 40 uppercase hex characters, or "(unknown)"/"(skipped)".
-        example: "FBD3B2C0991549EC5FB12FA1A994D2E0C32D8057"
-        platforms: [windows, linux, darwin]
-      - name: not_before
-        type: string
-        description: 'Validity-period start date, YYYY-MM-DD (no time-of-day). Values: date (YYYY-MM-DD), or "(unknown)" when the source date could not be parsed.'
-        example: "2025-01-09"
-        platforms: [windows, linux, darwin]
-      - name: not_after
-        type: string
-        description: >-
-          Validity-period end date, YYYY-MM-DD. Also the field `expiring_within_days` filters on. Values: date (YYYY-MM-DD), or "(unknown)" when the source date could not be parsed.
-        example: "2026-01-09"
-        platforms: [windows, linux, darwin]
-      - name: serial
-        type: string
-        description: >-
-          Certificate serial number as hex text, via the OS's own serial renderer (Windows: little-endian byte reversal; Linux/macOS: `i2a_ASN1_INTEGER` or the openssl `-serial` line). Values: free text (hex).
-        example: "09CFB6DE3AB5124757FFEFDF3759BBF2"
-        platforms: [windows, linux, darwin]
-      - name: store
-        type: string
-        description: 'Which store/keychain/directory the row was read from. Values: Windows: MY, ROOT, CA, Trust. macOS: System.keychain, SystemRootCertificates.keychain, login.keychain-db. Linux: the literal path "/etc/ssl/certs" for every row..'
-        example: "ROOT"
-        platforms: [windows, linux, darwin]
-      - name: key_usage
-        type: string
-        description: >-
-          Comma-separated X.509 Key Usage extension names, or "(none)" when the extension is absent, empty, or could not be read. Values: comma-separated usage names, or "(none)".
-        example: "Digital Signature"
-        platforms: [windows, linux, darwin]
-    aggregation:
-      groupBy: [store, issuer]
-      operations: [count]
-
-  visualization:
-    # Best demoed with `expiring_within_days: 90` to focus the chart on
-    # certs that need renewal attention. With the default expiry filter
-    # of 0 the same chart shows top issuers across the entire estate.
-    type: pie
-    processor: single_series
-    title: Certificates by issuer
-    labelField: 1       # issuer — typically a CA distinguished name
-    maxCategories: 8    # collapse the long tail into "Other"
-    valueLabel: Certificates
-
-  readablePayload: "List certificates (store=${store}, expiring within ${expiring_within_days} days)"
-
-  gather:
-    ttlSeconds: 120
-
-  approval:
-    mode: auto
-
-  permissions:
-    executeRoles: [endpoint-admin, endpoint-operator, security-admin]
-    authorRoles: [content-author]
-
-  compatibility:
-    minAgentVersion: 0.1.0
-    requiredPlugins: [certificates]
-
-status:
-  phase: active
-
----
-apiVersion: yuzu.io/v1alpha1
-kind: InstructionDefinition
-metadata:
-  id: security.certificates.details
-  displayName: Certificate Details
-  version: 1.1.0
-  description: >
-    Retrieve full details for a specific certificate identified by its
-    SHA-1 thumbprint. Searches all available certificate stores on the
-    device.
-  tags: [security, certificates, diagnostics]
-
-spec:
-  type: question
-  platforms: [windows, linux, darwin]
-
-  execution:
-    plugin: certificates
-    action: details
-    concurrency: per-device
-
-  parameters:
-    type: object
-    required: [thumbprint]
-    properties:
-      thumbprint:
-        type: string
-        displayName: Certificate Thumbprint
-        description: >
-          SHA-1 thumbprint (hex string, no colons) of the certificate
-          to retrieve. Case-insensitive.
-      store:
-        type: string
-        displayName: Certificate Store
-        description: >
-          On macOS, restrict the search to one store: "login" (the
-          current console user's login keychain -- returns
-          not_available|no console session when nobody is logged in at
-          the console, or not_available|<reason> when the console user
-          could not be determined; in the latter case the search result
-          is PARTIAL and never a definitive status|not_found, because
-          the login keychain was not opened), "System" (/Library/Keychains/System.keychain),
-          "root" (SystemRootCertificates.keychain), or "all" (System
-          and root, plus login when a console user is present). Ignored
-          on Windows and Linux, which always search every store.
-          Defaults to "all".
-        default: "all"
-
-  result:
-    columns:
-      - name: subject
-        type: string
-        description: >-
-          The certificate's Subject distinguished name, rendered by the OS's own name printer (CryptoAPI simple display name on Windows, OpenSSL/libcrypto's default name rendering on Linux and macOS System/root reads, the `security find-certificate` subprocess's `subject=` line on the macOS login keychain). Values: free text (distinguished name).
-        example: "CN=com.apple.systemdefault, O=System Identity"
-        platforms: [windows, linux, darwin]
-      - name: issuer
-        type: string
-        description: >-
-          The certificate's Issuer distinguished name, rendered the same way as subject. Values: free text (distinguished name).
-        example: "CN=com.apple.systemdefault, O=System Identity"
-        platforms: [windows, linux, darwin]
-      - name: thumbprint
-        type: string
-        description: >-
-          SHA-1 fingerprint of the certificate's DER encoding, uppercase hex with no separators -- always equal to the request's `thumbprint` parameter (canonicalized to uppercase) on a matching row. Values: 40 uppercase hex characters.
-        example: "0C24DA5DE02640D8924F5C7BCB7D5F734815228D"
-        platforms: [windows, linux, darwin]
-      - name: not_before
-        type: string
-        description: 'Validity-period start date, YYYY-MM-DD (no time-of-day). Values: date (YYYY-MM-DD), or "(unknown)" when the source date could not be parsed.'
-        example: "2026-07-18"
-        platforms: [windows, linux, darwin]
-      - name: not_after
-        type: string
-        description: 'Validity-period end date, YYYY-MM-DD. Values: date (YYYY-MM-DD), or "(unknown)" when the source date could not be parsed.'
-        example: "2046-07-13"
-        platforms: [windows, linux, darwin]
-      - name: serial
-        type: string
-        description: >-
-          Certificate serial number as hex text, via the OS's own serial renderer (Windows: little-endian byte reversal; Linux/macOS: `i2a_ASN1_INTEGER` or the openssl `-serial` line). Values: free text (hex).
-        example: "076C11D1"
-        platforms: [windows, linux, darwin]
-      - name: store
-        type: string
-        description: 'Which store/keychain/directory the matching row was found in. Values: Windows: MY, ROOT, CA, Trust. macOS: System.keychain, SystemRootCertificates.keychain, login.keychain-db. Linux: the literal path "/etc/ssl/certs"..'
-        example: "System.keychain"
-        platforms: [windows, linux, darwin]
-      - name: key_usage
-        type: string
-        description: >-
-          Comma-separated X.509 Key Usage extension names, or "(none)" when the extension is absent, empty, or could not be read. Values: comma-separated usage names, or "(none)".
-        example: "Digital Signature, Key Encipherment, Data Encipherment"
-        platforms: [windows, linux, darwin]
-
-  readablePayload: "Get certificate details (thumbprint=${thumbprint})"
-
-  gather:
-    ttlSeconds: 60
-
-  approval:
-    mode: auto
-
-  permissions:
-    executeRoles: [endpoint-admin, endpoint-operator, security-admin]
-    authorRoles: [content-author]
-
-  compatibility:
-    minAgentVersion: 0.1.0
-    requiredPlugins: [certificates]
-
-status:
-  phase: active
-
----
-apiVersion: yuzu.io/v1alpha1
-kind: InstructionDefinition
-metadata:
   id: security.certificates.delete
   displayName: Delete Certificate
-  version: 1.1.0
+  version: 2.0.0
   description: >
-    Delete a certificate from a system store by SHA-1 thumbprint. On
-    Windows this targets a specific named store (defaults to MY). On
-    Linux it removes the matching PEM/CRT file from /etc/ssl/certs/.
-    On macOS it uses the security CLI to delete from System.keychain by
-    default; store=root is rejected as unsupported (returns a non-zero
-    exit code) because SystemRootCertificates.keychain is sealed by
-    System Integrity Protection on modern macOS and cannot actually be
-    modified. A macOS delete verifies the certificate is actually absent
-    from the target keychain afterward before reporting success.
-    This is a destructive action and requires approval.
+    Removes one certificate from the place it sits on one device: the occurrence a discover row names in
+    its occ_id column, given as the occurrence parameter (32 lowercase hex digits). The agent finds the
+    occurrence again in this call, from the first position of each place it may act on, and acts only
+    when the same certificate bytes are found at the same place now; nothing a discover call kept is used.
+    Places it removes from: Windows, a certificate of a LocalMachine system store (one bounded delete call
+    of agent core); macOS, a certificate of /Library/Keychains/System.keychain (one security
+    delete-certificate command, believed only when a read of the keychain does not find the certificate
+    afterwards); Linux, a file of the distribution trust directories (/etc/ssl/certs,
+    /usr/share/ca-certificates, /usr/local/share/ca-certificates, /etc/pki/tls/certs,
+    /etc/pki/ca-trust/source/anchors, /etc/pki/ca-trust/extracted/pem, /etc/pki/ca-trust/extracted/openssl,
+    /usr/share/pki/ca-trust-source/anchors, /etc/ca-certificates/trust-source/anchors,
+    /etc/ca-certificates/extracted, /etc/pki/trust/anchors, /usr/share/pki/trust/anchors and
+    /var/lib/ca-certificates/pem), removed with one unlink of the file the read stamped. A file is
+    removed only when it holds that one certificate and nothing else: a file that holds another object or other
+    content, or that changed between the read and the unlink, is refused and left as it was. An occurrence in any
+    other place (a user, service or policy store, a keychain other than System, a p11-kit, SSH or OpenPGP file, a
+    firmware variable) is not in a place delete acts on. Every call is one lookup and at most one act, and
+    writes one trailer row that states the answer; the exit code is 0 for status ok alone. The statuses and
+    reasons are closed. ok: the occurrence was removed. refused, with nothing changed:
+    no_deletable_occurrence (the occurrence is not in a place delete acts on, and every place was read to its end),
+    lookup_incomplete (a place was not read to its end and the occurrence was not found before it),
+    not_a_certificate (the occurrence is a key, a request or another kind of object), multiple_objects (the file
+    holds more than this one object, a private key block included), other_content (the file holds bytes
+    beside the certificate that are not a block, such as a comment or p11-kit attributes), place_unreadable (the place could not be opened or read), place_changed (the
+    file, directory or store is not what the read showed), deadline_exceeded (the call's time ran out before the
+    act). failed: delete_failed (the delete answered an error), delete_unverified (the delete may have run and
+    nothing proves its result), still_present (the command exited 0 and the keychain still holds the
+    certificate), capture_orphaned (the unlink set the file aside, could not put it back, and left it in the
+    directory under a capture name). invalid: bad_occurrence. busy: action_in_progress (a certificates action of this
+    family is running on the device) or device_busy (the device is too loaded to start one); nothing was read.
+    internal_error: action_failed. Nothing of the removed certificate is kept and the plugin has no restore
+    action. This is a destructive action and requires approval.
   tags: [security, certificates, remediation]
 
 spec:
@@ -313,45 +75,69 @@ spec:
 
   parameters:
     type: object
-    required: [thumbprint]
+    required: [occurrence]
     properties:
-      thumbprint:
+      occurrence:
         type: string
-        displayName: Certificate Thumbprint
+        displayName: Certificate Occurrence
         description: >
-          SHA-1 thumbprint (hex string, no colons) of the certificate
-          to delete. Case-insensitive.
-      store:
-        type: string
-        displayName: Certificate Store
-        description: >
-          The certificate store to delete from. On Windows: MY, ROOT, CA,
-          or Trust. Defaults to "MY". On macOS: "MY" (the default) or
-          "System" deletes from /Library/Keychains/System.keychain,
-          matching prior behaviour. "root" is REJECTED (non-zero exit,
-          unsupported) -- SystemRootCertificates.keychain is sealed by
-          System Integrity Protection on modern macOS and cannot actually
-          be modified, so attempting it would report a change that never
-          took effect. "login" and "all" are also not supported for
-          delete and are rejected with an error rather than silently
-          deleting from an unintended store, as is any other unrecognized
-          value. Ignored on Linux. On Windows the named store is opened
-          under the LocalMachine hive only; if it cannot be opened there
-          the action reports error|<store> store could not be opened;
-          nothing removed (non-zero exit) and never falls back to the
-          CurrentUser hive.
-        default: "MY"
+          The occ_id column of the occ row of a discover call that names the certificate in the place
+          to remove it from: 32 lowercase hex digits. A value of any other shape is answered invalid with the
+          reason bad_occurrence before anything is read.
+        validation:
+          pattern: "^[0-9a-f]{32}$"
+          maxLength: 32
 
   result:
     columns:
-      - name: status
+      - name: row_kind
         type: string
-        description: >-
-          A successful macOS delete emits status|deleted; a delete targeting a certificate already provably absent from the keychain emits status|not_found (rc 0), matching the Windows/Linux contract for an absent cert. store=root is rejected with error|MESSAGE (SystemRootCertificates.keychain is sealed by System Integrity Protection). Every other macOS rejection or failure -- an unsupported store, a failed delete command, or a post-delete verification that still finds the certificate or could not re-read the keychain -- also emits error|MESSAGE. Windows and Linux emit status|deleted, status|delete_failed, or status|not_found on a store that opened successfully; either OS instead emits error|<store> store could not be opened; nothing removed if every open attempt for the target store fails. Values: status|deleted, status|not_found, status|delete_failed (Windows/Linux only), error|<message> (any OS: bad thumbprint, unsupported/rejected store, an unopenable Windows/Linux store, or a macOS delete that could not be verified), not_available|<reason> (macOS only, pre-validation).
-        example: "error|thumbprint parameter required"
+        values: [delete]
+        description: 'Row shape discriminator (field 0). Every call writes exactly one row, the trailer, of the kind delete.'
+        example: delete
+        platforms: [windows, linux, darwin]
+      - name: field_1
+        type: string
+        description: 'The status: ok (the occurrence was removed), refused (nothing was changed), failed (the delete call answered an error or the result could not be verified), invalid (the occurrence parameter is not 32 lowercase hex digits), busy (nothing was read) or internal_error.'
+        example: ok
+        platforms: [windows, linux, darwin]
+      - name: field_2
+        type: string
+        description: 'The reason, or "-" for ok: bad_occurrence, no_deletable_occurrence, lookup_incomplete, not_a_certificate, multiple_objects, other_content, place_unreadable, place_changed, deadline_exceeded, delete_failed, delete_unverified, still_present or capture_orphaned; action_in_progress or device_busy on busy; action_failed on internal_error.'
+        example: "-"
+        platforms: [windows, linux, darwin]
+      - name: field_3
+        type: string
+        description: 'seq=0: a delete call is one answer and has no further slice.'
+        example: seq=0
+        platforms: [windows, linux, darwin]
+      - name: field_4
+        type: string
+        description: 'q=<the first eight digits of the occurrence parameter>, or eight zeros when it is not a valid occurrence id.'
+        example: q=0123abcd
+        platforms: [windows, linux, darwin]
+      - name: field_5
+        type: string
+        description: 'as_of=-: delete takes no instant.'
+        example: as_of=-
+        platforms: [windows, linux, darwin]
+      - name: field_6
+        type: string
+        description: 'coverage=complete when every place read before the occurrence was found, or before the lookup ended, was read to its end; coverage=partial otherwise, and on every answer written before a lookup (busy, invalid, internal_error).'
+        example: coverage=complete
+        platforms: [windows, linux, darwin]
+      - name: field_7
+        type: string
+        description: 'gaps=<n>: the places read in this call that ended with a gap.'
+        example: gaps=0
+        platforms: [windows, linux, darwin]
+      - name: field_8
+        type: string
+        description: 'not_attempted=<n>: always 0 for delete, which reads every place it may act on from its first position.'
+        example: not_attempted=0
         platforms: [windows, linux, darwin]
 
-  readablePayload: "Delete certificate ${thumbprint} from store ${store}"
+  readablePayload: "Delete certificate occurrence ${occurrence}"
 
   gather:
     ttlSeconds: 60
@@ -448,6 +234,8 @@ metadata:
     found in several places is one cert row with several occ rows (join on id and occ_id). On by
     default on every OS, dispatched under Security:Read with no approval; what it stores is
     readable only with a global Forensics:Read, as is every certificates action's stored result.
+    The certificates-by-issuer chart reads the stored cert rows of a discover result, which are served only with a
+    global Forensics:Read: a reader without it sees that chart empty.
     Certificate subjects, SSH principals and OpenPGP user ids (names and e-mail addresses) and store
     paths can name people and machines; the answer is personal data to the extent they do.
   tags: [security, certificates, inventory, compliance, forensics]
@@ -695,6 +483,18 @@ spec:
         - row_kind
       operations:
         - count
+
+  visualization:
+    # One pie over the cert rows of a discover answer (field 0 is the row kind, field 5 the issuer). Best demoed
+    # with a narrowing `where` filter; with none, the same chart shows the top issuers of the whole estate.
+    type: pie
+    processor: single_series
+    title: Certificates by issuer
+    whereField: 0
+    whereEquals: cert
+    labelField: 5       # issuer: typically a CA distinguished name
+    maxCategories: 8    # collapse the long tail into "Other"
+    valueLabel: Certificates
 
   readablePayload: "Discover certificates (sources=${source_kinds}, where=${where})"
 

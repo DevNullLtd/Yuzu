@@ -23,6 +23,20 @@
 /// pause flag and the allowed list are stored data that the sender checks itself, on the one
 /// snapshot it passes in.
 ///
+/// Next credential: column `connection.next_credential` holds a second SecretCodec envelope, the
+/// credential staged to replace the current one, or NULL when none is staged (a CHECK ties it to
+/// `next_staged_at`, and another to a scheme other than none). Whether a credential is staged is
+/// the flag `next_staged_at`, never the column: a flag that is set over an empty column (possible
+/// only when a write bypasses the CHECK) is a staged credential that cannot be opened (promote
+/// answers NextUnusable and the codec audits it), and discard and an update that drops it clear it.
+/// The staged value has the same plaintext layout and destination binding as `credential` and is
+/// registered with the codec as its own column, so a KEK re-wrap and the retire guard cover it. Its
+/// envelope names its own column, so promote opens it and seals it again for `credential`. stage,
+/// promote and discard compare the numbers the caller read (`revision`, `next_revision`) against
+/// the row, never numbers read inside the call, and return the numbers they committed. A stage
+/// first opens the current credential (the destination check, see stage). Staging does not move
+/// `revision`, so no send is disturbed by it.
+///
 /// Logs name ids, slugs and fault names; never a host, a header, a user name or a secret.
 
 #include <cstddef>
@@ -31,6 +45,7 @@
 #include <functional>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -81,14 +96,20 @@ private:
     std::size_t secret_size_;
 };
 
+/// A staged credential opened for a test, with the connection it was checked against.
+struct OpenedNext {
+    Connection connection;
+    OpenedCredential credential;
+};
+
 class OutboundConnectionStore {
 public:
     template <class T> using Result = std::expected<T, ConnectionError>;
 
-    /// Migrates the schema and registers the credential column with `codec`. is_open() is false
-    /// when the pool gives no connection, the migration fails or the registration fails. The caller
-    /// runs `codec.init()` after this returns and before any credential is sealed or opened. All
-    /// three references must outlive the store.
+    /// Migrates the schema and registers the two credential columns with `codec`. is_open() is
+    /// false when the pool gives no connection, the migration fails or a registration fails. The
+    /// caller runs `codec.init()` after this returns and before any credential is sealed or
+    /// opened. All three references must outlive the store.
     OutboundConnectionStore(pg::PgPool& pool, pg::SecretCodec& codec,
                             const DefinitionCatalogue& catalogue);
 
@@ -103,10 +124,12 @@ public:
     /// Wire the read-degrade counter and the two credential counters. Call before any read.
     void set_metrics(yuzu::MetricsRegistry* metrics);
 
-    /// Called by open_credential, with the connection id and nothing else, when a credential
-    /// decrypts but is not sealed for the connection's destination (server.cpp writes the audit
-    /// row). An exception from it is caught and logged. Call before any open_credential.
-    using BindingMismatchFn = std::function<void(std::int64_t connection_id)>;
+    /// Called by open_credential, stage, promote and open_next, with the connection id and the
+    /// column (`credential` or `next_credential`), when a credential decrypts but is not sealed
+    /// for the connection's destination (server.cpp writes the audit row). An exception from it is
+    /// caught and logged. Call before any of those.
+    using BindingMismatchFn =
+        std::function<void(std::int64_t connection_id, std::string_view column)>;
     void set_binding_mismatch_sink(BindingMismatchFn fn) { on_binding_mismatch_ = std::move(fn); }
 
     /// A new connection, unpaused. Returns its id.
@@ -126,11 +149,67 @@ public:
     /// path are unchanged (CredentialRequired otherwise), and, for that scheme, when the client
     /// authentication does not move from `form` to `basic` (`form` takes any visible ASCII, and
     /// `basic` takes unreserved characters only). Scheme none drops it.
-    [[nodiscard]] Result<void> update(std::int64_t id, std::int64_t revision,
-                                      const ConnectionSpec& spec,
-                                      const std::optional<CredentialInput>& credential);
+    ///
+    /// A staged next credential is kept exactly when the stored credential is kept. Otherwise it is
+    /// dropped, `next_revision` moves, and the result says so (`staged_dropped`).
+    [[nodiscard]] Result<UpdateResult> update(std::int64_t id, std::int64_t revision,
+                                              const ConnectionSpec& spec,
+                                              const std::optional<CredentialInput>& credential);
     [[nodiscard]] Result<void> set_paused(std::int64_t id, bool paused);
     [[nodiscard]] Result<void> remove(std::int64_t id);
+
+    /// Stage `credential` as the next credential of connection `id`, sealed for the destination
+    /// the row names. `revision` and `next_revision` are the numbers the caller read: `Changed`
+    /// when either differs from the row, even when the row is otherwise as the caller expects. A
+    /// staged credential already there is replaced. The credential is checked for the row's scheme
+    /// (the faults of validate_credential, `CredentialNotWanted` for scheme none).
+    ///
+    /// The current credential is opened first, by the same sequence open_credential uses, and
+    /// dropped at once: no database connection is held while the codec works. `CurrentUnusable`
+    /// when it is missing, does not open or was sealed for another destination than the row names
+    /// (one answer for the three causes; nothing is staged). A binding mismatch calls the sink and
+    /// is counted as in open_credential; the unavailable counter counts sends only, so a stage does
+    /// not move it (the codec's own audit row and counter still fire). `Changed`, `NotFound`,
+    /// `StoreUnavailable` and `DbError` of that read are returned as they are.
+    ///
+    /// Seals under the KEK operation lock, like create and update: `StoreUnavailable` while a KEK
+    /// operation runs. Moves `next_revision`; `revision` and the current credential stay. Works on
+    /// a paused connection. `NotFound` when the row is gone. On success the result holds the
+    /// numbers this call committed.
+    [[nodiscard]] Result<CredentialNumbers> stage(std::int64_t id, std::int64_t revision,
+                                                  std::int64_t next_revision,
+                                                  const CredentialInput& credential);
+
+    /// Make the staged credential the current one: it is opened (no database connection is held
+    /// while it is), checked against the row's destination and scheme, sealed again for the
+    /// `credential` column and written in one transaction that moves both numbers and drops the
+    /// staged value. `Changed` when `revision` or `next_revision` differs from the row (compared
+    /// again inside the transaction); `NextMissing` when `next_staged_at` is unset; `NextUnusable`
+    /// when the staged value is missing or does not decrypt, was sealed for another destination or
+    /// is not valid for the row (one answer for every cause; the codec audits a decrypt failure and
+    /// a binding mismatch calls the sink, as for open_credential). `StoreUnavailable` while a KEK
+    /// operation runs. The old credential is overwritten. Works on a paused connection. On success
+    /// the result holds the numbers this call committed.
+    ///
+    /// The current credential is not opened: a staged value is bound to the destination it was
+    /// sealed for, so a row edited since the stage is refused by the check above, and a current
+    /// credential damaged after the stage must not block the promote that replaces it.
+    [[nodiscard]] Result<CredentialNumbers> promote(std::int64_t id, std::int64_t revision,
+                                                    std::int64_t next_revision);
+
+    /// Open the staged credential of connection `id` for a test, under the same checks and with the
+    /// same errors as the first half of promote: `Changed` when `revision` or `next_revision`
+    /// differs from the row, `NextMissing`, `NextUnusable`, `NotFound`, `StoreUnavailable` and
+    /// `DbError`. Writes nothing and takes no KEK operation lock. No database connection is held
+    /// while the codec works or after this returns. Works on a paused connection.
+    [[nodiscard]] Result<OpenedNext> open_next(std::int64_t id, std::int64_t revision,
+                                               std::int64_t next_revision) const;
+
+    /// Drop the staged credential without opening it, so it also clears a damaged one. `Changed`
+    /// when `next_revision` differs from the row, `NextMissing` when `next_staged_at` is unset.
+    /// Moves `next_revision`. Seals nothing, so it does not wait for a KEK operation. On success
+    /// the result holds the numbers this call committed.
+    [[nodiscard]] Result<CredentialNumbers> discard(std::int64_t id, std::int64_t next_revision);
 
     /// Open the credential of the connection the caller holds, for one send. The row is read again
     /// and must equal `snapshot` (the specification, the pause flag and the revision), else
@@ -145,6 +224,43 @@ public:
     [[nodiscard]] Result<OpenedCredential> open_credential(const Connection& snapshot) const;
 
 private:
+    /// The counter, the log line and the sink call of a credential of `column` that decrypted but
+    /// was sealed for another destination than the row of `snapshot` names.
+    void report_binding_mismatch(const Connection& snapshot, std::string_view column) const;
+
+    /// The sealed `credential` of the row `stored` names, opened: the blob is read by its own
+    /// statement together with the revision (an update between the two reads is `Changed`, not a
+    /// credential judged against another destination), the lease goes back before the codec works,
+    /// the codec decrypts it and the destination binding is checked against `stored.spec`. The one
+    /// sequence of open_credential and stage. Errors: `StoreUnavailable`, `DbError`, `NotFound`,
+    /// `Changed`, `CredentialMissing`, `CredentialUnavailable` and `CredentialMismatch`.
+    /// `count_unavailable` moves the unavailable counter for a missing or unopenable credential: a
+    /// send counts, a stage does not.
+    [[nodiscard]] Result<OpenedCredential> open_sealed_credential(const Connection& stored,
+                                                                  bool count_unavailable) const;
+
+    /// A staged credential that passed the checks promote and open_next share: the connection as
+    /// it was read, the decrypted plaintext in its wiping buffer and where the user and the secret
+    /// lie in it.
+    struct StagedOpen {
+        Connection connection;
+        SecureBuffer plain;
+        std::size_t user_at;
+        std::size_t user_size;
+        std::size_t secret_at;
+        std::size_t secret_size;
+    };
+
+    /// The first half of promote: the row is read, the caller's numbers are compared with it, the
+    /// staged blob is read with the numbers it was read at (the lease goes back before the codec
+    /// works), decrypted, checked against the row's destination and judged by validate_credential.
+    /// Writes nothing and takes no KEK operation lock. Errors: `StoreUnavailable`, `DbError`,
+    /// `NotFound`, `Changed`, `NextMissing` and `NextUnusable` (one answer for a staged value that
+    /// is missing, does not decrypt, was sealed for another destination or is not valid for the
+    /// row).
+    [[nodiscard]] Result<StagedOpen> open_staged(std::int64_t id, std::int64_t revision,
+                                                 std::int64_t next_revision) const;
+
     pg::PgPool& pool_;
     pg::SecretCodec& codec_;
     const DefinitionCatalogue& catalogue_;

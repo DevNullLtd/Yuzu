@@ -434,6 +434,25 @@ public:
     /// (`request_credential_pin.hpp`).
     std::optional<auth::Session> resolve_session(const httplib::Request& req);
 
+    /// For the pre-routing handler and nothing else: `resolve_session`, except that
+    /// `POST /logout` carrying a session cookie that this server admitted earlier and cannot
+    /// resolve now (store unreadable, signed out here with the row still stored, or ended) is
+    /// let through to its handler with a placeholder that names no principal. A cookie this
+    /// server never admitted is not let through; while the store cannot be read, a same-site
+    /// sign-out of one is recorded (`AuthManager::record_unadmitted_sign_out`). The
+    /// placeholder's empty
+    /// `auth_source` reads as a cookie session, so the same-site gate still applies to it.
+    /// Never call this from a route's own gate.
+    std::optional<auth::Session> resolve_session_or_sign_out(const httplib::Request& req);
+
+    /// True when the last `resolve_session` on this thread was for `req`, `req` is one the
+    /// dashboard made by itself (`session_touch_for_request` answers kNone) or `POST /logout`,
+    /// and its cookie's session or account could not be read. Ask straight after that call
+    /// returned no session. Such a request is answered with a retryable 503: the session is not
+    /// known to have ended, and a redirect to sign-in discards what the operator had typed, or
+    /// reads as a completed sign-out.
+    [[nodiscard]] static bool session_unreadable(const httplib::Request& req) noexcept;
+
     /// Re-validate the credential on a HELD-OPEN stream (MCP `GET /mcp/v1/`),
     /// against the principal that stream is bound to. Called once per heartbeat
     /// tick from the SSE pump, so a revoked credential cuts a LIVE stream — not
@@ -453,20 +472,17 @@ public:
     /// `mcp::revalidate_attached`), only that credential is accepted.
     ///
     /// NOTE (accepted, documented for security review): a cookie-authenticated
-    /// stream slides the session's INACTIVITY window on every tick, so a live
-    /// stream keeps its cookie session alive. The absolute session lifetime still
-    /// terminates it. MCP clients authenticate with API tokens in practice; if the
-    /// inactivity semantics matter for a future browser-side MCP client, the fix is
-    /// a non-touching `peek_session` on AuthManager. (That mode now exists as
-    /// `SessionTouch::kNone` on `AuthManager::validate_session`; `stream_authority` uses it for the
-    /// SSE execution streams, and this entry point does not yet.)
+    /// stream under `kCached` or `kAuthoritative` slides the session's INACTIVITY window on every
+    /// tick. MCP admission refuses cookie sessions, so no MCP stream pump holds one; a
+    /// synchronous workflow run does slide its caller's session. The SSE execution streams use
+    /// `stream_authority`, which reads with `SessionTouch::kNone`.
     ///
     /// `mode` has no default. `kCached` is the stream pump's question (the token and engine
     /// liveness caches may answer). `kAuthoritative` is the workflow run's per-step question:
     /// the API-token row (a human, MCP or engine token alike) and an engine token's backing
     /// principal are read from Postgres, so a revoke committed on any replica before the read is
     /// seen. It costs one indexed `api_tokens` read per call, plus one `engine_principals` read
-    /// for an engine token. A cookie session is adjudicated the same way in both modes
+    /// for an engine token. A cookie session is adjudicated the same way in these two modes
     /// (`AuthManager::validate_session`: the durable generation, polled at most once per second,
     /// and trusted for up to 30 s while that poll is failing).
     auth::CredentialCheck revalidate_stream(const httplib::Request& req,
@@ -548,33 +564,47 @@ public:
                                         const std::string& securable_type,
                                         const std::string& operation);
 
-    /// `probe_permission` with ONE difference: an RBAC read that could not be completed (store not
-    /// open, circuit breaker open, pool acquire timeout, a failed role or permission query) is
-    /// answered with a retryable 503 (`retry_after_ms`, no `permission` field) instead of the
-    /// fail-closed 403 that `require_permission` gives every route (ADR-0041). Same decision path
-    /// otherwise (elevation, engine principals, MCP tier, service scope, RBAC, legacy floor), same
-    /// `AuditProbeScope`. NOT a parallel evaluator and NOT a gate: it exists for the consumers
+    /// `probe_permission` with ONE difference: an answer that could not be completed is a
+    /// retryable 503 (`retry_after_ms`, no `permission` field) instead of the fail-closed 403 that
+    /// `require_permission` gives every route (ADR-0041). Three things count as not completed:
+    /// an RBAC read that failed (store not open, circuit breaker open, pool acquire timeout, a
+    /// failed role or permission query); in the ordinary RBAC branch of `require_permission_impl`,
+    /// a missing grant while the stored RBAC setting, read in the same statement as the grant
+    /// (`RbacStore::check_permission_confirmed`), is not on: with RBAC off an administrator holds
+    /// the permission without a grant row, so the missing grant is not yet a refusal; and, when
+    /// RBAC is off, a refusal for lack of the admin role where the token owner's role could not be
+    /// read (`Session::role_unread`). An engine principal is not in the second case: its grant
+    /// read is `engine_grant_checked`, and with the flag cached on and a stale view it reads the
+    /// grant, and its refusal is definitive (an engine holds nothing with RBAC off); with the flag
+    /// cached off and a stale view no grant is read and its answer is the 503.
+    /// A grant that is found still admits. Same decision path otherwise (elevation, engine
+    /// principals, MCP tier, service scope, RBAC, legacy floor), same `AuditProbeScope`. NOT a
+    /// parallel evaluator and NOT a gate: it exists for the consumers
     /// whose correctness depends on telling "could not determine" from "definitively denied": the
     /// Forensics-tier resolver (`resolve_forensics_visible`), where a collapsed answer would
     /// silently serve a 200 with the Forensics rows missing, and the collection settings authority
     /// (`global_authority` in `software_collection_settings_routes.cpp`), which writes its own
     /// audited refusal and re-checks the write grant behind its `requested` audit row, where a
     /// collapsed answer would record an RBAC outage as a refused or withdrawn grant instead of
-    /// answering 503. A new caller needs the same justification;
-    /// do not switch `require_permission` itself (about a hundred routes document the 403).
+    /// answering 503.
+    /// `probe_permission_for_read_tier` below is the third opt-in caller of the same path. A new
+    /// caller needs the same justification; do not switch `require_permission` itself (about a
+    /// hundred routes document the 403).
     [[nodiscard]] bool probe_permission_unavailable_aware(const httplib::Request& req,
                                                           httplib::Response& res,
                                                           const std::string& securable_type,
                                                           const std::string& operation);
 
     /// The answer of `probe_permission_for_read_tier`: the credential holds the pair, is refused
-    /// it, or the decision could not be made (an RBAC read that failed, or the probe's own session
+    /// it, or the decision could not be made (an RBAC read that failed, an enforcement state that
+    /// could not be confirmed, an account role that could not be read, or the probe's own session
     /// lookup found no session; the caller answers 503).
     enum class TierProbe : std::uint8_t { kAllowed, kDenied, kUnavailable };
 
     /// Whether the CALLER'S CURRENT CREDENTIAL passes `securable_type:operation`, for choosing the
-    /// approval read tier (`approval_read_tier.hpp`, #4654) and for deciding whether the approval
-    /// reads fall to OWNER ADMISSION (`approval_read_admission.hpp`, R8) and for nothing else. It is
+    /// approval read tier (`approval_read_tier.hpp`, #4654), for deciding whether the approval
+    /// reads fall to OWNER ADMISSION (`approval_read_admission.hpp`, R8), and for choosing whose
+    /// outbound requests a read returns (`resolve_request_read_scope`), and for nothing else. It is
     /// `probe_permission_unavailable_aware`'s decision path (`require_permission_impl` with
     /// `RbacDegradeMapping::UnavailableAs503`) with the response discarded: a 503 is `kUnavailable`,
     /// and so is a 401 (the probe's own session lookup, a second one after the route's, found no
@@ -586,18 +616,22 @@ public:
     /// `Approval:Approve` even when its owner holds the grant.
     ///
     /// NOT a gate: never use it to admit a request or an action. The route must still pass its own
-    /// gate; this only decides how much of a row a permitted reader sees. The one place it leads to
-    /// an admission is `admit_approval_read`, where a definitive `kDenied` for `Approval:Read` lets
+    /// gate; this only decides how much of a row a permitted reader sees, or whose rows. The one
+    /// place a refusal leads to an admission is `admit_approval_read`, where a definitive
+    /// `kDenied` for `Approval:Read` lets
     /// a non-empty-username, non-service-scoped, non-engine session read only its OWN tickets;
     /// `kUnavailable` never admits anyone.
     ///
-    /// It writes NO audit row of any kind, for EVERY credential class (cookie, API token, MCP
-    /// token, engine). This is a deliberate exception to the PR #5859 stance that a token or engine
-    /// caller keeps its probe denial row (`denial_row_may_be_withheld`, and `probe_permission`
-    /// above, which still keeps it): #4654 owner ruling R6, 2026-12-12. A tier answer is a
-    /// projection choice, not an access attempt, so a refusal here is not a refused attempt and a
-    /// row per list view would bury the real denials. The read itself is audited by the route, with
-    /// the tier recorded.
+    /// It writes no row for the permission decision, for EVERY credential class (cookie, API
+    /// token, MCP token, engine). (The cookie lookup the gate runs can still write the row that
+    /// records a lapsed elevation window.) This is a deliberate exception to the PR #5859 stance
+    /// that a token or engine caller keeps its probe denial row (`denial_row_may_be_withheld`, and
+    /// `probe_permission` above, which still keeps it): #4654 owner ruling R6, 2026-12-12. A tier
+    /// answer is a projection choice, not an access attempt, so a refusal here is not a refused
+    /// attempt and a row per list view would bury the real denials. The outbound request read
+    /// scope is the same kind of answer and writes no row for it either; its read's own gate
+    /// writes its denied row.
+    /// An approval read is audited by the route, with the tier recorded.
     [[nodiscard]] TierProbe probe_permission_for_read_tier(const httplib::Request& req,
                                                            const std::string& securable_type,
                                                            const std::string& operation);
@@ -1296,10 +1330,11 @@ public:
                                                                  const std::string& agent_id,
                                                                  const std::string& key);
 
-    /// Emit an analytics event with HTTP request context.
+    /// Emit an analytics event with HTTP request context. `known` names the principal when the
+    /// request can no longer be resolved (sign-out).
     void emit_event(const std::string& event_type, const httplib::Request& req,
                     const nlohmann::json& attrs = {}, const nlohmann::json& payload_data = {},
-                    Severity sev = Severity::kInfo);
+                    Severity sev = Severity::kInfo, const auth::Session* known = nullptr);
 
     /// #5342 Gate 8 (F4): the ONE refusal evidence for an MFA enrolment write
     /// that found the account's credential changed (`AuthDBError::
@@ -1596,12 +1631,15 @@ private:
     /// How `require_permission_impl` answers an RBAC read that could not be completed.
     enum class RbacDegradeMapping : std::uint8_t {
         DenyAs403,       ///< ADR-0041 default: fail closed with the 403 every route documents
-        UnavailableAs503 ///< opt-in (`probe_permission_unavailable_aware`): retryable 503
+        UnavailableAs503 ///< opt-in (`probe_permission_unavailable_aware`, and
+                         ///< `probe_permission_for_read_tier`): retryable 503
     };
 
-    /// The body of `require_permission`. `degrade` only changes the answer for an RBAC read that
-    /// could not be completed (the engine branch and the ordinary RBAC branch); the service-scoped
-    /// branch, the legacy fallback and every definitive outcome are identical in both modes.
+    /// The body of `require_permission`. `degrade` only changes the answer for a read that could
+    /// not be completed: a failed RBAC read (the engine branch and the ordinary RBAC branch), a
+    /// "no grant" read that `check_permission_confirmed` cannot confirm (the ordinary RBAC branch
+    /// only), and a refusal of an account whose role could not be read (the legacy fallback). The
+    /// service-scoped branch and every definitive outcome are identical in both modes.
     bool require_permission_impl(const httplib::Request& req, httplib::Response& res,
                                  const std::string& securable_type, const std::string& operation,
                                  RbacDegradeMapping degrade);

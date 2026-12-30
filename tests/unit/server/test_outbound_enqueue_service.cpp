@@ -270,6 +270,133 @@ TEST_CASE("submit: the checks run in a fixed order", "[outbound_enqueue]") {
     CHECK(error_of(rig.service.submit(r)) == Err::ConnectionPaused);
 }
 
+namespace {
+
+/// A class ProbeReconcile mutation and the read that finds its record. The read is a check
+/// request: it is never queued by a submitter.
+const char* const kProbePack =
+    R"({"pack_format":1,"registry_version":6,"name":"example_api","version":1,"definitions":[)"
+    R"({"id":"create_ticket","effect":"mutation","method":"post","path_segments":["records"],)"
+    R"("variables":[{"name":"title","type":"string","data_class":"operational","max_len":64}],)"
+    R"("body_template":{"ref":{"$wire_key":true},"title":{"$var":"title"}},)"
+    R"("guarantee":{"class":"probe_reconcile","body_pointer":"/ref","probe":"find_record",)"
+    R"("settle_delay_seconds":30,"on_absent":"hold"}},)"
+    R"({"id":"find_record","effect":"read","method":"get","path_segments":["records"],)"
+    R"("query":[{"name":"filter","value":{"$key_filter":"ref"}},{"name":"limit","value":"2"}],)"
+    R"("matches":{"result_pointer":"/result","key_pointer":"/ref","reference_pointer":"/id"}}]})";
+
+/// A rig over the probe pack whose connection allows both definitions.
+void use_probe_pack(Rig& rig) {
+    rig.catalogue = yuzu::test::request_catalogue(kProbePack);
+    rig.backend.conn->spec.allowed = {{"example_api", "create_ticket"},
+                                      {"example_api", "find_record"}};
+}
+
+SubmitRequest check_request(const Rig& rig) {
+    auto r = rig.request();
+    r.definition_id = "find_record";
+    r.caller_key.reset();
+    r.variables.clear();
+    return r;
+}
+
+} // namespace
+
+TEST_CASE("submit: a check request is refused right after the definition is found, before the "
+          "connection is read",
+          "[outbound_enqueue][outbound_probe]") {
+    yuzu::MetricsRegistry metrics;
+    Rig rig;
+    use_probe_pack(rig);
+    rig.service.set_metrics(&metrics);
+    const auto out = rig.service.submit(check_request(rig));
+    REQUIRE_FALSE(out.has_value());
+    CHECK(error_of(out) == Err::DefinitionNotAllowed);
+    CHECK(rig.backend.connection_reads == 0);
+    CHECK(rig.backend.stored.empty());
+    CHECK(rig.rows.empty());
+    CHECK(metrics.serialize().find("yuzu_server_outbound_submit_refused_total{reason=\"definition_"
+                                   "not_allowed\"} 1") != std::string::npos);
+
+    // Whatever the connection would have said, the answer is the same: it is never read.
+    for (const auto& arrange : std::vector<std::function<void(FakeBackend&)>>{
+             [](FakeBackend& b) { b.conn = std::unexpected(ConnectionError::NotFound); },
+             [](FakeBackend& b) { b.conn = std::unexpected(ConnectionError::StoreUnavailable); },
+             [](FakeBackend& b) {
+                 b.conn->paused = true;
+             }}) {
+        Rig other;
+        use_probe_pack(other);
+        arrange(other.backend);
+        CHECK(error_of(other.service.submit(check_request(other))) == Err::DefinitionNotAllowed);
+        CHECK(other.backend.connection_reads == 0);
+    }
+
+    // A caller key, an ordering key and a ttl do not change it.
+    auto keyed = check_request(rig);
+    keyed.caller_key = "order-42";
+    keyed.ordering_key = "lane-1";
+    keyed.ttl = std::chrono::seconds{60};
+    CHECK(error_of(rig.service.submit(keyed)) == Err::DefinitionNotAllowed);
+    CHECK(rig.backend.connection_reads == 0);
+
+    // The syntax checks and the unknown-definition check still come first.
+    auto bad = check_request(rig);
+    bad.submitter.clear();
+    CHECK(error_of(rig.service.submit(bad)) == Err::BadSubmitter);
+    bad = check_request(rig);
+    bad.ttl = std::chrono::seconds{0};
+    CHECK(error_of(rig.service.submit(bad)) == Err::BadTtl);
+    bad = check_request(rig);
+    bad.definition_id = "nope";
+    CHECK(error_of(rig.service.submit(bad)) == Err::UnknownDefinition);
+    CHECK(rig.backend.connection_reads == 0);
+}
+
+TEST_CASE("dry run: a check request is refused before the connection is read",
+          "[outbound_enqueue][outbound_probe]") {
+    yuzu::MetricsRegistry metrics;
+    Rig rig;
+    use_probe_pack(rig);
+    rig.service.set_metrics(&metrics);
+    CHECK(error_of(rig.service.dry_run(check_request(rig))) == Err::DefinitionNotAllowed);
+    CHECK(rig.backend.connection_reads == 0);
+    CHECK(rig.backend.key_lookups == 0);
+    CHECK(rig.backend.room_checks == 0);
+    CHECK(rig.rows.empty());
+    // A dry run that is refused is not a refused submit.
+    CHECK(metrics.serialize().find("{reason=\"definition_not_allowed\"} 0") != std::string::npos);
+
+    Rig gone;
+    use_probe_pack(gone);
+    gone.backend.conn = std::unexpected(ConnectionError::NotFound);
+    CHECK(error_of(gone.service.dry_run(check_request(gone))) == Err::DefinitionNotAllowed);
+    CHECK(gone.backend.connection_reads == 0);
+}
+
+TEST_CASE("submit: a class ProbeReconcile mutation is queued, and its dry render holds a wire key",
+          "[outbound_enqueue][outbound_probe]") {
+    Rig rig;
+    use_probe_pack(rig);
+    auto r = rig.request();
+    r.definition_id = "create_ticket";
+    r.caller_key.reset();
+    r.variables = {{"title", "hello"}};
+    // The real key is chosen after the submit; the dry render uses a stand-in of the same length,
+    // so the size is the one the sent body will have.
+    const std::string body =
+        std::string{R"({"ref":")"} + std::string(32, '0') + R"(","title":"hello"})";
+    const auto dry = rig.service.dry_run(r);
+    REQUIRE(dry.has_value());
+    CHECK(static_cast<std::size_t>(dry->body_bytes) == body.size());
+    const auto out = rig.service.submit(r);
+    REQUIRE(out.has_value());
+    REQUIRE(rig.backend.stored.size() == 1);
+    CHECK(static_cast<std::size_t>(rig.backend.stored[0].body_bytes) == body.size());
+    CHECK(rig.backend.stored[0].definition_id == "create_ticket");
+    CHECK(rig.backend.connection_reads >= 1);
+}
+
 TEST_CASE("submit: a request the renderer would refuse is refused now", "[outbound_enqueue]") {
     // 32 string variables of 4096 control bytes each: the values are within their bounds, but
     // each byte is written as a six byte JSON escape, so the rendered body is over its bound.
@@ -282,7 +409,7 @@ TEST_CASE("submit: a request the renderer would refuse is refused now", "[outbou
         body += std::string{i ? "," : ""} + "\"" + name + R"(":{"$var":")" + name + "\"}";
     }
     const std::string json =
-        R"({"pack_format":1,"registry_version":5,"name":"example_api","version":1,"definitions":[)"
+        R"({"pack_format":1,"registry_version":6,"name":"example_api","version":1,"definitions":[)"
         R"({"id":"big","effect":"mutation","method":"post","repeat_safe":true,"path_segments":["api"],)"
         R"("variables":[)" +
         vars + R"(],"body_template":{)" + body + "}}]}";
@@ -310,7 +437,7 @@ namespace {
 
 /// A pack whose one definition writes the request id into its body.
 const char* const kTracedPack =
-    R"({"pack_format":1,"registry_version":5,"name":"example_api","version":1,"definitions":[)"
+    R"({"pack_format":1,"registry_version":6,"name":"example_api","version":1,"definitions":[)"
     R"({"id":"traced","effect":"mutation","method":"post","repeat_safe":true,)"
     R"("path_segments":["api"],)"
     R"("variables":[{"name":"title","type":"string","data_class":"operational","max_len":64}],)"
@@ -563,6 +690,8 @@ TEST_CASE("submit: refusals are counted by reason and the set is closed", "[outb
     CHECK(text.find("pack=") == std::string::npos);
     CHECK(text.find("connection=") == std::string::npos);
     CHECK(text.find("definition=") == std::string::npos);
+    // A stored row that cannot be shown is no submit refusal and adds no series.
+    CHECK(text.find("unreadable_row") == std::string::npos);
 }
 
 // --- PR 1.8: submit surface changes -----------------------------------------------------------
@@ -713,7 +842,8 @@ TEST_CASE("retry hints: queue full 30 s, store and audit faults 5 s, the rest no
           "[outbound_enqueue][outbound_submit]") {
     CHECK(retry_after_seconds(Err::QueueFull) == 30);
     CHECK(retry_after_seconds(Err::QueueFull) == kQueueFullRetrySeconds);
-    for (const auto e : {Err::Busy, Err::AuditUnavailable, Err::Unavailable, Err::DbError})
+    for (const auto e :
+         {Err::Busy, Err::AuditUnavailable, Err::Unavailable, Err::DbError, Err::UnreadableRow})
         CHECK(retry_after_seconds(e) == 5);
     // No hint where waiting does not help, and none for a lost commit: the caller must first
     // find out whether the request exists.

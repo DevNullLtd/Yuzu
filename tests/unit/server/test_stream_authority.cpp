@@ -14,6 +14,8 @@
 #include "test_execution_owner_scope_rig.hpp"
 #include "test_principal_lock_gate.hpp"
 
+#include "oidc_principal.hpp"
+#include "saml_principal.hpp"
 #include "session_store.hpp"
 #include "stream_attach.hpp"
 #include "stream_authority_api.hpp"
@@ -33,6 +35,19 @@ using yuzu::test::ExecutionOwnerRig;
 using Agents = std::vector<std::string>;
 
 namespace {
+
+/// Binds a session store to an AuthManager and unbinds it when the test unwinds, so a REQUIRE that
+/// throws never leaves the manager pointing at a store that is about to be destroyed. Declare it
+/// after the store it binds.
+struct SessionStoreBinding {
+    auth::AuthManager& mgr;
+    SessionStoreBinding(auth::AuthManager& m, SessionStore* store) : mgr(m) {
+        mgr.set_session_store(store);
+    }
+    ~SessionStoreBinding() { mgr.set_session_store(nullptr); }
+    SessionStoreBinding(const SessionStoreBinding&) = delete;
+    SessionStoreBinding& operator=(const SessionStoreBinding&) = delete;
+};
 
 httplib::Request request_with(const ExecutionOwnerRig::Headers& headers) {
     httplib::Request req;
@@ -104,6 +119,73 @@ TEST_CASE("stream_authority: a cookie session is rechecked as the same principal
     CHECK(agents_of(*got.scope) == r.fleet_scope(cookie).agents);
 }
 
+TEST_CASE("stream_authority: every caller kind a stream can be attached on is rechecked as valid, "
+          "with the scope a fresh request gets",
+          "[pg][stream_authority][7815]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
+    ExecutionOwnerRig r{db.dsn()};
+    SessionStore sessions{r.pool};
+    REQUIRE(sessions.is_open());
+    const SessionStoreBinding binding{r.auth_mgr, &sessions};
+    const auto grant = [&](const std::string& principal) {
+        REQUIRE(r.rbac.assign_role({"user", principal, "ExecutionReader5557"}).has_value());
+    };
+
+    struct Case {
+        const char* name;
+        ExecutionOwnerRig::Headers headers;
+        std::string principal;
+        bool engaged; // a management-group grant narrows the scope; every other kind is unfiltered
+    };
+    std::vector<Case> cases;
+    const std::string oidc_iss = "https://idp.example.test/";
+    const auto oidc_principal = oidc::oidc_principal_id(oidc_iss, "sub-olive");
+    grant(oidc_principal);
+    cases.push_back({"OIDC session",
+                     ExecutionOwnerRig::cookie(r.auth_mgr.create_oidc_session(
+                         "Olive", "olive@example.test", "sub-olive", oidc_iss)),
+                     oidc_principal, false});
+    const std::string saml_entity = "https://idp.example.test/saml";
+    const auto saml_principal = saml::saml_principal_id(saml_entity, "sam@example.test");
+    grant(saml_principal);
+    cases.push_back({"SAML session",
+                     ExecutionOwnerRig::cookie(
+                         r.auth_mgr.create_saml_session("sam@example.test", saml_entity)),
+                     saml_principal, false});
+    // A federated principal whose only grant is through a management group is narrowed like bob.
+    const auto saml_group_principal = saml::saml_principal_id(saml_entity, "gail@example.test");
+    REQUIRE(r.mgmt.assign_role({r.bob_group, "user", saml_group_principal, "ExecutionReader5557"})
+                .has_value());
+    cases.push_back({"SAML session, management-group grant",
+                     ExecutionOwnerRig::cookie(
+                         r.auth_mgr.create_saml_session("gail@example.test", saml_entity)),
+                     saml_group_principal, true});
+    // dan holds no Execution:Read of his own: only the elevation admits him.
+    const auto elevated = r.cookie_session("dan");
+    REQUIRE(r.auth_mgr.elevate_session(elevated, std::chrono::seconds(600)).has_value());
+    cases.push_back({"JIT-elevated session", ExecutionOwnerRig::cookie(elevated), "dan", false});
+    cases.push_back({"MCP-tier token, global grant", ExecutionOwnerRig::bearer(r.creds.mcp_mina),
+                     "mina", false});
+    cases.push_back({"MCP-tier token, management-group grant",
+                     ExecutionOwnerRig::bearer(r.creds.mcp_bob), "bob", true});
+
+    for (const auto& k : cases) {
+        INFO(k.name);
+        const auto expected = r.fleet_scope(k.headers);
+        REQUIRE(expected.admitted);
+        // Pinned apart from the comparison below, which reads nullopt == nullopt for every
+        // unfiltered kind: a kind that lost its grant or gained a narrowing fails here.
+        CHECK(expected.agents.has_value() == k.engaged);
+        const auto got = recheck(r, k.headers, k.principal);
+        CHECK(got.credential == auth::CredentialCheck::kValid);
+        REQUIRE(got.scope.has_value());
+        CHECK(got.scope->has_value() == k.engaged);
+        CHECK(agents_of(*got.scope) == expected.agents);
+        if (k.engaged)
+            CHECK(agents_of(*got.scope) == std::optional<Agents>(Agents{"a1"}));
+    }
+}
+
 TEST_CASE("stream_authority: the credential precedence is revalidate_stream's, fall-through included",
           "[pg][stream_authority][7815]") {
     YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::response_execution_authz_tpl);
@@ -156,7 +238,7 @@ TEST_CASE("stream_authority: an unreadable session store is kIndeterminate, neve
     ExecutionOwnerRig r{db.dsn()};
     SessionStore sessions{r.pool};
     REQUIRE(sessions.is_open());
-    r.auth_mgr.set_session_store(&sessions);
+    const SessionStoreBinding binding{r.auth_mgr, &sessions};
 
     const auto cookie_token = r.cookie_session("mina");
     const auto cookie = ExecutionOwnerRig::cookie(cookie_token);
@@ -190,7 +272,6 @@ TEST_CASE("stream_authority: an unreadable session store is kIndeterminate, neve
     // With the store readable again, a sign-out is still a definitive revocation.
     r.sign_out(cookie_token);
     CHECK(recheck(r, cookie, "mina").credential == auth::CredentialCheck::kRevoked);
-    r.auth_mgr.set_session_store(nullptr);
 }
 
 // #7815 UP-7: a session served from a cache the database has not freshly confirmed must not reset
@@ -205,7 +286,7 @@ TEST_CASE("stream_authority: a cookie served from an unrefreshed session cache r
     ExecutionOwnerRig r{db.dsn()};
     SessionStore sessions{r.pool};
     REQUIRE(sessions.is_open());
-    r.auth_mgr.set_session_store(&sessions);
+    const SessionStoreBinding binding{r.auth_mgr, &sessions};
 
     // An elevated session needs no store read for its scope; a plain one reads the grants.
     const bool elevated = GENERATE(false, true);
@@ -290,7 +371,6 @@ TEST_CASE("stream_authority: a cookie served from an unrefreshed session cache r
         CHECK(closed.action == Act::kClose);
         CHECK(closed.reason == sr::StreamCloseReason::kAuthUnavailable);
     }
-    r.auth_mgr.set_session_store(nullptr);
 }
 
 TEST_CASE("stream_authority: a healthy session store never looks unconfirmed",
@@ -301,7 +381,7 @@ TEST_CASE("stream_authority: a healthy session store never looks unconfirmed",
     ExecutionOwnerRig r{db.dsn()};
     SessionStore sessions{r.pool};
     REQUIRE(sessions.is_open());
-    r.auth_mgr.set_session_store(&sessions);
+    const SessionStoreBinding binding{r.auth_mgr, &sessions};
     const auto token = r.cookie_session("mina");
     const auto cookie = ExecutionOwnerRig::cookie(token);
     const auto req = std::make_shared<const httplib::Request>(request_with(cookie));
@@ -328,7 +408,6 @@ TEST_CASE("stream_authority: a healthy session store never looks unconfirmed",
     const auto lost = recheck(r, cookie, "mina");
     CHECK(lost.credential == auth::CredentialCheck::kValid);
     CHECK(lost.confirmation_age >= 2s);
-    r.auth_mgr.set_session_store(nullptr);
 }
 
 TEST_CASE("stream_authority: a grant that no longer exists is a Forbidden scope on a valid credential",
@@ -555,7 +634,7 @@ TEST_CASE("session cache: a reader between a found generation change and the cle
     ExecutionOwnerRig r{db.dsn()};
     SessionStore sessions{r.pool};
     REQUIRE(sessions.is_open());
-    r.auth_mgr.set_session_store(&sessions);
+    const SessionStoreBinding binding{r.auth_mgr, &sessions};
     const auto token = r.cookie_session("mina");
     const auto validate = [&](std::chrono::milliseconds* age) {
         return r.auth_mgr.validate_session(token, auth::SessionTouch::kNone, nullptr, age)
@@ -576,7 +655,6 @@ TEST_CASE("session cache: a reader between a found generation change and the cle
     r.auth_mgr.set_before_session_cache_clear_for_test({});
     REQUIRE(seen.has_value());
     CHECK(*seen >= 10s);
-    r.auth_mgr.set_session_store(nullptr);
 }
 
 TEST_CASE("stream_authority: a stale legacy-open view downgrades only a narrowed admit and a "
@@ -806,7 +884,7 @@ TEST_CASE("stream_authority: a token answering for a cookie that cannot be read 
     ExecutionOwnerRig r{db.dsn()};
     SessionStore sessions{r.pool};
     REQUIRE(sessions.is_open());
-    r.auth_mgr.set_session_store(&sessions);
+    const SessionStoreBinding binding{r.auth_mgr, &sessions};
 
     const auto token = r.cookie_session("mina");
     auto both = ExecutionOwnerRig::cookie(token);
@@ -866,7 +944,6 @@ TEST_CASE("stream_authority: a token answering for a cookie that cannot be read 
         CHECK(closed.action == Act::kClose);
         CHECK(closed.reason == sr::StreamCloseReason::kCredentialRevoked);
     }
-    r.auth_mgr.set_session_store(nullptr);
 }
 
 TEST_CASE("stream credential: a service-scoped token's stream is no longer admitted once its "

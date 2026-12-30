@@ -1684,7 +1684,9 @@ TEST_CASE("file_search driver: a stop request ends the slice cancelled, carrying
           "[file_search][file_search_driver]") {
     Rig rig;
     rig.fs.add_file("/r/yuzu-fs-control-1.bin", "");
-    rig.b.stop_requested = [] { return true; };
+    bool stopping = false; // set after the mount read, as the worker starts
+    rig.during_run = [&stopping] { stopping = true; };
+    rig.b.stop_requested = [&stopping] { return stopping; };
     const SliceResult r = checked_slice(make_request(kCtl), rig.b);
     CHECK(r.status == Status::failed);
     CHECK(r.reason == "cancelled");
@@ -2204,6 +2206,31 @@ TEST_CASE("file_search driver: no mount table while the agent stops answers canc
     stopping = false;
     const SliceResult unread = checked_slice(make_request(kCtl), rig.b);
     CHECK(unread.reason == "mount_table_unreadable");
+    CHECK_FALSE(rig.slot.load());
+
+    // a stop set during a read that still answers a table ends the slice too: nothing is planned or walked
+    rig.b.read_mounts = [&](const std::string&) {
+        stopping = true;
+        return std::optional<yuzu::shared::MountTable>(rig.mounts.table());
+    };
+    const SliceResult read = checked_slice(make_request(kCtl), rig.b);
+    CHECK(read.status == Status::failed);
+    CHECK(read.reason == "cancelled");
+    CHECK(starts(row_of(read, "search|"), "search|failed|cancelled|"));
+    CHECK(rig.runner_calls == 0);
+    CHECK_FALSE(rig.slot.load());
+
+    // a stop first seen while the plan is built (the second poll after the read) ends the slice the same way
+    int polls = -1; // counts from the read on
+    rig.b.read_mounts = [&](const std::string&) {
+        polls = 0;
+        return std::optional<yuzu::shared::MountTable>(rig.mounts.table());
+    };
+    rig.b.stop_requested = [&polls] { return polls >= 0 && ++polls > 1; };
+    const SliceResult planning = checked_slice(make_request(kCtl), rig.b);
+    CHECK(planning.status == Status::failed);
+    CHECK(planning.reason == "cancelled");
+    CHECK(rig.runner_calls == 0);
     CHECK_FALSE(rig.slot.load());
 }
 
@@ -3960,7 +3987,9 @@ TEST_CASE("file_search driver: a cancelled slice prints what its worker checked"
     rig.fs.add_file("/r/yuzu-fs-control-1.bin", "");
     Load load{[](int) { return load_at(0); }};
     load.attach(rig);
-    rig.b.stop_requested = [] { return true; };
+    bool stopping = false; // set after the mount read, as the worker starts
+    rig.during_run = [&stopping] { stopping = true; };
+    rig.b.stop_requested = [&stopping] { return stopping; };
     const SliceResult r = checked_slice(make_request(kCtl), rig.b);
     CHECK(r.reason == "cancelled");
     CHECK(coverage_says(r, "|load_busy=none|load_unchecked=none"));
@@ -4404,6 +4433,52 @@ TEST_CASE("file_search driver: the volume row names the NTFS source, and a walke
     lost.rig.mode = Rig::Mode::timeout;
     CHECK(row_of(checked_slice(make_request(kCtl, "/C:"), lost.rig.b), "volume|") ==
           "volume|/C:|NTFS|partial|stalled|extents=collected|entries=0");
+}
+
+TEST_CASE("file_search driver: a slice result names the source of its unit and a read it gave up on",
+          "[file_search][file_search_driver][ntfs]") {
+    Rig walked;
+    walked.mode = Rig::Mode::timeout;
+    const SliceResult walk = checked_slice(make_request(kCtl), walked.b);
+    CHECK(walk.status == Status::failed);
+    CHECK(walk.source == std::optional{UnitSource::walk});
+    CHECK_FALSE(walk.read_given_up);
+
+    NtfsRig records;
+    records.rig.mode = Rig::Mode::timeout;
+    CHECK(checked_slice(make_request(kCtl, "/C:"), records.rig.b).source == std::optional{UnitSource::ntfs_enum});
+
+    Rig unread; // ended before a unit was chosen
+    unread.b.read_mounts = [](const std::string&) { return std::optional<yuzu::shared::MountTable>{}; };
+    CHECK_FALSE(checked_slice(make_request(kCtl), unread.b).source.has_value());
+
+    NtfsRig busy;
+    busy.page_hook = [](yuzu::agent::win::UsnEnumPage& p, std::uint64_t) {
+        p = {};
+        p.status = yuzu::agent::BoundedStatus::Abandoned;
+    };
+    const SliceResult given_up = checked_slice(make_request(kCtl, "/C:"), busy.rig.b);
+    CHECK(given_up.source == std::optional{UnitSource::ntfs_enum});
+    CHECK(given_up.read_given_up);
+}
+
+TEST_CASE("file_search driver: the failed-slice and given-up log lines name the unit source",
+          "[file_search][file_search_driver]") {
+    SliceResult r;
+    r.status = Status::failed;
+    r.reason = "stalled";
+    r.query = "0a1b2c3d";
+    CHECK(failed_slice_log_text("search", r) == "files: search 0a1b2c3d slice failed: stalled, source=none");
+    CHECK(given_up_log_text("search", r).empty());
+    r.source = UnitSource::walk;
+    CHECK(failed_slice_log_text("search", r) == "files: search 0a1b2c3d slice failed: stalled, source=walk");
+    r.source = UnitSource::ntfs_enum;
+    CHECK(failed_slice_log_text("search", r) == "files: search 0a1b2c3d slice failed: stalled, source=ntfs_enum");
+    r.status = Status::ok;
+    r.read_given_up = true;
+    CHECK(failed_slice_log_text("search", r).empty());
+    CHECK(given_up_log_text("find_by_hash", r) ==
+          "files: find_by_hash 0a1b2c3d gave up on a read whose slot stayed busy or abandoned, source=ntfs_enum");
 }
 
 TEST_CASE("file_search driver: an NTFS search cut by its budgets resumes by cursor and finds what an uncut one finds",

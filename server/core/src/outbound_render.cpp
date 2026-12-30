@@ -22,8 +22,9 @@ namespace {
 using Fault = RenderFault;
 using Json = nlohmann::json;
 
-static_assert(std::variant_size_v<TemplatePart> == 3,
-              "render_path reads a part that is neither a constant nor a variable as the wire key");
+static_assert(std::variant_size_v<TemplatePart> == 4,
+              "each place that reads a template part refuses a kind it does not accept: "
+              "review them when a kind is added");
 using Check = std::optional<Fault>;
 template <class T> using Result = std::expected<T, Fault>;
 
@@ -107,28 +108,37 @@ Result<VarTable> check_variables(const RequestDefinition& def, const VariableVal
     return table;
 }
 
-/// What the definition says about the wire key.
+/// What the definition says about the wire key. A definition is keyed when it is a class A or a
+/// class C mutation, or a read with `matches`. Only class A has `decl`: every use of it checks it
+/// for null first.
 struct KeyUse {
-    bool keyed = false; ///< has a receiver-dedup guarantee: needs a valid key
+    bool keyed = false; ///< needs a valid key
     bool in_body =
         false; ///< the key is carried in the body: a path segment and `$wire_key` allowed
-    const ReceiverDedupDecl* decl = nullptr;
+    bool in_query = false; ///< a read with `matches`: a key filter allowed in a query value
+    const ReceiverDedupDecl* decl = nullptr; ///< class A only
 };
 
 KeyUse key_use(const RequestDefinition& def) noexcept {
     KeyUse k;
     if (def.guarantee.has_value()) {
         k.decl = std::get_if<ReceiverDedupDecl>(&*def.guarantee);
-        k.keyed = k.decl != nullptr;
-        k.in_body = k.keyed && k.decl->carrier == KeyCarrier::BodyPointer;
+        const bool probe = std::holds_alternative<ProbeReconcileDecl>(*def.guarantee);
+        k.keyed = k.decl != nullptr || probe;
+        k.in_body = probe || (k.decl != nullptr && k.decl->carrier == KeyCarrier::BodyPointer);
+    }
+    if (def.matches.has_value() && def.effect == Effect::Read && def.method == HttpMethod::Get) {
+        k.keyed = true;
+        k.in_query = true;
     }
     return k;
 }
 
 /// The carrier header name when the key is carried in a header, else empty.
 std::string_view carrier_header(const KeyUse& k) noexcept {
-    return (k.keyed && k.decl->carrier == KeyCarrier::Header) ? std::string_view{k.decl->header}
-                                                              : std::string_view{};
+    return (k.decl != nullptr && k.decl->carrier == KeyCarrier::Header)
+               ? std::string_view{k.decl->header}
+               : std::string_view{};
 }
 
 /// What a template part may name, for one render.
@@ -137,6 +147,7 @@ struct Env {
     const VariableValues& values;
     std::string_view wire_key;
     bool wire_key_in_body;
+    bool key_filter_allowed;
     std::string_view request_id;
 };
 
@@ -200,13 +211,15 @@ Result<std::string> render_path(const RequestDefinition& def, const Env& env,
             if (!enc)
                 return std::unexpected(enc.error());
             segments.push_back(std::move(*enc));
-        } else {
+        } else if (std::holds_alternative<WireKeyRef>(part)) {
             if (!env.wire_key_in_body)
                 return std::unexpected(Fault::BadDefinition);
             auto enc = encode_for(EncoderPosition::PathSegment, env.wire_key);
             if (!enc)
                 return std::unexpected(enc.error());
             segments.push_back(std::move(*enc));
+        } else {
+            return std::unexpected(Fault::BadDefinition); // a key filter is a query value only
         }
     }
     auto path = join_and_canonicalise(prefix, segments);
@@ -224,6 +237,7 @@ Result<std::string> render_query(const RequestDefinition& def, const Env& env) {
         if (!check_query_name(p.name))
             return std::unexpected(Fault::BadDefinition);
         std::string_view text;
+        std::string filter; // owns the text of a key filter
         if (const auto* c = std::get_if<Constant>(&p.value)) {
             text = c->text;
         } else if (const auto* v = std::get_if<VariableRef>(&p.value)) {
@@ -231,8 +245,19 @@ Result<std::string> render_query(const RequestDefinition& def, const Env& env) {
             if (t == nullptr)
                 return std::unexpected(Fault::BadDefinition);
             text = *t;
+        } else if (const auto* kf = std::get_if<KeyFilter>(&p.value)) {
+            if (!env.key_filter_allowed)
+                return std::unexpected(Fault::BadDefinition);
+            auto built = build_equality_filter(kf->field, env.wire_key);
+            if (!built) {
+                return std::unexpected(built.error() == EncodeFault::InvalidWireKey
+                                           ? Fault::BadWireKey
+                                           : Fault::BadDefinition);
+            }
+            filter = std::move(*built);
+            text = filter;
         } else {
-            return std::unexpected(Fault::BadDefinition);
+            return std::unexpected(Fault::BadDefinition); // a wire key is never a query value
         }
         const auto enc = encode_for(EncoderPosition::QueryValue, text);
         if (!enc)
@@ -259,7 +284,7 @@ Result<std::string> render_header_value(const HeaderTemplate& h, const Env& env)
                 return std::unexpected(Fault::HeaderValue);
             value += *t;
         } else {
-            return std::unexpected(Fault::BadDefinition);
+            return std::unexpected(Fault::BadDefinition); // no wire key, no key filter here
         }
         if (value.size() > kMaxHeaderValueBytes)
             return std::unexpected(Fault::HeaderValue);
@@ -284,7 +309,7 @@ Result<HeaderList> render_headers(const RequestDefinition& def, const Env& env, 
         out.emplace_back(h.name, std::move(*value));
     }
     const auto carrier = carrier_header(key);
-    if (key.keyed && key.decl->carrier == KeyCarrier::Header) {
+    if (key.decl != nullptr && key.decl->carrier == KeyCarrier::Header) {
         if (!is_request_header_name(carrier) || header_reserved(carrier))
             return std::unexpected(Fault::BadDefinition);
         for (const auto& h : def.headers) {
@@ -495,7 +520,7 @@ std::expected<RenderedRequest, RenderFault> render(const RequestDefinition& def,
     if (const auto f = check_auth(def, in.auth, key))
         return std::unexpected(*f);
 
-    const Env env{*vars, in.variables, in.wire_key, key.in_body, in.request_id};
+    const Env env{*vars, in.variables, in.wire_key, key.in_body, key.in_query, in.request_id};
     RenderedRequest out;
     out.method = def.method;
     out.auth = in.auth;

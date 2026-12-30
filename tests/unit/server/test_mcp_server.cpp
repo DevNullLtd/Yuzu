@@ -3732,8 +3732,12 @@ TEST_CASE("MCP 2383: RBAC catalogue mirrors have the expected cardinality", "[mc
     // + 2 Wave 7 (Forensics, Decommission — PR7.2) = 38,
     // + 1 ADR-0070 R1 (RevocationSource, slice 2b-1a) = 39,
     // + 1 (OutboundConnection) = 40,
-    // + 1 (OutboundRequest, PR 1.8) = 41.
-    CHECK(rbac_securables_for_test().size() == 41);
+    // + 1 (OutboundRequest, PR 1.8) = 41,
+    // + 1 (OutboundRequestAll) = 42.
+    CHECK(rbac_securables_for_test().size() == 42);
+    // OutboundRequestAll is in the mirror by name, and appears once.
+    const auto securables = rbac_securables_for_test();
+    CHECK(std::count(securables.begin(), securables.end(), "OutboundRequestAll") == 1);
 }
 
 TEST_CASE("MCP 2383: three-way dispatch classifier — knownness decides first", "[mcp][2g]") {
@@ -46310,6 +46314,10 @@ static std::map<std::string, nlohmann::json> gated_minimal_instances() {
              R"({"id":"0b0c4f60-1111-4222-8333-000000000001","expected_attempt_no":1,"preview_token":"0123456789abcdef0123456789abcdef"})")},
         {"preview_outbound_request",
          nlohmann::json::parse(R"({"id":"0b0c4f60-1111-4222-8333-000000000001"})")},
+        // Guardian Baseline lifecycle: delete is gated by the generic Delete rule, deploy by the
+        // name-keyed forced list (mcp_policy.hpp kApprovalForcedTools).
+        {"delete_guardian_baseline", nlohmann::json::parse(R"({"baseline_id":"0123456789ab"})")},
+        {"deploy_guardian_baseline", nlohmann::json::parse(R"({"baseline_id":"0123456789ab"})")},
     };
 }
 
@@ -51541,6 +51549,161 @@ TEST_CASE("MCP get_host_topology: denies without Response:Read",
         R"("arguments":{"agent_id":"agent-viz-1"}}})");
     REQUIRE(res);
     CHECK(res->status == 403);
+}
+
+// ── Topology replies need a saved access record ────────────────────────────
+//
+// get_fleet_topology and get_host_topology write their success row before the reply is
+// handed over. A row that is not saved (the sink returns false or throws) answers the
+// retryable internal error the hardware tools use and returns no topology; a served reply
+// therefore never carries audit_persisted.
+
+namespace {
+
+constexpr const char* kVizSeedHost = "sentinel-host-qz";
+constexpr const char* kVizSeedProc = "sentinel-proc-qz";
+constexpr const char* kVizSeedUser = "sentinel-user-qz";
+constexpr const char* kVizSeedLocalIp = "10.77.0.5";
+constexpr const char* kVizSeedRemoteIp = "198.51.100.77";
+
+constexpr std::array<const char*, 5> kVizSeedNeedles{kVizSeedHost, kVizSeedProc, kVizSeedUser,
+                                                     kVizSeedLocalIp, kVizSeedRemoteIp};
+
+/// An agent that reports a process, an established connection and a listening socket.
+RawAgentSnapshot viz_mk_rich_agent(std::string id) {
+    RawAgentSnapshot r = b3_mk_agent(std::move(id), kVizSeedHost);
+    r.local_ips = {kVizSeedLocalIp};
+    r.processes.push_back(
+        {4242, 1, kVizSeedProc, std::string(kVizSeedProc) + " --serve", kVizSeedUser});
+    r.connections.push_back({"tcp", kVizSeedLocalIp, 40000, kVizSeedRemoteIp, "", 443,
+                             "ESTABLISHED", 4242, kVizSeedProc});
+    r.connections.push_back({"tcp", "0.0.0.0", 8443, "", "", 0, "LISTEN", 4242, kVizSeedProc});
+    return r;
+}
+
+void expect_viz_audit_withheld(const std::unique_ptr<httplib::Response>& res,
+                               const McpTestServer& ts, const char* success_row) {
+    REQUIRE(res);
+    const auto body = nlohmann::json::parse(res->body);
+    REQUIRE(body.contains("error"));
+    CHECK_FALSE(body.contains("result"));
+    // Read by JSON pointer with a default: a missing field fails the check instead of aborting.
+    using ptr = nlohmann::json::json_pointer;
+    CHECK(body.value(ptr("/error/code"), 0) == kInternalError);
+    CHECK(body.value(ptr("/error/message"), std::string{}) ==
+          "audit subsystem unavailable, request not served");
+    CHECK(body.value(ptr("/error/data/retry_after_ms"), std::int64_t{-1}) ==
+          mcp::kMcpStoreFaultRetryMs);
+    CHECK(body.value(ptr("/error/data/remediation"), std::string{}) == "retry the request");
+    CHECK(res->body.find("audit_persisted") == std::string::npos);
+    for (const char* needle : kVizSeedNeedles)
+        CHECK(res->body.find(needle) == std::string::npos);
+    // One attempted success row, and nothing else is written on this path.
+    REQUIRE(ts.audit_log.size() == 1);
+    CHECK(ts.audit_log[0] == success_row);
+}
+
+} // namespace
+
+TEST_CASE("MCP get_fleet_topology: a success row that is not saved returns no topology and a "
+          "retryable internal error",
+          "[mcp][integration][viz][audit]") {
+    const bool throws = GENERATE(false, true);
+    INFO((throws ? "audit sink throws" : "audit row not saved"));
+    FleetTopologyStore store{b3_fixed_fetcher({viz_mk_rich_agent("agent-viz-1")}), /*nvd=*/nullptr,
+                             /*ttl=*/std::chrono::seconds(60),
+                             /*fetch_deadline=*/std::chrono::milliseconds(50),
+                             /*max_snapshot_bytes=*/0};
+    McpTestServer ts;
+    ts.fleet_topology_store_for_test = &store;
+    ts.audit_succeeds_ = false;
+    ts.audit_throws_ = throws;
+    ts.start();
+
+    auto res = ts.call(
+        R"({"jsonrpc":"2.0","method":"tools/call","id":10,"params":{"name":"get_fleet_topology",)"
+        R"("arguments":{}}})");
+    expect_viz_audit_withheld(res, ts, "viz.fleet_topology|success");
+}
+
+TEST_CASE("MCP get_host_topology: a success row that is not saved returns no topology and a "
+          "retryable internal error",
+          "[mcp][integration][viz][audit]") {
+    const bool throws = GENERATE(false, true);
+    INFO((throws ? "audit sink throws" : "audit row not saved"));
+    FleetTopologyStore store{b3_fixed_fetcher({viz_mk_rich_agent("agent-viz-1")}), /*nvd=*/nullptr,
+                             /*ttl=*/std::chrono::seconds(60),
+                             /*fetch_deadline=*/std::chrono::milliseconds(50),
+                             /*max_snapshot_bytes=*/0};
+    McpTestServer ts;
+    ts.fleet_topology_store_for_test = &store;
+    ts.audit_succeeds_ = false;
+    ts.audit_throws_ = throws;
+    ts.start();
+
+    auto res = ts.call(
+        R"({"jsonrpc":"2.0","method":"tools/call","id":14,"params":{"name":"get_host_topology",)"
+        R"("arguments":{"agent_id":"agent-viz-1"}}})");
+    expect_viz_audit_withheld(res, ts, "viz.host_topology|success");
+}
+
+TEST_CASE("MCP viz topology tools: a saved success row serves the topology with no "
+          "audit_persisted key",
+          "[mcp][integration][viz][audit]") {
+    FleetTopologyStore store{b3_fixed_fetcher({viz_mk_rich_agent("agent-viz-1")}), /*nvd=*/nullptr,
+                             /*ttl=*/std::chrono::seconds(60),
+                             /*fetch_deadline=*/std::chrono::milliseconds(50),
+                             /*max_snapshot_bytes=*/0};
+    McpTestServer ts;
+    ts.fleet_topology_store_for_test = &store;
+    ts.start();
+
+    auto fleet = ts.call(
+        R"({"jsonrpc":"2.0","method":"tools/call","id":10,"params":{"name":"get_fleet_topology",)"
+        R"("arguments":{}}})");
+    REQUIRE(fleet);
+    const auto fleet_payload = operator_surface_payload(fleet);
+    CHECK_FALSE(fleet_payload.contains("audit_persisted"));
+    for (const char* needle : kVizSeedNeedles)
+        CHECK(fleet->body.find(needle) != std::string::npos);
+
+    auto host = ts.call(
+        R"({"jsonrpc":"2.0","method":"tools/call","id":14,"params":{"name":"get_host_topology",)"
+        R"("arguments":{"agent_id":"agent-viz-1"}}})");
+    REQUIRE(host);
+    const auto host_payload = operator_surface_payload(host);
+    CHECK_FALSE(host_payload.contains("audit_persisted"));
+    for (const char* needle : kVizSeedNeedles)
+        CHECK(host->body.find(needle) != std::string::npos);
+
+    REQUIRE(ts.audit_log.size() == 2);
+    CHECK(ts.audit_log[0] == "viz.fleet_topology|success");
+    CHECK(ts.audit_log[1] == "viz.host_topology|success");
+}
+
+TEST_CASE("MCP viz topology tools: the output schema has no audit_persisted and the description "
+          "states the refusal",
+          "[mcp][viz][audit]") {
+    McpTestServer ts;
+    ts.start();
+    auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/list","id":1})");
+    REQUIRE(res);
+    const auto tools = nlohmann::json::parse(res->body)["result"]["tools"];
+    int seen = 0;
+    for (const auto& t : tools) {
+        const auto name = t["name"].get<std::string>();
+        if (name != "get_fleet_topology" && name != "get_host_topology")
+            continue;
+        ++seen;
+        INFO(name);
+        REQUIRE(t.contains("outputSchema"));
+        REQUIRE(t["outputSchema"].contains("properties"));
+        CHECK_FALSE(t["outputSchema"]["properties"].contains("audit_persisted"));
+        const auto desc = t["description"].get<std::string>();
+        CHECK(desc.find("access record cannot be saved") != std::string::npos);
+        CHECK(desc.find("retry_after_ms") != std::string::npos);
+    }
+    CHECK(seen == 2);
 }
 
 // ── #2146 Batch B2: result-set MCP twins ───────────────────────────────────
@@ -61304,6 +61467,35 @@ TEST_CASE("MCP cancel_execution: the exempt list is closed, in the metric seedin
     const auto gated = approval_gated_tool_names();
     CHECK(std::ranges::find(gated, "cancel_execution") == gated.end());
     CHECK(std::ranges::find(gated, "record_execution_rerun") != gated.end());
+}
+
+TEST_CASE("MCP approval policy: the forced-ticket list is closed, sorted and disjoint from the "
+          "exempt list, and the pair rule tickets the same pair independently",
+          "[mcp][approval][policy][guardian_baseline_mcp]") {
+    using namespace yuzu::server::mcp;
+    CHECK(kApprovalForcedTools.size() == 1);
+    CHECK(kApprovalForcedTools[0] == "deploy_guardian_baseline");
+    CHECK(std::ranges::is_sorted(kApprovalForcedTools));
+    for (const auto name : kApprovalForcedTools) {
+        CHECK(tool_forced_approval(name));
+        CHECK_FALSE(tool_exempt_from_approval(name));
+    }
+    CHECK_FALSE(tool_forced_approval("delete_guardian_baseline"));
+    CHECK_FALSE(tool_forced_approval("push_guardian_rules"));
+    CHECK_FALSE(tool_forced_approval(""));
+    // The supervised rule tickets the pair GuaranteedState:Push for every tool; the forced entry
+    // keeps the deploy ticket independent of that rule. The operator tier takes no ticket.
+    CHECK(requires_approval("supervised", "GuaranteedState", "Push"));
+    CHECK_FALSE(requires_approval("operator", "GuaranteedState", "Push"));
+    CHECK(requires_approval_for_tool("supervised", "deploy_guardian_baseline", "GuaranteedState",
+                                     "Push"));
+    CHECK(requires_approval_for_tool("supervised", "push_guardian_rules", "GuaranteedState",
+                                     "Push"));
+    CHECK_FALSE(requires_approval_for_tool("operator", "push_guardian_rules", "GuaranteedState",
+                                           "Push"));
+    // A Delete is gated by the generic rule, so the delete tool needs no list entry.
+    CHECK(requires_approval_for_tool("supervised", "delete_guardian_baseline", "GuaranteedState",
+                                     "Delete"));
 }
 
 TEST_CASE("MCP cancel_execution / record_execution_rerun: readonly tier and service-scoped tokens "

@@ -203,6 +203,8 @@ inline constexpr StepUpPolicyEntry kStepUpPolicy[] = {
     {"DELETE", R"(/api/v1/guaranteed-state/rules/([A-Za-z0-9._\-]+))",          StepUpClass::kRequired, step_up_detail::kNoReason, "DELETE /api/v1/guaranteed-state/rules/{id}"},
     {"POST",   R"(/api/v1/guaranteed-state/baselines)",                         StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/guaranteed-state/baselines"},
     {"PUT",    R"(/api/v1/guaranteed-state/baselines/([^/]+))",                 StepUpClass::kRequired, step_up_detail::kNoReason, "PUT /api/v1/guaranteed-state/baselines/{baseline_id}"},
+    {"POST",   R"(/api/v1/guaranteed-state/baselines/([^/]+)/deploy)",          StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/guaranteed-state/baselines/{baseline_id}/deploy"},
+    {"DELETE", R"(/api/v1/guaranteed-state/baselines/([^/]+))",                 StepUpClass::kRequired, step_up_detail::kNoReason, "DELETE /api/v1/guaranteed-state/baselines/{baseline_id}"},
     {"POST",   R"(/api/v1/guaranteed-state/push)",                              StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/guaranteed-state/push"},
     {"POST",   R"(/api/v1/guaranteed-state/policy-generation/raise)",           StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/guaranteed-state/policy-generation/raise"},
     // ADR-0070 R1 (slice 2b-1a): registered CRL sources. Registering adds an egress target the server
@@ -219,6 +221,12 @@ inline constexpr StepUpPolicyEntry kStepUpPolicy[] = {
     {"DELETE", R"(/api/v1/outbound/connections/([0-9]+))",                       StepUpClass::kRequired, step_up_detail::kNoReason, "DELETE /api/v1/outbound/connections/{id}"},
     {"POST",   R"(/api/v1/outbound/connections/([0-9]+)/pause)",                 StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/outbound/connections/{id}/pause"},
     {"POST",   R"(/api/v1/outbound/connections/([0-9]+)/resume)",                StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/outbound/connections/{id}/resume"},
+    // The next credential (stage, promote, discard, test): a stage stores a secret, a promote changes
+    // the credential every later send uses, and a test signs in at the vendor with the staged one.
+    {"POST",   R"(/api/v1/outbound/connections/([0-9]+)/credential/stage)",      StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/outbound/connections/{id}/credential/stage"},
+    {"POST",   R"(/api/v1/outbound/connections/([0-9]+)/credential/promote)",    StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/outbound/connections/{id}/credential/promote"},
+    {"POST",   R"(/api/v1/outbound/connections/([0-9]+)/credential/discard)",    StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/outbound/connections/{id}/credential/discard"},
+    {"POST",   R"(/api/v1/outbound/connections/([0-9]+)/credential/test)",       StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/outbound/connections/{id}/credential/test"},
     // Outbound requests (outbound_request_routes.cpp): a submit can cause an external write.
     // The reads have no row.
     {"POST",   R"(/api/v1/outbound/requests)",                                   StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/outbound/requests"},

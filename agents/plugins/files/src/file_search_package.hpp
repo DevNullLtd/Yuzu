@@ -453,13 +453,17 @@ struct Work {
     counters.slices = 1;
 
     const auto table = b.read_mounts ? b.read_mounts("/") : std::nullopt;
-    if (!table && b.stop_requested && b.stop_requested()) // the reader ended on the stop flag: not a read fault
+    // The stop flag is set: the call ends cancelled, whether or not the read also failed.
+    if (b.stop_requested && b.stop_requested())
         return conclude(Status::failed, fsr::to_token(fsr::Reason::cancelled));
     if (!table || table->malformed > 0)
         return conclude(Status::failed, fsr::to_token(fsr::Reason::mount_table_unreadable));
-    const VolumePlan plan = build_plan(*table, "/", b.os);
-    if (!plan.valid)
-        return conclude(Status::failed, fsr::to_token(fsr::Reason::mount_table_unreadable));
+    const VolumePlan plan = build_plan(*table, "/", b.os, b.stop_requested);
+    if (!plan.valid) {
+        const bool stopped = b.stop_requested && b.stop_requested();
+        return conclude(Status::failed,
+                        fsr::to_token(stopped ? fsr::Reason::cancelled : fsr::Reason::mount_table_unreadable));
+    }
 
     const DoneFlag done = make_done_flag();
     const auto given_up = std::make_shared<std::atomic<bool>>(false);

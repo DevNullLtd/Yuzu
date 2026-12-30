@@ -419,6 +419,184 @@ TEST_CASE("T-0.2a classify_send_result reads a definition the validator refuses 
     }
 }
 
+namespace {
+
+constexpr const char* kProbeKey = "0123456789abcdef0123456789abcdef";
+
+/// GET /items?filter=<field>=<key>: the check of a class C mutation, with the reference read from
+/// the one row.
+RequestDefinition find_item() {
+    RequestDefinition d;
+    d.id = "find_item";
+    d.effect = Effect::Read;
+    d.method = HttpMethod::Get;
+    d.path_segments = {Constant{"items"}};
+    d.query = {QueryParam{"filter", KeyFilter{"ref"}}};
+    d.matches = ProbeMatch{ptr("/result"), ptr("/ref"), ptr("/id")};
+    const auto fault = validate_definition(d);
+    INFO("fixture fault at " << (fault ? fault->where : ""));
+    REQUIRE_FALSE(fault.has_value());
+    return d;
+}
+
+SendResult probe_answer(const std::string& body, int status = 200) {
+    SendResult r;
+    r.core.outcome = SendOutcome::Definite;
+    r.core.reason = Reason::Complete;
+    r.core.status = status;
+    r.core.response_headers = {{"Retry-After", "30"}};
+    r.core.response_body = body;
+    return r;
+}
+
+std::string probe_rows(const std::string& elements) {
+    return R"({"result":[)" + elements + "]}";
+}
+
+std::string probe_element(const std::string& id = "rec-1") {
+    return R"({"ref":")" + std::string{kProbeKey} + R"(","id":")" + id + R"("})";
+}
+
+} // namespace
+
+TEST_CASE("T-PROBE classify_probe_result: a complete 200 is read by evaluate_probe, one row, none "
+          "and many",
+          "[outbound_prepare][outbound_probe]") {
+    const auto def = find_item();
+    const auto one =
+        classify_probe_result(def, kProbeKey, probe_answer(probe_rows(probe_element())), ctx());
+    CHECK(one.evaluation.outcome == Out::Delivered);
+    CHECK_FALSE(one.evaluation.undecidable);
+    REQUIRE(one.finding.has_value());
+    CHECK(*one.finding == ProbeFinding::One);
+    CHECK(one.reference == std::optional<std::string>{"rec-1"});
+    CHECK_FALSE(one.reference_fault.has_value());
+    // The Retry-After fact is read whatever the outcome.
+    REQUIRE(one.evaluation.retry_after.has_value());
+    CHECK(one.evaluation.retry_after->delay == 30s);
+
+    const auto none = classify_probe_result(def, kProbeKey, probe_answer(probe_rows("")), ctx());
+    CHECK(none.evaluation.outcome == Out::Delivered);
+    REQUIRE(none.finding.has_value());
+    CHECK(*none.finding == ProbeFinding::None);
+
+    const auto many = classify_probe_result(
+        def, kProbeKey, probe_answer(probe_rows(probe_element("a") + "," + probe_element("b"))),
+        ctx());
+    CHECK(many.evaluation.outcome == Out::Delivered);
+    REQUIRE(many.finding.has_value());
+    CHECK(*many.finding == ProbeFinding::Many);
+    CHECK_FALSE(many.reference.has_value());
+
+    // A reference that cannot be read leaves the finding at one, with the fault.
+    const auto no_ref = classify_probe_result(
+        def, kProbeKey, probe_answer(probe_rows(R"({"ref":")" + std::string{kProbeKey} + R"("})")),
+        ctx());
+    REQUIRE(no_ref.finding.has_value());
+    CHECK(*no_ref.finding == ProbeFinding::One);
+    CHECK_FALSE(no_ref.reference.has_value());
+    CHECK(no_ref.reference_fault.has_value());
+}
+
+TEST_CASE("T-PROBE classify_probe_result: only a consistent Definite result reaches evaluate_probe",
+          "[outbound_prepare][outbound_probe]") {
+    static_assert(std::size(kReasons) == kOutcomeReasonCount);
+    const auto def = find_item();
+    for (const auto& row : kReasons) {
+        INFO(reason_name(row.reason));
+        SendResult r = probe_answer(probe_rows(probe_element()));
+        r.core.reason = row.reason;
+        r.core.outcome = row.outcome;
+        const auto v = classify_probe_result(def, kProbeKey, r, ctx());
+        if (row.outcome == SendOutcome::Definite) {
+            REQUIRE(v.finding.has_value());
+            CHECK(*v.finding == ProbeFinding::One);
+        } else {
+            // Not a complete response: a read that failed, with no finding, no reference and no
+            // Retry-After fact, though the result holds a body that would be one row.
+            CHECK(v.evaluation.outcome == Out::ReadFailed);
+            CHECK_FALSE(v.evaluation.undecidable);
+            CHECK_FALSE(v.finding.has_value());
+            CHECK_FALSE(v.reference.has_value());
+            CHECK_FALSE(v.reference_fault.has_value());
+            CHECK_FALSE(v.evaluation.retry_after.has_value());
+            CHECK_FALSE(v.evaluation.by_rule);
+        }
+    }
+    // A result that disagrees with itself is read as no answer, whatever its body says.
+    const std::pair<SendOutcome, Reason> pairs[] = {
+        {SendOutcome::Definite, Reason::InvalidRequest},
+        {SendOutcome::Definite, Reason::SuccessTruncated},
+        {SendOutcome::NotSent, Reason::Complete},
+        {SendOutcome::Ambiguous, Reason::Complete},
+        {SendOutcome::EffectAssumed, Reason::Complete},
+        {static_cast<SendOutcome>(9), Reason::Complete},
+    };
+    for (const auto& [outcome, reason] : pairs) {
+        INFO(reason_name(reason));
+        SendResult r = probe_answer(probe_rows(probe_element()));
+        r.core.outcome = outcome;
+        r.core.reason = reason;
+        const auto v = classify_probe_result(def, kProbeKey, r, ctx());
+        CHECK(v.evaluation.outcome == Out::ReadFailed);
+        CHECK(v.evaluation.undecidable);
+        CHECK_FALSE(v.finding.has_value());
+    }
+}
+
+TEST_CASE("T-PROBE classify_probe_result: answers that are no finding",
+          "[outbound_prepare][outbound_probe]") {
+    const auto def = find_item();
+    const auto no_finding = [&](const SendResult& r, Out outcome) {
+        const auto v = classify_probe_result(def, kProbeKey, r, ctx());
+        CHECK(v.evaluation.outcome == outcome);
+        CHECK_FALSE(v.finding.has_value());
+        CHECK_FALSE(v.reference.has_value());
+    };
+    // Another request's row, or ours among others.
+    no_finding(probe_answer(probe_rows(R"({"ref":"someone-else","id":"x"})")), Out::ReadFailed);
+    no_finding(probe_answer(probe_rows(probe_element() + R"(,{"ref":"someone-else"})")),
+               Out::ReadFailed);
+    // A key in other letter case.
+    std::string upper = kProbeKey;
+    for (auto& c : upper)
+        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    no_finding(probe_answer(probe_rows(R"({"ref":")" + upper + R"("})")), Out::ReadFailed);
+    // A bare object, a body that is not JSON, no body, and the wrong status for a list.
+    no_finding(probe_answer(R"({"ref":")" + std::string{kProbeKey} + R"("})"), Out::ReadFailed);
+    no_finding(probe_answer("not json"), Out::ReadFailed);
+    no_finding(probe_answer(""), Out::ReadFailed);
+    no_finding(probe_answer(probe_rows(probe_element()), 206), Out::ReadFailed);
+    no_finding(probe_answer("", 204), Out::ReadFailed);
+    // The statuses of a read: 401, 429, 404 and 503 keep what the read's table says.
+    no_finding(probe_answer("{}", 401), Out::AuthFailed);
+    no_finding(probe_answer("{}", 429), Out::Throttled);
+    no_finding(probe_answer("{}", 404), Out::Rejected);
+    no_finding(probe_answer("{}", 503), Out::ReadFailed);
+    // A key that is not a wire key, and a definition that is not a probe read or is not a read.
+    {
+        const auto v = classify_probe_result(def, "not a key", probe_answer(probe_rows("")), ctx());
+        CHECK(v.evaluation.outcome == Out::ReadFailed);
+        CHECK(v.evaluation.undecidable);
+        CHECK_FALSE(v.finding.has_value());
+    }
+    {
+        const auto plain = get_item();
+        const auto v = classify_probe_result(plain, kProbeKey, probe_answer(probe_rows("")), ctx());
+        CHECK(v.evaluation.outcome == Out::ReadFailed);
+        CHECK(v.evaluation.undecidable);
+        CHECK_FALSE(v.finding.has_value());
+    }
+    {
+        // A mutation is never read as a probe, whatever the result.
+        const auto m = create_item();
+        const auto v = classify_probe_result(m, kProbeKey, probe_answer(probe_rows("")), ctx());
+        CHECK(v.evaluation.outcome == Out::ReadFailed);
+        CHECK(v.evaluation.undecidable);
+        CHECK_FALSE(v.finding.has_value());
+    }
+}
+
 TEST_CASE("T-0.2d the transport refuses each of its six names and the registry reserves each",
           "[outbound_prepare]") {
     // A send with one of these headers is NotSent InvalidRequest before the destination is looked

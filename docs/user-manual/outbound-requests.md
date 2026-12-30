@@ -10,7 +10,7 @@ the queue are described for developers in [`docs/outbound-requests.md`](../outbo
 ## Who can submit
 
 - A **local** administrator: a user who holds `OutboundRequest:Execute` (given to the Administrator
-  role only, and `OutboundRequest:Read` for the list and get). Over REST a browser session needs MFA
+  role only). The list and get of the requests the account submitted need `OutboundRequest:Read`. Over REST a browser session needs MFA
   step-up for the submit.
 - Not a user who signed in through SAML or OIDC, not a token owned by such a user, not an engine
   principal and not a service-scoped token. If your administrators use single sign-on, create a
@@ -25,27 +25,64 @@ the queue are described for developers in [`docs/outbound-requests.md`](../outbo
 
 - **The send-time check.** The sender repeats the submitter check just before it sends. With RBAC
   enforcement on, the submitter must still hold `OutboundRequest:Execute`. With RBAC enforcement
-  off, the account's role must still be admin, the role submit admission reads. Either way
-  the account must be active. A submitter who no longer passes ends the queued request `dead`
-  (`submitter_not_permitted`). With enforcement on, removing the account's
+  off, the account's stored role must still be admin (an `Administrator` grant does not count). A
+  temporary elevation counts in neither case, so a request that was accepted only because of one ends
+  `dead`. Either way the account must be active. A submitter who no longer passes ends the
+  queued request `dead` (`submitter_not_permitted`). With enforcement on, removing the account's
   `OutboundRequest:Execute` grant (its `Administrator` assignment) or deactivating the account
   stops its queued requests; changing the account role alone does not, because the check reads
   the grant. With enforcement off, demoting the account from admin or deactivating it stops them.
   Turning enforcement on creates no grants: a queued request from an admin account that holds no
   `OutboundRequest:Execute` grant ends `dead` the next time the sender claims it. A check that
-  cannot be completed holds the request instead of sending it.
+  cannot be completed holds the request instead of sending it, and so does a missing grant while
+  the stored RBAC setting, read with the grant, is not on.
+
+## Who can read
+
+- **`OutboundRequest:Read`** reads the requests the account submitted. Ownership is the account name
+  stored when the request was submitted. A request id that belongs to another submitter answers as an
+  unknown id does (`404`; not found on MCP).
+- **`OutboundRequest:Read` with `OutboundRequestAll:Read`** reads every submitter's requests.
+- **`OutboundConnection:Read` with `OutboundRequestAll:Read`** shows the connection health read and
+  the Integrations page's **Outbound connections** section, whose counts and held requests cover
+  every submitter's requests.
+- Only the Administrator role holds these as shipped. A role meant to see every submitter's
+  requests, connection health or the outbound settings panel needs `OutboundRequestAll:Read`.
+- The one permission that cancel, resolve and replay check is `OutboundRequest:Write`, whoever
+  submitted the request.
+  A role that resolves or replays another submitter's request also needs `OutboundRequest:Read` and
+  `OutboundRequestAll:Read` to read the attempt number that both calls take.
+- A preview needs `OutboundRequest:Write` and shows the requests the account submitted, or every
+  submitter's with `OutboundRequestAll:Read`. Another submitter's id answers as an unknown id does.
+- From the answers of cancel, resolve and replay, a holder of `OutboundRequest:Write` can learn whether another submitter's request exists, the state it is in, its attempt number, its generation and why an action was refused. They show no variable, URL, header or body.
+- A federated account or an engine principal cannot submit, so with the own read alone its list is
+  empty. It needs `OutboundRequestAll:Read` to read other submitters' requests.
+- **Giving a custom role the wider read.** No route, tool or page edits a custom role's permissions.
+  Adding `OutboundRequestAll:Read` is a direct database write to the role followed by a restart of every
+  server, and the write leaves no audit row. The statement and the check are under "Custom Roles" in
+  [RBAC](rbac.md#custom-roles-planned). If the first start of this build could not write the Administrator
+  grant, restart that server and then every other server; a grant recorded as revoked is not added again
+  and is restored with the same statement. See [upgrading](upgrading.md#behaviour-change-outbound-request-reads-cover-the-callers-own-requests-and-outboundrequestallread-covers-every-submitters).
+- A scope that cannot be decided answers `503` with a retry hint and no request is read: the
+  authorization store cannot be read, this server cannot confirm whether RBAC enforcement is on, or, with
+  RBAC off, the role of the token's owner cannot be read. With RBAC off and the account store failing, the first permission check of the route can answer `403` before the scope is decided.
+- With RBAC enforcement off, only administrators read, and they read all.
+- The check that decides whose requests are shown writes no audit row, for any caller. A caller refused
+  `OutboundRequest:Read` gets the standard `auth.permission_required` denied row.
+- An account that is deleted and created again under the same name reads the earlier account's
+  requests.
 
 ## Submit and read
 
 | Call | MCP twin | Permission |
 |---|---|---|
 | `POST /api/v1/outbound/requests` | `submit_outbound_request` | `OutboundRequest:Execute` |
-| `GET /api/v1/outbound/requests` | `list_outbound_requests` | `OutboundRequest:Read` |
-| `GET /api/v1/outbound/requests/{id}` | `get_outbound_request` | `OutboundRequest:Read` |
+| `GET /api/v1/outbound/requests` | `list_outbound_requests` | `OutboundRequest:Read` (own requests; every submitter's with `OutboundRequestAll:Read`) |
+| `GET /api/v1/outbound/requests/{id}` | `get_outbound_request` | `OutboundRequest:Read` (own requests; every submitter's with `OutboundRequestAll:Read`) |
 | `POST /api/v1/outbound/requests/{id}/cancel` | `cancel_outbound_request` | `OutboundRequest:Write` |
 | `POST /api/v1/outbound/requests/{id}/resolve` | `resolve_outbound_request` | `OutboundRequest:Write` |
 | `POST /api/v1/outbound/requests/{id}/replay` | `replay_outbound_request` | `OutboundRequest:Write` |
-| `GET /api/v1/outbound/requests/{id}/preview` | `preview_outbound_request` | `OutboundRequest:Write` |
+| `GET /api/v1/outbound/requests/{id}/preview` | `preview_outbound_request` | `OutboundRequest:Write` (own requests; every submitter's with `OutboundRequestAll:Read`) |
 
 Fields, states, answers and retry hints are in [REST API](rest-api.md#outbound-requests). The
 body is `connection_id`, `pack`, `definition_id`, `variables` (string values) and optionally
@@ -64,7 +101,7 @@ was given, never its value.
 - **The guarantee.** Yuzu does not start sending a keyed request until every earlier request with the same
   key, from the same account and on the same connection, has ended (`delivered`, `cancelled`, `expired` or
   `abandoned`). A request that ended `dead`, and one in `needs_resolution`, holds the key until an operator
-  acts (a `dead` one is cancelled, or replayed and then ends), so a later request is not sent ahead of a failed or unknown one. A request that passes its lifetime
+  acts (a `dead` one is cancelled, or replayed and then ends; a class C request in `needs_resolution` is also released when its own check marks it `delivered`), so a later request is not sent ahead of a failed or unknown one. A request that passes its lifetime
   and ends `expired`, never sent, also releases the key: the next request of the key is then sent. The
   lifetime you chose is the bound on how long a request can hold up the ones behind it.
 - **What it does not promise.** Arrival order at the vendor is not promised while an earlier attempt may
@@ -100,11 +137,43 @@ was given, never its value.
   may already have received it: that releases the key, so the requests waiting behind it can be sent. A
   `dead` request without an ordering key cannot be cancelled. To resubmit work whose earlier request
   ended `dead` with an ordering key, cancel that request first (or replay it): a new request on the same
-  key queues behind it.
+  key queues behind it. Before you resubmit, search the vendor for the record, unless
+  [the request shows that nothing was sent](../outbound-runbook.md#when-to-search-the-vendor-first).
 - **Resolve** acts on a request in `needs_resolution` (the outcome is unknown). Choose `delivered`
   (you found the record in the vendor; give its reference if you have it), `send_again` or `abandon`.
   Every resolve names the attempt number you read (`expected_attempt_no`), so a request that has moved
   on since you looked is refused, not changed.
+- **A class C request checks first.** A request of a pack that declares guarantee class C
+  (`probe_reconcile`) whose send was unclear waits in `needs_resolution` while the server asks the
+  vendor for the record itself with the pack's check request (a read sent after the pack's settle
+  delay and sent again while it gets no usable answer; the check ends at the latest one hour after that delay). The single get shows a `check`
+  object (`open`, `deadline_ms`, `duplicate_found`) and the panel says "checking". **Nothing is sent
+  again automatically.** While the check is open, `send_again` is refused (`409` `check_open`);
+  `delivered` and `abandon` still work and close the check, except while a check is being sent: the
+  request is then `sending` and they are refused `wrong_state` until the send ends. A check that finds one row marks the
+  request `delivered`. A check that finds none ends and leaves the request for you: it says only
+  that the check did not find a record this account can see, never that no record exists (the account
+  may not be able to see it, above all after the connection's credential changed, and a vendor may
+  index slowly). A check that finds more than one row ends with `duplicate_found` set and
+  `send_again` is refused (`409` `duplicate_found`), and so is a `replay` of a `dead` request; read the
+  vendor's records and mark a request in `needs_resolution` `delivered` or `abandon` it. Each check raises the attempt number, so a resolve that names
+  an attempt read before a check ran is answered `attempt_mismatch`: read the request again. The steps
+  are in the [operator runbook](../outbound-runbook.md#a-request-waits-for-its-check). A late answer that
+  found more than one row also sets `duplicate_found` (a `send_again` or a `replay` accepted before it arrived is not
+  withdrawn, and a `replay` of that resend is refused if it ends `dead`); a late single match stays on the attempt, so after
+  `probe_timed_out` read the attempts and search the vendor before you send again. No shipped pack uses
+  class C today, so the ServiceNow pack's requests wait for you after an unclear send.
+- **A delivered class C request that was sent more than once is looked at again.** After a `send_again`
+  or a `replay` the request carries a new key for each generation, so the vendor can hold a record for
+  each. An hour after such a request is `delivered`, the server reads the vendor once more for every
+  generation and adds up the records. It only reads, and nothing else about the request changes. When it
+  finds more than one record the single get shows `check` with `open` false and `duplicate_found` true;
+  search the vendor by the reference or the record, keep one and close the other there (the steps are in
+  the [operator runbook](../outbound-runbook.md#a-delivered-request-is-flagged-as-a-possible-duplicate)).
+  A request with no such flag may still have a duplicate: a look that found at most one record, or that
+  got no usable answer in seven days, leaves nothing on the request, and a request sent once
+  is not looked at. A look is made only when the sender has nothing else to
+  send or check.
 - **Sending again can deliver the request twice.** If the first attempt reached the vendor, the
   vendor may already have acted on it. You must confirm this (`confirm_duplicate_risk: true`), and a
   browser session needs MFA step-up. Over MCP the call is held for an approval ticket (supervised
@@ -132,7 +201,7 @@ was given, never its value.
   runbook](../outbound-runbook.md#an-owed-audit-row-is-holding-retries)). So while the audit store
   is down, a request that needs a retry and whose outcome row could not be stored is not retried,
   and it ends `expired` if the outage outlasts its lifetime.
-- A request in `needs_resolution` holds a queue slot until you act. Nothing resolves it automatically.
+- A request in `needs_resolution` holds a queue slot until you act. Nothing sends it again automatically, and nothing moves it on except the check of a class C request, which marks it delivered when it finds one row.
   A request in `needs_resolution` or `dead` with an ordering key also holds the later requests of its key.
 - A cancelled, abandoned, dead or expired request keeps its caller key; to send the same payload again
   after an `expired`, `cancelled` or `abandoned` one, use a new key. A `dead` one can be replayed (below).
@@ -147,8 +216,10 @@ metrics, and the reference is not written to the audit row.
 - **Replay** sends a request in `dead` again, as the same request. It goes back to `pending` with a new
   generation, so the vendor sees a new idempotency key, and a full default lifetime (24 hours). It keeps
   its submitter, its caller key, its variables and, if it has one, its ordering key and its place in the
-  key's order. It needs no duplicate-risk confirmation, because a `dead` request had no effect in its
-  current generation, but it needs MFA step-up on a browser session and, over MCP, an approval ticket
+  key's order. It needs no duplicate-risk confirmation, because Yuzu treats a `dead` request as
+  having had no effect in its current generation. Yuzu does not check that the vendor created nothing before it
+  answered: search the vendor for the record before you replay, or before you submit the work again, unless
+  [the request shows that nothing was sent](../outbound-runbook.md#when-to-search-the-vendor-first). A replay needs MFA step-up on a browser session and, over MCP, an approval ticket
   (supervised tier). It counts toward the queue limits as a submit does. The check that refuses a replay
   as `effect_unknown` covers only the attempt of the latest claim. If an operator sent the request again
   before (its `generation` is above 1 after a `send_again`), read the earlier attempts in the audit rows of
@@ -169,10 +240,12 @@ metrics, and the reference is not written to the audit row.
   that an engine principal's refused call writes. Over MCP the generic `mcp.preview_outbound_request`
   row is written as for any MCP call, and over REST a refused permission writes the standard
   `auth.permission_required` row (`auth.approval_required` for a supervised MCP-tier token). It needs
-  `OutboundRequest:Write`, because it shows rendered values the read views never show.
+  `OutboundRequest:Write`, because it shows rendered values the read views never show, and
+  `OutboundRequestAll:Read` as well for a request that another account submitted.
 - **What a replay refuses.** A request that is not `dead` (`wrong_state`); one whose variables were removed
   30 days after it ended (`payload_expired`); one whose latest claim's attempt may have reached the vendor
-  (`effect_unknown`; earlier attempts are not checked); one that fails a check the preview runs, for example because its connection was removed or
+  (`effect_unknown`; earlier attempts are not checked); one for which a check found more than one row
+  (`duplicate_found`); one that fails a check the preview runs, for example because its connection was removed or
   its pack changed (`not_replayable`, naming the cause); a full queue (`queue_full`).
 - A replay sends the stored variables: it cannot correct them. To send different values, submit a new
   request with a new caller key (cancel a keyed `dead` request first, because a new request on its key
@@ -190,7 +263,9 @@ The steps are in the [operator runbook](../outbound-runbook.md#a-dead-request-is
   `yuzu_server_outbound_queue_depth{state}`, `yuzu_server_outbound_queue_bytes` and
   `yuzu_server_outbound_submit_refused_total{reason}`, the backlog gauges
   `yuzu_server_outbound_needs_resolution` and
-  `yuzu_server_outbound_needs_resolution_oldest_age_seconds` (see [metrics](metrics.md)), and the
+  `yuzu_server_outbound_needs_resolution_oldest_age_seconds` (both leave out requests whose check is
+  open), `yuzu_server_outbound_probes_open` and the counter
+  `yuzu_server_outbound_probes_total{finding}` (see [metrics](metrics.md)), and the
   retention series `yuzu_server_outbound_retention_passes_total{target,result}`,
   `yuzu_server_outbound_retention_deleted_total{target}`,
   `yuzu_server_outbound_retention_payloads_dropped_total`,
@@ -198,6 +273,7 @@ The steps are in the [operator runbook](../outbound-runbook.md#a-dead-request-is
   and the gauge `yuzu_server_outbound_retention_payloads_overdue` (ended requests that still hold
   their variable values more than 31 days after they ended; 0 when retention keeps up).
 - The audit actions `outbound.request.submit`, `outbound.request.cancel`, `outbound.request.resolve` and `outbound.request.replay` are written for each submit, cancel, resolve and replay (see [audit log](audit-log.md)).
+- Reads write no `outbound.request.*` row.
 - A read shows `audit_pending`: the audit row for the latest finished attempt is not yet confirmed.
   It is advisory, not a delivery state.
 
@@ -221,10 +297,12 @@ leader and are dropped by a restart or a change of leader. The
 
 ## Limits
 
-- Requests waiting for an operator hold queue slots until an operator cancels, resolves or abandons them.
+- Requests waiting for an operator hold queue slots until an operator cancels, resolves or abandons them (a class C request whose check marks it `delivered` is released without one).
 - Revoking a token does not recall requests it already queued.
 - A pack change after a request is queued ends the request `dead`; resubmitting with the same
-  caller key then conflicts, so use a new key. A `dead`, `expired`, `cancelled` or `abandoned` request keeps its caller key
+  caller key then conflicts: read the first request's state before using a new key, or the vendor can get
+  a second record. If the list does not hold it (an ended request is kept for 180 days), search the vendor
+  for the record first. A `dead`, `expired`, `cancelled` or `abandoned` request keeps its caller key
   for 210 days after it ended (see "Data kept").
 - A `dead` request with an ordering key keeps its row until an operator cancels it, or replays it and it then ends, and counts toward its
   submitter's own queue cap (2,500) until then. It does not count toward the global request cap or the

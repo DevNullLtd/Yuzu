@@ -14,13 +14,17 @@
  *
  * Call pin_loaded_plugin(handle) once, right after a successful PluginHandle::load, in any test that
  * loads a plugin that runs bounded helpers (also pinned, defensively: printing, http_client,
- * installed_apps, certificates and windows_optional_features). The pin is deliberately never
- * released: a pinned plugin's statics survive across test cases, as they do in production.
+ * installed_apps, certificates and windows_optional_features). LoadedSink
+ * (outbound_sink_test_support.hpp) pins every plugin it loads: discovery, whose hostname lookup
+ * runs on a bounded helper (the agent shard B signal 11, also #7872), and network_actions, wol and
+ * netprobe. The pin is deliberately never released: a pinned plugin's statics survive across test
+ * cases, as they do in production.
  *
  * TEST-ONLY, by owner decision. The race stays open in the product (agent shutdown with a helper
  * still in plugin code); its fix, a product-side self-pin as file_search does at init, is #8983.
- * A green agent shard C with these pins is therefore NOT evidence that the product race is fixed.
- * Remove these pins (and this header) once #8983 lands, so its regression test is not masked.
+ * A green agent shard with these pins is therefore NOT evidence that the product race is fixed.
+ * Remove these pins (the one in LoadedSink included) and this header once #8983 lands, so its
+ * regression test is not masked.
  *
  * Platform notes: POSIX re-opens the already-loaded image with RTLD_NOLOAD | RTLD_NODELETE and
  * never dlcloses the returned handle (the retained reference plus NODELETE is the pin). Windows pins

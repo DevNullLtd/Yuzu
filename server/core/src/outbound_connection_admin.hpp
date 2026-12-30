@@ -7,9 +7,9 @@
 /// store error and the audit detail. It holds no store and logs nothing; this header includes no
 /// store header, so an MCP tool may include it.
 ///
-/// Credential bytes: a body's user name and secret are copied into wiping buffers and the strings
-/// of the parsed `credential` object are zeroed. The request body the HTTP library holds, and any
-/// copy the JSON parser made while reading it, are not wiped.
+/// Credential bytes: a body's user name and secret (a create, a replace or a stage) are copied
+/// into wiping buffers and the strings of the parsed `credential` object are zeroed. The request
+/// body the HTTP library holds, and any copy the JSON parser made while reading it, are not wiped.
 
 #include <chrono>
 #include <cstddef>
@@ -27,7 +27,10 @@
 
 namespace yuzu::server::outbound {
 
-/// Largest create or replace body, in bytes. body_cap_policy.hpp carries the same figure.
+struct TrialResult; // outbound_credential_trial.hpp
+
+/// Largest body of any connection write (create, replace, stage, test, promote or discard), in
+/// bytes. body_cap_policy.hpp carries the same figure.
 inline constexpr std::size_t kConnectionBodyMaxBytes = 96u * 1024;
 /// The audit target type of every connection row.
 inline constexpr std::string_view kConnectionTargetType = "OutboundConnection";
@@ -66,6 +69,25 @@ struct BodyFault {
 [[nodiscard]] std::expected<ConnectionRequest, BodyFault>
 parse_connection_body(std::string_view body, BodyMode mode);
 
+/// The four operations on a staged credential, each a POST under `.../credential/`. A test changes
+/// nothing.
+enum class CredentialOp : std::uint8_t { Stage, Promote, Discard, Test };
+
+/// A stage, promote, discard or test body. The numbers are the caller's own: the store compares
+/// them, so a route must pass these and never the numbers of a read it made itself.
+struct CredentialRequest {
+    std::int64_t revision = 0; ///< Stage, Promote and Test: the revision the caller read (1 up)
+    std::int64_t next_revision = 0; ///< every operation: the staged-credential counter (from 0)
+    std::optional<BodyCredential> credential; ///< Stage only
+};
+
+/// Read a stage (`revision`, `next_revision`, `credential`), promote or test (`revision`,
+/// `next_revision`) or discard (`next_revision`) body strictly: one object, unique keys, exactly
+/// the keys of the operation. It checks shape only; validate_credential judges the credential
+/// against the stored scheme.
+[[nodiscard]] std::expected<CredentialRequest, BodyFault>
+parse_credential_body(std::string_view body, CredentialOp op);
+
 /// What a store or validation error answers.
 struct Refusal {
     int status;
@@ -103,7 +125,8 @@ enum class HostVerdict : std::uint8_t {
 [[nodiscard]] bool oauth_credential_must_be_resent(const ConnectionSpec& stored,
                                                    const ConnectionSpec& replacement) noexcept;
 
-/// The full view (REST reads and write replies). No secret, user name or sealed blob. For
+/// The full view (REST reads and write replies). No secret, user name or sealed blob. It carries
+/// `has_next_credential`, `next_staged_at` (null when nothing is staged) and `next_revision`. For
 /// oauth2_client_credentials it also carries `oauth`: token_host, token_port, token_path,
 /// client_auth, scope and extra_fields. The client id and secret are never part of a view.
 [[nodiscard]] nlohmann::json connection_view(const Connection& connection,
@@ -113,8 +136,28 @@ enum class HostVerdict : std::uint8_t {
 /// definitions. No path prefix, header name, has_credential or token endpoint.
 [[nodiscard]] nlohmann::json connection_projection(const Connection& connection);
 
+/// Appended to the success row of a replace that dropped a staged credential.
+inline constexpr std::string_view kStagedDroppedNote = " staged_credential=dropped";
+
+/// The detail of the success row of a stage, promote or discard: `attempted` (the detail of the
+/// attempted row) plus ` new_revision=<n> new_next_revision=<n>`, the numbers that call committed.
+/// A promote row links to its stage row: the stage's `new_next_revision` is the promote's
+/// `next_revision`.
+[[nodiscard]] std::string credential_success_detail(std::string_view attempted,
+                                                    const CredentialNumbers& numbers);
+
+/// The detail of the outcome row of a test that ran: `attempted` plus
+/// ` test_result=<result> status_class=<class>`. Both texts are fixed names.
+[[nodiscard]] std::string credential_test_detail(std::string_view attempted,
+                                                 const TrialResult& outcome);
+
+/// The reply of a test that ran: `id`, the two numbers that were tested, `result` and
+/// `status_class`. Nothing else the token endpoint said is in it.
+[[nodiscard]] nlohmann::json credential_test_view(std::int64_t id, const CredentialNumbers& tested,
+                                                  const TrialResult& outcome);
+
 /// What a write did to the credential.
-enum class CredentialChange : std::uint8_t { Set, Kept, None };
+enum class CredentialChange : std::uint8_t { Set, Kept, Removed, None };
 
 /// The detail of an attempted, success or failure row. With `before` (a replace) it also names
 /// the definitions added and removed, bounded. For oauth2_client_credentials it also names the
@@ -123,6 +166,13 @@ enum class CredentialChange : std::uint8_t { Set, Kept, None };
 [[nodiscard]] std::string connection_audit_detail(std::string_view cid, const ConnectionSpec& spec,
                                                   CredentialChange credential,
                                                   const ConnectionSpec* before = nullptr);
+
+/// The detail of a stage, test, promote or discard row: the correlation id, the slug, the scheme,
+/// the revision (when the body carries one) and the staged-credential counter. No user name, secret
+/// or sealed value.
+[[nodiscard]] std::string credential_audit_detail(std::string_view cid, const ConnectionSpec& spec,
+                                                  std::optional<std::int64_t> revision,
+                                                  std::int64_t next_revision);
 
 /// The detail of a row for a request that was refused: the reason and, when known, the slug.
 [[nodiscard]] std::string refusal_audit_detail(std::string_view cid, std::string_view reason,

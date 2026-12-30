@@ -1794,10 +1794,10 @@ See `docs/yaml-dsl-spec.md` § `spec.visualization` for the chart configuration 
 | Definition | Chart |
 |---|---|
 | `security.vuln_scan.summary` | pie — vulnerabilities by severity |
-| `security.antivirus.defender_status` | pie — Defender real-time protection |
-| `security.encryption.state` | pie — volume protection (BitLocker / LUKS / FileVault) |
+| `security.antivirus.defender_status` | pie — Defender real-time protection (the `av_status` row); pie — status reads, failed ones included (the status row) |
+| `security.encryption.state` | pie — encryption volumes (BitLocker / LUKS / FileVault) |
 | `security.firewall.state` | column (multi-series) — firewall state per profile |
-| `security.certificates.list` | pie — certificates by issuer (top-N + Other) |
+| `security.certificates.discover` | pie — certificates by issuer (top-N + Other) |
 | `device.os_info.os_name` | pie — OS distribution across the fleet |
 
 They are bundled as `InstructionSet demo.visualization.fleet-posture` (`content/definitions/visualization_demo_set.yaml`) and as `ProductPack pack.demo.visualization` (`content/packs/visualization-demo-pack.yaml`) and are **auto-imported on server startup** — no manual import step is required on a fresh install. The 217 InstructionDefinitions and 10 InstructionSets under `content/` are converted to JSON envelopes at build time by `server/core/scripts/embed_content.py` (PyYAML), embedded in the server binary as `kBundledDefinitions` / `kBundledSets`, and upserted on every startup via `import_definition_json` / `create_set`. Conflicts on already-existing IDs are silently skipped — operator-customised definitions are never overwritten by the auto-import. Each successful or errored import emits an `audit_events.action="content.bundled_import"` row with `principal=system` for SOC 2 traceability.
@@ -1815,6 +1815,8 @@ curl -X POST -H "Authorization: Bearer $TOKEN" \
 Then dispatch any of the six from the dashboard "Send" panel — the chart deck auto-renders above the results table.
 
 ### Response Templates (saved views)
+
+The results filter bar offers one control per column in the plugin's built-in column set. For a definition that declares a row discriminator it offers the definition's declared columns instead: each filter is matched exactly on each stored row, a column the response index does not hold is a text box, and **Create Group** is not offered while any column filter is applied to such a definition. If the definition cannot be read, the results and the filter bar say they are unavailable.
 
 A response template is a named bundle of *column subset + sort order + filter presets* attached to an `InstructionDefinition`. When the operator opens the execution results view for a definition, the filter bar's **View** dropdown lists every available template; selecting one re-renders the table with the chosen columns visible, the chosen sort applied, and any equals-op filters auto-populated.
 
