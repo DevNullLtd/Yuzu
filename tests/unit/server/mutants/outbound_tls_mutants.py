@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
-"""Mutation suite for the TLS trust settings of an outbound connection: the module
-(outbound_tls.cpp) and its use by the transport (outbound_transport.cpp).
+"""Mutation suite for the TLS settings of an outbound connection: the module (outbound_tls.cpp),
+its use by the transport (outbound_transport.cpp), and the client certificate: the strict read of
+a key file (key_provider.cpp) and the identity built from it (outbound_client_identity.cpp).
 
 Each mutant is one text patch applied to a COPY of the server sources in a fresh temporary
-directory. The two sources and the unit tests of the module and of the transport, with the fake
-vendor fixture, are compiled with the compile commands of an existing build directory, the runner's
+directory. The four sources and the unit tests of the module, of the transport (with the fake
+vendor fixture), of the client identity and of the strict key read are compiled with the compile commands of an existing build directory, the runner's
 own main, and linked against that build's libraries; only those objects come from the copy. The
 real files are only ever read: their SHA-256 is checked before and after the run. Only the cases
-tagged [outbound_tls] and [outbound_tls_transport] are run.
+tagged [outbound_tls], [outbound_tls_transport], [outbound_client_certificate],
+[outbound_client_identity] and [key_provider][strict] are run.
+
+A mutant marked GAP has no test case that fails for it yet; it reports SURVIVED until the case is
+written.
 
   * The unmodified copy (baseline) must pass, run at least one case and skip none.
   * A mutant is KILLED when the build succeeds, the run reports the baseline's case count and at
@@ -48,21 +53,24 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[4]
 SRC = "server/core/src"
-SOURCES = tuple(f"{SRC}/{n}.cpp" for n in ("outbound_tls", "outbound_transport"))
+SOURCES = tuple(f"{SRC}/{n}.cpp" for n in ("outbound_tls", "outbound_transport",
+                                           "outbound_client_identity", "key_provider"))
 TESTS = ("tests/unit/test_runner_main.cpp",) + tuple(f"tests/unit/server/{n}.cpp" for n in (
-    "fake_vendor/fake_vendor", "test_outbound_tls", "test_outbound_transport"))
-CASES = "[outbound_tls],[outbound_tls_transport]"
+    "fake_vendor/fake_vendor", "test_outbound_tls", "test_outbound_transport",
+    "test_outbound_client_identity", "test_key_provider"))
+CASES = ("[outbound_tls],[outbound_tls_transport],[outbound_client_certificate],"
+         "[outbound_client_identity],[key_provider][strict]")
 
 # name, file under server/core/src, [(old, new)]. Every anchor must occur exactly once.
 MUTANTS = [
     # ── outbound_tls.cpp ────────────────────────────────────────────────────
     ("01-size-bound-removed", "outbound_tls.cpp", [
-        ("    if (pem.size() > kMaxCaBundleBytes)\n        return std::unexpected(TlsFault::CaTooLarge);\n",
+        ("    if (pem.size() > rules.max_bytes)\n        return std::unexpected(rules.too_large);\n",
          "")]),
     ("02-certificate-cap-off-by-one", "outbound_tls.cpp", [
-        ("if (entries.size() == kMaxCaCertificates)", "if (entries.size() == kMaxCaCertificates + 1)")]),
+        ("if (entries.size() == rules.max_certificates)", "if (entries.size() == rules.max_certificates + 1)")]),
     ("03-authority-check-removed", "outbound_tls.cpp", [
-        ("if (X509_check_ca(cert.get()) == 0)", "if (false)")]),
+        ("if (require_authority && X509_check_ca(cert.get()) == 0)", "if (false)")]),
     ("04-trailing-der-bytes-allowed", "outbound_tls.cpp", [
         ("if (!cert || cursor != pem.data + pem.len)", "if (!cert)")]),
     ("05-text-before-a-block-allowed", "outbound_tls.cpp", [
@@ -102,7 +110,7 @@ MUTANTS = [
     ("20-validate-accepts-unsorted-pins", "outbound_tls.cpp", [
         ("        if (*pins != settings.spki_pins)\n            return TlsFault::NotCanonical;\n", "")]),
     ("21-validate-accepts-all-defaults", "outbound_tls.cpp", [
-        ("    if (!settings.narrows_trust() && settings.min_version == TlsFloor::Tls12)\n        return TlsFault::Empty;\n",
+        ("    if (!settings.narrows_trust() && !settings.has_client_certificate() &&\n        settings.min_version == TlsFloor::Tls12)\n        return TlsFault::Empty;\n",
          "")]),
     ("22-validate-accepts-a-floor-outside-the-two", "outbound_tls.cpp", [
         ("    if (settings.min_version != TlsFloor::Tls12 && settings.min_version != TlsFloor::Tls13)\n        return TlsFault::NotCanonical;\n",
@@ -111,18 +119,18 @@ MUTANTS = [
         ("int refuse_password(char* /*buf*/, int /*size*/, int /*rwflag*/, void* /*userdata*/) {\n    return -1;",
          "int refuse_password(char* /*buf*/, int /*size*/, int /*rwflag*/, void* /*userdata*/) {\n    return 0;")]),
     ("24-canonical-size-not-checked", "outbound_tls.cpp", [
-        ("    if (out.size() > kMaxCaBundleBytes)\n        return std::unexpected(TlsFault::CaTooLarge);\n",
+        ("    if (out.size() > rules.max_bytes)\n        return std::unexpected(rules.too_large);\n",
          "")]),
     ("25-canonical-size-limit-is-exclusive", "outbound_tls.cpp", [
-        ("    if (out.size() > kMaxCaBundleBytes)\n        return std::unexpected(TlsFault::CaTooLarge);\n",
-         "    if (out.size() >= kMaxCaBundleBytes)\n        return std::unexpected(TlsFault::CaTooLarge);\n")]),
+        ("    if (out.size() > rules.max_bytes)\n        return std::unexpected(rules.too_large);\n",
+         "    if (out.size() >= rules.max_bytes)\n        return std::unexpected(rules.too_large);\n")]),
     ("26-expired-authority-refused", "outbound_tls.cpp", [
-        ("    if (X509_check_ca(cert.get()) == 0)\n        return std::unexpected(TlsFault::CaNotAuthority);\n",
-         "    if (X509_check_ca(cert.get()) == 0)\n        return std::unexpected(TlsFault::CaNotAuthority);\n"
+        ("    if (require_authority && X509_check_ca(cert.get()) == 0)\n        return std::unexpected(TlsFault::CaNotAuthority);\n",
+         "    if (require_authority && X509_check_ca(cert.get()) == 0)\n        return std::unexpected(TlsFault::CaNotAuthority);\n"
          "    if (X509_cmp_current_time(X509_get0_notAfter(cert.get())) < 0)\n        return std::unexpected(TlsFault::CaNotCertificates);\n")]),
     ("27-authority-not-yet-valid-refused", "outbound_tls.cpp", [
-        ("    if (X509_check_ca(cert.get()) == 0)\n        return std::unexpected(TlsFault::CaNotAuthority);\n",
-         "    if (X509_check_ca(cert.get()) == 0)\n        return std::unexpected(TlsFault::CaNotAuthority);\n"
+        ("    if (require_authority && X509_check_ca(cert.get()) == 0)\n        return std::unexpected(TlsFault::CaNotAuthority);\n",
+         "    if (require_authority && X509_check_ca(cert.get()) == 0)\n        return std::unexpected(TlsFault::CaNotAuthority);\n"
          "    if (X509_cmp_current_time(X509_get0_notBefore(cert.get())) > 0)\n        return std::unexpected(TlsFault::CaNotCertificates);\n")]),
     ("41-digest-ignores-the-bundle", "outbound_tls.cpp", [
         ("    append_field(input, settings.ca_pem);\n", "")]),
@@ -175,11 +183,208 @@ MUTANTS = [
     ("45-system-trust-store-off-without-a-bundle", "outbound_transport.cpp", [
         ("        if (!tls.ca_pem.empty()) {\n            cli.enable_system_ca(false);\n",
          "        cli.enable_system_ca(false);\n        if (!tls.ca_pem.empty()) {\n")]),
+
+    # ── the client chain and the key name (outbound_tls.cpp, outbound_tls.hpp). Each comment names
+    # the test case of test_outbound_tls.cpp that kills the mutant. ---
+    # "outbound_tls: what a client chain must be", section "ours, then its intermediates..." (a leaf that is
+    # not an authority is accepted)
+    ("46-client-chain-needs-an-authority-first", "outbound_tls.cpp", [
+        ("    false,\n    TlsFault::ClientChainTooLarge,", "    true,\n    TlsFault::ClientChainTooLarge,")]),
+    # "what a client chain must be", section "four certificates are allowed and a fifth is not"
+    # "what a client chain must be", section "only certificates" (a block that is not a certificate
+    # is read under the client code, not the bundle's)
+    # "what a client chain must be", section "a later certificate must be an authority that signed
+    # the one before" (an issuer that is not an authority)
+    ("47-chain-order-ignores-the-authority-rule", "outbound_tls.cpp", [
+        ("        if (X509_check_ca(issuer) == 0 || X509_check_issued(issuer, subject) != X509_V_OK ||\n",
+         "        if (X509_check_issued(issuer, subject) != X509_V_OK ||\n")]),
+    # same section (named as the issuer, its key did not sign)
+    ("48-chain-order-ignores-the-signature", "outbound_tls.cpp", [
+        ("            issuer_key == nullptr || X509_verify(subject, issuer_key) != 1)\n",
+         "            issuer_key == nullptr)\n")]),
+    # "our certificate must be allowed for client use...", sections "extended key usage" and "key usage"
+    ("50-client-use-not-checked", "outbound_tls.cpp", [
+        ("        X509_check_purpose(leaf, X509_PURPOSE_SSL_CLIENT, 0) != 1)\n        return TlsFault::ClientCertificateUnusable;",
+         "        false)\n        return TlsFault::ClientCertificateUnusable;")]),
+    # same case, section "RSA under 2048 bits is weak"
+    ("51-weak-rsa-accepted", "outbound_tls.cpp", [
+        ("        return EVP_PKEY_get_bits(key) >= 2048;", "        return true;")]),
+    # same case, section "the supported curves and Ed25519" (P-224)
+    ("52-any-curve-accepted", "outbound_tls.cpp", [
+        ('        return curve == "prime256v1" || curve == "secp384r1" || curve == "secp521r1";',
+         "        return true;")]),
+    # "the leaf is judged before the order of the rest" (a weak or server-only leaf with an out of
+    # order second certificate)
+    ("53-leaf-judged-after-the-order", "outbound_tls.cpp", [
+        ("    X509* leaf = chain.front().cert.get();\n    const EVP_PKEY* key = X509_get0_pubkey(leaf);\n"
+         "    if (key == nullptr || !is_supported_key(key) ||\n"
+         "        X509_check_purpose(leaf, X509_PURPOSE_SSL_CLIENT, 0) != 1)\n"
+         "        return TlsFault::ClientCertificateUnusable;\n",
+         "    X509* leaf = chain.front().cert.get();\n    const EVP_PKEY* key = X509_get0_pubkey(leaf);\n"),
+        ("            return TlsFault::ClientChainOrder;\n    }\n    return std::nullopt;",
+         "            return TlsFault::ClientChainOrder;\n    }\n"
+         "    if (key == nullptr || !is_supported_key(key) ||\n"
+         "        X509_check_purpose(leaf, X509_PURPOSE_SSL_CLIENT, 0) != 1)\n"
+         "        return TlsFault::ClientCertificateUnusable;\n    return std::nullopt;")]),
+    # "outbound_tls: a client key name"
+    ("54-key-name-accepts-a-slash", "outbound_tls.cpp", [
+        ("c == '_' || c == '-';\n    });", "c == '_' || c == '-' || c == '/';\n    });")]),
+    ("55-key-name-accepts-a-dot", "outbound_tls.cpp", [
+        ("c == '_' || c == '-';\n    });", "c == '_' || c == '-' || c == '.';\n    });")]),
+    ("56-key-name-accepts-capitals", "outbound_tls.cpp", [
+        ("        return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')",
+         "        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')")]),
+    ("57-key-name-may-start-with-a-dash-or-underscore", "outbound_tls.cpp", [
+        ("name.size() > kMaxClientKeyNameChars || name.front() == '_' ||\n        name.front() == '-')",
+         "name.size() > kMaxClientKeyNameChars)")]),
+    # "validate_tls judges the client members", section "both members or neither"
+    ("58-validate-accepts-half-a-pair", "outbound_tls.cpp", [
+        ("        if (settings.client_cert_pem.empty() || settings.client_key.empty())\n"
+         "            return TlsFault::ClientPairIncomplete;\n", "")]),
+    # same case, section "the chain must be canonical"
+    ("59-validate-accepts-a-non-canonical-client-chain", "outbound_tls.cpp", [
+        ("        if (*chain != settings.client_cert_pem)\n            return TlsFault::NotCanonical;\n", "")]),
+    # same case, section "the key name"
+    ("60-validate-ignores-the-key-name", "outbound_tls.cpp", [
+        ("        if (!is_client_key_name(settings.client_key))\n            return TlsFault::ClientKeyName;\n", "")]),
+    # "validate_tls accepts a client certificate and its key name alone"
+    ("61-client-members-alone-read-as-empty", "outbound_tls.cpp", [
+        ("    if (!settings.narrows_trust() && !settings.has_client_certificate() &&\n        settings.min_version == TlsFloor::Tls12)",
+         "    if (!settings.narrows_trust() && settings.min_version == TlsFloor::Tls12)")]),
+    # "the client members take no part in the trust rules"
+    ("62-digest-takes-the-client-members", "outbound_tls.cpp", [
+        ("    for (const auto& pin : settings.spki_pins)\n        append_field(input, pin);\n",
+         "    for (const auto& pin : settings.spki_pins)\n        append_field(input, pin);\n"
+         "    append_field(input, settings.client_cert_pem);\n    append_field(input, settings.client_key);\n")]),
+    ("63-client-certificate-narrows-trust", "outbound_tls.hpp", [
+        ("        return !ca_pem.empty() || !spki_pins.empty();",
+         "        return !ca_pem.empty() || !spki_pins.empty() || has_client_certificate();")]),
+    # same case ("client_settings("x", "").has_client_certificate()")
+    ("64-client-certificate-needs-both-members", "outbound_tls.hpp", [
+        ("        return !client_cert_pem.empty() || !client_key.empty();",
+         "        return !client_cert_pem.empty() && !client_key.empty();")]),
+    # "outbound_tls: describe_client_certificate", section "the first certificate"
+    ("65-describe-reads-the-last-certificate", "outbound_tls.cpp", [
+        ("    const auto& leaf = entries->front();", "    const auto& leaf = entries->back();")]),
+    # ── outbound_transport.cpp: our certificate on the connection. Killers in test_outbound_transport.cpp ---
+    # "a certificate named without an identity, or an identity without one named..."
+    ("66-missing-identity-sent-without-it", "outbound_transport.cpp", [
+        ('        (target->scheme == "https" &&\n         !client_identity_present(request.tls, request.client_identity))) {',
+         "        false) {")]),
+    # "the vendor sees our certificate and its intermediate..."
+    ("67-identity-not-applied", "outbound_transport.cpp", [
+        ("        if (call.request.client_identity &&\n"
+         "            !apply_client_identity(static_cast<ssl_ctx_st*>(ctx), *call.request.client_identity))\n"
+         "            return false;\n", "")]),
+    # "an identity that cannot be put on the connection is never sent without it..."
+    ("68-identity-failure-ignored", "outbound_transport.cpp", [
+        ("        if (call.request.client_identity &&\n"
+         "            !apply_client_identity(static_cast<ssl_ctx_st*>(ctx), *call.request.client_identity))\n"
+         "            return false;\n",
+         "        if (call.request.client_identity)\n"
+         "            (void)apply_client_identity(static_cast<ssl_ctx_st*>(ctx), *call.request.client_identity);\n")]),
+    # ── key_provider.cpp: load_key_strict. Killers in test_key_provider.cpp ---
+    # "refuses a name that is not one file name"
+    ("69-strict-name-not-checked", "key_provider.cpp", [
+        ("    if (!is_safe_key_id(key_id))\n        return std::unexpected(StrictKeyFault::BadName);\n", "")]),
+    # "refuses a link, however it points", section "the folder is a link"
+    ("70-strict-follows-a-folder-link", "key_provider.cpp", [
+        ("O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)}", "O_RDONLY | O_DIRECTORY | O_CLOEXEC)}")]),
+    # same case, sections "a symbolic link to a good file" and "a dangling symbolic link"
+    ("71-strict-follows-a-file-link", "key_provider.cpp", [
+        ("O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)}", "O_RDONLY | O_NONBLOCK | O_CLOEXEC)}")]),
+    # "refuses a folder that others can write to"
+    ("72-strict-folder-write-bits-not-checked", "key_provider.cpp", [
+        ("(folder.st_uid != self && folder.st_uid != 0) || (folder.st_mode & (S_IWGRP | S_IWOTH)) != 0)",
+         "(folder.st_uid != self && folder.st_uid != 0))")]),
+    # Not mutated, because no unprivileged test can kill them: the folder owner and file owner
+    # checks of the strict read (a file or folder of another user cannot be made without root; the
+    # case "asks about the owner of the folder and of the file" runs only as root), the check that
+    # the signature, not the issuer name, decides a chain's order (the name check refuses nothing the
+    # signature check does not), and the grown-file check after the read (no deterministic way to
+    # change a file between the judgement and the read).
+    # "refuses a file that others can reach"
+    ("75-strict-file-group-other-bits-not-checked", "key_provider.cpp", [
+        (" || (seen.st_mode & (S_IRWXG | S_IRWXO)) != 0 ||\n        seen.st_nlink != 1)",
+         " ||\n        seen.st_nlink != 1)")]),
+    # "refuses a link, however it points", section "a second hard link to the file"
+    ("76-strict-hard-link-count-not-checked", "key_provider.cpp", [
+        ("        seen.st_nlink != 1)\n", "        false)\n")]),
+    # "refuses what is not a regular file, and does not wait"
+    ("77-strict-regular-file-not-checked", "key_provider.cpp", [
+        ("    if (!S_ISREG(seen.st_mode) || seen.st_uid != self ||", "    if (seen.st_uid != self ||")]),
+    # "refuses a size outside 1 byte to 1 MiB" and "reads a private file...", section "one byte
+    # and exactly 1 MiB"
+    ("78-strict-size-limit-not-checked", "key_provider.cpp", [
+        ("    if (seen.st_size > static_cast<off_t>(kMaxKeyPemSize))\n        return std::unexpected(StrictKeyFault::TooLarge);\n",
+         "")]),
+    ("79-strict-empty-file-read", "key_provider.cpp", [
+        ("    if (seen.st_size <= 0)\n        return std::unexpected(StrictKeyFault::ReadFailed);\n", "")]),
+    # ── outbound_client_identity.cpp. Killers in test_outbound_client_identity.cpp ---
+    # "a key that is not usable with the certificate", section "encrypted under an EMPTY password"
+    ("81-identity-password-callback-answers-empty", "outbound_client_identity.cpp", [
+        ("int refuse_password(char* /*buf*/, int /*size*/, int /*rwflag*/, void* /*userdata*/) {\n    return -1;",
+         "int refuse_password(char* /*buf*/, int /*size*/, int /*rwflag*/, void* /*userdata*/) {\n    return 0;")]),
+    # "a key that is not usable with the certificate", section "the key of another certificate"
+    ("82-identity-key-not-matched-to-the-certificate", "outbound_client_identity.cpp", [
+        ('    if (EVP_PKEY_eq(X509_get0_pubkey(state->leaf.get()), state->key.get()) != 1)\n        return refuse(key_name, "mismatch");\n',
+         "")]),
+    # same case, section "a key of another type" (EVP_PKEY_eq answers -1 for another type)
+    ("83-identity-key-of-another-type-accepted", "outbound_client_identity.cpp", [
+        ("if (EVP_PKEY_eq(X509_get0_pubkey(state->leaf.get()), state->key.get()) != 1)",
+         "if (EVP_PKEY_eq(X509_get0_pubkey(state->leaf.get()), state->key.get()) == 0)")]),
+    # "the clock decides, and before the file is opened", section "an expired certificate is
+    # reported even when the key file is missing or unsafe"
+    ("84-identity-expiry-judged-after-the-file-is-opened", "outbound_client_identity.cpp", [
+        ('    if (now < info->not_before || now > info->not_after)\n        return refuse(key_name, "expired", ClientIdentityFault::CertificateExpired);\n\n', "\n"),
+        ("    if (!bytes)\n        return refuse(key_name, cause_word(bytes.error()));\n",
+         "    if (!bytes)\n        return refuse(key_name, cause_word(bytes.error()));\n"
+         '    if (now < info->not_before || now > info->not_after)\n        return refuse(key_name, "expired", ClientIdentityFault::CertificateExpired);\n')]),
+    # same case, section "a second outside it, either side"
+    ("85-identity-expiry-not-checked", "outbound_client_identity.cpp", [
+        ("    if (now < info->not_before || now > info->not_after)\n", "    if (false)\n")]),
+    ("86-identity-not-yet-valid-ignored", "outbound_client_identity.cpp", [
+        ("    if (now < info->not_before || now > info->not_after)\n", "    if (now > info->not_after)\n")]),
+    # "a key file that cannot be used holds the send", section "a chain out of order, or not in
+    # canonical form"
+    ("87-identity-non-canonical-chain-accepted", "outbound_client_identity.cpp", [
+        ("|| !canonical || *canonical != settings.client_cert_pem || !info)", "|| !canonical || !info)")]),
+    # "a name that is not a key name is not logged"
+    ("88-identity-logs-a-name-that-is-not-a-key-name", "outbound_client_identity.cpp", [
+        ("    const std::string_view key_name = is_client_key_name(settings.client_key)\n"
+         "                                      ? std::string_view(settings.client_key)\n"
+         '                                      : std::string_view("<invalid>");\n'
+         '    const auto canonical',
+         "    const std::string_view key_name = std::string_view(settings.client_key);\n"
+         '    const auto canonical'),
+        ('key_name == "<invalid>" || !canonical', "!is_client_key_name(settings.client_key) || !canonical")]),
+    # "the certificate, its chain and its key go on a context", "a single certificate and a chain of three"
+    ("89-identity-intermediates-not-kept", "outbound_client_identity.cpp", [
+        ("        state->intermediates.push_back(std::move(chain[i]));", "        (void)chain[i];")]),
+    ("90-identity-intermediates-not-put-on-the-context", "outbound_client_identity.cpp", [
+        ("        for (const auto& cert : st.intermediates) {\n"
+         "            if (SSL_CTX_add1_chain_cert(ctx, cert.get()) != 1)\n"
+         "                return false;\n        }\n", "")]),
+    # "apply_client_identity says false when a step fails", section "a second identity replaces the first,
+    # chain and all"
+    ("91-identity-old-chain-kept-on-the-context", "outbound_client_identity.cpp", [
+        ("        if (SSL_CTX_use_certificate(ctx, st.leaf.get()) != 1 ||\n            SSL_CTX_clear_chain_certs(ctx) != 1)\n",
+         "        if (SSL_CTX_use_certificate(ctx, st.leaf.get()) != 1)\n")]),
+    # "outbound_client_identity: client_identity_present"
+    ("92-present-lets-an-identity-go-without-a-named-certificate", "outbound_client_identity.cpp", [
+        ("return (tls.has_value() && tls->has_client_certificate()) == (identity != nullptr);",
+         "return (tls.has_value() && tls->has_client_certificate()) <= (identity != nullptr);")]),
+    ("93-present-lets-a-named-certificate-go-without-an-identity", "outbound_client_identity.cpp", [
+        ("return (tls.has_value() && tls->has_client_certificate()) == (identity != nullptr);",
+         "return (tls.has_value() && tls->has_client_certificate()) >= (identity != nullptr);")]),
+    # "the error queue is clear after every way out"
+    ("94-identity-error-queue-left-alone", "outbound_client_identity.cpp", [
+        ("    ~ErrorQueueGuard() { ERR_clear_error(); }", "    ~ErrorQueueGuard() {}")]),
 ]
 
 
 def hashes():
-    files = sorted((REPO / SRC).glob("outbound_*"))
+    files = sorted((REPO / SRC).glob("outbound_*")) + sorted((REPO / SRC).glob("key_provider.*"))
     files += [REPO / t for t in TESTS]
     return {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
 

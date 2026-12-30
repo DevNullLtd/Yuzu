@@ -85,23 +85,24 @@ inline std::string bio_text(BIO* bio) {
     return std::string(data, static_cast<std::size_t>(size));
 }
 
-/// The private key as PEM. `passphrase` empty: a plain PKCS#8 block. Otherwise the block is
-/// encrypted under it, as PKCS#8 or, when `traditional`, as the older block with header lines.
+/// The private key as PEM. `passphrase` empty: a plain PKCS#8 block, unless `encrypt_empty`, which
+/// encrypts it under an EMPTY password. Otherwise the block is encrypted under `passphrase`, as
+/// PKCS#8 or, when `traditional`, as the older block with header lines.
 inline std::string key_pem(const EVP_PKEY* key, std::string_view passphrase = {},
-                           bool traditional = false) {
+                           bool traditional = false, bool encrypt_empty = false) {
     const BioPtr out{BIO_new(BIO_s_mem())};
     REQUIRE(out);
-    if (passphrase.empty()) {
-        REQUIRE(PEM_write_bio_PrivateKey(out.get(), key, nullptr, nullptr, 0, nullptr,
-                                         nullptr) == 1);
+    // A non-null password pointer, so that an empty one is used and never asked for.
+    const char* pass = passphrase.empty() ? "" : passphrase.data();
+    const int pass_size = static_cast<int>(passphrase.size());
+    if (passphrase.empty() && !encrypt_empty) {
+        REQUIRE(PEM_write_bio_PrivateKey(out.get(), key, nullptr, nullptr, 0, nullptr, nullptr) == 1);
     } else if (traditional) {
         REQUIRE(PEM_write_bio_PrivateKey_traditional(
-                    out.get(), key, EVP_aes_128_cbc(),
-                    reinterpret_cast<const unsigned char*>(passphrase.data()),
-                    static_cast<int>(passphrase.size()), nullptr, nullptr) == 1);
+                    out.get(), key, EVP_aes_128_cbc(), reinterpret_cast<const unsigned char*>(pass),
+                    pass_size, nullptr, nullptr) == 1);
     } else {
-        REQUIRE(PEM_write_bio_PKCS8PrivateKey(out.get(), key, EVP_aes_256_cbc(),
-                                              passphrase.data(), static_cast<int>(passphrase.size()),
+        REQUIRE(PEM_write_bio_PKCS8PrivateKey(out.get(), key, EVP_aes_256_cbc(), pass, pass_size,
                                               nullptr, nullptr) == 1);
     }
     return bio_text(out.get());

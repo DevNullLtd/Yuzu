@@ -118,6 +118,20 @@ std::optional<ob::ClientIdentityFault> fault_of(
     return r.error();
 }
 
+/// A password callback that answers 0: OpenSSL reads that as an empty password.
+int answers_empty_password(char* /*buf*/, int /*size*/, int /*rwflag*/, void* /*userdata*/) {
+    return 0;
+}
+
+/// Is `pem` a key that opens with the empty password, and is it `expected`?
+bool opens_with_empty_password(const std::string& pem, const EVP_PKEY* expected) {
+    const oc::BioPtr in{BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size()))};
+    REQUIRE(in);
+    const oc::PkeyPtr key{PEM_read_bio_PrivateKey(in.get(), nullptr, answers_empty_password, nullptr)};
+    ERR_clear_error();
+    return key && EVP_PKEY_eq(key.get(), expected) == 1;
+}
+
 /// The base64 lines of a PEM block: the bytes a log line must never hold.
 std::vector<std::string> body_lines(const std::string& pem) {
     std::vector<std::string> out;
@@ -455,6 +469,23 @@ TEST_CASE("outbound_client_identity: a key that is not usable with the certifica
         rig.put("vendor-a", oc::key_pem(pki.leaf_key.get(), "secret-phrase"));
         CHECK(fault_of(source.load(s)) == Fault::KeyUnavailable);
         rig.put("vendor-a", oc::key_pem(pki.leaf_key.get(), "secret-phrase", true));
+        CHECK(fault_of(source.load(s)) == Fault::KeyUnavailable);
+    }
+    SECTION("encrypted under an EMPTY password, as PKCS#8 and as the older block") {
+        // OpenSSL decrypts these with a callback that answers 0, so only the refusing callback
+        // (-1) keeps them out.
+        const std::string pkcs8 = oc::key_pem(pki.leaf_key.get(), {}, false, true);
+        CHECK(pkcs8.find("BEGIN ENCRYPTED PRIVATE KEY") != std::string::npos);
+        CHECK(pkcs8.find("BEGIN PRIVATE KEY") == std::string::npos);
+        CHECK(opens_with_empty_password(pkcs8, pki.leaf_key.get()));
+        rig.put("vendor-a", pkcs8);
+        CHECK(fault_of(source.load(s)) == Fault::KeyUnavailable);
+
+        const std::string traditional = oc::key_pem(pki.leaf_key.get(), {}, true, true);
+        CHECK(traditional.find("Proc-Type: 4,ENCRYPTED") != std::string::npos);
+        CHECK(traditional.find("BEGIN PRIVATE KEY") == std::string::npos);
+        CHECK(opens_with_empty_password(traditional, pki.leaf_key.get()));
+        rig.put("vendor-a", traditional);
         CHECK(fault_of(source.load(s)) == Fault::KeyUnavailable);
     }
     SECTION("the key of another certificate") {

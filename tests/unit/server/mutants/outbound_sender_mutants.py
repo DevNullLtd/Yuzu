@@ -194,6 +194,42 @@ MUTANTS = [
          "            made->request.tls = snapshot.spec.tls;\n"
          "            if (made->request.tls)\n"
          "                made->request.tls->spki_pins.clear();\n")]),
+    # -- our client certificate (the key file of a connection that names one). Each comment names the
+    # test case of test_outbound_sender.cpp, "sender client key: ...", that kills the mutant. A
+    # twin for a duplicate look belongs to the duplicate look suite.
+    # Both faults are refused outright instead of held. Killed by "a fault the source reports maps
+    # to its own refusal" and "a key that cannot be used holds the request with no intent and no
+    # attempt, and the same request sends once it can".
+    ("44-client-key-faults-are-denials", "outbound_sender.hpp", [
+        ("    case SendRefusal::TokenRefused:\n    case SendRefusal::ClientKeyUnavailable:\n"
+         "    case SendRefusal::ClientCertificateExpired:\n        return true;",
+         "    case SendRefusal::TokenRefused:\n        return true;")]),
+    # The key is read after the intent audit row. Killed by "the key is read after the credential
+    # and before the intent, and the send carries it" and "a key that cannot be used holds the request
+    # with no intent and no attempt...".
+    ("45-client-key-read-after-the-intent-row", "outbound_sender.cpp", [
+        ("        {\n            auto identity = load_client_identity(deps_.client_identities, snapshot.spec.tls);\n            if (!identity)\n                return refuse(identity.error() == ClientIdentityFault::CertificateExpired\n                                  ? SendRefusal::ClientCertificateExpired\n                                  : SendRefusal::ClientKeyUnavailable);\n            prepared_->request.client_identity = std::move(*identity);\n        }\n", ""),
+        ("            return refuse(SendRefusal::AuditUnavailable);\n        const auto f = fence();",
+         "            return refuse(SendRefusal::AuditUnavailable);\n        {\n            auto identity = load_client_identity(deps_.client_identities, snapshot.spec.tls);\n            if (!identity)\n                return refuse(identity.error() == ClientIdentityFault::CertificateExpired\n                                  ? SendRefusal::ClientCertificateExpired\n                                  : SendRefusal::ClientKeyUnavailable);\n            prepared_->request.client_identity = std::move(*identity);\n        }\n        const auto f = fence();")]),
+    # A connection that names a certificate is sent when there is no source to read it from.
+    # Killed by "with no source a connection that names a certificate is held, never sent without
+    # it".
+    ("46-client-key-no-source-sends-without-the-certificate", "outbound_sender.cpp", [
+        ("            auto identity = load_client_identity(deps_.client_identities, snapshot.spec.tls);\n",
+         "            auto identity = deps_.client_identities == nullptr\n"
+         "                                ? std::expected<ClientIdentityPtr, ClientIdentityFault>{ClientIdentityPtr{}}\n"
+         "                                : load_client_identity(deps_.client_identities, snapshot.spec.tls);\n")]),
+    # The identity is read and not put on the request. Killed by "the key is read after the
+    # credential and before the intent, and the send carries it".
+    ("47-client-identity-not-put-on-the-request", "outbound_sender.cpp", [
+        ("            prepared_->request.client_identity = std::move(*identity);\n", "")]),
+    # An expired certificate is held under the key's reason. Killed by "an expired certificate holds
+    # under its own reason, and sends again once the clock is right".
+    ("48-expired-certificate-held-as-an-unavailable-key", "outbound_sender.cpp", [
+        ("                return refuse(identity.error() == ClientIdentityFault::CertificateExpired\n"
+         "                                  ? SendRefusal::ClientCertificateExpired\n"
+         "                                  : SendRefusal::ClientKeyUnavailable);",
+         "                return refuse(SendRefusal::ClientKeyUnavailable);")]),
 ]
 # name, old, new, check (14 or 16 of tests/test_outbound_seam_lexical.py)
 WIRING_MUTANTS = [

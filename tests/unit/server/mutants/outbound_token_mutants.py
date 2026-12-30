@@ -123,8 +123,8 @@ MUTANTS = [
         ("transport.send(*request, Deadline{SteadyClock::now() + deadline});",
          "transport.send(*request, Deadline{SteadyClock::now() + kTokenFetchDeadline});")]),
     ("29-fetch-passes-a-fixed-deadline", "outbound_token.cpp", [
-        ("token_endpoint_tls(snapshot.spec), *opened, cfg_.fetch_deadline);",
-         "token_endpoint_tls(snapshot.spec), *opened, kTokenFetchDeadline);")]),
+        ("token_endpoint_tls(snapshot.spec), *opened, cfg_.fetch_deadline,\n                            *identity);",
+         "token_endpoint_tls(snapshot.spec), *opened, kTokenFetchDeadline,\n                            *identity);")]),
     ("30-429-read-as-refused", "outbound_token.cpp", [
         ("if (status == 408 || status == 425 || status == 429 || (status >= 500 && status <= 599)) {",
          "if (status == 408 || status == 425 || (status >= 500 && status <= 599)) {")]),
@@ -171,6 +171,48 @@ MUTANTS = [
     ("42-fingerprint-ignores-settings-added", "outbound_connection.cpp", [
         ('    append_field(out, spec.tls ? "1" : "0");\n    if (spec.tls) {',
          '    if (spec.tls) {')]),
+    # -- our client certificate on a token call. Each comment names the test case that kills it
+    # (test_outbound_token.cpp, "T-TOK client key: ..."; test_outbound_sender_token.cpp, "sender
+    # token client key: ...").
+    # "the identity is read for a call to the connection's own endpoint and for no other"
+    ("43-token-identity-read-for-the-connections-own-settings", "outbound_token.cpp", [
+        ("    return load_client_identity(source, token_endpoint_tls(spec));",
+         "    return load_client_identity(source, spec.tls);")]),
+    # same case, rows "another host" and "the same host and another port": the settings of another
+    # endpoint keep the client certificate
+    # "a connection that names no client certificate never reads a key"
+    ("44-token-key-read-for-settings-with-no-certificate", "outbound_token.cpp", [
+        ("    if (!tls || !tls->has_client_certificate())\n        return ClientIdentityPtr{};",
+         "    if (!tls)\n        return ClientIdentityPtr{};")]),
+    # "a fault reading the key ends the fetch with no call, no note and no wait, and the next
+    # caller reads the key again"
+    ("45-token-key-fault-is-remembered", "outbound_token.cpp", [
+        ("    return kind == TokenFaultKind::Credential || kind == TokenFaultKind::ClientKeyUnavailable ||\n"
+         "           kind == TokenFaultKind::ClientCertificateExpired;",
+         "    return kind == TokenFaultKind::Credential;")]),
+    # same case, row "certificate expired"
+    ("46-token-expired-certificate-read-as-key-unavailable", "outbound_token.cpp", [
+        ("        out.kind = identity.error() == ClientIdentityFault::CertificateExpired\n"
+         "                       ? TokenFaultKind::ClientCertificateExpired\n"
+         "                       : TokenFaultKind::ClientKeyUnavailable;",
+         "        out.kind = TokenFaultKind::ClientKeyUnavailable;")]),
+    # "with no source a call that names a certificate is never made"
+    ("47-token-no-source-sends-without-the-certificate", "outbound_token.cpp", [
+        ("    if (source == nullptr)\n        return std::unexpected(ClientIdentityFault::KeyUnavailable);\n",
+         "    if (source == nullptr)\n        return ClientIdentityPtr{};\n")]),
+    # "a direct call puts the identity it is given on its one request"
+    ("48-token-identity-not-put-on-the-request", "outbound_token.cpp", [
+        ("    request->client_identity = identity;\n", "")]),
+    # The sender hands its token source no key source. Killed by "sender token client key: a token
+    # call to the connection's own host and port carries the identity, as does the resource call".
+    ("49-sender-gives-its-token-source-no-key-source", "outbound_sender.cpp", [
+        ("          .client_identities = deps_.client_identities}) {}", "          .client_identities = nullptr}) {}")]),
+    # An expired certificate in a token call is held as an unavailable key. Killed by "sender token
+    # client key: a fault reading the key for the token call holds the request with its own reason,
+    # no call, no fetch row and no pacer wait" (row "expired").
+    ("50-token-expired-certificate-held-as-an-unavailable-key", "outbound_sender.cpp", [
+        ("        case TokenFaultKind::ClientCertificateExpired:\n            r = SendRefusal::ClientCertificateExpired;",
+         "        case TokenFaultKind::ClientCertificateExpired:\n            r = SendRefusal::ClientKeyUnavailable;")]),
 ]
 
 

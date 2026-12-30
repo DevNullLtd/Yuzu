@@ -677,22 +677,42 @@ MUTANTS = [
     ("154-fingerprint-ignores-the-floor", "outbound_connection.cpp", [
         ("append_field(out, name(spec.tls->min_version));",
          "static_cast<void>(spec.tls->min_version);")]),
+    # same case, rows "the certificate" and "the certificate removed", and the byte moved between
+    # the certificate and the key name
+    ("195-fingerprint-ignores-the-client-certificate", "outbound_connection.cpp", [
+        ("        append_field(out, spec.tls->client_cert_pem);\n", "")]),
+    # same case, rows "the key name" and "the key name removed"
+    ("196-fingerprint-ignores-the-client-key-name", "outbound_connection.cpp", [
+        ("        append_field(out, spec.tls->client_key);\n", "")]),
+    # "connection: the token endpoint takes the connection's TLS settings only when it is the
+    # connection's own host and port", section "the client certificate goes to the connection's own
+    # host and port only"
+    ("197-token-endpoint-floor-keeps-the-client-certificate", "outbound_connection.cpp", [
+        ("    floor_only.min_version = spec.tls->min_version;\n    return floor_only;",
+         "    floor_only.min_version = spec.tls->min_version;\n"
+         "    floor_only.client_cert_pem = spec.tls->client_cert_pem;\n"
+         "    floor_only.client_key = spec.tls->client_key;\n    return floor_only;")]),
     # "the TLS settings table has its columns, its CHECKs and its cascade"
     ("155-tls-floor-check-removed", "outbound_connection_store.cpp", [
         ("\"  min_version   TEXT   NOT NULL CHECK (min_version IN ('1.2','1.3')),\"",
          "\"  min_version   TEXT   NOT NULL,\"")]),
+    # The check in force is the one migration 6 adds; migration 5's is dropped by migration 6.
     ("156-tls-defaults-check-removed", "outbound_connection_store.cpp", [
-        ("\"  CHECK (ca_pem <> '' OR spki_pins <> '' OR min_version <> '1.2')\"",
-         "\"  CHECK (true)\"")]),
+        ("\"    CHECK (ca_pem <> '' OR spki_pins <> '' OR min_version <> '1.2'\"\n"
+         "            \"           OR client_cert_pem <> '');\"}",
+         "\"    CHECK (true);\"}")]),
     ("157-tls-row-not-cascaded", "outbound_connection_store.cpp", [
         ("\"  connection_id BIGINT PRIMARY KEY REFERENCES connection(id) ON DELETE CASCADE,\"",
          "\"  connection_id BIGINT PRIMARY KEY REFERENCES connection(id),\"")]),
     # "a migrated database that lost a table or column leaves the store closed"
     ("158-tls-floor-column-not-probed", "outbound_connection_store.cpp", [
-        ('{"connection_tls", "connection_id, ca_pem, spki_pins, min_version"},',
-         '{"connection_tls", "connection_id, ca_pem, spki_pins"},')]),
+        ('{"connection_tls", "connection_id, ca_pem, spki_pins, min_version, client_cert_pem, "\n'
+         '                           "client_key"},',
+         '{"connection_tls", "connection_id, ca_pem, spki_pins, client_cert_pem, "\n'
+         '                           "client_key"},')]),
     ("159-tls-table-not-probed", "outbound_connection_store.cpp", [
-        ('{"connection_tls", "connection_id, ca_pem, spki_pins, min_version"},',
+        ('{"connection_tls", "connection_id, ca_pem, spki_pins, min_version, client_cert_pem, "\n'
+         '                           "client_key"},',
          '{"connection", "id"},')]),
     # "TLS settings round trip with each scheme" and the cases that write a replace
     ("160-tls-row-not-written-on-create", "outbound_connection_store.cpp", [
@@ -781,6 +801,58 @@ MUTANTS = [
         ("        if (keep) {\n            // The CA bundle and the pins decide",
          "        if (keep && moved) {\n            // The CA bundle and the pins decide")]),
     # "an update that waits for its row compares the trust settings of the row it finds"
+    # -- our client certificate and the name of its key file in the settings row. Each comment names
+    # the test case of test_outbound_connection_store.cpp that kills the mutant.
+    # "the TLS settings table has its columns, its CHECKs and its cascade": a client certificate and
+    # its key name come together or not at all
+    ("184-tls-client-pair-check-removed", "outbound_connection_store.cpp", [
+        ('"    CHECK ((client_cert_pem = \'\') = (client_key = \'\')),"',
+         '"    CHECK (true),"')]),
+    # same case ("The pair alone is settings, at the default floor") and "a database at migration 5
+    # keeps its rows and takes client certificates at migration 6"
+    ("185-tls-old-defaults-check-kept", "outbound_connection_store.cpp", [
+        ('"ALTER TABLE connection_tls"\n            "  DROP CONSTRAINT connection_tls_check,"\n',
+         '"ALTER TABLE connection_tls"\n')]),
+    # "a migrated database that lost a table or column leaves the store closed", section "a client
+    # column of the TLS settings table"
+    ("186-tls-client-key-column-not-probed", "outbound_connection_store.cpp", [
+        ('"connection_id, ca_pem, spki_pins, min_version, client_cert_pem, "\n'
+         '                           "client_key"},',
+         '"connection_id, ca_pem, spki_pins, min_version, client_cert_pem"},')]),
+    # "TLS settings round trip with each scheme, and a settings row goes with its connection", rows
+    # "a client certificate only" and "every member"
+    ("187-tls-client-columns-not-written", "outbound_connection_store.cpp", [
+        ("std::string{name(tls.min_version)}, tls.client_cert_pem,\n                                 tls.client_key});",
+         "std::string{name(tls.min_version)}, std::string{},\n                                 std::string{}});")]),
+    ("188-tls-client-certificate-not-read", "outbound_connection_store.cpp", [
+        ("    read.client_cert_pem = text_at(res, row, first + 4);\n", "")]),
+    # "a read returns the settings of every connection, however many definitions it allows" (the
+    # client certificate is on the first row of a connection only)
+    ("190-client-certificate-of-the-first-row-not-returned", "outbound_connection_store.cpp", [
+        ('d.definition_id COLLATE \\"C\\") = 1 THEN t.client_cert_pem END, "',
+         'd.definition_id COLLATE \\"C\\") = 2 THEN t.client_cert_pem END, "')]),
+    # "a change of the client certificate or the key keeps the credential and the staged one, and
+    # moves the revision"
+    ("192-client-certificate-change-needs-the-credential-again", "outbound_connection_store.cpp", [
+        ('"SELECT ca_pem, spki_pins FROM outbound_connection_store.connection_tls "',
+         '"SELECT ca_pem, spki_pins, client_cert_pem FROM outbound_connection_store.connection_tls "'),
+        ("moved = moved || stored_ca != new_ca || stored_pins != new_pins;",
+         "moved = moved || stored_ca != new_ca || stored_pins != new_pins ||\n"
+         "                    (had ? text_at(trust, 0, 2) : std::string_view{}) !=\n"
+         "                        (spec.tls ? std::string_view{spec.tls->client_cert_pem} : std::string_view{});")]),
+    ("193-client-key-name-change-needs-the-credential-again", "outbound_connection_store.cpp", [
+        ('"SELECT ca_pem, spki_pins FROM outbound_connection_store.connection_tls "',
+         '"SELECT ca_pem, spki_pins, client_key FROM outbound_connection_store.connection_tls "'),
+        ("moved = moved || stored_ca != new_ca || stored_pins != new_pins;",
+         "moved = moved || stored_ca != new_ca || stored_pins != new_pins ||\n"
+         "                    (had ? text_at(trust, 0, 2) : std::string_view{}) !=\n"
+         "                        (spec.tls ? std::string_view{spec.tls->client_key} : std::string_view{});")]),
+    # "a change of the client certificate or the key keeps the credential...": a client certificate
+    # alone is a trust narrowing and seals a digest
+    ("194-client-certificate-narrows-the-sealed-trust", "outbound_connection_store.cpp", [
+        ("    if (!spec.tls || !spec.tls->narrows_trust())\n        return std::string{};",
+         "    if (!spec.tls || (!spec.tls->narrows_trust() && !spec.tls->has_client_certificate()))\n"
+         "        return std::string{};")]),
     ("183-update-row-not-locked-before-the-trust-compare", "outbound_connection_store.cpp", [
         ('"FROM outbound_connection_store.connection WHERE id = $1::bigint FOR UPDATE",\n'
          "            std::vector<std::string>{std::to_string(id)});\n"

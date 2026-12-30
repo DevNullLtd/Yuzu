@@ -1303,6 +1303,17 @@ TEST_CASE("outbound_tls: our certificate must be allowed for client use and carr
     SECTION("the leaf is judged before the order of the rest") {
         const auto pki = oc::make_pki(oc::KeyKind::Rsa1024);
         CHECK(chain_fault_of(pki.chain()) == F::ClientCertificateUnusable);
+        // Weak, and the second certificate is out of order as well: the leaf is judged first.
+        CHECK(chain_fault_of(pki.leaf.pem + pki.root.pem) == F::ClientCertificateUnusable);
+        CHECK(chain_fault_of(pki.leaf.pem + pki.leaf.pem) == F::ClientCertificateUnusable);
+        // Not for client use, and out of order as well.
+        oc::CertSpec server_only;
+        server_only.ext_key_usage = "serverAuth";
+        const auto not_client = oc::make_pki(oc::KeyKind::Ec256, server_only);
+        CHECK(chain_fault_of(not_client.chain()) == F::ClientCertificateUnusable);
+        CHECK(chain_fault_of(not_client.leaf.pem + not_client.root.pem) ==
+              F::ClientCertificateUnusable);
+        CHECK(chain_fault_of(not_client.inter.pem + not_client.leaf.pem) != F::ClientCertificateUnusable);
     }
 }
 
