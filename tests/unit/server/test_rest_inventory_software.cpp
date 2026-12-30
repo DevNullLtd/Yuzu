@@ -405,13 +405,13 @@ TEST_CASE("REST hardware: the 200/202 bodies are typed in the OpenAPI spec and m
     };
 
     // List row.
-    const auto row = keys_of(hardware_row_json(InventoryDeviceRow{}));
+    const auto row = keys_of(hardware_row_json(InventoryDeviceRow{}, 0));
     REQUIRE(schemas.contains("HardwareListRow"));
     CHECK(keys_of(schemas["HardwareListRow"]["properties"]) == row);
     CHECK(required_of(schemas["HardwareListRow"]) == row);
 
     // List page: data keys, kpis keys, query keys.
-    const auto page_json = hardware_list_json(HardwareListPage{}, false, 0, false);
+    const auto page_json = hardware_list_json(HardwareListPage{}, false, 0, false, 0);
     const auto& page = schemas["HardwareListPage"]["properties"]["data"];
     CHECK(keys_of(page["properties"]) == keys_of(page_json));
     CHECK(required_of(page) == keys_of(page_json));
@@ -1888,15 +1888,22 @@ TEST_CASE("REST inventory/software: a failed last-poll read after a good page re
     SoftwareInventoryStore store{pool};
     REQUIRE(store.is_open());
     seed(store, "dev-a", {{"git", "2.1", "", ""}});
-    { // The page read joins installed_software and the facet state only; the per-page bulk
-      // last-poll read is the request's first statement over inventory_state, so dropping that
-      // table degrades exactly the facts read, after the page read succeeded.
+    { // The page read's freshness probe and the per-page bulk last-poll read both use
+      // inventory_state, so the fault is keyed to the last-poll statement: a view in the
+      // table's place divides by zero for that query text only, after the page read succeeded.
         auto lease = pool.try_acquire_for(std::chrono::seconds{5});
         REQUIRE(lease);
-        yuzu::server::pg::PgResult r = yuzu::server::pg::exec_params(
-            lease.get(), "DROP TABLE software_inventory_store.inventory_state",
-            std::vector<std::string>{});
-        REQUIRE(r.status() == PGRES_COMMAND_OK);
+        for (const char* sql :
+             {"ALTER TABLE software_inventory_store.inventory_state RENAME TO inventory_state_real",
+              "CREATE VIEW software_inventory_store.inventory_state AS SELECT agent_id, source, "
+              "content_hash, first_seen, CASE WHEN current_query() LIKE "
+              "'SELECT agent_id, last_seen%' THEN last_seen / (last_seen - last_seen) "
+              "ELSE last_seen END AS last_seen "
+              "FROM software_inventory_store.inventory_state_real"}) {
+            yuzu::server::pg::PgResult r =
+                yuzu::server::pg::exec_params(lease.get(), sql, std::vector<std::string>{});
+            REQUIRE(r.status() == PGRES_COMMAND_OK);
+        }
     }
     InvHarness h{&store};
     h.hostnames = {{"dev-a", "host-a"}};
