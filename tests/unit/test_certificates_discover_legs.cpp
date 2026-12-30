@@ -2581,3 +2581,22 @@ TEST_CASE("discover p11-kit root: a directory of other names is listed and only 
     CHECK(crowded.total_reads() == 1);
     CHECK(crowded.reads_of(dir + "/anchor.p11-kit") == 1);
 }
+
+TEST_CASE("discover file leg: a directory of key files is listed once for their key presence however many it holds",
+          "[certificates_discover_legs]") {
+    yuzu::test::certcount::CountingFs tree;
+    const std::string one = pem("CERTIFICATE", raw_of(corpus::kEd25519Hex));
+    for (const char* dir : {"/keys/a", "/keys/b"})
+        for (int i = 0; i < 300; ++i)
+            tree.add(dir + std::string("/k") + std::to_string(1000 + i) + ".pub", one);
+    tree.add("/keys/a/k1000", "x"); // the named file of one public file of each directory
+    tree.add("/keys/b/k1299", "x");
+    cd::FileRoot root = yuzu::test::certcount::counting_root(
+        "/keys", [](const std::string& name) { return name.ends_with(".pub") ? cd::Admit::read : cd::Admit::skip; });
+    root.key_sibling = [](const std::string& name) { return name.substr(0, name.size() - 4); };
+    const auto walked = yuzu::test::certcount::walk_source(cd::file_reader(std::move(root), tree.leg()));
+    REQUIRE(walked.items.size() == 600);
+    CHECK(walked.reads > 2); // the listing is kept across the read calls of the reader, not only within one
+    CHECK(tree.lists_of("/keys/a") == 1);
+    CHECK(tree.lists_of("/keys/b") == 1);
+}
