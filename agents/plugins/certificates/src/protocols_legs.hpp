@@ -728,13 +728,23 @@ public:
             return std::nullopt;
         if (r.status != ReadStatus::ok) // absent: the directory is not there
             return std::nullopt;
+        return entries(r, {leaf}, want_dirs);
+    }
+
+    /// The names of `r` that match one of `leaves`, sorted by bytes, with the coverage reasons of a cut listing and
+    /// of a matching entry the leg does not enter.
+    [[nodiscard]] std::vector<std::string> entries(const ListResult& r, std::initializer_list<std::string_view> leaves,
+                                                   bool want_dirs) {
         if (r.truncated)
             end_.partial(reason::include_entries);
         // macOS and Windows volumes are case-insensitive by default, so a pattern and an entry name are compared
         // with ASCII case folded there (the same predicate names_secret uses); the names returned keep their case.
         const bool fold = macos_ || windows_;
-        const std::string pattern = fold ? lower_ascii(leaf) : std::string(leaf);
-        const auto matches = [&](const std::string& name) { return glob_match(pattern, fold ? lower_ascii(name) : name); };
+        const auto matches = [&](const std::string& name) {
+            return std::ranges::any_of(leaves, [&](std::string_view leaf) {
+                return glob_match(fold ? lower_ascii(leaf) : std::string(leaf), fold ? lower_ascii(name) : name);
+            });
+        };
         for (const auto& k : r.skipped) // a matching entry that is not entered is a coverage reason, never silence
             if (matches(k.name))
                 end_.partial(k.why);
@@ -744,6 +754,20 @@ public:
                 names.push_back(n);
         std::sort(names.begin(), names.end());
         return names;
+    }
+
+    /// The `*.cnf` and `*.conf` files of `dir` when it lists as a directory, as OpenSSL reads an include of one
+    /// (config(5); sub-directories are not entered); nullopt for anything else, which is then read as a file. A
+    /// refused path, a dead source and a listing that did not answer are left to that read.
+    [[nodiscard]] std::optional<std::vector<std::string>> directory_files(const std::string& dir) {
+        if (files_dead_ || !alive() || path_refused(dir, macos_, windows_))
+            return std::nullopt;
+        const auto r = b_.list_dir(macos_ ? macos_private_alias(dir) : dir, kMaxListEntries);
+        if (r.status == ReadStatus::unanswered)
+            (void)note_unread(r.status, r.answer);
+        if (r.status != ReadStatus::ok)
+            return std::nullopt;
+        return entries(r, {"*.cnf", "*.conf"}, false);
     }
 
     /// A path with `*` in any component (`/usr/lib/jvm/*/conf/x`, `...\Interfaces\*\*.xml`) -> the
@@ -783,8 +807,10 @@ public:
     /// The include seam a parser is handed: resolves the pattern against `ctx`, lists a glob leaf,
     /// reads each match in byte order of its name and calls the parser on it while its buffer is held.
     /// With `absent_ok` a target the config names that is not there is not a gap; it still spends the file bound.
-    [[nodiscard]] IncludeFn include_fn(yuzu::shared::sshd_lex::IncludeContext ctx, bool absent_ok = false) {
-        return [this, ctx = std::move(ctx), absent_ok](std::string_view pattern, const IncludeParse& one) -> bool {
+    /// With `directories` a target that is a directory is read as its configuration files (directory_files).
+    [[nodiscard]] IncludeFn include_fn(yuzu::shared::sshd_lex::IncludeContext ctx, bool absent_ok = false,
+                                       bool directories = false) {
+        return [this, ctx = std::move(ctx), absent_ok, directories](std::string_view pattern, const IncludeParse& one) -> bool {
             if (depth_ >= kMaxIncludeDepth) {
                 end_.partial(reason::include_depth);
                 return true;
@@ -796,19 +822,29 @@ public:
                 return true;
             }
             std::vector<std::string> paths;
-            if (spec.kind == K::single) {
+            std::string dir = spec.dir;
+            std::optional<std::vector<std::string>> names;
+            bool listing = spec.kind != K::single;
+            if (!listing && directories) {
+                names = directory_files(spec.path);
+                listing = names.has_value();
+                dir = spec.path;
+            }
+            if (!listing) {
                 paths.push_back(spec.path);
             } else {
-                // A glob spends one unit of the file bound for its listing, whether or not the directory is
-                // there: a config of many includes of absent directories ends at the bound, not at the clock.
+                // A listing spends one unit of the file bound, whether or not the directory is there: a config of
+                // many includes of absent directories ends at the bound, not at the clock.
                 if (files_read_ >= kMaxSourceFiles) {
                     end_.partial(reason::include_files);
                     return true;
                 }
                 ++files_read_;
-                if (const auto names = list(spec.dir, spec.leaf))
+                if (spec.kind != K::single)
+                    names = list(spec.dir, spec.leaf);
+                if (names)
                     for (const auto& n : *names)
-                        paths.push_back(spec.dir + (spec.dir.ends_with('/') ? "" : "/") + n);
+                        paths.push_back(dir + (dir.ends_with('/') ? "" : "/") + n);
             }
             for (auto& p : paths) {
                 ++depth_;
@@ -939,7 +975,7 @@ inline FileParse openssl_parse(std::string include_base) {
     return [include_base](Src& s, const std::string& path, std::string_view text) {
         const auto f = s.ctx(path);
         OpensslState st;
-        const auto inc = s.include_fn({include_base, false});
+        const auto inc = s.include_fn({include_base, false}, false, true);
         return parse_openssl_cnf(text, f, st, s.out(), inc) && finish_openssl_cnf(f, st, s.out());
     };
 }

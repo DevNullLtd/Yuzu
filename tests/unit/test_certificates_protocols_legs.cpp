@@ -2827,3 +2827,42 @@ TEST_CASE("protocols legs: an absent IncludeOptional target is not a gap, an abs
     const auto required = run_one("Include");
     CHECK(required.end.reason() == reason::named_file_absent);
 }
+
+TEST_CASE("protocols legs: an OpenSSL include of a directory reads its configuration files in name order", "[protocols][legs]") {
+    const auto make = [](const std::vector<std::string>& names) {
+        Fake f;
+        f.files["/etc/ssl/openssl.cnf"] = ".include /etc/ssl/conf.d\n";
+        f.dirs["/etc/ssl/conf.d"] = names;
+        f.subdirs["/etc/ssl/conf.d"] = {"sub.cnf"};
+        for (const auto& n : names)
+            f.files["/etc/ssl/conf.d/" + n] = "# nothing\n";
+        return f;
+    };
+    const auto reads = [](const Fake& f) {
+        std::vector<std::string> out;
+        for (const auto& c : f.calls)
+            if (c.starts_with("read /etc/ssl/conf.d"))
+                out.push_back(c);
+        return out;
+    };
+    Fake two = make({"b.conf", "a.cnf", "notes.txt"});
+    CHECK(collect(find(plan_linux(), "linux.openssl"), two).end.state() == CoverageState::complete);
+    CHECK(reads(two) == std::vector<std::string>{"read /etc/ssl/conf.d/a.cnf", "read /etc/ssl/conf.d/b.conf"});
+
+    // the root file and the listing spend two units of the file bound, and the second plan candidate is refused at a
+    // spent bound: kMaxSourceFiles - 3 files fit, one more does not
+    std::vector<std::string> many;
+    for (std::size_t i = 0; i < kMaxSourceFiles - 3; ++i)
+        many.push_back("f" + std::to_string(100 + i) + ".cnf");
+    Fake at = make(many);
+    CHECK(collect(find(plan_linux(), "linux.openssl"), at).end.state() == CoverageState::complete);
+    many.push_back("g.cnf");
+    Fake past = make(many);
+    CHECK(collect(find(plan_linux(), "linux.openssl"), past).end.reason() == reason::include_files);
+
+    // a directory that includes itself stops at the include depth
+    Fake deep = make({"a.cnf"});
+    deep.files["/etc/ssl/conf.d/a.cnf"] = ".include /etc/ssl/conf.d\n";
+    CHECK(collect(find(plan_linux(), "linux.openssl"), deep).end.reason() == reason::include_depth);
+    CHECK(reads(deep).size() == kMaxIncludeDepth);
+}
