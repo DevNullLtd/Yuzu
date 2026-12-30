@@ -13,19 +13,24 @@ from the shell. This repeats the 100-agent and 300-agent cells of its failover t
 
 ## Setting, and how it differs from the 13.0 runs
 
-- **The build is newer, so this is not a clock-only comparison.** The 13.0 images (`416cf12d2`) no longer exist on
-  the host. These runs use `s6-57f31114f8`, as the later follow-up records do. A difference from a 13.0 figure
-  cannot be put down to the clock.
+- **The build differs, so this is not a clock-only comparison.** The 13.0 images (`416cf12d2`) no longer exist on
+  the host. These runs use the images tagged `s6-57f31114f8`, as the later follow-up records do. Only the gateway
+  image was built from that commit; the server and agent images are the earlier `s4-9214` build under a second tag, as
+  [ws5649-converge-100-agents.md](ws5649-converge-100-agents.md) records. Local image IDs: server `49ad7bbfa437`,
+  gateway `8840801c0165`, agent `fbf211cb5408`. A difference from a 13.0 figure cannot be put down to the clock.
 - One host, one server replica, three clustered gateways, HAProxy, CoreDNS (shuffled zone), 2026-12-30. Harness
-  `scripts/ha/ha-gateway-failover-spike.sh` at `origin/dev` `75108ae18f`.
+  `scripts/ha/ha-gateway-failover-spike.sh` at `origin/dev` `75108ae18f` (blob `e9249998b721`, the `script_sha` in every run).
 - **The probes are not comparable with 13.0.** The harness now probes a seeded sample of the agents that were on the
   victim at fault time, at +10 s and +120 s, whatever their state. In the probe tables "on the victim" means on the
-  victim at fault time; by +120 s these probes can reach re-attached agents. It also records the response status
+  victim at fault time; by +120 s these probes can reach re-attached agents. "+10 s" and "+120 s" name the start of a
+  batch: probes go one after another about 6 s apart, so the first batch runs to about +30 s. It also records the response status
   (column F).
 - **Some runs were on a busy host.** Three 100-agent DNS runs (`run-F1-dns-133103`, `run-F1g-dns-134534`,
   `run-F2p-dns-140112`) started at a 1-minute load of 34 to 41: the settle step waited its full 300 s for the load to
   fall and went on anyway. They include the only graceful-stop and the only DNS full-partition run. The other fault
   runs started between 1.8 and 11.2. What loaded the host was not established.
+- **Victim.** The three single-node runs forced `gateway-1` (`--victim gateway-1`); every other fault run killed or cut
+  the node holding the most agents. Under the forced choice the victim held 86 to 124 of 300 agents (107-108 in 13.0).
 - **Settle step.** The 100-agent runs used the harness's own settle. It restarts agents one at a time, about 25
   minutes at 300, so the 300-agent runs restarted them in parallel from an outer script (run `restore`, parallel
   `docker restart`, wait for 300 routable, 20 s, wait for load at or below 12) and passed `--no-settle`; their
@@ -42,19 +47,29 @@ placement: 6 "management holder changed" (in five, the node killed or cut was th
 management connection, so it moved; in `run-F1-dns-163824` it was not, and the end reading named two nodes, `gw1` and
 `gw3`, which was not investigated) and 4 "management holder unreadable" (three single-node runs, where the server dials
 `gateway-1` directly and HAProxy has no session to read, and the first run after a server recreate). The marker is
-about which node held the connection, not about timing. The exporter leaves marked runs out of its tables, so
-both are given below. One earlier no-fault run moved no agent and delivered all four probes; it is marked
-"unreadable" for the same first-run reason and is in neither table set.
+about which node held the connection. It does not mean a run's timings were measured wrongly, but placement does matter
+for probes. The exporter leaves marked runs out of its tables, so
+both are given below. One earlier no-fault run moved no agent and delivered all four probes; the harness reported it failed for the same
+first-run "unreadable" reason, which stopped the outer script until it was restarted past that step. It is in neither
+table set.
 
 ## Result
 
-No cell's median re-registration time moved by more than about 2 s from the 13.0 table, in either direction. The
+**No figure here is an SLO, a recovery-time commitment or a capacity limit, and none should set an alert threshold.**
+"Peak regs/s" is what this fleet size produced, not what the gateways or server can take. Cells have 1 to 3 runs.
+
+No cell's median re-registration time moved by more than about 2 s from the 13.0 table, in either direction. With a
+different build, different host loads and few runs, this neither confirms the 13.0 figures nor bounds the clock error,
+which was at most about 1 s. The
 worst-case values stayed within about 2 s except one: a 100-agent redispatch kill (`run-F1-vip-151207`, 1-minute
 load 2.88) reached 22.3 s, against 15.7-16.3 s in 13.0; the other two runs of that cell reached 15.8 and 16.5 s.
-The cause was not investigated. With the management address on `gateway-1` and that node killed, 0 of 30 probes
+The cause was not investigated. It is the slowest of 34 agents, is kept in the tables, and means 16 s is not an upper
+bound for that cell. With the management address on `gateway-1` and that node killed, 0 of 30 probes
 were delivered (25 "gateway unavailable", 5 accepted with no result), as 13.0 found (H7). All three of those runs carry
 the placement marker. With management behind the VIP, every +120 s probe was delivered; the undelivered ones were all
-at +10 s (13 in the kill runs returned a failure status, 21 in the full-partition runs were accepted with no result). These are a handful of runs per cell, not an SLO.
+at +10 s (13 in the kill runs returned a failure status, 21 in the full-partition runs were accepted with no result). This rerun does not test or retire finding 10 (commands accepted and never
+delivered): the only run that started with management on the node losing its agent path was `run-F2p-vip-150234`, and
+the connection moved during it.
 
 ## Tables: all 24 runs, including the placement-marked ones
 
@@ -102,6 +117,10 @@ Derived by exporting from a copy of the run directories with the `INVALID` files
 
 ## Tables: only the 14 unmarked runs
 
+"Unmarked" refers only to management placement. In all 14 unmarked runs the victim did not hold the management
+connection, so these probe results say nothing about that case. The graceful-stop and DNS full-partition rows are single
+runs started at a load of 34 to 41, and the DNS kill row in the all-runs table includes one such run.
+
 Four cells have only marked runs and are absent here: the single-node kills at 100 and at 300 agents, the DNS kill at
 300 and the default-VIP kill at 300.
 
@@ -131,5 +150,7 @@ Four cells have only marked runs and are absent here: the single-node kills at 1
 ## Data
 
 `ws13-0/rerun-2026-12-30/results.csv` and `probes.csv` hold every run, the no-fault run included, with the
-`invalid` column as recorded. The `table-*.md` files beside them are the exporter's unmarked-run tables. Raw run directories and the two outer scripts are on the measuring host only, under
-`~/.local/share/yuzu/ws13-spike/585146-1033/`; there is no off-host copy.
+`invalid` column as recorded. The `table-*.md` files beside them are the exporter's unmarked-run tables. Raw run directories, and the two outer scripts with their logs (`rerun-driver/rerun-7051.sh`,
+`rerun-7051-300.sh`), are on the measuring host only, under `~/.local/share/yuzu/ws13-spike/585146-1033/`. There is no
+off-host copy and no retention period is set; if that copy is lost, the figures cannot be re-derived or audited from
+raw data.
