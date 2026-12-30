@@ -110,10 +110,11 @@ Per-OS build dirs prevent clobbering when one tree is built from multiple hosts 
 
 ## Test
 
-Every test target carries a `suite:` label (`agent`, `echo`, `server`, `proto`, `gateway`, `platform` for OS-contract tests that run on every CI leg, `docs` for OS-independent gates that run on the Linux leg only) so `--suite <name>` filters directly:
+Every test target carries a `suite:` label (`agent`, `echo`, `server`, `proto`, `gateway`, `platform` for OS-contract tests that run on every CI leg, `docs` for OS-independent gates that run on the Linux leg only, `server-live` for tests that start real servers and skip unless `YUZU_LIVE_TESTS=1`, `trial` for entries that CI runs without gating on them, `gateway dialyzer` and `gateway xref` among them) so `--suite <name>` filters directly:
 
 ```bash
 meson test -C build-linux --suite <server|agent|echo> --print-errorlogs   # omit --suite for everything
+python3 scripts/test/meson-failures.py build-linux                        # after a failure: only what failed
 ```
 
 ### The `/test` pre-push gate and its tooling

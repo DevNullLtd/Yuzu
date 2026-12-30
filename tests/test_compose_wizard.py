@@ -457,8 +457,10 @@ class ComposeWizardGrafanaPassword(unittest.TestCase):
                 self.assertIn(f"YUZU_GRAFANA_ADMIN_PASSWORD={value}\n", out["env"] + "\n")
 
     def test_accepted_values_round_trip_through_compose(self):
-        has_compose = shutil.which("docker") is not None and subprocess.run(
-            ["docker", "compose", "version"], capture_output=True, timeout=60).returncode == 0
+        # By name: under podman the same command runs podman-compose, which has a different
+        # .env parser and no `config --format json`.
+        has_compose = shutil.which("docker") is not None and "Docker Compose version" in subprocess.run(
+            ["docker", "compose", "version"], capture_output=True, text=True, timeout=60).stdout
         if not has_compose:
             if os.environ.get("YUZU_REQUIRE_DOCKER") == "1":
                 self.fail("YUZU_REQUIRE_DOCKER=1 but `docker compose` is not available")

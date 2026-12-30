@@ -747,10 +747,11 @@ TEST_CASE("echo_local_image_path: only local image paths are classified openable
 }
 
 #if defined(_WIN32)
-// HIDDEN ([.]) — a manual, live-box smoke for the impure version-capture path
+// HIDDEN ([.]) — a live-box smoke for the impure version-capture path
 // (OpenProcess → GetProcessTimes guard → QueryFullProcessImageNameW →
 // GetFileVersionInfo). It depends on the host's live process set and so is NOT
-// in the default suite; run explicitly with the [live] tag. Builds samples
+// in the default suite; Meson runs it as `echo process version live capture`. Without
+// elevation it may be able to open none of the first processes. Builds samples
 // straight off one snapshot (the rep is each process itself) to exercise
 // resolve_proc_versions without the two-snapshot CPU timing.
 TEST_CASE("procperf version: LIVE capture resolves real versions", "[.][procperf][live]") {

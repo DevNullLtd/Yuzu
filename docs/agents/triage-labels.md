@@ -72,6 +72,7 @@ carries it, which makes agent inflow countable without any extra machinery.
 | `triage-sweep` | tracker report (PR 4) | Marks the rolling tracking issue the weekly report posts to. |
 | `nightly-broken` | nightly.yml | Nightly failed; no merge to `main` while open. |
 | `release-legs-broken` | release-legs-alert.yml / release-legs-daily.yml (Tier 2b daily dispatch) | The daily release/LTO legs on `dev` failed, or the daily workflow's reconcile or dispatch job did; closed by the next green dispatch. No merge discipline, but the release skill checks it before tagging. |
+| `ci-missing-tests` | ci-missing-tests.yml | Tests that ran in CI before have stopped running, or a runner no longer records. Assigned to the people who maintain CI (Tr3kkR, FortitudeEtc, fjarvis), one of whom acts within two working days (`docs/ci-architecture.md`, "Case history"). A changed report is a new comment. Closed by a person. |
 | `runner-inventory-drift` | runner-inventory-sentinel.yml | Self-hosted runner drift detected. |
 | `vcpkg-baseline-broken` | vcpkg-baseline-update.yml | The monthly vcpkg baseline bump failed; opened by its `alert` job. No merge discipline; closed by the next green run of `main`'s copy that pushes the bump PR. |
 

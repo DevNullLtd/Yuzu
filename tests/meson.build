@@ -51,6 +51,12 @@ else
   catch2_nomain_dep = dependency('Catch2', modules: ['Catch2::Catch2'], method: 'cmake', required: true, include_type: 'system')
 endif
 
+# Every Catch2 binary carries the case-result listener (off unless YUZU_TEST_CASE_LOG_DIR is
+# set), so the CI history can follow a case across shards. See the file's header.
+_case_log_listener = files('unit/test_case_log_listener.cpp')
+catch2_dep = declare_dependency(dependencies: catch2_dep, sources: _case_log_listener)
+catch2_nomain_dep = declare_dependency(dependencies: catch2_nomain_dep, sources: _case_log_listener)
+
 # ── Test fixture: plugin with a reserved name (#453) ─────────────────────────
 # Built only when tests are enabled; test_plugin_loader.cpp scans against this
 # shared library to verify the reserved-name rejection path.
@@ -3211,17 +3217,19 @@ if build_server
   #     selected structurally via `--suite server-pg` — adding/splitting/
   #     rebalancing a shard needs only the right suite: kwarg here, ci.yml
   #     is untouched, and the partition invariant below proves the property.
-  #     ci.yml DOES still hardcode BY NAME: the 3 non-pg server test names
-  #     (A/B/C), 'mcp bridge teardown allocation budget', 'guardian cache
+  #     ci.yml DOES still hardcode BY NAME: the 4 non-pg server shards
+  #     (A-D), 'mcp bridge teardown allocation budget', 'guardian cache
   #     allocation-failure sweep', 'outbound credential injection freed blocks',
-  #     'server pg shard
-  #     partition invariant', and (Phase 2) 'server pg smoke' — renaming any
-  #     of those, or adding a new top-level `suite:`
+  #     'server pg shard partition invariant', 'dex link no presentation
+  #     symbols', 'reregistration audit budget allocation failure', and (Phase
+  #     2) 'server pg smoke' — renaming any of those, adding a server entry
+  #     outside the suites it selects, or adding a new top-level `suite:`
   #     anywhere in the build (tests/meson.build or the root meson.build —
   #     see the 'gateway' suite, registered there, not here), still needs a
-  #     matching ci.yml update, and by-name selection fails LOUD on a
-  #     mismatch (meson errors on an unmatched positional test name) rather
-  #     than silently dropping coverage — verify with meson test --list
+  #     matching ci.yml update in two places: the test step and the selection
+  #     check before it. A renamed entry fails LOUD (meson errors on an
+  #     unmatched positional test name), and the check fails on a new entry
+  #     that nothing selects — verify with meson test --list
   #     against each ci.yml invocation before trusting a change to either side.
   # If a quiet leg pushes a shard past the #2093 80%-of-budget warning, the first
   # move is the concurrency gate / per-op cost (Defender TEMP exclusion, RAM disk),
@@ -3530,8 +3538,9 @@ if build_server
   # F 234s, G 200s, D 194s, O 194s, L 170s, N 168s, H 165s, M 148s, I 136s,
   # J 133s, K 115s, B 113s; P 100s in the final run). Merged priorities
   # (all distinct): A 260, F 250, I 245, E 240, D 230, G 220, O 210, H 200,
-  # L 190, B 186, M 185, N 180, C 170, K 160; the old values 150 (J), 140 (I),
-  # 130 (P) and 110 (M) are gone (B moved from 120 to 186 on 2026-10-22, see below). Sparse scale, above the non-pg shards'
+  # L 190, B 186, M 185, N 180, C 170, K 215 (160 until the 2026-12-25 move
+  # from F); the old values 150 (J), 140 (I), 130 (P) and 110 (M) are gone (B moved
+  # from 120 to 186 on 2026-10-22, see below). Sparse scale, above the non-pg shards'
   # 20-50. Re-rank from fresh measurements of the merged layout when a shard
   # is rebalanced; priority only orders starts, it moves no case.
   test('server pg unit tests shard A', server_test_exe,
@@ -3844,8 +3853,12 @@ if build_server
   # so F is now [mcp]~[dex] and no longer admits every [dex] case; the
   # "(dex+mcp)" and "every [dex]/[mcp] case" wording above is the 2026-09-28
   # state, kept as history.
+  # 2026-12-25: F took 606 s alone and passed 700 s with four shards running
+  # (Rocky 9, 16 threads), so its [integration] cases moved to shard K (103 s,
+  # the lightest). Both clauses are F's old clause with that one tag required or
+  # excluded, so no other shard changes and the count stays at 14.
   test('server pg unit tests shard F', server_test_exe,
-       args: ['[pg][mcp]~[dex]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[golden]~[catalogue]',
+       args: ['[pg][mcp]~[dex]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[golden]~[catalogue]~[integration]',
               '--allow-running-no-tests', '--durations=yes'],
        suite: ['server', 'server-pg'], timeout: 700, priority: 250)
   # server pg unit tests shard K — carved from shard C 2026-08-28 (Windows CI
@@ -3861,8 +3874,8 @@ if build_server
   # re-verified against what actually shipped; the real binary has always
   # partitioned 640 = 320 + 320 for the filters below.)
   test('server pg unit tests shard K', server_test_exe,
-       args: ['[pg][policy_store]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo],[pg][instruction_store]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo],[pg][ca_store]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo],[pg][device_token]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo],[pg][tag_store]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo],[pg][bundle]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo],[pg][pki]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo],[pg][offload_store]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo],[pg][webhook_store]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo],[pg][baseline_store]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo]', '--durations=yes'],
-       suite: ['server', 'server-pg'], timeout: 700, priority: 160)
+       args: ['[pg][mcp][integration]~[dex]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[golden]~[catalogue],[pg][policy_store]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo],[pg][instruction_store]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo],[pg][ca_store]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo],[pg][device_token]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo],[pg][tag_store]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo],[pg][bundle]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo],[pg][pki]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo],[pg][offload_store]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo],[pg][webhook_store]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo],[pg][baseline_store]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo]', '--durations=yes'],
+       suite: ['server', 'server-pg'], timeout: 700, priority: 215)
   # server pg unit tests shard L — carved from shard C 2026-08-30 (ADR-0065
   # instruction-cluster migration, PR 5): seven tags newly heavy after
   # ExecutionTracker/ApprovalManager/ScheduleEngine moved to Postgres and
@@ -6856,7 +6869,7 @@ test('access reviews production wiring lexical gate',
   _python3_test,
   args: [files('test_access_reviews_wiring_lexical.py')],
   suite: 'docs',
-  timeout: 30,
+  timeout: 120, # 29 s alone on a 16-thread Rocky 9 host (2026-12-25)
 )
 
 # #5678: static lexical gate pinning that BOTH disconnect paths (direct Subscribe in
@@ -8028,4 +8041,157 @@ if get_option('build_contract_tests')
       args: [_contract_adapter, 'case', '--id', 'pg.retention.cutoff-boundary', '--binary', server_test_exe],
       depends: [server_test_exe], suite: 'contracts', timeout: 120)
   endif
+endif
+
+# ── Script tests that only a workflow step, or nothing, used to run ───────────
+test('gateway test artifacts', _python3_test,
+  args: [files('test_gateway_test_artifacts.py')], suite: 'docs', timeout: 30)
+# Known results for the case-result listener; some fail on purpose, so it is not an entry itself.
+# Suite platform: how the listener opens its file differs per OS.
+_case_log_fixture = executable('yuzu_case_log_fixture', 'unit/case_log_fixture.cpp',
+  dependencies: catch2_dep, install: false)
+test('ci case history', _python3_test,
+  args: [files('test_ci_case_history.py')], suite: 'platform', timeout: 60, depends: _case_log_fixture,
+  env: {'MESON_BUILD_ROOT': meson.project_build_root(),
+        'YUZU_CASE_LOG_FIXTURE': _case_log_fixture.full_path()})
+test('trial tests', _python3_test,
+  args: [files('test_trial_tests.py')], suite: 'docs', timeout: 60,
+  env: {'MESON_BUILD_ROOT': meson.project_build_root()})
+test('run live', _python3_test,
+  args: [files('test_run_live.py')], suite: 'docs', timeout: 60)
+test('run hidden catch2', _python3_test,
+  args: [files('test_run_hidden_catch2.py')], suite: 'docs', timeout: 30)
+_script_tests = {
+  'api token count': files('test_api_token_count.py'),
+  'ha two replica probe contract': files('test_ha_two_replica_probe_contract.py'),
+  'runner health check': files('../scripts/ci/test_runner_health_check.py'),
+}
+if host_machine.system() != 'windows'
+  # They check the server's objects and sources, and compare paths with forward slashes.
+  _script_tests += {
+    'core presentation link selftest': files('test_core_presentation_link_selftest.py'),
+    'seam closure selftest': files('test_seam_closure_selftest.py'),
+  }
+endif
+if host_machine.system() == 'linux'
+  # Its fixture is a file name that is not UTF-8, which APFS refuses.
+  _script_tests += {'governance ledger check selftest': files('test_governance_ledger_check_selftest.py')}
+endif
+foreach _name, _file : _script_tests
+  test(_name, _python3_test, args: [_file], suite: 'docs', timeout: 120)
+endforeach
+if _bash_test.found() and host_machine.system() != 'windows'
+  _shell_tests = ['check_compose_versions', 'cla_environment', 'detect_code_change',
+                  'fork_dynamic_review_validate', 'ghcr_auth', 'release_guard',
+                  'review_driver_substitution', 'trusted_fork_purge',
+                  'trusted_fork_validate_approval', 'trusted_inputs_validate']
+  if host_machine.system() == 'linux'
+    # GNU timeout, bash 4 on the system PATH, date %N, or ELF binutils.
+    _shell_tests += ['check_elf_floor', 'codegate_push', 'linux_concurrent_step',
+                     'release_legs_issue', 'release_tag_sha', 'vcpkg_baseline_bump']
+  endif
+  foreach _name : _shell_tests
+    test('shell ' + _name.replace('_', ' '), _bash_test,
+      args: [files('shell/test_' + _name + '.sh')], suite: 'docs', timeout: 240)
+  endforeach
+endif
+
+# ── Live entries: opt in with YUZU_LIVE_TESTS=1 ───────────────────────────────
+# Suite `server-live` starts real servers, creates and drops databases, and can use a
+# passwordless sudo to add a system account or files below /opt and /srv. A test DSN alone must
+# not start that (nightly, coverage and fork-review jobs export one and run every suite but `trial`), so
+# tests/run_live.py skips (77) unless YUZU_LIVE_TESTS is set. Only ci.yml's trial steps set it; ci.yml
+# also runs scripts/integration-test.sh and all but the first of these scripts directly, as gates.
+_run_live = files('run_live.py')
+_live_db_needs = ['--need-env', 'YUZU_TEST_POSTGRES_DSN', '--need-tool', 'psql',
+                  '--need-tool', 'python3', '--need-tool', 'openssl', '--need-tool', 'curl']
+if _bash_test.found() and meson.can_run_host_binaries() and build_server
+  foreach _name : ['enrollment_import_relative_config', 'first_admin_bootstrap_refusal',
+                   'gateway_peer_boot_refusal', 'generate_tokens', 'metrics_preauth_live',
+                   'mfa_reset']
+    test('live ' + _name.replace('_', ' '), _python3_test,
+      args: [_run_live, _live_db_needs, '--deadline', '500', '--', _bash_test, files('shell/test_' + _name + '.sh')],
+      env: ['YUZU_SERVER_BIN=' + yuzu_server_exe.full_path()],
+      depends: [yuzu_server_exe], suite: 'server-live', timeout: 600)  # above the deadline plus run_live.py's 90 s for clean-up
+  endforeach
+endif
+
+# ── Hidden Catch2 cases ───────────────────────────────────────────────────────
+# Hidden Catch2 cases that need no more than a real host. They are hidden for their time or because they
+# start a real tool, so no shard selects them and each family is its own entry. Still not entries: the
+# `*-child` and `*_helper` cases, which their parent case starts by name.
+# Suite `trial` holds entries that CI has not gated on before. CI runs it in a step that cannot fail the job
+# (scripts/ci/trial-tests.py) and every other step leaves it out. To make an entry gate, give it its real
+# suite: a failure then blocks a pull request, without a retry where its command is not a Catch2 binary. Not
+# `live tools` or suite `server-live`: they would skip there, see docs/ci-architecture.md, "Tests on trial".
+_hidden_agent_tests = {
+  'outbox drain stress': ['[drain][.stress]', 180],
+  'outbox drain chaos': ['[drain][.chaos]', 120],
+  'fs walk big directory': ['[.fs_walk_bigdir]', 180],
+}
+if host_machine.system() == 'windows'
+  test('echo process version live capture', echo_test_exe,
+    args: ['[procperf][live]', '--durations=yes'], suite: 'trial', timeout: 60) # then 'echo'
+endif
+foreach _name, _spec : _hidden_agent_tests
+  test('agent ' + _name, _python3_test,
+    args: [files('run_hidden_catch2.py'), '-', agent_test_exe, _spec[0], '--durations=yes'],
+    suite: 'trial', timeout: _spec[1], depends: agent_shard_deps,
+    env: {'MESON_BUILD_ROOT': meson.project_build_root()})
+endforeach
+
+# Hidden cases that run only when the named variable is set: they need a file or volume of the host, are
+# quarantined, or (firewall) change the machine's own firewall. Unset is a skip (77), never a pass.
+# The firewall entry has a variable of its own on top of the one its cases check: a shell where
+# YUZU_FIREWALL_QUARANTINE_LIVE is still exported must not turn a plain `meson test` into a firewall change.
+_optin_agent_tests = {
+  'firewall quarantine live': ['YUZU_MESON_FIREWALL_LIVE', '[firewall_quarantine_live]', 1800],
+}
+if host_machine.system() != 'windows'
+  # #10244 hid these from CI on purpose: they run the host's real tools.
+  _optin_agent_tests += {'live tools': ['YUZU_LIVE_TESTS', '[.live_tools]', 180]}
+endif
+if host_machine.system() == 'darwin'
+  _optin_agent_tests += {'keychain probe': ['YUZU_KEYCHAIN_PROBE_PATH', '[keychain-probe]', 60]}
+elif host_machine.system() == 'windows'
+  _optin_agent_tests += {
+    'cloud placeholder read': ['YUZU_TEST_CLOUD_PLACEHOLDER', '[.fs_read_placeholder]', 60],
+    'file tag attribute volume': ['YUZU_TEST_FILE_EA_DIR', '[win_file_ea_volume]', 60],
+    'file guard rename quarantined (#4086)': ['YUZU_RUN_FLAKY_4086', '[flaky-4086]', 120],
+  }
+endif
+foreach _name, _spec : _optin_agent_tests
+  test('agent ' + _name, _python3_test,
+    args: [files('run_hidden_catch2.py'), _spec[0], agent_test_exe, _spec[1], '--durations=yes'],
+    suite: _name == 'live tools' ? 'trial' : 'agent', timeout: _spec[2], depends: agent_shard_deps,
+    is_parallel: _name != 'firewall quarantine live',
+    # Meson drains every running test before a serial one, even one that only skips: go last.
+    priority: _name == 'firewall quarantine live' ? -100 : 0,
+    env: {'MESON_BUILD_ROOT': meson.project_build_root()})
+endforeach
+
+# Measurements, not gates: their figures depend on the machine, so they run only under
+# `meson test --benchmark`.
+if host_machine.system() == 'windows'
+  benchmark('file tag attribute rate', agent_test_exe, args: ['[win_file_ea_measure]'],
+    suite: 'agent', timeout: 600)
+  benchmark('file hash rate', agent_test_exe, args: ['[win_file_hash_measure]'],
+    suite: 'agent', timeout: 3600)
+endif
+
+# Hidden server cases (see the agent ones above). The fault cases run once per row, the first pass their file
+# header asks for; raise YUZU_TEST_OUTBOUND_PARTB_N by hand for the full one. One malloc arena, because they
+# bound VmSize growth and a second glibc arena reserves 64 MiB whenever two threads contend.
+# The cases compile out under ThreadSanitizer and their memory bounds do not hold under any sanitizer.
+if build_server and get_option('b_sanitize') == 'none'
+  test('outbound transport faults', _python3_test,
+    args: [files('run_hidden_catch2.py'), 'YUZU_LIVE_TESTS', server_test_exe, '[outbound_transport_partb]',
+           '--durations=yes'],
+    suite: 'server-live', timeout: 180, depends: [server_test_exe],
+    env: {'YUZU_TEST_OUTBOUND_PARTB_N': '1', 'MALLOC_ARENA_MAX': '1'})
+endif
+if build_server
+  benchmark('mfa arm refusal timing', _python3_test,
+    args: [files('run_hidden_catch2.py'), 'YUZU_TEST_POSTGRES_DSN', server_test_exe, '[mfa-arm-timing-measure]'],
+    depends: [server_test_exe], suite: 'server', timeout: 120)
 endif

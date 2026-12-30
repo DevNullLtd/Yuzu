@@ -1199,6 +1199,7 @@ jobs:
         continue-on-error: true
         env:
           YUZU_TEST_DB: ${{ needs.preflight-gate.outputs.trusted_execution == 'true' && format('{0}/yuzu-trusted-fork-test-runs-{1}.db', runner.temp, github.run_id) || format('{0}/yuzu-test-runs/{1}/test-runs.db', runner.tool_cache, runner.name) }}
+          YUZU_CASE_HISTORY: ${{ vars.YUZU_CASE_HISTORY }}  # "off" stops the per-case recording
         run: >-
           python3 scripts/ci/ci-telemetry.py start
           --job-name "Linux ${{ matrix.compiler }} ${{ matrix.build_type }}"
@@ -1536,9 +1537,37 @@ jobs:
           echo "PGCONNECT_TIMEOUT=30" >> "$GITHUB_ENV"
           echo "PGCONNECT_TIMEOUT=30 appended to GITHUB_ENV for the later steps"
 
+      # Every registered entry must be selected below or excluded here with a reason: the
+      # next step picks its server entries by name, so a new one in no selected suite would
+      # otherwise never run and nothing would say so. The lists repeat that step's selection;
+      # scripts/ci/test_runner_health_check.py fails if the two differ. server-pg and 'server
+      # pg smoke' are each run by one pg_mode only; here they count as selected on every leg.
+      # server-live is out because its entries only skip without YUZU_LIVE_TESTS: they start real
+      # stacks and can use sudo. Later steps of this job run the same scripts, except
+      # enrollment_import_relative_config. 'Tests on trial' runs that suite and trial, on branch builds.
+      - name: Check that every registered test is selected or excluded
+        run: >-
+          python3 scripts/ci/assert-suite-cover.py
+          --builddir build-linux-${{ matrix.compiler }}-${{ matrix.build_type }}
+          --suite agent --suite docs --suite proto --suite echo --suite gateway --suite platform
+          --suite server-pg
+          --test "server unit tests shard A"
+          --test "server unit tests shard B"
+          --test "server unit tests shard C"
+          --test "server unit tests shard D"
+          --test "mcp bridge teardown allocation budget"
+          --test "guardian cache allocation-failure sweep"
+          --test "outbound credential injection freed blocks"
+          --test "server pg shard partition invariant"
+          --test "dex link no presentation symbols"
+          --test "reregistration audit budget allocation failure"
+          --test "server pg smoke"
+          --exclude-suite server-live --exclude-suite trial
+          --exclude-test "drogon build canary=a link check here, see server/core/meson.build"
+
       # Verified NOT to select the #3443 Phase 2 'server pg smoke' entry in the
       # NON-PG half: its --suite list omits server-pg-smoke, and the by-name
-      # line matches none of its six names against it — meson's positional
+      # line matches none of its names against it — meson's positional
       # test-name matching is an EXACT match (fnmatch with no glob characters
       # in a literal name, mtest.py's tests_from_args), not a substring one.
       # The pg half (below, in the same step) selects it by name on smoke legs.
@@ -1626,8 +1655,8 @@ jobs:
         # ═══ NON-PG half: history (carried over from 'Test (non-pg suites)') ═══
         # Split into 2 invocations, cheap-first (fail-fast — bash -e aborts
         # the remaining lines on the first non-zero exit): the cheap suites
-        # (agent/docs/proto/echo/gateway/platform) run first, then the 6
-        # non-pg server entries by name (4 shards — #3443 Windows
+        # (agent/docs/proto/echo/gateway/platform) run first, then the
+        # non-pg server entries by name (at first 4 shards — #3443 Windows
         # restructuring added shard C, a later measured-by-time follow-up
         # added shard D, carved from B's [body_cap] tests — + the mcp bridge
         # teardown budget test + the pg shard partition invariant, #3443
@@ -1999,7 +2028,7 @@ jobs:
           # here can fail. The default-base testlog.* (written by this leg before
           # the per-invocation --logbase names existed) goes too, so the uploaded
           # meson-logs artifact never carries a months-old run's log.
-          for base in testlog-nonpg-cheap testlog-nonpg-server testlog-pg testlog; do
+          for base in testlog-nonpg-cheap testlog-nonpg-server testlog-pg testlog testlog-trial; do
             rm -f "$LOGS/$base.txt" "$LOGS/$base.json" "$LOGS/$base.junit.xml" "$LOGS/$base"-flake-retry*
           done
           case "$PG_MODE" in
@@ -2037,7 +2066,7 @@ jobs:
             # summary; use the uploaded meson-logs artifact locally (#4884).
             python3 scripts/ci/flake-retry.py --builddir "$BUILDDIR" -- --no-rebuild --logbase testlog-nonpg-cheap --print-errorlogs --num-processes 4 --suite agent --suite docs --suite proto --suite echo --suite gateway --suite platform
             python3 scripts/ci/test-durations-summary.py --builddir "$BUILDDIR" --label "Linux non-pg (cheap suites)" --logbase testlog-nonpg-cheap
-            python3 scripts/ci/flake-retry.py --builddir "$BUILDDIR" -- --no-rebuild --logbase testlog-nonpg-server --print-errorlogs --num-processes 2 "server unit tests shard A" "server unit tests shard B" "server unit tests shard C" "server unit tests shard D" "mcp bridge teardown allocation budget" "guardian cache allocation-failure sweep" "outbound credential injection freed blocks" "server pg shard partition invariant" "dex link no presentation symbols"
+            python3 scripts/ci/flake-retry.py --builddir "$BUILDDIR" -- --no-rebuild --logbase testlog-nonpg-server --print-errorlogs --num-processes 2 "server unit tests shard A" "server unit tests shard B" "server unit tests shard C" "server unit tests shard D" "mcp bridge teardown allocation budget" "guardian cache allocation-failure sweep" "outbound credential injection freed blocks" "server pg shard partition invariant" "dex link no presentation symbols" "reregistration audit budget allocation failure"
             python3 scripts/ci/test-durations-summary.py --builddir "$BUILDDIR" --label "Linux non-pg (server shards)" --logbase testlog-nonpg-server
           }
 
@@ -2223,6 +2252,9 @@ jobs:
         id: contract_evidence
         if: matrix.compiler == 'gcc-15' && matrix.build_type == 'debug'
         env:
+          # These repeat cases the test step ran, from another build: keep them out of the
+          # per-case history, which counts each case once per job.
+          YUZU_TEST_CASE_LOG_DIR: ""
           YUZU_CONTRACT_OUTPUT: ${{ runner.temp }}/contracts-${{ github.run_id }}-${{ github.run_attempt }}
           CONTRACT_BUILD: build-linux-contracts-gcc15-debug
           CC: ccache gcc-15
@@ -2488,6 +2520,39 @@ jobs:
           YUZU_PLUGIN_DIR: build-linux-${{ matrix.compiler }}-${{ matrix.build_type }}/agents/plugins
         run: bash scripts/test/agent-unit-capcheck.sh
 
+      # Tests on trial: newly wired entries, and the live ones that need YUZU_LIVE_TESTS. Branch
+      # builds only, and its result never fails the job; a failure or a skip is a warning on the
+      # job's page. docs/ci-architecture.md, "Tests on trial", says how an entry leaves the trial.
+      # Repository variable YUZU_TRIAL=off stops it. The limit covers the slot wait (5 min), the
+      # script's own 12 minutes and its clean-up: reaching it would leave servers and databases behind.
+      - name: Tests on trial (non-blocking)
+        id: trial
+        if: matrix.compiler == 'gcc-15' && matrix.build_type == 'debug' && github.event_name != 'pull_request' && needs.preflight-gate.outputs.trusted_execution != 'true' && vars.YUZU_TRIAL != 'off'
+        continue-on-error: true
+        timeout-minutes: 25
+        env:
+          YUZU_LIVE_TESTS: "1"
+          YUZU_IT_TMPDIR: ${{ runner.temp }}  # a failed run keeps its work directory, test keys included
+          YUZU_TEST_SLOT_DIR: /tmp/yuzu-bigtam-test-slots
+          YUZU_TEST_SLOT_NAME: yuzu-bigtam-heavy
+          YUZU_TEST_SLOT_TIMEOUT_MIN: "5"
+        run: >-
+          bash scripts/ci/with-test-slot.sh 3 --
+          python3 scripts/ci/trial-tests.py
+          --builddir build-linux-${{ matrix.compiler }}-${{ matrix.build_type }}
+          --label "Linux" --suite trial --suite server-live
+          -- --num-processes 2
+
+      # The step above cannot fail the job, so the upload further down does not see its failure.
+      - name: Upload the trial's logs
+        if: ${{ !cancelled() && steps.trial.outcome == 'failure' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trial-logs-linux-${{ github.run_attempt }}
+          path: build-linux-${{ matrix.compiler }}-${{ matrix.build_type }}/meson-logs/testlog-trial.junit.xml  # .txt and .json hold the step's whole environment
+          if-no-files-found: warn
+          retention-days: 14
+
       # Mirror the windows job's upload step so a Linux test failure is
       # diagnosable. meson `--print-errorlogs` truncates per-test output to
       # the last 100 lines, which is enough for a Catch2 failure but loses
@@ -2542,7 +2607,8 @@ jobs:
 
       # --logbase, once per base: the Linux test step's three meson test
       # invocations each run under their own --logbase (see 'Test (non-pg + pg
-      # halves, concurrent)'); each base's junit + flake-retry report is imported.
+      # halves, concurrent)'), and the trial step under testlog-trial; each base's junit + flake-retry
+      # report is imported.
       - name: Finish persistent CI telemetry
         if: always()
         continue-on-error: true
@@ -2557,6 +2623,7 @@ jobs:
           --logbase testlog-nonpg-cheap
           --logbase testlog-nonpg-server
           --logbase testlog-pg
+          --logbase testlog-trial
           --conclusion "$YUZU_CI_CONCLUSION"
 
       - name: Purge trusted-fork workspace
@@ -2711,6 +2778,7 @@ jobs:
           # Keep the workflow path identical to Start-PinnedRunner.ps1 even
           # before the next safe runner restart propagates its process env.
           YUZU_TEST_DB: ${{ needs.preflight-gate.outputs.trusted_execution == 'true' && format('{0}/yuzu-trusted-fork-test-runs-{1}.db', runner.temp, github.run_id) || format('D:\\ci\\test-runs\\{0}\\test-runs.db', runner.name) }}
+          YUZU_CASE_HISTORY: ${{ vars.YUZU_CASE_HISTORY }}  # "off" stops the per-case recording
         run: >-
           python scripts/ci/ci-telemetry.py start
           --job-name "Windows MSVC ${{ matrix.build_type }}"
@@ -2953,7 +3021,7 @@ jobs:
 
       # Windows CI test phase. Since ADR-0035 ladder step 1 this leg is
       # agent-only (no server off Linux, ADR-0035), so ONE invocation runs every suite
-      # the build registers here; the #3443 non-pg/pg-shards/pg-smoke split
+      # the build registers here but docs and trial; the #3443 non-pg/pg-shards/pg-smoke split
       # it used to carry is gone with the server suites (history:
       # docs/ci-architecture.md "Windows test-phase concurrency gate" and
       # "PG coverage by platform"). The step keeps its "non-pg" name
@@ -3033,8 +3101,8 @@ jobs:
           suites=(--suite agent --suite platform --suite proto --suite echo --suite gateway)
           python scripts/ci/assert-suite-cover.py --builddir build-windows-agent-${{ matrix.build_type }} \
             "${suites[@]}" \
-            --exclude-suite docs
-          rm -f build-windows-agent-${{ matrix.build_type }}/meson-logs/testlog.json
+            --exclude-suite docs --exclude-suite trial
+          rm -f build-windows-agent-${{ matrix.build_type }}/meson-logs/{testlog.json,testlog-trial.*}
           bash scripts/ci/with-test-slot.sh 2 -- \
             python scripts/ci/flake-retry.py --builddir build-windows-agent-${{ matrix.build_type }} -- --print-errorlogs --num-processes 4 \
               "${suites[@]}"
@@ -3042,6 +3110,37 @@ jobs:
           # (meson overwrites it), so a run that selects no tests leaves no stale log.
           # On a red run bash -e stops before it, use the meson-logs artifact (#4884).
           python scripts/ci/test-durations-summary.py --builddir build-windows-agent-${{ matrix.build_type }} --label "Windows non-pg"
+
+      # Tests on trial: newly wired entries, and the live ones that need YUZU_LIVE_TESTS. Branch
+      # builds only, and its result never fails the job; a failure or a skip is a warning on the
+      # job's page. docs/ci-architecture.md, "Tests on trial", says how an entry leaves the trial.
+      # Repository variable YUZU_TRIAL=off stops it. The limit covers the slot wait (5 min), the
+      # script's own 12 minutes and its clean-up: reaching it would leave servers and databases behind.
+      - name: Tests on trial (non-blocking)
+        id: trial
+        if: github.event_name != 'pull_request' && needs.preflight-gate.outputs.trusted_execution != 'true' && vars.YUZU_TRIAL != 'off'
+        continue-on-error: true
+        timeout-minutes: 25
+        env:
+          YUZU_LIVE_TESTS: "1"
+          YUZU_TEST_SLOT_TIMEOUT_MIN: "5"
+        run: |
+          # The DLL path of 'Test (non-pg suites)', which exports it for itself only.
+          vcpkg="$GITHUB_WORKSPACE/vcpkg_installed/x64-windows"
+          export PATH="$vcpkg${{ matrix.build_type == 'debug' && '/debug' || '' }}/bin:$vcpkg/tools/protobuf:$vcpkg/tools/grpc:$PATH"
+          bash scripts/ci/with-test-slot.sh 2 -- \
+            python scripts/ci/trial-tests.py --builddir build-windows-agent-${{ matrix.build_type }} --label "Windows" \
+              --suite trial -- --num-processes 2
+
+      # The step above cannot fail the job, so the upload further down does not see its failure.
+      - name: Upload the trial's logs
+        if: ${{ !cancelled() && steps.trial.outcome == 'failure' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trial-logs-windows-${{ matrix.build_type }}-${{ github.run_attempt }}
+          path: build-windows-agent-${{ matrix.build_type }}/meson-logs/testlog-trial.junit.xml  # .txt and .json hold the step's whole environment
+          if-no-files-found: warn
+          retention-days: 14
 
       # #6488: the registry plugin's tests create scratch keys under HKLM\SOFTWARE (and Wow6432Node) and HKCU\Software
       # (HKU\.DEFAULT for LOCAL SYSTEM), and the Echo bam live case (#6898) two under
@@ -3208,6 +3307,8 @@ jobs:
           --job-name "Windows MSVC ${{ matrix.build_type }}"
           --triplet x64-windows
           --builddir build-windows-agent-${{ matrix.build_type }}
+          --logbase testlog
+          --logbase testlog-trial
           --conclusion "$YUZU_CI_CONCLUSION"
 
       - name: Purge trusted-fork workspace
@@ -3284,6 +3385,18 @@ jobs:
           # explicit code-execution decision, not permission to poison a
           # cache consumed by later normal CI jobs.
           echo "VCPKG_BINARY_SOURCES=clear" >> "$GITHUB_ENV"
+
+      # One DB per runner agent. Both BigMags agents share one tool cache, so the runner name
+      # in the path is what keeps their databases apart.
+      - name: Start persistent CI telemetry
+        continue-on-error: true
+        env:
+          YUZU_TEST_DB: ${{ needs.preflight-gate.outputs.trusted_execution == 'true' && format('{0}/yuzu-trusted-fork-test-runs-{1}.db', runner.temp, github.run_id) || format('{0}/yuzu-test-runs/{1}/test-runs.db', runner.tool_cache, runner.name) }}
+          YUZU_CASE_HISTORY: ${{ vars.YUZU_CASE_HISTORY }}  # "off" stops the per-case recording
+        run: >-
+          python3 scripts/ci/ci-telemetry.py start
+          --job-name "macOS ${{ matrix.build_type }}"
+          --triplet arm64-osx
 
       - name: Install dependencies
         run: |
@@ -3539,8 +3652,36 @@ jobs:
           # this runs the agent, proto, echo, gateway and platform suites; the
           # server and its Postgres suites run on Linux only.
           rm -f build-macos/meson-logs/testlog.json
-          python3 scripts/ci/flake-retry.py --builddir build-macos -- --print-errorlogs --timeout-multiplier 2 --no-suite docs
+          python3 scripts/ci/flake-retry.py --builddir build-macos -- --print-errorlogs --timeout-multiplier 2 --no-suite docs --no-suite trial
           python3 scripts/ci/test-durations-summary.py --builddir build-macos --label "macOS"
+
+      # Tests on trial: newly wired entries, and the live ones that need YUZU_LIVE_TESTS. Branch
+      # builds only, and its result never fails the job; a failure or a skip is a warning on the
+      # job's page. docs/ci-architecture.md, "Tests on trial", says how an entry leaves the trial.
+      # Repository variable YUZU_TRIAL=off stops it. The limit covers the slot wait (5 min), the
+      # script's own 12 minutes and its clean-up: reaching it would leave servers and databases behind.
+      - name: Tests on trial (non-blocking)
+        id: trial
+        if: github.event_name != 'pull_request' && needs.preflight-gate.outputs.trusted_execution != 'true' && vars.YUZU_TRIAL != 'off'
+        continue-on-error: true
+        timeout-minutes: 25
+        env:
+          YUZU_LIVE_TESTS: "1"
+        run: >-
+          python3 scripts/ci/trial-tests.py
+          --builddir build-macos
+          --label "macOS" --suite trial
+          -- --num-processes 2 --timeout-multiplier 2
+
+      # The step above cannot fail the job, so the upload further down does not see its failure.
+      - name: Upload the trial's logs
+        if: ${{ !cancelled() && steps.trial.outcome == 'failure' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trial-logs-macos-${{ matrix.build_type }}-${{ github.run_attempt }}
+          path: build-macos/meson-logs/testlog-trial.junit.xml  # .txt and .json hold the step's whole environment
+          if-no-files-found: warn
+          retention-days: 14
 
       # Same rationale as the linux + windows upload steps: keep test
       # failures diagnosable when meson's `--print-errorlogs` truncation
@@ -3581,6 +3722,21 @@ jobs:
             echo "| LTO | ${{ matrix.build_type == 'release' && 'yes (link-time, ccache cannot accelerate)' || 'no' }} |"
           } >> "$GITHUB_STEP_SUMMARY"
           exit 0
+
+      - name: Finish persistent CI telemetry
+        if: always()
+        continue-on-error: true
+        env:
+          YUZU_TEST_DB: ${{ needs.preflight-gate.outputs.trusted_execution == 'true' && format('{0}/yuzu-trusted-fork-test-runs-{1}.db', runner.temp, github.run_id) || format('{0}/yuzu-test-runs/{1}/test-runs.db', runner.tool_cache, runner.name) }}
+          YUZU_CI_CONCLUSION: ${{ job.status }}
+        run: >-
+          python3 scripts/ci/ci-telemetry.py finish
+          --job-name "macOS ${{ matrix.build_type }}"
+          --triplet arm64-osx
+          --builddir build-macos
+          --logbase testlog
+          --logbase testlog-trial
+          --conclusion "$YUZU_CI_CONCLUSION"
 
       - name: Purge trusted-fork workspace
         if: ${{ always() && needs.preflight-gate.outputs.trusted_execution == 'true' }}

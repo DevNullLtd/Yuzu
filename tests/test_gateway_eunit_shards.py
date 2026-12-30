@@ -344,6 +344,20 @@ class WrapperShardArgs(unittest.TestCase):
         rc, argv, cfg, mods, log = self._run('ct')
         self.assertEqual((cfg, mods), ('<unset>', '<unset>'), log)
 
+    def test_a_cancelled_run_is_recorded_as_cut_short(self):
+        out = os.path.join(self._tmp.name, 'cases')
+        os.mkdir(out)
+        self.env['YUZU_TEST_CASE_LOG_DIR'] = out
+        self._run('eunit', '--shard', '1/2')
+        self.assertEqual(os.listdir(out), [])  # not a Meson entry
+        self.env['YUZU_GATEWAY_TEST_ENTRY'] = 'e'
+        for extra, want in (('', False), ('One or more tests were cancelled.\\n', True)):
+            self._run('eunit', '--shard', '1/2', extra=extra)
+            (made,) = os.listdir(out)
+            with open(os.path.join(out, made)) as f:
+                self.assertEqual('E\tincomplete\t' in f.read(), want)
+            os.remove(os.path.join(out, made))
+
     def test_a_shard_that_runs_a_foreign_module_fails(self):
         mine = ges.partition(self.mods, 2)[0]
         theirs = ges.partition(self.mods, 2)[1]

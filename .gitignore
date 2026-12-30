@@ -29,6 +29,8 @@ gateway/_build_eunit*/
 gateway/_build_eunit_test/
 gateway/_build_ct/
 gateway/_build_ct_realup/
+gateway/_build_xref/
+gateway/_build_dialyzer/
 gateway/.deps_cache/
 gateway/ebin/
 erl_crash.dump

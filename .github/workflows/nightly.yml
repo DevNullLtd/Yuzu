@@ -267,7 +267,7 @@ jobs:
           export YUZU_TEST_PROGRESS_FILE="$GITHUB_WORKSPACE/build-linux-asan/meson-logs/progress.log"
           mkdir -p "$(dirname "$YUZU_TEST_PROGRESS_FILE")"
           rm -f "$YUZU_TEST_PROGRESS_FILE"
-          meson test -C build-linux-asan --timeout-multiplier 2 --print-errorlogs
+          meson test -C build-linux-asan --no-suite trial --timeout-multiplier 2 --print-errorlogs
 
       - name: ccache stats
         if: always()
@@ -473,7 +473,7 @@ jobs:
           export YUZU_TEST_PROGRESS_FILE="$GITHUB_WORKSPACE/build-linux-tsan/meson-logs/progress.log"
           mkdir -p "$(dirname "$YUZU_TEST_PROGRESS_FILE")"
           rm -f "$YUZU_TEST_PROGRESS_FILE"
-          meson test -C build-linux-tsan --timeout-multiplier 3 --print-errorlogs
+          meson test -C build-linux-tsan --no-suite trial --timeout-multiplier 3 --print-errorlogs
 
       - name: Capture stack trace under gdb (#438 diagnostic)
         # With the gai_sync_shim active, the originally-documented #438
@@ -929,7 +929,7 @@ jobs:
           export YUZU_TEST_PROGRESS_FILE="$GITHUB_WORKSPACE/build-linux-coverage/meson-logs/progress.log"
           mkdir -p "$(dirname "$YUZU_TEST_PROGRESS_FILE")"
           rm -f "$YUZU_TEST_PROGRESS_FILE"
-          meson test -C build-linux-coverage --timeout-multiplier 2 --print-errorlogs
+          meson test -C build-linux-coverage --no-suite trial --timeout-multiplier 2 --print-errorlogs
 
       - name: Generate coverage reports
         run: |

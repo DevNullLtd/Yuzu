@@ -2116,9 +2116,9 @@ TEST_CASE("#3972 stress: stop() raced against the loop-tail orphan reclaim never
     // yields a random number of times, so over the run the stop lands before, inside and after
     // the reclaim. Event-driven throughout: no sleep, only the barrier and yields. The 200 ms
     // offer wait inside each fixture is the iteration floor (an orphan cannot exist earlier).
-    // Hidden: it is a stress run (~100 x 0.25 s), not a per-commit pin; run it by its new
-    // name ("#3972 stress: ..."). A positive tag filter such as '[drain]' includes the hidden
-    // cases (this one and the chaos case); append ~[.] to skip them (about +25 s together).
+    // Hidden: it is a stress run (~100 x 0.25 s), so no shard selects it; Meson runs it as `agent
+    // outbox drain stress`. A positive tag filter such as '[drain]' includes the hidden cases
+    // (this one and the chaos case); append ~[.] to skip them (about +25 s together).
     constexpr int kIterations = 100;
     const auto seed = std::random_device{}();
     INFO("seed " << seed);
@@ -3596,7 +3596,7 @@ struct ChaosThreads {
 TEST_CASE("#3972 chaos: compound jam - a throwing lifecycle head, steady verdicts, a flapping link and "
           "arm/detach churn never reorder the wire without a counted release",
           "[spark][guardian][drain][order][.chaos]") {
-    // Hidden: ~5 s of wall clock by design (run it by its new name, "#3972 chaos: ..."). A
+    // Hidden: ~5 s of wall clock by design (Meson runs it as `agent outbox drain chaos`). A
     // positive tag filter such as '[drain]' or '[order]' includes the hidden cases; append
     // ~[.] to skip them. H is small (150 ms) and the
     // link-down phases (300 ms) outlast it, so releases fire under every ingredient at once.

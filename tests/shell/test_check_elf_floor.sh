@@ -38,7 +38,7 @@ if [ "$(uname -s)" != Linux ]; then
   if [ "${GITHUB_ACTIONS:-}" = true ]; then
     echo "FAIL: the ELF floor tests need a Linux host (uname -s = $(uname -s))" >&2; exit 1
   fi
-  echo "SKIP: not a Linux host ($(uname -s)); the ELF fixtures need GNU binutils/ELF" >&2; exit 0
+  echo "SKIP: not a Linux host ($(uname -s)); the ELF fixtures need GNU binutils/ELF" >&2; exit 77
 fi
 
 # Without a toolchain the fixtures cannot be built. Locally that is a skip;
@@ -48,7 +48,7 @@ for tool in gcc objdump readelf strip python3; do
     if [ "${GITHUB_ACTIONS:-}" = true ]; then
       echo "FAIL: $tool is required to build the ELF fixtures" >&2; exit 1
     fi
-    echo "SKIP: $tool not found; cannot build ELF fixtures" >&2; exit 0
+    echo "SKIP: $tool not found; cannot build ELF fixtures" >&2; exit 77
   fi
 done
 

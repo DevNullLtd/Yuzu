@@ -20,7 +20,7 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-command -v jq >/dev/null 2>&1 || { echo "  [skip] jq not installed (the step itself uses it)"; exit 0; }
+command -v jq >/dev/null 2>&1 || { echo "  [skip] jq not installed (the step itself uses it)"; exit 77; }
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/yuzu-fork-validate.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
@@ -82,6 +82,7 @@ run_validate() {
            REVIEW_STATUS=completed REVIEW_CONCLUSION=success \
            REVIEW_BRANCH="trusted-fork/pr-42"
     for kv in "$@"; do export "${kv?}"; done
+    [ "$(command -v gh)" = "$TMP/bin/gh" ] || { echo "the gh stub is not runnable" >&2; exit 2; }
     GITHUB_OUTPUT="$TMP/out.env" bash "$TMP/validate.sh" >"$TMP/out" 2>"$TMP/err"; echo $? > "$TMP/rc" )
   rc=$(cat "$TMP/rc")
 }

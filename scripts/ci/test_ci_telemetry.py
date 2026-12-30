@@ -49,6 +49,7 @@ def fake_env(root: Path, attempt: int = 1) -> dict[str, str]:
         "GITHUB_WORKFLOW": "CI",
         "GITHUB_WORKFLOW_REF": "DevNullLtd/Yuzu/.github/workflows/ci.yml@refs/heads/dev",
         "GITHUB_ENV": str(root / f"github-env-{attempt}"),
+        "RUNNER_TEMP": str(root / "runner-temp"),
     }
 
 
@@ -392,6 +393,14 @@ def main() -> int:
             }),
             encoding="utf-8",
         )
+        # start() exports the per-case log folder; finish() imports what the tests left there.
+        case_logs = Path(env["YUZU_TEST_CASE_LOG_DIR"])
+        check(case_logs.is_dir() and f"YUZU_TEST_CASE_LOG_DIR={case_logs}\n" in
+              Path(env["GITHUB_ENV"]).read_text(encoding="utf-8"),
+              "start did not export the case log folder", failures)
+        (case_logs / "gateway.tsv").write_text(
+            "#yuzu-cases\t1\tgateway_eunit\t\tgateway eunit shard 1/3\n"
+            "E\tsuccess\t3\tm ok_test\nE\tfailure\t4\tm bad_test\n", encoding="utf-8")
         finish_args = argparse.Namespace(
             job_name="Linux gcc-15 debug", triplet="x64-linux",
             builddir=str(builddir), conclusion="failure",
@@ -412,6 +421,13 @@ def main() -> int:
             flakes = conn.execute(
                 "SELECT case_name, retry_attempts FROM ci_flake_events"
             ).fetchall()
+            cases = conn.execute(
+                "SELECT name, entry, last_status, jobs FROM ci_case_runs "
+                "JOIN ci_case_names USING (case_id) ORDER BY name"
+            ).fetchall()
+        check(cases == [("m bad_test", "gateway eunit shard 1/3", "failure", 1),
+                        ("m ok_test", "gateway eunit shard 1/3", "success", 1)],
+              f"wrong case rows: {cases}", failures)
         check(version == 4, f"schema is v{version}, expected v4", failures)
         check(job == (1, "linux", "yuzu-bigtam-linux-2", "failure"),
               f"wrong job row: {job}", failures)
@@ -755,6 +771,24 @@ def main() -> int:
               f"logbase import read the wrong junit set: {suites}", failures)
         check(flakes == [("PG Flake",)],
               f"logbase import read the wrong flake report: {flakes}", failures)
+
+    # Recording can be switched off, and an unusable RUNNER_TEMP loses only the cases: the
+    # job-start row must still be written.
+    for off in (True, False):
+        with tempfile.TemporaryDirectory(prefix="yuzu-ci-telemetry-off-") as temp:
+            env = fake_env(Path(temp))
+            if off:
+                env["YUZU_CASE_HISTORY"] = "off"
+            else:
+                env["RUNNER_TEMP"] = str(Path(temp) / "file")
+                Path(env["RUNNER_TEMP"]).touch()
+            env["RUNNER_OS"] = "Linux"
+            args = argparse.Namespace(job_name="Linux gcc-15 debug", triplet="x64-linux")
+            check(telemetry.start(args, env) == 0, f"start failed (off={off})", failures)
+            check("YUZU_TEST_CASE_LOG_DIR" not in env, f"cases still recorded (off={off})", failures)
+            with closing(sqlite3.connect(telemetry.telemetry_db_path(env))) as conn:
+                check(conn.execute("SELECT COUNT(*) FROM ci_runs").fetchone() == (1,),
+                      f"job-start row lost (off={off})", failures)
 
     if failures:
         for failure in failures:

@@ -30,6 +30,7 @@
 #include "command_secrets.hpp"
 #include "local_dispatcher.hpp"
 
+#include "cert_reasons_column.hpp"
 #include "certificates_discover.hpp"
 #include "test_getenv.hpp"
 #include "test_helpers.hpp"
@@ -278,7 +279,8 @@ TEST_CASE("certificates plugin: discover on the build host answers with coverage
                 ++coverage;
                 REQUIRE(c.size() == 6);
                 CHECK(std::ranges::find(cd::kCoverageStates, std::string_view(c[3])) != cd::kCoverageStates.end());
-                CHECK(cd::known_reason(c[4] == "-" ? std::string_view{} : std::string_view(c[4])));
+                INFO("reasons: " << c[4]);
+                CHECK(yuzu::test::is_reasons_column(c[4]));
                 CHECK(c[5].starts_with("objects="));
             } else if (c[0] == "cursor") {
                 next = c[1];
@@ -376,7 +378,8 @@ TEST_CASE("certificates plugin: discover names this OS's machine SSH directory i
                 ++ssh_rows;
                 CHECK(c[2] == "machine");
                 CHECK(std::ranges::find(cd::kCoverageStates, std::string_view(c[3])) != cd::kCoverageStates.end());
-                CHECK(cd::known_reason(c[4] == "-" ? std::string_view{} : std::string_view(c[4])));
+                INFO("reasons: " << c[4]);
+                CHECK(yuzu::test::is_reasons_column(c[4]));
             }
         }
         if (cursor.empty()) {

@@ -151,10 +151,28 @@ def failure_context(text):
     return "\n".join(excerpt)
 
 
+# Printed by rebar3 once the analysis itself starts, after dependencies compile.
+_ANALYSIS_RAN = {
+    "xref": re.compile(r"^===> Running cross reference analysis", re.M),
+    "dialyzer": re.compile(r"^===> Analyzing [1-9]\d* files? with ", re.M),
+}
+
+
+def analysis_verdict(text, label, returncode):
+    """strict_verdict's counterpart for `rebar3 xref|dialyzer`, which print no
+    test summary: green only if the analysis itself started."""
+    if returncode != 0:
+        return returncode, "error", f"rebar3 {label} exited {returncode}."
+    if not _ANALYSIS_RAN[label].search(_ANSI_RE.sub("", text)):
+        return 1, "error", f"rebar3 {label} exited 0 without analysing anything."
+    return 0, None, "no warnings."
+
+
 def require_tests_executed(text, label, returncode, prog="test_gateway.py", *, log_dir=None,
                            harness_tests=0):
     """Require successful completion and a nonempty successful summary."""
-    code, level, message = strict_verdict(text, returncode, harness_tests=harness_tests)
+    code, level, message = (analysis_verdict(text, label, returncode)
+                            if label in _ANALYSIS_RAN else strict_verdict(text, returncode, harness_tests=harness_tests))
     if code and text:
         log_path = None
         if log_dir is not None:

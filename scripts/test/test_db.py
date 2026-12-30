@@ -330,9 +330,10 @@ def connect(create_dirs: bool = False):
         # 10000 to match the driver-level `timeout=10.0` above — a smaller
         # value here would silently SHORTEN the effective timeout.
         # WAL means recent commits live in the -wal sidecar until checkpoint:
-        # anything archiving/copying this DB must take .db + -wal + -shm
-        # together (or run PRAGMA wal_checkpoint(TRUNCATE) first), else the
-        # copy silently reads OLDER data with no error (gov up-4).
+        # a copy of the .db file alone silently reads OLDER data with no error
+        # (gov up-4), and copying .db + -wal + -shm of a live database is not
+        # atomic. Back up with `sqlite3 X.db ".backup Y.db"` or Python's
+        # Connection.backup().
         conn.execute("PRAGMA busy_timeout=10000")
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA foreign_keys=ON")
@@ -1276,19 +1277,26 @@ def cmd_ci_suite_stats(args: argparse.Namespace) -> int:
             """,
             params,
         ))
+    # A renamed entry keeps one series (tests/test-renames.json). Imported here because
+    # ci_case_history imports this module.
+    import ci_case_history
+    renames = ci_case_history.load_renames_or_none()
     grouped: dict[tuple[str, str], list[sqlite3.Row]] = {}
     for row in rows:
-        grouped.setdefault((row["platform"], row["suite_name"]), []).append(row)
+        grouped.setdefault((row["platform"], renames.entry(row["suite_name"])), []).append(row)
     if not grouped:
         print(f"(no CI suite timings since {args.since})")
         return 0
     print(
-        f"{'platform':<9} {'suite':<32} {'n':>4} {'fail':>5} {'tout':>5} "
+        f"{'platform':<9} {'suite':<32} {'n':>4} {'fail':>5} {'tout':>5} {'skip':>5} "
         f"{'median':>9} {'p95':>9} {'max':>9}"
     )
-    print("-" * 92)
+    print("-" * 98)
     for (platform_name, suite_name), samples in sorted(grouped.items()):
-        durations = sorted(float(r["duration_seconds"]) for r in samples)
+        skipped = sum(r["status"] == "skipped" for r in samples)
+        # A skip takes no time, so it would pull the figures down. Only skips: show those.
+        durations = sorted(float(r["duration_seconds"]) for r in samples
+                           if r["status"] != "skipped" or skipped == len(samples))
         median = (
             durations[len(durations) // 2]
             if len(durations) % 2
@@ -1299,7 +1307,7 @@ def cmd_ci_suite_stats(args: argparse.Namespace) -> int:
         timeouts = sum(r["status"] == "timeout" for r in samples)
         print(
             f"{platform_name[:9]:<9} {suite_name[:32]:<32} {len(samples):>4} "
-            f"{failures:>5} {timeouts:>5} {median:>8.1f}s {p95:>8.1f}s "
+            f"{failures:>5} {timeouts:>5} {skipped:>5} {median:>8.1f}s {p95:>8.1f}s "
             f"{durations[-1]:>8.1f}s"
         )
     return 0
@@ -1330,6 +1338,22 @@ def cmd_ci_flakes(args: argparse.Namespace) -> int:
             """,
             (cutoff,),
         ))
+    # Merge a renamed case (its binary is not stored here) with its new name.
+    import ci_case_history
+    renames = ci_case_history.load_renames_or_none()
+    new_names = {old: new for names in renames.cases.values() for old, new in names.items()}
+    merged: dict[tuple[str, str], dict] = {}
+    for row in map(dict, rows):
+        row["case_name"] = new_names.get(row["case_name"], row["case_name"])
+        have = merged.setdefault((row["platform"], row["case_name"]), row)
+        if have is not row:
+            total = have["recoveries"] + row["recoveries"]
+            have["avg_attempts"] = (have["avg_attempts"] * have["recoveries"]
+                                    + row["avg_attempts"] * row["recoveries"]) / total
+            have["recoveries"] = total
+            have["last_seen"] = max(have["last_seen"], row["last_seen"])
+            have["cross_platform"] = max(have["cross_platform"], row["cross_platform"])
+    rows = sorted(merged.values(), key=lambda r: (-r["recoveries"], -r["last_seen"]))
     if not rows:
         print(f"(no recovered known flakes since {args.since})")
         return 0

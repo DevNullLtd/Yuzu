@@ -765,7 +765,7 @@ echo "coverage-gate: meson test --timeout-multiplier $TIMEOUT_MULT" | tee -a "$G
 # (nohup, `cmd &` from a non-interactive shell) stays ignored, because bash cannot un-ignore a
 # signal ignored on entry.
 set -m
-( trap - INT QUIT; exec meson test -C "$BUILD_DIR" --no-rebuild --print-errorlogs \
+( trap - INT QUIT; exec meson test -C "$BUILD_DIR" --no-rebuild --no-suite trial --print-errorlogs \
     --timeout-multiplier "$TIMEOUT_MULT" ) >> "$GATE_LOG" 2>&1 </dev/null &
 TEST_PID=$!
 set +m

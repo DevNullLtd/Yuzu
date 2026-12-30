@@ -54,6 +54,8 @@ Usage:
     test_gateway.py <gateway_dir> eunit               # whole EUnit suite
     test_gateway.py <gateway_dir> eunit --shard K/N   # EUnit shard K of N
     test_gateway.py <gateway_dir> ct                  # Common Test suites
+    test_gateway.py <gateway_dir> xref                # rebar3 xref (xref_checks in rebar.config)
+    test_gateway.py <gateway_dir> dialyzer            # rebar3 dialyzer
 
 `--shard K/N` (eunit only) runs shard K of a deterministic N-way partition
 of the top-level test modules, each module in its own test process (via
@@ -114,9 +116,12 @@ from gateway_eunit_shards import (  # noqa: E402
 # through it (also pinned there); a non-zero code passes through unchanged,
 # which is how the usage errors below exit 2.
 from gateway_test_summary import require_tests_executed as _require_tests_executed  # noqa: E402
+from gateway_test_artifacts import (  # noqa: E402
+    ct_failure_details, drop_private_keys, fresh_report_dir, write_case_log)
 
 gateway_dir = sys.argv[1]
-suite = sys.argv[2]  # "eunit" or "ct"
+suite = sys.argv[2]  # "eunit", "ct", "xref" or "dialyzer"
+ANALYSES = ("xref", "dialyzer")
 # Optional `--shard K/N`, eunit only. Parsed by hand (one fixed shape) so a
 # typo is a loud usage error before any rebar3 work, never a whole-suite run.
 _extra = sys.argv[3:]
@@ -124,7 +129,7 @@ shard = None
 label = suite
 if _extra:
     if suite != "eunit" or len(_extra) != 2 or _extra[0] != "--shard":
-        print(f"usage: test_gateway.py <gateway_dir> eunit [--shard K/N] | ct "
+        print(f"usage: test_gateway.py <gateway_dir> eunit [--shard K/N] | ct | xref | dialyzer "
               f"(got extra arguments {_extra!r})", file=sys.stderr)
         sys.exit(_require_tests_executed("", label, 2))
     try:
@@ -151,7 +156,19 @@ app_ebin = Path(_base) / "test" / "lib" / "yuzu_gw" / "ebin"
 if app_ebin.exists():
     shutil.rmtree(app_ebin)
 
-cmd = rebar3_prefix() + ["as", "test", suite]
+# Native reports (CT HTML, EUnit surefire XML) go under the same directory as
+# the captured output: meson-logs/ under Meson, the rebar build root otherwise.
+_log_dir = Path(os.environ.get("YUZU_GATEWAY_TEST_LOG_DIR") or Path(_base) / "test-logs")
+_report_dir = None if suite in ANALYSES else fresh_report_dir(_log_dir, label)
+_started_at = time.time() - 2  # file times can be coarser than the clock
+
+# The analyses run in the default profile: the code and dependencies that ship.
+cmd = rebar3_prefix() + ([suite] if suite in ANALYSES else ["as", "test", suite])
+if suite == "dialyzer":
+    # rebar3 keeps the base PLT in ~/.cache/rebar3 and writes it in place, so two runs that
+    # share it (parallel jobs of one user, two worktrees) fail now and then. Building one
+    # beside this entry's own output costs a cold run 13 s of 68 (Rocky 9, 2026-12-28).
+    cmd += ["--base-plt-location", str(Path(_base) / "base-plt")]
 if suite == "ct":
     # Every CT suite lives in apps/yuzu_gw/test/ct/. `rebar3 ct` with no
     # `--dir` (or with `--dir apps/yuzu_gw/test`, which ct does NOT recurse)
@@ -160,6 +177,7 @@ if suite == "ct":
     # run. The zero-executed guard at the bottom of this file fails the run
     # if a future path move ever recreates that.
     cmd += ["--dir", "apps/yuzu_gw/test/ct"]
+    cmd += ["--logdir", str(_report_dir)]
 elif suite == "eunit" and shard is None:
     cmd += ["--dir", "apps/yuzu_gw/test"]
 elif suite == "eunit":
@@ -200,10 +218,10 @@ if suite == "eunit":
     # filename, so file:open fails with enoent on every Windows run. It
     # does NOT affect the exit code: eunit's result comes from the
     # eunit_tty listener, and eunit:test waits for listeners to terminate
-    # with ANY exit reason (see lib/eunit/src/eunit.erl). The surefire XML
-    # is not consumed by CI, so the broken report is moot. (A `--shard`
+    # with ANY exit reason (see lib/eunit/src/eunit.erl). (A `--shard`
     # run has no `directory` group; its per-module groups give ordinary
-    # file names. Concurrent shards share this dir, but never a module.) The actual
+    # file names, and its XML goes to the shard's own report directory,
+    # from which CI's case history is read.) The actual
     # intermittent #1403 failure was an unrelated test-isolation ETS race
     # (yuzu_gw_test_registry now serialises registry start across modules)
     # — its crash cancelled tests, which DID fail the build, and happened
@@ -228,10 +246,12 @@ gateway_epmd.activate(env)
 if shard is not None:
     env["REBAR_CONFIG"] = str(Path(gateway_dir).resolve() / SHARD_CONFIG_SCRIPT)
     env["YUZU_GW_EUNIT_SHARD_MODULES"] = ",".join(_mods)
+    env["YUZU_GW_EUNIT_REPORT_DIR"] = str(_report_dir)
 else:
     # Never inherit a shard selection into a whole-suite or ct run.
     env.pop("REBAR_CONFIG", None)
     env.pop("YUZU_GW_EUNIT_SHARD_MODULES", None)
+    env.pop("YUZU_GW_EUNIT_REPORT_DIR", None)
 if suite == "ct":
     env["YUZU_PERF_AGENTS"] = "10"
     env["YUZU_PERF_HEARTBEATS"] = "100"
@@ -266,6 +286,8 @@ HEX_FAIL_PATTERN = "Failed to fetch and copy dep:"
 _SUITE_DEADLINE_SECS = {
     "eunit": 540,  # meson timeout 600, per shard
     "ct": 540,     # meson timeout 600
+    "xref": 270,      # meson timeout 300
+    "dialyzer": 540,  # meson timeout 600: a cold run builds the PLT
 }
 _RUN_DEADLINE_SECS = _SUITE_DEADLINE_SECS[suite]
 
@@ -295,6 +317,11 @@ def _kill_process_tree(proc):
     if not kill_tree(proc, timeout=10):
         print("[test_gateway.py] process-tree kill reported failure; some "
               "processes may survive", file=sys.stderr)
+
+
+def _without_ansi(text):
+    import re  # local: tests load these functions without the module's imports
+    return re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text)
 
 
 def _run_streamed(args, deadline_secs):
@@ -353,7 +380,9 @@ def _stream_until_exit(proc, deadline_secs):
     def _reader():
         try:
             for line in iter(proc.stdout.readline, ""):
-                line_queue.put(line)
+                # rebar3 colours its output even into a pipe, which made
+                # Meson's testlog.txt unreadable.
+                line_queue.put(_without_ansi(line))
         finally:
             line_queue.put(None)
 
@@ -498,8 +527,33 @@ if shard is not None:
 # so it was removed. OTP 28 is the only supported toolchain
 # (scripts/erlang_toolchain.py, CI), and on any other OTP the wrapper now
 # fails closed on rebar3's own exit code.)
-# Both Meson registrations explicitly select its uploaded meson-logs directory.
+# Every Meson registration explicitly selects its uploaded meson-logs directory.
 # Direct invocations retain the same diagnostics in their rebar build root.
-_log_dir = Path(os.environ.get("YUZU_GATEWAY_TEST_LOG_DIR") or Path(_base) / "test-logs")
+if suite == "ct" and returncode != 0:
+    try:
+        _details = ct_failure_details(_report_dir)
+    except Exception as exc:  # noqa: BLE001 - diagnostics never replace the verdict
+        _details = f"(could not read the Common Test pages: {exc})"
+    if _details:
+        print("\n[test_gateway.py] ct: full log of each failed case, ct:log included:\n"
+              + _details, flush=True)
+if _report_dir is not None:
+    try:
+        if suite == "eunit" and shard is None:
+            for _xml in surefire_dir.glob("TEST-*.xml"):  # a whole-suite run writes there, see above
+                if _xml.stat().st_mtime >= _started_at:
+                    shutil.copy(_xml, _report_dir)
+        # Only as a Meson entry, under its name: the wrapper's own self-tests run in the same CI
+        # job, and their pretend results are nobody's.
+        if os.environ.get("YUZU_GATEWAY_TEST_ENTRY"):
+            write_case_log(_report_dir, suite, os.environ["YUZU_GATEWAY_TEST_ENTRY"],
+                           cut_short=result.returncode == -1 or "One or more tests were cancelled" in output)
+    except Exception as exc:  # noqa: BLE001 - history never replaces the verdict
+        print(f"[test_gateway.py] {label}: case results not recorded: {exc}", file=sys.stderr)
+    try:
+        drop_private_keys(_report_dir)
+    except OSError as exc:
+        print(f"[test_gateway.py] {label}: private keys may be left in the reports: {exc}", file=sys.stderr)
+    print(f"[test_gateway.py] {label}: native reports: {_report_dir}", flush=True)
 sys.exit(_require_tests_executed(output, label, returncode, log_dir=_log_dir,
                                  harness_tests=SHARD_HARNESS_TESTS if shard else 0))

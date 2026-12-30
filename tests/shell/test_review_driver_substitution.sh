@@ -36,7 +36,7 @@ set -euo pipefail
 if (( BASH_VERSINFO[0] < 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] < 2) )); then
   echo "  [SKIP] bash ${BASH_VERSION} < 5.2 — patsub_replacement does not exist here;"
   echo "         this net cannot arm. Re-run under bash >= 5.2 (CI does)."
-  exit 0
+  exit 77
 fi
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"   # script-relative, never the caller's CWD

@@ -202,6 +202,14 @@ See the existing plugins for patterns.
 meson test -C build-linux --print-errorlogs
 ```
 
+`meson test` runs everything registered, which includes Erlang static analysis (`gateway xref`,
+`gateway dialyzer`), stress cases and a walk of 50,001 files; `--suite agent`, `--suite server` and
+so on select less. After a failure, `python3 scripts/test/meson-failures.py build-linux` prints
+only what failed. Tests that start a real server, gateway and agent, or that can use a passwordless
+sudo, are skipped unless `YUZU_LIVE_TESTS=1` is set, and the one that changes this machine's
+firewall unless `YUZU_MESON_FIREWALL_LIVE=1` is; see "Opt-in" in
+[`docs/ci-architecture.md`](docs/ci-architecture.md) first.
+
 Tests use [Catch2](https://github.com/catchorg/Catch2) and live in `tests/unit/`.
 
 Tests that touch PostgreSQL are tagged `[pg]` and follow the recipe in step 7

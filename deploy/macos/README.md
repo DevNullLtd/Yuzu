@@ -99,6 +99,9 @@ brew install ninja ccache pipx autoconf automake libtool pkg-config
 # the yuzuci runner user (a staff member) inherits access to the warm binary cache.
 sudo mkdir -p /opt/ci && sudo chown "$(whoami):staff" /opt/ci && chmod 2775 /opt/ci
 mkdir -p /opt/ci/{tool_cache,ccache,src} /opt/ci/tool_cache/yuzu-vcpkg-binary-cache-macos
+# mkdir drops the group write bit; without it the runner cannot create its telemetry database.
+chmod 2775 /opt/ci/tool_cache /opt/ci/tool_cache/yuzu-vcpkg-binary-cache-macos
+sudo -u yuzuci test -w /opt/ci/tool_cache || echo "yuzuci cannot write /opt/ci/tool_cache"   # once yuzuci exists
 
 # Commit-tracked bootstrapping fetcher (see below) — install it for cache warming.
 install -m 755 "$(git -C /opt/ci/src/Yuzu rev-parse --show-toplevel)/deploy/macos/vcpkg-fetch.sh" /opt/ci/vcpkg-fetch.sh
@@ -229,8 +232,8 @@ service at job start):
 
 | Var | Value | Why |
 |---|---|---|
-| `RUNNER_TOOL_CACHE` | `/opt/ci/tool_cache` | Shared vcpkg binary-cache root. `VCPKG_DEFAULT_BINARY_CACHE` in `ci.yml` derives from it and `cache-prune.yml`'s `prune-macos` job prunes under it. Shared across both agents so they share one warm cache. (Also the telemetry-DB root **once Phase 4 wires `ci-telemetry.py` into the `macos` job** — not yet live; see Phase 4 below.) |
-| `YUZU_BUILD_JOBS` | `6` (tune) | Per-agent build parallelism, honored by `meson compile -j "${YUZU_BUILD_JOBS:-6}"` in the `macos` job. **The single most important knob on 24 GiB.** 2 agents × 6 = 12 cores; worst case is both agents cold-compiling at once. Drop to 4 if you see swap — but note the swap signal needs the Phase-4 telemetry DB, which isn't wired yet, so re-validate 6 under concurrent load. |
+| `RUNNER_TOOL_CACHE` | `/opt/ci/tool_cache` | Shared vcpkg binary-cache root. `VCPKG_DEFAULT_BINARY_CACHE` in `ci.yml` derives from it and `cache-prune.yml`'s `prune-macos` job prunes under it. Shared across both agents so they share one warm cache. Also the telemetry-DB root: the `macos` job keeps `yuzu-test-runs/<runner name>/test-runs.db` here, one database per agent. |
+| `YUZU_BUILD_JOBS` | `6` (tune) | Per-agent build parallelism, honored by `meson compile -j "${YUZU_BUILD_JOBS:-6}"` in the `macos` job. **The single most important knob on 24 GiB.** 2 agents × 6 = 12 cores; worst case is both agents cold-compiling at once. Drop to 4 if you see swap — the telemetry DB records wall times but not swap, so re-validate 6 under concurrent load. |
 | `HOMEBREW_NO_AUTO_UPDATE` | `1` | Stops `brew install` from git-pulling `/opt/homebrew` on every job (write + network round-trip); steady-state installs become a fast no-op. Written into each agent's `.env` by `register-bigmags-runner.sh`. |
 | PATH (`.path`) | `/opt/homebrew/bin` + system | So `brew`/`pipx`/`python3` resolve for the job's "Install dependencies" step (which then prepends its own pipx bin dir to `GITHUB_PATH`). |
 
@@ -255,7 +258,7 @@ Planned shape:
   "env": { "RUNNER_TOOL_CACHE": "/opt/ci/tool_cache",
            "VCPKG_BINARY_CACHE": "/opt/ci/tool_cache/yuzu-vcpkg-binary-cache-macos" },
   "telemetry": { "root": "/opt/ci/tool_cache",
-                 "dbs": ["/opt/ci/tool_cache/…/yuzu-bigmags-macos-0/test-runs.db",
+                 "dbs": ["/opt/ci/tool_cache/yuzu-test-runs/yuzu-bigmags-macos-0/test-runs.db",
                          "…/yuzu-bigmags-macos-1/test-runs.db"] },
   "tools": [ { "name": "clang", "version": "21.0.0", "required": true }, … ]
 }

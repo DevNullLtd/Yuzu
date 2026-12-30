@@ -27,7 +27,7 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-command -v jq >/dev/null 2>&1 || { echo "  [skip] jq not installed (the step itself uses it)"; exit 0; }
+command -v jq >/dev/null 2>&1 || { echo "  [skip] jq not installed (the step itself uses it)"; exit 77; }
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/yuzu-fork-purge.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
@@ -66,6 +66,9 @@ run_purge() { # run_purge <ref> <n-ids>  (env FAIL_ID / STICKY_ID optional)
   ( set +e
     export PATH="$TMP/bin:$PATH" REPOSITORY=DevNullLtd/Yuzu GH_TOKEN="" GITHUB_REF="$1" \
            STATE="$TMP/state" LOG="$TMP/log" FAIL_ID="${FAIL_ID:-}" STICKY_ID="${STICKY_ID:-}"
+    unset GITHUB_STEP_SUMMARY  # that of the CI step running this test, a relative path on Linux
+    # A noexec temp directory would fall through to the real gh and its login.
+    [ "$(command -v gh)" = "$TMP/bin/gh" ] || { echo "the gh stub is not runnable" >&2; exit 2; }
     bash "$TMP/purge.sh" >"$TMP/out" 2>"$TMP/err"; echo $? > "$TMP/rc" )
   rc=$(cat "$TMP/rc")
 }
