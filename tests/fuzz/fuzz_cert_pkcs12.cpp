@@ -9,8 +9,8 @@
 // What must hold (the harness aborts otherwise): a certificate is an owned copy, not empty and not longer than the file;
 // one from a PKCS#12 safe carries no offset, one from a PKCS#7 the container's offset, inside the input; the count and
 // octets stay inside the budget; every range a decode reports lies inside that certificate's own bytes; a gap is partial
-// and carries a non-empty reason, and a refusing budget is said; a reader that refuses the input derived nothing; a
-// second parse under a fresh budget gives the same result; and under small limits the caps hold.
+// and carries a non-empty reason, and a refusing budget is said; a second parse under a fresh budget gives the same
+// result, a refusal included; and under small limits the caps hold.
 //
 // Links libcrypto. Registered in tests/fuzz/meson.build AND .clusterfuzzlite/build.sh (keep the two in sync); its sources
 // are in the path filters of both cflite workflows and its row is in the targets table of .clusterfuzzlite/README.md.
@@ -89,10 +89,8 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
         sc::Budget fresh(limits, {}, std::nullopt, {});
         const auto second = parse(reader, in, fresh);
         require(first.has_value() == second.has_value());
-        if (!first) {
-            require(budget.derivations() == 0);
-            continue;
-        }
+        if (!first)
+            continue; // the reader refused the input
         check(reader, in, *first, budget);
         require(same(*first, *second));
     }

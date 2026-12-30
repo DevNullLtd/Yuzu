@@ -65,9 +65,9 @@ the crash upload, a failed run uploads `out/artifacts` as the
 | `fuzz_cert_keybox` | the whole GnuPG keybox read: blob framing, secret check, keyblock split and the decode of each certificate | every blob offset and length comes from the file, and a secret blob must give no object at all |
 | `fuzz_cert_p11kit` | the whole p11-kit file read: stanzas, their trust attributes, certificate blocks and the decode of each | a planted trust file decides what the agent reports as trusted or distrusted |
 | `fuzz_cert_profiles` | the certificate payloads of configuration and provisioning profiles, through libxml2 | a planted profile reaches libxml2 and the walk over its tree; only certificate payloads may come out, inside every bound |
-| `fuzz_cert_pkcs12` | PKCS#12 (a fixed password and a small derivation budget) and DER and PEM PKCS#7, over OpenSSL, and the decode of each certificate | a planted keystore reaches OpenSSL and the safe walk; derivations stay inside the budget and a refused input derives nothing |
+| `fuzz_cert_pkcs12` | PKCS#12 (a fixed password and a small derivation budget) and DER and PEM PKCS#7, over OpenSSL, and the decode of each certificate | a planted keystore reaches OpenSSL and the safe walk; derivations stay inside the budget |
 | `fuzz_cert_nss` | the NSS `cert9.db` read over an in-memory SQLite image | a planted database supplies the schema, the pages and every value; only certificates and their trust may come out, inside the caps |
-| `fuzz_cert_protocols` | the nginx, Apache, java.security, swanctl, ipsec.conf, OpenVPN, NetworkManager, wpa_supplicant, ssh config, IIS and EAP profile parsers | the files can be written by a local account; every field must stay inside its bound and every partial answer must say why |
+| `fuzz_cert_protocols` | the nginx, Apache, java.security, swanctl, ipsec.conf, OpenVPN, NetworkManager, wpa_supplicant, ssh config, IIS, EAP profile, openssl.cnf, GnuTLS and crypto-policies parsers | the files can be written by a local account; every field must stay inside its bound and every partial answer must say why |
 
 The container needs no meson/vcpkg. A target compiles from in-tree sources, the STL and header-only nlohmann and
 spdlog; a full-parser target also links OpenSSL, SQLite or libxml2. `build.sh` compiles those three from the pinned
@@ -103,6 +103,10 @@ in `tests/fuzz/corpus/`.
   highest-value remaining parsers; both link RE2 (+abseil), which needs an
   instrumented from-source build in this container. Add via pinned clones in
   the Dockerfile once the harness set has soaked.
+- The certificates registry-fed parsers (`parse_schannel_protocol`,
+  `parse_schannel_algorithms`, `parse_schannel_suite_order`, `parse_httpsys`,
+  `parse_rdp`, `parse_sql_server`): their input is typed registry values, not
+  file bytes.
 - Dependabot watch on this Dockerfile's `base-builder` digest.
 
 (The batch-fuzzing + corpus-pruning leg shipped as `cflite-batch.yml` —
