@@ -72,18 +72,10 @@ namespace corpus = yuzu::test::certcorpus;
 static_assert(!std::is_default_constructible_v<ks::detail::PlainDeleter>);
 static_assert(!std::is_constructible_v<std::unique_ptr<unsigned char, ks::detail::PlainDeleter>, unsigned char*>);
 
+using yuzu::test::certcorpus::raw_of;
+using yuzu::test::certcorpus::sha_of;
+
 namespace {
-
-std::string raw_of(const std::string& hex) {
-    std::string out;
-    for (std::size_t i = 0; i + 1 < hex.size(); i += 2)
-        out += static_cast<char>(std::stoi(hex.substr(i, 2), nullptr, 16));
-    return out;
-}
-
-std::string sha_of(const cd::FileObject& o) {
-    return sc::object_id({o.der.data(), o.der.size()});
-}
 
 const sc::Prop* prop_of(const cd::FileObject& o, std::string_view key) {
     const auto it = std::ranges::find_if(o.props, [&](const sc::Prop& p) { return p.key == key; });

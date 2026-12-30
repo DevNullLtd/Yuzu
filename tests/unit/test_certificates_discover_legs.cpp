@@ -65,14 +65,9 @@ namespace fs = std::filesystem;
 namespace corpus = yuzu::test::certcorpus;
 namespace win = yuzu::certificates_win;
 
-namespace {
+using yuzu::test::certcorpus::raw_of;
 
-std::string raw_of(const std::string& hex) {
-    std::string out;
-    for (std::size_t i = 0; i + 1 < hex.size(); i += 2)
-        out += static_cast<char>(std::stoi(hex.substr(i, 2), nullptr, 16));
-    return out;
-}
+namespace {
 
 std::string pem(const std::string& label, const std::string& der) {
     const std::string b64 = yuzu::shared::base64_encode(der);

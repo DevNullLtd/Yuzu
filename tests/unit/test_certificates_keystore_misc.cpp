@@ -34,17 +34,17 @@
 #include <string>
 #include <vector>
 
+#include "cert_corpus_fixtures.hpp"
+
 namespace ks = yuzu::certificates_keystore;
 namespace cd = yuzu::certificates_discover;
 namespace sc = yuzu::shared::cert;
 namespace scan = yuzu::certificates_scan;
 namespace fx = yuzu::test::certkeystore;
 
-namespace {
+using yuzu::test::certcorpus::sha_of;
 
-std::string sha_of(const cd::FileObject& o) {
-    return sc::object_id({o.der.data(), o.der.size()});
-}
+namespace {
 
 std::string prop(const cd::FileObject& o, std::string_view key) {
     const auto it = std::ranges::find_if(o.props, [&](const sc::Prop& p) { return p.key == key; });

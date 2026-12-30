@@ -107,22 +107,10 @@ namespace rv = yuzu::test::revocation_fixtures;
 namespace rq = yuzu::test::certrequest;
 namespace sg = yuzu::test::signed_relatives;
 
+using yuzu::test::certcorpus::raw_of;
+using yuzu::test::certcorpus::pem_of;
+
 namespace {
-
-std::string raw_of(const std::string& hex) {
-    std::string out;
-    for (std::size_t i = 0; i + 1 < hex.size(); i += 2)
-        out += static_cast<char>(std::stoi(hex.substr(i, 2), nullptr, 16));
-    return out;
-}
-
-std::string pem_of(const std::string& der) {
-    const std::string b64 = yuzu::shared::base64_encode(der);
-    std::string out = "-----BEGIN CERTIFICATE-----\n";
-    for (std::size_t i = 0; i < b64.size(); i += 64)
-        out += b64.substr(i, 64) + "\n";
-    return out + "-----END CERTIFICATE-----\n";
-}
 
 /// An injected tree: absolute file path -> bytes. Counts every chunk call that reached a file.
 struct FakeTree {
