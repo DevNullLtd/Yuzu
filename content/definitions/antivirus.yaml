@@ -1,14 +1,22 @@
 ## Antivirus Product Detection Definitions
-## Detects installed antivirus products and queries Windows Defender status.
+## Detects installed antivirus products and reports protection status.
 ## Plugin: antivirus | Actions: products, status, av_exclusions
 ##
+## products and status answer in the protection row schema: one leading
+## `status|<action>|<level>|<tokens or ->` row, then `av_product` rows
+## (products) or one `av_status` row (status), then detail lines of other kinds.
+##
 ## Sources by platform:
-##   Windows: WMI SecurityCenter2 (products), Get-MpComputerStatus (Defender),
-##            registry (av_exclusions — Defender exclusion lists)
-##   Linux:   Process detection for ClamAV, CrowdStrike Falcon, Sophos
+##   Windows: WMI SecurityCenter2 (products), WMI MSFT_MpComputerStatus
+##            (Defender status), registry (av_exclusions — Defender
+##            exclusion lists)
+##   Linux:   products: process and install-path probes for ClamAV,
+##            CrowdStrike Falcon, Sophos, SentinelOne, ESET;
+##            status: the ClamAV database file time
 ##   macOS:   products: XProtect.bundle version probe + endpoint-security
-##            system extensions (systemextensionsctl), process fallback;
-##            status: XProtect definition version/freshness + Remediator/MRT
+##            system extensions (systemextensionsctl) + process and
+##            install-path probes;
+##            status: the XProtect bundle file time + Remediator/MRT versions
 
 ---
 apiVersion: yuzu.io/v1alpha1
@@ -16,23 +24,27 @@ kind: InstructionDefinition
 metadata:
   id: security.antivirus.products
   displayName: List Antivirus Products
-  version: 1.2.0
+  version: 2.0.0
   description: >
-    Enumerate installed antivirus products on the endpoint. On Windows,
-    queries WMI SecurityCenter2 for registered AV products and decodes
-    each productState into a protection state (enabled, snoozed, or
-    disabled) plus a definitions-freshness field (current or stale) —
-    the Windows-only third column below; older agents passed the raw
-    productState code through as the state. On Linux, checks for
-    running ClamAV (clamd), CrowdStrike Falcon (falcon-sensor), and
-    Sophos processes or installation directories. On macOS, probes the
-    XProtect definition bundle (an xprotect_version row rides alongside;
-    state reads unknown when the bundle is unreadable, never assumed
-    active) and enumerates endpoint-security system extensions for
-    third-party EDR/AV (an edr row carries bundle id and version), with
-    process detection as a fallback. Older agents report XProtect as
-    unconditionally active and detect third parties by process only, so
-    a mixed fleet shows both shapes until fully upgraded.
+    Enumerate installed antivirus products on the endpoint. The first row is
+    always the status row for this action; it is followed by one av_product
+    row per distinct product (at most 16) with its state: active (protection
+    on, or on Linux and macOS a running process with an install path),
+    inactive (Windows, protection off), installed (files found, no counted
+    process) or unknown. On Windows the state is decoded from the Security
+    Center productState. On Linux ClamAV, CrowdStrike Falcon or Sophos is
+    active when its process runs wholly as root or a system account and an
+    install path exists, and unknown when such a process runs without one;
+    install paths alone mark those, SentinelOne and ESET installed; no vendor
+    binary is run. Where /proc hides other accounts' processes, a product with
+    a process probe that is installed and not seen is unknown and the status row
+    is constrained with antivirus:processes_hidden. On macOS the
+    XProtect definition bundle (unknown when it is unreadable, never assumed
+    active; the status row is then constrained with
+    xprotect:bundle_unreadable), the endpoint-security system extensions and the same
+    process and path probes are read; an xprotect_version row and an edr row
+    per extension (bundle id and version) follow the product rows. A status
+    row of constrained means the read did not finish, and its tokens name why.
   tags: [security, antivirus, compliance, inventory]
 
 spec:
@@ -49,29 +61,30 @@ spec:
     properties: {}
 
   result:
+    # A device whose answer is partial and satisfies no result-set column matcher is counted as
+    # unresolved, not as a non-match.
+    partialWhenConstrained: true
+    # The status row (`status|<action>|<level>|<tokens>`) has four fields, one more than declared, so
+    # a column matcher never reads it.
     columns:
+      - name: row_kind
+        type: string
+        discriminator: true
+        description: 'Row shape discriminator. Values: status (exactly one per result, always first; four fields, the fourth the comma-joined constraint tokens or "-"), av_product (one per distinct product), xprotect_version and edr (macOS detail rows).'
+        values: [status, av_product, xprotect_version, edr]
+        example: av_product
+        platforms: [windows, linux, darwin]
       - name: name
         type: string
-        description: 'OS-supplied display name of the detected antivirus product or extension. Values: free text.'
+        description: 'av_product rows: the product display name, at most 128 bytes. Status rows: the action name, always products. xprotect_version rows: the XProtect bundle version. edr rows: the extension bundle id. Values: free text.'
         example: "Windows Defender"
         platforms: [windows, linux, darwin]
       - name: state
-        type: string # Windows: enabled | snoozed | disabled (decoded
-                      # productState). Linux/macOS: presence/liveness tokens
-                      # (running, installed, active, unknown), as before.
-        description: Protection/liveness state of the product — decoded productState on Windows, presence/liveness token elsewhere.
-        values: [enabled, snoozed, disabled, running, installed, active, unknown]
-        example: "snoozed"
+        type: string
+        description: 'av_product rows: the product state. Status rows: the completeness level. edr rows: the extension version. xprotect_version rows: "-". Values: active, snoozed, inactive, installed, unknown; supported, constrained, unsupported.'
+        values: [active, snoozed, inactive, installed, unknown, supported, constrained, unsupported]
+        example: "active"
         platforms: [windows, linux, darwin]
-      - name: definitions
-        type: string # Windows-only: current | stale (productState low
-                      # byte). Linux/macOS rows carry only name+state — a
-                      # 3-field `av|<name>|<state>` line — so this column is
-                      # absent (not blank) off Windows.
-        description: Definitions-freshness state decoded from productState's low byte. Windows only; absent (not blank) on Linux/macOS 3-field rows.
-        values: [current, stale, unknown]
-        example: "current"
-        platforms: [windows]
     aggregation:
       groupBy: [name]
       operations: [count]
@@ -101,16 +114,17 @@ kind: InstructionDefinition
 metadata:
   id: security.antivirus.defender_status
   displayName: Windows Defender Status
-  version: 1.1.0
+  version: 2.0.0
   description: >
-    Query the detailed status of Windows Defender on a Windows endpoint.
-    Reports real-time protection state, antivirus signature version,
-    last signature update time, and last quick scan completion time.
-    This definition targets Windows only; macOS reports XProtect data via
-    security.antivirus.xprotect_status instead. The plugin's underlying
-    "status" action also has a real Linux leg (ClamAV liveness plus
-    CrowdStrike/Sophos presence), but no content definition targets Linux
-    for it today.
+    Query the status of Windows Defender on a Windows endpoint. The first
+    row is the status row for this action, followed by one av_status row
+    (real-time protection enabled, disabled or unknown, and the date of
+    the last signature update as YYYY-MM-DD, or "-" when it is not known),
+    then definition_version and last_quick_scan detail rows when Defender
+    reports them. When no Defender status instance answers, the status row is
+    constrained with defender:no_status_instance. This definition targets
+    Windows only; macOS reports XProtect data via
+    security.antivirus.xprotect_status instead.
   tags: [security, antivirus, defender, compliance, windows]
 
 spec:
@@ -127,41 +141,51 @@ spec:
     properties: {}
 
   result:
+    # A device whose answer is partial and satisfies no result-set column matcher is counted as
+    # unresolved, not as a non-match.
+    partialWhenConstrained: true
+    # The status row (`status|<action>|<level>|<tokens>`) has four fields, one more than declared, so
+    # a column matcher never reads it.
     columns:
-      - name: realtime_protection
+      - name: row_kind
         type: string
-        description: Whether Windows Defender real-time protection is on. Row is omitted entirely when the WMI property is absent — never fabricated.
-        values: [enabled, disabled]
+        discriminator: true
+        description: 'Row shape discriminator. Values: status (exactly one per result, always first; four fields, the fourth the comma-joined constraint tokens or "-"), av_status (one), definition_version and last_quick_scan (detail rows).'
+        values: [status, av_status, definition_version, last_quick_scan]
+        example: av_status
+        platforms: [windows]
+      - name: value
+        type: string
+        description: 'av_status rows: whether real-time protection is on. Status rows: the action name, always status. definition_version rows: the signature version string from MSFT_MpComputerStatus. last_quick_scan rows: the last quick-scan completion time, WMI CIM datetime format (not ISO-8601). Values: enabled, disabled, unknown; free text.'
         example: "enabled"
         platforms: [windows]
-      - name: definition_version
+      - name: detail
         type: string
-        description: 'Antivirus signature version string as reported by MSFT_MpComputerStatus. Values: free text.'
-        example: "1.459.88.0"
-        platforms: [windows]
-      - name: last_update
-        type: string
-        description: 'Signature last-updated timestamp, WMI CIM datetime format (not ISO-8601). Values: free text.'
-        example: "20260906211522.000000+000"
-        platforms: [windows]
-      - name: last_quick_scan
-        type: string
-        description: 'Last quick-scan completion timestamp, WMI CIM datetime format (not ISO-8601). Values: free text.'
-        example: "20260906150800.885000+000"
+        description: 'av_status rows: the date of the last signature update, YYYY-MM-DD, or "-". Status rows: the completeness level (supported, constrained, unsupported). Detail rows: "-".'
+        example: "2026-09-06"
         platforms: [windows]
 
-  visualization:
-    # The Defender plugin emits one row per status field as
-    # `<key>|<value>` (e.g. `realtime_protection|enabled`,
-    # `definition_version|1.449.353.0`, …). Filter to just the
-    # real-time-protection rows, then label by their value.
-    type: pie
-    processor: single_series
-    title: Defender real-time protection across the fleet
-    whereField: 0
-    whereEquals: realtime_protection
-    labelField: 1
-    valueLabel: Devices
+  visualizations:
+    # The plugin emits a status row, then one `av_status|<realtime>|<date>`
+    # row per device. Filter to the av_status rows and split them on every
+    # pipe, so the label is the realtime state alone.
+    - type: pie
+      processor: single_series
+      title: Defender real-time protection across the fleet
+      whereField: 0
+      whereEquals: av_status
+      labelField: 1
+      splitAllPipes: true
+      valueLabel: Devices
+    # A device whose read failed has no av_status row, so the pie above leaves it out. This chart
+    # counts every device by its status row, `status|status|<level>|<tokens>`.
+    - type: pie
+      processor: single_series
+      title: Defender status reads across the fleet
+      whereField: 0
+      whereEquals: status
+      labelField: 1
+      valueLabel: Devices
 
   readablePayload: "Query Windows Defender status"
 
@@ -188,16 +212,18 @@ kind: InstructionDefinition
 metadata:
   id: security.antivirus.xprotect_status
   displayName: XProtect Status
-  version: 1.0.0
+  version: 2.0.0
   description: >
-    Query the built-in macOS malware-protection status. Reports the
-    XProtect definition version (from the XProtect.bundle), the
-    definition freshness (bundle modification time), and the XProtect
-    Remediator and MRT engine versions. Emits status "unknown" when the
-    definition bundle is unreadable — never an assumed-healthy value. No
-    real-time-protection row is reported: macOS exposes no queryable
-    equivalent, and antivirus plugin versions older than 0.2.0 answer
-    "not_available".
+    Query the built-in macOS malware-protection status. The first row is the
+    status row for this action. When the XProtect definition bundle is
+    readable it is followed by one av_status row (realtime unknown, because
+    macOS exposes no queryable equivalent, and the bundle's modification
+    date as YYYY-MM-DD) and detail rows for the XProtect definition version
+    and the XProtect Remediator and MRT engine versions. When the XProtect
+    bundle is missing or cannot be examined, the status row is constrained with
+    xprotect:bundle_unreadable and no other row follows. When an XProtect or
+    MRT bundle that is there gives no version, the status row is constrained
+    with the same token, the other rows follow and that detail row is left out.
   tags: [security, antivirus, xprotect, compliance, macos]
 
 spec:
@@ -214,28 +240,28 @@ spec:
     properties: {}
 
   result:
+    # A device whose answer is partial and satisfies no result-set column matcher is counted as
+    # unresolved, not as a non-match.
+    partialWhenConstrained: true
+    # The status row (`status|<action>|<level>|<tokens>`) has four fields, one more than declared, so
+    # a column matcher never reads it.
     columns:
-      - name: definition_version
+      - name: row_kind
         type: string
-        description: 'XProtect definition bundle version token (CFBundleShortVersionString). Values: free text.'
+        discriminator: true
+        description: 'Row shape discriminator. Values: status (exactly one per result, always first; four fields, the fourth the comma-joined constraint tokens or "-"), av_status (one), definition_version, remediator_version and mrt_version (detail rows).'
+        values: [status, av_status, definition_version, remediator_version, mrt_version]
+        example: av_status
+        platforms: [darwin]
+      - name: value
+        type: string
+        description: 'av_status rows: the real-time protection state, always unknown on macOS. Status rows: the action name, always status. Detail rows: the version token (CFBundleShortVersionString) of the XProtect bundle, XProtect Remediator or MRT. Values: unknown; free text.'
         example: "5358"
         platforms: [darwin]
-      - name: last_update
-        type: string # ISO-8601 (bundle mtime, local time); the Windows defender_status
-                      # last_update is a locale-dependent PowerShell render —
-                      # do not treat the two as interchangeably formatted
-        description: 'XProtect bundle Info.plist modification time, ISO-8601 local time. Not the same format as the Windows defender_status last_update. Values: free text.'
-        example: "2026-08-28T08:11:38"
-        platforms: [darwin]
-      - name: remediator_version
+      - name: detail
         type: string
-        description: 'XProtect Remediator (XProtect.app) version token, omitted if unreadable. Values: free text.'
-        example: "157"
-        platforms: [darwin]
-      - name: mrt_version
-        type: string
-        description: 'Malware Removal Tool (MRT.app) version token, omitted if unreadable. Values: free text.'
-        example: "1.93"
+        description: 'av_status rows: the XProtect bundle Info.plist modification date, YYYY-MM-DD, in UTC. Status rows: the completeness level (supported, constrained). Detail rows: "-".'
+        example: "2026-08-28"
         platforms: [darwin]
 
   readablePayload: "Query macOS XProtect status"
@@ -251,10 +277,6 @@ spec:
     authorRoles: [content-author]
 
   compatibility:
-    # Gates the agent daemon version, NOT the antivirus plugin's own version
-    # (0.2.0, AntivirusPlugin::version()) — no minPluginVersion mechanism
-    # exists today. An agent running plugin <0.2.0 degrades to
-    # status|not_available rather than being gated out here.
     minAgentVersion: 0.1.0
     requiredPlugins: [antivirus]
 
