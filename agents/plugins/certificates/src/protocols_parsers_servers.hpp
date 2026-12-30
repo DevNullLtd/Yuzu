@@ -682,13 +682,14 @@ inline bool parse_rdp(const FileCtx& f, const yuzu::agent::win::RegKeyValues& ke
 }
 
 /// An instance key under `SOFTWARE\Microsoft\Microsoft SQL Server` that may be put into a registry
-/// path: letters, digits, `_`, `.`, `$`, one to 64 bytes, and never a parent or empty component.
+/// path: letters, digits, `_`, `.`, `$`, `#` (SQL Server allows `_`, `$` and `#` in an instance name), one to
+/// 64 bytes, and never a parent or empty component.
 [[nodiscard]] inline bool valid_sql_instance_key(std::string_view k) {
     if (k.empty() || k.size() > 64 || k.front() == '.' || k.back() == '.' || k.find("..") != std::string_view::npos)
         return false;
     for (const char c : k) { // ASCII letters and digits only, whatever the C locale
         const bool alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
-        if (!alnum && c != '_' && c != '.' && c != '$')
+        if (!alnum && c != '_' && c != '.' && c != '$' && c != '#')
             return false;
     }
     return true;

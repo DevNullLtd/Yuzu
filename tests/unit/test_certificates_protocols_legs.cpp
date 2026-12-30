@@ -891,13 +891,14 @@ TEST_CASE("protocols legs: a refused SQL Server instance name or key is a covera
           "[protocols][legs]") {
     const std::string root = "SOFTWARE\\Microsoft\\Microsoft SQL Server";
     const auto netlib = [&](const std::string& inst) { return root + "\\" + inst + "\\MSSQLServer\\SuperSocketNetLib"; };
-    // `MSSQL16.#X` (a name with `#`) beside a valid instance: the valid one's rows, and a reason.
+    // `MSSQL16.X-Y` (SQL Server allows no `-` in an instance name) beside a name with `#`, which it allows: the
+    // allowed one's rows, and a reason.
     Fake a;
-    a.regs[root] = reg_children({child("MSSQL16.#X"), child("MSSQL16.OK")});
-    a.regs[netlib("MSSQL16.OK")] = reg_children({child("", {dword("ForceEncryption", 1)})});
+    a.regs[root] = reg_children({child("MSSQL16.X-Y"), child("MSSQL16.#X")});
+    a.regs[netlib("MSSQL16.#X")] = reg_children({child("", {dword("ForceEncryption", 1)})});
     const auto g = collect(find(plan_windows(), "win.sqlserver"), a);
     REQUIRE(g.rows.size() == 1);
-    CHECK(g.rows[0].find("instance=MSSQL16.OK|force_encryption|yes") != std::string::npos);
+    CHECK(g.rows[0].find("instance=MSSQL16.#X|force_encryption|yes") != std::string::npos);
     CHECK(g.end.state() == CoverageState::partial);
     CHECK(g.end.reason() == reason::malformed_config);
 
@@ -959,7 +960,7 @@ TEST_CASE("protocols legs: SQL Server instances are read from both registry view
     // an invalid name beside a valid one in the 32-bit listing is refused like one in the 64-bit listing: never
     // read, the valid 32-bit instance still is, and the source says so
     Fake bad32;
-    bad32.regs32[root] = reg_children({child("MSSQL12.#X"), child("MSSQL12.THIRTYTWO")});
+    bad32.regs32[root] = reg_children({child("MSSQL12.X-Y"), child("MSSQL12.THIRTYTWO")});
     bad32.regs32[netlib("MSSQL12.THIRTYTWO")] = with_one_value(0);
     const auto g32 = collect(find(plan_windows(), "win.sqlserver"), bad32);
     CHECK(g32.end.state() == CoverageState::partial);
