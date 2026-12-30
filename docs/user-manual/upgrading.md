@@ -22,7 +22,8 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 - **Whose keychain.** With no `session_user`, the console user's. With `session_user`, that signed-in account's. The user-session bridge's rule also reaches a named account whose session is not on the console; that read is not measured on a real Mac.
 - **When it answers `status|not_reachable`.** Nobody signed in, the helper not installed, or an agent built without a signing identity; the reason is in the agent's log.
 - **Large keychains.** One answer is one slice: continue with the cursor, naming the same `session_user`, within 60 seconds, before the idle helper exits.
-- **What you need to do.** A saved instruction or chart that reads login keychain certificates from a `discover` or `walk` result must run `certificates.login_keychain` for them.
+- **Audit.** The dispatch audit rows do not name `session_user`. An instruction execution keeps its parameters, `session_user` included.
+- **What you need to do.** A saved instruction or chart that reads login keychain certificates from a `discover` or `walk` result must run `certificates.login_keychain` for them. A policy check reads only the first row of the answer, so it cannot evaluate login keychain certificates, from `discover`, `walk` or `login_keychain`.
 
 ## Behaviour change: fleet and host topology replies are returned only after their access row is saved
 
