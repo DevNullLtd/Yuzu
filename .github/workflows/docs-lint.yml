@@ -410,6 +410,11 @@ jobs:
       - name: No conn-less libpq escape references (#1611)
         run: python3 tests/test_no_connless_pq_escape.py
 
+      # #11194: shipped code never calls OpenSSL's classic CONF API, whose first use
+      # sets an unsynchronised static. Also registered in tests/meson.build.
+      - name: No OpenSSL classic CONF calls (#11194)
+        run: python3 tests/test_no_openssl_classic_conf_lexical.py
+
       # PR #4985 / ADR-0012 s3: the RBAC last-Administrator guard's cross-schema SQL
       # lives only in RbacAdminAuthorityOwner (never rbac_store.cpp), and its shared SQL
       # fragment kAuthenticatableAdminGrantsFrom has exactly one definition. Also
