@@ -208,6 +208,12 @@ struct PemScan {
     bool cut{false}; ///< the budget refused: the blocks before the refusal are kept and the rest of the text was not framed
 };
 
+/// True when the BEGIN marker at `at` of `text` starts a line: the one line rule of the PEM readers and of the sniff
+/// that decides whether a file is read at all.
+[[nodiscard]] inline bool pem_line_start(std::string_view text, std::size_t at) noexcept {
+    return at == 0 || text[at - 1] == '\n' || text[at - 1] == '\r';
+}
+
 namespace detail {
 
 inline constexpr std::string_view kPemBegin = "-----BEGIN ";
@@ -223,7 +229,7 @@ inline constexpr std::size_t kMaxPemLabel = 64;
 [[nodiscard]] inline std::size_t next_begin(std::string_view text, std::size_t from) noexcept {
     for (std::size_t at = text.find(kPemBegin, from); at != std::string_view::npos;
          at = text.find(kPemBegin, at + 1)) {
-        if (at == 0 || text[at - 1] == '\n' || text[at - 1] == '\r')
+        if (pem_line_start(text, at))
             return at;
     }
     return std::string_view::npos;

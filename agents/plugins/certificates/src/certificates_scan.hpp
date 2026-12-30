@@ -171,11 +171,11 @@ inline constexpr std::string_view kContainerFormatKey = "container.format";
 /// range and never whole.
 enum class Magic { none, pem, der, jks, jceks, sqlite, keybox, openpgp, ssh, pe, macho, cvc };
 
-/// True when `text` holds the BEGIN marker of a certificate or PKCS#7 block at the start of a line (the line rule
-/// scan_pem applies), so the PEM readers would find a block to read.
+/// True when `text` holds the BEGIN marker of a certificate or PKCS#7 block at the start of a line (pem_line_start,
+/// the rule scan_pem applies), so the PEM readers would find a block to read.
 [[nodiscard]] inline bool has_certificate_pem(std::string_view text) noexcept {
     for (std::size_t at = text.find(kPemMarker); at != std::string_view::npos; at = text.find(kPemMarker, at + 1)) {
-        if (at != 0 && text[at - 1] != '\n' && text[at - 1] != '\r')
+        if (!shc::pem_line_start(text, at))
             continue;
         const std::string_view label = text.substr(at + kPemMarker.size());
         if (std::ranges::any_of(kCertificatePemLabels, [&](std::string_view l) { return label.starts_with(l); }))
