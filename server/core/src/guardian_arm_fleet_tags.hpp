@@ -137,7 +137,8 @@ inline constexpr GuardianArmMetric kGuardianArmMetrics[] = {
      "While a retried arm is in flight the rule counts in both arm_pending and "
      "arm_failed. Every other non-Committed status (Failed/Withdrawn/Stopped) "
      "clears only via an application replacement that does not carry it (a "
-     "full push, or a push naming the rule). Zero failed does not itself mean compliant or enforced "
+     "full push, or a push naming the rule). Zero failed does not itself mean compliant or "
+     "enforced "
      "- check yuzu_fleet_spark_armed_faulted / the device's own Guardian lens "
      "for that. "
      "ABSENT means no reporting agent this sweep, same as arm_pending"},
