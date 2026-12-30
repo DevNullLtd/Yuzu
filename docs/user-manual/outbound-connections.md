@@ -470,13 +470,14 @@ against the vendor, so these are saved and then refuse every send: an intermedia
 chain must end in a self-signed root), an expired root, and a root whose key OpenSSL finds too weak. A certificate that
 OpenSSL does not treat as a certificate authority, such as a server's own self-signed certificate marked
 `CA:FALSE`, is refused when you save it. After saving, read the connection and compare each `ca_certificates[].sha256` with `openssl
-x509 -in ca.pem -outform DER | openssl dgst -sha256 -hex`, then send one request through it. The steps, and what
+x509 -in ca.pem -outform DER | openssl dgst -sha256 -hex` (it reads the first certificate of a file, so use one file for each root), then send one request through it. The steps, and what
 to do when it is refused, are in the [runbook](../outbound-runbook.md#a-vendors-certificate-is-refused).
 
 **Keep a spare pin.** A pin is the key, not the certificate. A vendor that renews with the same key keeps
 the pin. A vendor that renews with a new key presents a key that matches no pin you hold, and every send is
 refused until you change the pins. Get the new certificate before the renewal, add its pin beside the current
-one, and remove the old pin once the vendor has switched.
+one, and remove the old pin once the vendor has switched. A CA is changed the same way: the old and the new root in
+one bundle, then the new root alone once the vendor has switched.
 
 **To change the bundle or the pins,** send one replace with the whole `tls` object and the credential:
 
@@ -663,7 +664,8 @@ projection does not show the staged credential.
 Writes are audited as `outbound.connection.create`, `.update`, `.delete`, `.pause`, `.resume` and
 `outbound.connection.credential.stage`, `.promote`, `.discard` and `.test` (`target_type` `OutboundConnection`): an `attempted` row first (if it cannot be stored, `503` and no
 change), then `success`, `denied` or `failure`. A request refused for its body, values,
-destination or id before that writes one `denied` or `failure` row; the permission, same-site and
+destination or id before that writes one `denied` or `failure` row, and so does a replace without
+`tls` refused as `changed` or `tls_required`; the permission, same-site and
 step-up gates write their own rows, and a `413` or a store that is not open writes none. The detail
 of an attempted or success row holds the correlation id, slug, destination origin with a
 fingerprint of the full URL, scheme name, whether the credential was set, kept, removed (a delete of a connection that held one) or absent (`credential=set`, `kept`, `removed` or `none`), the number

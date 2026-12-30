@@ -45,6 +45,7 @@
 #error "outbound_transport.hpp must not include httplib.h"
 #endif
 
+#include "../scoped_env.hpp"
 #include "../test_log_capture.hpp"
 #include "../tls_probe.hpp"
 #include "outbound_test_support.hpp"
@@ -1704,28 +1705,6 @@ void expect_no_request_byte(const fv::Listener& l, std::size_t n) {
     }
 }
 
-/// Sets one environment variable for the life of the object, and puts it back.
-class ScopedEnv {
-public:
-    ScopedEnv(const char* name, const std::string& value) : name_(name) {
-        if (const char* old = std::getenv(name))
-            old_ = old;
-        ::setenv(name, value.c_str(), 1);
-    }
-    ~ScopedEnv() {
-        if (old_)
-            ::setenv(name_, old_->c_str(), 1);
-        else
-            ::unsetenv(name_);
-    }
-    ScopedEnv(const ScopedEnv&) = delete;
-    ScopedEnv& operator=(const ScopedEnv&) = delete;
-
-private:
-    const char* name_;
-    std::optional<std::string> old_;
-};
-
 std::size_t count_of(const std::string& text, std::string_view needle) {
     std::size_t n = 0;
     for (auto at = text.find(needle); at != std::string::npos; at = text.find(needle, at + 1))
@@ -2006,8 +1985,8 @@ TEST_CASE("outbound_transport: the system trust store stays in use unless a bund
     // the vendor's authority, and nothing else of the process trusts it (no process-wide file).
     // The names are the test authority's own temporary file and a directory that does not exist.
     const auto& pki = fv::shared_test_pki();
-    const ScopedEnv system_file("SSL_CERT_FILE", pki.ca_path);
-    const ScopedEnv system_dir("SSL_CERT_DIR", pki.ca_path + ".dir");
+    const yuzu::test::ScopedEnv system_file("SSL_CERT_FILE", pki.ca_path);
+    const yuzu::test::ScopedEnv system_dir("SSL_CERT_DIR", pki.ca_path + ".dir");
     const std::string leaf_pin = spki_pin_of(pki.leaf_cert_pem);
 
     SECTION("control: with no setting the system store accepts the vendor") {

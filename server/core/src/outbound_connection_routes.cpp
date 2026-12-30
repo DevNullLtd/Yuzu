@@ -139,9 +139,9 @@ std::string audit_target(std::string_view digits) {
 }
 
 /// Does a replace that leaves out the TLS settings name a revision other than the one just read?
-/// The store would answer `changed` for it too, but only after a racing replace that adds settings
-/// has moved the row to the stated number; the store then takes the stated revision as current and
-/// removes those settings. The route answers it first.
+/// The store answers `changed` for it too, unless a racing replace that adds settings has moved the
+/// row to the stated number: it would then accept the replace and remove those settings. The route
+/// answers it first.
 bool tls_left_out_stale(const ob::ConnectionRequest& body, const ob::Connection& current) {
     return !body.tls_stated && body.revision != current.revision;
 }

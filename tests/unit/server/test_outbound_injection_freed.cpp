@@ -32,8 +32,9 @@
  * WHAT IT DOES NOT OBSERVE. Bytes that sit in a string's small-string buffer (a credential or
  * a final value of 15 characters or fewer in libstdc++) are on the stack or inside the request,
  * not in a freed block; the header comment lists that residual as a known limit. The credentials
- * here are longer, so every copy of them is on the heap. Bytes inside httplib are out of reach
- * here. Linux only (malloc_usable_size from <malloc.h>): the meson entry is guarded the same way.
+ * here are longer, so every copy of them is on the heap. Bytes inside httplib, and the buffers
+ * OpenSSL allocates and frees itself while it reads a PEM block, are out of reach here. Linux only
+ * (malloc_usable_size from <malloc.h>): the meson entry is guarded the same way.
  */
 #include "outbound_credential_injection.hpp"
 #include "outbound_strict_json.hpp"

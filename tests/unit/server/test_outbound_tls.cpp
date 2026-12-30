@@ -104,6 +104,10 @@ struct X509Free {
     void operator()(X509* x) const noexcept { X509_free(x); }
 };
 using X509Ptr = std::unique_ptr<X509, X509Free>;
+struct ExtFree {
+    void operator()(X509_EXTENSION* e) const noexcept { X509_EXTENSION_free(e); }
+};
+using ExtPtr = std::unique_ptr<X509_EXTENSION, ExtFree>;
 struct PkeyFree {
     void operator()(EVP_PKEY* k) const noexcept { EVP_PKEY_free(k); }
 };
@@ -224,12 +228,10 @@ std::string make_authority_pem(const AuthoritySpec& spec) {
                                            static_cast<int>(pad.size()), -1, 0) == 1);
     }
     REQUIRE(X509_set_issuer_name(x.get(), name) == 1);
-    X509_EXTENSION* ext =
-        X509V3_EXT_conf_nid(nullptr, nullptr, NID_basic_constraints, "critical,CA:TRUE");
-    REQUIRE(ext != nullptr);
-    const int added = X509_add_ext(x.get(), ext, -1);
-    X509_EXTENSION_free(ext);
-    REQUIRE(added == 1);
+    const ExtPtr ext{
+        X509V3_EXT_conf_nid(nullptr, nullptr, NID_basic_constraints, "critical,CA:TRUE")};
+    REQUIRE(ext);
+    REQUIRE(X509_add_ext(x.get(), ext.get(), -1) == 1);
     REQUIRE(X509_sign(x.get(), shared_rsa_key(), EVP_sha256()) > 0);
     const BioPtr out{BIO_new(BIO_s_mem())};
     REQUIRE(out);

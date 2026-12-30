@@ -746,8 +746,9 @@ differ between versions.
    a bundle that works.
 3. Create or replace the connection with `tls.ca_pem` (the pin steps are in the
    [user manual](user-manual/outbound-connections.md#tls-trust-settings)).
-4. Confirm after saving. Read the connection and compare each `ca_certificates[].sha256` with
-   `openssl x509 -in ca.pem -outform DER | openssl dgst -sha256 -hex`, and look at `not_after`. Then send one
+4. Confirm after saving. Read the connection and compare each `ca_certificates[].sha256` with the hex digits of
+   `openssl x509 -in ca.pem -outform DER | openssl dgst -sha256 -hex`, and look at `not_after`. That command
+   reads only the first certificate of a file, so give it each root of a bundle in a file of its own. Then send one
    request through the connection: it must be delivered, and `retry_wait` with `not_sent` and a growing attempts count
    means the settings refuse the vendor.
 
@@ -806,10 +807,14 @@ the pins, as well as the host and the token endpoint, before you send the creden
 
 1. **Pause the connection.** A paused connection holds its requests; an unpaused one ends each request it
    claims `dead`, and each needs a `replay` afterwards. The pause writes an `outbound.connection.pause` audit row
-   whose detail carries the stored settings as `tls=ca:<n>,pins:<n>,min:<v>,trust:<16 hex digits>`.
+   whose detail carries the stored settings as `tls=ca:<n>,pins:<n>,min:<v>,trust:<16 hex digits>`. A pause
+   answered `503` may not have happened. Read the connection and see `paused` true before step 2 and again before
+   step 4: a colleague's resume does not move the `revision`, so nothing else tells you.
 2. **Compare** that `trust:` value with the one in the `tls=` of the last `success` row of
    `outbound.connection.create` or `outbound.connection.update` for the same `target_id`. `trust:` is a digest
-   of the bundle and the pins. If they differ, the row was edited, and `ca:` and `pins:` show how. If they
+   of the bundle and the pins. If they differ, the settings in the row are not the ones that were written, and `ca:` and
+   `pins:` can show how (after a [repair](#a-connections-tls-settings-cannot-be-read) it means that the settings you
+   put back are not the ones the credential was sealed with). If they
    agree, the bundle and the pins are as they were written, and the cause is another field. The floor
    (`min:`) is not in `trust:`, so compare it by eye. The comparison is only as good as the audit rows: whoever
    can edit the database can edit them, and a row that was not stored (`Sec-Audit-Failed`) or has
@@ -836,6 +841,8 @@ What you see:
 - Requests of this connection are held as `store_unavailable`; other connections send as usual.
 - `GET`, `PUT`, `DELETE` and pause of this connection fail too, and so does a replace, because each reads the
   connection first. A replace with a corrected bundle cannot repair it.
+- No alert watches for this. The first one is `YuzuOutboundRequestExpiredUnsent`, when the held requests
+  expire.
 
 **Repair: put known-good settings back, in canonical form.** Never only delete the row from `connection_tls`:
 the connection would then read as having no settings. Its sealed credential is bound to the old digest, so
@@ -845,23 +852,40 @@ out `tls`, would seal the credential to the system trust store with no pins.
 1. Create a temporary connection with `POST /api/v1/outbound/connections`: scheme `none`, no allowed
    definitions (so nothing can be sent through it), a new slug, the same host as the broken connection, and
    `tls` set to the settings you know to be right (from a trusted source, as above).
-2. Read it and check that its `tls` is what you meant. The server has put it in canonical form.
-3. As the database administrator, in one transaction, copy its three settings columns onto the broken row, and
-   check that one row changed:
+2. Read it and check that its `tls` is what you meant. The server has put it in canonical form. Its
+   `outbound.connection.create` audit row carries the `trust:` value of these settings: compare it with the last
+   `success` create or update row of the broken connection. If they agree, these are the settings the credential
+   was sealed with.
+3. As the database administrator, in one transaction, keep a copy of the broken row, pause the connection and
+   copy the three settings columns onto it. The pause comes first because the held requests are tried again as
+   soon as the row can be read. The slugs make sure of the two connections; each `UPDATE` must report one row,
+   otherwise `ROLLBACK`:
 
    ```sql
+   BEGIN;
+   SELECT t.* FROM outbound_connection_store.connection_tls AS t
+     JOIN outbound_connection_store.connection AS c ON c.id = t.connection_id
+    WHERE c.slug = '<broken slug>';
+   UPDATE outbound_connection_store.connection SET paused = true WHERE slug = '<broken slug>';
    UPDATE outbound_connection_store.connection_tls AS broken
       SET ca_pem = good.ca_pem, spki_pins = good.spki_pins, min_version = good.min_version
-     FROM outbound_connection_store.connection_tls AS good
-    WHERE broken.connection_id = <broken id> AND good.connection_id = <temporary id>;
+     FROM outbound_connection_store.connection_tls AS good,
+          outbound_connection_store.connection AS b,
+          outbound_connection_store.connection AS g
+    WHERE broken.connection_id = b.id AND b.slug = '<broken slug>'
+      AND good.connection_id = g.id AND g.slug = '<temporary slug>';
+   COMMIT;
    ```
 
-4. Read the broken connection again and compare it with what you expect. Then pause it and do the
-   comparison of [Before you send the credential again](#before-you-send-the-credential-again): the credential
-   opens again only if these are the settings it was sealed with.
-5. Delete the temporary connection (`DELETE`); its settings row goes with it.
+4. Read the broken connection: it is paused, and its `tls` is that of the temporary one. If the `trust:` values
+   of step 2 agreed, go on. If they did not, or could not be compared, replace the connection with this `tls` and
+   the credential, as in [Before you send the credential again](#before-you-send-the-credential-again).
+5. Resume the connection, send one request through it and see it delivered. Replay what ended `dead`.
+6. Delete the temporary connection (`DELETE`); its settings row goes with it.
 
-A direct database change leaves no audit row: write down what you did.
+A direct database change leaves no audit row. Put in the change record who did it and when, the ids of both
+connections, the row you kept and the `trust:` values; the create and delete rows of the temporary connection
+are the audit rows that go with it.
 
 ## A vendor secret is to be changed
 
