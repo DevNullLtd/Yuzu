@@ -25,17 +25,17 @@
 ///      condition holds decides. A rule with a pointer needs the response body as strict JSON
 ///      (parse_strict, at most kMaxResponseBodyBytes), parsed at most once; the rules parse it
 ///      only when such a rule is reached (extraction parses it too, when a spec reads a JSON
-///      pointer). If the body is not usable (empty, not identity-encoded, or refused by the
-///      parser), the rule cannot be decided and the evaluation stops: a mutation with a 2xx status
-///      is `EffectAssumed` when the rule has no `when` and `Ambiguous` when it has, any other
-///      status on a mutation is `Ambiguous`, a read is `ReadFailed`, and `undecidable` is set. A
-///      rule whose status range does not hold the status is skipped and never stops the evaluation,
-///      whatever the body. A rule with `when` needs the body in the same way, and its conditions
-///      must hold as well as its pointer. A condition that is false makes the rule not match. A
-///      condition in doubt (see outbound_conditions.hpp) stops the evaluation exactly as an
-///      unusable body does: no later rule and no table row is consulted. A pointer condition of the
-///      rule that does not hold is read first, so such a rule does not match whatever its `when`
-///      says.
+///      pointer or a first element). If the body is not usable (empty, not identity-encoded, or
+///      refused by the parser), the rule cannot be decided and the evaluation stops: a mutation
+///      with a 2xx status is `EffectAssumed` when the rule has no `when` and `Ambiguous` when it
+///      has, any other status on a mutation is `Ambiguous`, a read is `ReadFailed`, and
+///      `undecidable` is set. A rule whose status range does not hold the status is skipped and
+///      never stops the evaluation, whatever the body. A rule with `when` needs the body in the
+///      same way, and its conditions must hold as well as its pointer. The rule's own `pointer` is
+///      read first: when it does not match, `when` is not read. A false condition makes the rule
+///      not match even when another is in doubt. Otherwise a condition in doubt (see
+///      outbound_conditions.hpp) stops the evaluation exactly as an unusable body does: no later
+///      rule, not-processed status or table row is consulted.
 ///   2. A mutation whose not-processed list holds the status is `NoEffect`.
 ///   3. Otherwise a fixed table by status. On a mutation only a rule can say `Delivered`: a 2xx or
 ///      3xx status no rule matched is `EffectAssumed`; 401 is `AuthFailed`; 429 is `Throttled`; any
@@ -59,8 +59,9 @@
 /// `rule_index`; an effect outside the enum gives `Ambiguous`. The rules, the not-processed list
 /// and the table are not consulted, nothing is extracted, and Retry-After (step 0) is still read.
 /// Every refusal of the validator does this, among them: a not-processed status outside 400-599
-/// or ambiguous-only; a 2xx rule that says `Rejected`, `AuthFailed` or `Throttled` with no
-/// pointer; `Delivered` outside 2xx; a rule whose range reaches outside 100-599; a no-effect
+/// or ambiguous-only; a 2xx rule that says `AuthFailed` or `Throttled`; a 2xx rule that says
+/// `Rejected` with no pointer and no `eq` or `in` condition on a pointer, or `Ambiguous` with no
+/// condition; `Delivered` outside 2xx; a rule whose range reaches outside 100-599; a no-effect
 /// outcome on an ambiguous-only status or a 3xx; `EffectAssumed` outside 3xx; a rule outcome
 /// outside the enum; `Ambiguous` or `EffectAssumed` in a read; a not-processed list or an
 /// extraction on a read; a pointer whose parsed and text halves disagree. A definition that
@@ -169,9 +170,9 @@ struct Evaluation {
 
 /// Why one extraction gave no value. `kCount` is the number of codes, not a code.
 enum class ExtractFault : std::uint8_t {
-    Absent,      ///< no value there: a missing pointer, no usable body, a missing header, or a
-                 ///< reference whose text is empty, or a list with no element that is known to
-                 ///< be the first match
+    Absent,      ///< no value there: a missing pointer, no usable body, a missing header, a
+                 ///< reference whose text is empty, a list with no match, or a list whose first
+                 ///< match is not certain
     NotScalar,   ///< an object, an array, a float or null, or a boolean reference
     TooLong,     ///< more than kMaxExtractedBytes
     ControlByte, ///< a byte below 0x20 or DEL

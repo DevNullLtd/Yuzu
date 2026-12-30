@@ -152,7 +152,8 @@ Truth count_holds(const Condition& c, const Json& doc, VisitBudget& budget) {
 }
 
 Truth condition_holds(const Condition& c, const Json& doc, VisitBudget& budget) {
-    if (c.pointer.has_value() == c.count.has_value() || c.values.empty())
+    if (c.pointer.has_value() == c.count.has_value() || c.values.empty() ||
+        c.op >= ConditionOp::kCount)
         return Truth::Doubt;
     if (c.count.has_value())
         return count_holds(c, doc, budget);

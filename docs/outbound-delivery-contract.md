@@ -208,7 +208,8 @@ throttle declaration of a pack: `ResetForm`, `ThrottleScope` and two bounds (bel
 version 6 includes the guarantee class `probe_reconcile`, the `OnAbsent` enum and two settle-delay
 bounds (below). Registry version 7 includes response conditions: `ConditionOp`, the extraction source
 `first_element` and five bounds (below). A change to the list of statuses that may be read as "the vendor did not act"
-(`kNoEffectStatuses`) raises the version too.
+(`kNoEffectStatuses`) raises the version too, and the lowest accepted version with it, because it
+judges differently what an accepted version allows.
 
 Left out of the registry on purpose, because nothing calls them: a general lookup read role, a
 general equality filter dialect (the only filter is the single key filter of a check request) and
@@ -314,7 +315,7 @@ validator does not detect a rule that an earlier rule shadows.
 | Rule | Refused when |
 |---|---|
 | `delivered` | the range is not wholly inside 200-299 |
-| `rejected` | the range meets 200-299 and has no pointer, or its pointer is the empty root and it has no literal |
+| `rejected` | the range meets 200-299 and the rule has neither a pointer (the empty root without a literal does not count) nor an `eq` or `in` condition on a pointer |
 | `auth_failed`, `throttled` | the range meets 200-299 |
 | `ambiguous` | on a read, or the range meets 200-299 and the rule has no condition (`when`) |
 | `effect_assumed` | on a read, or (mutation) the range is not wholly inside 300-399 |
@@ -376,12 +377,14 @@ variables, so nothing a submitter supplied reaches it.
 
 ### Extraction
 
-Mutations only. A spec reads a JSON pointer or a response header (kept as opaque text), has a
+Mutations only. A spec reads a JSON pointer, a response header (kept as opaque text) or a pointer
+inside the first matching element of a list, has a
 unique name, and at most one spec is the reference to the vendor's record. A response-header
 extraction is refused (`ExtractionFault`, for every spec, not only the reference) when the
 header is named, in any letter case, Set-Cookie, Set-Cookie2, Cookie, Authorization,
 Proxy-Authorization, WWW-Authenticate or Proxy-Authenticate; a JSON-pointer extraction is
-refused when its pointer text is empty (the root).
+refused when its pointer text is empty (the root), and a first-element extraction when its `field` or
+its `pointer` is.
 
 ## Rendering
 
@@ -526,7 +529,7 @@ The steps, in order:
 1. The rules, in order. A rule is considered when its status range holds the status (both ends
    included). A rule with no pointer and no conditions matches. A rule with either needs the body as strict JSON
    (`parse_strict`, at most 1 MiB), read at most once; the rules read it only when such a rule is
-   reached (extraction reads it too, when a spec reads a JSON pointer). With the body parsed, the
+   reached (extraction reads it too, when a spec reads a JSON pointer or a first element). With the body parsed, the
    value at the pointer is read with a const lookup (`pointer_get`): a missing value, `/-` and a
    non-canonical index such as `/01` read nothing and do not match. With no literal, the rule
    matches when the value is present and not null. With a literal: a string matches the same
@@ -597,8 +600,8 @@ nothing: `ambiguous` on a mutation and `read_failed` on a read, with `undecidabl
 false and no `rule_index`; an effect outside the enum gives `ambiguous`. The rules, the
 not-processed list and the table are not consulted and nothing is extracted. Every refusal of the
 validator does this, among them: a not-processed status outside 400-599 or ambiguous-only; a 2xx
-rule that says `rejected`, `auth_failed` or `throttled` with no pointer and no condition
-that names a value; `delivered` outside 2xx; a
+rule that says `auth_failed` or `throttled`; a 2xx rule that says `rejected` with no pointer and no
+`eq` or `in` condition on a pointer, or `ambiguous` with no condition; `delivered` outside 2xx; a
 rule whose range reaches outside 100-599; a no-effect outcome on an ambiguous-only status or a
 3xx; `effect_assumed` outside 3xx; a rule outcome outside the enum; `ambiguous` or
 `effect_assumed` in a read; a not-processed list or an extraction on a read; a pointer whose

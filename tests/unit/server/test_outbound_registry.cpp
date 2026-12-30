@@ -239,4 +239,12 @@ TEST_CASE("registry: bounds are the pinned numbers", "[outbound_registry]") {
     STATIC_REQUIRE(kMinProbeSettleDelay == std::chrono::seconds{1});
     STATIC_REQUIRE(kMaxProbeSettleDelay == std::chrono::seconds{3600});
     STATIC_REQUIRE(kMinProbeSettleDelay < kMaxProbeSettleDelay);
+    // Registry version 7 includes the condition bounds.
+    STATIC_REQUIRE(kMaxConditionsPerRule == 4);
+    STATIC_REQUIRE(kMaxConditionSetLiterals == 32);
+    STATIC_REQUIRE(kMaxConditionListElements == 1'000);
+    STATIC_REQUIRE(kMaxConditionVisits == 10'000);
+    STATIC_REQUIRE(kMaxConditionListsPerDefinition == 10);
+    STATIC_REQUIRE(kMaxConditionListsPerDefinition * kMaxConditionListElements ==
+                   kMaxConditionVisits);
 }

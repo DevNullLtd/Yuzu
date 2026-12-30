@@ -1610,6 +1610,9 @@ TEST_CASE("condition: four to a rule, ten lists to a definition, and the fault's
     CHECK(code_of(d) == std::nullopt);
     d.extraction.push_back(first_spec("b"));
     CHECK(code_of(d) == Code::ConditionFault);
+    CHECK(where_of(d) == "extraction");
+    d.extraction.clear();
+    d.rules[2].when = std::vector(3, list);
     CHECK(where_of(d) == "rules");
     CHECK(definition_fault_name(Code::ConditionFault) == "condition_fault");
 }

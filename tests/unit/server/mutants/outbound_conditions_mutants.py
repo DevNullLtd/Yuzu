@@ -58,6 +58,12 @@ MUTANTS = [
         ("rule.when.empty() && in_range(status, 200, 299)", "in_range(status, 200, 299)")]),
     ("03b-pointer-only-rule-is-ambiguous", RULES, [
         ("rule.when.empty() && in_range(status, 200, 299)", "false")]),
+    ("03c-conditions-read-past-the-rule's-pointer", RULES, [
+        ("    if (rule.pointer.has_value() && !pointer_matches(rule, doc))\n        return Truth::False;\n    return conditions_hold(rule.when, doc, budget);",
+         "    const Truth when = conditions_hold(rule.when, doc, budget);\n    if (when == Truth::True && rule.pointer.has_value() && !pointer_matches(rule, doc))\n        return Truth::False;\n    return when;")]),
+    ("03d-first-element-does-not-read-the-body", RULES, [
+        ("return e.source != ExtractionSource::ResponseHeader;",
+         "return e.source == ExtractionSource::JsonPointer;")]),
     ("04-doubt-wins-over-false", COND, [
         ("        if (holds == Truth::False)\n            return holds;\n        if (holds == Truth::Doubt)\n            all = holds;",
          "        if (holds == Truth::Doubt)\n            return holds;\n        if (holds == Truth::False)\n            all = holds;")]),
@@ -68,6 +74,10 @@ MUTANTS = [
          "    if (parent == nullptr || parent->is_object() || parent->is_null())\n        return {Truth::Doubt, nullptr};")]),
     ("07-wrong-shape-is-missing", COND, [
         ("parent->is_array() && index ? Truth::False : Truth::Doubt", "Truth::False")]),
+    ("07a-leading-zero-is-an-index", COND, [
+        ("(!step.empty() && step.front() != '0' &&", "(!step.empty() &&")]),
+    ("07b-operator-outside-the-enum-can-be-false", COND, [
+        ("c.values.empty() ||\n        c.op >= ConditionOp::kCount)", "c.values.empty())")]),
     ("08-null-is-compared", COND, [
         ("    if (at.value->is_null() && !std::holds_alternative<std::monostate>(c.values.front()))\n        return Truth::False;\n",
          "")]),
@@ -106,6 +116,8 @@ MUTANTS = [
     ("22-list-count-cap-removed", DEFN, [
         ("return lists > kMaxConditionListsPerDefinition ?",
          "return false && lists > kMaxConditionListsPerDefinition ?")]),
+    ("22a-list-fault-always-names-the-rules", DEFN, [
+        ('? "rules" : "extraction"', '? "rules" : "rules"')]),
     ("23-any-condition-justifies-rejected", DEFN, [
         ("return c.pointer.has_value() && (c.op == ConditionOp::Equal || c.op == ConditionOp::InSet);",
          "return c.pointer.has_value();")]),

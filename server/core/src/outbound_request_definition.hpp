@@ -464,8 +464,9 @@ validate_definitions(std::span<const RequestDefinition> defs);
 /// The only statuses in 100-199 and 400-599 that, on a mutation, may be read as "the vendor did
 /// not act": a rule may map one to an outcome other than `Ambiguous`, and `not_processed` may list
 /// one except 401 and 429 (the validator refuses those two there). A change to this list raises
-/// kOutboundRegistryVersion. Every other status in those two ranges (409, 408, 425, 499 and all 1xx
-/// and 5xx among them) can only be read as ambiguous. 2xx and 3xx have their own rules.
+/// kOutboundRegistryVersion and, because it judges differently what an accepted version allows,
+/// kMinOutboundRegistryVersion. Every other status in those two ranges (409, 408, 425, 499 and all
+/// 1xx and 5xx among them) can only be read as ambiguous. 2xx and 3xx have their own rules.
 inline constexpr std::array<unsigned, 16> kNoEffectStatuses = {
     400, 401, 403, 404, 405, 406, 410, 411, 412, 413, 414, 415, 422, 428, 429, 431};
 

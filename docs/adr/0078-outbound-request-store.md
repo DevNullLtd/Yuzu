@@ -34,8 +34,7 @@ schema change.
    over submitter, connection id and definition id (length-prefixed), so keys never collide across
    submitters and one submitter cannot learn another's keys. The payload digest also covers the pack
    name, version, a SHA-256 of the pack document (`Pack::digest()`), the registry version the pack
-   states and the
-   canonical variable bytes. The same key and payload returns the first request, even when it is
+   states and the canonical variable bytes. The same key and payload returns the first request, even when it is
    finished or the queue is full; another payload is `key_conflict`. A request with no key is never
    deduplicated.
 5. **A global queue cap, no per-connection quota.** 10,000 requests and 64 MiB of rendered body bytes

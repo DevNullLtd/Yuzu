@@ -9,9 +9,11 @@
 // Every definition of an accepted pack judges the body under each status that has its own row in
 // the evaluator. Nothing here is guarded: neither the parser nor the evaluator may throw on any
 // bytes. Checked besides memory safety and UB: the same input gives the same answer; an answer that
-// could not be decided is never "delivered" or "rejected" and never a record count; and a rule
-// whose conditions are in doubt, reached first, stops the evaluation (held against
-// conditions_hold).
+// could not be decided is never "delivered" or "rejected" and never a record count; a rule whose
+// conditions are in doubt, reached first, stops the evaluation and leaves a mutation ambiguous; and
+// one whose conditions hold, reached first, is the rule that decides. The last two are held against
+// conditions_hold, so they check how its answer is used, not the comparison itself: the unit tests
+// check that.
 //
 // Registered in tests/fuzz/meson.build AND .clusterfuzzlite/build.sh, with the OpenSSL stand-in
 // headers of tests/fuzz/openssl_stub first on the include path. Keep the two in sync.
@@ -27,6 +29,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <optional>
 #include <string_view>
 
 namespace {
@@ -60,20 +63,24 @@ constexpr std::string_view kPack = R"json({
   ]
 })json";
 
-/// What the rules of `def` say of `doc` before the first one that has a pointer of its own: True
-/// when one of them matches, Doubt when one is in doubt, False when none does either.
-ob::Truth leading_rules(const ob::RequestDefinition& def, int status, const nlohmann::json& doc) {
+/// What the rules of `def` say of `doc` before the first one that has a pointer of its own.
+struct Leading {
+    ob::Truth holds = ob::Truth::False; ///< the first answer that is not False, if any
+    std::size_t rule = 0;               ///< the rule that gave it
+};
+Leading leading_rules(const ob::RequestDefinition& def, int status, const nlohmann::json& doc) {
     ob::VisitBudget budget;
-    for (const auto& rule : def.rules) {
+    for (std::size_t i = 0; i < def.rules.size(); ++i) {
+        const auto& rule = def.rules[i];
         if (status < rule.status_lo || status > rule.status_hi)
             continue;
         if (rule.pointer.has_value())
             break;
         const auto holds = ob::conditions_hold(rule.when, doc, budget);
         if (holds != ob::Truth::False)
-            return holds;
+            return {holds, i};
     }
-    return ob::Truth::False;
+    return {};
 }
 
 void judge(const ob::RequestDefinition& def, std::string_view body) {
@@ -92,8 +99,14 @@ void judge(const ob::RequestDefinition& def, std::string_view body) {
         if (once.evaluation.undecidable && (once.evaluation.outcome == Out::Delivered ||
                                             once.evaluation.outcome == Out::Rejected))
             std::abort();
-        if (doc.has_value() && leading_rules(def, status, *doc) == ob::Truth::Doubt &&
-            !once.evaluation.undecidable)
+        const auto lead = doc.has_value() ? leading_rules(def, status, *doc) : Leading{};
+        if (lead.holds == ob::Truth::Doubt &&
+            (!once.evaluation.undecidable ||
+             (def.effect == ob::Effect::Mutation && once.evaluation.outcome != Out::Ambiguous)))
+            std::abort();
+        // A read with `matches` never names the rule that says delivered.
+        if (lead.holds == ob::Truth::True && !def.matches.has_value() &&
+            once.evaluation.rule_index != std::optional{lead.rule})
             std::abort();
         if (def.matches.has_value()) {
             const auto probe = ob::evaluate_probe(def, "abc123", response, ctx);

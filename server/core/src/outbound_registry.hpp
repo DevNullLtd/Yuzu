@@ -10,7 +10,8 @@
 /// Closed means closed. Each enum below has a fixed number of enumerators, ending in `kCount`
 /// (the count, not a value), and `name()` is the spelling a pack uses for each. The rule for
 /// change: adding an enumerator raises `kOutboundRegistryVersion`, and the same change gives it
-/// an implementation (and a contract row where the enum has a kRows table). Other files include
+/// an implementation (and a contract row where the enum has a kRows table) and makes the pack
+/// parser refuse it in a pack that states a lower version (outbound_pack.cpp). Other files include
 /// this one; none defines another spelling of an enumerator or another copy of a bound listed
 /// below.
 ///

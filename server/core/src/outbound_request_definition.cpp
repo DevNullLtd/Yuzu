@@ -548,15 +548,16 @@ bool pins_a_value(const Condition& c) noexcept {
 }
 
 /// The lists the conditions and the extractions of `d` read, together: see
-/// kMaxConditionListsPerDefinition.
+/// kMaxConditionListsPerDefinition. The fault names the rules when they alone are over it.
 Check check_list_reads(const RequestDefinition& d) {
     std::size_t lists = 0;
     for (const auto& r : d.rules)
         lists += static_cast<std::size_t>(
             std::ranges::count_if(r.when, [](const Condition& c) { return c.count.has_value(); }));
+    const char* where = lists > kMaxConditionListsPerDefinition ? "rules" : "extraction";
     lists += static_cast<std::size_t>(std::ranges::count_if(
         d.extraction, [](const ExtractionSpec& e) { return e.first.has_value(); }));
-    return lists > kMaxConditionListsPerDefinition ? fail(Code::ConditionFault, "rules")
+    return lists > kMaxConditionListsPerDefinition ? fail(Code::ConditionFault, where)
                                                    : std::nullopt;
 }
 

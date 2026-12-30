@@ -145,8 +145,14 @@ A rule may carry conditions on the response body. All of them must hold, and so 
 
 A string literal is at most 256 bytes. A definition may read at most 10 lists, its `count` conditions
 and its `first_element` extractions together. A `rejected` rule for a 2xx status needs a `pointer`
-of its own or a condition with `pointer` and `eq` or `in`: "is not", "more than" and a count do not
-name what the vendor said.
+of its own (not `""` without a `literal`) or a condition with `pointer` and `eq` or `in`: "is not",
+"more than" and a count do not name what the vendor said.
+
+A missing key, or one the condition does not take, is refused as elsewhere in a pack. Literals of the
+wrong type or number and a `field` of `""` are refused as `condition_fault`, at a place such as
+`rules[1].when[0]`; too many conditions in a rule at `rules[1].when`; too many lists at `rules`, or at
+`extraction` when the rules alone are within the limit. An empty `when` is `missing_key`. In a pack that
+states `registry_version` 6, `when` is `unknown_key` and `first_element` is `unknown_name`: state 7.
 
 A condition is true, false or in doubt:
 
@@ -154,13 +160,14 @@ A condition is true, false or in doubt:
 |---|---|
 | a value of the literal's type | the comparison decides |
 | no value at the pointer, or null | false for every `op`, `ne` included. Compared with `null` itself, a null value makes `eq` true and any other value makes `ne` true |
-| a value of another type (a float is not an integer), or a pointer that steps into a string, a number or a boolean, or into an array by a name instead of an index | in doubt |
+| a value of another type (a float is not an integer), or a pointer that steps into a string, a number or a boolean, or into an array by anything but an index (`-` and `01` are not indexes) | in doubt |
 | `count`: no list, or null | false. It is not a count of zero; an empty array is |
+| `count`: an element whose `field` is null | the element does not match, unless `equals` is null. An item with a null state is therefore not counted as failed |
 | `count`: not an array, more than 1,000 elements, an element that is not an object, has no `field` or has one of another type | in doubt |
 
 When every condition is true the rule matches. When one is false it does not match, and the next rule
-is tried. Otherwise one is in doubt, and no later rule and no status default is used: a mutation is
-`ambiguous`, whatever the status, and a read is `read_failed`. A body that cannot be read as JSON
+is tried. Otherwise one is in doubt, and no later rule, not-processed status or status default is
+used: a mutation is `ambiguous`, whatever the status, and a read is `read_failed`. A body that cannot be read as JSON
 does the same to a rule with `when`. An `ambiguous` mutation waits for an operator, or for its check
 request when it is class C, and is not sent again by itself. For class C the check then decides: it
 can end the request `delivered` when the vendor has the record, whatever the answer said of the items.
@@ -193,6 +200,25 @@ first, then what is unclear, then `delivered`:
 A failed batch is refused even when its list cannot be read, because that rule comes first. A batch
 with a failed item, or with an item that cannot be read, is `ambiguous`. A state that no rule names,
 and an answer without `items`, still match no rule.
+
+On a read, a 2xx answer that no rule matches is `delivered`, so a condition on a `delivered` rule
+guards nothing there. Refuse the rest with a second rule. This check request counts the rows only when
+the vendor says the list is complete; any other answer that has a list is refused, and the check is
+asked again:
+
+```json
+[{"status_lo": 200, "status_hi": 200, "outcome": "delivered",
+  "when": [{"pointer": "/complete", "op": "eq", "value": true}]},
+ {"status_lo": 200, "status_hi": 200, "outcome": "rejected", "pointer": "/result"}]
+```
+
+Three more limits to plan for:
+
+- On a 401 or a 429, a condition in doubt also replaces the status default. The request is then
+  `ambiguous` (a read is `read_failed`), and the connection or quota group is not held. Leave
+  conditions off those two statuses unless the vendor's answer needs them.
+- A list that grows past 1,000 elements is in doubt, however its elements read.
+- A count sees the one answer only. If the vendor pages the list, it counts the first page.
 
 ## First element of a list
 
@@ -340,10 +366,12 @@ The server accepts packs that state registry version 6 or 7 (`kMinOutboundRegist
 `registry_version_too_old` (the pack must be revised). A pack may use only what its stated version
 has: `when` in a version 6 pack is `unknown_key`, and `first_element` is `unknown_name`. The stated
 version is part of the pack's bytes and of its digest, so do not raise it in a pack that uses nothing
-new: requests queued under the other bytes would end `dead`, reason `pack_changed`.
+new: requests queued under the other bytes would end `dead`, reason `pack_changed`, and a caller that
+repeats a submit with the same key gets `key_conflict`.
 
 A new version that only adds keeps the lowest accepted version. A change that refuses something an
-accepted version allows, or renders or judges it differently, raises the lowest accepted version. A change to any registry enum or bound, or to the list of statuses that may be
+accepted version allows, or renders or judges it differently, raises the lowest accepted version.
+A change to any registry enum or bound, or to the list of statuses that may be
 read as "the vendor did not act", raises the version. The one exception is `AuthScheme`: a pack has
 no key that names an authentication scheme, so an `AuthScheme` enumerator does not raise it. `pack_format` and `registry_version` are
 judged before the unknown-key check, so a later format reports its version, not a key.

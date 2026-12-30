@@ -3,8 +3,10 @@
 /// @file outbound_conditions.hpp
 /// The response condition evaluator of the outbound REST engine: whether the conditions a pack
 /// declares (Condition, outbound_request_definition.hpp) hold in one JSON document, and which
-/// element of a list is the first that matches. It is the one place that compares a response with
-/// a condition: a caller that needs a comparison calls it and does not write another.
+/// element of a list is the first that matches. It is the one place that judges a `Condition` or an
+/// `ElementMatch`: a caller that needs one calls it and does not write another. A rule's own
+/// `pointer` and `literal` are judged in outbound_outcome_rules.cpp, where a value of
+/// another type, and a path the document cannot hold, do not match; here both are doubt.
 ///
 /// An answer is one of three: true, false or doubt. Doubt means the document does not let the
 /// question be answered. A caller must never read doubt as true, and must not go on as if the
@@ -28,8 +30,10 @@
 /// cannot be read before it is Doubt, and the ones after it are not looked at.
 ///
 /// Every element visited is taken from a VisitBudget that the caller shares over one response; a
-/// spent budget is Doubt. Pure: no I/O, no clock, no state, no logging. Only an allocation failure
-/// throws.
+/// spent budget is Doubt. The budget is a second line of defence: a definition that passed
+/// validation reads at most kMaxConditionListsPerDefinition lists of kMaxConditionListElements
+/// each, which is the whole budget and no more. Pure: no I/O, no clock, no state, no logging. Only
+/// an allocation failure throws.
 
 #include <nlohmann/json.hpp>
 
