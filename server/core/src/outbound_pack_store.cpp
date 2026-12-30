@@ -500,7 +500,7 @@ bool record_shipped_packs(OutboundPackStore& store,
                           std::span<const std::pair<std::string, std::string>> embedded,
                           std::string_view build, yuzu::MetricsRegistry& metrics) {
     metrics.describe(kStoredPackMismatchMetric,
-                     "Shipped packs with no stored version equal to the program's copy, as found "
+                     "Shipped packs with no stored version equal to the server's copy, as found "
                      "at start",
                      "gauge");
     auto& gauge = metrics.gauge(kStoredPackMismatchMetric);
@@ -523,8 +523,8 @@ bool record_shipped_packs(OutboundPackStore& store,
         } else {
             ++mismatched;
             spdlog::error("OutboundPackStore: the stored copy of pack {} version {} is not the "
-                          "program's: stored digest {}, program digest {}; sends use the "
-                          "program's copy",
+                          "server's: stored digest {}, server digest {}; sends use the "
+                          "server's copy",
                           record->name, record->version,
                           record->stored_digest.empty() ? "none" : record->stored_digest,
                           record->shipped_digest);

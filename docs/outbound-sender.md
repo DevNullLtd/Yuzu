@@ -871,7 +871,7 @@ state the settle gave it (an ambiguous send is never repeated; a request that se
 - **Alert rules are samples.** `docs/prometheus/yuzu-alerts.yml` carries a group `yuzu-outbound`
   (dead and expired requests, requests waiting for an operator, a filling queue, a sender that is
   not claiming, an owed audit row, an owed audit row that is holding retries, a refused credential,
-  retention); the three needs-resolution alerts leave out requests whose check is open and before its deadline; it fires only when an operator
+  retention, a stored pack that differs from the server's copy); the three needs-resolution alerts leave out requests whose check is open and before its deadline; it fires only when an operator
   loads that file and routes the alerts, and the [runbook](outbound-runbook.md#alerts-and-what-to-do)
   says what to do for each. Without it the metrics and the audit rows are the signals; an
   operator cancels, resolves or replays a stuck, `needs_resolution` or `dead` request through the REST

@@ -3,7 +3,7 @@
  * (outbound_pack_store.hpp): what a first recording writes, what a second one leaves alone, what
  * the database refuses by itself (changes, removals, a digest that is not the bytes', an oversized
  * pack, a source that does not fit its recorder), how a stored version whose contents differ from
- * the program's is reported (a gauge and an error line, and the start goes on), how a database
+ * the server's is reported (a gauge and an error line, and the start goes on), how a database
  * fault is told from a mismatch (including an id sequence behind the stored ids), that a start
  * whose packs are all stored writes nothing, takes no lock and uses no id, and every missing,
  * switched-off or added part of the schema that leaves the store closed, with what the log names.
@@ -811,7 +811,7 @@ TEST_CASE("pack store[pg]: stored bytes that were altered under the same digest 
     CHECK(r->stored_digest == hex_of(bytes));
 }
 
-TEST_CASE("pack store[pg]: a stored digest that is not the program's is a mismatch even when the "
+TEST_CASE("pack store[pg]: a stored digest that is not the server's is a mismatch even when the "
           "bytes are equal",
           "[pg][outbound_pack_store]") {
     Fixture f;
@@ -827,7 +827,7 @@ TEST_CASE("pack store[pg]: a stored digest that is not the program's is a mismat
     CHECK(r->stored_digest == hex_of("elsewhere"));
 }
 
-TEST_CASE("pack store[pg]: the program's bytes held by an imported entry are a mismatch with no "
+TEST_CASE("pack store[pg]: the server's bytes held by an imported entry are a mismatch with no "
           "stored digest",
           "[pg][outbound_pack_store]") {
     Fixture f;
@@ -871,7 +871,7 @@ TEST_CASE("pack store[pg]: a mismatch is counted, logged by name and both digest
     CHECK(has(text, hex_of(stored_a)));
     CHECK(has(text, hex_of(program_a)));
     CHECK(has(text, "the stored copy of pack pack_c version 1"));
-    CHECK(has(text, "stored digest none, program digest " + hex_of(bytes_c)));
+    CHECK(has(text, "stored digest none, server digest " + hex_of(bytes_c)));
     // No pack bytes: not a text of either copy.
     CHECK_FALSE(has(text, "Example API guide"));
     CHECK_FALSE(has(text, "Idempotency-Key"));

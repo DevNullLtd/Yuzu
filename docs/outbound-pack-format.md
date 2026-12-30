@@ -39,8 +39,8 @@ The build checks bytes only. The server's C++ parser is the one reader of the co
 
 ## The digest list
 
-`tests/outbound_pack_digests.json` lists every `content/packs/*.json` file with the pack's `name`,
-its `version` and the SHA-256 of the file's bytes:
+`tests/outbound_pack_digests.json` lists every `*.json` file under `content/packs/`, in any
+subfolder, with the pack's `name`, its `version` and the SHA-256 of the file's bytes:
 
 ```json
 {"format": 1, "packs": [{"name": "example_api", "version": 1, "sha256": "<64 lower-case hex digits>"}]}
@@ -55,19 +55,35 @@ gate `tests/test_outbound_pack_digests.py` fails when:
 - the list is malformed (an unknown key, a version below 1, a digest that is not 64 lower-case hex
   digits).
 
-In CI the gate also reads the list at the base branch and fails when an entry there is changed or
-missing. To get the digest of a file, run `sha256sum content/packs/<name>.json`.
+In CI the gate also reads the list at the first parent of the merge commit that the job
+`docs-lint-changelog-docs` checked out, and fails when an entry there is changed or missing. The run
+prints how many entries it compared, or that the base has no list. To get the digest of a file, run
+`sha256sum content/packs/<name>.json`.
 
 ## Stored copies
 
-At every start the server records each shipped pack in its database (ADR-0082). A new name and
-version is stored with its exact bytes and digest. A name and version that is already stored is read
-back and compared with the program's copy. If the stored row holds other bytes, the server logs an
-error that names the pack, the version and both digests, raises
-`yuzu_server_outbound_stored_pack_mismatch` and starts. Sends, connection checks and the replay
-preview use the packs in the program, never the stored copy, so a mismatch does not change them. A
-stored version cannot be changed or removed through the server. Raising the version, as the digest
-list requires, is also what keeps a database that holds the old bytes from reporting a mismatch.
+At every start the server records each shipped pack in its database (ADR-0082). It looks up the
+stored row of the pack's name and version. A name and version that is not stored is added with its
+exact bytes and digest. One that is stored is compared with the server's copy: if the stored row
+holds other bytes, or the server's bytes are stored under another entry, the server logs an error
+that names the pack, the version and both digests, raises `yuzu_server_outbound_stored_pack_mismatch`
+and starts. A start whose packs are all stored writes nothing. Sends, connection checks and the
+replay preview use the packs in the server, never the stored copy, so the stored row changes no
+send. A stored version cannot be changed or removed through the server.
+
+The comparison covers the bytes and digest of the versions this server ships, and nothing else.
+
+A pack whose bytes change under the same `version` is a different pack to the sender: a request
+records the pack's digest when it is queued, and a request whose pack has another digest when its
+turn comes ends `dead` with `pack_changed` and is not sent. This is why the digest list requires a
+new `version` for changed bytes, and why the requests queued for a pack should be sent before a
+build that changes it is installed.
+
+The server does not start when the pack store cannot be created or checked, or when a shipped pack
+cannot be recorded or read back. The log lines are `[PG] Refusing to start: outbound pack store
+migration/open failed` and `[PG] Refusing to start: a shipped outbound pack could not be recorded`;
+the `OutboundPackStore:` lines before them name the cause (see the [outbound
+runbook](outbound-runbook.md#the-server-refuses-to-start-on-the-pack-store)).
 
 ## Boot refusal
 

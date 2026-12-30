@@ -8,7 +8,7 @@
 ///
 /// What it is for: a record of every shipped pack version this database has seen, with its digest
 /// and where it came from. Nothing sends from it: the sender, the connection checks and the replay
-/// preview use the packs in the program (DefinitionCatalogue).
+/// preview use the packs in the server (DefinitionCatalogue).
 ///
 /// Never changed: triggers refuse UPDATE, DELETE and TRUNCATE on both tables, and a CHECK ties the
 /// digest to the bytes. This stops mistakes and ordinary SQL. It does not stop the role that owns
@@ -17,7 +17,7 @@
 /// Posture: authoritative. The constructor fails closed (is_open() false) when the schema cannot be
 /// migrated, or when a table, column, key, check or trigger is missing, or a trigger is switched
 /// off or is not the migration's, and every database error is reported as an error, never as "not
-/// stored". A stored version whose contents differ from the program's is reported, not refused: see
+/// stored". A stored version whose contents differ from the server's is reported, not refused: see
 /// record_shipped_packs.
 
 #include <cstdint>
@@ -39,7 +39,7 @@ class PgPool;
 
 namespace yuzu::server::outbound {
 
-/// Gauge: how many shipped packs have no stored version equal to the program's copy, as found when
+/// Gauge: how many shipped packs have no stored version equal to the server's copy, as found when
 /// this process started. 0 when every one matches.
 inline constexpr const char* kStoredPackMismatchMetric =
     "yuzu_server_outbound_stored_pack_mismatch";
@@ -57,7 +57,7 @@ enum class PackRecordFault : std::uint8_t {
 /// What the store holds for a shipped pack after record_shipped.
 enum class PackRecordState : std::uint8_t {
     Added,         ///< this call stored it
-    AlreadyStored, ///< the stored row equals the program's copy
+    AlreadyStored, ///< the stored row equals the server's copy
     Mismatch,      ///< the version is stored with other contents, or the bytes under another entry
 };
 
@@ -65,7 +65,7 @@ struct PackRecord {
     PackRecordState state;
     std::string name;
     std::uint32_t version;
-    std::string shipped_digest; ///< hex, of the program's bytes
+    std::string shipped_digest; ///< hex, of the server's bytes
     /// Hex, as stored; empty when no shipped row of this name and version exists.
     std::string stored_digest;
 };
@@ -100,7 +100,7 @@ private:
 /// Records every shipped pack (kBundledOutboundPacks) and sets kStoredPackMismatchMetric. A pack
 /// that matches is logged at info with its name, version and digest. A mismatch is logged as an
 /// error that names the pack, the version and both digests, and the start goes on: sends use the
-/// program's copy. Returns false, logged, when a pack could not be recorded or looked up: the
+/// server's copy. Returns false, logged, when a pack could not be recorded or looked up: the
 /// caller refuses the start.
 [[nodiscard]] bool
 record_shipped_packs(OutboundPackStore& store,

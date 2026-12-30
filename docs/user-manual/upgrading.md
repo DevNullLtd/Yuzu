@@ -17,22 +17,27 @@ This describes the build on a fresh database.
 
 - **Schema.** The server creates the `outbound_pack_store` schema (tables `pack` and `definition`,
   version 1) at its first start and records each shipped outbound request pack in it, with the
-  pack's exact bytes and digest. The first start stores the ServiceNow table pack, version 3. There
-  is nothing to configure, and `pg_dump` covers the new tables. The database role the server uses
-  must be able to create the schema, its tables and its triggers, as for the other stores.
+  pack's exact bytes and digest. The first start stores the ServiceNow table pack, version 3. A
+  start whose packs are all stored writes nothing. There is nothing to configure, and `pg_dump`
+  covers the new tables. The database role the server uses must be able to create the schema, its
+  tables and its triggers, as for the other stores.
 - **A start that is refused.** The server does not start when the store cannot be created or
   checked: the migration fails, a table, column, key, check or trigger is missing or switched off,
   a statement fails, or a shipped pack cannot be recorded or read back. The log line begins
-  `[PG] Refusing to start`.
+  `[PG] Refusing to start`, and the lines before it, which begin `OutboundPackStore:`, name the
+  part. [The runbook](../outbound-runbook.md#the-server-refuses-to-start-on-the-pack-store) lists
+  each line, its cause and the safe repair.
 - **A start that is not refused.** If the database already holds a shipped pack's name and version
   with other bytes than the server's copy, the server logs an error that names the pack, the
   version and both digests, sets `yuzu_server_outbound_stored_pack_mismatch` to the number of such
-  packs, and starts. Sends use the packs in the server, so they are not affected. See [the
+  packs, and starts. The stored row changes no send, because sends use the packs in the server. A
+  pack whose bytes change does end the requests still queued for it (`pack_changed`), so let the
+  queue of that pack empty before you install a build that changes it. See [the
   runbook](../outbound-runbook.md#a-stored-pack-differs-from-the-servers-copy).
 - **What reads the store.** Nothing sends from it, and it has no route, tool or screen. A stored
   version cannot be changed or removed through the server.
 - **Health.** `/health` and `/readyz` report the store as `outbound_pack_store`. A content mismatch
-  does not show there.
+  does not show there: watch the gauge `yuzu_server_outbound_stored_pack_mismatch` for it.
 - **Alert.** The sample rules file has `YuzuOutboundStoredPackMismatch` in the group
   `yuzu-outbound`; nothing loads that file for you.
 

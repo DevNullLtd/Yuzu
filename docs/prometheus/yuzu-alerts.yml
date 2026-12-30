@@ -11251,23 +11251,26 @@ groups:
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
 
       - alert: YuzuOutboundStoredPackMismatch
-        # The database already holds a shipped pack under the same name and version as one this
-        # server ships, with other contents (or holds this server's bytes under another entry). The
-        # gauge is set once, when the server starts: it counts the shipped packs with no stored
-        # version equal to the server's copy, so it clears only on a restart that finds none. Sends
-        # are not affected: the sender, the connection checks and the replay preview use the packs
-        # in the program, never the stored copy. The server log names each pack, its version and
-        # both digests. Every replica sets it, so the largest value per job is read.
+        # On one server, the database has no stored version equal to the server's copy of at least
+        # one shipped pack: the row of that name and version holds other bytes, or the server's
+        # bytes are stored under another entry. The gauge is set once, when that server starts, so
+        # it clears only on a restart that finds none. Each replica is read on its own, so the
+        # alert names the replica that still holds the value. The stored row changes no send: the
+        # sender, the connection checks and the replay preview use the server's copy. A pack whose
+        # bytes changed does end the requests queued for it (`pack_changed`). The server log names
+        # each pack, its version and both digests.
         expr: |
-          max by (job) (yuzu_server_outbound_stored_pack_mismatch) > 0
+          max by (job, instance) (yuzu_server_outbound_stored_pack_mismatch) > 0
         for: 5m
         labels:
           severity: warning
         annotations:
-          summary: "A stored outbound pack differs from the server's copy ({{ $labels.job }})"
+          summary: "A stored outbound pack differs from the server's copy ({{ $labels.job }}, {{ $labels.instance }})"
           description: >-
-            {{ $value | printf "%.0f" }} shipped outbound packs have a stored version with other
-            contents than the copy in this server, as found when it started. Sends use the
-            server's copy and are not affected. The server log names each pack, its version and
-            both digests; the runbook says what to do.
-          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
+            On {{ $labels.instance }}, {{ $value | printf "%.0f" }} shipped outbound packs have no
+            stored version equal to the server's copy, as found when it started. The stored row
+            changes no send. A pack with changed bytes ends the requests still queued for it
+            (`pack_changed`), so let that queue empty before installing a build that changes a pack.
+            The server log names each pack, its version and both digests; the runbook says what to
+            do. The value clears when that server restarts and finds none.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#a-stored-pack-differs-from-the-servers-copy"

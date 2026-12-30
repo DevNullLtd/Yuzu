@@ -2,7 +2,7 @@
 """Mutation suite for the store of outbound request packs: the migration (the checks, keys and
 triggers of the two tables and the guard function), the schema check at open (each probe line), the
 one recording call `record_shipped` (the look-up before the insert, the insert, the definitions, the
-look-up after it, the comparison of what is stored with the program's copy, the answer for each
+look-up after it, the comparison of what is stored with the server's copy, the answer for each
 outcome, the faults, the isolation level, the commit) and the start call `record_shipped_packs` (what
 counts as a mismatch, the gauge, the log lines, what stops the start).
 
@@ -24,7 +24,7 @@ count for the SAME filter.
     still killed, and the name is then the one to fix.
 
 Left out, and why:
-  * Removing any ONE of the three terms that compare a stored pack with the program's copy (the
+  * Removing any ONE of the three terms that compare a stored pack with the server's copy (the
     digest, the bytes, the digest being the bytes' own) changes nothing: any two imply the third.
     The three mutants that keep one term only are in the list.
   * A key's valid-index test in the keys-and-checks probe (`indisvalid`): an invalid index on a
@@ -122,9 +122,9 @@ T_IMPORTED = ("pack store[pg]: an imported row with a shipped name and version d
 T_OTHERBYTES = ("pack store[pg]: the same name and version with other bytes is a mismatch, and "
                 "nothing is written")
 T_ALTERED = "pack store[pg]: stored bytes that were altered under the same digest are a mismatch"
-T_DIGEST = ("pack store[pg]: a stored digest that is not the program's is a mismatch even when the "
+T_DIGEST = ("pack store[pg]: a stored digest that is not the server's is a mismatch even when the "
             "bytes are equal")
-T_HELD = ("pack store[pg]: the program's bytes held by an imported entry are a mismatch with no "
+T_HELD = ("pack store[pg]: the server's bytes held by an imported entry are a mismatch with no "
           "stored digest")
 T_COUNTED = ("pack store[pg]: a mismatch is counted, logged by name and both digests, and the "
              "start goes on")
@@ -509,7 +509,7 @@ MUTANTS = [
     ("56-log-line-lacks-the-stored-digest", ("store",), T_COUNTED, [
         (STORE_CPP, replace_once('record->stored_digest.empty() ? "none" : record->stored_digest,',
                                  '"none",'))]),
-    # 57 the log line has no program digest
+    # 57 the log line has no server digest
     ("57-log-line-lacks-the-program-digest", ("store",), T_COUNTED, [
         (STORE_CPP, replace_once(MISMATCH_LOG_TAIL, MISMATCH_LOG_TAIL.replace(
             "record->shipped_digest);", "std::string{});")))]),

@@ -16816,8 +16816,8 @@ tests:
             value: 1
 
   # CASE - a stored pack that differs from the server's copy raises the warning after five
-  # minutes, and it clears when a restart finds none. RED if the series name, the 5m hold or the
-  # severity changes.
+  # minutes, no sooner and no later, and it clears when a restart finds none. RED if the series
+  # name, the 5m hold (in either direction) or the severity changes.
   - interval: 1m
     name: outbound stored pack mismatch - a mismatch fires after five minutes, then clears
     input_series:
@@ -16828,18 +16828,18 @@ tests:
         eval_time: 4m
         exp_samples: []
       - expr: 'ALERTS{alertname="YuzuOutboundStoredPackMismatch", alertstate="firing"}'
-        eval_time: 10m
+        eval_time: 6m
         exp_samples:
-          - labels: 'ALERTS{alertname="YuzuOutboundStoredPackMismatch", alertstate="firing", job="yuzu", severity="warning"}'
+          - labels: 'ALERTS{alertname="YuzuOutboundStoredPackMismatch", alertstate="firing", job="yuzu", instance="s1", severity="warning"}'
             value: 1
       - expr: 'ALERTS{alertname="YuzuOutboundStoredPackMismatch", alertstate="firing"}'
         eval_time: 40m
         exp_samples: []
 
-  # CASE - a zero gauge, and a mismatch that is gone within five minutes, stay quiet. Another
-  # replica that reads zero does not hide a replica that reads one (the largest value is read).
+  # CASE - a zero gauge, and a mismatch that is gone within five minutes, stay quiet. A replica
+  # that reads one fires on its own, whatever the other replicas of its job read.
   - interval: 1m
-    name: outbound stored pack mismatch - zero or a short blip stays quiet, the largest replica counts
+    name: outbound stored pack mismatch - zero or a short blip stays quiet, each replica counts
     input_series:
       - series: 'yuzu_server_outbound_stored_pack_mismatch{job="yuzu",instance="s1"}'
         values: "0x60"
@@ -16858,5 +16858,5 @@ tests:
       - expr: 'ALERTS{alertname="YuzuOutboundStoredPackMismatch", alertstate="firing", job="multi"}'
         eval_time: 30m
         exp_samples:
-          - labels: 'ALERTS{alertname="YuzuOutboundStoredPackMismatch", alertstate="firing", job="multi", severity="warning"}'
+          - labels: 'ALERTS{alertname="YuzuOutboundStoredPackMismatch", alertstate="firing", job="multi", instance="s5", severity="warning"}'
             value: 1

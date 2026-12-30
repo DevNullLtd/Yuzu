@@ -794,11 +794,11 @@ requests, and an empty list does not mean nothing happened.
 | `YuzuOutboundRetentionDeclined` | info | a retention pass was declined by the clock guard or for want of a clock reading in the last 24 hours | [Retention is not deleting](#retention-is-not-deleting) |
 | `YuzuOutboundRetentionPayloadsOverdue` | warning | ended requests still hold their variable values more than 31 days after they ended, for 6 hours | [Variable values are overdue](#variable-values-are-overdue) |
 | `YuzuOutboundRetentionLockHeld` | warning | passes of one target ended `lock_held` at least five times in 6 hours, summed over replicas (with one blocked replica, nearly every hourly pass of that target on it) | [Retention is waiting on a locked row](#retention-is-waiting-on-a-locked-row) |
-| `YuzuOutboundStoredPackMismatch` | warning | at least one shipped pack has a stored version with other contents than the server's copy, as found at start, for 5 minutes | [A stored pack differs from the server's copy](#a-stored-pack-differs-from-the-servers-copy) |
+| `YuzuOutboundStoredPackMismatch` | warning | on one server, at least one shipped pack has no stored version equal to the server's copy, as found when that server started, for 5 minutes | [A stored pack differs from the server's copy](#a-stored-pack-differs-from-the-servers-copy) |
 
 The counters behind the alerts that count events are created at 0 at start-up. An event in the
 first scrape interval after a restart is therefore not seen by them; the alerts that read a gauge
-(the `needs_resolution` ones, the queue depth, the audit debt and the due age) do not have that gap.
+(the `needs_resolution` ones, the queue depth, the audit debt, the due age, the overdue variable values and the stored pack mismatch) do not have that gap.
 
 ### A request ended dead
 
@@ -1216,26 +1216,73 @@ when it began.
 
 `YuzuOutboundStoredPackMismatch`.
 
-- **Meaning.** At start the server records each shipped pack in its database. This database already
-  holds a pack of the same name and version with other bytes than the copy in this server, or holds
-  this server's bytes under another entry. The gauge `yuzu_server_outbound_stored_pack_mismatch`
-  counts such packs, as found when the server started; it is set once, so it falls to 0 only on a
-  start that finds none. Sends are not affected: the sender, the connection checks and the replay
-  preview use the packs in the server, never the stored copy. The usual causes are a pack file that
-  was edited without raising its `version`, and a database that a server built from other pack files
-  has already recorded.
-- **Read.** The server log at start: one error line for each such pack, naming the pack, its version
-  and both digests. Compare the digest of the pack file in your build (`sha256sum` of the file under
-  `content/packs/`) with the two digests. A stored digest of `none` means no shipped entry has that
-  name and version, and the same bytes are stored under another entry. On every replica the gauge shows the figure that replica
-  found, and a replica that has not been restarted keeps its value.
-- **Do.** No send needs stopping and nothing is lost. A stored version cannot be edited or removed
-  through the server, and the database refuses it; do not switch the protections off. Either of
-  these ends the mismatch:
-  1. Install a build whose pack file has a higher `version`. The new version is stored beside the
-     old one, and the next start finds a matching row for the new version and reports 0.
-  2. Restore the database from a backup taken before the other bytes were recorded, then start the
-     server. The backup holds the version with the bytes you ship, or none.
+- **Meaning.** At start the server records each shipped pack in its database. For this server the
+  database has no stored version equal to the server's copy of at least one pack: the row of that
+  name and version holds other bytes, or the server's bytes are stored under another entry. The
+  gauge `yuzu_server_outbound_stored_pack_mismatch` counts such packs as found when the server
+  started; it is set once, so it falls to 0 only on a start that finds none, and a replica that
+  has not been restarted keeps its value. The alert reads each replica separately. The causes are a
+  pack file whose bytes were changed without raising its `version`, and a row that was changed in
+  the database outside the server. **Sends do not change because of the stored row**: the sender,
+  the connection checks and the replay preview use the server's copy. A changed pack does change
+  them: a request records the pack's digest when it is queued, and if the pack in the server has
+  another digest when the request's turn comes, the request ends `dead` with `pack_changed` and is
+  not sent (see [A request ended dead](#a-request-ended-dead)).
+- **Read.** The server log at start has one error line for each such pack, naming the pack, its
+  version, the server's digest and the stored digest. Two different digests mean the stored bytes
+  differ from the server's. Two equal digests mean the bytes under that digest differ, which only
+  a change made in the database outside the server can produce. A stored digest of `none` means no
+  shipped row has that name and version and the same bytes are stored under another entry. To see
+  the stored row and the build that recorded it, run as a database role that can read the schema:
+
+  ```sql
+  SELECT version, encode(digest, 'hex') AS digest, recorded_build, recorded_at, source_ref
+    FROM outbound_pack_store.pack WHERE source = 'shipped' AND name = '<pack name>';
+  ```
+
+  For a stored digest of `none`, find the entry that holds the bytes:
+  `SELECT source, name, version FROM outbound_pack_store.pack WHERE digest = decode('<server digest>', 'hex');`
+- **Do.** No send needs stopping. A stored version cannot be edited or removed through the server,
+  and the database refuses it; do not switch the protections off. A restore of the whole database is
+  not a remedy: it returns every store in that database (requests and their dedup records, audit
+  rows, accounts, certificates) to the state of the backup, and a request that was already sent can
+  then be sent again.
+  1. The mismatch can wait. Until the cause is gone the alert stays on. If you accept that, silence
+     the alert for a fixed period (for example 30 days) and set a date to look again. Report the log
+     line, with both digests, to the project.
+  2. A build whose pack file has a higher `version` stores the new version beside the old one, and
+     its start reports 0. Installing it also changes the pack the sender uses, so every request
+     still queued for that pack ends `dead` (`pack_changed`) when its turn comes. Let the queue of
+     that pack empty first: list `GET /api/v1/outbound/requests?state=<state>` (or
+     `list_outbound_requests`) for `pending`, `sending`, `retry_wait` and `needs_resolution`, and
+     wait until none names the pack. A `dead` request keeps its caller key (see [A key is
+     blocked](#a-key-is-blocked)).
+  3. In an evaluation or test database that holds nothing you need, create a new database and
+     start the server on it.
+  Each replica clears its own value when it restarts and finds no mismatch.
+
+## The server refuses to start on the pack store
+
+The server checks the pack store at every start and records each shipped pack in it. When that
+fails, the log has a line that begins `OutboundPackStore:` or `PgMigrationRunner:`, and then
+`[PG] Refusing to start: outbound pack store migration/open failed` or `[PG] Refusing to start: a
+shipped outbound pack could not be recorded`. Read the first line of the failure, not the last. Stop
+every replica before you repair a database object. A stored pack that differs from the server's copy
+does not refuse the start (see [A stored pack
+differs](#a-stored-pack-differs-from-the-servers-copy)).
+
+| Log line | Cause | Action |
+|---|---|---|
+| `OutboundPackStore: missing or altered (triggers): <table>:<name>:<type>:<state>:<flag>` with `D`, `A` or `R` as the fourth field, then `OutboundPackStore: the schema is not as the migration made it (triggers)` | A trigger is switched off (`D`), always on (`A`) or on for replica sessions only (`R`); a partial restore with triggers disabled can leave `D` | `ALTER TABLE outbound_pack_store.<table> ENABLE TRIGGER <name>;` as the role that owns the table, once for each trigger named, then start the server. Do not use `DISABLE`. |
+| `OutboundPackStore: found but not expected (triggers): <text>` | A trigger was added to `pack` or `definition`, or one of the expected triggers differs (the last field is `false`) | For a trigger someone added: `DROP TRIGGER <name> ON outbound_pack_store.<table>;` as the table owner, then start the server. For an expected trigger that differs, see the next row |
+| `OutboundPackStore: missing or altered (triggers)`, `(columns)` or `(keys and checks)` with no matching state `D`, `A` or `R`; or `PgMigrationRunner:` naming `outbound_pack_store` (version 0 with tables, a recorded migration that differs) | A table, column, key, check or expected trigger is missing or changed | The server repairs nothing. This needs a restore of the database as described in [server administration](user-manual/server-admin.md#backing-up-postgresql-state); a restore returns every store in the database to the state of the backup, so read what that takes back first. |
+| An `OutboundPackStore:` line that ends in a PostgreSQL message such as `canceling statement due to lock timeout` (`the schema cannot be read`, `look-up failed`, `pack insert failed`, `commit failed`), or `OutboundPackStore: ... no database connection` | No connection, a statement timeout (30 seconds) or a lock wait (10 seconds) | Find the session that holds the lock or end the outage (`pg_stat_activity`, `pg_locks`), then start the server. A lock held by DDL, a restore or `VACUUM FULL` is released when that work ends |
+| `OutboundPackStore: <pack> <version>: the insert stored no row, and no row holds this version or these bytes; check that the sequence of pack.id is not behind the stored ids` | The sequence of `pack.id` is behind the stored ids (as after a table-only or logical restore) | `SELECT setval('outbound_pack_store.pack_id_seq', (SELECT COALESCE(MAX(id), 0) + 1 FROM outbound_pack_store.pack), false);` as the role that owns the sequence, then start the server |
+| `OutboundPackStore: <file>: the pack is invalid` | The pack the server ships does not pass its own parser: a defect in the build | Install a build that starts, and report the line to the project |
+
+If the unit stops after the failures (`start-limit-hit`: three starts in 60 seconds), fix the cause
+first, then clear the state with `systemctl reset-failed yuzu-server` and start it again. Each repair
+above is safe to run once the replicas are stopped; none changes a stored pack.
 
 ## What the audit trail records
 
