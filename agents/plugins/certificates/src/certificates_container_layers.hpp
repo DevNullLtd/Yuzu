@@ -403,6 +403,9 @@ private:
         return true;
     }
 
+    /// The stop asked while one image's names or diff ids are inserted: once in every 1,024 of them. `n` counts from 1.
+    [[nodiscard]] bool poll_insert(std::size_t n) { return n % 1024 != 0 || poll(); }
+
     /// A stop or a spent bound: nothing more is read.
     [[nodiscard]] bool ended() const noexcept { return interrupted_ || spent_; }
 
@@ -552,8 +555,12 @@ private:
             return;
         a->layer = layer;
         a->images.insert(image_id);
-        for (const auto& n : names)
+        std::size_t inserted = 0;
+        for (const auto& n : names) {
+            if (!poll_insert(++inserted))
+                return;
             a->tags.emplace(n, image_id);
+        }
     }
 
     void add_container(const std::string& root_id, const std::string& container) {
@@ -648,7 +655,10 @@ private:
                 continue; // the reason is noted, and no layer joins through this image
             if (!parsed || !sax.shaped())
                 note("format_unsupported");
+            std::size_t inserted = 0;
             for (const auto& d : sax.diff_ids) {
+                if (!poll_insert(++inserted))
+                    return;
                 if (const auto hex = digest_hex(d))
                     joins[*hex].insert(name);
                 else
@@ -739,7 +749,10 @@ private:
                 }
                 std::set<std::string> names;
                 if (const auto n = im.find("names"); n != im.end() && n->is_array()) {
+                    std::size_t inserted = 0;
                     for (const auto& v : *n) {
+                        if (!poll_insert(++inserted))
+                            return;
                         if (v.is_string() && name_ok(v.get_ref<const std::string&>()))
                             names.insert(v.get_ref<const std::string&>());
                         else

@@ -600,6 +600,46 @@ TEST_CASE("the stop is asked in the join, once per image and per chain step, and
     }
 }
 
+TEST_CASE("the stop is asked inside one large image once in every 1,024 names or diff ids [stop]",
+          "[certificates][container_layers]") {
+    const auto id_of = [](unsigned i) { return hex64(0x4000 + i); };
+    const auto names = [](unsigned) {
+        std::string n = ",\"names\":[";
+        for (unsigned i = 0; i < 3'000; ++i)
+            n += std::string{i == 0 ? "" : ","} + "\"a/b:" + std::to_string(i) + "\"";
+        return n + "]";
+    };
+    FakeFs control = storage_chain(1, 1, id_of, names);
+    REQUIRE(cl::resolve_layers(control.fs(), kStorage, cl::StoreKind::containers_storage).state == "complete");
+    // four asks before the listings and documents, the image, two while its names are read, its one chain step, two
+    // while they are inserted into the root, and the containers document
+    CHECK(control.stops == 4 + 1 + 2 + 1 + 2 + 1);
+    for (const int ask : {4 + 1 + 2, 4 + 1 + 2 + 1 + 1}) { // inside the names, and inside the inserts
+        INFO("ask " << ask);
+        FakeFs f = storage_chain(1, 1, id_of, names);
+        f.stop_at_ask = ask;
+        const auto out = cl::resolve_layers(f.fs(), kStorage, cl::StoreKind::containers_storage);
+        CHECK(out.interrupted);
+        CHECK(out.state == "partial");
+        CHECK(out.reason == "walk_budget");
+        CHECK(out.roots.empty());
+        CHECK(f.stops == ask);
+        CHECK(f.calls() == 4); // nothing is asked of the store after the stop
+    }
+
+    // the chain's diff id and 2,999 others, so the join is the small store's and only the inserts add asks
+    std::string config = "{\"rootfs\":{\"diff_ids\":[\"sha256:" + kDiffBase + "\"";
+    for (unsigned i = 1; i < 3'000; ++i)
+        config += ",\"sha256:" + hex64(0x90000 + i) + "\"";
+    const std::string at = std::string{kDocker} + "/image/overlay2/imagedb/content/sha256/" + hex64(0x70000);
+    FakeFs whole = docker_shared(1);
+    whole.file(at, config + "]}}");
+    REQUIRE(cl::resolve_layers(whole.fs(), kDocker, cl::StoreKind::docker_overlay2).state == "complete");
+    FakeFs one = docker_shared(1);
+    CHECK(cl::resolve_layers(one.fs(), kDocker, cl::StoreKind::docker_overlay2).state == "complete");
+    CHECK(whole.stops == one.stops + 2); // two asks while the 3,000 ids are inserted
+}
+
 TEST_CASE("a join of more than 1,048,576 steps ends as partial|walk_budget and keeps the roots met [join]",
           "[certificates][container_layers][cert_bounds]") {
     static_assert(cl::kMaxStoreJoinSteps == 1'048'576);
