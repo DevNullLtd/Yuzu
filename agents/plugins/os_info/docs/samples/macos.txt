@@ -1,4 +1,4 @@
-captured: macos macOS 27.3.1 arm64 · bare-metal · 2026-12-30 · euid 501 · leg-hash 8971e6e52c5a
+captured: macos macOS 27.3.1 arm64 · bare-metal · 2026-12-30 · euid 501 · leg-hash 3f729fd29101
 == action=os_name
 os_name|macOS 27.3.1
 [result_status] UNDECLARED / UNKNOWN / 
@@ -17,8 +17,8 @@ os_arch|arm64
 [result_status] UNDECLARED / UNKNOWN / 
 
 == action=uptime
-uptime_seconds|510259
-uptime_display|5d 21h 44m
+uptime_seconds|521500
+uptime_display|6d 0h 51m
 [result_status] UNDECLARED / UNKNOWN / 
 
 == action=os_display_version
