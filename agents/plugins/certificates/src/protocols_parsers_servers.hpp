@@ -145,6 +145,10 @@ public:
         tok.kind = NginxTok::K::word;
         if (c == '"' || c == '\'') {
             ++i_;
+            std::size_t stop = i_; // the closing quote, or the end of the text: the word is reserved once
+            while (stop < t_.size() && t_[stop] != c)
+                stop += t_[stop] == '\\' && stop + 1 < t_.size() ? 2 : 1;
+            tok.text.reserve(stop - i_);
             while (i_ < t_.size() && t_[i_] != c) {
                 if (t_[i_] == '\\' && i_ + 1 < t_.size()) {
                     // nginx's own rule (ngx_conf_read_token): a backslash is dropped before a quote or a backslash
@@ -297,7 +301,7 @@ inline bool parse_nginx_conf(std::string_view text, const FileCtx& f, NginxState
         const auto name = lower_ascii(stmt[0].text);
         const auto line = stmt[0].line;
         std::vector<std::string> args; // the words are moved: a statement is held once
-        args.reserve(stmt.empty() ? 0 : stmt.size() - 1);
+        args.reserve(stmt.size() - 1);
         for (std::size_t i = 1; i < stmt.size(); ++i)
             args.push_back(std::move(stmt[i].text));
         stmt.clear();
@@ -434,20 +438,29 @@ inline std::optional<std::vector<std::string>> apache_args(std::string_view s) {
             ++i;
         if (i >= s.size())
             break;
-        std::string a;
+        std::string a; // built at its final size: one allocation an argument
         if (s[i] == '"' || s[i] == '\'') {
             const char q = s[i++];
-            while (i < s.size() && s[i] != q) {
-                if (s[i] == '\\' && i + 1 < s.size() && (s[i + 1] == '\\' || s[i + 1] == q))
+            const auto escapes = [&](std::size_t at) {
+                return s[at] == '\\' && at + 1 < s.size() && (s[at + 1] == '\\' || s[at + 1] == q);
+            };
+            std::size_t stop = i;
+            while (stop < s.size() && s[stop] != q)
+                stop += escapes(stop) ? 2 : 1;
+            if (stop >= s.size())
+                return std::nullopt;
+            a.reserve(stop - i);
+            while (i < stop) {
+                if (escapes(i))
                     ++i;
                 a += s[i++];
             }
-            if (i >= s.size())
-                return std::nullopt;
             ++i; // the closing quote
         } else {
+            const std::size_t from = i;
             while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i])) == 0)
-                a += s[i++];
+                ++i;
+            a = s.substr(from, i - from);
         }
         out.push_back(std::move(a));
     }

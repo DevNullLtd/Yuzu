@@ -39,6 +39,9 @@ thread_local std::size_t g_needle_freed = 0;
 thread_local bool g_measure = false;
 thread_local std::ptrdiff_t g_held = 0;
 thread_local std::ptrdiff_t g_peak = 0;
+// while non-zero, the allocations of at least that many bytes on this thread are counted
+thread_local std::size_t g_count_from = 0;
+thread_local std::size_t g_counted = 0;
 
 /// The header that keeps a block's size, wide enough to keep the block aligned as operator new promises.
 constexpr std::size_t kHeader = alignof(std::max_align_t);
@@ -60,6 +63,8 @@ void release(void* p) noexcept {
 void* operator new(std::size_t n) {
     if (g_fail_in != 0 && --g_fail_in == 0)
         throw std::bad_alloc{};
+    if (g_count_from != 0 && n >= g_count_from)
+        ++g_counted;
     if (auto* base = static_cast<unsigned char*>(std::malloc(kHeader + n))) {
         std::memcpy(base, &n, sizeof n);
         if (g_measure) {
@@ -183,6 +188,29 @@ TEST_CASE("cert alloc: a swanctl reference that names a PIN is copied into no bl
     g_needle = {};
     CHECK(g_needle_freed == 0);
     CHECK(bound == "pkcs11:");
+}
+
+TEST_CASE("cert alloc: a long Apache argument and a long quoted nginx word are each allocated once", "[cert_alloc]") {
+    namespace cp = yuzu::certificates_protocols;
+    const std::string word(1000, 'a');
+    const std::string quoted = "\"" + word + "\\\"\""; // quoted, with one escaped quote
+    const std::string line = quoted + " " + word;
+    g_count_from = 200; // above every block the argument list itself takes
+    g_counted = 0;
+    const auto args = cp::detail::apache_args(line);
+    g_count_from = 0;
+    CHECK(g_counted == 2);
+    REQUIRE(args);
+    CHECK(*args == std::vector<std::string>{word + "\"", word});
+
+    const std::string statement = quoted + ";";
+    cp::detail::NginxLexer lex(statement);
+    g_count_from = 200;
+    g_counted = 0;
+    const auto tok = lex.next();
+    g_count_from = 0;
+    CHECK(g_counted == 1);
+    CHECK(tok.text == word + "\"");
 }
 
 TEST_CASE("cert alloc: the words of an nginx statement at the word bound are moved, never copied", "[cert_alloc]") {
