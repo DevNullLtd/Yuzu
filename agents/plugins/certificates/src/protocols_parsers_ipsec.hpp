@@ -63,8 +63,8 @@ inline std::vector<std::string_view> split_commas(std::string_view v) {
 /// When a piece is a reference opaque_ref cuts, the boundaries cannot be known (a URI and a PIN can hold a comma), so
 /// the WHOLE value is one row: `bind(value)` cuts it, and a value that is not cut as a whole (a path leads it) is
 /// `withhold()`, a row that shows nothing. That one row is complete when the value is one URI: no blank follows its
-/// first comma (a URI holds none) and no later piece reads as another reference (one opaque_ref cuts, one led by `/`
-/// or `%`, one with a certificate extension). Otherwise it ends the source partial (unsupported_layout). False when
+/// first comma (a URI holds none) and no later piece reads as another reference (one opaque_ref cuts, one holding `/`,
+/// one led by `%`, one with a certificate extension). Otherwise it ends the source partial (unsupported_layout). False when
 /// the sink stops.
 template <typename Bind, typename Withhold>
 inline bool bind_list(std::string_view value, ParseEnd& end, Bind&& bind, Withhold&& withhold) {
@@ -78,7 +78,7 @@ inline bool bind_list(std::string_view value, ParseEnd& end, Bind&& bind, Withho
         return true;
     }
     const auto another = [](std::string_view p) {
-        return p.starts_with('/') || p.starts_with('%') || has_cert_extension(p) || opaque_ref(p).has_value();
+        return p.find('/') != std::string_view::npos || p.starts_with('%') || has_cert_extension(p) || opaque_ref(p).has_value();
     };
     const bool one_uri = !uri_scheme(value).empty() && value.find_first_of(" \t", value.find(',')) == std::string_view::npos &&
                          std::ranges::none_of(pieces | std::views::drop(1), another);

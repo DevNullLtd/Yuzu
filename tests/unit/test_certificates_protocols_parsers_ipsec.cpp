@@ -982,6 +982,10 @@ TEST_CASE("protocols ipsec: a certificate list is split at commas first, one row
         const auto uri = read("pkcs11:object=a,b");
         CHECK(refs(uri) == Refs{"pkcs11:"});
         CHECK(uri.end.state() == CoverageState::complete);
+        // a later piece holding a slash is a reference of its own: one row, and the gap is named
+        const auto slashed = read("pkcs11:object=a,sub/b");
+        CHECK(refs(slashed) == Refs{"pkcs11:"});
+        CHECK(slashed.end.reason() == reason::unsupported_layout);
         // a path leads a cut reference: one row that shows nothing, and the gap is named
         const auto led = read("a.pem, data:MIIBsecret");
         CHECK(refs(led) == Refs{"-"});
