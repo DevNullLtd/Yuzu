@@ -78,7 +78,7 @@ held and denied by the same rows, with other outcomes: see "What each exit befor
 | The row changed between the read and the credential open | hold `connection_changed` |
 | The credential was sealed for another destination, or for another CA bundle or set of pins than the row holds (tamper) | denial `credential_mismatch` |
 | No sealed credential on a scheme that needs one | denial `credential_missing` |
-| The credential cannot be decrypted (the key may recover) | hold `credential_unavailable` |
+| The credential cannot be decrypted (the key may recover), or the trust settings it is bound to cannot be checked | hold `credential_unavailable` |
 | OAuth: the token endpoint is down, answered with a transient status, or answered with something that is not a usable token | hold `token_unavailable` |
 | OAuth: the token endpoint refused the client (`401`, `403` or another `4xx`) | hold `token_refused` |
 | The render refuses the stored variables | denial `render_fault`; the request's reason is `render_<fault name>`, or `render_bad_variables` when the stored variables cannot be read back |
@@ -139,8 +139,12 @@ class C request and the duplicate look) carries the connection's TLS settings, a
 its token endpoint (the token endpoint gets them by the table in [TLS trust
 settings](outbound-connections.md#tls-trust-settings)). A certificate that fails the connection's CA bundle,
 the host name or a pin, a server below the connection's version floor, and settings that cannot be applied,
-each end the attempt as not sent: no request byte reaches the vendor, the request goes to `retry_wait` with
-the reason `not_sent` and the backoff below, with no cap on attempts. The circuit breaker counts a
+each end the attempt as not sent: no request byte reaches the vendor. A send goes to `retry_wait` with
+the reason `not_sent` and the backoff below, with no cap on attempts. The automatic check of an unclear class C
+request is a read refused the same way: it is a failed read, so the request stays in `needs_resolution`, the
+check asks again (`probe_retry`) and, when its deadline passes, the request shows `probe_timed_out` and waits for an
+operator, as for any check that never gets an answer. The refusal sends nothing, but it settles nothing about
+the earlier send either. The duplicate look is deferred and the request stays `delivered`. The circuit breaker counts a
 refused certificate or version as a failure, as for any other TLS failure, and settings that cannot be applied
 as neither. A TLS refusal at a token endpoint is a `token_unavailable` hold.
 
@@ -789,7 +793,7 @@ counted in `stale_settlements_total`; a settle that failed with a store error is
 | `outbound.request.send_intent` | before the intent insert, once per send or check that gets that far (not for a `claim_too_short` hold). The row of a check ends ` probe=true`. |
 | `outbound.request.outcome` | after a settle, by the sender, or later by the reconciler (`reconciled=true`). The result is `success` for a clean delivery and `recorded` for everything else, including a delivery whose reference could not be read. The detail carries `has_ref=true` or `has_ref=false`, never the reference. The row of a check carries ` probe=true` and, when its reason records a finding, ` finding=none`, ` finding=one` or ` finding=many` (derived from the stored reason, so the sender's row and the reconciler's agree); a delivery by a check whose reference could not be read (`probe_found_reference_unknown`) is `recorded`, not `success`. |
 | `outbound.request.authorization_revoked` | a send-time denial (`denied`) or a hold (`held`; held requests are audited too, throttled to at most one row per connection and reason every 5 minutes; the refusal counter is never throttled). For a check the detail ends ` probe=true`, and a denial names the reason `probe_` plus the refusal's name. |
-| `outbound_connection.credential.binding_mismatch` | a credential sealed for another destination (at most one row per connection and column every 5 minutes on each server process) |
+| `outbound_connection.credential.binding_mismatch` | a credential sealed for another destination, CA bundle or set of pins (at most one row per connection and column every 5 minutes on each server process) |
 | `outbound.request.circuit_opened` | a connection's circuit breaker opened, including a re-open after a failed test (at most one row per connection every 5 minutes; see "Circuit breaker") |
 | `outbound.request.circuit_closed` | a test (a request, or the read of a look) succeeded and the circuit breaker closed (at most one row per connection every 5 minutes, counted apart from the opened rows) |
 | `outbound.request.token_fetch` | one row per token call of an OAuth connection, written best effort and never blocking a send. The detail is `connection=<id> result=<ok\|refused\|unavailable\|invalid_response> status_class=<2xx\|3xx\|4xx\|5xx\|none>`. A failure row is throttled like a held row (one per connection and result per window); a success is not, since it happens once per token life |

@@ -4629,8 +4629,19 @@ TEST_CASE("connection store[pg]: a TLS row the store did not write is a database
     CHECK(error_of(f.store->list()) == Err::DbError);
     CHECK(error_of(f.store->open_credential(snapshot)) == Err::DbError);
     CHECK(f.degrades("query_error") >= 3.0);
-    // A read of another connection by its own id reads that connection only.
+    // A stage reads the connection first: it answers a database error and stages nothing.
+    const std::string numbers_sql = "SELECT revision::text || ',' || next_revision::text || ',' || "
+                                    "(next_staged_at IS NULL)::text FROM "
+                                    "outbound_connection_store.connection WHERE id = " +
+                                    std::to_string(id);
+    const auto numbers = f.value(numbers_sql);
+    CHECK(error_of(f.store->stage(id, snapshot.revision, snapshot.next_revision,
+                                  cred_of("", "next-secret"))) == Err::DbError);
+    CHECK(f.value(numbers_sql) == numbers);
+    // Another connection is not affected: it reads, opens its credential and is replaced.
     CHECK(f.store->get(fine).has_value());
+    CHECK(f.store->open_credential(f.get(fine)).has_value());
+    CHECK(f.update(fine, spec_for(AuthScheme::BearerStatic, "tls_fine"), std::nullopt).has_value());
     // The text of the settings is not in a log line.
     const auto text = logs.text();
     CHECK_FALSE(text.empty());
@@ -4642,6 +4653,31 @@ TEST_CASE("connection store[pg]: a TLS row the store did not write is a database
     // Settings that are canonical read again.
     set_tls(f, id, tls_full());
     CHECK(f.get(id).spec.tls == tls_full());
+}
+
+TEST_CASE("connection store[pg]: a pause or a delete does not read the TLS row, so an unreadable "
+          "one does not stop them",
+          "[pg][outbound_connection][security]") {
+    Fixture f;
+    const auto broken = create_with(f, AuthScheme::BearerStatic, tls_full());
+    const auto gone = create_with(f, AuthScheme::BearerStatic, tls_full(), "tls_gone");
+    const std::string update =
+        "UPDATE " + std::string{kTlsTable} + " SET ca_pem = 'not a certificate'";
+    f.sql(update + tls_where(broken));
+    f.sql(update + tls_where(gone));
+    REQUIRE(error_of(f.store->get(broken)) == Err::DbError);
+
+    // Both statements name the row by id and read none of its settings.
+    const auto paused_sql = "SELECT paused::text FROM outbound_connection_store.connection "
+                            "WHERE id = " +
+                            std::to_string(broken);
+    CHECK(f.value(paused_sql) == "false");
+    CHECK(f.store->set_paused(broken, true).has_value());
+    CHECK(f.value(paused_sql) == "true");
+    CHECK(f.store->remove(gone).has_value());
+    CHECK(f.value("SELECT count(*) FROM " + std::string{kTlsTable} + tls_where(gone)) == "0");
+    // The connection that was paused keeps its unreadable row: nothing repaired it.
+    CHECK(error_of(f.store->get(broken)) == Err::DbError);
 }
 
 TEST_CASE("connection store[pg]: the sealed plaintext binds the digest of a CA bundle and pins, "

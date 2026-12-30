@@ -3610,12 +3610,56 @@ TEST_CASE("outbound connection routes[pg]: a replace must say what becomes of th
     CHECK(reason_of(*no_row) == "tls_required");
     h.audit_fails.clear();
 
-    // A stale revision falls through to the store's answer: the caller reads the connection first.
-    auto stale = replace_body(before);
-    stale["revision"] = before.revision + 5;
-    const auto stale_res = h.call("PUT", path_of(id), stale.dump());
-    CHECK(stale_res->status == 409);
-    CHECK(reason_of(*stale_res) == "changed");
+    // A replace that leaves out the settings and names a revision other than the one just read is
+    // `changed`, whether it is far off or one ahead. The route answers it: one denied row, no
+    // attempted row, nothing written.
+    for (const auto ahead : {std::int64_t{5}, std::int64_t{1}}) {
+        INFO("revision ahead by " << ahead);
+        auto stale = replace_body(before);
+        stale["revision"] = before.revision + ahead;
+        h.audit.clear();
+        h.audit_fails = {"attempted"};
+        const auto stale_res = h.call("PUT", path_of(id), stale.dump());
+        CHECK(stale_res->status == 409);
+        CHECK(reason_of(*stale_res) == "changed");
+        h.audit_fails.clear();
+        REQUIRE(h.audit.size() == 1);
+        CHECK(h.audit[0].result == "denied");
+        CHECK(h.audit[0].detail.find("reason=changed") != std::string::npos);
+        CHECK(h.stored(id).spec == before.spec);
+        CHECK(h.stored(id).revision == before.revision);
+    }
+    {
+        // A connection with no settings gets the same answer, so a racing replace that adds
+        // settings cannot make the stated number come true.
+        const auto bare = h.create(create_body("bare-stale"));
+        auto stale = replace_body(h.stored(bare));
+        stale["revision"] = h.stored(bare).revision + 1;
+        h.audit.clear();
+        h.audit_fails = {"attempted"};
+        const auto res = h.call("PUT", path_of(bare), stale.dump());
+        CHECK(res->status == 409);
+        CHECK(reason_of(*res) == "changed");
+        h.audit_fails.clear();
+        CHECK(h.stored(bare).revision == 1);
+    }
+    {
+        // Stating the settings, or null, is not touched: the store judges the revision, after the
+        // attempted row.
+        for (const bool null_tls : {false, true}) {
+            auto stale = tls_replace_body(before);
+            if (null_tls)
+                stale["tls"] = nullptr;
+            stale["revision"] = before.revision + 5;
+            stale["credential"] = {{"secret", "tok-new-654321"}};
+            h.audit.clear();
+            const auto stated = h.call("PUT", path_of(id), stale.dump());
+            CHECK(stated->status == 409);
+            CHECK(reason_of(*stated) == "changed");
+            CHECK(h.results("outbound.connection.update") ==
+                  std::vector<std::string>{"attempted", "denied"});
+        }
+    }
 
     // Stated, the same settings are kept and the revision moves.
     h.audit.clear();
@@ -3631,6 +3675,41 @@ TEST_CASE("outbound connection routes[pg]: a replace must say what becomes of th
     const auto bare = h.create(create_body("bare"));
     const auto bare_put = h.call("PUT", path_of(bare), replace_body(h.stored(bare)).dump());
     CHECK(bare_put->status == 200);
+}
+
+TEST_CASE("outbound connection routes[pg]: the tls object as read is refused until ca_certificates "
+          "is left out",
+          "[pg][outbound_connection_routes][outbound_tls]") {
+    Harness h;
+    h.start();
+    const auto id = h.create(tls_create_body());
+    const auto before = h.stored(id);
+    const auto read = json::parse(h.get("/" + std::to_string(id))->body)["data"]["tls"];
+    REQUIRE(read.is_object());
+    REQUIRE(read.contains("ca_certificates"));
+
+    // Sent back exactly as read: the read-only member is refused as an unknown key, one denied row,
+    // nothing written.
+    auto echoed = replace_body(before);
+    echoed["tls"] = read;
+    h.audit.clear();
+    const auto refused = h.call("PUT", path_of(id), echoed.dump());
+    INFO(refused->body);
+    CHECK(refused->status == 400);
+    CHECK(reason_of(*refused) == "bad_body");
+    CHECK(message_of(*refused).find("optional ca_pem, spki_pins and min_version") !=
+          std::string::npos);
+    REQUIRE(h.audit.size() == 1);
+    CHECK(h.audit[0].result == "denied");
+    CHECK(h.stored(id).revision == before.revision);
+
+    // The same object without it is accepted and keeps the settings.
+    auto accepted = echoed;
+    accepted["tls"].erase("ca_certificates");
+    const auto done = h.call("PUT", path_of(id), accepted.dump());
+    INFO(done->body);
+    REQUIRE(done->status == 200);
+    CHECK(h.stored(id).spec.tls == before.spec.tls);
 }
 
 TEST_CASE("outbound connection routes[pg]: tls null removes the settings and shows the before",

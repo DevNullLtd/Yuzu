@@ -383,11 +383,7 @@ static_assert(kMaxCaBundleBytes == 24u * 1024 && kMaxCaCertificates == 12 && kMa
 [[nodiscard]] std::string tls_audit_words(const std::optional<TlsSettings>& tls) {
     if (!tls)
         return "none";
-    constexpr std::string_view kBegin = "-----BEGIN CERTIFICATE-----";
-    std::size_t certificates = 0;
-    for (auto at = tls->ca_pem.find(kBegin); at != std::string::npos;
-         at = tls->ca_pem.find(kBegin, at + kBegin.size()))
-        ++certificates;
+    const auto certificates = describe_ca_bundle(tls->ca_pem).size();
     const auto digest = tls_trust_digest(*tls);
     return "ca:" + std::to_string(certificates) + ",pins:" + std::to_string(tls->spki_pins.size()) +
            ",min:" + std::string{name(tls->min_version)} +
@@ -669,8 +665,9 @@ Refusal refusal_of(ConnectionError error) noexcept {
         return {409, "the staged credential cannot be used; stage it again",
                 "if the encryption key was rotated on another server, make sure this server's keys "
                 "directory holds the new key file, restart this server, then try again; "
-                "otherwise check the connection's host and token endpoint, then stage the "
-                "credential again or discard it",
+                "otherwise check the connection's host, token endpoint, CA bundle and key pins "
+                "against a trusted source before sending the credential again, then stage it "
+                "again or discard it",
                 false, false};
     case E::CurrentUnusable:
         // The key rotation comes first in the advice: a replace drops a healthy staged credential.
@@ -681,8 +678,9 @@ Refusal refusal_of(ConnectionError error) noexcept {
                 "nothing was staged",
                 "if the encryption key was rotated on another server, make sure this server's keys "
                 "directory holds the new key file, restart this server and stage again; otherwise "
-                "check the connection's host and token endpoint, then replace the connection with "
-                "its credential",
+                "check the connection's host, token endpoint, CA bundle and key pins against a "
+                "trusted source before sending the credential again, then replace the connection "
+                "with its credential",
                 false, false};
     case E::TestNotSupported:
         return caller(

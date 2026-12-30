@@ -571,8 +571,9 @@ TEST_CASE("refusal_of: a missing or unusable staged credential is a fixed 409",
     CHECK(unusable.remediation ==
           "if the encryption key was rotated on another server, make sure this server's keys "
           "directory holds the new key file, restart this server, then try again; otherwise "
-          "check the connection's host and token endpoint, then stage the credential again or "
-          "discard it");
+          "check the connection's host, token endpoint, CA bundle and key pins against a "
+          "trusted source before sending the credential again, then stage it again or discard "
+          "it");
 }
 
 TEST_CASE("refusal_of: an unusable current credential is a fixed 409 that stages nothing",
@@ -583,8 +584,9 @@ TEST_CASE("refusal_of: an unusable current credential is a fixed 409 that stages
                        "connection names; nothing was staged");
     CHECK(r.remediation ==
           "if the encryption key was rotated on another server, make sure this server's keys "
-          "directory holds the new key file, restart this server and stage again; otherwise check "
-          "the connection's host and token endpoint, then replace the connection with its "
+          "directory holds the new key file, restart this server and stage again; otherwise "
+          "check the connection's host, token endpoint, CA bundle and key pins against a trusted "
+          "source before sending the credential again, then replace the connection with its "
           "credential");
     CHECK_FALSE(r.caller_fault);
     CHECK_FALSE(r.retryable);

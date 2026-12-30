@@ -362,17 +362,9 @@ bool tls_at(const pg::PgResult& res, int row, int first, std::optional<TlsSettin
         return false;
     TlsSettings read;
     read.min_version = *floor;
-    if (const auto ca = text_at(res, row, first + 1); !ca.empty()) {
-        auto canonical = canonical_ca_bundle(ca);
-        if (!canonical || *canonical != ca)
-            return false;
-        read.ca_pem = std::move(*canonical);
-    }
-    auto pins = split_pins(text_at(res, row, first + 2));
-    auto canonical_list = canonical_pins(pins);
-    if (!canonical_list || *canonical_list != pins)
-        return false;
-    read.spki_pins = std::move(*canonical_list);
+    read.ca_pem = text_at(res, row, first + 1);
+    read.spki_pins = split_pins(text_at(res, row, first + 2));
+    // validate_tls refuses a bundle or a pin list that is not in its canonical form.
     if (validate_tls(read))
         return false;
     settings = std::move(read);
@@ -884,11 +876,12 @@ void OutboundConnectionStore::set_metrics(yuzu::MetricsRegistry* metrics) {
         metrics_->counter(kDegradeMetric, {{"reason", reason}});
     metrics_->describe(kUnavailableMetric,
                        "Outbound credentials that could not be opened for a send (no sealed value "
-                       "on a scheme that needs one, or it did not decrypt)",
+                       "on a scheme that needs one, it did not decrypt, or the trust settings "
+                       "could not be checked)",
                        "counter");
     metrics_->describe(kMismatchMetric,
                        "Outbound credentials that decrypted but were sealed for another "
-                       "destination than the connection row names",
+                       "destination, CA bundle or key pins than the connection row names",
                        "counter");
     metrics_->counter(kUnavailableMetric);
     metrics_->counter(kMismatchMetric);

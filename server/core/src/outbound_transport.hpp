@@ -92,7 +92,7 @@ struct PreparedRequest {
     /// The TLS trust settings of this request; empty: the transport's defaults (the operating
     /// system's trust store, any key, TLS 1.2 and up). Settings that cannot be applied end the call
     /// NotSent: they are never dropped. Not used for an `http://` URL.
-    std::optional<TlsSettings> tls;
+    std::optional<TlsSettings> tls{};
 };
 
 /// The total deadline of one call: an absolute point on the steady clock.

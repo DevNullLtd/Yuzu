@@ -46,6 +46,7 @@
 #endif
 
 #include "../test_log_capture.hpp"
+#include "../tls_probe.hpp"
 #include "outbound_test_support.hpp"
 
 #include <yuzu/metrics.hpp>
@@ -69,6 +70,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -1702,6 +1704,28 @@ void expect_no_request_byte(const fv::Listener& l, std::size_t n) {
     }
 }
 
+/// Sets one environment variable for the life of the object, and puts it back.
+class ScopedEnv {
+public:
+    ScopedEnv(const char* name, const std::string& value) : name_(name) {
+        if (const char* old = std::getenv(name))
+            old_ = old;
+        ::setenv(name, value.c_str(), 1);
+    }
+    ~ScopedEnv() {
+        if (old_)
+            ::setenv(name_, old_->c_str(), 1);
+        else
+            ::unsetenv(name_);
+    }
+    ScopedEnv(const ScopedEnv&) = delete;
+    ScopedEnv& operator=(const ScopedEnv&) = delete;
+
+private:
+    const char* name_;
+    std::optional<std::string> old_;
+};
+
 std::size_t count_of(const std::string& text, std::string_view needle) {
     std::size_t n = 0;
     for (auto at = text.find(needle); at != std::string::npos; at = text.find(needle, at + 1))
@@ -1924,6 +1948,93 @@ TEST_CASE("outbound_transport: the version floor of a request (TLS)",
             tls_request(l, tls_settings(canonical_ca(pki.ca_pem), {spki_pin_of(pki.leaf_cert_pem)},
                                         ob::TlsFloor::Tls13)),
             deadline_in(3s));
+        YUZU_CHECK_SEND(tr.r, O::NotSent, R::PreWriteError);
+        expect_no_request_byte(l, 1);
+    }
+}
+
+TEST_CASE("outbound_transport: settings with a floor of 1.2 refuse a vendor that stops at 1.1 or "
+          "1.0 (TLS)",
+          "[outbound_transport][outbound_tls_transport]") {
+    // The floor of the settings is the library's own floor: no setting allows a lower version. A
+    // client that allows the version completes a handshake with the same vendor (the control), so
+    // the refusal is the send's. At OpenSSL's default security level a client refuses TLS 1.1 and
+    // 1.0 whatever floor is set, so a floor lowered to 1.1 would not fail this case there; on a
+    // system whose configuration sets the level to 0 it would.
+    struct Case {
+        fv::TlsProfile profile;
+        int version;
+        const char* name;
+    };
+    const Case cases[] = {{fv::TlsProfile::Tls11Only, TLS1_1_VERSION, "TLSv1.1"},
+                          {fv::TlsProfile::Tls10Only, TLS1_VERSION, "TLSv1"}};
+    const auto& pki = fv::shared_test_pki();
+    for (const auto& c : cases) {
+        INFO(c.name);
+        fv::Listener l{tls_listener(c.profile)};
+        REQUIRE(l.ok());
+        yuzu::test::tls::ProbeOptions po;
+        po.min_version = c.version;
+        po.max_version = c.version;
+        po.security_level = 0;
+        po.alpn = "";
+        const auto pr = yuzu::test::tls::raw_tls_probe(l.port(), po);
+        INFO("control error: " << pr.err_text);
+        REQUIRE(pr.handshake_ok);
+        REQUIRE(pr.version == c.name);
+        REQUIRE(l.wait_for_finished(1, kSettle));
+
+        auto t = make_transport(bare_config());
+        const auto tr = timed_send(
+            t, tls_request(l, tls_settings(canonical_ca(pki.ca_pem), {}, ob::TlsFloor::Tls12)),
+            deadline_in(3s));
+        YUZU_CHECK_SEND(tr.r, O::NotSent, R::PreWriteError);
+        const auto cs = settled(l, 2);
+        INFO(describe(cs));
+        REQUIRE(cs.size() == 2);
+        CHECK_FALSE(cs[1].tls_handshake_done);
+        CHECK(cs[1].app_bytes_received == 0);
+        CHECK_FALSE(cs[1].head_complete);
+        CHECK(cs[1].status_sent == -1);
+    }
+}
+
+TEST_CASE("outbound_transport: the system trust store stays in use unless a bundle replaces it "
+          "(TLS)",
+          "[outbound_transport][outbound_tls_transport]") {
+    // The system store of this test is the file OpenSSL's default-path variables name: it holds
+    // the vendor's authority, and nothing else of the process trusts it (no process-wide file).
+    // The names are the test authority's own temporary file and a directory that does not exist.
+    const auto& pki = fv::shared_test_pki();
+    const ScopedEnv system_file("SSL_CERT_FILE", pki.ca_path);
+    const ScopedEnv system_dir("SSL_CERT_DIR", pki.ca_path + ".dir");
+    const std::string leaf_pin = spki_pin_of(pki.leaf_cert_pem);
+
+    SECTION("control: with no setting the system store accepts the vendor") {
+        fv::Listener l{tls_listener()};
+        REQUIRE(l.ok());
+        auto t = make_transport(bare_config());
+        const auto tr = timed_send(t, tls_request(l, std::nullopt), deadline_in(3s));
+        YUZU_CHECK_SEND(tr.r, O::Definite, R::Complete);
+    }
+    SECTION("a pin alone, or a floor alone, leaves the system store as the chain's trust") {
+        fv::Listener l{tls_listener()};
+        REQUIRE(l.ok());
+        auto t = make_transport(bare_config());
+        const auto pinned =
+            timed_send(t, tls_request(l, tls_settings("", {leaf_pin})), deadline_in(3s));
+        const auto floored = timed_send(
+            t, tls_request(l, tls_settings("", {}, ob::TlsFloor::Tls13)), deadline_in(3s));
+        YUZU_CHECK_SEND(pinned.r, O::Definite, R::Complete);
+        YUZU_CHECK_SEND(floored.r, O::Definite, R::Complete);
+    }
+    SECTION("a bundle replaces the system store: another authority's bundle refuses the vendor") {
+        fv::Listener l{tls_listener()};
+        REQUIRE(l.ok());
+        auto t = make_transport(bare_config());
+        const auto tr =
+            timed_send(t, tls_request(l, tls_settings(canonical_ca(pki.untrusted_ca_pem), {})),
+                       deadline_in(3s));
         YUZU_CHECK_SEND(tr.r, O::NotSent, R::PreWriteError);
         expect_no_request_byte(l, 1);
     }

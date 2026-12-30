@@ -130,8 +130,8 @@ MUTANTS = [
     ("25-next-revision-not-in-view", "outbound_connection_admin.cpp", [
         ('              {"next_revision", c.next_revision},\n', "")]),
     ("26-unusable-staged-credential-is-a-caller-fault", "outbound_connection_admin.cpp", [
-        ('"credential again or discard it",\n                false, false};',
-         '"credential again or discard it",\n                false, true};')]),
+        ('"again or discard it",\n                false, false};',
+         '"again or discard it",\n                false, true};')]),
     ("27-discard-body-takes-a-revision", "outbound_connection_admin.cpp", [
         ('!(has_revision && key == "revision")', '!(key == "revision")')]),
     ("28-negative-next-revision-accepted", "outbound_connection_admin.cpp", [
@@ -177,9 +177,11 @@ MUTANTS = [
          '"request body too large");\n            return std::nullopt;')]),
     # "refusal_of: an unusable current credential is a fixed 409 that stages nothing"
     ("40-unusable-current-credential-is-a-caller-fault", "outbound_connection_admin.cpp", [
-        ('"its credential",\n                false, false};', '"its credential",\n                false, true};')]),
+        ('"with its credential",\n                false, false};',
+         '"with its credential",\n                false, true};')]),
     ("41-unusable-current-credential-is-retryable", "outbound_connection_admin.cpp", [
-        ('"its credential",\n                false, false};', '"its credential",\n                true, false};')]),
+        ('"with its credential",\n                false, false};',
+         '"with its credential",\n                true, false};')]),
     # The test of a staged credential: its body, its refusals, its answer and its audit rows.
     ("42-test-body-takes-no-revision", "outbound_connection_admin.cpp", [
         ("const bool has_revision = op != CredentialOp::Discard;",
@@ -400,7 +402,8 @@ MUTANTS = [
     ("102-audit-shows-the-whole-digest", "outbound_connection_admin.cpp", [
         ("digest->substr(0, 16)", "*digest")]),
     ("103-audit-miscounts-certificates", "outbound_connection_admin.cpp", [
-        ("        ++certificates;", "        certificates += 2;")]),
+        ("    const auto certificates = describe_ca_bundle(tls->ca_pem).size();",
+         "    const auto certificates = describe_ca_bundle(tls->ca_pem).size() + 1;")]),
     ("104-audit-counts-no-pins", "outbound_connection_admin.cpp", [
         ('",pins:" + std::to_string(tls->spki_pins.size())', '",pins:0"')]),
     ("105-audit-omits-the-floor", "outbound_connection_admin.cpp", [
@@ -410,17 +413,42 @@ MUTANTS = [
          '",trust:" + (digest ? digest->substr(0, 16) : std::string{"unknown"}) + tls->ca_pem;')]),
     # The replace handler: tls_required is decided from the body and the connection read.
     ("107-tls-required-never", "outbound_connection_routes.cpp", [
-        ("    return !body.tls_stated && current.spec.tls &&",
-         "    return false && !body.tls_stated && current.spec.tls &&")]),
+        ("    return !body.tls_stated && current.spec.tls;",
+         "    return false && !body.tls_stated && current.spec.tls;")]),
     ("108-tls-required-without-settings", "outbound_connection_routes.cpp", [
-        ("    return !body.tls_stated && current.spec.tls && body.revision == current.revision;",
-         "    return !body.tls_stated && body.revision == current.revision;")]),
-    ("109-tls-required-on-a-stale-revision", "outbound_connection_routes.cpp", [
-        ("    return !body.tls_stated && current.spec.tls && body.revision == current.revision;",
-         "    return !body.tls_stated && current.spec.tls;")]),
+        ("    return !body.tls_stated && current.spec.tls;", "    return !body.tls_stated;")]),
+    # A replace that leaves out `tls` and names another revision is `changed` in the route.
+    ("109-stale-leave-out-reaches-the-store", "outbound_connection_routes.cpp", [
+        ("    return !body.tls_stated && body.revision != current.revision;",
+         "    return false && !body.tls_stated && body.revision != current.revision;")]),
     ("110-tls-required-when-stated", "outbound_connection_routes.cpp", [
-        ("    return !body.tls_stated && current.spec.tls && body.revision == current.revision;",
-         "    return current.spec.tls && body.revision == current.revision;")]),
+        ("    return !body.tls_stated && current.spec.tls;", "    return current.spec.tls.has_value();")]),
+    ("115-stale-answer-when-tls-is-stated", "outbound_connection_routes.cpp", [
+        ("    return !body.tls_stated && body.revision != current.revision;",
+         "    return body.revision != current.revision;")]),
+    ("116-stale-answer-only-for-a-connection-with-settings", "outbound_connection_routes.cpp", [
+        ("    return !body.tls_stated && body.revision != current.revision;",
+         "    return !body.tls_stated && current.spec.tls && body.revision != current.revision;")]),
+    ("117-stale-answer-is-tls-required", "outbound_connection_routes.cpp", [
+        ("                 if (tls_left_out_stale(*body, *current)) {\n"
+         "                     refuse_error(req, res, kUpdate, target, ob::ConnectionError::Changed,",
+         "                 if (tls_left_out_stale(*body, *current)) {\n"
+         "                     refuse_error(req, res, kUpdate, target, ob::ConnectionError::TlsRequired,")]),
+    ("118-stale-answer-after-the-attempted-row", "outbound_connection_routes.cpp", [
+        ("                 if (tls_left_out_stale(*body, *current)) {\n"
+         "                     refuse_error(req, res, kUpdate, target, ob::ConnectionError::Changed,\n"
+         "                                  body->spec.slug);\n"
+         "                     return;\n"
+         "                 }\n", ""),
+        ("                 const auto done =\n"
+         "                     deps_.store->update(current->id, body->revision, body->spec, credential);",
+         "                 if (tls_left_out_stale(*body, *current)) {\n"
+         "                     refuse_error(req, res, kUpdate, target, ob::ConnectionError::Changed,\n"
+         "                                  body->spec.slug);\n"
+         "                     return;\n"
+         "                 }\n"
+         "                 const auto done =\n"
+         "                     deps_.store->update(current->id, body->revision, body->spec, credential);")]),
     ("111-tls-required-answers-changed", "outbound_connection_routes.cpp", [
         ("refuse_error(req, res, kUpdate, target, ob::ConnectionError::TlsRequired,",
          "refuse_error(req, res, kUpdate, target, ob::ConnectionError::Changed,")]),
@@ -439,6 +467,10 @@ MUTANTS = [
          "                 }\n"
          "                 const auto done =\n"
          "                     deps_.store->update(current->id, body->revision, body->spec, credential);")]),
+    # The read-only `ca_certificates` of a tls object read is refused when it is sent back.
+    ("119-tls-accepts-the-read-only-member", "outbound_connection_admin.cpp", [
+        ('only_keys(value, {"ca_pem", "spki_pins", "min_version"})',
+         'only_keys(value, {"ca_pem", "spki_pins", "min_version", "ca_certificates"})')]),
     # The MCP schemas: the key is required, so a reply without it does not pass.
     ("113-mcp-get-schema-does-not-require-tls", "mcp_tools_outbound.cpp", [
         ('"quota_group","tls","allowed_definitions"],"additionalProperties":false})j";',

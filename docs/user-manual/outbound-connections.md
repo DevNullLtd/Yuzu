@@ -254,12 +254,12 @@ above ([runbook](../outbound-runbook.md#a-vendor-secret-is-to-be-changed)).
 |---|---|
 | `409` `changed` | the `revision` or `next_revision` stated is not the row's: another call moved it. Read the connection again |
 | `409` `next_missing` | nothing is staged ("no staged credential") |
-| `409` `next_unusable` | promote and test: the staged credential cannot be used ("the staged credential cannot be used; stage it again"): it is damaged, sealed for another destination, or fails the rules. One answer for every cause. If the encryption key was rotated on another server, first make sure this server's keys directory holds the new `secrets-kek-v<N>.key`, restart this server, then try again: a discard would drop a healthy staged credential. Otherwise check the connection's host and token endpoint, then stage the credential again or discard it |
+| `409` `next_unusable` | promote and test: the staged credential cannot be used ("the staged credential cannot be used; stage it again"): it is damaged, sealed for another destination, CA bundle or set of pins, or fails the rules. One answer for every cause. If the encryption key was rotated on another server, first make sure this server's keys directory holds the new `secrets-kek-v<N>.key`, restart this server, then try again: a discard would drop a healthy staged credential. Otherwise check the connection's host, token endpoint, CA bundle and key pins, the last two against a trusted source before you send the credential again ([how](../outbound-runbook.md#before-you-send-the-credential-again)), then stage the credential again or discard it |
 | `409` `test_not_supported` | test only: the connection's scheme is not `oauth2_client_credentials`, so there is no token endpoint to ask |
 | `429` `test_too_soon` | test only: this connection was tested in the last 60 seconds or is being tested; wait for the time in `Retry-After` |
 | `503` `test_busy` | test only: two tests are running; try again after the time in `Retry-After` (10 seconds) |
 | `503` `test_failed` | test only: an unexpected error ended the test; nothing stored changed. The call may have been made and the minute may be used, so wait 60 seconds (`Retry-After: 60`). No detail is given; the audit log has a `failure` row and the server log one warning line with the connection id |
-| `409` `current_unusable` | stage only: the current credential is missing, does not open, or was sealed for another destination than the connection names, so nothing was staged. One answer for the three causes. If the encryption key was rotated on another server, first make sure this server's keys directory holds the new `secrets-kek-v<N>.key`, restart this server and stage again: a replace would drop a healthy staged credential. Otherwise check the host and token endpoint, then replace the connection with its credential (`PUT`). A stage does not repair a damaged current credential; a promote of a credential staged earlier does when the current one is missing or does not open |
+| `409` `current_unusable` | stage only: the current credential is missing, does not open, or was sealed for another destination, CA bundle or set of pins than the connection names, so nothing was staged. One answer for the three causes. If the encryption key was rotated on another server, first make sure this server's keys directory holds the new `secrets-kek-v<N>.key`, restart this server and stage again: a replace would drop a healthy staged credential. Otherwise check the host, the token endpoint, the CA bundle and the key pins, the last two against a trusted source before you send the credential again ([how](../outbound-runbook.md#before-you-send-the-credential-again)), then replace the connection with its credential (`PUT`). A stage does not repair a damaged current credential; a promote of a credential staged earlier does when the current one is missing or does not open |
 | `400` | a body that does not parse, an unknown key, a `next_revision` that is not an integer from 0, a credential the scheme does not take or fails its rules |
 | `503` | a KEK rotation or re-wrap is running (stage and promote only: a discard and a test seal nothing), the store is unavailable or the audit log is unavailable: retry |
 
@@ -386,7 +386,7 @@ metrics, and it does not touch the sender's cached tokens, failure memory, holds
 the connection stays paused. This is the one exception to "a paused connection sends nothing".
 
 **Answers before the call.** `409` `changed` (a number is not the row's), `409` `next_missing` (nothing is staged),
-`409` `next_unusable` (the staged credential does not open, is sealed for another destination, fails the write
+`409` `next_unusable` (the staged credential does not open, is sealed for another destination, CA bundle or set of pins, fails the write
 rules or cannot be sent under the connection's client authentication; one answer for every cause, as for a
 promote, and no call is made), `503` (the store or the audit log is unavailable, or the server is stopping).
 
@@ -415,7 +415,10 @@ later; a sender must judge every address again when it sends.
 
 A connection can name the certificate authorities it trusts, the server keys it accepts and the lowest TLS
 version it speaks, with any authentication scheme, `none` included. The rules, the limits and how a send
-uses them are in [outbound-connections.md](../outbound-connections.md#tls-trust-settings). In short:
+uses them are in [outbound-connections.md](../outbound-connections.md#tls-trust-settings). Only publicly
+addressed destinations are admitted, whatever the settings say, so a bundle is for a vendor at a public address
+whose chain ends in a root that is not in the server's trust store. A vendor on an internal address stays
+unreachable: there is no private-network approval and no proxy. In short:
 
 | `tls` key | Rule |
 |---|---|
@@ -454,7 +457,21 @@ openssl s_client -connect api.example.com:443 -servername api.example.com </dev/
 ```
 
 Check the value against a second source before you use it: the command reads whatever answers when you run
-it. Put a body with the certificate text on one line with `jq -n --rawfile ca ca.pem '{ca_pem: $ca}'`.
+it, so run it from the Yuzu server's network position. A pin is exactly this Base64 text, 44 characters ending
+in `=`: not the `sha256//` form that curl takes and not hex. Put a body with the certificate text on one line
+with `jq -n --rawfile ca ca.pem '{ca_pem: $ca}'`.
+
+**Check a bundle before you save it, and after.** The chain a server sends normally leaves its root out, so
+take the root from the vendor's published trust page and check its fingerprint against a second source. Then,
+from the server's network position, `openssl s_client -connect api.example.com:443 -servername api.example.com
+-CAfile ca.pem -verify_return_error -verify_hostname api.example.com </dev/null` must end with `Verify return
+code: 0 (ok)`. Yuzu accepts a bundle that holds only certificate authority certificates and does not test it
+against the vendor, so these are saved and then refuse every send: an intermediate certificate alone (the
+chain must end in a self-signed root), an expired root, and a root whose key OpenSSL finds too weak. A server's own certificate that is
+self-signed is accepted only when it is marked as a certificate authority; one marked `CA:FALSE` is refused
+when you save it. After saving, read the connection and compare each `ca_certificates[].sha256` with `openssl
+x509 -in ca.pem -outform DER | openssl dgst -sha256 -hex`, then send one request through it. The steps, and what
+to do when it is refused, are in the [runbook](../outbound-runbook.md#a-vendors-certificate-is-refused).
 
 **Keep a spare pin.** A pin is the key, not the certificate. A vendor that renews with the same key keeps
 the pin. A vendor that renews with a new key presents a key that matches no pin you hold, and every send is
@@ -467,7 +484,14 @@ one, and remove the old pin once the vendor has switched.
   without it the answer is `400` `credential_required`. With it, a staged next credential is dropped
   (`staged_credential=dropped` in the audit row), exactly as for a change of host. Why: the sealed
   credential is bound to the bundle and the pins, so that nobody who may edit a connection but does not know
-  the credential can send it to a server of their own choosing.
+  the credential can send it to a server of their own choosing. So add the vendor's next key to the pins
+  before the vendor uses it, while you hold the credential, and stage the next credential again afterwards.
+  The same certificates in another order, or one of them twice, are a change of the bundle (the pins are
+  sorted, so their order is not). Leave `ca_certificates` out of the `tls` you send: it is only in the read.
+- An edit of the bundle or the pins made outside the API (directly in the database) is refused
+  `credential_mismatch` on the next send, and each request the sender claims then ends `dead` and needs a
+  `replay`. Pause the connection first, and read [what to check before the credential is sent
+  again](../outbound-runbook.md#before-you-send-the-credential-again).
 - A change of `min_version` alone keeps the stored credential and a staged one.
 - A replace that leaves out `tls` on a connection that has settings is refused `409` `tls_required`:
   send the object, or `"tls": null` to remove the settings. Sending `null` for a connection that has a
@@ -484,7 +508,8 @@ TLS setting drops the cached token, and the test of a staged credential follows 
 below the floor, or settings that cannot be applied ends the attempt before any request byte is written. The
 request is `retry_wait` with the reason `not_sent`, tried again after a backoff of up to 15 minutes, without
 a limit on the number of attempts, until it is delivered or expires; it never reaches `needs_resolution`
-for this cause. A pin that matches none, and settings that cannot be applied, each log one fixed warning with the connection's host. Nothing from the certificate is logged. See
+for this cause, except that the automatic check of an unclear class C request is a read refused the same way and
+leaves the request in `needs_resolution` (`probe_retry`, then `probe_timed_out` and an operator). A pin that matches none, and settings that cannot be applied, each log one fixed warning with the connection's host. Nothing from the certificate is logged. See
 [the runbook](../outbound-runbook.md#a-vendors-certificate-is-refused).
 
 **What the refusals say.**
@@ -498,8 +523,9 @@ for this cause. A pin that matches none, and settings that cannot be applied, ea
 **What a read shows.** `tls` is `null`, or `{ca_pem, ca_certificates, spki_pins, min_version}`, where
 `ca_certificates` holds each certificate's `sha256` (lower-case hex of the DER) and `not_after` (seconds
 since the epoch). `ca_pem` and the pins are returned as stored: canonical, one block per certificate, pins
-sorted. The MCP read shows `tls` as `null` or `{custom_ca, spki_pins, min_version}`: a boolean, a count
-and the floor, no certificate and no pin.
+sorted. `ca_certificates` is read-only: send back the `tls` you read without it (a body that carries it is
+`400` `bad_body`). The MCP read shows `tls` as `null` or `{custom_ca, spki_pins, min_version}`: a boolean, a
+count and the floor, no certificate and no pin, so the certificates and the pins are read over REST.
 
 ### Errors
 
@@ -641,9 +667,11 @@ destination or id before that writes one `denied` or `failure` row; the permissi
 step-up gates write their own rows, and a `413` or a store that is not open writes none. The detail
 of an attempted or success row holds the correlation id, slug, destination origin with a
 fingerprint of the full URL, scheme name, whether the credential was set, kept, removed (a delete of a connection that held one) or absent (`credential=set`, `kept`, `removed` or `none`), the number
-of definitions, the quota group (`quota_group=<name>`, empty when there is none), the TLS settings (` tls=none`, or
-` tls=ca:<certificates>,pins:<pins>,min:<version>,trust:<first 16 hex digits of the trust digest>`; a
-replace that changes them adds the value before the replace as ` tls_before=...`) and, on a replace, up to eight added and eight removed. For an
+of definitions, the quota group (`quota_group=<name>`, empty when there is none), the TLS settings (`tls=none`, or
+`tls=ca:<certificates>,pins:<pins>,min:<version>,trust:<first 16 hex digits of the trust digest>`, or
+`tls=...,trust:unknown` when the digest cannot be computed; a
+replace that changes them adds the value before the replace as `tls_before=...`; the words come after the
+authentication fields and before `credential=`, separated by one space) and, on a replace, up to eight added and eight removed. The delete, pause and resume rows carry the same `tls=` for the connection as it was. For an
 `oauth2_client_credentials` connection it also holds the token endpoint's origin with a fingerprint
 of its full URL and the client authentication style. It never holds a secret, a user name, the path
 prefix in clear, a scope, an extra field, a certificate or a pin. The detail of a stage, promote or discard row holds the correlation id, slug,
@@ -685,9 +713,17 @@ means that the result is not recorded and the call may have been made: treat the
 ## Known limits
 
 - Public HTTPS destinations only; no private-network approval and no proxy.
-- TLS settings narrow trust for one connection: a CA bundle, pins and a version floor. There is no client
-  certificate, and revocation (CRL, OCSP) is not checked. An edit made directly in the database to the
+- TLS settings are a CA bundle, pins and a version floor for one connection. Pins and the floor narrow what is
+  accepted; a bundle replaces the server's trust store for the connection, so a server the store would refuse
+  is accepted when the bundle trusts it. There is no client certificate, and revocation (CRL, OCSP) is not
+  checked: a pin is the server's own key and is no substitute. An edit made directly in the database to the
   settings of a `none` connection is not detected.
+- Nothing warns before a certificate in a bundle expires: no metric, alert or log line. An expired bundle
+  refuses every send, and the queued requests end `expired` after their lifetime (24 hours by default). Read
+  each connection that has a bundle on a schedule and look at `tls.ca_certificates[].not_after` (the
+  [runbook](../outbound-runbook.md#a-vendors-certificate-is-refused) says how).
+- A token endpoint at another host or port than the connection's gets the version floor only, so the bundle
+  and the pins do not protect the client secret there.
 - The host check at write time is advisory, as above.
 - No MCP create, replace or credential stage, promote, discard or test, and API tokens skip MFA.
 - The circuit state in the health read and the panel is the leader's, a snapshot of the moment it is

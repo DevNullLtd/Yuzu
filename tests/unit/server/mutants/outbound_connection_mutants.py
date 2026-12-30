@@ -725,10 +725,11 @@ MUTANTS = [
     ("166-unreadable-tls-row-read-as-no-settings", "outbound_connection_store.cpp", [
         ("if (!tls_at(res, row, 23, c.spec.tls)) {",
          "if (static_cast<void>(tls_at(res, row, 23, c.spec.tls)), false) {")]),
-    ("167-tls-ca-bundle-canonical-form-not-checked", "outbound_connection_store.cpp", [
-        ("if (!canonical || *canonical != ca)", "if (!canonical)")]),
-    ("168-tls-pins-canonical-form-not-checked", "outbound_connection_store.cpp", [
-        ("if (!canonical_list || *canonical_list != pins)", "if (!canonical_list)")]),
+    ("167-tls-ca-bundle-column-not-read", "outbound_connection_store.cpp", [
+        ("    read.ca_pem = text_at(res, row, first + 1);\n", "    read.ca_pem.clear();\n")]),
+    ("168-tls-pins-column-not-read", "outbound_connection_store.cpp", [
+        ("    read.spki_pins = split_pins(text_at(res, row, first + 2));\n",
+         "    read.spki_pins.clear();\n")]),
     ("169-tls-floor-name-not-checked", "outbound_connection_store.cpp", [
         ("    if (!floor)\n        return false;\n    TlsSettings read;\n    read.min_version = *floor;",
          "    TlsSettings read;\n    read.min_version = floor.value_or(TlsFloor::Tls13);")]),

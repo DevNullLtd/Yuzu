@@ -5,9 +5,10 @@
 /// which server keys it accepts and the lowest protocol version it speaks. They are public data,
 /// never a secret. The rules here are pure: no I/O, no DNS, no clock.
 ///
-/// The settings only narrow what a send accepts. A custom CA bundle takes the place of the
-/// operating system's trust store for that connection, a key pin is checked in addition to the
-/// certificate chain and the host name, and no setting allows a version below TLS 1.2.
+/// A custom CA bundle replaces the operating system's trust store for that connection: it can
+/// accept a server the system store refuses. A key pin is checked in addition to the certificate
+/// chain and the host name, and the version floor only raises the lowest version, so those two
+/// narrow what a send accepts. No setting allows a version below TLS 1.2.
 ///
 /// No httplib or OpenSSL header is included here: the connection rules, the store and the
 /// transport interface all include this file. outbound_tls.cpp uses OpenSSL; outbound_transport.cpp
@@ -92,7 +93,8 @@ enum class TlsFault : std::uint8_t {
 
 /// The bundle re-encoded: the same certificates in the same order, one PEM block each, with nothing
 /// between them. White space around the blocks is accepted; any other text, any other PEM block (a
-/// private key, for one) and trailing bytes inside a block are refused. A refusal never repeats the
+/// private key, for one), an encrypted block and trailing bytes inside a block are refused. Both
+/// the input and the canonical text are held to kMaxCaBundleBytes. A refusal never repeats the
 /// input. Expiry is not judged: a send checks it.
 [[nodiscard]] std::expected<std::string, TlsFault> canonical_ca_bundle(std::string_view pem);
 

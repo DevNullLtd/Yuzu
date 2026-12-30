@@ -29,10 +29,12 @@
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
+#include <openssl/x509v3.h>
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <ctime>
 #include <iterator>
 #include <memory>
 #include <optional>
@@ -184,6 +186,138 @@ std::string repeat(const std::string& s, std::size_t n) {
     for (std::size_t i = 0; i < n; ++i)
         out += s;
     return out;
+}
+
+/// A self-signed authority made here: one subject entry padded to `pad_bytes`, a validity chosen
+/// as seconds from the time of the call, and the one RSA key of the process. RSA signatures have
+/// a fixed length, so the size of the block depends only on the padding.
+struct AuthoritySpec {
+    std::size_t pad_bytes = 0;
+    long not_before = -86400L;
+    long not_after = 86400L * 365;
+};
+
+EVP_PKEY* shared_rsa_key() {
+    static const PkeyPtr key{
+        EVP_PKEY_Q_keygen(nullptr, nullptr, "RSA", static_cast<std::size_t>(2048))};
+    REQUIRE(key);
+    return key.get();
+}
+
+std::string make_authority_pem(const AuthoritySpec& spec) {
+    const X509Ptr x{X509_new()};
+    REQUIRE(x);
+    REQUIRE(X509_set_version(x.get(), 2) == 1);
+    REQUIRE(ASN1_INTEGER_set(X509_get_serialNumber(x.get()), 1) == 1);
+    REQUIRE(X509_gmtime_adj(X509_getm_notBefore(x.get()), spec.not_before) != nullptr);
+    REQUIRE(X509_gmtime_adj(X509_getm_notAfter(x.get()), spec.not_after) != nullptr);
+    REQUIRE(X509_set_pubkey(x.get(), shared_rsa_key()) == 1);
+    X509_NAME* name = X509_get_subject_name(x.get());
+    REQUIRE(X509_NAME_add_entry_by_txt(
+                name, "CN", MBSTRING_ASC,
+                reinterpret_cast<const unsigned char*>("Yuzu Test Made Authority"), -1, -1,
+                0) == 1);
+    if (spec.pad_bytes > 0) {
+        const std::string pad(spec.pad_bytes, 'p');
+        REQUIRE(X509_NAME_add_entry_by_NID(name, NID_description, V_ASN1_UTF8STRING,
+                                           reinterpret_cast<const unsigned char*>(pad.data()),
+                                           static_cast<int>(pad.size()), -1, 0) == 1);
+    }
+    REQUIRE(X509_set_issuer_name(x.get(), name) == 1);
+    X509_EXTENSION* ext =
+        X509V3_EXT_conf_nid(nullptr, nullptr, NID_basic_constraints, "critical,CA:TRUE");
+    REQUIRE(ext != nullptr);
+    const int added = X509_add_ext(x.get(), ext, -1);
+    X509_EXTENSION_free(ext);
+    REQUIRE(added == 1);
+    REQUIRE(X509_sign(x.get(), shared_rsa_key(), EVP_sha256()) > 0);
+    const BioPtr out{BIO_new(BIO_s_mem())};
+    REQUIRE(out);
+    REQUIRE(PEM_write_bio_X509(out.get(), x.get()) == 1);
+    char* p = nullptr;
+    const long n = BIO_get_mem_data(out.get(), &p);
+    REQUIRE(n > 0);
+    return std::string(p, static_cast<std::size_t>(n));
+}
+
+/// The same block with its Base64 text in lines of `width` characters.
+std::string rewrap(const std::string& pem, std::size_t width) {
+    const auto body_at = pem.find('\n') + 1;
+    const auto end_at = pem.find("-----END");
+    REQUIRE(end_at != std::string::npos);
+    std::string body;
+    for (auto i = body_at; i < end_at; ++i) {
+        if (pem[i] != '\n')
+            body.push_back(pem[i]);
+    }
+    std::string out = pem.substr(0, body_at);
+    for (std::size_t i = 0; i < body.size(); i += width) {
+        out.append(body, i, width);
+        out.push_back('\n');
+    }
+    out += pem.substr(end_at);
+    return out;
+}
+
+/// `pem`'s certificate written as a block encrypted under an EMPTY password (AES-128-CBC, with
+/// the Proc-Type and DEK-Info header lines).
+std::string encrypted_under_empty_password(const std::string& pem) {
+    const auto x = read_x509(pem);
+    const BioPtr out{BIO_new(BIO_s_mem())};
+    REQUIRE(out);
+    REQUIRE(PEM_ASN1_write_bio(reinterpret_cast<i2d_of_void*>(i2d_X509), "CERTIFICATE", out.get(),
+                               x.get(), EVP_aes_128_cbc(),
+                               reinterpret_cast<const unsigned char*>(""), 0, nullptr,
+                               nullptr) == 1);
+    char* p = nullptr;
+    const long n = BIO_get_mem_data(out.get(), &p);
+    REQUIRE(n > 0);
+    return std::string(p, static_cast<std::size_t>(n));
+}
+
+int password_callback_empty(char*, int, int, void*) {
+    return 0;
+}
+int password_callback_refusing(char*, int, int, void*) {
+    return -1;
+}
+
+/// The DER of the first certificate in `pem`, read with `callback` as the password source; empty
+/// when OpenSSL refuses.
+std::vector<unsigned char> der_read_with(const std::string& pem, pem_password_cb* callback) {
+    const BioPtr bio{BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size()))};
+    REQUIRE(bio);
+    const X509Ptr x{PEM_read_bio_X509(bio.get(), nullptr, callback, nullptr)};
+    ERR_clear_error();
+    if (!x)
+        return {};
+    const int n = i2d_X509(x.get(), nullptr);
+    REQUIRE(n > 0);
+    std::vector<unsigned char> der(static_cast<std::size_t>(n));
+    unsigned char* at = der.data();
+    REQUIRE(i2d_X509(x.get(), &at) == n);
+    return der;
+}
+
+std::string independent_sha256_hex(const std::vector<unsigned char>& der) {
+    std::array<unsigned char, 32> digest{};
+    unsigned int len = 0;
+    REQUIRE(EVP_Digest(der.data(), der.size(), digest.data(), &len, EVP_sha256(), nullptr) == 1);
+    REQUIRE(len == 32);
+    static constexpr std::string_view kHex = "0123456789abcdef";
+    std::string out;
+    for (const auto b : digest) {
+        out.push_back(kHex[b >> 4]);
+        out.push_back(kHex[b & 0x0f]);
+    }
+    return out;
+}
+
+std::int64_t independent_not_after(const std::string& pem) {
+    const auto x = read_x509(pem);
+    std::tm tm{};
+    REQUIRE(ASN1_TIME_to_tm(X509_get0_notAfter(x.get()), &tm) == 1);
+    return static_cast<std::int64_t>(::timegm(&tm));
 }
 
 std::optional<ob::TlsFault> fault_of(std::string_view pem) {
@@ -392,6 +526,105 @@ TEST_CASE("outbound_tls: the OpenSSL error queue is clear after every way out", 
     seed_error();
     (void)ob::tls_trust_digest(settings(a, {kPinA}));
     CHECK(queue_is_empty());
+}
+
+TEST_CASE("outbound_tls: a block encrypted under an empty password is refused", "[outbound_tls]") {
+    // OpenSSL reads a password callback that returns 0 as an empty password and decrypts with it;
+    // only a negative return refuses. The fixture is made here, really encrypted: the checks on
+    // it show that a callback returning 0 opens it, so a refusal below is the reader's.
+    const std::string a = kCaA;
+    const std::string encrypted = encrypted_under_empty_password(a);
+    REQUIRE(encrypted.find("Proc-Type: 4,ENCRYPTED") != std::string::npos);
+    REQUIRE(encrypted.find("DEK-Info: AES-128-CBC,") != std::string::npos);
+    REQUIRE(encrypted != a);
+    // The certificate is not readable when the callback refuses, and is the certificate of `a`
+    // when the callback says the password is empty.
+    REQUIRE(der_read_with(encrypted, password_callback_refusing).empty());
+    REQUIRE(der_read_with(encrypted, password_callback_empty) == der_of(a));
+
+    CHECK(fault_of(encrypted) == ob::TlsFault::CaNotCertificates);
+    CHECK(fault_of(a + encrypted) == ob::TlsFault::CaNotCertificates);
+    CHECK(fault_of(encrypted + a) == ob::TlsFault::CaNotCertificates);
+    CHECK(ob::describe_ca_bundle(encrypted).empty());
+    CHECK(ob::validate_tls(settings(encrypted, {})) == ob::TlsFault::CaNotCertificates);
+    seed_error();
+    (void)ob::canonical_ca_bundle(encrypted);
+    CHECK(queue_is_empty());
+}
+
+TEST_CASE("outbound_tls: the canonical text is held to the size limit as well", "[outbound_tls]") {
+    // One authority whose subject is padded, so that its block is a chosen number of bytes: the
+    // first padding that gives exactly the limit, and the first that gives more. The padding is
+    // in the subject and in the issuer, which are the same name.
+    constexpr std::size_t kProbePad = 8000;
+    const auto probe = make_authority_pem(AuthoritySpec{.pad_bytes = kProbePad});
+    REQUIRE(probe.size() < ob::kMaxCaBundleBytes);
+    std::string at_limit;
+    std::string over_limit;
+    for (std::size_t pad = kProbePad + (ob::kMaxCaBundleBytes - probe.size()) * 36 / 100;
+         pad < kProbePad + 2000 && over_limit.empty(); ++pad) {
+        AuthoritySpec spec;
+        spec.pad_bytes = pad;
+        auto pem = make_authority_pem(spec);
+        if (pem.size() == ob::kMaxCaBundleBytes)
+            at_limit = std::move(pem);
+        else if (pem.size() > ob::kMaxCaBundleBytes)
+            over_limit = std::move(pem);
+    }
+    REQUIRE_FALSE(at_limit.empty());
+    REQUIRE_FALSE(over_limit.empty());
+
+    SECTION("a canonical text of exactly the limit is accepted, also written with longer lines") {
+        const auto r = ob::canonical_ca_bundle(at_limit);
+        REQUIRE(r);
+        CHECK(*r == at_limit);
+        CHECK(r->size() == ob::kMaxCaBundleBytes);
+        const auto longer_lines = rewrap(at_limit, 76);
+        REQUIRE(longer_lines.size() < ob::kMaxCaBundleBytes);
+        CHECK(ob::canonical_ca_bundle(longer_lines) == at_limit);
+        CHECK(ob::validate_tls(settings(at_limit, {})) == std::nullopt);
+    }
+    SECTION("an input within the limit whose canonical text is over it is too large") {
+        const auto longer_lines = rewrap(over_limit, 76);
+        REQUIRE(longer_lines.size() <= ob::kMaxCaBundleBytes);
+        REQUIRE(over_limit.size() > ob::kMaxCaBundleBytes);
+        CHECK(fault_of(longer_lines) == ob::TlsFault::CaTooLarge);
+    }
+    SECTION("an input over the limit is refused before it is read") {
+        CHECK(fault_of(at_limit + " ") == ob::TlsFault::CaTooLarge);
+    }
+}
+
+TEST_CASE("outbound_tls: an authority that has expired, or is not yet valid, is read",
+          "[outbound_tls]") {
+    // Expiry is not judged by the reader: a send judges it. The rule is stated in the header.
+    struct Case {
+        const char* name;
+        long not_before;
+        long not_after;
+    };
+    const Case cases[] = {{"expired a day ago", -86400L * 30, -86400L},
+                          {"valid from tomorrow", 86400L, 86400L * 30}};
+    const auto now = static_cast<std::int64_t>(std::time(nullptr));
+    for (const auto& c : cases) {
+        INFO(c.name);
+        AuthoritySpec spec;
+        spec.not_before = c.not_before;
+        spec.not_after = c.not_after;
+        const std::string pem = make_authority_pem(spec);
+        const auto r = ob::canonical_ca_bundle(pem);
+        REQUIRE(r);
+        CHECK(*r == pem);
+        CHECK(ob::validate_tls(settings(pem, {})) == std::nullopt);
+        const auto d = ob::describe_ca_bundle(pem);
+        REQUIRE(d.size() == 1);
+        CHECK(d[0].not_after == independent_not_after(pem));
+        CHECK(d[0].sha256 == independent_sha256_hex(der_of(pem)));
+        if (c.not_after < 0)
+            CHECK(d[0].not_after < now);
+        else
+            CHECK(d[0].not_after > now);
+    }
 }
 
 // ── Pins ─────────────────────────────────────────────────────────────────────

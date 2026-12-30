@@ -36,7 +36,8 @@
 /// chain and host name checks then run) or "rejected": it never accepts, because an accept would
 /// skip those checks. A setting that cannot be applied ends the attempt NotSent
 /// `LocalResourceUnavailable`, before `send`: nothing falls back to other trust. A refusal by the
-/// chain, the host name, a pin or the floor is a failed handshake, before any request byte.
+/// chain, the host name, a pin or the floor ends the connection during or right after the
+/// handshake, before any request byte.
 
 #include "outbound_transport.hpp"
 
@@ -404,10 +405,16 @@ void install_request_hooks(const Call& call, httplib::Request& req, AttemptState
 // ── TLS trust settings ───────────────────────────────────────────────────────
 
 /// The certificates of a client's trust store, as the library lists them. Each is freed when this
-/// goes out of scope.
+/// goes out of scope. The list has room for the most certificates a bundle may hold before the
+/// library fills it, so a store loaded from a bundle never grows the list; the default constructor
+/// is delegated to, so the destructor also runs if the list does grow and cannot.
 class StoreCerts {
 public:
-    explicit StoreCerts(httplib::tls::ctx_t ctx) { (void)httplib::tls::get_ca_certs(ctx, certs_); }
+    StoreCerts() = default;
+    explicit StoreCerts(httplib::tls::ctx_t ctx) : StoreCerts() {
+        certs_.reserve(kMaxCaCertificates);
+        (void)httplib::tls::get_ca_certs(ctx, certs_);
+    }
     ~StoreCerts() {
         for (const auto cert : certs_)
             httplib::tls::free_cert(cert);

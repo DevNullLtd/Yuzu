@@ -107,6 +107,34 @@ MUTANTS = [
     ("22-validate-accepts-a-floor-outside-the-two", "outbound_tls.cpp", [
         ("    if (settings.min_version != TlsFloor::Tls12 && settings.min_version != TlsFloor::Tls13)\n        return TlsFault::NotCanonical;\n",
          "")]),
+    ("23-password-callback-answers-empty", "outbound_tls.cpp", [
+        ("int refuse_password(char* /*buf*/, int /*size*/, int /*rwflag*/, void* /*userdata*/) {\n    return -1;",
+         "int refuse_password(char* /*buf*/, int /*size*/, int /*rwflag*/, void* /*userdata*/) {\n    return 0;")]),
+    ("24-canonical-size-not-checked", "outbound_tls.cpp", [
+        ("    if (out.size() > kMaxCaBundleBytes)\n        return std::unexpected(TlsFault::CaTooLarge);\n",
+         "")]),
+    ("25-canonical-size-limit-is-exclusive", "outbound_tls.cpp", [
+        ("    if (out.size() > kMaxCaBundleBytes)\n        return std::unexpected(TlsFault::CaTooLarge);\n",
+         "    if (out.size() >= kMaxCaBundleBytes)\n        return std::unexpected(TlsFault::CaTooLarge);\n")]),
+    ("26-expired-authority-refused", "outbound_tls.cpp", [
+        ("    if (X509_check_ca(cert.get()) == 0)\n        return std::unexpected(TlsFault::CaNotAuthority);\n",
+         "    if (X509_check_ca(cert.get()) == 0)\n        return std::unexpected(TlsFault::CaNotAuthority);\n"
+         "    if (X509_cmp_current_time(X509_get0_notAfter(cert.get())) < 0)\n        return std::unexpected(TlsFault::CaNotCertificates);\n")]),
+    ("27-authority-not-yet-valid-refused", "outbound_tls.cpp", [
+        ("    if (X509_check_ca(cert.get()) == 0)\n        return std::unexpected(TlsFault::CaNotAuthority);\n",
+         "    if (X509_check_ca(cert.get()) == 0)\n        return std::unexpected(TlsFault::CaNotAuthority);\n"
+         "    if (X509_cmp_current_time(X509_get0_notBefore(cert.get())) > 0)\n        return std::unexpected(TlsFault::CaNotCertificates);\n")]),
+    ("41-digest-ignores-the-bundle", "outbound_tls.cpp", [
+        ("    append_field(input, settings.ca_pem);\n", "")]),
+    ("42-peer-key-read-from-the-whole-certificate", "outbound_tls.cpp", [
+        ("        const int der_size = i2d_X509_PUBKEY(key, nullptr);\n        if (der_size <= 0)\n            return false;\n        std::vector<unsigned char> der(static_cast<std::size_t>(der_size));\n        unsigned char* der_end = der.data();\n        if (i2d_X509_PUBKEY(key, &der_end) != der_size)",
+         "        const int der_size = i2d_X509(cert.get(), nullptr);\n        if (der_size <= 0)\n            return false;\n        std::vector<unsigned char> der(static_cast<std::size_t>(der_size));\n        unsigned char* der_end = der.data();\n        if (i2d_X509(cert.get(), &der_end) != der_size)")]),
+    ("43-peer-key-read-from-the-last-certificate-of-the-chain", "outbound_tls.cpp", [
+        ("        const X509Ptr cert{SSL_get1_peer_certificate(session)};\n",
+         "        const auto* chain = SSL_get_peer_cert_chain(session);\n"
+         "        const X509Ptr cert{chain == nullptr || sk_X509_num(chain) < 1\n"
+         "                               ? nullptr\n"
+         "                               : X509_dup(sk_X509_value(chain, sk_X509_num(chain) - 1))};\n")]),
     # ── outbound_transport.cpp ──────────────────────────────────────────────
     ("30-pin-match-accepts-the-certificate", "outbound_transport.cpp", [
         ("return httplib::SSLVerifierResponse::NoDecisionMade;",
@@ -142,6 +170,11 @@ MUTANTS = [
     ("40-settings-applied-to-a-plain-address", "outbound_transport.cpp", [
         ('const bool tls_applies = call.target.scheme == "https" && call.request.tls.has_value();',
          "const bool tls_applies = call.request.tls.has_value();")]),
+    ("44-system-trust-store-kept-beside-the-bundle", "outbound_transport.cpp", [
+        ("            cli.enable_system_ca(false);\n", "            cli.enable_system_ca(true);\n")]),
+    ("45-system-trust-store-off-without-a-bundle", "outbound_transport.cpp", [
+        ("        if (!tls.ca_pem.empty()) {\n            cli.enable_system_ca(false);\n",
+         "        cli.enable_system_ca(false);\n        if (!tls.ca_pem.empty()) {\n")]),
 ]
 
 

@@ -14879,7 +14879,7 @@ One connection. **Permission:** `OutboundConnection:Read`. Not audited. An
 `oauth2_client_credentials` connection also returns its `oauth` object; no view returns the client
 id, the client secret or an access token. `tls` is `null`, or `{ca_pem, ca_certificates, spki_pins,
 min_version}` (the settings are public, and `ca_certificates` lists each certificate's `sha256` and
-`not_after`).
+`not_after`). `ca_certificates` is read-only: leave it out of the `tls` of a replace.
 
 #### `POST /api/v1/outbound/connections`
 
@@ -14903,7 +14903,9 @@ certificate authority certificates, 24 KiB at most, the only trust for this conn
 8 Base64 SHA-256 pins of the server certificate's public key, checked in addition to the chain and host name)
 and `min_version` (`"1.2"` or `"1.3"`). Each key is optional and at least one must differ from its default
 (`400` `bad_tls` otherwise); a fault in a key is `400` `bad_body` with fixed text that never repeats the
-value. `null`, or leaving `tls` out, means no settings. Fields and rules:
+value. `null`, or leaving `tls` out, means no settings. For an `oauth2_client_credentials` connection the
+bundle and the pins apply to a token endpoint at the connection's own host and port only; a token endpoint at
+another host or port gets the version floor alone. Fields and rules:
 [TLS trust settings](outbound-connections.md#tls-trust-settings).
 
 #### `PUT /api/v1/outbound/connections/{id}`
@@ -14914,7 +14916,7 @@ stored one, unless the host, port, path prefix, scheme or key header changed, th
 or path of an `oauth2_client_credentials` connection changed, or its client authentication moved
 to `basic`, or its CA bundle or pins changed: `400`, send the credential again. A replace must state `tls`
 for a connection that has TLS settings: the object, or `null` to remove them; leaving it out is `409`
-`tls_required`. A replace that keeps the stored credential keeps a staged
+`tls_required`. Leave `ca_certificates` out of it (it is only in the read; sending it is `400` `bad_body`). A replace that keeps the stored credential keeps a staged
 one; a replace that carries a credential, or moves the connection to `none`, drops the staged credential and moves
 `next_revision` (the success audit row says `staged_credential=dropped`).
 
@@ -14947,9 +14949,9 @@ committed) when that read failed or does not show them. Errors: `400` (a body th
 credential the scheme does not take or that fails its rules; this is judged before the numbers are
 compared), `404`, `409` (`changed`: a number is not the row's, even when the row is otherwise fine;
 `current_unusable`: "the current credential cannot be used for the destination this connection names; nothing
-was staged", the current credential is missing, does not open or was sealed for another destination, so
+was staged", the current credential is missing, does not open or was sealed for another destination, CA bundle or key pins, so
 after a KEK rotation on another server restart this one with the new key file in its keys directory, and
-otherwise check the host and token endpoint and replace the connection with its credential), `411` and `413` from the
+otherwise check the host, the token endpoint, the CA bundle and the key pins, the last two against a trusted source before the credential is sent again, and replace the connection with its credential: [how](../outbound-runbook.md#before-you-send-the-credential-again)), `411` and `413` from the
 pre-routing body cap, `503` (a KEK operation is running, the store or the audit log is unavailable; retry,
 after reading the connection if a store write failed). `error.reason` holds the token (`changed`,
 `current_unusable`, `bad_body`, `store_unavailable` and the others of the audit rows). Audited as
@@ -14979,7 +14981,7 @@ write rules, sealed again as the current credential and the staged one is cleare
 `next_revision`. `data` is the connection as read after the call, or `{id, revision, next_revision}` with the
 numbers this call committed. Errors: `400`, `404`, `409` (`changed`; `next_missing`, "no staged credential";
 `next_unusable`, "the staged credential cannot be used; stage it again", one answer for every cause: rule
-out a key rotation this server did not see, then check the host and token endpoint and stage it again or discard it), `503` (as for stage). `error.reason` holds the
+out a key rotation this server did not see, then check the host, the token endpoint, the CA bundle and the key pins before the credential is sent again, and stage it again or discard it), `503` (as for stage). `error.reason` holds the
 token. Audited as `outbound.connection.credential.promote`; the success row adds `new_revision` and
 `new_next_revision`, and the `next_revision` of a promote equals the `new_next_revision` of the stage it
 promotes.

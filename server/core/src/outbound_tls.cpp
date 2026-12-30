@@ -9,8 +9,10 @@
 /// stops at its label. What it returns is built from the DER it verified, one block per
 /// certificate, so the same bundle always has the same text.
 ///
-/// PASSWORDS. A block is read with `PEM_bytes_read_bio` and a callback that always refuses, so no
-/// path can ask for a password. Blocks with a header are refused before any decryption could start.
+/// PASSWORDS. A block is read with `PEM_bytes_read_bio` and a callback that returns -1. OpenSSL
+/// reads a return of 0 as an empty password and decrypts with it, so only a negative value is a
+/// refusal: a block encrypted under an empty password is refused with the others, and nothing
+/// can ask for a password.
 ///
 /// ERRORS. OpenSSL's error queue is cleared on every way out of a public function here, so no
 /// error of this module is left for a later caller to read, and no error text is kept or logged.
@@ -96,9 +98,10 @@ private:
     std::string& s_;
 };
 
-/// The password callback of every PEM read: no password, so a read that would need one fails.
+/// The password callback of every PEM read. A negative return refuses the read; 0 would be an
+/// empty password.
 int refuse_password(char* /*buf*/, int /*size*/, int /*rwflag*/, void* /*userdata*/) {
-    return 0;
+    return -1;
 }
 
 inline constexpr std::string_view kBegin = "-----BEGIN CERTIFICATE-----";
@@ -130,8 +133,11 @@ struct Entry {
 
 /// One block: the text from its BEGIN line to its END line.
 [[nodiscard]] std::expected<Entry, TlsFault> read_block(std::string_view block) {
-    // The reader wants a final line end after the END line; the copy carries it.
-    std::string text(block);
+    // The reader wants a final line end after the END line; the copy carries it. The block is
+    // sized for it first, so the text is never moved to a larger block that is freed unwiped.
+    std::string text;
+    text.reserve(block.size() + 1);
+    text.append(block);
     text.push_back('\n');
     const CleanseOnExit cleanse(text);
     const BioPtr in{BIO_new_mem_buf(text.data(), static_cast<int>(text.size()))};
@@ -287,6 +293,9 @@ std::expected<std::string, TlsFault> canonical_ca_bundle(std::string_view pem) {
     std::string out;
     for (const auto& e : *entries)
         out += e.pem;
+    // The canonical text has 64-column lines, so it can be longer than a bundle within the limit.
+    if (out.size() > kMaxCaBundleBytes)
+        return std::unexpected(TlsFault::CaTooLarge);
     return out;
 }
 

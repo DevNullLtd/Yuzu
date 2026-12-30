@@ -129,10 +129,13 @@ administrator, so it must not let the server be pointed at internal addresses.
     When the settings narrow trust (a bundle or a pin), the plaintext uses layout 3 (layout 1 and the
     digest) or layout 4 (layout 2 and the digest): the same fields, then the SHA-256 digest of the
     bundle and the pins, each written with its length. Settings that do not narrow trust, and no
-    settings, keep layouts 1 and 2, so a blob sealed without a bundle or a pin opens as it is. A row whose bundle or pins differ from the sealed ones, whether they were added to the
+    settings, use layouts 1 and 2. A row whose bundle or pins differ from the sealed ones, whether they were added to the
     row or removed from it, is a binding mismatch (a layout that differs from the row's is refused
-    like any other), for the current and the staged credential. A digest that cannot be computed
-    refuses: a seal fails, and an open answers `credential_unavailable` and never goes on without it.
+    like any other), for the current and the staged credential. The answer depends on the operation: a
+    send is denied `credential_mismatch`, a stage answers `current_unusable` and a promote or a test answers
+    `next_unusable`. A digest that cannot be computed
+    refuses: a seal fails, and an open never goes on without it (`credential_unavailable` for a send,
+    `next_unusable` for a staged credential).
     The floor only narrows what a send accepts and does not change who receives the credential, so it
     is not bound and a change of it keeps the credential.
 

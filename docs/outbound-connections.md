@@ -201,12 +201,14 @@ tool for them and never handles a credential.
   anything is written, the stage opens the current credential by the sequence a send uses and drops it at
   once. It is refused `current_unusable` (`409`, "the current credential cannot be used for the destination
   this connection names; nothing was staged", an audit `failure` row) when the current credential is missing,
-  does not open or was sealed for another destination than the row names: one answer for the three causes,
+  does not open or was sealed for another destination, CA bundle or set of pins than the row names: one answer for the three causes,
   so the answer is no oracle on a damaged or edited row. The body of a stage does not state the destination,
   so this check is what keeps a stage from sealing a new secret for a destination the current credential was
   not sealed for. The recovery is a replace with its credential (`PUT`), which states the destination and the
   credential together; rule out a missed key rotation first (see Key rotation below), because a replace drops a
-  healthy staged credential. A stage does not repair a damaged current credential; a promote of a credential
+  healthy staged credential. Check the CA bundle and the key pins, as well as the host and the token endpoint,
+  against a trusted source before you send the credential again: the replace seals it to the `tls` it carries
+  (see [the runbook](outbound-runbook.md#before-you-send-the-credential-again)). A stage does not repair a damaged current credential; a promote of a credential
   staged earlier does when the current one is missing or does not open, because it overwrites it. A binding
   mismatch is reported as for a send ([Credentials](#credentials)), a failure to decrypt writes the codec's
   own `secret.decrypt_failure` row, and the unavailable counter
@@ -217,7 +219,7 @@ tool for them and never handles a credential.
 - **Promote.** It reads the connection, opens the staged credential, checks that it is still sealed
   for the connection's destination at that revision and checks it against the write rules again. Any
   failure is one answer, `next_unusable` (`409`, "the staged credential cannot be used; stage it
-  again"), whatever the cause (rule out a missed key rotation before a discard), so the answer is no oracle on a damaged or edited row; the current
+  again"), whatever the cause (rule out a missed key rotation before a discard, and check the host, the token endpoint, the CA bundle and the key pins before the credential is sent again), so the answer is no oracle on a damaged or edited row; the current
   credential is untouched. A promote does not open the current credential: a staged value is bound to the
   destination it was sealed for, so a row edited after the stage is refused here, and a current credential
   damaged after the stage must not block the promote that overwrites it. The codec's own signals still fire: a staged blob that fails its tag check
@@ -244,7 +246,7 @@ tool for them and never handles a credential.
   [audit](user-manual/outbound-connections.md#audit)).
   - **Answers before the call.** Any other scheme: `409` `test_not_supported`. A number that differs from the
     row's: `409` `changed`. Nothing staged: `409` `next_missing`. A staged credential that does not open, is
-    sealed for another destination than the row names, fails the write rules or cannot be sent under the
+    sealed for another destination, CA bundle or set of pins than the row names, fails the write rules or cannot be sent under the
     client authentication style: `409` `next_unusable`, one answer for every cause, as for a promote, with no
     call made and no part of the minute used. The store is asked before the body is read, as for the other credential routes. A server that is stopping, an unavailable store or a lost
     `attempted` audit row: `503` and no call.
@@ -509,10 +511,16 @@ Design limits:
 
 ## TLS trust settings
 
-A connection can carry a `tls` object that narrows what the server accepts from the vendor's TLS
-server. It works with every authentication scheme, `none` included. A connection without it uses the
-operating system's trust store, accepts any server key and speaks TLS 1.2 or higher. The settings
-only narrow: no setting widens trust, and no setting allows a version below TLS 1.2.
+A connection can carry a `tls` object that sets which certificate authorities the server trusts, which
+server keys it accepts and the lowest TLS version it speaks, for that connection. It works with every
+authentication scheme, `none` included. A connection without it uses the operating system's trust store,
+accepts any server key and speaks TLS 1.2 or higher. Pins and the version floor only narrow what is
+accepted. A CA bundle **replaces** the trust store for the connection: a server that the store would
+refuse is accepted when the bundle trusts it, so give a connection the narrowest bundle that holds the
+vendor's root. No setting allows a version below TLS 1.2. The destination rules above hold whatever the
+settings say: only publicly addressed destinations are admitted, so a bundle is for a vendor at a public
+address whose chain ends in a root outside the system store, and a vendor on an internal address stays
+unreachable.
 
 | Member | Rule |
 |---|---|
@@ -591,8 +599,10 @@ them in full. `tls` is `null`, or `{ca_pem, ca_certificates, spki_pins, min_vers
 `ca_certificates` lists, for each certificate of the bundle, its `sha256` (lower-case hex of the DER
 certificate) and `not_after` (seconds since the epoch). The MCP read projection shows `tls` as `null`, or
 `{custom_ca, spki_pins, min_version}` with `custom_ca` a boolean and `spki_pins` a count: no certificate and
-no pin. The audit detail of a create or replace ends with `tls=none`, or
-`tls=ca:<certificates>,pins:<pins>,min:<version>,trust:<first 16 hex digits of the trust digest>`, and a
+no pin. `ca_certificates` is read-only: a `tls` sent back with it is refused `400` `bad_body`, so leave it
+out of a replace. The audit detail of a create, replace, delete, pause or resume carries `tls=none`, or
+`tls=ca:<certificates>,pins:<pins>,min:<version>,trust:<first 16 hex digits of the trust digest>` (`trust:unknown`
+when the digest cannot be computed), after the authentication fields and before `credential=`; a
 replace that changes it adds the value before the replace as `tls_before=...`; no certificate text and no pin is audited.
 
 **How to make a pin.** Take the server's own certificate, then hash its public key:
@@ -615,14 +625,29 @@ pin you hold, and every send is refused until the pins are changed. Ask the vend
 certificate ahead of the renewal, add its pin beside the current one in one replace, and remove the old
 pin after the renewal. A set of one pin is allowed.
 
-**To change the bundle or the pins.** Send one replace that states the whole `tls` object and the
-credential. The change takes effect for the next send; a send already on the wire finishes on the old
-settings. Add the new pin before the vendor switches and take the old one away afterwards, so that no
-send is refused in between.
+**To change the bundle or the pins.** Send one replace that states the whole `tls` object (without
+`ca_certificates`) and the credential. The change takes effect for the next send; a send already on the wire
+finishes on the old settings. Add the new pin before the vendor switches and take the old one away afterwards,
+so that no send is refused in between. Because the replace needs the credential and drops a staged one, add
+the vendor's next key while you hold the credential, and stage the next credential again afterwards. The
+same certificates in another order, or one of them twice, are a change of the bundle (the canonical text keeps
+their order and their repeats); the pins are sorted, so their order is not. A CA rotation puts the old and the
+new root in one bundle, then replaces it with the new root alone; each step needs the credential.
+
+**An edit outside the API.** A bundle or pins changed directly in the database make the credential refuse
+(`credential_mismatch`, a denial): each request the sender claims ends `dead` and needs a `replay`, so pause the
+connection first. Before the credential is sent again, check the bundle and the pins against a trusted source
+([the runbook](outbound-runbook.md#before-you-send-the-credential-again)). A settings row that is not in the
+form the store writes fails the connection's read and, with it, every list and health read until it is repaired
+in the database ([the runbook](outbound-runbook.md#a-connections-tls-settings-cannot-be-read)).
 
 Known limits:
 
-- Revocation (CRL, OCSP) is not checked.
+- Revocation (CRL, OCSP) is not checked. A pin is of the server's own key and is no substitute: a revoked
+  certificate with the pinned key is accepted.
+- Nothing warns before a certificate in a bundle expires (no metric, alert or log line). Expiry is judged by
+  each send, so an expired bundle refuses every send and the queued requests end `expired` after their
+  lifetime. Read `tls.ca_certificates[].not_after` on a schedule.
 - A pin is the key, not the certificate, so a renewed certificate with the same key matches.
 - A server that the bundle trusts and that holds a matching key is trusted, whatever else it is. A bundle
   that holds a broad root widens the set of servers that can pass; give a connection the narrowest
