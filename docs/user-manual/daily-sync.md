@@ -719,7 +719,11 @@ hash and `changed_at`; uptime itself is not sent.
   device is person-assigned. The `fc_hba` and `iscsi` sections declare Fibre Channel port and
   node WWNs and iSCSI initiator, target and portal values, identifiers of the same kind; no OS is
   read for them in this build. The same **`--inventory-disable`** flag suppresses
-  `device_ci` along with the other sources (it gates the whole daily-sync thread). A volume
+  `device_ci` along with the other sources (it gates the whole daily-sync thread). The
+  `bitlocker`, `mgmt_posture` and `virtualization` fleet switches stop their five posture values.
+  Only the plugin-wide, all-OS switch reaches the collection, and a new device's first collection
+  reads every switch as on, so it can collect those values and the server stores them until the
+  device's next report replaces the record. A volume
   or partition mount point under a user profile, under `/Volumes`, or under `/media` or
   `/run/media` is replaced with `[redacted]` before it is sent. That removes one route to a personal name and is not a
   consent mechanism; other folder mounts, free text in the other columns, and the device
