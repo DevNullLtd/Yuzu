@@ -2866,3 +2866,16 @@ TEST_CASE("protocols legs: an OpenSSL include of a directory reads its configura
     CHECK(collect(find(plan_linux(), "linux.openssl"), deep).end.reason() == reason::include_depth);
     CHECK(reads(deep).size() == kMaxIncludeDepth);
 }
+
+TEST_CASE("protocols legs: an OpenSSL include target that is not there is not installed, not a gap", "[protocols][legs]") {
+    Fake f;
+    f.files["/etc/ssl/openssl.cnf"] = ".include /var/lib/absent/openssl.conf.d\n.include /etc/ssl/absent.cnf\n";
+    const auto g = collect(find(plan_linux(), "linux.openssl"), f);
+    CHECK(g.end.state() == CoverageState::complete);
+
+    // a file a directory listing returned and the read does not find is still named
+    Fake listed;
+    listed.files["/etc/ssl/openssl.cnf"] = ".include /etc/ssl/conf.d\n";
+    listed.dirs["/etc/ssl/conf.d"] = {"gone.cnf"};
+    CHECK(collect(find(plan_linux(), "linux.openssl"), listed).end.reason() == reason::named_file_absent);
+}

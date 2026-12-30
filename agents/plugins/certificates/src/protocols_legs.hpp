@@ -851,7 +851,7 @@ public:
                 // a file a listing returned is never excused: only one the config itself names may be absent
                 const bool more = with_file(
                     std::move(p), [&](const std::string& path, std::string_view text) { return one(text, path); }, true, Decode::text,
-                    absent_ok && spec.kind == K::single);
+                    absent_ok && !listing);
                 --depth_;
                 if (!more)
                     return false;
@@ -975,7 +975,7 @@ inline FileParse openssl_parse(std::string include_base) {
     return [include_base](Src& s, const std::string& path, std::string_view text) {
         const auto f = s.ctx(path);
         OpensslState st;
-        const auto inc = s.include_fn({include_base, false}, false, true);
+        const auto inc = s.include_fn({include_base, false}, /*absent_ok=*/true, /*directories=*/true);
         return parse_openssl_cnf(text, f, st, s.out(), inc) && finish_openssl_cnf(f, st, s.out());
     };
 }
