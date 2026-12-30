@@ -991,6 +991,29 @@ TEST_CASE("cert_openpgp: sniff: a tag 6 version 4 header hits, a tag 5 header an
     CHECK_FALSE(cert::openpgp_public_magic(head(Bytes{0xC6})));
 }
 
+TEST_CASE("cert_openpgp: sniff: marker and trust packets before the first key are stepped over, a bounded number of them",
+          "[cert_openpgp]") {
+    const auto head = [](std::initializer_list<Bytes> packets) {
+        std::string out;
+        for (const Bytes& b : packets)
+            out.append(reinterpret_cast<const char*>(b.data()), b.size());
+        return out;
+    };
+    const Bytes key = bld::packet(6, bld::rsa_key_body(kT0));
+    const Bytes marker = bld::packet(10, {'P', 'G', 'P'});
+    const Bytes old_marker = bld::old_packet(10, {'P', 'G', 'P'}, 0);
+    const Bytes trust = bld::packet(12, {0x00, 0x00});
+    const Bytes old_trust = bld::old_packet(12, {0x00, 0x00}, 0);
+    for (const Bytes& lead : {marker, old_marker, trust, old_trust}) {
+        CHECK(cert::openpgp_public_magic(head({lead, key})));
+        CHECK(cert::openpgp_public_magic(head({lead, bld::old_packet(6, bld::rsa_key_body(kT0), 1)})));
+        CHECK_FALSE(cert::openpgp_public_magic(head({lead, bld::packet(5, bld::rsa_key_body(kT0))})));
+        CHECK_FALSE(cert::openpgp_public_magic(head({lead})));
+    }
+    CHECK(cert::openpgp_public_magic(head({marker, trust, marker, trust, key})));
+    CHECK_FALSE(cert::openpgp_public_magic(head({marker, marker, marker, marker, marker, key}))); // past the bound
+}
+
 TEST_CASE("cert_openpgp: the budget: a stop in the framing delivers nothing, a stop in the split keeps the certificates split so far",
           "[cert_openpgp][budget]") {
     const Bytes bob = bytes_of(fx::kBob.binary);

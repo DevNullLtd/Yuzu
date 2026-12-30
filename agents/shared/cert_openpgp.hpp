@@ -1004,8 +1004,16 @@ template <class Pred>
     return rec;
 }
 
-/// The sniff for a binary keyring: a tag 6 packet header, then (after its length) the version octet 4.
+/// The sniff for a binary keyring: a tag 6 packet header, then (after its length) the version octet 4. A marker (tag 10)
+/// or ring trust (tag 12) packet may open a keyring: up to kMaxLeading of them are stepped over first.
 [[nodiscard]] inline bool openpgp_public_magic(std::string_view head) noexcept {
+    constexpr int kMaxLeading = 4;
+    for (int i = 0; i < kMaxLeading; ++i) {
+        const auto p = next_packet({reinterpret_cast<const unsigned char*>(head.data()), head.size()}, 0);
+        if (!p || (p->tag != 10 && p->tag != 12))
+            break;
+        head.remove_prefix(p->header + p->body);
+    }
     if (head.size() < 3)
         return false;
     const auto b = [&](std::size_t i) { return static_cast<unsigned char>(head[i]); };

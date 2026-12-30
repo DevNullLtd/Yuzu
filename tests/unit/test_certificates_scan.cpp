@@ -6879,3 +6879,15 @@ TEST_CASE("scan parser: a stop while an armored keyring is framed gives no key, 
     CHECK(std::ranges::find(kept, 1u) != kept.end()); // the first key, kept when the second is cut
     CHECK(kept.back() == 2); // the last ask falls inside the second key: both starts were seen
 }
+
+TEST_CASE("scan parser: a binary keyring that opens with a marker packet is an OpenPGP file", "[certificates_scan][parser][openpgp]") {
+    // CONSTRUCTED: an old-format marker packet (tag 10, "PGP") before an exported public key
+    std::string bytes = std::string("\xA8\x03PGP", 5) + text_of(sfx::kAlice.binary);
+    CHECK(scan::sniff_magic(bytes) == scan::Magic::openpgp);
+    CHECK(scan::sniff_hit(bytes));
+    const auto got = scan::parse_scan_file("ring.gpg", bytes);
+    CHECK(got.gaps.empty());
+    REQUIRE(got.objects.size() == 1);
+    CHECK(got.objects[0].kind == sc::Kind::openpgp);
+    CHECK(got.objects[0].offset == std::optional<std::uint64_t>{5});
+}
