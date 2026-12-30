@@ -854,7 +854,8 @@ def selftest(files, shard=1, shards=1):
 
 def check_shards_registered(meson, shards):
     """A shard missing from tests/meson.build would leave its mutations unrun with every test green."""
-    got = sorted(re.findall(r"'--selftest-shard',\s*'(\d+/\d+)'", meson))
+    live = re.sub(r"#.*", "", meson)  # a commented-out entry does not run
+    got = sorted(re.findall(r"'--selftest-shard',\s*'(\d+/\d+)'", live))
     want = sorted(f"{k}/{shards}" for k in range(1, shards + 1))
     return [] if got == want else [f"tests/meson.build must register selftest shards {want}, found {got}"]
 
