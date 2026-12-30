@@ -67,7 +67,8 @@ namespace yuzu::server::client_key {
 /// them; this bounds their memory.
 inline constexpr std::size_t kReservedMaxBuckets = std::size_t{1} << 16;
 
-/// The pre-routing limiters: the two ordinary ones, and the two only reserved sources use.
+/// The pre-routing limiters: the two ordinary ones, the two only reserved sources use, and the
+/// known-device cookie's (#8307).
 struct LimiterSet {
     RateLimiter& login;
     RateLimiter& api;

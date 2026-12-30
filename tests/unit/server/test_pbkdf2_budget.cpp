@@ -310,3 +310,13 @@ TEST_CASE("device lane: extra to the cap, one per key, rate and lane bounded (#8
     CHECK(b.try_acquire_device("3:cc").refusal() == Pbkdf2Refusal::kRate);
     CHECK(b.try_acquire_device("3:dd").ok()); // the same account, another password tag
 }
+
+TEST_CASE("device lane: the generic entry refuses the device class (#8307)",
+          "[pbkdf2_budget][device]") {
+    Pbkdf2Budget b{16};
+    auto slot = b.try_acquire(yuzu::server::Pbkdf2Class::kDevice, "1:aa", "1:aa");
+    CHECK_FALSE(slot.ok());
+    CHECK(slot.refusal() == yuzu::server::Pbkdf2Refusal::kClassFull);
+    CHECK(b.in_flight() == 0);
+    CHECK(b.device_state_count() == 0);
+}

@@ -1227,8 +1227,9 @@ public:
                     metrics_.counter("yuzu_auth_pbkdf2_budget_rejected_total",
                                      {{"route", route}, {"class", cls}, {"reason", reason}});
         metrics_.describe("yuzu_auth_device_lane_total",
-                          "Known-device lane outcomes, counted only when the ordinary lane "
-                          "refused a login carrying a valid known-device cookie (label result)",
+                          "Known-device outcomes (label result): counted when the ordinary lane "
+                          "refused a login carrying a valid known-device cookie; store_error also "
+                          "counts an account read failure for a cookie-bucket admission",
                           "counter");
         for (const char* result :
              {"admitted", "lane_full", "account_busy", "rate_limited", "mismatch", "store_error"})
@@ -1239,7 +1240,7 @@ public:
                           "gauge");
         metrics_.describe("yuzu_auth_device_key_ready",
                           "1 when the known-device cookie key is loaded on this replica; 0 when "
-                          "it could not be loaded, or under --auth-mode=sso-only",
+                          "it could not be loaded; absent under --auth-mode=sso-only",
                           "gauge");
         metrics_.describe("yuzu_auth_client_key_degraded_total",
                           "Login-bucket requests whose client key is not a plain resolved client "
@@ -18580,7 +18581,8 @@ private:
         web_server_->set_pre_routing_handler([this](const httplib::Request& req,
                                                     httplib::Response& res)
                                                  -> httplib::Server::HandlerResponse {
-            // #10879: the two ordinary limiters and the two only reserved sources use.
+            // The two ordinary limiters, the two only reserved sources use (#10879), and the
+            // known-device cookie's (#8307).
             const client_key::LimiterSet rate_limiters{
                 login_rate_limiter_, api_rate_limiter_, reserved_login_rate_limiter_,
                 reserved_api_rate_limiter_, device_login_rate_limiter_};
@@ -30078,7 +30080,8 @@ private:
     // Rate limiting
     RateLimiter api_rate_limiter_;
     RateLimiter login_rate_limiter_;
-    // #10879: used only by reserved sources (client_key_cfg_.reserved_sources()).
+    // #10879: the two below are used only by reserved sources
+    // (client_key_cfg_.reserved_sources()).
     RateLimiter reserved_api_rate_limiter_;
     RateLimiter reserved_login_rate_limiter_;
     RateLimiter device_login_rate_limiter_; ///< #8307: keyed on a verified cookie's account

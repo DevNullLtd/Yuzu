@@ -169,6 +169,9 @@ public:
             ++reserved_;
             return Slot{this, cls, std::string{}};
         }
+        // The device lane has its own entry (`try_acquire_device`): it is never an ordinary class.
+        if (cls == Pbkdf2Class::kDevice)
+            return Slot{Pbkdf2Refusal::kClassFull};
         // Build everything that can throw (the key copy) BEFORE touching a counter, so a
         // bad_alloc cannot leak a slot.
         std::string key = cls == Pbkdf2Class::kAuthenticated ? principal

@@ -1335,6 +1335,27 @@ one in use by many blobs, the cause is probably a `kek_meta` and keys-directory 
 that no longer match, which points to the restore rather than to clearing accounts
 one by one.
 
+## The known-device cookie key
+
+`auth.device_cookie_keys` holds one row: the key that signs the known-device sign-in cookie, stored
+as a `SecretCodec` envelope. Losing it costs no account anything: browsers lose their extra sign-in
+capacity during a login flood until their next completed sign-in. What the cookie does is in
+[Authentication](../user-manual/authentication.md#known-device-sign-ins-during-a-login-flood).
+
+**Signal.** `yuzu_auth_device_key_ready` is `0` on a replica (alert `YuzuAuthDeviceKeyNotReady`) and
+its log says `known-device cookie key could not be loaded`, with the reason. The key is read only at
+process start.
+
+- **The store was unavailable at start:** restart the replica once the store is healthy.
+- **The row cannot be read** (damaged, or its KEK version or key file is gone): a restart does
+  **not** heal it, because the server never overwrites a stored row. Delete it
+  (`DELETE FROM auth.device_cookie_keys;`), then restart **every** replica; the first one up creates
+  a new key (logged `known-device cookie key created`).
+- **A KEK rotate or rewrap fails on `auth.device_cookie_keys`:** delete the row, run the rewrap
+  again (`POST /api/v1/secrets/kek/rewrap`), then restart **every** replica.
+- **Revoking all cookies** is the same delete and restart. A database backup taken before the delete
+  still holds the old row: after restoring one, repeat the delete and the restarts.
+
 ## Break-glass arm (IdP outage under `--auth-mode=sso-only`)
 
 Under `--auth-mode=sso-only` only an SSO provider (OIDC or SAML) mints a session. If the IdP is down, the

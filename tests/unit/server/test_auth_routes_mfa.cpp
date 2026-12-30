@@ -67,6 +67,7 @@
 #include <chrono>
 #include <filesystem>
 #include <future>
+#include <map>
 #include <fstream>
 #include <memory>
 #include <optional>
@@ -4564,7 +4565,7 @@ TEST_CASE("known-device lane: with every lane full only the cookie holder's own 
     const auto now = std::chrono::duration_cast<std::chrono::seconds>(
                          std::chrono::system_clock::now().time_since_epoch())
                          .count();
-    const dc::Key k{key->id, key->secret};
+    const dc::Key k{key->id, SecureBuffer{key->secret.span()}};
     const auto expired = "yuzu_device=" + dc::mint(k, (*account)->id, (*account)->password_hash,
                                                    now - dc::kLifetimeSecs - 1);
     CHECK(h.status_of("carol", "carolpassword1", expired) == 429);
@@ -4622,7 +4623,14 @@ TEST_CASE("known-device cookie: the limiter only ever adds admission, per passwo
     namespace ck = yuzu::server::client_key;
     DeviceHarness h;
     const auto carol = h.sign_in_cookie("carol", "carolpassword1");
-    RateLimiter login{1}, api{1}, rl{1}, ra{1}, device{1};
+    // A frozen clock: no bucket refills while the case runs.
+    const auto frozen = RateLimiter::Clock::now();
+    const RateLimiter::NowFn clock = [frozen] {
+        return frozen;
+    };
+    constexpr auto kMax = RateLimiter::kMaxBuckets;
+    RateLimiter login{1, kMax, clock}, api{1, kMax, clock}, rl{1, kMax, clock}, ra{1, kMax, clock},
+        device{1, kMax, clock};
     const ck::LimiterSet set{login, api, rl, ra, device};
     const ck::TrustedProxyConfig proxies{};
     const auto admit = [&](const std::string& cookie, const char* ip, const char* path = "/login",
@@ -4731,6 +4739,48 @@ TEST_CASE("known-device cookie: its bucket alone admits only its own account",
     CHECK(done->status == 200);
 }
 
+TEST_CASE("known-device cookie: its bucket alone completes its own account's second step only",
+          "[pg][auth][routes][device][rate_limiter][mfa][8307]") {
+    DeviceHarness h;
+    const auto carol = h.sign_in_cookie("carol", "carolpassword1");
+    const auto dave = h.sign_in_cookie("dave", "davepassword1");
+    const auto init = h.auth_db->mfa_init_enrollment("carol", "Yuzu", std::nullopt);
+    REQUIRE(init.has_value());
+    REQUIRE(
+        h.auth_db->mfa_verify_enrollment("carol", h.totp_at(init->secret_base32, 0), std::nullopt)
+            .has_value());
+    const auto device_only = [&](const std::string& pending, const std::string& code,
+                                 const std::string& cookie) {
+        AuthRoutes::note_device_only_admission(true);
+        auto r = h.sink.dispatch("POST", "/login/mfa",
+                                 form({{"mfa_pending_token", pending}, {"code", code}}), kFormType,
+                                 {{"Cookie", cookie}});
+        REQUIRE(r);
+        return r->status;
+    };
+
+    SECTION("the cookie's account") {
+        const auto pending = login_pending(h, "carol", "carolpassword1");
+        CHECK(device_only(pending, h.totp_at(init->secret_base32), carol) == 200);
+    }
+    SECTION("never a forced-enrolment pending login") {
+        h.cfg.mfa_enforcement = "required";
+        const auto pending = login_pending(h, "dave", "davepassword1");
+        CHECK(device_only(pending, "000000", dave) == 429);
+    }
+    SECTION("never a break-glass pending login") {
+        h.cfg.auth_mode = "sso-only";
+        h.cfg.break_glass_user = "carol";
+        REQUIRE(h.auth_db->arm_break_glass("carol", 600).has_value());
+        h.auth_routes->reset_break_glass_arm_cache_for_test();
+        const auto pending = login_pending(h, "carol", "carolpassword1");
+        // Back to standard so the cookie itself is honoured: only the entry's flag excludes it.
+        h.cfg.auth_mode = "standard";
+        h.cfg.break_glass_user.clear();
+        CHECK(device_only(pending, h.totp_at(init->secret_base32), carol) == 429);
+    }
+}
+
 TEST_CASE("known-device cookie: a password change or reset ends it, an unlock does not",
           "[pg][auth][routes][device][8307]") {
     DeviceHarness h;
@@ -4773,7 +4823,7 @@ TEST_CASE("known-device cookie: replicas on one database, and a restart, share t
     const auto again = second.load_or_create_device_cookie_key();
     REQUIRE(again.has_value());
     CHECK(again->id == first->id);
-    CHECK(again->secret == first->secret);
+    CHECK(std::ranges::equal(again->secret.span(), first->secret.span()));
 
     h.auth_mgr.set_auth_db(&second);
     AuthRoutes other(h.cfg, h.auth_mgr, nullptr, nullptr, h.audit_store.get(), nullptr, nullptr,
@@ -4795,7 +4845,7 @@ TEST_CASE("known-device cookie: replicas on one database, and a restart, share t
     CHECK(**oldest == *rotated);
     const auto after = h.auth_db->load_or_create_device_cookie_key();
     REQUIRE(after.has_value());
-    CHECK(after->secret == first->secret);
+    CHECK(std::ranges::equal(after->secret.span(), first->secret.span()));
 }
 
 TEST_CASE("known-device cookie: a key or account read failure never fails sign-in or boot",
@@ -4808,10 +4858,14 @@ TEST_CASE("known-device cookie: a key or account read failure never fails sign-i
         const auto plain = h.login("carol", "carolpassword1");
         h.sql("ALTER TABLE auth.users RENAME COLUMN password_hash TO password_hash_moved");
         const auto broken = h.login("carol", "carolpassword1", carol);
+        AuthRoutes::note_device_only_admission(true);
+        const auto bucket_only = h.login("carol", "carolpassword1", carol);
+        REQUIRE(bucket_only);
+        CHECK(bucket_only->status == 429);
+        CHECK(h.lane("store_error") == 2.0);
         h.sql("ALTER TABLE auth.users RENAME COLUMN password_hash_moved TO password_hash");
         REQUIRE((plain && broken));
         CHECK(refusal_shape(*plain) == refusal_shape(*broken));
-        CHECK(h.lane("store_error") == 1.0);
         CHECK(h.status_of("carol", "carolpassword1", carol) == 200); // the slot was released
     }
     SECTION("the key cannot be read: the lane is off") {
@@ -4840,7 +4894,7 @@ TEST_CASE("known-device cookie: none under sso-only or for the break-glass accou
         req.set_header("Cookie", carol);
         CHECK(h.auth_routes->device_cookie_limiter_key(req).empty());
         h.auth_routes->load_device_cookie_key();
-        CHECK(h.metrics.gauge("yuzu_auth_device_key_ready").value() == 0.0);
+        CHECK(h.auth_routes->device_cookie_limiter_key(req).empty());
     }
     SECTION("the configured break-glass name") {
         h.cfg.break_glass_user = "carol";
@@ -4851,6 +4905,46 @@ TEST_CASE("known-device cookie: none under sso-only or for the break-glass accou
         auto held = yuzu::test::fill_pbkdf2_budget(h.auth_routes->pbkdf2_budget());
         CHECK(h.status_of("carol", "carolpassword1", carol) == 429);
     }
+}
+
+TEST_CASE("known-device cookie: sso-only leaves the key gauge unpublished",
+          "[pg][auth][routes][device][8307]") {
+    AuthRoutesHarness h;
+    h.cfg.auth_mode = "sso-only";
+    h.auth_routes->load_device_cookie_key();
+    // `== 0` would page for a lane that is off by design.
+    CHECK(h.metrics.serialize().find("yuzu_auth_device_key_ready") == std::string::npos);
+    h.cfg.auth_mode = "standard";
+    h.auth_routes->load_device_cookie_key();
+    CHECK(h.metrics.serialize().find("yuzu_auth_device_key_ready 1") != std::string::npos);
+}
+
+TEST_CASE("known-device cookie: concurrent first creators all read the one stored key",
+          "[pg][auth][routes][device][concurrency][8307]") {
+    DeviceHarness h;
+    h.sql("DELETE FROM auth.device_cookie_keys");
+    constexpr int kCreators = 4;
+    std::vector<std::unique_ptr<SecondReplica>> replicas;
+    for (int i = 0; i < kCreators; ++i)
+        replicas.push_back(std::make_unique<SecondReplica>(h.auth_db, 1));
+    std::vector<std::optional<std::expected<AuthDB::DeviceCookieKey, AuthDBError>>> got(kCreators);
+    std::atomic<bool> go{false};
+    {
+        std::vector<yuzu::test::JoiningThread> threads;
+        for (int i = 0; i < kCreators; ++i)
+            threads.emplace_back([&, i] {
+                while (!go.load())
+                    std::this_thread::yield();
+                got[i].emplace(replicas[i]->db.load_or_create_device_cookie_key());
+            });
+        go = true;
+    }
+    for (auto& k : got) {
+        REQUIRE((k.has_value() && k->has_value()));
+        CHECK((*k)->id == 1);
+        CHECK(std::ranges::equal((*k)->secret.span(), (**got[0]).secret.span()));
+    }
+    CHECK(h.sql("SELECT count(*) FROM auth.device_cookie_keys") == "1");
 }
 
 TEST_CASE("known-device cookie: only after the second factor, and honoured for a recovery code",
@@ -4909,15 +5003,18 @@ TEST_CASE("known-device cookie: forced enrolment sets it only when enrolment com
     CHECK_FALSE(DeviceHarness::device_pair(*done).empty());
 }
 
-// The measured case behind the lane: a 16-worker pool (cap 8, device lane 1) under a continuous
-// flood from many sources naming ONE known account. Real threads, real hashing, real row locks.
+// The case the lane exists for: a 16-worker pool (cap 8, device lane 1) under a continuous flood
+// from many sources naming ONE known account. Real threads, real hashing, real row locks. The
+// per-account interval is shortened (the deterministic cases above pin the rate) and the counts
+// allow a few transient refusals on a loaded machine; without the lane the holder gets none.
 TEST_CASE("known-device lane: pool of 16 under a flood naming one known account",
           "[pg][auth][routes][device][flood][8307]") {
     DeviceHarness h;
     const auto sz = yuzu::server::login_sizing(16, 4);
     REQUIRE((sz.cap == 8 && sz.device_lane == 1));
+    constexpr auto kInterval = std::chrono::milliseconds(100);
     h.auth_routes->pbkdf2_budget().set_cap(sz.cap);
-    h.auth_routes->pbkdf2_budget().set_device_min_interval(yuzu::server::kDeviceMinInterval);
+    h.auth_routes->pbkdf2_budget().set_device_min_interval(kInterval);
     auto proxies = yuzu::server::client_key::TrustedProxyConfig::make({"10.0.0.0/24"}, 1);
     REQUIRE(proxies.has_value());
     h.auth_routes->set_client_key_config(*proxies);
@@ -4933,7 +5030,13 @@ TEST_CASE("known-device lane: pool of 16 under a flood naming one known account"
     const bool lockout = GENERATE(false, true);
     const std::string target = GENERATE(as<std::string>{}, "carol", "dave");
     const bool recognised = GENERATE(false, true);
+    CAPTURE(lockout, target, recognised);
     h.cfg.auth_lockout_threshold = lockout ? 5 : 0;
+    h.cfg.auth_lockout_account_threshold = 10; // the flood arms the account lock quickly
+    // The one combination where the account lock, not the lane, decides the holder's answer: the
+    // flood names the holder's account and the holder's address is not a recognised one.
+    const bool account_locks_holder = lockout && target == "carol" && !recognised;
+    // Status of the holder's request, or -1 for no response.
     const auto holder = [&](const std::string& cookie, const std::string& ip) {
         std::unordered_map<std::string, std::string> hdr{{"X-Forwarded-For", ip}};
         if (!cookie.empty())
@@ -4949,39 +5052,62 @@ TEST_CASE("known-device lane: pool of 16 under a flood naming one known account"
     const std::string holder_ip = recognised ? "192.0.2.10" : "192.0.2.99";
 
     std::atomic<bool> stop{false};
+    std::atomic<bool> flood_threw{false};
     std::atomic<int> flood_sent{0};
-    std::vector<std::thread> flood;
-    // 15 concurrent requests: one of the 16 workers is left for the holder.
-    for (int t = 0; t < 15; ++t)
-        flood.emplace_back([&, t] {
-            for (int i = 0; !stop.load(); ++i) {
-                const std::string ip =
-                    "198.51." + std::to_string(t) + "." + std::to_string(i % 250 + 1);
-                (void)h.sink.dispatch("POST", "/login",
-                                      form({{"username", target}, {"password", "flood-guess-123"}}),
-                                      kFormType, {{"X-Forwarded-For", ip}});
-                ++flood_sent;
-            }
-        });
-    std::this_thread::sleep_for(std::chrono::seconds(1));
-    std::map<int, int> with_cookie, without_cookie;
-    constexpr int kAttempts = 10;
-    for (int i = 0; i < kAttempts; ++i) {
-        without_cookie[holder("", holder_ip)->status]++;
-        with_cookie[holder(carol, holder_ip)->status]++;
-        std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    std::map<int, int> with_cookie;
+    {
+        std::vector<yuzu::test::JoiningThread> flood;
+        // Declared after the threads, so it stops them before they are joined on any exit.
+        struct StopFlood {
+            std::atomic<bool>& stop;
+            ~StopFlood() { stop = true; }
+        };
+        // 15 concurrent requests: one of the 16 workers is left for the holder.
+        flood.reserve(15);
+        StopFlood stopper{stop};
+        for (int t = 0; t < 15; ++t)
+            flood.emplace_back([&, t] {
+                try {
+                    for (int i = 0; !stop.load(); ++i) {
+                        const std::string ip =
+                            "198.51." + std::to_string(t) + "." + std::to_string(i % 250 + 1);
+                        (void)h.sink.dispatch(
+                            "POST", "/login",
+                            form({{"username", target}, {"password", "flood-guess-123"}}),
+                            kFormType, {{"X-Forwarded-For", ip}});
+                        ++flood_sent;
+                    }
+                } catch (...) {
+                    flood_threw = true;
+                }
+            });
+        // Under way: requests are being answered and, where it matters, the lock is armed.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        const auto under_way = [&] {
+            if (flood_sent.load() < 200)
+                return false;
+            if (!account_locks_holder)
+                return true;
+            const auto st = replica.db.lockout_status("carol");
+            return st.has_value() && st->locked;
+        };
+        while (!under_way() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        CHECK(under_way());
+        for (int i = 0; i < 10; ++i) {
+            const auto r = holder(carol, holder_ip);
+            with_cookie[r ? r->status : -1]++;
+            std::this_thread::sleep_for(kInterval + std::chrono::milliseconds(10));
+        }
     }
-    stop = true;
-    for (auto& t : flood)
-        t.join();
-    const auto show = [](const std::map<int, int>& m) {
-        std::string s;
-        for (const auto& [code, n] : m)
-            s += std::to_string(code) + "x" + std::to_string(n) + " ";
-        return s;
-    };
-    WARN("flood lockout=" << lockout << " target=" << target << " recognised=" << recognised
-                          << " flood_requests=" << flood_sent.load() << " with_cookie: "
-                          << show(with_cookie) << "without_cookie: " << show(without_cookie)
-                          << "lane admitted=" << h.lane("admitted"));
+    CHECK_FALSE(flood_threw.load());
+    CAPTURE(with_cookie[200], with_cookie[401], with_cookie[429], with_cookie[503], with_cookie[-1],
+            h.lane("admitted"), flood_sent.load());
+    if (account_locks_holder) {
+        CHECK(with_cookie[200] == 0);
+        CHECK(with_cookie[401] >= 8);
+    } else {
+        CHECK(with_cookie[200] >= 8);
+        CHECK(h.lane("admitted") >= 1.0);
+    }
 }

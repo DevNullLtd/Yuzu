@@ -9493,6 +9493,26 @@ groups:
             their own windows. This is a recovery lever, not a
             steady state: restore the window (default 300) and restart once
             the reason it was set is resolved.
+      # #8307. The gauge is per replica and is not published under
+      # --auth-mode=sso-only, where the known-device lane is off by design.
+      - alert: YuzuAuthDeviceKeyNotReady
+        expr: |
+          yuzu_auth_device_key_ready == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Known-device sign-in lane is off on {{ $labels.instance }}"
+          description: >-
+            This replica could not load the known-device cookie key at start, so
+            it sets and honours no known-device cookie, and a login flood can
+            refuse returning browsers as well as new ones. The server log line
+            "known-device cookie key could not be loaded" names the reason. The
+            key is loaded only at process start. A store outage at start clears
+            once the process is started again with the store healthy; an
+            unreadable key row does not, and has to be deleted first
+            (docs/ops-runbooks/auth-db-recovery.md).
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/ops-runbooks/auth-db-recovery.md#the-known-device-cookie-key"
 
   - name: yuzu-ota
     # Agent OTA pull bounds (#913 per-peer admission, #911 deadlines, #416

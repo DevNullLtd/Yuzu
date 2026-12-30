@@ -2951,16 +2951,21 @@ void AuthRoutes::count_budget_refusal(const std::string& route, const char* cls,
 void AuthRoutes::load_device_cookie_key() {
     device_key_.reset();
     auto* m = auth_mgr_.metrics_registry();
-    if (cfg_.auth_mode != "sso-only") {
-        if (auto* db = auth_mgr_.auth_db_ptr()) {
-            if (auto key = db->load_or_create_device_cookie_key())
-                device_key_ = device_cookie::Key{key->id, std::move(key->secret)};
-        }
-        if (!device_key_)
-            spdlog::warn("known-device cookie key could not be loaded: no cookie is issued or "
-                         "honoured until restart, so a flood of login attempts can refuse "
-                         "returning browsers too");
+    // Off by configuration: the gauge stays unset, so its alert does not fire.
+    if (cfg_.auth_mode == "sso-only")
+        return;
+    const char* reason = "no_auth_store";
+    if (auto* db = auth_mgr_.auth_db_ptr()) {
+        if (auto key = db->load_or_create_device_cookie_key())
+            device_key_ = device_cookie::Key{key->id, std::move(key->secret)};
+        else
+            reason = degrade_reason(key.error());
     }
+    if (!device_key_)
+        spdlog::warn("known-device cookie key could not be loaded ({}): no cookie is issued or "
+                     "honoured until restart, so a flood of login attempts can refuse "
+                     "returning browsers too",
+                     reason);
     if (m)
         m->gauge("yuzu_auth_device_key_ready").set(device_key_ ? 1.0 : 0.0);
 }
@@ -3012,8 +3017,13 @@ std::optional<bool> AuthRoutes::device_account_matches(const device_cookie::Clai
 bool AuthRoutes::refuse_device_only(const httplib::Request& req, httplib::Response& res,
                                     const std::optional<std::string>& username) const {
     const auto claim = device_claim(req);
-    if (claim && username && device_account_matches(*claim, *username).value_or(false))
-        return false;
+    if (claim && username) {
+        const auto matches = device_account_matches(*claim, *username);
+        if (matches.value_or(false))
+            return false;
+        if (auto* m = auth_mgr_.metrics_registry(); m && !matches)
+            m->counter("yuzu_auth_device_lane_total", {{"result", "store_error"}}).increment();
+    }
     write_rate_limited_response(res);
     return true;
 }

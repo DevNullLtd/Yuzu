@@ -25,6 +25,8 @@ peer.
   4. `resolve_login_client_key(` is called from exactly auth_routes.cpp and client_key_http.hpp.
   5. server.cpp logs the boot posture of the configuration it installs, and that helper
      warns once per `wide_ranges()` entry.
+  6. server.cpp calls `auth_routes_->load_device_cookie_key()` exactly once, before the web
+     listener thread is started (#8307: the key never changes under a request).
 A SELFTEST applies each mutation (delete the assignment, drop the is_login guard, revert the API
 bucket to the raw peer, drop `req` from an acquire call, ...) to an in-memory copy and requires the
 check to fail. Not proof: the unit tests drive the behaviour.
@@ -138,6 +140,11 @@ def check(files):
     if re.search(r"limiter\w*\.allow\(\s*req\.remote_addr", s):
         errs.append("server.cpp must never key the limiter on req.remote_addr directly")
 
+    loaded = fs.find("auth_routes_->load_device_cookie_key();")
+    listens = fs.find("web_thread_ = std::thread(")
+    if not (0 <= loaded < listens) or fs.count("load_device_cookie_key()") != 1:
+        errs.append("server.cpp must load the known-device cookie key once, before the web listener")
+
     if not re.search(r"client_key::log_client_key_posture\(\s*client_key_cfg_\s*,\s*"
                      r"cfg_\.auth_lockout_threshold > 0\s*\)", s):
         errs.append("server.cpp must log the client-key posture for client_key_cfg_")
@@ -197,6 +204,7 @@ def main():
         "budget keyed on the peer": ("auth_routes.cpp", "cls, client.key,", "cls, req.remote_addr,"),
         "admission dropped": ("server.cpp", "client_key::admit_rate_limit(rate_limiters, req, is_login,", "ignored(rate_limiters, req, is_login,"),
         "set out of order": ("server.cpp", "login_rate_limiter_, api_rate_limiter_, reserved_login_rate_limiter_,", "api_rate_limiter_, login_rate_limiter_, reserved_login_rate_limiter_,"),
+        "device key never loaded": ("server.cpp", "auth_routes_->load_device_cookie_key();", ""),
         "device lane never tried": ("auth_routes.cpp", "try_device_lane(req, *device_username)", "ignored(req, *device_username)"),
         "device key forged": ("server.cpp", "auth_routes_->device_cookie_limiter_key(req)", "req.get_header_value(\"Cookie\")"),
         "device-only not handed on": ("server.cpp", "AuthRoutes::note_device_only_admission(admission.device_only);", ""),
@@ -227,6 +235,11 @@ def main():
     for label, (name, old, new) in mutants.items():
         if not check(mutate(files, name, old, new)):
             errs.append(f"selftest mutant not detected ({label}): the tripwire has stopped tripping")
+    # the key load moved to after the web listener starts
+    load, listen = "auth_routes_->load_device_cookie_key();", "web_thread_ = std::thread("
+    moved = files["server.cpp"].replace(load, "", 1).replace(listen, listen + load, 1)
+    if moved == files["server.cpp"] or not check({**files, "server.cpp": moved}):
+        errs.append("selftest mutant not detected (device key loaded after the listener)")
     # an acquire_pbkdf2 call that drops `req`
     m = re.search(r"acquire_pbkdf2\((Pbkdf2Class::\w+),\s*req\b", files["auth_routes.cpp"])
     if not m:

@@ -14,6 +14,8 @@
 /// truncated HMAC of the account's stored password hash, so a password change or reset ends the
 /// cookie with no per-account state.
 
+#include "secure_buffer.hpp"
+
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
@@ -24,7 +26,6 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <vector>
 
 namespace yuzu::server::device_cookie {
 
@@ -37,7 +38,7 @@ inline constexpr std::size_t kKeyBytes = 32;
 
 struct Key {
     std::int64_t id{0};
-    std::vector<std::uint8_t> secret;
+    SecureBuffer secret; ///< move-only, wiped on destruction
 };
 
 struct Claim {

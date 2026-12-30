@@ -1804,7 +1804,7 @@ private:
                                       const std::string* device_username = nullptr);
 
     // ── Known-device cookie (#8307) ───────────────────────────────────────────
-    std::optional<device_cookie::Key> device_key_;
+    std::optional<device_cookie::Key> device_key_; ///< written once, before serving
     /// Whether `username` is the active account `claim` was issued to, password unchanged.
     /// nullopt: the account could not be read.
     std::optional<bool> device_account_matches(const device_cookie::Claim& claim,
@@ -1813,7 +1813,7 @@ private:
     /// bucket alone and is not about the cookie's account.
     bool refuse_device_only(const httplib::Request& req, httplib::Response& res,
                             const std::optional<std::string>& username) const;
-    static bool take_device_only_admission(); ///< written once, before serving
+    static bool take_device_only_admission(); ///< reads and clears this worker's flag
     /// The verified claim of `req`'s cookie; nullopt under sso-only or with no key.
     [[nodiscard]] std::optional<device_cookie::Claim>
     device_claim(const httplib::Request& req) const;

@@ -10,6 +10,7 @@
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -1862,6 +1863,9 @@ public:
     // -- Crypto primitives (platform-abstracted) --------------------------
 
     static std::vector<uint8_t> random_bytes(std::size_t n);
+    /// `random_bytes` into a buffer the caller owns (so a secret is never in an unwiped copy).
+    /// Throws on CSPRNG failure.
+    static void random_fill(std::span<uint8_t> out);
     static std::string bytes_to_hex(const std::vector<uint8_t>& v);
     static std::vector<uint8_t> hex_to_bytes(const std::string& hex);
     static std::string pbkdf2_sha256(const std::string& password, const std::vector<uint8_t>& salt,

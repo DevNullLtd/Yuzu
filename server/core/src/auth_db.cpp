@@ -541,7 +541,7 @@ const std::vector<pg::PgMigration>& migrations() {
         // v7 (#8307): the known-device cookie key. `secret` is a SecretCodec envelope
         // (ADR-0010), never the key itself; `id` is the key id carried in the cookie.
         {7, "CREATE TABLE IF NOT EXISTS device_cookie_keys ("
-            "  id BIGINT PRIMARY KEY,"
+            "  id BIGINT PRIMARY KEY CHECK (id = 1),"
             "  secret BYTEA NOT NULL,"
             "  created_at TIMESTAMPTZ NOT NULL DEFAULT now());"},
     };
@@ -1805,14 +1805,14 @@ std::expected<AuthDB::DeviceCookieKey, AuthDBError> AuthDB::load_or_create_devic
     if (row.status() != PGRES_TUPLES_OK)
         return std::unexpected(AuthDBError::QueryFailed);
     if (PQntuples(row.get()) == 0) {
-        std::vector<std::uint8_t> fresh;
+        SecureBuffer fresh(32);
         try {
-            fresh = auth::AuthManager::random_bytes(32);
+            auth::AuthManager::random_fill(fresh.span());
         } catch (const std::exception& e) {
             spdlog::warn("known-device cookie key: CSPRNG failure ({})", e.what());
             return std::unexpected(AuthDBError::EntropyUnavailable);
         }
-        auto blob = impl_->secret_codec.encrypt(secret_id(1), fresh);
+        auto blob = impl_->secret_codec.encrypt(secret_id(1), fresh.span());
         if (!blob)
             return std::unexpected(AuthDBError::SecretUnavailable);
         // Another replica may win the insert: the read below returns whichever row is stored.
@@ -1823,6 +1823,8 @@ std::expected<AuthDB::DeviceCookieKey, AuthDBError> AuthDB::load_or_create_devic
             std::vector<std::string>{auth::AuthManager::bytes_to_hex(*blob)});
         if (ins.status() != PGRES_COMMAND_OK)
             return std::unexpected(AuthDBError::WriteFailed);
+        if (std::string_view(PQcmdTuples(ins.get())) == "1")
+            spdlog::info("known-device cookie key created");
         row = pg::exec_params(lease.get(), kRead, std::vector<std::string>{});
         if (row.status() != PGRES_TUPLES_OK || PQntuples(row.get()) != 1)
             return std::unexpected(AuthDBError::QueryFailed);
@@ -1834,7 +1836,7 @@ std::expected<AuthDB::DeviceCookieKey, AuthDBError> AuthDB::load_or_create_devic
     auto plain = impl_->secret_codec.decrypt(secret_id(key.id), blob);
     if (!plain || plain->size() != 32)
         return std::unexpected(AuthDBError::SecretUnavailable);
-    key.secret.assign(plain->data(), plain->data() + plain->size());
+    key.secret = std::move(*plain);
     return key;
 }
 
@@ -1844,7 +1846,7 @@ AuthDB::device_account(const std::string& username) {
         return std::optional<DeviceAccount>{};
     if (!is_ready())
         return std::unexpected(AuthDBError::QueryFailed);
-    auto lease = impl_->pool.try_acquire_for(kWriteTimeout);
+    auto lease = impl_->pool.try_acquire_for(kReadTimeout);
     if (!lease)
         return std::unexpected(AuthDBError::StoreBusy);
     pg::PgResult res = pg::exec_params(lease.get(),

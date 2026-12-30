@@ -94,6 +94,12 @@ std::int64_t ms_from_tp(std::chrono::system_clock::time_point tp) {
 
 std::vector<uint8_t> AuthManager::random_bytes(std::size_t n) {
     std::vector<uint8_t> buf(n);
+    random_fill(buf);
+    return buf;
+}
+
+void AuthManager::random_fill(std::span<uint8_t> buf) {
+    const auto n = buf.size();
 #ifdef _WIN32
     auto status = BCryptGenRandom(nullptr, buf.data(), static_cast<ULONG>(n),
                                   BCRYPT_USE_SYSTEM_PREFERRED_RNG);
@@ -105,7 +111,6 @@ std::vector<uint8_t> AuthManager::random_bytes(std::size_t n) {
         throw std::runtime_error("RAND_bytes failed");
     }
 #endif
-    return buf;
 }
 
 std::string AuthManager::bytes_to_hex(const std::vector<uint8_t>& v) {

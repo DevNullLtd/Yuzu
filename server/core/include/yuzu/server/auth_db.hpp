@@ -35,6 +35,7 @@
 #include <string_view>
 #include <vector>
 
+#include "../../../src/secure_buffer.hpp" // DeviceCookieKey::secret
 #include "yuzu/server/auth.hpp"  // For Role, UserEntry, PendingAgent, etc.
 #include "yuzu/server/enrollment_cfg_import.hpp" // legacy-import row/result types (pure)
 #include "yuzu/server/mfa_binding_check.hpp"     // MfaBindingCheck (recovery one-shots only)
@@ -737,13 +738,11 @@ public:
 
     enum class LockScope : std::uint8_t { kNone, kSource, kAccount };
 
-    /// `reserved == false`: nothing was spent and the caller MUST NOT verify. A zero-row answer
-    /// (unknown or inactive name) is `reserved == true`, `failed_count == 0`: no budget to spend.
     /// #8307: the known-device cookie key shared by every replica (stored only as an ADR-0010
     /// envelope in `auth.device_cookie_keys`).
     struct DeviceCookieKey {
         std::int64_t id{0};
-        std::vector<std::uint8_t> secret;
+        SecureBuffer secret; ///< move-only, wiped on destruction
     };
     /// Read the newest key, creating the first one if there is none (concurrent creators all
     /// read back the one row that won).
@@ -759,6 +758,8 @@ public:
     std::expected<std::optional<DeviceAccount>, AuthDBError>
     device_account(const std::string& username);
 
+    /// `reserved == false`: nothing was spent and the caller MUST NOT verify. A zero-row answer
+    /// (unknown or inactive name) is `reserved == true`, `failed_count == 0`: no budget to spend.
     struct PasswordReservation {
         int failed_count{0};    // this SOURCE's counter after the reservation; what a success refunds
         int account_count{0};   // the account counter after the reservation

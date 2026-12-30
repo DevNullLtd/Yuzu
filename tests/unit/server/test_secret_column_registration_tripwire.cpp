@@ -3,23 +3,22 @@
 // WHY THIS TEST EXISTS: `pg::SecretCodec::rewrap_all` scans a registered
 // secret column with a single UNBATCHED, client-side-materialized query — it
 // currently reads the whole column into memory in one shot. That is a real
-// scale risk that a single registrant (auth.users.mfa_totp_secret) has kept
-// invisible so far. Registering a SECOND secret column would multiply that
-// scan and can push a rewrap past `statement_timeout` on a large table — the
-// batching work (#2530 UP-10/11/12) is deliberately DEFERRED, not done here.
-// This test pins the registered set at exactly one column so that the moment
-// someone adds a second `register_secret_column` call THAT REACHES THIS
-// PRODUCTION `AuthDB` CONSTRUCTION PATH (server.cpp's FileKeyProvider ->
-// SecretCodec -> AuthDB wiring), THIS test fails loudly and forces an
-// explicit decision about the deferred batching work, rather than the
-// second column silently inheriting whatever ceiling the first one was
-// living under. #2530 G7-S4: this test observes exactly one construction
-// site (AuthDB's), not "anywhere in the codebase" — a NEW secret-bearing
-// store that registers its own column via its own constructor is invisible
-// to this test unless it is added to the same production wiring this test
-// constructs. Whoever adds a second secret-bearing store must add its OWN
-// trip-wire test (or extend this one to also construct that store) — read
-// this comment before updating the expected set below.
+// scale risk for a large table (auth.users.mfa_totp_secret), and every further
+// registered column adds a scan that can push a rewrap past
+// `statement_timeout`; the batching work (#2530 UP-10/11/12) is deliberately
+// DEFERRED, not done here. This test pins the registered set at exactly the two
+// columns below so that the moment someone adds another
+// `register_secret_column` call THAT REACHES THIS PRODUCTION `AuthDB`
+// CONSTRUCTION PATH (server.cpp's FileKeyProvider -> SecretCodec -> AuthDB
+// wiring), THIS test fails loudly and forces an explicit decision about the
+// deferred batching work, rather than the new column silently inheriting
+// whatever ceiling the others were living under. #2530 G7-S4: this test
+// observes exactly one construction site (AuthDB's), not "anywhere in the
+// codebase" — a NEW secret-bearing store that registers its own column via its
+// own constructor is invisible to this test unless it is added to the same
+// production wiring this test constructs. Whoever adds another secret-bearing
+// store must add its OWN trip-wire test (or extend this one to also construct
+// that store) — read this comment before updating the expected set below.
 //
 // DECIDED (#8307): `auth.device_cookie_keys.secret` is the second column on this path. The
 // deferred batching work stays deferred because that table holds ONE row by construction
@@ -38,8 +37,8 @@
 // reference (AuthDB's constructor takes `pg::SecretCodec&`), then reads
 // `registered_columns()` back off the codec it owns. That is exactly the
 // production registration path in server.cpp (FileKeyProvider -> SecretCodec
-// constructed-not-inited -> AuthDB, which registers `mfa_totp_secret` in its
-// constructor at auth_db.cpp:431) with no new accessor added to AuthDB and no
+// constructed-not-inited -> AuthDB, which registers both columns in its
+// constructor) with no new accessor added to AuthDB and no
 // hand-rolled substitute registration. `SecretCodec::init()` is deliberately
 // NOT called here — the trip-wire only cares about what got registered, not
 // substrate-level KEK bootstrap.
