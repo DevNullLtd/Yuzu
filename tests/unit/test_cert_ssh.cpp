@@ -644,10 +644,18 @@ TEST_CASE("cert_ssh: the token of a key line and the blob decoded from it are wi
         CHECK(yuzu::test::WipeProbe::every_record_zero());
     }
     {
-        // a key that is read: the token and the decode are gone, and only the public blob the result holds is left
+        // a key that is read: the token is gone on return, and the decode is the blob the result holds, wiped with it
         const yuzu::test::WipeProbe probe;
-        const auto read = sb::try_read_key(fx::kSshKeys[0].line, 0);
-        REQUIRE(read.key.has_value());
+        const char* block = nullptr;
+        std::size_t capacity = 0;
+        {
+            const auto read = sb::try_read_key(fx::kSshKeys[0].line, 0);
+            REQUIRE(read.key.has_value());
+            block = read.key->blob.data();
+            capacity = read.key->blob.capacity();
+            CHECK(yuzu::test::WipeProbe::count() == 1);
+        }
+        CHECK(yuzu::test::WipeProbe::wiped_once(block, capacity));
         CHECK(yuzu::test::WipeProbe::count() == 2);
         CHECK(yuzu::test::WipeProbe::every_record_zero());
     }

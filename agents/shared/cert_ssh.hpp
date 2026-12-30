@@ -277,7 +277,7 @@ struct SshLine {
         }
         SshObject obj;
         obj.kind = got.key->facts.cert ? Kind::ssh_cert : Kind::ssh_key;
-        obj.blob = SecretBytes(std::string_view(got.key->blob));
+        obj.blob = std::move(got.key->blob);
         obj.offset = line_at;
         obj.props = std::move(got.props);
         out.objects.push_back(std::move(obj));

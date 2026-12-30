@@ -1312,15 +1312,13 @@ COPY_OUT_SITES = {  # file -> the one plain copy it may make out of the wiping t
     # public_text: the headers of a signed PE or Mach-O image (RangeReader::read) and the account list (read_small_file),
     # which are public file structure
     "certificates_discover.hpp": "bytes.view()",
-    # the blob of an accepted SSH key, reached only after decode_key_blob accepted it
-    "cert_ssh_blob.hpp": "blob->view()",
 }
 
 
 def copy_out_findings(name: str, src: str) -> list[str]:
     """ADR-3010 D10c: a std::string or std::vector built from the view of a wiping type is a plain copy the type does not
-    wipe. The two sites in COPY_OUT_SITES are the only ones, each listed in the plugin README under "What is wiped, and
-    what is not"; a third copy, or a second of the same shape, is named. A comment, a string and an `#if 0` branch are
+    wipe. The one site in COPY_OUT_SITES is listed in the plugin README under "What is wiped, and
+    what is not"; a second copy, of the same shape or another, is named. A comment, a string and an `#if 0` branch are
     not live text."""
     code = lexh.live_text(src)
     site = COPY_OUT_SITES.get(name)
@@ -1335,7 +1333,7 @@ def copy_out_findings(name: str, src: str) -> list[str]:
             site = None  # the one site is used: a second copy of the same shape is a third copy
         else:
             out.append(f"{name}: copies `{inner}` out of a wiping type into a plain buffer (the type does not wipe the "
-                       "copy: only the two sites of COPY_OUT_SITES make one)")
+                       "copy: only the site of COPY_OUT_SITES makes one)")
     if site is not None:
         out.append(f"{name}: holds no `{site}` copy (moved? update this gate)")
     return out
@@ -2421,9 +2419,8 @@ def self_check() -> list[str]:
                 errs.append(f"self-check: did not flag {old!r} -> {new!r} in {file}")
         if not holder_type_findings(file, "#if 0\n" + good + "#endif\n"):
             errs.append(f"self-check: the {file} holders were read out of a decoy")
-    # a plain copy out of the wiping type: the two named sites pass, any other is named
-    copy_good = {"certificates_discover.hpp": "return std::string(bytes.view());\n",
-                 "cert_ssh_blob.hpp": "out.key = ReadKey{a, std::string(t), std::string(blob->view())};\n"}
+    # a plain copy out of the wiping type: the named site passes, any other is named
+    copy_good = {"certificates_discover.hpp": "return std::string(bytes.view());\n"}
     for file, good in copy_good.items():
         site = COPY_OUT_SITES[file]
         if copy_out_findings(file, good):
