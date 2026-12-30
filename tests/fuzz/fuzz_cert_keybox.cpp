@@ -3,7 +3,7 @@
 // each keyblock) and the decode of every object it hands back. Every byte is chosen by whoever planted the file.
 //
 // What must hold (the harness aborts otherwise): every offset is inside the input; an object is an owned copy, not
-// empty, no longer than the input and inside the blob bound; the count and octets stay inside the budget; every range a
+// empty, not longer than the input and inside the blob bound; the count and octets stay inside the budget; every range a
 // decode reports lies inside that object's own bytes; a gap is partial with a reason of the closed table; a second parse
 // under a fresh budget gives the same result; and under small limits the caps hold and a refusing budget is said.
 //

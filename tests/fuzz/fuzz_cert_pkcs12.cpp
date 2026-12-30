@@ -6,7 +6,7 @@
 // PKCS#12 reader is given one fixed operator password and a small key-derivation budget, so an input cannot spend the
 // run on one derivation.
 //
-// What must hold (the harness aborts otherwise): a certificate is an owned copy, not empty and no longer than the file;
+// What must hold (the harness aborts otherwise): a certificate is an owned copy, not empty and not longer than the file;
 // one from a PKCS#12 safe carries no offset, one from a PKCS#7 the container's offset, inside the input; the count and
 // octets stay inside the budget; every range a decode reports lies inside that certificate's own bytes; a gap is partial
 // with a reason of the closed table, and a refusing budget is said; a reader that refuses the input derived nothing; a

@@ -3,7 +3,7 @@
 // the document guard that overwrites the tree's text before it frees it. Every byte is chosen by whoever planted the
 // file.
 //
-// What must hold (the harness aborts otherwise): a payload is an owned decoded copy, not empty, no longer than the input
+// What must hold (the harness aborts otherwise): a payload is an owned decoded copy, not empty, not longer than the input
 // and inside the object bound; the count and octets stay inside the budget; the kind is one of the two or empty; a read
 // the budget ended is never `ok`; a second parse under a fresh budget gives the same result; and under small limits the
 // caps hold.
