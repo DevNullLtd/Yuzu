@@ -491,6 +491,10 @@ inline constexpr std::string_view kOidX509Cert = "1.2.840.113549.1.9.22.1";
 inline constexpr std::string_view kOidFriendlyName = "1.2.840.113549.1.9.20";
 inline constexpr std::string_view kOidLocalKeyId = "1.2.840.113549.1.9.21";
 inline constexpr std::string_view kOidPbkdf2 = "1.2.840.113549.1.5.12";
+// the message authentication schemes of a PBMAC1 MAC: HMAC with SHA-1, SHA-224, SHA-256, SHA-384 and SHA-512
+inline constexpr std::array<std::string_view, 5> kOidHmacSha = {"1.2.840.113549.2.7", "1.2.840.113549.2.8",
+                                                                "1.2.840.113549.2.9", "1.2.840.113549.2.10",
+                                                                "1.2.840.113549.2.11"};
 // PBES2 encryption schemes (the second element of its parameters): the ciphers the default provider runs ...
 inline constexpr std::array<std::string_view, 4> kOidPbes2Supported = {
     "2.16.840.1.101.3.4.1.2",  // aes-128-cbc
@@ -761,10 +765,34 @@ struct PbeInfo {
     return info;
 }
 
+/// Whether an algorithm identifier names HMAC with SHA-1 or a SHA-2.
+[[nodiscard]] inline bool is_hmac_sha(std::span<const unsigned char> b, const std::optional<der::Tlv>& alg) {
+    if (!alg || !alg->is_universal(der::kSequence))
+        return false;
+    const auto id = der::Reader::children(b, *alg).next();
+    if (!id || !id->is_universal(der::kOid))
+        return false;
+    const std::string oid = oid_text(b, *id);
+    return std::ranges::find(kOidHmacSha, oid) != kOidHmacSha.end();
+}
+
+/// Whether the salt of a key function (the first element of its parameters) is an OCTET STRING.
+[[nodiscard]] inline bool has_octet_salt(std::span<const unsigned char> b, const std::optional<der::Tlv>& keyfunc) {
+    if (!keyfunc || !keyfunc->is_universal(der::kSequence))
+        return false;
+    der::Reader k = der::Reader::children(b, *keyfunc);
+    (void)k.next(); // the key function's OID
+    const auto params = k.next();
+    if (!params || !params->is_universal(der::kSequence))
+        return false;
+    const auto salt = der::Reader::children(b, *params).next();
+    return salt && salt->is_universal(der::kOctetString);
+}
+
 /// How a PKCS#12 MAC is derived and how many iterations that runs, read before the check. A PBMAC1 MAC (OpenSSL 3.4
 /// and later) ignores MacData's own iteration field and derives with the PBKDF2 count inside its parameters, so that
-/// count is the one admitted; a PBMAC1 key function that is not PBKDF2, or parameters that do not parse, is
-/// never run. Every other MAC is the PKCS#12 key derivation, which runs MacData's count (1 when absent).
+/// count is the one admitted; a PBMAC1 key function that is not PBKDF2, a message scheme that is not HMAC-SHA, a salt
+/// that is not an OCTET STRING, or parameters that do not parse, is never run. Every other MAC is the PKCS#12 key derivation, which runs MacData's count (1 when absent).
 [[nodiscard]] inline PbeInfo mac_info(const PKCS12* p12) {
     const X509_ALGOR* alg = nullptr;
     const ASN1_INTEGER* iter = nullptr;
@@ -777,7 +805,11 @@ struct PbeInfo {
         if (!params || !params->is_universal(der::kSequence))
             return info;
         der::Reader p = der::Reader::children(b, *params);
-        return keyfunc_info(b, p.next());
+        const auto keyfunc = p.next();
+        const auto scheme = p.next();
+        if (!is_hmac_sha(b, scheme) || !has_octet_salt(b, keyfunc))
+            return info;
+        return keyfunc_info(b, keyfunc);
     }
     info.kind = PbeKind::supported;
     if (iter == nullptr) {

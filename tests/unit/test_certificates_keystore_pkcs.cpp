@@ -393,10 +393,13 @@ TEST_CASE("pkcs12 budget: a key function whose cost cannot be read (scrypt) is f
     // the same rule on a PBMAC1 MAC: its key function is judged before the check, so scrypt is never run
     const std::string pbmac1 = oid(std::string("\x2A\x86\x48\x86\xF7\x0D\x01\x05\x0E", 9));
     const std::string hmac_sha256 = oid(std::string("\x2A\x86\x48\x86\xF7\x0D\x02\x09", 8));
-    const auto pfx_pbmac1 = [&](const std::string& key_function) {
-        const std::string mac_alg = seq(pbmac1 + seq(seq(key_function + seq(tlv(0x04, "saltsalt") + tlv(0x02, "\x10") +
-                                                                           tlv(0x02, "\x20"))) +
-                                                    seq(hmac_sha256 + tlv(0x05, std::string()))));
+    const std::string other_oid = oid(std::string("\x2A\x03\x04\x05", 4));
+    const auto pfx_pbmac1 = [&](const std::string& key_function, const std::string& scheme_oid = {},
+                                const std::string& salt = {}) {
+        const std::string mac_alg = seq(pbmac1 + seq(seq(key_function + seq((salt.empty() ? tlv(0x04, "saltsalt") : salt) +
+                                                                           tlv(0x02, "\x10") + tlv(0x02, "\x20"))) +
+                                                    seq((scheme_oid.empty() ? hmac_sha256 : scheme_oid) +
+                                                        tlv(0x05, std::string()))));
         const std::string mac_data = seq(seq(mac_alg + tlv(0x04, std::string(32, 'm'))) + tlv(0x04, "saltsalt") +
                                          tlv(0x02, "\x01"));
         return seq(tlv(0x02, "\x03") + seq(data_oid + tlv(0xA0, tlv(0x04, seq(std::string())))) + mac_data);
@@ -407,6 +410,14 @@ TEST_CASE("pkcs12 budget: a key function whose cost cannot be read (scrypt) is f
     const Read mac_pbkdf2 = read_p12(pfx_pbmac1(pbkdf2)); // the control: PBKDF2 named, the three candidates are tried
     CHECK_FALSE(has_gap(mac_pbkdf2.file, "partial", "format_unsupported"));
     CHECK(mac_pbkdf2.derivations == 3);
+    // a message scheme that is not HMAC-SHA, or a salt that is not an OCTET STRING, is read and refused first
+    const std::string hmac_md5 = oid(std::string("\x2A\x86\x48\x86\xF7\x0D\x02\x06", 8));
+    for (const Read& refused : {read_p12(pfx_pbmac1(pbkdf2, hmac_md5)), read_p12(pfx_pbmac1(pbkdf2, other_oid)),
+                                read_p12(pfx_pbmac1(pbkdf2, {}, tlv(0x0C, "saltsalt"))),
+                                read_p12(pfx_pbmac1(pbkdf2, {}, seq(hmac_sha256)))}) {
+        CHECK(has_gap(refused.file, "partial", "format_unsupported"));
+        CHECK(refused.derivations == 0);
+    }
 }
 
 TEST_CASE("pkcs12 budget: three MAC candidates at the per-call limit spend the file's total, so the first safe is refused",
