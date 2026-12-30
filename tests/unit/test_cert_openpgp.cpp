@@ -39,6 +39,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <cert_openpgp.hpp>
+#include <cert_filter.hpp>
 #include "cert_budget_shims.hpp"
 #include <cert_x509.hpp>
 
@@ -861,7 +862,12 @@ TEST_CASE("cert_openpgp: selection rules, each with hand-built packets (CONSTRUC
     }
     SECTION("rule 7: a revocation self-signature before the first subkey needs no creation time") {
         const Bytes revoke = bld::packet(2, bld::sig_body(0x20, bld::sp_issuer_fpr(p.fingerprint), Bytes{}));
-        CHECK(one(decode_cert(cat({p.packet, uid, revoke})), "openpgp.revoked") == "true");
+        // the revocation packet carries no valid signature: it is reported, and marked as an unverified claim
+        const auto forged = decode_cert(cat({p.packet, uid, revoke}));
+        CHECK(one(forged, "openpgp.revoked") == "true");
+        CHECK(one(forged, "openpgp.claims_verified") == "no");
+        const auto where = cert::parse_where("openpgp.claims_verified eq no");
+        CHECK(cert::matches_all(where.predicates, forged, {}, cert::Occurrence{}));
         CHECK(one(decode_cert(cat({p.packet, uid, self_cert(p, kT0 + 1, 0x03)})), "openpgp.revoked") == "false");
         const Bytes third = bld::packet(2, bld::sig_body(0x20, bld::sp_issuer_fpr(other.fingerprint), Bytes{}));
         CHECK(one(decode_cert(cat({p.packet, uid, third})), "openpgp.revoked") == "false");
@@ -1089,6 +1095,10 @@ TEST_CASE("cert_openpgp: a certificate of a version the decoder does not read st
     CHECK(s.certs[2].offset == alice.size() + v5.size());
     // the certificate count and byte budgets apply to it like any other
     CHECK(cert::split_openpgp_keyring(sp(cat({alice, v5, bob})), 2).capped);
+    // a key that gives no revocation or expiry claim carries no qualifier
+    const auto unread = decode_cert(v5);
+    CHECK_FALSE(has(unread, "openpgp.revoked"));
+    CHECK_FALSE(has(unread, "openpgp.claims_verified"));
     // a stream whose only certificate is unreadable is still a certificate, not an empty answer
     const auto only = cert::split_openpgp_keyring(sp(v5), 8);
     CHECK(only.certs.size() == 1);

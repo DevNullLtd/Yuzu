@@ -957,6 +957,8 @@ template <class Pred>
         for (const auto u : detail::pgp_usage(*primary_sig->key_flags))
             add("openpgp.usage", FieldType::text, std::string(u));
     add("openpgp.revoked", FieldType::boolean, revoked ? "true" : "false");
+    // the revocation and expiry above, and each subkey's, are what the packets claim: no signature is verified
+    add("openpgp.claims_verified", FieldType::text, "no");
     if (primary_sig != nullptr)
         add("openpgp.self_sig.hash_alg", FieldType::text, std::string(detail::pgp_hash_name(primary_sig->hash_alg)));
 

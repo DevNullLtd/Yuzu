@@ -308,6 +308,7 @@ inline constexpr KeyInfo kKeyTable[] = {
     {"openpgp.user_id", FieldType::text, KeyWhere::field, "a user id (a name and an e-mail address as the key's owner wrote them; a keyring also holds other people's)"},
     {"openpgp.usage", FieldType::text, KeyWhere::field, "a usage the primary key's self-signature claims: certify, sign, encrypt or authenticate"},
     {"openpgp.revoked", FieldType::boolean, KeyWhere::field, "a revocation self-signature of the primary key is present"},
+    {"openpgp.claims_verified", FieldType::text, KeyWhere::field, "no: openpgp.revoked, openpgp.expires and the subkeys' are what the signature packets claim, and no signature is verified"},
     {"openpgp.self_sig.hash_alg", FieldType::text, KeyWhere::field, "hash algorithm of the self-signature the expiry and usage come from"},
     {"openpgp.subkey.fingerprint", FieldType::text, KeyWhere::field, "a subkey's fingerprint (each subkey's fields follow it)"},
     {"openpgp.subkey.alg", FieldType::text, KeyWhere::field, "a subkey's algorithm name"},

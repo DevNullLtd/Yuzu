@@ -277,6 +277,7 @@ The field, property and column keys a `field`, `prop` or `occ` row carries and a
 | `openpgp.user_id` | text | `field` row | a user id (a name and an e-mail address as the key's owner wrote them; a keyring also holds other people's) |
 | `openpgp.usage` | text | `field` row | a usage the primary key's self-signature claims: certify, sign, encrypt or authenticate |
 | `openpgp.revoked` | bool | `field` row | a revocation self-signature of the primary key is present |
+| `openpgp.claims_verified` | text | `field` row | no: openpgp.revoked, openpgp.expires and the subkeys' are what the signature packets claim, and no signature is verified |
 | `openpgp.self_sig.hash_alg` | text | `field` row | hash algorithm of the self-signature the expiry and usage come from |
 | `openpgp.subkey.fingerprint` | text | `field` row | a subkey's fingerprint (each subkey's fields follow it) |
 | `openpgp.subkey.alg` | text | `field` row | a subkey's algorithm name |
