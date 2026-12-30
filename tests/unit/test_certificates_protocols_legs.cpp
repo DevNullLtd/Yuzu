@@ -2814,3 +2814,16 @@ TEST_CASE("protocols legs: Apache virtual hosts are numbered across a source and
     CHECK(count("|vhost:2|") == 1);
     CHECK(count("|global|sslprotocol|") == 1);
 }
+
+TEST_CASE("protocols legs: an absent IncludeOptional target is not a gap, an absent Include target is", "[protocols][legs]") {
+    const auto run_one = [](std::string_view directive) {
+        Fake f;
+        f.files["/etc/apache2/apache2.conf"] = std::string(directive) + " /etc/apache2/missing.conf\nSSLProtocol all\n";
+        return collect(find(plan_linux(), "linux.apache"), f);
+    };
+    const auto optional = run_one("IncludeOptional");
+    CHECK(optional.end.state() == CoverageState::complete);
+    CHECK(optional.rows.size() == 1);
+    const auto required = run_one("Include");
+    CHECK(required.end.reason() == reason::named_file_absent);
+}

@@ -652,7 +652,7 @@ public:
     }
 
     template <class F>
-    bool with_file(std::string path, F&& use, bool named = false, Decode decode = Decode::text) {
+    bool with_file(std::string path, F&& use, bool named = false, Decode decode = Decode::text, bool absent_ok = false) {
         if (files_dead_ || !alive())
             return false;
         if (refuses(path))
@@ -679,7 +679,7 @@ public:
             // A file a config names, or a listing has just returned, that is not there is never silent: the
             // source is not complete. A plan candidate that was never listed may be absent (the host does not
             // have that product).
-            if (named)
+            if (named && !absent_ok)
                 end_.partial(reason::named_file_absent);
             return true;
         case ReadStatus::over_bound:
@@ -782,8 +782,9 @@ public:
 
     /// The include seam a parser is handed: resolves the pattern against `ctx`, lists a glob leaf,
     /// reads each match in byte order of its name and calls the parser on it while its buffer is held.
-    [[nodiscard]] IncludeFn include_fn(yuzu::shared::sshd_lex::IncludeContext ctx) {
-        return [this, ctx = std::move(ctx)](std::string_view pattern, const IncludeParse& one) -> bool {
+    /// With `absent_ok` a target the config names that is not there is not a gap; it still spends the file bound.
+    [[nodiscard]] IncludeFn include_fn(yuzu::shared::sshd_lex::IncludeContext ctx, bool absent_ok = false) {
+        return [this, ctx = std::move(ctx), absent_ok](std::string_view pattern, const IncludeParse& one) -> bool {
             if (depth_ >= kMaxIncludeDepth) {
                 end_.partial(reason::include_depth);
                 return true;
@@ -811,8 +812,10 @@ public:
             }
             for (auto& p : paths) {
                 ++depth_;
+                // a file a listing returned is never excused: only one the config itself names may be absent
                 const bool more = with_file(
-                    std::move(p), [&](const std::string& path, std::string_view text) { return one(text, path); }, true);
+                    std::move(p), [&](const std::string& path, std::string_view text) { return one(text, path); }, true, Decode::text,
+                    absent_ok && spec.kind == K::single);
                 --depth_;
                 if (!more)
                     return false;
@@ -955,7 +958,8 @@ inline FileParse apache_parse(std::string server_root) {
         ApacheState& st = s.apache;
         st.server_root = server_root;
         s.apache_main = path;
-        const bool more = parse_apache_conf(text, s.ctx(path), st, s.out(), s.include_fn({server_root, false}));
+        const bool more = parse_apache_conf(text, s.ctx(path), st, s.out(), s.include_fn({server_root, false}),
+                                            s.include_fn({server_root, false}, true));
         if (more && !st.sections.empty())
             s.out().end().partial(reason::malformed_config); // a section this main file left open
         st.sections.clear();

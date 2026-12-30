@@ -462,7 +462,7 @@ inline ApacheSection* apache_vhost(ApacheState& st) {
 /// address. Conditional sections (`IfModule`, `IfDefine`) are transparent: their content is emitted
 /// as written.
 inline bool parse_apache_conf(std::string_view text, const FileCtx& f, ApacheState& st, Emitter& out,
-                              const IncludeFn& inc) {
+                              const IncludeFn& inc, const IncludeFn& optional_inc = {}) {
     return for_each_logical_line(text, [&](std::size_t no, std::string_view raw) {
         const auto line = trim(raw);
         if (line.empty() || line[0] == '#')
@@ -524,9 +524,11 @@ inline bool parse_apache_conf(std::string_view text, const FileCtx& f, ApacheSta
             const auto depth = st.sections.size();
             // A relative Include resolves against the ServerRoot in force at this line: the include function was
             // built on the seeded root, so a later ServerRoot would otherwise be ignored and the file never read.
-            const bool more = follow_include(inc, detail::join_ref(st.server_root, args[0]), f, out,
+            // IncludeOptional follows the include function for which an absent target is not a gap
+            const bool more = follow_include(name == "includeoptional" && optional_inc ? optional_inc : inc,
+                                             detail::join_ref(st.server_root, args[0]), f, out,
                                              [&](std::string_view sub, const FileCtx& child) {
-                                                 return parse_apache_conf(sub, child, st, out, inc);
+                                                 return parse_apache_conf(sub, child, st, out, inc, optional_inc);
                                              });
             if (!more)
                 return false;
