@@ -2797,3 +2797,20 @@ TEST_CASE("protocols legs: an Apache ServerRoot over the name bound is refused, 
               return r.find("vhost:1|sslprotocol|all") != std::string::npos;
           }) == 1);
 }
+
+TEST_CASE("protocols legs: Apache virtual hosts are numbered across a source and the default row is written once",
+          "[protocols][legs]") {
+    const std::string vhost = "<VirtualHost *:443>\nSSLEngine on\nSSLCipherSuite HIGH\n</VirtualHost>\n";
+    Fake f;
+    f.files["/etc/apache2/apache2.conf"] = vhost;
+    f.files["/etc/httpd/conf/httpd.conf"] = vhost;
+    const auto g = collect(find(plan_linux(), "linux.apache"), f);
+    CHECK(g.end.state() == CoverageState::complete);
+    const auto count = [&](std::string_view needle) {
+        return std::count_if(g.rows.begin(), g.rows.end(),
+                             [&](const std::string& r) { return r.find(needle) != std::string::npos; });
+    };
+    CHECK(count("|vhost:1|") == 1);
+    CHECK(count("|vhost:2|") == 1);
+    CHECK(count("|global|sslprotocol|") == 1);
+}

@@ -550,6 +550,11 @@ public:
     Src(const Src&) = delete;
     Src& operator=(const Src&) = delete;
 
+    /// Apache's state, one for the source across its main files, so virtual hosts are numbered once and the default
+    /// row is decided once; `apache_main` is the last main file parsed (empty for any other source).
+    ApacheState apache;
+    std::string apache_main;
+
     Emitter& out() { return out_; }
     ParseEnd& end() { return end_; }
     [[nodiscard]] bool windows() const { return windows_; }
@@ -909,6 +914,8 @@ using FileParse = std::function<bool(Src&, const std::string& path, std::string_
                     return src.finish(true);
             }
         }
+        if (!src.apache_main.empty())
+            finish_apache_conf(src.ctx(src.apache_main), src.apache, src.out()); // false: the sink stopped, as below
         return src.finish(true);
     };
     return s;
@@ -945,10 +952,14 @@ inline FileParse nginx_parse(std::string conf_prefix) {
 
 inline FileParse apache_parse(std::string server_root) {
     return [server_root](Src& s, const std::string& path, std::string_view text) {
-        ApacheState st;
+        ApacheState& st = s.apache;
         st.server_root = server_root;
-        const auto f = s.ctx(path);
-        return parse_apache_conf(text, f, st, s.out(), s.include_fn({server_root, false})) && finish_apache_conf(f, st, s.out());
+        s.apache_main = path;
+        const bool more = parse_apache_conf(text, s.ctx(path), st, s.out(), s.include_fn({server_root, false}));
+        if (more && !st.sections.empty())
+            s.out().end().partial(reason::malformed_config); // a section this main file left open
+        st.sections.clear();
+        return more;
     };
 }
 
