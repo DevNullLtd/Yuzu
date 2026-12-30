@@ -688,30 +688,48 @@ no send fails; a send that races the promote waits 60 seconds. The calls are in 
 1. Create the new secret at the vendor and leave the old one valid. Read the connection and note
    `revision` and `next_revision`.
 2. **Stage** the new secret. No send changes. If you stage the wrong one, stage again or **discard** it.
-3. **Promote** once the vendor accepts both secrets, with the `next_revision` the stage reply carries. A send
+3. **Test** it if you want to (optional, `oauth2_client_credentials` only; see [Testing the staged
+   credential](user-manual/outbound-connections.md#testing-the-staged-credential)). The answer is `200` with a
+   `result` and a `status_class`; a promote needs no pass.
+4. Make sure that the secret you staged is the new one: a test also passes when it is the one already in use, and
+   Yuzu never shows a secret. Compare the value you sent in the stage with the new one in the vendor's console or
+   your vault (a vendor's sign-in log may name the secret a test used). If you are not sure, stage again. Then
+   **promote** once the vendor accepts both secrets, with the `next_revision` the stage reply carries. A send
    on the wire finishes on the old secret; the next send uses the new one. A send that read the connection
    just before the promote is held for 60 seconds (`connection_changed`), not failed, and goes out on the new
    secret.
-4. Watch the first sends: `yuzu_server_outbound_retries_total{reason="auth_failed"}` and the connection's
+5. Watch the first sends: `yuzu_server_outbound_retries_total{reason="auth_failed"}` and the connection's
    requests. Only when they succeed, revoke the old secret at the vendor.
+   After the revoke, sends can keep working for a while on a token the vendor already issued, so a send that
+   works just after it proves nothing. Promote before you revoke.
 
 What to expect and what to do when it goes wrong:
 
 | Situation | What happens | Do |
 |---|---|---|
-| The vendor allows one secret at a time | the old secret stops when the new one is made, so a send before the promote is refused `401`; the connection and its requests are held for up to 15 minutes, and a promote releases neither | pause the connection and wait until its `sending` count is 0, stage, change the secret at the vendor, promote, then resume. A paused connection's requests are held and tried again every 60 seconds with no send; a request still ends `expired` at its own expiry, and a new submit is refused `409`. A hold already in place is not released by the pause |
+| The vendor allows one secret at a time | the old secret stops when the new one is made, so a send before the promote is refused `401`; the connection and its requests are held for up to 15 minutes, and a promote releases neither | pause the connection and wait until its `sending` count is 0, stage, change the secret at the vendor, test it if you want to (it works while the connection is paused and sends no request), check that the value you staged is the new secret (step 4 above), promote, then resume. A paused connection's requests are held and tried again every 60 seconds with no send; a request still ends `expired` at its own expiry, and a new submit is refused `409`. A hold already in place is not released by the pause |
 | The vendor already refused the old secret before the promote (no overlap) | requests that met the `401`, and those queued behind them, keep retry times up to 15 minutes out, and the leader holds the connection for as long; a promote releases neither | wait for the time to pass, or cancel a request that must not wait. A request still ends `expired` at its own expiry |
 | A send that was on the wire at the promote is refused `401` | the vendor can refuse the old secret on a send that left before the promote; the hold above follows, although the new credential works. A token call refused for the old client secret (`token_refused`) holds the same way | wait, or cancel what must not wait |
 | The wrong secret was promoted | the vendor's `401` holds the connection and its requests 15 minutes at a time | stage the right secret and promote it; requests held meanwhile follow the row above |
-| The secret leaked | the old secret is still valid at the vendor until you revoke it | stage the new one and promote at once, then revoke the old one at the vendor straight after the promote. Do not wait for the first sends. For a vendor that allows one secret at a time, use the pause steps of the first row. A send on the wire at that moment can meet a `401` and be held up to 15 minutes. If the leaked secret is the staged one, discard it, then stage a new one. Tokens already issued may stay valid. The old sealed value stays in dead row versions, the write-ahead log and backups |
-| `409 next_unusable` on a promote | the staged credential is damaged, sealed for another destination, or fails the write rules | first rule out a KEK rotation this server did not see (two rows down): a discard drops a healthy staged credential. Then check the connection's host and token endpoint, and stage it again or discard it; the current credential is untouched |
+| The secret leaked | the old secret is still valid at the vendor until you revoke it | in this order: stage the new one, compare the value you sent with the new one in the vendor's console or your vault, promote, then revoke the old one at the vendor straight away. Do not wait for the first sends. For a vendor that allows one secret at a time, use the pause steps of the first row. A send on the wire at that moment can meet a `401` and be held up to 15 minutes. If the leaked secret is the staged one, discard it, then stage a new one. Tokens already issued may stay valid. The old sealed value stays in dead row versions, the write-ahead log and backups |
+| A test answers `result` `ok` | the token endpoint issued a token the sender would accept for this client id and secret | `ok` covers the sign-in only. It does not show that the resource API accepts the token, that the client has the permissions or sees the records, or that the connection's other settings let a send go out: promote, then watch the first sends. The vendor keeps the test token valid until it expires |
+| A test answers `refused` (`status_class` `4xx`) | the token endpoint refused this client id and secret, or the vendor's policy refuses the client | check the client id, the secret, the client authentication style (`basic` or `form`), the scope and the extra fields on the connection and at the vendor, then stage again. A vendor can refuse a new secret until it has spread it: wait and test again before you stage another. A wrong secret is a failed login at the vendor: repeated tests can trip a lockout that also hits live sends, so the limits (one per connection per 60 seconds) stand. Do not promote it |
+| A test answers `unavailable` (`status_class` `5xx` or `none`, a `4xx` of `408`, `425` or `429`, a `2xx` that came encoded, or any class when the answer was cut short or over 1 MiB) | the endpoint was unreachable or slow, the destination was refused at call time, the endpoint said to try later, or its answer was encoded, cut short or over the transport's 1 MiB body cap | check the endpoint, the token host, port and path, then test again after the minute. This says nothing about the secret. The reply does not say which cause it was: when `status_class` is `none`, the server's info log has one line, `OutboundTransport: send to <host>: outcome ... reason ...`, with the transport's outcome and reason. Treat a `4xx` here as a possible throttle; the vendor's sign-in log shows which it was. After a `429`, wait for the vendor's own time before you test again; the reply shows only the class, and a test inside the vendor's wait can extend the throttle |
+| A test answers `invalid_response` | the endpoint answered with a status the other results do not cover (a redirect, which is never followed, or a `2xx` other than `200`), or with a `200` whose body is not a token the sender accepts. A vendor that answers `200` with an error body for a refused secret reads this way too | check that the token host, port and path name the token endpoint, and the client id, the secret and the client authentication style |
+| `429 test_too_soon` or `503 test_busy` on a test | this connection was tested in the last 60 seconds or is being tested; or two tests are running in the server | wait for the time in `Retry-After`: the time left of the minute once the earlier call has started, and 10 seconds before that or for `test_busy`. A restart clears the limits |
+| `503 test_failed` on a test | an unexpected error ended the test. Nothing stored changed | wait 60 seconds (`Retry-After: 60`), because the call may have been made and the minute may be used, then test again. The server log has one warning line for it with the connection id and no error text, and the audit log has a `failure` row with `reason=test_failed` |
+| The reply of a test did not arrive | the call may have been made | find the `outbound.connection.credential.test` rows of this test in the audit log: match the time and the `next_revision` you sent in the `attempted` row, because the last rows can belong to an earlier test. With auditing on, no such `attempted` row means that no call was made. The outcome row with the same `cid` holds the answer in `test_result` and `status_class`, or a `reason=` when the test gave no result. An `attempted` row alone means that the result is not recorded: treat the minute as used, wait for it to pass and test again |
+| `409 test_not_supported` on a test | the connection's scheme is not `oauth2_client_credentials` | there is no token endpoint to ask; promote a staged credential of such a connection without a test |
+| The vendor cancels earlier tokens when it issues one, and you tested | the next live send meets a `401`: it is tried again after about a second with a new token if a pack rule declares that `401` as `auth_failed` and the sender's token had been accepted before; otherwise the connection is held for up to 15 minutes | pause the connection, wait until its `sending` count is 0, test, then promote before you resume. Pausing alone does not avoid the `401`: the sender keeps a cached token, until it expires, while paused, and a resume without a promote still meets the `401` while that token is cached. Or accept that one send may be refused |
+| `409 next_unusable` on a promote or a test | the staged credential is damaged, sealed for another destination, or fails the write rules (a scope, a token path or the value of an extra field that holds the staged secret, for example) | first rule out a KEK rotation this server did not see (two rows down): a discard drops a healthy staged credential. Then check the connection's host and token endpoint, and stage it again or discard it; the current credential is untouched |
 | `409 current_unusable` on a stage | the current credential is missing, does not open, or was sealed for another destination than the connection names; nothing was staged | first rule out a KEK rotation this server did not see (next row): a replace drops a healthy staged credential. Then check the host and token endpoint, and replace the connection with its credential (`PUT`). A stage does not repair a damaged current credential; a promote of a credential staged earlier does when the current one is missing or does not open |
 | `409 next_unusable` or `current_unusable` for a healthy credential | another server did not see a KEK rotation (see below) | make sure that server's keys directory holds the new `secrets-kek-v<N>.key`, restart that server, then try again |
 | `409 changed` | another call moved `revision` or `next_revision`, or a replace dropped the staged credential | read the connection and decide again. If your own promote's reply was lost and nothing else changed the connection, `has_next_credential` is `false` and `revision` is one higher than the one you sent: the promote was applied, do not repeat it |
-| `503` | a KEK rotation or re-wrap is running, or the store or the audit log is unavailable. A lost commit reply is also a `503` and an audit `failure` row for a change that may have been applied | read the connection first. The call was not applied if the number it moves (`next_revision`, and `revision` for a promote) is still the one you sent; then retry |
+| `503` | a KEK rotation or re-wrap is running (a test is not refused for this), or the store or the audit log is unavailable. A lost commit reply is also a `503` and an audit `failure` row for a change that may have been applied | read the connection first. The call was not applied if the number it moves (`next_revision`, and `revision` for a promote) is still the one you sent; then retry. A test moves no number and changes nothing stored: retry it |
 | A request in `needs_resolution` | a promote does not send it again; `send_again` makes a new wire key and still asks for the duplicate-risk confirmation. While its check is open `send_again` is refused (`check_open`), and a check held by a pause ends at its own time limit, not as `expired` | resolve it as usual ([How to decide](#how-to-decide-delivered-or-not-delivered)) |
 
-The reply of a stage, promote or discard holds the numbers that call committed. When another call changed
+The reply of a stage, promote or discard holds the numbers that call committed. The reply of a test holds the
+numbers it tested, a `result` and a `status_class`, and a test changes neither number. When another call changed
 the connection first, or it could not be read back, it holds only `id`, `revision` and `next_revision`. The success row of the audit log
 carries `new_revision` and `new_next_revision`, and a promote is linked to its stage by the stage's
 `new_next_revision`, which is the promote's `next_revision`.
@@ -723,7 +741,7 @@ A server loads its key versions when it starts. Until it is restarted: (a) a pro
 the new version seals the current credential under it, and this server cannot open it, so its sends are held
 (`credential_unavailable`, tried again every minute); (b) a create, or a replace with a credential, made on this
 server seals under the old version after the re-wrap finished, which keeps that version in use, while a stage or
-promote on it is normally refused; (c) a stage on one server and a promote
+promote on it is normally refused; (c) a stage on one server and a promote or a test
 on the other can answer `next_unusable` for a healthy credential, and a stage can answer `current_unusable`;
 staging again does not help until both agree. Its decrypt failure reads `kek_unresolvable`, as a missing key
 file does too, so check first whether that server was restarted after the rotation.
@@ -1016,23 +1034,31 @@ when it began.
   sealed credential was sealed for a different destination than the connection now names. The
   last is the one that can mean a tampered or mis-restored connection. For a send its requests end `dead`. The automatic check of an
   unclear send that meets one of the last two ends instead, and its request waits in `needs_resolution` with
-  `probe_credential_problem`.
-  The same mismatch is counted when a **stage** opens the current credential or a **promote** opens the
-  staged one: no request is involved, the stage or promote answers `409` and nothing is changed. The
-  `credential_unavailable` counter counts both the unopened and the missing case, for sends only; a stage
-  does not move it.
+  `probe_credential_problem`. A duplicate look that meets one of the last two ends as `not_checked`, and its
+  request stays `delivered`.
+  The same mismatch is counted when a **stage** opens the current credential or a **promote** or a **test** opens the
+  staged one: no request is involved, the stage, promote or test answers `409` and nothing is changed. The
+  `credential_unavailable` counter counts both the unopened and the missing case, for a send, the automatic check of an unclear send and the
+  duplicate look of a delivered request only; a stage,
+  a promote and a test do not move it.
 - **Read.** `yuzu_server_outbound_retries_total{reason="auth_failed"}`,
   `yuzu_server_outbound_credential_unavailable_total` and
   `yuzu_server_outbound_credential_binding_mismatch_total` tell which; the connection's own record
   tells which connection. The `outbound_connection.credential.binding_mismatch` audit row names the
-  column: `credential` is a send or a stage, `next_credential` a promote. Tell a send from a stage by the
+  column: `credential` is a send, its automatic check, a duplicate look or a stage, `next_credential` a promote
+  or a test. Tell a send from a stage by the
   audit log: a stage that was refused has an `outbound.connection.credential.stage` `failure` row with
-  `reason=current_unusable`, and a refused promote an `outbound.connection.credential.promote` `failure`
+  `reason=current_unusable`, and a refused promote an `outbound.connection.credential.promote` or `.test` `failure`
   row with `reason=next_unusable`; a send has neither. A stage row does not rule out sends: a send and a stage
   share one mismatch row per column and connection every 5 minutes on each server process, so also read
   `yuzu_server_outbound_authorization_refused_total`, which only sends move. A `secret.decrypt_failure` row for
-  `outbound_connection_store` comes from a send, a stage (current credential), a promote (staged one) or a
-  re-wrap, and its `column` says which credential.
+  `outbound_connection_store` comes from a send, its automatic check, a duplicate look, a stage (current credential), a promote
+  or a test (staged one) or a re-wrap, and its `column` says which credential. A test moves none of the sender's counters, except
+  that a staged value that does not decrypt moves the decrypt failure counter, and one sealed for another
+  destination moves the mismatch counter; look in the audit log for a
+  recent `outbound.connection.credential.test` row for the connection. A `refused` result of a test is not a
+  hold on the connection. After a test at a vendor that cancels earlier tokens the credential itself may be
+  fine: the `401` is the cancelled token (see [A vendor secret is to be changed](#a-vendor-secret-is-to-be-changed)).
 - **Do.** Correct the credential on the connection, or the destination it is bound to: replace the
   connection with its credential. For a staged credential that is bound elsewhere, stage it again or
   discard it. To change a working secret, stage and promote it

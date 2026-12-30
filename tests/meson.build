@@ -2201,6 +2201,7 @@ if build_server
       'unit/server/test_outbound_transport.cpp', # #9380: outbound transport over the fake vendor, [outbound_transport] (no PG)
       'unit/server/test_outbound_transport_partb.cpp', # #9380: outbound transport Part B (N-run timing and fault runs), hidden tag [outbound_transport_partb][.] (no PG)
       'unit/server/test_outbound_token.cpp', # outbound REST engine (PR 3.1): OAuth2 client credentials token source over the fake vendor (no PG)
+      'unit/server/test_outbound_credential_trial.cpp', # outbound REST engine: the test of a staged OAuth credential over the fake vendor (no PG)
       'unit/server/test_outbound_prepare.cpp', # outbound REST engine (PR 1.1c-2): 0.2 adapter and result mapping, fake vendor round trip (no PG)
       'unit/server/test_outbound_injection.cpp', # outbound REST engine (PR 1.1c-2): credential injection (pure, no PG)
       'unit/server/test_http_response_policy.cpp', # HEAD refusal + measured-quality brotli composed into HttplibRouteSink (pure, no socket, no PG)
@@ -4245,9 +4246,10 @@ if build_server
 
     # ── outbound credential injection freed-block scan (PR 1.1c-2) ───────────
     # Replaces the global operator new/delete and scans every block released during
-    # inject_credential for the credential bytes (a hidden copy or a regrown block that is freed
-    # unzeroed). Same reasons as the probes above: its own binary, absent from sanitizer builds,
-    # Linux-only (malloc_usable_size). Pure: no socket, no PG.
+    # inject_credential, during the token answer parser and during the token call
+    # (call_token_endpoint) for the credential and token bytes (a hidden copy or a regrown block
+    # that is freed unzeroed). Same reasons as the probes above: its own binary, absent from
+    # sanitizer builds, Linux-only (malloc_usable_size). Pure: no socket, no PG.
     outbound_injection_freed_exe = executable(
       'yuzu_outbound_injection_freed_tests',
       files('unit/server/test_outbound_injection_freed.cpp'),
@@ -5802,8 +5804,10 @@ test('agent outbound destination guard wiring lexical gate (#8277)',
 # file may), or has a spdlog include or `spdlog::`; if an outbound_* file or test under the scopes
 # in the gate names a listed vendor word; if the routed-concerns row for the engine is missing or
 # does not cite its contract doc; if a contract-row test title in a 1.1 header is not a TEST_CASE
-# title; or if a header name the transport refuses is not reserved by the registry. Lexical;
-# carries its own mutation self-tests.
+# title; if a header name the transport refuses is not reserved by the registry; or if the wiring of
+# the staged-credential test in server.cpp or the test module itself breaks its rules (its seams,
+# stop flag, teardown order, token call, thread use and log line). Lexical; carries its own
+# mutation self-tests.
 test('outbound REST engine seam lexical gate (PR 1.1a)',
   _python3_test,
   args: [files('test_outbound_seam_lexical.py')],

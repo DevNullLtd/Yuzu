@@ -20,6 +20,8 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <type_traits>
+#include <utility>
 
 using nlohmann::json;
 using yuzu::server::outbound::json_fault_name;
@@ -28,6 +30,7 @@ using yuzu::server::outbound::kMaxJsonDepth;
 using yuzu::server::outbound::kMaxJsonValues;
 using yuzu::server::outbound::parse_strict;
 using yuzu::server::outbound::pointer_get;
+using yuzu::server::outbound::zero_strings;
 
 namespace {
 
@@ -574,4 +577,131 @@ TEST_CASE("strict json: no exception escapes on any single byte or any prefix",
         REQUIRE_NOTHROW(r = parse_strict(prefix, kTestCap));
         CHECK_FALSE(r.has_value());
     }
+}
+
+// -- zero_strings ------------------------------------------------------------------------------
+
+namespace {
+
+/// `tree` with every string value replaced by an empty string; keys, numbers, bools, nulls and the
+/// shape are as they were. Written out here, not taken from the code under test.
+json with_blank_strings(const json& tree) {
+    if (tree.is_string())
+        return json(std::string{});
+    if (tree.is_object()) {
+        json out = json::object();
+        for (auto it = tree.begin(); it != tree.end(); ++it)
+            out[it.key()] = with_blank_strings(it.value());
+        return out;
+    }
+    if (tree.is_array()) {
+        json out = json::array();
+        for (const auto& v : tree)
+            out.push_back(with_blank_strings(v));
+        return out;
+    }
+    return tree;
+}
+
+constexpr std::string_view kLongSecret = "long-secret-value-0123456789-abcdefghij";
+
+} // namespace
+
+TEST_CASE("strict json: zero_strings cannot throw", "[outbound_strict_json]") {
+    static_assert(noexcept(zero_strings(std::declval<json&>())));
+    SUCCEED();
+}
+
+TEST_CASE("strict json: zero_strings zeroes every string at any depth and keeps the shape",
+          "[outbound_strict_json]") {
+    const std::string body =
+        R"({"top":"long-secret-value-0123456789-abcdefghij","short":"ab","empty":"",)"
+        R"("n":12,"f":1.5,"t":true,"z":null,)"
+        R"("list":["x","long-secret-value-0123456789-abcdefghij",7,["deep-string-in-a-nested-array-0123456789"]],)"
+        R"("obj":{"inner":"another-long-string-value-0123456789-abcdefgh","o2":{"o3":"s"}}})";
+    auto parsed = parse_strict(body, kTestCap);
+    REQUIRE(parsed.has_value());
+    const json before = *parsed;
+    const json expected = with_blank_strings(before);
+    // The control: the expected tree really differs from the original.
+    REQUIRE(expected != before);
+
+    zero_strings(*parsed);
+    CHECK(*parsed == expected);
+    // Keys are not zeroed.
+    CHECK(parsed->contains("top"));
+    CHECK(parsed->at("obj").contains("inner"));
+    // Every string is left empty.
+    CHECK(parsed->at("top").get_ref<const std::string&>().empty());
+    CHECK(parsed->at("list").at(3).at(0).get_ref<const std::string&>().empty());
+
+    // A second run changes nothing.
+    zero_strings(*parsed);
+    CHECK(*parsed == expected);
+}
+
+TEST_CASE("strict json: zero_strings empties each string in place, short and long strings alike",
+          "[outbound_strict_json]") {
+    // A long string owns a heap block and a short one lives inside the string object. The data
+    // pointers stay as they were, so no string was replaced, and each string is then empty. That
+    // the bytes of a long string are zero is checked by the freed-block test, which owns the memory
+    // it reads.
+    json tree = json::array({std::string{kLongSecret}, std::string{"ab"}});
+    auto& a = tree[0].get_ref<std::string&>();
+    auto& b = tree[1].get_ref<std::string&>();
+    const char* a_data = a.data();
+    const char* b_data = b.data();
+    zero_strings(tree);
+    REQUIRE(a.data() == a_data);
+    REQUIRE(b.data() == b_data);
+    CHECK(a.empty());
+    CHECK(b.empty());
+}
+
+TEST_CASE("strict json: zero_strings reaches a string at the deepest accepted depth",
+          "[outbound_strict_json]") {
+    const auto nest = [](std::size_t levels, std::string_view leaf) {
+        return std::string(levels, '[') + "\"" + std::string{leaf} + "\"" +
+               std::string(levels, ']');
+    };
+    auto parsed =
+        parse_strict(nest(static_cast<std::size_t>(kMaxJsonDepth), kLongSecret), kTestCap);
+    REQUIRE(parsed.has_value());
+    json* at = &*parsed;
+    for (int i = 0; i < kMaxJsonDepth - 1; ++i)
+        at = &at->at(0);
+    REQUIRE(at->at(0).is_string());
+    REQUIRE_NOTHROW(zero_strings(*parsed));
+    CHECK(at->at(0).get_ref<const std::string&>().empty());
+
+    // The same for objects, the other container.
+    std::string objects;
+    for (int i = 1; i < kMaxJsonDepth; ++i)
+        objects += "{\"k\":";
+    objects += "{\"k\":\"" + std::string{kLongSecret} + "\"}";
+    objects += std::string(static_cast<std::size_t>(kMaxJsonDepth - 1), '}');
+    auto o = parse_strict(objects, kTestCap);
+    REQUIRE(o.has_value());
+    json* cur = &*o;
+    for (int i = 0; i < kMaxJsonDepth - 1; ++i)
+        cur = &cur->at("k");
+    REQUIRE(cur->at("k").is_string());
+    REQUIRE_NOTHROW(zero_strings(*o));
+    CHECK(cur->at("k").get_ref<const std::string&>().empty());
+}
+
+TEST_CASE("strict json: zero_strings leaves a scalar root and a tree without strings alone",
+          "[outbound_strict_json]") {
+    for (const char* text : {"null", "true", "12", "1.5", "[]", "{}", "[1,[2,{\"a\":3}]]"}) {
+        INFO(text);
+        auto parsed = parse_strict(text, kTestCap);
+        REQUIRE(parsed.has_value());
+        const json before = *parsed;
+        REQUIRE_NOTHROW(zero_strings(*parsed));
+        CHECK(*parsed == before);
+    }
+    auto root_string = parse_strict("\"abcdefghijklmnopqrstuvwxyz\"", kTestCap);
+    REQUIRE(root_string.has_value());
+    zero_strings(*root_string);
+    CHECK(*root_string == json(std::string{}));
 }
