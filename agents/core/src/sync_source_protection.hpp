@@ -99,12 +99,13 @@ enum class ServiceListOs { windows, systemd, launchd };
 ///   windows  `svc|<name>|<display name>|<status>|<startup>`: the name compares ignoring ASCII
 ///            case and the status is the second-to-last cell
 ///   systemd  `svc|<unit>|<sub state>|<description>`: the unit is the watched name, or the watched
-///            name plus `.service`
+///            name plus `.service`, or the unit an `alias|<name>|<unit>` row gives for either
 ///   launchd  `svc|<label>|<pid or ->|<last exit>|<startup>`: a pid means running
-/// The launchd `svc|__truncated__|..` sentinel gives `constrained|agent:truncated`; a `svc` row of
-/// the wrong width gives `unavailable|agent:rows_dropped=<n>`; a list with no `svc` row gives
-/// `unavailable|agent:empty_list`: a list of no services is not read as every watched service
-/// missing. None of those carries rows. An empty `watched` is `ok` with no rows. Pure.
+/// The launchd `svc|__truncated__|..` sentinel gives `constrained|agent:truncated`; a `svc` row, or a
+/// systemd `alias` row, of the wrong width gives `unavailable|agent:rows_dropped=<n>`; a list with
+/// no `svc` row gives `unavailable|agent:empty_list`: a list of no services is not read as every
+/// watched service missing. None of those carries rows. An empty `watched` is `ok` with no rows.
+/// Pure.
 YUZU_EXPORT ProtectionSection watched_service_rows(ServiceListOs os, std::string_view text,
                                                    std::span<const std::string> watched);
 
@@ -133,9 +134,10 @@ struct ProtectionPlugins {
 using WatchedServices = std::function<std::optional<std::vector<std::string>>()>;
 
 /// Build the `protection` SyncSource (24 h). Each of `antivirus.products`, `antivirus.status`,
-/// `bitlocker.state` and, only while `watched` names a service, `services.list` runs on a detached
-/// worker under kProtectionActionLimit through `workers` (the agent-lifetime CollectorWorkers every
-/// collector shares: one single-flight flag per plugin), and answers one section: the first three
+/// `bitlocker.state` and, only while `watched` names a service, `services.list` (given the watched
+/// names as `resolve`) runs on a detached worker under kProtectionActionLimit through `workers` (the
+/// agent-lifetime CollectorWorkers every collector shares: one single-flight flag per plugin), and
+/// answers one section: the first three
 /// through protection_section_of, `services.list` through watched_service_rows. All four read
 /// rows only from an answer declared OK with FULL completeness; switched off, not loaded, rc != 0,
 /// a typed failure, PARTIAL and an undeclared result are status-only as protection_section_of

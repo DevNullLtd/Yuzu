@@ -604,6 +604,36 @@ TEST_CASE("protection services: the rows the services plugin writes read back on
               .rows == Rows{{"Spooler", "not_found"}, {"sshd", "not_found"}});
 }
 
+TEST_CASE("protection services: a systemd alias reads the state of its unit",
+          "[sync][protection][services]") {
+    namespace svc = yuzu::services;
+    const std::string text = svc::systemd_service_row("ssh.service", "running", "OpenSSH") + "\n" +
+                             svc::systemd_service_row("mariadb.service", "dead", "MariaDB") + "\n" +
+                             svc::systemd_alias_row("sshd.service", "ssh.service") + "\n" +
+                             svc::systemd_alias_row("mysqld.service", "mariadb.service") + "\n" +
+                             svc::systemd_alias_row("gone.service", "absent.service") + "\n";
+    const std::vector<std::string> watched = {"gone", "mysqld", "sshd", "sshd.service"};
+    CHECK(watched_service_rows(ServiceListOs::systemd, text, watched).rows ==
+          Rows{{"gone", "not_found"},
+               {"mysqld", "stopped"},
+               {"sshd", "running"},
+               {"sshd.service", "running"}});
+
+    const auto bad = watched_service_rows(ServiceListOs::systemd,
+                                          text + "alias|sshd.service\n", watched);
+    CHECK(bad.rows.empty());
+    CHECK(bad.level + "|" + bad.reason == "unavailable|agent:rows_dropped=1");
+
+    // Windows and launchd read no alias row, a short one included.
+    const std::vector<std::string> one = {"sshd"};
+    CHECK(watched_service_rows(ServiceListOs::windows,
+                               "svc|ssh|OpenSSH|running|automatic\nalias|sshd|ssh\nalias|x\n", one)
+              .rows == Rows{{"sshd", "not_found"}});
+    CHECK(watched_service_rows(ServiceListOs::launchd,
+                               "svc|ssh|412|0|automatic\nalias|sshd|ssh\nalias|x\n", one)
+              .rows == Rows{{"sshd", "not_found"}});
+}
+
 TEST_CASE("protection services: an answer that cannot be trusted carries no rows",
           "[sync][protection][services]") {
     const auto read = [](ServiceListOs os, const std::string& text) {
@@ -760,10 +790,14 @@ struct Scripted {
 };
 std::map<std::string, Scripted> g_pa[3]; // 0 antivirus, 1 bitlocker, 2 services, by action
 std::vector<std::string> g_pa_dispatched;
+std::vector<std::string> g_pa_params; // `<action> <key>=<value>`, for every parameter passed
 
 template <int I>
-int pa_execute(YuzuCommandContext* ctx, const char* action, const YuzuParam*, std::size_t) {
+int pa_execute(YuzuCommandContext* ctx, const char* action, const YuzuParam* params,
+               std::size_t count) {
     g_pa_dispatched.emplace_back(action);
+    for (std::size_t i = 0; i < count; ++i)
+        g_pa_params.push_back(std::string(action) + ' ' + params[i].key + '=' + params[i].value);
     const auto it = g_pa[I].find(action);
     if (it == g_pa[I].end())
         return 1;
@@ -790,6 +824,7 @@ void reset_protection_fakes() {
     g_pa[1].clear();
     g_pa[2].clear();
     g_pa_dispatched.clear();
+    g_pa_params.clear();
     g_pa[0]["products"] = {std::string(kProductsOk) + "av_product|Acme Guard|active\n"};
     g_pa[0]["status"] = {std::string(kStatusOk) + "av_status|enabled|2026-12-01\n"};
     g_pa[1]["state"] = {std::string(kStateOk) + "encryption|C:|encrypted|xts_aes_128\n"};
@@ -1023,6 +1058,8 @@ TEST_CASE("protection collect: each watched service gets exactly one row",
     CHECK(rig.calls.limits.size() == 4);
     for (const auto limit : rig.calls.limits)
         CHECK(limit == kProtectionActionLimit);
+    // `services.list` alone takes a parameter: the watched names.
+    CHECK(g_pa_params == std::vector<std::string>{"list resolve=Spooler,sshd"});
 }
 
 TEST_CASE("protection collect: a service read that cannot answer is status-only",

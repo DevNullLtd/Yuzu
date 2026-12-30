@@ -211,6 +211,7 @@ ProtectionSection watched_service_rows(ServiceListOs os, std::string_view text,
         bool running;
     };
     std::vector<Listed> listed;
+    std::vector<std::pair<std::string_view, std::string_view>> aliases; // systemd: name, unit
     std::size_t dropped = 0;
     std::size_t pos = 0;
     while (pos < text.size()) {
@@ -221,7 +222,8 @@ ProtectionSection watched_service_rows(ServiceListOs os, std::string_view text,
         pos = eol + 1;
         while (!line.empty() && line.back() == '\r')
             line.remove_suffix(1);
-        if (!line.starts_with("svc|"))
+        const bool alias = os == ServiceListOs::systemd && line.starts_with("alias|");
+        if (!alias && !line.starts_with("svc|"))
             continue;
         // Every '|' splits: the services plugin escapes nothing, and its Windows writer replaces
         // '|', CR and LF in a name and a display name.
@@ -232,6 +234,13 @@ ProtectionSection watched_service_rows(ServiceListOs os, std::string_view text,
             if (bar == std::string_view::npos)
                 break;
             from = bar + 1;
+        }
+        if (alias) {
+            if (t.size() == 3)
+                aliases.emplace_back(t[1], t[2]);
+            else
+                ++dropped;
+            continue;
         }
         if (os == ServiceListOs::launchd && t[1] == "__truncated__")
             return status_only("constrained", "agent:truncated");
@@ -262,12 +271,19 @@ ProtectionSection watched_service_rows(ServiceListOs os, std::string_view text,
     };
     for (const std::string& name : watched) {
         const std::string unit = name + ".service";
+        // The systemd units that answer to a watched name: itself, the service of that name, and
+        // the unit either of the two is an alias of.
+        std::vector<std::string_view> units{name, unit};
+        for (const auto& [alias_name, of] : aliases)
+            if (alias_name == name || alias_name == unit)
+                units.push_back(of);
         std::string_view state = "not_found";
         for (const Listed& l : listed) {
             const bool same =
-                os == ServiceListOs::windows
-                    ? std::ranges::equal(l.name, name, {}, lower, lower)
-                    : l.name == name || (os == ServiceListOs::systemd && l.name == unit);
+                os == ServiceListOs::windows ? std::ranges::equal(l.name, name, {}, lower, lower)
+                : os == ServiceListOs::systemd
+                    ? std::ranges::find(units, l.name) != units.end()
+                    : l.name == name;
             if (!same)
                 continue;
             state = l.running ? "running" : "stopped";
@@ -373,8 +389,17 @@ SyncSource make_protection_source(ProtectionPlugins plugins,
             const bool on = enabled->enabled(leg.plugin);
             LocalDispatcher::Result result;
             if (on && d != nullptr) {
+                // `services.list` is told the watched names, for the Linux leg's alias rows. The
+                // name grammar has no comma.
+                std::vector<std::pair<std::string, std::string>> params;
+                if (services) {
+                    std::string resolve;
+                    for (const std::string& n : *names)
+                        resolve += (resolve.empty() ? "" : ",") + n;
+                    params.emplace_back("resolve", std::move(resolve));
+                }
                 CollectorCall call = bounded_collector_call(
-                    workers, leg.plugin, d, leg.action, {}, kProtectionActionLimit,
+                    workers, leg.plugin, d, leg.action, std::move(params), kProtectionActionLimit,
                     LocalDispatcher::kCaptureMaxBytes, runner);
                 // A call that did not answer, or whose own bounded read did not complete, leaves
                 // the section unknown: nothing is sent and the stored report stands.
