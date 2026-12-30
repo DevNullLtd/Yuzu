@@ -697,6 +697,22 @@ TEST_CASE("macos status: an unreadable bundle is constrained and spawns nothing"
     CHECK(section.reason == "xprotect:bundle_unreadable");
 }
 
+TEST_CASE("macos status: a bundle that is there and gives no version constrains the answer",
+          "[antivirus][legs]") {
+    for (const char* unread : {kXProtectInfoPlist, kXProtectAppInfoPlist, kMrtAppInfoPlist}) {
+        CAPTURE(unread);
+        Rig rig;
+        rig.times[kXProtectPlist] = 1788656400;
+        rig.runs(kPlistBuddy + kXProtectPlist, Rig::exited("5351\n"));
+        rig.present.insert(unread);
+        rig.runs(kPlistBuddy + unread, Rig::exited("", 1));
+        const auto a = macos_status(rig.host());
+        CHECK(a.level == StatusLevel::constrained);
+        CHECK(a.token == "xprotect:bundle_unreadable");
+        CHECK(a.rows.front() == "av_status|unknown|2026-09-06");
+    }
+}
+
 TEST_CASE("every state a leg can emit is in the schema vocabulary", "[antivirus][legs]") {
     Rig rig;
     rig.running("-x clamd");

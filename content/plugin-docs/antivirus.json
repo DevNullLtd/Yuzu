@@ -476,7 +476,7 @@
       "completeness": "partial",
       "provenance": "`xprotect:bundle_unreadable`",
       "status": "`CONSTRAINED`",
-      "when": "macOS: the XProtect bundle could not be read. `status` sends no row and spawns nothing; `products` reports XProtect `unknown`, and carries this token unless another read also failed"
+      "when": "macOS: the XProtect bundle could not be read, or (`status`) an XProtect or MRT bundle that is there gave no version. With the XProtect bundle itself unreadable, `status` sends no row and spawns nothing; `products` reports XProtect `unknown`, and carries this token unless another read also failed"
     },
     {
       "completeness": "`PARTIAL`",

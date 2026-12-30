@@ -474,14 +474,21 @@ wmi_failure(std::string_view error, const char* unavailable, const char* denied)
         return a;
     }
     a.rows.push_back(format_av_status_row("unknown", utc_date_from_epoch(bundle.mtime)));
+    bool unread = false; // a bundle that is there and gave no version
     for (const auto& [key, plist] :
          {std::pair<std::string_view, const char*>{"definition_version", kXProtectInfoPlist},
           {"remediator_version", kXProtectAppInfoPlist},
           {"mrt_version", kMrtAppInfoPlist}})
         if (const auto v = tools.plist_version(plist); !v.empty())
             a.rows.push_back(std::string(key) + "|" + v + "|-");
-    if (const auto failure = tools.failure())
+        else if (tools.file(plist).presence == Presence::present)
+            unread = true;
+    if (const auto failure = tools.failure()) {
         detail::constrain(a, *failure);
+    } else if (unread) {
+        a.level = yuzu::shared::StatusLevel::constrained;
+        a.token = std::string(kTokenBundleUnreadable);
+    }
     return a;
 }
 
