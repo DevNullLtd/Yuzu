@@ -190,11 +190,9 @@ call together.
 - Of the headers this decision adds, a plugin includes `bounded_status.hpp`, `binary_version_read.hpp`,
   `process_detail_read.hpp`, `account_name_read.hpp`, `open_descriptor_read.hpp`, `macos_firmlinks_read.hpp` and `path_stat_read.hpp` (each of which itself includes only `bounded_status.hpp` of this decision's headers),
   `file_content_read.hpp`, `file_content_write.hpp`, `efi_variable_read.hpp`, `walk_read.hpp`, `action_slot.hpp`,
-  `pkgdb_changes_read.hpp`, `pkgdb_files_read.hpp` and the `win_*.hpp` headers only (among them
+  `luks_scan_read.hpp`, `pkgdb_changes_read.hpp`, `pkgdb_files_read.hpp` and the `win_*.hpp` headers only (among them
   `win_profile_list_read.hpp`, read by the certificates `discover` and `scan` Windows shells), and
   `mapped_file_read.hpp`, which itself includes `open_descriptor_read.hpp` and `open_descriptor_hash.hpp`. It does not include
-  `luks_scan_read.hpp`, `pkgdb_changes_read.hpp`, `pkgdb_files_read.hpp` and the `win_*.hpp` headers only (among them
-  `win_profile_list_read.hpp`, read by the certificates `discover` and `scan` Windows shells). It does not include
   `bounded_single_flight.hpp`. `action_slot.hpp` is not a bounded read: it keeps one process-wide slot per certificates
   action, held for a whole call by a guard whose destructor is the only release, with the slot built on the driver's
   single-flight slot and never destroyed, so it outlives every plugin image that touches it. Its two exported

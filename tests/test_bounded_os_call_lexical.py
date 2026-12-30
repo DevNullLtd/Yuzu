@@ -837,10 +837,8 @@ def core_problems(core_srcs):
     found = [f"{rel}: missing: the unit is gated here (ADR-3008)"
              for rel in dict.fromkeys((*HANDLE_HASH_UNIT, *PROFILE_LIST_UNIT, *WLAN_UNIT, *ACTION_SLOT_UNIT, *KEYCHAIN_UNIT,
                                        *DRIVER_UNIT, *DESCRIPTOR_HASH_UNIT, *MAPPED_UNIT, *DIRECTORY_READ_UNIT,
-                                       *CHANGES_READ_UNIT, *UPDATE_HISTORY_UNIT, *PACKAGE_CHANGES_UNIT))
-                                       *DRIVER_UNIT, *DESCRIPTOR_HASH_UNIT, *DIRECTORY_READ_UNIT,
                                        *CHANGES_READ_UNIT, *UPDATE_HISTORY_UNIT, *PACKAGE_CHANGES_UNIT,
-                                       *PATH_STAT_UNIT))
+                                        *PATH_STAT_UNIT))
              if rel not in core_srcs]
     found += file_ea_problems(core_srcs)
     for rel in sorted(core_srcs):
