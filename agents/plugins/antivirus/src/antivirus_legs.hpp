@@ -197,7 +197,10 @@ public:
         const auto code = exit_code(res);
         if (!code || *code > 1)
             fail();
-        const bool alive = code == 0 && any_counted(res.output);
+        std::string_view listing = res.output;
+        if (res.output_truncated) // the last line may be a cut pid, which is another process
+            listing = listing.substr(0, listing.find_last_of('\n') + 1);
+        const bool alive = code == 0 && any_counted(listing);
         // A capped listing with no counted pid in it may have left that one out.
         if (code == 0 && !alive && res.output_truncated)
             fail();

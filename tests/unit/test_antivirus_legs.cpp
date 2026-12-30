@@ -334,6 +334,11 @@ TEST_CASE("linux products: a capped pgrep listing with no live pid is a failed r
     rig.runs(std::string(kPgrep) + " -x clamd", capped);
     rig.stats["4242"] = proc_status('Z');
     check_failed_read(linux_products(rig.host()), "av_product", "products");
+
+    // The cut last line is another process's pid, and that one is a live system process.
+    capped.output = "4242\n42";
+    rig.runs(std::string(kPgrep) + " -x clamd", capped);
+    check_failed_read(linux_products(rig.host()), "av_product", "products");
 }
 
 TEST_CASE("macos products: a systemextensionsctl that exits non-zero is a failed read, unparsed",
