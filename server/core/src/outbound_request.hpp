@@ -66,6 +66,21 @@ inline constexpr std::chrono::seconds kProbeLimit{3600};
 /// one. A check given back (`release_unsent`) is due after its own delay, capped by the deadline.
 inline constexpr std::chrono::seconds kMaxProbeDelay{24 * 60 * 60};
 
+/// The duplicate look: one later read of a delivered class C request whose mutation was sent more
+/// than once, to see whether the vendor holds more than one record for it. It is due this long
+/// after the request became `delivered`.
+inline constexpr std::chrono::seconds kDuplicateLookDelay{60 * 60};
+/// A look with no usable answer ends as `not_checked` this long after the delivery.
+inline constexpr std::chrono::seconds kDuplicateLookLimit{7 * 24 * 60 * 60};
+/// The shortest wait before a look that decided nothing is tried again. The store waits longer as
+/// the request ages: a quarter of the time since the delivery, never past the limit.
+inline constexpr std::chrono::seconds kDuplicateLookRetry{15 * 60};
+/// The least time between two vendor reads made by looks, for one sender. Only the leader's sender
+/// looks; a new leader starts its own interval.
+inline constexpr std::chrono::seconds kDuplicateLookInterval{10};
+/// The most due looks one pass examines; it stops after the first vendor read.
+inline constexpr std::size_t kMaxLooksPerPass = 20;
+
 enum class RequestState : std::uint8_t {
     Pending,
     Sending,
@@ -232,6 +247,12 @@ enum class RequestError : std::uint8_t {
     /// statement matched and the commit then failed: the caller reads the request to see whether
     /// the change was made.
     OutcomeUnknown,
+    /// `get` fetched the row and it fails the checked parse (the record or its `blocked_by`). The
+    /// query worked and the stored row cannot be shown, so a caller that can read the row's
+    /// columns another way may say so; a failed query is `DbError`. Returned only by
+    /// `OutboundRequestStore::get`. Named and retried as `DbError` is: the wire form is
+    /// the same, and the enqueue service never returns it.
+    UnreadableRow,
     kCount,
 };
 
@@ -272,6 +293,7 @@ enum class RequestError : std::uint8_t {
     case RequestError::NotFound:
         return "not_found";
     case RequestError::DbError:
+    case RequestError::UnreadableRow:
         return "db_error";
     case RequestError::OutcomeUnknown:
         return "outcome_unknown";
@@ -318,6 +340,7 @@ enum class RequestError : std::uint8_t {
     case RequestError::NotFound:
         return "no request has that id";
     case RequestError::DbError:
+    case RequestError::UnreadableRow:
         return "the request store failed";
     case RequestError::OutcomeUnknown:
         return "it is not known whether the request was queued; retry only with the same caller "
@@ -341,6 +364,7 @@ enum class RequestError : std::uint8_t {
     case RequestError::AuditUnavailable:
     case RequestError::Unavailable:
     case RequestError::DbError:
+    case RequestError::UnreadableRow:
         return kStoreUnavailableRetrySeconds;
     default:
         return 0;
@@ -469,8 +493,8 @@ struct RequestRecord {
     /// unclear send is recorded, and never moved.
     std::optional<std::int64_t> probe_deadline_ms;
     std::int32_t probe_checks = 0; ///< checks already sent for this unclear send
-    /// A check found more than one row for the request's key. `send_again` is then refused for
-    /// good.
+    /// A check found more than one row for the request's key (`send_again` is then refused for
+    /// good), or a duplicate look found more than one across its generations.
     bool duplicate_found = false;
 };
 
@@ -578,6 +602,50 @@ struct ReclaimCounts {
     std::size_t unsent = 0;    ///< claim lost before intent: back to retry_wait
     std::size_t ambiguous = 0; ///< claim lost after intent: needs_resolution
     std::size_t checks = 0;    ///< lost claims of a check, back to needs_resolution
+};
+
+/// How a finished duplicate look ended.
+enum class DuplicateResult : std::uint8_t {
+    Clear,      ///< at most one record was seen; not proof that no other exists
+    Duplicate,  ///< more than one record was seen
+    NotChecked, ///< no usable answer in time, or the look was refused
+};
+[[nodiscard]] constexpr std::string_view duplicate_result_name(DuplicateResult r) noexcept {
+    switch (r) {
+    case DuplicateResult::Clear:
+        return "clear";
+    case DuplicateResult::Duplicate:
+        return "duplicate";
+    case DuplicateResult::NotChecked:
+        return "not_checked";
+    }
+    return "not_checked";
+}
+
+/// A delivered request whose duplicate look is due, and where the look stands. Every send again and
+/// every replay carries its own wire key, so the look reads once for each generation and adds up
+/// the rows. Never carries variables.
+struct DuplicateLook {
+    RequestRecord request;       ///< state `delivered`, no variables, no claim
+    std::int32_t generation = 1; ///< the generation to read next
+    std::int32_t rows = 0;       ///< rows seen in the generations before it (0 or 1)
+    std::int64_t ends_at_ms = 0; ///< when the look ends with no usable answer (database's clock)
+    bool overdue = false;        ///< that time has come: end it, read nothing
+};
+
+/// What one step of a look came to. The step names the generation it was made for: a step for
+/// another generation changes nothing.
+struct DuplicateStep {
+    enum class Kind : std::uint8_t {
+        Defer,   ///< nothing was decided: try the same generation later
+        Advance, ///< this generation was read: go on to the next one, due at once
+        Finish,  ///< the look is over, with `result`
+    };
+    Kind kind = Kind::Defer;
+    std::int32_t generation = 1;
+    std::int32_t rows = 0;                   ///< Advance: rows seen so far (0 or 1)
+    std::chrono::seconds delay{0};           ///< Defer: the least wait; the store may wait longer
+    std::optional<DuplicateResult> result{}; ///< Finish only
 };
 
 /// The key a receiver-dedup or probe-and-reconcile definition sends: 32 lower-case hex characters

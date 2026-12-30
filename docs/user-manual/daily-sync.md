@@ -748,14 +748,18 @@ this is the agent's side.
   reason token, and rows only at level `ok`. A section that is not `ok` is status only: the server
   keeps the rows it already holds for that section and shows them with the status, so a plugin
   that fails one day does not erase the last good answer. One section failing does not stop the
-  others when each plugin call answered. A call that gets no answer within 60 seconds skips the
-  whole cycle (`skip_backoff`, a retry one hour later), and the skip is counted on
+  others when each plugin call answered. A call that gets no answer within 60 seconds, or whose run was cut short by a deadline, a cancellation or a signal, skips the
+  whole cycle (`skip_backoff`, a retry one hour later). An `antivirus` path check that does not answer
+  within its deadline does the same, as does a Windows anti-virus WMI query that runs past its
+  deadline. A check that stays blocked skips every cycle, the `encryption` section included, until
+  it returns or the agent restarts. The skip is counted on
   `yuzu_fleet_inventory_sync_skipping{source="protection"}`. A plugin that is not loaded is not a
   skip: its section reads `unavailable` and the report is still sent.
 - **Where it runs.** Where the `antivirus` and `bitlocker` plugins are loaded. A plugin that is not
   loaded gives its section the level `unavailable` and the reason `agent:plugin_not_loaded`. In
-  this build neither plugin answers in the row schema, so a stored report carries a status for each
-  section and no rows.
+  this build the `antivirus` plugin answers in the row schema and the `bitlocker` plugin does not,
+  so a stored report carries rows for the two anti-virus sections and a status with no rows for
+  the encryption section.
 - **How to opt out.** Switch off the `antivirus` plugin, the `bitlocker` plugin or both with the
   plugin kill switches. The switch is carried to the device with its other collection settings (see
   "Registered apps and the kill switch"), and the section it feeds reads `disabled`. Only the
