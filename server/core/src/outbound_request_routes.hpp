@@ -171,9 +171,11 @@ inline constexpr std::string_view kUnreadableRowRemediation =
 /// verify it), `check` and, when there is one, `external_ref`: untrusted vendor text, or the
 /// reference an operator recorded, shown here only. Still no variables, token, claim or key.
 ///
-/// `check` is present only when the sender's check of an unclear send is open or found more than
-/// one row: `{open, duplicate_found}` and, while it is open, `deadline_ms` (milliseconds since the
-/// epoch: when the check ends if it has no usable answer; fixed when the unclear send is recorded).
+/// `check` is present only when the sender's check of an unclear send is open, or when a check or
+/// the duplicate look of a delivered request found more than one record (`duplicate_found`; a
+/// delivered request has no open check, so it shows `open` false): `{open, duplicate_found}` and,
+/// while it is open, `deadline_ms` (milliseconds since the epoch: when the check ends if it
+/// has no usable answer; fixed when the unclear send is recorded).
 /// The list rows (request_item_view) do not carry it.
 [[nodiscard]] nlohmann::json request_view(const RequestRecord& record,
                                           std::string_view connection_slug);

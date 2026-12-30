@@ -2,10 +2,10 @@
 
 The outbound sender keeps one circuit breaker per connection. When a connection's vendor fails five
 sends in a row, the breaker opens: the sender stops sending that connection's queued requests for a
-short, growing wait, then lets exactly one request through to test the vendor, and closes again
-when that request gets an answer. While the breaker is open the queued requests are not sent, are
-not marked as attempted and are not given an `attempt` row. They stay queued and go out after the
-connection recovers.
+short, growing wait, then lets exactly one request (or the read of one duplicate look) through to
+test the vendor, and closes again when that gets an answer. While the breaker is open the queued
+requests are not sent, are not marked as attempted and are not given an `attempt` row. They stay
+queued and go out after the connection recovers.
 
 The breaker exists to stop one failing vendor from turning every queued request into a failed or
 ambiguous send. Each ambiguous answer ends a request in `needs_resolution` for an operator to
@@ -61,7 +61,7 @@ handled by the sender's token rules, not by the breaker.
 |---|---|
 | Closed | Sends go out as usual. A connection that has had no recent failure has no breaker entry at all |
 | Open | No sends until the open wait ends. The connection's queued requests are left unclaimed |
-| Half-open | The wait has ended. One request is sent to test the vendor; no second one goes until that test has an answer |
+| Half-open | The wait has ended. One request is sent, or one duplicate look read, to test the vendor; no second one goes until that test has an answer |
 
 The values are fixed:
 
@@ -92,11 +92,13 @@ How it moves:
    request first) frees the slot and counts for nothing. A test that is sent but never gets a
    result frees itself after its 120 second lease, so a connection cannot stay half-open forever.
 
-The test is a real queued request: there is no separate probe. A test that fails with an ambiguous
-answer (a timeout or a reset after bytes may have been written) ends a mutation request in
-`needs_resolution`, as any ambiguous send does. At the 240 second wait that is at most about 360 tests
-a day through a total outage, and a test that fails before any byte is written (the usual
-connect failure) ends the request in `retry_wait`, not `needs_resolution`.
+The test is a real queued request or the read of a duplicate look
+([outbound sender](outbound-sender.md#the-duplicate-look-of-a-delivered-class-c-request)): there is
+no separate probe. A test that fails with an ambiguous answer (a timeout or a reset after bytes may
+have been written) ends a mutation request in `needs_resolution`, as any ambiguous send does. At the
+240 second wait that is at most about 360 tests a day through a total outage, and a test that fails
+before any byte is written (the usual connect failure) ends the request in `retry_wait`, not
+`needs_resolution`.
 
 ## What an open breaker does to a request
 
@@ -105,7 +107,8 @@ read or opened. A deferred request:
 
 - does not read the connection or its credential, renders and sends nothing, and writes no
   `send_intent` or `outcome` audit row and no `attempt` row. No byte can leave: the first byte is
-  only written after the send intent is stored, which comes later in the order of one attempt;
+  only written after the send intent is stored, which comes later in the order of one attempt (a
+  duplicate look has no intent; it is held here too, before its `attempted` row and its read);
 - is not claimed at all in the normal case. The claim loop leaves the connections whose breaker is
   open out of the claim, so no attempt number is added, no due time is rewritten and the request
   keeps the state and reason its last attempt gave it;
@@ -117,10 +120,10 @@ read or opened. A deferred request:
   to the attempt number, as every claim does; it is not refunded. See the attempt counter in the
   [sender's known limits](outbound-sender.md).
 
-A paused connection that is also open is deferred as open. When the wait ends, the test request
-meets the pause and goes back unsent, without counting; pause and resume do not
-reset the breaker. While the breaker is open and its wait has not ended, the breaker answers
-first; once the wait has ended, the pause wins.
+A paused connection that is also open is deferred as open. When the wait ends, the request or
+the look that would be the test meets the pause and goes back unsent, without counting; pause and
+resume do not reset the breaker. While the breaker is open and its wait has not ended, the breaker
+answers first; once the wait has ended, the pause wins.
 
 A host or credential edit does not reset the breaker either. The worst case is the longest open wait
 of four minutes.
@@ -215,11 +218,12 @@ the [metrics reference](user-manual/metrics.md).
 | `yuzu_server_outbound_circuit_connections{state}` | gauge | Connections in each state now on this replica. `state` is `open` or `half_open`. 0 on a replica that is not the leader |
 
 A gauge of `open` above 0 for a long time usually means a vendor that keeps failing its tests. An
-open circuit stays counted until a claim for that connection next finds its wait over, so a
-connection with nothing queued (its requests expired or were cancelled, or it was deleted) can keep
-the gauge above 0 until a change of leader or a restart. To be told when a breaker opens, watch the
-counter `yuzu_server_outbound_circuit_transitions_total` for `to` = `open`, not the gauge alone.
-Because the metrics carry no connection label, the audit rows and the log say which connection.
+open circuit stays counted until a claim, or a duplicate look, for that connection next finds its
+wait over, so a connection with nothing queued (its requests expired or were cancelled, or it was
+deleted) can keep the gauge above 0 until a change of leader or a restart. To be told when a breaker
+opens, watch the counter `yuzu_server_outbound_circuit_transitions_total` for `to` = `open`, not the
+gauge alone. Because the metrics carry no connection label, the audit rows and the log say which
+connection.
 
 ### Audit rows
 
@@ -261,9 +265,10 @@ closes.
   connect (a certificate or bind problem on this server) cannot be told apart from an unreachable
   vendor at this point and counts as a Failure. The effect is only a slower repeat of a failure that
   would recur on every request.
-- **The test is a real request.** The breaker sends no separate probe. An ambiguous failed test on a
-  mutation ends in `needs_resolution` for an operator (for a class C mutation, with an open check
-  first: see [outbound sender](outbound-sender.md#the-automatic-check-of-a-class-c-request)).
+- **The test is a real request, or the read of a duplicate look.** The breaker sends no separate
+  probe. An ambiguous failed test on a mutation ends in `needs_resolution` for an operator (for a
+  class C mutation, with an open check first: see [outbound
+  sender](outbound-sender.md#the-automatic-check-of-a-class-c-request)).
 - **State is lost at a handover or restart.** See "Leadership and restarts": up to five more sends
   go to a vendor the previous leader knew was failing.
 - **A request can stay queued for its whole life behind an open breaker.** It then ends `expired`

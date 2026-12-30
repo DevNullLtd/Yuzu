@@ -36,10 +36,22 @@
 /// and `resolve_send_again` is refused while a check is open. Once a check found more than one row
 /// `resolve_send_again` and `replay_dead` are both refused, whatever state the request is in.
 ///
+/// The duplicate look (migration 7): after an unclear send a class C request is sent again only by
+/// an operator (`send_again`, `replay`), and each generation carries a key of its own, so the
+/// vendor may hold more than one record. `effect_sends` counts the send claims that stored a check
+/// delay with their intent, less the ones that ended as not sent; an automatic retry counts too. A
+/// `delivered` request with two or more is read once more, an hour after its last change, once for
+/// each generation, by next_duplicate_look and record_duplicate_step. The look's own columns
+/// (`dup_next_at`, `dup_generation`, `dup_rows`, `dup_result`) are the only ones a step writes,
+/// except that a look that finds more than one record also sets `duplicate_found`: never the state,
+/// the reason, the reference, `updated_at` or `audit_owed`, so the retention windows run from the
+/// delivery.
+///
 /// Writes here: enqueue (a new `pending` request, deduplicated by caller key, under a global queue
 /// cap), expire_due (a `pending` or `retry_wait` request past its expiry becomes `expired`) and,
 /// for the sender (PR 1.6), claim_next, record_send_intent, settle, release_unsent,
-/// record_late_result, reclaim_expired, end_overdue_probes and mark_audit_written. Each of those
+/// record_late_result, reclaim_expired, end_overdue_probes, record_duplicate_step and
+/// mark_audit_written. Each of those
 /// but record_late_result and mark_audit_written embeds the leader epoch fence
 /// (LeaderElector::epoch_fence_sql) in its write, so a former leader changes nothing; a zero-row
 /// answer there means "fenced out or stale", never an error. The `attempt` table holds one row per
@@ -373,6 +385,23 @@ public:
     /// touched: it finishes, and a lost one is reclaimed. Returns how many checks ended.
     [[nodiscard]] Result<std::size_t> end_overdue_probes(std::size_t limit,
                                                          const LeaderFence& fence);
+    /// The delivered request whose duplicate look is due first, or nullopt. Due: `delivered`, a
+    /// class C mutation sent at least twice (a send that ended as not sent is not counted)
+    /// (`effect_sends`), no duplicate recorded, no look finished, and kDuplicateLookDelay past the
+    /// delivery (or past the time a step set). A connection in `excluded_connections`, or with a
+    /// `sending` request, is left out, except that an `overdue` look is given whatever its
+    /// connection: nothing is read for it. Reads only, under the epoch fence: a caller that is not
+    /// the leader gets nullopt. Nothing is claimed; record_duplicate_step guards each write.
+    [[nodiscard]] Result<std::optional<DuplicateLook>>
+    next_duplicate_look(const LeaderFence& fence,
+                        std::span<const std::int64_t> excluded_connections) const;
+    /// Stores one step of a look (see DuplicateStep), under the epoch fence. Finish with
+    /// `Duplicate` also sets `duplicate_found`. It never changes the state, the reason, the
+    /// reference, `updated_at` or `audit_owed`. false when the request is not `delivered`, its look
+    /// is finished, a duplicate is recorded, the step is for another generation or the fence no
+    /// longer holds. A step with fields that do not fit its kind is DbError.
+    [[nodiscard]] Result<bool> record_duplicate_step(const LeaderFence& fence, std::string_view id,
+                                                     const DuplicateStep& step);
     /// Clears `audit_owed` of the attempt `attempt_no` once its audit row is stored, but only while
     /// the request still holds the reason the row was built from (`outcome_reason`, 1 to 128
     /// characters; an empty or longer one is DbError). false when the flag was not set, is

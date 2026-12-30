@@ -43,6 +43,9 @@ sends its check request on the same connection: a connection that allows the mut
 check, the allow check is made on the mutation's definition, and the connection's list need not name
 the `probe`. A paused connection holds its checks too (the check waits and its time limit still runs);
 a connection removed ends the check ([the automatic check](outbound-sender.md#the-automatic-check-of-a-class-c-request)).
+The duplicate look of a delivered class C request reads on the same connection in the same way: a
+paused connection defers it, and a connection removed ends it as `not_checked` ([the duplicate
+look](outbound-sender.md#the-duplicate-look-of-a-delivered-class-c-request)).
 
 ## Quota groups
 
