@@ -149,7 +149,7 @@ Package: yuzu-agent
 Version: $VERSION
 Architecture: $ARCH
 Maintainer: Yuzu Team <noreply@yuzu.io>
-Depends: adduser
+Depends: adduser, procps
 Suggests: zenity, libnotify-bin
 Section: admin
 Priority: optional

@@ -9,6 +9,7 @@
 #include <yuzu/metrics.hpp>
 
 #include <algorithm>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -62,6 +63,10 @@ public:
     std::chrono::seconds asked_age{0};
     int lists = 0;
     std::vector<std::pair<std::string, std::int32_t>> marked;
+    std::vector<std::string> marked_reasons; ///< the reason each mark named, cleared or not
+    /// Runs once, at the start of the first mark: lets a case change the request the way the
+    /// sweep of an overdue check does, between the owed row and its mark.
+    std::function<void()> before_mark;
     std::vector<std::string> marked_submit;
     std::optional<RequestError> mark_submit_error;
     std::vector<std::string>* log = nullptr;
@@ -76,11 +81,22 @@ public:
             return std::unexpected(*list_error);
         return page;
     }
-    RequestResult<bool> mark_audit_written(std::string_view id, std::int32_t attempt) override {
+    RequestResult<bool> mark_audit_written(std::string_view id, std::int32_t attempt,
+                                           std::string_view outcome_reason) override {
         if (log)
             log->push_back("mark");
+        if (before_mark) {
+            const auto hook = std::move(before_mark);
+            before_mark = nullptr;
+            hook();
+        }
+        marked_reasons.emplace_back(outcome_reason);
         if (mark_error)
             return std::unexpected(*mark_error);
+        // As the store: the flag clears only while the request holds the reason named.
+        for (const auto& r : page.rows)
+            if (r.id == id && r.outcome_reason.value_or("") != outcome_reason)
+                return false;
         marked.emplace_back(std::string{id}, attempt);
         // The flag is cleared: a later list no longer holds the request.
         for (auto& r : page.rows)
@@ -183,6 +199,119 @@ TEST_CASE("reconciler: a delivery whose reference was unknown is recorded, not a
     CHECK(rig.rows[0].result == "recorded");
 }
 
+TEST_CASE("reconciler: the row of a check carries probe=true and, when the reason records one, "
+          "the finding",
+          "[outbound_reconciler][outbound_probe]") {
+    Rig rig;
+    rig.store.page.rows = {
+        owed("a", S::Delivered, "probe_found", 4, kRefValue),
+        owed("b", S::Delivered, "probe_found_reference_unknown", 5),
+        owed("c", S::NeedsResolution, "probe_found_none", 6),
+        owed("d", S::NeedsResolution, "probe_found_many", 7),
+        owed("e", S::NeedsResolution, "probe_retry", 8),
+        owed("f", S::NeedsResolution, "probe_timed_out", 9),
+        owed("g", S::NeedsResolution, "probe_lost", 10),
+        owed("h", S::NeedsResolution, "probe_submitter_not_permitted", 11),
+        owed("i", S::NeedsResolution, "ambiguous_send", 12),
+    };
+    const auto counts = rig.rec->pass();
+    CHECK(counts.written == 9);
+    REQUIRE(rig.rows.size() == 9);
+    const auto prefix = [](int attempt, const char* state, const char* why, const char* ref) {
+        return "connection=7 pack=example_api definition=create_record attempt=" +
+               std::to_string(attempt) + " state=" + state + " reason=" + why + " has_ref=" + ref;
+    };
+    CHECK(rig.rows[0].result == "success");
+    CHECK(rig.rows[0].detail == prefix(4, "delivered", "probe_found", "true") +
+                                    " probe=true finding=one reconciled=true");
+    // A delivery whose reference was not read is recorded, not a success.
+    CHECK(rig.rows[1].result == "recorded");
+    CHECK(rig.rows[1].detail == prefix(5, "delivered", "probe_found_reference_unknown", "false") +
+                                    " probe=true finding=one reconciled=true");
+    CHECK(rig.rows[2].result == "recorded");
+    CHECK(rig.rows[2].detail == prefix(6, "needs_resolution", "probe_found_none", "false") +
+                                    " probe=true finding=none reconciled=true");
+    CHECK(rig.rows[3].detail == prefix(7, "needs_resolution", "probe_found_many", "false") +
+                                    " probe=true finding=many reconciled=true");
+    // A check that decided nothing, ended at its limit, was lost or was refused is a check but has
+    // no finding.
+    CHECK(rig.rows[4].detail ==
+          prefix(8, "needs_resolution", "probe_retry", "false") + " probe=true reconciled=true");
+    CHECK(rig.rows[5].detail == prefix(9, "needs_resolution", "probe_timed_out", "false") +
+                                    " probe=true reconciled=true");
+    CHECK(rig.rows[6].detail ==
+          prefix(10, "needs_resolution", "probe_lost", "false") + " probe=true reconciled=true");
+    CHECK(rig.rows[7].detail ==
+          prefix(11, "needs_resolution", "probe_submitter_not_permitted", "false") +
+              " probe=true reconciled=true");
+    // A send's row carries neither.
+    CHECK(rig.rows[8].detail ==
+          prefix(12, "needs_resolution", "ambiguous_send", "false") + " reconciled=true");
+    // The reference value never reaches a row.
+    for (const auto& row : rig.rows)
+        CHECK(row.detail.find(kRefValue) == std::string::npos);
+}
+
+TEST_CASE("probe audit helpers: the finding and the suffix come from the reason alone",
+          "[outbound_reconciler][outbound_probe]") {
+    CHECK(probe_reason_finding(reason::kProbeFound) == "one");
+    CHECK(probe_reason_finding(reason::kProbeFoundReferenceUnknown) == "one");
+    CHECK(probe_reason_finding(reason::kProbeFoundNone) == "none");
+    CHECK(probe_reason_finding(reason::kProbeFoundMany) == "many");
+    for (const auto why : {reason::kProbeRetry, reason::kProbeTimedOut, reason::kProbeLost,
+                           reason::kAmbiguousSend, reason::kDelivered})
+        CHECK(probe_reason_finding(why).empty());
+    CHECK(probe_audit_suffix("probe_found_many") == " probe=true finding=many");
+    CHECK(probe_audit_suffix("probe_anything_else") == " probe=true");
+    CHECK(probe_audit_suffix("ambiguous_send").empty());
+    CHECK(probe_audit_suffix("").empty());
+    CHECK(is_clean_success(S::Delivered, "delivered"));
+    CHECK(is_clean_success(S::Delivered, "probe_found"));
+    CHECK_FALSE(is_clean_success(S::Delivered, "delivered_reference_unknown"));
+    CHECK_FALSE(is_clean_success(S::Delivered, "probe_found_reference_unknown"));
+    CHECK_FALSE(is_clean_success(S::NeedsResolution, "probe_found"));
+    CHECK_FALSE(is_clean_success(S::Dead, "delivered"));
+}
+
+TEST_CASE("reconciler: a request whose reason changed between its row and the flag clear keeps "
+          "its flag, and the next pass writes the row for the reason it holds",
+          "[outbound_reconciler][outbound_probe]") {
+    Rig rig;
+    rig.store.page.rows = {owed("a", S::NeedsResolution, "probe_retry", 3)};
+    // The sweep of an overdue check ends the check after the list and before the clear.
+    rig.store.before_mark = [&] {
+        rig.store.page.rows[0].outcome_reason = std::string{"probe_timed_out"};
+    };
+    const auto first = rig.rec->pass();
+    CHECK(first.written == 1);
+    REQUIRE(rig.rows.size() == 1);
+    CHECK(rig.rows[0].detail.find("reason=probe_retry") != std::string::npos);
+    CHECK(rig.store.marked_reasons == std::vector<std::string>{"probe_retry"});
+    CHECK(rig.store.marked.empty());
+    REQUIRE(rig.store.page.rows.size() == 1); // the request still owes its row
+    CHECK(rig.store.page.rows[0].audit_owed);
+
+    const auto second = rig.rec->pass();
+    CHECK(second.written == 1);
+    REQUIRE(rig.rows.size() == 2);
+    CHECK(rig.rows[1].detail.find("reason=probe_timed_out") != std::string::npos);
+    CHECK(rig.store.marked_reasons == std::vector<std::string>{"probe_retry", "probe_timed_out"});
+    CHECK(rig.store.page.rows.empty());
+    // Exactly one row for the timeout, and nothing more once the flag is clear.
+    CHECK(rig.rec->pass().written == 0);
+    CHECK(rig.rows.size() == 2);
+}
+
+TEST_CASE("reconciler: a check's owed row changes no state and sends nothing",
+          "[outbound_reconciler][outbound_probe]") {
+    Rig rig;
+    rig.store.page.rows = {owed("a", S::NeedsResolution, "probe_found_many", 3)};
+    rig.rec->pass();
+    // The only things it does to the store are the flag clear and the list.
+    CHECK(rig.store.marked == std::vector<std::pair<std::string, std::int32_t>>{{"a", 3}});
+    CHECK(rig.store.marked_submit.empty());
+}
+
 TEST_CASE("reconciler: no reference, variable, caller key or vendor text reaches a row",
           "[outbound_reconciler][security]") {
     Rig rig;
@@ -256,7 +385,8 @@ TEST_CASE("reconciler: a flag that was cleared meanwhile is not an error",
         RequestResult<AuditOwedPage> list_audit_owed(std::size_t, std::chrono::seconds) override {
             return page;
         }
-        RequestResult<bool> mark_audit_written(std::string_view, std::int32_t) override {
+        RequestResult<bool> mark_audit_written(std::string_view, std::int32_t,
+                                               std::string_view) override {
             return false;
         }
         RequestResult<bool> mark_submit_audit_written(std::string_view) override { return false; }
@@ -445,7 +575,8 @@ TEST_CASE("reconciler: it can only list and clear a flag; it holds no way to sen
                       owed("b", S::RetryWait, "claim_lost_before_intent")};
             return p;
         }
-        RequestResult<bool> mark_audit_written(std::string_view, std::int32_t) override {
+        RequestResult<bool> mark_audit_written(std::string_view, std::int32_t,
+                                               std::string_view) override {
             ++marks;
             return true;
         }

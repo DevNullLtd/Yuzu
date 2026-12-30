@@ -19,7 +19,10 @@
 ///                  `secret` (the client id and client secret never come here).
 ///   ApiKeyHeader:  value = secret.
 /// For the last three the secret must be non-empty and every byte in 0x21 to 0x7E. A header value
-/// over kMaxHeaderValueBytes is refused as BadCredentialBytes.
+/// over kMaxHeaderValueBytes is refused as BadCredentialBytes. Each scheme works out the final
+/// length of the value from the sizes of the spans (`detail::value_fits`) and refuses an oversized
+/// one before anything is allocated or copied (a size that would overflow is oversized); the
+/// length is never checked after the value has been built.
 ///
 /// All or nothing: on a fault the request is unchanged. No fault carries a credential byte: the
 /// fault is a one-byte code. The credential is read from caller-owned spans. This function builds
@@ -90,6 +93,36 @@ struct CredentialView {
 };
 
 namespace detail {
+
+/// The longest `user:secret` text a Basic value can carry: the value is `Basic ` (6 bytes) and
+/// four base64 characters for each started group of three bytes, within kMaxHeaderValueBytes.
+inline constexpr std::size_t kMaxBasicJoinedBytes = (kMaxHeaderValueBytes - 6) / 4 * 3;
+/// The bytes `Bearer ` adds before a token.
+inline constexpr std::size_t kBearerPrefixBytes = 7;
+
+/// Whether the header value of `scheme` for a user of `user_bytes` and a secret of `secret_bytes`
+/// is at most kMaxHeaderValueBytes. It works from the two sizes alone and compares each against a
+/// limit that has the other size taken off, so no sum is formed and no size can overflow: a size
+/// that is not the length of any real span is simply too big. Only Basic uses the user. False for
+/// a scheme that has no value.
+[[nodiscard]] constexpr bool value_fits(AuthScheme scheme, std::size_t user_bytes,
+                                        std::size_t secret_bytes) noexcept {
+    switch (scheme) {
+    case AuthScheme::Basic:
+        // `user:secret` is user_bytes + 1 + secret_bytes bytes long.
+        return user_bytes < kMaxBasicJoinedBytes &&
+               secret_bytes <= kMaxBasicJoinedBytes - 1 - user_bytes;
+    case AuthScheme::BearerStatic:
+    case AuthScheme::OAuth2ClientCredentials:
+        return secret_bytes <= kMaxHeaderValueBytes - kBearerPrefixBytes;
+    case AuthScheme::ApiKeyHeader:
+        return secret_bytes <= kMaxHeaderValueBytes;
+    case AuthScheme::None:
+    case AuthScheme::kCount:
+        break;
+    }
+    return false;
+}
 
 /// Zeroes the bytes the string holds (its current length) when the guard goes out of scope, by
 /// every route. A string that has been moved from has length 0, so the guard reaches none of its
@@ -165,6 +198,8 @@ build_value(AuthScheme scheme, const CredentialView& credential, std::string& va
         }
         if (credential.secret.empty())
             return std::unexpected(InjectFault::BadCredentialBytes);
+        if (!value_fits(scheme, credential.user.size(), credential.secret.size()))
+            return std::unexpected(InjectFault::BadCredentialBytes);
         std::string joined;
         const ZeroOnExit wipe_joined{joined};
         joined.reserve(credential.user.size() + 1 + credential.secret.size());
@@ -178,14 +213,16 @@ build_value(AuthScheme scheme, const CredentialView& credential, std::string& va
     }
     case AuthScheme::BearerStatic:
     case AuthScheme::OAuth2ClientCredentials:
-        if (!visible_ascii_secret(credential.secret))
+        if (!value_fits(scheme, 0, credential.secret.size()) ||
+            !visible_ascii_secret(credential.secret))
             return std::unexpected(InjectFault::BadCredentialBytes);
-        value.reserve(7 + credential.secret.size());
+        value.reserve(kBearerPrefixBytes + credential.secret.size());
         value = "Bearer ";
         append_bytes(value, credential.secret);
         return {};
     case AuthScheme::ApiKeyHeader:
-        if (!visible_ascii_secret(credential.secret))
+        if (!value_fits(scheme, 0, credential.secret.size()) ||
+            !visible_ascii_secret(credential.secret))
             return std::unexpected(InjectFault::BadCredentialBytes);
         value.reserve(credential.secret.size());
         append_bytes(value, credential.secret);
@@ -232,8 +269,6 @@ inject_credential(PreparedRequest& request, const AuthInjection& auth,
     const detail::ZeroOnExit wipe_value{value};
     if (auto built = detail::build_value(auth.scheme, credential, value); !built.has_value())
         return built;
-    if (value.size() > kMaxHeaderValueBytes)
-        return std::unexpected(InjectFault::BadCredentialBytes);
     request.headers.emplace_back(std::string{name}, std::move(value));
     return {};
 }

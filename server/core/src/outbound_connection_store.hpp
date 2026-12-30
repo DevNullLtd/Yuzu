@@ -96,6 +96,12 @@ private:
     std::size_t secret_size_;
 };
 
+/// A staged credential opened for a test, with the connection it was checked against.
+struct OpenedNext {
+    Connection connection;
+    OpenedCredential credential;
+};
+
 class OutboundConnectionStore {
 public:
     template <class T> using Result = std::expected<T, ConnectionError>;
@@ -118,10 +124,10 @@ public:
     /// Wire the read-degrade counter and the two credential counters. Call before any read.
     void set_metrics(yuzu::MetricsRegistry* metrics);
 
-    /// Called by open_credential, stage and promote, with the connection id and the column
-    /// (`credential` or `next_credential`), when a credential decrypts but is not sealed for the
-    /// connection's destination (server.cpp writes the audit row). An exception from it is caught
-    /// and logged. Call before any open_credential, stage or promote.
+    /// Called by open_credential, stage, promote and open_next, with the connection id and the
+    /// column (`credential` or `next_credential`), when a credential decrypts but is not sealed
+    /// for the connection's destination (server.cpp writes the audit row). An exception from it is
+    /// caught and logged. Call before any of those.
     using BindingMismatchFn =
         std::function<void(std::int64_t connection_id, std::string_view column)>;
     void set_binding_mismatch_sink(BindingMismatchFn fn) { on_binding_mismatch_ = std::move(fn); }
@@ -191,6 +197,14 @@ public:
     [[nodiscard]] Result<CredentialNumbers> promote(std::int64_t id, std::int64_t revision,
                                                     std::int64_t next_revision);
 
+    /// Open the staged credential of connection `id` for a test, under the same checks and with the
+    /// same errors as the first half of promote: `Changed` when `revision` or `next_revision`
+    /// differs from the row, `NextMissing`, `NextUnusable`, `NotFound`, `StoreUnavailable` and
+    /// `DbError`. Writes nothing and takes no KEK operation lock. No database connection is held
+    /// while the codec works or after this returns. Works on a paused connection.
+    [[nodiscard]] Result<OpenedNext> open_next(std::int64_t id, std::int64_t revision,
+                                               std::int64_t next_revision) const;
+
     /// Drop the staged credential without opening it, so it also clears a damaged one. `Changed`
     /// when `next_revision` differs from the row, `NextMissing` when `next_staged_at` is unset.
     /// Moves `next_revision`. Seals nothing, so it does not wait for a KEK operation. On success
@@ -224,6 +238,28 @@ private:
     /// send counts, a stage does not.
     [[nodiscard]] Result<OpenedCredential> open_sealed_credential(const Connection& stored,
                                                                   bool count_unavailable) const;
+
+    /// A staged credential that passed the checks promote and open_next share: the connection as
+    /// it was read, the decrypted plaintext in its wiping buffer and where the user and the secret
+    /// lie in it.
+    struct StagedOpen {
+        Connection connection;
+        SecureBuffer plain;
+        std::size_t user_at;
+        std::size_t user_size;
+        std::size_t secret_at;
+        std::size_t secret_size;
+    };
+
+    /// The first half of promote: the row is read, the caller's numbers are compared with it, the
+    /// staged blob is read with the numbers it was read at (the lease goes back before the codec
+    /// works), decrypted, checked against the row's destination and judged by validate_credential.
+    /// Writes nothing and takes no KEK operation lock. Errors: `StoreUnavailable`, `DbError`,
+    /// `NotFound`, `Changed`, `NextMissing` and `NextUnusable` (one answer for a staged value that
+    /// is missing, does not decrypt, was sealed for another destination or is not valid for the
+    /// row).
+    [[nodiscard]] Result<StagedOpen> open_staged(std::int64_t id, std::int64_t revision,
+                                                 std::int64_t next_revision) const;
 
     pg::PgPool& pool_;
     pg::SecretCodec& codec_;

@@ -141,10 +141,21 @@ public:
         queue.erase(queue.begin());
         return std::optional<RequestRecord>{std::move(r)};
     }
-    RequestResult<bool> record_send_intent(std::string_view, std::string_view,
-                                           const LeaderFence&) override {
+    RequestResult<bool> record_send_intent(std::string_view, std::string_view, const LeaderFence&,
+                                           std::optional<std::chrono::seconds>) override {
         note("intent");
         return true;
+    }
+    RequestResult<std::size_t> end_overdue_probes(std::size_t, const LeaderFence&) override {
+        return std::size_t{0};
+    }
+    RequestResult<std::optional<DuplicateLook>>
+    next_duplicate_look(const LeaderFence&, std::span<const std::int64_t>) override {
+        return std::optional<DuplicateLook>{}; // no delivered request is waiting for a look
+    }
+    RequestResult<bool> record_duplicate_step(const LeaderFence&, std::string_view,
+                                              const DuplicateStep&) override {
+        return false;
     }
     RequestResult<bool> settle(std::string_view, std::string_view, const SettleSpec& spec,
                                const LeaderFence&) override {
@@ -163,7 +174,8 @@ public:
         note("late");
         return true;
     }
-    RequestResult<bool> mark_audit_written(std::string_view, std::int32_t) override {
+    RequestResult<bool> mark_audit_written(std::string_view, std::int32_t,
+                                           std::string_view) override {
         note("mark");
         return true;
     }

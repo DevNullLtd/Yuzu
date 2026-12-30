@@ -6,7 +6,8 @@
 /// durable send intent, sends once through the transport, classifies the answer and settles it. It
 /// recovers a claim a crash left behind and does not repeat a mutation whose send may already have
 /// started. Up to kSenderWorkers workers run at once, but the store hands a connection to one
-/// worker at a time (at most one request `sending` per connection).
+/// worker at a time (at most one request `sending` per connection). A duplicate look holds no
+/// claim: sends of the same connection can overlap its read, one at a time.
 ///
 /// ORDER OF ONE ATTEMPT (docs/outbound-sender.md has the table): claim; the spacing check (a
 /// connection that is still waiting gets the claim back unsent); the circuit check (a connection
@@ -26,8 +27,36 @@
 /// vendor answer of no effect and a failed read of the answer wait in retry_wait (backoff, a
 /// vendor's Retry-After as a floor; a throttle that ends the request, see `throttle_ends_request`,
 /// goes to `dead`); only an answer classed ambiguous, or a value outside the table, waits in
-/// needs_resolution for an operator and is never repeated. There is no re-send of a class A
+/// needs_resolution and is never repeated. A request of a class other than C waits there for an
+/// operator; a class C mutation waits with an open check (below). There is no re-send of a class A
 /// request in this release: an ambiguous answer is handled as for every other class.
+///
+/// THE CHECK OF A CLASS C MUTATION: an unclear send of a mutation whose definition declares the
+/// probe-and-reconcile guarantee waits in needs_resolution with an open check, which `map_result`
+/// leaves to the sender: the settle opens the check (`ProbeStep::Open`, the settle delay of the
+/// declaration). After the delay the store hands the request out again as a check
+/// (`RequestRecord::claim_is_probe`). The check goes through the same steps as a send, with three
+/// differences: the allow check and the digest check are on the mutation's definition, the
+/// definition rendered is the read the declaration's `probe` names (no variables, the same wire
+/// key), and every exit before the send gives the claim back to needs_resolution or leaves it to
+/// expire and be reclaimed there. The answer is
+/// read with evaluate_probe (`classify_probe_result`) and mapped by `map_probe_result`: one row is
+/// `delivered`; none, or more than one, ends the check and an operator decides; an answer that
+/// decides nothing asks again until the check's deadline. A check never ends in `pending`,
+/// `retry_wait` or `dead`, and nothing here sends the mutation again.
+///
+/// THE DUPLICATE LOOK: a delivered class C request whose mutation was sent more than once
+/// is read once more, an hour after it was delivered, for every generation (each has its own wire
+/// key), with the read its declaration names. The housekeeping worker makes it, only on a pass
+/// whose claim loop attempted nothing, and at most one vendor read per `kDuplicateLookInterval`.
+/// The look goes through the same steps as a check up to the send, then writes an `attempted` audit
+/// row and sends the read. Its answer is read with classify_probe_result and counted as 0, 1 or 2
+/// rows; two or more in all generations end the look as `duplicate`, the last generation read with
+/// fewer ends it as `clear`, an answer that decides nothing waits, and a look with no usable answer
+/// in `kDuplicateLookLimit` ends as `not_checked`. A look only reads: it never sends the mutation
+/// and never settles, releases or marks a request, never records a send intent or a late result,
+/// and never moves a request. The one store write it makes is its own step
+/// (`record_duplicate_step`), and a finished look is audited before that step is stored.
 ///
 /// Vendor response text never reaches an audit row, a log line, a metric label or an error string:
 /// only fixed reason names and the numeric status class. A request's variables, its caller key,
@@ -73,13 +102,17 @@ namespace yuzu::server::outbound {
 class DefinitionCatalogue;
 class OutboundRequestStore;
 
-/// Workers `run()` starts by default. A connection holds at most one of them (the claim), so one
-/// backlog cannot take every worker.
+/// Workers `run()` starts by default. A connection's queued requests hold at most one of them (the
+/// claim), so one backlog cannot take every worker.
 inline constexpr std::size_t kSenderWorkers = 4;
 
 /// Why an attempt ended before a send. Each has a fixed name (the `reason` label of
 /// `yuzu_server_outbound_authorization_refused_total`) and is either a hold (the request goes back
-/// to retry_wait and is tried again) or a denial (the request ends `dead`).
+/// to retry_wait and is tried again) or a denial (the request ends `dead`). For a check of a class
+/// C mutation both stay in needs_resolution: a hold leaves its check open, a denial ends the check
+/// (reason `probe_` and the name); a check is never `dead`. A duplicate look reads a hold as a
+/// wait (the look is tried again later) and a denial as the end of the look (`not_checked`, with
+/// the name in its audit row).
 enum class SendRefusal : std::uint8_t {
     SubmitterNotPermitted, ///< denial: the submitter is gone or no longer permitted
     AuthorityUnavailable,  ///< hold: the authority could not say
@@ -157,7 +190,7 @@ inline constexpr std::size_t kSendRefusalCount = static_cast<std::size_t>(SendRe
     return "unknown";
 }
 
-/// true: the request is held and tried again; false: it ends `dead`.
+/// true: the request is held and tried again; false: it ends `dead` (a check: its check ends).
 [[nodiscard]] constexpr bool send_refusal_is_hold(SendRefusal r) noexcept {
     switch (r) {
     case SendRefusal::AuthorityUnavailable:
@@ -221,8 +254,12 @@ public:
     [[nodiscard]] virtual RequestResult<std::optional<RequestRecord>>
     claim_next(const LeaderFence&, std::chrono::seconds ttl,
                std::span<const std::int64_t> excluded_connections) = 0;
+    /// `probe_delay` is the settle delay of a class C mutation's declaration (the store keeps it
+    /// for the reclaim of a claim lost after the intent); empty for every other send and for a
+    /// check.
     [[nodiscard]] virtual RequestResult<bool>
-    record_send_intent(std::string_view id, std::string_view token, const LeaderFence&) = 0;
+    record_send_intent(std::string_view id, std::string_view token, const LeaderFence&,
+                       std::optional<std::chrono::seconds> probe_delay) = 0;
     [[nodiscard]] virtual RequestResult<bool> settle(std::string_view id, std::string_view token,
                                                      const SettleSpec&, const LeaderFence&) = 0;
     [[nodiscard]] virtual RequestResult<bool> release_unsent(std::string_view id,
@@ -231,8 +268,23 @@ public:
                                                              const LeaderFence&) = 0;
     [[nodiscard]] virtual RequestResult<bool>
     record_late_result(std::string_view id, std::string_view token, std::string_view result) = 0;
-    [[nodiscard]] virtual RequestResult<bool> mark_audit_written(std::string_view id,
-                                                                 std::int32_t attempt_no) = 0;
+    /// Clears the owed flag of the attempt once its row is stored, while the request still holds
+    /// `outcome_reason`, the reason the row was built from (see
+    /// OutboundRequestStore::mark_audit_written).
+    [[nodiscard]] virtual RequestResult<bool>
+    mark_audit_written(std::string_view id, std::int32_t attempt_no,
+                       std::string_view outcome_reason) = 0;
+    /// Ends the check of every request whose check deadline has passed, whatever its connection's
+    /// state; returns how many. At most `limit`.
+    [[nodiscard]] virtual RequestResult<std::size_t> end_overdue_probes(std::size_t limit,
+                                                                        const LeaderFence&) = 0;
+    /// The delivered request whose duplicate look is due first (see
+    /// OutboundRequestStore::next_duplicate_look).
+    [[nodiscard]] virtual RequestResult<std::optional<DuplicateLook>>
+    next_duplicate_look(const LeaderFence&, std::span<const std::int64_t> excluded_connections) = 0;
+    /// Stores one step of that look. false: the step no longer applies.
+    [[nodiscard]] virtual RequestResult<bool>
+    record_duplicate_step(const LeaderFence&, std::string_view id, const DuplicateStep&) = 0;
     /// Requests whose outcome audit row is still owed (the gauge's source).
     [[nodiscard]] virtual RequestResult<std::int64_t> count_audit_owed() const = 0;
     /// The age in seconds since the request last changed (`updated_at`) of the oldest request
@@ -258,7 +310,8 @@ public:
     claim_next(const LeaderFence&, std::chrono::seconds ttl,
                std::span<const std::int64_t> excluded_connections) override;
     [[nodiscard]] RequestResult<bool>
-    record_send_intent(std::string_view id, std::string_view token, const LeaderFence&) override;
+    record_send_intent(std::string_view id, std::string_view token, const LeaderFence&,
+                       std::optional<std::chrono::seconds> probe_delay) override;
     [[nodiscard]] RequestResult<bool> settle(std::string_view id, std::string_view token,
                                              const SettleSpec&, const LeaderFence&) override;
     [[nodiscard]] RequestResult<bool> release_unsent(std::string_view id, std::string_view token,
@@ -268,7 +321,15 @@ public:
                                                          std::string_view token,
                                                          std::string_view result) override;
     [[nodiscard]] RequestResult<bool> mark_audit_written(std::string_view id,
-                                                         std::int32_t attempt_no) override;
+                                                         std::int32_t attempt_no,
+                                                         std::string_view outcome_reason) override;
+    [[nodiscard]] RequestResult<std::size_t> end_overdue_probes(std::size_t limit,
+                                                                const LeaderFence&) override;
+    [[nodiscard]] RequestResult<std::optional<DuplicateLook>>
+    next_duplicate_look(const LeaderFence&,
+                        std::span<const std::int64_t> excluded_connections) override;
+    [[nodiscard]] RequestResult<bool> record_duplicate_step(const LeaderFence&, std::string_view id,
+                                                            const DuplicateStep&) override;
     [[nodiscard]] RequestResult<std::int64_t> count_audit_owed() const override;
     [[nodiscard]] RequestResult<std::int64_t> oldest_audit_owed_age_seconds() const override;
     [[nodiscard]] std::expected<Connection, ConnectionError>
@@ -362,10 +423,13 @@ public:
     /// Describes and pre-seeds every series this class writes. Call before the first tick.
     void seed_metrics();
 
-    /// One pass: expire due requests, reclaim expired claims, then claim and attempt requests until
+    /// One pass: expire due requests, reclaim expired claims, end the checks past their deadline,
+    /// then claim and attempt requests until
     /// none is due, `kMaxClaimsPerTick` were attempted, the stop flag is set or leadership is
-    /// lost. Returns the number of requests attempted. Catches nothing: a caller that must not
-    /// die on an exception wraps it.
+    /// lost. When that attempted nothing, one pass of duplicate looks follows (see the duplicate
+    /// look above). Returns the number of requests attempted; a look is not counted. Catches
+    /// nothing: a caller that must not die on an exception wraps it. One caller at a time (the
+    /// housekeeping worker of `run()`): the least time between two look reads relies on it.
     std::size_t tick();
 
     /// The claiming half of tick(): no housekeeping. What the other workers run.
@@ -382,6 +446,16 @@ private:
     void worker_loop(bool housekeeping);
     void housekeeping(const LeaderFence& fence);
     std::size_t claim_loop();
+    /// The duplicate looks of one housekeeping pass: up to `kMaxLooksPerPass` due looks are
+    /// examined, and the pass ends after the first vendor read.
+    void duplicate_pass();
+    /// The connections neither a claim nor a look may use now: those whose quota group is held and
+    /// those whose circuit is open.
+    [[nodiscard]] std::vector<std::int64_t>
+    excluded_connections(const LeaderFence& fence, std::chrono::steady_clock::time_point at);
+    /// May a look read the vendor at `at`? At most one read per `kDuplicateLookInterval`.
+    [[nodiscard]] bool look_read_allowed(std::chrono::steady_clock::time_point at);
+    void note_look_read(std::chrono::steady_clock::time_point at);
     [[nodiscard]] bool stopping() const;
     void attempt_one(const RequestRecord& record, std::chrono::steady_clock::time_point claimed);
     [[nodiscard]] std::chrono::steady_clock::time_point now() const;
@@ -395,6 +469,9 @@ private:
     OAuthTokenSource tokens_;   ///< access tokens of the OAuth connections; memory only
     std::mutex in_flight_mutex_;
     std::int64_t in_flight_ = 0; ///< attempts in progress; guarded by in_flight_mutex_
+    std::mutex look_mutex_;
+    /// When the last look read the vendor (this sender's clock); guarded by look_mutex_.
+    std::optional<std::chrono::steady_clock::time_point> last_look_read_;
 };
 
 /// Everything the result table reads about one answer.
@@ -421,6 +498,27 @@ struct MappedResult {
 /// The result table (one table for every guarantee class; class A is handled as D). `jitter` is
 /// the backoff's random source. A value outside the enum is Ambiguous.
 [[nodiscard]] MappedResult map_result(const ResultInput& in, const JitterFn& jitter);
+
+/// Everything the check's result table reads about one answer.
+struct ProbeResultInput {
+    ContractOutcome outcome = ContractOutcome::ReadFailed;
+    /// The finding evaluate_probe made. A finding with an outcome other than Delivered is no
+    /// finding.
+    std::optional<ProbeFinding> finding;
+    std::optional<std::string> reference;  ///< the reference read from the one row, when it was
+    bool reference_fault = false;          ///< a reference was declared and could not be read
+    std::optional<RetryAfter> retry_after; ///< the vendor's stated wait, when it gave one
+    int checks_before = 0;                 ///< checks already sent for this unclear send
+};
+
+/// The result table of a check (`docs/outbound-sender.md` has it row by row). The settle it returns
+/// is never to `retry_wait`, `dead` or `pending`: One is `delivered` (`probe_found`, or
+/// `probe_found_reference_unknown` when a reference was declared and not readable or is over the
+/// column's bound), None ends the check and holds for an operator (`probe_found_none`), Many ends
+/// it with `duplicate_found` set (`probe_found_many`), and an answer with no finding asks again
+/// (`probe_retry`, the backoff of the checks made so far, raised to a Retry-After; a refused
+/// credential holds the connection for kAuthHold; a throttle holds the quota group).
+[[nodiscard]] MappedResult map_probe_result(const ProbeResultInput& in, const JitterFn& jitter);
 
 /// The status class label of an HTTP status: "2xx", "3xx", "4xx", "5xx" or "none" (no response).
 [[nodiscard]] constexpr std::string_view status_class(int status) noexcept {

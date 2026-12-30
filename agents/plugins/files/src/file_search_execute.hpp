@@ -40,6 +40,8 @@
 
 #if !defined(_WIN32)
 #include <fs_walk_posix.hpp> // fsw::AroundLookup
+
+#include <sys/stat.h>
 #endif
 
 #include <algorithm>
@@ -194,6 +196,17 @@ void clear_stop() noexcept;
 /// CAP_DAC_READ_SEARCH on the calling thread for the lookup and drops it after; macOS: empty. Exported so
 /// the shell test runs the hook the plugin runs.
 [[nodiscard]] fsw::AroundLookup around_lookup_hook();
+
+/// Test seam: while true, every worker reads its environment as one that did not take, so run_on_worker answers
+/// a throw and the work does not run.
+void set_worker_environment_failure_for_test(bool fail);
+
+/// fstat(2) as the package probe reads the identity of a file or directory it opened: 0, or -1.
+using DescriptorStat = std::function<int(int fd, struct stat& st)>;
+
+/// The POSIX package_files probe of one slice; an empty `descriptor_stat` is fstat(2). The plugin's factory
+/// (os_make_package_probe, Linux) makes one with none; the shell tests give one that fails.
+[[nodiscard]] PackageProbe make_posix_package_probe(DescriptorStat descriptor_stat = {});
 
 #if defined(__APPLE__)
 /// The canonical form macOS names are compared in: ASCII folded inline; any other well-formed UTF-8

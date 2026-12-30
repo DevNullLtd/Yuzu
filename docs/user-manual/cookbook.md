@@ -1009,7 +1009,7 @@ Every plugin and action at a glance. Use Part 1 walkthroughs for detailed exampl
 | `device.software_actions.installed_count` | count | Q | WLM | *(none)* | count:int32 |
 | `windows.software.msi.list` | msi list | Q | W | *(none)* | product_code:guid, name:string, version:string |
 | `windows.software.msi.product_codes` | msi codes | Q | W | *(none)* | product_code:guid, name:string |
-| `device.windows_updates.installed` | installed updates | Q | WLM | *(none)* | identifier:string, description:string, install_date:string |
+| `device.windows_updates.installed` | installed updates | Q | WLM | *(none)* | row_kind:string, identifier:string, description:string, install_date:string, source:string |
 | `device.windows_updates.missing` | missing updates | Q | WLM | *(none)* | title:string, severity:string |
 | `device.windows_updates.pending_reboot` | pending reboot | Q | WLM | *(none)* | source:string, pending:bool, detail:string |
 
@@ -1017,9 +1017,9 @@ Every plugin and action at a glance. Use Part 1 walkthroughs for detailed exampl
 
 | Definition ID | Action | Type | Platforms | Parameters | Result Columns |
 |---|---|---|---|---|---|
-| `security.antivirus.products` | products | Q | WLM | *(none)* | name:string, state:string |
-| `security.antivirus.defender_status` | defender | Q | W | *(none)* | realtime_protection:string, definition_version:string, last_update:string |
-| `security.antivirus.xprotect_status` | status | Q | M | *(none)* | definition_version:string, last_update:string, remediator_version:string, mrt_version:string |
+| `security.antivirus.products` | products | Q | WLM | *(none)* | row_kind:string, name:string, state:string |
+| `security.antivirus.defender_status` | defender | Q | W | *(none)* | row_kind:string, value:string, detail:string |
+| `security.antivirus.xprotect_status` | status | Q | M | *(none)* | row_kind:string, value:string, detail:string |
 | `security.firewall.state` | state | Q | WLM | *(none)* | profile_or_backend:string, state:string |
 | `security.firewall.rules` | rules | Q | WLM | *(none)* | rule_name:string, enabled:string, direction:string, action:string |
 | `security.certificates.delete` | delete | A | WLM | occurrence:string (req) | row_kind:string, field_1:string (status), field_2:string (reason), field_3 to field_8:string |
@@ -1028,7 +1028,7 @@ Every plugin and action at a glance. Use Part 1 walkthroughs for detailed exampl
 | `security.ioc.check` | ioc check | Q | WLM | ip_addresses:string, domains:string, file_hashes:string | type:string, value:string, matched:string, detail:string |
 | `security.vuln_scan.scan` | vuln scan | Q | WLM | *(none)* | severity:string, category:string, title:string, detail:string |
 | `security.vuln_scan.summary` | vuln summary | Q | WLM | *(none)* | severity:string, count:int32 |
-| `security.encryption.state` | bitlocker | Q | WLM | *(none)* | volume:string, protection_status:string, encryption_method:string |
+| `security.encryption.state` | bitlocker | Q | WLM | *(none)* | row_kind:string, volume:string, state:string, method:string |
 | `security.firewall.quarantine_status` | quarantine status | Q | WLM | *(none)* | row:string, value:string |
 | `security.firewall.quarantine` | quarantine | A | WLM | exceptions:string, ttl_seconds:string, probe_target:string | row:string, value:string |
 | `security.firewall.release` | release | A | WLM | *(none)* | row:string, value:string |

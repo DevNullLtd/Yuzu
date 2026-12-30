@@ -284,15 +284,33 @@ struct ToolDeps {
             const std::string& baseline_id)>;
     GuardianBaselineWriteFn guardian_baseline_write_fn;
     GuardianBaselineReadFn guardian_baseline_read_fn;
+    // Guardian Baseline deploy / delete (mcp_tools_guardian_baseline.cpp): the same shape (ii) as
+    // the write closure above, a pure forward of guardian::deploy_baseline / delete_baseline with
+    // the stores and the fleet push bound. A call that carries no `attempt` hook changes nothing.
+    // The precheck closure is guardian::precheck_baseline_lifecycle over the same stores: every
+    // refusal the operation gives before its hooks and its first write, with no write; the
+    // approval gate of the two tools calls it so that a refused call mints and spends no ticket.
+    // Both are EMPTY when the deployment has no Baseline store.
+    using GuardianBaselineLifecycleFn = std::function<guardian::BaselineOpResult(
+        guardian::BaselineLifecycleAction action, const std::string& baseline_id,
+        const guardian::BaselineLifecycleInput& input, const std::string& actor,
+        std::function<bool()> attempt)>;
+    using GuardianBaselinePrecheckFn =
+        std::function<std::expected<guardian::BaselineLifecyclePrecheck, guardian::BaselineOpResult>(
+            guardian::BaselineLifecycleAction action, const std::string& baseline_id,
+            const guardian::BaselineLifecycleInput& input)>;
+    GuardianBaselineLifecycleFn guardian_baseline_lifecycle_fn;
+    GuardianBaselinePrecheckFn guardian_baseline_precheck_fn;
     // Replay and preview of an outbound request (PR 2.4; mcp_tools_outbound.cpp): the two closures
     // of the same ResolutionService that REST POST .../replay and GET .../preview use. The preview
-    // opens no credential and sends nothing. Unset means "not wired", as above.
+    // opens no credential and sends nothing, and reads with the caller's read scope
+    // (`outbound_request_ports.read_scope`). Unset means "not wired", as above.
     using OutboundReplayFn =
         std::function<outbound::ResolutionService::Result<outbound::ResolutionResult>(
             const outbound::Actor&, const outbound::ReplayCommand&)>;
     using OutboundPreviewFn =
         std::function<outbound::ResolutionService::Result<outbound::ReplayPreview>(
-            const outbound::Actor&, std::string_view id)>;
+            const outbound::Actor&, std::string_view id, const outbound::RequestReadScope&)>;
     OutboundReplayFn outbound_replay_fn;
     OutboundPreviewFn outbound_preview_fn;
 };

@@ -478,7 +478,8 @@ void OutboundResolutionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
     // body, and no `outbound.request.*` audit row of its own except the denied row an engine
     // principal's refused call writes in `gate` (a permission refusal also writes the standard
     // `auth.permission_required` row, or `auth.approval_required` for a supervised MCP-tier token;
-    // the service counts the preview).
+    // the service counts the preview). The scope check after the gate writes no audit row. The
+    // request is read with the caller's scope, so another submitter's id answers as an unknown id.
     sink.Get(
         R"(/api/v1/outbound/requests/([0-9A-Za-z-]{1,64})/preview)",
         [this, gate, gate_tail, actor_of](const httplib::Request& req, httplib::Response& res) {
@@ -488,11 +489,20 @@ void OutboundResolutionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 return;
             if (!gate_tail(req, res))
                 return;
-            if (!deps_.preview_fn) {
+            if (!deps_.preview_fn || !deps_.read_scope_fn) {
                 rest_error(res, 503, "service unavailable");
                 return;
             }
-            const auto preview = deps_.preview_fn(actor_of(req, *session, res), id);
+            // Whose requests this caller may preview. A scope that cannot be decided is the
+            // answer of a store that is unavailable; the service is not asked.
+            const auto scope = deps_.read_scope_fn(req, session->username);
+            if (!scope) {
+                const auto refusal = ob::resolution_refusal_of(ob::ResolutionError::Unavailable);
+                rest_error(res, refusal.status, refusal.message, refusal.reason,
+                           refusal.remediation, refusal.retry_after_seconds);
+                return;
+            }
+            const auto preview = deps_.preview_fn(actor_of(req, *session, res), id, *scope);
             if (!preview) {
                 const auto refusal = ob::resolution_refusal_of(preview.error().error);
                 const auto remediation = ob::state_remediation(preview.error());

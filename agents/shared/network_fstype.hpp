@@ -50,6 +50,7 @@
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <iterator>
 #include <optional>
 #include <set>
@@ -523,6 +524,32 @@ enum class OverlayBacking {
     unjudged, ///< a layer cannot be judged from its spelling: no lowerdir, or a layer that is not a plain absolute path
 };
 
+/// The most steps of work one plan spends judging its overlays (4,294,967,296). A step is one mount point a scan is
+/// about to look at (the pass that lists the network points, each plain layer's scan of those points, each plain
+/// layer's scan of the table for the mount that holds it) or one layer split from an overlay's options.
+inline constexpr std::uint64_t kMaxOverlayJudgeSteps = std::uint64_t{1} << 32;
+
+/// The work one plan has left for judging its overlays, shared by every overlay_backing call of that plan. `cut` is set
+/// for good once `stop` (when set) answers true or a charge does not fit.
+struct OverlayJudgeBudget {
+    std::uint64_t steps_left{kMaxOverlayJudgeSteps};
+    std::function<bool()> stop;
+    bool cut{false};
+
+    /// Charges `n` steps (a scan is charged whole, before it runs) after asking `stop` once. false when the budget is
+    /// cut: a cut budget is not charged and `stop` is not asked again.
+    [[nodiscard]] bool take(std::uint64_t n) {
+        if (cut)
+            return false;
+        if ((stop && stop()) || steps_left < n) {
+            cut = true;
+            return false;
+        }
+        steps_left -= n;
+        return true;
+    }
+};
+
 /// Whether the overlay `overlay` (an entry whose super_options the reader kept) is backed by local directories. A
 /// layer is judged by its spelling in the options, unescaped, on a component boundary against every network-type
 /// mount point (is_network_mount_fstype) and every strict-network one (is_strict_network_fstype: a bare `fuse`, an
@@ -534,9 +561,14 @@ enum class OverlayBacking {
 /// `network` even when another layer is unjudged. A layer whose own mount (the longest one holding it) is another
 /// overlay takes that overlay's answer (to a depth of four), so an overlay over an overlay over a network mount is
 /// `network` and one whose backing overlay is unjudged is `unjudged`. The spelling is not resolved: a layer reached
-/// through a link is judged as the options name it.
-[[nodiscard]] inline OverlayBacking overlay_backing(const MountEntry& overlay, const MountTable& table, int depth = 0) {
+/// through a link is judged as the options name it. The work is charged to `budget` where it is done, so `stop` is asked
+/// inside both nested scans, never more than one pass over the table apart; once the budget is cut the answer is
+/// `unjudged`, whatever the layers judged so far said.
+[[nodiscard]] inline OverlayBacking overlay_backing(const MountEntry& overlay, const MountTable& table,
+                                                    OverlayJudgeBudget& budget, int depth = 0) {
     if (detail::option_value(overlay.super_options, "lowerdir").empty())
+        return OverlayBacking::unjudged;
+    if (!budget.take(table.entries.size() + table.covered_network.size()))
         return OverlayBacking::unjudged;
     // The strict reading: a bare `fuse` mount and a `fuse.<suffix>` the local list does not name can be network-backed.
     std::vector<std::string> network;
@@ -551,6 +583,8 @@ enum class OverlayBacking {
         const auto value = detail::option_value(overlay.super_options, key);
         std::size_t p = 0;
         while (!value.empty() && p <= value.size()) {
+            if (!budget.take(1))
+                return OverlayBacking::unjudged;
             const auto colon = value.find(':', p);
             auto layer = unescape_mountinfo(
                 value.substr(p, colon == std::string_view::npos ? std::string_view::npos : colon - p));
@@ -563,14 +597,19 @@ enum class OverlayBacking {
             p = colon + 1;
         }
     }
-    for (const std::string& layer : plain)
+    for (const std::string& layer : plain) {
+        if (!budget.take(network.size()))
+            return OverlayBacking::unjudged;
         for (const std::string& m : network)
             if (detail::path_on_or_under(layer, m))
                 return OverlayBacking::network;
+    }
     // A layer whose own mount (the longest one holding it) is another overlay rests on what that overlay rests on.
     // Every layer is judged before unjudged is answered, each holder once.
     std::vector<const MountEntry*> judged;
     for (const std::string& layer : plain) {
+        if (!budget.take(table.entries.size()))
+            return OverlayBacking::unjudged;
         const MountEntry* holder = nullptr;
         for (const MountEntry& e : table.entries)
             if (detail::path_on_or_under(layer, e.mount_point) && (holder == nullptr || e.mount_point.size() > holder->mount_point.size()))
@@ -579,12 +618,21 @@ enum class OverlayBacking {
             std::find(judged.begin(), judged.end(), holder) != judged.end())
             continue;
         judged.push_back(holder);
-        const OverlayBacking below = depth < 4 ? overlay_backing(*holder, table, depth + 1) : OverlayBacking::unjudged;
+        const OverlayBacking below =
+            depth < 4 ? overlay_backing(*holder, table, budget, depth + 1) : OverlayBacking::unjudged;
+        if (budget.cut)
+            return OverlayBacking::unjudged;
         if (below == OverlayBacking::network)
             return below;
         unjudged = unjudged || below == OverlayBacking::unjudged;
     }
     return unjudged ? OverlayBacking::unjudged : OverlayBacking::local;
+}
+
+/// overlay_backing of one overlay on a budget of its own.
+[[nodiscard]] inline OverlayBacking overlay_backing(const MountEntry& overlay, const MountTable& table) {
+    OverlayJudgeBudget budget;
+    return overlay_backing(overlay, table, budget);
 }
 
 /// The firmlinks of the text of /usr/share/firmlinks: one `<absolute system path><TAB><relative data path>` per line.
