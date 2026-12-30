@@ -1500,8 +1500,8 @@ Drained list_pending(const StepCtx& ctx, const SyncedUnit& volume, const Baselin
     return Drained::busy;
 }
 
-/// Drops the names held for a batch that is no longer in hand, at most kPurgeBatchRows a write, until none is left:
-/// nothing is read or listed before that. Set: the volume's turn ends here, and a later one carries on.
+/// Drops the names held while no batch is in hand, at most kPurgeBatchRows a write, until none is left: nothing is
+/// read or listed before that. Set: the volume's turn ends here, and a later one carries on.
 std::optional<Drained> drop_left_held(const StepCtx& ctx, int64_t volume_id, const fsr::SliceGovernor& governor) {
     for (;;) {
         const auto dropped = ctx.db.drop_held(ctx.fence, volume_id, kPurgeBatchRows);
