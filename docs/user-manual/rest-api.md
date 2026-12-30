@@ -15092,10 +15092,13 @@ Fields of a list entry: `id`, `connection_id`, `connection_slug`, `pack`, `defin
 request of the same ordering key that keeps this one from being sent; present only while the request is
 held back by its key, and always a request of the same submitter), `payload_digest` (the first 16
 characters), `audit_pending`, `check` (only while the sender's check of an unclear class C send is
-open or found more than one row: `{open, duplicate_found}` and, while it is open, `deadline_ms`,
+open, or after a check or the duplicate look of a delivered request found more than one record:
+`{open, duplicate_found}` and, while it is open, `deadline_ms`,
 milliseconds since the epoch, when the check ends if it has no usable answer; `open` is also true while
 a check is being sent, when the request is `sending` and `delivered` and `abandon` are refused
-`wrong_state`; the list entries do not carry it) and `external_ref` (when held). `external_ref` is the vendor's
+`wrong_state`; a `delivered` request that the sender's duplicate look flagged shows `open` false and
+`duplicate_found` true, offers no action and keeps its state, reason and reference; the list entries do
+not carry it) and `external_ref` (when held). `external_ref` is the vendor's
 reference: untrusted data, show it as text. The variables, the caller key, the ordering key, the attempt token and any
 vendor text are never returned. The credential failures (unavailable, mismatch, missing) all show as
 one neutral `outcome_reason` (`credential_problem`; a check refused for one of them shows `probe_credential_problem`). `attempt_no` counts every claim, including claims given back for pacing.
