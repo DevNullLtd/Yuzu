@@ -203,6 +203,8 @@ TEST_CASE("a stat that did not answer is the forwarded failure, whatever a tool 
     const auto products = linux_products(linux_rig.host());
     CHECK(products.token == "antivirus:deadline_exceeded");
     REQUIRE(products.typed.has_value());
+    CHECK(products.typed->status == YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(products.typed->completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
     CHECK(yuzu::agent::carries_bounded_cause(products.typed->provenance));
 
     Rig status_rig;
