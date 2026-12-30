@@ -16,6 +16,8 @@
 #include <bitlocker_windows_wmi.hpp>
 #include <constraint_accumulator.hpp>
 #include <inventory_status_row.hpp>
+#include "antivirus_parsers.hpp"
+
 #include <protection_row_schema.hpp>
 #include <yuzu/plugin.h>
 
@@ -38,7 +40,6 @@ using yuzu::agent::ProtectionSection;
 using yuzu::agent::protection_section_of;
 using yuzu::agent::LocalDispatcher;
 using yuzu::agent::render_protection_blob;
-using yuzu::agent::kProtectionMaxBlobBytes;
 using yuzu::agent::kProtectionWorstCaseBlobBytes;
 using yuzu::agent::CollectorCallResult;
 using yuzu::agent::SyncScheduler;
@@ -266,22 +267,88 @@ TEST_CASE("protection parse: exactly one status row is required", "[sync][protec
     }
 }
 
-TEST_CASE("protection parse: the answers the plugins give in this build carry no schema rows",
+TEST_CASE("protection parse: a status row with a field past the fourth is a bad status",
           "[sync][protection][parse]") {
-    // Windows, Linux and macOS shapes of antivirus products and status.
-    for (const char* text : {"av|Acme Guard|enabled|current\n", "av|Zed AV|running\nav_count|0\n",
-                             "av|Orbit Shield|active\nshield_version|2200\n"}) {
-        const auto s = parse_products(text);
-        CHECK(s.level == "unavailable");
-        CHECK(s.rows.empty());
+    for (const std::string text :
+         {std::string("status|products|supported|-|extra\nav_product|A|active\n"),
+          std::string("status|products|supported|-|a|b|c|d\nav_product|A|active\n"),
+          std::string("status|products|constrained|deadline|extra\n"),
+          std::string(kProductsOk) + "status|products|supported|-|extra\n"}) {
+        CAPTURE(text);
+        const auto wide = parse_products(text);
+        CHECK(wide.level == "unavailable");
+        CHECK(wide.reason == "agent:bad_status");
+        CHECK(wide.rows.empty());
     }
-    for (const char* text :
-         {"realtime_protection|enabled\ndefinition_version|1.2\nlast_update|2026-12-01\n",
-          "status|not_available\n", "status|unknown\ndefinition_version|x\n"}) {
-        const auto s = parse_status(text);
-        CHECK(s.level == "unavailable");
-        CHECK(s.reason == "agent:no_status_row");
-        CHECK(s.rows.empty());
+}
+
+TEST_CASE("protection parse: the antivirus plugin's own rows read back as av_product and av_status",
+          "[sync][protection][parse]") {
+    // Products: the Windows mapper's rows, the macOS detail lines, and a pipe in a name.
+    std::string text = std::string(kProductsOk);
+    for (const auto& p : yuzu::antivirus::merge_products(yuzu::antivirus::wsc_products(
+             {{{"displayName", "Windows Defender"}, {"productState", "266240"}},
+              {{"displayName", "Evil|AV"}, {"productState", "397568"}},
+              {{"displayName", "Old AV"}, {"productState", "262144"}}})).products)
+        text += *yuzu::antivirus::format_av_product_row(p.name, p.state) + "\n";
+    text += "xprotect_version|5351|-\nedr|com.vendor.agent|1.2\n";
+    const auto products = parse_products(text);
+    CHECK(products.level == "ok");
+    CHECK(products.rows == std::vector<std::vector<std::string>>{
+                               {"Evil|AV", "active"}, {"Old AV", "inactive"},
+                               {"Windows Defender", "active"}});
+
+    // Status: Defender's row and the detail line that follows it.
+    const auto status = parse_status(
+        std::string(kStatusOk) +
+        yuzu::antivirus::defender_av_status_row({{"RealTimeProtectionEnabled", "true"},
+                                                 {"AntivirusSignatureLastUpdated",
+                                                  "20260906211522.000000+000"}}) +
+        "\ndefinition_version|1.417.123.0|-\n");
+    CHECK(status.level == "ok");
+    CHECK(status.rows == std::vector<std::vector<std::string>>{{"enabled", "2026-09-06"}});
+
+    // An unknown realtime state and a missing date are still schema rows.
+    const auto unknown = parse_status(std::string(kStatusOk) +
+                                      yuzu::antivirus::format_av_status_row("unknown", "-") + "\n");
+    CHECK(unknown.rows == std::vector<std::vector<std::string>>{{"unknown", "-"}});
+}
+
+namespace {
+// Lines between `== action=<action>` and its `[result_status]` line of a committed real capture.
+// A missing sample or an empty section is a failure, never a skip.
+std::string antivirus_capture_section(const char* os, std::string_view action) {
+    const auto path = std::filesystem::path(YUZU_PLUGIN_SRC_DIR) / "antivirus" / "docs" / "samples" /
+                      (std::string(os) + ".txt");
+    REQUIRE(std::filesystem::exists(path));
+    std::ifstream in(path);
+    std::string line, out;
+    bool on = false;
+    const std::string want = "== action=" + std::string(action);
+    while (std::getline(in, line)) {
+        if (line.rfind("== action=", 0) == 0) {
+            on = (line == want);
+        } else if (line.rfind("[result_status]", 0) == 0) {
+            on = false;
+        } else if (on) {
+            out += line + '\n';
+        }
+    }
+    REQUIRE_FALSE(out.empty());
+    return out;
+}
+} // namespace
+
+TEST_CASE("protection parse: every committed antivirus capture reads as an ok schema answer",
+          "[sync][protection][parse][capture]") {
+    for (const char* os : {"windows", "macos", "linux"}) {
+        CAPTURE(os);
+        const auto products = parse_products(antivirus_capture_section(os, "products"));
+        CHECK(products.level == "ok");
+        CHECK(products.reason.empty());
+        const auto status = parse_status(antivirus_capture_section(os, "status"));
+        CHECK(status.level == "ok");
+        CHECK(status.reason.empty());
     }
 }
 
@@ -303,8 +370,8 @@ TEST_CASE("protection parse: constrained and unsupported answers are status-only
 TEST_CASE("protection parse: rows of a kind outside the schema are skipped",
           "[sync][protection][parse]") {
     const auto s = parse_status(std::string(kStatusOk) +
-                                "av_status|enabled|2026-12-01\ndefinition_version|9.9\n"
-                                "last_quick_scan|2026-12-02T01:00:00Z\n");
+                                "av_status|enabled|2026-12-01\ndefinition_version|9.9|-\n"
+                                "last_quick_scan|2026-12-02T01:00:00Z|-\n");
     REQUIRE(s.level == "ok");
     CHECK(s.rows == Rows{{"enabled", "2026-12-01"}});
 }
@@ -958,19 +1025,49 @@ TEST_CASE("protection collect: a plugin read that did not complete skips the cyc
     }
 }
 
-TEST_CASE("protection collect: a plugin subprocess that hit its deadline skips the cycle",
+TEST_CASE("protection collect: a runner failure token skips the cycle or sends, by class",
           "[sync][protection][skip]") {
+    struct Case {
+        const char* provenance;
+        YuzuResultStatus status;
+        YuzuResultCompleteness completeness;
+        bool skipped;
+        const char* section_level; // when sent
+    };
+    const Case cases[] = {
+        {"subprocess_runner:deadline", YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
+         true, ""},
+        {"subprocess_runner:cancelled", YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
+         true, ""},
+        {"subprocess_runner:signaled", YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
+         true, ""},
+        {"subprocess_runner:spawn_error", YUZU_RESULT_STATUS_UNAVAILABLE,
+         YUZU_RESULT_COMPLETENESS_PARTIAL, false, "unavailable"},
+        {"subprocess_runner:line_limit", YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_PARTIAL, false,
+         "constrained"},
+    };
     for (const int plugin : {0, 1}) {
-        reset_protection_fakes();
-        const char* action = plugin == 0 ? "products" : "state";
-        g_pa[plugin][action].provenance = "subprocess_runner:deadline";
-        g_pa[plugin][action].status = YUZU_RESULT_STATUS_CONSTRAINED;
-        g_pa[plugin][action].completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
-        Rig rig;
-        auto src = rig.source();
-        CHECK_FALSE(src.collect().has_value());
-        CHECK(src.skip_reason() ==
-              std::string(plugin == 0 ? "antivirus.products" : "bitlocker.state") + ":bounded");
+        for (const auto& c : cases) {
+            CAPTURE(plugin, c.provenance);
+            reset_protection_fakes();
+            const char* action = plugin == 0 ? "products" : "state";
+            g_pa[plugin][action].provenance = c.provenance;
+            g_pa[plugin][action].status = c.status;
+            g_pa[plugin][action].completeness = c.completeness;
+            Rig rig;
+            auto src = rig.source();
+            const auto got = src.collect();
+            if (c.skipped) {
+                CHECK_FALSE(got.has_value());
+                CHECK(src.skip_reason() == std::string(plugin == 0 ? "antivirus.products" : "bitlocker.state") +
+                                               ":bounded");
+            } else {
+                REQUIRE(got.has_value());
+                const std::string section = plugin == 0 ? "av_product" : "encryption";
+                CHECK(got->first.find("st\x1f" + section + "\x1f" + c.section_level + "\x1f" +
+                                      c.provenance + "\x1e") != std::string::npos);
+            }
+        }
     }
 }
 

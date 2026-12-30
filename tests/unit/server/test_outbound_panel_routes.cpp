@@ -39,7 +39,7 @@ struct Harness {
     test::TestRouteSink sink;
     bool admin{true};
     bool conn_perm{true};
-    bool req_perm{true};
+    bool all_perm{true};            // OutboundRequestAll:Read
     std::vector<std::string> calls; // every gate and read, in the order it happened
     std::size_t held_limit{0};
     HealthResult health{HealthReport{}};
@@ -56,7 +56,10 @@ struct Harness {
         d.perm_fn = [&h](const httplib::Request&, httplib::Response& res, const std::string& sec,
                          const std::string& op) {
             h.calls.push_back(sec + ":" + op);
-            const bool ok = sec == "OutboundConnection" ? h.conn_perm : h.req_perm;
+            // Any other securable is refused, so a gate that asks for one cannot pass here.
+            const bool ok = sec == "OutboundConnection"   ? h.conn_perm
+                            : sec == "OutboundRequestAll" ? h.all_perm
+                                                          : false;
             if (!ok)
                 res.status = 403;
             return ok;
@@ -141,7 +144,7 @@ TEST_CASE("outbound panel routes: the gate runs admin, then both securables, the
     REQUIRE(res);
     CHECK(res->status == 200);
     const std::vector<std::string> expected{"admin", "OutboundConnection:Read",
-                                            "OutboundRequest:Read", "health", "held"};
+                                            "OutboundRequestAll:Read", "health", "held"};
     CHECK(h.calls == expected);
 }
 
@@ -169,16 +172,16 @@ TEST_CASE("outbound panel routes: a denied connection read reads nothing and ski
     CHECK(h.calls == through_connection);
 }
 
-TEST_CASE("outbound panel routes: a denied request read reads nothing",
+TEST_CASE("outbound panel routes: a denied all-submitters read reads nothing",
           "[outbound][panel][routes][security]") {
     Harness h;
-    h.req_perm = false;
+    h.all_perm = false;
     auto res = h.get(kFragment);
     REQUIRE(res);
     CHECK(res->status == 403);
     CHECK(res->body.empty());
     const std::vector<std::string> through_both{"admin", "OutboundConnection:Read",
-                                                "OutboundRequest:Read"};
+                                                "OutboundRequestAll:Read"};
     CHECK(h.calls == through_both);
 }
 

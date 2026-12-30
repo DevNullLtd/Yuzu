@@ -551,16 +551,21 @@ Not implemented. Event emission for SIEM/compliance integration.
 
 ### 9.1 Antivirus Status and Product Detection :white_check_mark: `T1` *(verified 2026-09-10)*
 
-`antivirus` plugin (cross-platform). macOS `products` probes the XProtect
-definition bundle (version row; `unknown` when unreadable, never assumed
-active) and enumerates endpoint-security system extensions for third-party
-EDR/AV; macOS `status` reports XProtect definition version/freshness plus
-Remediator/MRT engine versions (`security.antivirus.xprotect_status`). `av_exclusions` reports configured antivirus exclusions on Windows only (registry; macOS and Linux unsupported). *(Spot-checked
+`antivirus` plugin (cross-platform). `products` and `status` answer in the
+protection row schema on every OS, each beginning with a status row, then
+`av_product|<name>|<state>` rows or one `av_status|<realtime>|<date or ->` row.
+macOS `products` probes the XProtect definition bundle (`unknown` when
+unreadable, never assumed active) and enumerates endpoint-security system
+extensions for third-party EDR/AV; macOS `status` reports the XProtect bundle
+date plus definition, Remediator and MRT versions
+(`security.antivirus.xprotect_status`); Linux `status` reports the ClamAV
+database date. Real-time protection is read on Windows only and reads
+`unknown` elsewhere. `av_exclusions` reports configured antivirus exclusions on Windows only (registry; macOS and Linux unsupported). *(Spot-checked
 2026-09-10, Gate-of-record pass 3 sweep item 5: `antivirus_parsers.hpp:238` defaults
 an unreadable field to `"unknown"` rather than guessing — the honest-empty pattern
 this claim describes is real in the source. Claim holds.)*
 
-The `protection` daily-sync source reads the `products` and `status` actions once a day and stores the answer per device on the server (`protection_store`), with a status per section; it is switched off with the plugin's kill switch. Rows are stored only from an answer in the protection row schema, which neither plugin gives in this build, so the store holds section status only.
+The `protection` daily-sync source reads the `products` and `status` actions once a day and stores the answer per device on the server (`protection_store`), with a status per section; it is switched off with the plugin's kill switch. Rows are stored only from an answer in the protection row schema, which the `antivirus` plugin gives on every OS.
 
 ### 9.2 Firewall Status and Rule Enumeration :white_check_mark: `T1`
 
@@ -969,7 +974,7 @@ Session-cookie auth with PBKDF2-hashed passwords.
 
 ### 18.3 Granular RBAC :white_check_mark: `T2`
 
-`RbacStore` (`server/core/src/rbac_store.cpp`, 3356 LOC, PostgreSQL ADR-0041): principals, custom roles, **40 securable types** (the `kRbacSecurables` catalogue in `mcp_server.cpp`, mirrored by `rbac_store.cpp` — from Infrastructure, UserManagement, InstructionDefinition, InstructionSet, Execution, Schedule, Approval, Tag, AuditLog and Response through Forensics, Decommission, RevocationSource and OutboundConnection) and **8 operations** (Read, Write, Execute, Delete, Approve, Push, Attest, Rotate). RBAC administration (fleet-wide role assignment, the enforcement toggle) is gated by a single administrator predicate with a last-Administrator guard (`rbac_admin_predicate.hpp`). Deny-override, system roles, group-based assignments. Global enable/disable toggle. The dashboard's **Access → Users and roles** page (`/access/users`) lists the server's accounts and lets an administrator add, remove, change the role of and revoke the sessions of an account. The same page shows the role catalogue with each role's permissions, the fleet-wide role assignments (with Assign and Remove), the RBAC enforcement switch, and gives every signed-in user a Your account panel (change password, sign out everywhere), a temporary Your elevation panel and a Check your own permission panel.
+`RbacStore` (`server/core/src/rbac_store.cpp`, PostgreSQL ADR-0041): principals, custom roles, **42 securable types** (the `kRbacSecurables` catalogue in `mcp_server.cpp`, mirrored by `rbac_store.cpp` — from Infrastructure, UserManagement, InstructionDefinition, InstructionSet, Execution, Schedule, Approval, Tag, AuditLog and Response through Forensics, Decommission, RevocationSource and OutboundConnection) and **8 operations** (Read, Write, Execute, Delete, Approve, Push, Attest, Rotate). RBAC administration (fleet-wide role assignment, the enforcement toggle) is gated by a single administrator predicate with a last-Administrator guard (`rbac_admin_predicate.hpp`). Deny-override, system roles, group-based assignments. Global enable/disable toggle. The dashboard's **Access → Users and roles** page (`/access/users`) lists the server's accounts and lets an administrator add, remove, change the role of and revoke the sessions of an account. The same page shows the role catalogue with each role's permissions, the fleet-wide role assignments (with Assign and Remove), the RBAC enforcement switch, and gives every signed-in user a Your account panel (change password, sign out everywhere), a temporary Your elevation panel and a Check your own permission panel.
 
 ### 18.4 Management-Group-Scoped Roles :white_check_mark: `T2`
 

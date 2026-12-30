@@ -12,7 +12,7 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
   (b) no include of the agent-core driver bounded_single_flight.hpp, and no use of a *_for_test
       seam declared in agents/core/include/yuzu/agent/win_*.hpp, proc_snapshot_read.hpp,
       pkgdb_files_read.hpp, pkgdb_changes_read.hpp, binary_version_read.hpp, efi_variable_read.hpp, macos_firmlinks_read.hpp,
-      walk_read.hpp or
+      path_stat_read.hpp, walk_read.hpp or
       agents/core/src/device_load_read.hpp, agents/core/src/open_descriptor_hash_seam.hpp or
       agents/core/src/win_held_file.hpp (hash_file_handle_with_cache_for_test);
   (c) the per-file count of `bounded_call*(` sites equals GRANDFATHERED. A new file or a higher
@@ -153,7 +153,9 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
   (z) over agent-core's own win_update_history.hpp and win_update_history.cpp, and pkgdb_changes_read.hpp and
       pkgdb_changes_read.cpp (not plugins): the production signatures of read_update_history and
       read_package_changes_bounded take no std::function and no default argument (ADR-3008 D5), and the files exist,
-      so the exports cannot be moved out from under the gate; each .cpp cuts a longer caller deadline to its constant.
+      so the exports cannot be moved out from under the gate; each .cpp cuts a longer caller deadline to its constant;
+  (aa) over agent-core's own path_stat_read.hpp and path_stat_read.cpp (not plugins): the production signature of
+      read_path_stat takes no std::function and no default argument (ADR-3008 D5), and both files exist.
 
 Stated limits: a wrapper whose name does not start with `bounded_call` is not seen, nor is a call
 with explicit template arguments (`bounded_call_ex<F>(`); (a) matches the listed spellings only
@@ -424,6 +426,10 @@ PACKAGE_CHANGES_UNIT = ("include/yuzu/agent/pkgdb_changes_read.hpp", "src/pkgdb_
 DEADLINE_CLAMPS = {"src/win_update_history.cpp": "(std::min)(deadline, kUpdateHistoryDeadline)",
                    "src/pkgdb_changes_read.cpp": "(std::min)(deadline, kPackageChangesDeadline)"}
 PACKAGE_CHANGES_SIGNATURE = re.compile(r"\bread_package_changes_bounded\s*\([^)]*(std::function|=)")
+# (aa): agent-core's bounded stat of one path, relative to agents/core. read_path_stat_for_test is the seam: the
+# pattern ends the name at the open parenthesis, so it matches the production function only.
+PATH_STAT_UNIT = ("include/yuzu/agent/path_stat_read.hpp", "src/path_stat_read.cpp")
+PATH_STAT_SIGNATURE = re.compile(r"\bread_path_stat\s*\([^)]*(std::function|=)")
 # (t): the bounded driver, relative to agents/core. The late-return hook runs where the worker releases the slot.
 DRIVER_UNIT = ("include/yuzu/agent/bounded_single_flight.hpp",)
 ON_LATE_NOTHROW = re.compile(r"static_assert\s*\(\s*std::is_nothrow_move_constructible_v<OnLate>\s*&&\s*"
@@ -563,6 +569,7 @@ def seams():
                       headers / "binary_version_read.hpp", headers / "file_content_read.hpp",
                       headers / "file_content_write.hpp",
                       headers / "efi_variable_read.hpp", headers / "macos_firmlinks_read.hpp",
+                      headers / "path_stat_read.hpp",
                       headers / "walk_read.hpp", headers / "luks_scan_read.hpp",
                       core / "src" / "device_load_read.hpp", core / "src" / "open_descriptor_hash_seam.hpp",
                       core / "src" / "win_held_file.hpp")
@@ -670,7 +677,7 @@ def core_sources():
     return {rel: (core / rel).read_text(encoding="utf-8") for rel in (*HANDLE_HASH_UNIT, *FILE_EA_UNIT, *PROFILE_LIST_UNIT, *ACTION_SLOT_UNIT,
                         *KEYCHAIN_UNIT, *DRIVER_UNIT, *DESCRIPTOR_HASH_UNIT, *DIRECTORY_READ_UNIT, *WLAN_UNIT,
                         *CHANGES_READ_UNIT, *UPDATE_HISTORY_UNIT, *PACKAGE_CHANGES_UNIT,
-                        *WALK_TAG_FILES)}
+                        *PATH_STAT_UNIT, *WALK_TAG_FILES)}
 
 
 def outside_sources():
@@ -813,7 +820,8 @@ def core_problems(core_srcs):
     found = [f"{rel}: missing: the unit is gated here (ADR-3008)"
              for rel in dict.fromkeys((*HANDLE_HASH_UNIT, *PROFILE_LIST_UNIT, *WLAN_UNIT, *ACTION_SLOT_UNIT, *KEYCHAIN_UNIT,
                                        *DRIVER_UNIT, *DESCRIPTOR_HASH_UNIT, *DIRECTORY_READ_UNIT,
-                                       *CHANGES_READ_UNIT, *UPDATE_HISTORY_UNIT, *PACKAGE_CHANGES_UNIT))
+                                       *CHANGES_READ_UNIT, *UPDATE_HISTORY_UNIT, *PACKAGE_CHANGES_UNIT,
+                                       *PATH_STAT_UNIT))
              if rel not in core_srcs]
     found += file_ea_problems(core_srcs)
     for rel in sorted(core_srcs):
@@ -889,6 +897,10 @@ def core_problems(core_srcs):
         if rel in PACKAGE_CHANGES_UNIT:
             for m in PACKAGE_CHANGES_SIGNATURE.finditer(code):
                 found.append(f"{rel}: read_package_changes_bounded takes {m[1]!r}: an exported production function "
+                             "takes no std::function and no default argument (ADR-3008 D5)")
+        if rel in PATH_STAT_UNIT:
+            for m in PATH_STAT_SIGNATURE.finditer(code):
+                found.append(f"{rel}: read_path_stat takes {m[1]!r}: an exported production function "
                              "takes no std::function and no default argument (ADR-3008 D5)")
         if rel in DEADLINE_CLAMPS and DEADLINE_CLAMPS[rel] not in code:
             found.append(f"{rel}: a caller deadline is not cut to the constant: the call lacks "
@@ -1463,6 +1475,8 @@ class BoundedOsCall(unittest.TestCase):
             (PACKAGE_CHANGES_UNIT, "read_package_changes_bounded",
              "YUZU_EXPORT PackageChangesRead read_package_changes_bounded_for_test(int d, "
              "const std::function<int()>& r, int n = 1);"),
+            (PATH_STAT_UNIT, "read_path_stat",
+             "YUZU_EXPORT PathStat read_path_stat_for_test(int d, const std::function<int()>& r, int n = 1);"),
         ):
             header, source = unit
             for rel, line, needle in (

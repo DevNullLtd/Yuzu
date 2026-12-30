@@ -221,7 +221,7 @@ struct Fixture {
             if (state == "abandoned") {
                 // The settle left the sender's outcome row owed, and the store's resolve does not
                 // match a request that owes it: store it (clear the flag) first.
-                REQUIRE(store->mark_audit_written(id, 1).value());
+                REQUIRE(store->mark_audit_written(id, 1, "ambiguous_send").value());
                 REQUIRE(store->resolve_abandon(id, 1).value().applied);
             }
         } else if (state == "dead") {
@@ -290,7 +290,7 @@ TEST_CASE("request store[pg]: migration v5 adds the ordering key, its position a
           "[pg][outbound_request][outbound_ordering]") {
     Fixture f;
     CHECK(f.value("SELECT version FROM public.schema_meta WHERE store = "
-                  "'outbound_request_store'") == "5");
+                  "'outbound_request_store'") == "6");
     CHECK(f.value("SELECT string_agg(column_name || ':' || data_type || ':' || is_nullable, ',' "
                   "ORDER BY column_name) FROM information_schema.columns WHERE table_schema = "
                   "'outbound_request_store' AND table_name = 'request' AND column_name IN "
@@ -619,10 +619,10 @@ TEST_CASE(
     const auto plain = f.enqueue("k2", std::nullopt);
     const auto second = f.enqueue("k3", "order-a");
     const auto other = f.enqueue("k4", "order-b");
-    const auto a = f.store->get(first).value();
-    const auto p = f.store->get(plain).value();
-    const auto b = f.store->get(second).value();
-    const auto c = f.store->get(other).value();
+    const auto a = f.store->get(first, RequestReadScope::all()).value();
+    const auto p = f.store->get(plain, RequestReadScope::all()).value();
+    const auto b = f.store->get(second, RequestReadScope::all()).value();
+    const auto c = f.store->get(other, RequestReadScope::all()).value();
     REQUIRE(a.ordering_seq.has_value());
     REQUIRE(b.ordering_seq.has_value());
     REQUIRE(c.ordering_seq.has_value());
@@ -892,13 +892,13 @@ TEST_CASE("request store[pg]: a keyed retry_wait head that owes its outcome row 
     CHECK(f.column(next, "attempt_no") == "0");
     CHECK(f.column(next, "state") == "pending");
     // The head is what the later request waits on.
-    const auto waiting = f.store->get(next).value();
+    const auto waiting = f.store->get(next, RequestReadScope::all()).value();
     REQUIRE(waiting.blocked_by.has_value());
     CHECK(*waiting.blocked_by == head);
-    CHECK(f.store->get(head).value().audit_owed);
+    CHECK(f.store->get(head, RequestReadScope::all()).value().audit_owed);
 
     // The row is stored: the head is claimed again, and the later request still waits for it.
-    REQUIRE(f.store->mark_audit_written(head, 1).value());
+    REQUIRE(f.store->mark_audit_written(head, 1, f.column(head, "outcome_reason")).value());
     const auto again = f.claim_exactly(head);
     CHECK(again.attempt_no == 2);
     CHECK_FALSE(f.claim().has_value());
@@ -919,7 +919,7 @@ TEST_CASE("request store[pg]: a request that waits on its key reaches its lifeti
     f.bring_to(middle, "expired");
     CHECK(f.column(middle, "outcome_reason") == "expired_unsent");
     // The expired request holds nothing: the one behind it names the head.
-    const auto waiting = f.store->get(last).value();
+    const auto waiting = f.store->get(last, RequestReadScope::all()).value();
     REQUIRE(waiting.blocked_by.has_value());
     CHECK(*waiting.blocked_by == head);
     CHECK_FALSE(f.claim().has_value());
@@ -953,7 +953,7 @@ TEST_CASE("request store[pg]: cancelling a keyed dead head ends it, keeps its ou
     CHECK(f.column(head, "state") == "dead");
     CHECK(f.column(head, "outcome_reason") == "rejected_by_vendor");
     CHECK(f.column(head, "updated_at") == before);
-    REQUIRE(f.store->mark_audit_written(head, 1).value());
+    REQUIRE(f.store->mark_audit_written(head, 1, f.column(head, "outcome_reason")).value());
 
     const auto out = cancel_now(*f.store, head);
     REQUIRE(out.has_value());
@@ -983,7 +983,7 @@ TEST_CASE("request store[pg]: a cancel releases a keyed dead request and nothing
     // An unkeyed dead request blocks nothing and stays as it is.
     const auto unkeyed = f.enqueue("unkeyed", std::nullopt, 8);
     f.bring_to(unkeyed, "dead");
-    REQUIRE(f.store->mark_audit_written(unkeyed, 1).value());
+    REQUIRE(f.store->mark_audit_written(unkeyed, 1, f.column(unkeyed, "outcome_reason")).value());
     const auto refused = cancel_now(*f.store, unkeyed);
     REQUIRE(refused.has_value());
     CHECK_FALSE(refused->applied);
@@ -993,13 +993,14 @@ TEST_CASE("request store[pg]: a cancel releases a keyed dead request and nothing
     // verbs, not by cancel.
     const auto resolve = f.enqueue("resolve", "order-r", 9);
     f.bring_to(resolve, "needs_resolution");
-    REQUIRE(f.store->mark_audit_written(resolve, 1).value());
+    REQUIRE(f.store->mark_audit_written(resolve, 1, f.column(resolve, "outcome_reason")).value());
     CHECK_FALSE(cancel_now(*f.store, resolve).value().applied);
     CHECK(f.column(resolve, "state") == "needs_resolution");
     // A keyed request that was delivered has nothing to release.
     const auto delivered = f.enqueue("delivered", "order-d", 10);
     f.bring_to(delivered, "delivered");
-    REQUIRE(f.store->mark_audit_written(delivered, 1).value());
+    REQUIRE(
+        f.store->mark_audit_written(delivered, 1, f.column(delivered, "outcome_reason")).value());
     CHECK_FALSE(cancel_now(*f.store, delivered).value().applied);
     CHECK(f.column(delivered, "state") == "delivered");
 }
@@ -1017,7 +1018,7 @@ TEST_CASE("request store[pg]: sending a needs_resolution head again keeps its po
 
     // The sender's outcome row of the ambiguous attempt is stored (flag cleared) first: the
     // store's resolve does not match a request that still owes it.
-    REQUIRE(f.store->mark_audit_written(head, 1).value());
+    REQUIRE(f.store->mark_audit_written(head, 1, f.column(head, "outcome_reason")).value());
     const auto again = f.store->resolve_send_again(head, 1, std::chrono::seconds{3600});
     REQUIRE(again.has_value());
     REQUIRE(again->applied);
@@ -1044,9 +1045,9 @@ TEST_CASE("request store[pg]: get names the earliest request that holds the key 
     const auto other = f.enqueue("other", "order-b");
     f.bring_to(head, "dead");
 
-    const auto h = f.store->get(head).value();
-    const auto m = f.store->get(middle).value();
-    const auto l = f.store->get(last).value();
+    const auto h = f.store->get(head, RequestReadScope::all()).value();
+    const auto m = f.store->get(middle, RequestReadScope::all()).value();
+    const auto l = f.store->get(last, RequestReadScope::all()).value();
     // The head holds nothing against itself; both waiting requests name the head, the earliest
     // request that holds the key, and not the one between them.
     CHECK(h.ordering_key == "order-a");
@@ -1054,31 +1055,32 @@ TEST_CASE("request store[pg]: get names the earliest request that holds the key 
     CHECK(m.blocked_by == head);
     CHECK(l.blocked_by == head);
     // A request with no key, and one that is first of its own key, are not blocked.
-    CHECK_FALSE(f.store->get(plain).value().blocked_by.has_value());
-    CHECK_FALSE(f.store->get(other).value().blocked_by.has_value());
+    CHECK_FALSE(f.store->get(plain, RequestReadScope::all()).value().blocked_by.has_value());
+    CHECK_FALSE(f.store->get(other, RequestReadScope::all()).value().blocked_by.has_value());
     // The listing reads fill the key and the position, and never the blocking request.
     const auto listed = f.store->list_by_state(S::Pending, 10).value();
     REQUIRE(listed.size() == 4);
     for (const auto& rec : listed)
         CHECK_FALSE(rec.blocked_by.has_value());
-    const auto page = f.store->list(ListFilter{}, std::nullopt, 10).value();
+    const auto page =
+        f.store->list(RequestReadScope::all(), ListFilter{}, std::nullopt, 10).value();
     for (const auto& rec : page.rows)
         CHECK_FALSE(rec.blocked_by.has_value());
 
     // Released (once the sender's own outcome row is stored and its flag cleared, which the cancel
     // requires), the next one waits on nothing, and the one behind it names the next.
-    REQUIRE(f.store->mark_audit_written(head, 1).value());
+    REQUIRE(f.store->mark_audit_written(head, 1, f.column(head, "outcome_reason")).value());
     REQUIRE(cancel_now(*f.store, head).value().applied);
-    CHECK_FALSE(f.store->get(middle).value().blocked_by.has_value());
-    CHECK(f.store->get(last).value().blocked_by == middle);
+    CHECK_FALSE(f.store->get(middle, RequestReadScope::all()).value().blocked_by.has_value());
+    CHECK(f.store->get(last, RequestReadScope::all()).value().blocked_by == middle);
     // A request that is not waiting names no one, whatever stands before it.
     f.sql("UPDATE outbound_request_store.request SET state = 'retry_wait' WHERE id = '" + last +
           "'");
-    CHECK(f.store->get(last).value().blocked_by == middle);
+    CHECK(f.store->get(last, RequestReadScope::all()).value().blocked_by == middle);
     f.sql("UPDATE outbound_request_store.request SET state = 'expired', outcome_reason = 'x' WHERE "
           "id = '" +
           last + "'");
-    CHECK_FALSE(f.store->get(last).value().blocked_by.has_value());
+    CHECK_FALSE(f.store->get(last, RequestReadScope::all()).value().blocked_by.has_value());
 }
 
 // --- the cost at the caps

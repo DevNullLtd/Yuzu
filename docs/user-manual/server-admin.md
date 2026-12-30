@@ -259,7 +259,7 @@ targets, Directory Read for directory sync), so a fragment is never wider than i
 - **Outbound connections** shows each connection's authentication scheme, queue counts and circuit
   state, and the requests held in `needs_resolution`, with **Pause**, **Resume** and **Resolve**
   buttons that call the existing REST routes. The section needs both `OutboundConnection:Read` and
-  `OutboundRequest:Read`; each button also needs the matching `Write`. See
+  `OutboundRequestAll:Read`; each button also needs the matching `Write`. See
   [outbound connections](outbound-connections.md#panel).
 
 **Upgrade note.** `POST /api/settings/mcp` now requires exactly one `enabled` and exactly one
@@ -2769,29 +2769,22 @@ for a global-permission, non-service-scoped caller on the happy path
 beyond `errored_rules` becoming a real, changing number instead of a
 constant `0`.
 
-### vNEXT — macOS antivirus posture is now probed, not asserted
+### vNEXT — macOS antivirus posture rows
 
-The `antivirus` plugin's macOS leg previously hardcoded `av|XProtect|active`
-without reading anything, and its third-party checks grepped for the wrong
-process name. Visible after upgrading agents:
+The `antivirus` plugin's macOS leg reads the XProtect definition bundle and the
+endpoint-security extension registry. Both actions start with a
+`status|<action>|<level>|<tokens or ->` row.
 
-1. **`av|XProtect|<state>` is now a real probe** of the XProtect definition
-   bundle: `active` comes with a new `xprotect_version|<n>` row; `unknown`
-   means the bundle was unreadable (never assumed active). Third-party EDR/AV
-   detected via endpoint-security system extensions emit an additional
-   `edr|<bundle id>|<version>` row each. Integrations keying on the old
-   always-present `av|XProtect|active` row should treat `unknown` as a signal
-   to investigate, not as product-absent.
-2. **The `status` action on macOS returns real XProtect data** (definition
-   version, freshness, Remediator/MRT versions) instead of
-   `status|not_available`. A new darwin-only definition
-   `security.antivirus.xprotect_status` exposes it; being a new id, it seeds
-   on upgraded installs at next boot (unlike edited descriptions, which reach
-   fresh installs only — the amended `security.antivirus.products` text lands
-   there alone).
-3. **Mixed-fleet blend during rollout:** agents not yet upgraded keep emitting
-   the hardcoded XProtect row and process-grep results. Not a server bug; the
-   presence of an `xprotect_version` row identifies an upgraded agent.
+1. **`products` reports XProtect as `av_product|XProtect|<state>`**: `active`
+   comes with an `xprotect_version|<n>|-` row; `unknown` means the bundle was
+   unreadable (never assumed active), and the status row is `constrained` with
+   `xprotect:bundle_unreadable`. Each third-party EDR/AV found through an
+   endpoint-security system extension adds an `av_product` row and an
+   `edr|<bundle id>|<version>` row.
+2. **`status` returns `av_status|unknown|<date>`** with `definition_version`,
+   `remediator_version` and `mrt_version` rows, each `<kind>|<value>|-`. The
+   darwin-only definition `security.antivirus.xprotect_status` exposes it.
+
 ### vNEXT — macOS firewall `state` now reports the Application Firewall (backend key changed)
 
 The `firewall` plugin's macOS `state` action previously reported the pf packet
@@ -5340,6 +5333,15 @@ pg_restore --clean --if-exists --no-owner --role=yuzu \
 docker exec -i yuzu-postgres pg_restore --clean --if-exists --no-owner \
   --role=yuzu -U postgres --dbname=yuzu < "yuzu-pg-YYYY-MM-DD.dump"
 ```
+
+**RBAC after a restore or promotion.** A restore, or a promotion that lost recent writes, can bring back an older RBAC setting and older roles and grants. Once the database is serving:
+
+1. If RBAC enforcement should be on, send `PUT /api/v1/rbac/enforcement` with `{"enabled": true}`, even when `GET /api/v1/rbac/enforcement` already shows `enabled: true`: the read shows one server's cached view, and the write checks the stored setting. Do this before any restart, because a restarted server takes the stored setting, and a stored setting that is off leaves enforcement off. Continue only after a `200` that shows `enabled: true`. The caller needs their own fleet-wide `Administrator` grant and, when the stored setting is off, a local account with the `admin` role ("Enabling RBAC" in [RBAC](rbac.md)).
+   - If every server was stopped for the restore, start one out of operator traffic, send the `PUT` there, and then start the others; step 2 is then done.
+   - If the call is refused, read the error first: a missing MFA proof or the wrong kind of session or token needs a corrected call, not a restart. If the error is about the caller's role or grant, read the stored setting (`SELECT value FROM rbac_store.rbac_meta WHERE key = 'rbac_enabled'`). If it is `true`, ask another account that holds `Administrator` to assign yours again. If it is `false` or has no row, take one server out of operator traffic and restart only that one: it runs without RBAC enforcement. Sign in there as a local administrator, assign yourself `Administrator` (`POST /api/v1/rbac/roles/Administrator/assignments`), send the `PUT` again, and then continue.
+2. Restart each server in turn, so that each reads the setting and the permissions afresh.
+3. Read `GET /api/v1/rbac/enforcement` on each server and confirm that `enabled` is the value you expect.
+4. Check the role assignments and grants changed shortly before the restore or promotion. Add again any that are missing, and remove again any that had been revoked.
 
 **MFA binding after a restore.** Follow the restore procedure in `docs/ops-runbooks/auth-db-recovery.md` (end every session after any restore of the `auth` schema; a restart is not enough), then run its "Post-restore verification": the two binding triggers are enabled and no enrolled account reads factor generation `0`.
 

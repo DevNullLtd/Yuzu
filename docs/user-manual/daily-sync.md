@@ -746,22 +746,23 @@ this is the agent's side.
   reason token, and rows only at level `ok`. A section that is not `ok` is status only: the server
   keeps the rows it already holds for that section and shows them with the status, so a plugin
   that fails one day does not erase the last good answer. One section failing does not stop the
-  others when each plugin call answered. A call that gets no answer within 60 seconds, or that
-  answers that its own bounded read did not complete, skips the whole cycle, anti-virus sections
-  included: nothing is sent and the stored report stands (`skip_backoff`, a retry one hour later),
-  and the skip is counted on `yuzu_fleet_inventory_sync_skipping{source="protection"}`. The
-  `bitlocker` answers that do this are `bitlocker:deadline_exceeded` (a Windows WMI deadline),
-  `luks:deadline_exceeded`, `luks:call_in_progress` and `luks:abandoned_call_pending` (the Linux
-  scan) and `subprocess_runner:deadline` (a macOS tool cut at its deadline). A Linux block device
-  that stops answering leaves the scan at `luks:abandoned_call_pending`, so no protection report is
-  sent until that device answers or the agent restarts. A plugin that is not loaded is not a skip:
-  its section reads `unavailable` and the report is still sent.
+  others when each plugin call answered. A call that gets no answer within 60 seconds, or whose run
+  was cut short by a deadline, a cancellation or a signal, skips the whole cycle: nothing is sent and
+  the stored report stands (`skip_backoff`, a retry one hour later). An `antivirus` path check that
+  does not answer within its deadline does the same, as does a Windows anti-virus WMI query that runs
+  past its deadline. So do these `bitlocker` answers: `bitlocker:deadline_exceeded` (a Windows WMI
+  deadline), `luks:deadline_exceeded`, `luks:call_in_progress` and `luks:abandoned_call_pending` (the
+  Linux scan) and `subprocess_runner:deadline` (a macOS tool cut at its deadline). A check that stays
+  blocked, such as a Linux block device that stops answering, skips every cycle and every section
+  until it returns or the agent restarts. The skip is counted on
+  `yuzu_fleet_inventory_sync_skipping{source="protection"}`. A plugin that is not loaded is not a
+  skip: its section reads `unavailable` and the report is still sent.
 - **Where it runs.** Where the `antivirus` and `bitlocker` plugins are loaded. A plugin that is not
   loaded gives its section the level `unavailable` and the reason `agent:plugin_not_loaded`. In
-  this build the `bitlocker` plugin answers in the row schema, so its section carries a row per
-  volume it reports (each encryptable volume on Windows, each LUKS device on Linux, each APFS volume
-  except Preboot, Recovery, VM, xART, Hardware and Update on macOS); the `antivirus` plugin does not, so its two sections
-  carry a status and no rows.
+  this build both plugins answer in the row schema, so a stored report carries rows for the two
+  anti-virus sections and a row per volume the `bitlocker` plugin reports (each encryptable volume on
+  Windows, each LUKS device on Linux, each APFS volume except Preboot, Recovery, VM, xART, Hardware
+  and Update on macOS).
 - **How to opt out.** Switch off the `antivirus` plugin, the `bitlocker` plugin or both with the
   plugin kill switches. The switch is carried to the device with its other collection settings (see
   "Registered apps and the kill switch"), and the section it feeds reads `disabled`. Only the

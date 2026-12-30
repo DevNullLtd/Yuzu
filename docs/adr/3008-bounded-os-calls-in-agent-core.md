@@ -187,7 +187,7 @@ call together.
 ### D5. The plugin boundary
 
 - Of the headers this decision adds, a plugin includes `bounded_status.hpp`, `binary_version_read.hpp`,
-  `process_detail_read.hpp`, `account_name_read.hpp`, `open_descriptor_read.hpp` and `macos_firmlinks_read.hpp` (each of which itself includes only `bounded_status.hpp` of this decision's headers),
+  `process_detail_read.hpp`, `account_name_read.hpp`, `open_descriptor_read.hpp`, `macos_firmlinks_read.hpp` and `path_stat_read.hpp` (each of which itself includes only `bounded_status.hpp` of this decision's headers),
   `file_content_read.hpp`, `file_content_write.hpp`, `efi_variable_read.hpp`, `walk_read.hpp`, `action_slot.hpp`,
   `luks_scan_read.hpp`, `pkgdb_changes_read.hpp`, `pkgdb_files_read.hpp` and the `win_*.hpp` headers only (among them
   `win_profile_list_read.hpp`, read by the certificates `discover` and `scan` Windows shells). It does not include
@@ -329,8 +329,11 @@ One macOS read of the file search (`yuzu::agent`, `macos_firmlinks_read.hpp`, th
 | Function (`yuzu::agent`) | Header | Constant | Deadline | Slot | One deadline covers |
 |---|---|---|---|---|---|
 | `read_macos_firmlinks` | `macos_firmlinks_read.hpp` | `kFirmlinksReadDeadline` | 2000 ms | `g_firmlinks_slot` | one no-follow read of `/usr/share/firmlinks` and an open of both sides of each probeable pair as directories, with no link at any hop |
+| `read_path_stat` | `path_stat_read.hpp` | `kPathStatDeadline` | 2000 ms | `g_path_stat_slot` | one `stat()` of one path, links followed; a second call waits behind a healthy one inside its own deadline, and a stat that never returns makes every later path read answer `Abandoned` until it does |
 
 Measurement for `read_macos_firmlinks` (2026-12-14, one macOS 27.2.1 arm64 host under a build load, a debug build of agent-core, a list of 19 pairs of which 18 verified; a throwaway program with the same call, not committed): 96 calls in eight processes, the first call of each included, every one answered `Completed` with a verified list. The calls took 0.111 ms at the fastest, about 0.12 ms at the median and 1.742 ms at the slowest, the first call of one process. `kFirmlinksReadDeadline` holds only if the worst healthy time is 500 ms or less (4x, D6): it is, by a factor of about 290, so the constant stays at 2000 ms. Not covered: a host whose root volume is slow or network-backed, and a cold boot.
+
+Measurement for `read_path_stat` (2026-12-29, one macOS 27.3.1 arm64 host under load, a debug build of agent-core; a throwaway program with the same call, not committed): 288 calls in three processes over the XProtect bundle plist and three vendor install paths, every one `Completed`, 0.017 ms at the fastest, about 0.03 ms at the median and 2.6 ms at the slowest. `kPathStatDeadline` holds while the worst healthy time is 500 ms or less (4x, D6). Linux has not been measured.
 
 One macOS call of the user-session bridge, `read_gui_sessions` (`yuzu::agent`, internal to agent-core, not in the include directory a plugin sees), runs on the driver on its own slot, `g_gui_sessions_slot`. Its two neighbours are not driver calls. `kick_session_helper` holds no slot: each `launchctl` run is bounded and reaped by the subprocess runner's own deadline (`run_bounded_subprocess`, ADR-3002), and all the runs of one start fit inside `kSessionKickDeadline`. The three runs of a start that finds no job loaded (a kickstart that answers not loaded, the bootstrap, the kickstart) took 67 to 69 ms in total over five runs of a stand-in job on one Mac (unprivileged, macOS 27.2.1, arm64); four times that is far inside the 5000 ms bound. The channel's connect wait (`kMacConnectBound`) is a wait on a condition.
 
@@ -751,7 +754,9 @@ cold cache, stay unmeasured and are recorded as such; the D6 four-times rule is 
   plugin's reads of the attributes under `/sys/class/dmi/id` are of this kind: the directory is the
   kernel's, each attribute name is a literal, no path comes from a caller, and each is one no-follow read
   capped at 256 bytes (`read_file_no_follow_at`); `model_name` reads `sys_vendor`, `product_name` and
-  `product_version` this way. A new fixed-path read of the same kind joins this entry only when the file
+  `product_version` this way. The `antivirus` plugin's reads of `/proc/<pid>/status`, for each pid `pgrep`
+  lists (the pid is digits only; capped at 64 KiB), are of this kind: each is one no-follow read
+  (`read_file_no_follow`). A new fixed-path read of the same kind joins this entry only when the file
   belongs to the kernel or the base system and no path comes from a caller; any other path needs its own
   agent-core function (D1).
 - The `device_identity` reads of `/etc/sssd/sssd.conf` on Linux, on the plugin's action thread with no

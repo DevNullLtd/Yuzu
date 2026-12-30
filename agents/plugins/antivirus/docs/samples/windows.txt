@@ -1,16 +1,23 @@
-captured: windows Microsoft Windows NT 10.0.26200.0 x64 · bare-metal · 2026-09-07 · SYSTEM · leg-hash a4abf06e398d
+captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-30 · elevated user, SSH session; account name redacted and the exclusion list shortened to the product's own entries · leg-hash c9afa7068bfb
 == action=products
-av|Windows Defender|snoozed|current
-[result_status] UNDECLARED / UNKNOWN / 
+status|products|supported|-
+av_product|Windows Defender|active
+[result_status] OK / FULL / 
 
 == action=status
-realtime_protection|enabled
-definition_version|1.459.88.0
-last_update|20260906211522.000000+000
-last_quick_scan|20260906150800.885000+000
-[result_status] UNDECLARED / UNKNOWN / 
+status|status|supported|-
+av_status|enabled|2026-12-29
+definition_version|1.469.20.0|-
+last_quick_scan|20261223120241.368000+000|-
+[result_status] OK / FULL / 
 
 == action=av_exclusions
-exclusion|path|local|D:\yuzu-dev
+exclusion|path|local|C:\Program Files (x86)\Yuzu
+exclusion|path|local|C:\Program Files\Yuzu
+exclusion|path|local|C:\ProgramData\Yuzu
+exclusion|path|local|C:\Users\*\AppData\Local\Temp\yuzu_test*
+exclusion|process|local|yuzu-agent.exe
+exclusion|process|local|yuzu-gateway.exe
+exclusion|process|local|yuzu-server.exe
 [result_status] UNDECLARED / UNKNOWN / 
 
