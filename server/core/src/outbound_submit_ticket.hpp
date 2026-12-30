@@ -48,6 +48,8 @@
 
 #include "outbound_enqueue_service.hpp"
 #include "outbound_request.hpp"
+#include "outbound_request_read_scope.hpp"
+#include "outbound_request_visibility.hpp" // ReadScopeFn
 
 namespace httplib {
 struct Request;
@@ -198,11 +200,13 @@ struct OutboundRequestPorts {
     using DryRunFn = std::function<std::expected<DryRunResult, RequestError>(const SubmitRequest&)>;
     /// OutboundEnqueueService::submit.
     using SubmitFn = std::function<std::expected<Accepted, RequestError>(const SubmitRequest&)>;
-    /// OutboundRequestStore::list. The page it returns holds no variables.
+    /// OutboundRequestStore::list, limited to `scope`. The page it returns holds no variables.
     using ListFn = std::function<std::expected<ListPage, RequestError>(
-        const ListFilter&, const std::optional<ListCursor>&, std::size_t limit)>;
-    /// OutboundRequestStore::get without variables.
-    using GetFn = std::function<std::expected<RequestRecord, RequestError>(std::string_view id)>;
+        const RequestReadScope&, const ListFilter&, const std::optional<ListCursor>&,
+        std::size_t limit)>;
+    /// OutboundRequestStore::get without variables, limited to `scope`.
+    using GetFn = std::function<std::expected<RequestRecord, RequestError>(
+        std::string_view id, const RequestReadScope&)>;
     /// The slug of a connection, for a read; nullopt when it cannot be found.
     using ConnectionSlugFn = std::function<std::optional<std::string>(std::int64_t connection_id)>;
 
@@ -214,6 +218,9 @@ struct OutboundRequestPorts {
     AttributionFn attribution;
     ListFn list;
     GetFn get;
+    /// The scope of a read (outbound_request_visibility.hpp): the one resolver the REST reads use.
+    /// `list` and `get` are called only with a scope it gave.
+    ReadScopeFn read_scope;
     ConnectionSlugFn connection_slug;
 };
 
@@ -258,6 +265,11 @@ inline constexpr ApproverPermission kApproverPermissions[] = {
     {"mcp.resolve_outbound_request", "OutboundRequest", "Write"},
     {"mcp.replay_outbound_request", "OutboundRequest", "Write"},
     {"mcp.preview_outbound_request", "OutboundRequest", "Write"},
+    // The Guardian Baseline lifecycle tools: the approver of a fleet-wide deploy or delete holds
+    // the permission the call itself needs, so a ticket cannot be decided by someone who could
+    // not have made the call.
+    {"mcp.deploy_guardian_baseline", "GuaranteedState", "Push"},
+    {"mcp.delete_guardian_baseline", "GuaranteedState", "Delete"},
 };
 
 /// The row of `definition_id`, or nullptr when a ticket of it needs no permission beyond
@@ -269,6 +281,26 @@ approver_permission_for(std::string_view definition_id) noexcept {
             return &row;
     return nullptr;
 }
+
+/// The remediation of the approval-required answer of `deploy_guardian_baseline` and
+/// `delete_guardian_baseline`: who may approve and what the approval covers.
+inline constexpr std::string_view kBaselineDeployApproverRemediation =
+    "a second administrator must approve this approval_id (see status_url), with MFA; the approver "
+    "needs GuaranteedState:Push, and the person who made the call cannot approve it. The approval "
+    "covers deploying this Baseline with exactly the member Guards, enforcement modes and Guard "
+    "definitions shown in the request (member_state_sha256, the enforcing, observing and "
+    "dropped_enforcing counts, and for a redeploy the members it drops); if a member, a mode or a "
+    "member Guard's definition changes before the call is repeated, a new approval is needed. Then call again with the SAME arguments "
+    "plus approval_id. A call without approval_id returns the pending approval for the same "
+    "arguments, or mints a new one";
+inline constexpr std::string_view kBaselineDeleteApproverRemediation =
+    "a second administrator must approve this approval_id (see status_url), with MFA; the approver "
+    "needs GuaranteedState:Delete, and the person who made the call cannot approve it. The approval "
+    "covers deleting this one Baseline as the request shows it (its lifecycle, draft or deployed, "
+    "and its version) with these arguments; if the Baseline is deployed or edited before the call "
+    "is repeated, a new approval is needed. Then call again with the SAME "
+    "arguments plus approval_id. A call without approval_id returns the pending approval for the "
+    "same arguments, or mints a new one";
 
 /// The remediation of the approval-required answer of this tool: it says who may approve.
 inline constexpr std::string_view kApproverRemediation =

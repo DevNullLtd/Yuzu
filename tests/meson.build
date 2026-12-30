@@ -447,6 +447,7 @@ agent_test_exe = executable(
     'unit/test_netprobe_destination.cpp',      # #8277: netprobe icmp/tcp destination guard via the real plugin (POSIX-only TU guard)
     'unit/test_outbound_sinks_dispatch.cpp',   # #8277: network_actions.ping / wol.check / discovery.scan_subnet guard via the real plugins (POSIX-only)
     'unit/test_antivirus_parsers.cpp',
+    'unit/test_antivirus_legs.cpp',        # antivirus: POSIX leg decisions over an injected runner and file probe; portable
     'unit/test_firewall_parsers.cpp',
     'unit/test_ioc_parsers.cpp',  # #7710: exact hostname-column match of /etc/hosts (pure)
     'unit/test_disk_actions_local_dispatcher.cpp', # Wave 6 PR6.1-a-1: real disk_actions dylib/.so/.dll
@@ -695,6 +696,8 @@ agent_test_exe = executable(
     'unit/test_installed_apps_pkgdb.cpp',     # SAM-45: installed_apps package-database shell, detection, limits, status.d, row-set parity with the old path, [installed_apps][pkgdb] (POSIX; no-op TU on Windows)
     'unit/test_pkgdb_file_list.cpp',          # read_package_files over scratch roots + the dpkg before-and-after consistency check (agents/core/include/yuzu/agent/pkgdb_read.hpp), [pkgdb][file_list] (POSIX; no-op TU on Windows)
     'unit/test_pkgdb_files_read.cpp',         # read_package_files_bounded over its _for_test seam: the single-flight bound around read_package_files (agents/core/include/yuzu/agent/pkgdb_files_read.hpp)
+    'unit/test_pkgdb_changes_read.cpp',       # read_package_changes_bounded over its _for_test seam: the single-flight bound around read_package_changes (agents/core/include/yuzu/agent/pkgdb_changes_read.hpp)
+    'unit/test_pkgdb_changes.cpp',            # read_package_changes over scratch roots: rpm install time, dpkg list-file time (agents/core/include/yuzu/agent/pkgdb_read.hpp), [pkgdb][changes] (POSIX; no-op TU on Windows)
     'unit/test_installed_apps_actions.cpp',   # Wave 4 PR4.3a remediation: real installed_apps.dylib/.so
                                                 # driven end to end via LocalDispatcher (POSIX-only; a
                                                 # no-op TU on Windows via the file's own #ifndef _WIN32 guard)
@@ -704,6 +707,7 @@ agent_test_exe = executable(
     'unit/test_bundle_id_read.cpp',            # #4710: agent-core bounded bundle-id pass driver (portable; the CF reader is injected)
     'unit/test_proc_snapshot_read.cpp',        # SRE-1: agent-core bounded process snapshot driver (portable; the reader is injected; one real-API case on Windows)
     'unit/test_macos_firmlinks_read.cpp',      # agent-core bounded read of the verified macOS firmlinks (portable; the reader is injected)
+    'unit/test_path_stat_read.cpp',           # agent-core bounded stat() of one path (portable; the reader is injected)
     'unit/test_process_detail_linux.cpp',      # process detail read: /proc parsers, row assembly over an injected source, pid list (agents/shared/process_detail.hpp), fixtures; [process_detail][agent]
     'unit/test_process_detail_win.cpp',        # process detail read: Windows snapshot walk, handle-facts settle and list over fixture buffers (agents/shared/process_detail_win.hpp), portable; [process_detail][agent]
     'unit/test_process_detail_macos.cpp',      # process detail read: libproc record mapping, rusage bracket, descriptor count and pid list over plain mirrors (agents/shared/process_detail.hpp), portable; [process_detail][agent]
@@ -742,6 +746,7 @@ agent_test_exe = executable(
     'unit/test_users_win_rows.cpp',             # users plugin Windows row formatters
     'unit/test_users_tool_budget.cpp',          # users plugin per-account tool budget
     'unit/test_win_vss_snapshots.cpp',          # agent-core bounded VSS snapshot enumeration
+    'unit/test_win_update_history.cpp',         # agent-core bounded Windows Update Agent install-history read (injected reader on every OS; the production read where it is the stub)
     'unit/test_win_join_registry.cpp',          # agent-core bounded join-information and registry reads
     'unit/test_win_directory_read.cpp',         # agent-core bounded computer-DN and directory-site reads (injected readers, own test slots)
     'unit/test_device_identity_win.cpp',        # device_identity Windows decisions
@@ -2196,6 +2201,7 @@ if build_server
       'unit/server/test_outbound_transport.cpp', # #9380: outbound transport over the fake vendor, [outbound_transport] (no PG)
       'unit/server/test_outbound_transport_partb.cpp', # #9380: outbound transport Part B (N-run timing and fault runs), hidden tag [outbound_transport_partb][.] (no PG)
       'unit/server/test_outbound_token.cpp', # outbound REST engine (PR 3.1): OAuth2 client credentials token source over the fake vendor (no PG)
+      'unit/server/test_outbound_credential_trial.cpp', # outbound REST engine: the test of a staged OAuth credential over the fake vendor (no PG)
       'unit/server/test_outbound_prepare.cpp', # outbound REST engine (PR 1.1c-2): 0.2 adapter and result mapping, fake vendor round trip (no PG)
       'unit/server/test_outbound_injection.cpp', # outbound REST engine (PR 1.1c-2): credential injection (pure, no PG)
       'unit/server/test_http_response_policy.cpp', # HEAD refusal + measured-quality brotli composed into HttplibRouteSink (pure, no socket, no PG)
@@ -2376,6 +2382,7 @@ if build_server
       'unit/server/test_rbac_enforcement_read.cpp', # #6033: GET /api/v1/rbac/enforcement (REST twin of the enforcement fragment)
       'unit/server/test_rbac_enforcement_read_mcp.cpp', # #6033: MCP get_rbac_enforcement
       'unit/server/test_guardian_generation_raise.cpp', # POST .../guaranteed-state/policy-generation/raise + MCP twin raise_guardian_policy_generation
+      'unit/server/test_guardian_baseline_lifecycle_metric.cpp', # yuzu_server_guardian_baseline_lifecycle_total: 30 seeded series + per-surface hook
       'unit/server/test_revocation_source_surface.cpp', # ADR-0070 R1: /api/v1/crypto/revocation-sources + MCP twins + service validation
       'unit/server/test_rbac_account_lifecycle_guard.cpp', # #4966: last-Administrator guard for account lifecycle (deactivate_account / set_local_role / would_strand)
       'unit/server/test_list_read_confinement.cpp',
@@ -2423,6 +2430,7 @@ if build_server
       'unit/server/test_outbound_request.cpp', # outbound REST engine (PR 1.5): request state table, refusals, digests (pure, no PG)
       'unit/server/test_outbound_enqueue_service.cpp', # outbound REST engine (PR 1.5): enqueue service over a fake backend (no PG)
       'unit/server/test_outbound_sender.cpp', # outbound REST engine (PR 1.6): the sender over fakes (no PG)
+      'unit/server/test_outbound_sender_duplicate.cpp', # outbound REST engine: the sender's duplicate look over fakes (no PG)
       'unit/server/test_outbound_sender_token.cpp', # outbound REST engine (PR 3.1): the sender with an OAuth2 token source over fakes (no PG)
       'unit/server/test_outbound_credential_rotation.cpp', # outbound REST engine: a credential switched while requests are sent
       'unit/server/test_outbound_submitter_authority.cpp', # outbound REST engine (PR 1.8): the send-time submitter check over fakes (no PG)
@@ -2437,6 +2445,8 @@ if build_server
       'unit/server/test_outbound_replay_preview.cpp', # outbound REST engine (PR 2.4): the preview of a request's next send over a fixture catalogue (pure, no PG)
       'unit/server/test_outbound_request_store_resolution.cpp', # outbound REST engine (PR 1.9): cancel, resolve, attempts, gauges, [pg][outbound_resolution]
       'unit/server/test_outbound_request_store_claim.cpp', # outbound REST engine (PR 1.6): claim, intent, settle, reclaim, [pg][outbound_claim]
+      'unit/server/test_outbound_request_store_probe.cpp', # outbound REST engine: the check of an unclear send, [pg][outbound_request][outbound_probe]
+      'unit/server/test_outbound_request_store_duplicate.cpp', # outbound REST engine: the duplicate look, [pg][outbound_request][outbound_duplicate]
       'unit/server/test_outbound_request_store_ordering.cpp', # outbound REST engine (PR 2.3): ordering key claim rule, release, caps, [pg][outbound_ordering]
       'unit/server/test_outbound_ordering_property.cpp', # outbound REST engine (PR 2.3): ordering rule under random fault schedules, [pg][outbound_ordering_property]
       'unit/server/test_outbound_request_store.cpp', # outbound REST engine (PR 1.5): request store, [pg][outbound_request] (some cases need no PG)
@@ -2444,6 +2454,7 @@ if build_server
       'unit/server/test_outbound_connection_admin.cpp', # outbound REST engine (PR 1.4): body reading, views, destination check, audit detail (pure, no PG)
       'unit/server/test_outbound_connection_routes.cpp', # outbound REST engine (PR 1.4): /api/v1/outbound/connections, [pg][outbound_connection_routes]
       'unit/server/test_outbound_request_routes.cpp', # outbound REST engine (PR 1.8): /api/v1/outbound/requests over fakes (no PG)
+      'unit/server/test_outbound_request_visibility.cpp', # outbound request reads: the read-scope resolver, own or every submitter's
       'unit/server/test_outbound_resolution_routes.cpp', # outbound REST engine (PR 1.9): cancel and resolve routes over a fake service (no PG)
       'unit/server/test_outbound_panel_render.cpp', # outbound REST engine (PR 2.7): the panel renderer (pure, no PG)
       'unit/server/test_outbound_panel_routes.cpp', # outbound REST engine (PR 2.7): the panel fragment, script route and script pins (TestRouteSink, no PG)
@@ -2662,7 +2673,7 @@ if build_server
       'unit/server/test_workflow_execution_list_routes.cpp', # GET /api/v1/workflow-executions via TestRouteSink (no PG)
       'unit/server/test_workflow_execute_twins.cpp', # #2146 batch B: POST /api/v1/workflows/{id}/execute + the shared sequence (no PG)
       'unit/server/test_guardian_baseline_model.cpp', # pure shared Baseline read model
-      'unit/server/test_guardian_baseline_ops.cpp', # shared Baseline write sequences: pure parse + Postgres-backed statuses and hook order
+      'unit/server/test_guardian_baseline_ops.cpp', # shared Baseline write sequences (create, update, deploy, delete): pure parse + Postgres-backed statuses, hook order, the lifecycle failure map and the policy-generation raise
       'unit/server/test_guardian_api.cpp', # ADR-0031 WS-A4: the ninth per-family in-process API seam (Guardian read)
       'unit/server/test_spark_fleet_tags.cpp',
       'unit/server/test_guardian_journal_fleet_tags.cpp',
@@ -2722,8 +2733,8 @@ if build_server
       'unit/server/test_rest_mgmt_group_audit_first.cpp', # #7074: REST group create, add member and remove member store their `attempted` audit row first
       'unit/server/test_rest_mgmt_group_audit_real_auth.cpp', # #7074: the same routes through the production AuthRoutes + AuditStore wiring (no stub in the identity path)
       'unit/server/test_mgmt_group_agent_known.cpp', # #6967/#7074: add member flags an unknown agent id (pure classification, no PG)
-      'unit/server/test_rest_guardian_baseline_writes.cpp', # POST/PUT /api/v1/guaranteed-state/baselines over stub gates: statuses, bodies, attempted/closing audit rows, bounds, step-up, same-site
-      'unit/server/test_rest_guardian_baseline_writes_real_gate_authz.cpp', # the same two routes over the real gates: global-only Write, service-scoped refusal, tiers, engine principal
+      'unit/server/test_rest_guardian_baseline_writes.cpp', # POST/PUT/DELETE /api/v1/guaranteed-state/baselines and POST .../deploy over stub gates: statuses, bodies, attempted/closing audit rows, version tokens, bounds, step-up, same-site
+      'unit/server/test_rest_guardian_baseline_writes_real_gate_authz.cpp', # the create/update routes and the deploy/delete routes over the real gates: global-only Write, Push and Delete, service-scoped refusal, MCP-tier refusal, tiers, engine principal
       'unit/server/test_rest_guardian_baselines_real_gate_authz.cpp', # GET /api/v1/guaranteed-state/baselines[/{id}] over the real gates: global-only Read, service-scoped refusal, fail-closed detail audit
       'unit/server/test_rest_rbac_role_reads.cpp', # PR-0b: GET /rbac/roles + /rbac/roles/{role}/permissions fail closed (503) and 404 an unknown role
       'unit/server/test_rest_management_group_detail_degrade.cpp', # #1762 governance round-1: GET /management-groups/{id} fails closed on a degraded member read
@@ -2745,7 +2756,7 @@ if build_server
       'unit/server/test_mcp_tools_containment.cpp', # Seam PR2: list_quarantined_devices registry tool (gate, scope, degrade, audit, byte identity with the REST body)
       'unit/server/test_mcp_tools_crypto.cpp',     # #6558 PR2: the seven /crypto MCP tools (gate, confinement, audit-first layout write, retry hints, unwired providers)
       'unit/server/test_mcp_tools_dex.cpp',        # #6087: get/set/reset_dex_score_policy registry tools (gates, tiers, approval, If-Match/dry_run, audit-first, audit_persisted, retry hints, unwired providers)
-      'unit/server/test_mcp_tools_guardian_baseline.cpp', # create/update_guardian_baseline registry tools (tier, service scope, RBAC, bounds, rule ids, conflict, attempted-first audit, audit_persisted, retry hints, unwired closures)
+      'unit/server/test_mcp_tools_guardian_baseline.cpp', # create/update/deploy/delete_guardian_baseline registry tools (tier, service scope, RBAC, bounds, rule ids, conflict, approval gate and tickets, attempted-first audit, audit_persisted, retry hints, unwired closures)
       'unit/server/test_revocation_source_degrade_wiring_lexical.cpp', # #7153: LEXICAL check (not behaviour) that server.cpp pre-seeds the CRL source degrade reasons (dns_busy included) and increments the counter under the reason it is handed, and that the service spells dns_busy for both lookup refusals, scanned from the sources at test run time
       'unit/server/test_delivery_pool_metrics_wiring_lexical.cpp', # #7153: LEXICAL pin (not behaviour) that server.cpp registers the delivery pool metrics once and publishes each store under its own label from its own accessors, and that the OIDC resolver pool publisher is registered once and published once on the same tick and `bounded_resolve` counts through `note_outcome` once, scanned from server.cpp and bounded_resolver.hpp at test run time
       'unit/server/test_hw_ci_detail_wiring_lexical.cpp', # #7163: LEXICAL pin (not behaviour) that the hw_ci_detail_fn closure in server.cpp is the one handed to the REST routes and the MCP tools, and that CiRead::WithSections selects get_device_ci_with_sections, scanned from server.cpp at test run time
@@ -2956,6 +2967,7 @@ if build_server
       'unit/server/test_certificate_inventory.cpp',  # slice-2 PR 2a-2a: store, ingest seam, lint
       'unit/server/test_app_usage_ingestion.cpp',   # Wave 7b PR7b.2
       'unit/server/test_protection_ingestion.cpp',  # protection daily-sync source: parser and ingest seam
+      'unit/server/test_protection_schema_parity.cpp',  # #11013: agents/shared/protection_row_schema.hpp against the server parser's caps, grammars and vocabularies
       'unit/server/test_app_usage_routes.cpp',      # Wave 7b PR7b.2
       'unit/server/test_device_inventory_store.cpp',
       'unit/server/test_device_ci_write_pause.cpp', # #7730: write pause + ingest-seam gate
@@ -4234,9 +4246,10 @@ if build_server
 
     # ── outbound credential injection freed-block scan (PR 1.1c-2) ───────────
     # Replaces the global operator new/delete and scans every block released during
-    # inject_credential for the credential bytes (a hidden copy or a regrown block that is freed
-    # unzeroed). Same reasons as the probes above: its own binary, absent from sanitizer builds,
-    # Linux-only (malloc_usable_size). Pure: no socket, no PG.
+    # inject_credential, during the token answer parser and during the token call
+    # (call_token_endpoint) for the credential and token bytes (a hidden copy or a regrown block
+    # that is freed unzeroed). Same reasons as the probes above: its own binary, absent from
+    # sanitizer builds, Linux-only (malloc_usable_size). Pure: no socket, no PG.
     outbound_injection_freed_exe = executable(
       'yuzu_outbound_injection_freed_tests',
       files('unit/server/test_outbound_injection_freed.cpp'),
@@ -5061,6 +5074,24 @@ test('wifi definition columns',
   timeout: 30,
 )
 
+# The antivirus products and status definitions (content/definitions/antivirus.yaml): the columns a
+# result-set matcher binds, pinned to the av_product and av_status rows the plugin writes.
+test('antivirus definition columns',
+  _python3_test,
+  args: [files('test_antivirus_definition.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
+# device.windows_updates.installed (content/definitions/windows_updates.yaml): row_kind first with the discriminator,
+# then the four cells format_installed_row writes after it.
+test('windows_updates definition columns',
+  _python3_test,
+  args: [files('test_windows_updates_definition.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
 # The files definitions (content/definitions/files.yaml and search_dir in t2_capabilities.yaml):
 # the search and package_files columns pinned to the wire rows the plugin and the shared coverage
 # header emit (ten row kinds), the parameter grammar and its bounds, the approval modes against the
@@ -5773,8 +5804,10 @@ test('agent outbound destination guard wiring lexical gate (#8277)',
 # file may), or has a spdlog include or `spdlog::`; if an outbound_* file or test under the scopes
 # in the gate names a listed vendor word; if the routed-concerns row for the engine is missing or
 # does not cite its contract doc; if a contract-row test title in a 1.1 header is not a TEST_CASE
-# title; or if a header name the transport refuses is not reserved by the registry. Lexical;
-# carries its own mutation self-tests.
+# title; if a header name the transport refuses is not reserved by the registry; or if the wiring of
+# the staged-credential test in server.cpp or the test module itself breaks its rules (its seams,
+# stop flag, teardown order, token call, thread use and log line). Lexical; carries its own
+# mutation self-tests.
 test('outbound REST engine seam lexical gate (PR 1.1a)',
   _python3_test,
   args: [files('test_outbound_seam_lexical.py')],
@@ -5854,6 +5887,16 @@ test('outbound REST engine circuit breaker lexical gate (PR 2.2)',
 test('outbound REST engine connections panel lexical gate (PR 2.7)',
   _python3_test,
   args: [files('test_outbound_panel_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+# Whose outbound requests a read returns: the `RequestReadScope::all(` sites are frozen by file and
+# count, the scope has no default, the store applies it in SQL before the order and the limit, one
+# resolver is wired once for REST and MCP, and the health, panel and securable lists name
+# OutboundRequestAll. Lexical; carries its own self-tests.
+test('outbound REST engine request read scope lexical gate',
+  _python3_test,
+  args: [files('test_outbound_read_scope_lexical.py')],
   suite: 'docs',
   timeout: 60,
 )
@@ -7905,6 +7948,22 @@ test('baseline store update_baseline test-only lexical gate',
 test('baseline member precondition wiring lexical gate',
   _python3_test,
   args: [files('test_baseline_member_precondition_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
+# Every production write of a Baseline row (deploy, delete, update) passes the version token.
+test('baseline write precondition wiring lexical gate',
+  _python3_test,
+  args: [files('test_baseline_write_precondition_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
+# Every surface that runs a Baseline deploy or delete counts its attempts (the lifecycle counter).
+test('baseline lifecycle counter wiring lexical gate',
+  _python3_test,
+  args: [files('test_baseline_lifecycle_counter_wiring_lexical.py')],
   suite: 'docs',
   timeout: 30,
 )

@@ -134,6 +134,7 @@ below it, so the list only shrinks. The scan is lexical: a path assembled at run
 | `privacy_permissions` (macOS) | `read_macos_network_mounts` | the `mounts:getmntinfo_failed` failure row beside the location `unsupported` row; no source is read |
 | `own_proc_visibility` (agent core) | visibility form | `unknown` |
 | `ioc`, `procfetch` | `LocalPathGuard::refused_mounts()` into `PosixFs` | guard refuses at start |
+| `antivirus` products (Linux) | visibility form, `hidepid` 1 and `noaccess` counted as hidden | `unknown`: `CONSTRAINED`, `antivirus:processes_hidden` |
 
 ## What a network refusal does not cover
 

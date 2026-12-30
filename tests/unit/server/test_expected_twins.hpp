@@ -303,10 +303,13 @@ inline constexpr TwinRow kExpectedTwins[] = {
     {"set_runtime_config", "Infrastructure", "Write", false},
     // DEX score policy (#6087): twins of GET/PUT/DELETE /api/v1/dex/score-policy. reset is the
     // distinct operation Infrastructure:Delete so the supervised tier's approval rule applies.
-    // Guardian Baseline create / update: twins of POST /api/v1/guaranteed-state/baselines and PUT
-    // /api/v1/guaranteed-state/baselines/{baseline_id}, both gated GuaranteedState:Write.
+    // Guardian Baseline create / update / delete / deploy: twins of POST /api/v1/guaranteed-state/baselines,
+    // PUT and DELETE /api/v1/guaranteed-state/baselines/{baseline_id} and POST .../{baseline_id}/deploy,
+    // gated GuaranteedState:Write, :Write, :Delete and :Push.
     {"create_guardian_baseline", "GuaranteedState", "Write", false},
     {"update_guardian_baseline", "GuaranteedState", "Write", false},
+    {"delete_guardian_baseline", "GuaranteedState", "Delete", false},
+    {"deploy_guardian_baseline", "GuaranteedState", "Push", false},
     {"get_dex_score_policy", "GuaranteedState", "Read", true},
     {"set_dex_score_policy", "Infrastructure", "Write", false},
     {"reset_dex_score_policy", "Infrastructure", "Delete", false},
@@ -331,7 +334,7 @@ inline constexpr TwinRow kExpectedTwins[] = {
     {"get_rbac_enforcement", "Infrastructure", "Read", true},
     // The outbound connection reads: twins of GET /api/v1/outbound/connections[/{id}] and of
     // GET /api/v1/outbound/connections/health. MCP has no tool that changes a connection. The
-    // health read also needs OutboundRequest:Read, which its handler checks itself.
+    // health read also needs OutboundRequestAll:Read, which its handler checks itself.
     {"list_outbound_connections", "OutboundConnection", "Read", true},
     {"get_outbound_connection", "OutboundConnection", "Read", true},
     {"list_outbound_connection_health", "OutboundConnection", "Read", true},

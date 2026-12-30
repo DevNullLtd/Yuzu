@@ -178,6 +178,18 @@ bool statement_failed(const pg::PgResult& res, const char* step, std::int64_t id
     return false;
 }
 
+/// A statement that runs on its own, outside a write transaction, failed: log it. StoreUnavailable
+/// when it gave up waiting for a lock (the same classification as statement_failed), DbError for
+/// any other failure.
+Error single_statement_fault(const pg::PgResult& res, const char* step) {
+    if (lock_wait_expired(res)) {
+        spdlog::warn("outbound_connection_store: a lock wait ran out ({})", step);
+        return Error::StoreUnavailable;
+    }
+    spdlog::error("outbound_connection_store: {}", failure(res, step));
+    return Error::DbError;
+}
+
 /// The numbers of `UPDATE ... RETURNING revision, next_revision`, read from the one row it must
 /// return. Returns false (logged) when the statement failed or did not return one row of two
 /// columns, so the transaction is rolled back; `fault` is as statement_failed leaves it, DbError
@@ -609,12 +621,56 @@ read(pg::PgPool& pool, bool open, yuzu::MetricsRegistry* metrics, std::optional<
     return std::move(*rows);
 }
 
-/// Run `fn` in one transaction. StoreUnavailable when no transaction began, the fault `fn` set
-/// when it returned false, DbError otherwise.
+/// The slug and the revision of the row `id`, by one bounded read and nothing else: a row whose
+/// token endpoint or allowed list does not read back is still judged by these two. The lease goes
+/// back before this returns. Failures are answered and counted as `read` does, NotFound when the
+/// row is gone.
+struct RowHead {
+    std::string slug;
+    std::int64_t revision;
+};
+std::expected<RowHead, Error> read_row_head(pg::PgPool& pool, bool open,
+                                            yuzu::MetricsRegistry* metrics, std::int64_t id) {
+    if (!open) {
+        count_degrade(metrics, kReasonStoreNotOpen);
+        return std::unexpected(Error::StoreUnavailable);
+    }
+    auto lease = pool.try_acquire_for(kReadTimeout);
+    if (!lease) {
+        count_degrade(metrics, kReasonPoolTimeout);
+        spdlog::warn("outbound_connection_store: no database connection for a read");
+        return std::unexpected(Error::StoreUnavailable);
+    }
+    const pg::PgResult res = pg::exec_params(
+        lease.get(),
+        "SELECT slug, revision FROM outbound_connection_store.connection WHERE id = $1::bigint",
+        std::vector<std::string>{std::to_string(id)});
+    if (res.status() != PGRES_TUPLES_OK) {
+        spdlog::error("outbound_connection_store: {}", failure(res, "row head read failed"));
+        count_degrade(metrics, kReasonQueryError);
+        return std::unexpected(Error::DbError);
+    }
+    if (PQntuples(res.get()) == 0)
+        return std::unexpected(Error::NotFound);
+    return RowHead{std::string{text_at(res, 0, 0)}, int_at(res, 0, 1)};
+}
+
+/// Run `fn` in one transaction at READ COMMITTED. The level is set by the first statement, before
+/// any query takes a snapshot: the count under the create lock and the numbers read under a row
+/// lock are exact only when each statement sees what has committed by then, whatever default
+/// isolation the server, the role or the connection string sets. A transaction whose level cannot
+/// be set did not begin: StoreUnavailable, as for a BEGIN that failed. Otherwise StoreUnavailable
+/// when no transaction began, the fault `fn` set when it returned false, DbError otherwise.
 template <class Fn> std::expected<void, Error> in_transaction(pg::PgPool& pool, Fn&& fn) {
     bool ran = false;
     Error fault = Error::DbError;
     const bool committed = pool.with_txn_for(kWriteTimeout, [&](PGconn* conn) {
+        const pg::PgResult level = pg::exec_params(
+            conn, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED", std::vector<std::string>{});
+        if (level.status() != PGRES_COMMAND_OK) {
+            spdlog::error("outbound_connection_store: {}", failure(level, "isolation level"));
+            return false;
+        }
         ran = true;
         return fn(conn, fault);
     });
@@ -630,10 +686,8 @@ std::expected<void, Error> change_one(pg::PgPool& pool, const char* sql,
     if (!lease)
         return std::unexpected(Error::StoreUnavailable);
     const pg::PgResult res = pg::exec_params(lease.get(), sql, params);
-    if (res.status() != PGRES_TUPLES_OK) {
-        spdlog::error("outbound_connection_store: {}", failure(res, "write failed"));
-        return std::unexpected(Error::DbError);
-    }
+    if (res.status() != PGRES_TUPLES_OK)
+        return std::unexpected(single_statement_fault(res, "write failed"));
     if (PQntuples(res.get()) == 0)
         return std::unexpected(Error::NotFound);
     return {};
@@ -709,7 +763,9 @@ OutboundConnectionStore::create(const ConnectionSpec& spec,
             lease.get(),
             "SELECT nextval(pg_get_serial_sequence('outbound_connection_store.connection','id'))",
             std::vector<std::string>{});
-        if (res.status() != PGRES_TUPLES_OK || PQntuples(res.get()) != 1) {
+        if (res.status() != PGRES_TUPLES_OK)
+            return std::unexpected(single_statement_fault(res, "id allocation failed"));
+        if (PQntuples(res.get()) != 1) {
             spdlog::error("outbound_connection_store: {}", failure(res, "id allocation failed"));
             return std::unexpected(Error::DbError);
         }
@@ -796,6 +852,21 @@ OutboundConnectionStore::update(std::int64_t id, std::int64_t revision, const Co
     if (credential) {
         if (const auto fault = validate_credential(spec, credential))
             return std::unexpected(*fault);
+    }
+    // A write that seals reads the slug and the revision of the row first, so that a row that is
+    // gone, a revision that moved or a slug that differs is answered before the KEK operation lock
+    // is asked for and before anything is sealed. Nothing else of the row is read, so a row whose
+    // token endpoint or allowed list is damaged can still be replaced. No database connection is
+    // held after the read. This only refuses early: the same three checks under the row lock
+    // below decide, on the row as it is then.
+    if (credential) {
+        const auto head = read_row_head(pool_, open_, metrics_, id);
+        if (!head)
+            return std::unexpected(head.error());
+        if (head->revision != revision)
+            return std::unexpected(Error::Changed);
+        if (head->slug != spec.slug)
+            return std::unexpected(Error::SlugImmutable);
     }
     const bool authenticated = spec.auth != AuthScheme::None;
     const bool keep = authenticated && !credential;
@@ -1033,12 +1104,12 @@ OutboundConnectionStore::stage(std::int64_t id, std::int64_t revision, std::int6
     return numbers;
 }
 
-OutboundConnectionStore::Result<CredentialNumbers>
-OutboundConnectionStore::promote(std::int64_t id, std::int64_t revision,
-                                 std::int64_t next_revision) {
+OutboundConnectionStore::Result<OutboundConnectionStore::StagedOpen>
+OutboundConnectionStore::open_staged(std::int64_t id, std::int64_t revision,
+                                     std::int64_t next_revision) const {
     if (!open_)
         return std::unexpected(Error::StoreUnavailable);
-    const auto stored = get(id);
+    auto stored = get(id);
     if (!stored)
         return std::unexpected(stored.error());
     if (stored->revision != revision)
@@ -1110,6 +1181,20 @@ OutboundConnectionStore::promote(std::int64_t id, std::int64_t revision,
                                  opened.subspan(parts->secret_at, parts->secret_size)};
     if (validate_credential(stored->spec, staged))
         return unusable("not valid for the connection");
+    return StagedOpen{std::move(*stored), std::move(*plain), parts->user_at,
+                      parts->user_size,   parts->secret_at,  parts->secret_size};
+}
+
+OutboundConnectionStore::Result<CredentialNumbers>
+OutboundConnectionStore::promote(std::int64_t id, std::int64_t revision,
+                                 std::int64_t next_revision) {
+    if (!open_)
+        return std::unexpected(Error::StoreUnavailable);
+    // The first half is shared with open_next. No database connection is held after it.
+    auto staged = open_staged(id, revision, next_revision);
+    if (!staged)
+        return std::unexpected(staged.error());
+    const Bytes opened = staged->plain.span();
 
     // The same bytes, sealed again for the `credential` column: the plaintext is the one that was
     // opened (the same destination, the same layout), held in the one wiping buffer. The current
@@ -1164,6 +1249,17 @@ OutboundConnectionStore::promote(std::int64_t id, std::int64_t revision,
         return std::unexpected(done.error());
     spdlog::info("outbound_connection_store: connection {}: the next credential was promoted", id);
     return numbers;
+}
+
+OutboundConnectionStore::Result<OpenedNext>
+OutboundConnectionStore::open_next(std::int64_t id, std::int64_t revision,
+                                   std::int64_t next_revision) const {
+    auto staged = open_staged(id, revision, next_revision);
+    if (!staged)
+        return std::unexpected(staged.error());
+    return OpenedNext{std::move(staged->connection),
+                      OpenedCredential{std::move(staged->plain), staged->user_at, staged->user_size,
+                                       staged->secret_at, staged->secret_size}};
 }
 
 OutboundConnectionStore::Result<CredentialNumbers>

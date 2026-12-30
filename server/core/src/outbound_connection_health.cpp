@@ -34,7 +34,9 @@ Health derive(const ConnectionHealth& c, bool circuit_known) noexcept {
     if (c.circuit.known && c.circuit.state == CircuitState::HalfOpen) {
         return Health::CircuitHalfOpen;
     }
-    if (c.queue.needs_resolution > 0) {
+    // A request whose check is open waits for the sender, not for an operator: it does not make the
+    // connection read as held. `checking` is a part of `needs_resolution`.
+    if (c.queue.needs_resolution - c.queue.checking > 0) {
         return Health::NeedsResolution;
     }
     if (!circuit_known) {
@@ -55,6 +57,7 @@ HealthReport build_health(std::span<const Connection> connections,
         d.sending += row.depth.sending;
         d.retry_wait += row.depth.retry_wait;
         d.needs_resolution += row.depth.needs_resolution;
+        d.checking += row.depth.checking;
     }
     std::unordered_map<std::int64_t, const CircuitSnapshotRow*> circuit;
     if (circuit_known) {
