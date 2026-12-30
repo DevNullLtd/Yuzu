@@ -137,8 +137,8 @@ was given, never its value.
   may already have received it: that releases the key, so the requests waiting behind it can be sent. A
   `dead` request without an ordering key cannot be cancelled. To resubmit work whose earlier request
   ended `dead` with an ordering key, cancel that request first (or replay it): a new request on the same
-  key queues behind it. When the vendor's answer ended it, search the vendor for the record first (see
-  [Preview and replay](#preview-and-replay)).
+  key queues behind it. Before you resubmit, search the vendor for the record, unless
+  [the request shows that nothing was sent](../outbound-runbook.md#when-to-search-the-vendor-first).
 - **Resolve** acts on a request in `needs_resolution` (the outcome is unknown). Choose `delivered`
   (you found the record in the vendor; give its reference if you have it), `send_again` or `abandon`.
   Every resolve names the attempt number you read (`expected_attempt_no`), so a request that has moved
@@ -217,10 +217,9 @@ metrics, and the reference is not written to the audit row.
   generation, so the vendor sees a new idempotency key, and a full default lifetime (24 hours). It keeps
   its submitter, its caller key, its variables and, if it has one, its ordering key and its place in the
   key's order. It needs no duplicate-risk confirmation, because Yuzu treats a `dead` request as
-  having had no effect in its current generation. When the vendor's answer ended the request
-  (`rejected_by_vendor` or `throttle_beyond_horizon`), Yuzu does not check that the vendor created nothing
-  before it answered: search the vendor for the record before you replay, or before you submit the work
-  again. A replay needs MFA step-up on a browser session and, over MCP, an approval ticket
+  having had no effect in its current generation. Yuzu does not check that the vendor created nothing before it
+  answered: search the vendor for the record before you replay, or before you submit the work again, unless
+  [the request shows that nothing was sent](../outbound-runbook.md#when-to-search-the-vendor-first). A replay needs MFA step-up on a browser session and, over MCP, an approval ticket
   (supervised tier). It counts toward the queue limits as a submit does. The check that refuses a replay
   as `effect_unknown` covers only the attempt of the latest claim. If an operator sent the request again
   before (its `generation` is above 1 after a `send_again`), read the earlier attempts in the audit rows of

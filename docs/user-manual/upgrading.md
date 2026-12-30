@@ -322,8 +322,8 @@ This build is supported in a fresh deployment only, where every writer runs it (
   the existing `OutboundRequest:Write` grant: no new securable, role or setting.
 - **A replay needs MFA step-up on a browser session** and a supervised MCP token needs an approval ticket
   (for the preview as well). It needs no duplicate-risk confirmation, because Yuzu treats a `dead` request as
-  having had no effect in its current generation (when the vendor's answer ended the request, search the
-  vendor for the record before you replay); it sends with a new idempotency key. Its `effect_unknown` check covers only
+  having had no effect in its current generation (search the vendor for the record before you
+  replay, unless [the request shows that nothing was sent](../outbound-runbook.md#when-to-search-the-vendor-first)); it sends with a new idempotency key. Its `effect_unknown` check covers only
   the attempt of the request's latest claim: if an operator sent the request again earlier, read the
   earlier attempts in the audit rows and search the vendor before you replay.
 - **A replay on a paused connection waits at most its 24 hour lifetime**, then the request ends

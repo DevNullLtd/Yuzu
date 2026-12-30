@@ -15271,9 +15271,8 @@ token, an engine principal and an MCP-tier token are refused with `403`. A previ
 Send a `dead` request again. **Permission:** `OutboundRequest:Write` (Administrator by default), MFA step-up on a
 browser session. A token of the supervised tier or lower is refused with `403`; use `replay_outbound_request`.
 Yuzu treats a `dead` request as having had no effect in its current generation (it was refused before a send, or the
-vendor's answer is read as a rejection or a throttle), so a replay needs no duplicate-risk confirmation. When the
-vendor's answer ended the request (`rejected_by_vendor` or `throttle_beyond_horizon`), search the vendor for the
-record before you replay: Yuzu does not check that the vendor created nothing before it answered. The `effect_unknown` check reads only the attempt of the
+vendor's answer is read as a rejection or a throttle), so a replay needs no duplicate-risk confirmation. Search the vendor for the
+record before you replay, unless [the request shows that nothing was sent](../outbound-runbook.md#when-to-search-the-vendor-first): Yuzu does not check that the vendor created nothing before it answered. The `effect_unknown` check reads only the attempt of the
 latest claim: when an operator sent the request again earlier (`generation` above 1 after a `send_again`),
 read the earlier attempts in the audit rows of the request and search the vendor before you replay. The request goes back to `pending` with the generation raised by
 one (so the vendor sees a new idempotency key) and a full default lifetime. It keeps its submitter, its caller key,
@@ -15301,7 +15300,7 @@ nothing. A replay counts toward the queue limits as a submit does.
 | `404` | no such request (`not_found`) |
 | `409` `wrong_state` | the request is not `dead` (the answer names the current state) |
 | `409` `attempt_mismatch` | `expected_attempt_no` is not the request's current attempt number |
-| `409` `payload_expired` | the request's variables were removed 30 days after it ended: submit a new request |
+| `409` `payload_expired` | the request's variables were removed 30 days after it ended: submit a new request, but first search the vendor for the record unless [the request shows that nothing was sent](../outbound-runbook.md#when-to-search-the-vendor-first) |
 | `409` `effect_unknown` | the attempt of the request's latest claim may have reached the vendor: the request is not replayed (an attempt of an earlier claim is not checked) |
 | `409` `duplicate_found` | a check found more than one row for the request, even when a `send_again` was accepted before the finding arrived: the request is not replayed, and its `accepted_actions` list no `replay` |
 | `409` `preview_stale` | the request or its connection's revision changed since the preview: preview again |
