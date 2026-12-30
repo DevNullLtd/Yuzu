@@ -326,6 +326,7 @@ constexpr ExpectedResolution kExpected[] = {
     {"POST",   "/api/v1/outbound/connections/7/credential/stage",      96u * 1024, true, "outbound_connections"},
     {"POST",   "/api/v1/outbound/connections/7/credential/promote",    96u * 1024, true, "outbound_connections"},
     {"POST",   "/api/v1/outbound/connections/7/credential/discard",    96u * 1024, true, "outbound_connections"},
+    {"POST",   "/api/v1/outbound/connections/7/credential/test",       96u * 1024, true, "outbound_connections"},
     {"POST",   "/api/v1/outbound/connectionsevil",                     4u * 1024 * 1024, false, "default"},
     // Outbound requests: a submit body carries the variables of one definition; the same row
     // covers the list and the get (no body).
@@ -704,6 +705,8 @@ TEST_CASE("resolve_body_cap: requires_measurable is ON for /mcp/ and upload_sess
     CHECK(resolve_body_cap("POST", "/api/v1/outbound/connections/7/credential/stage").requires_measurable);
     CHECK(resolve_body_cap("POST", "/api/v1/outbound/connections/7/credential/promote").requires_measurable);
     CHECK(resolve_body_cap("POST", "/api/v1/outbound/connections/7/credential/discard").requires_measurable);
+    CHECK(resolve_body_cap("POST", "/api/v1/outbound/connections/7/credential/test")
+              .requires_measurable);
     CHECK(resolve_body_cap("POST", "/api/v1/outbound/requests").requires_measurable);
     CHECK(resolve_body_cap("POST", "/api/v1/outbound/requests").max_json_values == 1'000);
     CHECK(resolve_body_cap("GET", "/api/v1/file-search/jobs/abc123").requires_measurable);

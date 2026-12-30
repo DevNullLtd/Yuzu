@@ -27,8 +27,10 @@
 
 namespace yuzu::server::outbound {
 
-/// Largest body of any connection write (create, replace, stage, promote or discard), in bytes.
-/// body_cap_policy.hpp carries the same figure.
+struct TrialResult; // outbound_credential_trial.hpp
+
+/// Largest body of any connection write (create, replace, stage, test, promote or discard), in
+/// bytes. body_cap_policy.hpp carries the same figure.
 inline constexpr std::size_t kConnectionBodyMaxBytes = 96u * 1024;
 /// The audit target type of every connection row.
 inline constexpr std::string_view kConnectionTargetType = "OutboundConnection";
@@ -67,21 +69,22 @@ struct BodyFault {
 [[nodiscard]] std::expected<ConnectionRequest, BodyFault>
 parse_connection_body(std::string_view body, BodyMode mode);
 
-/// The three operations on a staged credential, each a POST under `.../credential/`.
-enum class CredentialOp : std::uint8_t { Stage, Promote, Discard };
+/// The four operations on a staged credential, each a POST under `.../credential/`. A test changes
+/// nothing.
+enum class CredentialOp : std::uint8_t { Stage, Promote, Discard, Test };
 
-/// A stage, promote or discard body. The numbers are the caller's own: the store compares them,
-/// so a route must pass these and never the numbers of a read it made itself.
+/// A stage, promote, discard or test body. The numbers are the caller's own: the store compares
+/// them, so a route must pass these and never the numbers of a read it made itself.
 struct CredentialRequest {
-    std::int64_t revision = 0;      ///< Stage and Promote: the revision the caller read (from 1)
+    std::int64_t revision = 0; ///< Stage, Promote and Test: the revision the caller read (1 up)
     std::int64_t next_revision = 0; ///< every operation: the staged-credential counter (from 0)
     std::optional<BodyCredential> credential; ///< Stage only
 };
 
-/// Read a stage (`revision`, `next_revision`, `credential`), promote (`revision`, `next_revision`)
-/// or discard (`next_revision`) body strictly: one object, unique keys, exactly the keys of the
-/// operation. It checks shape only; validate_credential judges the credential against the stored
-/// scheme.
+/// Read a stage (`revision`, `next_revision`, `credential`), promote or test (`revision`,
+/// `next_revision`) or discard (`next_revision`) body strictly: one object, unique keys, exactly
+/// the keys of the operation. It checks shape only; validate_credential judges the credential
+/// against the stored scheme.
 [[nodiscard]] std::expected<CredentialRequest, BodyFault>
 parse_credential_body(std::string_view body, CredentialOp op);
 
@@ -143,8 +146,18 @@ inline constexpr std::string_view kStagedDroppedNote = " staged_credential=dropp
 [[nodiscard]] std::string credential_success_detail(std::string_view attempted,
                                                     const CredentialNumbers& numbers);
 
+/// The detail of the outcome row of a test that ran: `attempted` plus
+/// ` test_result=<result> status_class=<class>`. Both texts are fixed names.
+[[nodiscard]] std::string credential_test_detail(std::string_view attempted,
+                                                 const TrialResult& outcome);
+
+/// The reply of a test that ran: `id`, the two numbers that were tested, `result` and
+/// `status_class`. Nothing else the token endpoint said is in it.
+[[nodiscard]] nlohmann::json credential_test_view(std::int64_t id, const CredentialNumbers& tested,
+                                                  const TrialResult& outcome);
+
 /// What a write did to the credential.
-enum class CredentialChange : std::uint8_t { Set, Kept, None };
+enum class CredentialChange : std::uint8_t { Set, Kept, Removed, None };
 
 /// The detail of an attempted, success or failure row. With `before` (a replace) it also names
 /// the definitions added and removed, bounded. For oauth2_client_credentials it also names the
@@ -154,9 +167,9 @@ enum class CredentialChange : std::uint8_t { Set, Kept, None };
                                                   CredentialChange credential,
                                                   const ConnectionSpec* before = nullptr);
 
-/// The detail of a stage, promote or discard row: the correlation id, the slug, the scheme, the
-/// revision (when the body carries one) and the staged-credential counter. No user name, secret or
-/// sealed value.
+/// The detail of a stage, test, promote or discard row: the correlation id, the slug, the scheme,
+/// the revision (when the body carries one) and the staged-credential counter. No user name, secret
+/// or sealed value.
 [[nodiscard]] std::string credential_audit_detail(std::string_view cid, const ConnectionSpec& spec,
                                                   std::optional<std::int64_t> revision,
                                                   std::int64_t next_revision);

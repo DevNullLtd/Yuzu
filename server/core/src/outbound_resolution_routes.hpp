@@ -19,7 +19,18 @@
 /// step_up_policy.hpp); the service is open (503 when not); the body is read (413 over
 /// kResolutionBodyMaxBytes, 400 when it is not the shape below). The preview is a read: it has
 /// no same-site check and no step-up, but it holds the same permission, because it shows rendered
-/// values that the read views never show. An unwired `auth_fn` or `perm_fn` answers 503.
+/// values that the read views never show. After the gate and the store check, the preview decides
+/// the caller's read scope (`read_scope_fn`, outbound_request_visibility.hpp): without
+/// `OutboundRequestAll:Read` the caller previews the requests they submitted, and another
+/// submitter's id answers exactly as an unknown id does (404 `not_found`). A scope that cannot be
+/// decided answers the 503 `unavailable` of a store that is down, and the service is not asked.
+/// An unwired `auth_fn`, `perm_fn`, `preview_fn` or `read_scope_fn` answers 503.
+///
+/// WHAT THE OTHER THREE SHOW. Cancel, resolve and replay work on any submitter's request for a
+/// holder of `OutboundRequest:Write`: the caller can learn from the answer whether an id exists,
+/// its state, its attempt number, its generation and why an action was refused, and no variable,
+/// URL, header or body. A replay needs a preview token, and the preview gives one only for a
+/// request the caller can preview.
 ///
 /// CANCEL OF A KEYED HEAD. Cancel also accepts a `dead` request that has an ordering key: it ends
 /// as `cancelled`, its first outcome stays on the record, and the later requests of its ordering
@@ -29,12 +40,20 @@
 /// service read, so it never ends a request that was replayed in the meantime. A `pending` or
 /// `retry_wait` request may have been attempted already.
 ///
-/// REPLAY AND PREVIEW. A `dead` request had no effect in its current generation, so a replay
-/// needs no duplicate-risk confirmation: it needs the preview token of a preview the operator read
-/// (the service recomputes it and refuses a stale one) and the attempt number the operator saw. A
-/// replay sends with a new idempotency key. The preview shows the request as the next send would
-/// render it, with personal values masked, the credential header named without a value, and a
-/// `preview_token`. Neither route opens a credential or sends anything.
+/// REPLAY AND PREVIEW. Yuzu treats a `dead` request as having had no effect in its current
+/// generation, so a replay needs no duplicate-risk confirmation. The vendor may have answered this
+/// or an earlier attempt, and Yuzu does not check that it created nothing before it answered.
+/// `outcome` shows only the last settled attempt (a throttle can be followed by a send that did not
+/// go out), so the texts tell the operator to search the vendor for the record before a replay or a
+/// new request unless `attempt_no` is 0 or 1, `generation` is 1, `outcome` is absent or `not_sent`
+/// and the state is not `sending`, `needs_resolution`, `delivered` or `abandoned`. A claim lost
+/// after the send intent writes no outcome: a `send_again` then raises only `generation`, and a
+/// resolve as delivered leaves all three fields as they were. A replay needs the token of a
+/// preview the operator read (the service recomputes it and refuses a stale one) and the attempt
+/// number the operator saw. A replay sends with a new idempotency key. The preview shows the
+/// request as the next send would render it, with personal values masked, the credential
+/// header named without a value, and a `preview_token`. Neither route opens a
+/// credential or sends anything.
 ///
 /// BODIES. Cancel: empty, or one JSON object `{note?}`. Resolve: one JSON object
 /// `{action, expected_attempt_no, external_ref?, confirm_duplicate_risk?, preview_token?, note?}`;
@@ -77,6 +96,8 @@
 #include "http_route_sink.hpp"
 #include "outbound_replay_preview.hpp" // ReplayPreview, PreviewRefusal
 #include "outbound_request.hpp"
+#include "outbound_request_read_scope.hpp"
+#include "outbound_request_visibility.hpp" // ReadScopeFn
 #include "outbound_resolution_service.hpp"
 
 namespace yuzu::server {
@@ -174,7 +195,12 @@ struct ResolutionRefusal {
                           "confirm_duplicate_risk to true to accept the risk of a duplicate");
     case ResolutionError::PayloadExpired:
         return fault(409, "the request's data was removed when its retention period ended, so it "
-                          "cannot be sent again; submit a new request");
+                          "cannot be sent again. Submit a new request, but first search the vendor "
+                          "for the record unless this one shows that nothing was sent: attempt_no "
+                          "is 0 or 1, generation is 1, outcome is absent or not_sent, and state is "
+                          "not sending, needs_resolution, delivered or abandoned. If you cannot "
+                          "read it, search. Do not submit if state is delivered or the record is "
+                          "there; a search that finds nothing is not proof that it is not");
     case ResolutionError::PreviewStale:
         return fault(409, "the request or its connection's settings (revision) changed after the "
                           "preview was made; read the preview again and repeat the call with the "
@@ -184,7 +210,14 @@ struct ResolutionRefusal {
                           "setting can be corrected; then read the preview again. A removed "
                           "connection, a changed pack and stored data that does not render cannot "
                           "be corrected: submit a new request, after cancelling this one if it is "
-                          "dead with an ordering key, which releases its key");
+                          "dead with an ordering key, which releases its key. Before the new "
+                          "request, search the vendor for the record unless this one shows "
+                          "that nothing was sent: attempt_no is 0 or 1, generation is 1, outcome "
+                          "is absent or not_sent (a cancel keeps all three and replaces the "
+                          "reason), and state is not sending, needs_resolution, delivered or "
+                          "abandoned. If you cannot read it, search. Do not submit if state is "
+                          "delivered or the record is there; a search that finds nothing is not "
+                          "proof that it is not");
     case ResolutionError::EffectUnknown:
         return fault(409, "the attempt of the request's latest claim may have reached the vendor, "
                           "so it is not replayed; check the vendor, and submit a new request if "
@@ -277,7 +310,7 @@ public:
     using ReplayFn = std::function<outbound::ResolutionService::Result<outbound::ResolutionResult>(
         const outbound::Actor&, const outbound::ReplayCommand&)>;
     using PreviewFn = std::function<outbound::ResolutionService::Result<outbound::ReplayPreview>(
-        const outbound::Actor&, std::string_view id)>;
+        const outbound::Actor&, std::string_view id, const outbound::RequestReadScope&)>;
 
     struct Deps {
         AuthFn auth_fn;
@@ -293,6 +326,9 @@ public:
         ResolveFn resolve_fn;
         ReplayFn replay_fn;
         PreviewFn preview_fn;
+        /// Whose requests the caller may preview (outbound_request_visibility.hpp); the username
+        /// is the session's. Empty, like an empty `preview_fn`, answers the preview 503.
+        outbound::ReadScopeFn read_scope_fn;
         /// Answers whether the service and the request store are open. Empty = not ready (503).
         std::function<bool()> ready_fn;
     };

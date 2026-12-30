@@ -88,10 +88,13 @@
 /// the request waits), and the token matches the request as it is now. Then the owed row, one
 /// guarded store change (a new generation, so a new wire key) and the outcome row. A replay that
 /// the store refuses as `queue_full` writes its `attempted` row and then a `failure` row. A replay
-/// does not ask for a duplicate-risk confirmation: a `dead` request had no effect in its current
-/// generation. `send_again` accepts the same token and checks it the same way when it is given. The
-/// service writes no audit row for a preview; the REST route writes only the denied
-/// `outbound.request.preview` row of an engine principal's refused call.
+/// does not ask for a duplicate-risk confirmation: Yuzu treats a `dead` request as having had no
+/// effect in its current generation. The vendor may have answered this or an
+/// earlier attempt, and Yuzu does not check that it created nothing before it answered, so the
+/// operator searches the vendor first unless the request shows that nothing was sent. `send_again`
+/// accepts the same token and checks it the same way when it is given. The service writes no audit
+/// row for a preview; the REST route writes only the denied `outbound.request.preview` row of an
+/// engine principal's refused call.
 ///
 /// DUPLICATE RISK. `send_again` is the one place the engine knowingly allows a second effect: the
 /// vendor may already have acted on the earlier send. It is refused unless the caller sets
@@ -103,7 +106,9 @@
 /// the check is open (CheckOpen) and, for good, after it found more than one row (DuplicateFound).
 /// A `replay` of a `dead` request, and the preview of it, are refused DuplicateFound too when a
 /// check found more than one row: a late answer can set that on a request an operator already sent
-/// again. The service reads both from the request's head before it writes anything, and the
+/// again. The preview reads that head with its caller's scope, so a request the scope does not
+/// admit is NotFound and no check state of it is told. The service reads both from the request's
+/// head before it writes anything, and the
 /// store's guard is the authority, so a request whose check opened or whose duplicate was found
 /// after the first read is refused with the same answer from a fresh read. `delivered` and
 /// `abandon` are allowed while the check waits (the request is in `needs_resolution`); while a
@@ -131,6 +136,7 @@
 #include "outbound_enqueue_service.hpp"
 #include "outbound_replay_preview.hpp"
 #include "outbound_request.hpp"
+#include "outbound_request_read_scope.hpp"
 #include "outbound_request_types.hpp"
 
 namespace yuzu {
@@ -269,7 +275,8 @@ enum class ResolutionError : std::uint8_t {
         return "the request queue or the audit record is unavailable, so nothing was changed";
     case ResolutionError::PayloadExpired:
         return "the request's payload is no longer held, so it cannot be sent again: submit a "
-               "new request";
+               "new request, after a search of the vendor for the record unless the request "
+               "shows that nothing was sent";
     case ResolutionError::PreviewStale:
         return "the request or its connection's settings (revision) has changed since the "
                "preview: preview it again";
@@ -377,7 +384,12 @@ public:
     template <class T> using Result = std::expected<T, RequestError>;
     virtual ~ResolutionBackend() = default;
     [[nodiscard]] virtual bool open() const = 0;
-    [[nodiscard]] virtual Result<RequestHead> head_of(std::string_view id) const = 0;
+    /// The head of the request, when `scope` admits it; a request it does not admit is NotFound,
+    /// as an unknown id is. The scope has no default: the preview passes its caller's, and the
+    /// cancel, resolve and replay paths (gated by OutboundRequest:Write alone) pass
+    /// `RequestReadScope::all()` by name.
+    [[nodiscard]] virtual Result<RequestHead> head_of(std::string_view id,
+                                                      const RequestReadScope& scope) const = 0;
     /// The whole stored request (no variables): the columns of the sender's owed outcome row.
     [[nodiscard]] virtual Result<RequestRecord> record_of(std::string_view id) const = 0;
     /// Clears `audit_owed` of attempt `attempt_no` while the request still holds `outcome_reason`,
@@ -396,9 +408,10 @@ public:
     resolve_send_again(std::string_view id, std::int32_t attempt_no, std::chrono::seconds ttl) = 0;
     [[nodiscard]] virtual Result<TransitionOutcome> resolve_abandon(std::string_view id,
                                                                     std::int32_t attempt_no) = 0;
-    /// The whole stored request WITH its variables (what a preview renders).
+    /// The whole stored request WITH its variables (what a preview renders), when `scope` admits
+    /// it; a request it does not admit is NotFound, as an unknown id is.
     [[nodiscard]] virtual Result<RequestRecord>
-    record_with_variables_of(std::string_view id) const = 0;
+    record_with_variables_of(std::string_view id, const RequestReadScope& scope) const = 0;
     /// `dead` -> `pending` as a new generation; QueueFull when a queue cap would be passed.
     [[nodiscard]] virtual Result<TransitionOutcome>
     replay_dead(std::string_view id, std::int32_t attempt_no, std::chrono::seconds ttl) = 0;
@@ -424,7 +437,8 @@ public:
                                     const DefinitionCatalogue* catalogue = nullptr)
         : requests_(requests), connections_(connections), catalogue_(catalogue) {}
     [[nodiscard]] bool open() const override;
-    [[nodiscard]] Result<RequestHead> head_of(std::string_view id) const override;
+    [[nodiscard]] Result<RequestHead> head_of(std::string_view id,
+                                              const RequestReadScope& scope) const override;
     [[nodiscard]] Result<RequestRecord> record_of(std::string_view id) const override;
     [[nodiscard]] Result<bool> mark_audit_written(std::string_view id, std::int32_t attempt_no,
                                                   std::string_view outcome_reason) override;
@@ -438,7 +452,7 @@ public:
     [[nodiscard]] Result<TransitionOutcome> resolve_abandon(std::string_view id,
                                                             std::int32_t attempt_no) override;
     [[nodiscard]] Result<RequestRecord>
-    record_with_variables_of(std::string_view id) const override;
+    record_with_variables_of(std::string_view id, const RequestReadScope& scope) const override;
     [[nodiscard]] Result<TransitionOutcome>
     replay_dead(std::string_view id, std::int32_t attempt_no, std::chrono::seconds ttl) override;
     [[nodiscard]] Result<bool> payload_dropped(std::string_view id) const override;
@@ -503,10 +517,13 @@ public:
     /// replay or `send_again` must carry. Works on a `dead` or `needs_resolution` request (any
     /// other state is WrongState); a `needs_resolution` request whose check is open is CheckOpen,
     /// and a `needs_resolution` or `dead` request whose check found more than one row
-    /// DuplicateFound. A request that could not be sent
-    /// as it stands is NotReplayable (PayloadExpired when its payload is gone); a paused connection
-    /// is not a refusal. The service writes no audit row and counts the action `preview`.
-    [[nodiscard]] Result<ReplayPreview> preview(const Actor& actor, std::string_view id);
+    /// DuplicateFound. A request that could not be sent as it stands is NotReplayable
+    /// (PayloadExpired when its payload is gone); a paused connection is not a refusal. `scope` is
+    /// whose requests the caller may preview: a request it does not admit answers NotFound before
+    /// any state is read, as an unknown id does, with the same count. The service writes no audit
+    /// row and counts the action `preview`.
+    [[nodiscard]] Result<ReplayPreview> preview(const Actor& actor, std::string_view id,
+                                                const RequestReadScope& scope);
 
 private:
     struct Plan;

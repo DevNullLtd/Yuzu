@@ -830,6 +830,14 @@ public:
                                                   const LeaderFence& f) override {
         return store.end_overdue_probes(limit, f);
     }
+    RequestResult<std::optional<DuplicateLook>>
+    next_duplicate_look(const LeaderFence& f, std::span<const std::int64_t> excluded) override {
+        return store.next_duplicate_look(f, excluded);
+    }
+    RequestResult<bool> record_duplicate_step(const LeaderFence& f, std::string_view id,
+                                              const DuplicateStep& step) override {
+        return store.record_duplicate_step(f, id, step);
+    }
     RequestResult<bool> settle(std::string_view id, std::string_view t, const SettleSpec& s,
                                const LeaderFence& f) override {
         if (before_settle)

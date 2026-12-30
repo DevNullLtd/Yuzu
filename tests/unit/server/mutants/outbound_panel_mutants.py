@@ -189,12 +189,14 @@ CORE_MUTANTS = [
         ('if (!d->perm_fn(req, res, "OutboundConnection", "Read"))',
          'if (false && !d->perm_fn(req, res, "OutboundConnection", "Read"))')]),
     ("p04-request-read-skipped", ROUTES, [
-        ('if (!d->perm_fn(req, res, "OutboundRequest", "Read"))',
-         'if (false && !d->perm_fn(req, res, "OutboundRequest", "Read"))')]),
+        ('if (!d->perm_fn(req, res, "OutboundRequestAll", "Read"))',
+         'if (false && !d->perm_fn(req, res, "OutboundRequestAll", "Read"))')]),
     ("p05-request-gate-asks-write", ROUTES, [
-        ('"OutboundRequest", "Read"', '"OutboundRequest", "Write"')]),
+        ('"OutboundRequestAll", "Read"', '"OutboundRequest", "Write"')]),
     ("p06-connection-gate-asks-request", ROUTES, [
-        ('"OutboundConnection", "Read"', '"OutboundRequest", "Read"')]),
+        ('"OutboundConnection", "Read"', '"OutboundRequestAll", "Read"')]),
+    ("p06b-request-gate-asks-own-requests", ROUTES, [
+        ('"OutboundRequestAll", "Read"', '"OutboundRequest", "Read"')]),
     ("p07-securable-gates-before-admin", ROUTES, [
         ("if (!d->admin_fn(req, res))", "@@ADMIN@@"),
         ('if (!d->perm_fn(req, res, "OutboundConnection", "Read"))',

@@ -10,6 +10,15 @@
 /// Every timestamp is authored by Postgres (`now()`); no process clock value is bound into any
 /// statement, and the interface has no parameter that could carry one.
 ///
+/// Read scope: `get`, `list`, `head_of` and `attempts_for` take a RequestReadScope
+/// (outbound_request_read_scope.hpp) with no default. It is a condition of the statement itself, so
+/// a request of another submitter is never fetched, and `NotFound` (an empty list for
+/// `attempts_for`) is the answer for it, as for an unknown id. An internal caller that needs every
+/// submitter's request (the resolution service's cancel, resolve and replay, gated by
+/// `OutboundRequest:Write`) passes `RequestReadScope::all()` by name. `payload_dropped` takes no
+/// scope: it reads one column, and a caller that serves a person reads the request with a scope
+/// first.
+///
 /// Operator writes (PR 1.9): cancel, resolve_delivered, resolve_send_again, resolve_abandon, each
 /// one guarded UPDATE, plus head_of, attempts_for and needs_resolution_stats reads. replay_dead
 /// (PR 2.4) is the same kind of write for a `dead` request, run with the queue-cap check in one
@@ -27,10 +36,22 @@
 /// and `resolve_send_again` is refused while a check is open. Once a check found more than one row
 /// `resolve_send_again` and `replay_dead` are both refused, whatever state the request is in.
 ///
+/// The duplicate look (migration 7): after an unclear send a class C request is sent again only by
+/// an operator (`send_again`, `replay`), and each generation carries a key of its own, so the
+/// vendor may hold more than one record. `effect_sends` counts the send claims that stored a check
+/// delay with their intent, less the ones that ended as not sent; an automatic retry counts too. A
+/// `delivered` request with two or more is read once more, an hour after its last change, once for
+/// each generation, by next_duplicate_look and record_duplicate_step. The look's own columns
+/// (`dup_next_at`, `dup_generation`, `dup_rows`, `dup_result`) are the only ones a step writes,
+/// except that a look that finds more than one record also sets `duplicate_found`: never the state,
+/// the reason, the reference, `updated_at` or `audit_owed`, so the retention windows run from the
+/// delivery.
+///
 /// Writes here: enqueue (a new `pending` request, deduplicated by caller key, under a global queue
 /// cap), expire_due (a `pending` or `retry_wait` request past its expiry becomes `expired`) and,
 /// for the sender (PR 1.6), claim_next, record_send_intent, settle, release_unsent,
-/// record_late_result, reclaim_expired, end_overdue_probes and mark_audit_written. Each of those
+/// record_late_result, reclaim_expired, end_overdue_probes, record_duplicate_step and
+/// mark_audit_written. Each of those
 /// but record_late_result and mark_audit_written embeds the leader epoch fence
 /// (LeaderElector::epoch_fence_sql) in its write, so a former leader changes nothing; a zero-row
 /// answer there means "fenced out or stale", never an error. The `attempt` table holds one row per
@@ -83,6 +104,7 @@
 #include <vector>
 
 #include "outbound_request.hpp"
+#include "outbound_request_read_scope.hpp"
 #include "outbound_request_types.hpp"
 
 namespace yuzu {
@@ -199,12 +221,18 @@ public:
     /// request to see whether it was stored).
     [[nodiscard]] Result<EnqueueOutcome> enqueue(const NewRequest& request);
 
-    /// The request with `id` (a uuid), or NotFound. `with_variables` also reads the canonical
-    /// variable bytes, which can hold Personal-class values; they are empty once the request's
-    /// payload has been dropped. `blocked_by` is filled here and nowhere else: for a `pending` or
-    /// `retry_wait` request that carries an ordering key, the id of the earliest earlier request of
-    /// its connection, submitter and key that is in a blocking state; empty for any other request.
-    [[nodiscard]] Result<RequestRecord> get(std::string_view id, bool with_variables = false) const;
+    /// The request with `id` (a uuid) that `scope` admits, or NotFound. A request of another
+    /// submitter is NotFound, the same answer as an id nothing has: the scope is a condition of
+    /// the SELECT, so a hidden row is never fetched or parsed (not even to learn that it cannot be
+    /// parsed). DbError when the query failed; UnreadableRow when it returned the row and the row
+    /// fails the checked parse (the only call that answers it). `with_variables` also reads the
+    /// canonical variable bytes, which can hold Personal-class values; they are empty once the
+    /// request's payload has been dropped. `blocked_by` is filled here and nowhere else: for a
+    /// `pending` or `retry_wait` request that carries an ordering key, the id of the earliest
+    /// earlier request of its connection, submitter and key that is in a blocking state; empty for
+    /// any other request.
+    [[nodiscard]] Result<RequestRecord> get(std::string_view id, const RequestReadScope& scope,
+                                            bool with_variables = false) const;
     /// Up to `limit` (at most kMaxRequestPage) requests in `state`, oldest first. Never variables.
     [[nodiscard]] Result<std::vector<RequestRecord>> list_by_state(RequestState state,
                                                                    std::size_t limit) const;
@@ -219,11 +247,15 @@ public:
     [[nodiscard]] Result<std::vector<ConnectionQueueCounts>> count_by_connection() const;
 
     /// Up to `limit` (clamped to 1..kMaxListPage) requests, newest first on (created_at_ms, id),
-    /// that match `filter`, after `after` when given. Never variables. The rows and the cursor
-    /// use the same millisecond-truncated creation time, so a page boundary never repeats or
-    /// skips a row. An unreadable row fails the whole call (DbError), as for `get`.
-    [[nodiscard]] Result<ListPage>
-    list(const ListFilter& filter, const std::optional<ListCursor>& after, std::size_t limit) const;
+    /// that `scope` admits and that match `filter`, after `after` when given. Never variables. The
+    /// scope is a condition of the SELECT, applied before the order and the limit, so a page of
+    /// one submitter is full whatever other submitters have queued, and the next cursor is that
+    /// submitter's own last row. The rows and the cursor use the same millisecond-truncated
+    /// creation time, so a page boundary never repeats or skips a row. An unreadable row fails
+    /// the whole call, as DbError (only `get` tells the two faults apart).
+    [[nodiscard]] Result<ListPage> list(const RequestReadScope& scope, const ListFilter& filter,
+                                        const std::optional<ListCursor>& after,
+                                        std::size_t limit) const;
 
     /// Read-only: the request stored under (`namespace_key`, `caller_key`), or nullopt. A request
     /// that has been deleted answers from its tombstone (its id, final state and payload digest),
@@ -353,6 +385,23 @@ public:
     /// touched: it finishes, and a lost one is reclaimed. Returns how many checks ended.
     [[nodiscard]] Result<std::size_t> end_overdue_probes(std::size_t limit,
                                                          const LeaderFence& fence);
+    /// The delivered request whose duplicate look is due first, or nullopt. Due: `delivered`, a
+    /// class C mutation sent at least twice (a send that ended as not sent is not counted)
+    /// (`effect_sends`), no duplicate recorded, no look finished, and kDuplicateLookDelay past the
+    /// delivery (or past the time a step set). A connection in `excluded_connections`, or with a
+    /// `sending` request, is left out, except that an `overdue` look is given whatever its
+    /// connection: nothing is read for it. Reads only, under the epoch fence: a caller that is not
+    /// the leader gets nullopt. Nothing is claimed; record_duplicate_step guards each write.
+    [[nodiscard]] Result<std::optional<DuplicateLook>>
+    next_duplicate_look(const LeaderFence& fence,
+                        std::span<const std::int64_t> excluded_connections) const;
+    /// Stores one step of a look (see DuplicateStep), under the epoch fence. Finish with
+    /// `Duplicate` also sets `duplicate_found`. It never changes the state, the reason, the
+    /// reference, `updated_at` or `audit_owed`. false when the request is not `delivered`, its look
+    /// is finished, a duplicate is recorded, the step is for another generation or the fence no
+    /// longer holds. A step with fields that do not fit its kind is DbError.
+    [[nodiscard]] Result<bool> record_duplicate_step(const LeaderFence& fence, std::string_view id,
+                                                     const DuplicateStep& step);
     /// Clears `audit_owed` of the attempt `attempt_no` once its audit row is stored, but only while
     /// the request still holds the reason the row was built from (`outcome_reason`, 1 to 128
     /// characters; an empty or longer one is DbError). false when the flag was not set, is
@@ -396,8 +445,10 @@ public:
     // --- again (head_of) to learn which guard it failed.
 
     /// The columns an operator action classifies a request by, or NotFound. Plain column reads:
-    /// works on a row `get` would refuse as unparsable.
-    [[nodiscard]] Result<RequestHead> head_of(std::string_view id) const;
+    /// works on a row `get` would refuse as unparsable. `scope` is a condition of the SELECT: a
+    /// request it does not admit is NotFound, as an unknown id is.
+    [[nodiscard]] Result<RequestHead> head_of(std::string_view id,
+                                              const RequestReadScope& scope) const;
 
     /// A request in `from` with attempt number `attempt_no`, the state and attempt the caller
     /// read: `pending` or `retry_wait` with no claim token -> `cancelled`, reason
@@ -458,8 +509,11 @@ public:
                                                             std::int32_t attempt_no);
 
     /// The attempts of a request, oldest first: evidence for an operator, never vendor text. An
-    /// unknown id gives an empty list; the caller reads the request to tell NotFound.
-    [[nodiscard]] Result<std::vector<AttemptEvidence>> attempts_for(std::string_view id) const;
+    /// unknown id gives an empty list; the caller reads the request to tell NotFound. `scope` is a
+    /// condition of the SELECT, on the submitter of the request: a request it does not admit gives
+    /// the empty list, as an unknown id does.
+    [[nodiscard]] Result<std::vector<AttemptEvidence>> attempts_for(std::string_view id,
+                                                                    const RequestReadScope& scope) const;
 
     /// How many requests wait in `needs_resolution` for an operator and how long the oldest has
     /// waited, and how many wait there with an open check, one whose deadline is still ahead

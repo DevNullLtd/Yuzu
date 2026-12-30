@@ -144,8 +144,9 @@ detail, and the two MCP tools (`list_pending_approvals`, `get_pending_approval_c
 2. The non-auditing `Approval:Read` probe: allowed runs the route's gate; unavailable answers 503
    and is never an owner admission; denied goes to step 3. The probe's own session lookup (a second
    one, after the route authenticated the caller) that finds no session answers 401 inside the
-   probe; that is "could not confirm", so it maps to unavailable (503), not to denied. A 403 is the
-   definitive refusal.
+   probe; that is "could not confirm", so it maps to unavailable (503), not to denied. So does a
+   missing grant while this server cannot confirm whether RBAC enforcement is on, and, with RBAC
+   off, an unreadable role of the token's owner. A 403 is the definitive refusal.
 3. A definitively refused caller with a non-empty username is the owner; an empty username falls
    back to the standard 403.
 
