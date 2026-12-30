@@ -330,7 +330,7 @@ void report_filevault_status(yuzu::CommandContext& ctx) {
 
     // sink: bitlocker/report_filevault_status#2 — rung 2, clean argv
     // through the bounded runner (no shell).
-    auto diskutil_output = run_macos_tool(ctx, {"/usr/bin/diskutil", "apfs", "list"}, "diskutil apfs list", hit_deadline);
+    auto diskutil_output = run_macos_tool(ctx, {"/usr/sbin/diskutil", "apfs", "list"}, "diskutil apfs list", hit_deadline);
     auto volumes = yuzu::bitlocker::macos::parse_diskutil_apfs_list(diskutil_output);
     for (const auto& vol : volumes) {
         // plg-L1 (round-4 review): escape every dynamic field before the positional
