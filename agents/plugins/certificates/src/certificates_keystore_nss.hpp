@@ -29,10 +29,8 @@
 // image's own size BEFORE each copy, because no legitimate database holds more than its own bytes: a table whose
 // values are computed (a generated column, a function) cannot make the agent hold more, and the read ends `over_cap`
 // when the budget is spent. A value over the length limit makes SQLite fail the statement, which ends
-// the whole read `unreadable`. The class and the four trust columns are read through the uncharged `blob_of`: column
-// 0 is exactly four bytes (the WHERE clause is an equality on it), and a trust column is copied and dropped before the
-// next one is read, so the most this adds is ONE copy of at most kNssValueLimit (SQLite's own length limit) at a time,
-// never retained, under the trust-row cap and the read's time budget.
+// the whole read `unreadable`. The class and the four trust columns are not copied: each is four bytes read from
+// SQLite's own buffer after its size is tested.
 //
 // THE DATA QUERY HAS NO ORDER BY, ON PURPOSE (kNssDataQuery). On an image with no index on `id`, SQLite plans a
 // temporary sorter for `ORDER BY id` (and for `ORDER BY rowid` when a column is named rowid): it materialises every
@@ -115,14 +113,8 @@ struct Cutoff {
     }
 };
 
-[[nodiscard]] inline std::string blob_of(sqlite3_stmt* s, int col) {
-    const void* p = sqlite3_column_blob(s, col);
-    const int n = sqlite3_column_bytes(s, col);
-    return p != nullptr && n > 0 ? std::string(static_cast<const char*>(p), static_cast<std::size_t>(n)) : std::string{};
-}
-
-/// `blob_of`, charged against `left` BEFORE the copy: nullopt, and nothing copied, when the value is larger than
-/// what the retained-byte budget has left.
+/// A column's bytes, charged against `left` BEFORE the copy: nullopt, and nothing copied, when the value is larger
+/// than what the retained-byte budget has left.
 [[nodiscard]] inline std::optional<std::string> charged_blob_of(sqlite3_stmt* s, int col, std::size_t& left) {
     const void* p = sqlite3_column_blob(s, col);
     const std::size_t n = static_cast<std::size_t>(std::max(sqlite3_column_bytes(s, col), 0));
@@ -132,11 +124,13 @@ struct Cutoff {
     return p != nullptr && n > 0 ? std::string(static_cast<const char*>(p), n) : std::string{};
 }
 
-[[nodiscard]] inline std::uint32_t be32(const std::string& b) {
-    std::uint32_t v = 0;
-    for (const char c : b)
-        v = (v << 8) | static_cast<unsigned char>(c);
-    return b.size() == 4 ? v : 0;
+/// A column of exactly four bytes as a big-endian integer, read from SQLite's own buffer (no copy); 0 for any
+/// other size.
+[[nodiscard]] inline std::uint32_t be32(sqlite3_stmt* s, int col) noexcept {
+    const auto* p = static_cast<const unsigned char*>(sqlite3_column_blob(s, col));
+    if (p == nullptr || sqlite3_column_bytes(s, col) != 4)
+        return 0;
+    return (std::uint32_t{p[0]} << 24) | (std::uint32_t{p[1]} << 16) | (std::uint32_t{p[2]} << 8) | std::uint32_t{p[3]};
 }
 
 /// A trust value as certutil's letter: 2 trusted CA, 1 trusted peer, 3 valid peer, anything else none.
@@ -245,7 +239,7 @@ struct Cutoff {
             fail((rc & 0xFF) == SQLITE_INTERRUPT ? NssEnd::stopped : NssEnd::unreadable);
             break;
         }
-        const std::uint32_t klass = nss_detail::be32(nss_detail::blob_of(stmt.get(), 0));
+        const std::uint32_t klass = nss_detail::be32(stmt.get(), 0);
         const auto issuer = nss_detail::charged_blob_of(stmt.get(), 3, retained_left);
         const auto serial = nss_detail::charged_blob_of(stmt.get(), 4, retained_left);
         if (!issuer || !serial) {
@@ -276,7 +270,7 @@ struct Cutoff {
                 fail(NssEnd::over_cap);
                 break;
             }
-            const auto col = [&](int i) { return nss_detail::be32(nss_detail::blob_of(stmt.get(), i)); };
+            const auto col = [&](int i) { return nss_detail::be32(stmt.get(), i); };
             trust.emplace(identity, nss_detail::trust_flags(col(5), col(6), col(7), col(8)));
         }
     }

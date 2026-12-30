@@ -395,6 +395,23 @@ TEST_CASE("cert9: values larger than the image itself end the read over_cap with
     CHECK(fine->certs.size() == 8);
 }
 
+TEST_CASE("cert9: a computed trust value over the value limit is refused before any copy",
+          "[certificates_keystore][cert9][bounds]") {
+    const auto read = [](int size) {
+        return ks::read_cert9(image_of((std::string("CREATE TABLE nssPublic (id INTEGER PRIMARY KEY, a0 BLOB, a3 BLOB, a11 BLOB, "
+                                                    "a81 BLOB, a82 BLOB, a62c BLOB GENERATED ALWAYS AS (zeroblob(") +
+                                        std::to_string(size) +
+                                        ")), a62d BLOB, a62e BLOB, a62f BLOB); INSERT INTO nssPublic (id, a0, a81, a82) "
+                                        "VALUES (1, x'0000000b', x'aa', x'bb');")
+                                           .c_str()),
+                              sc::kMaxCertsPerSource);
+    };
+    const auto over = read(ks::kNssValueLimit + 1);
+    REQUIRE(over.has_value());
+    CHECK(over->end == ks::NssEnd::unreadable);
+    CHECK(read(16)->end == ks::NssEnd::complete); // the control
+}
+
 TEST_CASE("cert9: the data query plans no temporary sorter on any schema, so the retained-byte budget holds",
           "[certificates_keystore][cert9][bounds]") {
     // `ORDER BY id` plans a TEMP B-TREE whenever the image has no index on id: the sorter materialises every row
@@ -467,4 +484,20 @@ TEST_CASE("unsupported formats: recognised by name and reported without a read, 
     REQUIRE(got.gaps.size() == 1);
     CHECK(got.gaps[0].state == cd::CoverageState::partial);
     CHECK(got.gaps[0].reason.view() == "format_unsupported");
+}
+
+TEST_CASE("cert9: a trust value counts only when its column holds exactly four bytes", "[certificates_keystore][cert9][bounds]") {
+    const auto trust_of = [](const std::string& server) {
+        const auto image = image_of((std::string(kNssPublic) +
+                                     "INSERT INTO nssPublic VALUES (1, x'00000001', x'6e', x'3003020100', x'aa', x'bb', NULL, NULL, NULL, NULL), "
+                                     "(2, x'0000000b', NULL, NULL, x'aa', x'bb', " + server + ", NULL, NULL, NULL);")
+                                        .c_str());
+        const auto got = ks::read_cert9(image, sc::kMaxCertsPerSource);
+        REQUIRE(got.has_value());
+        REQUIRE(got->certs.size() == 1);
+        return got->certs[0].trust;
+    };
+    CHECK(trust_of("x'00000002'") == "C,,"); // the control
+    CHECK(trust_of("x'000002'") == ",,");
+    CHECK(trust_of("x'0000000002'") == ",,");
 }
