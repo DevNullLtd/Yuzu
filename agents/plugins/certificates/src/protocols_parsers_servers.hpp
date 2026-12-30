@@ -298,9 +298,14 @@ inline bool parse_nginx_conf(std::string_view text, const FileCtx& f, NginxState
         if (tok.kind == K::open) {
             if (!detail::may_open(st.blocks.size(), name, out.end()))
                 return false;
-            if (name == "server")
+            // a `server` inside a `server` (nginx refuses the file): the outer block and its pending bindings stay, and
+            // the inner one is an unnamed block, so its `}` does not close the outer server
+            const bool nested = name == "server" && st.server.has_value();
+            if (nested)
+                out.end().partial(reason::malformed_config);
+            else if (name == "server")
                 st.server = NginxServer{.ordinal = ++st.servers_opened, .context = detail::nginx_level(st)};
-            st.blocks.push_back(name);
+            st.blocks.push_back(nested ? std::string{} : name);
             continue;
         }
         // a directive

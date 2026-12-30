@@ -2763,3 +2763,19 @@ TEST_CASE("protocols legs: list_config_dir over the real leg lists a real drive 
 }
 
 #endif // _WIN32
+
+TEST_CASE("protocols legs: a server opened inside a server keeps the outer block and its bindings", "[protocols][legs]") {
+    Fake f;
+    f.files["/etc/nginx/nginx.conf"] = "http {\n server {\n  listen 443 ssl;\n  ssl_certificate /etc/ssl/outer.pem;\n"
+                                       "  server {\n  }\n  ssl_protocols TLSv1.3;\n }\n}\n";
+    const auto g = collect(find(plan_linux(), "linux.nginx"), f);
+    CHECK(g.end.reason() == reason::malformed_config);
+    const auto one_with = [&](std::string_view a, std::string_view b) {
+        return std::count_if(g.rows.begin(), g.rows.end(), [&](const std::string& r) {
+            return r.find(a) != std::string::npos && r.find(b) != std::string::npos;
+        }) == 1;
+    };
+    // the certificate named before the nested block is bound, and the line after it is still the outer server's
+    CHECK(one_with("server:1|443|", "/etc/ssl/outer.pem"));
+    CHECK(one_with("server:1|ssl_protocols", "TLSv1.3"));
+}
