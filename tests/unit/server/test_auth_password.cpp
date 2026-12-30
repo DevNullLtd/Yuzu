@@ -270,9 +270,9 @@ TEST_CASE("verify_password: an unknown user costs a PBKDF2, like a wrong passwor
     }
     INFO("known " << known.count() << " ns, unknown " << unknown.count() << " ns, rounds "
                   << rounds);
-    // Before the F38 fix the unknown path returned in microseconds (a DB read only). This
-    // is a coarse check: it reliably catches an unknown path at a quarter of the known cost
-    // or less, and may pass one near half.
+    // An unknown path that skips the hash costs microseconds (a DB read only). This is a
+    // coarse check: it reliably catches an unknown path at a quarter of the known cost or
+    // less, and may pass one near half.
     CHECK(unknown * 2 > known);
 }
 

@@ -49,6 +49,11 @@ def hits_in(text: str) -> list[int]:
     ]
 
 
+def unread_roots(read) -> list[str]:
+    """The ROOTS with no file in `read`: a root missing from the listing is not a clean root."""
+    return [r for r in ROOTS if not any(rel.startswith(r + "/") for rel in read)]
+
+
 def _selfcheck() -> None:
     # Explicit raises, not `assert`: python3 -O strips asserts.
     for s in (
@@ -73,6 +78,11 @@ def _selfcheck() -> None:
     ):
         if hits_in(s):
             raise SystemExit(f"selfcheck: wrongly matched {s!r}")
+    # `sdkx/` and `server/sdk/` are not the `sdk` root.
+    if unread_roots([f"{r}/a.cpp" for r in ROOTS]) or unread_roots(
+        ["server/sdk/a.h", "agents/a.h", "common/a.h", "sdkx/a.h", "gateway/a.h"]
+    ) != ["sdk"]:
+        raise SystemExit("selfcheck: unread_roots is wrong")
 
 
 def main() -> int:
@@ -89,6 +99,9 @@ def main() -> int:
         hits += [f"{rel}:{n}" for n in hits_in(lines)]
     if MUST_READ not in read:
         print(f"FAIL: {MUST_READ} was not read; if it moved, update MUST_READ")
+        return 1
+    if missing := unread_roots(read):
+        print(f"FAIL: no source file was read under {missing}; if a root moved, update ROOTS")
         return 1
     if hits:
         print(

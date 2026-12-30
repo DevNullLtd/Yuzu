@@ -768,7 +768,7 @@ TEST_CASE("x509_ca: build CRL over revoked serials", "[pki][crl]") {
     REQUIRE_FALSE(empty->empty());
 }
 
-// #11194. Coverage of concurrent issuance, NOT the guard against going back to
+// #11194. Coverage of concurrent issuance, NOT the guard against a call to
 // X509V3_EXT_conf_nid: TSan sees that race only when the first use in the process is
 // concurrent, and earlier cases here run first. tests/test_no_openssl_classic_conf_lexical.py
 // is the guard.
