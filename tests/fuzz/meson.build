@@ -175,6 +175,12 @@ fuzz_targets = {
     'deps': [spdlog_dep, fuzz_openssl_dep],
     'inc': cert_parser_inc,
   },
+  # The whole GnuPG keybox read (parse_key_file and decode_object).
+  'fuzz_cert_keybox': {
+    'sources': files('fuzz_cert_keybox.cpp'),
+    'deps': [spdlog_dep, fuzz_openssl_dep],
+    'inc': cert_parser_inc,
+  },
 }
 
 foreach name, spec : fuzz_targets

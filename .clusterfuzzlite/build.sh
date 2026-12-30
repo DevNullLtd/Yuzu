@@ -175,3 +175,9 @@ build_target fuzz_cert_ssh \
   $CERT_PARSER \
   "$SRC_DIR/tests/fuzz/fuzz_cert_ssh.cpp" \
   $CRYPTO
+
+# The whole GnuPG keybox read (parse_key_file and decode_object).
+build_target fuzz_cert_keybox \
+  $CERT_PARSER \
+  "$SRC_DIR/tests/fuzz/fuzz_cert_keybox.cpp" \
+  $CRYPTO
