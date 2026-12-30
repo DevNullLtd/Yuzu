@@ -121,7 +121,7 @@ fuzz_targets = {
     'deps': [],
   },
   # The pure closure of the certificate extractor: cert_der.hpp and cert_object.hpp (agents/shared, found
-  # through server_src_inc). No libcrypto: the container build has no OpenSSL.
+  # through server_src_inc). No libcrypto.
   'fuzz_cert_der': {
     'sources': files('fuzz_cert_der.cpp'),
     'deps': [],

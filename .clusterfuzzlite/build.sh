@@ -1,9 +1,11 @@
 #!/bin/bash -eu
 # ClusterFuzzLite build script — compiles each libFuzzer harness directly with
 # the OSS-Fuzz-provided instrumented toolchain ($CC/$CXX/$CXXFLAGS/
-# $LIB_FUZZING_ENGINE). Deliberately NO meson/vcpkg in here: the fuzz targets
-# are closure-light (in-tree sources, the STL, and nlohmann where a target parses JSON), and a from-source vcpkg bootstrap
-# inside this container would be minutes of fragility for zero extra coverage.
+# $LIB_FUZZING_ENGINE). Deliberately NO meson/vcpkg in here: a target needs
+# in-tree sources, the STL, header-only nlohmann and spdlog, and at most
+# OpenSSL, SQLite or libxml2, which this script compiles from the sources the
+# Dockerfile fetched. A from-source vcpkg bootstrap inside this container would
+# be minutes of fragility for zero extra coverage.
 #
 # KEEP IN SYNC with tests/fuzz/meson.build (same harness list, same extra
 # sources). Drift is caught by the cflite-pr.yml build job on any PR touching
@@ -16,6 +18,35 @@
 SRC_DIR="$SRC/Yuzu"
 INC="-I$SRC_DIR/server/core/src -I$SRC_DIR/agents/shared -I$SRC_DIR/common/include -I$SRC/nlohmann_json/include"
 STD="-std=c++23"
+
+# OpenSSL, SQLite and libxml2 as static libraries under $WORK, compiled with the toolchain's own flags, so they carry
+# the same sanitizer and coverage instrumentation as the targets. The feature sets mirror the vcpkg ports this repo
+# builds (vcpkg.json: no shared OpenSSL, apps or modules; SQLite's two column/notify options; libxml2 without iconv
+# or zlib).
+DEPS="$WORK/deps"
+JOBS="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN)"
+mkdir -p "$DEPS/include" "$DEPS/lib" "$WORK/openssl"
+
+(
+  cd "$WORK/openssl"
+  CC="$CC" CXX="$CXX" CFLAGS="$CFLAGS" CXXFLAGS="$CXXFLAGS" "$SRC/openssl/Configure" \
+    --prefix="$DEPS" --libdir=lib no-shared no-module no-apps no-tests no-docs enable-ec_nistp_64_gcc_128
+  make -j"$JOBS" build_libs >"$WORK/openssl-build.log"
+  make install_dev >>"$WORK/openssl-build.log"
+)
+
+# shellcheck disable=SC2086 — $CFLAGS is a flag list by contract
+$CC $CFLAGS -DSQLITE_OS_UNIX=1 -DSQLITE_ENABLE_COLUMN_METADATA=1 -DSQLITE_ENABLE_UNLOCK_NOTIFY=1 \
+  -c "$SRC/sqlite/sqlite3.c" -o "$WORK/sqlite3.o"
+ar rcs "$DEPS/lib/libsqlite3.a" "$WORK/sqlite3.o"
+cp "$SRC/sqlite/sqlite3.h" "$DEPS/include/"
+
+cmake -S "$SRC/libxml2" -B "$WORK/libxml2" -DCMAKE_C_COMPILER="$CC" -DCMAKE_C_FLAGS="$CFLAGS" \
+  -DCMAKE_BUILD_TYPE= -DBUILD_SHARED_LIBS=OFF -DCMAKE_INSTALL_PREFIX="$DEPS" -DCMAKE_INSTALL_LIBDIR=lib \
+  -DLIBXML2_WITH_ICONV=OFF -DLIBXML2_WITH_ZLIB=OFF -DLIBXML2_WITH_PROGRAMS=OFF -DLIBXML2_WITH_TESTS=OFF \
+  -DLIBXML2_WITH_PYTHON=OFF >"$WORK/libxml2-build.log"
+cmake --build "$WORK/libxml2" -j "$JOBS" >>"$WORK/libxml2-build.log"
+cmake --install "$WORK/libxml2" >>"$WORK/libxml2-build.log"
 
 build_target() {
   local name="$1"; shift
@@ -101,7 +132,7 @@ build_target fuzz_mount_entries \
   "$SRC_DIR/tests/fuzz/fuzz_mount_entries.cpp"
 
 # The pure closure of the certificate extractor (cert_der.hpp, cert_object.hpp under agents/shared, already
-# on the include path above). No libcrypto: this container has no OpenSSL.
+# on the include path above). No libcrypto.
 build_target fuzz_cert_der \
   "$SRC_DIR/tests/fuzz/fuzz_cert_der.cpp"
 

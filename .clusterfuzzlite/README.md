@@ -61,12 +61,15 @@ the crash upload, a failed run uploads `out/artifacts` as the
 | `fuzz_binary_version` | the version and product a PE, ELF or Mach-O file declares (the file search `version` and `product` filters), including a file that stops answering or changes mid-read | the agent reads the header of any name-matched file, so a planted file decides what the adapter reports |
 | `fuzz_component_native` | an ELF shared object's SONAME and a Mach-O (thin or fat) library's install name | a planted library's bytes decide what the agent reads and lists |
 
-Every target is deliberately **closure-light** (in-tree sources, the STL, and nlohmann where a target parses JSON) so this
-container needs no meson/vcpkg. The same sources build two ways:
+The container needs no meson/vcpkg. A target compiles from in-tree sources, the STL and header-only nlohmann and
+spdlog; a full-parser target also links OpenSSL, SQLite or libxml2. `build.sh` compiles those three from the pinned
+source archives the Dockerfile fetches (SHA-256 checked), with the toolchain flags, so the libraries are instrumented
+like the targets. The same harness sources build two ways:
 
 - `build.sh` (here) — direct `$CXX` compile against `$LIB_FUZZING_ENGINE`.
 - `tests/fuzz/meson.build` — `-Dbuild_fuzzers=true` (clang only) for local
-  work, plus a deterministic seed-replay smoke in the `fuzz` meson suite.
+  work, plus a deterministic seed-replay smoke in the `fuzz` meson suite. It links the vcpkg builds of the libraries,
+  which carry no instrumentation: a smoke run of the seeds, not a fuzzing run of the libraries.
 
 **Adding a harness = edit both files** (each has a keep-in-sync banner),
 drop 2-3 seeds in `tests/fuzz/corpus/<target>/`, and add the new sources'
@@ -92,7 +95,7 @@ in `tests/fuzz/corpus/`.
   highest-value remaining parsers; both link RE2 (+abseil), which needs an
   instrumented from-source build in this container. Add via pinned clones in
   the Dockerfile once the harness set has soaked.
-- `certificates_profiles.hpp` (certificate payloads of configuration and provisioning profiles): it parses with libxml2, which is outside the closure above (in-tree sources, the STL, nlohmann). Its hostile-input cases run in the unit suite (`tests/unit/test_certificates_profiles.cpp`).
+- `certificates_profiles.hpp` (certificate payloads of configuration and provisioning profiles) has no target yet. Its hostile-input cases run in the unit suite (`tests/unit/test_certificates_profiles.cpp`).
 - Dependabot watch on this Dockerfile's `base-builder` digest.
 
 (The batch-fuzzing + corpus-pruning leg shipped as `cflite-batch.yml` —
