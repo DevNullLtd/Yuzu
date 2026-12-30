@@ -40,12 +40,20 @@
 /// service read, so it never ends a request that was replayed in the meantime. A `pending` or
 /// `retry_wait` request may have been attempted already.
 ///
-/// REPLAY AND PREVIEW. A `dead` request had no effect in its current generation, so a replay
-/// needs no duplicate-risk confirmation: it needs the preview token of a preview the operator read
-/// (the service recomputes it and refuses a stale one) and the attempt number the operator saw. A
-/// replay sends with a new idempotency key. The preview shows the request as the next send would
-/// render it, with personal values masked, the credential header named without a value, and a
-/// `preview_token`. Neither route opens a credential or sends anything.
+/// REPLAY AND PREVIEW. Yuzu treats a `dead` request as having had no effect in its current
+/// generation, so a replay needs no duplicate-risk confirmation. The vendor may have answered this
+/// or an earlier attempt, and Yuzu does not check that it created nothing before it answered.
+/// `outcome` shows only the last settled attempt (a throttle can be followed by a send that did not
+/// go out), so the texts tell the operator to search the vendor for the record before a replay or a
+/// new request unless `attempt_no` is 0 or 1, `generation` is 1, `outcome` is absent or `not_sent`
+/// and the state is not `sending`, `needs_resolution`, `delivered` or `abandoned`. A claim lost
+/// after the send intent writes no outcome: a `send_again` then raises only `generation`, and a
+/// resolve as delivered leaves all three fields as they were. A replay needs the token of a
+/// preview the operator read (the service recomputes it and refuses a stale one) and the attempt
+/// number the operator saw. A replay sends with a new idempotency key. The preview shows the
+/// request as the next send would render it, with personal values masked, the credential
+/// header named without a value, and a `preview_token`. Neither route opens a
+/// credential or sends anything.
 ///
 /// BODIES. Cancel: empty, or one JSON object `{note?}`. Resolve: one JSON object
 /// `{action, expected_attempt_no, external_ref?, confirm_duplicate_risk?, preview_token?, note?}`;
@@ -187,7 +195,12 @@ struct ResolutionRefusal {
                           "confirm_duplicate_risk to true to accept the risk of a duplicate");
     case ResolutionError::PayloadExpired:
         return fault(409, "the request's data was removed when its retention period ended, so it "
-                          "cannot be sent again; submit a new request");
+                          "cannot be sent again. Submit a new request, but first search the vendor "
+                          "for the record unless this one shows that nothing was sent: attempt_no "
+                          "is 0 or 1, generation is 1, outcome is absent or not_sent, and state is "
+                          "not sending, needs_resolution, delivered or abandoned. If you cannot "
+                          "read it, search. Do not submit if state is delivered or the record is "
+                          "there; a search that finds nothing is not proof that it is not");
     case ResolutionError::PreviewStale:
         return fault(409, "the request or its connection's settings (revision) changed after the "
                           "preview was made; read the preview again and repeat the call with the "
@@ -197,7 +210,14 @@ struct ResolutionRefusal {
                           "setting can be corrected; then read the preview again. A removed "
                           "connection, a changed pack and stored data that does not render cannot "
                           "be corrected: submit a new request, after cancelling this one if it is "
-                          "dead with an ordering key, which releases its key");
+                          "dead with an ordering key, which releases its key. Before the new "
+                          "request, search the vendor for the record unless this one shows "
+                          "that nothing was sent: attempt_no is 0 or 1, generation is 1, outcome "
+                          "is absent or not_sent (a cancel keeps all three and replaces the "
+                          "reason), and state is not sending, needs_resolution, delivered or "
+                          "abandoned. If you cannot read it, search. Do not submit if state is "
+                          "delivered or the record is there; a search that finds nothing is not "
+                          "proof that it is not");
     case ResolutionError::EffectUnknown:
         return fault(409, "the attempt of the request's latest claim may have reached the vendor, "
                           "so it is not replayed; check the vendor, and submit a new request if "

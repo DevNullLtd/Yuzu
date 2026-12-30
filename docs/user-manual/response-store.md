@@ -383,6 +383,8 @@ operator-visible notes:
     number of concurrent writers.
 - **Facets are bounded.** Each response keeps the distinct (column, value) pairs of its output as
   facets, which drive the facet filter, group-from-results and the agent-count preview.
+  - **`bitlocker`'s status row.** The leading `status|state|<level>|<reasons>` row is indexed on its
+    first column only, so a filter on Volume, State or Method does not match a device by that row.
   - **Long values.** A value over 2048 bytes (measured on the value as stored, after invalid UTF-8
     and NUL bytes are rewritten) is left out of the response's facets. It is excluded, never
     truncated, because a prefix would be a different value than the one the agent reported. The

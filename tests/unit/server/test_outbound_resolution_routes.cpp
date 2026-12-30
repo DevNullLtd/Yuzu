@@ -22,6 +22,7 @@
 #include <iterator>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -773,6 +774,47 @@ TEST_CASE("every refusal of the service has its fixed status, reason, text and h
             CHECK_FALSE(j.contains("data"));
         }
     }
+}
+
+TEST_CASE("every refusal that advises a new request asks for the vendor search first",
+          "[outbound_resolution_routes][errors][replay]") {
+    std::set<std::string> advising;
+    for (std::size_t i = 0; i < static_cast<std::size_t>(ResolutionError::kCount); ++i) {
+        const auto refusal = resolution_refusal_of(static_cast<ResolutionError>(i));
+        const std::string text = std::string{refusal.message} + " | " +
+                                 std::string{refusal.remediation};
+        if (!has(text, "submit a new request") && !has(text, "Submit a new request"))
+            continue;
+        INFO(refusal.reason << ": " << text);
+        advising.insert(std::string{refusal.reason});
+        // An unknown outcome sends every caller to the vendor, whatever the request shows.
+        if (refusal.reason == "effect_unknown") {
+            CHECK(has(text, "check the vendor"));
+            continue;
+        }
+        const std::string advice{refusal.remediation};
+        CHECK(has(advice, "search the vendor for the record"));
+        // The condition uses fields a cancel keeps, not the reason, which it replaces, and the
+        // attempt number, because the outcome shows only the last settled attempt.
+        CHECK(has(advice, "attempt_no is 0 or 1"));
+        CHECK(has(advice, "outcome is absent or not_sent"));
+        CHECK(has(advice, "generation is 1"));
+        CHECK(has(advice, "state is not sending, needs_resolution, delivered or abandoned"));
+        CHECK(has(advice, "If you cannot read it, search"));
+        CHECK_FALSE(has(text, reason::kRejectedByVendor));
+        CHECK_FALSE(has(text, reason::kThrottleBeyondHorizon));
+        CHECK(has(advice, "Do not submit if state is delivered or the record is there"));
+        CHECK(has(advice, "finds nothing is not proof"));
+    }
+    CHECK(advising == std::set<std::string>{"effect_unknown", "not_replayable", "payload_expired"});
+    const std::string expired{resolution_refusal_of(ResolutionError::PayloadExpired).message};
+    CHECK(has(expired, "search of the vendor for the record unless the request shows that "
+                       "nothing was sent"));
+    // The search comes after the step that ends the request.
+    const std::string blocked{resolution_refusal_of(ResolutionError::NotReplayable).remediation};
+    const auto ends = blocked.find("after cancelling this one");
+    REQUIRE(ends != std::string::npos);
+    CHECK(ends < blocked.find("search the vendor for the record"));
 }
 
 TEST_CASE("a refusal that found the request in a state names that state in the remediation",

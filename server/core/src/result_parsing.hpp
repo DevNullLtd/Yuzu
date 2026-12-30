@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -57,6 +58,8 @@ inline const std::vector<std::string>& columns_for_plugin(const std::string& plu
         {"netstat",     {"Agent", "Proto", "Local Addr", "Local Port",
                          "Remote Addr", "Remote Port", "State", "PID"}},
         {"vuln_scan",   {"Agent", "Severity", "Category", "Title", "Detail"}},
+        // bitlocker.state: every row, the leading status row included, is four cells.
+        {"bitlocker",   {"Agent", "Row Kind", "Volume", "State", "Method"}},
         {"echo",         {"Agent", "Output"}}, // Dynamic: overridden by __schema__ protocol
     };
     static const std::vector<std::string> kKeyValue{"Agent", "Key", "Value"};
@@ -65,7 +68,7 @@ inline const std::vector<std::string>& columns_for_plugin(const std::string& plu
         "users",           "installed_apps",  "msi_packages",  "network_config",
         "diagnostics",     "agent_actions",   "processes",     "services",
         "files",           "network_diag",    "network_actions","firewall",
-        "antivirus",       "bitlocker",       "windows_updates","event_logs",
+        "antivirus",       "windows_updates","event_logs",
         "sccm",            "script_exec",     "software_actions","interaction"};
 
     auto it = kSchemas.find(plugin);
@@ -198,6 +201,21 @@ inline std::vector<std::string> split_fields(const std::string& plugin,
     }
     // Default: split on all pipes
     return split_all_pipes(line);
+}
+
+/// The typed status row of a protection-style answer (`status|<action>|<level>|<tokens>`), split
+/// into cells. It says how the read went and can be exactly as wide as a data row, so a
+/// row-discriminator matcher reads it on the first column only.
+inline bool is_typed_status_row(const std::vector<std::string>& cells) {
+    return cells.size() == 4 && cells[0] == "status" &&
+           (cells[2] == "supported" || cells[2] == "constrained" || cells[2] == "unsupported");
+}
+
+/// Whether a row answers only the first column of the dashboard filter and the stored facets.
+/// The facet index knows a row by its plugin alone; `bitlocker`'s typed status row is the one kept
+/// out of the other columns. Every other plugin's row filters and facets on every column.
+inline bool first_column_only_row(std::string_view plugin, const std::vector<std::string>& cells) {
+    return plugin == "bitlocker" && is_typed_status_row(cells);
 }
 
 // -- Output line iteration ----------------------------------------------------

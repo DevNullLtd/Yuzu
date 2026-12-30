@@ -1513,6 +1513,45 @@ TEST_CASE("views: the check is shown only while it is open or found more than on
     CHECK_FALSE(request_item_view(r, "records").contains("check"));
 }
 
+TEST_CASE(
+    "view: a delivered request flagged by the duplicate look shows the check and nothing else "
+    "changes",
+    "[outbound_request_routes][views][outbound_duplicate]") {
+    Harness h;
+    h.start();
+    auto r = sample_record();
+    r.state = RequestState::Delivered;
+    r.outcome = "delivered";
+    r.outcome_reason = "ok";
+    r.audit_owed = false;
+
+    // No finding: no check, and nothing to do.
+    h.get_answer = r;
+    auto plain = body_of(*h.call("GET", std::string{kBase} + "/abc"))["data"];
+    CHECK_FALSE(plain.contains("check"));
+    CHECK(plain["state"] == "delivered");
+    CHECK(plain["accepted_actions"] == json::array());
+
+    // A look found more than one record: the check shows a closed flag with no deadline. The state,
+    // the reason, the reference flag and the actions are the ones of the request without it.
+    r.duplicate_found = true;
+    h.get_answer = r;
+    const auto flagged = body_of(*h.call("GET", std::string{kBase} + "/abc"))["data"];
+    REQUIRE(flagged.contains("check"));
+    CHECK(flagged["check"] == json{{"open", false}, {"duplicate_found", true}});
+    CHECK_FALSE(flagged["check"].contains("deadline_ms"));
+    CHECK(flagged["state"] == plain["state"]);
+    CHECK(flagged["outcome_reason"] == plain["outcome_reason"]);
+    CHECK(flagged["has_ref"] == plain["has_ref"]);
+    CHECK(flagged["external_ref"] == plain["external_ref"]);
+    CHECK(flagged["updated_at_ms"] == plain["updated_at_ms"]);
+    CHECK(flagged["accepted_actions"] == json::array());
+    CHECK(flagged["accepted_actions"] == plain["accepted_actions"]);
+
+    // The list view carries no check, flagged or not.
+    CHECK_FALSE(request_item_view(r, "records").contains("check"));
+}
+
 TEST_CASE("check reasons: each has a sentence, none says the record does not exist, others have "
           "none",
           "[outbound_request_routes][views][outbound_probe]") {

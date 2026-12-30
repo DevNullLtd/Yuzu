@@ -723,6 +723,14 @@ public:
     RequestResult<std::size_t> end_overdue_probes(std::size_t, const LeaderFence&) override {
         return std::size_t{0};
     }
+    RequestResult<std::optional<DuplicateLook>>
+    next_duplicate_look(const LeaderFence&, std::span<const std::int64_t>) override {
+        return std::optional<DuplicateLook>{}; // no delivered request is waiting for a look
+    }
+    RequestResult<bool> record_duplicate_step(const LeaderFence&, std::string_view,
+                                              const DuplicateStep&) override {
+        return false;
+    }
     RequestResult<std::int64_t> count_audit_owed() const override { return 0; }
     RequestResult<std::int64_t> oldest_audit_owed_age_seconds() const override { return 0; }
 

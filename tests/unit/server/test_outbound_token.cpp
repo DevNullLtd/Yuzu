@@ -6,7 +6,9 @@
  * own. The token source runs over a scripted transport and a fake clock: the cache, the
  * fingerprint, the failure memory, single-flight with real threads, the proven-token rule and the
  * metrics. The wire cases send the source's request through the real transport to the fake vendor
- * on loopback and check what arrives, byte for byte.
+ * on loopback and check what arrives, byte for byte. The one call of a token request that the
+ * source and the test of a staged credential share (call_token_endpoint) has cases of its own,
+ * over the scripted transport and over the wire.
  *
  * Every leak case looks for the client secret, the client id and the access token in raw, Base64,
  * URL-encoded and hex form (and the Basic `id:secret` form) in every place a value could land:
@@ -982,6 +984,251 @@ TEST_CASE("T-TOK source: the call is bounded by the fetch deadline and carries t
 }
 
 // ==================================================================================================
+// One call to a token endpoint
+// ==================================================================================================
+
+namespace {
+
+[[nodiscard]] OAuthSettings oauth_with(OAuthClientAuth style) {
+    OAuthSettings oauth = make_connection().spec.oauth;
+    oauth.client_auth = style;
+    return oauth;
+}
+
+/// One call of `call_token_endpoint` on `transport` with the test's own client id and secret.
+[[nodiscard]] TokenCall call_on(OutboundTransport& transport,
+                                OAuthClientAuth style = OAuthClientAuth::Basic,
+                                std::chrono::milliseconds deadline = 10s,
+                                std::string_view id = kClientId,
+                                std::string_view secret = kClientSecret) {
+    const OpenedCredential credential = opened(id, secret);
+    return call_token_endpoint(transport, oauth_with(style), "https",
+                               DestinationPolicy::public_only(), credential, deadline);
+}
+
+} // namespace
+
+TEST_CASE("T-TOK call: each answer of the endpoint is classified, with one send and no retry",
+          "[outbound_token]") {
+    struct Row {
+        const char* what;
+        SendResult result;
+        bool token;
+        TokenFaultKind kind; // meaningful when there is no token
+        const char* label;
+        const char* status_class;
+    };
+    SendResult encoded = answer(200, token_json(kToken));
+    encoded.core.body_not_identity = true;
+    const std::vector<Row> rows = {
+        {"200 with a token", answer(200, token_json(kToken, 1799)), true,
+         TokenFaultKind::Unavailable, "ok", "2xx"},
+        {"401", answer(401, "{\"error\":\"invalid_client\"}"), false, TokenFaultKind::Refused,
+         "refused", "4xx"},
+        {"403", answer(403), false, TokenFaultKind::Refused, "refused", "4xx"},
+        {"400", answer(400), false, TokenFaultKind::Refused, "refused", "4xx"},
+        {"499", answer(499), false, TokenFaultKind::Refused, "refused", "4xx"},
+        {"500", answer(500), false, TokenFaultKind::Unavailable, "unavailable", "5xx"},
+        {"599", answer(599), false, TokenFaultKind::Unavailable, "unavailable", "5xx"},
+        {"408", answer(408), false, TokenFaultKind::Unavailable, "unavailable", "4xx"},
+        {"425", answer(425), false, TokenFaultKind::Unavailable, "unavailable", "4xx"},
+        {"429", answer(429), false, TokenFaultKind::Unavailable, "unavailable", "4xx"},
+        {"200 with no JSON", answer(200, "<html>"), false, TokenFaultKind::InvalidResponse,
+         "invalid_response", "2xx"},
+        {"200 with no token", answer(200, "{\"token_type\":\"bearer\"}"), false,
+         TokenFaultKind::InvalidResponse, "invalid_response", "2xx"},
+        {"200 with a mac token", answer(200, "{\"access_token\":\"t\",\"token_type\":\"mac\"}"),
+         false, TokenFaultKind::InvalidResponse, "invalid_response", "2xx"},
+        {"200 with an encoded body", encoded, false, TokenFaultKind::InvalidResponse,
+         "invalid_response", "2xx"},
+        {"201", answer(201, token_json(kToken)), false, TokenFaultKind::InvalidResponse,
+         "invalid_response", "2xx"},
+        {"204", answer(204), false, TokenFaultKind::InvalidResponse, "invalid_response", "2xx"},
+        {"302", answer(302, "", {{"Location", "https://elsewhere.example.test/"}}), false,
+         TokenFaultKind::InvalidResponse, "invalid_response", "3xx"},
+        {"100", answer(100), false, TokenFaultKind::InvalidResponse, "invalid_response", "none"},
+        {"600", answer(600), false, TokenFaultKind::InvalidResponse, "invalid_response", "none"},
+        {"not sent", no_answer(SendOutcome::NotSent, OutcomeReason::DestinationRefused), false,
+         TokenFaultKind::Unavailable, "unavailable", "none"},
+        {"ambiguous", no_answer(SendOutcome::Ambiguous, OutcomeReason::DeadlineExceeded), false,
+         TokenFaultKind::Unavailable, "unavailable", "none"},
+    };
+    for (const auto& row : rows) {
+        INFO(row.what);
+        ScriptedTransport transport;
+        transport.handler = [&row](const PreparedRequest&) {
+            return row.result;
+        };
+        const TokenCall call = call_on(transport);
+        CHECK(transport.calls == 1);
+        CHECK(call.token.has_value() == row.token);
+        REQUIRE(call.note.has_value());
+        CHECK(call.note->result == row.label);
+        CHECK(call.note->status_class == row.status_class);
+        if (row.token) {
+            CHECK(text_of(call.token->token.span()) == kToken);
+            CHECK(call.token->lifetime == 1799s);
+        } else {
+            CHECK(call.kind == row.kind);
+        }
+    }
+}
+
+TEST_CASE("T-TOK call: Retry-After is read from the statuses that may carry one and no other",
+          "[outbound_token]") {
+    const auto retry_of = [](int status, std::string body, Headers headers) {
+        ScriptedTransport transport;
+        transport.handler = [&](const PreparedRequest&) {
+            return answer(status, body, headers);
+        };
+        return call_on(transport).retry_after;
+    };
+    for (const int status : {408, 425, 429, 500, 503, 599}) {
+        INFO(status);
+        const auto retry = retry_of(status, "", {{"Retry-After", "120"}});
+        REQUIRE(retry.has_value());
+        CHECK(retry->delay == 120s);
+        CHECK_FALSE(retry_of(status, "", {}).has_value());
+    }
+    for (const int status : {400, 401, 404, 201, 302}) {
+        INFO(status);
+        CHECK_FALSE(retry_of(status, "", {{"Retry-After", "120"}}).has_value());
+    }
+    CHECK_FALSE(retry_of(200, token_json(kToken), {{"Retry-After", "120"}}).has_value());
+    CHECK_FALSE(retry_of(200, "<html>", {{"Retry-After", "120"}}).has_value());
+}
+
+TEST_CASE(
+    "T-TOK call: the request is the one the builder makes, in both client authentication styles",
+    "[outbound_token]") {
+    for (const auto style : {OAuthClientAuth::Basic, OAuthClientAuth::Form}) {
+        INFO((style == OAuthClientAuth::Basic ? "basic" : "form"));
+        OAuthSettings oauth = oauth_with(style);
+        oauth.scope = "records.read records.write";
+        oauth.extra = {{"audience", "records"}};
+        const auto expected = build_token_request(oauth, "https", DestinationPolicy::public_only(),
+                                                  bytes_of(kClientId), bytes_of(kClientSecret));
+        REQUIRE(expected.has_value());
+
+        ScriptedTransport transport;
+        transport.handler = [](const PreparedRequest&) {
+            return answer(200, token_json(kToken));
+        };
+        const OpenedCredential credential = opened(kClientId, kClientSecret);
+        const TokenCall call = call_token_endpoint(
+            transport, oauth, "https", DestinationPolicy::public_only(), credential, 10s);
+        REQUIRE(call.token.has_value());
+        REQUIRE(transport.requests.size() == 1);
+        const auto& sent = transport.requests[0];
+        CHECK(sent.url == expected->url);
+        CHECK(sent.method == "POST");
+        CHECK(sent.headers == expected->headers);
+        CHECK(sent.body == expected->body);
+        CHECK(sent.content_type == "application/x-www-form-urlencoded");
+        CHECK(sent.policy.tier() == DestinationPolicy::AddressTier::PublicOnly);
+        if (style == OAuthClientAuth::Basic) {
+            REQUIRE(sent.headers.size() == 2);
+            CHECK(sent.headers[1].first == "Authorization");
+            CHECK(sent.headers[1].second == kBasicHeader);
+        } else {
+            CHECK(sent.headers.size() == 1);
+        }
+    }
+}
+
+TEST_CASE("T-TOK call: the policy and the scheme are the caller's, the deadline starts at the call",
+          "[outbound_token]") {
+    ScriptedTransport transport;
+    transport.handler = [](const PreparedRequest&) {
+        return answer(200, token_json(kToken));
+    };
+    const OpenedCredential credential = opened(kClientId, kClientSecret);
+    const auto before = Clk::now();
+    const TokenCall call =
+        call_token_endpoint(transport, oauth_with(OAuthClientAuth::Basic), "http",
+                            DestinationPolicy::legacy_delivery(), credential, 250ms);
+    const auto after = Clk::now();
+    REQUIRE(call.token.has_value());
+    REQUIRE(transport.requests.size() == 1);
+    CHECK(transport.requests[0].url == "http://login.example.test:443/oauth/token");
+    CHECK(transport.requests[0].policy.tier() == DestinationPolicy::AddressTier::LegacyDelivery);
+    REQUIRE(transport.deadlines.size() == 1);
+    CHECK(transport.deadlines[0].at >= before + 250ms);
+    CHECK(transport.deadlines[0].at <= after + 250ms);
+}
+
+TEST_CASE("T-TOK call: a credential the style cannot send makes no call and leaves no note",
+          "[outbound_token]") {
+    struct Row {
+        OAuthClientAuth style;
+        std::string_view id;
+        std::string_view secret;
+    };
+    const Row rows[] = {
+        {OAuthClientAuth::Basic, "client-id", "has+reserved@bytes"},
+        {OAuthClientAuth::Basic, "a b", "secret"},
+        {OAuthClientAuth::Form, "client-id", ""},
+        {OAuthClientAuth::Form, "client:id", "secret"},
+        {OAuthClientAuth::Form, "client-id", "sec\tret"},
+    };
+    for (const auto& row : rows) {
+        INFO(row.id << " " << row.secret.size());
+        ScriptedTransport transport;
+        transport.handler = [](const PreparedRequest&) {
+            return answer(200, token_json(kToken));
+        };
+        const TokenCall call = call_on(transport, row.style, 10s, row.id, row.secret);
+        CHECK(transport.calls == 0);
+        CHECK_FALSE(call.token.has_value());
+        CHECK(call.kind == TokenFaultKind::Refused);
+        CHECK_FALSE(call.note.has_value());
+        CHECK_FALSE(call.retry_after.has_value());
+    }
+}
+
+TEST_CASE("T-TOK call: an exception from the transport reaches the caller, and nothing is kept",
+          "[outbound_token]") {
+    ScriptedTransport transport;
+    transport.handler = [](const PreparedRequest&) -> SendResult {
+        throw std::runtime_error("transport blew up");
+    };
+    CHECK_THROWS_AS(call_on(transport), std::runtime_error);
+    CHECK(transport.calls == 1);
+    // No state: the next call is a call of its own.
+    transport.handler = [](const PreparedRequest&) {
+        return answer(200, token_json(kToken));
+    };
+    CHECK(call_on(transport).token.has_value());
+    CHECK(call_on(transport).token.has_value());
+    CHECK(transport.calls == 3);
+}
+
+TEST_CASE("T-TOK call: a vendor that echoes the credentials leaves them out of the result",
+          "[outbound_token][security]") {
+    yuzu::test::LogCapture logs;
+    std::string seen;
+    {
+        ScriptedTransport transport;
+        transport.handler = [](const PreparedRequest&) {
+            return answer(401,
+                          "{\"error\":\"invalid_client\",\"error_description\":\"" +
+                              std::string{kClientSecret} + " " + std::string{kClientId} + " " +
+                              std::string{kToken} + "\"}",
+                          {{"X-Echo", std::string{kClientSecret}}, {"Retry-After", "30"}});
+        };
+        const TokenCall call = call_on(transport);
+        REQUIRE_FALSE(call.token.has_value());
+        REQUIRE(call.note.has_value());
+        seen = token_fetch_audit_detail(7, *call.note);
+        seen += ' ';
+        seen += token_fault_kind_name(call.kind);
+    }
+    logs.stop();
+    expect_no_needle(seen, all_needles());
+    expect_no_needle(logs.text(), all_needles());
+}
+
+// ==================================================================================================
 // Rejected and accepted tokens
 // ==================================================================================================
 
@@ -1645,4 +1892,115 @@ TEST_CASE(
         CHECK(header_values_of(cs[0].request_head, "Authorization").empty() !=
               s.expects_authorization);
     }
+}
+
+// ==================================================================================================
+// One call, on the wire
+// ==================================================================================================
+
+namespace {
+
+/// A fake vendor and the real transport, for a call of `call_token_endpoint` with no source.
+struct CallWire {
+    std::unique_ptr<fv::Listener> listener;
+    std::unique_ptr<HttplibOutboundTransport> transport;
+
+    explicit CallWire(fv::ListenerOptions options) {
+        listener = std::make_unique<fv::Listener>(std::move(options));
+        REQUIRE(listener->ok());
+        transport = std::make_unique<HttplibOutboundTransport>(
+            tst::test_config(), tst::fixed_lookup({"127.0.0.1"}),
+            std::make_shared<tst::net::ResolverPool>());
+    }
+
+    [[nodiscard]] OAuthSettings oauth(OAuthClientAuth style) const {
+        OAuthSettings out = make_connection().spec.oauth;
+        out.token_host = "127.0.0.1";
+        out.token_port = static_cast<std::uint16_t>(listener->port());
+        out.token_path = "/oauth/token";
+        out.client_auth = style;
+        return out;
+    }
+
+    [[nodiscard]] TokenCall call(OAuthClientAuth style, const DestinationPolicy& policy,
+                                 std::chrono::milliseconds deadline = 3s) const {
+        const OpenedCredential credential = opened("wire-client", "Wire-Secret_9");
+        return call_token_endpoint(*transport, oauth(style), "http", policy, credential, deadline);
+    }
+};
+
+} // namespace
+
+TEST_CASE("T-TOK call wire: both client authentication styles send what the sender sends",
+          "[outbound_token][outbound_contract]") {
+    {
+        CallWire rig{answering(fv::Script::token_response("wire-token-5", 1799))};
+        const TokenCall call =
+            rig.call(OAuthClientAuth::Basic, DestinationPolicy::legacy_delivery());
+        REQUIRE(call.token.has_value());
+        CHECK(text_of(call.token->token.span()) == "wire-token-5");
+        const auto cs = tst::settled(*rig.listener, 1);
+        REQUIRE(cs.size() == 1);
+        CHECK(cs[0].request_head.substr(0, cs[0].request_head.find("\r\n")) ==
+              "POST /oauth/token HTTP/1.1");
+        CHECK(header_values_of(cs[0].request_head, "Authorization") ==
+              std::vector<std::string>{"Basic d2lyZS1jbGllbnQ6V2lyZS1TZWNyZXRfOQ=="});
+        CHECK(cs[0].request_body == "grant_type=client_credentials");
+    }
+    {
+        CallWire rig{answering(fv::Script::token_response("wire-token-6", 600))};
+        const TokenCall call =
+            rig.call(OAuthClientAuth::Form, DestinationPolicy::legacy_delivery());
+        REQUIRE(call.token.has_value());
+        const auto cs = tst::settled(*rig.listener, 1);
+        REQUIRE(cs.size() == 1);
+        CHECK(cs[0].request_body ==
+              "grant_type=client_credentials&client_id=wire-client&client_secret=Wire-Secret_9");
+        CHECK(header_values_of(cs[0].request_head, "Authorization").empty());
+    }
+}
+
+TEST_CASE("T-TOK call wire: a redirect is not followed", "[outbound_token][outbound_contract]") {
+    fv::Listener target;
+    REQUIRE(target.ok());
+    CallWire rig{answering(fv::Script::redirect(302, target.url("/steal")))};
+    const TokenCall call = rig.call(OAuthClientAuth::Basic, DestinationPolicy::legacy_delivery());
+    CHECK_FALSE(call.token.has_value());
+    CHECK(call.kind == TokenFaultKind::InvalidResponse);
+    REQUIRE(call.note.has_value());
+    CHECK(call.note->result == "invalid_response");
+    CHECK(call.note->status_class == "3xx");
+    CHECK(tst::settled(*rig.listener, 1).size() == 1);
+    std::this_thread::sleep_for(tst::kQuiet);
+    CHECK(target.accepted() == 0);
+}
+
+TEST_CASE("T-TOK call wire: a destination in a private range is refused and nothing is sent",
+          "[outbound_token][outbound_contract]") {
+    CallWire rig{answering(fv::Script::token_response("never-sent", 600))};
+    // The listener is on 127.0.0.1: under the public tier the transport refuses it at call time.
+    for (const auto style : {OAuthClientAuth::Basic, OAuthClientAuth::Form}) {
+        const TokenCall call = rig.call(style, DestinationPolicy::public_only());
+        CHECK_FALSE(call.token.has_value());
+        CHECK(call.kind == TokenFaultKind::Unavailable);
+        REQUIRE(call.note.has_value());
+        CHECK(call.note->result == "unavailable");
+        CHECK(call.note->status_class == "none");
+    }
+    std::this_thread::sleep_for(tst::kQuiet);
+    CHECK(rig.listener->accepted() == 0);
+}
+
+TEST_CASE("T-TOK call wire: a slow endpoint ends at the deadline the caller gave",
+          "[outbound_token][outbound_contract]") {
+    fv::Script slow = fv::Script::token_response("late", 600);
+    slow.pause = 3000ms;
+    CallWire rig{answering(slow)};
+    const auto started = Clk::now();
+    const TokenCall call =
+        rig.call(OAuthClientAuth::Basic, DestinationPolicy::legacy_delivery(), 500ms);
+    const auto took = Clk::now() - started;
+    CHECK_FALSE(call.token.has_value());
+    CHECK(call.kind == TokenFaultKind::Unavailable);
+    CHECK(took < 2500ms);
 }
