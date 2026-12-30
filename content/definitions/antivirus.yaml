@@ -36,7 +36,9 @@ metadata:
     active when its process runs wholly as root or a system account and an
     install path exists, and unknown when such a process runs without one;
     install paths alone mark those, SentinelOne and ESET installed; no vendor
-    binary is run. On macOS the
+    binary is run. Where /proc hides other accounts' processes, a product with
+    a process probe that is installed and not seen is unknown and the status row
+    is constrained with antivirus:processes_hidden. On macOS the
     XProtect definition bundle (unknown when it is unreadable, never assumed
     active; the status row is then constrained with
     xprotect:bundle_unreadable), the endpoint-security system extensions and the same
@@ -217,9 +219,11 @@ metadata:
     readable it is followed by one av_status row (realtime unknown, because
     macOS exposes no queryable equivalent, and the bundle's modification
     date as YYYY-MM-DD) and detail rows for the XProtect definition version
-    and the XProtect Remediator and MRT engine versions. When the bundle is
-    unreadable the status row is constrained with xprotect:bundle_unreadable
-    and no other row follows.
+    and the XProtect Remediator and MRT engine versions. When the XProtect
+    bundle is missing or cannot be examined, the status row is constrained with
+    xprotect:bundle_unreadable and no other row follows. When an XProtect or
+    MRT bundle that is there gives no version, the status row is constrained
+    with the same token, the other rows follow and that detail row is left out.
   tags: [security, antivirus, xprotect, compliance, macos]
 
 spec:

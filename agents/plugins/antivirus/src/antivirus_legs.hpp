@@ -24,9 +24,12 @@
  * is never "nothing installed", because an `ok` answer with fewer rows clears the stored rows, and
  * a product is `active` only when pgrep exited 0 and an install path was found. A stat that did not answer inside its deadline is
  * forwarded ahead of all of them, as `antivirus:<cause>`. A PlistBuddy run that did not exit 0, was
- * capped or printed no version leaves the version off; for the XProtect bundle in `products` it
- * also makes the answer `constrained`, `xprotect:bundle_unreadable`, so `XProtect unknown` is never
- * stored over the rows already held.
+ * capped or printed no version leaves the version off; for the XProtect bundle in `products`, and
+ * for an XProtect or MRT bundle that is there in `status`, it also makes the answer `constrained`,
+ * `xprotect:bundle_unreadable`, so `XProtect unknown` is never stored over the rows already held.
+ * On Linux, where /proc is not known to show every account's processes, `products` answers
+ * `constrained`, `antivirus:processes_hidden`, and an installed product whose process is not seen
+ * reads `unknown`.
  */
 
 #include "antivirus_parsers.hpp"

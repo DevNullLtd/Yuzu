@@ -222,7 +222,7 @@ void av_exclusions_win(yuzu::CommandContext& ctx) {
 
 yuzu::antivirus::Host posix_host() {
     yuzu::antivirus::Host h;
-    // sink: antivirus/posix_host#1
+    // sink: antivirus/posix_host#1 — rung 2, compile-time argv through the bounded runner.
     h.run = [](const std::vector<std::string>& argv, const yuzu::agent::SubprocessOptions& opts) {
         return yuzu::agent::run_bounded_subprocess(argv, opts);
     };
