@@ -14,6 +14,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <protection_row_schema.hpp> // kProtectionMaxWatchedServices
 #include <yuzu/agent/subprocess_runner.hpp>
 
 #include <algorithm>
@@ -1059,4 +1060,73 @@ TEST_CASE("set_start_mode_linux: disabled never reads a prior state, so its mask
     first.output = "masked\n";
     CHECK(drive_with_first_read(ctx, first, verbs, "disabled") == 0);
     CHECK(joined(verbs) == "mask,is-enabled");
+}
+
+// ── list with resolve: systemctl show ────────────────────────────────────────
+
+TEST_CASE("services: a resolve list asks only about names systemd can be asked about",
+          "[services][linux][resolve]") {
+    using yuzu::services::systemd_resolve_units;
+    static_assert(yuzu::services::kMaxResolveUnits >=
+                  yuzu::shared::kProtectionMaxWatchedServices);
+    CHECK(systemd_resolve_units("sshd,cron.service,-x,getty@tty1") ==
+          Argv{"sshd.service", "cron.service", "-x.service", "getty@tty1.service"});
+    // Left out, never refused: the rest of the list is still asked about.
+    CHECK(systemd_resolve_units("getty@,getty@.service,@x,MSSQL$X,a b,a:b,,ssh") ==
+          Argv{"ssh.service"});
+    CHECK(systemd_resolve_units("").empty());
+    CHECK(systemd_resolve_units(std::string(247, 'a')).size() == 1); // 255 bytes with the suffix
+    CHECK(systemd_resolve_units(std::string(248, 'a')).empty());
+    std::string many;
+    for (int i = 0; i < 40; ++i)
+        many += std::format("s{},", i);
+    CHECK(systemd_resolve_units(many).size() == yuzu::services::kMaxResolveUnits);
+}
+
+TEST_CASE("services: systemctl show takes the unit names after --", "[services][linux][resolve]") {
+    CHECK(yuzu::services::systemctl_show_names_argv("/usr/bin/systemctl",
+                                                    {"-x.service", "sshd.service"}) ==
+          Argv{"/usr/bin/systemctl", "show", "--no-pager", "--property=Id,Names", "--",
+               "-x.service", "sshd.service"});
+}
+
+// Hand-constructed in the `systemctl show` format, not a capture from a host.
+TEST_CASE("services: systemctl show blocks give the other names of each unit",
+          "[services][linux][resolve]") {
+    using yuzu::services::parse_systemctl_show_names;
+    // An alias, a plain unit and a name that is not installed.
+    const auto aliases = parse_systemctl_show_names("Id=ssh.service\n"
+                                                    "Names=ssh.service sshd.service\n"
+                                                    "\n"
+                                                    "Id=cron.service\n"
+                                                    "Names=cron.service\n"
+                                                    "\n"
+                                                    "Id=nope.service\n"
+                                                    "Names=nope.service\n",
+                                                    {"sshd.service", "cron.service",
+                                                     "nope.service"});
+    REQUIRE(aliases.has_value());
+    REQUIRE(aliases->size() == 1);
+    CHECK(yuzu::services::systemd_alias_row(aliases->front().name, aliases->front().unit) ==
+          "alias|sshd.service|ssh.service");
+
+    const auto crlf = parse_systemctl_show_names(
+        "Names=sshd.service ssh.service\r\nId=ssh.service\r\n", {"sshd.service"});
+    REQUIRE(crlf.has_value());
+    REQUIRE(crlf->size() == 1);
+    CHECK(crlf->front().name == "sshd.service");
+    CHECK(crlf->front().unit == "ssh.service");
+}
+
+TEST_CASE("services: a systemctl show answer that is not whole is not read as no alias",
+          "[services][linux][resolve]") {
+    using yuzu::services::parse_systemctl_show_names;
+    CHECK_FALSE(parse_systemctl_show_names("Names=sshd.service\n", {"sshd.service"}));
+    CHECK_FALSE(parse_systemctl_show_names("Id=ssh.service\n", {"ssh.service"}));
+    CHECK_FALSE(parse_systemctl_show_names(
+        "Id=a.service\nNames=a.service\n\nNames=b.service\n", {"a.service"}));
+    // Asked and not answered.
+    CHECK_FALSE(parse_systemctl_show_names("Id=cron.service\nNames=cron.service\n",
+                                           {"cron.service", "sshd.service"}));
+    CHECK_FALSE(parse_systemctl_show_names("", {"sshd.service"}));
 }

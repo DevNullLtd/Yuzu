@@ -311,6 +311,100 @@ inline std::vector<SystemdUnitEntry> parse_systemctl_list_units(std::string_view
     return services;
 }
 
+// ── Linux `list` with `resolve`: the other names systemd gives a unit ────
+
+/// The most units one `resolve` parameter asks systemd about.
+inline constexpr std::size_t kMaxResolveUnits = 32;
+
+/// The units to ask `systemctl show` about for a `resolve` parameter (names joined by ','). A name
+/// reaches argv only if is_safe_service_name accepts it; `.service` is appended when absent. A
+/// name systemd cannot be asked about (a template, a leading '@', over its 255-byte limit) is left
+/// out rather than refused, and so is every name past kMaxResolveUnits.
+[[nodiscard]] inline std::vector<std::string> systemd_resolve_units(std::string_view resolve) {
+    std::vector<std::string> units;
+    while (!resolve.empty() && units.size() < kMaxResolveUnits) {
+        const std::size_t comma = std::min(resolve.find(','), resolve.size());
+        const std::string_view name = resolve.substr(0, comma);
+        resolve.remove_prefix(std::min(comma + 1, resolve.size()));
+        if (!is_safe_service_name(name))
+            continue;
+        std::string unit{name};
+        if (!unit.ends_with(".service"))
+            unit += ".service";
+        if (unit.front() != '@' && !unit.ends_with("@.service") && unit.size() <= 255)
+            units.push_back(std::move(unit));
+    }
+    return units;
+}
+
+/// `systemctl show` of the Id and Names of `units` (from systemd_resolve_units), after `--`.
+[[nodiscard]] inline std::vector<std::string>
+systemctl_show_names_argv(std::string_view systemctl_path, const std::vector<std::string>& units) {
+    std::vector<std::string> argv{std::string{systemctl_path}, "show", "--no-pager",
+                                  "--property=Id,Names", "--"};
+    argv.insert(argv.end(), units.begin(), units.end());
+    return argv;
+}
+
+/// A name a unit answers to besides its Id.
+struct SystemdAlias {
+    std::string name;
+    std::string unit; // the Id, the name `list-units` prints
+};
+
+/// Parse `systemctl show --property=Id,Names`: one block of `Key=value` lines per unit, an empty
+/// line between blocks, Names separated by spaces. nullopt when the answer is not whole: a block
+/// without Id or Names, or an asked unit that no block's Names holds. A missing answer is never
+/// read as "no alias".
+[[nodiscard]] inline std::optional<std::vector<SystemdAlias>>
+parse_systemctl_show_names(std::string_view output, const std::vector<std::string>& asked) {
+    std::vector<SystemdAlias> aliases;
+    std::vector<std::string_view> answered;
+    std::string_view id;
+    std::string_view names;
+    bool whole = true;
+    const auto end_block = [&] {
+        if (id.empty() && names.empty())
+            return;
+        whole = whole && !id.empty() && !names.empty();
+        for (std::size_t from = 0; from < names.size();) {
+            const std::size_t space = std::min(names.find(' ', from), names.size());
+            const std::string_view name = names.substr(from, space - from);
+            from = space + 1;
+            answered.push_back(name);
+            if (name != id)
+                aliases.push_back({std::string{name}, std::string{id}});
+        }
+        id = {};
+        names = {};
+    };
+    for (std::size_t pos = 0; pos < output.size();) {
+        const std::size_t eol = std::min(output.find('\n', pos), output.size());
+        std::string_view line = output.substr(pos, eol - pos);
+        pos = eol + 1;
+        while (!line.empty() && line.back() == '\r')
+            line.remove_suffix(1);
+        if (line.empty())
+            end_block();
+        else if (line.starts_with("Id="))
+            id = line.substr(3);
+        else if (line.starts_with("Names="))
+            names = line.substr(6);
+    }
+    end_block();
+    for (const auto& unit : asked)
+        if (std::ranges::find(answered, std::string_view{unit}) == answered.end())
+            return std::nullopt;
+    if (!whole)
+        return std::nullopt;
+    return aliases;
+}
+
+/// The `alias|` row of `list`, written after the `svc|` rows; watched_service_rows reads it.
+[[nodiscard]] inline std::string systemd_alias_row(std::string_view name, std::string_view unit) {
+    return std::format("alias|{}|{}", name, unit);
+}
+
 /// One row of `launchctl list` output: "PID\tStatus\tLabel".
 struct LaunchdEntry {
     std::string label;
