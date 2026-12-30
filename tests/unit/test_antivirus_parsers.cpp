@@ -15,11 +15,15 @@
  */
 
 #include "antivirus_parsers.hpp"
+#include "sync_source_protection.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <cstdint>
+#include <limits>
 #include <map>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using namespace yuzu::antivirus;
@@ -38,6 +42,8 @@ TEST_CASE("plist version: error prose and garbage are rejected", "[antivirus]") 
               .empty());
     CHECK(parse_plist_version("File Doesn't Exist, Will Create: /nope").empty());
     CHECK(parse_plist_version("sh: /usr/libexec/PlistBuddy: No such file or directory").empty());
+    CHECK(parse_plist_version("5351\nav_product|Fake|active").empty());
+    CHECK(parse_plist_version("5351\r\n5352").empty());
 }
 
 // Real capture, this Mac (Tailscale network extension; note the literal tabs).
@@ -105,6 +111,15 @@ TEST_CASE("sysext: malformed rows are skipped without throwing", "[antivirus]") 
                                   "*\t*\tonly-three-cols\n"
                                   "\t\n");
     CHECK(exts.empty());
+    // A cell of spaces names nothing, so it is no more evidence than an empty one.
+    for (const char* row : {"*\t*\t  \tcom.vendor.thing (1)\tThing\t[activated enabled]\n",
+                            "*\t*\tTEAM\t  \tThing\t[activated enabled]\n",
+                            "*\t*\tTEAM\tcom.vendor.thing (1)\tThing\t[  ]\n"}) {
+        CAPTURE(row);
+        CHECK(parse_sysext_list(std::string("--- com.apple.system_extension.endpoint_security\n") +
+                                row)
+                  .empty());
+    }
     // A bundle column without a version parenthesis keeps the whole token.
     auto no_ver = parse_sysext_list("--- com.apple.system_extension.endpoint_security\n"
                                     "*\t\tTEAM\tcom.vendor.thing\tVendor Thing\t[activated]\n");
@@ -112,6 +127,17 @@ TEST_CASE("sysext: malformed rows are skipped without throwing", "[antivirus]") 
     CHECK(no_ver[0].bundle_id == "com.vendor.thing");
     CHECK(no_ver[0].version.empty());
     CHECK(sysext_av_state(no_ver[0]) == "installed"); // enabled but not active
+}
+
+TEST_CASE("sysext: the announced count is read from the listing's count line", "[antivirus]") {
+    CHECK(announced_sysext_count(kRealSysextList) == 1);
+    CHECK(announced_sysext_count(kEdrSysextList) == 2);
+    CHECK(announced_sysext_count("0 extension(s)\n") == 0);
+    for (const char* text : {"", "--- com.apple.system_extension.endpoint_security\n",
+                             "two extension(s)\n", " extension(s)\n"}) {
+        CAPTURE(text);
+        CHECK_FALSE(announced_sysext_count(text).has_value());
+    }
 }
 
 TEST_CASE("sanitize_field: neutralises pipe/CR/LF that would shift wire-format fields",
@@ -122,21 +148,12 @@ TEST_CASE("sanitize_field: neutralises pipe/CR/LF that would shift wire-format f
     CHECK(sanitize_field("") == "");
 }
 
-TEST_CASE("contains_insensitive: dedupe helper", "[antivirus]") {
-    CHECK(contains_insensitive("CrowdStrike Falcon", "falcon"));
-    CHECK(contains_insensitive("com.crowdstrike.falcon.Agent", "CROWDSTRIKE"));
-    CHECK_FALSE(contains_insensitive("Sophos Scan Extension", "falcon"));
-    CHECK(contains_insensitive("anything", ""));
-    CHECK_FALSE(contains_insensitive("", "x"));
-}
-
 // ── decode_wsc_product_state ────────────────────────────────────────────────
 
 TEST_CASE("decode_wsc_product_state: enabled + current definitions", "[antivirus]") {
     // mid byte 0x10 (on), low byte 0x00 (current).
     const auto d = decode_wsc_product_state(0x001000);
     CHECK(d.enabled);
-    CHECK_FALSE(d.snoozed);
     CHECK(d.definitions_up_to_date);
 }
 
@@ -144,7 +161,6 @@ TEST_CASE("decode_wsc_product_state: enabled + stale definitions", "[antivirus]"
     // mid byte 0x10 (on), low byte 0x01 (nonzero -> stale).
     const auto d = decode_wsc_product_state(0x001001);
     CHECK(d.enabled);
-    CHECK_FALSE(d.snoozed);
     CHECK_FALSE(d.definitions_up_to_date);
 }
 
@@ -152,15 +168,14 @@ TEST_CASE("decode_wsc_product_state: disabled", "[antivirus]") {
     // mid byte 0x00 (off), low byte 0x00.
     const auto d = decode_wsc_product_state(0x000000);
     CHECK_FALSE(d.enabled);
-    CHECK_FALSE(d.snoozed);
     CHECK(d.definitions_up_to_date);
 }
 
-TEST_CASE("decode_wsc_product_state: enabled but snoozed", "[antivirus]") {
-    // mid byte 0x11 (on, snoozed), low byte 0x00.
-    const auto d = decode_wsc_product_state(0x001100);
+TEST_CASE("decode_wsc_product_state: mid byte 0x11 is on", "[antivirus]") {
+    // 397568 as read from an enabled Defender; low byte 0x00.
+    const auto d = decode_wsc_product_state(0x061100);
+    CHECK(d.recognised);
     CHECK(d.enabled);
-    CHECK(d.snoozed);
     CHECK(d.definitions_up_to_date);
 }
 
@@ -172,81 +187,190 @@ TEST_CASE("decode_wsc_product_state: high byte (product-type code) is ignored", 
     CHECK(d.definitions_up_to_date);
 }
 
-// ── render_wsc_product_line / render_wsc_products ───────────────────────────
+// ── Product and status rows in the protection schema ────────────────────────
 
-TEST_CASE("render_wsc_product_line: enabled and current", "[antivirus]") {
-    std::map<std::string, std::string> row{{"displayName", "Windows Defender"},
-                                           {"productState", "397568"}}; // 0x061100
-    CHECK(render_wsc_product_line(row) == "av|Windows Defender|snoozed|current");
+namespace {
+using Row = std::map<std::string, std::string>;
+} // namespace
+
+TEST_CASE("wsc_product_state: on, off and unparsable", "[antivirus]") {
+    CHECK(wsc_product_state("266240") == "active");   // 0x041000
+    CHECK(wsc_product_state("397568") == "active");   // 0x061100
+    CHECK(wsc_product_state("262144") == "inactive"); // 0x040000
+    CHECK(wsc_product_state("") == "unknown");
+    CHECK(wsc_product_state("not-a-number") == "unknown");
+    CHECK(wsc_product_state("266240x") == "unknown");
+    CHECK(wsc_product_state("262400") == "inactive"); // 0x040100
+    CHECK(wsc_product_state("270336") == "unknown");  // 0x042000: not a recognised code
+    CHECK(wsc_product_state("262656") == "unknown");  // 0x040200
 }
 
-TEST_CASE("render_wsc_product_line: missing displayName renders unknown, not blank",
+TEST_CASE("wsc_products: one entry per row, a missing name stays empty", "[antivirus]") {
+    const auto found = wsc_products({{{"displayName", "A"}, {"productState", "266240"}},
+                                     {{"productState", "262144"}},
+                                     {{"displayName", "B"}}});
+    REQUIRE(found.size() == 3);
+    CHECK(found[0].name == "A");
+    CHECK(found[0].state == "active");
+    CHECK(found[1].name.empty());
+    CHECK(found[2].state == "unknown");
+    CHECK(wsc_products({}).empty());
+}
+
+TEST_CASE("format_av_product_row: exact row, pipe escaped, name clamped", "[antivirus]") {
+    CHECK(format_av_product_row("Windows Defender", "active") == "av_product|Windows Defender|active");
+    CHECK(format_av_product_row("Evil|AV", "inactive") == "av_product|Evil\\|AV|inactive");
+    CHECK(format_av_product_row("Back\\slash\nline", "installed") ==
+          "av_product|Back/slash line|installed");
+    CHECK(format_av_product_row("A", "running") == "av_product|A|unknown"); // outside the vocabulary
+    CHECK_FALSE(format_av_product_row("", "active").has_value());
+
+    const std::string long_name(yuzu::shared::kProtectionMaxNameBytes + 20, 'x');
+    const auto row = format_av_product_row(long_name, "active");
+    REQUIRE(row.has_value());
+    CHECK(*row == "av_product|" + std::string(yuzu::shared::kProtectionMaxNameBytes, 'x') + "|active");
+}
+
+TEST_CASE("av_product_name: invalid bytes scrub, the cut keeps a character whole", "[antivirus]") {
+    CHECK(av_product_name("Ab\xff" "c") == "Ab?c");
+    // 127 ASCII bytes then a two-byte character: the cut at 128 must not split it.
+    const std::string edge = std::string(127, 'a') + "\xC3\xA9";
+    CHECK(av_product_name(edge) == std::string(127, 'a'));
+}
+
+TEST_CASE("merge_products: the strongest state wins and the order is first seen", "[antivirus]") {
+    const auto m = merge_products({{"Falcon", "installed"},
+                                   {"ClamAV", "inactive"},
+                                   {"Falcon", "active"},
+                                   {"ClamAV", "unknown"},
+                                   {"", "active"}});
+    REQUIRE(m.products.size() == 2);
+    CHECK(m.products[0].name == "Falcon");
+    CHECK(m.products[0].state == "active");
+    CHECK(m.products[1].name == "ClamAV");
+    CHECK(m.products[1].state == "inactive");
+    CHECK_FALSE(m.truncated);
+}
+
+TEST_CASE("merge_products: names equal after the clamp are one product", "[antivirus]") {
+    const std::string prefix(yuzu::shared::kProtectionMaxNameBytes, 'p');
+    const auto m = merge_products({{prefix + "1", "installed"}, {prefix + "2", "active"}});
+    REQUIRE(m.products.size() == 1);
+    CHECK(m.products[0].state == "active");
+    const auto scrubbed = merge_products({{"A|B", "installed"}, {"A|B", "snoozed"}});
+    REQUIRE(scrubbed.products.size() == 1);
+    CHECK(scrubbed.products[0].state == "snoozed");
+}
+
+TEST_CASE("merge_products: a product with no usable name is flagged, the others are kept",
           "[antivirus]") {
-    std::map<std::string, std::string> row{{"productState", "266240"}}; // 0x041000
-    CHECK(render_wsc_product_line(row) == "av|unknown|enabled|current");
+    for (const char* name : {"", "   ", "\t\n"}) {
+        CAPTURE(name);
+        const auto m = merge_products({{name, "active"}, {"Falcon", "installed"}});
+        CHECK(m.unnamed);
+        REQUIRE(m.products.size() == 1);
+        CHECK(m.products[0].name == "Falcon");
+    }
+    CHECK_FALSE(merge_products({{"Falcon", "installed"}}).unnamed);
 }
 
-TEST_CASE("render_wsc_product_line: missing productState is honest, not guessed", "[antivirus]") {
-    std::map<std::string, std::string> row{{"displayName", "Some AV"}};
-    CHECK(render_wsc_product_line(row) == "av|Some AV|unknown|unknown");
+TEST_CASE("merge_products: the cap is the schema's, at the cap and one past it", "[antivirus]") {
+    std::vector<AvProduct> found;
+    for (std::size_t i = 0; i < yuzu::shared::kProtectionMaxAvProducts; ++i)
+        found.push_back({"p" + std::to_string(i), "installed"});
+    auto m = merge_products(found);
+    CHECK(m.products.size() == yuzu::shared::kProtectionMaxAvProducts);
+    CHECK_FALSE(m.truncated);
+    found.push_back({"extra", "active"});
+    m = merge_products(found);
+    CHECK(m.products.size() == yuzu::shared::kProtectionMaxAvProducts);
+    CHECK(m.truncated);
 }
 
-TEST_CASE("render_wsc_product_line: non-numeric productState is honest, not guessed",
+TEST_CASE("cim_datetime_to_date: the first eight digits, or a dash", "[antivirus]") {
+    CHECK(cim_datetime_to_date("20260906211522.000000+000") == "2026-09-06");
+    CHECK(cim_datetime_to_date("2026090") == "-");
+    CHECK(cim_datetime_to_date("2026ab06211522") == "-");
+    CHECK(cim_datetime_to_date("20261340000000.000000+000") == "-");
+    CHECK(cim_datetime_to_date("") == "-");
+}
+
+TEST_CASE("utc_date_from_epoch: the UTC day, at a day boundary", "[antivirus]") {
+    CHECK(utc_date_from_epoch(0) == "1970-01-01");
+    CHECK(utc_date_from_epoch(86399) == "1970-01-01");
+    CHECK(utc_date_from_epoch(86400) == "1970-01-02");
+    CHECK(utc_date_from_epoch(1788656400) == "2026-09-06"); // 2026-09-06T01:00:00Z
+    CHECK(utc_date_from_epoch(-1) == "-");
+    CHECK(utc_date_from_epoch(253402300799) == "9999-12-31"); // the last second the grammar holds
+    CHECK(utc_date_from_epoch(253402300800) == "-");
+    CHECK(utc_date_from_epoch(std::numeric_limits<std::int64_t>::max()) == "-");
+    CHECK(utc_date_from_epoch(std::numeric_limits<std::int64_t>::min()) == "-");
+}
+
+TEST_CASE("format_av_status_row: exact row, vocabulary and date enforced", "[antivirus]") {
+    CHECK(format_av_status_row("enabled", "2026-09-06") == "av_status|enabled|2026-09-06");
+    CHECK(format_av_status_row("disabled", "-") == "av_status|disabled|-");
+    CHECK(format_av_status_row("running", "2026-09-06") == "av_status|unknown|2026-09-06");
+    CHECK(format_av_status_row("enabled", "2026-13-40") == "av_status|enabled|-");
+    CHECK(format_av_status_row("enabled", "2026-09-06T01:00:00Z") == "av_status|enabled|-");
+}
+
+TEST_CASE("defender_av_status_row: realtime and signature date from the WMI row", "[antivirus]") {
+    CHECK(defender_av_status_row({{"RealTimeProtectionEnabled", "true"},
+                                  {"AntivirusSignatureLastUpdated", "20260817120000.000000+000"}}) ==
+          "av_status|enabled|2026-08-17");
+    CHECK(defender_av_status_row({{"RealTimeProtectionEnabled", "false"}}) ==
+          "av_status|disabled|-");
+    CHECK(defender_av_status_row({}) == "av_status|unknown|-");
+}
+
+TEST_CASE("defender_av_status_row: any realtime text but true or false is unknown",
           "[antivirus]") {
-    std::map<std::string, std::string> row{{"displayName", "Some AV"},
-                                           {"productState", "not-a-number"}};
-    CHECK(render_wsc_product_line(row) == "av|Some AV|unknown|unknown");
+    for (const char* text : {"", "maybe", "True", "FALSE", "0", "1"}) {
+        CAPTURE(text);
+        CHECK(defender_av_status_row({{"RealTimeProtectionEnabled", text}}) ==
+              "av_status|unknown|-");
+    }
 }
 
-TEST_CASE("render_wsc_product_line: name containing '|' is sanitized", "[antivirus]") {
-    std::map<std::string, std::string> row{{"displayName", "Evil|AV"}, {"productState", "0"}};
-    CHECK(render_wsc_product_line(row) == "av|Evil AV|disabled|current");
-}
+TEST_CASE("every emitted product and status row is one the reader accepts", "[antivirus]") {
+    std::string products = "status|products|supported|-\n";
+    for (const auto state : yuzu::shared::kProtectionProductStates)
+        products += *format_av_product_row("Some|Product " + std::string(state), state) + "\n";
+    const auto p = yuzu::agent::parse_protection_rows("av_product", "products", products);
+    CHECK(p.level == "ok");
+    CHECK(p.rows.size() == yuzu::shared::kProtectionProductStates.size());
+    CHECK(p.rows.front()[0] == "Some|Product active");
 
-TEST_CASE("render_wsc_products: maps every row, empty input yields empty output",
-          "[antivirus]") {
-    CHECK(render_wsc_products({}).empty());
-
-    std::vector<std::map<std::string, std::string>> rows{
-        {{"displayName", "A"}, {"productState", "266240"}},  // 0x041000, enabled/current
-        {{"displayName", "B"}, {"productState", "262144"}}}; // 0x040000, disabled/current
-    auto lines = render_wsc_products(rows);
-    REQUIRE(lines.size() == 2);
-    CHECK(lines[0] == "av|A|enabled|current");
-    CHECK(lines[1] == "av|B|disabled|current");
+    for (const auto realtime : yuzu::shared::kProtectionRealtimeStates) {
+        const auto s = yuzu::agent::parse_protection_rows(
+            "av_status", "status",
+            "status|status|supported|-\n" + format_av_status_row(realtime, "2026-01-31") + "\n");
+        CHECK(s.level == "ok");
+        REQUIRE(s.rows.size() == 1);
+        CHECK(s.rows[0][0] == realtime);
+        CHECK(s.rows[0][1] == "2026-01-31");
+    }
 }
 
 // ── render_defender_status ──────────────────────────────────────────────────
 
-TEST_CASE("render_defender_status: full row maps every key", "[antivirus]") {
-    std::map<std::string, std::string> row{
-        {"RealTimeProtectionEnabled", "True"},
-        {"AntivirusSignatureVersion", "1.417.123.0"},
-        {"AntivirusSignatureLastUpdated", "20260817120000.000000+000"},
-        {"QuickScanEndTime", "20260816083000.000000+000"}};
+TEST_CASE("render_defender_status: the detail lines after the schema row", "[antivirus]") {
+    Row row{{"RealTimeProtectionEnabled", "true"},
+            {"AntivirusSignatureVersion", "1.417.123.0"},
+            {"AntivirusSignatureLastUpdated", "20260817120000.000000+000"},
+            {"QuickScanEndTime", "20260816083000.000000+000"}};
     auto lines = render_defender_status(row);
-    REQUIRE(lines.size() == 4);
-    CHECK(lines[0] == "realtime_protection|enabled");
-    CHECK(lines[1] == "definition_version|1.417.123.0");
-    CHECK(lines[2] == "last_update|20260817120000.000000+000");
-    CHECK(lines[3] == "last_quick_scan|20260816083000.000000+000");
-}
-
-TEST_CASE("render_defender_status: RealTimeProtectionEnabled false/0 both read disabled",
-          "[antivirus]") {
-    CHECK(render_defender_status({{"RealTimeProtectionEnabled", "False"}})[0] ==
-          "realtime_protection|disabled");
-    CHECK(render_defender_status({{"RealTimeProtectionEnabled", "0"}})[0] ==
-          "realtime_protection|disabled");
-    CHECK(render_defender_status({{"RealTimeProtectionEnabled", "1"}})[0] ==
-          "realtime_protection|enabled");
+    REQUIRE(lines.size() == 2);
+    CHECK(lines[0] == "definition_version|1.417.123.0|-");
+    CHECK(lines[1] == "last_quick_scan|20260816083000.000000+000|-");
 }
 
 TEST_CASE("render_defender_status: missing keys are omitted, not fabricated", "[antivirus]") {
     CHECK(render_defender_status({}).empty());
     auto lines = render_defender_status({{"AntivirusSignatureVersion", "1.0"}});
     REQUIRE(lines.size() == 1);
-    CHECK(lines[0] == "definition_version|1.0");
+    CHECK(lines[0] == "definition_version|1.0|-");
 }
 
 // ── merge_exclusion_sources / render_exclusion_lines ────────────────────────

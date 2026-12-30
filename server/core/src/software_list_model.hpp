@@ -84,17 +84,26 @@ inline constexpr std::string_view kOmittedBuilding = "building";
 
 // ── Status ───────────────────────────────────────────────────────────────────
 
-/// "current" | "unconfirmed" | "disabled" from a facet state (`facet_status` '' = no state row).
+/// A device whose installed-software report is older than this reads `unconfirmed`: three
+/// missed cycles of the 24 h default sync interval. One fixed window, on the database clock.
+/// kRowStatusCaseSql carries the same number as a literal; a test pins the two.
+inline constexpr std::int64_t kRowUnconfirmedAfterS = 259200;
+
+/// "current" | "unconfirmed" | "disabled" from a facet state (`facet_status` '' = no state row)
+/// and the device's freshness (`device_stale`: its last report is older than
+/// kRowUnconfirmedAfterS, or it has none). `disabled` wins over staleness.
 /// The C++ twin of software_inventory_store.hpp kRowStatusCaseSql for every facet except
 /// components (whose twin is derive_component_status); a [pg] case pins the two.
-[[nodiscard]] std::string_view derive_status(std::string_view facet_status, bool facet_enabled) noexcept;
+[[nodiscard]] std::string_view derive_status(std::string_view facet_status, bool facet_enabled,
+                                             bool device_stale) noexcept;
 
 /// derive_status for the components facet: a `current` whose stored token carries a
 /// partial marker (`=part`, `cut=`) reads `unconfirmed`, as the walk stopped at a bound.
 /// The C++ twin of kRowStatusCaseSql's component clause; `=off`, `=na` and `lim=1` are not partial.
 [[nodiscard]] std::string_view derive_component_status(std::string_view facet_status,
                                                        bool facet_enabled,
-                                                       std::string_view facet_token) noexcept;
+                                                       std::string_view facet_token,
+                                                       bool device_stale) noexcept;
 
 // ── Parameters ───────────────────────────────────────────────────────────────
 

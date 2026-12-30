@@ -249,7 +249,9 @@ json request_view(const RequestRecord& r, std::string_view connection_slug) {
     v["accepted_actions"] = std::move(actions);
     v["resolved_by_operator"] =
         r.outcome_reason.has_value() && r.outcome_reason->starts_with(kOperatorReasonPrefix);
-    // Only while the check is open or found more than one row.
+    // Only while the check is open, or after a check or a duplicate look found more than one
+    // record. A delivered request that a look flagged shows `open: false, duplicate_found: true`;
+    // a look that found none or ended unchecked leaves nothing to show.
     if (check_open || r.duplicate_found) {
         json check{{"open", check_open}, {"duplicate_found", r.duplicate_found}};
         if (check_open)
@@ -339,29 +341,51 @@ void OutboundRequestRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         return true;
     };
 
-    // The service and its stores are open. 503 with the store wait when not.
-    const auto ready = [this, count](httplib::Response& res, bool reading) {
-        const bool wired = reading ? static_cast<bool>(deps_.get_fn && deps_.list_fn)
-                                   : static_cast<bool>(deps_.submit_fn);
-        if (wired && deps_.ready_fn && deps_.ready_fn())
-            return true;
-        count(ob::kRefusedUnavailable);
+    // The answer of a store that is unavailable: 503 with the store wait. It counts under the
+    // submit-refused metric only when `counted` is true: the metric counts refused submits, and a
+    // read (a list or a get, including one whose scope could not be decided) is never one.
+    const auto answer_unavailable = [count](httplib::Response& res, bool counted) {
+        if (counted)
+            count(ob::kRefusedUnavailable);
         rest_error(res, 503, ob::request_error_message(ob::RequestError::Unavailable),
                    ob::request_error_name(ob::RequestError::Unavailable), {},
                    ob::kStoreUnavailableRetrySeconds);
+    };
+
+    // The service and its stores are open (and, for a read, the scope closure is wired). 503 with
+    // the store wait when not. Only a submit is counted: the metric counts refused submits.
+    const auto ready = [this, answer_unavailable](httplib::Response& res, bool reading) {
+        const bool wired =
+            reading ? static_cast<bool>(deps_.get_fn && deps_.list_fn && deps_.read_scope_fn)
+                    : static_cast<bool>(deps_.submit_fn);
+        if (wired && deps_.ready_fn && deps_.ready_fn())
+            return true;
+        answer_unavailable(res, /*counted=*/!reading);
         return false;
     };
 
-    const auto read_gate = [this, unwired, ready](const httplib::Request& req,
-                                                  httplib::Response& res) {
+    // The gates of a read, in order: prepare, unwired, auth_fn, perm_fn (OutboundRequest:Read),
+    // ready, then the scope. Gives the caller's scope, or nullopt when the call has been answered.
+    // A scope that could not be decided answers as an unavailable store does, before any read.
+    const auto read_gate = [this, unwired, ready, answer_unavailable](
+                               const httplib::Request& req,
+                               httplib::Response& res) -> std::optional<ob::RequestReadScope> {
         (void)prepare(res);
         if (unwired(res))
-            return false;
-        if (!deps_.auth_fn(req, res))
-            return false;
+            return std::nullopt;
+        const auto session = deps_.auth_fn(req, res);
+        if (!session)
+            return std::nullopt;
         if (!deps_.perm_fn(req, res, kTargetType, "Read"))
-            return false;
-        return ready(res, true);
+            return std::nullopt;
+        if (!ready(res, true))
+            return std::nullopt;
+        auto scope = deps_.read_scope_fn(req, session->username);
+        if (!scope) {
+            answer_unavailable(res, /*counted=*/false);
+            return std::nullopt;
+        }
+        return std::move(*scope);
     };
 
     // The slug of each connection a page names, looked up once per id.
@@ -474,12 +498,12 @@ void OutboundRequestRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         res.set_content(ok_json(std::move(data)), "application/json");
     });
 
-    sink.Get("/api/v1/outbound/requests", [this, read_gate, slug_of, count](
-                                              const httplib::Request& req, httplib::Response& res) {
-        if (!read_gate(req, res))
+    sink.Get("/api/v1/outbound/requests", [this, read_gate, slug_of](const httplib::Request& req,
+                                                                     httplib::Response& res) {
+        const auto scope = read_gate(req, res);
+        if (!scope)
             return;
         const auto bad = [&](std::string_view message) {
-            count(ob::kRefusedBadRequest);
             rest_error(res, 400, message, "bad_query");
         };
         ob::ListFilter filter;
@@ -513,7 +537,7 @@ void OutboundRequestRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 return bad("the query holds an unknown parameter");
             }
         }
-        const auto page = deps_.list_fn(filter, after, static_cast<std::size_t>(limit));
+        const auto page = deps_.list_fn(*scope, filter, after, static_cast<std::size_t>(limit));
         if (!page) {
             refuse_read(res, page.error());
             return;
@@ -530,16 +554,21 @@ void OutboundRequestRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
 
     sink.Get(R"(/api/v1/outbound/requests/([0-9A-Za-z-]{1,64}))",
              [this, read_gate, slug_of](const httplib::Request& req, httplib::Response& res) {
-                 if (!read_gate(req, res))
+                 const auto scope = read_gate(req, res);
+                 if (!scope)
                      return;
                  const std::string id = req.matches[1].str();
-                 const auto found = deps_.get_fn(id);
+                 const auto found = deps_.get_fn(id, *scope);
                  if (!found) {
-                     // A store fault on a request whose classifying columns still read means the
-                     // row exists and cannot be parsed: say so, and keep cancel and abandon (which
-                     // never parse the row) reachable by id.
-                     if (found.error() == ob::RequestError::DbError && deps_.head_fn &&
-                         deps_.head_fn(id)) {
+                     // A stored row that was fetched and fails the checked parse
+                     // (UnreadableRow), whose classifying columns still read, exists, is the
+                     // caller's to see and cannot be shown: say so, and keep cancel and abandon
+                     // (which never parse the row) reachable by id. A failed query (DbError), and
+                     // an UnreadableRow whose columns do not read, answer the 503 below, with
+                     // no cancel or abandon text. A request the scope does not admit is NotFound
+                     // here and in the columns read too.
+                     if (found.error() == ob::RequestError::UnreadableRow && deps_.head_fn &&
+                         deps_.head_fn(id, *scope)) {
                          spdlog::warn("outbound request {} cannot be read by the checked parser", id);
                          rest_error(res, 422, ob::kUnreadableRowMessage, ob::kUnreadableRowReason,
                                     ob::kUnreadableRowRemediation);
@@ -553,7 +582,7 @@ void OutboundRequestRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                  // The evidence an operator decides on. Without it the read fails rather than
                  // showing a request that looks undecidable.
                  if (found->state == ob::RequestState::NeedsResolution && deps_.attempts_fn) {
-                     const auto attempts = deps_.attempts_fn(id);
+                     const auto attempts = deps_.attempts_fn(id, *scope);
                      if (!attempts) {
                          refuse_read(res, attempts.error());
                          return;

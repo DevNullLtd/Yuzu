@@ -662,7 +662,7 @@ Each surface carries a different set of controls, and the controls that an opera
 | Permission | Global `GuaranteedState:Push` (deploy) or `Delete` (delete); a grant held only through a management group is refused (`403`) | The same global grants, at the supervised tier | `GuaranteedState:Push` or `Delete` through the dashboard's permission check |
 | Service-scoped token | Refused (`403`) | Refused | Refused |
 | Credential that carries an MCP tier | Refused (`403`; use the tools) | The tools are its path | Refused (`403`; use the tools) |
-| MFA step-up | Required of a cookie session (one of the 56 named routes); not asked of an API token | None | None (the routes are classified pending) |
+| MFA step-up | Required of a cookie session (one of the 60 named routes); not asked of an API token | None | None (the routes are classified pending) |
 | Approval ticket | None | Delete: always. Deploy: unless every member Guard, and on a redeploy every dropped previous member, is in `audit` mode | None |
 | `attempted` audit row, refused when it cannot be stored | Yes | Yes | No |
 | `acknowledge_empty_rule_set` | Required where the deploy arms nothing or the delete withdraws a deployed Baseline (`400`) | The same (`-32602`) | The same (`400`) |

@@ -31,9 +31,10 @@ Sender wiring (outbound_sender.{hpp,cpp}; the names are the sender's own functio
      `note_circuit(BreakerSignal::Failure)` in the transport-throw catch; `note_circuit` is the
      only caller of `resolve`.
   d. No breaker call between `record_send_intent(` and `transport.send(`.
-  e. `claim_loop` feeds `append_open` before `claim_next(`, passing the claim's fence epoch
-     (`f->epoch`), refreshes the gauge when that call emptied the table, and the same list is the
-     claim's third argument.
+  e. `excluded_connections` is the only caller of `append_open` (once), passes its fence's epoch
+     (`f.epoch`), refreshes the gauge after that call and returns the list it filled. `claim_loop`
+     and `duplicate_pass` each call it once with the fence they read (`*f`), before `claim_next(`
+     and `next_duplicate_look(`, which get that same fence and that same list.
   f. (sender half) the metric and audit names the sender writes are exactly the breaker's four and
      two, and `seed_metrics` seeds the breaker's metrics before its own.
   g. (sender half) `SenderDeps` holds the breaker as a `shared_ptr` member; the sender declares no
@@ -494,7 +495,7 @@ def check_sender_cpp(rel, toks):
     out = []
     fn = {}
     for name in ("before_send", "send_and_settle", "admit_circuit", "note_circuit", "claim_loop",
-                 "seed_metrics", "worker_loop"):
+                 "excluded_connections", "duplicate_pass", "seed_metrics", "worker_loop"):
         body = function_body(toks, name)
         if body is None:
             out.append(f"{rel}: no definition of {name}")
@@ -577,27 +578,44 @@ def check_sender_cpp(rel, toks):
                 out.append(f"{rel}: `{toks[i].text}` between record_send_intent( and "
                            f"transport.send(")
 
-    # e. the claim feed
-    lo_c, hi_c = fn["claim_loop"]
-    feeds = member_calls(toks, lo_c, hi_c, "circuit", "append_open")
-    claims = calls(toks, lo_c, hi_c, "claim_next")
-    if len(feeds) != 1 or len(claims) != 1:
-        out.append(f"{rel}: claim_loop must call append_open once and claim_next once")
+    # e. the claim feed, and the look's
+    lo_x, hi_x = fn["excluded_connections"]
+    feeds = member_calls(toks, lo_x, hi_x, "circuit", "append_open")
+    if len(feeds) != 1 or len(calls(toks, 0, len(toks), "append_open")) != 1:
+        out.append(f"{rel}: excluded_connections must be the one caller of append_open, once")
     else:
-        if feeds[0] > claims[0]:
-            out.append(f"{rel}: claim_loop reads the claim before it appends the open circuits")
         fed = split_args(toks, feeds[0] + 1)
-        given = split_args(toks, claims[0] + 1)
-        if not fed or not given or len(given) < 3 or texts(given[2]) != texts(fed[0]):
-            out.append(f"{rel}: the list append_open fills is not claim_next's third argument")
-        if len(fed) != 3 or texts(fed[1]) != ["f", "->", "epoch"]:
-            out.append(f"{rel}: append_open is not given the claim's fence epoch (f->epoch)")
-        elif len(given) >= 1 and texts(given[0]) != ["*", "f"]:
-            out.append(f"{rel}: claim_next is not given the fence the epoch was read from")
-        if not any(feeds[0] < i < claims[0]
-                   for i in calls(toks, lo_c, hi_c, "refresh_circuit_gauge")):
-            out.append(f"{rel}: claim_loop does not refresh the gauge when append_open emptied "
-                       f"the table")
+        if len(fed) != 3 or texts(fed[1]) != ["f", ".", "epoch"]:
+            out.append(f"{rel}: append_open is not given the caller's fence epoch (f.epoch)")
+        returned = [i for i in range(feeds[0], hi_x - 2) if toks[i].text == "return"]
+        if not fed or len(returned) != 1 or \
+                [toks[returned[0] + 1].text] != texts(fed[0]) or \
+                toks[returned[0] + 2].text != ";":
+            out.append(f"{rel}: excluded_connections does not return the list append_open fills")
+        if not any(i > feeds[0] for i in calls(toks, lo_x, hi_x, "refresh_circuit_gauge")):
+            out.append(f"{rel}: excluded_connections does not refresh the gauge when append_open "
+                       f"emptied the table")
+    for name, reader, at in (("claim_loop", "claim_next", 2),
+                             ("duplicate_pass", "next_duplicate_look", 1)):
+        lo_c, hi_c = fn[name]
+        lists = calls(toks, lo_c, hi_c, "excluded_connections")
+        reads = calls(toks, lo_c, hi_c, reader)
+        if len(lists) != 1 or len(reads) != 1:
+            out.append(f"{rel}: {name} must call excluded_connections once and {reader} once")
+            continue
+        if lists[0] > reads[0]:
+            out.append(f"{rel}: {name} calls {reader} before it has the list of connections to "
+                       f"leave out")
+        asked = split_args(toks, lists[0] + 1)
+        given = split_args(toks, reads[0] + 1)
+        held = toks[lists[0] - 2].text if toks[lists[0] - 1].text == "=" else None
+        if held is None or len(given) <= at or texts(given[at]) != [held]:
+            out.append(f"{rel}: the list excluded_connections gives {name} is not the one {reader} "
+                       f"is given")
+        if not asked or not given or texts(asked[0]) != ["*", "f"] or \
+                texts(given[0]) != ["*", "f"]:
+            out.append(f"{rel}: {name} does not give excluded_connections and {reader} the one "
+                       f"fence it read (*f)")
 
     # f. (sender half) names, and the seed call first
     metric_names = {m[0] for m in METRICS.values()}
@@ -928,13 +946,21 @@ void OutboundSender::worker_loop(bool with_housekeeping) {
     }
 }
 std::size_t OutboundSender::claim_loop() {
-    std::vector<std::int64_t> excluded;
-    if (deps_.circuit) {
-        if (deps_.circuit->append_open(excluded, f->epoch, claimed_at).cleared)
-            refresh_circuit_gauge(*deps_.circuit, deps_.metrics);
-    }
+    const std::vector<std::int64_t> excluded = excluded_connections(*f, claimed_at);
     const auto claimed = deps_.backend.claim_next(*f, kClaimTtl, excluded);
     return 0;
+}
+std::vector<std::int64_t> OutboundSender::excluded_connections(const LeaderFence& f, Time at) {
+    std::vector<std::int64_t> excluded;
+    if (deps_.circuit) {
+        if (deps_.circuit->append_open(excluded, f.epoch, at).cleared)
+            refresh_circuit_gauge(*deps_.circuit, deps_.metrics);
+    }
+    return excluded;
+}
+void OutboundSender::duplicate_pass() {
+    const std::vector<std::int64_t> excluded = excluded_connections(*f, started);
+    const auto next = deps_.backend.next_duplicate_look(*f, excluded);
 }
 }
 '''
@@ -967,7 +993,8 @@ class RealTree(unittest.TestCase):
         # the sender wiring resolves: every function the checks anchor on is found
         toks = tokenize(srcs[SENDER_CPP])
         for name in ("before_send", "send_and_settle", "admit_circuit", "note_circuit",
-                     "claim_loop", "seed_metrics", "worker_loop"):
+                     "claim_loop", "excluded_connections", "duplicate_pass", "seed_metrics",
+                     "worker_loop"):
             self.assertIsNotNone(function_body(toks, name), name)
         lo, hi = function_body(toks, "send_and_settle")
         self.assertEqual(len(calls(toks, lo, hi, "note_circuit")), 2)
@@ -1220,24 +1247,42 @@ class SelfTest(unittest.TestCase):
     def test_claim_feed(self):
         c = SENDER_CPP
         feed = ("    if (deps_.circuit) {\n"
-                "        if (deps_.circuit->append_open(excluded, f->epoch, claimed_at).cleared)\n"
+                "        if (deps_.circuit->append_open(excluded, f.epoch, at).cleared)\n"
                 "            refresh_circuit_gauge(*deps_.circuit, deps_.metrics);\n"
                 "    }\n")
+        call = "append_open(excluded, f.epoch, at)"
         self.check(c, feed, "")
-        text = self.good[c]
-        claim = "    const auto claimed = deps_.backend.claim_next(*f, kClaimTtl, excluded);\n"
-        m = dict(self.good)
-        m[c] = text.replace(feed, "").replace(claim, claim + feed)
-        self.assertTrue(problems(m))
-        self.check(c, "claim_next(*f, kClaimTtl, excluded)", "claim_next(*f, kClaimTtl)")
-        self.check(c, "claim_next(*f, kClaimTtl, excluded)", "claim_next(*f, kClaimTtl, std::vector<std::int64_t>{})")
-        self.assertTrue(self.mutated(c, "append_open(excluded,", "append_open(other,"))
+        self.check(c, "    return excluded;\n", "    return {};\n")
+        self.check(c, call, "append_open(other, f.epoch, at)")
         # the epoch the claim runs under
-        self.check(c, "append_open(excluded, f->epoch, claimed_at)", "append_open(excluded, claimed_at)")
-        self.check(c, "append_open(excluded, f->epoch, claimed_at)", "append_open(excluded, 0, claimed_at)")
-        self.check(c, "append_open(excluded, f->epoch, claimed_at)", "append_open(excluded, g->epoch, claimed_at)")
-        self.check(c, "            refresh_circuit_gauge(*deps_.circuit, deps_.metrics);\n    }\n    const auto claimed",
-                   "    }\n    const auto claimed")
+        self.check(c, call, "append_open(excluded, at)")
+        self.check(c, call, "append_open(excluded, 0, at)")
+        self.check(c, call, "append_open(excluded, g.epoch, at)")
+        self.check(c, "            refresh_circuit_gauge(*deps_.circuit, deps_.metrics);\n    }\n"
+                      "    return excluded", "    }\n    return excluded")
+        # a second caller has its own idea of the list
+        self.assertTrue(self.appended(
+            c, "\nvoid g() { deps_.circuit->append_open(excluded, f.epoch, at); }\n"))
+
+    def test_the_claim_and_the_look_use_the_one_list(self):
+        c = SENDER_CPP
+        text = self.good[c]
+        for when, read in (
+                ("claimed_at", "    const auto claimed = deps_.backend.claim_next(*f, kClaimTtl, "
+                               "excluded);\n"),
+                ("started", "    const auto next = deps_.backend.next_duplicate_look(*f, "
+                            "excluded);\n")):
+            ask = ("    const std::vector<std::int64_t> excluded = excluded_connections(*f, "
+                   f"{when});\n")
+            self.check(c, ask, "")
+            self.check(c, ask, ask.replace("(*f,", "(*g,"))
+            self.check(c, ask, ask.replace("excluded =", "other ="))
+            self.check(c, read, read.replace("(*f,", "(*g,"))
+            self.check(c, read, read.replace("excluded)", "std::vector<std::int64_t>{})"))
+            m = dict(self.good)
+            m[c] = text.replace(ask + read, read + ask)
+            self.assertNotEqual(m[c], text)
+            self.assertTrue(problems(m))
 
     # f (sender half)
     def test_sender_names_and_seed_order(self):
@@ -1286,9 +1331,11 @@ class SelfTest(unittest.TestCase):
 
     def test_a_sender_function_that_is_gone_is_a_finding(self):
         for name in ("before_send", "send_and_settle", "admit_circuit", "note_circuit", "claim_loop",
-                     "worker_loop"):
+                     "excluded_connections", "duplicate_pass", "worker_loop"):
             m = dict(self.good)
             m[SENDER_CPP] = (self.good[SENDER_CPP].replace(f"{name}()", f"{name}_renamed()")
+                             .replace(f"{name}(const LeaderFence& f",
+                                      f"{name}_renamed(const LeaderFence& f")
                              .replace(f"{name}(BreakerSignal signal)",
                                       f"{name}_renamed(BreakerSignal signal)")
                              .replace(f"{name}(bool with_housekeeping)",

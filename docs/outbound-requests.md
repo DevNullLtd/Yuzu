@@ -40,8 +40,10 @@ the Administrator role only, by `RbacStore::seed_defaults` in `server/core/src/r
 user who signed in through SAML or OIDC (their id contains a colon) cannot submit over REST or MCP.
 Neither can a token owned by one, nor an engine principal. The sender also refuses to send a queued
 request whose submitter is such a principal: it ends it `dead` with the reason
-`submitter_not_permitted` and one audit row. The workaround is a separate local administrator account
-used for outbound requests. Service-scoped tokens are refused.
+`submitter_not_permitted` and one audit row. A missing `OutboundRequest:Execute` grant that is not
+confirmed (the stored RBAC setting, read with the grant, is not on) holds the request instead. The
+workaround is a separate local administrator account used for outbound requests. Service-scoped
+tokens are refused.
 
 **REST.** `POST /api/v1/outbound/requests` with a JSON body. Variable values are strings on the wire.
 
@@ -85,7 +87,25 @@ a `403` that names the MCP tool; operator and readonly tier tokens are refused b
 filters `state` and `connection_id`, a `limit` (default 50) and a cursor made of the creation
 time in milliseconds and the id. `GET /api/v1/outbound/requests/{id}` returns one request. `list_outbound_requests` and
 `get_outbound_request` are the MCP twins. All reads need `OutboundRequest:Read` (Administrator
-only by default) and are snapshots, not live.
+only by default) and are snapshots, not live. A caller with `OutboundRequest:Read` reads the requests
+they submitted; ownership is the account name stored at submit. A caller who also holds
+`OutboundRequestAll:Read` (Administrator only by default) reads every submitter's requests. With RBAC
+enforcement off, administrators read all. The get answers another submitter's id exactly as it
+answers an unknown id (`404`, not found), and the `422` unreadable-row answer is given only for a
+row the caller may read. The scope is part of the store's `get`, `list`, `head_of` and `attempts_for` queries, so a
+hidden row is not read. A scope that cannot be decided answers `503` with a retry hint and no row is read: the authorization store cannot be read, this server cannot confirm whether RBAC enforcement is on (the stored setting, read with the grant, is not on), or, with RBAC off, the role of the token's owner cannot be read. With RBAC off and the account store failing, the first permission check of the route can answer `403` before the scope is decided. The
+check that decides the scope writes no audit row. The per-connection health read and the
+Integrations panel show every submitter's queue counts, so they need `OutboundRequestAll:Read` as
+well as `OutboundConnection:Read`. An account deleted and created again under the same name reads the
+requests of the earlier account.
+
+**Acting.** The one permission that cancel, resolve and replay check is `OutboundRequest:Write`, whoever
+submitted the request. The preview checks `OutboundRequest:Write` too, and it has the scope of a read: a
+caller previews the requests they submitted, and every submitter's with `OutboundRequestAll:Read`; another
+submitter's id answers as an unknown id, and a scope that cannot be decided answers `503`. A role that
+resolves or replays another submitter's request also needs `OutboundRequest:Read` and
+`OutboundRequestAll:Read` to read the attempt number that both calls take, and a replay needs the token of
+a preview. From the answers of cancel, resolve and replay, a holder of `OutboundRequest:Write` can learn whether another submitter's request exists, the state it is in, its attempt number, its generation and why an action was refused. They show no variable, URL, header or body.
 
 What a list entry shows: id, connection id and slug, pack, definition, state, outcome, a neutral
 outcome reason, the attempt number, the created, updated, expiry and next-attempt times in
@@ -94,11 +114,11 @@ single get adds the submitter, the generation, the pack version, whether a calle
 whether an ordering key was given (`has_ordering_key`), the id of the request that holds this one back
 (`blocked_by`, present only while an earlier request of the same ordering key keeps this one from
 being sent), the first 16 characters of the payload digest, the `audit_pending` flag, the `check` object
-(below, present only while a check is open or after it found more than one row) and the vendor reference
-(`external_ref`, which is untrusted vendor data: show it as text only). It never shows the
-variables, the caller key, the ordering key, the attempt token or vendor text. The credential reasons (unavailable,
-mismatch, missing) are all shown as one neutral reason, `credential_problem`; a check that was refused for
-one of them shows `probe_credential_problem`.
+(below, present only while a check is open, or after a check or a duplicate look found more than one
+record) and the vendor reference (`external_ref`, which is untrusted vendor data: show it as text
+only). It never shows the variables, the caller key, the ordering key, the attempt token or vendor
+text. The credential reasons (unavailable, mismatch, missing) are all shown as one neutral reason,
+`credential_problem`; a check that was refused for one of them shows `probe_credential_problem`.
 
 `attempt_no` counts every claim by the sender, including claims given back for pacing and every
 check of a class C request (see [the check](#the-check-of-an-unclear-class-c-send)). A connection whose circuit breaker is open is normally not claimed, so its queued requests keep their `attempt_no` (see [outbound circuit breaker](outbound-circuit-breaker.md)).
@@ -371,7 +391,10 @@ The get view lists the actions a request accepts (`accepted_actions`, by the req
 `payload_expired`) and marks a request an operator
 ended or moved (`resolved_by_operator`). For a request in `needs_resolution` it also lists the attempts
 (number, when the send started, result, when it settled, and whether a result arrived late). A row the
-server cannot read answers `422` `unreadable_row` instead of a server fault. Cancel and abandon read only the row's classifying columns and work on such a
+server cannot parse answers `422` `unreadable_row` instead of a server fault, but only when the
+request's classifying columns still read and the caller may read the request. A get whose query fails,
+or whose classifying columns do not read either, answers `503` with a retry hint and no `unreadable_row`
+text. Cancel and abandon read only the row's classifying columns and work on such a
 row, except when it still owes its sender audit row: the server must then read the whole record to write that
 row and answers `503` with a retry hint until the row is readable or the audit debt is cleared (a known limit;
 the mitigation is to contact the administrator of the platform).
@@ -386,14 +409,15 @@ key) and reads the answer; the steps are in [the sender](outbound-sender.md#the-
 Nothing here sends the mutation again, and no state of a request with an open check is `pending`,
 `retry_wait` or `dead`.
 
-The single get (REST and MCP) carries a `check` object only while a check is open or after it found
-more than one row:
+The single get (REST and MCP) carries a `check` object only while a check is open, or after a check or
+the duplicate look of a delivered request ([below](#the-duplicate-look-of-a-delivered-request)) found
+more than one record:
 
 | Field | Meaning |
 |---|---|
 | `open` | a check is open: the request is in `needs_resolution` and the check waits for its time or for its next try. While the check is being sent the request's state is `sending` and the `check` object shows `open` as true |
 | `deadline_ms` | present while the check is open: when it ends if it has no usable answer, in milliseconds since the epoch. Fixed when the unclear send is recorded (the settle delay plus one hour) and never moved |
-| `duplicate_found` | an earlier check found more than one row for the request's key; `send_again` and `replay` are then refused (`409` `duplicate_found`) |
+| `duplicate_found` | an earlier check found more than one row for the request's key, or the duplicate look of a delivered request found more than one record across its generations; `send_again` and `replay` are then refused: `409` `duplicate_found` for a request in `needs_resolution` or `dead`, `409` `wrong_state` for a delivered one |
 
 An open check can be read on the single get (REST and MCP), on the `yuzu_server_outbound_probes_open`
 gauge and on the Outbound connections panel (the "checking" count and the mark on a held row). It cannot be
@@ -451,6 +475,38 @@ request does, from its due time. The queue depth gauge
 that is being sent is in the state `sending`: it is in neither `yuzu_server_outbound_probes_open` nor
 `yuzu_server_outbound_needs_resolution`, and the queue depth gauge counts it under `sending`.
 
+## The duplicate look of a delivered request
+
+An operator's `send_again` and `replay` raise the request's `generation`, and each generation sends
+its own wire key, so a request can leave one record at the vendor for each generation it was sent in.
+A check covers one generation. For a class C request that was sent more than once and ends
+`delivered`, the sender therefore reads the vendor once more, an hour after the delivery, once for
+each generation, and adds up the records. Two or more set `duplicate_found`. It only reads: the
+state, the reason, the reference, `updated_at` and the audit flag of the request do not change, and
+nothing is sent again, merged or deleted. The steps are in [the
+sender](outbound-sender.md#the-duplicate-look-of-a-delivered-class-c-request) and the rules of what
+it finds in [the delivery contract](outbound-delivery-contract.md#the-duplicate-look).
+
+What you see on the single get (REST and MCP) of a delivered request:
+
+- `check` is absent when no duplicate was found, whatever the look came to otherwise: a look that
+  ended `clear` (at most one record seen; not proof that no other exists) or `not_checked` (no
+  usable answer within seven days of the delivery, or a refusal) leaves nothing on the request. Its
+  trace is the audit row `outbound.request.duplicate_check` and the counter
+  `yuzu_server_outbound_duplicate_checks_total{result}`.
+- `check` is `{"open": false, "duplicate_found": true}` when it found more than one record. The
+  request stays `delivered`; no action is offered for it. There is no field that names the records:
+  search the vendor by the request's reference (when it has one) or by the record it was meant to
+  create, keep one record and close the other there. The runbook has the steps ([a delivered request
+  is flagged as a possible
+  duplicate](outbound-runbook.md#a-delivered-request-is-flagged-as-a-possible-duplicate)).
+- The list rows carry no `check`.
+
+Limits: only `delivered` requests of class C whose mutation was sent at least twice are looked at, and
+there is one look for each request. A look is made only on a sender pass that found nothing to send
+or check, so a server that is never idle neither looks nor ends a look until it is; a look past
+seven days then ends as `not_checked`. No shipped pack is class C.
+
 ## Replay and preview
 
 An operator can send a `dead` request again, and can see before doing so what the next send would be.
@@ -487,7 +543,9 @@ credential, resolves no name and sends nothing, and it writes no `outbound.reque
   `definition_not_shipped`, `pack_changed`, `connection_invalid`, `render_fault` or `prepare_failed`. A
   paused connection is not a refusal. A request in another state is `409` `wrong_state`. A request in `needs_resolution` whose check is open is refused
   `409` `check_open`, and a request in `needs_resolution` or `dead` whose check found more than one row is
-  refused `409` `duplicate_found`.
+  refused `409` `duplicate_found`. These answers, `wrong_state` included, are given only for a request the
+  caller's scope admits: another submitter's id is `404` whatever its state or its check, and no read of its
+  state, check or payload comes before that answer.
 - **The token.** `preview_token` is 32 hexadecimal characters. It binds a confirmation to what the next
   send depends on: the request id, its attempt number, the next generation, the digest of its variables,
   the pack digest stored on the request and the connection's id and revision. It changes when the
@@ -517,9 +575,9 @@ A replay moves the request from `dead` back to `pending`, reason `operator_repla
   generation: the sender ends a request `dead` when a send-time check refused it, when it reads the
   vendor's answer as a rejection, or when a throttle outlasted its life, and every send whose outcome it
   reads as unknown goes to `needs_resolution`, which has its own action (`send_again`, with
-  `confirm_duplicate_risk`). When the vendor's answer ended the request (`rejected_by_vendor` or
-  `throttle_beyond_horizon`), Yuzu does not check that the vendor created nothing before it answered, so
-  search the vendor for the record before the replay. The preview token is the confirmation. As a second
+  `confirm_duplicate_risk`). Yuzu does not check that the vendor created nothing before it
+  answered, so search the vendor for the record before the replay, unless
+  [the request shows that nothing was sent](outbound-runbook.md#when-to-search-the-vendor-first). The preview token is the confirmation. As a second
   guard, a replay is refused as `effect_unknown` when the attempt of the request's latest claim (the attempt
   row whose number is the request's own attempt number) has no settled result, arrived late, or ended
   `ambiguous` or by an exception. A claim that a check refused before the send writes no attempt row, so an
@@ -552,7 +610,7 @@ The refusals of a replay, in the order they are made (the first that applies is 
 | `wrong_state` | `409` | the request is not `dead` |
 | `duplicate_found` | `409` | a check found more than one row for the request, even when a `send_again` was accepted before the finding arrived |
 | `attempt_mismatch` | `409` | `expected_attempt_no` is not the request's current attempt number |
-| `payload_expired` | `409` | the request's variables were removed 30 days after it ended; submit a new request |
+| `payload_expired` | `409` | the request's variables were removed 30 days after it ended; submit a new request, but first search the vendor for the record unless [the request shows that nothing was sent](outbound-runbook.md#when-to-search-the-vendor-first) |
 | `effect_unknown` | `409` | the attempt of the request's latest claim may have reached the vendor (an attempt of an earlier claim is not checked) |
 | `not_replayable` | `422` | the preview would be refused (a fixed refusal token is named) |
 | `preview_stale` | `409` | the token no longer matches the request or its connection's revision |
@@ -580,8 +638,8 @@ What cannot be corrected by a replay needs a new submit with a new caller key: a
 recreated one has another id, so the request never matches it), a pack that changed (only a build that
 ships the original pack bytes clears it), variables that were wrong, and a request whose variables were
 removed. A request that has an ordering key still holds the key, so a new request on that key queues behind
-it: cancel the `dead` request first. When the vendor's answer ended the request (`rejected_by_vendor` or
-`throttle_beyond_horizon`), search the vendor for the record before the new submit too. Before a replay,
+it: cancel the `dead` request first. Search the vendor for the record before the
+new submit too, unless [the request shows that nothing was sent](outbound-runbook.md#when-to-search-the-vendor-first). Before a replay,
 check that the work was not already submitted again under a new caller key and delivered: a replay of the
 old request would send it a second time, and the replay does not look for that.
 
@@ -806,8 +864,8 @@ Every timestamp is written by Postgres (`now()`). No server clock value is bound
   ordering key loses its variables 30 days after it ended and can then no longer be replayed
   (`payload_expired`). A replay sends with a new idempotency key and never asks for a duplicate-risk
   confirmation, because Yuzu treats a `dead` request as having had no effect in its current generation (a
-  reading of the vendor's answer when the reason is `rejected_by_vendor` or `throttle_beyond_horizon`, so
-  search the vendor first); a vendor that may have
+  reading of the vendor's answers, so search the vendor first unless
+  [the request shows that nothing was sent](outbound-runbook.md#when-to-search-the-vendor-first)); a vendor that may have
   acted on an earlier send is the case of `needs_resolution` and `send_again`, and a request whose latest
   claim's attempt may have had an effect is refused as `effect_unknown`. That check does not look at the
   attempts of earlier claims: when an operator sent the request again earlier, an earlier attempt may have
@@ -865,7 +923,7 @@ The detail names the request id, generation, the states before and after, the at
 and the note; it holds whether a reference was given and its length, never the reference. A replay's row
 names the same fields and never the preview token. A preview served over REST writes no audit row by design:
 the preview masks personal values and never opens the credential, and any other value is shown in clear to
-a `Write` holder. A preview writes no `outbound.request.*` audit row, except the `outbound.request.preview` denied row that an engine principal's refused call writes. The system also writes the rows it writes for any call: over MCP the generic `mcp.preview_outbound_request` row, and over REST the standard `auth.permission_required` denied row when the permission gate refuses the caller (`auth.approval_required` for a supervised MCP-tier token). A failure to store the outcome row after the change is counted in
+a `Write` holder who submitted the request or holds `OutboundRequestAll:Read`. A preview writes no `outbound.request.*` audit row, except the `outbound.request.preview` denied row that an engine principal's refused call writes. The system also writes the rows it writes for any call: over MCP the generic `mcp.preview_outbound_request` row, and over REST the standard `auth.permission_required` denied row when the permission gate refuses the caller (`auth.approval_required` for a supervised MCP-tier token). A failure to store the outcome row after the change is counted in
 `yuzu_server_outbound_audit_failures_total` and does not undo the change.
 
 The REST and MCP surfaces, not the service, refuse a federated principal (an id containing a
@@ -877,31 +935,35 @@ characters of the payload digest, the surface (`rest` or `mcp`), the id of the A
 success, the state, whether the request already existed, whether a caller key was given (`keyed`) and whether an ordering key was given (`ordered=true` or `ordered=false`, never the key). Only the live `success` row carries `ordered`: the `attempted` and `failure` rows and a row the reconciler writes later do not. The principal on the row is cut to 128 bytes. A submit refused before it is stored by the route (a federated principal, a malformed body) writes one `denied` row. It never holds a
 variable value or the caller key (only whether there was one).
 
+A list or get writes no `outbound.request.*` row. The check that decides whose requests a list, a get or
+a preview shows writes no audit row for any caller, because it only chooses whose requests are shown: a caller without
+`OutboundRequestAll:Read` gets their own requests. A caller refused `OutboundRequest:Read` (or, for a
+preview, `OutboundRequest:Write`) gets the standard `auth.permission_required` denied row.
+
 ## Start-up and observability
 
 The server refuses to start if it cannot migrate the schema or if a table, column, column type, the
 unique anchor, the `id` default, the `audit_owed` index, the dedup record table and its primary key,
 the retention index, the payload column, its constraint and its index, the ordering key columns, their
 constraints, their sequence and their indexes, the check columns, their four checks and their partial
-index, the cascade from a request to
-its attempt records or the trigger that writes the dedup record (present, enabled, before each delete
-of a row) is missing: a store opened without the
-trigger would delete requests without their dedup records. Metrics (no label names a
-connection, pack or definition): `yuzu_server_outbound_requests_total{state}`,
-`yuzu_server_outbound_queue_depth{state}`, `yuzu_server_outbound_queue_bytes` and
-`yuzu_server_outbound_submit_refused_total{reason}`, plus the gauges
-`yuzu_server_outbound_needs_resolution` and
+index, the five duplicate look columns, their four checks and their partial index, the cascade from
+a request to its attempt records or the trigger that writes the dedup record (present, enabled,
+before each delete of a row) is missing: a store opened without the trigger would delete requests
+without their dedup records. Metrics (no label names a connection, pack or definition):
+`yuzu_server_outbound_requests_total{state}`, `yuzu_server_outbound_queue_depth{state}`,
+`yuzu_server_outbound_queue_bytes` and `yuzu_server_outbound_submit_refused_total{reason}`, plus the
+gauges `yuzu_server_outbound_needs_resolution` and
 `yuzu_server_outbound_needs_resolution_oldest_age_seconds` (both leave out requests whose check is
 open and before its deadline), the gauge `yuzu_server_outbound_probes_open` (requests in
 `needs_resolution` whose check is open and before its deadline) and the gauge
 `yuzu_server_outbound_oldest_due_age_seconds` (seconds the oldest due, unexpired `pending` or
-`retry_wait` request, or check that is due and before its deadline, has waited, 0 when none; it is how a
-sender that is not claiming shows) and the counter
+`retry_wait` request, or check that is due and before its deadline, has waited, 0 when none; it is
+how a sender that is not claiming shows) and the counter
 `yuzu_server_outbound_operator_actions_total{action,result}` (`action` is `cancel`, `delivered`,
 `send_again`, `abandon`, `replay` or `preview`). The queue depth gauges and the four gauges above
-are read from the database every 30 seconds on each replica, and so are the depth gauges of the five ended
-states (see Known limits) and the gauge `yuzu_server_outbound_retention_payloads_overdue` (below). A
-read of the store that fails (`get`, `list_by_state`, `count_queue`) is counted in
+are read from the database every 30 seconds on each replica, and so are the depth gauges of the five
+ended states (see Known limits) and the gauge `yuzu_server_outbound_retention_payloads_overdue`
+(below). A read of the store that fails (`get`, `list_by_state`, `count_queue`) is counted in
 `yuzu_server_outbound_request_read_degrade_total{reason}` (`store_not_open`, `pool_acquire_timeout`
 or `query_error`, pre-seeded at 0). `/health` and `/readyz` report the store as
 `outbound_request_store`.

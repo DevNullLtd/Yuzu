@@ -80,6 +80,38 @@ TEST_CASE("cell_hint_for is safe against a field_index past the end of a short "
     CHECK(cell_hint_for("autoruns", fields, 7).empty());
 }
 
+TEST_CASE("bitlocker rows split into the four columns the facets index", "[result_parsing][bitlocker]") {
+    using Cells = std::vector<std::string>;
+    CHECK(columns_for_plugin("bitlocker") == Cells{"Agent", "Row Kind", "Volume", "State", "Method"});
+    CHECK(split_fields("bitlocker", "encryption|C:|encrypted|xts_aes_128") ==
+          Cells{"encryption", "C:", "encrypted", "xts_aes_128"});
+    CHECK(split_fields("bitlocker", "status|state|constrained|bitlocker:volume_method_failed") ==
+          Cells{"status", "state", "constrained", "bitlocker:volume_method_failed"});
+}
+
+TEST_CASE("the typed status row is told apart from a data row", "[result_parsing][bitlocker]") {
+    using yuzu::server::is_typed_status_row;
+    for (const char* level : {"supported", "constrained", "unsupported"})
+        CHECK(is_typed_status_row({"status", "state", level, "-"}));
+    CHECK_FALSE(is_typed_status_row({"encryption", "C:", "supported", "-"}));
+    CHECK_FALSE(is_typed_status_row({"status", "state", "encrypted", "-"}));
+    CHECK_FALSE(is_typed_status_row({"status", "not_found"}));
+}
+
+TEST_CASE("only bitlocker's status row is kept to the first column by filters and facets",
+          "[result_parsing][bitlocker]") {
+    using yuzu::server::first_column_only_row;
+    using yuzu::server::split_fields;
+    const auto status = split_fields("bitlocker", "status|state|constrained|-");
+    CHECK(first_column_only_row("bitlocker", status));
+    CHECK_FALSE(first_column_only_row("bitlocker", {"encryption", "C:", "encrypted", "-"}));
+    for (const char* plugin : {"pkg_inventory", "components", "disk_actions", "middleware",
+                               "runtimes", "processes", "windows_updates"}) {
+        CAPTURE(plugin);
+        CHECK_FALSE(first_column_only_row(plugin, {"status", "managers", "constrained", "-"}));
+    }
+}
+
 TEST_CASE("installed_apps rows split as key|remainder (pre-existing server decode; a "
           "definition-aware splitter is a tracked follow-up)",
           "[result_parsing]") {

@@ -110,8 +110,8 @@ MUTANTS = [
         ('(spec.external_ref ? " has_ref=true" : " has_ref=false") +',
          '(spec.external_ref ? " has_ref=true ref=" + *spec.external_ref : std::string{" has_ref=false"}) +')]),
     ("20-paced-release-has-no-delay", "outbound_sender.cpp", [
-        ("void give_back_waiting(std::chrono::milliseconds wait) {\n        const auto f = fence();\n        if (!f) {\n            spdlog::warn(\"outbound_sender: request {}: no leadership to release the claim\",\n                         rec_.id);\n            return;\n        }\n        const ReleaseSpec spec = held_release(\n            std::string{reason::kPaced},\n            std::max(std::chrono::seconds{1}, std::chrono::ceil<std::chrono::seconds>(wait)));",
-         "void give_back_waiting(std::chrono::milliseconds wait) {\n        const auto f = fence();\n        if (!f) {\n            spdlog::warn(\"outbound_sender: request {}: no leadership to release the claim\",\n                         rec_.id);\n            return;\n        }\n        const ReleaseSpec spec = held_release(\n            std::string{reason::kPaced},\n            std::chrono::seconds{0});\n        static_cast<void>(wait);")]),
+        ("void give_back_waiting(std::chrono::milliseconds wait) {\n        if (looking()) { // never reached by a look: its twins above branch first\n            look_defer(look_wait(wait));\n            return;\n        }\n        const auto f = fence();\n        if (!f) {\n            spdlog::warn(\"outbound_sender: request {}: no leadership to release the claim\",\n                         rec_.id);\n            return;\n        }\n        const ReleaseSpec spec = held_release(\n            std::string{reason::kPaced},\n            std::max(std::chrono::seconds{1}, std::chrono::ceil<std::chrono::seconds>(wait)));",
+         "void give_back_waiting(std::chrono::milliseconds wait) {\n        if (looking()) { // never reached by a look: its twins above branch first\n            look_defer(look_wait(wait));\n            return;\n        }\n        const auto f = fence();\n        if (!f) {\n            spdlog::warn(\"outbound_sender: request {}: no leadership to release the claim\",\n                         rec_.id);\n            return;\n        }\n        const ReleaseSpec spec = held_release(\n            std::string{reason::kPaced},\n            std::chrono::seconds{0});\n        static_cast<void>(wait);")]),
     ("21-minimum-interval-ignored", "outbound_sender.cpp", [
         ("pacer_(deps_.min_send_interval)", "pacer_(std::chrono::milliseconds{0})")]),
     # --- the pacer ---
@@ -178,8 +178,12 @@ MUTANTS = [
         ("std::vector<std::string>{std::to_string(ttl.count()), excluded_array}",
          'std::vector<std::string>{std::to_string(ttl.count()), std::string{"{}"}}')]),
     ("50-exclusion-set-truncated-to-one", "outbound_request_store.cpp", [
-        ("for (const std::int64_t id : excluded_connections)\n",
-         "for (const std::int64_t id : excluded_connections.first(std::min<std::size_t>("
+        ("        return std::unexpected(Error::BadTtl);\n    std::vector<std::string> excluded_text;\n"
+         "    excluded_text.reserve(excluded_connections.size());\n"
+         "    for (const std::int64_t id : excluded_connections)\n",
+         "        return std::unexpected(Error::BadTtl);\n    std::vector<std::string> excluded_text;\n"
+         "    excluded_text.reserve(excluded_connections.size());\n"
+         "    for (const std::int64_t id : excluded_connections.first(std::min<std::size_t>("
          "excluded_connections.size(), 1)))\n")]),
     # --- the quota group: the hold, the admission and the budget ---
     ("51-throttle-hold-not-applied-to-the-group", "outbound_sender.cpp", [
@@ -189,7 +193,8 @@ MUTANTS = [
     ("53-quota-wait-ignored", "outbound_sender.cpp", [
         ("if (!admission.admitted()) {", "if (false) {")]),
     ("54-ticket-not-marked-sent", "outbound_sender.cpp", [
-        ("        if (ticket_)\n            quota_.mark_sent(*ticket_);\n", "")]),
+        ("        // in apply_holds.\n        if (ticket_)\n            quota_.mark_sent(*ticket_);\n",
+         "        // in apply_holds.\n")]),
     ("55-reset-header-not-a-delay", "outbound_sender.cpp", [
         ("if (read || outcome != ContractOutcome::Throttled || !reading || !reading->reset_in)\n"
          "        return read;", "return read;")]),

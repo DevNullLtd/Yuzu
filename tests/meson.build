@@ -447,6 +447,7 @@ agent_test_exe = executable(
     'unit/test_netprobe_destination.cpp',      # #8277: netprobe icmp/tcp destination guard via the real plugin (POSIX-only TU guard)
     'unit/test_outbound_sinks_dispatch.cpp',   # #8277: network_actions.ping / wol.check / discovery.scan_subnet guard via the real plugins (POSIX-only)
     'unit/test_antivirus_parsers.cpp',
+    'unit/test_antivirus_legs.cpp',        # antivirus: POSIX leg decisions over an injected runner and file probe; portable
     'unit/test_firewall_parsers.cpp',
     'unit/test_ioc_parsers.cpp',  # #7710: exact hostname-column match of /etc/hosts (pure)
     'unit/test_disk_actions_local_dispatcher.cpp', # Wave 6 PR6.1-a-1: real disk_actions dylib/.so/.dll
@@ -680,7 +681,8 @@ agent_test_exe = executable(
     'unit/test_sccm_parsers.cpp',             # Wave 3 PR33d: pure SCM-status mirror + real authority-key/IDispatch decision logic
     'unit/test_sccm_win_actions.cpp',         # Wave 3 PR33d remediation: real sccm.dll driven (Windows SCM/COM)
     'unit/test_bitlocker_windows_wmi.cpp',    # Wave 3: pure WMI-row -> BitLocker output-row mapping
-    'unit/test_bitlocker_linux_parsers.cpp',  # Wave 3: pure dm-crypt uuid / LUKS state parser
+    'unit/test_bitlocker_linux_parsers.cpp',  # Wave 3: pure LUKS device rows and scan-answer rules
+    'unit/test_luks_scan_read.cpp',           # read_luks_devices_bounded over its _for_test seam (agents/core/include/yuzu/agent/luks_scan_read.hpp)
     'unit/test_antivirus_local_dispatcher.cpp', # Wave 3 gate remediation: real antivirus.dll driven
                                                 # end to end via LocalDispatcher (Windows-only; a no-op
                                                 # TU elsewhere via the file's own #ifdef _WIN32 guard)
@@ -706,6 +708,7 @@ agent_test_exe = executable(
     'unit/test_bundle_id_read.cpp',            # #4710: agent-core bounded bundle-id pass driver (portable; the CF reader is injected)
     'unit/test_proc_snapshot_read.cpp',        # SRE-1: agent-core bounded process snapshot driver (portable; the reader is injected; one real-API case on Windows)
     'unit/test_macos_firmlinks_read.cpp',      # agent-core bounded read of the verified macOS firmlinks (portable; the reader is injected)
+    'unit/test_path_stat_read.cpp',           # agent-core bounded stat() of one path (portable; the reader is injected)
     'unit/test_process_detail_linux.cpp',      # process detail read: /proc parsers, row assembly over an injected source, pid list (agents/shared/process_detail.hpp), fixtures; [process_detail][agent]
     'unit/test_process_detail_win.cpp',        # process detail read: Windows snapshot walk, handle-facts settle and list over fixture buffers (agents/shared/process_detail_win.hpp), portable; [process_detail][agent]
     'unit/test_process_detail_macos.cpp',      # process detail read: libproc record mapping, rusage bracket, descriptor count and pid list over plain mirrors (agents/shared/process_detail.hpp), portable; [process_detail][agent]
@@ -2200,6 +2203,7 @@ if build_server
       'unit/server/test_outbound_transport.cpp', # #9380: outbound transport over the fake vendor, [outbound_transport] (no PG)
       'unit/server/test_outbound_transport_partb.cpp', # #9380: outbound transport Part B (N-run timing and fault runs), hidden tag [outbound_transport_partb][.] (no PG)
       'unit/server/test_outbound_token.cpp', # outbound REST engine (PR 3.1): OAuth2 client credentials token source over the fake vendor (no PG)
+      'unit/server/test_outbound_credential_trial.cpp', # outbound REST engine: the test of a staged OAuth credential over the fake vendor (no PG)
       'unit/server/test_outbound_prepare.cpp', # outbound REST engine (PR 1.1c-2): 0.2 adapter and result mapping, fake vendor round trip (no PG)
       'unit/server/test_outbound_injection.cpp', # outbound REST engine (PR 1.1c-2): credential injection (pure, no PG)
       'unit/server/test_http_response_policy.cpp', # HEAD refusal + measured-quality brotli composed into HttplibRouteSink (pure, no socket, no PG)
@@ -2428,6 +2432,7 @@ if build_server
       'unit/server/test_outbound_request.cpp', # outbound REST engine (PR 1.5): request state table, refusals, digests (pure, no PG)
       'unit/server/test_outbound_enqueue_service.cpp', # outbound REST engine (PR 1.5): enqueue service over a fake backend (no PG)
       'unit/server/test_outbound_sender.cpp', # outbound REST engine (PR 1.6): the sender over fakes (no PG)
+      'unit/server/test_outbound_sender_duplicate.cpp', # outbound REST engine: the sender's duplicate look over fakes (no PG)
       'unit/server/test_outbound_sender_token.cpp', # outbound REST engine (PR 3.1): the sender with an OAuth2 token source over fakes (no PG)
       'unit/server/test_outbound_credential_rotation.cpp', # outbound REST engine: a credential switched while requests are sent
       'unit/server/test_outbound_submitter_authority.cpp', # outbound REST engine (PR 1.8): the send-time submitter check over fakes (no PG)
@@ -2443,6 +2448,7 @@ if build_server
       'unit/server/test_outbound_request_store_resolution.cpp', # outbound REST engine (PR 1.9): cancel, resolve, attempts, gauges, [pg][outbound_resolution]
       'unit/server/test_outbound_request_store_claim.cpp', # outbound REST engine (PR 1.6): claim, intent, settle, reclaim, [pg][outbound_claim]
       'unit/server/test_outbound_request_store_probe.cpp', # outbound REST engine: the check of an unclear send, [pg][outbound_request][outbound_probe]
+      'unit/server/test_outbound_request_store_duplicate.cpp', # outbound REST engine: the duplicate look, [pg][outbound_request][outbound_duplicate]
       'unit/server/test_outbound_request_store_ordering.cpp', # outbound REST engine (PR 2.3): ordering key claim rule, release, caps, [pg][outbound_ordering]
       'unit/server/test_outbound_ordering_property.cpp', # outbound REST engine (PR 2.3): ordering rule under random fault schedules, [pg][outbound_ordering_property]
       'unit/server/test_outbound_request_store.cpp', # outbound REST engine (PR 1.5): request store, [pg][outbound_request] (some cases need no PG)
@@ -2450,6 +2456,7 @@ if build_server
       'unit/server/test_outbound_connection_admin.cpp', # outbound REST engine (PR 1.4): body reading, views, destination check, audit detail (pure, no PG)
       'unit/server/test_outbound_connection_routes.cpp', # outbound REST engine (PR 1.4): /api/v1/outbound/connections, [pg][outbound_connection_routes]
       'unit/server/test_outbound_request_routes.cpp', # outbound REST engine (PR 1.8): /api/v1/outbound/requests over fakes (no PG)
+      'unit/server/test_outbound_request_visibility.cpp', # outbound request reads: the read-scope resolver, own or every submitter's
       'unit/server/test_outbound_resolution_routes.cpp', # outbound REST engine (PR 1.9): cancel and resolve routes over a fake service (no PG)
       'unit/server/test_outbound_panel_render.cpp', # outbound REST engine (PR 2.7): the panel renderer (pure, no PG)
       'unit/server/test_outbound_panel_routes.cpp', # outbound REST engine (PR 2.7): the panel fragment, script route and script pins (TestRouteSink, no PG)
@@ -2962,6 +2969,7 @@ if build_server
       'unit/server/test_certificate_inventory.cpp',  # slice-2 PR 2a-2a: store, ingest seam, lint
       'unit/server/test_app_usage_ingestion.cpp',   # Wave 7b PR7b.2
       'unit/server/test_protection_ingestion.cpp',  # protection daily-sync source: parser and ingest seam
+      'unit/server/test_protection_schema_parity.cpp',  # #11013: agents/shared/protection_row_schema.hpp against the server parser's caps, grammars and vocabularies
       'unit/server/test_app_usage_routes.cpp',      # Wave 7b PR7b.2
       'unit/server/test_device_inventory_store.cpp',
       'unit/server/test_device_ci_write_pause.cpp', # #7730: write pause + ingest-seam gate
@@ -4225,9 +4233,10 @@ if build_server
 
     # ── outbound credential injection freed-block scan (PR 1.1c-2) ───────────
     # Replaces the global operator new/delete and scans every block released during
-    # inject_credential for the credential bytes (a hidden copy or a regrown block that is freed
-    # unzeroed). Same reasons as the probes above: its own binary, absent from sanitizer builds,
-    # Linux-only (malloc_usable_size). Pure: no socket, no PG.
+    # inject_credential, during the token answer parser and during the token call
+    # (call_token_endpoint) for the credential and token bytes (a hidden copy or a regrown block
+    # that is freed unzeroed). Same reasons as the probes above: its own binary, absent from
+    # sanitizer builds, Linux-only (malloc_usable_size). Pure: no socket, no PG.
     outbound_injection_freed_exe = executable(
       'yuzu_outbound_injection_freed_tests',
       files('unit/server/test_outbound_injection_freed.cpp'),
@@ -5044,11 +5053,29 @@ test('middleware definition columns',
   timeout: 30,
 )
 
+# security.encryption.state (content/definitions/bitlocker.yaml): row_kind first with the discriminator, then the
+# three cells the plugin writes after it.
+test('bitlocker definition columns',
+  _python3_test,
+  args: [files('test_bitlocker_definition.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
 # device.wifi.connected (content/definitions/wifi.yaml): row_kind first with the discriminator, then the seven cells
 # format_connected_row writes.
 test('wifi definition columns',
   _python3_test,
   args: [files('test_wifi_definition.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
+# The antivirus products and status definitions (content/definitions/antivirus.yaml): the columns a
+# result-set matcher binds, pinned to the av_product and av_status rows the plugin writes.
+test('antivirus definition columns',
+  _python3_test,
+  args: [files('test_antivirus_definition.py')],
   suite: 'docs',
   timeout: 30,
 )
@@ -5774,8 +5801,10 @@ test('agent outbound destination guard wiring lexical gate (#8277)',
 # file may), or has a spdlog include or `spdlog::`; if an outbound_* file or test under the scopes
 # in the gate names a listed vendor word; if the routed-concerns row for the engine is missing or
 # does not cite its contract doc; if a contract-row test title in a 1.1 header is not a TEST_CASE
-# title; or if a header name the transport refuses is not reserved by the registry. Lexical;
-# carries its own mutation self-tests.
+# title; if a header name the transport refuses is not reserved by the registry; or if the wiring of
+# the staged-credential test in server.cpp or the test module itself breaks its rules (its seams,
+# stop flag, teardown order, token call, thread use and log line). Lexical; carries its own
+# mutation self-tests.
 test('outbound REST engine seam lexical gate (PR 1.1a)',
   _python3_test,
   args: [files('test_outbound_seam_lexical.py')],
@@ -5855,6 +5884,16 @@ test('outbound REST engine circuit breaker lexical gate (PR 2.2)',
 test('outbound REST engine connections panel lexical gate (PR 2.7)',
   _python3_test,
   args: [files('test_outbound_panel_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+# Whose outbound requests a read returns: the `RequestReadScope::all(` sites are frozen by file and
+# count, the scope has no default, the store applies it in SQL before the order and the limit, one
+# resolver is wired once for REST and MCP, and the health, panel and securable lists name
+# OutboundRequestAll. Lexical; carries its own self-tests.
+test('outbound REST engine request read scope lexical gate',
+  _python3_test,
+  args: [files('test_outbound_read_scope_lexical.py')],
   suite: 'docs',
   timeout: 60,
 )
@@ -7765,6 +7804,15 @@ test('personal data guard selftest',
 test('no conn-less libpq escape references',
   _python3_test,
   args: [files('test_no_connless_pq_escape.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
+# #11194: shipped code never calls OpenSSL's classic CONF API, which sets an unsynchronised
+# static on first use. Also runs in .github/workflows/docs-lint.yml on every PR.
+test('no OpenSSL classic CONF calls',
+  _python3_test,
+  args: [files('test_no_openssl_classic_conf_lexical.py')],
   suite: 'docs',
   timeout: 30,
 )

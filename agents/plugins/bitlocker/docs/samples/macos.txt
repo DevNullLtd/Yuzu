@@ -1,5 +1,7 @@
-captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-09-07 · euid 501 (jsmith) · leg-hash ba3cbe6a5b56
+captured: macos macOS 27.3.1 arm64 · bare-metal · 2026-12-29 · euid 501 (interactive user) · leg-hash cad6c59bcfec
 == action=state
-filevault|enabled
-[result_status] UNDECLARED / UNKNOWN / 
+status|state|supported|-
+encryption|disk3s1|encrypted|-
+encryption|disk3s5|encrypted|-
+[result_status] OK / FULL / 
 
