@@ -2361,7 +2361,10 @@ and levels the agent sends.
   derived cells from every row of a full walk; a delta pull does not deliver them on a record
   whose stored content did not change (see [REST API](rest-api.md)).
   Ten OS and posture values ride in the same `ci` object, each `null` when the agent sent no
-  value, and each with a status-only section that says why:
+  value, and each with a status-only section. A read that failed, or that this OS does not have,
+  gives its reason on the section. A section that reads `ok` beside a `null` value has no reason:
+  the read answered and held no value (for example an OS with no release name, a Windows host in no
+  directory site, or a machine with no hypervisor).
 
   | Field | Windows | Linux | macOS | Section |
   |---|---|---|---|---|
