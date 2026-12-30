@@ -341,3 +341,16 @@ others) before being confirmed, on the grounds that the underlying no-production
 whole retirement rests on applies identically here, and a boot refusal on a false premise would
 itself be a fleet-wide authorization-substrate outage. An operator who sees the warning should
 check `rbac_enabled` after boot, not assume it carried over.
+
+## Update (2026-12-29) — one-statement reads for the retryable-503 gate and the outbound sender
+
+Two callers answer a permission question without the permission cache: the retryable-503 mapping of
+`require_permission_impl` and the outbound sender's check of the submitter. `check_permission_confirmed`
+reads the caller's roles, their effects for one pair and the stored `rbac_enabled` value in ONE statement.
+A found grant admits; a missing grant is a refusal only when the stored value is exactly the canonical
+on value, otherwise the answer is unconfirmed (a retryable `503`, or a held request). During a short
+database fault these callers therefore get no cached verdict inside the stale-serve bound: a busy pool
+answers after the 250 ms acquire budget of each attempt, and the failure counts toward the shared
+circuit breaker. The cost is one query per check while RBAC is on. The default mapping of
+`require_permission_impl` (`require_permission`) calls `check_permission_checked`, and an engine principal
+is checked by `engine_grant_checked`; both use the permission cache.

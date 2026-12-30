@@ -581,7 +581,9 @@ VERBS = ("Get", "Post", "Put", "Delete", "Patch", "Options")
 # 188 -> 191 (outbound connection credential rotation, ADR-1005 credential rotation entry): POST
 # .../{param}/credential/stage, /promote and /discard are three more v1-keyed
 # `exception:#9381 revisit:2027-03-31` rows. MCP never stages, promotes or discards a credential.
-BASELINE_UNTWINNED = 191
+# 191 -> 192 (test of a staged outbound credential, ADR-1005 credential rotation entry): POST
+# .../{param}/credential/test is one more v1-keyed `exception:#9381 revisit:2027-03-31` row.
+BASELINE_UNTWINNED = 192
 
 # The generic "planned:#2146" placeholder means "tracked by nobody in particular". It may only
 # SHRINK (a row flipped to a specific issue, a twin, or an exception); a new row names a specific
@@ -629,6 +631,7 @@ STRICT_EXCEPTION_PINS = {
     "post.api-v1-outbound-connections-param-credential-stage": (9381, "2027-03-31"),
     "post.api-v1-outbound-connections-param-credential-promote": (9381, "2027-03-31"),
     "post.api-v1-outbound-connections-param-credential-discard": (9381, "2027-03-31"),
+    "post.api-v1-outbound-connections-param-credential-test": (9381, "2027-03-31"),
     # #5955: temporary owner-accepted UI-only fragments (Dashboard, webhooks, General, Access).
     "get.fragments-access-principals-detail": (5955, "2026-11-30"),
     "get.fragments-access-principals-list": (5955, "2026-11-30"),

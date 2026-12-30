@@ -25,7 +25,7 @@ void register_outbound_panel_routes(HttpRouteSink& sink, PanelDeps deps) {
                  if (!d->perm_fn(req, res, "OutboundConnection", "Read")) {
                      return;
                  }
-                 if (!d->perm_fn(req, res, "OutboundRequest", "Read")) {
+                 if (!d->perm_fn(req, res, "OutboundRequestAll", "Read")) {
                      return;
                  }
                  const HealthResult health = d->health_fn();

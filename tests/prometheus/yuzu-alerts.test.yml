@@ -16361,6 +16361,45 @@ tests:
         eval_time: 15m
         exp_samples: []
 
+  # CASE - a stopped sender with only automatic checks waiting. The due-age gauge
+  # counts a due check as it counts a queued request, so it reads 301 here while
+  # the needs-resolution gauges are 0 (a check before its deadline is left out of
+  # them) and no claim arrives: the stalled alert fires and the needs-resolution
+  # alerts stay quiet. The open checks are 3 for 40 minutes, long enough for the
+  # informational alert, and then 100 for 20 minutes, long enough for the backlog
+  # alert. The series are hand-fed: that the server's gauges count a due check and
+  # leave out an open one is pinned by the store test, not here. RED if the stalled
+  # rule starts to read a series other than the due-age gauge and the claim counter,
+  # or the informational or the backlog alert starts to read the open checks.
+  - interval: 1m
+    name: outbound sender stalled - only due checks and no claims fires
+    input_series:
+      - series: 'yuzu_server_outbound_oldest_due_age_seconds{job="yuzu",instance="s1"}'
+        values: "301x60"
+      - series: 'yuzu_server_outbound_requests_total{job="yuzu",instance="s1",state="sending"}'
+        values: "0x60"
+      - series: 'yuzu_server_outbound_probes_open{job="yuzu",instance="s1"}'
+        values: "3x40 100x20"
+      - series: 'yuzu_server_outbound_needs_resolution{job="yuzu",instance="s1"}'
+        values: "0x60"
+      - series: 'yuzu_server_outbound_needs_resolution_oldest_age_seconds{job="yuzu",instance="s1"}'
+        values: "0x60"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundSenderStalled", alertstate="firing"}'
+        eval_time: 4m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundSenderStalled", alertstate="firing"}'
+        eval_time: 12m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundSenderStalled", alertstate="firing", job="yuzu", severity="critical"}'
+            value: 1
+      - expr: 'ALERTS{alertname=~"YuzuOutboundNeedsResolution.*", alertstate="firing"}'
+        eval_time: 35m
+        exp_samples: []
+      - expr: 'ALERTS{alertname=~"YuzuOutboundNeedsResolution.*", alertstate="firing"}'
+        eval_time: 60m
+        exp_samples: []
+
   # CASE - the same due age while claims keep arriving is a backlog that is
   # draining, not a stall: quiet. RED if the claim leg is dropped.
   - interval: 1m
