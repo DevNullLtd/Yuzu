@@ -865,6 +865,16 @@ jobs:
           git fetch --no-tags --depth=1 origin "$BASE_SHA"
           python3 scripts/assemble-changelog.py --guard "$BASE_SHA"
 
+      # The shipped outbound packs' digest list (tests/outbound_pack_digests.json): an entry the base
+      # branch lists must be listed here with the same digest. Reads the list at the base through
+      # git, so it needs the base commit the step above fetched. The plain check of the list against
+      # content/packs runs in the meson `docs` suite.
+      - name: Outbound pack digest list keeps the base entries
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python3 tests/test_outbound_pack_digests.py --base "$BASE_SHA"
+
   # CycloneDX 1.7 CBOM export: validate the exporter's committed golden output
   # (tests/fixtures/cyclonedx/golden/, kept byte-equal to cbom_json by
   # test_crypto_cbom.cpp) against the vendored official schema. jsonschema is

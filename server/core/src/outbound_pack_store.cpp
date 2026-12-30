@@ -1,0 +1,463 @@
+#include "outbound_pack_store.hpp"
+
+#include <yuzu/metrics.hpp>
+
+#include <spdlog/spdlog.h>
+
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <chrono>
+#include <cstdint>
+#include <exception>
+#include <functional>
+#include <set>
+#include <span>
+#include <string>
+#include <system_error>
+#include <vector>
+
+#include "outbound_registry.hpp"
+#include "pg/pg_array.hpp"
+#include "pg/pg_exec.hpp"
+#include "pg/pg_migration_runner.hpp"
+#include "pg/pg_pool.hpp"
+#include "pg/pg_raii.hpp"
+
+namespace yuzu::server::outbound {
+namespace {
+
+constexpr const char* kStoreName = "outbound_pack_store";
+constexpr std::chrono::milliseconds kWriteTimeout{4000};
+
+/// The body of the one guard function, behind both tables' triggers. It names the statement and
+/// the table, never a row.
+constexpr std::string_view kGuardBody =
+    "\nBEGIN\n"
+    "  RAISE EXCEPTION 'outbound_pack_store: % on % is refused', TG_OP, TG_TABLE_NAME\n"
+    "    USING ERRCODE = 'integrity_constraint_violation';\n"
+    "END\n";
+
+/// Migration 1, unqualified DDL (the runner sets the search_path). Every constraint, trigger and
+/// function has a name, because the schema check at open asks for each by name.
+std::string migration_v1_sql() {
+    std::string sql =
+        "CREATE TABLE pack ("
+        "  id               BIGINT  GENERATED ALWAYS AS IDENTITY,"
+        "  source           TEXT    NOT NULL,"
+        "  name             TEXT    NOT NULL,"
+        "  version          BIGINT  NOT NULL,"
+        "  pack_format      INTEGER NOT NULL,"
+        "  registry_version INTEGER NOT NULL,"
+        "  digest           BYTEA   NOT NULL,"
+        "  content          BYTEA   NOT NULL,"
+        "  source_ref       TEXT    NOT NULL,"
+        "  recorded_by      TEXT    NOT NULL,"
+        "  recorded_build   TEXT    NOT NULL,"
+        "  recorded_at      TIMESTAMPTZ NOT NULL DEFAULT now(),"
+        "  CONSTRAINT pack_pkey PRIMARY KEY (id),"
+        "  CONSTRAINT pack_source_name_version_key UNIQUE (source, name, version),"
+        "  CONSTRAINT pack_digest_key UNIQUE (digest),"
+        "  CONSTRAINT pack_digest_matches_content CHECK (digest = sha256(content)),"
+        "  CONSTRAINT pack_content_size CHECK (octet_length(content) BETWEEN 1 AND 1048576),"
+        "  CONSTRAINT pack_source_known CHECK (source IN ('shipped','imported')),"
+        "  CONSTRAINT pack_recorded_by_matches_source"
+        "    CHECK ((source = 'shipped') = (recorded_by = '')),"
+        "  CONSTRAINT pack_version_positive CHECK (version >= 1),"
+        "  CONSTRAINT pack_format_positive CHECK (pack_format >= 1),"
+        "  CONSTRAINT pack_registry_version_positive CHECK (registry_version >= 1)"
+        ");"
+        // No cascade. '' is a definition that declares no guarantee class (a read, or a mutation
+        // that is safe to send again).
+        "CREATE TABLE definition ("
+        "  pack_id         BIGINT  NOT NULL,"
+        "  definition_id   TEXT    NOT NULL,"
+        "  position        INTEGER NOT NULL,"
+        "  effect          TEXT    NOT NULL,"
+        "  guarantee_class TEXT    NOT NULL,"
+        "  CONSTRAINT definition_pkey PRIMARY KEY (pack_id, definition_id),"
+        "  CONSTRAINT definition_pack_position_key UNIQUE (pack_id, position),"
+        "  CONSTRAINT definition_pack_id_fkey FOREIGN KEY (pack_id) REFERENCES pack (id),"
+        "  CONSTRAINT definition_effect_known CHECK (effect IN ('read','mutation')),"
+        "  CONSTRAINT definition_guarantee_class_known"
+        "    CHECK (guarantee_class IN ('','receiver_dedup','none','probe_reconcile'))"
+        ");"
+        "CREATE FUNCTION pack_store_refuse_change() RETURNS trigger LANGUAGE plpgsql "
+        "SET search_path = pg_catalog, pg_temp AS $$";
+    sql += kGuardBody;
+    sql += "$$;";
+    // A row trigger does not fire on TRUNCATE, so each table has a statement trigger for it.
+    for (const char* table : {"pack", "definition"}) {
+        const std::string t = table;
+        sql += "CREATE TRIGGER " + t + "_no_change BEFORE UPDATE OR DELETE ON " + t +
+               " FOR EACH ROW EXECUTE FUNCTION pack_store_refuse_change();"
+               "CREATE TRIGGER " +
+               t + "_no_truncate BEFORE TRUNCATE ON " + t +
+               " FOR EACH STATEMENT EXECUTE FUNCTION pack_store_refuse_change();";
+    }
+    return sql;
+}
+
+const std::vector<pg::PgMigration>& migrations() {
+    static const std::vector<pg::PgMigration> kMigrations = {{1, migration_v1_sql()}};
+    return kMigrations;
+}
+
+// --- the schema check ------------------------------------------------------------------------
+// The migration runner skips a version the store already records, so a store that lost an object
+// would open. Each probe returns one text per object found, and the objects must be the expected
+// ones. tgtype 27 is BEFORE UPDATE OR DELETE FOR EACH ROW, 34 is BEFORE TRUNCATE FOR EACH
+// STATEMENT; 'O' fires in the normal session mode.
+
+constexpr auto kExpectedColumns = std::to_array<std::string_view>({
+    "pack.id bigint not null",
+    "pack.source text not null",
+    "pack.name text not null",
+    "pack.version bigint not null",
+    "pack.pack_format integer not null",
+    "pack.registry_version integer not null",
+    "pack.digest bytea not null",
+    "pack.content bytea not null",
+    "pack.source_ref text not null",
+    "pack.recorded_by text not null",
+    "pack.recorded_build text not null",
+    "pack.recorded_at timestamp with time zone not null",
+    "definition.pack_id bigint not null",
+    "definition.definition_id text not null",
+    "definition.position integer not null",
+    "definition.effect text not null",
+    "definition.guarantee_class text not null",
+});
+
+constexpr auto kExpectedConstraints = std::to_array<std::string_view>({
+    "pack:pack_pkey:PRIMARY KEY (id)",
+    "pack:pack_source_name_version_key:UNIQUE (source, name, version)",
+    "pack:pack_digest_key:UNIQUE (digest)",
+    "pack:pack_digest_matches_content:CHECK",
+    "pack:pack_content_size:CHECK",
+    "pack:pack_source_known:CHECK",
+    "pack:pack_recorded_by_matches_source:CHECK",
+    "pack:pack_version_positive:CHECK",
+    "pack:pack_format_positive:CHECK",
+    "pack:pack_registry_version_positive:CHECK",
+    "definition:definition_pkey:PRIMARY KEY (pack_id, definition_id)",
+    "definition:definition_pack_position_key:UNIQUE (pack_id, position)",
+    "definition:definition_pack_id_fkey:FOREIGN KEY (pack_id) REFERENCES pack(id)",
+    "definition:definition_effect_known:CHECK",
+    "definition:definition_guarantee_class_known:CHECK",
+});
+
+constexpr auto kExpectedTriggers = std::to_array<std::string_view>({
+    "pack:pack_no_change:27:O:true",
+    "pack:pack_no_truncate:34:O:true",
+    "definition:definition_no_change:27:O:true",
+    "definition:definition_no_truncate:34:O:true",
+});
+
+constexpr const char* kTables =
+    "n.nspname = 'outbound_pack_store' AND t.relname IN ('pack','definition')";
+
+struct Probe {
+    const char* what;
+    const char* sql;
+    std::span<const std::string_view> expected;
+    bool exact;      ///< no object besides the expected ones
+    bool with_guard; ///< the statement takes the guard body as $1
+};
+
+const std::array<Probe, 3>& probes() {
+    static const std::string columns =
+        std::string{"SELECT t.relname || '.' || a.attname || ' ' || format_type(a.atttypid, "
+                    "a.atttypmod) || CASE WHEN a.attnotnull THEN ' not null' ELSE '' END "
+                    "FROM pg_attribute a JOIN pg_class t ON t.oid = a.attrelid "
+                    "JOIN pg_namespace n ON n.oid = t.relnamespace WHERE "} +
+        kTables + " AND a.attnum > 0 AND NOT a.attisdropped";
+    // Primary and unique keys also need a valid index; checks and the foreign key must be
+    // validated. A key's text is its definition without schema name or quotes.
+    static const std::string constraints =
+        std::string{"SELECT t.relname || ':' || c.conname || ':' || CASE WHEN c.contype = 'c' "
+                    "THEN 'CHECK' ELSE replace(replace(pg_get_constraintdef(c.oid), "
+                    "'outbound_pack_store.', ''), '\"', '') END "
+                    "FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid "
+                    "JOIN pg_namespace n ON n.oid = t.relnamespace WHERE "} +
+        kTables +
+        " AND c.contype IN ('p','u','f','c') AND c.convalidated AND (c.contype NOT IN ('p','u') "
+        "OR EXISTS (SELECT 1 FROM pg_index i WHERE i.indexrelid = c.conindid AND i.indisvalid))";
+    // The last field is true when the trigger has no WHEN clause and its function is the
+    // migration's: same name, schema, language, body and pinned search_path, not SECURITY DEFINER.
+    static const std::string triggers =
+        std::string{"SELECT t.relname || ':' || g.tgname || ':' || (g.tgtype & 127)::text || ':' "
+                    "|| g.tgenabled::text || ':' || (g.tgqual IS NULL AND "
+                    "p.proname = 'pack_store_refuse_change' AND p.pronamespace = t.relnamespace "
+                    "AND p.prosrc = $1 AND p.proconfig = ARRAY['search_path=pg_catalog, pg_temp'] "
+                    "AND NOT p.prosecdef AND l.lanname = 'plpgsql')::text "
+                    "FROM pg_trigger g JOIN pg_class t ON t.oid = g.tgrelid "
+                    "JOIN pg_namespace n ON n.oid = t.relnamespace "
+                    "JOIN pg_proc p ON p.oid = g.tgfoid JOIN pg_language l ON l.oid = p.prolang "
+                    "WHERE "} +
+        kTables + " AND NOT g.tgisinternal";
+    static const std::array<Probe, 3> kProbes{{
+        {"columns", columns.c_str(), kExpectedColumns, false, false},
+        {"keys and checks", constraints.c_str(), kExpectedConstraints, false, false},
+        {"triggers", triggers.c_str(), kExpectedTriggers, true, true},
+    }};
+    return kProbes;
+}
+
+/// The first line of libpq's text for a failed statement: no DETAIL line, which can quote a row.
+std::string failure(const pg::PgResult& res, const char* step) {
+    return pg::query_failure_detail(step, PQresultErrorMessage(res.get()));
+}
+
+std::string_view text_at(const pg::PgResult& res, int row, int column) {
+    return {PQgetvalue(res.get(), row, column),
+            static_cast<std::size_t>(PQgetlength(res.get(), row, column))};
+}
+
+bool schema_intact(PGconn* conn) {
+    for (const auto& probe : probes()) {
+        std::vector<std::string> params;
+        if (probe.with_guard)
+            params.emplace_back(kGuardBody);
+        const pg::PgResult res = pg::exec_params(conn, probe.sql, params);
+        if (res.status() != PGRES_TUPLES_OK) {
+            spdlog::error("OutboundPackStore: the schema cannot be read: {}",
+                          failure(res, probe.what));
+            return false;
+        }
+        std::set<std::string, std::less<>> found;
+        for (int row = 0; row < PQntuples(res.get()); ++row)
+            found.emplace(text_at(res, row, 0));
+        bool intact = !probe.exact || found.size() == probe.expected.size();
+        for (const auto& want : probe.expected) {
+            if (!found.contains(want)) {
+                spdlog::error("OutboundPackStore: missing or altered ({}): {}", probe.what, want);
+                intact = false;
+            }
+        }
+        if (!intact) {
+            spdlog::error("OutboundPackStore: the schema is not as the migration made it ({})",
+                          probe.what);
+            return false;
+        }
+    }
+    return true;
+}
+
+// --- recording -------------------------------------------------------------------------------
+
+std::string hex_text(std::string_view bytes) {
+    static constexpr char kDigits[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(bytes.size() * 2);
+    for (const char c : bytes) {
+        out.push_back(kDigits[(static_cast<unsigned char>(c) >> 4) & 0xF]);
+        out.push_back(kDigits[static_cast<unsigned char>(c) & 0xF]);
+    }
+    return out;
+}
+
+bool is_digest_hex(std::string_view text) {
+    return text.size() == 64 && std::ranges::all_of(text, [](char c) {
+               return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+           });
+}
+
+constexpr std::string_view fault_name(PackRecordFault fault) noexcept {
+    return fault == PackRecordFault::InvalidPack ? "invalid pack" : "database";
+}
+
+bool command_ok(PGconn* conn, const char* sql, const char* step) {
+    const pg::PgResult res = pg::exec_params(conn, sql, std::vector<std::string>{});
+    if (res.status() == PGRES_COMMAND_OK)
+        return true;
+    spdlog::error("OutboundPackStore: {}", failure(res, step));
+    return false;
+}
+
+/// Inserts the definitions of `pack` under `pack_id` in one statement; the position is the
+/// definition's place in the pack, from 0.
+bool insert_definitions(PGconn* conn, std::int64_t pack_id, const Pack& pack) {
+    std::vector<std::string_view> ids;
+    std::vector<std::string_view> effects;
+    std::vector<std::string_view> classes;
+    for (const auto& def : pack.definitions()) {
+        ids.emplace_back(def.id);
+        effects.emplace_back(name(def.effect));
+        classes.emplace_back(def.guarantee ? name(guarantee_class(*def.guarantee))
+                                           : std::string_view{});
+    }
+    const pg::PgResult res = pg::exec_params(
+        conn,
+        "INSERT INTO outbound_pack_store.definition "
+        "(pack_id, definition_id, position, effect, guarantee_class) "
+        "SELECT $1::bigint, d.id, (d.n - 1)::integer, d.effect, d.gclass "
+        "FROM unnest($2::text[], $3::text[], $4::text[]) WITH ORDINALITY AS d(id, effect, gclass, "
+        "n)",
+        std::vector<std::string>{std::to_string(pack_id), pg::to_text_array(ids),
+                                 pg::to_text_array(effects), pg::to_text_array(classes)});
+    if (res.status() == PGRES_COMMAND_OK &&
+        std::string_view{PQcmdTuples(res.get())} == std::to_string(ids.size()))
+        return true;
+    spdlog::error("OutboundPackStore: {}", failure(res, "definition insert failed"));
+    return false;
+}
+
+} // namespace
+
+OutboundPackStore::OutboundPackStore(pg::PgPool& pool) : pool_(pool) {
+    auto lease = pool_.acquire(); // construction only
+    if (!lease) {
+        spdlog::error("OutboundPackStore: no database connection at construction ({})",
+                      pool_.last_error());
+        return;
+    }
+    if (!pg::PgMigrationRunner::run(lease.get(), kStoreName, migrations())) {
+        spdlog::error("OutboundPackStore: schema migration failed");
+        return;
+    }
+    if (!schema_intact(lease.get()))
+        return;
+    open_ = true;
+    spdlog::info("OutboundPackStore initialized (schema {})", kStoreName);
+}
+
+std::expected<PackRecord, PackRecordFault>
+OutboundPackStore::record_shipped(std::string_view file, std::string_view bytes,
+                                  std::string_view build) {
+    using Fault = PackRecordFault;
+    if (!open_)
+        return std::unexpected(Fault::Database);
+    const auto pack = parse_pack(bytes);
+    if (!pack) {
+        spdlog::error("OutboundPackStore: {}: the pack is invalid ({} at {})", file,
+                      pack_fault_name(pack.error().code), pack.error().where);
+        return std::unexpected(Fault::InvalidPack);
+    }
+    const std::string digest_hex =
+        hex_text({reinterpret_cast<const char*>(pack->digest().data()), pack->digest().size()});
+    const std::string content_hex = hex_text(bytes);
+    PackRecord record{PackRecordState::Mismatch, pack->name(), pack->version(), digest_hex, {}};
+    const std::string version = std::to_string(pack->version());
+
+    try {
+        auto lease = pool_.try_acquire_for(kWriteTimeout);
+        if (!lease) {
+            spdlog::error("OutboundPackStore: {} {}: no database connection ({})", record.name,
+                          version, pool_.last_error());
+            return std::unexpected(Fault::Database);
+        }
+        PGconn* conn = lease.get();
+        if (!command_ok(conn, "BEGIN", "begin failed"))
+            return std::unexpected(Fault::Database);
+        pg::PgTxn txn{conn}; // rolls back on any return or exception below
+        if (!command_ok(conn, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
+                        "isolation level failed"))
+            return std::unexpected(Fault::Database);
+
+        const pg::PgResult added = pg::exec_params(
+            conn,
+            "INSERT INTO outbound_pack_store.pack (source, name, version, pack_format, "
+            "registry_version, digest, content, source_ref, recorded_by, recorded_build) "
+            "VALUES ('shipped', $1, $2::bigint, $3::integer, $4::integer, decode($5, 'hex'), "
+            "decode($6, 'hex'), $7, '', $8) ON CONFLICT DO NOTHING RETURNING id",
+            std::vector<std::string>{record.name, version, std::to_string(kPackFormatVersion),
+                                     std::to_string(pack->registry_version()), digest_hex,
+                                     content_hex, std::string{file}, std::string{build}});
+        if (added.status() != PGRES_TUPLES_OK || PQntuples(added.get()) > 1 ||
+            (PQntuples(added.get()) == 1 && PQnfields(added.get()) != 1)) {
+            spdlog::error("OutboundPackStore: {}", failure(added, "pack insert failed"));
+            return std::unexpected(Fault::Database);
+        }
+        const bool inserted = PQntuples(added.get()) == 1;
+        if (inserted) {
+            const auto id_text = text_at(added, 0, 0);
+            std::int64_t id = 0;
+            if (const auto [end, ec] =
+                    std::from_chars(id_text.data(), id_text.data() + id_text.size(), id);
+                ec != std::errc{} || end != id_text.data() + id_text.size() || id < 1) {
+                spdlog::error("OutboundPackStore: {} {}: the insert returned a bad id", record.name,
+                              version);
+                return std::unexpected(Fault::Database);
+            }
+            if (!insert_definitions(conn, id, *pack))
+                return std::unexpected(Fault::Database);
+        }
+
+        // Read the row back by its key, in this transaction: a row another server committed
+        // first is the one compared.
+        const pg::PgResult stored = pg::exec_params(
+            conn,
+            "SELECT encode(digest, 'hex'), content = decode($3, 'hex'), digest = sha256(content) "
+            "FROM outbound_pack_store.pack WHERE source = 'shipped' AND name = $1 AND version = "
+            "$2::bigint",
+            std::vector<std::string>{record.name, version, content_hex});
+        const int rows = stored.status() == PGRES_TUPLES_OK ? PQntuples(stored.get()) : -1;
+        const bool shaped =
+            rows == 0 ? !inserted
+                      : rows == 1 && PQnfields(stored.get()) == 3 &&
+                            is_digest_hex(text_at(stored, 0, 0)) &&
+                            (text_at(stored, 0, 1) == "t" || text_at(stored, 0, 1) == "f") &&
+                            (text_at(stored, 0, 2) == "t" || text_at(stored, 0, 2) == "f");
+        if (!shaped) {
+            spdlog::error("OutboundPackStore: {}", failure(stored, "read-back failed"));
+            return std::unexpected(Fault::Database);
+        }
+        if (rows == 1) {
+            record.stored_digest = std::string{text_at(stored, 0, 0)};
+            const bool same = record.stored_digest == digest_hex && text_at(stored, 0, 1) == "t" &&
+                              text_at(stored, 0, 2) == "t";
+            if (inserted && !same) {
+                spdlog::error("OutboundPackStore: {} {}: the stored row differs from the one just "
+                              "written",
+                              record.name, version);
+                return std::unexpected(Fault::Database);
+            }
+            if (same)
+                record.state = inserted ? PackRecordState::Added : PackRecordState::AlreadyStored;
+        }
+        if (!txn.commit()) {
+            spdlog::error("OutboundPackStore: {} {}: commit failed", record.name, version);
+            return std::unexpected(Fault::Database);
+        }
+        return record;
+    } catch (const std::exception& e) {
+        spdlog::error("OutboundPackStore: {} {}: {}", record.name, version, e.what());
+        return std::unexpected(Fault::Database);
+    }
+}
+
+bool record_shipped_packs(OutboundPackStore& store,
+                          std::span<const std::pair<std::string, std::string>> embedded,
+                          std::string_view build, yuzu::MetricsRegistry& metrics) {
+    metrics.describe(kStoredPackMismatchMetric,
+                     "Shipped packs with no stored version equal to the program's copy, as found "
+                     "at start",
+                     "gauge");
+    auto& gauge = metrics.gauge(kStoredPackMismatchMetric);
+    gauge.set(0);
+    std::size_t mismatched = 0;
+    bool recorded = true;
+    for (const auto& [file, bytes] : embedded) {
+        const auto record = store.record_shipped(file, bytes, build);
+        if (!record) {
+            spdlog::error("OutboundPackStore: {}: not recorded ({})", file,
+                          fault_name(record.error()));
+            recorded = false;
+            break;
+        }
+        if (record->state == PackRecordState::Mismatch) {
+            ++mismatched;
+            spdlog::error("OutboundPackStore: the stored copy of pack {} version {} is not the "
+                          "program's: stored digest {}, program digest {}; sends use the "
+                          "program's copy",
+                          record->name, record->version,
+                          record->stored_digest.empty() ? "none" : record->stored_digest,
+                          record->shipped_digest);
+        }
+    }
+    gauge.set(static_cast<double>(mismatched));
+    return recorded;
+}
+
+} // namespace yuzu::server::outbound

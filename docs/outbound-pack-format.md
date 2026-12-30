@@ -31,9 +31,43 @@ the class.
 2. Rebuild the server. `server/core/scripts/embed_content.py` embeds the file's bytes unchanged
    (`kBundledOutboundPacks`). The build fails on a file that holds a non-ASCII byte, a NUL, a CR or
    the sequence `)BCT"` (write non-ASCII text as `\uXXXX`), and on two files with the same name.
-3. Start the server. It parses and validates every shipped pack.
+3. Add an entry for the file to `tests/outbound_pack_digests.json` (see "The digest list" below).
+4. Start the server. It parses and validates every shipped pack, then records each one in the
+   database (see "Stored copies" below).
 
 The build checks bytes only. The server's C++ parser is the one reader of the content.
+
+## The digest list
+
+`tests/outbound_pack_digests.json` lists every `content/packs/*.json` file with the pack's `name`,
+its `version` and the SHA-256 of the file's bytes:
+
+```json
+{"format": 1, "packs": [{"name": "example_api", "version": 1, "sha256": "<64 lower-case hex digits>"}]}
+```
+
+A pack with other bytes is a new version. If you change a pack file in any way, raise its `version`
+and add a new entry; never edit the digest of an entry that exists, and keep the old entry. The
+gate `tests/test_outbound_pack_digests.py` fails when:
+
+- a shipped pack's name, version and digest are not listed;
+- a name and version, or a digest, is listed twice;
+- the list is malformed (an unknown key, a version below 1, a digest that is not 64 lower-case hex
+  digits).
+
+In CI the gate also reads the list at the base branch and fails when an entry there is changed or
+missing. To get the digest of a file, run `sha256sum content/packs/<name>.json`.
+
+## Stored copies
+
+At every start the server records each shipped pack in its database (ADR-0080). A new name and
+version is stored with its exact bytes and digest. A name and version that is already stored is read
+back and compared with the program's copy. If the stored row holds other bytes, the server logs an
+error that names the pack, the version and both digests, raises
+`yuzu_server_outbound_stored_pack_mismatch` and starts. Sends, connection checks and the replay
+preview use the packs in the program, never the stored copy, so a mismatch does not change them. A
+stored version cannot be changed or removed through the server. Raising the version, as the digest
+list requires, is also what keeps a database that holds the old bytes from reporting a mismatch.
 
 ## Boot refusal
 

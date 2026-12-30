@@ -16814,3 +16814,49 @@ tests:
         exp_samples:
           - labels: 'ALERTS{alertname="YuzuOutboundRetentionLockHeld", alertstate="firing", job="yuzu", target="payload", severity="warning"}'
             value: 1
+
+  # CASE - a stored pack that differs from the server's copy raises the warning after five
+  # minutes, and it clears when a restart finds none. RED if the series name, the 5m hold or the
+  # severity changes.
+  - interval: 1m
+    name: outbound stored pack mismatch - a mismatch fires after five minutes, then clears
+    input_series:
+      - series: 'yuzu_server_outbound_stored_pack_mismatch{job="yuzu",instance="s1"}'
+        values: "1x30 0x30"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundStoredPackMismatch", alertstate="firing"}'
+        eval_time: 4m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundStoredPackMismatch", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundStoredPackMismatch", alertstate="firing", job="yuzu", severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="YuzuOutboundStoredPackMismatch", alertstate="firing"}'
+        eval_time: 40m
+        exp_samples: []
+
+  # CASE - a zero gauge, and a mismatch that is gone within five minutes, stay quiet. Another
+  # replica that reads zero does not hide a replica that reads one (the largest value is read).
+  - interval: 1m
+    name: outbound stored pack mismatch - zero or a short blip stays quiet, the largest replica counts
+    input_series:
+      - series: 'yuzu_server_outbound_stored_pack_mismatch{job="yuzu",instance="s1"}'
+        values: "0x60"
+      - series: 'yuzu_server_outbound_stored_pack_mismatch{job="yuzu",instance="s2"}'
+        values: "0x60"
+      - series: 'yuzu_server_outbound_stored_pack_mismatch{job="other",instance="s3"}'
+        values: "1x3 0x57"
+      - series: 'yuzu_server_outbound_stored_pack_mismatch{job="multi",instance="s4"}'
+        values: "0x60"
+      - series: 'yuzu_server_outbound_stored_pack_mismatch{job="multi",instance="s5"}'
+        values: "2x60"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuOutboundStoredPackMismatch", alertstate="firing", job=~"yuzu|other"}'
+        eval_time: 30m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="YuzuOutboundStoredPackMismatch", alertstate="firing", job="multi"}'
+        eval_time: 30m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuOutboundStoredPackMismatch", alertstate="firing", job="multi", severity="warning"}'
+            value: 1

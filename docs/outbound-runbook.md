@@ -794,6 +794,7 @@ requests, and an empty list does not mean nothing happened.
 | `YuzuOutboundRetentionDeclined` | info | a retention pass was declined by the clock guard or for want of a clock reading in the last 24 hours | [Retention is not deleting](#retention-is-not-deleting) |
 | `YuzuOutboundRetentionPayloadsOverdue` | warning | ended requests still hold their variable values more than 31 days after they ended, for 6 hours | [Variable values are overdue](#variable-values-are-overdue) |
 | `YuzuOutboundRetentionLockHeld` | warning | passes of one target ended `lock_held` at least five times in 6 hours, summed over replicas (with one blocked replica, nearly every hourly pass of that target on it) | [Retention is waiting on a locked row](#retention-is-waiting-on-a-locked-row) |
+| `YuzuOutboundStoredPackMismatch` | warning | at least one shipped pack has a stored version with other contents than the server's copy, as found at start, for 5 minutes | [A stored pack differs from the server's copy](#a-stored-pack-differs-from-the-servers-copy) |
 
 The counters behind the alerts that count events are created at 0 at start-up. An event in the
 first scrape interval after a restart is therefore not seen by them; the alerts that read a gauge
@@ -1210,6 +1211,30 @@ when it began.
 - **Do.** End or fix the session that holds the lock (an operator's open transaction, a long
   report or a stuck migration job). The next hourly pass then runs. Until it does, the pass that
   was blocked changes nothing, and values and requests stay in the table.
+
+### A stored pack differs from the server's copy
+
+`YuzuOutboundStoredPackMismatch`.
+
+- **Meaning.** At start the server records each shipped pack in its database. This database already
+  holds a pack of the same name and version with other bytes than the copy in this server, or holds
+  this server's bytes under another entry. The gauge `yuzu_server_outbound_stored_pack_mismatch`
+  counts such packs, as found when the server started; it is set once, so it falls to 0 only on a
+  start that finds none. Sends are not affected: the sender, the connection checks and the replay
+  preview use the packs in the server, never the stored copy. The usual causes are a pack file that
+  was edited without raising its `version`, and a database that a server built from other pack files
+  has already recorded.
+- **Read.** The server log at start: one error line for each such pack, naming the pack, its version
+  and both digests. Compare the digest of the pack file in your build (`sha256sum` of the file under
+  `content/packs/`) with the two digests. On every replica the gauge shows the figure that replica
+  found, and a replica that has not been restarted keeps its value.
+- **Do.** No send needs stopping and nothing is lost. A stored version cannot be edited or removed
+  through the server, and the database refuses it; do not switch the protections off. Either of
+  these ends the mismatch:
+  1. Install a build whose pack file has a higher `version`. The new version is stored beside the
+     old one, and the next start finds a matching row for the new version and reports 0.
+  2. Restore the database from a backup taken before the other bytes were recorded, then start the
+     server. The backup holds the version with the bytes you ship, or none.
 
 ## What the audit trail records
 

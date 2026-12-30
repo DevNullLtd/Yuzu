@@ -11249,3 +11249,25 @@ groups:
             nothing. A single blocked pass is routine and is not reported. Find the session that
             holds the lock (the server log names the stage that was blocked) and end it.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
+
+      - alert: YuzuOutboundStoredPackMismatch
+        # The database already holds a shipped pack under the same name and version as one this
+        # server ships, with other contents (or holds this server's bytes under another entry). The
+        # gauge is set once, when the server starts: it counts the shipped packs with no stored
+        # version equal to the server's copy, so it clears only on a restart that finds none. Sends
+        # are not affected: the sender, the connection checks and the replay preview use the packs
+        # in the program, never the stored copy. The server log names each pack, its version and
+        # both digests. Every replica sets it, so the largest value per job is read.
+        expr: |
+          max by (job) (yuzu_server_outbound_stored_pack_mismatch) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "A stored outbound pack differs from the server's copy ({{ $labels.job }})"
+          description: >-
+            {{ $value | printf "%.0f" }} shipped outbound packs have a stored version with other
+            contents than the copy in this server, as found when it started. Sends use the
+            server's copy and are not affected. The server log names each pack, its version and
+            both digests; the runbook says what to do.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"

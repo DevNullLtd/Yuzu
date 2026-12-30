@@ -11,6 +11,31 @@ A statement elsewhere on this page that a rollback, a mixed fleet or an in-place
 
 Running `dev` between releases? Some entries below describe changes on `dev` that are not in a release yet. For what a `git pull` of `dev` changed, run the repository script `python3 scripts/whats-new.py` (`--versions` for the version bumps, rebuild notes and Docker image bumps); see `changelog.d/README.md`.
 
+## Behaviour change: new `outbound_pack_store` schema, and a start that is refused without it
+
+This describes the build on a fresh database.
+
+- **Schema.** The server creates the `outbound_pack_store` schema (tables `pack` and `definition`,
+  version 1) at its first start and records each shipped outbound request pack in it, with the
+  pack's exact bytes and digest. The first start stores the ServiceNow table pack, version 3. There
+  is nothing to configure, and `pg_dump` covers the new tables. The database role the server uses
+  must be able to create the schema, its tables and its triggers, as for the other stores.
+- **A start that is refused.** The server does not start when the store cannot be created or
+  checked: the migration fails, a table, column, key, check or trigger is missing or switched off,
+  a statement fails, or a shipped pack cannot be recorded or read back. The log line begins
+  `[PG] Refusing to start`.
+- **A start that is not refused.** If the database already holds a shipped pack's name and version
+  with other bytes than the server's copy, the server logs an error that names the pack, the
+  version and both digests, sets `yuzu_server_outbound_stored_pack_mismatch` to the number of such
+  packs, and starts. Sends use the packs in the server, so they are not affected. See [the
+  runbook](../outbound-runbook.md#a-stored-pack-differs-from-the-servers-copy).
+- **What reads the store.** Nothing sends from it, and it has no route, tool or screen. A stored
+  version cannot be changed or removed through the server.
+- **Health.** `/health` and `/readyz` report the store as `outbound_pack_store`. A content mismatch
+  does not show there.
+- **Alert.** The sample rules file has `YuzuOutboundStoredPackMismatch` in the group
+  `yuzu-outbound`; nothing loads that file for you.
+
 ## Behaviour change: fleet and host topology replies are returned only after their access row is saved
 
 **Not a Breaking lead:** no flag or route is added or removed. A server whose audit store is writable serves these routes.

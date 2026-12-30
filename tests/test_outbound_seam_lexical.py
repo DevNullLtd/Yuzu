@@ -59,6 +59,16 @@ Live from PR 3.5:
  16c. `outbound_credential_trial.{hpp,cpp}`: never names `OAuthTokenSource`, starts no thread and
      sleeps never, calls `call_token_endpoint(` once, and logs through one spdlog call whose
      arguments are the format literal, the connection id and the fixed result.
+Live from the pack store PR:
+ 18. the pack store's wiring in `server.cpp`: made once, after the packs are loaded and before the
+     connection store; the start refused (`startup_failed_ = true`) both when it is not open and
+     when `record_shipped_packs(*outbound_pack_store_, kBundledOutboundPacks,
+     yuzu::kFullVersionString, metrics_)` returns false; that call made once; the member declared;
+     reset in `stop()` after the web listener's join and before the pool. A source scan; it does
+     not prove behaviour.
+ 19. among production sources only `server.cpp`, `health_routes.cpp` / `health_routes.hpp` and the
+     store's own two files include `outbound_pack_store.hpp`: the store is a record, nothing sends
+     from it.
 Check 3 has no target yet (no file includes an outbound store): it is a function with a synthetic
 mutant (a self-test input that must fail) so a target-less check cannot rot. A later PR makes it
 live and extends ONE_ONE_FILES.
@@ -487,6 +497,90 @@ def check15(server_text):
     if retention_reset is None or resets[2] is None or retention_reset > resets[2]:
         problems.append("the retention is not reset before the request store")
     return problems
+
+
+# --- the pack store's wiring (check 18) -------------------------------------------------------
+_PACK_STORE_MAKE_RE = re.compile(r"\bmake_unique\s*<\s*outbound::OutboundPackStore\s*>")
+_PACK_STORE_DECL_RE = re.compile(
+    r"std::unique_ptr\s*<\s*outbound::OutboundPackStore\s*>\s*outbound_pack_store_\s*;")
+_PACK_STORE_RESET_RE = re.compile(r"\boutbound_pack_store_\s*\.\s*reset\s*\(\s*\)")
+_PACK_STORE_OPEN_RE = re.compile(
+    r"if\s*\(\s*!\s*outbound_pack_store_\s*->\s*is_open\s*\(\s*\)\s*\)\s*\{(.*?)\n\s*\}",
+    re.DOTALL)
+_RECORD_CALL_RE = re.compile(r"\brecord_shipped_packs\s*\(")
+_RECORD_BRANCH_RE = re.compile(
+    r"if\s*\(\s*!\s*(?:outbound\s*::\s*)?record_shipped_packs\s*\(\s*\*\s*outbound_pack_store_"
+    r"\s*,\s*kBundledOutboundPacks\s*,\s*yuzu\s*::\s*kFullVersionString\s*,\s*metrics_\s*\)"
+    r"\s*\)\s*\{(.*?)\n\s*\}", re.DOTALL)
+_STARTUP_FAILED_RE = re.compile(r"\bstartup_failed_\s*=\s*true\s*;")
+
+
+def check18(server_text):
+    """Problems with the pack store's wiring in server.cpp: not made exactly once, not made after
+    the packs are loaded and before the connection store, the start not refused when the store is
+    not open or when `record_shipped_packs(*outbound_pack_store_, kBundledOutboundPacks,
+    yuzu::kFullVersionString, metrics_)` returns false, that call not made exactly once, the member
+    not declared, or the store not reset exactly once, in the function that resets it, after the
+    web listener's join and before the pool. A source scan: it says nothing about what runs."""
+    code = _strip_comments(server_text)
+    problems = []
+    makes = list(_PACK_STORE_MAKE_RE.finditer(code))
+    loaded = _BOOT_CALL_RE.search(code)
+    connection = re.search(r"\bmake_unique\s*<\s*outbound::OutboundConnectionStore\s*>", code)
+    if len(makes) != 1:
+        problems.append("the pack store is not made exactly once, with make_unique")
+    elif loaded is None or connection is None or not (
+            loaded.start() < makes[0].start() < connection.start()):
+        problems.append("the pack store is not made after the packs are loaded and before the "
+                        "connection store")
+    opened = list(_PACK_STORE_OPEN_RE.finditer(code))
+    if len(opened) != 1 or not _STARTUP_FAILED_RE.search(opened[0].group(1)):
+        problems.append("the start is not refused when the pack store is not open")
+    calls = list(_RECORD_CALL_RE.finditer(code))
+    branches = list(_RECORD_BRANCH_RE.finditer(code))
+    if len(calls) != 1:
+        problems.append("record_shipped_packs is not called exactly once")
+    if len(branches) != 1 or not _STARTUP_FAILED_RE.search(branches[0].group(1)):
+        problems.append("the start is not refused when record_shipped_packs returns false, with "
+                        "the shipped packs, the build version and the metrics registry")
+    if len(_PACK_STORE_DECL_RE.findall(code)) != 1:
+        problems.append("the member outbound_pack_store_ is not declared")
+    resets = [m.start() for m in _PACK_STORE_RESET_RE.finditer(code)]
+    fn = _enclosing_function(code, resets[0]) if len(resets) == 1 else None
+    order = []
+    if fn is not None:
+        region = code[fn[0]:fn[1]]
+        for pattern in (r"\bweb_thread_\s*\.\s*join\s*\(\s*\)",
+                        _PACK_STORE_RESET_RE.pattern,
+                        r"\bpg_pool_\s*\.\s*reset\s*\(\s*\)"):
+            found = re.search(pattern, region)
+            order.append(None if found is None else found.start())
+    if fn is None or None in order or order != sorted(order):
+        problems.append("the pack store is not reset exactly once, after the web listener's join "
+                        "and before the pool")
+    return problems
+
+
+# --- who includes the pack store (check 19) ---------------------------------------------------
+PACK_STORE_HEADER = "outbound_pack_store.hpp"
+PACK_STORE_INCLUDERS = frozenset({
+    "server/core/src/server.cpp",
+    "server/core/src/health_routes.cpp",
+    "server/core/src/health_routes.hpp",
+    "server/core/src/outbound_pack_store.hpp",
+    "server/core/src/outbound_pack_store.cpp",
+})
+
+
+def check19(files):
+    """Production files that include outbound_pack_store.hpp and are not one of
+    PACK_STORE_INCLUDERS. `files` maps relative paths to text (production sources only)."""
+    return sorted(
+        rel
+        for rel, text in files.items()
+        if rel not in PACK_STORE_INCLUDERS
+        and any(i.rpartition("/")[2] == PACK_STORE_HEADER for i in _INCLUDE_RE.findall(text))
+    )
 
 
 # --- the credential test's wiring and teardown order (check 16b) -------------------------------
@@ -1074,6 +1168,120 @@ class Check16(unittest.TestCase):
                                      "preflight_runner_thread_.join();")))
         self.assertTrue(check16(self.GOOD.replace("    preflight_runner_thread_.join();\n", "")))
         self.assertTrue(check16(""))
+
+
+class Check18(unittest.TestCase):
+    GOOD = """
+    std::unique_ptr<outbound::OutboundPackStore> outbound_pack_store_;
+    auto packs = outbound::load_packs(kBundledOutboundPacks);
+    if (pg_pool_ && !startup_failed_) {
+        outbound_pack_store_ = std::make_unique<outbound::OutboundPackStore>(*pg_pool_);
+        if (!outbound_pack_store_->is_open()) {
+            spdlog::error("x");
+            startup_failed_ = true;
+        } else if (!outbound::record_shipped_packs(*outbound_pack_store_, kBundledOutboundPacks,
+                                                   yuzu::kFullVersionString, metrics_)) {
+            spdlog::error("y");
+            startup_failed_ = true;
+        }
+    }
+    c = std::make_unique<outbound::OutboundConnectionStore>(*p);
+    void ServerImpl::stop() {
+        web_thread_.join();
+        outbound_connection_store_.reset();
+        outbound_pack_store_.reset();
+        pg_pool_.reset();
+    }
+"""
+
+    def test_the_pack_store_wiring_in_the_real_tree(self):
+        # Fails until server.cpp carries the wiring.
+        text = (ROOT / SERVER_CPP).read_text(encoding="utf-8", errors="replace")
+        self.assertEqual([], check18(text))
+
+    def test_check18_mutants(self):
+        self.assertEqual([], check18(self.GOOD))
+        g = self.GOOD
+        swap = lambda a, b: g.replace(a, "@@").replace(b, a).replace("@@", b)
+        for old, new in (
+                # not made, made twice, made before the packs load, made after the connection store
+                ("outbound_pack_store_ = std::make_unique<outbound::OutboundPackStore>(*pg_pool_);",
+                 ""),
+                ("outbound_pack_store_ = std::make_unique<outbound::OutboundPackStore>(*pg_pool_);",
+                 "outbound_pack_store_ = std::make_unique<outbound::OutboundPackStore>(*pg_pool_);"
+                 "\n        outbound_pack_store_ = std::make_unique<outbound::OutboundPackStore>"
+                 "(*pg_pool_);"),
+                # an open failure that does not refuse
+                ("            spdlog::error(\"x\");\n            startup_failed_ = true;\n",
+                 "            spdlog::error(\"x\");\n"),
+                # a record failure that does not refuse
+                ("            spdlog::error(\"y\");\n            startup_failed_ = true;\n",
+                 "            spdlog::error(\"y\");\n"),
+                # the open test gone
+                ("if (!outbound_pack_store_->is_open())", "if (false)"),
+                # the record call with other arguments, negation dropped, or made twice
+                ("kBundledOutboundPacks,\n                                                   "
+                 "yuzu::kFullVersionString", "kBundledOutboundPacks,\n"
+                 "                                                   \"\""),
+                ("else if (!outbound::record_shipped_packs", "else if (outbound::record_shipped_packs"),
+                ("yuzu::kFullVersionString, metrics_)", "yuzu::kFullVersionString, other_)"),
+                ("    c = std::make_unique", "    record_shipped_packs(a);\n    c = std::make_unique"),
+                # no member, no reset, reset twice
+                ("    std::unique_ptr<outbound::OutboundPackStore> outbound_pack_store_;\n", ""),
+                ("        outbound_pack_store_.reset();\n", ""),
+                ("        outbound_pack_store_.reset();\n",
+                 "        outbound_pack_store_.reset();\n        outbound_pack_store_.reset();\n"),
+                # no join, no pool reset
+                ("        web_thread_.join();\n", ""),
+                ("        pg_pool_.reset();\n", "")):
+            self.assertIn(old, g)
+            self.assertTrue(check18(g.replace(old, new)), old)
+        # order: before the join, after the pool, made before the packs load, after the connection
+        self.assertTrue(check18(swap("web_thread_.join();", "outbound_pack_store_.reset();")))
+        self.assertTrue(check18(swap("outbound_pack_store_.reset();", "pg_pool_.reset();")))
+        load = "    auto packs = outbound::load_packs(kBundledOutboundPacks);\n"
+        self.assertIn(load, g)
+        self.assertTrue(check18(g.replace(load, "").replace(
+            "    void ServerImpl::stop()", load + "    void ServerImpl::stop()")))
+        self.assertTrue(check18(g.replace(load, "")))
+        made = "outbound_pack_store_ = std::make_unique<outbound::OutboundPackStore>(*pg_pool_);"
+        late = g.replace(made, "").replace(
+            "    void ServerImpl::stop()",
+            "    " + made + "\n    void ServerImpl::stop()")
+        self.assertTrue(check18(late))
+        # a comment is not code
+        self.assertTrue(check18(g.replace("        outbound_pack_store_.reset();\n",
+                                          "        // outbound_pack_store_.reset();\n")))
+        self.assertTrue(check18(""))
+
+
+class Check19(unittest.TestCase):
+    INC = '#include "outbound_pack_store.hpp"\n'
+
+    def test_the_real_includers(self):
+        files = {}
+        for p in sorted((ROOT / "server/core/src").rglob("*")):
+            if p.suffix in (".cpp", ".hpp"):
+                files[p.relative_to(ROOT).as_posix()] = p.read_text(
+                    encoding="utf-8", errors="replace")
+        self.assertEqual([], check19(files))
+        # not vacuous: the program's own wiring file does include it (fails until it is wired)
+        self.assertIn(self.INC.strip(), files[SERVER_CPP])
+
+    def test_check19_mutants(self):
+        self.assertEqual([], check19({"server/core/src/server.cpp": self.INC,
+                                      "server/core/src/health_routes.cpp": self.INC}))
+        for rel in ("server/core/src/outbound_sender.cpp",
+                    "server/core/src/outbound_request_store.cpp",
+                    "server/core/src/webhook_store.cpp",
+                    "server/core/src/mcp_server.cpp",
+                    "server/core/src/outbound_pack_store_extra.cpp",
+                    "agents/core/src/agent.cpp"):
+            self.assertEqual([rel], check19({rel: self.INC}), rel)
+        # a path prefix does not hide it; a commented include is not one
+        self.assertEqual(["server/core/src/rest_api_v1.cpp"], check19(
+            {"server/core/src/rest_api_v1.cpp": '#include "server/core/src/outbound_pack_store.hpp"\n'}))
+        self.assertEqual([], check19({"server/core/src/rest_api_v1.cpp": "// " + self.INC}))
 
 
 class Check16b(unittest.TestCase):

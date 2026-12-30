@@ -374,6 +374,7 @@
 #include "outbound_connection_store.hpp"
 #include "outbound_credential_trial.hpp" // the test of a staged OAuth credential
 #include "outbound_enqueue_service.hpp"
+#include "outbound_pack_store.hpp"
 #include "outbound_request_retention.hpp" // PR 1.10: row and tombstone retention
 #include "outbound_request_routes.hpp" // /api/v1/outbound/requests (PR 1.8)
 #include "outbound_request_store.hpp"
@@ -9697,6 +9698,23 @@ public:
             }
         }
 
+        // OutboundPackStore (ADR-0080): the record of every shipped pack version. The start is
+        // refused when the store cannot open or a pack cannot be recorded. A stored version with
+        // other contents is logged and counted, and the start goes on: nothing sends from this
+        // store, the sender uses the catalogue loaded above.
+        if (pg_pool_ && !startup_failed_) {
+            outbound_pack_store_ = std::make_unique<outbound::OutboundPackStore>(*pg_pool_);
+            if (!outbound_pack_store_->is_open()) {
+                spdlog::error("[PG] Refusing to start: outbound pack store migration/open failed");
+                startup_failed_ = true;
+            } else if (!outbound::record_shipped_packs(*outbound_pack_store_, kBundledOutboundPacks,
+                                                       yuzu::kFullVersionString, metrics_)) {
+                spdlog::error(
+                    "[PG] Refusing to start: a shipped outbound pack could not be recorded");
+                startup_failed_ = true;
+            }
+        }
+
         // OutboundConnectionStore (#9381, ADR-0077): born on Postgres, authoritative, fail-closed.
         // Same order as the block above: its own SecretCodec (constructed only), then the store
         // (migrates `outbound_connection_store` and registers connection.credential and
@@ -14693,6 +14711,8 @@ public:
         if (outbound_secret_codec_)
             outbound_secret_codec_->set_audit_hook({});
         outbound_secret_codec_.reset();
+        // Borrows the pool only; its other reader is the health routes, whose listener is joined.
+        outbound_pack_store_.reset();
         // CrlPublisher (HA WS-6 CRL follow-ups) borrows auth_key_provider_, audit_store_
         // AND ca_store_ by raw pointer (its Deps struct) — reset it HERE, before any of
         // those three, per the exact ordering discipline the RuntimeConfigStore comment
@@ -20285,6 +20305,7 @@ private:
                              .baseline_store = baseline_store_.get(),
                              .offload_target_store = offload_target_store_.get(),
                              .outbound_connection_store = outbound_connection_store_.get(),
+                             .outbound_pack_store = outbound_pack_store_.get(),
                              .outbound_request_store = outbound_request_store_.get(),
                              .webhook_store = webhook_store_.get(),
                              .ca_store = ca_store_.get(),
@@ -29828,6 +29849,7 @@ private:
     // Outbound connections (ADR-0077). Declared in this order, so destruction tears down the
     // store first, then the codec it borrows, then the catalogue it reads.
     std::unique_ptr<const outbound::DefinitionCatalogue> outbound_catalogue_;
+    std::unique_ptr<outbound::OutboundPackStore> outbound_pack_store_; // borrows the pool only
     std::unique_ptr<pg::SecretCodec> outbound_secret_codec_;
     std::unique_ptr<outbound::OutboundConnectionStore> outbound_connection_store_;
     // The test of a staged credential: borrows the connection store, owns its transport.
