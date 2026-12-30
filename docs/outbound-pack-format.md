@@ -169,8 +169,9 @@ A condition is true, false or in doubt:
 When every condition is true the rule matches. When one is false it does not match, and the next rule
 is tried. Otherwise one is in doubt, and no later rule, not-processed status or status default is
 used: a mutation is `ambiguous`, whatever the status, and a read is `read_failed`. A body that cannot be read as JSON
-does the same to a rule with `when`. An `ambiguous` mutation waits for an operator, or for its check
-request when it is class C, and is not sent again by itself. For class C the check then decides: it
+does the same when a rule for that status has `when`, even if a rule with only a `pointer` is reached
+first. When no rule for the status has `when`, such a body on a 2xx is `effect_assumed`. An
+`ambiguous` mutation waits for an operator, or for its check request when it is class C, and is not sent again by itself. For class C the check then decides: it
 can end the request `delivered` when the vendor has the record, whatever the answer said of the items.
 A read that failed is asked again after the backoff.
 
@@ -201,7 +202,8 @@ first, then what is unclear, then `delivered`:
 
 A failed batch is refused even when its list cannot be read, because that rule comes first. A batch
 with a failed item, or with an item that cannot be read, is `ambiguous`. A state that no rule names,
-and an answer without `items`, still match no rule.
+and an answer without `items`, match no rule, so the request ends `delivered`
+(`delivered_reference_unknown`): add a rule for each other answer the vendor can give.
 
 On a read, a 2xx answer that no rule matches is `delivered`, so a condition on a `delivered` rule
 guards nothing there. Refuse the rest with a second rule. This check request counts the rows only when
@@ -214,19 +216,26 @@ check is asked again:
  {"status_lo": 200, "status_hi": 200, "outcome": "rejected", "pointer": "/result"}]
 ```
 
-Four more limits to plan for:
+More limits to plan for:
 
 - On a 401 or a 429, a condition in doubt also replaces the status default. The request is then
-  `ambiguous` (a read is `read_failed`), and the status alone does not hold the connection or the quota group. Leave
+  `ambiguous` (a read is `read_failed`), and the connection and the quota group are not held. Leave
   conditions off those two statuses unless the vendor's answer needs them.
 - A list that grows past 1,000 elements is in doubt, however its elements read.
+- When the vendor changes the type of a value a condition reads, every request of the definition that
+  the vendor accepts waits for an operator, or for its check, and the queue can fill. Pause the
+  connection and correct the pack.
+- An answer with no body, such as a 204, cannot be read. Leave conditions off such a status, or every
+  such answer to a mutation waits.
+- A `literal` beside a rule's `pointer` works another way: a value of another type does not match, and
+  the next rule is tried. Use `when` where a changed type must not fall through to `delivered`.
 - The record of the request does not say which rule decided, or that a condition was in doubt.
 - A count sees the one answer only. If the vendor pages the list, it counts the first page.
 
 ## First element of a list
 
-An extraction with `source` `first_element` reads the array at `list`, takes the first element whose
-value at `field` equals `equals`, and reads `pointer` inside that element. `field` and `pointer` may
+A pack that uses it states registry version 7. An extraction with `source` `first_element` reads the
+array at `list`, takes the first element whose value at `field` equals `equals`, and reads `pointer` inside that element. `field` and `pointer` may
 not be `""`.
 
 ```json

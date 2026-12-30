@@ -27,13 +27,13 @@
 ///      only when such a rule is reached (extraction parses it too, when a spec reads a JSON
 ///      pointer or a first element). If the body is not usable (empty, not identity-encoded, or
 ///      refused by the parser), the rule cannot be decided and the evaluation stops: a mutation
-///      with a 2xx status is `EffectAssumed` when the rule has no `when` and `Ambiguous` when it
-///      has, any other status on a mutation is `Ambiguous`, a read is `ReadFailed`, and
-///      `undecidable` is set. A rule whose status range does not hold the status is skipped and
-///      never stops the evaluation, whatever the body. A rule with `when` needs the body in the
-///      same way, and its conditions must hold as well as its pointer. The rule's own `pointer` is
-///      read first: when it does not match, `when` is not read. A false condition makes the rule
-///      not match even when another is in doubt. Otherwise a condition in doubt (see
+///      with a 2xx status is `EffectAssumed` when no rule for that status has `when` and
+///      `Ambiguous` when one has, any other status on a mutation is `Ambiguous`, a read is
+///      `ReadFailed`, and `undecidable` is set. A rule whose status range does not hold the status
+///      is skipped and never stops the evaluation, whatever the body. A rule with `when` needs the
+///      body in the same way, and its conditions must hold as well as its pointer. The rule's own
+///      `pointer` is read first: when it does not match, `when` is not read. A false condition
+///      makes the rule not match even when another is in doubt. Otherwise a condition in doubt (see
 ///      outbound_conditions.hpp) stops the evaluation exactly as an unusable body does: no later
 ///      rule, not-processed status or table row is consulted.
 ///   2. A mutation whose not-processed list holds the status is `NoEffect`.
@@ -110,8 +110,8 @@ namespace yuzu::server::outbound {
 ///   Throttled: the vendor asked us to slow down.
 ///   Ambiguous: the response does not settle whether the request took effect.
 ///   EffectAssumed: assume the effect happened (a redirect, or a success whose reference could not
-///                  be read, or whose body could not for a rule without conditions, or a transport
-///                  result that says the same).
+///                  be read, or whose body could not when no rule for the status has conditions,
+///                  or a transport result that says the same).
 ///   NoEffect: the request did not reach the vendor, or the vendor says it did not process it.
 ///   ReadFailed: a read that did not return what it asked for.
 enum class ContractOutcome : std::uint8_t {

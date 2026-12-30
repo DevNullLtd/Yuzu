@@ -540,7 +540,8 @@ The steps, in order:
    If the body is not usable (empty, not identity-encoded, or refused by the parser: a duplicate
    key, too deep, too many values, not UTF-8, malformed, over 1 MiB), a pointer rule that is
    reached cannot be decided, and the evaluation stops there with `undecidable` set: a mutation
-   with a 2xx status is `effect_assumed` (`ambiguous` when the rule has conditions, below), a
+   with a 2xx status is `effect_assumed` (`ambiguous` when any rule for that status has conditions,
+   whichever rule was reached first), a
    mutation with any other status is `ambiguous` (even
    when a status default such as 401 or 429 exists: no default is substituted), and a read is
    `read_failed`. A rule whose status range does not hold the status is skipped and never stops
@@ -549,8 +550,8 @@ The steps, in order:
    A false condition makes the rule not match, whatever the others are. Otherwise a condition in
    doubt stops the evaluation with `undecidable` set: no later
    rule, not-processed status or table row is consulted. A mutation is then `ambiguous`, on a 2xx
-   status too, and a read is `read_failed`; an unusable body under a rule that has conditions gives
-   the same. What is false and what is in doubt is in
+   status too, and a read is `read_failed`; an unusable body gives
+   the same when a rule for the status has conditions. What is false and what is in doubt is in
    [`outbound-pack-format.md`](outbound-pack-format.md#conditions-when).
    Keep pointer rules, and rules with conditions, off statuses that carry no body: a 204, or a 3xx with an empty body, under such a
    rule is the case above.

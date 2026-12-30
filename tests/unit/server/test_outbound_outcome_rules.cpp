@@ -308,6 +308,30 @@ TEST_CASE("when: a success that a condition cannot be read from is ambiguous, wh
     CHECK(unclear(got(mutation({rule}), 200, "not json")));
 }
 
+TEST_CASE("when: an unusable 2xx body is unclear when any rule for the status has conditions",
+          "[outbound_outcome]") {
+    const auto refusal = lit_rule(200, 200, "/error", true, RuleOutcome::Rejected);
+    const auto delivered =
+        when_rule(200, 200, {count_cond("failed", ConditionOp::Equal, 0)}, RuleOutcome::Delivered);
+    for (const char* body : {"", "<html>", R"({"items":[],"items":[]})"}) {
+        INFO(body);
+        for (const auto& d : {mutation({refusal, delivered}), mutation({delivered, refusal})}) {
+            const auto e = got(d, 200, body);
+            CHECK(e.outcome == Out::Ambiguous);
+            CHECK(e.undecidable);
+            CHECK_FALSE(e.by_rule);
+        }
+        // Conditions on another status say nothing of this one.
+        auto other = delivered;
+        other.status_lo = other.status_hi = 201;
+        CHECK(got(mutation({refusal, other}), 200, body).outcome == Out::EffectAssumed);
+    }
+    // A readable body is judged by the rules in order.
+    CHECK(got(mutation({refusal, delivered}), 200, R"({"error":true,"items":[]})").outcome ==
+          Out::Rejected);
+    CHECK(got(mutation({refusal, delivered}), 200, R"({"items":[]})").outcome == Out::Delivered);
+}
+
 TEST_CASE("when: refusal, unclear and delivered rules in the order the pack page shows",
           "[outbound_outcome]") {
     Condition done = cond("/state", ConditionOp::InSet, "done"s);

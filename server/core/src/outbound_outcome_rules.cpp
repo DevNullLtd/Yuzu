@@ -94,12 +94,15 @@ Truth rule_matches(const OutcomeRule& rule, const Json& doc, VisitBudget& budget
     return conditions_hold(rule.when, doc, budget);
 }
 
-/// `rule` needed the body and it was unusable, or one of its conditions was in doubt: a read failed
-/// and a mutation is ambiguous. The one exception is a mutation's success status under a rule with
-/// a pointer and no conditions, which is an assumed effect: conditions are there because the status
-/// alone does not say what the vendor did.
-void set_undecidable(Evaluation& e, const OutcomeRule& rule, bool mutation, int status) {
-    const bool assumed = rule.when.empty() && in_range(status, 200, 299);
+/// A rule needed the body and it was unusable, or one of its conditions was in doubt: a read failed
+/// and a mutation is ambiguous. The one exception is a mutation's success status that no rule with
+/// conditions covers, which is an assumed effect: conditions are there because the status alone
+/// does not say what the vendor did, whichever rule was reached first.
+void set_undecidable(Evaluation& e, const RequestDefinition& def, bool mutation, int status) {
+    const bool conditional = std::ranges::any_of(def.rules, [&](const OutcomeRule& rule) {
+        return !rule.when.empty() && in_range(status, rule.status_lo, rule.status_hi);
+    });
+    const bool assumed = !conditional && in_range(status, 200, 299);
     e.outcome = !mutation ? Out::ReadFailed : assumed ? Out::EffectAssumed : Out::Ambiguous;
     e.undecidable = true;
 }
@@ -159,7 +162,7 @@ void decide(const RequestDefinition& def, const CompleteResponse& response, Lazy
             const Json* doc = body.get();
             const Truth matches = doc != nullptr ? rule_matches(rule, *doc, budget) : Truth::Doubt;
             if (matches == Truth::Doubt) {
-                set_undecidable(e, rule, mutation, response.status);
+                set_undecidable(e, def, mutation, response.status);
                 return;
             }
             if (matches == Truth::False)

@@ -9,11 +9,11 @@
 // Every definition of an accepted pack judges the body under a status of each kind that the
 // evaluator tells apart. Nothing here is guarded: neither the parser nor the evaluator may throw on
 // any bytes. Checked besides memory safety and UB: the same input gives the same answer; an answer
-// that could not be decided is never "delivered" or "rejected" and never a record count; a rule
-// whose conditions are in doubt, reached first, stops the evaluation and leaves a mutation
-// ambiguous; and one whose conditions hold, reached first, is the rule that decides. The last two
-// are held against conditions_hold, so they check how its answer is used, not the comparison
-// itself: the unit tests check that.
+// that could not be decided is never "delivered" or "rejected" and never a record count, and on a
+// mutation it is ambiguous when a rule for the status has conditions; a rule whose conditions are in
+// doubt, reached first, stops the evaluation; and one whose conditions hold, reached first, is the
+// rule that decides. The last two are held against conditions_hold, so they check how its answer is
+// used, not the comparison itself: the unit tests check that.
 //
 // Registered in tests/fuzz/meson.build AND .clusterfuzzlite/build.sh, with the OpenSSL stand-in
 // headers of tests/fuzz/openssl_stub first on the include path. Keep the two in sync.
@@ -25,6 +25,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -96,8 +97,14 @@ void judge(const ob::RequestDefinition& def, std::string_view body) {
             once.evaluation.undecidable != again.evaluation.undecidable ||
             once.extracted.reference != again.extracted.reference)
             std::abort();
-        if (once.evaluation.undecidable && (once.evaluation.outcome == Out::Delivered ||
-                                            once.evaluation.outcome == Out::Rejected))
+        if (once.evaluation.undecidable &&
+            (once.evaluation.outcome == Out::Delivered || once.evaluation.outcome == Out::Rejected))
+            std::abort();
+        const bool conditional = std::ranges::any_of(def.rules, [&](const auto& rule) {
+            return !rule.when.empty() && status >= rule.status_lo && status <= rule.status_hi;
+        });
+        if (once.evaluation.undecidable && conditional && def.effect == ob::Effect::Mutation &&
+            once.evaluation.outcome != Out::Ambiguous)
             std::abort();
         const auto lead = doc.has_value() ? leading_rules(def, status, *doc) : Leading{};
         if (lead.holds == ob::Truth::Doubt &&

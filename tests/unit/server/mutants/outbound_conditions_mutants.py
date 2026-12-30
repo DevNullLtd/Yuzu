@@ -55,9 +55,15 @@ MUTANTS = [
         ("if (rule.pointer.has_value() || !rule.when.empty()) {",
          "if (rule.pointer.has_value()) {")]),
     ("03a-doubt-on-a-success-is-assumed", RULES, [
-        ("rule.when.empty() && in_range(status, 200, 299)", "in_range(status, 200, 299)")]),
+        ("!conditional && in_range(status, 200, 299)", "in_range(status, 200, 299)")]),
     ("03b-pointer-only-rule-is-ambiguous", RULES, [
-        ("rule.when.empty() && in_range(status, 200, 299)", "false")]),
+        ("!conditional && in_range(status, 200, 299)", "false")]),
+    ("03e-conditions-of-another-status-count", RULES, [
+        ("!rule.when.empty() && in_range(status, rule.status_lo, rule.status_hi)",
+         "!rule.when.empty()")]),
+    ("03f-only-the-first-rule's-conditions-count", RULES, [
+        ("std::ranges::any_of(def.rules, [&](const OutcomeRule& rule) {\n        return !rule.when.empty()",
+         "std::ranges::any_of(def.rules, [&](const OutcomeRule& rule) {\n        return &rule == &def.rules.front() && !rule.when.empty()")]),
     ("03c-conditions-read-past-the-rule's-pointer", RULES, [
         ("    if (rule.pointer.has_value() && !pointer_matches(rule, doc))\n        return Truth::False;\n    return conditions_hold(rule.when, doc, budget);",
          "    const Truth when = conditions_hold(rule.when, doc, budget);\n    if (when == Truth::True && rule.pointer.has_value() && !pointer_matches(rule, doc))\n        return Truth::False;\n    return when;")]),
