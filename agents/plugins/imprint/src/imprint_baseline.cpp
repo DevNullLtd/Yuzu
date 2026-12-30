@@ -1672,7 +1672,7 @@ TickOutcome walk_or_digest(const StepCtx& ctx, StepState& state, fsr::LoadTracke
         return TickOutcome::more;
     case BatchOutcome::pass_done:
         state.pass_ended_at = ctx.boundary.now();
-        return state.entries_since_pass ? TickOutcome::more : TickOutcome::idle;
+        return TickOutcome::idle; // a pass still due begins at the next tick, never at once
     case BatchOutcome::yielded:
         return TickOutcome::idle;
     case BatchOutcome::store_error:

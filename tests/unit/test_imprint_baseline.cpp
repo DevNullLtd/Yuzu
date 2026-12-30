@@ -5544,6 +5544,12 @@ void step_while_more(Rig& r) {
         REQUIRE(++steps < 20);
 }
 
+/// The tick in hand and the one after it: a pass asks for no follow-on at once, so what it left waits for that one.
+void two_ticks(Rig& r) {
+    step_while_more(r);
+    step_while_more(r);
+}
+
 std::string digest_of_name(Rig& r, const std::string& name) {
     return r.text(("SELECT hex(f.sha256) FROM files f JOIN paths p ON p.file_row = f.file_row WHERE p.name = '" +
                    name + "'")
@@ -5575,7 +5581,7 @@ TEST_CASE("imprint baseline: a file the journal stores behind a running pass is 
     r.add_file("/r/z", 1, 1); // smaller than every file the pass has read
     hash_as(r, 0x22);
     journal.queue({{"", false}}, "p1");
-    step_while_more(r);
+    two_ticks(r);
     CHECK(file_state(r, "z") == "hashed//0");
     CHECK(digest_of_name(r, "z") == std::string(64, '2'));
 }
@@ -5594,7 +5600,7 @@ TEST_CASE("imprint baseline: a hashed file the journal stores again behind a run
     r.stamps.at("/r/a").mtime_s += 60;
     hash_as(r, 0x22);
     journal.queue({{"", false}}, "p1");
-    step_while_more(r);
+    two_ticks(r);
     CHECK(file_state(r, "a") == "hashed//0");
     CHECK(digest_of_name(r, "a") == std::string(64, '2'));
 }
@@ -5609,7 +5615,7 @@ TEST_CASE("imprint baseline: a file a reconcile pass stores behind a running dig
     r.add_file("/r/z", 1, 1);
     hash_as(r, 0x22);
     r.now += kReconcileIntervalSeconds; // the walk falls due with the digest position part way
-    step_while_more(r);
+    two_ticks(r);
     CHECK(file_state(r, "z") == "hashed//0");
     CHECK(digest_of_name(r, "z") == std::string(64, '2'));
 }
@@ -5627,7 +5633,7 @@ TEST_CASE("imprint baseline: a restart mid-pass hashes a pending file behind the
 
     r.reopen();
     r.step_state = StepState{};
-    step_while_more(r);
+    two_ticks(r);
     CHECK(file_state(r, "z") == "hashed//0");
 }
 
@@ -5651,5 +5657,29 @@ TEST_CASE("imprint baseline: a long pass that leaves one file pending is not beg
     CHECK(r.hashed_paths.size() == read);
     r.tree.clock += 2min;
     CHECK(r.step() == TickOutcome::idle);
+    CHECK(r.hashed_paths.size() == read + 1);
+}
+
+TEST_CASE("imprint baseline: a journal naming a directory every step starts no second pass inside one tick",
+          "[imprint][baseline][digest][notify]") {
+    Rig r;
+    more_files_than_a_batch(r);
+    const auto plain = r.hasher;
+    r.hasher = [plain](const std::string& path, std::chrono::milliseconds d) {
+        HashAnswer a = plain(path, d);
+        if (path == "/r/f0")
+            a.kind = HashKind::timeout;
+        return a;
+    };
+    Journal journal{r};
+    REQUIRE(r.db->begin_pass(r.fence, r.volume_id, "", r.now, "p0").value() == FencedWrite::stored);
+    REQUIRE(r.step() == TickOutcome::more); // walked
+    for (int i = 0; i < 10; ++i)            // nothing in the directory has changed
+        journal.queue({{"", false}}, "p" + std::to_string(i + 1));
+
+    step_while_more(r); // one tick: both batches of one pass
+    const std::size_t read = r.hashed_paths.size();
+    CHECK(read == static_cast<std::size_t>(kDigestBatchFiles) + 1);
+    step_while_more(r); // the next tick begins the next pass, over the file left pending
     CHECK(r.hashed_paths.size() == read + 1);
 }
