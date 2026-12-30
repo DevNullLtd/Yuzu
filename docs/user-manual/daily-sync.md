@@ -173,14 +173,24 @@ under a 15-second deadline for the whole walk of the host's volumes.
 
 A section that does not answer ends the `device_ci` collection for that day: its action did not
 return within 60 seconds (`timeout`), an earlier worker of any action of that plugin is still inside
-it (`busy`), no worker could be started (`rejected`), or, on Windows, the volume read did not
-complete (its answer ends `windows:volumes:deadline_exceeded`, `windows:volumes:call_in_progress` or
-`windows:volumes:abandoned_call_pending`), or, on a Mac, a `diskutil` call for `partitions` or
-`topology` passed its deadline or was cancelled (its answer ends
-`macos:diskutil_list:deadline_exceeded` or `macos:diskutil_apfs_list:deadline_exceeded`), or, on a
-Mac, the `system_profiler` run of `memory` passed its deadline or was cancelled (its answer ends
-`macos:system_profiler_memory:deadline_exceeded`), or an answer of any section action reads
-`subprocess_runner:deadline` (a tool the plugin runs passed its deadline). The agent
+it (`busy`), no worker could be started (`rejected`), or the reason list of its answer holds, in any
+position, a token that ends `:deadline_exceeded`, `:call_in_progress` or `:abandoned_call_pending`,
+or the token `subprocess_runner:deadline` (a tool the plugin runs passed its deadline). Such tokens
+come from:
+
+- the Windows volume read (`windows:volumes:<cause>`);
+- a `diskutil` call for `partitions` or `topology` on a Mac that passed its deadline or was cancelled
+  (`macos:diskutil_list:deadline_exceeded`, `macos:diskutil_apfs_list:deadline_exceeded`);
+- the BitLocker reads on Windows (`bitlocker:deadline_exceeded`);
+- the LUKS device scan on Linux (`luks:<cause>`). A block device that never answers holds back the
+  whole record, serial number, system UUID and MAC addresses included, until it answers or the agent
+  is restarted;
+- the Windows registry, join-information and directory-site reads of `os_info`, `site` and
+  `mgmt_posture` (for example `os_info:registry:<cause>` or
+  `windows:device_identity:directory_site:<cause>`).
+
+The same applies to the `system_profiler` run of `memory` on a Mac when it passes its deadline or is
+cancelled (`macos:system_profiler_memory:deadline_exceeded`). The agent
 logs a warning that names the action and the
 cause (`sync: device_ci section action '<action>' did not complete (<cause>) — skipping this cycle`
 for a section, and `sync: device_ci action 'memory' did not complete (<cause>) — skipping this cycle`
