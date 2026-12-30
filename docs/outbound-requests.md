@@ -114,11 +114,11 @@ single get adds the submitter, the generation, the pack version, whether a calle
 whether an ordering key was given (`has_ordering_key`), the id of the request that holds this one back
 (`blocked_by`, present only while an earlier request of the same ordering key keeps this one from
 being sent), the first 16 characters of the payload digest, the `audit_pending` flag, the `check` object
-(below, present only while a check is open or after it found more than one row) and the vendor reference
-(`external_ref`, which is untrusted vendor data: show it as text only). It never shows the
-variables, the caller key, the ordering key, the attempt token or vendor text. The credential reasons (unavailable,
-mismatch, missing) are all shown as one neutral reason, `credential_problem`; a check that was refused for
-one of them shows `probe_credential_problem`.
+(below, present only while a check is open, or after a check or a duplicate look found more than one
+record) and the vendor reference (`external_ref`, which is untrusted vendor data: show it as text
+only). It never shows the variables, the caller key, the ordering key, the attempt token or vendor
+text. The credential reasons (unavailable, mismatch, missing) are all shown as one neutral reason,
+`credential_problem`; a check that was refused for one of them shows `probe_credential_problem`.
 
 `attempt_no` counts every claim by the sender, including claims given back for pacing and every
 check of a class C request (see [the check](#the-check-of-an-unclear-class-c-send)). A connection whose circuit breaker is open is normally not claimed, so its queued requests keep their `attempt_no` (see [outbound circuit breaker](outbound-circuit-breaker.md)).
@@ -409,14 +409,15 @@ key) and reads the answer; the steps are in [the sender](outbound-sender.md#the-
 Nothing here sends the mutation again, and no state of a request with an open check is `pending`,
 `retry_wait` or `dead`.
 
-The single get (REST and MCP) carries a `check` object only while a check is open or after it found
-more than one row:
+The single get (REST and MCP) carries a `check` object only while a check is open, or after a check or
+the duplicate look of a delivered request ([below](#the-duplicate-look-of-a-delivered-request)) found
+more than one record:
 
 | Field | Meaning |
 |---|---|
 | `open` | a check is open: the request is in `needs_resolution` and the check waits for its time or for its next try. While the check is being sent the request's state is `sending` and the `check` object shows `open` as true |
 | `deadline_ms` | present while the check is open: when it ends if it has no usable answer, in milliseconds since the epoch. Fixed when the unclear send is recorded (the settle delay plus one hour) and never moved |
-| `duplicate_found` | an earlier check found more than one row for the request's key; `send_again` and `replay` are then refused (`409` `duplicate_found`) |
+| `duplicate_found` | an earlier check found more than one row for the request's key, or the duplicate look of a delivered request found more than one record across its generations; `send_again` and `replay` are then refused: `409` `duplicate_found` for a request in `needs_resolution` or `dead`, `409` `wrong_state` for a delivered one |
 
 An open check can be read on the single get (REST and MCP), on the `yuzu_server_outbound_probes_open`
 gauge and on the Outbound connections panel (the "checking" count and the mark on a held row). It cannot be
@@ -473,6 +474,38 @@ request does, from its due time. The queue depth gauge
 `yuzu_server_outbound_queue_depth{state="needs_resolution"}` counts every request in the state. A check
 that is being sent is in the state `sending`: it is in neither `yuzu_server_outbound_probes_open` nor
 `yuzu_server_outbound_needs_resolution`, and the queue depth gauge counts it under `sending`.
+
+## The duplicate look of a delivered request
+
+An operator's `send_again` and `replay` raise the request's `generation`, and each generation sends
+its own wire key, so a request can leave one record at the vendor for each generation it was sent in.
+A check covers one generation. For a class C request that was sent more than once and ends
+`delivered`, the sender therefore reads the vendor once more, an hour after the delivery, once for
+each generation, and adds up the records. Two or more set `duplicate_found`. It only reads: the
+state, the reason, the reference, `updated_at` and the audit flag of the request do not change, and
+nothing is sent again, merged or deleted. The steps are in [the
+sender](outbound-sender.md#the-duplicate-look-of-a-delivered-class-c-request) and the rules of what
+it finds in [the delivery contract](outbound-delivery-contract.md#the-duplicate-look).
+
+What you see on the single get (REST and MCP) of a delivered request:
+
+- `check` is absent when no duplicate was found, whatever the look came to otherwise: a look that
+  ended `clear` (at most one record seen; not proof that no other exists) or `not_checked` (no
+  usable answer within seven days of the delivery, or a refusal) leaves nothing on the request. Its
+  trace is the audit row `outbound.request.duplicate_check` and the counter
+  `yuzu_server_outbound_duplicate_checks_total{result}`.
+- `check` is `{"open": false, "duplicate_found": true}` when it found more than one record. The
+  request stays `delivered`; no action is offered for it. There is no field that names the records:
+  search the vendor by the request's reference (when it has one) or by the record it was meant to
+  create, keep one record and close the other there. The runbook has the steps ([a delivered request
+  is flagged as a possible
+  duplicate](outbound-runbook.md#a-delivered-request-is-flagged-as-a-possible-duplicate)).
+- The list rows carry no `check`.
+
+Limits: only `delivered` requests of class C whose mutation was sent at least twice are looked at, and
+there is one look for each request. A look is made only on a sender pass that found nothing to send
+or check, so a server that is never idle neither looks nor ends a look until it is; a look past
+seven days then ends as `not_checked`. No shipped pack is class C.
 
 ## Replay and preview
 
@@ -913,25 +946,24 @@ The server refuses to start if it cannot migrate the schema or if a table, colum
 unique anchor, the `id` default, the `audit_owed` index, the dedup record table and its primary key,
 the retention index, the payload column, its constraint and its index, the ordering key columns, their
 constraints, their sequence and their indexes, the check columns, their four checks and their partial
-index, the cascade from a request to
-its attempt records or the trigger that writes the dedup record (present, enabled, before each delete
-of a row) is missing: a store opened without the
-trigger would delete requests without their dedup records. Metrics (no label names a
-connection, pack or definition): `yuzu_server_outbound_requests_total{state}`,
-`yuzu_server_outbound_queue_depth{state}`, `yuzu_server_outbound_queue_bytes` and
-`yuzu_server_outbound_submit_refused_total{reason}`, plus the gauges
-`yuzu_server_outbound_needs_resolution` and
+index, the five duplicate look columns, their four checks and their partial index, the cascade from
+a request to its attempt records or the trigger that writes the dedup record (present, enabled,
+before each delete of a row) is missing: a store opened without the trigger would delete requests
+without their dedup records. Metrics (no label names a connection, pack or definition):
+`yuzu_server_outbound_requests_total{state}`, `yuzu_server_outbound_queue_depth{state}`,
+`yuzu_server_outbound_queue_bytes` and `yuzu_server_outbound_submit_refused_total{reason}`, plus the
+gauges `yuzu_server_outbound_needs_resolution` and
 `yuzu_server_outbound_needs_resolution_oldest_age_seconds` (both leave out requests whose check is
 open and before its deadline), the gauge `yuzu_server_outbound_probes_open` (requests in
 `needs_resolution` whose check is open and before its deadline) and the gauge
 `yuzu_server_outbound_oldest_due_age_seconds` (seconds the oldest due, unexpired `pending` or
-`retry_wait` request, or check that is due and before its deadline, has waited, 0 when none; it is how a
-sender that is not claiming shows) and the counter
+`retry_wait` request, or check that is due and before its deadline, has waited, 0 when none; it is
+how a sender that is not claiming shows) and the counter
 `yuzu_server_outbound_operator_actions_total{action,result}` (`action` is `cancel`, `delivered`,
 `send_again`, `abandon`, `replay` or `preview`). The queue depth gauges and the four gauges above
-are read from the database every 30 seconds on each replica, and so are the depth gauges of the five ended
-states (see Known limits) and the gauge `yuzu_server_outbound_retention_payloads_overdue` (below). A
-read of the store that fails (`get`, `list_by_state`, `count_queue`) is counted in
+are read from the database every 30 seconds on each replica, and so are the depth gauges of the five
+ended states (see Known limits) and the gauge `yuzu_server_outbound_retention_payloads_overdue`
+(below). A read of the store that fails (`get`, `list_by_state`, `count_queue`) is counted in
 `yuzu_server_outbound_request_read_degrade_total{reason}` (`store_not_open`, `pool_acquire_timeout`
 or `query_error`, pre-seeded at 0). `/health` and `/readyz` report the store as
 `outbound_request_store`.

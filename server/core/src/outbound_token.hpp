@@ -251,8 +251,9 @@ struct ParsedToken {
     std::chrono::seconds lifetime{kDefaultTokenLifetime};
 };
 
-/// Reads the body of a 200 answer under the rules in the file comment. The copy of the token that
-/// the JSON tree held is zeroed before this returns; the caller zeroes `body`.
+/// Reads the body of a 200 answer under the rules in the file comment. Every string value the JSON
+/// tree held is zeroed before this returns, on success and on every refusal; the caller zeroes
+/// `body`. Not zeroed: object keys, and the working buffers of the JSON library.
 [[nodiscard]] std::expected<ParsedToken, TokenParseFault>
 parse_token_response(std::string_view body);
 
@@ -273,6 +274,28 @@ token_margin(std::chrono::seconds lifetime) noexcept {
 /// `connection=<id> result=<result> status_class=<class>`. Nothing else is ever put in it.
 [[nodiscard]] std::string token_fetch_audit_detail(std::int64_t connection_id,
                                                    const TokenFetchNote& note);
+
+/// What one call to a token endpoint came to. `kind` is meaningful only when `token` is empty.
+struct TokenCall {
+    std::optional<ParsedToken> token;
+    TokenFaultKind kind = TokenFaultKind::Unavailable;
+    std::optional<RetryAfter> retry_after;
+    /// Set when an HTTP call was made. Empty when the credential cannot be sent under the client
+    /// authentication of `oauth` (kind `Refused`): no call is made then.
+    std::optional<TokenFetchNote> note;
+};
+
+/// Asks the token endpoint of `oauth` for one token with `credential` (user = client id, secret =
+/// client secret): one send, no retry, `deadline` for the whole call. It classifies the answer as
+/// the file comment says. The one place that sends a token request: the token source uses it for a
+/// send, and the test of a staged credential (outbound_credential_trial.hpp) uses it with a
+/// transport of its own. It holds no state and touches no cache. The request and the answer body
+/// are zeroed on every path.
+[[nodiscard]] TokenCall call_token_endpoint(OutboundTransport& transport,
+                                            const OAuthSettings& oauth, std::string_view url_scheme,
+                                            const DestinationPolicy& policy,
+                                            const OpenedCredential& credential,
+                                            std::chrono::milliseconds deadline);
 
 // --- the source --------------------------------------------------------------------------------
 
