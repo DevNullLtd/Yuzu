@@ -766,6 +766,28 @@ HOLDER_ROWS = {  # file -> (what, the scope it is read in (None: the whole file)
     LAYER_HEADER: (
         ("ReadSmall::bytes", re.compile(r"\bstruct\s+ReadSmall\s*\{"), re.compile(r"\bSecretBytes\s+bytes\s*;")),
     ),
+    "cert_openpgp.hpp": (
+        ("PgpCertBytes::bytes", re.compile(r"\bstruct\s+PgpCertBytes\s*\{"), re.compile(r"\bSecretBytes\s+bytes\s*;")),
+        ("the certificate being split `cur`", re.compile(r"\bsplit_openpgp_keyring\s*\([^)]*\)\s*\{"),
+         re.compile(r"\bSecretBytes\s+cur\s*;")),
+        ("the reassembled packet `buf`", re.compile(r"\bpgp_fingerprint\s*\([^)]*\)\s*\{"),
+         re.compile(r"\bSecretOctets\s+buf\s*;")),
+    ),
+    "cert_keybox.hpp": (
+        ("KeyboxCert::bytes", re.compile(r"\bstruct\s+KeyboxCert\s*\{"), re.compile(r"\bSecretBytes\s+bytes\s*;")),
+    ),
+    "cert_ssh.hpp": (
+        ("SshObject::blob", re.compile(r"\bstruct\s+SshObject\s*\{"), re.compile(r"\bSecretBytes\s+blob\s*;")),
+        ("the name prefix `lead`", re.compile(r"\btoken_leads_with_name\s*\([^)]*\)\s*\{"),
+         re.compile(r"\bSecretBytes\s+lead\s*;")),
+    ),
+    "cert_ssh_blob.hpp": (
+        ("ReadKey::blob", re.compile(r"\bstruct\s+ReadKey\s*\{"), re.compile(r"\bSecretBytes\s+blob\s*;")),
+    ),
+    "cert_jwk.hpp": (
+        ("JwkKey::canonical", re.compile(r"\bstruct\s+JwkKey\s*\{"), re.compile(r"\bSecretBytes\s+canonical\s*;")),
+        ("KeyFacts::canonical", re.compile(r"\bstruct\s+KeyFacts\s*\{"), re.compile(r"\bSecretBytes\s+canonical\s*;")),
+    ),
 }
 
 
@@ -2404,7 +2426,25 @@ def self_check() -> list[str]:
                  "  const SecretArray<32> seal_key{hmac_sha256_raw(a, label)};\n"
                  "  const SecretArray<32> pad{hmac_sha256_raw(k, m)};\n"
                  "}\n")
+    pgp_good = ("struct PgpCertBytes {\n  SecretBytes bytes;\n};\n"
+                "inline OpenPgpSplit split_openpgp_keyring(std::span<const unsigned char> in, Budget& budget) {\n"
+                "  SecretBytes cur;\n}\n"
+                "inline bool pgp_fingerprint(std::span<const unsigned char> bytes, std::string& hex_out) {\n"
+                "  SecretOctets buf;\n}\n")
+    keybox_good = "struct KeyboxCert {\n  SecretBytes bytes;\n};\n"
+    ssh_good = ("struct SshObject {\n  SecretBytes blob;\n};\n"
+                "inline bool token_leads_with_name(std::string_view token, std::string_view name) {\n  SecretBytes lead;\n}\n")
+    ssh_blob_good = "struct ReadKey {\n  yuzu::shared::SecretBytes blob;\n};\n"
+    jwk_good = ("struct JwkKey {\n  yuzu::shared::SecretBytes canonical;\n};\n"
+                "struct KeyFacts {\n  yuzu::shared::SecretBytes canonical; int bits;\n};\n")
     for file, good, swaps in (
+            ("cert_openpgp.hpp", pgp_good, (("SecretBytes bytes", "std::string bytes"), ("SecretBytes cur", "std::string cur"),
+                                            ("SecretOctets buf", "std::vector<unsigned char> buf"))),
+            ("cert_keybox.hpp", keybox_good, (("SecretBytes bytes", "std::string bytes"),)),
+            ("cert_ssh.hpp", ssh_good, (("SecretBytes blob", "std::string blob"), ("SecretBytes lead", "std::string lead"))),
+            ("cert_ssh_blob.hpp", ssh_blob_good, (("yuzu::shared::SecretBytes blob", "std::string blob"),)),
+            ("cert_jwk.hpp", jwk_good, (("canonical;\n};", "canonical_text;\n};"),
+                                        ("yuzu::shared::SecretBytes canonical; int", "std::string canonical; int"))),
             (HMAC_FILE, hmac_good, (("SecretArray<kSha256BlockBytes> k{}", "std::array<unsigned char, 64> k{}"),
                                     ("SecretArray<kSha256BlockBytes> ipad", "std::array<unsigned char, 64> ipad"),
                                     ("SecretArray<kSha256BlockBytes> opad", "std::array<unsigned char, 64> opad"),
