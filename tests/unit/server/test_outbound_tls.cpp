@@ -712,7 +712,16 @@ TEST_CASE("outbound_tls: peer_key_is_pinned judges the key of the peer's own cer
         CHECK_FALSE(ob::peer_key_is_pinned(ssl, {spaced}));
         CHECK_FALSE(ob::peer_key_is_pinned(ssl, {leaf_pin.substr(0, 43)}));
         CHECK_FALSE(ob::peer_key_is_pinned(ssl, {""}));
-        CHECK_FALSE(ob::peer_key_is_pinned(ssl, {replace_all(leaf_pin, "/", "_")}));
+        // The same 32 bytes with an unused bit set in the last character. The key is generated for
+        // each run, so the change must not depend on which characters its pin holds.
+        static constexpr std::string_view kAlphabet =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string loose = leaf_pin;
+        const auto last = kAlphabet.find(loose[42]);
+        REQUIRE(last < kAlphabet.size() - 1);
+        loose[42] = kAlphabet[last + 1];
+        REQUIRE(loose != leaf_pin);
+        CHECK_FALSE(ob::peer_key_is_pinned(ssl, {loose}));
     }
     SECTION("the error queue is clear after a match and after a miss") {
         seed_error();
