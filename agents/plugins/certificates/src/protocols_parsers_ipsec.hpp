@@ -148,11 +148,14 @@ inline bool parse_swanctl_conf(std::string_view text, const FileCtx& f, SwanctlS
             const std::string dir = st.root + (kv->key == "certs" ? "/x509" : "/x509ca");
             // A value opaque_ref cuts is ONE reference, not split at its commas (the tail of a PIN would read as a
             // path), and a comma in it means a list may have hidden: cut_list_value notes the source partial.
-            const auto files = detail::cut_list_value(kv->value, out.end()) ? std::vector<std::string>{std::string(kv->value)}
-                                                                            : detail::split_commas(kv->value);
-            for (const auto& file : files)
-                if (!out.emit(detail::path_binding(f, Role::both, no, scope, "-", dir, file,
-                                                   kv->key == "certs" ? Use::presented : Use::trust_anchor)))
+            const auto bind = [&](std::string_view file) {
+                return out.emit(detail::path_binding(f, Role::both, no, scope, "-", dir, file,
+                                                     kv->key == "certs" ? Use::presented : Use::trust_anchor));
+            };
+            if (detail::cut_list_value(kv->value, out.end()))
+                return bind(kv->value); // the view itself: a PIN is never copied out of the file's buffer
+            for (const auto& file : detail::split_commas(kv->value))
+                if (!bind(file))
                     return false;
         }
         return true;
@@ -202,7 +205,7 @@ inline bool ipsec_conf_lines(std::string_view text, const FileCtx& f, Emitter& o
                               kv->value.ends_with(".crt") || kv->value.ends_with(".der") || kv->value.ends_with(".cer");
             if (file)
                 return out.emit(detail::path_binding(f, Role::both, no, scope, "-", "/etc/ipsec.d/certs", kv->value));
-            auto b = make_binding(f, Role::both, no, scope, "-", RefKind::none, std::string(kv->value));
+            auto b = make_binding(f, Role::both, no, scope, "-", RefKind::none, kv->value);
             b.resolve = Resolve::unsupported_ref;
             return out.emit(std::move(b));
         }

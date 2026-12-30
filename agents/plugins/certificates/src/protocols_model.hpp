@@ -579,18 +579,16 @@ namespace detail {
 }
 } // namespace detail
 
-/// EVERY binding passes here, so no call site can show a reference in full that opaque_ref cuts: the cut
-/// reference replaces the text (its buffer wiped first, then released with its capacity) and the binding's
-/// resolve is `unsupported_ref`.
+/// EVERY binding passes here, so no call site can show a reference in full that opaque_ref cuts: the binding
+/// takes the cut reference and the text is never copied (it stays in the buffer `ref` views, the file's own for a
+/// parser), and the binding's resolve is `unsupported_ref`.
 [[nodiscard]] inline Binding make_binding(const FileCtx& f, Role role, std::size_t line, std::string scope,
-                                          std::string endpoint, RefKind kind, std::string ref,
+                                          std::string endpoint, RefKind kind, std::string_view ref,
                                           Use use = Use::presented) {
     Binding b;
-    if (auto cut = detail::opaque_ref(ref)) {
-        detail::wipe(ref);
-        ref.swap(*cut);
+    auto cut = detail::opaque_ref(ref);
+    if (cut)
         b.resolve = Resolve::unsupported_ref;
-    }
     b.family = f.family;
     b.implementation = std::string(f.implementation);
     b.role = role;
@@ -599,7 +597,7 @@ namespace detail {
     b.scope = std::move(scope);
     b.endpoint = std::move(endpoint);
     b.ref_kind = kind;
-    b.ref = std::move(ref);
+    b.ref = cut ? std::move(*cut) : std::string(ref);
     b.use = use;
     return b;
 }

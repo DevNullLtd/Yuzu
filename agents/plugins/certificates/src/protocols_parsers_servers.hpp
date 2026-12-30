@@ -73,8 +73,10 @@ namespace detail {
     // goes to make_binding as written, and make_binding cuts it. A `$variable`, an empty value and `[inline]`
     // stay as written.
     const bool unreadable = detail::opaque_ref(ref) || ref.empty() || ref[0] == '$' || ref == "[inline]";
+    // only a readable reference is joined: a cut one is passed on as the view it is, so no copy of it is made
+    const std::string joined = unreadable ? std::string{} : join_ref(root, ref);
     auto b = make_binding(f, role, line, std::move(scope), std::move(endpoint), RefKind::path,
-                          unreadable ? std::string(ref) : join_ref(root, ref), use);
+                          unreadable ? ref : std::string_view(joined), use);
     if (unreadable)
         b.resolve = Resolve::unsupported_ref;
     return b;

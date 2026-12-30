@@ -1388,7 +1388,7 @@ if host_machine.system() != 'windows' and get_option('b_sanitize') == 'none'
   cert_alloc_exe = executable(
     'yuzu_cert_alloc_tests',
     files('unit/test_cert_alloc.cpp'),
-    include_directories: [include_directories('../agents/shared')],
+    include_directories: [include_directories('../agents/shared', '../agents/core/include', '../agents/plugins/certificates/src')],
     dependencies: [yuzu_sdk_dep, catch2_dep, nlohmann_dep, agent_test_openssl_dep],
   )
   test(

@@ -1,19 +1,24 @@
 /**
- * test_cert_alloc.cpp -- what a certificate walk keeps and reports when an allocation fails.
+ * test_cert_alloc.cpp -- what a certificate walk keeps and reports when an allocation fails, and what the certificates
+ * plugin's configuration readers leave in freed memory.
  *
- * Separate executable: the failing operator new replaces the global one, which is process-wide
+ * Separate executable: the failing and watching operator new replaces the global one, which is process-wide
  * (as in test_smbios_alloc_budget.cpp). Built on Linux and macOS; not under sanitizers and not
  * on Windows.
  */
 #include <cert_cms.hpp>
 #include <cert_jwk.hpp>
 
+#include "protocols_parsers_ipsec.hpp"
+
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstddef>
 #include <cstdlib>
+#include <cstring>
 #include <new>
 #include <string>
+#include <string_view>
 
 #include "cert_cms_signers_fixtures.hpp"
 
@@ -24,17 +29,36 @@ namespace jwk = yuzu::shared::cert::jwk;
 namespace {
 // 0 is disarmed; n fails the nth allocation from the arming, once. thread_local: Catch2's own threads are untouched.
 thread_local std::size_t g_fail_in = 0;
+// while set, every block freed on this thread is searched for the needle first
+thread_local std::string_view g_needle{};
+thread_local std::size_t g_needle_freed = 0;
+
+/// The header that keeps a block's size, wide enough to keep the block aligned as operator new promises.
+constexpr std::size_t kHeader = alignof(std::max_align_t);
+
+void release(void* p) noexcept {
+    if (p == nullptr)
+        return;
+    auto* base = static_cast<unsigned char*>(p) - kHeader;
+    std::size_t n = 0;
+    std::memcpy(&n, base, sizeof n);
+    if (!g_needle.empty() && std::string_view(static_cast<const char*>(p), n).find(g_needle) != std::string_view::npos)
+        ++g_needle_freed;
+    std::free(base);
+}
 } // namespace
 
 void* operator new(std::size_t n) {
     if (g_fail_in != 0 && --g_fail_in == 0)
         throw std::bad_alloc{};
-    if (void* p = std::malloc(n ? n : 1))
-        return p;
+    if (auto* base = static_cast<unsigned char*>(std::malloc(kHeader + n))) {
+        std::memcpy(base, &n, sizeof n);
+        return base + kHeader;
+    }
     throw std::bad_alloc{};
 }
-void operator delete(void* p) noexcept { std::free(p); }
-void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete(void* p) noexcept { release(p); }
+void operator delete(void* p, std::size_t) noexcept { release(p); }
 
 TEST_CASE("cert alloc: signer_roles keeps the certificates it listed before an allocation failure", "[cert_alloc]") {
     const cmsfx::CertSpec signer{"ca", "signer", {0x01}};
@@ -83,4 +107,33 @@ TEST_CASE("cert alloc: a JWK file whose parse cannot allocate is stopped for mem
     CHECK(got.stopped);
     CHECK_FALSE(got.ok);
     CHECK(budget.stopped() == sc::BudgetStop::memory);
+}
+
+TEST_CASE("cert alloc: a swanctl reference that names a PIN is copied into no block that is freed", "[cert_alloc]") {
+    namespace cp = yuzu::certificates_protocols;
+    const std::string needle = "S3CRET-pin";
+    g_needle = needle;
+    g_needle_freed = 0;
+    { const std::string control = "a block that does hold " + needle; } // the watch sees what it looks for
+    CHECK(g_needle_freed == 1);
+    g_needle = {};
+
+    const std::string text = "connections {\n corp {\n  local {\n   certs = pkcs11:token=corp;object=host;pin-value=" + needle +
+                             "\n  }\n }\n}\n";
+    cp::ParseEnd end;
+    std::string bound;
+    const cp::RowSink sink = [&bound](const cp::Row& row) {
+        if (const auto* b = std::get_if<cp::Binding>(&row))
+            bound += b->ref;
+        return true;
+    };
+    cp::Emitter out(sink, end);
+    cp::SwanctlState state{"/etc/swanctl", {}, {}};
+    const cp::FileCtx file{"linux.swanctl", "strongswan", cp::Family::ipsec, "/etc/swanctl/swanctl.conf"};
+    g_needle = needle;
+    g_needle_freed = 0;
+    CHECK(cp::parse_swanctl_conf(text, file, state, out, {}));
+    g_needle = {};
+    CHECK(g_needle_freed == 0);
+    CHECK(bound == "pkcs11:");
 }
