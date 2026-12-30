@@ -923,6 +923,29 @@ document and the plugin kill switches reach the machines.
 
 ## Reading the inventory
 
+**When a row reads `unconfirmed` because the device is silent.** A software or component row
+reads `current` only while its device keeps reporting. Once the device's last accepted
+installed-software report (a full one or a hash-only poll) is more than 72 hours old, measured
+on the database clock, every row of that device reads `unconfirmed` (a switched-off facet still
+reads `disabled`). This applies to the software lists and their `status` filter, every export
+format (CSV, JSON, JSONL and XLSX), the component totals (`devices_unconfirmed`), each host
+facet's `row_status` and the `component_coverage=incomplete` filter. The 72 hours are fixed
+(three missed reports at the default daily interval), so a device whose group collects every 72
+hours or less often reads `unconfirmed` between its reports. On a row, `last_seen` is the
+device's last accepted report, which the 72 hours count from; `last_confirmed_at` (or
+`component_last_confirmed_at`) is when the facet last sent its rows in a full or delta section.
+The hourly component totals pick a silent device up at their next refresh.
+
+The Hardware list and record (`/api/v1/hardware`, `list_hardware_ci`, `get_hardware_ci`) carry
+a `status` of `current` or `unconfirmed` with the same window, counted from when the device was
+last heard from; `last_seen` is its last-confirmed time. The amber `stale` mark after 48 hours
+is a separate, earlier signal and does not change the status. The dashboard Hardware list and record
+pages show an `unconfirmed` pill on the same rule. The installed-software list
+inside a device record carries no per-row status, and the record's `status` is about contact
+with the device only: the list is unconfirmed when the record's `software_last_seen` is `0`,
+`null` or more than 72 hours old.
+
+
 The data lands in the Postgres schema **`software_inventory_store`**:
 
 - `installed_software(agent_id, name, version, publisher, install_date, kind,
@@ -1287,7 +1310,7 @@ Three REST reads show how installed-software collection is going. Parameters and
 [REST API](rest-api.md#get-apiv1inventorysoftwarehosts).
 
 - **`GET /api/v1/inventory/software/plugin-health`** is the fleet view: one entry per facet (collector) with the number of devices in each status, the share timing out or failing, collection time and bytes read (p50, p95, max) and the ten slowest devices. Start here.
-- **`GET /api/v1/inventory/software/hosts`** and **`/hosts/{agent_id}`** are the per-device view: each device's last report time and, per facet, the status, the short `token` explaining it, when it was last confirmed, and what the last collection cost. Use `q` to find a device by hostname or agent id among the devices the roster holds (seen in the last 30 days, the newest 100,000: a search that finds nothing proves nothing while `roster_truncated` is `true`, and a device quiet for over 30 days is listed but not matched; tracked by #7790), and `last_synced_before` to list devices that have gone quiet. `component_coverage=incomplete` (with `component_kind`) lists the devices whose component inventory is incomplete: never sent, switched off, status-only, partial or still in the first-collection hold ([The Daily Sync](daily-sync.md#which-devices-have-incomplete-coverage)); it is REST only, and the MCP tool `list_software_hosts` does not take it yet.
+- **`GET /api/v1/inventory/software/hosts`** and **`/hosts/{agent_id}`** are the per-device view: each device's last report time and, per facet, the status, the short `token` explaining it, when it was last confirmed, and what the last collection cost. Use `q` to find a device by hostname or agent id among the devices the roster holds (seen in the last 30 days, the newest 100,000: a search that finds nothing proves nothing while `roster_truncated` is `true`, and a device quiet for over 30 days is listed but not matched; tracked by #7790), and `last_synced_before` to list devices that have gone quiet. `component_coverage=incomplete` (with `component_kind`) lists the devices whose component inventory is incomplete: never sent, switched off, status-only, partial, silent for more than 72 hours or still in the first-collection hold ([The Daily Sync](daily-sync.md#which-devices-have-incomplete-coverage)); it is REST only, and the MCP tool `list_software_hosts` does not take it yet.
 - **`GET /api/v1/inventory/software/summary`** gives devices reporting and stale (no report for 48 hours), install, removal and upgrade counts for the last 24 hours and 7 days, and the catalogue size.
 
 **MCP access.** Each read has an MCP twin that returns the same `data` object as the route: `list_software_hosts`, `get_software_host`, `list_software_changes`, `get_software_summary` and `get_software_plugin_health`. They need the same `Inventory:Read` grant, apply the same management-group scope, and are strict about input: an unknown argument or an out-of-range value is refused where the REST route clamps. A device outside the caller's scope and an unknown device answer the same not-found.
@@ -1577,8 +1600,8 @@ place, **Hardware** and **Software**, each its own page:
     OS, component, version (and where it was read from), path, the application folder it
     sits in, status and **Last synced**; it has no install type or last-confirmed column.
     **Last synced** turns amber after 48 hours. **Load more rows** continues from the
-    cursor. For component searches the count card also shows how many of the devices were
-    not confirmed by their last report, with a link that lists only those; installs searches
+    cursor. For component searches the count card also shows how many of the devices are
+    **Not confirmed, or silent for 72 h**, with a link that lists only those; installs searches
     carry no such figure because the model does not return one. An account scoped to
     management groups gets the rows on its own devices and no fleet count (a count of part
     of the fleet could be read as the whole), and a store that does not answer shows a retry
