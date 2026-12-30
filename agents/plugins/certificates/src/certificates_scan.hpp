@@ -332,6 +332,12 @@ inline void gap_of_end(cd::ParsedFile& out, keystore::NssEnd end, bool budget_ok
 inline constexpr std::array<shc::Kind, 6> kRelativeKinds = {shc::Kind::crl,           shc::Kind::csr, shc::Kind::attr_cert,
                                                             shc::Kind::ocsp_response, shc::Kind::ctl, shc::Kind::timestamp_token};
 
+/// A trust list or a timestamp token is an object of its file and is charged against the file's cap before it is
+/// delivered. Every other kind is admitted as charged: this helper charges only the two signed tokens.
+[[nodiscard]] inline bool admit_signed_token(shc::Kind kind, std::size_t octets, shc::Budget& budget) {
+    return (kind != shc::Kind::ctl && kind != shc::Kind::timestamp_token) || budget.admit_object(octets);
+}
+
 /// The first of `kinds` whose decoder accepts `bytes` (decode_object: `walked_as_object` is the acceptance), or none.
 /// The decoders read under the file's `budget`: a refusal of it ends the search, and the caller names it.
 [[nodiscard]] inline std::optional<shc::Kind> first_accepting(std::string_view bytes, std::span<const shc::Kind> kinds,
@@ -707,7 +713,9 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
         auto kind = detail::first_accepting(bytes, kinds, budget);
         if (!kind)
             kind = sniffed;
-        if (kind)
+        if (kind && !detail::admit_signed_token(*kind, bytes.size(), budget))
+            detail::gap_of_budget(out, budget);
+        else if (kind)
             out.objects.push_back(ssh::detail::object_of(bytes, *kind, 0, std::nullopt, "der", false));
         return kind.has_value();
     };
@@ -769,7 +777,7 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
             detail::first_accepting(bytes, std::span<const shc::Kind>(detail::kRelativeKinds).last(2), budget);
         if (auto p7 = keystore::parse_pkcs7_der(bytes, 0, budget, budget.objects() - before)) {
             detail::set_format(*p7, "pkcs7");
-            if (signed_kind) // the token first, the certificates it carries after it
+            if (signed_kind && detail::admit_signed_token(*signed_kind, bytes.size(), budget)) // the token first
                 p7->objects.insert(p7->objects.begin(), ssh::detail::object_of(bytes, *signed_kind, 0, std::nullopt, "pkcs7", false));
             detail::gap_of_budget(*p7, budget);
             return std::move(*p7);

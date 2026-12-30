@@ -5768,17 +5768,31 @@ TEST_CASE("scan relatives: a trust list or a timestamp token gives its own objec
         for (const auto& i : w.items)
             CHECK(prop_values(i, "container.format") == std::vector<std::string>{"pkcs7"});
     }
-    // a cap equal to the certificates a token carries: the token first, every certificate, no gap
+    // the token is charged against the cap: one certificate and the token under a cap of two are complete
     for (const Case& c : cases) {
         INFO(c.file);
         std::string bytes = c.bytes;
         yuzu::shared::SecretBytes scratch;
-        sc::Budget exact = sc::budget_with_cap(1);
+        sc::Budget exact = sc::budget_with_cap(2);
         const auto got = scan::parse_scan_file(c.file, bytes, exact, scratch, nullptr);
         CHECK(got.gaps.empty());
         REQUIRE(got.objects.size() == 2);
         CHECK(got.objects[0].kind == c.kind);
         CHECK(bytes_of_object(got.objects[1]) == leaf);
+        CHECK(exact.objects() == 2);
+    }
+    // a cap the certificate fills: the token is the object dropped, and the file says why
+    for (const Case& c : cases) {
+        INFO(c.file);
+        std::string bytes = c.bytes;
+        yuzu::shared::SecretBytes scratch;
+        sc::Budget full = sc::budget_with_cap(1);
+        const auto got = scan::parse_scan_file(c.file, bytes, full, scratch, nullptr);
+        REQUIRE(got.objects.size() == 1);
+        CHECK(got.objects[0].kind == sc::Kind::x509);
+        REQUIRE(got.gaps.size() == 1);
+        CHECK(got.gaps[0].state == cd::CoverageState::partial);
+        CHECK(got.gaps[0].reason.view() == "resource_exhausted");
     }
     // the control: a SignedData of plain data that carries a certificate (a .p7b) is its certificate alone, no token
     FakeTree bundle;
