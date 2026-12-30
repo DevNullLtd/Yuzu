@@ -794,6 +794,33 @@ TEST_CASE("cert_filter: an object whose decode failed is not judged on decoded k
     CHECK(hit("x509.not_after absent"));
 }
 
+TEST_CASE("cert_filter: a whole-object digest is judged on an object that did not decode, a walk digest is not",
+          "[cert_filter]") {
+    // a certificate cut one octet short: no reader reads it whole, and its bytes still have digests
+    Bytes der = from_hex(corpus::kOddExtensionsHex);
+    der.pop_back();
+    const auto rec = yuzu::cert_x509::decode_x509({der.data(), der.size()}, std::nullopt);
+    REQUIRE(rec.decode == cert::DecodeStatus::failed);
+    const auto value_of = [&rec](std::string_view key) {
+        const auto it = std::ranges::find(rec.fields, key, &cert::Field::key);
+        REQUIRE(it != rec.fields.end());
+        return it->value;
+    };
+    const auto hit = [&](const std::string& where) {
+        const auto p = cert::parse_where(where);
+        REQUIRE(p.error.empty());
+        return cert::matches_all(p.predicates, rec, der, {});
+    };
+    for (const std::string key : {"x509.sha256", "x509.sha1", "x509.md5"}) {
+        INFO(key);
+        const std::string own = value_of(key);
+        CHECK(hit(key + " eq " + own));
+        CHECK_FALSE(hit(key + " eq " + std::string(own.size(), '0')));
+    }
+    CHECK(hit("x509.tbs_sha256 eq " + std::string(64, '0')));
+    CHECK(hit("x509.spki_sha256 eq " + std::string(64, '0')));
+}
+
 TEST_CASE("cert_filter: lt and gt are refused on a text, oid, bytes or boolean key, and a bad value is refused",
           "[cert_filter]") {
     CHECK(cert::parse_where("x509.subject_name lt a").error == "operator_not_for_type");

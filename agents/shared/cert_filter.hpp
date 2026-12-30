@@ -651,8 +651,11 @@ template <class Fn>
 namespace detail {
 
 /// A key read from the decoded object (a `field`, `ext.<oid>` or `name.<which>.<oid>` key), as opposed to the
-/// occurrence (an occ column, a property) or `kind`, which are known without a decode.
+/// occurrence (an occ column, a property), `kind` or a digest of the whole object, which are known without a
+/// decode. The tbsCertificate and SubjectPublicKeyInfo digests need the walk, so they are decoded keys.
 [[nodiscard]] inline bool is_decoded_key(std::string_view key) noexcept {
+    if (key == "x509.sha256" || key == "x509.sha1" || key == "x509.md5")
+        return false;
     if (const KeyInfo* k = find_key(key))
         return k->where == KeyWhere::field;
     return key.starts_with("ext.") || key.starts_with("name.") || key.starts_with("x509.");
@@ -662,7 +665,7 @@ namespace detail {
 
 /// True when every predicate holds for this object at this occurrence. An object whose decode is not `ok`
 /// cannot be judged on what a decode gives (an absent field there is a failure, not a fact), so a predicate
-/// on a decoded key is treated as met for it and the object is delivered with its decode status: a sweep never
+/// on a decoded key (is_decoded_key) is treated as met for it and the object is delivered with its decode status: a sweep never
 /// reads as complete over an object it could not read. Predicates on the occurrence still apply.
 [[nodiscard]] inline bool matches_all(std::span<const Predicate> preds, const ObjectRecord& rec,
                                       std::span<const unsigned char> bytes, const Occurrence& occ) {
