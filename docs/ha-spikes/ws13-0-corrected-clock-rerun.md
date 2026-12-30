@@ -18,8 +18,14 @@ from the shell. This repeats the 100-agent and 300-agent cells of its failover t
   cannot be put down to the clock.
 - One host, one server replica, three clustered gateways, HAProxy, CoreDNS (shuffled zone), 2026-12-30. Harness
   `scripts/ha/ha-gateway-failover-spike.sh` at `origin/dev` `75108ae18f`.
-- **The probes are not comparable with 13.0.** The harness now probes a seeded sample of the victim's agents at
-  +10 s and +120 s and records the response status, so a probe at +120 s reaches an agent that has re-attached.
+- **The probes are not comparable with 13.0.** The harness now probes a seeded sample of the agents that were on the
+  victim at fault time, at +10 s and +120 s, whatever their state. In the probe tables "on the victim" means on the
+  victim at fault time; by +120 s these probes can reach re-attached agents. It also records the response status
+  (column F).
+- **Some runs were on a busy host.** Three 100-agent DNS runs (`run-F1-dns-133103`, `run-F1g-dns-134534`,
+  `run-F2p-dns-140112`) started at a 1-minute load of 34 to 41: the settle step waited its full 300 s for the load to
+  fall and went on anyway. They include the only graceful-stop and the only DNS full-partition run. The other fault
+  runs started between 1.8 and 11.2. What loaded the host was not established.
 - **Settle step.** The 100-agent runs used the harness's own settle. It restarts agents one at a time, about 25
   minutes at 300, so the 300-agent runs restarted them in parallel from an outer script (run `restore`, parallel
   `docker restart`, wait for 300 routable, 20 s, wait for load at or below 12) and passed `--no-settle`; their
@@ -32,8 +38,9 @@ from the shell. This repeats the 100-agent and 300-agent cells of its failover t
 
 24 fault runs, all injected. (The batch was stopped once, during the settle before the first 300-agent run and before
 any fault, to change the settle step.) 10 carry the harness's `INVALID` marker, every one for management
-placement: 6 "management holder changed" (killing or cutting the node that holds the server's management
-connection moves it) and 4 "management holder unreadable" (three single-node runs, where the server dials
+placement: 6 "management holder changed" (in five, the node killed or cut was the one holding the server's
+management connection, so it moved; in `run-F1-dns-163824` it was not, and the end reading named two nodes, `gw1` and
+`gw3`, which was not investigated) and 4 "management holder unreadable" (three single-node runs, where the server dials
 `gateway-1` directly and HAProxy has no session to read, and the first run after a server recreate). The marker is
 about which node held the connection, not about timing. The exporter leaves marked runs out of its tables, so
 both are given below. One earlier no-fault run moved no agent and delivered all four probes; it is marked
@@ -45,7 +52,9 @@ No cell's median re-registration time moved by more than about 2 s from the 13.0
 worst-case values stayed within about 2 s except one: a 100-agent redispatch kill (`run-F1-vip-151207`, 1-minute
 load 2.88) reached 22.3 s, against 15.7-16.3 s in 13.0; the other two runs of that cell reached 15.8 and 16.5 s.
 The cause was not investigated. With the management address on `gateway-1` and that node killed, 0 of 30 probes
-were delivered, as 13.0 found (H7). These are a handful of runs per cell, not an SLO.
+were delivered (25 "gateway unavailable", 5 accepted with no result), as 13.0 found (H7). All three of those runs carry
+the placement marker. With management behind the VIP, every +120 s probe was delivered; the undelivered ones were all
+at +10 s (13 in the kill runs returned a failure status, 21 in the full-partition runs were accepted with no result). These are a handful of runs per cell, not an SLO.
 
 ## Tables: all 24 runs, including the placement-marked ones
 
@@ -93,6 +102,9 @@ Derived by exporting from a copy of the run directories with the `INVALID` files
 
 ## Tables: only the 14 unmarked runs
 
+Four cells have only marked runs and are absent here: the single-node kills at 100 and at 300 agents, the DNS kill at
+300 and the default-VIP kill at 300.
+
 | Fault | Addressing | Mgmt addr | Agents | Runs | On victim | Re-registered | Noticed p50 (s) | Re-registered p50 (s) | p99 (s) | Worst (s) | Peak regs/s | Peer FIN/RST (ms) |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | F1 kill | DNS | VIP | 100 | 1 | 38 | all | 6.6 | 9.3 | 12.9 | 12.9 | 10 | 40 |
@@ -119,5 +131,5 @@ Derived by exporting from a copy of the run directories with the `INVALID` files
 ## Data
 
 `ws13-0/rerun-2026-12-30/results.csv` and `probes.csv` hold every run, the no-fault run included, with the
-`invalid` column as recorded. Raw run directories and the two outer scripts are on the measuring host only, under
+`invalid` column as recorded. The `table-*.md` files beside them are the exporter's unmarked-run tables. Raw run directories and the two outer scripts are on the measuring host only, under
 `~/.local/share/yuzu/ws13-spike/585146-1033/`; there is no off-host copy.
