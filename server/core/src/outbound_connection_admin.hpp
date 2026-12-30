@@ -53,6 +53,9 @@ struct BodyCredential {
 struct ConnectionRequest {
     ConnectionSpec spec;
     std::int64_t revision = 0; ///< Replace only: the revision the caller read
+    /// Did the body hold `tls` (an object, or null for none)? A replace of a connection that has
+    /// TLS settings must say what becomes of them (ConnectionError::TlsRequired).
+    bool tls_stated = false;
     std::optional<BodyCredential> credential;
 };
 

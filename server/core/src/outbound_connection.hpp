@@ -24,6 +24,7 @@
 
 #include "outbound_destination_guard.hpp"
 #include "outbound_registry.hpp"
+#include "outbound_tls.hpp"
 
 namespace yuzu::server::outbound {
 
@@ -124,6 +125,8 @@ struct ConnectionSpec {
     /// one quota group (outbound_quota_groups.hpp). Data an administrator states, never derived.
     std::string quota_group;
     OAuthSettings oauth; ///< oauth2_client_credentials only, otherwise empty
+    /// The TLS trust settings; empty: the operating system's trust store, any key, TLS 1.2 and up.
+    std::optional<TlsSettings> tls;
     bool operator==(const ConnectionSpec&) const = default;
 };
 
@@ -176,6 +179,8 @@ enum class ConnectionError : std::uint8_t {
     TooManyDefinitions,
     AuthHeaderClash, ///< the key header is also a header of an allowed definition
     BadQuotaGroup,   ///< not empty and not `[a-z][a-z0-9_]{0,63}`
+    BadTls,          ///< TLS settings that validate_tls refuses
+    TlsRequired,     ///< a replace that says nothing about the TLS settings the connection has
     SlugTaken,
     SlugImmutable,
     TooManyConnections,
@@ -253,6 +258,10 @@ struct UpdateResult {
         return "auth_header_clash";
     case E::BadQuotaGroup:
         return "bad_quota_group";
+    case E::BadTls:
+        return "bad_tls";
+    case E::TlsRequired:
+        return "tls_required";
     case E::SlugTaken:
         return "slug_taken";
     case E::SlugImmutable:
@@ -315,6 +324,11 @@ validate_credential(AuthScheme scheme, const std::optional<CredentialInput>& cre
 [[nodiscard]] std::optional<ConnectionError>
 validate_credential(const ConnectionSpec& spec, const std::optional<CredentialInput>& credential);
 
+/// The TLS settings for the token endpoint of `spec`. The connection's own settings when the token
+/// host and port are the connection's; otherwise only its version floor (nullopt when that is the
+/// default), because the CA bundle and the pins describe the connection's host and no other.
+[[nodiscard]] std::optional<TlsSettings> token_endpoint_tls(const ConnectionSpec& spec);
+
 /// The extra form fields as one canonical fragment, `a=b&c=d`, every name and value
 /// percent-encoded (space is `%20`), in order; "" for none. This is how the store holds them.
 [[nodiscard]] std::string oauth_extra_encode(const std::vector<OAuthField>& extra);
@@ -325,7 +339,8 @@ validate_credential(const ConnectionSpec& spec, const std::optional<CredentialIn
 
 /// A string that is equal for two snapshots of a connection exactly when these are equal: id,
 /// revision, host, port, path prefix, token host, token port, token path and scheme name (the
-/// destination fields the sealed credential is bound to, plus the row's id and revision). Each is
+/// destination fields the sealed credential is bound to, plus the row's id and revision), and the
+/// TLS settings (the CA bundle, the pins and the version floor). Each is
 /// written as its length, a colon and its bytes, so no two different sets of fields give the same
 /// string. Holds no secret.
 [[nodiscard]] std::string oauth_fingerprint(const Connection& connection);

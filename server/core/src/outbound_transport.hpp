@@ -49,11 +49,13 @@
 #include "outbound_close_guard.hpp"
 #include "outbound_destination_guard.hpp"
 #include "outbound_send_outcome.hpp"
+#include "outbound_tls.hpp"
 
 #include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -87,6 +89,10 @@ struct PreparedRequest {
     /// Which destination addresses the caller accepts. Required: `DestinationPolicy` has no
     /// default, so a request cannot inherit another caller's tier by omission.
     DestinationPolicy policy;
+    /// The TLS trust settings of this request; empty: the transport's defaults (the operating
+    /// system's trust store, any key, TLS 1.2 and up). Settings that cannot be applied end the call
+    /// NotSent: they are never dropped. Not used for an `http://` URL.
+    std::optional<TlsSettings> tls;
 };
 
 /// The total deadline of one call: an absolute point on the steady clock.
