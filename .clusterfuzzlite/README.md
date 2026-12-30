@@ -63,6 +63,7 @@ the crash upload, a failed run uploads `out/artifacts` as the
 | `fuzz_cert_openpgp` | the whole OpenPGP keyring read of a key file: de-armor, the secret check of every stream, the split into certificates and the decode of each | a planted keyring decides every packet length and count; no range a decode reports may leave the object, and a refusing budget must be said |
 | `fuzz_cert_ssh` | the whole SSH key file read (authorized_keys, known_hosts and bare public key grammars) and the decode of each blob | any account can write these files; a line, a base64 token and every length inside a blob are attacker-chosen |
 | `fuzz_cert_keybox` | the whole GnuPG keybox read: blob framing, secret check, keyblock split and the decode of each certificate | every blob offset and length comes from the file, and a secret blob must give no object at all |
+| `fuzz_cert_p11kit` | the whole p11-kit file read: stanzas, their trust attributes, certificate blocks and the decode of each | a planted trust file decides what the agent reports as trusted or distrusted |
 
 The container needs no meson/vcpkg. A target compiles from in-tree sources, the STL and header-only nlohmann and
 spdlog; a full-parser target also links OpenSSL, SQLite or libxml2. `build.sh` compiles those three from the pinned

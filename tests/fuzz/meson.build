@@ -181,6 +181,12 @@ fuzz_targets = {
     'deps': [spdlog_dep, fuzz_openssl_dep],
     'inc': cert_parser_inc,
   },
+  # The whole p11-kit file read (parse_cert_file with a .p11-kit name and decode_object).
+  'fuzz_cert_p11kit': {
+    'sources': files('fuzz_cert_p11kit.cpp'),
+    'deps': [spdlog_dep, fuzz_openssl_dep],
+    'inc': cert_parser_inc,
+  },
 }
 
 foreach name, spec : fuzz_targets

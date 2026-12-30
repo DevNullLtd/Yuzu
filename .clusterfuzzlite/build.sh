@@ -181,3 +181,9 @@ build_target fuzz_cert_keybox \
   $CERT_PARSER \
   "$SRC_DIR/tests/fuzz/fuzz_cert_keybox.cpp" \
   $CRYPTO
+
+# The whole p11-kit file read (parse_cert_file with a .p11-kit name).
+build_target fuzz_cert_p11kit \
+  $CERT_PARSER \
+  "$SRC_DIR/tests/fuzz/fuzz_cert_p11kit.cpp" \
+  $CRYPTO
