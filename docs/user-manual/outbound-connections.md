@@ -665,7 +665,7 @@ Writes are audited as `outbound.connection.create`, `.update`, `.delete`, `.paus
 `outbound.connection.credential.stage`, `.promote`, `.discard` and `.test` (`target_type` `OutboundConnection`): an `attempted` row first (if it cannot be stored, `503` and no
 change), then `success`, `denied` or `failure`. A request refused for its body, values,
 destination or id before that writes one `denied` or `failure` row, and so does a replace without
-`tls` refused as `changed` or `tls_required`; the permission, same-site and
+`tls` when the revision it states is not the current one (`changed`) or the connection has TLS settings (`tls_required`); the permission, same-site and
 step-up gates write their own rows, and a `413` or a store that is not open writes none. The detail
 of an attempted or success row holds the correlation id, slug, destination origin with a
 fingerprint of the full URL, scheme name, whether the credential was set, kept, removed (a delete of a connection that held one) or absent (`credential=set`, `kept`, `removed` or `none`), the number

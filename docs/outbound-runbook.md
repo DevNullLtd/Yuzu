@@ -853,17 +853,18 @@ out `tls`, would seal the credential to the system trust store with no pins.
    definitions (so nothing can be sent through it), a new slug, the same host as the broken connection, and
    `tls` set to the settings you know to be right (from a trusted source, as above).
 2. Read it and check that its `tls` is what you meant. The server has put it in canonical form. Its
-   `outbound.connection.create` audit row carries the `trust:` value of these settings: compare it with the last
-   `success` create or update row of the broken connection. If they agree, these are the settings the credential
-   was sealed with.
+   `outbound.connection.create` audit row carries the `trust:` value of these settings: compare it, and
+   `min:` by eye, with the last `success` create or update row of the broken connection. If they agree, these are
+   the settings the credential was sealed with.
 3. As the database administrator, in one transaction, keep a copy of the broken row, pause the connection and
    copy the three settings columns onto it. The pause comes first because the held requests are tried again as
-   soon as the row can be read. The slugs make sure of the two connections; each `UPDATE` must report one row,
-   otherwise `ROLLBACK`:
+   soon as the row can be read. Run the statements one at a time: the `SELECT` must show the settings that cannot
+   be read (note its `paused`), and each `UPDATE` must report one row. If not, run `ROLLBACK;` in place of
+   `COMMIT;`:
 
    ```sql
    BEGIN;
-   SELECT t.* FROM outbound_connection_store.connection_tls AS t
+   SELECT c.paused, t.* FROM outbound_connection_store.connection_tls AS t
      JOIN outbound_connection_store.connection AS c ON c.id = t.connection_id
     WHERE c.slug = '<broken slug>';
    UPDATE outbound_connection_store.connection SET paused = true WHERE slug = '<broken slug>';
@@ -877,10 +878,11 @@ out `tls`, would seal the credential to the system trust store with no pins.
    COMMIT;
    ```
 
-4. Read the broken connection: it is paused, and its `tls` is that of the temporary one. If the `trust:` values
-   of step 2 agreed, go on. If they did not, or could not be compared, replace the connection with this `tls` and
+4. Read the broken connection: it is paused, and its `tls` is that of the temporary one. If the values of
+   step 2 agreed, go on. If they did not, or could not be compared, replace the connection with this `tls` and
    the credential, as in [Before you send the credential again](#before-you-send-the-credential-again).
-5. Resume the connection, send one request through it and see it delivered. Replay what ended `dead`.
+5. Resume the connection, unless it was paused before the repair for a reason that still holds. Then send
+   one request through it and see it delivered. Replay what ended `dead`.
 6. Delete the temporary connection (`DELETE`); its settings row goes with it.
 
 A direct database change leaves no audit row. Put in the change record who did it and when, the ids of both
