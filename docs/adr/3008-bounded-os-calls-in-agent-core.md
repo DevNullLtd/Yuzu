@@ -710,7 +710,7 @@ builds, each read five times through `tools/plugin-capture`, so process start an
 included and each time is an upper bound): the worst healthy call was 1.9 s on a macOS arm64 host
 (the first call of one process; the others at most 0.33 s), 134 ms in an elevated Windows session and
 133 ms in a Linux virtual machine as root. `kDeviceCiSectionLimit` holds only if the worst healthy
-time is 15 s or less (4x, D6): it is, by a factor of at least 30. `device_identity` `site` answers
+time is 15 s or less (4x, D6): it is, and the limit is at least 30 times the worst time. `device_identity` `site` answers
 `unsupported_os` on macOS and Linux, and the Linux virtual machine has little for `bitlocker`,
 `mgmt_posture` and `virtualization` to read. Not covered: a slow or network-backed disk, a cold boot,
 a release build, a run as LocalSystem, a domain-joined or MDM-managed Windows host under load.
