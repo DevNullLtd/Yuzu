@@ -19,8 +19,8 @@ or the vendor can get a second record; the answer does not name the request, so 
 list by its connection, definition and creation time. The list holds an ended request for 180 days. If it
 is not there, search the ServiceNow table before using a new caller key: by `correlation_id` if you kept the
 request id (see [Definitions](#definitions), "Request trace"), otherwise by the field values you submitted.
-A `dead` request can follow an earlier attempt that reached ServiceNow: check its `generation` as the
-[runbook](outbound-runbook.md) says. A `dead` request with an ordering key holds the ordering key until it
+A `dead` request can follow an earlier attempt that reached ServiceNow: search for the record before you
+submit the work again, unless [the request shows that nothing was sent](outbound-runbook.md#when-to-search-the-vendor-first). A `dead` request with an ordering key holds the ordering key until it
 is cancelled.
 
 ## Definitions
@@ -291,7 +291,8 @@ to ServiceNow, because a class D definition carries none.
   was answered with a redirect to a page. The engine records a redirect as `delivered`, reason
   `delivered_reference_unknown`, with no reference. Check the connection (host and an empty
   `path_prefix`) before you rely on a `delivered` request that has no reference. After you correct
-  the connection, send such a request again under a new caller key: the same key returns the stored
+  the connection, search ServiceNow for the record. If it is not there, send such a request again under a
+  new caller key: the same key returns the stored
   `delivered` request and sends nothing. This is a known limit of the engine's status table.
 - A `403` or `404` waits for an operator. If the cause is permanent (for example the service account
   lacks the right to create in the table), each request sent for that connection ends up

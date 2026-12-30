@@ -48,7 +48,7 @@
 /// new request unless `attempt_no` is 0 or 1, `generation` is 1, `outcome` is absent or `not_sent`
 /// and the state is not `sending`, `needs_resolution`, `delivered` or `abandoned`. A claim lost
 /// after the send intent writes no outcome: a `send_again` then raises only `generation`, and a
-/// resolve as delivered changes only the state and the reason. A replay needs the token of a
+/// resolve as delivered leaves all three fields as they were. A replay needs the token of a
 /// preview the operator read (the service recomputes it and refuses a stale one) and the attempt
 /// number the operator saw. A replay sends with a new idempotency key. The preview shows the
 /// request as the next send would render it, with personal values masked, the credential

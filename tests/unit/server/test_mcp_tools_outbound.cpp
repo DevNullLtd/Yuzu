@@ -3031,6 +3031,7 @@ void check_search_before_new_submit(const std::string& text) {
     // All four: a claim lost after the send started, then resolved as delivered, writes no outcome.
     CHECK(has_text(text, "state is not sending, needs_resolution, delivered or abandoned"));
     CHECK(has_text(text, "state is delivered or the record is there"));
+    CHECK((has_text(text, "do not submit") || has_text(text, "nor submit the work again")));
     CHECK(has_text(text, "finds nothing is not proof"));
 }
 
