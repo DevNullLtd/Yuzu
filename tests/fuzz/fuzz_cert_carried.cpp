@@ -3,9 +3,8 @@
 // (agents/shared/cert_jwk.hpp). Every byte is chosen by whoever planted the file: a reader must never read out of
 // range, never throw, never recurse without a bound and never size an allocation from a number the file states.
 //
-// It includes no libcrypto and no libxml2 header: the container build (.clusterfuzzlite/build.sh) compiles in-tree
-// sources, the STL and nlohmann json only. The profile reader (certificates_profiles.hpp) parses with libxml2 and is
-// covered by the cases of tests/unit/test_certificates_profiles.cpp instead.
+// It includes no libcrypto and no libxml2 header: its closure is in-tree sources, the STL and nlohmann json. The
+// profile reader (certificates_profiles.hpp) parses with libxml2 and has its own target, fuzz_cert_profiles.
 //
 // The first input byte modulo 4 picks the reader, the rest is its input: 0 cms::read_signed_data, 1 cms::signer_roles,
 // 2 jwk::parse_jwk_file, 3 jwk::decode_jwk over the bytes themselves. Every span a CMS reader hands back must lie

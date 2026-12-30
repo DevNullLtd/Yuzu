@@ -1,8 +1,9 @@
 /**
  * file_content_read.cpp -- read_file_content_chunk() (yuzu/agent/file_content_read.hpp): the bounded shell, with
  * its own single-flight slot, around one open through the walker's legs and one stamped, ranged read. The worker
- * runs entirely on the agent-core thread: it owns copies of the path, the refused mounts and the request, owns
- * every descriptor or handle it opens, and returns copied bytes only.
+ * runs entirely on the agent-core thread: it owns copies of the path and the request, shares the prepared
+ * refused-mount set (immutable, held by a shared_ptr), owns every descriptor or handle it opens, and returns copied
+ * bytes only.
  */
 
 #include <yuzu/agent/file_content_read.hpp>
