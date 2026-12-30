@@ -914,6 +914,17 @@ TEST_CASE("v2 OS and posture values are checked against their section and vocabu
             CHECK(s->reason == "agent:x;server:value_shape");
         }
     }
+    // The remaining vocabulary words are kept too.
+    const std::pair<std::size_t, const char*> words[] = {
+        {38, "partial"}, {38, "none"}, {39, "false"}, {41, "no"}};
+    for (const auto& [at, word] : words) {
+        CAPTURE(at, word);
+        const auto& p = positions[at - 33];
+        auto f = v2_scalars();
+        f[at] = word;
+        CHECK(parse_device_ci_blob(build_blob_v2(f, {{"status", p.section, "ok", ""}})).*p.field ==
+              word);
+    }
     const auto last_boot_of = [](const std::string& value) {
         auto f = v2_scalars();
         f[35] = value;
