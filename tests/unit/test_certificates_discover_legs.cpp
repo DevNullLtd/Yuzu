@@ -30,10 +30,12 @@
 #include <yuzu/agent/file_content_read.hpp>
 
 #include <fs_walk_posix.hpp>
+#include <certificates_discover_linux_plan.hpp>
 #include <fs_walk_win.hpp> // the pure FILETIME helpers compile on every OS
 
 #include "cert_budget_shims.hpp"
 #include "cert_corpus_fixtures.hpp"
+#include "certificates_counting_fakes.hpp"
 #include "test_helpers.hpp"
 
 #include <openssl/x509.h>
@@ -2537,4 +2539,45 @@ TEST_CASE("held leg: a plan under another key replaces the leg, and the first le
     r.take("root-b"); // another plan
     CHECK(first.expired());
     CHECK(r.alive());
+}
+
+TEST_CASE("discover p11-kit root: a directory of other names is listed and only the .p11-kit file is read",
+          "[certificates_discover_legs]") {
+    const std::string dir(cd::kLinuxP11KitRoots[0]);
+    const std::string stanza = "[p11-kit-object-v1]\nlabel: \"x\"\n" + pem("CERTIFICATE", raw_of(corpus::kEd25519Hex));
+    const auto sliced = [&](yuzu::test::certcount::CountingFs& tree) {
+        std::vector<cd::Source> plan;
+        for (auto& s : cd::linux_store_plan(std::vector<std::string>{},
+                                            [&](std::vector<std::string>) { return tree.leg(); }))
+            if (s.id == "linux:p11kit:" + dir)
+                plan.push_back(std::move(s));
+        REQUIRE(plan.size() == 1);
+        const cd::Request req = cd::parse_request([](std::string_view) { return std::string{}; });
+        cd::SliceEnv env;
+        env.request = &req;
+        env.make_plan = [&] { return plan; };
+        env.key.value = [] {
+            yuzu::shared::sealed_token::Key k{};
+            k.fill(0x33);
+            return k;
+        }();
+        env.decode = [](sc::Kind, std::span<const unsigned char> b, std::optional<std::int64_t> as_of, sc::Budget&) {
+            return yuzu::cert_x509::decode_x509(b, as_of);
+        };
+        std::vector<std::string> rows;
+        REQUIRE(cd::run_slice(env, [&](std::string_view r) { rows.emplace_back(r); }).exit_code == 0);
+        return rows;
+    };
+    yuzu::test::certcount::CountingFs alone;
+    alone.add(dir + "/anchor.p11-kit", stanza);
+    const auto control = sliced(alone);
+    REQUIRE(std::ranges::any_of(control, [](const std::string& r) { return r.starts_with("cert|"); }));
+
+    yuzu::test::certcount::CountingFs crowded;
+    crowded.add(dir + "/anchor.p11-kit", stanza);
+    for (int i = 0; i < 100; ++i) // a certificate under another name: read, it would add rows
+        crowded.add(dir + "/other" + std::to_string(i) + ".pem", pem("CERTIFICATE", raw_of(corpus::kEcCaHex)));
+    CHECK(sliced(crowded) == control); // the rows and the coverage counts
+    CHECK(crowded.total_reads() == 1);
+    CHECK(crowded.reads_of(dir + "/anchor.p11-kit") == 1);
 }
