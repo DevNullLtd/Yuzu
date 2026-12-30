@@ -690,7 +690,8 @@ public:
                std::string_view notify_position = {}); ///< empty leaves the stored position
 
     /// Change records of one volume were lost, in one transaction behind the fence: a `notify_gap` row of the
-    /// volume's current pass on `mount_path`, and no stored position.
+    /// volume's current pass on `mount_path`, and no stored position. The names its batch held stay: `drop_held`
+    /// takes them before another batch is read.
     [[nodiscard]] std::expected<FencedWrite, std::string>
     record_notify_gap(const WriteFence& fence, int64_t volume_id, std::string_view mount_path, int64_t now);
     /// Stores one slice in ONE transaction: the entries (each name a paths row, a hard link has

@@ -1321,7 +1321,7 @@ Drained notify_gap(const StepCtx& ctx, const SyncedUnit& volume, const BaselineP
     state.unrecorded.reset();
     spdlog::warn("Imprint: change records of volume {} were lost ({}); it is walked again", volume.volume_id, cause);
     state.pending.clear();
-    state.in_hand = false; // record_notify_gap dropped its held names
+    state.in_hand = false; // the names the batch held are dropped before another is read
     state.stored.clear();
     state.stuck = 0;
     state.pass_owed = true;

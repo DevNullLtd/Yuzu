@@ -2032,8 +2032,6 @@ ImprintDb::record_notify_gap(const WriteFence& fence, int64_t volume_id, std::st
             return std::unexpected(std::move(r.error()));
         if (auto r = write_notify_position_locked(volume_id, {}); !r)
             return std::unexpected(std::move(r.error()));
-        if (auto r = run_write(db_.get(), "DELETE FROM held_names WHERE volume_id = ?1", volume_id); !r)
-            return std::unexpected(std::move(r.error()));
         if (auto r = settle_volume_locked(volume_id, now); !r)
             return std::unexpected(std::move(r.error()));
         return FencedWrite::stored;

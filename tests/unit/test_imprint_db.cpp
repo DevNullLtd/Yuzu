@@ -4642,7 +4642,7 @@ TEST_CASE("imprint db: a refused change batch write keeps the position, the entr
     CHECK(held() == "at a 3");
 }
 
-TEST_CASE("imprint db: held names stay until their removal, drop by listing and go with lost records",
+TEST_CASE("imprint db: held names stay until their removal or their drop, and a gap's write deletes none",
           "[imprint][db][notify]") {
     Store s{"yuzu_test_imprint_held_names_"};
     const auto stale = fence_now(*s.db);
@@ -4685,6 +4685,8 @@ TEST_CASE("imprint db: held names stay until their removal, drop by listing and 
 
     hold({absent[1]}, 0);
     REQUIRE(*s.db->record_notify_gap(fence, s.volume, "/srv", 40) == FencedWrite::stored);
+    CHECK(s.db->held_names(s.volume, 10)->size() == 1); // the gap's write deletes none: the drop does
+    CHECK(s.db->drop_held(fence, s.volume, 10)->done);
     CHECK(s.db->held_names(s.volume, 10)->empty());
 }
 

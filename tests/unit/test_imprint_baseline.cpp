@@ -4689,6 +4689,56 @@ TEST_CASE("imprint baseline: a listing a replaced directory starts again a fourt
     CHECK(has(r.coverage_of_volume(), "gap notify_gap /r"));
 }
 
+TEST_CASE("imprint baseline: held names past one write's worth are all dropped before anything is read or listed again",
+          "[imprint][baseline][notify]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    constexpr int kFiles = 2 * static_cast<int>(kPurgeBatchRows) + 100;
+    for (int i = 0; i < kFiles; ++i)
+        r.add_file(std::format("/r/d/f{:05}", i), static_cast<std::uint64_t>(100 + i));
+    Journal journal{r};
+    REQUIRE(r.db->begin_pass(r.fence, r.volume_id, "", r.now, "p0").value() == FencedWrite::stored);
+    r.enumerate_all(); // the walk alone: no digest batch
+    const std::vector<fsw::DirEntry> entries = r.tree.dirs.at("/r/d");
+    r.tree.dirs.at("/r/d").clear(); // emptied while it stands; the stamps stay for the digest batches
+    journal.queue({{"d", false}}, "p1");
+    r.tree.list_step = std::chrono::seconds{10}; // a step holds one write's names and ends
+    (void)r.step();
+    (void)r.step();
+    const auto held = [&] { return r.text("SELECT count(*) FROM held_names"); };
+    REQUIRE(held() == std::to_string(2 * kPurgeBatchRows));
+    r.tree.list_step = {};
+    // The first and the last held name are there again: a name left held would still be removed.
+    r.tree.dirs.at("/r/d") = {entries.front(), entries[2 * kPurgeBatchRows - 1]};
+
+    const int way = GENERATE(0, 1, 2, 3); // how the batch in hand is given up
+    CAPTURE(way);
+    if (way == 0) { // the process starts again
+        r.step_state = StepState{};
+        journal.queue({{"d", false}}, "p1");
+    } else if (way == 1) { // the listing starts again
+        NotifyListing& listing = r.step_state.notify[r.unit.volume_key].pending.back();
+        listing.drop_held = true;
+        listing.resume = {};
+    } else { // the records are lost; in way 3 the journal is gone too, so no batch is read again
+        if (way == 3)
+            r.boundary.notify_capture = [](const ImprintUnit&) {
+                return NotifyCapture{NotifyCapture::Kind::unavailable, {}, "journal_deleted"};
+            };
+        r.listing_devs["/r/d"] = 2; // the listing answers from another volume
+        (void)r.step();
+        r.listing_devs.clear();
+        if (way == 2)
+            journal.queue({{"d", false}}, "p1");
+    }
+    const auto settled = [&] { return held() == "0" && *r.db->entry_count() == 2; };
+    for (int i = 0; i < 20 && !settled(); ++i)
+        (void)r.step();
+    CHECK(held() == "0");
+    CHECK(position_of(r, r.unit.volume_key) == (way == 3 ? "none" : "p1"));
+    CHECK(r.text("SELECT group_concat(name) FROM (SELECT name FROM paths ORDER BY name)") == "f00000,f00999");
+}
+
 TEST_CASE("imprint baseline: a move to a directory listed later keeps the file's row and digest",
           "[imprint][baseline][notify]") {
     Rig r;
