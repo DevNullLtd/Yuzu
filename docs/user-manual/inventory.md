@@ -2399,6 +2399,9 @@ and levels the agent sends.
   "the device has none". A section reported `constrained` with reason `server_cap:<n>`
   means the server kept only the first `n` rows; `server:machine_id_shape` on the
   `machine_id` section means the reported machine ID was not a hash and was discarded;
+`server:value_shape` on the `last_boot`, `install_date`, `encryption`, `mgmt` or `virt` section
+means a value outside its vocabulary (unix seconds of at most 19 digits; `full`, `partial` or
+`none`; `true` or `false`; `yes` or `no`) was discarded and the section is served `constrained`;
   `server:row_count_mismatch` means the rows stored for the section no longer match the count
   recorded when the device last synced in full (rows were lost outside the product, for example
   a partial database restore), so the section is served `constrained` and incomplete with its
