@@ -169,3 +169,9 @@ build_target fuzz_cert_openpgp \
   $CERT_PARSER \
   "$SRC_DIR/tests/fuzz/fuzz_cert_openpgp.cpp" \
   $CRYPTO
+
+# The whole SSH public key read (parse_key_file and decode_ssh).
+build_target fuzz_cert_ssh \
+  $CERT_PARSER \
+  "$SRC_DIR/tests/fuzz/fuzz_cert_ssh.cpp" \
+  $CRYPTO

@@ -169,6 +169,12 @@ fuzz_targets = {
     'deps': [spdlog_dep, fuzz_openssl_dep],
     'inc': cert_parser_inc,
   },
+  # The whole SSH public key read (parse_key_file over the three line grammars, and decode_ssh).
+  'fuzz_cert_ssh': {
+    'sources': files('fuzz_cert_ssh.cpp'),
+    'deps': [spdlog_dep, fuzz_openssl_dep],
+    'inc': cert_parser_inc,
+  },
 }
 
 foreach name, spec : fuzz_targets

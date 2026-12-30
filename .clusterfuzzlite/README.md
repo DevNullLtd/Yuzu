@@ -61,6 +61,7 @@ the crash upload, a failed run uploads `out/artifacts` as the
 | `fuzz_binary_version` | the version and product a PE, ELF or Mach-O file declares (the file search `version` and `product` filters), including a file that stops answering or changes mid-read | the agent reads the header of any name-matched file, so a planted file decides what the adapter reports |
 | `fuzz_component_native` | an ELF shared object's SONAME and a Mach-O (thin or fat) library's install name | a planted library's bytes decide what the agent reads and lists |
 | `fuzz_cert_openpgp` | the whole OpenPGP keyring read of a key file: de-armor, the secret check of every stream, the split into certificates and the decode of each | a planted keyring decides every packet length and count; no range a decode reports may leave the object, and a refusing budget must be said |
+| `fuzz_cert_ssh` | the whole SSH key file read (authorized_keys, known_hosts and bare public key grammars) and the decode of each blob | any account can write these files; a line, a base64 token and every length inside a blob are attacker-chosen |
 
 The container needs no meson/vcpkg. A target compiles from in-tree sources, the STL and header-only nlohmann and
 spdlog; a full-parser target also links OpenSSL, SQLite or libxml2. `build.sh` compiles those three from the pinned
