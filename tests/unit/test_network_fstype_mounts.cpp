@@ -871,6 +871,119 @@ TEST_CASE("overlay_backing: the queried overlay and four below it are judged, a 
     CHECK(chain_backing(6) == OverlayBacking::unjudged);
 }
 
+namespace {
+
+/// The entry mounted at `point` in `table`.
+const MountEntry& entry_at(const MountTable& table, std::string_view point) {
+    const auto it = std::find_if(table.entries.begin(), table.entries.end(),
+                                 [point](const MountEntry& e) { return e.mount_point == point; });
+    REQUIRE(it != table.entries.end());
+    return *it;
+}
+
+/// The verdict of `overlay` on a budget of `steps`, and whether that budget was cut.
+struct Judged {
+    OverlayBacking backing;
+    bool cut;
+    std::uint64_t left;
+};
+Judged judged(const MountEntry& overlay, const MountTable& table, std::uint64_t steps) {
+    OverlayJudgeBudget budget{.steps_left = steps};
+    const OverlayBacking backing = overlay_backing(overlay, table, budget);
+    return {backing, budget.cut, budget.steps_left};
+}
+
+} // namespace
+
+TEST_CASE("overlay_backing: the judgement costs one step per mount point a scan looks at and one per layer",
+          "[network_fstype][overlay]") {
+    static_assert(kMaxOverlayJudgeSteps == 4'294'967'296ULL);
+    CHECK(OverlayJudgeBudget{}.steps_left == kMaxOverlayJudgeSteps);
+
+    // E = 3 entries (the overlay, a share, a disk), C = 1 covered point, so N = 2 network points; one overlay of
+    // P = 4 layers (lowerdir two and an empty one, upperdir one) of which L = 3 are plain, all local.
+    MountTable table = mount_entries(
+        "40 22 0:31 / /o rw - overlay overlay rw,lowerdir=/a::/b,upperdir=/u\n"
+        "30 22 0:25 / /mnt/nfs rw - nfs4 srv:/e rw\n"
+        "22 1 8:1 / /disk rw - ext4 /dev/sda1 rw\n");
+    table.covered_network = {"/mnt/gone"};
+    REQUIRE(table.entries.size() == 3);
+    MountEntry& o = table.entries[0];
+    REQUIRE(o.mount_point == "/o");
+    constexpr std::uint64_t kCost = (3 + 1) + 4 + 3 * 2 + 3 * 3; // (E + C) + P + L*N + L*E
+    const Judged exact = judged(o, table, kCost);
+    CHECK(exact.backing == OverlayBacking::unjudged); // the empty layer cannot be placed
+    CHECK_FALSE(exact.cut);
+    CHECK(exact.left == 0);
+    const Judged less = judged(o, table, kCost - 1);
+    CHECK(less.backing == OverlayBacking::unjudged);
+    CHECK(less.cut);
+
+    // plain layers only: local at the exact figure, unjudged and cut one step short
+    o.super_options = "rw,lowerdir=/a:/c:/b,upperdir=/u";
+    constexpr std::uint64_t kPlain = (3 + 1) + 4 + 4 * 2 + 4 * 3;
+    const Judged local = judged(o, table, kPlain);
+    CHECK(local.backing == OverlayBacking::local);
+    CHECK_FALSE(local.cut);
+    CHECK(local.left == 0);
+    const Judged short_by_one = judged(o, table, kPlain - 1);
+    CHECK(short_by_one.backing == OverlayBacking::unjudged);
+    CHECK(short_by_one.cut);
+
+    // a layer on a share found inside the budget still answers network
+    o.super_options = "rw,lowerdir=/mnt/nfs/l,upperdir=/u";
+    const Judged network = judged(o, table, (3 + 1) + 2 + 2);
+    CHECK(network.backing == OverlayBacking::network);
+    CHECK_FALSE(network.cut);
+}
+
+TEST_CASE("overlay_backing: an overlay under a layer is charged to the same budget, and a budget is shared",
+          "[network_fstype][overlay]") {
+    // /o rests on the overlay /s: E = 2, no network point, each overlay one plain layer
+    const MountTable table = mount_entries("40 22 0:31 / /o rw - overlay overlay rw,lowerdir=/s/l\n"
+                                           "50 22 0:40 / /s rw - overlay overlay rw,lowerdir=/x\n");
+    const MountEntry& o = entry_at(table, "/o");
+    constexpr std::uint64_t kOne = 2 + 1 + 0 + 2; // (E + C) + P + L*N + L*E
+    const Judged both = judged(o, table, 2 * kOne);
+    CHECK(both.backing == OverlayBacking::local);
+    CHECK_FALSE(both.cut);
+    CHECK(both.left == 0);
+    const Judged less = judged(o, table, 2 * kOne - 1);
+    CHECK(less.backing == OverlayBacking::unjudged);
+    CHECK(less.cut);
+
+    OverlayJudgeBudget shared{.steps_left = 2 * kOne};
+    CHECK(overlay_backing(o, table, shared) == OverlayBacking::local); // the first judgement uses it all
+    CHECK_FALSE(shared.cut);
+    CHECK(overlay_backing(entry_at(table, "/s"), table, shared) == OverlayBacking::unjudged);
+    CHECK(shared.cut);
+}
+
+TEST_CASE("overlay_backing: stop is asked inside both scans, and a cut budget does not ask it again",
+          "[network_fstype][overlay]") {
+    // P = 3 layers, all plain and local
+    const MountTable table = mount_entries("40 22 0:31 / /o rw - overlay overlay rw,lowerdir=/a:/b,upperdir=/u\n" + kNfs);
+    const MountEntry& o = entry_at(table, "/o");
+    constexpr int kLayers = 3;
+    for (const int at : {1 + kLayers + 1,              // the first scan of the network points
+                         1 + kLayers + kLayers + 1}) { // the first scan for a layer's holder
+        int polls = 0;
+        OverlayJudgeBudget budget{.stop = [&polls, at] { return ++polls >= at; }};
+        CHECK(overlay_backing(o, table, budget) == OverlayBacking::unjudged);
+        CHECK(budget.cut);
+        CHECK(polls == at);
+        CHECK(overlay_backing(o, table, budget) == OverlayBacking::unjudged);
+        CHECK(polls == at);
+    }
+    int polls = 0; // never set: one poll per charge
+    OverlayJudgeBudget running{.stop = [&polls] {
+        ++polls;
+        return false;
+    }};
+    CHECK(overlay_backing(o, table, running) == OverlayBacking::local);
+    CHECK(polls == 1 + kLayers + kLayers + kLayers);
+}
+
 TEST_CASE("overlay_backing: a layer under the overlay's own mount point is local, two overlays on each other are never local",
           "[network_fstype][overlay]") {
     CHECK(backing("rw,lowerdir=/o/l,upperdir=/u,workdir=/w") == OverlayBacking::local);

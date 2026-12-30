@@ -58,6 +58,13 @@ inline constexpr std::chrono::seconds kHeldCheckDelay{60};
 inline constexpr std::size_t kMaxClaimsPerTick = 20;
 static_assert(kClaimTtl > kSendDeadline + kTransportDrainAllowance + kClaimMargin,
               "a claim must outlast a send, its drain wait and the margin");
+/// How long a check for an unclear send of a probe-and-reconcile definition stays open after its
+/// settle delay. The store fixes the deadline once, when the unclear send is recorded, and never
+/// extends it.
+inline constexpr std::chrono::seconds kProbeLimit{3600};
+/// The longest settle delay a check may be given: `record_send_intent` and `settle` refuse a longer
+/// one. A check given back (`release_unsent`) is due after its own delay, capped by the deadline.
+inline constexpr std::chrono::seconds kMaxProbeDelay{24 * 60 * 60};
 
 enum class RequestState : std::uint8_t {
     Pending,
@@ -153,6 +160,8 @@ constexpr std::uint16_t bit(RequestState s) noexcept {
 /// retry_wait -> sending, sending -> delivered/retry_wait/needs_resolution/dead (PR 1.6, 1.7);
 /// pending/retry_wait -> expired (this PR, expire_due); pending/retry_wait -> dead (1.6);
 /// pending/retry_wait -> cancelled (1.9); needs_resolution -> delivered/pending/abandoned (1.9);
+/// needs_resolution -> sending, the claim of a check of an unclear send (a request whose check is
+/// open; no other needs_resolution request is claimed);
 /// dead -> pending (the operator replay, PR 2.4); dead -> cancelled is the operator release of a
 /// keyed head (2.3; the store allows it only for a request that carries an ordering key). A claimed
 /// request never expires: it finishes its attempt first (sending -> expired is absent on purpose).
@@ -166,9 +175,9 @@ inline constexpr TransitionRow kTransitions[] = {
     {RequestState::RetryWait,
      detail::bit(RequestState::Sending) | detail::bit(RequestState::Expired) |
          detail::bit(RequestState::Dead) | detail::bit(RequestState::Cancelled)},
-    {RequestState::NeedsResolution, detail::bit(RequestState::Delivered) |
-                                        detail::bit(RequestState::Pending) |
-                                        detail::bit(RequestState::Abandoned)},
+    {RequestState::NeedsResolution,
+     detail::bit(RequestState::Delivered) | detail::bit(RequestState::Pending) |
+         detail::bit(RequestState::Abandoned) | detail::bit(RequestState::Sending)},
     {RequestState::Delivered, 0},
     {RequestState::Dead, detail::bit(RequestState::Pending) | detail::bit(RequestState::Cancelled)},
     {RequestState::Cancelled, 0},
@@ -223,6 +232,12 @@ enum class RequestError : std::uint8_t {
     /// statement matched and the commit then failed: the caller reads the request to see whether
     /// the change was made.
     OutcomeUnknown,
+    /// `get` fetched the row and it fails the checked parse (the record or its `blocked_by`). The
+    /// query worked and the stored row cannot be shown, so a caller that can read the row's
+    /// columns another way may say so; a failed query is `DbError`. Returned only by
+    /// `OutboundRequestStore::get`. Named and retried as `DbError` is: the wire form is
+    /// the same, and the enqueue service never returns it.
+    UnreadableRow,
     kCount,
 };
 
@@ -263,6 +278,7 @@ enum class RequestError : std::uint8_t {
     case RequestError::NotFound:
         return "not_found";
     case RequestError::DbError:
+    case RequestError::UnreadableRow:
         return "db_error";
     case RequestError::OutcomeUnknown:
         return "outcome_unknown";
@@ -309,6 +325,7 @@ enum class RequestError : std::uint8_t {
     case RequestError::NotFound:
         return "no request has that id";
     case RequestError::DbError:
+    case RequestError::UnreadableRow:
         return "the request store failed";
     case RequestError::OutcomeUnknown:
         return "it is not known whether the request was queued; retry only with the same caller "
@@ -332,6 +349,7 @@ enum class RequestError : std::uint8_t {
     case RequestError::AuditUnavailable:
     case RequestError::Unavailable:
     case RequestError::DbError:
+    case RequestError::UnreadableRow:
         return kStoreUnavailableRetrySeconds;
     default:
         return 0;
@@ -454,6 +472,15 @@ struct RequestRecord {
     bool audit_owed = false;
     bool submit_audit_owed = false; ///< the submit success row was lost; independent of audit_owed
     std::optional<std::string> token_id; ///< see NewRequest::token_id; NULL for rows before v2
+    /// The claim is the check of an unclear send, not a send of the request.
+    bool claim_is_probe = false;
+    /// While a check is open: when it ends for good (the database's clock). Set once, when the
+    /// unclear send is recorded, and never moved.
+    std::optional<std::int64_t> probe_deadline_ms;
+    std::int32_t probe_checks = 0; ///< checks already sent for this unclear send
+    /// A check found more than one row for the request's key. `send_again` is then refused for
+    /// good.
+    bool duplicate_found = false;
 };
 
 /// The leader fence of a write: the lock name and epoch `LeaderElector::epoch_fence_sql` embeds.
@@ -478,6 +505,16 @@ inline constexpr std::string_view kReadFailed = "read_failed";
 inline constexpr std::string_view kPaced = "paced";
 inline constexpr std::string_view kClaimLostBeforeIntent = "claim_lost_before_intent";
 inline constexpr std::string_view kClaimLostAfterIntent = "claim_lost_after_intent";
+/// Written by the sender for the check of an unclear send (a definition that finds its record by
+/// its key). Every reason of a check starts with kProbePrefix.
+inline constexpr std::string_view kProbeFound = "probe_found";
+inline constexpr std::string_view kProbeFoundReferenceUnknown = "probe_found_reference_unknown";
+inline constexpr std::string_view kProbeFoundNone = "probe_found_none";
+inline constexpr std::string_view kProbeFoundMany = "probe_found_many";
+inline constexpr std::string_view kProbeRetry = "probe_retry";
+inline constexpr std::string_view kProbeTimedOut = "probe_timed_out";
+inline constexpr std::string_view kProbeLost = "probe_lost";
+inline constexpr std::string_view kProbePrefix = "probe_";
 /// Written by an operator action (PR 1.9, replay PR 2.4), never by the sender.
 inline constexpr std::string_view kOperatorCancelled = "operator_cancelled";
 inline constexpr std::string_view kOperatorDelivered = "operator_delivered";
@@ -497,24 +534,45 @@ inline constexpr std::string_view kException = "exception";
 /// Longest `external_ref` the store accepts (the column's own bound, in bytes here).
 inline constexpr std::size_t kMaxExternalRefBytes = 256;
 
+/// What a settle does to the check of an unclear send. `None` and `Open` end a claim that sent the
+/// request; `Again` and `End` end a claim that was a check. A settle whose kind does not match the
+/// claim changes nothing.
+enum class ProbeStep : std::uint8_t {
+    None,  ///< no check is involved
+    Open,  ///< the send was unclear: open a check, due after `probe_delay`
+    Again, ///< the check had no usable answer: ask again after `probe_delay`, deadline unchanged
+    End,   ///< the check is over: it ends here, delivered or held for an operator
+};
+
 /// How a sender ends an attempt after a send: the new state, the attempt's result text (at most
 /// 64 characters), the reason, and for retry_wait how long until the next attempt. A delivered
-/// request may also carry the vendor's reference to its record.
+/// request may also carry the vendor's reference to its record. `probe` and `probe_delay` apply
+/// to a check (see ProbeStep): `Open` and `Again` need `to` = needs_resolution, `End` needs
+/// delivered or needs_resolution, and `duplicate_found` is allowed only with `End` and
+/// needs_resolution.
 struct SettleSpec {
     RequestState to = RequestState::NeedsResolution;
     std::string result;
     std::string reason;
     std::chrono::seconds delay{0};           ///< retry_wait only
     std::optional<std::string> external_ref; ///< delivered only, at most kMaxExternalRefBytes
+    ProbeStep probe = ProbeStep::None;
+    std::chrono::seconds probe_delay{0}; ///< Open and Again only: the wait before the next check
+    bool duplicate_found = false;
 };
 
 /// How a claimed request leaves `sending` when nothing was sent (no attempt row exists): back to
 /// retry_wait after `delay`, or dead. `audit_owed` is set for a request an audit row must follow.
+///
+/// A claim that was a check goes back to needs_resolution (`to`), never to retry_wait or dead; its
+/// `delay` is the wait before the next check. With `probe_end` the check is closed instead, with
+/// `reason`, and `audit_owed` as given. `probe_end` is read only when `to` is needs_resolution.
 struct ReleaseSpec {
     RequestState to = RequestState::RetryWait;
     std::string reason;
     std::chrono::seconds delay{0};
     bool audit_owed = false;
+    bool probe_end = false;
 };
 
 /// Requests whose outcome audit row is still owed, for the reconciler: the rows that could be read
@@ -528,6 +586,7 @@ struct AuditOwedPage {
 struct ReclaimCounts {
     std::size_t unsent = 0;    ///< claim lost before intent: back to retry_wait
     std::size_t ambiguous = 0; ///< claim lost after intent: needs_resolution
+    std::size_t checks = 0;    ///< lost claims of a check, back to needs_resolution
 };
 
 /// The key a receiver-dedup or probe-and-reconcile definition sends: 32 lower-case hex characters

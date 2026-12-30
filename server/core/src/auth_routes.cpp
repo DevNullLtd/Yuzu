@@ -37,11 +37,13 @@
 #include "password_policy.hpp" // #5342 — password_exceeds_max (the /login max)
 #include "principal_class.hpp"
 #include "rest_a4_envelope_http.hpp" // detail::a4_denial — the unified A4 denial wrapper (#1470)
+#include "request_activity.hpp"      // session_touch_for_request: is this the operator's activity
 #include "saml_principal.hpp"  // saml_principal_id / is_valid_saml_component — ADR-2001 PR4a
 #include "saml_scim_link.hpp"  // link_saml_login_to_scim — ADR-2001 PR4a login-site orchestration
 #include "service_minter_authority.hpp" // authz::service_minter_check: the minting account's bound
 #include "service_scope_policy.hpp" // authz::service_scope_global_safe — #2298 PR 3 default-deny table
 #include "session_store.hpp" // LocalMfaProof: the verified {generation, instant} a mint or stamp carries (#6079)
+#include "unauthenticated_response.hpp" // respond_session_unreadable
 #include "web_utils.hpp" // audit_token — CWE-117 neutralisation for the audit-failure warn
 
 #include <yuzu/version.hpp> // kVersionString — the version on the landing page's slim bar
@@ -212,18 +214,32 @@ static std::string oidc_bind_cookie_clear(bool https) {
 // a request start to finish on one thread and the gates are synchronous, so a probe never leaks
 // into another request's audit writes.
 //
-// ONE exception to "a token caller's row is never withheld", and it is not a probe: a stream
-// recheck (#7815). `AuthRoutes::fleet_read_for_stream_recheck` sets `stream_recheck` and an
+// TWO production exceptions to "a token caller's row is never withheld". The first is the
+// read-tier probe, `AuthRoutes::probe_permission_for_read_tier` (#4654): it sets
+// `withhold_all`, and every row written through `audit_log` is withheld for every credential
+// class, because a tier or scope answer is not an access attempt. The second is not a probe: a
+// stream recheck (#7815). `AuthRoutes::fleet_read_for_stream_recheck` sets `stream_recheck` and an
 // `injected_session`; while the marker is set, `require_auth` returns the injected session
 // instead of resolving the request (so the recheck does not slide a cookie session's idle window
 // and does not read the credential twice), and `audit_log` withholds EVERY row for every caller
 // class (a recheck that ran once per stream per tick would otherwise write a row per tick on a
 // degraded store, and after a revoke could not resolve who to attribute it to). The stream's own
-// close row, written with the attach-time principal, replaces them. The marker is set in that one
-// function and nowhere else, and this type is file-local: nothing outside this file can build a
+// close row, written with the attach-time principal, replaces them. The `stream_recheck` marker is set
+// in that one function and nowhere else, and this type is file-local: nothing outside this file can build a
 // scope, so no request path can reach the injection.
 struct AuditProbeScope;
 thread_local AuditProbeScope* g_probe_scope = nullptr;
+
+// The request the last `resolve_session` on this thread could not read a session for, or null
+// (`AuthRoutes::session_unreadable`). Reset by every resolution, compared by address only.
+// Address equality does not tell requests apart (httplib reuses the same stack slot for every
+// request on a thread), so the reset in `resolve_session_unbound` is the only discriminator:
+// every reader must run after a resolution of its own request.
+thread_local const httplib::Request* g_unreadable_session_request = nullptr;
+
+bool is_sign_out_request(const httplib::Request& req) {
+    return req.method == "POST" && req.path == "/logout";
+}
 
 struct AuditProbeScope {
     std::optional<auth::Session> session; ///< what the gate's `require_auth` resolved, once
@@ -231,9 +247,9 @@ struct AuditProbeScope {
     bool stream_recheck = false;                   ///< stream recheck only: see above
     /// When true, `audit_log` writes NOTHING while this scope is the innermost one, for every
     /// credential class. Used only by `probe_permission_for_read_tier` (#4654 owner ruling R6,
-    /// 2026-12-12): a tier answer is not an access attempt, so even a token or engine caller's
-    /// denial row is withheld there. Every other probe leaves it false and keeps the
-    /// cookie-only rule above.
+    /// 2026-12-12; the outbound request read scope asks it too): a tier or scope answer is not an
+    /// access attempt, so even a token or engine caller's denial row is withheld there. Every other
+    /// probe leaves it false and keeps the cookie-only rule above.
     bool withhold_all{false};
     AuditProbeScope* prev;
     AuditProbeScope() : prev(g_probe_scope) { g_probe_scope = this; }
@@ -597,9 +613,13 @@ std::optional<auth::Session> AuthRoutes::synthesize_token_session(const ApiToken
             // case, and a 503 on every token request during a PG blip is a much
             // larger behaviour change. A DbError is still signalled by
             // `yuzu_auth_get_user_role_store_error_total` (incremented inside
-            // get_user_role()).
+            // get_user_role()). The floor is kept; `role_unread` records that a store error
+            // (never a missing account) produced it, for the one gate that answers a retryable
+            // 503 when the admin role it would refuse for could not be read.
             auto legacy_role = auth_mgr_.get_user_role(api_token.principal_id);
             synth.role = legacy_role.value_or(auth::Role::user);
+            synth.role_unread =
+                !legacy_role && legacy_role.error() == auth::AuthManager::GetUserRoleError::DbError;
         }
 
         return synth;
@@ -660,6 +680,32 @@ std::optional<auth::Session> AuthRoutes::resolve_session(const httplib::Request&
     return session;
 }
 
+std::optional<auth::Session> AuthRoutes::resolve_session_or_sign_out(const httplib::Request& req) {
+    if (auto session = resolve_session(req))
+        return session;
+    if (!is_sign_out_request(req))
+        return std::nullopt;
+    const auto token = extract_session_cookie(req);
+    if (token.empty() || token.size() > auth::kMaxSessionTokenLength)
+        return std::nullopt;
+    // Only a cookie this server has admitted is let through. Any other gets the ordinary
+    // unauthenticated answer, so it writes no audit row. While the store cannot be read for it,
+    // a same-site sign-out is still remembered (bounded, memory only): this server refuses the
+    // cookie from then on, and a retry once the store answers again deletes the row.
+    if (!auth_mgr_.session_admitted_here(token)) {
+        if (session_unreadable(req) &&
+            !browser_write_is_cross_site(
+                /*auth_source=*/"", req.get_header_value("Host"), req.get_header_value("Origin"),
+                req.get_header_value("Referer"), cfg_.csrf_trusted_origins, cfg_.https_enabled))
+            auth_mgr_.record_unadmitted_sign_out(token);
+        return std::nullopt;
+    }
+    auth::Session sign_out_only;
+    sign_out_only.role = auth::Role::user;
+    sign_out_only.auth_source.clear();
+    return sign_out_only;
+}
+
 std::optional<auth::Session> AuthRoutes::resolve_session_unbound(const httplib::Request& req) {
     // The credential sources read here (Cookie, Authorization, X-Yuzu-Token) are mirrored by
     // health::request_carries_credential (health_routes.hpp), which decides whether /health
@@ -667,11 +713,22 @@ std::optional<auth::Session> AuthRoutes::resolve_session_unbound(const httplib::
     // source added below must also be added there.
     //
     // 1. Try session cookie (existing browser auth)
+    g_unreadable_session_request = nullptr;
     auto token = extract_session_cookie(req);
     // Guard against oversized cookie values before passing to validate_session (#630).
     if (token.size() > auth::kMaxSessionTokenLength)
         return std::nullopt;
-    auto session = auth_mgr_.validate_session(token, auth::SessionTouch::kSlide);
+    // A request the page made by itself is read without sliding the idle window, and is told
+    // apart when the session could not be read at all (`session_unreadable`). So is a sign-out:
+    // sending it to sign-in would look as if the session had ended.
+    bool unreadable = false;
+    const bool sign_out = is_sign_out_request(req);
+    const auto touch = session_touch_for_request(req);
+    auto session = auth_mgr_.validate_session(token, touch, &unreadable,
+                                              /*confirmation_age=*/nullptr,
+                                              /*unnarrowed=*/sign_out);
+    if (unreadable && (sign_out || touch == auth::SessionTouch::kNone))
+        g_unreadable_session_request = &req;
     if (session) {
         // Lazily reap a passively-lapsed JIT elevation on the cookie chokepoint
         // (residual-risk follow-up A, security review 2026-06-30): there is no
@@ -982,9 +1039,17 @@ std::optional<auth::Session> AuthRoutes::require_auth(const httplib::Request& re
         return session;
     }
 
+    if (session_unreadable(req)) {
+        respond_session_unreadable(res);
+        return std::nullopt;
+    }
     res.status = 401;
     res.set_content(detail::a4_denial(res, 401, "unauthorized"), "application/json");
     return std::nullopt;
+}
+
+bool AuthRoutes::session_unreadable(const httplib::Request& req) noexcept {
+    return g_unreadable_session_request == &req;
 }
 
 bool AuthRoutes::require_admin(const httplib::Request& req, httplib::Response& res) {
@@ -1077,7 +1142,9 @@ AuthRoutes::TierProbe AuthRoutes::probe_permission_for_read_tier(const httplib::
     if (require_permission_impl(req, discarded, securable_type, operation,
                                 RbacDegradeMapping::UnavailableAs503))
         return TierProbe::kAllowed;
-    // 503: the RBAC read failed. 401: the probe's OWN session lookup (`require_auth`, a second
+    // 503: the answer could not be completed: an RBAC read failed, the enforcement state could
+    // not be confirmed, or the account's role could not be read. 401: the probe's OWN session
+    // lookup (`require_auth`, a second
     // lookup after the route's) found no session: a SessionStore degrade or a session or token
     // that expired between the two. Every caller of this probe has ALREADY authenticated, so a 401
     // here means "could not confirm", not "lacks the permission"; reading it as kDenied would send
@@ -1269,8 +1336,9 @@ bool AuthRoutes::require_permission(const httplib::Request& req, httplib::Respon
                                     const std::string& operation) {
     // Every route keeps ADR-0041's documented answer: an RBAC read that could not be completed
     // is a 403 (deny-on-degrade). Only the callers of probe_permission_unavailable_aware (the
-    // Forensics-tier resolver, the software collection settings per-group routes) opt into the 503
-    // mapping.
+    // Forensics-tier resolver, the software collection settings per-group routes) and of
+    // probe_permission_for_read_tier (the approval read tier and owner admission, the outbound
+    // request read scope) opt into the 503 mapping.
     return require_permission_impl(req, res, securable_type, operation,
                                    RbacDegradeMapping::DenyAs403);
 }
@@ -1318,10 +1386,11 @@ bool AuthRoutes::require_permission_impl(const httplib::Request& req, httplib::R
             return false;
         }
         // The engine decision is `engine_grant_checked`, the same chokepoint the list-read and
-        // fleet-read engine gates use. It reads the grant only on a view proven fresh and
-        // enforced; a view proven fresh and disabled admits nothing; a degraded view, whose
-        // enforcement state cannot be confirmed, is refused without reading a grant, because
-        // RBAC may be genuinely off and an engine has no legacy fallback to land on. Engine
+        // fleet-read engine gates use. It reads the grant whenever the cached enforcement flag
+        // is on, whether or not the view is fresh; a view proven fresh with the flag off admits
+        // nothing; a stale view with the flag off, whose enforcement state cannot be confirmed,
+        // is refused without reading a grant, because RBAC may be genuinely off and an engine
+        // has no legacy fallback to land on. Engine
         // authority stays RBAC-only: an engine is admitted solely through that check, never
         // through a legacy or service-scoped path. `engine_unavailable` is set when the answer
         // could not be completed (a failed grant read or an unconfirmed state), so the opt-in
@@ -1511,13 +1580,31 @@ bool AuthRoutes::require_permission_impl(const httplib::Request& req, httplib::R
     // a wholly unwired store (`rbac_store_==nullptr` → short-circuits to legacy).
     // This is the SAME predicate the ADR-0017 per-row scope filters key on, so the
     // gate and the filter can never disagree on a corrupt store.
-    if (rbac_store_ && rbac_enforcement_in_effect(rbac_store_)) {
-        const auto checked =
-            rbac_store_->check_permission_checked(session->username, securable_type, operation);
-        if (!checked && degrade == RbacDegradeMapping::UnavailableAs503) {
-            // Opt-in only (probe_permission_unavailable_aware): a read that could not be completed
-            // is a retryable outage, not a missing grant. Every other route takes the 403 below.
-            respond_rbac_unavailable(req, res, securable_type, operation, "RBAC");
+    //
+    // The branch is chosen from ONE read of the label: `rbac_enforcement_in_effect` is
+    // `label != kDisabled`, so the branch is the one that predicate gives, for every caller.
+    // The label does nothing else here.
+    const RbacEnforcementLabel enforcement = rbac_enforcement_label(rbac_store_);
+    if (rbac_store_ && enforcement != RbacEnforcementLabel::kDisabled) {
+        const bool opt_in = degrade == RbacDegradeMapping::UnavailableAs503;
+        // Opt-in only: a missing grant in `require_permission_impl` is definitive only when the
+        // stored RBAC setting, read in the same statement as the grant
+        // (`RbacStore::check_permission_confirmed`), is on. A setting that is off, missing or
+        // unreadable is the retryable answer, never a refusal. The default mapping reads
+        // the permission with `check_permission_checked`.
+        const auto checked = opt_in ? rbac_store_->check_permission_confirmed(
+                                          session->username, securable_type, operation)
+                                    : rbac_store_->check_permission_checked(
+                                          session->username, securable_type, operation);
+        if (!checked && opt_in) {
+            // A read that could not be completed is a retryable outage, not a missing grant,
+            // and so is a "no grant" the enforcement state does not support. Every other route
+            // takes the 403 below.
+            respond_rbac_unavailable(req, res, securable_type, operation,
+                                     std::string_view{checked.error()} ==
+                                             kRbacErrEnforcementUnconfirmed
+                                         ? "RBAC enforcement unconfirmed"
+                                         : "RBAC");
             return false;
         }
         if (!checked.value_or(false)) {
@@ -1557,6 +1644,13 @@ bool AuthRoutes::require_permission_impl(const httplib::Request& req, httplib::R
         !floored && legacy_self_service_allow(securable_type, operation);
     if ((operation != "Read" || floored) && !self_service_exempt &&
         auth::effective_role(*session) != auth::Role::admin) {
+        if (degrade == RbacDegradeMapping::UnavailableAs503 && session->role_unread) {
+            // Opt-in only. The admin role this refusal is for could not be read (the session
+            // holds the user floor because the account's role read failed), so the refusal is
+            // the retryable outage it is, not a definitive "not an administrator".
+            respond_rbac_unavailable(req, res, securable_type, operation, "account role unread");
+            return false;
+        }
         const std::string reason =
             (floored ? std::string("topology floor: non-admin role denied ")
                      : std::string("non-admin role denied ")) +
@@ -2477,7 +2571,7 @@ bool AuthRoutes::deny_service_scoped_service_tag_mutation(const httplib::Request
 
 void AuthRoutes::emit_event(const std::string& event_type, const httplib::Request& req,
                             const nlohmann::json& attrs, const nlohmann::json& payload_data,
-                            Severity sev) {
+                            Severity sev, const auth::Session* known) {
     if (!analytics_store_)
         return;
     AnalyticsEvent ae;
@@ -2486,7 +2580,7 @@ void AuthRoutes::emit_event(const std::string& event_type, const httplib::Reques
     ae.attributes = attrs;
     ae.payload = payload_data;
 
-    auto session = resolve_session(req);
+    auto session = known ? std::optional<auth::Session>(*known) : resolve_session(req);
     if (!session) // as make_audit_event: the event keeps the request's first actor
         if (const auto* first = request_pin::first_actor())
             session = *first;
@@ -2494,7 +2588,9 @@ void AuthRoutes::emit_event(const std::string& event_type, const httplib::Reques
         ae.principal = session->username;
         // effective_role: an elevated session's analytics row reflects admin too
         // (#1748 H1/L4). No-op when not elevated.
-        ae.principal_role = auth::role_to_string(auth::effective_role(*session));
+        // A default-constructed session (`/logout` with no account to name) has no role either.
+        if (!session->username.empty())
+            ae.principal_role = auth::role_to_string(auth::effective_role(*session));
         // HASHED, never the raw cookie (ADR-0049 governance Gate 2, 2026-08-16):
         // this value is durably persisted into AnalyticsEventStore (unbounded
         // retention on Postgres, ADR-0049) and readable by anyone holding the
@@ -5040,22 +5136,78 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
     sink.Post("/logout", [this](const httplib::Request& req, httplib::Response& res) {
         auto token = extract_session_cookie(req);
         // db_persisted=false ⇒ the durable session row was NOT deleted (store
-        // error); the cookie can still rehydrate a valid session on another
-        // replica / if copied, so logout is only PARTIAL — do not audit/report a
-        // clean success (adversarial-round blocker #3). The local cache is erased
-        // and the client cookie is cleared regardless (this browser is logged
-        // out), but ops + API callers are told the durable delete failed so it
-        // can be retried; the degrade metric was already incremented in
-        // invalidate_session.
-        const bool db_persisted = token.empty() ? true : auth_mgr_.invalidate_session(token);
-        audit_log(req, "auth.logout", db_persisted ? "success" : "partial", /*target_type=*/{},
-                  /*target_id=*/{}, db_persisted ? "" : "db_error=true");
-        emit_event("auth.logout", req);
+        // error); the cookie could still rehydrate a valid session on another
+        // replica, so logout is only PARTIAL: do not audit/report a clean
+        // success (adversarial-round blocker #3). The degrade metric was already
+        // incremented in invalidate_session.
+        //
+        // Read before the sign-out: afterwards the session is gone or refused, so neither the
+        // audit row nor the event could name it.
+        const auto who = resolve_session(req);
+        // This route ends the COOKIE's session. A request that also carries a token header can
+        // be pinned to, or fall back to, that token's account, so its row and event take the
+        // name from the cookie alone, and no name when the cookie cannot be read.
+        const bool two_credentials = !token.empty() &&
+                                     (!req.get_header_value("Authorization").empty() ||
+                                      !req.get_header_value("X-Yuzu-Token").empty());
+        std::optional<auth::Session> signed_out = who;
+        if (two_credentials) {
+            signed_out.reset();
+            if (token.size() <= auth::kMaxSessionTokenLength && !session_unreadable(req))
+                signed_out = auth_mgr_.validate_session(token, auth::SessionTouch::kNone,
+                                                        /*unreadable=*/nullptr,
+                                                        /*confirmation_age=*/nullptr,
+                                                        /*unnarrowed=*/true);
+        }
+        // When that read could not reach the session or its account (`session_unreadable`), the
+        // sign-out's existence read is skipped, so that a failing store does not hold the worker
+        // for a further store timeout. The delete is still attempted. This handler's own read
+        // decides, not the pre-routing one, so a store that has answered again is asked as usual
+        // and the signed-out account is named before its row is deleted.
+        const auto outcome = token.empty()
+                                 ? auth::AuthManager::SignOut::kDone
+                                 : auth_mgr_.sign_out_session(token, session_unreadable(req));
+        const bool db_persisted = outcome == auth::AuthManager::SignOut::kDone ||
+                                  outcome == auth::AuthManager::SignOut::kNoSession;
+        // No row only when the store answered that there is no such session and no credential
+        // named a principal.
+        if (outcome != auth::AuthManager::SignOut::kNoSession || who) {
+            const std::string result = db_persisted ? "success" : "partial";
+            const std::string detail = db_persisted ? "" : "db_error=true";
+            // A default-constructed session names nobody and stops the helpers resolving the
+            // request again.
+            if (two_credentials && !signed_out) {
+                audit_log_for_principal(req, "auth.logout", result, /*principal=*/{},
+                                        /*principal_role=*/{}, /*target_type=*/{},
+                                        /*target_id=*/{}, detail);
+                const auth::Session nobody{};
+                emit_event("auth.logout", req, {}, {}, Severity::kInfo, &nobody);
+            } else {
+                if (signed_out)
+                    audit_log_for_session(
+                        req, *signed_out,
+                        auth::role_to_string(auth::effective_role(*signed_out)), "auth.logout",
+                        result, /*target_type=*/{}, /*target_id=*/{}, detail);
+                else if (const auto admitted_as =
+                             token.empty() ? std::string{} : auth_mgr_.session_admitted_username(token);
+                         !admitted_as.empty())
+                    // A retry finds the session already refused here, so nothing resolves; the
+                    // record of the admission still names the account.
+                    audit_log_for_principal(req, "auth.logout", result, admitted_as,
+                                            /*principal_role=*/{}, /*target_type=*/{},
+                                            /*target_id=*/{}, detail);
+                else
+                    audit_log(req, "auth.logout", result, /*target_type=*/{}, /*target_id=*/{},
+                              detail);
+                emit_event("auth.logout", req, {}, {}, Severity::kInfo,
+                           signed_out ? &*signed_out : nullptr);
+            }
+        }
         const bool is_htmx = !req.get_header_value("HX-Request").empty();
         if (!db_persisted) {
             // FAIL CLOSED (adversarial-round #2, C2): the durable row was NOT
-            // deleted, so the session is still valid (it rehydrates on any cache
-            // miss / on another replica / from a copied cookie). Do NOT clear the
+            // deleted. This server refuses the session (kRefusedHere), but another
+            // server, or this one after a restart, would accept it. Do NOT clear the
             // cookie — that would look like a clean logout AND destroy the only
             // credential a retry needs — and do NOT redirect an HTMX client to
             // /login. Return a visible error on BOTH surfaces so the human/API
@@ -5063,6 +5215,20 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
             // is idempotent). The degrade metric already fired in
             // invalidate_session; ops sees the `partial` audit row.
             res.status = 503;
+            if (outcome == auth::AuthManager::SignOut::kRefusedHere) {
+                if (is_htmx)
+                    res.set_content(
+                        "<div class=\"error\">Sign-out is not complete. This server has signed "
+                        "this session out, but the stored session could not be deleted, so "
+                        "another server, or this one after a restart, may still accept it. "
+                        "Please retry.</div>",
+                        "text/html");
+                else
+                    res.set_content(
+                        R"({"status":"partial","detail":"this server has signed the session out, but the stored session could not be deleted; another server, or this one after a restart, may still accept it; retry to complete sign-out"})",
+                        "application/json");
+                return;
+            }
             if (is_htmx)
                 res.set_content("<div class=\"error\">Logout could not be completed (the session "
                                 "store is unavailable). You are still signed in — please retry.</div>",

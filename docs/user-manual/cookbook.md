@@ -1009,7 +1009,7 @@ Every plugin and action at a glance. Use Part 1 walkthroughs for detailed exampl
 | `device.software_actions.installed_count` | count | Q | WLM | *(none)* | count:int32 |
 | `windows.software.msi.list` | msi list | Q | W | *(none)* | product_code:guid, name:string, version:string |
 | `windows.software.msi.product_codes` | msi codes | Q | W | *(none)* | product_code:guid, name:string |
-| `device.windows_updates.installed` | installed updates | Q | WLM | *(none)* | identifier:string, description:string, install_date:string |
+| `device.windows_updates.installed` | installed updates | Q | WLM | *(none)* | row_kind:string, identifier:string, description:string, install_date:string, source:string |
 | `device.windows_updates.missing` | missing updates | Q | WLM | *(none)* | title:string, severity:string |
 | `device.windows_updates.pending_reboot` | pending reboot | Q | WLM | *(none)* | source:string, pending:bool, detail:string |
 
@@ -1017,9 +1017,9 @@ Every plugin and action at a glance. Use Part 1 walkthroughs for detailed exampl
 
 | Definition ID | Action | Type | Platforms | Parameters | Result Columns |
 |---|---|---|---|---|---|
-| `security.antivirus.products` | products | Q | WLM | *(none)* | name:string, state:string |
-| `security.antivirus.defender_status` | defender | Q | W | *(none)* | realtime_protection:string, definition_version:string, last_update:string |
-| `security.antivirus.xprotect_status` | status | Q | M | *(none)* | definition_version:string, last_update:string, remediator_version:string, mrt_version:string |
+| `security.antivirus.products` | products | Q | WLM | *(none)* | row_kind:string, name:string, state:string |
+| `security.antivirus.defender_status` | defender | Q | W | *(none)* | row_kind:string, value:string, detail:string |
+| `security.antivirus.xprotect_status` | status | Q | M | *(none)* | row_kind:string, value:string, detail:string |
 | `security.firewall.state` | state | Q | WLM | *(none)* | profile_or_backend:string, state:string |
 | `security.firewall.rules` | rules | Q | WLM | *(none)* | rule_name:string, enabled:string, direction:string, action:string |
 | `security.certificates.delete` | delete | A | WLM | occurrence:string (req) | row_kind:string, field_1:string (status), field_2:string (reason), field_3 to field_8:string |

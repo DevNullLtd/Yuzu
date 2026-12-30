@@ -343,10 +343,10 @@ constexpr std::string_view kBellCss = R"CSS(<style>
 </style>)CSS";
 
 // The bell's own behaviour, a separate literal and its own IIFE. Polls every 60 s while
-// the tab is visible, the panel is closed and there was input in the last 5 minutes (the
-// poll is credentialed, so it renews the session idle window like any request). Mark read
-// and Dismiss both take a two-click inline confirm: each hides the item for every operator
-// and neither can be undone from the console.
+// the tab is visible, the panel is closed and there was input in the last 5 minutes (a poll
+// long after input is marked by kActivityScript, so it does not renew the session idle
+// window). Mark read and Dismiss both take a two-click inline confirm: each hides the item for
+// every operator and neither can be undone from the console.
 constexpr std::string_view kBellScript = R"JS(<script>
 (function(){
   var POLL_MS=60000, IDLE_MS=300000, TIMEOUT_MS=5000, LIMIT=10, CONFIRM_MS=3000, MSG_MAX=500;
@@ -450,7 +450,7 @@ constexpr std::string_view kBellScript = R"JS(<script>
       if(!root.hidden){failed=true;setChip(0);list.textContent='';shown=total=0;refreshNote();}
     }).then(function(){inflight=false;});
   }
-  /* No polling after IDLE_MS without input (the poll renews the session idle window); the next input resumes and fetches at once. */
+  /* No polling after IDLE_MS without input; the next input resumes and fetches at once. */
   function input(){last=Date.now();if(paused){paused=false;poll(false);}}
   ['keydown','pointerdown','pointermove','scroll'].forEach(function(e){document.addEventListener(e,input,{passive:true});});
   setInterval(function(){poll(false);},POLL_MS);
@@ -459,6 +459,75 @@ constexpr std::string_view kBellScript = R"JS(<script>
   document.addEventListener('keydown',function(e){if(e.key==='Escape'&&root.open){root.open=false;sum.focus();}});
   document.addEventListener('click',function(e){if(root.open&&!root.contains(e.target))root.open=false;});
   poll(false);
+})();
+</script>)JS";
+
+// Which requests are the operator's own, for the session inactivity window
+// (`--session-inactivity-secs`). This is the ONE client-side place: it sits first in the chrome,
+// ahead of every request, and wraps XMLHttpRequest (so htmx and htmx.ajax) and fetch, so a new
+// timer, poll or load trigger needs nothing of its own. A same-origin request made more than
+// WINDOW_MS after the last trusted operator input carries X-Yuzu-Automatic, and the server then
+// does not slide the idle window for it, and answers 503, not 401, when the session cannot be
+// read (request_activity.hpp; the header never changes what is admitted).
+// `confirm` and `prompt` count when accepted: a native dialog's button raises no page event.
+// `scroll` and `submit` are left out because script raises trusted ones. A marked GET answered
+// 401 means the session is gone, so the page goes to sign-in instead of polling on.
+// EventSource cannot carry a header: the server marks the stream paths itself. The htmx SSE
+// extension reconnects a refused stream for ever, so a stream error asks `/api/me`, marked,
+// and a 401 there ends the page the same way.
+// tests/test_session_activity_marker.py runs this script and pins what would get past it.
+constexpr std::string_view kActivityScript = R"JS(<script>
+(function(){
+  var HEADER='X-Yuzu-Automatic', WINDOW_MS=5000, PROBE='/api/me', last=-Infinity, leaving=false;
+  function acted(){last=performance.now();}
+  ['pointerdown','keydown','click','input','change','wheel','touchstart'].forEach(function(t){
+    window.addEventListener(t,function(e){if(e.isTrusted)acted();},{capture:true,passive:true});
+  });
+  ['confirm','prompt'].forEach(function(n){
+    var native=window[n];
+    window[n]=function(){var r=native.apply(window,arguments);if(r!==false&&r!==null)acted();return r;};
+  });
+  function automatic(){return performance.now()-last>WINDOW_MS;}
+  function ours(u){try{return new URL(u,location.href).origin===location.origin;}catch(e){return false;}}
+  function ended(method,status){
+    if(leaving||status!==401||String(method||'GET').toUpperCase()!=='GET')return;
+    leaving=true;location.assign('/login');
+  }
+  var proto=XMLHttpRequest.prototype, open=proto.open, send=proto.send;
+  proto.open=function(method,url){this.yzMethod=method;this.yzOurs=ours(url);return open.apply(this,arguments);};
+  proto.send=function(){
+    var x=this;
+    if(x.yzOurs&&automatic()){
+      x.setRequestHeader(HEADER,'1');
+      // HX-Redirect: htmx is already leaving the page.
+      x.addEventListener('load',function(){
+        if(x.status===401&&!x.getResponseHeader('HX-Redirect'))ended(x.yzMethod,x.status);
+      });
+    }
+    return send.apply(x,arguments);
+  };
+  // A refused stream (htmx:sseError) and a stream the server ended with its own
+  // sse-close frame (htmx:sseClose, type 'message') both ask /api/me; a close the
+  // page itself caused (a swapped or removed element) does not.
+  function streamEnded(){if(automatic())window.fetch(PROBE).catch(function(){});}
+  window.addEventListener('htmx:sseError',streamEnded);
+  window.addEventListener('htmx:sseClose',function(e){
+    if(e.detail&&e.detail.type==='message')streamEnded();
+  });
+  var nativeFetch=window.fetch;
+  window.fetch=function(input,init){
+    var req=typeof input==='object'&&input&&'url' in input?input:null;
+    var creds=(init&&init.credentials)||(req&&req.credentials);
+    if(creds==='omit'||!ours(req?req.url:input)||!automatic())return nativeFetch.call(window,input,init);
+    var headers;
+    try{
+      headers=new Headers((init&&init.headers)||(req&&req.headers)||{});
+      headers.set(HEADER,'1');
+    }catch(e){return nativeFetch.call(window,input,init);}
+    var method=(init&&init.method)||(req&&req.method);
+    return nativeFetch.call(window,input,Object.assign({},init,{headers:headers}))
+      .then(function(r){ended(method,r.status);return r;});
+  };
 })();
 </script>)JS";
 
@@ -613,6 +682,7 @@ std::string render_shell(const ShellCtx& ctx) {
     out += kThemeBootPre;
     out += kThemeWhitelistRe;
     out += kThemeBootPost;
+    out += kActivityScript; // before anything that can make a request
     out += kShellCss;
     out += kBellCss;
     append_sidebar(out, ctx.active_key);

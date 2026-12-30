@@ -189,7 +189,8 @@ The state of each connection's breaker is shown in the **Outbound connections** 
 Integrations page, and answered by `GET /api/v1/outbound/connections/health` and the MCP tool
 `list_outbound_connection_health`. Each gives the circuit state (closed, half-open or open with the
 seconds until the next test), the failure count of a run that is going, and one health word. It is a
-snapshot of the moment it is read.
+snapshot of the moment it is read. The three need `OutboundConnection:Read` and
+`OutboundRequestAll:Read`, because the queue counts cover every submitter's requests.
 
 The figures are the **leader's**: the breaker is in the leader replica's memory and nothing is stored.
 A replica that does not believe it holds leadership reads the circuit as unavailable (the panel says
@@ -260,8 +261,9 @@ closes.
   connect (a certificate or bind problem on this server) cannot be told apart from an unreachable
   vendor at this point and counts as a Failure. The effect is only a slower repeat of a failure that
   would recur on every request.
-- **The test is a real request.** There is no probe. An ambiguous failed test on a mutation ends in
-  `needs_resolution` for an operator.
+- **The test is a real request.** The breaker sends no separate probe. An ambiguous failed test on a
+  mutation ends in `needs_resolution` for an operator (for a class C mutation, with an open check
+  first: see [outbound sender](outbound-sender.md#the-automatic-check-of-a-class-c-request)).
 - **State is lost at a handover or restart.** See "Leadership and restarts": up to five more sends
   go to a vendor the previous leader knew was failing.
 - **A request can stay queued for its whole life behind an open breaker.** It then ends `expired`

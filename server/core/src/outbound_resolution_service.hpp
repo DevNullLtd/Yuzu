@@ -98,6 +98,20 @@
 /// `confirm_duplicate_risk`. Yuzu cannot verify an operator's "delivered" or "not delivered"; the
 /// request is marked as resolved by an operator and nothing more is claimed.
 ///
+/// OPEN CHECK. A request whose class C mutation left an unclear send waits in `needs_resolution`
+/// while the sender's check is open. `send_again`, and the preview of it, are refused while
+/// the check is open (CheckOpen) and, for good, after it found more than one row (DuplicateFound).
+/// A `replay` of a `dead` request, and the preview of it, are refused DuplicateFound too when a
+/// check found more than one row: a late answer can set that on a request an operator already sent
+/// again. The preview reads that head with its caller's scope, so a request the scope does not
+/// admit is NotFound and no check state of it is told. The service reads both from the request's
+/// head before it writes anything, and the
+/// store's guard is the authority, so a request whose check opened or whose duplicate was found
+/// after the first read is refused with the same answer from a fresh read. `delivered` and
+/// `abandon` are allowed while the check waits (the request is in `needs_resolution`); while a
+/// check is being sent the state is `sending`, a cancel is refused as InFlight and every other
+/// action as WrongState.
+///
 /// The service opens no credential, resolves no name and sends nothing. The caller authorises the
 /// operator; the service records who it was told. A re-sent request keeps its original submitter:
 /// the sender rechecks that submitter's authority at send time as for any request.
@@ -119,6 +133,7 @@
 #include "outbound_enqueue_service.hpp"
 #include "outbound_replay_preview.hpp"
 #include "outbound_request.hpp"
+#include "outbound_request_read_scope.hpp"
 #include "outbound_request_types.hpp"
 
 namespace yuzu {
@@ -195,6 +210,8 @@ enum class ResolutionError : std::uint8_t {
     QueueFull,                ///< replay: the queue is at one of its caps
     EffectUnknown,            ///< replay: the attempt of the latest claim may have had an effect
     OutcomeUnknown,           ///< the change matched but its commit is not confirmed
+    CheckOpen,                ///< send_again: the request's check is still open
+    DuplicateFound,           ///< send_again or replay: the check found more than one row
     kCount,
 };
 
@@ -226,6 +243,10 @@ enum class ResolutionError : std::uint8_t {
         return "effect_unknown";
     case ResolutionError::OutcomeUnknown:
         return "outcome_unknown";
+    case ResolutionError::CheckOpen:
+        return "check_open";
+    case ResolutionError::DuplicateFound:
+        return "duplicate_found";
     case ResolutionError::kCount:
         break;
     }
@@ -264,6 +285,10 @@ enum class ResolutionError : std::uint8_t {
                "safely; read the request and its attempts again";
     case ResolutionError::OutcomeUnknown:
         return "it is not known whether the change was made";
+    case ResolutionError::CheckOpen:
+        return "the request's check is still open, so it cannot be sent again until the check ends";
+    case ResolutionError::DuplicateFound:
+        return "the check found more than one row, so the request cannot be sent again";
     case ResolutionError::kCount:
         break;
     }
@@ -285,7 +310,8 @@ enum class ResolutionError : std::uint8_t {
 
 /// A refused operator action. `current_state` is the state the request was found in, set when the
 /// refusal came from a read of the request: WrongState, AttemptMismatch, InFlight, PayloadExpired,
-/// EffectUnknown, NotReplayable and PreviewStale carry it, so a surface can show it; the others
+/// EffectUnknown, NotReplayable, PreviewStale, CheckOpen and DuplicateFound carry it, so a surface
+/// can show it; the others
 /// (BadRequest, NotFound, Unavailable, QueueFull, OutcomeUnknown, DuplicateRiskUnconfirmed) carry
 /// none. `refusal` is set for NotReplayable: the fixed token of the preview check that failed
 /// (preview_refusal_name).
@@ -354,12 +380,20 @@ public:
     template <class T> using Result = std::expected<T, RequestError>;
     virtual ~ResolutionBackend() = default;
     [[nodiscard]] virtual bool open() const = 0;
-    [[nodiscard]] virtual Result<RequestHead> head_of(std::string_view id) const = 0;
+    /// The head of the request, when `scope` admits it; a request it does not admit is NotFound,
+    /// as an unknown id is. The scope has no default: the preview passes its caller's, and the
+    /// cancel, resolve and replay paths (gated by OutboundRequest:Write alone) pass
+    /// `RequestReadScope::all()` by name.
+    [[nodiscard]] virtual Result<RequestHead> head_of(std::string_view id,
+                                                      const RequestReadScope& scope) const = 0;
     /// The whole stored request (no variables): the columns of the sender's owed outcome row.
     [[nodiscard]] virtual Result<RequestRecord> record_of(std::string_view id) const = 0;
-    /// Clears `audit_owed` of attempt `attempt_no` (false: already clear or another attempt's).
+    /// Clears `audit_owed` of attempt `attempt_no` while the request still holds `outcome_reason`,
+    /// the reason the row was built from (false: already clear, another attempt's, or the reason
+    /// has changed since).
     [[nodiscard]] virtual Result<bool> mark_audit_written(std::string_view id,
-                                                          std::int32_t attempt_no) = 0;
+                                                          std::int32_t attempt_no,
+                                                          std::string_view outcome_reason) = 0;
     /// Cancels the request only if it is still in `from` with attempt number `attempt_no`, the
     /// state and attempt the caller read (see OutboundRequestStore::cancel).
     [[nodiscard]] virtual Result<TransitionOutcome> cancel(std::string_view id, RequestState from,
@@ -370,9 +404,10 @@ public:
     resolve_send_again(std::string_view id, std::int32_t attempt_no, std::chrono::seconds ttl) = 0;
     [[nodiscard]] virtual Result<TransitionOutcome> resolve_abandon(std::string_view id,
                                                                     std::int32_t attempt_no) = 0;
-    /// The whole stored request WITH its variables (what a preview renders).
+    /// The whole stored request WITH its variables (what a preview renders), when `scope` admits
+    /// it; a request it does not admit is NotFound, as an unknown id is.
     [[nodiscard]] virtual Result<RequestRecord>
-    record_with_variables_of(std::string_view id) const = 0;
+    record_with_variables_of(std::string_view id, const RequestReadScope& scope) const = 0;
     /// `dead` -> `pending` as a new generation; QueueFull when a queue cap would be passed.
     [[nodiscard]] virtual Result<TransitionOutcome>
     replay_dead(std::string_view id, std::int32_t attempt_no, std::chrono::seconds ttl) = 0;
@@ -398,10 +433,11 @@ public:
                                     const DefinitionCatalogue* catalogue = nullptr)
         : requests_(requests), connections_(connections), catalogue_(catalogue) {}
     [[nodiscard]] bool open() const override;
-    [[nodiscard]] Result<RequestHead> head_of(std::string_view id) const override;
+    [[nodiscard]] Result<RequestHead> head_of(std::string_view id,
+                                              const RequestReadScope& scope) const override;
     [[nodiscard]] Result<RequestRecord> record_of(std::string_view id) const override;
-    [[nodiscard]] Result<bool> mark_audit_written(std::string_view id,
-                                                  std::int32_t attempt_no) override;
+    [[nodiscard]] Result<bool> mark_audit_written(std::string_view id, std::int32_t attempt_no,
+                                                  std::string_view outcome_reason) override;
     [[nodiscard]] Result<TransitionOutcome> cancel(std::string_view id, RequestState from,
                                                    std::int32_t attempt_no) override;
     [[nodiscard]] Result<TransitionOutcome>
@@ -412,7 +448,7 @@ public:
     [[nodiscard]] Result<TransitionOutcome> resolve_abandon(std::string_view id,
                                                             std::int32_t attempt_no) override;
     [[nodiscard]] Result<RequestRecord>
-    record_with_variables_of(std::string_view id) const override;
+    record_with_variables_of(std::string_view id, const RequestReadScope& scope) const override;
     [[nodiscard]] Result<TransitionOutcome>
     replay_dead(std::string_view id, std::int32_t attempt_no, std::chrono::seconds ttl) override;
     [[nodiscard]] Result<bool> payload_dropped(std::string_view id) const override;
@@ -454,14 +490,18 @@ public:
                                                   const std::optional<std::string>& note);
 
     /// Resolve a request in `needs_resolution`; see ResolveCommand. `send_again` without
-    /// `confirm_duplicate_risk` is DuplicateRiskUnconfirmed and nothing is written. `send_again`
+    /// `confirm_duplicate_risk` is DuplicateRiskUnconfirmed and nothing is written; `send_again`
+    /// of a request whose check is open is CheckOpen, and of one whose check found more than one
+    /// row DuplicateFound, also with nothing written (see OPEN CHECK). `send_again`
     /// gives the request a full default lifetime (kDefaultTtl) from now: the lifetime it was
     /// submitted with is not kept.
     [[nodiscard]] Result<ResolutionResult> resolve(const Actor& actor, const ResolveCommand& command);
 
     /// Replay a `dead` request as a new generation; see REPLAY above and ReplayCommand. The
     /// request gets a full default lifetime (kDefaultTtl) from now and keeps its submitter, its
-    /// ordering key and its place in the key's order. Refusals, in order: BadRequest (no row), then
+    /// ordering key and its place in the key's order. A request on which a check found more than
+    /// one row is DuplicateFound, with nothing written (see OPEN CHECK). Refusals, in order:
+    /// BadRequest (no row), then
     /// after the `attempted` row: WrongState, AttemptMismatch, PayloadExpired, EffectUnknown,
     /// NotReplayable, PreviewStale, then QueueFull, and WrongState, AttemptMismatch or
     /// PayloadExpired again when the request moved between the checks and the change. NotFound and
@@ -471,10 +511,15 @@ public:
 
     /// What the next send of request `id` would be, with personal values masked, and the token a
     /// replay or `send_again` must carry. Works on a `dead` or `needs_resolution` request (any
-    /// other state is WrongState). A request that could not be sent as it stands is NotReplayable
-    /// (PayloadExpired when its payload is gone); a paused connection is not a refusal. The service
-    /// writes no audit row and counts the action `preview`.
-    [[nodiscard]] Result<ReplayPreview> preview(const Actor& actor, std::string_view id);
+    /// other state is WrongState); a `needs_resolution` request whose check is open is CheckOpen,
+    /// and a `needs_resolution` or `dead` request whose check found more than one row
+    /// DuplicateFound. A request that could not be sent as it stands is NotReplayable
+    /// (PayloadExpired when its payload is gone); a paused connection is not a refusal. `scope` is
+    /// whose requests the caller may preview: a request it does not admit answers NotFound before
+    /// any state is read, as an unknown id does, with the same count. The service writes no audit
+    /// row and counts the action `preview`.
+    [[nodiscard]] Result<ReplayPreview> preview(const Actor& actor, std::string_view id,
+                                                const RequestReadScope& scope);
 
 private:
     struct Plan;
