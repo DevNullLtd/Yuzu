@@ -1278,7 +1278,8 @@ registered secret column for blob headers that name a version absent from
 column). The refusal line names the version number or numbers (`v<N>`), not the
 table or the account. Each store has its own codec and its own scan, and the
 refusal line names the store (for example `webhook_store SecretCodec::init()
-failed`; the auth store's own line carries no store name). The SQL in this
+failed`; the auth store's own line carries no store name). Apart from the
+known-device cookie key's row, which can simply be deleted, the SQL in this
 runbook clears MFA enrolment only: clearing an account's TOTP secret therefore
 fixes an orphan only if that orphan lives in `auth.users`, and an orphan in any
 other store is recovered by restoring the paired `kek_meta` and keys backup, not
@@ -1347,7 +1348,7 @@ its log says `known-device cookie key could not be loaded`, with the reason. The
 process start.
 
 - **The store was unavailable at start:** restart the replica once the store is healthy.
-- **The row cannot be read** (damaged, or its KEK version or key file is gone): a restart does
+- **The row cannot be read** (damaged, or under a retired KEK version): a restart does
   **not** heal it, because the server never overwrites a stored row. Delete it
   (`DELETE FROM auth.device_cookie_keys;`), then restart **every** replica; the first one up creates
   a new key (logged `known-device cookie key created`).

@@ -2963,8 +2963,9 @@ void AuthRoutes::load_device_cookie_key() {
     }
     if (!device_key_)
         spdlog::warn("known-device cookie key could not be loaded ({}): no cookie is issued or "
-                     "honoured until restart, so a flood of login attempts can refuse "
-                     "returning browsers too",
+                     "honoured until a restart loads it (an unreadable stored row must be "
+                     "deleted first), so a flood of login attempts can refuse returning "
+                     "browsers too",
                      reason);
     if (m)
         m->gauge("yuzu_auth_device_key_ready").set(device_key_ ? 1.0 : 0.0);
