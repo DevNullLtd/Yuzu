@@ -9,9 +9,12 @@ peer.
      call of `acquire_pbkdf2(` passes `req` (the login, MFA-recovery and step-up families; a
      rewrite of verify_password_with_lockout must not drop the request the key is resolved from).
      The ONE other `try_acquire` is the reserved lane (#10879), taken only when `client.reserved`
-     and only for the login and MFA recovery-code routes, before the ordinary class.
+     and only for the login and MFA recovery-code routes, before the ordinary class. The
+     known-device lane (#8307, `try_acquire_device`) is tried only after the ordinary class
+     refused, keyed on the account id of a verified cookie.
   2. The pre-routing limiter (server.cpp) decides through `admit_rate_limit(rate_limiters, req,
-     is_login, client_key_cfg_)` and counts its note; the set names the four limiters in order, the
+     is_login, client_key_cfg_, device_key)` and counts its note; `device_key` comes only from
+     `device_cookie_limiter_key(req)`; the set names the five limiters in order, the
      probe branch picks by `is_reserved_peer`, the reserved instances are capped, and every one is
      purged by the sweep. The reserved-source list is installed on the config before either
      consumer copies it, and the flag is bound to the field server.cpp reads.
@@ -59,6 +62,10 @@ def check(files):
                      r"extra\.ok\(\)\) return extra; \} auto slot = pbkdf2_budget_\.try_acquire\(cls,", flat_a):
         errs.append("acquire_pbkdf2 must try the reserved lane for a reserved login / recovery hash, "
                     "then fall back to the class")
+    ordinary = flat_a.find("auto slot = pbkdf2_budget_.try_acquire(cls,")
+    device = flat_a.find("try_device_lane(req, *device_username)")
+    if not (0 <= ordinary < device) or "pbkdf2_budget_.try_acquire_device(claim->user_id)" not in flat_a:
+        errs.append("the known-device lane must be tried after the ordinary class, on the cookie's account")
     if not re.search(r"const auto client = client_key::resolve_login_client_key\(\s*req\s*,\s*client_key_cfg_\s*\);", a):
         errs.append("acquire_pbkdf2 must resolve through resolve_login_client_key(req, client_key_cfg_)")
     # #10879: the password lockout's source (reserve / refund, and the recognised-address mark).
@@ -79,25 +86,28 @@ def check(files):
 
     fs = re.sub(r"\s+", " ", s)
     m = re.search(r"(?:const )?auto (\w+) = client_key::admit_rate_limit\( ?rate_limiters, req, "
-                  r"is_login, client_key_cfg_\);", fs)
+                  r"is_login, client_key_cfg_, device_key\);", fs)
     name = m.group(1) if m else None
     if not name:
-        errs.append("server.cpp must decide through admit_rate_limit(rate_limiters, req, is_login, client_key_cfg_)")
+        errs.append("server.cpp must decide through admit_rate_limit(rate_limiters, req, is_login, client_key_cfg_, device_key)")
     else:
         if f"if (!{name}.admitted) {{ write_rate_limited_response(res);" not in fs:
             errs.append("server.cpp must refuse when the admission is not admitted")
         if f"client_key::count_degraded(metrics_, {name}.key.note);" not in fs:
             errs.append("server.cpp must count the admission's key note")
-    if ("const client_key::LimiterSet rate_limiters{login_rate_limiter_, api_rate_limiter_, "
-            "reserved_login_rate_limiter_, reserved_api_rate_limiter_};") not in fs:
-        errs.append("server.cpp must build the LimiterSet as login, api, reserved login, reserved api")
+    if ("const client_key::LimiterSet rate_limiters{ login_rate_limiter_, api_rate_limiter_, "
+            "reserved_login_rate_limiter_, reserved_api_rate_limiter_, "
+            "device_login_rate_limiter_};") not in fs:
+        errs.append("server.cpp must build the LimiterSet as login, api, reserved login, reserved api, device")
+    if "const auto device_key = auth_routes_ ? auth_routes_->device_cookie_limiter_key(req) : std::string{};" not in fs:
+        errs.append("server.cpp must take the device key only from device_cookie_limiter_key(req)")
     if ("client_key::limiter_for( rate_limiters, false, "
             "client_key::is_reserved_peer(req.remote_addr, client_key_cfg_))") not in fs:
         errs.append("the probe branch must pick its limiter by is_reserved_peer")
     if ("reserved_api_rate_limiter_(cfg_.rate_limit, client_key::kReservedMaxBuckets), "
             "reserved_login_rate_limiter_(cfg_.login_rate_limit, client_key::kReservedMaxBuckets)") not in fs:
         errs.append("the reserved limiters must take the ordinary rates and the reserved key ceiling")
-    for lim in ("reserved_login_rate_limiter_", "reserved_api_rate_limiter_"):
+    for lim in ("reserved_login_rate_limiter_", "reserved_api_rate_limiter_", "device_login_rate_limiter_"):
         if not re.search(r"RateLimiter\*>\{ ?\"\w+\", ?&" + lim + r"\}", fs):
             errs.append(f"the 15 s sweep must include {lim}")
     set_at = fs.find("tp->set_reserved_sources(std::move(*reserved));")
@@ -141,7 +151,9 @@ def check(files):
     if not re.search(r"is_reserved_peer\(\s*req\.remote_addr\s*,\s*cfg\s*\)", b):
         errs.append("limiter_key_for's non-login bucket must judge reservedness on the TCP peer")
     fh = re.sub(r"\s+", " ", h)
-    if "auto key = limiter_key_for(req, is_login, cfg); const bool ok = limiter_for(set, is_login, key.reserved).allow(key.key);" not in fh:
+    if ("auto key = limiter_key_for(req, is_login, cfg); const bool ok = is_login && !key.reserved && "
+            "!device_key.empty() ? set.login_device.allow(device_key) : "
+            "limiter_for(set, is_login, key.reserved).allow(key.key);") not in fh:
         errs.append("admit_rate_limit must spend the token on the limiter the key's reservedness picks")
     if "if (reserved) return is_login ? set.login_reserved : set.api_reserved; return is_login ? set.login : set.api;" not in fh:
         errs.append("limiter_for must map (is_login, reserved) to the four limiters")
@@ -176,8 +188,11 @@ def main():
         "acquire resolves the raw peer": ("auth_routes.cpp", "const auto client = client_key::resolve_login_client_key(req, client_key_cfg_);", "const auto client = req.remote_addr;"),
         "lockout keyed on the raw peer": ("auth_routes.cpp", "const std::string source = client_key::resolve_login_client_key(req, client_key_cfg_).key;", "const std::string source = req.remote_addr;"),
         "budget keyed on the peer": ("auth_routes.cpp", "cls, client.key,", "cls, req.remote_addr,"),
-        "admission dropped": ("server.cpp", "client_key::admit_rate_limit(rate_limiters, req, is_login, client_key_cfg_);", "{};"),
-        "set out of order": ("server.cpp", "reserved_login_rate_limiter_,\n                                                       reserved_api_rate_limiter_};", "reserved_api_rate_limiter_,\n                                                       reserved_login_rate_limiter_};"),
+        "admission dropped": ("server.cpp", "client_key::admit_rate_limit(rate_limiters, req, is_login,", "ignored(rate_limiters, req, is_login,"),
+        "set out of order": ("server.cpp", "login_rate_limiter_, api_rate_limiter_, reserved_login_rate_limiter_,", "api_rate_limiter_, login_rate_limiter_, reserved_login_rate_limiter_,"),
+        "device lane never tried": ("auth_routes.cpp", "try_device_lane(req, *device_username)", "ignored(req, *device_username)"),
+        "device key forged": ("server.cpp", "auth_routes_->device_cookie_limiter_key(req)", "req.get_header_value(\"Cookie\")"),
+        "device limiter for reserved": ("client_key_http.hpp", "is_login && !key.reserved && !device_key.empty()", "!device_key.empty()"),
         "probe ignores reservedness": ("server.cpp", "client_key::is_reserved_peer(req.remote_addr, client_key_cfg_)", "false"),
         "reserved lane never tried": ("auth_routes.cpp", "client.reserved && (route", "false && (route"),
         "recovery route left out": ("auth_routes.cpp", 'route == "mfa_recovery" &&', "false &&"),

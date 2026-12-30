@@ -73,6 +73,8 @@ struct LimiterSet {
     RateLimiter& api;
     RateLimiter& login_reserved;
     RateLimiter& api_reserved;
+    /// #8307: POST /login and /login/mfa carrying a verified known-device cookie.
+    RateLimiter& login_device;
 };
 
 [[nodiscard]] inline RateLimiter& limiter_for(const LimiterSet& set, bool is_login, bool reserved) {
@@ -88,11 +90,16 @@ struct Admission {
 
 /// The pre-routing rate-limit decision: one key, one limiter, one token. A reserved source has
 /// its own limiter instance (same rate), so keys created by other sources can neither fill its
-/// map nor spend its overflow bucket (#10879). It is still rate limited.
+/// map nor spend its overflow bucket (#10879). It is still rate limited. `device_key` is
+/// non-empty only for a login request whose known-device cookie verified (#8307): such a request
+/// from an unreserved source spends the ACCOUNT's token in its own instance, not the address's.
 [[nodiscard]] inline Admission admit_rate_limit(const LimiterSet& set, const httplib::Request& req,
-                                                bool is_login, const TrustedProxyConfig& cfg) {
+                                                bool is_login, const TrustedProxyConfig& cfg,
+                                                const std::string& device_key = {}) {
     auto key = limiter_key_for(req, is_login, cfg);
-    const bool ok = limiter_for(set, is_login, key.reserved).allow(key.key);
+    const bool ok = is_login && !key.reserved && !device_key.empty()
+                        ? set.login_device.allow(device_key)
+                        : limiter_for(set, is_login, key.reserved).allow(key.key);
     return {ok, std::move(key)};
 }
 

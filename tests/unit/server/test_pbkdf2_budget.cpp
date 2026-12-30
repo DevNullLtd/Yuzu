@@ -275,9 +275,33 @@ TEST_CASE("login_sizing at the real pool sizes: caps, lanes and the boot warning
         CHECK(b.break_glass_cap() == z.break_glass_lane);
         CHECK(b.unauthenticated_cap() == z.unauthenticated_lane);
         CHECK(Pbkdf2Budget::lanes_for_cap(z.cap).authenticated == z.authenticated_lane);
+        CHECK(z.device_lane == std::min(4, std::max(1, r.cap / 8)));
+        CHECK(Pbkdf2Budget::lanes_for_cap(z.cap).device == z.device_lane);
     }
     // A per-source cap below the lane does not warn; at the lane it does.
     CHECK(yuzu::server::login_sizing(264, 31).per_source_covers_lane);
     CHECK(yuzu::server::login_sizing(264, 30).per_source_covers_lane == false);
     CHECK(yuzu::server::login_sizing(10, 1).per_source_covers_lane == false);
+}
+
+TEST_CASE("device lane: extra to the cap, one per account, rate and lane bounded (#8307)",
+          "[pbkdf2_budget][device]") {
+    using yuzu::server::Pbkdf2Refusal;
+    Pbkdf2Budget b{16}; // device lane of 2
+    b.set_device_min_interval(std::chrono::milliseconds(0));
+    {
+        auto a = b.try_acquire_device(1);
+        auto again = b.try_acquire_device(1);
+        auto c = b.try_acquire_device(2);
+        auto full = b.try_acquire_device(3);
+        CHECK(a.ok());
+        CHECK(again.refusal() == Pbkdf2Refusal::kPerPrincipal);
+        CHECK(c.ok());
+        CHECK(full.refusal() == Pbkdf2Refusal::kClassFull);
+        CHECK(b.in_flight() == 0); // outside the cap and its gauge
+    }
+    CHECK(b.try_acquire_device(3).ok()); // released
+    b.set_device_min_interval(std::chrono::minutes(10));
+    CHECK(b.try_acquire_device(3).refusal() == Pbkdf2Refusal::kRate);
+    CHECK(b.try_acquire_device(4).ok());
 }

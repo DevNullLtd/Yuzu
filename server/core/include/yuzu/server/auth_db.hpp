@@ -739,6 +739,26 @@ public:
 
     /// `reserved == false`: nothing was spent and the caller MUST NOT verify. A zero-row answer
     /// (unknown or inactive name) is `reserved == true`, `failed_count == 0`: no budget to spend.
+    /// #8307: the known-device cookie key shared by every replica (stored only as an ADR-0010
+    /// envelope in `auth.device_cookie_keys`).
+    struct DeviceCookieKey {
+        std::int64_t id{0};
+        std::vector<std::uint8_t> secret;
+    };
+    /// Read the newest key, creating the first one if there is none (concurrent creators all
+    /// read back the one row that won).
+    std::expected<DeviceCookieKey, AuthDBError> load_or_create_device_cookie_key();
+
+    /// #8307: what a known-device cookie is checked against.
+    struct DeviceAccount {
+        std::int64_t id{0};
+        std::string password_hash;
+    };
+    /// The ACTIVE account with a local password named `username`; an engaged `nullopt` when
+    /// there is none.
+    std::expected<std::optional<DeviceAccount>, AuthDBError>
+    device_account(const std::string& username);
+
     struct PasswordReservation {
         int failed_count{0};    // this SOURCE's counter after the reservation; what a success refunds
         int account_count{0};   // the account counter after the reservation

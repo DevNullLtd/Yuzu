@@ -104,7 +104,8 @@ def check_gate_order(t, hpp="", server=""):
     fn = body if fn_end < 0 else body[:fn_end]
     gate = fn.find("opts.pre_verify_gate()")
     bg_slot = fn.find("acquire_pbkdf2(Pbkdf2Class::kBreakGlass")
-    slot = fn.find("acquire_pbkdf2(!login_route")
+    m = re.search(r"acquire_pbkdf2\(\s*!login_route", fn)
+    slot = m.start() if m else -1
     reserve = fn.find("db->reserve_password_attempt(")
     verify = fn.find("auth_mgr_.verify_password(")
     refund_def = fn.find("db->refund_password_attempt(")
@@ -126,7 +127,7 @@ def check_gate_order(t, hpp="", server=""):
     if not re.search(r"if \(break_glass_attempt\) \{\s*pbkdf2_slot\.emplace\(acquire_pbkdf2\(Pbkdf2Class::kBreakGlass", fn):
         bad.append("the break-glass slot must be taken for EVERY break-glass attempt "
                    "(`if (break_glass_attempt) {`, no over-length shortcut)")
-    if not re.search(r"\} else \{\s*pbkdf2_slot\.emplace\(acquire_pbkdf2\(!login_route", fn):
+    if not re.search(r"\} else \{\s*pbkdf2_slot\.emplace\(acquire_pbkdf2\(\s*!login_route", fn):
         bad.append("the ordinary slot must be taken for EVERY other attempt "
                    "(`} else {`, no over-length shortcut)")
     if re.search(r"password_exceeds_max\(password\)\)?\s*\{\s*(?:const bool login_route|pbkdf2_slot)", fn):
@@ -642,7 +643,7 @@ def selftest(files):
     mut("the old pre-check comes back", sub_cpp("    int reserved_count = 0;", "    (void)auth_mgr_.auth_db_ptr()->lockout_status(username);\n    int reserved_count = 0;"))
     mut("stripe waiter state back in the header", sub_cpp("    void count_budget_refusal(", "    std::atomic<int> stripe_waiters_{0};\n    void count_budget_refusal(", key="auth_routes.hpp"))
     mut("server.cpp: a stripe series comes back", sub_cpp('"global_full"})', '"global_full", "stripe_busy"})', key="server.cpp"))
-    mut("over-length shortcut back on the ordinary slot", sub_cpp("} else {\n        pbkdf2_slot.emplace(acquire_pbkdf2(!login_route", "} else if (!auth::password_exceeds_max(password)) {\n        pbkdf2_slot.emplace(acquire_pbkdf2(!login_route"))
+    mut("over-length shortcut back on the ordinary slot", sub_cpp("} else {\n        pbkdf2_slot.emplace(acquire_pbkdf2(", "} else if (!auth::password_exceeds_max(password)) {\n        pbkdf2_slot.emplace(acquire_pbkdf2("))
     mut("over-length shortcut back on the break-glass slot", sub_cpp("if (break_glass_attempt) {\n        pbkdf2_slot.emplace", "if (break_glass_attempt && !auth::password_exceeds_max(password)) {\n        pbkdf2_slot.emplace"))
     mut("a full lane no longer refuses", sub_cpp("if (!pbkdf2_slot->ok())\n        return {PasswordCheckOutcome::kBusy", "if (false)\n        return {PasswordCheckOutcome::kBusy"))
     # WP03 arm re-check and tri-state gate: each pin has a mutant.

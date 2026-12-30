@@ -1,6 +1,7 @@
 #pragma once
 
 #include "client_key.hpp"
+#include "device_cookie.hpp"
 #include "pbkdf2_budget.hpp"
 #include <thread>
 #include <algorithm>
@@ -346,6 +347,14 @@ public:
     /// least 4 (the budget's own minimum).
     void set_pbkdf2_cap(int cap) { pbkdf2_budget_.set_cap(cap); }
     Pbkdf2Budget& pbkdf2_budget() { return pbkdf2_budget_; }
+    /// #8307: load (or create) the known-device cookie key from the auth store. Call once, after
+    /// the store is wired and before any request is served. Never fails boot: on failure no
+    /// cookie is issued or honoured, with a warning and `yuzu_auth_device_key_ready` 0. Does
+    /// nothing under sso-only.
+    void load_device_cookie_key();
+    /// The pre-routing limiter's device key for `req`: non-empty only for POST /login and
+    /// /login/mfa whose known-device cookie verifies (MAC and expiry, no database).
+    [[nodiscard]] std::string device_cookie_limiter_key(const httplib::Request& req) const;
     /// #8307: the boot-time trusted-proxy posture `acquire_pbkdf2` keys its per-source and
     /// break-glass slots on (the same value the pre-routing login limiter uses; server.cpp sets
     /// both from one validated config). Default: none trusted, the key is the TCP peer.
@@ -1785,9 +1794,23 @@ private:
     /// Acquire a PBKDF2 slot of `cls` for `req`'s source; counts a refusal by route/class/reason.
     /// Callers take it BEFORE any account-state decision (lock, reservation) so a full budget
     /// answers 429 identically for locked and unlocked accounts (no lock-state oracle).
+    /// `device_username` non-null lets a refused ordinary slot fall back to the known-device
+    /// lane for that account (#8307).
     Pbkdf2Budget::Slot acquire_pbkdf2(Pbkdf2Class cls, const httplib::Request& req,
-                                      const std::string& route,
-                                      const std::string& principal = {});
+                                      const std::string& route, const std::string& principal = {},
+                                      const std::string* device_username = nullptr);
+
+    // ── Known-device cookie (#8307) ───────────────────────────────────────────
+    std::optional<device_cookie::Key> device_key_; ///< written once, before serving
+    /// The verified claim of `req`'s cookie; nullopt under sso-only or with no key.
+    [[nodiscard]] std::optional<device_cookie::Claim>
+    device_claim(const httplib::Request& req) const;
+    /// A device-lane slot when the cookie is for `username`'s account, active, and on its
+    /// current password; otherwise a refused slot.
+    Pbkdf2Budget::Slot try_device_lane(const httplib::Request& req, const std::string& username);
+    /// Set the cookie after a COMPLETED local-password sign-in. Any failure just skips it.
+    void issue_device_cookie(httplib::Response& res, const std::string& username,
+                             const std::string& verified_hash_hex);
 
     // ── Per-account durable MFA failure budget (WP03 F8/F15) ──────────────────
     // The ONE chokepoint for second-factor guess limiting, shared by
