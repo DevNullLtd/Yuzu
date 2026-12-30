@@ -827,6 +827,11 @@ public:
             std::string dir = spec.dir;
             std::optional<std::vector<std::string>> names;
             bool listing = spec.kind != K::single;
+            // no include lists anything once the file bound is spent
+            if ((listing || directories) && files_read_ >= kMaxSourceFiles) {
+                end_.partial(reason::include_files);
+                return true;
+            }
             if (!listing && directories) {
                 names = directory_files(spec.path);
                 listing = names.has_value();
@@ -837,10 +842,6 @@ public:
             } else {
                 // A listing spends one unit of the file bound, whether or not the directory is there: a config of
                 // many includes of absent directories ends at the bound, not at the clock.
-                if (files_read_ >= kMaxSourceFiles) {
-                    end_.partial(reason::include_files);
-                    return true;
-                }
                 ++files_read_;
                 if (spec.kind != K::single)
                     names = list(spec.dir, spec.leaf);

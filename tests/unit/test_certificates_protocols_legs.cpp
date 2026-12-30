@@ -2917,6 +2917,12 @@ TEST_CASE("protocols legs: an OpenSSL include of a directory reads its configura
     Fake past = make(many);
     CHECK(collect(find(plan_linux(), "linux.openssl"), past).end.reason() == reason::include_files);
 
+    // once the bound is spent a further directory include asks for no listing
+    Fake spent = make(many);
+    spent.files["/etc/ssl/openssl.cnf"] = ".include /etc/ssl/conf.d\n.include /etc/ssl/more.d\n";
+    CHECK(collect(find(plan_linux(), "linux.openssl"), spent).end.reason() == reason::include_files);
+    CHECK(std::count(spent.calls.begin(), spent.calls.end(), std::string("list /etc/ssl/more.d")) == 0);
+
     // a directory that includes itself stops at the include depth
     Fake deep = make({"a.cnf"});
     deep.files["/etc/ssl/conf.d/a.cnf"] = ".include /etc/ssl/conf.d\n";
