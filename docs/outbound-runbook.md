@@ -1226,7 +1226,8 @@ when it began.
   has already recorded.
 - **Read.** The server log at start: one error line for each such pack, naming the pack, its version
   and both digests. Compare the digest of the pack file in your build (`sha256sum` of the file under
-  `content/packs/`) with the two digests. On every replica the gauge shows the figure that replica
+  `content/packs/`) with the two digests. A stored digest of `none` means no shipped entry has that
+  name and version, and the same bytes are stored under another entry. On every replica the gauge shows the figure that replica
   found, and a replica that has not been restarted keeps its value.
 - **Do.** No send needs stopping and nothing is lost. A stored version cannot be edited or removed
   through the server, and the database refuses it; do not switch the protections off. Either of

@@ -59,12 +59,13 @@ reads it.
    server start, as for every other store. A read that fails is an error, never "not stored".
 6. **A stored pack with different contents does not refuse the start.** When the stored row for a
    shipped name and version holds other bytes than the program's copy, or the program's bytes are
-   stored under another entry, the server logs an error that names the pack, the version and both
-   digests, counts it in the gauge `yuzu_server_outbound_stored_pack_mismatch`, and starts. Nothing
-   reads the stored copy, so refusing would stop the whole server, and every other feature with it,
-   to protect nothing. The sender, the connection checks and the replay preview use the program's
-   copy. The alert `YuzuOutboundStoredPackMismatch` fires on the gauge. A later feature that sends
-   from a stored version must check that version when it uses it and refuse a bad one.
+   stored under another entry, the server logs an error that names the pack, the version, the
+   program's digest and the stored digest (`none` when no shipped row has that name and version),
+   counts it in the gauge `yuzu_server_outbound_stored_pack_mismatch`, and starts. Nothing reads the
+   stored copy, so refusing would stop the whole server, and every other feature with it, to protect
+   nothing. The sender, the connection checks and the replay preview use the program's copy. The
+   alert `YuzuOutboundStoredPackMismatch` fires on the gauge. A later feature that sends from a
+   stored version must check that version when it uses it and refuse a bad one.
 7. **Provenance means "first recorded by this database".** `recorded_at` and `recorded_build` say
    when and by which build this database first stored the version. A database restored from a
    backup that lacks a version stores it at the next start, with that start's time and build.
