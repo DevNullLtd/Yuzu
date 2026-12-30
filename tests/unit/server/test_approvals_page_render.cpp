@@ -483,6 +483,24 @@ TEST_CASE("approvals_page_render: data-excluded marks a row the viewer may not a
     CHECK(count_of(html, " data-excluded=\"0\"") == 1);
 }
 
+TEST_CASE("approvals_page_render: data-approve-hold marks a row whose mapping withholds Approve only",
+          "[ui][approvals][render][bound]") {
+    auto held = make_row("h1", "pending");
+    held.approve_hold = "undecidable";
+    auto unread = make_row("h2", "pending");
+    unread.approve_hold = "unknown";
+    auto plain = make_row("p1", "pending");
+    const auto html = render_approvals_page(make_view({held, unread, plain}));
+    CHECK(count_of(html, " data-approve-hold=\"undecidable\"") == 1);
+    CHECK(count_of(html, " data-approve-hold=\"unknown\"") == 1);
+    CHECK(count_of(html, " data-approve-hold=") == 2);
+    // The hold is a closed token, never free text, and a redacted row does not carry it.
+    auto redacted = make_row("r1", "pending");
+    redacted.approve_hold = "undecidable";
+    redacted.redacted = true;
+    CHECK(count_of(render_approvals_page(make_view({redacted})), " data-approve-hold=") == 0);
+}
+
 TEST_CASE("bound_request_is_readable: bounded size, bounded depth, a JSON object",
           "[ui][approvals][render][bound]") {
     using yuzu::server::bound_request_is_readable;

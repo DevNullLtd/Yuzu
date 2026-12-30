@@ -18,7 +18,9 @@
 #include "approvals_fragment_routes.hpp"
 #include "test_route_sink.hpp"
 
+#include "account_person_store.hpp"
 #include "approval_manager.hpp"
+#include "audit_store.hpp"
 #include "approvals_page_render.hpp" // kScopeAttrBytes
 #include "instruction_store.hpp"
 #include "pg/pg_exec.hpp"
@@ -27,6 +29,7 @@
 #include "web_utils.hpp" // html_escape
 #include "test_approval_manager_pg_helper.hpp"
 #include <yuzu/server/auth.hpp>
+#include <yuzu/server/scim_store.hpp>
 
 #include <catch2/catch_test_macros.hpp>
 #include <httplib.h>
@@ -1482,4 +1485,137 @@ TEST_CASE("read tier: the tier probe adds no permission gate call; "
     REQUIRE(h.probe_calls.size() == 3);
     for (const auto& c : h.probe_calls)
         CHECK(c == std::pair<std::string, std::string>{"Approval", "Approve"});
+}
+
+// ── Four-eyes P3: the page follows the person mapping, and withholds on a degraded read ─────────
+
+namespace {
+void rename_table(pg::PgPool& pool, const std::string& from, const std::string& to) {
+    auto lease = pool.acquire();
+    REQUIRE(lease);
+    auto r = pg::exec_params(lease.get(),
+                             ("ALTER TABLE account_person_store." + from + " RENAME TO " + to).c_str(),
+                             std::vector<std::string>{});
+    REQUIRE(r.ok());
+}
+} // namespace
+
+TEST_CASE("approvals_fragment_routes: the page and the tab follow the person mapping",
+          "[pg][server][routes][approvals_fragment_routes][account_person]") {
+    yuzu::test::ApprovalManagerPg mgr;
+    ScimStore scim{mgr.pool()};
+    REQUIRE(scim.is_open());
+    AuditStore audit{mgr.pool()};
+    REQUIRE(audit.is_open());
+    AccountPersonStore people{mgr.pool(), &audit};
+    REQUIRE(people.is_open());
+    mgr->set_human_root_resolver(&people);
+    AuditEvent ev;
+    ev.principal = "admin";
+    REQUIRE(mgr->submit("def-frag-person", "judy", "ostype = 'linux'", "", ApprovalOrigin::kInstruction)
+                .has_value());
+
+    Harness h;
+    h.approval_manager = mgr.get();
+    h.auth_username = "kim";
+    h.wire();
+
+    SECTION("a viewer mapped to the submitter's person is the submitter: no buttons") {
+        REQUIRE(people.set_person("judy", "p-shared", ev).has_value());
+        REQUIRE(people.set_person("kim", "p-shared", ev).has_value());
+        auto page = h.sink.Get("/fragments/approvals?view=page");
+        REQUIRE(page);
+        CHECK(page->body.find("data-mine=\"1\"") != std::string::npos);
+        auto tab = h.sink.Get("/fragments/approvals");
+        REQUIRE(tab);
+        CHECK(tab->body.find("You submitted this") != std::string::npos);
+        CHECK(tab->body.find("/approve\"") == std::string::npos);
+        CHECK(tab->body.find("/reject\"") == std::string::npos);
+    }
+    SECTION("an unmapped viewer is a different person and is offered both verbs") {
+        auto page = h.sink.Get("/fragments/approvals?view=page");
+        REQUIRE(page);
+        CHECK(page->body.find("data-mine=\"0\"") != std::string::npos);
+        CHECK(page->body.find("data-person-unknown") == std::string::npos);
+        auto tab = h.sink.Get("/fragments/approvals");
+        REQUIRE(tab);
+        CHECK(tab->body.find("/approve\"") != std::string::npos);
+        CHECK(tab->body.find("/reject\"") != std::string::npos);
+    }
+    SECTION("an unreadable mapping withholds BOTH verbs and says why (person_unknown)") {
+        rename_table(mgr.pool(), "principal_version", "pv_gone");
+        auto page = h.sink.Get("/fragments/approvals?view=page");
+        REQUIRE(page);
+        CHECK(page->body.find("data-person-unknown=\"1\"") != std::string::npos);
+        CHECK(page->body.find("data-mine=\"0\"") != std::string::npos);
+        auto tab = h.sink.Get("/fragments/approvals");
+        REQUIRE(tab);
+        CHECK(tab->body.find("Your person mapping could not be read") != std::string::npos);
+        CHECK(tab->body.find("/approve\"") == std::string::npos);
+        CHECK(tab->body.find("/reject\"") == std::string::npos);
+        rename_table(mgr.pool(), "pv_gone", "principal_version");
+        auto back = h.sink.Get("/fragments/approvals");
+        REQUIRE(back);
+        CHECK(back->body.find("/approve\"") != std::string::npos);
+    }
+    SECTION("a submitter whose mapping can never be decided: Approve withheld, Reject kept") {
+        const std::string huge = "oidc:" + std::string(3000, 'q') + "#s";
+        REQUIRE(mgr->submit("def-frag-undecidable", huge, "ostype = 'linux'", "",
+                            ApprovalOrigin::kInstruction)
+                    .has_value());
+        auto page = h.sink.Get("/fragments/approvals?view=page");
+        REQUIRE(page);
+        CHECK(page->body.find("data-approve-hold=\"undecidable\"") != std::string::npos);
+        auto tab = h.sink.Get("/fragments/approvals");
+        REQUIRE(tab);
+        CHECK(tab->body.find("can never be decided") != std::string::npos);
+        CHECK(tab->body.find("/reject\"") != std::string::npos);
+    }
+    SECTION("a viewer whose own account can never be decided is told another reviewer may") {
+        h.auth_username = "oidc:" + std::string(3000, 'q') + "#s";
+        auto page = h.sink.Get("/fragments/approvals?view=page");
+        REQUIRE(page);
+        CHECK(page->body.find("data-approve-hold=\"undecidable_viewer\"") != std::string::npos);
+        auto tab = h.sink.Get("/fragments/approvals");
+        REQUIRE(tab);
+        CHECK(tab->body.find("Another reviewer whose account resolves may approve it") !=
+              std::string::npos);
+        CHECK(tab->body.find("/approve\"") == std::string::npos);
+        CHECK(tab->body.find("/reject\"") != std::string::npos);
+    }
+    SECTION("an undecidable viewer is promised no other reviewer when the request side cannot "
+            "be read") {
+        h.auth_username = "oidc:" + std::string(3000, 'q') + "#s";
+        rename_table(mgr.pool(), "principal_version", "pv_gone");
+        // The submitter's mapping cannot be read, so nothing is known about the request side.
+        auto page = h.sink.Get("/fragments/approvals?view=page");
+        REQUIRE(page);
+        CHECK(page->body.find("data-approve-hold=\"undecidable_viewer_only\"") !=
+              std::string::npos);
+        auto tab = h.sink.Get("/fragments/approvals");
+        REQUIRE(tab);
+        CHECK(tab->body.find("Another reviewer whose account resolves") == std::string::npos);
+        CHECK(tab->body.find("so you cannot approve this request") != std::string::npos);
+        rename_table(mgr.pool(), "pv_gone", "principal_version");
+    }
+    SECTION("an undecidable viewer on an unapprovable row is promised no other reviewer") {
+        // Every mapping reads: only the broken digest stops another reviewer.
+        h.auth_username = "oidc:" + std::string(3000, 'q') + "#s";
+        {
+            auto lease = mgr.pool().acquire();
+            REQUIRE(lease);
+            REQUIRE(pg::exec_params(lease.get(),
+                                    "UPDATE approval_manager.approvals SET request_digest = 'x'",
+                                    std::vector<std::string>{})
+                        .status() == PGRES_COMMAND_OK);
+        }
+        auto page = h.sink.Get("/fragments/approvals?view=page");
+        REQUIRE(page);
+        CHECK(page->body.find("data-approve-hold=\"undecidable_viewer_only\"") !=
+              std::string::npos);
+        auto tab = h.sink.Get("/fragments/approvals");
+        REQUIRE(tab);
+        CHECK(tab->body.find("Another reviewer whose account resolves") == std::string::npos);
+        CHECK(tab->body.find("/reject\"") != std::string::npos);
+    }
 }

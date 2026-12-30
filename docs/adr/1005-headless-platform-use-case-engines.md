@@ -3011,6 +3011,19 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
      #9381 and #11110, to be revisited by 2027-03-31. Approved by the owner of the outbound REST engine work
      (the test on 2026-12-29).
 
+   - **2026-12-26 (four-eyes link change history, no REST or MCP read, four-eyes P3).**
+     `account_person_store.link_change_history` (every change a SCIM link makes to an identity's person,
+     written by a database trigger, ADR-0012 Update of 2026-12-26) has no REST route and no MCP tool
+     that reads it. The owner ruling on the four-eyes P3 plan (question Q1) scoped the work to the
+     table; an auditor reads it with SQL as the database administrator, and the reconstruction
+     queries are in `docs/user-manual/audit-log.md` ("Reconstructing who counted as the same person
+     (four-eyes)"). A read surface for it is a follow-up and is not scheduled. The hand-set half of the
+     same record is on the audit trail (`account_person.set` and `account_person.cleared`) and in the
+     `GET /api/v1/account-persons` list with its MCP twin `list_account_persons`. **The exception
+     relaxes no control:** no write path exists on any surface, and the table is not a capability an
+     operator drives. Recorded by the change author, ledger entry dated in this change; ADR-owner
+     acceptance pending.
+
 ## Interim rules (until the named follow-ups ship)
 
 - **No engine principal class exists** until the auth-architecture follow-up lands. Until then, integrations authenticate as themselves via existing API tokens, and the server accepts **no** on-behalf-of assertion on any surface — any such header/field is rejected, not ignored.

@@ -2,6 +2,7 @@
 
 #include "command_outbox_store.hpp" // WS-3 3.3: OutboxEnqueueRequest / OutboxEnqueueOutcome
 #include "four_eyes_automation.hpp" // four-eyes P2: FourEyesRefusalFn
+#include "schedule_retire_fence.hpp" // leader_fence_fn: the fenced person-mapping refusal retire
 
 /// @file schedule_runner.hpp
 /// Drives the recurring-instruction schedules that were previously dead.
@@ -44,6 +45,9 @@
 ///     (Deps::outbox_occurrences_fn): a ticket with a row for a DIFFERENT
 ///     occurrence was spent, whatever consumed_at says. No clock comparison
 ///     is involved (#6096),
+///   * does not fire an approved ticket that fails the redemption integrity check
+///     (ApprovalManager::schedule_redemption_check, e.g. the reviewer is now mapped to the
+///     submitter's person): it asks again; a check that cannot be made holds the occurrence,
 ///   * skips the occurrence and advances when the ticket is REJECTED —
 ///     the next occurrence submits a fresh ticket.
 ///
@@ -126,6 +130,19 @@ public:
     /// but whose schedule did not advance)? Same error and fail-closed contract.
     using OutboxExistsFn = std::function<std::expected<bool, std::string>(const std::string&)>;
 
+    /// The leader term this replica holds now: the lock name and the current epoch, or nullopt
+    /// when it is not the leader. Read once per approval-gated fire, BEFORE the ticket and
+    /// ledger reads. Two writes are fenced on that term: the person-mapping refusal retire
+    /// (ApprovalManager::retire_schedule_tickets_fenced), so a ticket another leader queued after
+    /// those reads is not retired as refused, and the outbox claim of an approved ticket
+    /// (OutboxEnqueueRequest::fence_epoch), so a ticket another leader refused after those reads
+    /// is not queued. Both except the outbox claim's own window (an earlier leader's claim not
+    /// yet committed across the change of leader, stated at the retire). Wired, nullopt or a
+    /// throw holds the occurrence (fail closed) for the leader. Unwired (unit tests that do not
+    /// model leadership): the refusal retire still holds (leader_fence() answers an error) and
+    /// the claim carries no term, so only the claim is unfenced by the runner.
+    using LeaderFenceFn = std::function<std::optional<ScheduleRetireFence>()>;
+
     struct Deps {
         ScheduleEngine* schedule_engine{nullptr};       // required
         InstructionStore* instruction_store{nullptr};   // required
@@ -137,6 +154,7 @@ public:
         ArmingCheckFn arming_check;                      // fail-closed when unset — see above
         OutboxOccurrencesFn outbox_occurrences_fn;       // #6096 ledger; fail-closed when unset
         OutboxExistsFn outbox_exists_fn;                 // #6096 ledger; fail-closed when unset
+        LeaderFenceFn leader_fence_fn; // retire + approved-claim fence; unset: retire holds
         // Four-eyes P2: the refusal a fire of plugin.action meets while four-eyes is enforcing
         // (four_eyes_automation.hpp). Unset = never asked; the chokepoint still refuses at send.
         yuzu::server::FourEyesRefusalFn four_eyes_refusal;
@@ -205,15 +223,29 @@ private:
     // degraded/fenced-out enqueue (the schedule stays due and retries — the
     // stable occurrence key keeps the retry idempotent). Does NOT dispatch to
     // agents — the delivery loop does that.
+    // `fence_epoch` (an approval-gated fire): the claim is fenced on that term, not on the epoch
+    // the seam reads when it claims (OutboxEnqueueRequest::fence_epoch); nullopt otherwise.
     bool enqueue_occurrence(const InstructionSchedule& s, const std::string& plugin,
-                            const std::string& action, const std::string& approval_id);
+                            const std::string& action, const std::string& approval_id,
+                            std::optional<std::int64_t> fence_epoch);
 
     // #6096: settle (retire) the tickets observed this tick after an occurrence is queued or
-    // skipped. false = hold the occurrence (store error or exception).
-    // `key` is the occurrence key stored as `consumed_by` ("ledger-spent:<key>" marks tickets
-    // the outbox ledger showed were used by an earlier occurrence).
+    // skipped, or one ticket the person check refused. false = hold the occurrence (store error
+    // or exception). `key` is the occurrence key stored as `consumed_by` ("ledger-spent:<key>"
+    // marks tickets the outbox ledger showed were used by an earlier occurrence,
+    // "person-mapping-refused:<key>" a ticket retired without a run).
+    // `retired_out`, when given, receives how many tickets THIS call retired (0 when another
+    // caller got there first); it is written only on success. `fence`, when given, epoch-fences
+    // the retire (the person-mapping refusal): its value is the term read BEFORE this tick read
+    // the tickets and the ledger (leader_fence()), so any change of leader since then fences the
+    // retire out; an error in it holds without a retire.
     bool settle_tickets(const InstructionSchedule& s, const std::vector<std::string>& observed,
-                        const std::string& decided_by, const std::string& key);
+                        const std::string& decided_by, const std::string& key,
+                        int* retired_out = nullptr,
+                        const std::expected<ScheduleRetireFence, std::string>* fence = nullptr);
+    // The term this replica holds now, from Deps::leader_fence_fn: an error when the seam is
+    // unset, answers nullopt (not the leader) or throws.
+    std::expected<ScheduleRetireFence, std::string> leader_fence();
     std::expected<std::vector<std::string>, std::string>
     outbox_occurrences_for(const std::string& approval_id);
     std::expected<bool, std::string> outbox_has_occurrence(const std::string& key);

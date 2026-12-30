@@ -596,7 +596,7 @@ Yuzu supports three approval modes that control whether an execution requires hu
 
 ### Rules
 
-- **Submitter cannot approve.** The account that submits an execution request cannot be the one to approve it. A different account with the appropriate role must review it (the check compares account names; see the known limitation under [Who can approve](#who-can-approve)).
+- **Submitter cannot approve.** The account that submits an execution request cannot be the one to approve it. A different account with the appropriate role must review it (the check compares people where an account is mapped to a person and account names where it is not; see [Who counts as the same person](#who-counts-as-the-same-person)).
 - **Comments are supported.** Both approve and reject actions accept an optional comment for the audit trail.
 - **Pending count.** The API provides a pending approval count for dashboard badges and automation polling.
 - **A policy does not run an instruction whose approval mode is not `auto`.** Policy evaluation has no approval step, so a policy check, fix or post-fix check that names such an instruction is refused and its devices show `blocked` with reason `approval_required`; creating a fragment or a policy, or enabling a policy, with such an instruction answers `400`. See [Action approval and the `blocked` status](policy-engine.md#action-approval-and-the-blocked-status).
@@ -617,7 +617,7 @@ When a user (or MCP tool) executes an instruction that requires approval:
 2. **Dashboard toast notification.** A toast appears in the web dashboard confirming the request was submitted for approval. The toast includes the approval ID for reference.
 3. **Approvals tab or page.** The pending request is visible in the **Approvals** tab of the dashboard and on the Approvals page (`/approvals`). The executor can check its status there at any time. Once an approver approves or rejects the request, the status updates in the tab (a rejected request is never run; an approved instruction-origin ticket is recorded but not dispatched, as in step 1). On the Approvals page, **Approve** and **Reject** open a dialog with an optional reviewer comment (capped at 4000 bytes); the sidebar pending-approvals badge refreshes after each decision.
 
-The submitting account cannot approve its own request. A different account with the appropriate role must review it (the check compares account names; see the known limitation under [Who can approve](#who-can-approve)).
+The submitting account cannot approve its own request. A different account with the appropriate role must review it (the check compares people where an account is mapped to a person and account names where it is not; see [Who counts as the same person](#who-counts-as-the-same-person)).
 
 ### Who can approve
 
@@ -688,16 +688,11 @@ the same route, and to `POST /api/approvals/{id}/approve` and `POST /api/approva
   enrolling them achieves nothing until RBAC enforcement is turned on. Self-service enrolment for non-admins is
   a planned follow-up.
 - **A human principal.** An engine principal is never admitted.
-- **Not the submitter.** Unchanged: the reviewer cannot be the person who submitted the request
-  (HTTP 400, audited as denied).
-  **Known limitation: one person with two identities counts as two reviewers.** The check compares the
-  reviewer's account name with the submitter's account name, nothing more. A person who holds both a local
-  account and a single sign-on identity, or two single sign-on identities, is two different names to the
-  server, so that person can submit a request under one identity and approve it under the other (each
-  identity still needs its own enrolled MFA factor and fresh proof). This behaviour predates #6079 and was
-  left out of its scope by the owner; resolving every identity to one person is a planned
-  follow-up. Until then, do not rely on the reviewer check as proof that two different humans were involved
-  where users can hold more than one identity.
+- **Not the submitter.** The reviewer cannot be the same human as the person who submitted the request
+  (HTTP 400, audited as denied). Where an account is mapped to a person, people are compared; where it is
+  not, account names are compared. A human with accounts that are not all mapped to one person still counts
+  as several reviewers, so map every account of one human (see [Who counts as the same
+  person](#who-counts-as-the-same-person)). Each identity still needs its own enrolled MFA factor and fresh proof.
 - **Not a SAML session.** MFA step-up is not available for SAML sessions (#4935), so a user who
   signed in through SAML is refused with `403` whatever `--mfa-step-up-window-secs` is set to (with step-up on, the central check's generic `403` answers first; with it off, the approver rule's `saml_mfa_unsupported`; before
   #6079, setting it to `0` admitted a SAML approver; it no longer does). Approvers who use SAML cannot
@@ -742,6 +737,69 @@ route handler); then, in the handler, you lack `Approval:Approve`; your account 
 enrolled MFA factor; your account has been deleted or deactivated; your single sign-on login carried no MFA claim; or you signed in through SAML with step-up switched off (`--mfa-step-up-window-secs=0`), which the approver rule still refuses. The Approve and Reject buttons are a
 render hint only: an unenrolled or SAML session is shown them and the route still refuses it. The Approvals tab on Instructions has no dialog: on a `403` it shows the same remediation text in a toast for an approver refusal and the server's message for any other `403`, "Your session expired; sign in again." on a plain `401`, and the same code prompt
 as the Approvals page on a step-up `401`, then repeats the decision once after a correct code.
+
+### Who counts as the same person
+
+Four-eyes asks whether the reviewer is the same human as the submitter (and, where a request lists
+excluded reviewers, as any of them). Yuzu answers it from a mapping of accounts to people, so that one
+human with two accounts is not counted as two reviewers. The same question is asked when an approved
+request is redeemed through MCP or a file search job, when a schedule fires an approved ticket, and by the Approvals page when
+it decides which buttons to show. A schedule ticket that fails it is retired without firing, and the occurrence asks for a
+fresh approval instead (see [An ambiguous account link](server-admin.md#an-ambiguous-account-link)).
+
+- **A mapped account is compared by person, an unmapped account by account name.** Two accounts are the
+  same human when any person id of one equals any person id of the other. An account with no person is the
+  same human only as an account with exactly the same name. A human who holds one mapped and one unmapped
+  account, or two unmapped accounts, therefore still counts as two reviewers until every account of that
+  human is mapped to one person.
+- **Person ids are compared byte for byte.** `Alice` and `alice` are two different persons, and nothing in
+  the answer of a set warns about it. Choose one spelling.
+- **Where a person comes from.** An OIDC or SAML identity that is linked to a SCIM user has the person
+  `scim:<scim id>`. An administrator can also set a person by hand for a local account or an OIDC or SAML
+  identity: the Person column of the Users and roles page, `PUT /api/v1/account-persons` or the MCP tool
+  `set_account_person` (see [RBAC](rbac.md#account-to-person-mapping-four-eyes) and the
+  [REST API reference](rest-api.md#account-to-person-mapping-four-eyes)). Setting a local account to the
+  person `scim:<id>` of a linked SSO identity makes the two one human until the identity provider moves that
+  identity to another SCIM user; setting the same person by hand on both accounts (the identity's `scim:<id>`
+  serves) survives that move. A hand-set person belongs to one account name, so an identity the provider
+  signs in under a new name (a new OIDC subject or issuer, or a new SAML NameID or entity ID) must be mapped again unless its SCIM link
+  gives it that same id.
+- **Every person id counts.** An account with a SCIM link and a hand-set person has both ids in the
+  comparison, so a link added later does not split the account from the one it was set to match. The list
+  read (`GET /api/v1/account-persons`) gives `shadowed: true` when a hand-set person exists beside a live
+  link and the two differ: the link person is the one shown, and both count.
+- **One administrator can remap.** An administrator can set or clear the person of any account, their own
+  accounts included, and over REST and the dashboard no second person approves that change (an owner ruling on the four-eyes person mapping; the MCP tools `set_account_person` and `clear_account_person` are approval-gated at the supervised tier). Authority changes stay visible instead: every set and clear is an audit row
+  (`account_person.set`, `account_person.cleared`) written in the same transaction as the change, and every
+  change a SCIM link makes to an identity's person is a row in the table
+  `account_person_store.link_change_history`, which a database trigger writes, as did the migration once for the links that already existed (the server has no update or
+  delete path on it, but a database role with write privilege can still change it). Reviewing those rows is the detective control today (owner: the deployment's security administrator; cadence: each access review period; a documented default, not enforced by the product); an alert on
+  them is planned (step P10 of the four-eyes work, no date). The query that reconstructs who counted as the
+  same person on a date is in the [audit log guide](audit-log.md#reconstructing-who-counted-as-the-same-person-four-eyes).
+- **A residual that stays open.** A local account set by hand to `scim:X` and an SSO identity that is never set
+  by hand read as two people after the identity provider moves that identity to another SCIM user Y (the
+  identity's link person becomes `scim:Y`, which no longer equals `scim:X`). The move is recorded in
+  `link_change_history`, and it is closed only by setting both accounts by hand to one person (for those two
+  account names; see above for a name change).
+- **A mapping change during a decision is not seen by it.** Each decision (approve, reject, an MCP or file
+  search redemption, the cover of a later slice of an approved read, the queueing of a schedule's run)
+  first reads the mapping and then writes or answers in a separate step. A mapping change that commits between the
+  read and that write is not seen by that decision, so a ticket can be approved or spent on a check that
+  was already out of date. Holding the mapping to the
+  decision (mapping version pins that refuse the ticket when the mapping changed) is planned (step P5 of
+  the four-eyes work, no date).
+
+**When the mapping cannot be decided.** The mapping is read at the moment of the decision.
+
+| The mapping | Approve | Reject |
+|---|---|---|
+| Could not be read (a database fault) | `503`, retryable (`retry_after_ms` `5000`); the ticket is unchanged and still pending. An MCP redemption of an approved ticket answers a retryable store error and the ticket is not consumed. | `503`, retryable, when the submitter's mapping could not be read. An unreadable excluded reviewer does not stop a reject. |
+| Can never be decided: two SCIM link rows spell one principal name with different users (`ambiguous_link`), a name that splits at more than 32 `#` characters (`too_many_splits`), or a name over 2048 bytes or holding a NUL byte (`name_invalid`) | `409`, not retryable (`retry_after_ms` null); the ticket is unchanged and still pending. An MCP redemption is refused `-32003` with no retry hint (audit reason `mapping_undecidable`) and the approved ticket is not consumed (an approved ticket cannot be rejected). A file search job's redemption, over REST or `create_file_search_job`, answers its uniform `approval_refused` instead. When only the reviewer's own account cannot be decided, the `409` says so: another reviewer whose account resolves may approve, and rejecting is also possible (if the request is not otherwise approvable, for example an excluded reviewer's mapping cannot be read or the frozen request cannot be verified, the `409` offers rejecting only); an MCP redemption of a ticket approved by such an account says to request a new approval from another reviewer. When the submitter or an excluded reviewer cannot be decided, reject the request (for the `409`). An `ambiguous_link` has no supported repair in this release ([An ambiguous account link](server-admin.md#an-ambiguous-account-link)); `too_many_splits` and `name_invalid` come from the account name itself, which no link change alters, and a request from a principal whose own account name cannot be resolved can never be approved. | Proceeds. The audit row records `person_mapping_undecidable=<cause>` when the submitter or an excluded reviewer comparison was the undecidable one, with the same cause an approve by that reviewer would report. |
+
+An agentic worker should stop on the `409`, not retry it: only rejecting
+the request, or (when only the reviewer is undecidable and the `409` says another reviewer may approve) another reviewer's approval resolves it. The Approvals page shows no button when the submitter's mapping could not be read, and
+hides Approve while keeping Reject (with a hint saying why) when only Approve is held by the mapping: an excluded
+reviewer's mapping that could not be read, or a mapping that can never be decided.
 
 ### Approval API
 
@@ -967,8 +1025,8 @@ is enforcing](four-eyes.md#automations-that-stop-while-four-eyes-is-enforcing). 
 enabling such a schedule is still accepted while four-eyes is enforcing, and it then misses every
 due time.
 Approvals follow the standard four-eyes rule, so the schedule's creator cannot approve their own scheduled
-runs under the same account name (the check compares account names, not
-people; see the known limitation under [Who can approve](#who-can-approve)). Poller health is observable via the `yuzu_schedule_fires_total`,
+runs (the check compares people where the creator's account is mapped to a person and account names where it is not;
+see [Who counts as the same person](#who-counts-as-the-same-person)). Poller health is observable via the `yuzu_schedule_fires_total`,
 `yuzu_schedule_fire_failures_total`, `yuzu_schedule_approvals_submitted_total`
 and `yuzu_schedule_tick_errors_total` counters.
 
@@ -1591,10 +1649,9 @@ same-site `Origin`/`Referer`; an API or MCP token is refused
 with `403`. See
 [Who can approve](#who-can-approve) and the error table in the [REST API reference](rest-api.md).
 
-The reviewer's account must differ from the submitter's (account names are compared, so
-one person holding two identities is not caught; see [Who can approve](#who-can-approve)): self-approval
-with the same account is rejected with HTTP 400 (`"reviewer cannot be the same as the submitter"`),
-and the denied attempt is recorded in the audit log. The `comment` is capped at
+The reviewer must be a different human from the submitter (accounts mapped to one person count as one human, and unmapped accounts are compared by name; see [Who counts as the same person](#who-counts-as-the-same-person)): self-approval
+with the same account, or with another account of the same person, is rejected with HTTP 400 (`"reviewer cannot be the same as the submitter"`),
+and the denied attempt is recorded in the audit log. A person mapping that cannot be read answers `503` (retryable) and one that can never be decided answers `409` (not retryable; reject the request, or, when only the reviewer's own account is undecidable, have another reviewer approve it); both leave the request pending. The `comment` is capped at
 4,000 bytes (HTTP 400 beyond that).
 
 ```bash
@@ -1729,7 +1786,7 @@ The Instruction Management page is accessible from the main dashboard. It uses H
 | **Definitions** | Browse, search, create, edit, and delete instruction definitions. Supports both form mode and CodeMirror YAML editor. |
 | **Executions** | Execute instructions and view results. The top section provides an execution form: select a definition from the dropdown (grouped by plugin), fill in parameters (auto-populated from the definition's schema), choose a scope (all agents, a group, or an individual agent), and click Execute. Below the form, the execution history table shows each run with a 4-segment status sparkbar (succeeded / failed / running / pending — length encodes count, hue encodes status), the resolved definition name, the wall-clock dispatch time in the operator's local timezone (`HH:MM:SS.mmm <TZ>`, e.g. `12:22:33.251 BST`; full ISO-8601 UTC on hover), and — on failed rows — an 80-character preview of the most recent agent error. The "Fan-out" cell shows succeeded / failed / targeted counts that update in real time as agents respond. Click any row to expand an inline drawer that **live-updates via SSE as responses arrive** — no page reload required. The drawer shows a KPI strip (Total / Succeeded / Failed / p50 / p95 duration), a small-multiples agent grid colored by status (decile-bucketed when the execution targets more than 1024 agents), a per-agent table sorted failed-first with inline duration bars, and a responses table with a **Time** column showing the server-side response arrival time at millisecond precision (same wall-clock format as above). A device the server gave up on (`timed_out` or `unknown`) is counted and listed as failed, with no exit code or duration, and its duration is left out of the p50 and p95 figures (the `kpi` object that REST `?include=agents` and the MCP `get_execution_status` return keeps the stored duration of one that answered late); if those outcomes cannot be read, the drawer says its figures may be incomplete. The drawer re-reads the run when it finishes and when connecting or reconnecting to its live stream is refused; if a stream that had opened is refused, it retries with a backoff of 1 to 60 seconds, and after 30 tries with no successful open it gives up and shows "Live updates unavailable.". The drawer is keyboard-reachable via Tab and Enter/Space. The Executions page (`/executions`) takes `?definition_id=<id>` and `?status=<s>` to pre-filter the list and `?id=<execution>` to open one. The drawer's responses table, its live updates and the page detail omit the rows of Forensics-tier plugins (`app_usage`, `browser_inventory`, `certificates`, `execution_artifacts`, `interaction`, `privacy_permissions`, `process_introspect`, `remote_access_audit`) for a caller without `Forensics:Read`, with no marker, and the failure preview of such a command is a short machine token; see "Forensics-tier rows" in `rest-api.md`. |
 | **Schedules** | Create, enable/disable, and delete recurring schedules. Shows next and last execution times. |
-| **Approvals** | Review pending approval requests. Approve or reject with comments. The sidebar's Approvals entry shows the pending count. Rows for requests you did not submit are reduced unless you hold `Approval:Approve` (see the next paragraph, and "Who reads approval requests in full" in the RBAC guide for which roles do). A submitting account cannot review its own request (account names are compared; see [Who can approve](#who-can-approve)). A pending row you submitted shows a "You submitted this" hint saying another reviewer must approve, instead of buttons, and any backend denial (self-review, already-reviewed) surfaces as an error toast. |
+| **Approvals** | Review pending approval requests. Approve or reject with comments. The sidebar's Approvals entry shows the pending count. Rows for requests you did not submit are reduced unless you hold `Approval:Approve` (see the next paragraph, and "Who reads approval requests in full" in the RBAC guide for which roles do). A submitting account cannot review its own request, nor can another account of the same person (people are compared where accounts are mapped, account names where they are not; see [Who counts as the same person](#who-counts-as-the-same-person)). When the person mapping holds back only Approve, the row shows a hint and keeps Reject; when the submitter's mapping cannot be read, it shows neither button. A pending row you submitted shows a "You submitted this" hint saying another reviewer must approve, instead of buttons, and any backend denial (self-review, already-reviewed) surfaces as an error toast. |
 
 **Executions and Approvals pages.** `/executions` and `/approvals` are read-only pages in the sidebar under Instructions: Executions lists the dispatch history with the same status counters as the tab, and Approvals lists the approval queue, pending first. Both honour your access scope and show a note, not an empty list, when a store cannot be read. Executing stays on the Instructions tab. On `/approvals`, pending rows carry Approve and Reject buttons (dialog with an optional comment). The page shows a request's scope in full up to 17,408 bytes (a bound request is at most 16 KiB, so it is always shown whole), to a reader who can approve and to the submitter. A reader who cannot approve sees a reduced row for other people's requests: the scope cell reads `(redacted - confined view)`; the reviewer comment, the frozen request and the excluded reviewers are not shown; a bound request still shows its digest and target count; and there are no Approve or Reject buttons. You always see your own requests in full. If the reviewer-permission check cannot be completed, the page shows a note instead of rows. To read other people's requests in full, hold `Approval:Approve` (the seeded `Operator` and `Administrator` roles do); from an agent, use a supervised-tier MCP token owned by such a user, because a readonly or operator-tier token is reduced even when its owner can approve. The scope of an `import_definition` or `save_definition_yaml` ticket opens with the tool and the definition's `approval_mode`, `plugin`, `action`, `definition_id` and `name` (or `parse_error: true` when the document could not be read), and ends with the byte length and SHA-256 of the document, so the digest identifies the exact bytes. The short scope cell shows only the START of that subject (the dispatch-relevant fields come first); open the request for the whole subject. An import always shows the `approval_mode` it will store: the document's, else for a signed document the one in its `yaml_source`, else `auto` (a signed document's `yaml_source` is read for `plugin`, `action` and `approval_mode` only; the id and name come from the document, and an omitted id is generated by the server at import); a YAML save shows the YAML's `approval_mode` when it states one, otherwise `auto` for a create (which stores `auto`) and none for an update (which keeps the stored value). A larger scope, which only an unbound request from a tool with no bound of its own can have, is shown clipped: the row is tagged "Scope clipped", the detail panel states the true size, Approve is withheld and Reject stays. As an approver or the submitter, read the full scope with `GET /api/v1/approvals`, then approve with `POST /api/approvals/{id}/approve` from a signed-in session (an API token or an MCP client cannot approve). The older Approvals tab does the same. On `/executions`, selecting a row shows per-device results; a running execution updates live over SSE (a chip shows the stream state); and **Cancel execution** (dialog, shown when you may cancel and the execution is not finished) marks the record cancelled; it sends nothing to devices. Fleet-wide figures (today, all time, device success rate, average duration) appear for unconfined operators only and are hidden when the store cannot be read. The device success rate is successes divided by contacted devices over finished runs; devices that were never reached are not in it.
 

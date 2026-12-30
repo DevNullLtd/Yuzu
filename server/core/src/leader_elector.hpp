@@ -304,6 +304,17 @@ public:
     [[nodiscard]] static std::string epoch_fence_sql(const std::string& lock_name,
                                                      std::int64_t epoch);
 
+    /// The STRICT form of epoch_fence_sql, for a claim that needs strict exclusion (the
+    /// isolation contract above): the fence row is read `FOR SHARE`, so the elector's epoch
+    /// UPDATE waits until the claim's transaction ends, and a claim that reaches the row after
+    /// an uncommitted epoch change waits for it and then reads the new epoch (READ COMMITTED
+    /// re-check) and fences out. A missing row is false (COALESCE), never NULL. Same inlining
+    /// and fail-closed rules: an invalid `lock_name` returns `(1=0)`. Keep the claim's
+    /// transaction short: it holds the elector's next epoch change for its whole length. One
+    /// caller today: ApprovalManager::retire_schedule_tickets_fenced (an autocommit statement).
+    [[nodiscard]] static std::string epoch_fence_share_sql(const std::string& lock_name,
+                                                           std::int64_t epoch);
+
     /// The schema migrations for this store (v1: `leader_epoch_seq` + `leader_state`;
     /// v2, #6535: the sequence's 32-bit MAXVALUE). Exposed for tests and the migration ladder.
     static const std::vector<pg::PgMigration>& migrations();

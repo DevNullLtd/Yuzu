@@ -329,9 +329,105 @@
     });
   }
 
+  // ---- person cells (four-eyes P3) ----
+  // The Users "Person" cells are filled from GET /api/v1/account-persons, which is administrator
+  // only (its own gate decides; this page adds none). A refused or failed read leaves every cell
+  // "Not shown" or "Unknown", never "None": None is written only when the whole mapping was read.
+  var PERSON_URL = '/api/v1/account-persons?limit=1000';
+
+  function personLabel(a) {
+    if (a.kind === 'person') {
+      var t = a.person_id;
+      if (a.source === 'oidc_link' || a.source === 'saml_link') t += ' (SCIM link)';
+      return t;
+    }
+    if (a.kind === 'no_person') return 'Not a person account';
+    if (a.kind === 'unresolved') return 'Unresolved';
+    return null;
+  }
+
+  function fillPersons() {
+    var cells = document.querySelectorAll('[data-person-for]');
+    if (!cells.length) return Promise.resolve();
+    return window.YuzuDialog.request('GET', PERSON_URL, {})
+      .then(function (res) {
+        var d = res.ok && res.data ? res.data.data : null;
+        var ok = !!d && Array.isArray(d.accounts);
+        var byName = new Map();
+        if (ok) d.accounts.forEach(function (a) { byName.set(a.principal, a); });
+        cells.forEach(function (td) {
+          td.replaceChildren();
+          if (!ok) {
+            td.textContent = res.status === 401 || res.status === 403 ? 'Not shown' : 'Unknown';
+            return;
+          }
+          var a = byName.get(td.dataset.personFor);
+          var label = a ? personLabel(a) : null;
+          if (label) td.appendChild(document.createTextNode(label));
+          else if (d.truncated) td.textContent = 'Not shown';
+          else td.appendChild(el('span', 'hint', 'None'));
+          // A hand-set person that the SCIM link outranks for display still counts for approvals:
+          // say so, so the two ids are not a surprise.
+          if (a && a.shadowed && a.hand_set_person) {
+            td.appendChild(document.createTextNode(' '));
+            td.appendChild(el('span', 'hint', 'also counts as ' + a.hand_set_person + ' (set here)'));
+          }
+          // An account the read did not return (a truncated list) has an unknown hand-set value:
+          // no Edit button, so an empty submit can never clear a person this page did not see.
+          if (!a && d.truncated) return;
+          var btn = el('button', 'btn link sm', 'Edit');
+          btn.type = 'button';
+          btn.dataset.act = 'person';
+          btn.dataset.name = td.dataset.personFor;
+          btn.dataset.current = a && a.hand_set_person ? a.hand_set_person : '';
+          td.appendChild(document.createTextNode(' '));
+          td.appendChild(btn);
+        });
+      });
+  }
+
+  ACTS.person = function (btn) {
+    var name = btn.dataset.name || '';
+    if (!name) return Promise.resolve();
+    return window.YuzuDialog.form({
+      title: 'Person of ' + name,
+      fields: [
+        { name: 'person_id', label: 'Person id', type: 'text', autocomplete: 'off', maxlength: 128,
+          value: btn.dataset.current || '' }
+      ],
+      note: 'Two accounts with the same person id count as one person for approvals: neither can ' +
+            'approve the other\'s request. A SCIM link, when the account has one, is shown first, but ' +
+            'the person set here still counts as well. Leave the field empty to clear the person set here. You may ' +
+            'be asked for an MFA code.',
+      submitLabel: 'Save',
+      validate: function (v) {
+        var p = v.person_id.trim();
+        return p === '' || /^[A-Za-z0-9._@+:-]{1,128}$/.test(p) ? null
+          : 'A person id is 1 to 128 letters, digits and . _ @ + : -';
+      },
+      submit: function (v) {
+        var p = v.person_id.trim();
+        var req = p === ''
+          ? window.YuzuDialog.request('POST', '/api/v1/account-persons/clear', { json: { principal: name } })
+          : window.YuzuDialog.request('PUT', '/api/v1/account-persons', { json: { principal: name, person_id: p } });
+        return req.then(function (r) {
+          if (r.ok) { audit(r); return null; }
+          if (unknown(r)) fillPersons();
+          return failure(r);
+        });
+      }
+    }).then(function (v) {
+      if (!v) return;
+      var p = v.person_id.trim();
+      say('ok', p === '' ? 'Cleared the person set for ' + name + '.' : 'Set the person of ' + name + ' to ' + p + '.');
+      return fillPersons();
+    });
+  };
+
   document.body.addEventListener('htmx:afterSwap', function (e) {
     var id = e.detail.target && e.detail.target.id;
     if (id === 'acc-users' || id === 'acc-roles' || id === 'acc-assignments') derive();
+    if (id === 'acc-users') fillPersons();
     // An outcome line for a panel that is being redrawn is written once its redraw has landed.
     if (pendingOut && id === pendingOut.panelId) {
       var p = pendingOut;

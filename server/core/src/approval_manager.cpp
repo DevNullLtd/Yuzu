@@ -1,6 +1,7 @@
 #include "approval_manager.hpp"
 
 #include "approval_continuation.hpp"
+#include "leader_elector.hpp" // LeaderElector::epoch_fence_share_sql (the fenced schedule retire)
 #include "pg/pg_array.hpp"
 #include "pg/pg_exec.hpp"
 #include "pg/pg_migration_runner.hpp"
@@ -416,18 +417,24 @@ bool bound_request_is_readable(std::string_view text) {
 
 namespace {
 
-// THE four-eyes root comparison (#6062): the submitter check and the excluded-root
-// check in set_review_status both go through here, so "is this reviewer the same human
-// as that principal" has one definition. At this layer a root IS the principal name -
-// the approve routes admit only interactive human sessions (approver_assurance.hpp),
-// for which the session username is the human, and ADR-0033 section 7's resolution
-// table (token -> owner, engine -> owner, run -> admitting operator) is applied by the
-// CALLER that builds `excluded_roots` and picks the reviewer, not guessed at here.
-// Byte-for-byte: account names are case-sensitive keys in the auth store, and folding
-// case here would equate two distinct accounts. Deliberately NOT a normalising
-// compare - a fold that is wrong in the permissive direction would let a designer
-// approve their own effect.
-bool same_human_root(const std::string& a, const std::string& b) { return a == b; }
+// THE four-eyes root comparison (#6062, four-eyes P3): the submitter check and the
+// excluded-root check in set_review_status, and the redemption re-check (consume_ticket and
+// schedule_redemption_check), all decide through
+// `review_roots` below, so "is this reviewer the same human as that principal" has one
+// definition: match_review_roots (human_root.hpp) over roots resolved by the manager's
+// HumanRootResolver in ONE read. Two accounts the account-to-person mapping places on one
+// person are one human; an unmapped account is only itself, compared byte-for-byte (account
+// names are case-sensitive keys, and folding case would equate two accounts); a mapping that
+// could not be read is kUnknown, which every caller here refuses on, never "different". The
+// approve routes admit only interactive human sessions (approver_assurance.hpp), and ADR-0033
+// section 7's resolution table (token -> owner, engine -> owner, run -> admitting operator) is
+// applied by the CALLER that builds `excluded_roots` and picks the reviewer, not guessed at here.
+ReviewRootMatch review_roots(const HumanRootResolver& resolver, pg_conn* held,
+                             const std::string& reviewer, const std::string& submitter,
+                             const std::vector<std::string>& excluded_roots) {
+    const auto names = review_names(reviewer, submitter, excluded_roots);
+    return match_review_roots(resolver.resolve_on(held, names), names.size());
+}
 
 // Why an APPROVED ticket must not be redeemed even though its row says "approved"
 // (#6062): the approval is only worth what produced it. approve() refuses the
@@ -446,7 +453,23 @@ bool same_human_root(const std::string& a, const std::string& b) { return a == b
 struct IntegrityFault {
     std::string cause;
     bool unevaluated{false}; ///< the digest could not be computed: nothing was decided
+    /// A reviewer comparison is PERMANENTLY undecidable (human_root.hpp): a retry cannot answer
+    /// it. Refused as `ConsumeFailure::kMappingUndecidable`, never as a retryable store error.
+    bool undecidable{false};
+    /// The person mapping could not be read (transient): counted as a person-mapping refusal.
+    bool mapping_unreadable{false};
+    /// The reviewer is the submitter's human or an excluded root's.
+    bool same_person{false};
+    /// With `undecidable` only: the closed cause token (`unresolved_cause_name`).
+    std::string mapping_cause{};
+    /// With `undecidable` only: which side cannot be decided.
+    UndecidableSide mapping_side{UndecidableSide::kNone};
 };
+IntegrityFault same_person_fault(std::string cause) {
+    IntegrityFault fault{std::move(cause)};
+    fault.same_person = true;
+    return fault;
+}
 // The request half of the integrity check, shared by redemption (digest only) and
 // approve() (digest AND readability, so a reviewer is never asked to approve a request
 // they could not have read). An empty request with an empty digest is an unbound
@@ -470,17 +493,44 @@ std::optional<IntegrityFault> request_binding_fault(const std::string& request_j
     return std::nullopt;
 }
 
-std::optional<IntegrityFault> approval_integrity_fault(const Approval& a) {
+// `held`: the caller's connection on the held redemption path (the mapping rows are read
+// on it, locked FOR SHARE after the approval row, so no second lease is taken), or null on the
+// pooled paths (consume_ticket without a caller connection, and schedule_redemption_check),
+// which hold no lease at this point. On a pooled path the mapping is read on its own snapshot and
+// is not held to the spend that follows (the consume CAS, or the schedule's outbox claim): a
+// mapping change that commits between this check and the spend is not seen, as on the review
+// path. Holding the decision to the spend (mapping version pins) is the plan's P5.
+std::optional<IntegrityFault> approval_integrity_fault(const Approval& a,
+                                                       const HumanRootResolver& resolver,
+                                                       pg_conn* held) {
     // approve() always records its reviewer (it refuses an empty one), so an approved
     // ticket with none was not produced by it: set by hand, an old build, or a restore.
     if (a.reviewed_by.empty())
         return IntegrityFault{"approved with no recorded reviewer"};
     if (a.excluded_roots_unreadable)
         return IntegrityFault{"excluded_roots column unreadable"};
-    if (same_human_root(a.reviewed_by, a.submitted_by))
-        return IntegrityFault{"reviewer is the submitter"};
-    if (reviewer_is_excluded(a.reviewed_by, a.excluded_roots))
-        return IntegrityFault{"reviewer is an excluded root"};
+    const auto match = review_roots(resolver, held, a.reviewed_by, a.submitted_by,
+                                    a.excluded_roots);
+    if (match.submitter == RootMatch::kSame)
+        return same_person_fault("reviewer is the submitter");
+    if (match.excluded == RootMatch::kSame)
+        return same_person_fault("reviewer is an excluded root");
+    // A comparison no retry can decide (an ambiguous link, too many '#' splits, an invalid name)
+    // is refused for good, ahead of a transient answer: it is never reported as retryable.
+    if (match.submitter == RootMatch::kUndecidable || match.excluded == RootMatch::kUndecidable) {
+        const auto cause = match.side_cause;
+        IntegrityFault fault{std::string("person mapping can never be decided (") +
+                                 std::string(unresolved_cause_name(cause)) + ")",
+                             /*unevaluated=*/false, /*undecidable=*/true};
+        fault.mapping_cause = std::string(unresolved_cause_name(cause));
+        fault.mapping_side = match.undecidable_side;
+        return fault;
+    }
+    // A mapping that could not be read decided nothing: refused as a store error, like a
+    // digest that could not be computed, never redeemed.
+    if (match.submitter == RootMatch::kUnknown || match.excluded == RootMatch::kUnknown)
+        return IntegrityFault{"person mapping could not be read", /*unevaluated=*/true,
+                              /*undecidable=*/false, /*mapping_unreadable=*/true};
     // A row of an origin whose mint always freezes a request but which has none: submit_bound
     // cannot have produced it (an unbound submit() refuses such an origin), so it was set by
     // hand, an old build or a restore, and an empty request with an empty digest would
@@ -672,12 +722,6 @@ const std::vector<pg::PgMigration>& migrations() {
 }
 
 } // namespace
-
-bool reviewer_is_excluded(const std::string& reviewer,
-                          const std::vector<std::string>& excluded_roots) {
-    return std::any_of(excluded_roots.begin(), excluded_roots.end(),
-                       [&](const std::string& root) { return same_human_root(reviewer, root); });
-}
 
 bool approval_state_is_approvable(const Approval& a) {
     return !a.excluded_roots_unreadable &&
@@ -1436,7 +1480,7 @@ ApprovalManager::consume_core(PGconn* held, const std::string& id, const std::st
     const auto integrity_refusal = [&](const Approval& a) -> std::optional<ConsumeError> {
         if (a.status != "approved" || a.consumed_at != 0)
             return std::nullopt;
-        const auto fault = approval_integrity_fault(a);
+        const auto fault = approval_integrity_fault(a, *human_root_resolver_, held);
         if (!fault)
             return std::nullopt;
         // A caller retries a refused ticket, so the line is throttled per ticket (one error per
@@ -1450,6 +1494,25 @@ ApprovalManager::consume_core(PGconn* held, const std::string& id, const std::st
         else
             spdlog::debug("ApprovalManager: ticket {} still fails its redemption integrity check",
                           redact_id(id));
+        if (fault->undecidable) {
+            count_person_mapping_refusal("redeem", "undecidable");
+            const bool reviewer_side =
+                fault->mapping_side == UndecidableSide::kReviewer ||
+                fault->mapping_side == UndecidableSide::kReviewerBlocked;
+            // An approved ticket cannot be rejected, so neither message offers a reject (the
+            // review-time kPersonMappingUndecidableMessage does).
+            ConsumeError refusal{
+                ConsumeFailure::kMappingUndecidable,
+                reviewer_side ? "the approving reviewer's account cannot be resolved to a person, "
+                                "so this approval cannot be redeemed; request a new approval"
+                              : "the person mapping behind this approval can never be decided, so "
+                                "this approval cannot be redeemed; leave it to lapse"};
+            refusal.mapping_cause = fault->mapping_cause;
+            refusal.mapping_side = fault->mapping_side;
+            return refusal;
+        }
+        if (fault->mapping_unreadable)
+            count_person_mapping_refusal("redeem", "unreadable");
         if (fault->unevaluated)
             return ConsumeError{ConsumeFailure::kStoreError,
                                 "approval integrity check could not run",
@@ -1480,6 +1543,12 @@ ApprovalManager::consume_core(PGconn* held, const std::string& id, const std::st
     // computed is the exception: a store error, see integrity_refusal). The cause goes to the
     // server log. A digest that could not be COMPUTED decided nothing, so it is a store
     // error flagged `binding_check_unevaluated`, like a failed read.
+    //
+    // kMappingUndecidable is a SECOND exception to the uniform message: a permanently undecidable
+    // person mapping is refused as its own kind, with its own non-retryable text, because the
+    // caller must not retry it or write the ticket off as spent. It is reached only AFTER the
+    // origin and submitter checks above passed, so a caller who does not hold the ticket still
+    // reads the uniform refusal and learns nothing about the mapping.
     const auto check_examined = [&](const Approval& a) -> std::optional<ConsumeError> {
         if (!origin_redeemable_as(a.origin, expected))
             return ConsumeError{ConsumeFailure::kForeignOrigin, kNotConsumableMessage};
@@ -1830,11 +1899,58 @@ std::expected<bool, std::string> ApprovalManager::ticket_is_live(const std::stri
     return PQntuples(res.get()) > 0;
 }
 
+std::expected<RedemptionVerdict, StoreReadError>
+ApprovalManager::schedule_redemption_check(const Approval& a) const {
+    if (!open_)
+        return std::unexpected(StoreReadError{"database not open"});
+    const auto fault = approval_integrity_fault(a, *human_root_resolver_, /*held=*/nullptr);
+    if (!fault)
+        return RedemptionVerdict{};
+    // The runner asks again on every tick, so the line is throttled per ticket like
+    // consume_ticket's integrity refusal line.
+    static RefusalLogThrottle schedule_throttle;
+    if (schedule_throttle.should_warn(redact_id(a.id)))
+        spdlog::error("ApprovalManager: ticket {} failed its redemption integrity check ({}); "
+                      "refusing",
+                      redact_id(a.id), fault->cause);
+    else
+        spdlog::debug("ApprovalManager: ticket {} still fails its redemption integrity check",
+                      redact_id(a.id));
+    if (fault->undecidable) {
+        count_person_mapping_refusal("redeem", "undecidable");
+        return RedemptionVerdict{RedemptionRefusal::kUndecidable, fault->mapping_cause,
+                                 fault->mapping_side};
+    }
+    if (fault->mapping_unreadable)
+        count_person_mapping_refusal("redeem", "unreadable");
+    if (fault->unevaluated)
+        return std::unexpected(StoreReadError{fault->cause, {}});
+    return RedemptionVerdict{fault->same_person ? RedemptionRefusal::kSamePerson
+                                                : RedemptionRefusal::kIntegrity,
+                             fault->cause};
+}
+
+void ApprovalManager::count_person_mapping_refusal(std::string_view op,
+                                                  std::string_view reason) const {
+    if (metrics_ == nullptr)
+        return;
+    for (const auto& pair : kPersonMappingRefusals) {
+        if (pair.op == op && pair.reason == reason) {
+            metrics_
+                ->counter(kPersonMappingRefusedMetric,
+                          {{"op", std::string(op)}, {"reason", std::string(reason)}})
+                .increment();
+            return;
+        }
+    }
+}
+
 std::expected<bool, StoreReadError>
 ApprovalManager::covers_continuation(const std::string& id, const std::string& principal,
                                      ApprovalOrigin expected_origin,
                                      const std::string& definition_id,
-                                     const std::string& scope_expression) const {
+                                     const std::string& scope_expression,
+                                     std::string* refusal_cause) const {
     if (!open_)
         return std::unexpected(StoreReadError{"database not open"});
     // Nothing to ask is a refusal, not a fault. An origin that names no concrete surface can match
@@ -1843,40 +1959,91 @@ ApprovalManager::covers_continuation(const std::string& id, const std::string& p
         !origin_redeemable_as(expected_origin, expected_origin))
         return false;
 
-    auto lease = pool_.try_acquire_for(kReadTimeout);
-    if (!lease)
-        return std::unexpected(StoreReadError{"approval store temporarily unavailable "
-                                              "(pool exhausted)"});
-    // The DATABASE's clock (kDbNowEpochSql), read in this one statement, as ticket_is_live() does:
-    // the cover is bounded from the instant of FIRST USE, `consumed_at`, which consume stamped from
-    // this same database clock, and no replica's own clock is consulted. It also ends with the
-    // approval's own lifetime (the ticket-liveness predicate), so a ticket first used near the end
-    // of its 7 days covers no slice after them. One autocommit statement, so the reading is the
-    // statement's own, never a caller's long transaction start.
-    const std::string db_epoch = kDbNowEpochSql;
-    const std::string sql =
-        "SELECT 1 FROM approval_manager.approvals WHERE id = $1 AND status = 'approved'"
-        " AND origin = $2 AND definition_id = $3 AND scope_expression = $4"
-        " AND submitted_by = $5 AND consumed_by = $5"
-        " AND reviewed_by <> '' AND reviewed_by <> submitted_by"
-        " AND request_json = '' AND request_digest = '' AND excluded_roots = ''"
-        " AND consumed_at > 0"
-        " AND consumed_at >= (" + db_epoch + " - " +
-        std::to_string(approval_continuation::kCoverSeconds) + ")"
-        " AND consumed_at <= (" + db_epoch + " + " +
-        std::to_string(kApprovalReviewedAtSlackSeconds) + ")"
-        " AND " + ticket_live_sql();
-    pg::PgResult res = pg::exec_params(
-        lease.get(), sql.c_str(),
-        std::vector<std::string>{id, to_string(expected_origin), definition_id, scope_expression,
-                                 principal});
-    if (res.status() != PGRES_TUPLES_OK) {
-        spdlog::error("ApprovalManager::covers_continuation: read failed for id={}: {}",
-                      redact_id(id), PQresultErrorMessage(res.get()));
-        return std::unexpected(StoreReadError{
-            std::string("read failed: ") + PQresultErrorMessage(res.get()), result_sqlstate(res)});
+    // The ticket row is read on a lease that is returned BEFORE the person mapping is asked
+    // below: a second lease taken while this one is held would deadlock a size-1 pool.
+    std::string reviewer;
+    {
+        auto lease = pool_.try_acquire_for(kReadTimeout);
+        if (!lease)
+            return std::unexpected(StoreReadError{"approval store temporarily unavailable "
+                                                  "(pool exhausted)"});
+        // The DATABASE's clock (kDbNowEpochSql), read in this one statement, as ticket_is_live() does:
+        // the cover is bounded from the instant of FIRST USE, `consumed_at`, which consume stamped from
+        // this same database clock, and no replica's own clock is consulted. It also ends with the
+        // approval's own lifetime (the ticket-liveness predicate), so a ticket first used near the end
+        // of its 7 days covers no slice after them. One autocommit statement, so the reading is the
+        // statement's own, never a caller's long transaction start.
+        const std::string db_epoch = kDbNowEpochSql;
+        // `reviewed_by <> submitted_by` below is only the cheap necessary condition (equal names are
+        // always the same human, human_root.hpp rule 1); whether two DIFFERENT accounts are one
+        // person is decided after the read, through the same resolver as approve and redemption.
+        const std::string sql =
+            "SELECT reviewed_by FROM approval_manager.approvals WHERE id = $1 AND status = 'approved'"
+            " AND origin = $2 AND definition_id = $3 AND scope_expression = $4"
+            " AND submitted_by = $5 AND consumed_by = $5"
+            " AND reviewed_by <> '' AND reviewed_by <> submitted_by"
+            " AND request_json = '' AND request_digest = '' AND excluded_roots = ''"
+            " AND consumed_at > 0"
+            " AND consumed_at >= (" + db_epoch + " - " +
+            std::to_string(approval_continuation::kCoverSeconds) + ")"
+            " AND consumed_at <= (" + db_epoch + " + " +
+            std::to_string(kApprovalReviewedAtSlackSeconds) + ")"
+            " AND " + ticket_live_sql();
+        pg::PgResult res = pg::exec_params(
+            lease.get(), sql.c_str(),
+            std::vector<std::string>{id, to_string(expected_origin), definition_id, scope_expression,
+                                     principal});
+        if (res.status() != PGRES_TUPLES_OK) {
+            spdlog::error("ApprovalManager::covers_continuation: read failed for id={}: {}",
+                          redact_id(id), PQresultErrorMessage(res.get()));
+            return std::unexpected(StoreReadError{
+                std::string("read failed: ") + PQresultErrorMessage(res.get()), result_sqlstate(res)});
+        }
+        if (PQntuples(res.get()) == 0)
+            return false;
+        reviewer = PQgetvalue(res.get(), 0, 0);
+    } // the lease is returned here
+
+    // The same-human question for the continuation, through the one resolver (human_root.hpp):
+    // an account the mapping places on the submitter's person was never a second person, so it
+    // covers nothing, even when the mapping was set after the ticket was spent. kSame and a
+    // permanent kUndecidable are plain refusals (nothing to retry, and the caller learns nothing
+    // about which condition failed; the undecidable one is counted, logged throttled and handed
+    // back as a closed cause token for the caller's server-side audit row); a mapping that could
+    // not be read decided nothing, so it is a store fault the caller answers closed and retries,
+    // never a cover.
+    const auto match = review_roots(*human_root_resolver_, /*held=*/nullptr, reviewer, principal,
+                                    std::vector<std::string>{});
+    if (match.submitter == RootMatch::kUnknown) {
+        count_person_mapping_refusal("cover", "unreadable");
+        static RefusalLogThrottle cover_throttle;
+        if (cover_throttle.should_warn(redact_id(id)))
+            spdlog::warn("ApprovalManager continuation cover: the person mapping for {} could "
+                         "not be read; refusing the cover",
+                         redact_id(id));
+        else
+            spdlog::debug("ApprovalManager continuation cover: the person mapping for {} still "
+                          "could not be read",
+                          redact_id(id));
+        return std::unexpected(StoreReadError{"person mapping could not be read", {}});
     }
-    return PQntuples(res.get()) > 0;
+    if (match.submitter == RootMatch::kUndecidable) {
+        const std::string cause{unresolved_cause_name(match.side_cause)};
+        count_person_mapping_refusal("cover", "undecidable");
+        static RefusalLogThrottle undecidable_throttle;
+        if (undecidable_throttle.should_warn(redact_id(id)))
+            spdlog::warn("ApprovalManager continuation cover: the person mapping for {} can "
+                         "never be decided ({}); refusing the cover",
+                         redact_id(id), cause);
+        else
+            spdlog::debug("ApprovalManager continuation cover: the person mapping for {} still "
+                          "can never be decided",
+                          redact_id(id));
+        if (refusal_cause != nullptr)
+            *refusal_cause = cause;
+        return false;
+    }
+    return match.submitter == RootMatch::kDifferent;
 }
 
 // ---------------------------------------------------------------------------
@@ -1885,20 +2052,23 @@ ApprovalManager::covers_continuation(const std::string& id, const std::string& p
 
 std::expected<void, std::string> ApprovalManager::approve(const std::string& id,
                                                           const std::string& reviewer,
-                                                          const std::string& comment) {
-    return set_review_status(id, "approved", reviewer, comment);
+                                                          const std::string& comment,
+                                                          ReviewDecisionNote* note) {
+    return set_review_status(id, "approved", reviewer, comment, note);
 }
 
 std::expected<void, std::string> ApprovalManager::reject(const std::string& id,
                                                          const std::string& reviewer,
-                                                         const std::string& comment) {
-    return set_review_status(id, "rejected", reviewer, comment);
+                                                         const std::string& comment,
+                                                         ReviewDecisionNote* note) {
+    return set_review_status(id, "rejected", reviewer, comment, note);
 }
 
 std::expected<void, std::string> ApprovalManager::set_review_status(const std::string& id,
                                                                     const std::string& status,
                                                                     const std::string& reviewer,
-                                                                    const std::string& comment) {
+                                                                    const std::string& comment,
+                                                                    ReviewDecisionNote* note) {
     if (!open_)
         return std::unexpected("database not open");
     if (id.empty())
@@ -1910,7 +2080,14 @@ std::expected<void, std::string> ApprovalManager::set_review_status(const std::s
 
     // Fetch the current approval to validate state (a friendly error
     // message only — the real TOCTOU guard is the UPDATE's own
-    // WHERE status='pending' below, not this read).
+    // WHERE status='pending' below, not this read). The person mapping is read after it, on
+    // its own lease, and is not held to the UPDATE: making the decision and the write one
+    // transaction is the plan's P5, not this change.
+    std::string current_status;
+    std::string submitted_by;
+    std::string excluded_column;
+    std::string request_json;
+    std::string request_digest;
     {
         auto lease = pool_.try_acquire_for(kReadTimeout);
         if (!lease)
@@ -1935,47 +2112,147 @@ std::expected<void, std::string> ApprovalManager::set_review_status(const std::s
         if (PQntuples(sel.get()) == 0)
             return std::unexpected("approval not found: " + id);
 
-        auto current_status = col_str(sel.get(), 0, 0);
-        auto submitted_by = col_str(sel.get(), 0, 1);
+        current_status = col_str(sel.get(), 0, 0);
+        submitted_by = col_str(sel.get(), 0, 1);
+        excluded_column = col_str(sel.get(), 0, 2);
+        request_json = col_str(sel.get(), 0, 3);
+        request_digest = col_str(sel.get(), 0, 4);
+    } // the read's lease is released here: the mapping read below takes its own (four-eyes P3)
 
-        // Cannot review an already-reviewed approval
-        if (current_status != "pending")
-            return std::unexpected("approval already reviewed (status: " + current_status + ")");
+    // Cannot review an already-reviewed approval
+    if (current_status != "pending")
+        return std::unexpected("approval already reviewed (status: " + current_status + ")");
 
-        // Ownership rule: reviewer must not be the submitter
-        if (same_human_root(reviewer, submitted_by))
-            return std::unexpected("reviewer cannot be the same as the submitter");
+    // Excluded roots (#6062): the people who designed the effect cannot approve it.
+    // APPROVE only. A non-submitter excluded root may still REJECT: rejecting
+    // grants nothing, so there is nothing to bar, and it is the way a designer
+    // withdraws a request they no longer want (the dashboard offers it too). The
+    // SUBMITTER is barred from both verbs by the check below, so a submitter cannot
+    // withdraw through this store at all - this exemption does not reach them.
+    // Fail CLOSED on an unreadable column: an unparseable list must not read as
+    // "nobody is excluded".
+    // A reject reads them too, only so that its audit note names the same cause an approve
+    // would; nothing about an excluded root stops a reject.
+    std::vector<std::string> excluded;
+    bool excluded_unreadable = false;
+    if (auto roots = decode_excluded_roots(excluded_column))
+        excluded = std::move(*roots);
+    else
+        excluded_unreadable = true;
 
-        // Excluded roots (#6062): the people who designed the effect cannot approve it.
-        // APPROVE only. A non-submitter excluded root may still REJECT: rejecting
-        // grants nothing, so there is nothing to bar, and it is the way a designer
-        // withdraws a request they no longer want (the dashboard offers it too). The
-        // SUBMITTER is barred from both verbs by the check above, so a submitter cannot
-        // withdraw through this store at all - this exemption does not reach them.
-        // Fail CLOSED on an unreadable column: an unparseable list must not read as
-        // "nobody is excluded".
-        if (status == "approved") {
-            const auto roots = decode_excluded_roots(col_str(sel.get(), 0, 2));
-            if (!roots) {
-                spdlog::error("ApprovalManager::set_review_status: excluded_roots of {} is "
-                              "unreadable; refusing the approval",
+    // Ownership rule (and, for approve, the excluded roots), decided by one mapping read of the
+    // reviewer, the submitter and every excluded root (four-eyes P3: two accounts mapped to one
+    // person are one human). A mapping that could not be read refuses either verb, retryably:
+    // whether the reviewer is the submitter is then unknown, and the submitter may not reject.
+    // A comparison that can NEVER be decided (human_root.hpp: an ambiguous link, too many '#'
+    // splits, an invalid name) refuses an APPROVE for good, with a non-retryable message, so the
+    // request can be rejected instead of waiting out its lifetime; a REJECT goes ahead, because
+    // rejecting grants nothing, and the cause is handed back for the caller's audit row. A
+    // permanent answer is reported ahead of a transient one in the same decision (a retry cannot
+    // clear it).
+    const auto match = review_roots(*human_root_resolver_, /*held=*/nullptr, reviewer,
+                                    submitted_by, excluded);
+    if (match.submitter == RootMatch::kSame)
+        return std::unexpected("reviewer cannot be the same as the submitter");
+    const bool approving = status == "approved";
+    // The four refusal lines below repeat for as long as a caller retries a ticket, so each is
+    // throttled per (line, ticket) like the other repeated refusal lines: one warn per minute,
+    // repeats at debug. The counter and the caller's audit row are never throttled.
+    static RefusalLogThrottle review_refusal_throttle;
+    const auto warn_now = [&](const char* line) {
+        return review_refusal_throttle.should_warn(std::string(line) + ":" + redact_id(id));
+    };
+    if (approving && (match.submitter == RootMatch::kUndecidable ||
+                      match.excluded == RootMatch::kUndecidable)) {
+        const auto cause_name = unresolved_cause_name(match.side_cause);
+        // "Another reviewer may approve" is only true if the stored state could be approved.
+        auto side = match.undecidable_side;
+        if (side == UndecidableSide::kReviewer) {
+            Approval state;
+            state.excluded_roots_unreadable = excluded_unreadable;
+            state.request_json = request_json;
+            state.request_digest = request_digest;
+            if (!approval_state_is_approvable(state))
+                side = UndecidableSide::kReviewerBlocked;
+        }
+        if (warn_now("approve_undecidable"))
+            spdlog::warn("ApprovalManager::set_review_status: the person mapping for {} can never "
+                         "be decided ({}); refusing the approval",
+                         redact_id(id), cause_name);
+        else
+            spdlog::debug("ApprovalManager::set_review_status: the person mapping for {} still "
+                          "can never be decided; refusing the approval",
+                          redact_id(id));
+        count_person_mapping_refusal("approve", "undecidable");
+        // The cause rides back to the caller so it can word its remediation for the right cause
+        // (an ambiguous link and an unresolvable name read differently); the ticket is unchanged.
+        if (note != nullptr) {
+            note->undecidable_cause = std::string(cause_name);
+            note->undecidable_side = side;
+        }
+        return std::unexpected(std::string{
+            side == UndecidableSide::kReviewer          ? kReviewerPersonUndecidableMessage
+            : side == UndecidableSide::kReviewerBlocked ? kBlockedReviewerPersonUndecidableMessage
+                                                        : kPersonMappingUndecidableMessage});
+    }
+    if (match.submitter == RootMatch::kUnknown) {
+        if (warn_now("submitter_unreadable"))
+            spdlog::warn("ApprovalManager::set_review_status: the person mapping for {} could not "
+                         "be read; refusing the review",
+                         redact_id(id));
+        else
+            spdlog::debug("ApprovalManager::set_review_status: the person mapping for {} still "
+                          "could not be read; refusing the review",
+                          redact_id(id));
+        count_person_mapping_refusal(approving ? "approve" : "reject", "unreadable");
+        return std::unexpected(std::string{kPersonMappingUnreadableMessage});
+    }
+    std::string undecidable_cause;
+    if (match.submitter == RootMatch::kUndecidable || match.excluded == RootMatch::kUndecidable) {
+        // A reject only (an approve returned above): it proceeds, and records the cause an
+        // approve of the same ticket by this reviewer would have recorded.
+        undecidable_cause = std::string(unresolved_cause_name(match.side_cause));
+        if (warn_now("reject_undecidable"))
+            spdlog::warn("ApprovalManager::set_review_status: the person mapping for {} can never "
+                         "be decided ({}); the rejection proceeds",
+                         redact_id(id), undecidable_cause);
+        else
+            spdlog::debug("ApprovalManager::set_review_status: the person mapping for {} still "
+                          "can never be decided; the rejection proceeds",
+                          redact_id(id));
+    }
+
+    if (status == "approved") {
+        if (excluded_unreadable) {
+            spdlog::error("ApprovalManager::set_review_status: excluded_roots of {} is "
+                          "unreadable; refusing the approval",
+                          redact_id(id));
+            return std::unexpected(std::string{kExcludedRootsUnreadableMessage});
+        }
+        if (match.excluded == RootMatch::kSame)
+            return std::unexpected(std::string{kExcludedReviewerMessage});
+        if (match.excluded == RootMatch::kUnknown) {
+            if (warn_now("excluded_unreadable"))
+                spdlog::warn("ApprovalManager::set_review_status: the person mapping of an "
+                             "excluded root of {} could not be read; refusing the approval",
+                             redact_id(id));
+            else
+                spdlog::debug("ApprovalManager::set_review_status: the person mapping of an "
+                              "excluded root of {} still could not be read; refusing the approval",
                               redact_id(id));
-                return std::unexpected(std::string{kExcludedRootsUnreadableMessage});
-            }
-            if (reviewer_is_excluded(reviewer, *roots))
-                return std::unexpected(std::string{kExcludedReviewerMessage});
-            // A bound request the reviewer could not have read, or that no longer
-            // hashes to its digest, cannot be approved - "approve exactly what you saw"
-            // is only true if what is stored is what can be shown. Reject stays open: it
-            // grants nothing, and it is the only way to clear such a row from the queue.
-            if (const auto fault = request_binding_fault(col_str(sel.get(), 0, 3),
-                                                         col_str(sel.get(), 0, 4),
-                                                         /*require_readable=*/true)) {
-                spdlog::error("ApprovalManager::set_review_status: the bound request of {} "
-                              "failed its check ({}); refusing the approval",
-                              redact_id(id), fault->cause);
-                return std::unexpected(std::string{kBoundRequestUnreadableMessage});
-            }
+            count_person_mapping_refusal("approve", "unreadable");
+            return std::unexpected(std::string{kPersonMappingUnreadableMessage});
+        }
+        // A bound request the reviewer could not have read, or that no longer
+        // hashes to its digest, cannot be approved - "approve exactly what you saw"
+        // is only true if what is stored is what can be shown. Reject stays open: it
+        // grants nothing, and it is the only way to clear such a row from the queue.
+        if (const auto fault = request_binding_fault(request_json, request_digest,
+                                                     /*require_readable=*/true)) {
+            spdlog::error("ApprovalManager::set_review_status: the bound request of {} "
+                          "failed its check ({}); refusing the approval",
+                          redact_id(id), fault->cause);
+            return std::unexpected(std::string{kBoundRequestUnreadableMessage});
         }
     }
 
@@ -2015,6 +2292,8 @@ std::expected<void, std::string> ApprovalManager::set_review_status(const std::s
 
     if (PQntuples(res.get()) > 0) {
         spdlog::info("ApprovalManager: {} approval {} by {}", status, redact_id(id), reviewer);
+        if (note != nullptr)
+            note->undecidable_cause = std::move(undecidable_cause);
         return {};
     }
     return std::unexpected("approval already reviewed by another user");
@@ -2032,6 +2311,22 @@ std::expected<int, std::string>
 ApprovalManager::retire_schedule_tickets(const std::string& schedule_id,
                                          const std::string& occurrence_id,
                                          const std::vector<std::string>& ids) {
+    return retire_schedule_core(schedule_id, occurrence_id, ids, nullptr);
+}
+
+std::expected<int, std::string>
+ApprovalManager::retire_schedule_tickets_fenced(const std::string& schedule_id,
+                                                const std::string& occurrence_id,
+                                                const std::vector<std::string>& ids,
+                                                const ScheduleRetireFence& fence) {
+    return retire_schedule_core(schedule_id, occurrence_id, ids, &fence);
+}
+
+std::expected<int, std::string>
+ApprovalManager::retire_schedule_core(const std::string& schedule_id,
+                                      const std::string& occurrence_id,
+                                      const std::vector<std::string>& ids,
+                                      const ScheduleRetireFence* fence) {
     if (!open_)
         return std::unexpected("database not open");
     // consumed_by is the evidence chain (submitted_by -> reviewed_by -> consumed_by), so it
@@ -2057,15 +2352,46 @@ ApprovalManager::retire_schedule_tickets(const std::string& schedule_id,
     const std::string retire_sql =
         std::string("UPDATE approval_manager.approvals SET consumed_at = ") + kDbNowEpochSql +
         ", consumed_by = 'schedule:' || $2::text WHERE schedule_id = $1 AND consumed_at = 0 "
-        "AND status IN ('approved','rejected') AND id = ANY($3::text[]) RETURNING 1";
-    pg::PgResult res = pg::exec_params(lease.get(), retire_sql.c_str(),
+        "AND status IN ('approved','rejected') AND id = ANY($3::text[])";
+    if (fence == nullptr) {
+        const std::string unfenced_sql = retire_sql + " RETURNING 1";
+        pg::PgResult res = pg::exec_params(
+            lease.get(), unfenced_sql.c_str(),
+            std::vector<std::string>{schedule_id, occurrence_id, array});
+        if (res.status() != PGRES_TUPLES_OK) {
+            spdlog::error(
+                "ApprovalManager::retire_schedule_tickets: update failed for schedule={}: {}",
+                schedule_id, PQresultErrorMessage(res.get()));
+            return std::unexpected("approval store temporarily unavailable (retire failed)");
+        }
+        return PQntuples(res.get());
+    }
+
+    // Fenced: ONE autocommit statement, strict form (leader_elector.hpp): the fence row is read
+    // FOR SHARE, so an epoch change cannot commit while this retire runs, and a retire that
+    // meets an uncommitted epoch change waits for it and fences out. The fence is evaluated once
+    // (the MATERIALIZED CTE) and returned beside the count, so a stale epoch is told apart from
+    // "another caller settled it first"; no leader row is false. epoch_fence_share_sql renders a
+    // validated lock name and an integer as literals (an invalid name renders (1=0)).
+    const std::string fence_sql =
+        LeaderElector::epoch_fence_share_sql(fence->lock_name, fence->epoch);
+    const std::string fenced_sql = "WITH fence AS MATERIALIZED (SELECT " + fence_sql +
+                                   " AS ok), upd AS (" + retire_sql +
+                                   " AND (SELECT ok FROM fence) RETURNING 1) "
+                                   "SELECT (SELECT ok FROM fence), (SELECT count(*) FROM upd)";
+    pg::PgResult res = pg::exec_params(lease.get(), fenced_sql.c_str(),
                                        std::vector<std::string>{schedule_id, occurrence_id, array});
-    if (res.status() != PGRES_TUPLES_OK) {
-        spdlog::error("ApprovalManager::retire_schedule_tickets: update failed for schedule={}: {}",
-                      schedule_id, PQresultErrorMessage(res.get()));
+    if (res.status() != PGRES_TUPLES_OK || PQntuples(res.get()) != 1) {
+        spdlog::error(
+            "ApprovalManager::retire_schedule_tickets_fenced: update failed for schedule={}: {}",
+            schedule_id, PQresultErrorMessage(res.get()));
         return std::unexpected("approval store temporarily unavailable (retire failed)");
     }
-    return PQntuples(res.get());
+    if (std::string_view(PQgetvalue(res.get(), 0, 0)) != "t")
+        return std::unexpected(
+            "fenced out: the leader term changed or this server is not the leader (retire not "
+            "applied)");
+    return std::atoi(PQgetvalue(res.get(), 0, 1));
 }
 
 } // namespace yuzu::server

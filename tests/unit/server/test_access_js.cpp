@@ -34,6 +34,13 @@ TEST_CASE("access glue: the denied and unavailable mapping is keyed on the panel
     }
 }
 
+TEST_CASE("access glue: the person column says when a hand-set person still counts beside a link",
+          "[access][js]") {
+    const std::string& js = yuzu::server::kYuzuAccessJs;
+    CHECK_THAT(js, ContainsSubstring("a && a.shadowed && a.hand_set_person"));
+    CHECK_THAT(js, ContainsSubstring("'also counts as ' + a.hand_set_person + ' (set here)'"));
+}
+
 TEST_CASE("access glue: no HTML-string injection, and every request goes through the dialog module",
           "[access][js]") {
     const std::string& js = yuzu::server::kYuzuAccessJs;
@@ -210,4 +217,26 @@ TEST_CASE("access page: elevation and check are static markup with the bounds th
     CHECK_THAT(tag, !ContainsSubstring("data-act"));
     // No per-row elevate anywhere: the handlers read fixed ids and so act on the caller only.
     CHECK_THAT(yuzu::server::kYuzuAccessJs, ContainsSubstring("document.getElementById('el-j')"));
+}
+
+TEST_CASE("access glue: the Person cells read the administrator-only mapping and write through "
+          "the dialog module",
+          "[access][js]") {
+    const std::string& js = yuzu::server::kYuzuAccessJs;
+    for (const char* token :
+         {"window.YuzuDialog.request('GET', PERSON_URL, {})",
+          "'/api/v1/account-persons?limit=1000'",
+          "window.YuzuDialog.request('PUT', '/api/v1/account-persons', { json: { principal: name, "
+          "person_id: p } })",
+          "window.YuzuDialog.request('POST', '/api/v1/account-persons/clear', { json: { principal: "
+          "name } })",
+          // None only when the whole mapping was read; a refused read is Not shown, a failed one
+          // Unknown.
+          "else if (d.truncated) td.textContent = 'Not shown';",
+          "if (!a && d.truncated) return;",
+          "res.status === 401 || res.status === 403 ? 'Not shown' : 'Unknown'",
+          "if (id === 'acc-users') fillPersons();"}) {
+        INFO(token);
+        CHECK_THAT(js, ContainsSubstring(token));
+    }
 }

@@ -32,6 +32,19 @@ namespace {
 
 constexpr const char* kStoreName = "scim_store";
 
+// FOREIGN TRIGGERS ON THIS STORE'S TABLES (four-eyes P3, account_person_store.cpp). The
+// AccountPersonStore owns two trigger functions and four triggers attached to
+// scim_store.identity_links and scim_store.saml_identity_links (each trigger written ENABLE
+// ALWAYS, so a restore or a logical apply does not skip it). They bump a person-mapping version
+// and write a history row inside every link write's own statement; this file's code and
+// migrations do not create, call or know them. The server refuses to start without them (the
+// AccountPersonStore constructor fails closed, and server.cpp refuses boot on that). So a
+// migration here that DROPs or recreates either link table drops those triggers, and the next
+// start fails until the AccountPersonStore's migration is extended to attach them again: change
+// those two tables only together with that store. The link writes (upsert_link,
+// upsert_saml_link) can wait on a version row lock the triggers take; the bounded wait is described
+// in account_person_store.hpp (the link triggers paragraph).
+
 // Bounded acquires (ADR-0012 §2). SCIM is an admin/IdP-provisioning surface,
 // not a gRPC hot path, but every acquire still stays bounded per the
 // playbook — reads get a shorter budget than the transactional writes

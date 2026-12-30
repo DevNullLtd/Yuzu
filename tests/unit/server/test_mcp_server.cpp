@@ -57,6 +57,7 @@
 #include "test_tag_store_pg_helper.hpp"  // TagStorePg — ADR-0050 PG port
 #include "approval_manager.hpp"
 #include "approval_model.hpp"
+#include "human_root.hpp"
 #include "auth_routes.hpp"           // real-AuthRoutes integration test (C1)
 #include "mcp_admission.hpp"         // #5557: make_admission_auth_fn for the real-session seam
 #include "sqlite_raii.hpp"
@@ -995,6 +996,27 @@ yuzu::test::PgTestTemplate mcp_rbac_tpl{"rbacstore", [](const std::string& dsn) 
 
 namespace {
 
+/// A resolver the test can flip after a ticket was approved: a name in `undecidable` resolves as
+/// permanently unresolved with that cause, everything else as unmapped.
+struct FlippableRootResolver final : yuzu::server::HumanRootResolver {
+    std::map<std::string, yuzu::server::UnresolvedCause> undecidable;
+    std::vector<yuzu::server::HumanRoot>
+    resolve(std::span<const std::string> principals) const override {
+        std::vector<yuzu::server::HumanRoot> out;
+        for (const auto& p : principals) {
+            yuzu::server::HumanRoot r;
+            r.principal = p;
+            r.kind = yuzu::server::HumanRootKind::kUnmapped;
+            if (const auto it = undecidable.find(p); it != undecidable.end()) {
+                r.kind = yuzu::server::HumanRootKind::kUnresolved;
+                r.cause = it->second;
+            }
+            out.push_back(std::move(r));
+        }
+        return out;
+    }
+};
+
 /// In-process MCP test fixture.
 ///
 /// Builds the McpServer POST /mcp/v1/ handler via `McpServer::build_handler()`
@@ -1003,7 +1025,7 @@ namespace {
 ///
 /// Why: the prior fixture spun up an httplib::Server on a random port and
 /// drove it from a std::thread. That fixture deadlocked / SIGSEGV'd the
-/// `Sanitizers (TSan)` CI job (#438) — TSan's interceptors interact badly
+/// `Sanitizers (TSan)` CI job (#438): TSan's interceptors interact badly
 /// with httplib's acceptor-thread state machine, and the segfault happened
 /// before any test case body ran. In-process dispatch keeps the JSON-RPC
 /// surface fully exercised without any of that threading.
@@ -2930,6 +2952,9 @@ TEST_CASE("MCP 2g PR2: every tool advertises all four spec hints, coherent with 
         // Refuses every removals consumer holding the old epoch; each call yields a further new
         // epoch, so it is not idempotent.
         {"bump_device_removals_epoch", true},
+        // Four-eyes P3: a set can replace a person and a clear removes one; both converge.
+        {"set_account_person", true},
+        {"clear_account_person", true},
         {"open_access_review", false}, // additive
         {"record_attestation", true},      {"close_access_review", true}, // was false-safe
     };
@@ -6336,6 +6361,113 @@ TEST_CASE("MCP revoke_api_token: happy path revokes the caller's own token",
     REQUIRE(tok.has_value());
     REQUIRE(tok->has_value());
     CHECK((*tok)->revoked);
+}
+
+TEST_CASE("MCP recall: a ticket whose person mapping became undecidable says which side it is",
+          "[mcp][pg][token][approval]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::apitoken_pg_template);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    yuzu::server::ApiTokenStore store{pool};
+    REQUIRE(store.is_open());
+    REQUIRE(store.create_token("to-keep", "test-user").has_value());
+    const auto token_id = store.list_tokens("test-user").value().front().token_id;
+
+    FlippableRootResolver resolver; // outlives the manager that holds a pointer to it
+    yuzu::test::ApprovalManagerPg appr_bundle;
+    yuzu::server::ApprovalManager& appr = *appr_bundle;
+    appr.set_human_root_resolver(&resolver);
+
+    McpTestServer ts;
+    ts.engine_credential_store_for_test = &store;
+    ts.approval_manager_for_test = &appr;
+    ts.start("supervised");
+    const std::string mint_call =
+        R"({"jsonrpc":"2.0","method":"tools/call","id":1,)"
+        R"("params":{"name":"revoke_api_token","arguments":{"token_id":")" +
+        token_id + R"("}}})";
+    auto mint = ts.call(mint_call);
+    REQUIRE(mint);
+    const std::string approval_id =
+        nlohmann::json::parse(mint->body)["error"]["data"]["approval_id"].get<std::string>();
+    REQUIRE(appr.approve(approval_id, "reviewer-bob", ""));
+    const std::string submitter = appr.get(approval_id)->submitted_by;
+
+    const auto remediation_of = [&] {
+        auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/call","id":2,)"
+                           R"("params":{"name":"revoke_api_token","arguments":{"token_id":")" +
+                           token_id + R"(","approval_id":")" + approval_id + R"("}}})");
+        REQUIRE(res);
+        const auto body = nlohmann::json::parse(res->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["data"]["retry_after_ms"].is_null());
+        return body["error"]["data"]["remediation"].get<std::string>();
+    };
+    using yuzu::server::UnresolvedCause;
+
+    SECTION("the approver side, ambiguous link") {
+        resolver.undecidable = {{"reviewer-bob", UnresolvedCause::kAmbiguousLink}};
+        const auto text = remediation_of();
+        CHECK(text.find("granted by an account whose person mapping can no longer be decided") !=
+              std::string::npos);
+        CHECK(text.find("approval was NOT consumed") != std::string::npos);
+        CHECK(text.find("have another reviewer approve it") != std::string::npos);
+        CHECK(text.find(". The cause is an ambiguous account link, which has no supported repair "
+                        "in this release (docs/user-manual/server-admin.md, \"An ambiguous "
+                        "account link\")") != std::string::npos);
+        // "call again without approval_id" mints a fresh ticket, beside the unconsumed one.
+        auto again = ts.call(mint_call);
+        REQUIRE(again);
+        const auto body = nlohmann::json::parse(again->body);
+        REQUIRE(body.contains("error"));
+        CHECK(body["error"]["code"] == yuzu::server::mcp::kApprovalRequired);
+        CHECK(body["error"]["data"]["approval_id"] != approval_id);
+    }
+    SECTION("the approver side, a name that cannot be resolved: no link advice") {
+        resolver.undecidable = {{"reviewer-bob", UnresolvedCause::kNameInvalid}};
+        const auto text = remediation_of();
+        CHECK(text.find("have another reviewer approve it") != std::string::npos);
+        CHECK(text.find("account link") == std::string::npos);
+    }
+    SECTION("the requester side, ambiguous link") {
+        resolver.undecidable = {{submitter, UnresolvedCause::kAmbiguousLink}};
+        const auto text = remediation_of();
+        CHECK(text ==
+              "this will NOT clear on retry and the approval was NOT consumed. An account link "
+              "behind it is ambiguous, which has no supported repair in this release "
+              "(docs/user-manual/server-admin.md, \"An ambiguous account link\"; "
+              "list_account_persons shows the affected account). Do not submit the same request "
+              "again: a request from a principal whose account link is ambiguous cannot be "
+              "approved");
+    }
+    SECTION("an excluded reviewer's side, ambiguous link") {
+        {
+            auto lease = appr_bundle.pool().acquire();
+            REQUIRE(lease);
+            REQUIRE(yuzu::server::pg::exec_params(
+                        lease.get(),
+                        "UPDATE approval_manager.approvals SET excluded_roots = $1 WHERE id = $2",
+                        std::vector<std::string>{R"(["zed"])", approval_id})
+                        .status() == PGRES_COMMAND_OK);
+        }
+        resolver.undecidable = {{"zed", UnresolvedCause::kAmbiguousLink}};
+        const auto text = remediation_of();
+        CHECK(text ==
+              "this will NOT clear on retry and the approval was NOT consumed. An account link "
+              "behind it is ambiguous, which has no supported repair in this release "
+              "(docs/user-manual/server-admin.md, \"An ambiguous account link\"; "
+              "list_account_persons shows the affected account). Do not submit the same request "
+              "again: a request that excludes such an account cannot be approved");
+    }
+    SECTION("the requester side, a name that cannot be resolved") {
+        resolver.undecidable = {{submitter, UnresolvedCause::kNameInvalid},
+                                {"reviewer-bob", UnresolvedCause::kAmbiguousLink}};
+        const auto text = remediation_of();
+        CHECK(text.find("no account link edit changes that") != std::string::npos);
+        CHECK(text.find("can never be approved") != std::string::npos);
+        CHECK(text.find("no supported repair") == std::string::npos);
+    }
+    REQUIRE(appr.get(approval_id)->consumed_at == 0);
 }
 
 TEST_CASE("MCP recall: an approved ticket past its 7-day lifetime is refused as expired, "
@@ -26591,8 +26723,10 @@ TEST_CASE("MCP execute_instruction: a caller holding only ForensicsAnalyst is re
 TEST_CASE("MCP C8 continuation: one approval covers every slice of a multi-slice read, and nothing "
           "else",
           "[mcp][pg][integration][execute][security][approval][continuation]") {
+    FlippableRootResolver resolver; // outlives the manager that holds a pointer to it
     yuzu::test::ApprovalManagerPg appr_bundle;
     yuzu::server::ApprovalManager& appr = *appr_bundle;
+    appr.set_human_root_resolver(&resolver);
 
     static const yuzu::server::CommandCapabilityRegistry registry{YUZU_ALL_CAPABILITY_FRAGMENTS};
     REQUIRE(registry.classify("files", "search").has_value());
@@ -26744,6 +26878,20 @@ TEST_CASE("MCP C8 continuation: one approval covers every slice of a multi-slice
         CHECK(refused_with(call(fleet), yuzu::server::mcp::kPermissionDenied));
         CHECK(refused_with(call(arguments("/data", "tok-3", approval_id, "dev-2")),
                            yuzu::server::mcp::kPermissionDenied));
+    }
+    SECTION("an approver whose mapping can no longer be decided covers nothing, and says why "
+            "only in the audit row") {
+        resolver.undecidable = {
+            {"reviewer-bob", yuzu::server::UnresolvedCause::kAmbiguousLink}};
+        const auto before_rows = static_cast<std::ptrdiff_t>(ts.audit_details.size());
+        const auto slice = call(arguments("/data", "tok-3", approval_id));
+        CHECK(refused_with(slice, yuzu::server::mcp::kPermissionDenied));
+        CHECK(slice["error"]["message"] == "approval already used (one-time ticket)");
+        CHECK(dispatched.size() == 3);
+        CHECK(std::any_of(ts.audit_details.begin() + before_rows, ts.audit_details.end(), [](const auto& d) {
+            return d.find("person_mapping_undecidable=ambiguous_link") != std::string::npos;
+        }));
+        resolver.undecidable.clear(); // the rest of the case uses the same approver
     }
     SECTION("another principal cannot ride the ticket") {
         ts.mock_username = "mallory";
@@ -46140,6 +46288,9 @@ static std::map<std::string, nlohmann::json> gated_minimal_instances() {
         // Device removals epoch bump: Security:Write-driven gate, like the raise above.
         {"bump_device_removals_epoch",
          nlohmann::json::parse(R"({"acknowledge_consumers_rebaseline":true})")},
+        // Four-eyes P3: the person mapping writes, Security:Write-driven like the two above.
+        {"set_account_person", nlohmann::json::parse(R"({"principal":"alice","person_id":"p-1"})")},
+        {"clear_account_person", nlohmann::json::parse(R"({"principal":"alice"})")},
         // KEK rotation (#2395 track C): both take zero arguments.
         {"rotate_kek", nlohmann::json::parse(R"({})")},
         {"rewrap_secrets", nlohmann::json::parse(R"({})")},

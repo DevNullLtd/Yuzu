@@ -387,6 +387,11 @@ constexpr std::string_view kRevocationSources[] = {
     "list_revocation_sources", "get_revocation_source", "register_revocation_source",
     "update_revocation_source", "remove_revocation_source", "reset_revocation_source_high_water"};
 
+// Four-eyes P3: the account-to-person mapping every approval decision compares. Administrator only
+// in both RBAC states (not grantable); set and clear are approval-gated at the supervised tier.
+constexpr std::string_view kAccountPersons[] = {"list_account_persons", "set_account_person",
+                                                "clear_account_person"};
+
 // Outbound connections: the reads only. MCP has no tool that changes one.
 constexpr std::string_view kOutboundConnections[] = {
     "list_outbound_connections", "get_outbound_connection", "list_outbound_connection_health"};
@@ -400,7 +405,7 @@ constexpr std::string_view kOutboundRequests[] = {
     "cancel_outbound_request", "resolve_outbound_request", "preview_outbound_request",
     "replay_outbound_request"};
 
-constexpr std::array<ToolFamily, 45> kFamilies{{
+constexpr std::array<ToolFamily, 46> kFamilies{{
     {"Fleet & agents", "connected agents, their OS/arch/version, and details", kFleet},
     {"Tags", "read and write agent tags, and find agents by tag", kTags},
     {"Instructions & schedules",
@@ -549,6 +554,11 @@ constexpr std::array<ToolFamily, 45> kFamilies{{
      "the server may fetch for them (registration only; nothing is fetched "
      "or judged yet)",
      kRevocationSources},
+    {"Account-to-person mapping",
+     "administrator-only mapping of accounts to people: two accounts of one "
+     "person are one human for four-eyes approval, so neither can approve "
+     "the other's request",
+     kAccountPersons},
     {"Outbound connections",
      "read the configured outbound HTTPS destinations and what each "
      "may be used for, and each one's queue depth and health "

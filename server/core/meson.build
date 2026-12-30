@@ -826,6 +826,7 @@ yuzu_server_core_lib = static_library(
     'src/approval_manager.cpp',
     'src/four_eyes_critical_audit.cpp', # four-eyes P1: the one critical audit row writer
     'src/four_eyes_state.cpp', # four-eyes P1: durable flag state + the enforcing decision
+    'src/account_person_store.cpp', # four-eyes P3: governed account-to-person mapping + resolver
     'src/approval_model.cpp',
     'src/schedule_engine.cpp',
     'src/schedule_runner.cpp',
@@ -1165,6 +1166,7 @@ yuzu_server_routes_lib = static_library(
     'src/crypto_routes.cpp',  # /crypto slice 1: page + fragments + REST v1 route owner
     'src/crypto_ui.cpp',      # /crypto slice 1: pure HTML renderers
     'src/revocation_source_routes.cpp',  # R1: /api/v1/crypto/revocation-sources REST twins
+    'src/account_person_routes.cpp',  # four-eyes P3: /api/v1/account-persons (admin-only mapping)
     'src/outbound_connection_routes.cpp', # outbound REST engine (PR 1.4): /api/v1/outbound/connections
     'src/outbound_request_routes.cpp', # outbound REST engine (PR 1.8): /api/v1/outbound/requests
     'src/outbound_request_visibility.cpp', # outbound request reads: the one read-scope resolver

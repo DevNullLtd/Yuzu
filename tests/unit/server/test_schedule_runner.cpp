@@ -15,14 +15,17 @@
  * needed.
  */
 
+#include "account_person_store.hpp"
 #include "approval_manager.hpp"
 #include "audit_store.hpp"
 #include "execution_tracker.hpp"
 #include "instruction_store.hpp"
+#include "leader_elector.hpp"
 #include "schedule_engine.hpp"
 #include "schedule_params_parsers.hpp"
 #include "schedule_arming_check.hpp"
 #include "schedule_runner.hpp"
+#include "yuzu/server/scim_store.hpp"
 
 #include "../test_helpers.hpp"
 #include "pg/pg_exec.hpp"
@@ -37,12 +40,16 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <expected>
 #include <functional>
+#include <future>
 #include <map>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -61,6 +68,7 @@ struct EnqueueRecord {
     std::string principal;
     std::string approval_id; // non-empty iff this occurrence cleared an approval gate
     std::string params;      // raw OutboxEnqueueRequest::parameters (canonical JSON)
+    std::optional<std::int64_t> fence_epoch; // the term the claim is fenced on (approval fires)
 };
 
 // InstructionStore is now a migrated Postgres store (ADR-0058). ADR-0065
@@ -69,7 +77,7 @@ struct EnqueueRecord {
 // exactly one caller in the whole test tree (this file), so growing its
 // setup function was safe under the PgTestTemplate replay-fingerprint rule
 // (no other TU shares this key, so there's no divergent setup to conflict
-// with). Now covers all 4 stores.
+// with). Now covers all 4 stores, plus the leader_elector schema the fenced refusal retire reads.
 yuzu::test::PgTestTemplate schedrunner_instr_tpl{
     "schedrunnerinstr", [](const std::string& dsn) {
         yuzu::server::pg::PgPool pool{{.conninfo = dsn, .size = 1}};
@@ -85,7 +93,17 @@ yuzu::test::PgTestTemplate schedrunner_instr_tpl{
         ExecutionTracker tracker{pool};
         if (!tracker.is_open())
             throw std::runtime_error("schedrunner execution tracker template: store failed to migrate");
+        // The person-mapping refusal retire is epoch-fenced, and the fence reads
+        // leader_elector.leader_state: migrate that schema too (no leadership is taken here;
+        // each Harness seeds its own leader row).
+        yuzu::server::LeaderElector le{
+            yuzu::server::LeaderElector::Config{.dsn = dsn, .holder_id = "template"}};
+        if (!le.is_open())
+            throw std::runtime_error("schedrunner leader elector template: failed to migrate");
     }};
+
+// The leader epoch every Harness seeds into leader_state and hands the runner's fence seam.
+constexpr std::int64_t kHarnessLeaderEpoch = 7;
 
 // A trivial first-declared Harness member whose sole purpose is running the
 // YUZU_REQUIRE_PG_DB_TPL skip-check BEFORE the non-movable PostgresTestDb/
@@ -155,6 +173,10 @@ struct Harness {
     std::function<void()> on_enqueue_hook;
     // Four-eyes P2: the refusal the runner's seam answers; unset = not refused.
     yuzu::server::FourEyesRefusalFn four_eyes_hook;
+    // The epoch the runner's leader fence seam answers (nullopt = not the leader). The seeded
+    // leader_state row holds kHarnessLeaderEpoch, so any other value is a stale ex-leader.
+    std::optional<std::int64_t> leader_epoch{kHarnessLeaderEpoch};
+    bool leader_fence_throws{false}; // the fence seam throws (the runner must hold)
 
     ScheduleRunner runner;
 
@@ -179,9 +201,13 @@ struct Harness {
               // dispatching inline, and returns the test-controlled outcome.
               .enqueue_fn = [this](const yuzu::server::OutboxEnqueueRequest& req)
                   -> yuzu::server::OutboxEnqueueOutcome {
+                  // Models the claim's epoch fence: a claim fenced on a term that is no longer
+                  // the current one (leader_epoch) is fenced out and writes nothing.
+                  if (req.fence_epoch && (!leader_epoch || *req.fence_epoch != *leader_epoch))
+                      return yuzu::server::OutboxEnqueueOutcome::FencedOut;
                   enqueues.push_back({req.occurrence_id, req.plugin, req.action, req.scope_expr,
                                      req.execution_id, req.principal, req.approval_id,
-                                     req.parameters});
+                                     req.parameters, req.fence_epoch});
                   if (on_enqueue_hook)
                       on_enqueue_hook();
                   if (throw_on_enqueue)
@@ -218,6 +244,15 @@ struct Harness {
                       return std::unexpected("ledger unavailable");
                   return outbox_rows.contains(occurrence_id);
               },
+              .leader_fence_fn = [this]() -> std::optional<yuzu::server::ScheduleRetireFence> {
+                  if (leader_fence_throws)
+                      throw std::runtime_error("fence boom");
+                  if (!leader_epoch)
+                      return std::nullopt;
+                  return yuzu::server::ScheduleRetireFence{
+                      .lock_name = yuzu::server::kServerBackgroundLeaderLock,
+                      .epoch = *leader_epoch};
+              },
               .four_eyes_refusal = [this](const std::string& plugin, const std::string& action)
                   -> std::optional<yuzu::server::detail::DispatchDenialReason> {
                   return four_eyes_hook ? four_eyes_hook(plugin, action) : std::nullopt;
@@ -236,6 +271,10 @@ struct Harness {
         REQUIRE(instr_db.available());
         tracker.create_tables();
         approvals.create_tables();
+        exec_sql(std::string("INSERT INTO leader_elector.leader_state (lock_key, "
+                             "current_leader_epoch, holder_id) VALUES ('") +
+                 yuzu::server::kServerBackgroundLeaderLock + "', " +
+                 std::to_string(kHarnessLeaderEpoch) + ", 'harness')");
 
         InstructionDefinition d;
         d.id = "test.def";
@@ -257,7 +296,8 @@ struct Harness {
     // A schedule that is due NOW (next_execution_at forced into the past).
     std::string make_due(const std::string& def_id, const std::string& freq,
                          bool requires_approval = false,
-                         const std::string& parameters_json = "") {
+                         const std::string& parameters_json = "",
+                         const std::string& creator = "admin") {
         InstructionSchedule s;
         s.name = "sched-" + def_id + "-" + freq;
         s.definition_id = def_id;
@@ -266,7 +306,7 @@ struct Harness {
         s.scope_expression = "";
         s.requires_approval = requires_approval;
         s.enabled = true;
-        s.created_by = "admin";
+        s.created_by = creator;
         s.next_execution_at = 1; // long past — due immediately
         s.parameter_values = parameters_json;
         auto id = engine.create_schedule(s);
@@ -2598,4 +2638,638 @@ TEST_CASE("ScheduleRunner: four-eyes P2: a backward clock step cannot stretch a 
     clock += 30;
     h.runner.tick();
     CHECK(asks == 2);
+}
+
+// Four-eyes P3: the schedule path settles its ticket itself and never calls consume_ticket, so it
+// asks ApprovalManager::schedule_redemption_check before firing. The person mapping is changed
+// AFTER the approval in each case: approve() would refuse it otherwise.
+namespace {
+
+struct Mapping {
+    ScimStore scim;
+    AuditStore audit;
+    AccountPersonStore people;
+    explicit Mapping(Harness& h)
+        : scim(h.instr_pool), audit(h.instr_pool), people(h.instr_pool, &audit) {
+        REQUIRE(scim.is_open());
+        REQUIRE(audit.is_open());
+        INFO(people.open_error());
+        REQUIRE(people.is_open());
+        h.approvals.set_human_root_resolver(&people);
+    }
+    void map(const std::string& principal, const std::string& person) {
+        AuditEvent ev;
+        ev.principal = "admin";
+        REQUIRE(people.set_person(principal, person, ev).has_value());
+    }
+};
+
+std::vector<std::string> denied_details(AuditStore& audit) {
+    AuditQuery q;
+    q.action = "instruction.schedule_fired";
+    std::vector<std::string> out;
+    const auto events = audit.query(q);
+    REQUIRE(events.has_value());
+    for (const auto& ev : *events)
+        if (ev.result == "denied")
+            out.push_back(ev.detail);
+    return out;
+}
+
+double redeem_refusals(yuzu::MetricsRegistry& m, const char* reason) {
+    return m
+        .counter(ApprovalManager::kPersonMappingRefusedMetric,
+                 {{"op", "redeem"}, {"reason", reason}})
+        .value();
+}
+
+} // namespace
+
+TEST_CASE("ScheduleRunner: an approved ticket whose reviewer is now the submitter's person does "
+          "not fire and a fresh ask is raised",
+          "[schedule][runner][approval][pg][account_person]") {
+    YUZU_REQUIRE_PG_DB_TPL(audit_db, schedrunner_audit_tpl);
+    yuzu::server::pg::PgPool audit_pool{{.conninfo = audit_db.dsn(), .size = 2}};
+    AuditStore runner_audit{audit_pool};
+    REQUIRE(runner_audit.is_open());
+    Harness h{[](const std::string&, const std::string&, const std::string&,
+                 const std::unordered_map<std::string, std::string>&) { return true; },
+              &runner_audit};
+    Mapping m{h};
+    h.model_outbox = true;
+    auto id = h.make_due("test.def", "interval", /*requires_approval=*/true);
+
+    h.runner.tick();
+    const std::string p1 = h.only_pending();
+    REQUIRE(h.approvals.approve(p1, "boss", "ok").has_value());
+    m.map("admin", "p-one");
+    m.map("boss", "p-one");
+
+    h.runner.tick();
+    CHECK(h.enqueues.empty());
+    CHECK(h.get(id).execution_count == 0);
+    CHECK(h.get(id).next_execution_at == 1);
+    const std::string p2 = h.only_pending();
+    CHECK(p2 != p1);
+    // Retired on the refusing tick, so it can never fire later.
+    CHECK(h.approvals.get(p1)->consumed_at != 0);
+    CHECK(h.approvals.get(p1)->consumed_by.starts_with("schedule:person-mapping-refused:"));
+    h.runner.tick(); // the pending ask holds: no second audit row, no second ask
+    CHECK(h.enqueues.empty());
+    CHECK(h.only_pending() == p2);
+    // Mapping the reviewer back to a different person does not revive the retired ticket.
+    m.map("boss", "p-two");
+    h.runner.tick();
+    CHECK(h.enqueues.empty());
+    CHECK(h.only_pending() == p2);
+    const auto denied = denied_details(runner_audit);
+    REQUIRE(denied.size() == 1);
+    CHECK(denied[0] == "approval_person_mapping_refused approval_id=" + p1 +
+                           " schedule_id=" + id + " reason=same_person");
+
+    REQUIRE(h.approvals.approve(p2, "carol", "ok").has_value());
+    h.runner.tick();
+    REQUIRE(h.enqueues.size() == 1);
+    CHECK(h.enqueues[0].approval_id == p2);
+    CHECK(h.approvals.get(p1)->consumed_at != 0);
+    CHECK(h.approvals.get(p2)->consumed_at != 0);
+}
+
+TEST_CASE("ScheduleRunner: a ticket already queued for this occurrence is settled as ran, never "
+          "recorded as refused",
+          "[schedule][runner][approval][pg][account_person]") {
+    YUZU_REQUIRE_PG_DB_TPL(audit_db, schedrunner_audit_tpl);
+    yuzu::server::pg::PgPool audit_pool{{.conninfo = audit_db.dsn(), .size = 2}};
+    AuditStore runner_audit{audit_pool};
+    REQUIRE(runner_audit.is_open());
+    Harness h{[](const std::string&, const std::string&, const std::string&,
+                 const std::unordered_map<std::string, std::string>&) { return true; },
+              &runner_audit};
+    Mapping m{h};
+    h.model_outbox = true;
+    auto id = h.make_due("test.def", "interval", /*requires_approval=*/true);
+    h.runner.tick();
+    const std::string p1 = h.only_pending();
+    REQUIRE(h.approvals.approve(p1, "boss", "ok").has_value());
+
+    h.block_retire();
+    h.runner.tick(); // enqueued, the retire fails: held
+    CHECK(h.outbox_rows.size() == 1);
+    CHECK(h.approvals.get(p1)->consumed_at == 0);
+    h.unblock_retire();
+    m.map("admin", "p-one");
+    m.map("boss", "p-one");
+
+    h.runner.tick();
+    CHECK(h.outbox_rows.size() == 1); // still exactly one run
+    const auto settled = h.approvals.get(p1);
+    REQUIRE(settled.has_value());
+    CHECK(settled->consumed_at != 0);
+    CHECK_FALSE(settled->consumed_by.starts_with("schedule:person-mapping-refused:"));
+    CHECK(h.get(id).execution_count == 1);
+    CHECK(denied_details(runner_audit).empty());
+    CHECK(h.approvals.query({.status = "pending"}).empty());
+}
+
+TEST_CASE("ScheduleRunner: a refusal whose retire matched no row (another runner settled the "
+          "ticket) writes no denied row",
+          "[schedule][runner][approval][pg][account_person]") {
+    YUZU_REQUIRE_PG_DB_TPL(audit_db, schedrunner_audit_tpl);
+    yuzu::server::pg::PgPool audit_pool{{.conninfo = audit_db.dsn(), .size = 2}};
+    AuditStore runner_audit{audit_pool};
+    REQUIRE(runner_audit.is_open());
+    Harness h{[](const std::string&, const std::string&, const std::string&,
+                 const std::unordered_map<std::string, std::string>&) { return true; },
+              &runner_audit};
+    Mapping m{h};
+    h.model_outbox = true;
+    h.make_due("test.def", "interval", /*requires_approval=*/true);
+    h.runner.tick();
+    const std::string p1 = h.only_pending();
+    REQUIRE(h.approvals.approve(p1, "boss", "ok").has_value());
+    m.map("admin", "p-one");
+    m.map("boss", "p-one");
+    // Stands in for the other runner: the refusal retire's UPDATE matches no row.
+    h.exec_sql("CREATE FUNCTION approval_manager.test_skip_refusal_retire() RETURNS trigger AS $$ "
+               "BEGIN IF NEW.consumed_by LIKE 'schedule:person-mapping-refused:%' THEN "
+               "RETURN NULL; END IF; RETURN NEW; END $$ LANGUAGE plpgsql; "
+               "CREATE TRIGGER test_skip_refusal_retire BEFORE UPDATE OF consumed_at ON "
+               "approval_manager.approvals FOR EACH ROW EXECUTE FUNCTION "
+               "approval_manager.test_skip_refusal_retire();");
+
+    h.runner.tick();
+    CHECK(h.enqueues.empty());
+    CHECK(h.approvals.get(p1)->consumed_at == 0);
+    CHECK(denied_details(runner_audit).empty());
+    // The tick went on past the refusal (no hold): it raised the fresh ask.
+    CHECK(h.only_pending() != p1);
+}
+
+TEST_CASE("ScheduleRunner: a refused ticket another runner queued meanwhile writes no denied row",
+          "[schedule][runner][approval][pg][account_person]") {
+    YUZU_REQUIRE_PG_DB_TPL(audit_db, schedrunner_audit_tpl);
+    yuzu::server::pg::PgPool audit_pool{{.conninfo = audit_db.dsn(), .size = 2}};
+    AuditStore runner_audit{audit_pool};
+    REQUIRE(runner_audit.is_open());
+    Harness h{[](const std::string&, const std::string&, const std::string&,
+                 const std::unordered_map<std::string, std::string>&) { return true; },
+              &runner_audit};
+    Mapping m{h};
+    h.model_outbox = true;
+    const auto id = h.make_due("test.def", "interval", /*requires_approval=*/true);
+    h.runner.tick();
+    const std::string p1 = h.only_pending();
+    REQUIRE(h.approvals.approve(p1, "boss", "ok").has_value());
+    m.map("admin", "p-one");
+    m.map("boss", "p-one");
+    // Stands in for a queue inside the outbox claim's own window (an earlier leader's claim not yet
+    // committed across the change of leader, leader_elector.hpp): the
+    // occurrence is queued under this ticket after this tick's first ledger read, i.e. the
+    // read made after the refusal retire sees it.
+    h.on_ledger_read = [&](const std::string& approval_id) {
+        if (approval_id == p1 && h.approvals.get(p1)->consumed_at != 0)
+            h.outbox_rows[id + ":1"] = p1;
+    };
+
+    h.runner.tick();
+    CHECK(h.enqueues.empty());
+    CHECK(h.approvals.get(p1)->consumed_by.starts_with("schedule:person-mapping-refused:"));
+    CHECK(denied_details(runner_audit).empty());
+    h.on_ledger_read = nullptr;
+    h.runner.tick(); // the queued occurrence is settled as ran; nothing is recorded
+    CHECK(denied_details(runner_audit).empty());
+    CHECK(h.enqueues.empty());
+}
+
+TEST_CASE("ScheduleRunner: a stale leader's refusal retire is fenced out, so the ticket the new "
+          "leader queues is not recorded as refused",
+          "[schedule][runner][approval][pg][account_person]") {
+    YUZU_REQUIRE_PG_DB_TPL(audit_db, schedrunner_audit_tpl);
+    yuzu::server::pg::PgPool audit_pool{{.conninfo = audit_db.dsn(), .size = 2}};
+    AuditStore runner_audit{audit_pool};
+    REQUIRE(runner_audit.is_open());
+    Harness h{[](const std::string&, const std::string&, const std::string&,
+                 const std::unordered_map<std::string, std::string>&) { return true; },
+              &runner_audit};
+    Mapping m{h};
+    h.model_outbox = true;
+    const auto id = h.make_due("test.def", "interval", /*requires_approval=*/true);
+    h.runner.tick();
+    const std::string p1 = h.only_pending();
+    REQUIRE(h.approvals.approve(p1, "boss", "ok").has_value());
+    // The stale runner's view: the mapping refuses the ticket, but its cached epoch is old.
+    m.map("admin", "p-one");
+    m.map("boss", "p-one");
+    h.leader_epoch = kHarnessLeaderEpoch - 1;
+
+    h.runner.tick();
+    CHECK(h.enqueues.empty());
+    const auto held = h.approvals.get(p1);
+    REQUIRE(held.has_value());
+    CHECK(held->status == "approved");
+    CHECK(held->consumed_at == 0); // the fenced retire applied nothing
+    CHECK(denied_details(runner_audit).empty());
+    CHECK(h.approvals.query({.status = "pending"}).empty()); // no fresh ask either: it held
+    CHECK(h.get(id).next_execution_at == 1);
+
+    // Not the leader at all: the same hold.
+    h.leader_epoch = std::nullopt;
+    h.runner.tick();
+    CHECK(h.enqueues.empty());
+    CHECK(h.approvals.get(p1)->consumed_at == 0);
+    CHECK(denied_details(runner_audit).empty());
+
+    // The current leader, whose check passes (the mapping changed again), queues and runs it.
+    h.leader_epoch = kHarnessLeaderEpoch;
+    m.map("boss", "p-two");
+    h.runner.tick();
+    REQUIRE(h.enqueues.size() == 1);
+    CHECK(h.enqueues[0].approval_id == p1);
+    const auto ran = h.approvals.get(p1);
+    REQUIRE(ran.has_value());
+    CHECK(ran->consumed_at != 0);
+    CHECK_FALSE(ran->consumed_by.starts_with("schedule:person-mapping-refused:"));
+    CHECK(denied_details(runner_audit).empty());
+}
+
+TEST_CASE("ScheduleRunner: a change of leader after the tick read the tickets fences the refusal "
+          "retire out, even when leadership comes back to this replica",
+          "[schedule][runner][approval][pg][account_person]") {
+    YUZU_REQUIRE_PG_DB_TPL(audit_db, schedrunner_audit_tpl);
+    yuzu::server::pg::PgPool audit_pool{{.conninfo = audit_db.dsn(), .size = 2}};
+    AuditStore runner_audit{audit_pool};
+    REQUIRE(runner_audit.is_open());
+    Harness h{[](const std::string&, const std::string&, const std::string&,
+                 const std::unordered_map<std::string, std::string>&) { return true; },
+              &runner_audit};
+    Mapping m{h};
+    h.model_outbox = true;
+    const auto id = h.make_due("test.def", "interval", /*requires_approval=*/true);
+    h.runner.tick();
+    const std::string p1 = h.only_pending();
+    REQUIRE(h.approvals.approve(p1, "boss", "ok").has_value());
+    m.map("admin", "p-one");
+    m.map("boss", "p-one");
+    // A to B to A inside one tick: during this tick's ledger read another replica leads
+    // (it could queue the ticket after this read) and then this replica leads again under a
+    // NEW epoch, which is what the seam answers by the time the refusal retires.
+    constexpr std::int64_t kReturnedEpoch = kHarnessLeaderEpoch + 2;
+    bool moved = false;
+    h.on_ledger_read = [&](const std::string& approval_id) {
+        if (moved || approval_id != p1)
+            return;
+        moved = true;
+        h.exec_sql("UPDATE leader_elector.leader_state SET current_leader_epoch = " +
+                   std::to_string(kReturnedEpoch));
+        h.leader_epoch = kReturnedEpoch;
+    };
+
+    h.runner.tick();
+    REQUIRE(moved);
+    CHECK(h.enqueues.empty());
+    CHECK(h.approvals.get(p1)->consumed_at == 0); // fenced out under the term read first
+    CHECK(denied_details(runner_audit).empty());
+    CHECK(h.approvals.query({.status = "pending"}).empty());
+    CHECK(h.get(id).next_execution_at == 1);
+
+    // The next tick reads the current term first and refuses normally.
+    h.on_ledger_read = nullptr;
+    h.runner.tick();
+    CHECK(h.approvals.get(p1)->consumed_by.starts_with("schedule:person-mapping-refused:"));
+    CHECK(denied_details(runner_audit).size() == 1);
+}
+
+TEST_CASE("ScheduleRunner: an approval-gated claim is fenced on the term read before the tickets",
+          "[schedule][runner][approval][pg]") {
+    Harness h;
+    h.model_outbox = true;
+    const auto id = h.make_due("test.def", "interval", /*requires_approval=*/true);
+    h.runner.tick();
+    const std::string p1 = h.only_pending();
+    REQUIRE(h.approvals.approve(p1, "boss", "ok").has_value());
+
+    SECTION("an approval-gated fire carries the term") {
+        h.runner.tick();
+        REQUIRE(h.enqueues.size() == 1);
+        CHECK(h.enqueues[0].approval_id == p1);
+        CHECK(h.enqueues[0].fence_epoch == std::optional<std::int64_t>{kHarnessLeaderEpoch});
+    }
+
+    SECTION("a change of leader after the ledger read fences the claim out, even when "
+            "leadership comes back to this replica") {
+        // A to B to A between this tick's reads and its claim: another replica may have judged
+        // (and refused) the ticket meanwhile, so the claim must not run under the newer term.
+        bool moved = false;
+        h.on_ledger_read = [&](const std::string& approval_id) {
+            if (moved || approval_id != p1)
+                return;
+            moved = true;
+            h.leader_epoch = kHarnessLeaderEpoch + 2;
+        };
+        h.runner.tick();
+        REQUIRE(moved);
+        CHECK(h.enqueues.empty());
+        CHECK(h.approvals.get(p1)->consumed_at == 0);
+        CHECK(h.get(id).next_execution_at == 1);
+
+        // The next tick reads the current term first and queues under it.
+        h.on_ledger_read = nullptr;
+        h.runner.tick();
+        REQUIRE(h.enqueues.size() == 1);
+        CHECK(h.enqueues[0].fence_epoch == std::optional<std::int64_t>{kHarnessLeaderEpoch + 2});
+        CHECK(h.approvals.get(p1)->consumed_at != 0);
+    }
+
+    SECTION("no leader term when the tick starts holds the fire without a claim") {
+        h.leader_epoch = std::nullopt;
+        h.runner.tick();
+        CHECK(h.enqueues.empty());
+        CHECK(h.approvals.get(p1)->consumed_at == 0);
+        CHECK(h.get(id).next_execution_at == 1);
+    }
+}
+
+TEST_CASE("ScheduleRunner: an auto fire's claim carries no leader term", "[schedule][runner][pg]") {
+    Harness h;
+    h.make_due("test.def", "interval", /*requires_approval=*/false);
+    h.runner.tick();
+    REQUIRE(h.enqueues.size() == 1);
+    CHECK(h.enqueues[0].approval_id.empty());
+    CHECK_FALSE(h.enqueues[0].fence_epoch.has_value());
+}
+
+TEST_CASE("ScheduleRunner: a throwing leader fence seam holds the refused ticket",
+          "[schedule][runner][approval][pg][account_person]") {
+    YUZU_REQUIRE_PG_DB_TPL(audit_db, schedrunner_audit_tpl);
+    yuzu::server::pg::PgPool audit_pool{{.conninfo = audit_db.dsn(), .size = 2}};
+    AuditStore runner_audit{audit_pool};
+    REQUIRE(runner_audit.is_open());
+    Harness h{[](const std::string&, const std::string&, const std::string&,
+                 const std::unordered_map<std::string, std::string>&) { return true; },
+              &runner_audit};
+    Mapping m{h};
+    h.model_outbox = true;
+    const auto id = h.make_due("test.def", "interval", /*requires_approval=*/true);
+    h.runner.tick();
+    const std::string p1 = h.only_pending();
+    REQUIRE(h.approvals.approve(p1, "boss", "ok").has_value());
+    m.map("admin", "p-one");
+    m.map("boss", "p-one");
+    h.leader_fence_throws = true;
+
+    h.runner.tick();
+    CHECK(h.enqueues.empty());
+    CHECK(h.approvals.get(p1)->consumed_at == 0);
+    CHECK(denied_details(runner_audit).empty());
+    CHECK(h.get(id).next_execution_at == 1);
+}
+
+TEST_CASE("ApprovalManager::retire_schedule_tickets_fenced: applies only under the current epoch",
+          "[schedule][runner][approval][approval_manager][pg]") {
+    Harness h;
+    const auto id = h.make_due("test.def", "interval", /*requires_approval=*/true);
+    h.runner.tick();
+    const std::string p1 = h.only_pending();
+    REQUIRE(h.approvals.approve(p1, "boss", "ok").has_value());
+    const std::string lock = yuzu::server::kServerBackgroundLeaderLock;
+
+    SECTION("a stale epoch is an error and settles nothing") {
+        const auto r = h.approvals.retire_schedule_tickets_fenced(
+            id, "k:1", {p1}, {.lock_name = lock, .epoch = kHarnessLeaderEpoch - 1});
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().starts_with("fenced out"));
+        CHECK(h.approvals.get(p1)->consumed_at == 0);
+    }
+    SECTION("a later epoch than the leader row is fenced out too") {
+        const auto r = h.approvals.retire_schedule_tickets_fenced(
+            id, "k:1", {p1}, {.lock_name = lock, .epoch = kHarnessLeaderEpoch + 1});
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().starts_with("fenced out"));
+        CHECK(h.approvals.get(p1)->consumed_at == 0);
+    }
+    SECTION("no leader row is fenced out (fail closed)") {
+        h.exec_sql("DELETE FROM leader_elector.leader_state");
+        const auto r = h.approvals.retire_schedule_tickets_fenced(
+            id, "k:1", {p1}, {.lock_name = lock, .epoch = kHarnessLeaderEpoch});
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().starts_with("fenced out"));
+        CHECK(h.approvals.get(p1)->consumed_at == 0);
+    }
+    SECTION("an invalid lock name is fenced out (fail closed)") {
+        const auto r = h.approvals.retire_schedule_tickets_fenced(
+            id, "k:1", {p1}, {.lock_name = "Not-Valid", .epoch = kHarnessLeaderEpoch});
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().starts_with("fenced out"));
+        CHECK(h.approvals.get(p1)->consumed_at == 0);
+    }
+    SECTION("an epoch change in flight blocks the retire, which then fences out") {
+        // Another session changes the epoch and has not committed: the strict fence reads the
+        // leader row FOR SHARE, so the retire waits for that change and then sees the new epoch.
+        yuzu::server::pg::PgConn other{PQconnectdb(h.instr_db.dsn().c_str())};
+        REQUIRE(PQstatus(other.get()) == CONNECTION_OK);
+        {
+            yuzu::server::pg::PgResult b{PQexec(other.get(), "BEGIN")};
+            REQUIRE(b.status() == PGRES_COMMAND_OK);
+            const std::string bump =
+                "UPDATE leader_elector.leader_state SET current_leader_epoch = " +
+                std::to_string(kHarnessLeaderEpoch + 1);
+            yuzu::server::pg::PgResult u{PQexec(other.get(), bump.c_str())};
+            REQUIRE(u.status() == PGRES_COMMAND_OK);
+        }
+        auto pending = std::async(std::launch::async, [&] {
+            return h.approvals.retire_schedule_tickets_fenced(
+                id, "k:1", {p1}, {.lock_name = lock, .epoch = kHarnessLeaderEpoch});
+        });
+        // Wait until the retire is blocked on the leader row's lock, observed from a third
+        // session (pg_stat_activity), so the check does not rest on a timing guess: a retire
+        // that does not lock the row (no FOR SHARE) never waits and fails here. Bounded at 10 s.
+        yuzu::server::pg::PgConn watcher{PQconnectdb(h.instr_db.dsn().c_str())};
+        REQUIRE(PQstatus(watcher.get()) == CONNECTION_OK);
+        bool blocked = false;
+        for (int i = 0; i < 1000 && !blocked; ++i) {
+            yuzu::server::pg::PgResult w{PQexec(
+                watcher.get(), "SELECT count(*) FROM pg_stat_activity WHERE datname = "
+                               "current_database() AND wait_event_type = 'Lock'")};
+            REQUIRE(w.status() == PGRES_TUPLES_OK);
+            blocked = std::string(PQgetvalue(w.get(), 0, 0)) != "0";
+            if (!blocked)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        CHECK(blocked);
+        CHECK(pending.wait_for(std::chrono::milliseconds(0)) == std::future_status::timeout);
+        {
+            yuzu::server::pg::PgResult c{PQexec(other.get(), "COMMIT")};
+            REQUIRE(c.status() == PGRES_COMMAND_OK);
+        }
+        const auto r = pending.get();
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().starts_with("fenced out"));
+        CHECK(h.approvals.get(p1)->consumed_at == 0);
+    }
+    SECTION("the current epoch retires once, then matches nothing") {
+        const auto r = h.approvals.retire_schedule_tickets_fenced(
+            id, "k:1", {p1}, {.lock_name = lock, .epoch = kHarnessLeaderEpoch});
+        REQUIRE(r.has_value());
+        CHECK(*r == 1);
+        const auto settled = h.approvals.get(p1);
+        REQUIRE(settled.has_value());
+        CHECK(settled->consumed_at != 0);
+        CHECK(settled->consumed_by == "schedule:k:1");
+        const auto again = h.approvals.retire_schedule_tickets_fenced(
+            id, "k:2", {p1}, {.lock_name = lock, .epoch = kHarnessLeaderEpoch});
+        REQUIRE(again.has_value());
+        CHECK(*again == 0);
+        CHECK(h.approvals.get(p1)->consumed_by == "schedule:k:1");
+    }
+}
+
+TEST_CASE("ScheduleRunner: a failed retire of a refused ticket holds the occurrence and writes "
+          "nothing until it succeeds",
+          "[schedule][runner][approval][pg][account_person]") {
+    YUZU_REQUIRE_PG_DB_TPL(audit_db, schedrunner_audit_tpl);
+    yuzu::server::pg::PgPool audit_pool{{.conninfo = audit_db.dsn(), .size = 2}};
+    AuditStore runner_audit{audit_pool};
+    REQUIRE(runner_audit.is_open());
+    Harness h{[](const std::string&, const std::string&, const std::string&,
+                 const std::unordered_map<std::string, std::string>&) { return true; },
+              &runner_audit};
+    Mapping m{h};
+    h.model_outbox = true;
+    auto id = h.make_due("test.def", "interval", /*requires_approval=*/true);
+    h.runner.tick();
+    const std::string p1 = h.only_pending();
+    REQUIRE(h.approvals.approve(p1, "boss", "ok").has_value());
+    m.map("admin", "p-one");
+    m.map("boss", "p-one");
+
+    h.block_retire();
+    h.runner.tick();
+    CHECK(h.enqueues.empty());
+    CHECK(h.get(id).next_execution_at == 1); // held, not advanced
+    CHECK(h.approvals.get(p1)->consumed_at == 0);
+    CHECK(h.approvals.query({.status = "pending"}).empty()); // no fresh ask yet
+    CHECK(denied_details(runner_audit).empty());
+
+    h.unblock_retire();
+    h.runner.tick();
+    CHECK(h.enqueues.empty());
+    CHECK(h.approvals.get(p1)->consumed_at != 0);
+    CHECK(h.only_pending() != p1);
+    CHECK(denied_details(runner_audit).size() == 1);
+}
+
+TEST_CASE("ScheduleRunner: a refused ticket is audited even when a pending ask already holds the "
+          "occurrence",
+          "[schedule][runner][approval][pg][account_person]") {
+    YUZU_REQUIRE_PG_DB_TPL(audit_db, schedrunner_audit_tpl);
+    yuzu::server::pg::PgPool audit_pool{{.conninfo = audit_db.dsn(), .size = 2}};
+    AuditStore runner_audit{audit_pool};
+    REQUIRE(runner_audit.is_open());
+    Harness h{[](const std::string&, const std::string&, const std::string&,
+                 const std::unordered_map<std::string, std::string>&) { return true; },
+              &runner_audit};
+    Mapping m{h};
+    h.model_outbox = true;
+    auto id = h.make_due("test.def", "interval", /*requires_approval=*/true);
+
+    h.runner.tick();
+    const std::string p1 = h.only_pending();
+    REQUIRE(h.approvals.approve(p1, "boss", "ok").has_value());
+    const auto first = h.approvals.get(p1);
+    REQUIRE(first.has_value());
+    // A second ask for the same schedule, still pending: step 2 returns before step 4.
+    const auto p2 = h.approvals.submit(first->definition_id, first->submitted_by,
+                                       first->scope_expression, id, ApprovalOrigin::kSchedule,
+                                       first->target_plugin, first->target_action);
+    REQUIRE(p2.has_value());
+    m.map("admin", "p-one");
+    m.map("boss", "p-one");
+
+    h.runner.tick();
+    CHECK(h.enqueues.empty());
+    CHECK(h.approvals.get(p1)->consumed_at != 0);
+    const auto denied = denied_details(runner_audit);
+    REQUIRE(denied.size() == 1);
+    CHECK(denied[0] == "approval_person_mapping_refused approval_id=" + p1 +
+                           " schedule_id=" + id + " reason=same_person");
+    CHECK(h.only_pending() == *p2); // the earlier pending ask still holds the occurrence
+    h.runner.tick(); // retired: never audited again
+    CHECK(denied_details(runner_audit).size() == 1);
+}
+
+TEST_CASE("ScheduleRunner: an approved ticket whose submitter can never be resolved to a person "
+          "does not fire",
+          "[schedule][runner][approval][pg][account_person]") {
+    YUZU_REQUIRE_PG_DB_TPL(audit_db, schedrunner_audit_tpl);
+    yuzu::server::pg::PgPool audit_pool{{.conninfo = audit_db.dsn(), .size = 2}};
+    AuditStore runner_audit{audit_pool};
+    REQUIRE(runner_audit.is_open());
+    Harness h{[](const std::string&, const std::string&, const std::string&,
+                 const std::unordered_map<std::string, std::string>&) { return true; },
+              &runner_audit};
+    Mapping m{h};
+    yuzu::MetricsRegistry metrics;
+    h.approvals.set_metrics(&metrics);
+    // Two links spelling one principal, oidc:a#b#c, for two different SCIM users.
+    const std::string submitter = "oidc:a#b#c";
+    const auto id =
+        h.make_due("test.def", "interval", /*requires_approval=*/true, "", submitter);
+
+    h.runner.tick();
+    const std::string p1 = h.only_pending();
+    REQUIRE(h.approvals.approve(p1, "boss", "ok").has_value());
+    const auto one = m.scim.create_resource("amb-one");
+    const auto two = m.scim.create_resource("amb-two");
+    REQUIRE((one.has_value() && two.has_value()));
+    REQUIRE(m.scim.upsert_link("a", "b#c", one->scim_id));
+    REQUIRE(m.scim.upsert_link("a#b", "c", two->scim_id));
+
+    h.runner.tick();
+    CHECK(h.enqueues.empty());
+    CHECK(h.approvals.get(p1)->consumed_at != 0);
+    CHECK(h.only_pending() != p1);
+    CHECK(redeem_refusals(metrics, "undecidable") == 1.0);
+    h.runner.tick(); // retired: not checked or counted again
+    CHECK(h.enqueues.empty());
+    CHECK(redeem_refusals(metrics, "undecidable") == 1.0);
+    const auto denied = denied_details(runner_audit);
+    REQUIRE(denied.size() == 1);
+    CHECK(denied[0] == "approval_person_mapping_refused approval_id=" + p1 +
+                           " schedule_id=" + id + " reason=undecidable cause=ambiguous_link");
+}
+
+TEST_CASE("ScheduleRunner: an unreadable person mapping holds the approved occurrence",
+          "[schedule][runner][approval][pg][account_person]") {
+    YUZU_REQUIRE_PG_DB_TPL(audit_db, schedrunner_audit_tpl);
+    yuzu::server::pg::PgPool audit_pool{{.conninfo = audit_db.dsn(), .size = 2}};
+    AuditStore runner_audit{audit_pool};
+    REQUIRE(runner_audit.is_open());
+    Harness h{[](const std::string&, const std::string&, const std::string&,
+                 const std::unordered_map<std::string, std::string>&) { return true; },
+              &runner_audit};
+    Mapping m{h};
+    yuzu::MetricsRegistry metrics;
+    h.approvals.set_metrics(&metrics);
+    h.model_outbox = true;
+    auto id = h.make_due("test.def", "interval", /*requires_approval=*/true);
+
+    h.runner.tick();
+    const std::string p1 = h.only_pending();
+    REQUIRE(h.approvals.approve(p1, "boss", "ok").has_value());
+    h.exec_sql("ALTER TABLE account_person_store.principal_version RENAME TO pv_gone");
+
+    h.runner.tick();
+    CHECK(h.enqueues.empty());
+    CHECK(h.get(id).execution_count == 0);
+    CHECK(h.get(id).next_execution_at == 1);
+    CHECK(h.approvals.get(p1)->status == "approved");
+    CHECK(h.approvals.get(p1)->consumed_at == 0);
+    CHECK(h.approvals.query({.status = "pending"}).empty()); // held, not asked again
+    CHECK(redeem_refusals(metrics, "unreadable") == 1.0);
+    CHECK(denied_details(runner_audit).empty()); // a hold writes no row
+
+    h.exec_sql("ALTER TABLE account_person_store.pv_gone RENAME TO principal_version");
+    h.runner.tick();
+    REQUIRE(h.enqueues.size() == 1);
+    CHECK(h.enqueues[0].approval_id == p1);
 }

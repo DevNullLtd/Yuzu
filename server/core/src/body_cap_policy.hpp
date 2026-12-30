@@ -778,6 +778,13 @@ inline constexpr BodyCapEntry kBodyCapTable[] = {
     // a verb-scoped row would drop the whole prefix to the shorter row (rule 4).
     {kBodyCapAnyMethod, "/api/v1/crypto/revocation-sources", 192u * 1024, false,
      "crypto_revocation_sources", kJsonValuesOff},
+    // /api/v1/account-persons (four-eyes P3, account_person_routes.cpp): the set PUT carries
+    // {principal, person_id} and the clear POST {principal}, so 4 KiB mirrors
+    // kAccountPersonBodyMaxBytes (a static_assert in the routes TU pins the pair). The gates
+    // (the administrator predicate) run in the handler after httplib buffered the body. ANY
+    // method: the list GET carries no body.
+    {kBodyCapAnyMethod, "/api/v1/account-persons", 4u * 1024, false, "account_persons",
+     kJsonValuesOff},
     // /api/v1/outbound/connections (outbound_connection_routes.cpp): a create or replace body
     // holds a secret and at most 256 definition references, so 96 KiB mirrors
     // outbound::kConnectionBodyMaxBytes (a static_assert in the routes TU pins the pair). The

@@ -11,6 +11,9 @@
 #include "json_extract.hpp" // extract_json_string
 #include "outbound_submit_ticket.hpp" // approver_permission_for (the extra approver permission table)
 #include "pg_error_class.hpp" // is_permanent_pg_error (store-failure classification)
+#include <yuzu/log_token.hpp>
+
+#include "refusal_log_throttle.hpp" // RefusalLogThrottle (repeated person-mapping refusals)
 #include "rest_a4_envelope.hpp" // detail::error_json_a4, make_correlation_id
 #include "rest_audit.hpp" // detail::emit_behavioral_audit (audit-before-mutate)
 #include "web_utils.hpp" // log_safe (#2542 PR-7 promotion, reused not duplicated)
@@ -389,13 +392,111 @@ void handle_review(const Deps& deps, const httplib::Request& req, httplib::Respo
         return;
     }
 
-    auto result = is_approve ? deps.approval_manager->approve(id, reviewer, comment)
-                             : deps.approval_manager->reject(id, reviewer, comment);
+    ReviewDecisionNote decision_note;
+    auto result = is_approve ? deps.approval_manager->approve(id, reviewer, comment, &decision_note)
+                             : deps.approval_manager->reject(id, reviewer, comment, &decision_note);
     if (!result) {
+        // Four-eyes P3: a person mapping that can NEVER be decided (an ambiguous SCIM link, too
+        // many '#' splits, an invalid name) refuses the APPROVE for good. 409, not the 400 of a
+        // refusal the request itself caused and not the retryable 503 of a read that failed: the
+        // request conflicts with the state of the mapping. When the reviewer's own account is the
+        // undecidable side and the request side is otherwise approvable, another reviewer may
+        // approve. Otherwise the ticket is rejected: an ambiguous link has no supported repair in
+        // this release, and a name cause is the name's own fault. No retry hint (retry_after_ms
+        // null), so an agentic worker stops instead of looping; the ticket is unchanged and still
+        // pending.
+        const bool blocked_reviewer =
+            decision_note.undecidable_side == UndecidableSide::kReviewerBlocked;
+        const bool reviewer_side =
+            blocked_reviewer || decision_note.undecidable_side == UndecidableSide::kReviewer;
+        if (result.error() == kReviewerPersonUndecidableMessage ||
+            result.error() == kBlockedReviewerPersonUndecidableMessage ||
+            result.error() == kPersonMappingUndecidableMessage) {
+            res.status = 409;
+            (void)deps.audit_fn(req, audit_action, "denied", "approval", audit_id,
+                                "person_mapping_undecidable");
+            // A caller can repeat this for as long as it likes: one warn per ticket per minute.
+            static RefusalLogThrottle undecidable_log;
+            if (undecidable_log.should_warn(audit_id))
+                spdlog::warn(
+                    "approval {} refused: id={} reviewer={} reason=person_mapping_undecidable",
+                    verb, audit_id, log_safe(reviewer));
+            else
+                spdlog::debug("approval {} refused again: id={} reviewer={} cause={} "
+                              "person_mapping_undecidable",
+                              verb, audit_id, log_safe(reviewer), decision_note.undecidable_cause);
+            nlohmann::json trigger = {
+                {"showToast", {{"message", result.error()}, {"level", "error"}}}};
+            res.set_header("HX-Trigger",
+                           trigger.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
+            // The remediation follows the side and the cause. Neither cause has a repair in the
+            // product: an ambiguous link has no supported repair in this release, and a name that
+            // is too long or has too many '#' splits is the name's own fault.
+            const bool link_cause = decision_note.undecidable_cause == "ambiguous_link";
+            std::string remediation;
+            if (reviewer_side) {
+                remediation = blocked_reviewer
+                                  ? "this will NOT clear on retry for this reviewer: rejecting is "
+                                    "possible"
+                                  : "this will NOT clear on retry for this reviewer: another "
+                                    "reviewer whose account resolves may approve, and rejecting is "
+                                    "also possible";
+                if (link_cause)
+                    remediation += ". The cause is an ambiguous account link, which has no "
+                                   "supported repair in this release "
+                                   "(docs/user-manual/server-admin.md, \"An ambiguous account "
+                                   "link\")";
+                remediation += "; the approval ticket is unchanged and still pending";
+            } else if (link_cause) {
+                remediation =
+                    "this will NOT clear on retry: an account link behind this decision is "
+                    "ambiguous, which has no supported repair in this release "
+                    "(docs/user-manual/server-admin.md, \"An ambiguous account link\"). Reject "
+                    "the request; the approval ticket is unchanged and still pending";
+            } else {
+                remediation =
+                    "this will NOT clear on retry: an account name behind this decision cannot be "
+                    "resolved to a person, and no account link edit changes that. Reject the "
+                    "request; the approval ticket is unchanged and still pending";
+            }
+            write_a4(res, 409, result.error(), remediation);
+            return;
+        }
+        // Four-eyes P3: an unreadable person mapping decided nothing, so it is a retryable 503
+        // (and a denied row), never the 400 of a decision the store made.
+        if (result.error() == kPersonMappingUnreadableMessage) {
+            res.status = 503;
+            (void)deps.audit_fn(req, audit_action, "denied", "approval", audit_id,
+                                "person_mapping_unreadable");
+            static RefusalLogThrottle unreadable_log;
+            if (unreadable_log.should_warn(audit_id))
+                spdlog::warn(
+                    "approval {} refused: id={} reviewer={} reason=person_mapping_unreadable", verb,
+                    audit_id, log_safe(reviewer));
+            else
+                spdlog::debug("approval {} refused again: id={} reviewer={} "
+                              "person_mapping_unreadable",
+                              verb, audit_id, log_safe(reviewer));
+            nlohmann::json trigger = {
+                {"showToast", {{"message", result.error()}, {"level", "error"}}}};
+            res.set_header("HX-Trigger",
+                           trigger.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
+            write_a4(res, 503, result.error(),
+                     "retry the request; the approval ticket is unchanged and still pending",
+                     /*retry_after_ms=*/5000);
+            return;
+        }
         write_denied(result.error(), result.error());
         return;
     }
-    (void)deps.audit_fn(req, audit_action, "success", "approval", audit_id, kAssuranceDetail);
+    // A reject that went ahead through a permanently undecidable comparison says so, with the
+    // closed cause token, so the audit row shows the decision was made without the comparison.
+    const std::string success_detail =
+        decision_note.undecidable_cause.empty()
+            ? std::string(kAssuranceDetail)
+            : std::string(kAssuranceDetail) + " person_mapping_undecidable=" +
+                  decision_note.undecidable_cause;
+    (void)deps.audit_fn(req, audit_action, "success", "approval", audit_id, success_detail);
     if (is_approve) {
         // #4654 R9 (2026-12-12): analytics is readable under Infrastructure:Read and
         // exportable to sinks, so these events carry the reviewer only: never the review

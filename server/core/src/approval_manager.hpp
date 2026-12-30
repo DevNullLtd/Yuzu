@@ -28,6 +28,8 @@
 /// to be locally wrong gets a loud signal instead of silent loss.
 
 #include "approval_request_limits.hpp" // kMaxRequestJsonBytes
+#include "human_root.hpp"              // four-eyes P3: HumanRootResolver
+#include "schedule_retire_fence.hpp"   // retire_schedule_tickets_fenced
 
 #include <cstddef>
 #include <cstdint>
@@ -165,8 +167,9 @@ struct Approval {
     // submitted_by → reviewed_by → consumed_by. For a schedule ticket (#6096) it is
     // `schedule:<schedule_id>:<next_execution_at>` (the occurrence it settled),
     // `schedule:ledger-spent:<schedule_id>:<next_execution_at>` (a ticket the outbox ledger
-    // showed an EARLIER occurrence had used), or `schedule:legacy-6096` for a ticket the v2
-    // migration retired.
+    // showed an EARLIER occurrence had used), `schedule:person-mapping-refused:<schedule_id>:
+    // <next_execution_at>` (a ticket the person check refused at fire time, retired without a
+    // run; four-eyes P3), or `schedule:legacy-6096` for a ticket the v2 migration retired.
     std::string consumed_by;
     /// Empty for an interactively-submitted ticket (workflow_routes.cpp) or an
     /// MCP-minted one (mcp_server.cpp); set to the owning schedule's id for a
@@ -287,19 +290,9 @@ inline constexpr std::size_t kMaxExcludedRootBytes = 256;
 /// store would refuse the stored state") drives the page and the real `approve()` from the same
 /// rows, and test_approval_manager_bound.cpp pins the predicate on its own states. The dashboard uses this to offer Approve only when the store would not refuse it
 /// for these reasons. A reviewer who is themselves excluded or the submitter is a separate,
-/// per-viewer question (`reviewer_is_excluded`).
+/// per-viewer question, which the page decides through
+/// `match_review_roots` (human_root.hpp), the rule `approve()` applies.
 [[nodiscard]] bool approval_state_is_approvable(const Approval& a);
-
-/// THE excluded-reviewer predicate (#6062): is `reviewer` one of the human roots barred
-/// from approving? Byte-for-byte, the same comparison as the submitter check (a root IS
-/// the principal name at this layer; ADR-0033 section 7's resolution table is applied by
-/// whoever builds `excluded_roots` and picks the reviewer). `approve()`, the redemption
-/// integrity re-check and the dashboard (which hides Approve, never Reject, from an
-/// excluded viewer) all decide through this one function, so the page cannot offer a
-/// button the store refuses or hide one it allows. A caller that holds an `Approval` must
-/// ALSO refuse on `excluded_roots_unreadable`: an unreadable list is not an empty one.
-[[nodiscard]] bool reviewer_is_excluded(const std::string& reviewer,
-                                        const std::vector<std::string>& excluded_roots);
 
 /// Whether a stored bound request can be shown to a reviewer and verified (#6062): at
 /// most `kMaxRequestJsonBytes`, nested no deeper than `kMaxRequestJsonDepth`, and a JSON
@@ -352,10 +345,44 @@ inline constexpr const char* kExcludedReviewerMessage =
     "reviewer is excluded from approving this request";
 inline constexpr const char* kExcludedRootsUnreadableMessage =
     "this request's excluded reviewers could not be read; it cannot be approved";
+/// Four-eyes P3: the account-to-person mapping of the reviewer, the submitter or an excluded
+/// root could not be read, so whether they are one person is unknown and the review is refused.
+inline constexpr const char* kPersonMappingUnreadableMessage =
+    "the person mapping of this reviewer could not be read; the review was refused, retry";
+/// Four-eyes P3: the comparison of the reviewer with the submitter or an excluded root can NEVER
+/// be decided (human_root.hpp, "TRANSIENT versus PERMANENT": an ambiguous SCIM link, too many '#'
+/// splits or an invalid name), so an APPROVE is refused for good. A retry cannot change it, so it
+/// is not a retryable answer; the request can still be rejected.
+inline constexpr const char* kPersonMappingUndecidableMessage =
+    "the person mapping behind this approval can never be decided, so it cannot be approved; "
+    "reject the request";
+/// The same refusal when the reviewer is the only root that cannot be decided
+/// (`UndecidableSide::kReviewer`): another reviewer may still approve.
+inline constexpr const char* kReviewerPersonUndecidableMessage =
+    "the reviewer's own account cannot be resolved to a person, so this reviewer cannot approve; "
+    "another reviewer whose account resolves may approve, or the request can be rejected";
+/// The reviewer is the only permanent fault but something on the request side also stops an
+/// approval for now or for good (`UndecidableSide::kReviewerBlocked`): nothing is promised about
+/// another reviewer.
+inline constexpr const char* kBlockedReviewerPersonUndecidableMessage =
+    "the reviewer's own account cannot be resolved to a person, so this reviewer cannot approve; "
+    "the request can be rejected";
 inline constexpr const char* kBoundRequestUnreadableMessage =
     "this request's frozen content could not be read or verified; it cannot be approved";
 inline constexpr const char* kBoundRequestRequiredMessage =
     "this approval origin requires a bound request; use submit_bound";
+
+/// What one review decision learned about the person mapping, for the caller's audit row
+/// (four-eyes P3). `undecidable_cause` is a closed `unresolved_cause_name` token, set only when a
+/// comparison is permanently undecidable: on a REJECT that went ahead through it (rejecting is
+/// the safe direction), and on an APPROVE that was refused for it (so the caller can word its
+/// remediation for the cause: an ambiguous link or a name that cannot be resolved). Empty otherwise, so a
+/// decision made on a decided mapping adds nothing.
+struct ReviewDecisionNote {
+    std::string undecidable_cause;
+    /// With a refused APPROVE only: which side cannot be decided (`UndecidableSide`).
+    UndecidableSide undecidable_side{UndecidableSide::kNone};
+};
 
 struct ApprovalQuery {
     std::string status;
@@ -419,6 +446,11 @@ enum class ConsumeFailure {
     kForeignSubmitter, ///< recalled by a principal other than the ticket's submitter (#2442)
     kExpired,       ///< approved but unconsumed past kApprovalTicketTtlSeconds since its review
                     ///< (#6061) — refused at consume by DATABASE time, no submit() sweep needed
+    kMappingUndecidable, ///< four-eyes P3: an approved ticket whose reviewer-versus-submitter or
+                    ///< reviewer-versus-excluded-root comparison is PERMANENTLY undecidable
+                    ///< (human_root.hpp: an ambiguous link, too many '#' splits, an invalid name),
+                    ///< so the redemption integrity re-check can never answer. NOT retryable, and
+                    ///< distinct from kStoreError (a transient read failure). Ticket UNTOUCHED.
 };
 
 /// The one refusal message this STORE returns for every "this ticket cannot
@@ -479,6 +511,8 @@ enum class ConsumeFailure {
         return "foreign_submitter";
     case ConsumeFailure::kExpired:
         return "expired";
+    case ConsumeFailure::kMappingUndecidable:
+        return "mapping_undecidable";
     }
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic pop
@@ -531,6 +565,24 @@ struct StoreReadError {
     std::string sqlstate;
 };
 
+/// Why `ApprovalManager::schedule_redemption_check` refused an approved ticket.
+enum class RedemptionRefusal : std::uint8_t {
+    kUndecidable, ///< a reviewer comparison can never be decided (the person mapping)
+    kSamePerson,  ///< the reviewer is the submitter's human, or an excluded root's
+    kIntegrity,   ///< any other fault of the stored row
+};
+
+/// The answer of `schedule_redemption_check` for a row that could be judged.
+struct RedemptionVerdict {
+    /// Empty: the stored row is sound. Set: the ticket must not be acted on.
+    std::optional<RedemptionRefusal> refusal;
+    /// kUndecidable: the closed cause token (`unresolved_cause_name`). Other refusals: a short
+    /// cause for the server log. Empty when sound.
+    std::string cause;
+    /// With kUndecidable only: which side cannot be decided.
+    UndecidableSide mapping_side{UndecidableSide::kNone};
+};
+
 struct ConsumeError {
     ConsumeFailure kind{ConsumeFailure::kStoreError};
     std::string message;
@@ -563,6 +615,11 @@ struct ConsumeError {
     /// precondition) — those never reached the binding check, so there is
     /// nothing masked to flag.
     bool binding_check_unevaluated = false;
+    /// With `kMappingUndecidable` only: the closed cause token (`unresolved_cause_name`), so a
+    /// surface can tell an ambiguous link from a name that cannot be resolved.
+    std::string mapping_cause{};
+    /// With `kMappingUndecidable` only: which side cannot be decided.
+    UndecidableSide mapping_side{UndecidableSide::kNone};
 };
 
 /// One `kPrecondition` denial, handed to the observer installed with
@@ -610,6 +667,36 @@ public:
     /// Set ONCE during single-threaded startup, before any consume; null (the default)
     /// disables emission.
     void set_metrics(yuzu::MetricsRegistry* m) noexcept { metrics_ = m; }
+
+    /// The counter of a person-mapping refusal (four-eyes P3): a review or redemption that was
+    /// refused because the mapping could not be read (`unreadable`, transient) or can never be
+    /// decided (`undecidable`, permanent). `op` is the decision that was refused. The pairs below
+    /// are the whole label set, pre-seeded to 0 in server.cpp from this one array, so a new pair
+    /// is added here and nowhere else.
+    static constexpr const char* kPersonMappingRefusedMetric =
+        "yuzu_server_approval_person_mapping_refused_total";
+    struct PersonMappingRefusal {
+        std::string_view op;
+        std::string_view reason;
+    };
+    static constexpr PersonMappingRefusal kPersonMappingRefusals[] = {
+        {"approve", "unreadable"}, {"approve", "undecidable"}, {"reject", "unreadable"},
+        {"redeem", "unreadable"},  {"redeem", "undecidable"},  {"cover", "unreadable"},
+        {"cover", "undecidable"}};
+
+    /// Four-eyes P3: the resolver every "is this reviewer the same human" decision goes through
+    /// (approve, reject, the redemption re-check of consume_ticket and
+    /// schedule_redemption_check, and the dashboard through
+    /// `human_root_resolver`). Set ONCE during single-threaded startup; null restores the
+    /// default, `RawNameHumanRootResolver` (each principal is only itself), which tests use.
+    /// Production wires the `AccountPersonStore` (server.cpp). The resolver must outlive this
+    /// manager.
+    void set_human_root_resolver(const HumanRootResolver* resolver) noexcept {
+        human_root_resolver_ = resolver != nullptr ? resolver : &raw_name_resolver_;
+    }
+    [[nodiscard]] const HumanRootResolver& human_root_resolver() const noexcept {
+        return *human_root_resolver_;
+    }
 
     /// Install the observer that records a `kPrecondition` denial in the audit trail
     /// (#6062: "a precondition denial gets an audit row plus a counter" - at the
@@ -826,11 +913,15 @@ public:
     std::expected<int, StoreReadError>
     pending_count_for_checked(const std::string& submitted_by) const;
 
+    /// `note` (optional) receives what the decision learned about the person mapping that its
+    /// caller records in its audit row (`ReviewDecisionNote`).
     std::expected<void, std::string> approve(const std::string& id, const std::string& reviewer,
-                                             const std::string& comment);
+                                             const std::string& comment,
+                                             ReviewDecisionNote* note = nullptr);
 
     std::expected<void, std::string> reject(const std::string& id, const std::string& reviewer,
-                                            const std::string& comment);
+                                            const std::string& comment,
+                                            ReviewDecisionNote* note = nullptr);
 
     /// Atomically consume an APPROVED, not-yet-consumed approval as a one-time
     /// ticket (#289). Returns ok() iff THIS call transitioned consumed_at
@@ -861,12 +952,27 @@ public:
     /// a dead one. Read-only; consumes nothing.
     [[nodiscard]] std::expected<bool, std::string> ticket_is_live(const std::string& id) const;
 
+    /// The redemption integrity check of `consume_ticket` for a redeemer that does not consume:
+    /// ScheduleRunner::fire_with_approval, which settles a schedule ticket itself. Applies the
+    /// same `approval_integrity_fault` rule to `a`, an approved row the caller has read, on the
+    /// resolver's pooled read; the caller must hold no pool lease (see `covers_continuation`).
+    /// An error means nothing was decided (the store is not open, the person mapping could not be
+    /// read, or the request digest could not be computed): the caller holds and asks again. A
+    /// person-mapping refusal is counted under op="redeem". Read-only; it does not judge
+    /// liveness, status, consumption, origin or target, which stay with the caller.
+    [[nodiscard]] std::expected<RedemptionVerdict, StoreReadError>
+    schedule_redemption_check(const Approval& a) const;
+
     /// Does the already-SPENT ticket `id` still cover a continuation call (`approval_continuation.hpp`)
     /// by `principal` on the `expected_origin` surface, for exactly `definition_id` and
-    /// `scope_expression`? ONE read-only SELECT, no write, on the database clock. True only
+    /// `scope_expression`? ONE read-only SELECT, no write, on the database clock, then one read of
+    /// the person mapping. True only
     /// when ALL hold: status approved; origin, definition_id and scope_expression equal; submitted_by
     /// and consumed_by both equal `principal` (a non-empty one); reviewed_by non-empty and not the
-    /// submitter; request_json, request_digest and excluded_roots all empty (an UNBOUND ticket only:
+    /// submitter's human (the SELECT refuses equal names; the mapping read, through the manager's
+    /// `HumanRootResolver`, refuses a reviewer the mapping places on the submitter's person, so a
+    /// mapping set after the ticket was spent still ends the cover; a mapping that cannot be read
+    /// is an error, never a cover); request_json, request_digest and excluded_roots all empty (an UNBOUND ticket only:
     /// a four-eyes ticket binds one request and never covers a second); consumed_at is set, no
     /// older than `approval_continuation::kCoverSeconds` and not ahead of now by more than
     /// `kApprovalReviewedAtSlackSeconds`; and the ticket is still inside its own 7-day lifetime
@@ -875,13 +981,20 @@ public:
     /// is refused learns nothing about WHICH condition failed. An empty argument or an origin that
     /// names no concrete surface is `false` too. A store failure is an error, never `false`, so the
     /// caller can answer it as it answers any other store fault on the lookup (fail closed, retry).
+    /// A reviewer or submitter name that can NEVER be compared (human_root.hpp: an ambiguous link,
+    /// too many '#' splits, an invalid name) is also `false`, but it is counted
+    /// (`kPersonMappingRefusedMetric{op="cover",reason="undecidable"}`), logged throttled, and its
+    /// closed cause token (`unresolved_cause_name`) is written to `*refusal_cause` when the caller
+    /// passes one, for its server-side audit row only; the answer to the client is unchanged.
+    /// `*refusal_cause` is untouched for every other answer.
     /// Two production callers: the MCP C8 cover arm, and the file search job runner's cover
     /// (`file_search_job_approval_covers`, for a job's tick: owner ruling 2026-12-07); a third
     /// caller is a security decision (the #1398 routed row).
     [[nodiscard]] std::expected<bool, StoreReadError>
     covers_continuation(const std::string& id, const std::string& principal,
                         ApprovalOrigin expected_origin, const std::string& definition_id,
-                        const std::string& scope_expression) const;
+                        const std::string& scope_expression,
+                        std::string* refusal_cause = nullptr) const;
 
     /// The schedule-origin retire (#6096): settle the approved or rejected tickets `ids` of
     /// `schedule_id` once the ScheduleRunner has settled an occurrence, so a scheduled
@@ -889,7 +1002,8 @@ public:
     /// ledger also decides). One guarded UPDATE keyed on
     /// `consumed_at = 0` (not a read followed by a write) and on `id = ANY(ids)`, stamped from
     /// DATABASE time, with `consumed_by = 'schedule:' + occurrence_id`, where `occurrence_id` is
-    /// the outbox key (`schedule_id:next_execution_at`) or `ledger-spent:<that key>`, so the
+    /// the outbox key (`schedule_id:next_execution_at`), `ledger-spent:<that key>` or
+    /// `person-mapping-refused:<that key>`, so the
     /// evidence chain is never empty.
     /// Returns the number of rows THIS call retired; 0 is not an error (empty `ids`, nothing
     /// unsettled, or another caller got there first). Pending tickets are never touched.
@@ -910,22 +1024,42 @@ public:
     ///
     /// Every retire site settles only observed ids, by a CAS from unsettled. The enqueue site
     /// and the already-ran site run after the outbox row exists; the ledger-spent site settles
-    /// tickets whose outbox row belongs to an EARLIER occurrence; the rejected-skip site has no
-    /// outbox row.
+    /// tickets whose outbox row belongs to an EARLIER occurrence; the rejected-skip site and the
+    /// person-mapping refusal site (one approved ticket the person check refused, before any
+    /// enqueue) have no outbox row, and both only retire (the deny direction).
     ///
-    /// Deliberately NOT epoch-fenced. The only fenced write is the outbox INSERT
-    /// (`ScheduleRunner::tick` is FencedLeaderOnly). On the enqueue paths the retire only runs
-    /// after the outbox row exists (Enqueued or AlreadyEnqueued, whoever wrote it). On the
-    /// rejected-skip path there is no outbox row; the retire is an observed-ids-only CAS from
-    /// unsettled, so a stale leader can only settle tickets it saw (the deny direction).
+    /// Deliberately NOT epoch-fenced, except the person-mapping refusal site (an APPROVED
+    /// ticket the current leader may be queuing), which uses retire_schedule_tickets_fenced
+    /// below. Otherwise the only fenced write is the outbox INSERT (`ScheduleRunner::tick` is
+    /// FencedLeaderOnly). On the enqueue paths the retire only runs after the outbox row exists
+    /// (Enqueued or AlreadyEnqueued, whoever wrote it). On the rejected-skip path there is no
+    /// outbox row; the retire is an observed-ids-only CAS from unsettled, so a stale leader can
+    /// only settle tickets it saw (the deny direction).
     /// Fencing it would only turn a harmless late settle into an extra held tick.
     ///
     /// A store failure is an error, not 0: the runner then holds the occurrence and retries,
     /// which is safe because the enqueue is idempotent. `consume_ticket` still refuses
-    /// kSchedule origins; this is the only path that settles a scheduled ticket.
+    /// kSchedule origins; these two methods are the only paths that settle a scheduled ticket.
     [[nodiscard]] std::expected<int, std::string>
     retire_schedule_tickets(const std::string& schedule_id, const std::string& occurrence_id,
                             const std::vector<std::string>& ids);
+
+    /// The same retire, epoch-fenced in the strict form (LeaderElector::epoch_fence_share_sql:
+    /// the leader row is read FOR SHARE, so a change of leader cannot commit while it runs): it
+    /// settles nothing unless `fence.epoch` is the current epoch of `fence.lock_name`. Used
+    /// for the person-mapping refusal only (the one refusal retire: an APPROVED ticket retired
+    /// before any outbox row exists, recording a refusal), with the term the runner read before
+    /// its ticket and ledger reads; the runner's claim of an approved ticket is fenced on the
+    /// same term. What remains is the outbox claim's own window: an earlier leader's claim not
+    /// yet committed across the change of leader (that claim's fence is the non-strict form;
+    /// owner ruling 2026-12-27 accepts the window). A stale
+    /// epoch, no leader row or an invalid lock name is an error, never 0, so the caller holds
+    /// the occurrence for the current leader.
+    [[nodiscard]] std::expected<int, std::string>
+    retire_schedule_tickets_fenced(const std::string& schedule_id,
+                                   const std::string& occurrence_id,
+                                   const std::vector<std::string>& ids,
+                                   const ScheduleRetireFence& fence);
 
     /// ORIGIN-DECLARED consume with a pre-consume recheck (#2443, #6062). A ticket can sit
     /// approved-but-unconsumed for up to the 7-day TTL, so the state its effect
@@ -1009,6 +1143,12 @@ public:
                                                      const ConsumePrecondition& precondition);
 
 private:
+    /// The ONE retire body behind both public retire methods; `fence` null = unfenced.
+    std::expected<int, std::string> retire_schedule_core(const std::string& schedule_id,
+                                                         const std::string& occurrence_id,
+                                                         const std::vector<std::string>& ids,
+                                                         const ScheduleRetireFence* fence);
+
     /// The ONE consume body behind both public overloads. `held` is the caller's
     /// transaction connection, or nullptr for the pooled path (own bounded leases,
     /// exactly the pre-#6062 behaviour).
@@ -1032,10 +1172,13 @@ private:
     std::expected<void, std::string> set_review_status(const std::string& id,
                                                        const std::string& status,
                                                        const std::string& reviewer,
-                                                       const std::string& comment);
+                                                       const std::string& comment,
+                                                       ReviewDecisionNote* note);
 
     pg::PgPool& pool_;
     bool open_{false};
+    RawNameHumanRootResolver raw_name_resolver_;
+    const HumanRootResolver* human_root_resolver_{&raw_name_resolver_}; // startup only, see setter
     // Protects ONLY submit()'s compound cap-check + expiry-sweep + insert
     // (G4-UHP-MCP-005) — narrowed from the SQLite era's "all db_ access"
     // scope now that Postgres's own per-row/per-statement concurrency
@@ -1046,6 +1189,9 @@ private:
     // check-then-act is an ADR-2002 (HA) concern, not addressed here.
     mutable std::mutex mtx_;
     yuzu::MetricsRegistry* metrics_{nullptr};     // borrowed; set_metrics, startup only
+    /// Adds one to `kPersonMappingRefusedMetric`; a no-op without a registry. Only the pairs in
+    /// `kPersonMappingRefusals` are counted, so a typo at a call site mints no series.
+    void count_person_mapping_refusal(std::string_view op, std::string_view reason) const;
     PreconditionDenialObserver denial_observer_;  // set_..._observer, startup only
     std::function<void(ConsumeTestStage)> consume_test_hook_; // tests only, see the setter
 };

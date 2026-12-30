@@ -216,11 +216,24 @@ TEST_CASE("operate pages: Approvals copy is exact and claims no second person",
     CHECK(has(js, "maxlength: 1000"));
     CHECK(has(js, "list.getAttribute('data-can-decide') === '1'"));
     // An excluded reviewer (#6062) keeps the decision container (the store lets an excluded
-    // root REJECT) and loses only the Approve button; the submitter loses both.
-    CHECK(has(js, "field(detail, 'actions').hidden = !(pending && !mine && canDecide);"));
-    CHECK(has(js, "field(detail, 'excluded').hidden = !(pending && !mine && excluded && canDecide);"));
+    // root REJECT) and loses only the Approve button; the submitter loses both. Four-eyes P3: a
+    // person mapping the server could not read loses both too, with its own hint.
+    CHECK(has(js, "field(detail, 'actions').hidden = !(pending && !mine && canDecide && !personUnknown);"));
+    CHECK(has(js, "field(detail, 'excluded').hidden = !(pending && !mine && excluded && canDecide && !personUnknown);"));
+    CHECK(has(js, "field(detail, 'person-unknown').hidden = !(pending && !mine && personUnknown && canDecide);"));
+    CHECK(has(js, "d.personUnknown === '1'"));
+    CHECK(has(body, "data-f=\"person-unknown\""));
     CHECK(has(js, "d.excluded === '1'"));
-    CHECK(has(js, "approveBtn.hidden = excluded || d.unreadable === '1' || !!clipped;"));
+    CHECK(has(js, "approveBtn.hidden = excluded || d.unreadable === '1' || !!clipped || !!approveHold;"));
+    // Four-eyes P3: a mapping that withholds Approve alone (an excluded root's mapping unread, or
+    // a comparison no retry can decide) keeps Reject and says why, from its own data attribute.
+    CHECK(has(js, "d.approveHold === 'unknown' || d.approveHold === 'undecidable'"));
+    CHECK(has(js, "d.approveHold === 'undecidable_viewer'"));
+    CHECK(has(js, "d.approveHold === 'undecidable_viewer_only'"));
+    CHECK(has(js, "Another reviewer whose account resolves may approve it."));
+    CHECK(has(js, "field(detail, 'approve-hold')"));
+    CHECK(has(js, "!personUnknown && !excluded && approveHold"));
+    CHECK(has(body, "data-f=\"approve-hold\""));
     // D3: a clipped scope shows the notice naming where the full scope is, and the dialog
     // refuses to open for Approve even if the button were reached another way.
     CHECK(has(js, "field(detail, 'scope-clipped')"));

@@ -396,6 +396,8 @@
 #include "agent_registry.hpp"
 #include "dispatch_denial_text.hpp" // describe_dispatch_denial: the four-eyes refusal wording (legacy forward)
 #include "four_eyes_state.hpp"
+#include "account_person_store.hpp" // four-eyes P3: account-to-person mapping + resolver
+#include "account_person_routes.hpp" // four-eyes P3: /api/v1/account-persons (admin-only)
 #include "agent_service_impl.hpp"
 #include "agent_reregistration_apply.hpp"
 #include "agent_witnessed_leaf.hpp"
@@ -1773,6 +1775,19 @@ public:
                                   ApprovalOrigin::kFileSearchJob})
             metrics_.counter("yuzu_approval_precondition_denied_total",
                              {{"origin", to_string(origin)}});
+        // Four-eyes P3: person-mapping refusals of a review or a redemption. Both labels are
+        // CLOSED sets (the one array in approval_manager.hpp), so every pair is pre-seeded.
+        metrics_.describe(ApprovalManager::kPersonMappingRefusedMetric,
+                          "Reviews and redemptions refused because the account-to-person mapping "
+                          "could not be read (reason unreadable: transient, retryable) or can "
+                          "never be decided (reason undecidable: an ambiguous or unresolvable "
+                          "link), by the refused decision (op approve, reject, redeem or cover, "
+                          "the continuation cover). A reject through an undecidable mapping goes "
+                          "ahead and is not counted here.",
+                          "counter");
+        for (const auto& pair : ApprovalManager::kPersonMappingRefusals)
+            metrics_.counter(ApprovalManager::kPersonMappingRefusedMetric,
+                             {{"op", std::string(pair.op)}, {"reason", std::string(pair.reason)}});
         // #2437 handler-side bound denials. The label set is closed on BOTH
         // axes: `tool` is execute_instruction alone (the only tool that EMITS
         // this counter today; the two kAgenticParamMaxLen read tools bound in
@@ -8471,6 +8486,25 @@ public:
             }
         }
 
+        // Four-eyes P3: the governed account-to-person mapping (schema account_person_store).
+        // Its migration attaches a row trigger and a TRUNCATE refusal to scim_store's two link
+        // tables, so it is built AFTER scim_store_ (above), and its construction refuses when a
+        // trigger is missing or disabled: without them a link change would not raise a mapping
+        // version. Fail closed: no mapping store means no server (an approval decided without it
+        // would fall back to comparing raw names). audit_store_ records every mapping change in
+        // the same transaction; a null audit store makes every change fail closed.
+        if (pg_pool_ && !startup_failed_) {
+            account_person_store_ =
+                std::make_unique<AccountPersonStore>(*pg_pool_, audit_store_.get());
+            account_person_store_->set_metrics(&metrics_);
+            if (!account_person_store_->is_open()) {
+                spdlog::error("[PG] Refusing to start: account-to-person mapping store failed to "
+                              "open ({})",
+                              account_person_store_->open_error());
+                startup_failed_ = true;
+            }
+        }
+
         // ApprovalManager — migrated Postgres store (ADR-0009/0065, schema
         // `approval_manager`; migration-programme PR 5, 2/3). Construction was
         // ALREADY fail-closed in the SQLite era (a failed migration nulled
@@ -8480,6 +8514,9 @@ public:
         // legacy_sqlite_probe call.
         if (pg_pool_ && !startup_failed_) {
             approval_manager_ = std::make_unique<ApprovalManager>(*pg_pool_);
+            // Four-eyes P3: every same-human decision (approve, reject, redemption, the page)
+            // resolves through the mapping store. Pinned by tests/test_human_root_wiring_lexical.py.
+            approval_manager_->set_human_root_resolver(account_person_store_.get());
             if (!approval_manager_->is_open()) {
                 spdlog::error("[PG] Refusing to start: approval manager migration/open failed "
                               "(database reachable but the approval_manager schema could not be "
@@ -13983,6 +14020,16 @@ public:
         // (it borrows `event_bus_`), then the bus.
         execution_event_bus_.reset();
         approval_manager_.reset();
+        // Four-eyes P3: account_person_store_ is borrowed by approval_manager_ (its resolver
+        // pointer, reset just above), by the account-person routes (Deps::store) and by
+        // mcp_server_ (the three *_account_person* tools). Every thread that could reach it is
+        // already joined (the listener and gRPC drains above), so the borrowers' raw pointers
+        // are only dropped here, and the store itself is reset AFTER its borrower
+        // approval_manager_ and BEFORE audit_store_ and pg_pool_, which it borrows in turn.
+        // Pinned by tests/test_human_root_wiring_lexical.py (stop-reset-order).
+        if (mcp_server_)
+            mcp_server_->set_account_person_store(nullptr, {});
+        account_person_store_.reset();
         schedule_engine_.reset();
         // WS-3 3.3 (CDX-P1-03): command_outbox_store_ borrows pg_pool_ and MUST be
         // reset before pg_pool_.reset() below — the member-declaration order is not
@@ -21836,7 +21883,8 @@ private:
                           "Scheduled occurrences skipped or failed (unknown/disabled definition, "
                           "dispatch failure, no agents in scope, approval submit failure, or an "
                           "approval ticket that could not be settled or whose outbox ledger could "
-                          "not be read, which holds the occurrence for a retry)",
+                          "not be read, or an approval-gated fire with no leader term, which holds "
+                          "the occurrence for a retry)",
                           "counter");
         metrics_.describe("yuzu_schedule_approvals_submitted_total",
                           "Approval tickets submitted by the schedule runner for approval-gated "
@@ -21930,13 +21978,20 @@ private:
                 const auto epoch = leader_elector_->epoch();
                 if (!epoch)
                     return yuzu::server::OutboxEnqueueOutcome::FencedOut; // not leader — defer
+                // Four-eyes P3: an approval-gated fire carries the term it read before its
+                // ticket reads; the claim is fenced on that term, so a change of leader since
+                // then fences it out (the claim's own SQL fence decides; this early check only
+                // saves the round trip).
+                const std::int64_t fence = req_in.fence_epoch.value_or(*epoch);
+                if (fence != *epoch)
+                    return yuzu::server::OutboxEnqueueOutcome::FencedOut;
                 yuzu::server::OutboxEnqueueRequest req = req_in;
                 if (req.command_id.empty())
                     req.command_id =
                         req.plugin + "-" +
                         auth::AuthManager::bytes_to_hex(auth::AuthManager::random_bytes(16));
                 return command_outbox_store_->claim_and_enqueue(
-                    req, yuzu::server::kServerBackgroundLeaderLock, *epoch);
+                    req, yuzu::server::kServerBackgroundLeaderLock, fence);
             },
             // D7/PLAN-003 (p14) — re-verify the arming principal's CURRENT
             // authority for this plugin.action before every fire (both the
@@ -21982,6 +22037,18 @@ private:
                 if (!command_outbox_store_)
                     return std::unexpected("command outbox not available");
                 return command_outbox_store_->occurrence_exists(occurrence_id);
+            },
+            // The leader term an approval-gated fire reads before its ticket reads: the
+            // person-mapping refusal retire and the approved ticket's enqueue_fn claim above are
+            // both fenced on it (same lock); nullopt (no elector, or not the leader) holds both.
+            .leader_fence_fn = [this]() -> std::optional<yuzu::server::ScheduleRetireFence> {
+                if (!leader_elector_)
+                    return std::nullopt;
+                const auto epoch = leader_elector_->epoch();
+                if (!epoch)
+                    return std::nullopt;
+                return yuzu::server::ScheduleRetireFence{
+                    .lock_name = yuzu::server::kServerBackgroundLeaderLock, .epoch = *epoch};
             },
             .four_eyes_refusal = four_eyes_refusal_fn(),
             // #3495: lets a shutdown request stop tick() from firing further
@@ -24405,6 +24472,36 @@ private:
                 .write_gate = WriteGate{resolve_session_fn, cfg_.csrf_trusted_origins},
                 .step_up_fn = step_up_fn,
                 .service = revocation_source_service_.get()});
+
+        // AccountPersonRoutes - /api/v1/account-persons (four-eyes P3). Administrator only in BOTH
+        // RBAC states, the list read included (owner ruling 2026-12-25: the list is authorization
+        // topology); there is no securable. admin_fn is the same durable-administrator decision
+        // the revocation-source routes use (is_rbac_administrator, kRest, plus the regime
+        // re-check on a write). The store writes each change's audit row inside its transaction,
+        // built from the session-bound template.
+        account_person_routes_ = std::make_unique<AccountPersonRoutes>();
+        account_person_routes_->register_routes(
+            *web_server_,
+            AccountPersonRoutes::Deps{
+                .auth_fn = auth_fn,
+                .audit_fn = audit_fn,
+                .audit_event_fn = auth_routes_->audit_event_for_session_fn(),
+                .admin_fn =
+                    [this](const auth::Session& session, bool is_write) {
+                        return revocation_source::decide_admin(session, auth_db_.get(),
+                                                               rbac_store_.get(),
+                                                               RbacAdminSurface::kRest, is_write);
+                    },
+                .service_scope_denied_fn =
+                    [this](const std::string& permission) {
+                        metrics_
+                            .counter("yuzu_auth_service_scope_default_denied_total",
+                                     {{"permission", permission}, {"path_class", "rest"}})
+                            .increment();
+                    },
+                .write_gate = WriteGate{resolve_session_fn, cfg_.csrf_trusted_origins},
+                .step_up_fn = step_up_fn,
+                .store = account_person_store_.get()});
 
         // OutboundConnectionRoutes - /api/v1/outbound/connections (PR 1.4). perm_fn gates the
         // OutboundConnection securable (seeded to Administrator only, Read floored under RBAC
@@ -28226,6 +28323,9 @@ private:
             mcp_server_->set_crypto_access_fn(crypto_access_cb);
             // ADR-0070 R1: the SAME RevocationSourceService the REST routes use.
             mcp_server_->set_revocation_source_service(revocation_source_service_.get());
+            // Four-eyes P3: the SAME store the /api/v1/account-persons routes use.
+            mcp_server_->set_account_person_store(account_person_store_.get(),
+                                                  auth_routes_->audit_event_for_session_fn());
             // #4037 — the SAME list_read_fn lambda wired into the REST
             // registration's trailing list_read_fn param below, so the REST
             // GET /guaranteed-state/status and MCP get_guardian_status twins
@@ -29123,6 +29223,15 @@ private:
     /// uses audit_store_ (declared later), so stop() joins it before any store is torn down; the
     /// constructor never starts it.
     std::unique_ptr<FourEyesState> four_eyes_state_;
+    /// Four-eyes P3: the account-to-person mapping and the human-root resolver every
+    /// same-human decision reads. Declared after pg_pool_ (which it borrows) and BEFORE
+    /// approval_manager_, which holds a raw pointer to it as its resolver, so it outlives the
+    /// manager. Built after scim_store_ (its migration attaches triggers to that store's
+    /// tables). Its writes use audit_store_ (declared later), so stop() resets it explicitly,
+    /// right after approval_manager_ (its borrower) and before audit_store_ and pg_pool_, once
+    /// every writer (the REST and MCP surfaces) has stopped; the member order alone would
+    /// destroy audit_store_ first. Pinned by tests/test_human_root_wiring_lexical.py.
+    std::unique_ptr<AccountPersonStore> account_person_store_;
     /// The bulk device-CI read's concurrency cap (#7949/#7951, bulk_read_slots.hpp): ONE instance
     /// shared by `hardware_routes_` (`Deps::ci_read_slots`) and `mcp_server_`
     /// (`ToolDeps::ci_read_slots`), so REST and MCP draw on the same slots. It holds no store
@@ -29888,6 +29997,7 @@ private:
     std::unique_ptr<RevocationSourceStore> revocation_source_store_;
     std::unique_ptr<revocation_source::RevocationSourceService> revocation_source_service_;
     std::unique_ptr<RevocationSourceRoutes> revocation_source_routes_;
+    std::unique_ptr<AccountPersonRoutes> account_person_routes_;
     std::unique_ptr<OutboundConnectionRoutes> outbound_connection_routes_;
     std::unique_ptr<OutboundRequestRoutes> outbound_request_routes_;
     std::unique_ptr<OutboundResolutionRoutes> outbound_resolution_routes_;

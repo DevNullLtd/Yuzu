@@ -9,6 +9,7 @@
 #include "execution_tracker.hpp"
 #include "instruction_store.hpp"
 #include "on_behalf_guard.hpp" // onbehalf::sanitize_for_log
+#include "refusal_log_throttle.hpp"
 #include "schedule_arming_params.hpp" // decode_arming_parameters
 #include "schedule_engine.hpp"
 #include "schedule_params_parsers.hpp"
@@ -36,7 +37,7 @@ std::string occurrence_key(const InstructionSchedule& s) {
 // The audit row's timestamp is the ONE process-clock read in this file. No approval
 // decision depends on a clock any more (#6096): a ticket is eligible while its
 // `consumed_at` is 0 and is retired by a guarded database transition after it settles an
-// occurrence (ApprovalManager::retire_schedule_tickets).
+// occurrence, or when the person check refuses it (ApprovalManager::retire_schedule_tickets).
 int64_t now_epoch() {
     return std::chrono::duration_cast<std::chrono::seconds>(
                std::chrono::system_clock::now().time_since_epoch())
@@ -295,7 +296,7 @@ void ScheduleRunner::fire(const InstructionSchedule& s) {
     // schedule due so it retries next tick, and the stable occurrence key makes
     // the retry idempotent (matching the store-unavailable no-advance posture of
     // the get_definition path above).
-    if (enqueue_occurrence(s, def.plugin, def.action, /*approval_id=*/""))
+    if (enqueue_occurrence(s, def.plugin, def.action, /*approval_id=*/"", std::nullopt))
         d_.schedule_engine->advance_schedule(s.id);
 }
 
@@ -354,6 +355,13 @@ bool ScheduleRunner::fire_with_approval(const InstructionSchedule& s, const std:
     // occurrence. They are settled directly (below) rather than left to linger.
     std::vector<std::string> spent_ids;
 
+    // The leader term, read BEFORE the tickets and the ledger: a person-mapping refusal below
+    // retires only under this term (settle_tickets' fence) and an approved ticket is claimed only
+    // under it (claim_epoch), so a change of leader at any point after this read (even one that
+    // comes back to this replica) fences both out (apart from the accepted outbox claim window
+    // stated in schedule_runner.hpp).
+    const auto tick_fence = leader_fence();
+
     auto approved = d_.approval_manager->query({.status = "approved", .submitted_by = s.created_by});
     // Collected over the WHOLE snapshot before any ticket is acted on: the loop below fires
     // (and settles) the first eligible ticket it meets, which may come before an older
@@ -396,7 +404,8 @@ bool ScheduleRunner::fire_with_approval(const InstructionSchedule& s, const std:
         // LIFETIME (#6061, governance SG-2): an approved ticket is a live one-time
         // capability and dies at the same moment consume_ticket() would refuse it. This
         // path never calls consume_ticket (it settles the ticket itself, below), so
-        // without this check an approved ticket older than the TTL still
+        // consume_ticket's checks it needs are made here (its integrity check after the
+        // target match). Without this check an approved ticket older than the TTL still
         // fired unattended as the schedule's creator, fleet-wide. Same predicate, same
         // (database) clock: ApprovalManager::ticket_is_live. An expired ticket falls
         // through to step 4 and a fresh ask is raised. A store failure INSIDE this call
@@ -434,11 +443,110 @@ bool ScheduleRunner::fire_with_approval(const InstructionSchedule& s, const std:
             }
             continue;
         }
+        // A ticket the ledger shows THIS occurrence already queued (an earlier tick enqueued it and
+        // then its retire failed, or the process stopped) was used: it is never re-judged, so it is
+        // never recorded as refused. It goes on to the idempotent enqueue and the normal settle
+        // below (or, expired or retargeted since, was skipped above and the already-ran branch
+        // settles it).
+        const bool queued_for_this_occurrence = !spent->empty();
+        if (!queued_for_this_occurrence) {
+            // The integrity check consume_ticket makes (four-eyes P3): the person mapping can have
+            // changed since the approval, so the reviewer may no longer be a second person. A check
+            // that decided nothing HOLDS the occurrence, like an unreadable liveness. The check is
+            // a pooled read and is not held to the claim below: a mapping change that commits in
+            // between is not seen (approval_integrity_fault; version pins are the plan's P5).
+            const auto verdict = d_.approval_manager->schedule_redemption_check(a);
+            if (!verdict) {
+                // A mapping outage holds every waiting schedule on every tick: one warn per
+                // ticket per minute, the rest at debug.
+                static RefusalLogThrottle hold_throttle;
+                if (hold_throttle.should_warn(a.id))
+                    spdlog::warn("schedule_runner: schedule '{}' (id={}) approval {} integrity "
+                                 "could not be checked ({}); holding the occurrence",
+                                 s.name, s.id, a.id, verdict.error().message);
+                else
+                    spdlog::debug("schedule_runner: schedule '{}' (id={}) approval {} still held",
+                                  s.name, s.id, a.id);
+                return false;
+            }
+            if (verdict->refusal) {
+                const bool undecidable = *verdict->refusal == RedemptionRefusal::kUndecidable;
+                const std::string reason =
+                    undecidable ? "undecidable"
+                    : *verdict->refusal == RedemptionRefusal::kSamePerson ? "same_person"
+                                                                          : "integrity";
+                // A retire that fails below is retried, and this line repeated, on every tick: one
+                // warn per ticket per minute.
+                static RefusalLogThrottle refused_throttle;
+                if (refused_throttle.should_warn(a.id))
+                    spdlog::warn("schedule_runner: schedule '{}' (id={}) approval {} refused "
+                                 "({}: {}); not firing it",
+                                 s.name, s.id, a.id, reason, verdict->cause);
+                else
+                    spdlog::debug("schedule_runner: schedule '{}' (id={}) approval {} still "
+                                  "refused ({})",
+                                  s.name, s.id, a.id, reason);
+                // Retired now, never left approved: a later mapping change must not let it fire
+                // beside (or after) the fresh ask raised below. A retire failure holds the
+                // occurrence and the next tick checks and retires again (the retire is
+                // idempotent).
+                // Epoch-fenced under the term read before this tick's reads (tick_fence): if the
+                // leader changed since, the retire applies nothing and holds, so it cannot mark as
+                // refused a ticket another leader queued after this tick read the ledger, except
+                // inside the outbox claim's own window (below).
+                int retired = 0;
+                if (!settle_tickets(s, {a.id}, "person-mapping",
+                                    "person-mapping-refused:" + occurrence_key(s), &retired,
+                                    &tick_fence))
+                    return false;
+                // 0: the ticket was settled between this tick's read and the retire (the expiry
+                // sweep, or an earlier leader's runner, possibly as the ticket that ran), so this
+                // tick records nothing.
+                if (retired == 0)
+                    continue;
+                // Defence in depth behind the fence: the ledger shows this ticket queued after
+                // this tick read it. Under the fence that needs an earlier leader's claim not yet
+                // committed across the change of leader (the outbox claim's own window,
+                // leader_elector.hpp), so this tick writes no denied row for it. An
+                // unreadable ledger still audits.
+                const auto queued_elsewhere = outbox_occurrences_for(a.id);
+                if (queued_elsewhere && !queued_elsewhere->empty()) {
+                    spdlog::warn("schedule_runner: schedule '{}' (id={}) approval {} was queued by "
+                                 "another runner while this one refused it; no refusal recorded",
+                                 s.name, s.id, a.id);
+                    continue;
+                }
+                // Audited here, once per retired ticket (a retired ticket is never examined again),
+                // so every later exit of this tick (another ticket fires, a pending ask holds, a
+                // ledger read fails) still leaves the row.
+                std::string detail = "approval_person_mapping_refused approval_id=" + a.id +
+                                     " schedule_id=" + s.id + " reason=" + reason;
+                if (undecidable)
+                    detail += " cause=" + verdict->cause;
+                audit(s, "instruction.schedule_fired", "denied", detail);
+                continue;
+            }
+        }
         // WS-3 3.3: enqueue instead of inline dispatch. Propagate the enqueue
         // outcome as the settle signal; a degraded enqueue returns false so the
         // caller does NOT advance; the approved ticket stays valid and the next
         // tick re-enqueues the same (idempotent) occurrence.
-        if (!enqueue_occurrence(s, plugin, action, a.id))
+        // Four-eyes P3: the claim is fenced on the term read before this tick's ticket and ledger
+        // reads, like the refusal retire, so a ticket another leader refused after those reads
+        // (even if leadership then came back here) is not queued under a newer term. With the
+        // fence seam wired, no term (not the leader, or the seam threw) holds the occurrence.
+        std::optional<std::int64_t> claim_epoch;
+        if (d_.leader_fence_fn) {
+            if (!tick_fence) {
+                count("yuzu_schedule_fire_failures_total");
+                spdlog::warn("schedule_runner: schedule '{}' (id={}) has no leader term for the "
+                             "claim ({}); holding the occurrence",
+                             s.name, s.id, tick_fence.error());
+                return false;
+            }
+            claim_epoch = tick_fence->epoch;
+        }
+        if (!enqueue_occurrence(s, plugin, action, a.id, claim_epoch))
             return false;
         // The occurrence is durably queued (Enqueued or AlreadyEnqueued): spend the
         // tickets BEFORE the caller advances (#6096). Never earlier: a retire that
@@ -551,11 +659,21 @@ bool ScheduleRunner::fire_with_approval(const InstructionSchedule& s, const std:
 bool ScheduleRunner::settle_tickets(const InstructionSchedule& s,
                                     const std::vector<std::string>& observed,
                                     const std::string& decided_by,
-                                    const std::string& key) {
+                                    const std::string& key, int* retired_out,
+                                    const std::expected<ScheduleRetireFence, std::string>* fence) {
     std::string failure;
     try {
-        const auto retired = d_.approval_manager->retire_schedule_tickets(s.id, key, observed);
+        std::expected<int, std::string> retired = std::unexpected(std::string("not attempted"));
+        if (fence == nullptr)
+            retired = d_.approval_manager->retire_schedule_tickets(s.id, key, observed);
+        else if (!*fence)
+            retired = std::unexpected(fence->error());
+        else
+            retired = d_.approval_manager->retire_schedule_tickets_fenced(s.id, key, observed,
+                                                                         **fence);
         if (retired) {
+            if (retired_out != nullptr)
+                *retired_out = *retired;
             // Skipped, mismatched and ledger-spent tickets legitimately settle together with
             // the one that decided the occurrence, so a count above 1 is not an anomaly.
             spdlog::info("schedule_runner: schedule '{}' (id={}) settled {} ticket(s) as {} "
@@ -574,6 +692,20 @@ bool ScheduleRunner::settle_tickets(const InstructionSchedule& s,
                  "by {}): {}; holding the occurrence",
                  s.name, s.id, key, decided_by, failure);
     return false;
+}
+
+std::expected<ScheduleRetireFence, std::string> ScheduleRunner::leader_fence() {
+    if (!d_.leader_fence_fn)
+        return std::unexpected("leader fence not wired");
+    try {
+        if (auto fence = d_.leader_fence_fn())
+            return *std::move(fence);
+        return std::unexpected("not the leader");
+    } catch (const std::exception& e) {
+        return std::unexpected(std::string("leader fence threw: ") + e.what());
+    } catch (...) {
+        return std::unexpected("leader fence threw a non-std exception");
+    }
 }
 
 // The outbox ledger reads. An unwired seam or a throw is an ERROR (hold), never an empty
@@ -604,7 +736,8 @@ std::expected<bool, std::string> ScheduleRunner::outbox_has_occurrence(const std
 }
 
 bool ScheduleRunner::enqueue_occurrence(const InstructionSchedule& s, const std::string& plugin,
-                                        const std::string& action, const std::string& approval_id) {
+                                        const std::string& action, const std::string& approval_id,
+                                        std::optional<std::int64_t> fence_epoch) {
     if (!d_.enqueue_fn) {
         // Fail closed: without a wired enqueue seam a fire cannot be durably
         // recorded. Do NOT advance — the schedule stays due and retries once the
@@ -670,6 +803,7 @@ bool ScheduleRunner::enqueue_occurrence(const InstructionSchedule& s, const std:
     // #1398: carried so the delivery loop can stamp Ticket provenance for an
     // approved fire (empty on a direct auto-mode fire → None).
     req.approval_id = approval_id;
+    req.fence_epoch = fence_epoch;
 
     // qa-1 regression fix: the former inline dispatch_tracked wrapped its dispatch
     // in try/catch and cancelled the speculative exec row on a throw. enqueue_fn

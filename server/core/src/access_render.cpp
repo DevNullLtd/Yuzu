@@ -60,8 +60,9 @@ std::string action_button(std::string_view label, std::string_view act, const st
 std::string user_row(const auth::UserEntry& u, bool is_self) {
     std::string out = "<tr data-username=\"" + esc(u.username) + "\"><td class=\"long\"><b>" +
                       esc(u.username) + "</b></td><td>" + source_pill(u) + "</td><td>" +
-                      role_pill(u) + "</td><td class=\"wrap\" data-rbac-for=\"" + esc(u.username) +
-                      "\">Not shown</td><td><div class=\"rowact\">";
+                      role_pill(u) + "</td><td class=\"wrap\" data-person-for=\"" +
+                      esc(u.username) + "\">Not shown</td><td class=\"wrap\" data-rbac-for=\"" +
+                      esc(u.username) + "\">Not shown</td><td><div class=\"rowact\">";
     if (is_self) {
         out += "<span class=\"pill idle\" title=\"This is your own account\">Current user</span>";
     } else {
@@ -147,11 +148,11 @@ std::string render_users_list(const std::variant<UsersList, Unavailable>& state)
                " accounts.</div></div>";
 
     out += "<div class=\"tw\"><table><thead><tr><th>User</th><th>Source</th><th>Account role</th>"
-           "<th>RBAC roles</th><th></th></tr></thead><tbody>";
+           "<th>Person</th><th>RBAC roles</th><th></th></tr></thead><tbody>";
     if (total == 0) {
         // A fresh install has its first admin, so this is not expected; it is a true empty
         // (the store answered), never the Unavailable text.
-        out += "<tr><td colspan=\"5\" class=\"hint\">No active accounts were returned.</td></tr>";
+        out += "<tr><td colspan=\"6\" class=\"hint\">No active accounts were returned.</td></tr>";
     }
     const std::size_t shown = std::min(total, kUsersRenderCap);
     for (std::size_t i = 0; i < shown; ++i) {
@@ -161,7 +162,9 @@ std::string render_users_list(const std::variant<UsersList, Unavailable>& state)
     out += "</tbody></table></div><div class=\"pb\"><p class=\"hint\">Account role (admin or user) "
            "is the legacy role: it decides who can open Settings and what applies while RBAC "
            "enforcement is off. RBAC roles apply once enforcement is on, and are listed here from the "
-           "Role assignments panel.</p></div>";
+           "Role assignments panel. Person is the person an account belongs to, from its SCIM link or "
+           "set by an administrator: two accounts of one person count as one person for approvals, "
+           "so neither can approve the other's request. It is shown to administrators only.</p></div>";
     return out;
 }
 

@@ -2521,6 +2521,9 @@ if build_server
       'unit/server/test_four_eyes_gate.cpp', # four-eyes P1: the chokepoint matrix while enforcing (pure)
       'unit/server/test_four_eyes_state.cpp', # four-eyes P1: durable flag state (PG-executed) + boot/stale rules
       'unit/server/test_four_eyes_automation.cpp', # four-eyes P2: the automation refusal header (pure)
+      'unit/server/test_account_person_store.cpp', # four-eyes P3: account-to-person mapping, versions, triggers (PG-executed)
+      'unit/server/test_approval_human_root_routes.cpp', # four-eyes P3: every principal spelling through the real approve route (PG-executed)
+      'unit/server/test_account_person_routes.cpp', # four-eyes P3: /api/v1/account-persons admin-only surface (PG-executed)
       'unit/server/test_dispatch_secrets.cpp', # ADR-3011: the server seam of per-command secret delivery (pure)
       'unit/server/test_capability_catalogue.cpp',
       'unit/server/test_operator_surface_twins.cpp',
@@ -7626,6 +7629,19 @@ test('four-eyes automation wiring lexical',
 test('four-eyes automation wiring lexical selftest',
   _python3_test,
   args: [files('test_four_eyes_automation_wiring_lexical.py'), '--selftest'],
+  suite: 'docs',
+  timeout: 30,
+)
+# Four-eyes P3: every same-human decision resolves through the account-to-person mapping.
+test('human root wiring lexical',
+  _python3_test,
+  args: [files('test_human_root_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+test('human root wiring lexical selftest',
+  _python3_test,
+  args: [files('test_human_root_wiring_lexical.py'), '--selftest'],
   suite: 'docs',
   timeout: 30,
 )

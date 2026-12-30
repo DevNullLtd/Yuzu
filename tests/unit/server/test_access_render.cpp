@@ -161,11 +161,13 @@ std::vector<std::string> every_output() {
 
 // ── Users list ──────────────────────────────────────────────────────────────
 
-TEST_CASE("access list: one row per user, four columns, Manage encodes the username",
+TEST_CASE("access list: one row per user, five columns, Manage encodes the username",
           "[access][render]") {
     const auto html = list_html({user("alice", auth::Role::admin), user("bob"),
                                  user("oidc:https://x/y#sub", auth::Role::user, "oidc")});
-    CHECK(count_of(html, "<th>") == 5); // User, Source, Account role, RBAC roles, actions
+    CHECK(count_of(html, "<th>") == 6); // User, Source, Account role, Person, RBAC roles, actions
+    // The Person cell is filled by the page script from the administrator-only mapping read.
+    CHECK(count_of(html, "data-person-for=") == 3);
     CHECK(count_of(html, "<tr data-username=") == 3);
     CHECK_THAT(html, ContainsSubstring("<span class=\"sub\">3 accounts</span>"));
     CHECK_THAT(html, ContainsSubstring("hx-get=\"/fragments/access/users/detail?username=bob\""));
@@ -396,8 +398,8 @@ TEST_CASE("access render: hostile usernames and sources are escaped in text and 
     const auto big = list_html({user(std::string(10 * 1024, 'x'))});
     CHECK_THAT(big, ContainsSubstring("</table>"));
     // Cell text, the row's data attribute, the Manage URL, the Remove button's data attribute and
-    // the derived RBAC-roles cell's data attribute.
-    CHECK(count_of(big, std::string(10 * 1024, 'x')) == 5);
+    // the derived Person and RBAC-roles cells' data attributes.
+    CHECK(count_of(big, std::string(10 * 1024, 'x')) == 6);
 }
 
 TEST_CASE("access url_q: RFC 3986 unreserved kept, everything else uppercase %XX",

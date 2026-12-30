@@ -544,4 +544,17 @@ std::string LeaderElector::epoch_fence_sql(const std::string& lock_name, std::in
            lock_name + "') = " + std::to_string(epoch) + ")";
 }
 
+std::string LeaderElector::epoch_fence_share_sql(const std::string& lock_name,
+                                                 std::int64_t epoch) {
+    // Same validation as epoch_fence_sql: the name cannot break out of the literal.
+    if (!is_valid_lock_name(lock_name)) {
+        spdlog::warn(
+            "leader_elector: epoch_fence_share_sql got an invalid lock_name; fencing closed");
+        return "(1=0)";
+    }
+    return "(COALESCE((SELECT current_leader_epoch = " + std::to_string(epoch) +
+           " FROM leader_elector.leader_state WHERE lock_key = '" + lock_name +
+           "' FOR SHARE), false))";
+}
+
 } // namespace yuzu::server
