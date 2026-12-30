@@ -2387,8 +2387,8 @@ and levels the agent sends.
   value, and each with a status-only section. A failed or unsupported read gives its reason on the
   section. A section that reads `ok` beside a `null` value has no reason: the read answered and
   held no value (for example an OS with no release name, a Windows host in no directory site, or a
-  machine with no hypervisor). Linux does not read MDM enrolment: `mgmt` reads `ok` and
-  `mdm_enrolled` and `mdm_provider` are `null`, with no reason.
+  machine with no hypervisor). Linux does not read MDM enrolment, so `mdm_enrolled` and
+  `mdm_provider` are always `null` there, and that alone adds no reason to `mgmt`.
 
   | Field | Windows | Linux | macOS | Section |
   |---|---|---|---|---|
@@ -2444,7 +2444,7 @@ means a value outside its vocabulary (unix seconds of at most 19 digits; `full`,
   rows, so no device sync clears it. The verdict is recomputed on every read, so a transient
   provider fault may clear on a later read; a persistent one needs an operator to fix the server's
   OpenSSL provider or FIPS configuration (for example `openssl list -providers` in the server's
-  environment). None of the tokens is stored: all are worked out each time the record is read,
+  environment). None of the mismatch or digest tokens is stored: all are worked out each time the record is read,
   so they never appear in the `device_ci_section` query further down. Each faulted section of a
   read composed is also counted in `yuzu_hardware_section_integrity_total` ([Metrics](metrics.md#hardware-record-section-integrity-metric-7159)).
   Reading the record again does not clear either mismatch token (it may clear
