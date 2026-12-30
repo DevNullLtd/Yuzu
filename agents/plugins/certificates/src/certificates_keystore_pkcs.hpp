@@ -775,7 +775,7 @@ struct PbeInfo {
     return info;
 }
 
-/// Whether an algorithm identifier names HMAC with SHA-1 or a SHA-2.
+/// Whether an algorithm identifier names HMAC with SHA-1, SHA-224, SHA-256, SHA-384 or SHA-512 (kOidHmacSha).
 [[nodiscard]] inline bool is_hmac_sha(std::span<const unsigned char> b, const std::optional<der::Tlv>& alg) {
     if (!alg || !alg->is_universal(der::kSequence))
         return false;
