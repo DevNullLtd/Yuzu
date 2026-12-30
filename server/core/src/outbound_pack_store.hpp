@@ -14,9 +14,11 @@
 /// digest to the bytes. This stops mistakes and ordinary SQL. It does not stop the role that owns
 /// the tables, which can switch a trigger off.
 ///
-/// Posture: the constructor fails closed (is_open() false) when the schema cannot be migrated, or
-/// when a table, column, key, check or trigger is missing or switched off. A stored version whose
-/// contents differ from the program's is reported, not refused: see record_shipped_packs.
+/// Posture: authoritative. The constructor fails closed (is_open() false) when the schema cannot be
+/// migrated, or when a table, column, key, check or trigger is missing, or a trigger is switched
+/// off or is not the migration's, and every database error is reported as an error, never as "not
+/// stored". A stored version whose contents differ from the program's is reported, not refused: see
+/// record_shipped_packs.
 
 #include <cstdint>
 #include <expected>
@@ -42,10 +44,14 @@ namespace yuzu::server::outbound {
 inline constexpr const char* kStoredPackMismatchMetric =
     "yuzu_server_outbound_stored_pack_mismatch";
 
-/// Why a pack was not recorded.
+/// Why a pack was not recorded. Running out of memory is not caught: it leaves the call as an
+/// exception.
 enum class PackRecordFault : std::uint8_t {
-    InvalidPack, ///< parse_pack refused the bytes; nothing was written
-    Database,    ///< no connection, or a statement or the commit failed
+    InvalidPack, ///< parse_pack refused the bytes (or failed inside); nothing was written
+    /// The store is not open, there is no connection, a statement or the commit failed or answered
+    /// in an unexpected shape, the row just written does not read back equal, or no row holds the
+    /// version or the bytes after the insert stored none.
+    Database,
 };
 
 /// What the store holds for a shipped pack after record_shipped.
@@ -74,10 +80,15 @@ public:
 
     [[nodiscard]] bool is_open() const noexcept { return open_; }
 
-    /// Parses `bytes`, stores the pack and its definitions in one transaction when that shipped
-    /// name and version is absent, then reads the row back and compares its bytes and digest with
-    /// `bytes`. `file` is the content file name and `build` the server version; both are recorded
-    /// with a new row only. Two servers may call it at once: one adds the row, the other compares.
+    /// Parses `bytes`, then in one READ COMMITTED transaction looks up the shipped row of that name
+    /// and version and, if there is none, any row that holds the digest. Only when neither exists
+    /// does it insert the pack and its definitions, and it then looks again. A call that finds the
+    /// pack stored writes nothing, takes no row or insert lock and uses no id. The stored bytes and
+    /// digest are compared with `bytes`. `file` is the content file name and `build` the server
+    /// version; both are recorded with a new row only. Two servers may call it at once: one adds
+    /// the row, the other waits for it and compares. A Database fault is also returned when the
+    /// insert stored no row and no row holds the version or the bytes, which means the id sequence
+    /// is behind the stored ids.
     [[nodiscard]] std::expected<PackRecord, PackRecordFault>
     record_shipped(std::string_view file, std::string_view bytes, std::string_view build);
 
@@ -86,10 +97,11 @@ private:
     bool open_{false};
 };
 
-/// Records every shipped pack (kBundledOutboundPacks) and sets kStoredPackMismatchMetric. A
-/// mismatch is logged as an error that names the pack, the version and both digests, and the start
-/// goes on: sends use the program's copy. Returns false, logged, when a pack could not be recorded
-/// or read back: the caller refuses the start.
+/// Records every shipped pack (kBundledOutboundPacks) and sets kStoredPackMismatchMetric. A pack
+/// that matches is logged at info with its name, version and digest. A mismatch is logged as an
+/// error that names the pack, the version and both digests, and the start goes on: sends use the
+/// program's copy. Returns false, logged, when a pack could not be recorded or looked up: the
+/// caller refuses the start.
 [[nodiscard]] bool
 record_shipped_packs(OutboundPackStore& store,
                      std::span<const std::pair<std::string, std::string>> embedded,

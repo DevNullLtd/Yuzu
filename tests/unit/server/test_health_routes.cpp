@@ -1208,6 +1208,8 @@ TEST_CASE(
         const auto health = h.sink.Get("/health");
         REQUIRE(health);
         const auto body = json::parse(health->body);
+        // The harness wires no other store, so this is "degraded" whatever this store's state: only
+        // the per-store entry below and the /readyz list tell the cases apart.
         CHECK(body["status"] == "degraded");
         REQUIRE(body["stores"].contains("outbound_pack_store"));
         CHECK(body["stores"]["outbound_pack_store"] == "error");

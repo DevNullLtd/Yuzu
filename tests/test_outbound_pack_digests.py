@@ -1,22 +1,24 @@
 #!/usr/bin/env python3
 """Outbound REST engine: the digest list of the shipped request packs.
 
-`tests/outbound_pack_digests.json` lists every pack file under `content/packs/*.json` with its name,
-version and the SHA-256 of its bytes. A server keeps the first digest it records for a name and
-version (docs/adr/0082-outbound-pack-store.md), so a pack whose bytes change without a new version
-makes every database that recorded the old bytes report a mismatch. This gate keeps the list and
-the tree equal, and, in CI, keeps a listed entry from being changed or dropped.
+`tests/outbound_pack_digests.json` lists every pack file under `content/packs/**/*.json` with its
+name, version and the SHA-256 of its bytes. A server keeps the first digest it records for a name
+and version (docs/adr/0082-outbound-pack-store.md), so a pack whose bytes change without a new
+version makes every database that recorded the old bytes report a mismatch. This gate keeps the
+list and the tree equal, and, in CI, keeps a listed entry from being changed or dropped.
 
 Plain run (no arguments), also the meson test:
-  1. every `content/packs/*.json` file parses (strict: no duplicate key, no NaN or Infinity), names a
-     pack as `[a-z][a-z0-9_]{0,63}` with a version of 1 or more, and its name, version and SHA-256
-     are listed;
+  1. every `content/packs/**/*.json` file, in any subfolder, which is the set the build embeds
+     (`server/core/scripts/embed_content.py`), parses (strict: no duplicate key, no NaN or
+     Infinity), names a pack as `[a-z][a-z0-9_]{0,63}` with a version of 1 or more, and its name,
+     version and SHA-256 are listed;
   2. the list is well formed: an object with exactly `format` (1) and `packs`; each entry exactly
      `name`, `version`, `sha256` (64 lower-case hex); no name and version twice; no digest twice.
 
 `--base <commit>`: the plain checks, then the list as it was at `<commit>` (read with `git show`)
-must still be in the tree: every entry there is present, with the same digest. A commit without the
-list passes (the list is new there). Any other git failure fails.
+must still be in the tree: every entry there is present, with the same digest. The run prints how
+many entries it compared. A commit without the list passes and the run says so (the list is new
+there). Any other git failure fails.
 
 The self-test mutates synthetic input only; the real-tree tests run the checks over the tree this
 file sits in.
@@ -152,10 +154,11 @@ def check(files, list_text):
 
 
 def check_base(base_text, tree_text):
-    """Problems for the entries of the list at the base that the tree's list lacks or changes.
-    `base_text` is None when the base has no list."""
+    """(problems, compared) for the entries of the list at the base that the tree's list lacks or
+    changes. `base_text` is None when the base has no list; `compared` is then None, else the number
+    of well-formed base entries that were compared."""
     if base_text is None:
-        return []
+        return [], None
     base, problems = read_list(base_text)
     problems = [f"at the base: {p}" for p in problems]
     tree = {(n, v): d for n, v, d in read_list(tree_text)[0]}
@@ -166,7 +169,7 @@ def check_base(base_text, tree_text):
         elif here != digest:
             problems.append(f"{name} version {version} is listed at the base with sha256 {digest} "
                             f"and here with {here}; a listed entry is never changed")
-    return problems
+    return problems, len(base)
 
 
 class GitFailure(Exception):
@@ -202,24 +205,36 @@ def list_at(commit, root=ROOT):
 
 
 def read_tree(root=ROOT):
-    """(files, list_text) of the tree under `root`."""
+    """(files, list_text) of the tree under `root`. The files are every regular `*.json` file under
+    `content/packs`, in any subfolder, keyed by the path relative to `root`: the set the build
+    embeds."""
+    root = pathlib.Path(root)
     files = {}
-    base = pathlib.Path(root) / PACKS_DIR
+    base = root / PACKS_DIR
     if base.is_dir():
-        for p in sorted(base.glob("*.json")):
-            files[f"{PACKS_DIR}/{p.name}"] = p.read_bytes()
-    return files, (pathlib.Path(root) / LIST_PATH).read_text(encoding="utf-8")
+        for p in sorted(base.rglob("*.json")):
+            if p.is_file():
+                files[p.relative_to(root).as_posix()] = p.read_bytes()
+    return files, (root / LIST_PATH).read_text(encoding="utf-8")
 
 
 def run_base(commit, root=ROOT):
-    """Problems for the plain checks and the base comparison over the tree under `root`."""
+    """(problems, note) for the plain checks and the base comparison over the tree under `root`.
+    `note` says how many base entries were compared, or that the base has no list."""
     files, text = read_tree(root)
     problems = check(files, text)
+    note = ""
     try:
-        problems += check_base(list_at(commit, root), text)
+        more, compared = check_base(list_at(commit, root), text)
+        problems += more
+        if compared is None:
+            note = f"the base {commit} has no list, so no entry was compared"
+        else:
+            noun = "entry" if compared == 1 else "entries"
+            note = f"compared {compared} {noun} listed at the base {commit}"
     except GitFailure as e:
         problems.append(f"cannot read the list at the base: {e}")
-    return problems
+    return problems, note
 
 
 # --- tests ------------------------------------------------------------------------------------
@@ -248,6 +263,10 @@ class RealTree(unittest.TestCase):
         self.assertTrue(packs)
         self.assertIn("servicenow_table", [p[1] for p in packs])
         self.assertTrue(read_list(text)[0])
+
+    def test_the_gate_reads_the_set_the_build_embeds(self):
+        embedder = (ROOT / "server/core/scripts/embed_content.py").read_text(encoding="utf-8")
+        self.assertIn('(root / "packs").rglob("*.json")', embedder)
 
 
 class Mutants(unittest.TestCase):
@@ -279,9 +298,15 @@ class Mutants(unittest.TestCase):
         self.assertEqual([], check({}, self.good))
 
     def test_two_files_with_one_name_and_version_fail(self):
+        # Different bytes: both the digest check and the duplicate check speak.
         files = {"content/packs/a.json": self.data,
                  "content/packs/b.json": _pack(extra=', "throttle": 1')}
-        self.assertTrue(check(files, self.good))
+        self.assertTrue(any("both hold alpha version 1" in p for p in check(files, self.good)))
+        # Identical bytes: the digest is the listed one, so only the duplicate check speaks.
+        same = {"content/packs/a.json": self.data, "content/packs/vendor/b.json": self.data}
+        problems = check(same, self.good)
+        self.assertEqual(1, len(problems), problems)
+        self.assertIn("both hold alpha version 1", problems[0])
 
     def test_bad_pack_files_fail(self):
         for data in (b"not json", b'{"name": "a", "name": "b", "version": 1}',
@@ -292,7 +317,18 @@ class Mutants(unittest.TestCase):
 
     def test_a_list_that_lists_a_pair_twice_fails(self):
         d = _digest(self.data)
+        # The same pair twice with one digest: only the pair check speaks, the digest check is
+        # reached only by the second entry's own digest.
+        problems = read_list(_list(("alpha", 1, d), ("alpha", 1, d)))[1]
+        self.assertEqual(["packs[1]: alpha version 1 is listed twice"], problems)
+        problems = read_list(_list(("alpha", 1, d), ("alpha", 1, "0" * 64)))[1]
+        self.assertEqual(["packs[1]: alpha version 1 is listed twice"], problems)
         self.assertTrue(check(self.files, _list(("alpha", 1, d), ("alpha", 1, "0" * 64))))
+
+    def test_a_list_that_lists_a_digest_twice_fails(self):
+        d = _digest(self.data)
+        problems = read_list(_list(("alpha", 1, d), ("beta", 1, d)))[1]
+        self.assertEqual(["packs[1]: the digest of beta version 1 is listed twice"], problems)
         self.assertTrue(check(self.files, _list(("alpha", 1, d), ("beta", 1, d))))
 
     def test_a_malformed_list_fails(self):
@@ -325,32 +361,77 @@ class Mutants(unittest.TestCase):
         self.assertEqual([], read_list(_list())[1])
 
 
+class NestedPacks(unittest.TestCase):
+    """read_tree over a temporary tree: a pack in a subfolder is read, as the build embeds it."""
+
+    def setUp(self):
+        import tempfile
+        self._tmp = tempfile.TemporaryDirectory(prefix="yuzu_test_digests_")
+        self.addCleanup(self._tmp.cleanup)
+        self.root = pathlib.Path(self._tmp.name)
+        (self.root / "tests").mkdir()
+        (self.root / PACKS_DIR / "vendor" / "deep").mkdir(parents=True)
+
+    def put(self, rel, data):
+        (self.root / rel).write_bytes(data)
+
+    def test_a_pack_in_a_subfolder_is_read_and_must_be_listed(self):
+        self.put("content/packs/top.json", _pack("alpha"))
+        self.put("content/packs/vendor/deep/beta.json", _pack("beta"))
+        self.put(LIST_PATH, _list(("alpha", 1, _digest(_pack("alpha")))).encode())
+        files, text = read_tree(self.root)
+        self.assertEqual(["content/packs/top.json", "content/packs/vendor/deep/beta.json"],
+                         sorted(files))
+        problems = check(files, text)
+        self.assertEqual(1, len(problems), problems)
+        self.assertIn("content/packs/vendor/deep/beta.json: beta version 1", problems[0])
+
+    def test_a_changed_pack_in_a_subfolder_needs_a_new_version(self):
+        self.put("content/packs/vendor/beta.json", _pack("beta", extra=', "throttle": 1'))
+        self.put(LIST_PATH, _list(("beta", 1, _digest(_pack("beta")))).encode())
+        files, text = read_tree(self.root)
+        self.assertTrue(any("needs a new version" in p for p in check(files, text)))
+
+    def test_only_regular_json_files_are_read(self):
+        self.put("content/packs/vendor/notes.txt", b"x")
+        (self.root / "content/packs/dir.json").mkdir()
+        self.put(LIST_PATH, _list().encode())
+        self.assertEqual({}, read_tree(self.root)[0])
+
+
 class BaseMutants(unittest.TestCase):
     D1, D2 = "1" * 64, "2" * 64
 
-    def test_no_list_at_the_base_passes(self):
-        self.assertEqual([], check_base(None, _list(("alpha", 1, self.D1))))
+    def test_no_list_at_the_base_passes_and_says_nothing_was_compared(self):
+        self.assertEqual(([], None), check_base(None, _list(("alpha", 1, self.D1))))
 
-    def test_the_same_list_and_a_longer_list_pass(self):
+    def test_the_same_list_and_a_longer_list_pass_and_count_the_base_entries(self):
         base = _list(("alpha", 1, self.D1))
-        self.assertEqual([], check_base(base, base))
-        self.assertEqual([], check_base(base, _list(("alpha", 1, self.D1), ("alpha", 2, self.D2))))
+        self.assertEqual(([], 1), check_base(base, base))
+        self.assertEqual(([], 1), check_base(
+            base, _list(("alpha", 1, self.D1), ("alpha", 2, self.D2))))
+        self.assertEqual(([], 0), check_base(_list(), _list(("alpha", 1, self.D1))))
 
     def test_a_changed_entry_fails(self):
         base = _list(("alpha", 1, self.D1))
-        self.assertTrue(check_base(base, _list(("alpha", 1, self.D2))))
+        problems, compared = check_base(base, _list(("alpha", 1, self.D2)))
+        self.assertTrue(any("is never changed" in p for p in problems), problems)
+        self.assertEqual(1, compared)
 
     def test_a_missing_entry_fails(self):
         base = _list(("alpha", 1, self.D1), ("beta", 1, self.D2))
-        self.assertTrue(check_base(base, _list(("alpha", 1, self.D1))))
-        self.assertTrue(check_base(base, _list()))
-        self.assertTrue(check_base(base, _list(("alpha", 2, self.D1), ("beta", 1, self.D2))))
+        for tree in (_list(("alpha", 1, self.D1)), _list(),
+                     _list(("alpha", 2, self.D1), ("beta", 1, self.D2))):
+            problems = check_base(base, tree)[0]
+            self.assertTrue(any("missing here" in p for p in problems), (tree, problems))
 
     def test_an_unreadable_list_here_fails_when_the_base_has_entries(self):
-        self.assertTrue(check_base(_list(("alpha", 1, self.D1)), "not json"))
+        problems = check_base(_list(("alpha", 1, self.D1)), "not json")[0]
+        self.assertTrue(any("missing here" in p for p in problems), problems)
 
     def test_a_malformed_base_list_fails(self):
-        self.assertTrue(check_base("not json", _list()))
+        problems = check_base("not json", _list())[0]
+        self.assertTrue(any(p.startswith("at the base: ") for p in problems), problems)
 
 
 class GitReads(unittest.TestCase):
@@ -400,6 +481,25 @@ class GitReads(unittest.TestCase):
         with self.assertRaises(GitFailure):
             list_at("HEAD", self.dir + "/tests/no/such/dir")
 
+    def test_run_base_says_how_many_entries_it_compared(self):
+        data = _pack()
+        root = pathlib.Path(self.dir)
+        (root / PACKS_DIR).mkdir(parents=True)
+        (root / PACKS_DIR / "a.json").write_bytes(data)
+        text = _list(("alpha", 1, _digest(data)))
+        before = self.commit("other.txt")
+        (root / LIST_PATH).write_text(text, encoding="utf-8")
+        problems, note = run_base(before, self.dir)
+        self.assertEqual([], problems)
+        self.assertIn("has no list", note)
+        after = self.commit("", text)
+        problems, note = run_base(after, self.dir)
+        self.assertEqual([], problems)
+        self.assertIn("compared 1 entry", note)
+        (root / LIST_PATH).write_text(_list(), encoding="utf-8")
+        problems, note = run_base(after, self.dir)
+        self.assertTrue(any("missing here" in p for p in problems), problems)
+
     def test_a_tree_that_is_not_a_repository_fails(self):
         import tempfile
         with tempfile.TemporaryDirectory(prefix="yuzu_test_digests_") as d:
@@ -412,11 +512,11 @@ def main(argv):
         if len(argv) != 2:
             print("usage: test_outbound_pack_digests.py [--base <commit>]", file=sys.stderr)
             return 2
-        problems = run_base(argv[1])
+        problems, note = run_base(argv[1])
         for p in problems:
             print(f"error: {p}", file=sys.stderr)
         if not problems:
-            print("outbound pack digest list: ok")
+            print(f"outbound pack digest list: ok; {note}")
         return 1 if problems else 0
     if argv:
         print("usage: test_outbound_pack_digests.py [--base <commit>]", file=sys.stderr)

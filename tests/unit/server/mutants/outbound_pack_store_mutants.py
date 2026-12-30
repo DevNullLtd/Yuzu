@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Mutation suite for the store of outbound request packs: the migration (the checks, keys and
 triggers of the two tables and the guard function), the schema check at open (each probe line), the
-one recording call `record_shipped` (the insert, the definitions, the read-back, the comparison of
-what is stored with the program's copy, the answer for each outcome, the commit) and the start call
-`record_shipped_packs` (what counts as a mismatch, the gauge, the log line, what stops the start).
+one recording call `record_shipped` (the look-up before the insert, the insert, the definitions, the
+look-up after it, the comparison of what is stored with the program's copy, the answer for each
+outcome, the faults, the isolation level, the commit) and the start call `record_shipped_packs` (what
+counts as a mismatch, the gauge, the log lines, what stops the start).
 
 Each mutant is one patch (or a few, in one file) applied to a COPY of the server sources in a fresh
 temporary directory. The source under test (the pack store) and the test file that judges it are
@@ -30,6 +31,12 @@ Left out, and why:
     constraint cannot be made without a superuser, so no test reaches it.
   * The plpgsql language test of the trigger probe: no other language is installed on the test
     database.
+  * `NOT a.attisdropped` in the columns probe: a dropped column's row is renamed, so no expected
+    text matches it, and the probe is not exact.
+  * The insert answering more than one row or another column count, and the look-ups answering
+    other columns than the statements name: no database state does it (the suite header says so).
+  * A check replaced by another expression under the same name: the keys-and-checks probe reads only
+    that a validated check of the name exists, so no test closes the store on it.
 
 The cases need Postgres: YUZU_TEST_POSTGRES_DSN must be set whenever a selected mutant (or the
 baseline) runs, as the cases skip without it and a mutant would survive by skipping
@@ -137,6 +144,19 @@ T_COLUMN = ("pack store[pg]: a dropped column or a column of another kind leaves
             "closed")
 T_STAMPED = ("pack store[pg]: a schema stamped as migrated whose tables are gone leaves the store "
              "closed")
+T_SEQUENCE = ("pack store[pg]: an id sequence behind the stored ids is a database fault, not a "
+              "mismatch")
+T_NOLOCK = "pack store[pg]: a start whose packs are all stored takes no lock"
+T_NOID = ("pack store[pg]: a start that stores nothing new uses no id, and a new pack uses one")
+T_WAIT = ("pack store[pg]: a call that waits for another server's uncommitted row ends as "
+          "AlreadyStored")
+T_INFO = "pack store[pg]: a pack that matches is logged with its digest, and a mismatch is not"
+T_WRONG = ("pack store[pg]: a write that goes wrong part way is a database fault and leaves "
+           "nothing")
+T_TRIGGERLOG = ("pack store[pg]: the log names a trigger that is added, switched off or changed in "
+                "mode")
+T_OTHERKEY = ("pack store[pg]: a key on other columns, or a foreign key that cascades, leaves the "
+              "store closed")
 
 
 # --- patch helpers: each returns a function text -> text that raises ValueError on a bad anchor ---
@@ -165,6 +185,23 @@ def in_region(anchor, end, old, new):
                              f"{anchor[:50]!r}: {old[:70]!r}")
         return text[:start] + region.replace(old, new) + text[stop:]
     return fn
+
+
+def drop_not_null_from_expected_columns(text):
+    """Every expected column text loses its ' not null'."""
+    new, n = re.subn(r'("(?:pack|definition)\.[a-z_]+ [a-z ]+?) not null",', r'\1",', text)
+    if n != 17:
+        raise ValueError(f"expected 17 column texts, found {n}")
+    return new
+
+
+def key_texts_become_check(text):
+    """Every expected key text is just CHECK, which is what the mutated probe prints for a key."""
+    new, n = re.subn(r'("(?:pack|definition):[a-z_]+:)(?:PRIMARY KEY|UNIQUE|FOREIGN KEY)[^"]*",',
+                     r'\1CHECK",', text)
+    if n != 6:
+        raise ValueError(f"expected 6 key texts, found {n}")
+    return new
 
 
 # Pieces of the source text, written as they stand in it (a C++ string literal, one per line).
@@ -196,10 +233,21 @@ CHANGE_EXPECTED_DEFINITION = '"definition:definition_no_change:27:O:true",'
 GUARD_RAISE = ('"  RAISE EXCEPTION \'outbound_pack_store: % on % is refused\', TG_OP, '
                'TG_TABLE_NAME\\n"\n'
                '    "    USING ERRCODE = \'integrity_constraint_violation\';\\n"')
-SAME = ('const bool same = record.stored_digest == digest_hex && text_at(stored, 0, 1) == "t" &&\n'
-        '                              text_at(stored, 0, 2) == "t";')
+SAME = ('look.same = look.stored_digest == digest_hex && text_at(by_key, 0, 1) == "t" &&\n'
+        '                    text_at(by_key, 0, 2) == "t";')
 INSERT_FAULT = ('spdlog::error("OutboundPackStore: {}", failure(added, "pack insert failed"));\n'
-                '            return std::unexpected(Fault::Database);')
+                '                return std::unexpected(Fault::Database);')
+MISSING_LOG = ('spdlog::error("OutboundPackStore: missing or altered ({}): {}", probe.what, '
+               'want);\n'
+               '                intact = false;')
+FOUND_LOG = ('::yuzu::log_key_token(have));\n'
+             '                    intact = false;')
+MISMATCH_LOG_TAIL = ('record->stored_digest.empty() ? "none" : record->stored_digest,\n'
+                     '                          record->shipped_digest);')
+STILL_NEITHER = "if (!inserted && look->held == Held::Nothing) {"
+STATE_FROM_LOOK = ('            if (look->same)\n'
+                   '                record.state = inserted ? PackRecordState::Added : '
+                   'PackRecordState::AlreadyStored;')
 LEASE_FAULT = ('spdlog::error("OutboundPackStore: {} {}: no database connection ({})", '
                'record.name,\n'
                '                          version, pool_.last_error());\n'
@@ -315,11 +363,10 @@ MUTANTS = [
     # 21 a missing or altered object is logged and the store still opens
     ("21-schema-check-only-logs-a-missing-object", ("store",),
      T_TRIGGER + "; " + T_KEYS + "; " + T_COLUMN, [
-        (STORE_CPP, replace_once("                intact = false;\n", ""))]),
+        (STORE_CPP, replace_once(MISSING_LOG, MISSING_LOG.replace("\n                intact = false;", "")))]),
     # 22 an extra trigger is accepted
     ("22-trigger-probe-accepts-an-extra-trigger", ("store",), T_OTHERTRIGGER, [
-        (STORE_CPP, replace_once("bool intact = !probe.exact || found.size() == "
-                                 "probe.expected.size();", "bool intact = true;"))]),
+        (STORE_CPP, replace_once("        if (probe.exact) {\n", "        if (false) {\n"))]),
     ("22b-trigger-probe-is-not-exact", ("store",), T_OTHERTRIGGER, [
         (STORE_CPP, replace_once("kExpectedTriggers, true, true}", "kExpectedTriggers, false, true}"))]),
     # 23 a trigger that is switched off or fires only for a replica is accepted
@@ -373,7 +420,7 @@ MUTANTS = [
         (STORE_CPP, replace_once(FILE_BUILD,
                                  'content_hex, std::string{build}, std::string{file}});'))]),
     # 36 a conflict on the digest is an error, not an answer
-    ("36-conflict-names-only-the-version-key", ("store",), T_HELD, [
+    ("36-conflict-names-only-the-version-key", ("store",), T_SEQUENCE, [
         (STORE_CPP, replace_once("ON CONFLICT DO NOTHING RETURNING id",
                                  "ON CONFLICT (source, name, version) DO NOTHING RETURNING id"))]),
     # 37 a failed insert answers as a mismatch
@@ -408,11 +455,11 @@ MUTANTS = [
     ("43-no-definition-has-a-class", ("store",), T_COLUMNS + "; " + T_CLASSES, [
         (STORE_CPP, replace_once(CLASS_PUSH, "classes.emplace_back(std::string_view{});"))]),
     # 44 the definitions are written again for a row another call stored
-    ("44-definitions-are-written-for-a-stored-pack", ("store",), T_ALREADY + "; " + T_RACE, [
-        (STORE_CPP, replace_once("        if (inserted) {", "        if (true) {"))]),
+    ("44-definitions-are-written-for-a-stored-pack", ("store",), T_WAIT, [
+        (STORE_CPP, replace_once("            if (inserted) {\n", "            if (true) {\n"))]),
 
-    # --- record_shipped: the read-back and the answer ---
-    # 45 the read-back reads a row of another source
+    # --- record_shipped: the look-ups and the answer ---
+    # 45 the look-up reads a row of another source
     ("45-read-back-ignores-the-source", ("store",), T_IMPORTED, [
         (STORE_CPP, replace_once("WHERE source = 'shipped' AND name = $1",
                                  "WHERE name = $1"))]),
@@ -427,11 +474,8 @@ MUTANTS = [
         (STORE_CPP, replace_once(SAME, 'const bool same = text_at(stored, 0, 2) == "t";'))]),
     # 49 a mismatch answers as a database fault
     ("49-mismatch-answers-as-a-fault", ("store",), T_OTHERBYTES + "; " + T_COUNTED, [
-        (STORE_CPP, replace_once("                record.state = inserted ? PackRecordState::Added : "
-                                 "PackRecordState::AlreadyStored;",
-                                 "                record.state = inserted ? PackRecordState::Added : "
-                                 "PackRecordState::AlreadyStored;\n"
-                                 "            else\n"
+        (STORE_CPP, replace_once(STATE_FROM_LOOK,
+                                 STATE_FROM_LOOK + "\n            else\n"
                                  "                return std::unexpected(Fault::Database);"))]),
     # 50 a row another call stored is answered as added
     ("50-conflict-is-answered-as-added", ("store",), T_ALREADY + "; " + T_RACE, [
@@ -440,7 +484,7 @@ MUTANTS = [
                                  "record.state = PackRecordState::Added;"))]),
     # 51 the stored digest is not read from the row
     ("51-stored-digest-is-the-shipped-digest", ("store",), T_OTHERBYTES, [
-        (STORE_CPP, replace_once("record.stored_digest = std::string{text_at(stored, 0, 0)};",
+        (STORE_CPP, replace_once("record.stored_digest = look->stored_digest;",
                                  "record.stored_digest = digest_hex;"))]),
 
     # --- record_shipped_packs ---
@@ -449,8 +493,10 @@ MUTANTS = [
         (STORE_CPP, replace_once("gauge.set(static_cast<double>(mismatched));", "gauge.set(0);"))]),
     # 53 a pack just added counts as a mismatch
     ("53-gauge-counts-added-packs", ("store",), T_COUNTED + "; " + T_COUNT, [
-        (STORE_CPP, replace_once("if (record->state == PackRecordState::Mismatch) {",
-                                 "if (record->state != PackRecordState::AlreadyStored) {"))]),
+        (STORE_CPP, replace_once("        if (record->state != PackRecordState::Mismatch) {\n",
+                                 "        if (record->state != PackRecordState::Mismatch) {\n"
+                                 "            if (record->state == PackRecordState::Added)\n"
+                                 "                ++mismatched;\n"))]),
     # 54 a mismatch refuses the start
     ("54-a-mismatch-fails-the-start", ("store",), T_COUNTED + "; " + T_LOGBYTES, [
         (STORE_CPP, replace_once("            ++mismatched;\n",
@@ -465,10 +511,12 @@ MUTANTS = [
                                  '"none",'))]),
     # 57 the log line has no program digest
     ("57-log-line-lacks-the-program-digest", ("store",), T_COUNTED, [
-        (STORE_CPP, replace_once("record->shipped_digest);", "std::string{});"))]),
+        (STORE_CPP, replace_once(MISMATCH_LOG_TAIL, MISMATCH_LOG_TAIL.replace(
+            "record->shipped_digest);", "std::string{});")))]),
     # 58 the log line carries the pack's bytes
     ("58-log-line-carries-the-pack-bytes", ("store",), T_LOGBYTES, [
-        (STORE_CPP, replace_once("record->shipped_digest);", "record->shipped_digest + bytes);"))]),
+        (STORE_CPP, replace_once(MISMATCH_LOG_TAIL, MISMATCH_LOG_TAIL.replace(
+            "record->shipped_digest);", "record->shipped_digest + bytes);")))]),
     # 59 the log line of a mismatch is not an error
     ("59-log-line-is-not-an-error", ("store",), T_COUNTED, [
         (STORE_CPP, replace_once('spdlog::error("OutboundPackStore: the stored copy of pack {}',
@@ -481,6 +529,93 @@ MUTANTS = [
     ("61-metric-is-described-as-a-counter", ("store",), T_COUNTED, [
         (STORE_CPP, replace_once('                     "gauge");',
                                  '                     "counter");'))]),
+
+    # --- the start call: the lines for a pack that matches ---
+    # 62 a pack just added is logged as already recorded, and the other way round
+    ("62-info-line-swaps-recorded-and-already-recorded", ("store",), T_INFO, [
+        (STORE_CPP, replace_once('record->state == PackRecordState::Added ? "recorded" : '
+                                 '"already recorded",',
+                                 'record->state == PackRecordState::Added ? "already recorded" : '
+                                 '"recorded",'))]),
+    # 63 the line has no digest
+    ("63-info-line-lacks-the-digest", ("store",), T_INFO, [
+        (STORE_CPP, replace_once('"already recorded",\n                         record->shipped_digest);',
+                                 '"already recorded",\n                         std::string{});'))]),
+    # 64 the commit line has no text of the database
+    ("64-commit-line-lacks-the-database-text", ("store",), T_FAULT, [
+        (STORE_CPP, replace_once('pg::query_failure_detail("commit failed", PQerrorMessage(conn))',
+                                 'std::string{"commit failed"}'))]),
+
+    # --- record_shipped: reads before it writes ---
+    # 65 the insert comes first, as for a pack that is not stored
+    ("65-insert-before-the-look-up-decides", ("store",), T_NOLOCK + "; " + T_NOID, [
+        (STORE_CPP, replace_once("        if (look->held == Held::Nothing) {\n",
+                                 "        if (true) {\n"))]),
+    # 66 the digest is never looked up
+    ("66-digest-is-not-looked-up", ("store",), T_HELD, [
+        (STORE_CPP, replace_once("look.held = held == 1 ? Held::Digest : Held::Nothing;",
+                                 "look.held = Held::Nothing;"))]),
+    # 67 the second look-up is assumed to find the row
+    ("67-second-look-up-is-assumed", ("store",), T_WRONG + "; " + T_SEQUENCE, [
+        (STORE_CPP, replace_once("            look = look_up(conn, record.name, version, digest_hex, content_hex);",
+                                 "            look = Look{Held::Version, digest_hex, true};"))]),
+    # 68 an insert that stored no row, with no row holding the version or the bytes, is not a fault
+    ("68-still-neither-is-not-a-fault", ("store",), T_SEQUENCE, [
+        (STORE_CPP, replace_once(STILL_NEITHER, "if (false) {"))]),
+    # 69 the line of that fault names no cause
+    ("69-still-neither-line-names-no-cause", ("store",), T_SEQUENCE, [
+        (STORE_CPP, replace_once('"pack.id is not behind the stored ids",', '"pack.id is fine",'))]),
+    # 70 a row that reads back different from the one written is not a fault
+    ("70-row-differing-from-the-written-is-not-a-fault", ("store",), T_WRONG, [
+        (STORE_CPP, replace_once("if (inserted && !(look->held == Held::Version && look->same)) {",
+                                 "if (false) {"))]),
+    # 71 an id of zero is accepted
+    ("71-id-of-zero-is-accepted", ("store",), T_WRONG, [
+        (STORE_CPP, replace_once("end != id_text.data() + id_text.size() || id < 1) {",
+                                 "end != id_text.data() + id_text.size() || id < 0) {"))]),
+    # 72 a negative id is accepted
+    ("72-id-is-not-checked", ("store",), T_WRONG, [
+        (STORE_CPP, replace_once("end != id_text.data() + id_text.size() || id < 1) {",
+                                 "end != id_text.data() + id_text.size()) {"))]),
+    # 73 fewer definition rows than the pack has are accepted
+    ("73-definition-row-count-is-not-checked", ("store",), T_WRONG, [
+        (STORE_CPP, replace_once("std::string_view{PQcmdTuples(res.get())} == std::to_string(ids.size()))",
+                                 "true)"))]),
+    # 74 the transaction is not READ COMMITTED
+    ("74-isolation-level-is-not-set", ("store",), T_WAIT, [
+        (STORE_CPP, replace_once('"SET TRANSACTION ISOLATION LEVEL READ COMMITTED"',
+                                 '"SET TRANSACTION READ WRITE"'))]),
+    # 75 no transaction is begun: the writes stand alone (a warning, not an error, from the server)
+    ("75-no-transaction-is-begun", ("store",), T_PARTWAY, [
+        (STORE_CPP, replace_once('command_ok(conn, "BEGIN", "begin failed")',
+                                 'command_ok(conn, "SET DateStyle = DEFAULT", "begin failed")'))]),
+
+    # --- the schema check: the columns, the keys, what is logged ---
+    # 76 a column that may be null is accepted (the probe and its expected texts both drop it)
+    ("76-columns-probe-ignores-not-null", ("store",), T_COLUMN, [
+        (STORE_CPP, replace_once("|| CASE WHEN a.attnotnull THEN ' not null' ELSE '' END ", "")),
+        (STORE_CPP, drop_not_null_from_expected_columns)]),
+    # 77 a column of another type is accepted: the probe reads the version column as bigint
+    ("77-columns-probe-ignores-the-type-of-version", ("store",), T_COLUMN, [
+        (STORE_CPP, replace_once("a.attname || ' ' || format_type(a.atttypid, ",
+                                 "a.attname || ' ' || CASE WHEN a.attname = 'version' THEN 'bigint' "
+                                 "ELSE format_type(a.atttypid, ")),
+        (STORE_CPP, replace_once('"a.atttypmod) || CASE WHEN a.attnotnull',
+                                 '"a.atttypmod) END || CASE WHEN a.attnotnull'))]),
+    # 78 a key or the foreign key on other columns, or with a cascade, is accepted
+    ("78-keys-probe-reads-only-the-name", ("store",), T_OTHERKEY, [
+        (STORE_CPP, replace_once("CASE WHEN c.contype = 'c' ", "CASE WHEN true ")),
+        (STORE_CPP, key_texts_become_check)]),
+    # 79 a dropped foreign key is accepted
+    ("79-keys-probe-ignores-foreign-keys", ("store",), T_KEYS, [
+        (STORE_CPP, replace_once("c.contype IN ('p','u','f','c')", "c.contype IN ('p','u','c')")),
+        (STORE_CPP, replace_once(FKEY_EXPECTED, ''))]),
+    # 80 the log does not name what was found
+    ("80-log-does-not-name-the-found-trigger", ("store",), T_TRIGGERLOG, [
+        (STORE_CPP, replace_once("::yuzu::log_key_token(have));", "std::string{});"))]),
+    # 81 an added trigger is logged and the store still opens
+    ("81-found-trigger-does-not-close-the-store", ("store",), T_OTHERTRIGGER + "; " + T_TRIGGERLOG, [
+        (STORE_CPP, replace_once(FOUND_LOG, FOUND_LOG.replace("\n                    intact = false;", "")))]),
 ]
 assert len({m[0] for m in MUTANTS}) == len(MUTANTS)
 

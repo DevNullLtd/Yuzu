@@ -1816,8 +1816,10 @@ TEST_CASE("T-PACK every shipped pack parses", "[outbound_pack]") {
 }
 
 TEST_CASE("pack: registry_version is the number the document declares", "[outbound_pack]") {
-    // The inline packs declare 6 and the shipped ones whatever they say: the accessor returns that
-    // number, which is not the pack's version or its definition count.
+    // The accessor returns the number in the document, which is not the pack's version or its
+    // definition count. The parser accepts only kOutboundRegistryVersion, so the accessor, that
+    // constant and the document's number are one value, and an accessor that returned the constant
+    // would pass these checks too.
     for (const char* text : {kExample, kFull, kMinimal, kProbe}) {
         const auto r = parse_pack(text);
         REQUIRE(r.has_value());

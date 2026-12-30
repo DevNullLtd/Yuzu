@@ -1,5 +1,6 @@
 #include "outbound_pack_store.hpp"
 
+#include <yuzu/log_token.hpp>
 #include <yuzu/metrics.hpp>
 
 #include <spdlog/spdlog.h>
@@ -11,6 +12,7 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <optional>
 #include <set>
 #include <span>
 #include <string>
@@ -31,8 +33,10 @@ constexpr const char* kStoreName = "outbound_pack_store";
 constexpr std::chrono::milliseconds kWriteTimeout{4000};
 
 /// The body of the one guard function, behind both tables' triggers. It names the statement and
-/// the table, never a row.
-constexpr std::string_view kGuardBody =
+/// the table, never a row. This is the version 1 text: migration 1 creates the function from it and
+/// the check of a version 1 schema compares the stored function with it. It is never edited: a new
+/// body gets a new constant and a new migration.
+constexpr std::string_view kGuardBodyV1 =
     "\nBEGIN\n"
     "  RAISE EXCEPTION 'outbound_pack_store: % on % is refused', TG_OP, TG_TABLE_NAME\n"
     "    USING ERRCODE = 'integrity_constraint_violation';\n"
@@ -84,7 +88,7 @@ std::string migration_v1_sql() {
         ");"
         "CREATE FUNCTION pack_store_refuse_change() RETURNS trigger LANGUAGE plpgsql "
         "SET search_path = pg_catalog, pg_temp AS $$";
-    sql += kGuardBody;
+    sql += kGuardBodyV1;
     sql += "$$;";
     // A row trigger does not fire on TRUNCATE, so each table has a statement trigger for it.
     for (const char* table : {"pack", "definition"}) {
@@ -105,9 +109,10 @@ const std::vector<pg::PgMigration>& migrations() {
 
 // --- the schema check ------------------------------------------------------------------------
 // The migration runner skips a version the store already records, so a store that lost an object
-// would open. Each probe returns one text per object found, and the objects must be the expected
-// ones. tgtype 27 is BEFORE UPDATE OR DELETE FOR EACH ROW, 34 is BEFORE TRUNCATE FOR EACH
-// STATEMENT; 'O' fires in the normal session mode.
+// would open. Each probe returns one text per object found. Every expected object must be there;
+// for the trigger probe, which is exact, nothing else may be. tgtype 27 is BEFORE UPDATE OR DELETE
+// FOR EACH ROW, 34 is BEFORE TRUNCATE FOR EACH STATEMENT; 'O' fires in the normal session mode,
+// 'D' is switched off, 'A' always and 'R' on a replica.
 
 constexpr auto kExpectedColumns = std::to_array<std::string_view>({
     "pack.id bigint not null",
@@ -218,7 +223,7 @@ bool schema_intact(PGconn* conn) {
     for (const auto& probe : probes()) {
         std::vector<std::string> params;
         if (probe.with_guard)
-            params.emplace_back(kGuardBody);
+            params.emplace_back(kGuardBodyV1);
         const pg::PgResult res = pg::exec_params(conn, probe.sql, params);
         if (res.status() != PGRES_TUPLES_OK) {
             spdlog::error("OutboundPackStore: the schema cannot be read: {}",
@@ -228,11 +233,21 @@ bool schema_intact(PGconn* conn) {
         std::set<std::string, std::less<>> found;
         for (int row = 0; row < PQntuples(res.get()); ++row)
             found.emplace(text_at(res, row, 0));
-        bool intact = !probe.exact || found.size() == probe.expected.size();
+        bool intact = true;
         for (const auto& want : probe.expected) {
             if (!found.contains(want)) {
                 spdlog::error("OutboundPackStore: missing or altered ({}): {}", probe.what, want);
                 intact = false;
+            }
+        }
+        if (probe.exact) {
+            for (const auto& have : found) {
+                if (std::ranges::find(probe.expected, std::string_view{have}) ==
+                    probe.expected.end()) {
+                    spdlog::error("OutboundPackStore: found but not expected ({}): {}", probe.what,
+                                  ::yuzu::log_key_token(have));
+                    intact = false;
+                }
             }
         }
         if (!intact) {
@@ -303,6 +318,61 @@ bool insert_definitions(PGconn* conn, std::int64_t pack_id, const Pack& pack) {
     return false;
 }
 
+/// What the pack table holds for one shipped pack.
+enum class Held : std::uint8_t {
+    Version, ///< a shipped row of the pack's name and version
+    Digest,  ///< no such row, but a row of any source holds the pack's digest
+    Nothing, ///< neither
+};
+
+struct Look {
+    Held held{Held::Nothing};
+    std::string stored_digest; ///< hex; set when held is Version
+    bool same{false};          ///< Version only: digest, bytes and digest-of-bytes all equal
+};
+
+/// Looks the pack up by its key, and only when no row has it, by its digest. Two plain reads, so a
+/// start that finds every pack stored takes no row or insert lock and uses no id. Returns nothing,
+/// logged, when a statement fails or an answer has the wrong shape.
+std::optional<Look> look_up(PGconn* conn, const std::string& name, const std::string& version,
+                            const std::string& digest_hex, const std::string& content_hex) {
+    const pg::PgResult by_key = pg::exec_params(
+        conn,
+        "SELECT encode(digest, 'hex'), content = decode($3, 'hex'), digest = sha256(content) "
+        "FROM outbound_pack_store.pack WHERE source = 'shipped' AND name = $1 AND version = "
+        "$2::bigint",
+        std::vector<std::string>{name, version, content_hex});
+    const int rows = by_key.status() == PGRES_TUPLES_OK ? PQntuples(by_key.get()) : -1;
+    const bool shaped =
+        rows == 0 ||
+        (rows == 1 && PQnfields(by_key.get()) == 3 && is_digest_hex(text_at(by_key, 0, 0)) &&
+         (text_at(by_key, 0, 1) == "t" || text_at(by_key, 0, 1) == "f") &&
+         (text_at(by_key, 0, 2) == "t" || text_at(by_key, 0, 2) == "f"));
+    if (!shaped) {
+        spdlog::error("OutboundPackStore: {}", failure(by_key, "look-up failed"));
+        return std::nullopt;
+    }
+    if (rows == 1) {
+        Look look;
+        look.held = Held::Version;
+        look.stored_digest = std::string{text_at(by_key, 0, 0)};
+        look.same = look.stored_digest == digest_hex && text_at(by_key, 0, 1) == "t" &&
+                    text_at(by_key, 0, 2) == "t";
+        return look;
+    }
+    const pg::PgResult by_digest = pg::exec_params(
+        conn, "SELECT 1 FROM outbound_pack_store.pack WHERE digest = decode($1, 'hex')",
+        std::vector<std::string>{digest_hex});
+    const int held = by_digest.status() == PGRES_TUPLES_OK ? PQntuples(by_digest.get()) : -1;
+    if (held < 0 || held > 1 || (held == 1 && PQnfields(by_digest.get()) != 1)) {
+        spdlog::error("OutboundPackStore: {}", failure(by_digest, "look-up by digest failed"));
+        return std::nullopt;
+    }
+    Look look;
+    look.held = held == 1 ? Held::Digest : Held::Nothing;
+    return look;
+}
+
 } // namespace
 
 OutboundPackStore::OutboundPackStore(pg::PgPool& pool) : pool_(pool) {
@@ -355,69 +425,68 @@ OutboundPackStore::record_shipped(std::string_view file, std::string_view bytes,
                         "isolation level failed"))
             return std::unexpected(Fault::Database);
 
-        const pg::PgResult added = pg::exec_params(
-            conn,
-            "INSERT INTO outbound_pack_store.pack (source, name, version, pack_format, "
-            "registry_version, digest, content, source_ref, recorded_by, recorded_build) "
-            "VALUES ('shipped', $1, $2::bigint, $3::integer, $4::integer, decode($5, 'hex'), "
-            "decode($6, 'hex'), $7, '', $8) ON CONFLICT DO NOTHING RETURNING id",
-            std::vector<std::string>{record.name, version, std::to_string(kPackFormatVersion),
-                                     std::to_string(pack->registry_version()), digest_hex,
-                                     content_hex, std::string{file}, std::string{build}});
-        if (added.status() != PGRES_TUPLES_OK || PQntuples(added.get()) > 1 ||
-            (PQntuples(added.get()) == 1 && PQnfields(added.get()) != 1)) {
-            spdlog::error("OutboundPackStore: {}", failure(added, "pack insert failed"));
+        auto look = look_up(conn, record.name, version, digest_hex, content_hex);
+        if (!look)
             return std::unexpected(Fault::Database);
-        }
-        const bool inserted = PQntuples(added.get()) == 1;
-        if (inserted) {
-            const auto id_text = text_at(added, 0, 0);
-            std::int64_t id = 0;
-            if (const auto [end, ec] =
-                    std::from_chars(id_text.data(), id_text.data() + id_text.size(), id);
-                ec != std::errc{} || end != id_text.data() + id_text.size() || id < 1) {
-                spdlog::error("OutboundPackStore: {} {}: the insert returned a bad id", record.name,
-                              version);
+
+        bool inserted = false;
+        if (look->held == Held::Nothing) {
+            const pg::PgResult added = pg::exec_params(
+                conn,
+                "INSERT INTO outbound_pack_store.pack (source, name, version, pack_format, "
+                "registry_version, digest, content, source_ref, recorded_by, recorded_build) "
+                "VALUES ('shipped', $1, $2::bigint, $3::integer, $4::integer, decode($5, 'hex'), "
+                "decode($6, 'hex'), $7, '', $8) ON CONFLICT DO NOTHING RETURNING id",
+                std::vector<std::string>{record.name, version, std::to_string(kPackFormatVersion),
+                                         std::to_string(pack->registry_version()), digest_hex,
+                                         content_hex, std::string{file}, std::string{build}});
+            if (added.status() != PGRES_TUPLES_OK || PQntuples(added.get()) > 1 ||
+                (PQntuples(added.get()) == 1 && PQnfields(added.get()) != 1)) {
+                spdlog::error("OutboundPackStore: {}", failure(added, "pack insert failed"));
                 return std::unexpected(Fault::Database);
             }
-            if (!insert_definitions(conn, id, *pack))
+            inserted = PQntuples(added.get()) == 1;
+            if (inserted) {
+                const auto id_text = text_at(added, 0, 0);
+                std::int64_t id = 0;
+                if (const auto [end, ec] =
+                        std::from_chars(id_text.data(), id_text.data() + id_text.size(), id);
+                    ec != std::errc{} || end != id_text.data() + id_text.size() || id < 1) {
+                    spdlog::error("OutboundPackStore: {} {}: the insert returned a bad id",
+                                  record.name, version);
+                    return std::unexpected(Fault::Database);
+                }
+                if (!insert_definitions(conn, id, *pack))
+                    return std::unexpected(Fault::Database);
+            }
+            // Look again in this transaction: the row just written, or the one another server
+            // committed first (the insert waited for it), is the one compared.
+            look = look_up(conn, record.name, version, digest_hex, content_hex);
+            if (!look)
                 return std::unexpected(Fault::Database);
-        }
-
-        // Read the row back by its key, in this transaction: a row another server committed
-        // first is the one compared.
-        const pg::PgResult stored = pg::exec_params(
-            conn,
-            "SELECT encode(digest, 'hex'), content = decode($3, 'hex'), digest = sha256(content) "
-            "FROM outbound_pack_store.pack WHERE source = 'shipped' AND name = $1 AND version = "
-            "$2::bigint",
-            std::vector<std::string>{record.name, version, content_hex});
-        const int rows = stored.status() == PGRES_TUPLES_OK ? PQntuples(stored.get()) : -1;
-        const bool shaped =
-            rows == 0 ? !inserted
-                      : rows == 1 && PQnfields(stored.get()) == 3 &&
-                            is_digest_hex(text_at(stored, 0, 0)) &&
-                            (text_at(stored, 0, 1) == "t" || text_at(stored, 0, 1) == "f") &&
-                            (text_at(stored, 0, 2) == "t" || text_at(stored, 0, 2) == "f");
-        if (!shaped) {
-            spdlog::error("OutboundPackStore: {}", failure(stored, "read-back failed"));
-            return std::unexpected(Fault::Database);
-        }
-        if (rows == 1) {
-            record.stored_digest = std::string{text_at(stored, 0, 0)};
-            const bool same = record.stored_digest == digest_hex && text_at(stored, 0, 1) == "t" &&
-                              text_at(stored, 0, 2) == "t";
-            if (inserted && !same) {
+            if (inserted && !(look->held == Held::Version && look->same)) {
                 spdlog::error("OutboundPackStore: {} {}: the stored row differs from the one just "
                               "written",
                               record.name, version);
                 return std::unexpected(Fault::Database);
             }
-            if (same)
+            if (!inserted && look->held == Held::Nothing) {
+                spdlog::error("OutboundPackStore: {} {}: the insert stored no row, and no row "
+                              "holds this version or these bytes; check that the sequence of "
+                              "pack.id is not behind the stored ids",
+                              record.name, version);
+                return std::unexpected(Fault::Database);
+            }
+        }
+
+        if (look->held == Held::Version) {
+            record.stored_digest = look->stored_digest;
+            if (look->same)
                 record.state = inserted ? PackRecordState::Added : PackRecordState::AlreadyStored;
         }
         if (!txn.commit()) {
-            spdlog::error("OutboundPackStore: {} {}: commit failed", record.name, version);
+            spdlog::error("OutboundPackStore: {} {}: {}", record.name, version,
+                          pg::query_failure_detail("commit failed", PQerrorMessage(conn)));
             return std::unexpected(Fault::Database);
         }
         return record;
@@ -446,7 +515,12 @@ bool record_shipped_packs(OutboundPackStore& store,
             recorded = false;
             break;
         }
-        if (record->state == PackRecordState::Mismatch) {
+        if (record->state != PackRecordState::Mismatch) {
+            spdlog::info("OutboundPackStore: pack {} version {} {}, digest {}", record->name,
+                         record->version,
+                         record->state == PackRecordState::Added ? "recorded" : "already recorded",
+                         record->shipped_digest);
+        } else {
             ++mismatched;
             spdlog::error("OutboundPackStore: the stored copy of pack {} version {} is not the "
                           "program's: stored digest {}, program digest {}; sends use the "

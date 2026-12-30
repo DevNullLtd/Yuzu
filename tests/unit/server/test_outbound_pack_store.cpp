@@ -4,11 +4,20 @@
  * the database refuses by itself (changes, removals, a digest that is not the bytes', an oversized
  * pack, a source that does not fit its recorder), how a stored version whose contents differ from
  * the program's is reported (a gauge and an error line, and the start goes on), how a database
- * fault is told from a mismatch, and every missing or switched-off part of the schema that leaves
- * the store closed.
+ * fault is told from a mismatch (including an id sequence behind the stored ids), that a start
+ * whose packs are all stored writes nothing, takes no lock and uses no id, and every missing,
+ * switched-off or added part of the schema that leaves the store closed, with what the log names.
  *
  * The [pg] cases skip when YUZU_TEST_POSTGRES_DSN is unset and fail when it is set but broken
  * (docs/postgres-store-playbook.md section 7). The cases without that tag need no database.
+ *
+ * Not reached, because no database state makes them happen: an insert of one row that returns
+ * more than one row or another number of columns, and a look-up whose columns differ from the
+ * statement's. Their checks are defence against a changed statement.
+ *
+ * Not made stronger: /health reads "degraded" in test_health_routes.cpp whatever this store's
+ * state, because the harness wires no other store; the per-store entry and the /readyz list are
+ * what tell the cases apart.
  */
 #include "outbound_pack_store.hpp"
 
@@ -32,6 +41,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -281,6 +291,66 @@ bool has(const std::string& haystack, std::string_view needle) {
 
 using Embedded = std::vector<std::pair<std::string, std::string>>;
 
+/// Two threads that start together. The destructor releases and joins whatever was started, so a
+/// throw while the second thread is made cannot leave the first one spinning or joinable. The
+/// functions must not throw and must not use a Catch2 macro.
+class Together {
+public:
+    template <class A, class B> Together(A first, B second) {
+        try {
+            a_ = std::thread{[this, f = std::move(first)] {
+                wait();
+                f();
+            }};
+            b_ = std::thread{[this, f = std::move(second)] {
+                wait();
+                f();
+            }};
+        } catch (...) {
+            run();
+            throw;
+        }
+    }
+    ~Together() { run(); }
+    Together(const Together&) = delete;
+    Together& operator=(const Together&) = delete;
+
+    /// Starts both and waits for both.
+    void run() {
+        go_.store(true);
+        if (a_.joinable())
+            a_.join();
+        if (b_.joinable())
+            b_.join();
+    }
+
+private:
+    void wait() const {
+        while (!go_.load())
+            std::this_thread::yield();
+    }
+    std::atomic<bool> go_{false};
+    std::thread a_;
+    std::thread b_;
+};
+
+/// True when a backend of the database waits for a lock within `ms`. Bounded, and no Catch2 macro:
+/// it runs on a thread.
+bool lock_waiter_appears(const std::string& dsn, int ms) {
+    PgConn conn{PQconnectdb(dsn.c_str())};
+    if (PQstatus(conn.get()) != CONNECTION_OK)
+        return false;
+    for (int waited = 0; waited < ms; waited += 20) {
+        PgResult res{PQexec(conn.get(), "SELECT count(*) FROM pg_stat_activity WHERE datname = "
+                                        "current_database() AND wait_event_type = 'Lock'")};
+        if (res.ok() && PQntuples(res.get()) == 1 &&
+            std::string_view{PQgetvalue(res.get(), 0, 0)} != "0")
+            return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    return false;
+}
+
 } // namespace
 
 TEST_CASE("pack store: a store on a pool that cannot connect is closed and records nothing",
@@ -434,7 +504,7 @@ TEST_CASE("pack store[pg]: the shipped packs of this build record cleanly",
     CHECK(record_shipped_packs(*f.store, shipped, "build-one", f.metrics));
     CHECK(f.metrics.gauge(kStoredPackMismatchMetric).value() == 0);
     CHECK(f.packs() == std::to_string(shipped.size()));
-    CHECK_FALSE(has(log.text(), "error"));
+    CHECK_FALSE(has(log.text(), "[error]"));
 }
 
 TEST_CASE("pack store[pg]: the bytes come back exactly and two versions of one name both stay",
@@ -475,22 +545,14 @@ TEST_CASE("pack store[pg]: two stores recording at once leave one row and both a
     int faults = 0;
     for (int round = 0; round < kRounds; ++round) {
         const auto bytes = pack_text("raced_" + std::to_string(round), 1);
-        std::atomic<bool> go{false};
         std::expected<PackRecord, Fault> a = std::unexpected(Fault::Database);
         std::expected<PackRecord, Fault> b = std::unexpected(Fault::Database);
-        std::thread ta{[&] {
-            while (!go.load())
-                std::this_thread::yield();
-            a = f.store->record_shipped("a.json", bytes, "build-a");
-        }};
-        std::thread tb{[&] {
-            while (!go.load())
-                std::this_thread::yield();
-            b = other.record_shipped("a.json", bytes, "build-b");
-        }};
-        go.store(true);
-        ta.join();
-        tb.join();
+        // The calls may or may not overlap; the case below makes one wait for the other.
+        Together pair{[&] { a = f.store->record_shipped("a.json", bytes, "build-a"); },
+                      [&] {
+                          b = other.record_shipped("a.json", bytes, "build-b");
+                      }};
+        pair.run();
         for (const auto* r : {&a, &b}) {
             if (!r->has_value())
                 ++faults;
@@ -626,21 +688,21 @@ TEST_CASE("pack store[pg]: the database refuses a pack row that does not hold to
     CHECK(sql_refused(f.dsn(), insert_pack_sql("n4", 1, "shipped", "",
                                                "convert_to(repeat('a', 1048577), 'UTF8')")));
     // A shipped pack with a recorder, an imported one without.
-    CHECK(sql_refused(
-        f.dsn(), insert_pack_sql("n5", 1, "shipped", "someone", text_bytes("bytes 5"))));
+    CHECK(sql_refused(f.dsn(),
+                      insert_pack_sql("n5", 1, "shipped", "someone", text_bytes("bytes 5"))));
     CHECK(sql_refused(f.dsn(), insert_pack_sql("n6", 1, "imported", "", text_bytes("bytes 6"))));
     // A source of another name, with a recorder so that only the name is wrong.
-    CHECK(sql_refused(
-        f.dsn(), insert_pack_sql("n7", 1, "bundled", "someone", text_bytes("bytes 7"))));
-    CHECK(sql_refused(
-        f.dsn(), insert_pack_sql("n8", 1, "Shipped", "someone", text_bytes("bytes 8"))));
+    CHECK(sql_refused(f.dsn(),
+                      insert_pack_sql("n7", 1, "bundled", "someone", text_bytes("bytes 7"))));
+    CHECK(sql_refused(f.dsn(),
+                      insert_pack_sql("n8", 1, "Shipped", "someone", text_bytes("bytes 8"))));
     // A version, a registry version or a pack format below one.
     CHECK(sql_refused(f.dsn(), insert_pack_sql("n9", 0, "shipped", "", text_bytes("bytes 9"))));
-    CHECK(sql_refused(
-        f.dsn(), insert_pack_sql("n10", 1, "shipped", "", text_bytes("bytes 10"), "", 1, 0)));
+    CHECK(sql_refused(f.dsn(),
+                      insert_pack_sql("n10", 1, "shipped", "", text_bytes("bytes 10"), "", 1, 0)));
     // A pack format below one.
-    CHECK(sql_refused(
-        f.dsn(), insert_pack_sql("n11", 1, "shipped", "", text_bytes("bytes 11"), "", 0)));
+    CHECK(sql_refused(f.dsn(),
+                      insert_pack_sql("n11", 1, "shipped", "", text_bytes("bytes 11"), "", 0)));
     CHECK(f.packs() == "0");
     // The limits themselves are accepted: one byte, and exactly one MiB.
     f.sql(insert_pack_sql("ok1", 1, "shipped", "", "convert_to('x', 'UTF8')"));
@@ -872,7 +934,9 @@ TEST_CASE("pack store[pg]: a database fault is Database, and the start call retu
         CHECK(fault_of(r) == Fault::Database);
         LogCapture log;
         CHECK_FALSE(record_shipped_packs(*f.store, embedded, "build-one", f.metrics));
-        CHECK_FALSE(has(log.text(), "mismatch"));
+        // A fault is not a mismatch: no mismatch line, and the gauge stays 0.
+        CHECK_FALSE(has(log.text(), "the stored copy of pack"));
+        CHECK(f.metrics.gauge(kStoredPackMismatchMetric).value() == 0);
         held.reset();
         CHECK(f.packs() == "0");
         // The fault is not remembered.
@@ -904,8 +968,12 @@ TEST_CASE("pack store[pg]: a database fault is Database, and the start call retu
         f.sql(std::string{"CREATE CONSTRAINT TRIGGER fail_commit AFTER INSERT ON "} + kS +
               ".pack DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION " + kS +
               ".fail_commit()");
+        LogCapture log;
         const auto r = f.store->record_shipped("a.json", bytes, "build-one");
         CHECK(fault_of(r) == Fault::Database);
+        // The line carries the first line of the database's text, as every failed statement's does.
+        CHECK(has(log.text(), "example_api 1: commit failed: "));
+        CHECK(has(log.text(), "commit refused"));
         CHECK_FALSE(record_shipped_packs(*f.store, embedded, "build-one", f.metrics));
         CHECK(f.packs() == "0");
         CHECK(f.definitions() == "0");
@@ -981,6 +1049,259 @@ TEST_CASE("pack store[pg]: the start call records every pack, and a pack that ca
     CHECK(g.metrics.gauge(kStoredPackMismatchMetric).value() == 0);
 }
 
+TEST_CASE("pack store[pg]: an id sequence behind the stored ids is a database fault, not a "
+          "mismatch",
+          "[pg][outbound_pack_store]") {
+    // Catches: a store that reads "the insert stored no row" as "the bytes are under another
+    // entry". By reading, it fails on a store that answers every missing look-up as a mismatch:
+    // the second call below would answer Mismatch with no stored digest, the start call would
+    // return true and the gauge would be 1.
+    Fixture f;
+    const auto a = pack_text("pack_a", 1);
+    const auto b = pack_text("pack_b", 1);
+    REQUIRE(f.store->record_shipped("a.json", a, "build-one").has_value());
+    // The next id is the one pack_a holds, as after a restore of the rows without the sequence.
+    f.sql(std::string{"SELECT setval(pg_get_serial_sequence('"} + kS + ".pack', 'id'), 1, false)");
+    const auto before = f.everything();
+    {
+        LogCapture log;
+        CHECK(fault_of(f.store->record_shipped("b.json", b, "build-one")) == Fault::Database);
+        CHECK(has(log.text(),
+                  "OutboundPackStore: pack_b 1: the insert stored no row, and no row holds this "
+                  "version or these bytes; check that the sequence of pack.id is not behind the "
+                  "stored ids"));
+        CHECK_FALSE(has(log.text(), "the stored copy of pack"));
+    }
+    CHECK(f.everything() == before);
+    {
+        // The start call: pack_a is found, pack_b is the fault, and nothing is counted.
+        LogCapture log;
+        CHECK_FALSE(record_shipped_packs(*f.store, Embedded{{"a.json", a}, {"b.json", b}},
+                                         "build-one", f.metrics));
+        CHECK(has(log.text(), "b.json: not recorded (database)"));
+        CHECK_FALSE(has(log.text(), "the stored copy of pack"));
+    }
+    CHECK(f.metrics.gauge(kStoredPackMismatchMetric).value() == 0);
+    CHECK(f.packs() == "1");
+    CHECK(f.definitions() == "2");
+    // With the sequence past the stored ids the same call stores the pack.
+    f.sql(std::string{"SELECT setval(pg_get_serial_sequence('"} + kS + ".pack', 'id'), 1, true)");
+    const auto later = f.store->record_shipped("b.json", b, "build-one");
+    REQUIRE(later.has_value());
+    CHECK(later->state == State::Added);
+    CHECK(f.packs() == "2");
+}
+
+TEST_CASE("pack store[pg]: a start whose packs are all stored takes no lock",
+          "[pg][outbound_pack_store]") {
+    // Catches: a start that inserts before it reads, and so waits for a table lock when nothing is
+    // to be stored.
+    Fixture f;
+    const auto a = pack_text("pack_a", 1);
+    const auto b = pack_text("pack_b", 1);
+    const Embedded stored{{"a.json", a}, {"b.json", b}};
+    REQUIRE(record_shipped_packs(*f.store, stored, "build-one", f.metrics));
+    // A pool whose lock wait is short, so a call that does wait fails in a moment and cannot hang.
+    PgPool quick{{.conninfo = f.dsn(), .size = 2, .lock_timeout_ms = 1500}};
+    OutboundPackStore store{quick};
+    REQUIRE(store.is_open());
+    PgConn holder{PQconnectdb(f.dsn().c_str())};
+    REQUIRE(PQstatus(holder.get()) == CONNECTION_OK);
+    {
+        PgResult begin{PQexec(holder.get(), "BEGIN")};
+        REQUIRE(begin.ok());
+        const auto lock = std::string{"LOCK TABLE "} + kS + ".pack IN SHARE MODE";
+        PgResult locked{PQexec(holder.get(), lock.c_str())};
+        REQUIRE(locked.ok());
+    }
+    // The lock refuses an insert: the control that this case can fail.
+    CHECK(fault_of(store.record_shipped("c.json", pack_text("pack_c", 1), "build-two")) ==
+          Fault::Database);
+    CHECK(record_shipped_packs(store, stored, "build-two", f.metrics));
+    CHECK(f.metrics.gauge(kStoredPackMismatchMetric).value() == 0);
+    PgResult rollback{PQexec(holder.get(), "ROLLBACK")};
+    CHECK(f.packs() == "2");
+}
+
+TEST_CASE("pack store[pg]: a start that stores nothing new uses no id, and a new pack uses one",
+          "[pg][outbound_pack_store]") {
+    Fixture f;
+    const auto sequence = [&] {
+        return f.value(std::string{"SELECT last_value || ':' || is_called FROM "} + kS +
+                       ".pack_id_seq");
+    };
+    const auto stored_a = pack_text("pack_a", 1, 300);
+    const auto program_a = pack_text("pack_a", 1, 200);
+    const auto b = pack_text("pack_b", 1);
+    const auto held_c = pack_text("pack_c", 1);
+    REQUIRE(f.store->record_shipped("a.json", stored_a, "build-one").has_value());
+    REQUIRE(f.store->record_shipped("b.json", b, "build-one").has_value());
+    f.sql(insert_pack_sql("elsewhere", 5, "imported", "someone", text_bytes(held_c)));
+    const auto before = sequence();
+    // Stored and equal (pack_b), stored with other bytes (pack_a), bytes under another entry
+    // (pack_c).
+    CHECK(record_shipped_packs(*f.store,
+                               Embedded{{"a.json", program_a}, {"b.json", b}, {"c.json", held_c}},
+                               "build-two", f.metrics));
+    CHECK(f.metrics.gauge(kStoredPackMismatchMetric).value() == 2);
+    CHECK(sequence() == before);
+    // The control: a pack that is stored uses an id, so the figure above is a reading.
+    REQUIRE(f.store->record_shipped("d.json", pack_text("pack_d", 1), "build-two").has_value());
+    CHECK(sequence() != before);
+}
+
+TEST_CASE("pack store[pg]: a call that waits for another server's uncommitted row ends as "
+          "AlreadyStored",
+          "[pg][outbound_pack_store]") {
+    // Catches: a transaction that is not READ COMMITTED (under a database default of repeatable
+    // read the wait ends in a serialization failure), and a call that compares the row it saw
+    // before the wait instead of the one committed.
+    for (const bool repeatable : {false, true}) {
+        INFO((repeatable ? "the database default is repeatable read"
+                         : "the database default is read committed"));
+        Fixture f;
+        if (repeatable)
+            f.sql("DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET "
+                  "default_transaction_isolation = ''repeatable read''', current_database()); END "
+                  "$$");
+        // New connections carry the database default.
+        PgPool pool{{.conninfo = f.dsn(), .size = 2}};
+        OutboundPackStore store{pool};
+        REQUIRE(store.is_open());
+        const auto bytes = pack_text("raced", 1);
+        PgConn holder{PQconnectdb(f.dsn().c_str())};
+        REQUIRE(PQstatus(holder.get()) == CONNECTION_OK);
+        {
+            PgResult begin{PQexec(holder.get(), "BEGIN")};
+            REQUIRE(begin.ok());
+            const auto insert = insert_pack_sql("raced", 1, "shipped", "", text_bytes(bytes));
+            PgResult row{PQexec(holder.get(), insert.c_str())};
+            REQUIRE(row.ok());
+        }
+        std::expected<PackRecord, Fault> r = std::unexpected(Fault::Database);
+        bool waited = false;
+        {
+            // The second thread commits when a backend is seen waiting, or after 10 s.
+            Together pair{[&] { r = store.record_shipped("a.json", bytes, "build-b"); },
+                          [&] {
+                              waited = lock_waiter_appears(f.dsn(), 10000);
+                              PgResult done{PQexec(holder.get(), "COMMIT")};
+                          }};
+            pair.run();
+        }
+        CHECK(waited);
+        REQUIRE(r.has_value());
+        CHECK(r->state == State::AlreadyStored);
+        CHECK(r->stored_digest == hex_of(bytes));
+        CHECK(f.packs() == "1");
+        // The row the other session wrote has no definitions, and this call wrote none.
+        CHECK(f.definitions() == "0");
+    }
+}
+
+TEST_CASE("pack store[pg]: a pack that matches is logged with its digest, and a mismatch is not",
+          "[pg][outbound_pack_store]") {
+    Fixture f;
+    const auto a = pack_text("pack_a", 1);
+    const auto b = pack_text("pack_b", 2, 300);
+    const auto digest_a = hex_of(a);
+    {
+        LogCapture log;
+        CHECK(record_shipped_packs(*f.store, Embedded{{"a.json", a}}, "build-one", f.metrics));
+        CHECK(has(log.text(),
+                  "[info] OutboundPackStore: pack pack_a version 1 recorded, digest " + digest_a));
+        CHECK_FALSE(has(log.text(), "already recorded"));
+    }
+    REQUIRE(f.store->record_shipped("b.json", b, "build-one").has_value());
+    {
+        LogCapture log;
+        CHECK(record_shipped_packs(*f.store,
+                                   Embedded{{"a.json", a}, {"b.json", pack_text("pack_b", 2, 200)}},
+                                   "build-two", f.metrics));
+        CHECK(has(log.text(),
+                  "[info] OutboundPackStore: pack pack_a version 1 already recorded, digest " +
+                      digest_a));
+        // The mismatch has its error line and no line that says it was recorded.
+        CHECK(
+            has(log.text(), "[error] OutboundPackStore: the stored copy of pack pack_b version 2"));
+        CHECK_FALSE(has(log.text(), "pack pack_b version 2 recorded"));
+        CHECK_FALSE(has(log.text(), "pack pack_b version 2 already recorded"));
+    }
+}
+
+TEST_CASE("pack store[pg]: a write that goes wrong part way is a database fault and leaves nothing",
+          "[pg][outbound_pack_store]") {
+    const auto bytes = pack_text("example_api", 1);
+    SECTION("the insert returns an id that is not positive") {
+        for (const char* first : {"-3", "0"}) {
+            INFO(first);
+            Fixture f;
+            f.sql(std::string{"ALTER TABLE "} + kS + ".pack ALTER COLUMN id SET MINVALUE -10 " +
+                  "RESTART WITH " + first);
+            LogCapture log;
+            CHECK(fault_of(f.store->record_shipped("a.json", bytes, "build-one")) ==
+                  Fault::Database);
+            CHECK(has(log.text(), "example_api 1: the insert returned a bad id"));
+            CHECK(f.packs() == "0");
+            CHECK(f.definitions() == "0");
+        }
+    }
+    SECTION("the definitions insert stores fewer rows than the pack has") {
+        Fixture f;
+        // A row trigger that drops one definition row: the statement succeeds with one row of two.
+        f.sql(std::string{"CREATE FUNCTION "} + kS +
+              ".drop_ping() RETURNS trigger LANGUAGE plpgsql "
+              "AS $$ BEGIN IF NEW.definition_id = 'ping' THEN RETURN NULL; END IF; RETURN NEW; "
+              "END $$");
+        f.sql(std::string{"CREATE TRIGGER drop_ping BEFORE INSERT ON "} + kS +
+              ".definition FOR EACH ROW EXECUTE FUNCTION " + kS + ".drop_ping()");
+        LogCapture log;
+        CHECK(fault_of(f.store->record_shipped("a.json", bytes, "build-one")) == Fault::Database);
+        CHECK(has(log.text(), "definition insert failed"));
+        CHECK(f.packs() == "0");
+        CHECK(f.definitions() == "0");
+    }
+    SECTION("the row just written does not read back equal") {
+        Fixture f;
+        f.trigger_and_checks_off();
+        // After the insert, a trigger puts other bytes in the row (the guards are off for it).
+        f.sql(std::string{"CREATE FUNCTION "} + kS +
+              ".rewrite_content() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN UPDATE " + kS +
+              ".pack SET content = convert_to('rewritten', 'UTF8') WHERE id = NEW.id; RETURN NULL; "
+              "END $$");
+        f.sql(std::string{"CREATE TRIGGER rewrite_content AFTER INSERT ON "} + kS +
+              ".pack FOR EACH ROW EXECUTE FUNCTION " + kS + ".rewrite_content()");
+        LogCapture log;
+        CHECK(fault_of(f.store->record_shipped("a.json", bytes, "build-one")) == Fault::Database);
+        CHECK(has(log.text(), "example_api 1: the stored row differs from the one just written"));
+        CHECK_FALSE(has(log.text(), "the stored copy of pack"));
+        CHECK(f.packs() == "0");
+    }
+    SECTION("two rows hold the version") {
+        Fixture f;
+        // The key is dropped after the store opened, so that two rows can share it.
+        f.sql(std::string{"ALTER TABLE "} + kS +
+              ".pack DROP CONSTRAINT pack_source_name_version_key");
+        f.sql(insert_pack_sql("example_api", 1, "shipped", "", text_bytes("first row")));
+        f.sql(insert_pack_sql("example_api", 1, "shipped", "", text_bytes("second row")));
+        LogCapture log;
+        CHECK(fault_of(f.store->record_shipped("a.json", bytes, "build-one")) == Fault::Database);
+        CHECK(has(log.text(), "look-up failed"));
+        CHECK_FALSE(has(log.text(), "the stored copy of pack"));
+        CHECK(f.packs() == "2");
+    }
+    SECTION("two rows hold the digest") {
+        Fixture f;
+        f.sql(std::string{"ALTER TABLE "} + kS + ".pack DROP CONSTRAINT pack_digest_key");
+        f.sql(insert_pack_sql("other_one", 1, "shipped", "", text_bytes(bytes)));
+        f.sql(insert_pack_sql("other_two", 1, "shipped", "", text_bytes(bytes)));
+        LogCapture log;
+        CHECK(fault_of(f.store->record_shipped("a.json", bytes, "build-one")) == Fault::Database);
+        CHECK(has(log.text(), "look-up by digest failed"));
+        CHECK(f.packs() == "2");
+    }
+}
+
 namespace {
 
 /// Rows of "table|name" for the triggers of the two tables.
@@ -1000,12 +1321,12 @@ std::pair<std::string, std::string> split_bar(const std::string& row) {
 
 /// Every key and check of the two tables: "table|name|type|definition".
 std::vector<std::string> constraint_rows(const Fixture& f) {
-    return lines_of(f.value(
-        std::string{"SELECT c.conrelid::regclass::text || '|' || c.conname || '|' || "
-                    "c.contype::text || '|' || pg_get_constraintdef(c.oid) FROM "
-                    "pg_constraint c JOIN pg_namespace n "
-                    "ON n.oid = c.connamespace WHERE n.nspname = '"} +
-        kS + "' AND c.contype IN ('p','u','f','c') ORDER BY 1"));
+    return lines_of(
+        f.value(std::string{"SELECT c.conrelid::regclass::text || '|' || c.conname || '|' || "
+                            "c.contype::text || '|' || pg_get_constraintdef(c.oid) FROM "
+                            "pg_constraint c JOIN pg_namespace n "
+                            "ON n.oid = c.connamespace WHERE n.nspname = '"} +
+                kS + "' AND c.contype IN ('p','u','f','c') ORDER BY 1"));
 }
 
 /// A database damaged by `sql` and opened again: the store is closed and answers as a fault.
@@ -1110,6 +1431,61 @@ TEST_CASE("pack store[pg]: a trigger that is not the migration's leaves the stor
     }
 }
 
+namespace {
+
+/// What opening again a database damaged by `sql` logs; the store must stay closed.
+std::string log_of_closed_after(const std::string& sql) {
+    Fixture f;
+    f.sql(sql);
+    LogCapture log;
+    OutboundPackStore reopened{*f.pool};
+    CHECK_FALSE(reopened.is_open());
+    return log.text();
+}
+
+} // namespace
+
+TEST_CASE("pack store[pg]: the log names a trigger that is added, switched off or changed in mode",
+          "[pg][outbound_pack_store]") {
+    const std::string pack = std::string{kS} + ".pack";
+    const std::string found = "OutboundPackStore: found but not expected (triggers): ";
+    const std::string missing = "OutboundPackStore: missing or altered (triggers): ";
+    SECTION("an added trigger is named and nothing is missing") {
+        const auto text = log_of_closed_after(
+            "CREATE FUNCTION public.pack_test_noop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+            "RETURN NEW; END $$; CREATE TRIGGER extra BEFORE INSERT ON " +
+            pack + " FOR EACH ROW EXECUTE FUNCTION public.pack_test_noop()");
+        CHECK(has(text, found + "pack:extra:7:O:false"));
+        CHECK_FALSE(has(text, "missing or altered"));
+        CHECK(has(text, "the schema is not as the migration made it (triggers)"));
+    }
+    SECTION("a switched-off trigger is named as found and as missing") {
+        const auto text =
+            log_of_closed_after("ALTER TABLE " + pack + " DISABLE TRIGGER pack_no_change");
+        CHECK(has(text, found + "pack:pack_no_change:27:D:true"));
+        CHECK(has(text, missing + "pack:pack_no_change:27:O:true"));
+    }
+    SECTION("a trigger that fires always, and one that fires on a replica") {
+        CHECK(has(
+            log_of_closed_after("ALTER TABLE " + pack + " ENABLE ALWAYS TRIGGER pack_no_truncate"),
+            found + "pack:pack_no_truncate:34:A:true"));
+        CHECK(has(
+            log_of_closed_after("ALTER TABLE " + pack + " ENABLE REPLICA TRIGGER pack_no_truncate"),
+            found + "pack:pack_no_truncate:34:R:true"));
+    }
+    SECTION("a trigger switched off and on again passes") {
+        // ENABLE TRIGGER puts the ordinary state back, as a restore that switches triggers off
+        // while it loads rows does.
+        Fixture f;
+        f.sql("ALTER TABLE " + pack + " DISABLE TRIGGER USER; ALTER TABLE " + kS +
+              ".definition DISABLE TRIGGER USER");
+        f.sql("ALTER TABLE " + pack + " ENABLE TRIGGER USER; ALTER TABLE " + kS +
+              ".definition ENABLE TRIGGER USER");
+        OutboundPackStore reopened{*f.pool};
+        CHECK(reopened.is_open());
+    }
+}
+
 TEST_CASE("pack store[pg]: a guard function that is not the migration's leaves the store closed",
           "[pg][outbound_pack_store]") {
     std::string body;
@@ -1184,6 +1560,32 @@ TEST_CASE("pack store[pg]: a dropped or unvalidated key or check leaves the stor
                                      "; ALTER TABLE " + table + " ADD CONSTRAINT " + name + " " +
                                      def + " NOT VALID");
     }
+}
+
+TEST_CASE("pack store[pg]: a key on other columns, or a foreign key that cascades, leaves the "
+          "store closed",
+          "[pg][outbound_pack_store]") {
+    // Catches: a schema check that asks only whether a key of the name exists, not what it covers.
+    const std::string pack = std::string{kS} + ".pack";
+    const std::string def = std::string{kS} + ".definition";
+    const auto rekey = [](const std::string& table, const std::string& name,
+                          const std::string& body) {
+        return "ALTER TABLE " + table + " DROP CONSTRAINT " + name + "; ALTER TABLE " + table +
+               " ADD CONSTRAINT " + name + " " + body;
+    };
+    require_closed_after("the version key without the source",
+                         rekey(pack, "pack_source_name_version_key", "UNIQUE (name, version)"));
+    require_closed_after("the digest key with the source",
+                         rekey(pack, "pack_digest_key", "UNIQUE (digest, source)"));
+    require_closed_after(
+        "the position key with the effect",
+        rekey(def, "definition_pack_position_key", "UNIQUE (pack_id, position, effect)"));
+    require_closed_after(
+        "the definition key with the position",
+        rekey(def, "definition_pkey", "PRIMARY KEY (pack_id, definition_id, position)"));
+    require_closed_after("a foreign key that cascades", rekey(def, "definition_pack_id_fkey",
+                                                              "FOREIGN KEY (pack_id) REFERENCES " +
+                                                                  pack + "(id) ON DELETE CASCADE"));
 }
 
 TEST_CASE("pack store[pg]: a dropped column or a column of another kind leaves the store closed",
