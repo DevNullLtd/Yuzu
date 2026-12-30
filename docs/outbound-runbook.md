@@ -196,7 +196,7 @@ Do not guess. Look at the vendor first.
 | What you found | Action | Result |
 |---|---|---|
 | The record exists | `resolve` with `action: "delivered"`, and the vendor's reference as `external_ref` if you have it | `delivered`, reason `operator_delivered`. Marked as resolved by an operator |
-| The record exists, but only part of the work was done | Finish the rest at the vendor, or submit the rest as a new request with a new caller key. Then `resolve` with `action: "delivered"`. Do not send the whole request again | `delivered`, reason `operator_delivered` |
+| The record exists, but only part of the work was done | Finish the rest at the vendor, or submit the rest as a new request with a new caller key. Then `resolve` with `action: "delivered"`. A new request with the same ordering key is sent only after you resolve this one. Do not send the whole request again | `delivered`, reason `operator_delivered` |
 | No record, and you are sure the request never took effect | `resolve` with `action: "send_again"` and `confirm_duplicate_risk: true` | `pending` with a new generation (a new wire key); the sender sends it again. Refused while a check is open (`check_open`) and after a check found more than one row (`duplicate_found`) |
 | No record, and it should not be sent at all | `resolve` with `action: "abandon"` | `abandoned`, reason `operator_abandoned`. Frees the queue slot |
 | You cannot tell | wait, or abandon | Waiting costs queue capacity only. Send again only if you accept a possible duplicate |
@@ -857,7 +857,8 @@ when it began.
   needs_resolution](#why-a-request-waits-in-needs_resolution)). The first alert tells you there is
   work (1 to 99 waiting, and the oldest has not waited over 4 hours). The backlog alert replaces it at 100 or more and says many are waiting at once, which usually means the vendor was
   failing or slow for a while. For a pack with conditions it can also mean that the vendor changed its
-  answers: if the vendor has the records, pause the connection and check the pack's conditions. The overdue alert says the oldest has waited over 4 hours: a possible
+  answers: if the vendor has the records, pause the connection and check the pack's conditions (see [the limits to plan
+  for](outbound-pack-format.md#conditions-when)). The overdue alert says the oldest has waited over 4 hours: a possible
   duplicate or lost action is ageing, and the request holds queue capacity. While the oldest has waited over 4 hours, the first alert does not fire.
 - **Read.** `GET /api/v1/outbound/requests?state=needs_resolution`, or the Held requests table in the
   Outbound connections panel (the first 100); both need `OutboundRequestAll:Read` to show every
