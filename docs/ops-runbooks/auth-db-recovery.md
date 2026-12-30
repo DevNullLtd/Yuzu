@@ -1267,7 +1267,8 @@ read, and the usual recovery is closed:
 
 **The boot check covers every secret column, not only TOTP.** It scans each
 registered secret column for blob headers that name a version absent from
-`kek_meta`: `auth.users.mfa_totp_secret`, `webhook_store.webhooks.secret`,
+`kek_meta`: `auth.users.mfa_totp_secret`, `auth.device_cookie_keys.secret`
+(the known-device cookie key; if it alone is the orphan, delete its row), `webhook_store.webhooks.secret`,
 `plugin_config_store.secrets.sealed_value`,
 `offload_target_store.offload_targets.auth_credential`,
 `runtime_config_store.runtime_config_secrets.sealed_value`,

@@ -5850,7 +5850,8 @@ Decrypt failures are counted per store and failure class as
 `tag_mismatch`, `kek_unresolvable`, `malformed_blob`, `crypto_failure`).
 **This is live as of the auth store's Postgres migration** — the auth store
 (`auth.users.mfa_totp_secret`, TOTP secrets) was the first secret-bearing
-store to ship; `webhook_store` (`webhooks.secret`, ADR-0057) joined it, so
+store to ship (it also holds the known-device cookie key,
+`auth.device_cookie_keys.secret`); `webhook_store` (`webhooks.secret`, ADR-0057) joined it, so
 `store` already has more than one live value and gains a new one with each
 further secret-gated migration (`offload_targets`, then the OIDC client
 secret). Scope any dashboard/alert to the specific `store` you care about
