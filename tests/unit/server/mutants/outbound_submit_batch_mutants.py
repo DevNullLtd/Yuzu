@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Mutation suite for the batch submit (outbound_submit_batch.{hpp,cpp}): the shape, the runner and
 its audit rows, the answer, the place of an item in the enqueue service's rows, the room check of
-several requests in the service and the request store, and the ticket of a batch.
+several requests in the service and the request store, the ticket of a batch, the stop of a batch
+by a stopping server, the closing row's stop text, and the two places that say a row of the call was
+lost when the call is answered with an error (the REST route's header and the MCP tool's flag).
 
 Each mutant is one text patch applied to a COPY of the server sources in a fresh temporary
 directory. The sources under test and their test files are compiled with the compile commands of
@@ -52,12 +54,18 @@ REPO = Path(__file__).resolve().parents[4]
 SRC = "server/core/src"
 SOURCES = tuple(f"{SRC}/{n}.cpp" for n in (
     "outbound_submit_batch", "outbound_enqueue_service", "outbound_request_store",
-    "outbound_submit_ticket", "outbound_submit_batch_ticket"))
+    "outbound_submit_ticket", "outbound_submit_batch_ticket", "outbound_request_routes",
+    "mcp_tools_outbound"))
 TESTS = ("tests/unit/test_runner_main.cpp",) + tuple(f"tests/unit/server/{n}.cpp" for n in (
     "test_outbound_submit_batch", "test_outbound_enqueue_service", "test_outbound_request_store",
-    "test_outbound_submit_ticket", "test_outbound_submit_batch_ticket"))
-# The batch cases of the runner, the service and the store, and those of the ticket.
-CASE_FILTER = "[outbound_batch],[outbound_submit_batch_ticket]"
+    "test_outbound_submit_ticket", "test_outbound_submit_batch_ticket",
+    "test_outbound_request_routes", "test_mcp_tools_outbound"))
+# The batch cases of the runner, the service and the store, and those of the ticket. The batch
+# cases of the MCP test file also carry [outbound_batch] but are all tagged [mcp], which the filter
+# leaves out: of the REST route's and the MCP tool's test files only the cases tagged
+# [audit_flag] run (one in each: a call error that stopped the first item says a row of the call
+# was lost).
+CASE_FILTER = "[outbound_batch]~[mcp],[outbound_submit_batch_ticket],[audit_flag]"
 
 # name, file, [(old, new)]
 MUTANTS = [
@@ -109,7 +117,8 @@ MUTANTS = [
     ("28-time-limit-off-by-one", "outbound_submit_batch.cpp", [
         ("*now - *start >= kBatchTimeLimit", "*now - *start > kBatchTimeLimit")]),
     ("29-clock-checked-before-first-item", "outbound_submit_batch.cpp", [
-        ("        if (i > 0) {\n            const auto now = clock();", "        if (true) {\n            const auto now = clock();")]),
+        ("        if (i > 0) {\n            if (stopping()) {",
+         "        if (true) {\n            if (i > 0 && stopping()) {")]),
     ("30-ordering-hold-removed", "outbound_submit_batch.cpp", [
         ("if (item.ordering_key && held.contains(hold_key)) {", "if (false && item.ordering_key && held.contains(hold_key)) {")]),
     ("31-ordering-hold-ignores-connection", "outbound_submit_batch.cpp", [
@@ -202,11 +211,88 @@ MUTANTS = [
         ("        if (!room)\n", "        if (false)\n")]),
     ("90-ticket-federated-admitted", "outbound_submit_batch_ticket.cpp", [
         ("if (is_federated_principal(principal)) {", "if (false) {")]),
+    # --- the runner: a stopping server and the stop text of the closing row
+    ("91-stop-check-removed-in-the-loop", "outbound_submit_batch.cpp", [
+        ("            if (stopping()) {\n                note_stop(i, kBatchServerStoppingReason);",
+         "            if (false && stopping()) {\n                note_stop(i, kBatchServerStoppingReason);")]),
+    ("92-stop-check-includes-the-first-item", "outbound_submit_batch.cpp", [
+        ("        if (i > 0) {\n            if (stopping()) {",
+         "        if (stopping()) {\n            note_stop(i, kBatchServerStoppingReason);\n"
+         "            stop_from(i, kBatchServerStoppingReason, -1);\n            break;\n        }\n"
+         "        if (i > 0) {\n            if (false) {")]),
+    ("93-stop-reason-of-the-items-swapped", "outbound_submit_batch.cpp", [
+        ("                stop_from(i, kBatchServerStoppingReason, -1);",
+         "                stop_from(i, kBatchTimeLimitReason, -1);")]),
+    ("94-stop-reason-of-the-row-swapped", "outbound_submit_batch.cpp", [
+        ("                note_stop(i, kBatchServerStoppingReason);",
+         "                note_stop(i, kBatchTimeLimitReason);")]),
+    ("95-stop-hint-given-for-a-stopping-server", "outbound_submit_batch.cpp", [
+        ("                stop_from(i, kBatchServerStoppingReason, -1);",
+         "                stop_from(i, kBatchServerStoppingReason, 5000);")]),
+    ("96-throwing-stop-port-reads-false", "outbound_submit_batch.cpp", [
+        ('            spdlog::warn("outbound_submit_batch: the stop signal threw");\n            return true;',
+         '            spdlog::warn("outbound_submit_batch: the stop signal threw");\n            return false;')]),
+    ("97-unset-stop-port-not-refused", "outbound_submit_batch.cpp", [
+        ("|| !ports.now || !ports.stopping) {", "|| !ports.now) {")]),
+    ("98-stop-text-dropped-from-the-closing-row", "outbound_submit_batch.cpp", [
+        ("std::to_string(out.count(BatchResult::Unknown)) + stopped);",
+         "std::to_string(out.count(BatchResult::Unknown)));")]),
+    ("99-stop-place-counted-from-zero", "outbound_submit_batch.cpp", [
+        ('" at=" + std::to_string(at + 1) + "/"', '" at=" + std::to_string(at) + "/"')]),
+    ("100-time-limit-stop-not-noted", "outbound_submit_batch.cpp", [
+        ("                note_stop(i, kBatchTimeLimitReason);\n", "")]),
+    ("101-server-fault-stop-not-noted", "outbound_submit_batch.cpp", [
+        ("        note_stop(i, refusal.reason);\n", "")]),
+    ("102-time-limit-wins-over-a-stopping-server", "outbound_submit_batch.cpp", [
+        ("            if (stopping()) {\n                note_stop(i, kBatchServerStoppingReason);",
+         "            if (stopping() && clock().value_or(*start) - *start < kBatchTimeLimit) {\n"
+         "                note_stop(i, kBatchServerStoppingReason);")]),
+    ("103-held-item-counts-as-a-stop", "outbound_submit_batch.cpp", [
+        ("            entry.reason = kBatchEarlierItemReason;\n            continue;",
+         "            entry.reason = kBatchEarlierItemReason;\n            note_stop(i, kBatchEarlierItemReason);\n            continue;")]),
+    # --- the gate: a stopping server
+    ("104-gate-stop-check-removed-in-the-loop", "outbound_submit_batch_ticket.cpp", [
+        ("            if (ports.stopping())\n                return stopping_refusal();\n            SubmitRequest request",
+         "            SubmitRequest request")]),
+    ("105-gate-stop-check-removed-before-the-text", "outbound_submit_batch_ticket.cpp", [
+        ("        if (ports.stopping())\n            return stopping_refusal();\n        auto subject",
+         "        auto subject")]),
+    ("106-gate-stop-not-a-server-fault", "outbound_submit_batch_ticket.cpp", [
+        ('    return internal_refusal(kBatchServerStoppingReason, "the server is stopping",\n'
+         '                            "retry shortly; no approval was created or consumed", true);',
+         '    GateRefusal g = internal_refusal(kBatchServerStoppingReason, "the server is stopping",\n'
+         '                            "retry shortly; no approval was created or consumed", true);\n'
+         '    g.caller_fault = true;\n    return g;')]),
+    ("107-gate-stop-without-a-retry", "outbound_submit_batch_ticket.cpp", [
+        ('"retry shortly; no approval was created or consumed", true);\n}\n\n} // namespace',
+         '"retry shortly; no approval was created or consumed", false);\n}\n\n} // namespace')]),
+    ("108-gate-stop-reason-swapped", "outbound_submit_batch_ticket.cpp", [
+        ("    return internal_refusal(kBatchServerStoppingReason,", "    return internal_refusal(\"internal\",")]),
+    ("109-gate-unset-stop-port-admitted", "outbound_submit_batch_ticket.cpp", [
+        ("if (!ports.dry_run || !ports.batch_room || !ports.stopping)",
+         "if (!ports.dry_run || !ports.batch_room)")]),
+    # --- the answer of a call error says when a row of the call was lost
+    ("110-rest-header-not-set-on-the-error-answer", "outbound_request_routes.cpp", [
+        ("        if (!outcome.audit_persisted)\n            res.set_header(\"Sec-Audit-Failed\", \"true\");\n        if (outcome.call_error) {",
+         "        if (!outcome.audit_persisted && !outcome.call_error)\n            res.set_header(\"Sec-Audit-Failed\", \"true\");\n        if (outcome.call_error) {")]),
+    ("111-rest-header-always-set-on-the-error-answer", "outbound_request_routes.cpp", [
+        ("        if (!outcome.audit_persisted)\n            res.set_header(\"Sec-Audit-Failed\", \"true\");\n        if (outcome.call_error) {",
+         "        if (!outcome.audit_persisted || outcome.call_error)\n            res.set_header(\"Sec-Audit-Failed\", \"true\");\n        if (outcome.call_error) {")]),
+    ("112-mcp-flag-not-passed-for-a-call-error", "mcp_tools_outbound.cpp", [
+        ("refuse_request(ctx, *outcome.call_error, outcome.audit_persisted);",
+         "refuse_request(ctx, *outcome.call_error);")]),
+    ("113-mcp-flag-ignored-for-a-caller-fault", "mcp_tools_outbound.cpp", [
+        ('ctx.audit("denied", "reason=" + reason) && rows_stored;',
+         'ctx.audit("denied", "reason=" + reason);')]),
+    ("114-mcp-flag-ignored-for-a-server-fault", "mcp_tools_outbound.cpp", [
+        ('ctx.audit("failure", "reason=" + reason) && rows_stored;',
+         'ctx.audit("failure", "reason=" + reason);')]),
 ]
 
 
 def hashes():
-    files = [REPO / SRC / "server.cpp"] + sorted((REPO / SRC).glob("outbound_*"))
+    files = [REPO / SRC / "server.cpp", REPO / SRC / "mcp_tools_outbound.cpp"]
+    files += sorted((REPO / SRC).glob("outbound_*"))
     files += [REPO / t for t in TESTS]
     return {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
 

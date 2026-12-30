@@ -99,6 +99,10 @@ struct FakePorts {
     bool throws = false;
     bool wire_room = true;
     bool wire_dry = true;
+    bool wire_stopping = true;
+    int stop_calls = 0;       ///< how often the stop signal was asked
+    int stop_from_ask = 0;    ///< the stop signal says yes from this ask on (from 1); 0: never
+    bool stop_throws = false; ///< the stop signal throws
 
     ob::OutboundRequestPorts ports() {
         ob::OutboundRequestPorts p;
@@ -128,6 +132,13 @@ struct FakePorts {
                 if (room_error)
                     return std::unexpected(*room_error);
                 return true;
+            };
+        if (wire_stopping)
+            p.stopping = [this]() -> bool {
+                ++stop_calls;
+                if (stop_throws)
+                    throw std::runtime_error("stop signal threw");
+                return stop_from_ask > 0 && stop_calls >= stop_from_ask;
             };
         return p;
     }
@@ -291,11 +302,12 @@ TEST_CASE("batch ticket: a change to any item, key, order, count or lifetime cha
 
 TEST_CASE("batch gate: a port that is not wired refuses, and nothing is called",
           "[outbound_submit_batch_ticket]") {
-    for (const char* unwired : {"dry_run", "batch_room"}) {
+    for (const char* unwired : {"dry_run", "batch_room", "stopping"}) {
         INFO(unwired);
         FakePorts f;
         f.wire_dry = std::string{unwired} != "dry_run";
         f.wire_room = std::string{unwired} != "batch_room";
+        f.wire_stopping = std::string{unwired} != "stopping";
         const auto r = ob::evaluate_batch_gate(batch_json(2), "alice", f.ports());
         const auto& refusal = refusal_of(r);
         CHECK(refusal.code == ob::GateCode::Internal);
@@ -303,6 +315,7 @@ TEST_CASE("batch gate: a port that is not wired refuses, and nothing is called",
         CHECK_FALSE(refusal.caller_fault);
         CHECK(f.dry_calls == 0);
         CHECK(f.room_calls == 0);
+        CHECK(f.stop_calls == 0);
     }
 }
 
@@ -613,6 +626,81 @@ TEST_CASE("batch gate: a port that throws is an internal refusal that spends not
     CHECK_FALSE(refusal.caller_fault);
     CHECK(refusal.retry_after_ms == 5000);
     CHECK(refusal.remediation.find("no approval was created or consumed") != std::string::npos);
+}
+
+TEST_CASE("batch gate: a stopping server refuses the call as an internal error and spends "
+          "nothing",
+          "[outbound_submit_batch_ticket][outbound_stopping]") {
+    // Asked before each item, and once more before the subject is built: 4 items are 5 asks.
+    struct Row {
+        int from_ask;
+        int dry_calls;
+        int room_calls;
+    };
+    const Row rows[] = {
+        {1, 0, 0}, // before the first item: no dry run
+        {3, 2, 0}, // after item 2 of 4: two dry runs, the queue is not asked
+        {5, 4, 1}, // only at the last check: every item read, room asked, still refused
+    };
+    for (const auto& row : rows) {
+        INFO("stopping from ask " << row.from_ask);
+        FakePorts f;
+        f.stop_from_ask = row.from_ask;
+        const auto r = ob::evaluate_batch_gate(batch_json(4), "alice", f.ports());
+        const auto& refusal = refusal_of(r);
+        CHECK(refusal.code == ob::GateCode::Internal);
+        CHECK(refusal.reason == "server_stopping");
+        CHECK(refusal.reason == std::string{ob::kBatchServerStoppingReason});
+        CHECK(refusal.message == "the server is stopping");
+        CHECK(refusal.retry_after_ms == 5000);
+        CHECK_FALSE(refusal.caller_fault);
+        CHECK(refusal.remediation.find("no approval was created or consumed") !=
+              std::string::npos);
+        CHECK(f.dry_calls == row.dry_calls);
+        CHECK(f.room_calls == row.room_calls);
+        CHECK(f.stop_calls == row.from_ask);
+    }
+}
+
+TEST_CASE("batch gate: not stopping, every item is read and the answer is as before",
+          "[outbound_submit_batch_ticket][outbound_stopping]") {
+    FakePorts f; // the signal answers no
+    const auto r = ob::evaluate_batch_gate(batch_json(4), "alice", f.ports());
+    REQUIRE(std::holds_alternative<ob::GateProceed>(r));
+    CHECK(f.dry_calls == 4);
+    CHECK(f.room_calls == 1);
+    // Asked before each of the 4 items and once before the subject.
+    CHECK(f.stop_calls == 5);
+    const auto expected = ob::build_batch_ticket_subject(parsed(batch_json(4)), digests_for(4));
+    REQUIRE(expected.has_value());
+    CHECK(std::get<ob::GateProceed>(r).subject == *expected);
+}
+
+TEST_CASE("batch gate: a stopping server also refuses a call whose items are all stored",
+          "[outbound_submit_batch_ticket][outbound_stopping]") {
+    FakePorts f;
+    f.stop_from_ask = 2;
+    for (int i = 1; i <= 3; ++i)
+        f.existing[i] = ob::KeyMatch{"req-" + std::to_string(i), ob::RequestState::Pending};
+    const auto r = ob::evaluate_batch_gate(batch_json(3), "alice", f.ports());
+    CHECK(refusal_of(r).reason == "server_stopping");
+    CHECK(f.dry_calls == 1);
+    CHECK(f.room_calls == 0);
+}
+
+TEST_CASE("batch gate: a stop signal that throws is the internal refusal that spends nothing",
+          "[outbound_submit_batch_ticket][outbound_stopping]") {
+    FakePorts f;
+    f.stop_throws = true;
+    const auto r = ob::evaluate_batch_gate(batch_json(2), "alice", f.ports());
+    const auto& refusal = refusal_of(r);
+    CHECK(refusal.code == ob::GateCode::Internal);
+    CHECK(refusal.reason == "internal");
+    CHECK_FALSE(refusal.caller_fault);
+    CHECK(refusal.retry_after_ms == 5000);
+    CHECK(refusal.remediation.find("no approval was created or consumed") != std::string::npos);
+    CHECK(f.dry_calls == 0);
+    CHECK(f.room_calls == 0);
 }
 
 TEST_CASE("batch gate: the approval_id of the call is accepted and does not change the subject",

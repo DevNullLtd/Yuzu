@@ -24439,6 +24439,11 @@ private:
                         return service->write_batch_row(row);
                     };
                     ports.now = [] { return std::chrono::steady_clock::now(); };
+                    // stop() waits a bounded time for the web workers, so a batch ends after the
+                    // item in hand.
+                    ports.stopping = [this] {
+                        return stop_requested_.load(std::memory_order_acquire);
+                    };
                 }
                 return outbound::run_batch(batch, ttl, caller, ports);
             };
@@ -28008,6 +28013,9 @@ private:
                 return outbound_enqueue_service_->submit(request);
             };
             tool_deps.outbound_request_ports.submit_batch = outbound_batch_fn;
+            tool_deps.outbound_request_ports.stopping = [this] {
+                return stop_requested_.load(std::memory_order_acquire);
+            };
             tool_deps.outbound_request_ports.batch_room =
                 [this](std::string_view submitter, std::int64_t body_bytes, std::int64_t requests)
                 -> std::expected<bool, outbound::RequestError> {

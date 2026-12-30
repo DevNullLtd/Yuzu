@@ -15,10 +15,11 @@
 /// refused before a ticket is minted.
 ///
 /// CHECKS. Every item is dry-run, and the queue is asked for room for all the new items together.
-/// One certain refusal refuses the whole call, names the first such item, and mints or spends no
-/// approval. The subject does not say which items are already stored. When all of them are, the
-/// call is answered with those requests and needs no ticket. The answer is advisory: the runner
-/// decides again, item by item.
+/// One certain refusal refuses the whole call and mints or spends no approval; it names the first
+/// item at fault, or no item when the queue lacks room for all of them together. So does a stopping
+/// server, which is asked before each item and before the subject is built. The subject does not
+/// say which items are already stored. When all of them are, the call is answered with those
+/// requests and needs no ticket. The answer is advisory: the runner decides again, item by item.
 
 #include <cstddef>
 #include <cstdint>
@@ -65,7 +66,8 @@ using BatchGateResult = std::variant<GateProceed, BatchGateExisting, GateRefusal
 
 /// The checks before a ticket of `submit_outbound_request_batch` is minted or consumed (see the
 /// file comment). A refusal that belongs to an item starts its message with "item N: ". Uses
-/// `ports.dry_run` and `ports.batch_room`; an unset one is refused as not wired. Never throws.
+/// `ports.dry_run`, `ports.batch_room` and `ports.stopping`; an unset one is refused as not wired.
+/// Never throws.
 [[nodiscard]] BatchGateResult evaluate_batch_gate(const nlohmann::json& arguments,
                                                   std::string_view principal,
                                                   const OutboundRequestPorts& ports) noexcept;

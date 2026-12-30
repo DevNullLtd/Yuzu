@@ -129,6 +129,9 @@ struct Rig {
     std::chrono::milliseconds cost{0}; ///< what each submit adds to the clock
     std::function<std::chrono::steady_clock::time_point(int call)> clock; ///< replaces the clock
     int clock_calls = 0;
+    std::function<bool()> stop_answer; ///< what the stop signal answers; unset: not stopping
+    int stop_calls = 0;                ///< how often the stop signal was asked
+    bool wire_stopping = true;
 
     BatchPorts ports() {
         BatchPorts p;
@@ -152,6 +155,11 @@ struct Rig {
             ++clock_calls;
             return clock ? clock(clock_calls) : t0 + elapsed;
         };
+        if (wire_stopping)
+            p.stopping = [this]() {
+                ++stop_calls;
+                return stop_answer ? stop_answer() : false;
+            };
         return p;
     }
 
@@ -222,6 +230,36 @@ TEST_CASE("parse_batch: only the fields of the call are accepted", "[outbound_ba
     approved["approval_id"] = std::string(128, 'a');
     CHECK(parse_batch(approved, kMcpBatchLimits).has_value());
     CHECK_FALSE(parse_batch(call_of(1), kMcpBatchLimits)->approval_id.has_value());
+}
+
+TEST_CASE("parse_batch: the refusals of the call say what the call takes and the limits of both "
+          "transports",
+          "[outbound_batch]") {
+    auto extra = call_of(1);
+    extra["surprise"] = 1;
+    const auto unknown = parse_batch(extra, kRestBatchLimits);
+    REQUIRE_FALSE(unknown.has_value());
+    CHECK(unknown.error().message ==
+          "the call takes only items, ttl_seconds and, over MCP, approval_id");
+    const auto many = parse_batch(call_of(101), kRestBatchLimits);
+    REQUIRE_FALSE(many.has_value());
+    CHECK(many.error().message ==
+          "the call holds more items than it may (100 over REST, 25 over MCP)");
+    // The same text is the answer on either transport.
+    const auto many_mcp = parse_batch(call_of(26), kMcpBatchLimits);
+    REQUIRE_FALSE(many_mcp.has_value());
+    CHECK(many_mcp.error().message == many.error().message);
+    auto long_ttl = call_of(1);
+    long_ttl["ttl_seconds"] = 7 * 24 * 3600 + 1;
+    const auto ttl = parse_batch(long_ttl, kRestBatchLimits);
+    REQUIRE_FALSE(ttl.has_value());
+    CHECK(ttl.error().message == "ttl_seconds is above the longest lifetime of this call "
+                                 "(7 days over REST, 24 hours over MCP)");
+    // The limits the texts state are the code's.
+    CHECK(kRestBatchLimits.max_items == 100);
+    CHECK(kMcpBatchLimits.max_items == 25);
+    CHECK(kRestBatchLimits.max_ttl == std::chrono::hours{7 * 24});
+    CHECK(kMcpBatchLimits.max_ttl == std::chrono::hours{24});
 }
 
 TEST_CASE("parse_batch: one lifetime for the call, from 1 second to the cap of the transport",
@@ -713,7 +751,7 @@ TEST_CASE("run_batch: a clock that throws fails the batch before it starts, or s
 
 TEST_CASE("run_batch: a port that is not set answers an Unavailable call and does nothing",
           "[outbound_batch]") {
-    for (int unset = 0; unset < 3; ++unset) {
+    for (int unset = 0; unset < 4; ++unset) {
         Rig rig;
         auto ports = rig.ports();
         if (unset == 0)
@@ -722,6 +760,8 @@ TEST_CASE("run_batch: a port that is not set answers an Unavailable call and doe
             ports.audit = nullptr;
         if (unset == 2)
             ports.now = nullptr;
+        if (unset == 3)
+            ports.stopping = nullptr;
         const auto out = run_batch(batch_of(2), 1h, caller_of(), ports);
         REQUIRE(out.call_error.has_value());
         CHECK(*out.call_error == Err::Unavailable);
@@ -907,7 +947,8 @@ TEST_CASE("run_batch: anything but every item queued or existing is a failure ro
     stopped.run(batch_of(5));
     CHECK(call_rows(stopped).at(1).result == "failure");
     CHECK(call_rows(stopped).at(1).detail ==
-          "items=5 queued=2 existing=0 refused=0 not_attempted=3 unknown=0");
+          "items=5 queued=2 existing=0 refused=0 not_attempted=3 unknown=0 stopped=queue_full "
+          "at=3/5");
     // A lost commit.
     Rig lost;
     lost.answer = [](std::size_t i) -> std::expected<Accepted, RequestError> {
@@ -918,14 +959,16 @@ TEST_CASE("run_batch: anything but every item queued or existing is a failure ro
     lost.run(batch_of(3));
     CHECK(call_rows(lost).at(1).result == "failure");
     CHECK(call_rows(lost).at(1).detail ==
-          "items=3 queued=1 existing=0 refused=0 not_attempted=1 unknown=1");
+          "items=3 queued=1 existing=0 refused=0 not_attempted=1 unknown=1 "
+          "stopped=outcome_unknown at=2/3");
     // The time limit.
     Rig timed;
     timed.cost = 20s;
     timed.run(batch_of(3));
     CHECK(call_rows(timed).at(1).result == "failure");
     CHECK(call_rows(timed).at(1).detail ==
-          "items=3 queued=1 existing=0 refused=0 not_attempted=2 unknown=0");
+          "items=3 queued=1 existing=0 refused=0 not_attempted=2 unknown=0 "
+          "stopped=batch_time_limit at=2/3");
     // A batch stopped on its first item still writes its closing row.
     Rig first;
     first.answer = [](std::size_t) -> std::expected<Accepted, RequestError> {
@@ -936,7 +979,7 @@ TEST_CASE("run_batch: anything but every item queued or existing is a failure ro
     REQUIRE(call_rows(first).size() == 2);
     CHECK(call_rows(first)[1].result == "failure");
     CHECK(call_rows(first)[1].detail ==
-          "items=2 queued=0 existing=0 refused=0 not_attempted=2 unknown=0");
+          "items=2 queued=0 existing=0 refused=0 not_attempted=2 unknown=0 stopped=busy at=1/2");
     CHECK(first.order.back() == "row:failure");
 }
 
@@ -1017,6 +1060,236 @@ TEST_CASE("run_batch: no value, caller key or ordering key reaches a row of the 
     }
     const std::string shown = batch_view(out).dump();
     CHECK(shown.find("MARKER") == std::string::npos);
+}
+
+// --- Stopping server and the stop text of the closing row ---------------------------------------
+
+TEST_CASE("run_batch: a server that starts stopping after item 2 of 5 queues 2 and stops the rest",
+          "[outbound_batch][outbound_stopping]") {
+    Rig rig;
+    rig.stop_answer = [&] { return rig.seen.size() >= 2; };
+    const auto out = rig.run(batch_of(5));
+    CHECK(rig.seen.size() == 2);
+    CHECK_FALSE(out.call_error.has_value());
+    REQUIRE(out.entries.size() == 5);
+    CHECK(results_of(out) ==
+          std::vector<BatchResult>{BatchResult::Queued, BatchResult::Queued,
+                                   BatchResult::NotAttempted, BatchResult::NotAttempted,
+                                   BatchResult::NotAttempted});
+    for (std::size_t i = 2; i < 5; ++i) {
+        CHECK(out.entries[i].reason == "server_stopping");
+        CHECK(out.entries[i].reason == kBatchServerStoppingReason);
+        CHECK(out.entries[i].retry_after_ms < 0);
+    }
+    // Asked before items 2 and 3 only: the batch stops at the first yes.
+    CHECK(rig.stop_calls == 2);
+    const auto rows = call_rows(rig);
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[1].result == "failure");
+    CHECK(rows[1].detail == "items=5 queued=2 existing=0 refused=0 not_attempted=3 unknown=0 "
+                            "stopped=server_stopping at=3/5");
+    CHECK(rig.order == std::vector<std::string>{"row:attempted", "submit", "submit",
+                                                "row:failure"});
+    // No hint appears in the answer of a stopped item.
+    for (const auto& item : batch_view(out).at("items"))
+        if (item.at("result") == "not_attempted")
+            CHECK_FALSE(item.contains("retry_after_ms"));
+}
+
+TEST_CASE("run_batch: a server already stopping still submits the first item and stops at the "
+          "second",
+          "[outbound_batch][outbound_stopping]") {
+    Rig rig;
+    rig.stop_answer = [] { return true; };
+    const auto out = rig.run(batch_of(3));
+    CHECK(rig.seen.size() == 1);
+    CHECK_FALSE(out.call_error.has_value());
+    CHECK(results_of(out) == std::vector<BatchResult>{BatchResult::Queued,
+                                                      BatchResult::NotAttempted,
+                                                      BatchResult::NotAttempted});
+    CHECK(out.entries[1].reason == "server_stopping");
+    // The first item is never asked about.
+    CHECK(rig.stop_calls == 1);
+    CHECK(call_rows(rig).at(1).detail ==
+          "items=3 queued=1 existing=0 refused=0 not_attempted=2 unknown=0 "
+          "stopped=server_stopping at=2/3");
+    // A batch of one item never asks.
+    Rig one;
+    one.stop_answer = [] { return true; };
+    const auto single = one.run(batch_of(1));
+    CHECK(one.seen.size() == 1);
+    CHECK(one.stop_calls == 0);
+    CHECK(single.entries[0].result == BatchResult::Queued);
+    CHECK(call_rows(one).at(1).result == "success");
+}
+
+TEST_CASE("run_batch: a stop signal that throws reads as stopping",
+          "[outbound_batch][outbound_stopping]") {
+    Rig rig;
+    rig.stop_answer = []() -> bool { throw std::runtime_error("signal went away"); };
+    const auto out = rig.run(batch_of(4));
+    CHECK(rig.seen.size() == 1);
+    CHECK_FALSE(out.call_error.has_value());
+    CHECK(results_of(out) == std::vector<BatchResult>{BatchResult::Queued,
+                                                      BatchResult::NotAttempted,
+                                                      BatchResult::NotAttempted,
+                                                      BatchResult::NotAttempted});
+    for (std::size_t i = 1; i < 4; ++i)
+        CHECK(out.entries[i].reason == "server_stopping");
+    CHECK(call_rows(rig).at(1).detail ==
+          "items=4 queued=1 existing=0 refused=0 not_attempted=3 unknown=0 "
+          "stopped=server_stopping at=2/4");
+    // The text of the exception is shown nowhere.
+    CHECK(batch_view(out).dump().find("went away") == std::string::npos);
+    for (const auto& row : rig.rows)
+        CHECK(row.detail.find("went away") == std::string::npos);
+}
+
+TEST_CASE("run_batch: a stopping server wins over an elapsed time limit",
+          "[outbound_batch][outbound_stopping]") {
+    Rig rig;
+    rig.cost = 20s; // past the 15 seconds after the first item
+    rig.stop_answer = [] { return true; };
+    const auto out = rig.run(batch_of(3));
+    CHECK(rig.seen.size() == 1);
+    CHECK(out.entries[1].reason == "server_stopping");
+    CHECK(out.entries[2].reason == "server_stopping");
+    CHECK(call_rows(rig).at(1).detail.ends_with(" stopped=server_stopping at=2/3"));
+    // Without the signal, the same clock gives the time limit.
+    Rig timed;
+    timed.cost = 20s;
+    const auto late = timed.run(batch_of(3));
+    CHECK(late.entries[1].reason == kBatchTimeLimitReason);
+}
+
+TEST_CASE("run_batch: an unset stop signal answers an Unavailable call with no submit and no row",
+          "[outbound_batch][outbound_stopping]") {
+    Rig rig;
+    rig.wire_stopping = false;
+    const auto out = rig.run(batch_of(3));
+    REQUIRE(out.call_error.has_value());
+    CHECK(*out.call_error == Err::Unavailable);
+    CHECK(rig.seen.empty());
+    CHECK(rig.rows.empty());
+    CHECK(rig.order.empty());
+    CHECK(out.entries.size() == 3);
+    CHECK(out.count(BatchResult::NotAttempted) == 3);
+}
+
+TEST_CASE("run_batch: the closing row says why and where a batch stopped, and only then",
+          "[outbound_batch][outbound_stopping]") {
+    // The time limit: item 1 takes 20 seconds, so the batch stops before item 2.
+    Rig timed;
+    timed.cost = 20s;
+    timed.run(batch_of(4));
+    CHECK(call_rows(timed).at(1).detail ==
+          "items=4 queued=1 existing=0 refused=0 not_attempted=3 unknown=0 "
+          "stopped=batch_time_limit at=2/4");
+    // A server fault at item 3 names item 3.
+    Rig fault;
+    fault.answer = [](std::size_t i) -> std::expected<Accepted, RequestError> {
+        if (i == 2)
+            return std::unexpected(Err::Busy);
+        return Accepted{"r", RequestState::Pending, false, true};
+    };
+    fault.run(batch_of(5));
+    CHECK(call_rows(fault).at(1).detail ==
+          "items=5 queued=2 existing=0 refused=0 not_attempted=3 unknown=0 stopped=busy at=3/5");
+    // A server fault at item 1 names item 1.
+    Rig first;
+    first.answer = [](std::size_t) -> std::expected<Accepted, RequestError> {
+        return std::unexpected(Err::QueueFull);
+    };
+    first.run(batch_of(3));
+    CHECK(call_rows(first).at(1).detail ==
+          "items=3 queued=0 existing=0 refused=0 not_attempted=3 unknown=0 "
+          "stopped=queue_full at=1/3");
+    // A lost commit names the item whose commit was lost, which is counted unknown.
+    Rig lost;
+    lost.answer = [](std::size_t i) -> std::expected<Accepted, RequestError> {
+        if (i == 2)
+            return std::unexpected(Err::OutcomeUnknown);
+        return Accepted{"r", RequestState::Pending, false, true};
+    };
+    lost.run(batch_of(4));
+    CHECK(call_rows(lost).at(1).detail ==
+          "items=4 queued=2 existing=0 refused=0 not_attempted=1 unknown=1 "
+          "stopped=outcome_unknown at=3/4");
+    // A batch that ran to its end says nothing of a stop.
+    Rig done;
+    done.run(batch_of(3));
+    CHECK(call_rows(done).at(1).result == "success");
+    CHECK(call_rows(done).at(1).detail.find("stopped=") == std::string::npos);
+    // Neither does one with only refused and held items: they are answered item by item.
+    BatchArguments held;
+    held.items.push_back(args_of(1, 7, "k"));
+    held.items.push_back(args_of(2, 7, "k"));
+    held.items.push_back(args_of(3, 7, std::nullopt));
+    Rig refused;
+    refused.answer = [](std::size_t i) -> std::expected<Accepted, RequestError> {
+        if (i == 0)
+            return std::unexpected(Err::ConnectionPaused);
+        return std::unexpected(Err::UnknownConnection);
+    };
+    refused.run(held);
+    CHECK(call_rows(refused).at(1).result == "failure");
+    CHECK(call_rows(refused).at(1).detail ==
+          "items=3 queued=0 existing=0 refused=2 not_attempted=1 unknown=0");
+    CHECK(call_rows(refused).at(1).detail.find("stopped=") == std::string::npos);
+}
+
+TEST_CASE("run_batch: an item held for its ordering key is not a stop, a later server fault is",
+          "[outbound_batch][outbound_stopping]") {
+    BatchArguments batch;
+    batch.items.push_back(args_of(1, 7, "k"));
+    batch.items.push_back(args_of(2, 7, "k"));
+    batch.items.push_back(args_of(3, 7, std::nullopt));
+    batch.items.push_back(args_of(4, 7, std::nullopt));
+    Rig rig;
+    rig.answer = [](std::size_t i) -> std::expected<Accepted, RequestError> {
+        if (i == 0)
+            return std::unexpected(Err::ConnectionPaused);
+        if (i == 1)
+            return std::unexpected(Err::DbError); // item 3: the held item 2 was never submitted
+        return Accepted{"r", RequestState::Pending, false, true};
+    };
+    const auto out = rig.run(batch);
+    CHECK(rig.seen.size() == 2);
+    CHECK(out.entries[1].reason == kBatchEarlierItemReason);
+    // The held item (2) did not set the stop; the fault at item 3 did.
+    CHECK(call_rows(rig).at(1).detail.ends_with(
+        " stopped=" + std::string{request_error_name(Err::DbError)} + " at=3/4"));
+    CHECK(call_rows(rig).at(1).detail.find("earlier_item_not_queued") == std::string::npos);
+}
+
+TEST_CASE("run_batch: a first item that meets a server fault is a call error, and says whether "
+          "the closing row was stored",
+          "[outbound_batch][outbound_stopping]") {
+    for (const Err e : {Err::Busy, Err::QueueFull, Err::OutcomeUnknown}) {
+        INFO(request_error_name(e));
+        Rig rig;
+        rig.answer = [e](std::size_t) -> std::expected<Accepted, RequestError> {
+            return std::unexpected(e);
+        };
+        rig.audit_answer = [](const SubmitAuditRow& row) { return row.result == "attempted"; };
+        const auto out = rig.run(batch_of(3));
+        REQUIRE(out.call_error.has_value());
+        CHECK(*out.call_error == e);
+        CHECK_FALSE(out.audit_persisted);
+        CHECK(rig.seen.size() == 1);
+        // The closing row was tried, and it names the stop.
+        REQUIRE(rig.rows.size() == 2);
+        CHECK(rig.rows[1].result == "failure");
+        CHECK(rig.rows[1].detail.ends_with(
+            " stopped=" + std::string{request_error_name(e)} + " at=1/3"));
+        // With the closing row stored, the same call error says the trail is whole.
+        Rig stored;
+        stored.answer = rig.answer;
+        const auto whole = stored.run(batch_of(3));
+        REQUIRE(whole.call_error.has_value());
+        CHECK(*whole.call_error == e);
+        CHECK(whole.audit_persisted);
+    }
 }
 
 // --- the answer ----------------------------------------------------------------------------------
@@ -1160,6 +1433,9 @@ struct PgRig {
     std::unique_ptr<RealBackend> backend;
     std::vector<SubmitAuditRow> rows;
     std::unique_ptr<OutboundEnqueueService> service;
+    /// Replaces the clock of the runner; unset, the steady clock.
+    std::function<std::chrono::steady_clock::time_point()> clock;
+    std::function<bool()> stop_answer; ///< what the stop signal answers; unset: not stopping
 
     explicit PgRig(yuzu::test::PostgresTestDb& database) : db(database) {
         pool.emplace(PgPool::Options{.conninfo = db.dsn(), .size = 4});
@@ -1182,8 +1458,11 @@ struct PgRig {
         p.audit = [this](const SubmitAuditRow& r) {
             return service->write_batch_row(r);
         };
-        p.now = [] {
-            return std::chrono::steady_clock::now();
+        p.now = [this] {
+            return clock ? clock() : std::chrono::steady_clock::now();
+        };
+        p.stopping = [this] {
+            return stop_answer ? stop_answer() : false;
         };
         return p;
     }
@@ -1224,6 +1503,59 @@ TEST_CASE("batch[pg]: sending the same batch again after a stop queues each item
     // A third send changes nothing.
     const auto third = rig.run(batch);
     CHECK(third.count(BatchResult::Existing) == 5);
+    CHECK(rig.value("SELECT count(*) FROM outbound_request_store.request") == "5");
+}
+
+TEST_CASE("batch[pg]: a stored batch sent again with a clock that runs out answers the stored "
+          "items and queues nothing twice",
+          "[pg][outbound_batch][outbound_stopping]") {
+    YUZU_REQUIRE_PG_DB_TPL(database, batch_tpl);
+    PgRig rig{database};
+    const auto batch = batch_of(5);
+    const auto first = rig.run(batch);
+    REQUIRE(first.count(BatchResult::Queued) == 5);
+    CHECK(rig.value("SELECT count(*) FROM outbound_request_store.request") == "5");
+
+    // The clock reads the start, then the checks before items 2 and 3, and is then past the limit.
+    const auto t0 = std::chrono::steady_clock::now();
+    int reads = 0;
+    rig.clock = [&] {
+        return ++reads <= 3 ? t0 : t0 + kBatchTimeLimit + 1s;
+    };
+    const auto second = rig.run(batch);
+    CHECK_FALSE(second.call_error.has_value());
+    CHECK(results_of(second) ==
+          std::vector<BatchResult>{BatchResult::Existing, BatchResult::Existing,
+                                   BatchResult::Existing, BatchResult::NotAttempted,
+                                   BatchResult::NotAttempted});
+    for (std::size_t i = 0; i < 3; ++i)
+        CHECK(second.entries[i].request_id == first.entries[i].request_id);
+    for (std::size_t i = 3; i < 5; ++i) {
+        CHECK(second.entries[i].reason == kBatchTimeLimitReason);
+        CHECK(second.entries[i].retry_after_ms < 0);
+    }
+    // One request for each item, as before.
+    CHECK(rig.value("SELECT count(*) FROM outbound_request_store.request") == "5");
+    CHECK(rig.value("SELECT count(DISTINCT caller_key) FROM outbound_request_store.request") ==
+          "5");
+    // The closing row of the second call names the stop.
+    SubmitAuditRow closing;
+    for (const auto& r : rig.rows)
+        if (r.action == kBatchAuditAction && r.result == "failure")
+            closing = r;
+    CHECK(closing.detail == "items=5 queued=0 existing=3 refused=0 not_attempted=2 unknown=0 "
+                            "stopped=batch_time_limit at=4/5");
+
+    // A stopping server does the same through the real service.
+    rig.clock = nullptr;
+    int asks = 0;
+    rig.stop_answer = [&] { return ++asks >= 2; };
+    const auto third = rig.run(batch);
+    CHECK(results_of(third) ==
+          std::vector<BatchResult>{BatchResult::Existing, BatchResult::Existing,
+                                   BatchResult::NotAttempted, BatchResult::NotAttempted,
+                                   BatchResult::NotAttempted});
+    CHECK(third.entries[2].reason == kBatchServerStoppingReason);
     CHECK(rig.value("SELECT count(*) FROM outbound_request_store.request") == "5");
 }
 

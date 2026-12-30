@@ -1327,8 +1327,20 @@ TEST_CASE("AuthRoutes::require_permission - a supervised MCP token cannot submit
         CHECK(res.body.find("approval") != std::string::npos);
         CHECK(res.body.find("submit_outbound_request") != std::string::npos);
         CHECK(res.body.find("caller_key") != std::string::npos);
-        // The answer names the batch tool too, for several requests in one call.
-        CHECK(res.body.find("submit_outbound_request_batch") != std::string::npos);
+        // The answer names the batch tool too, for up to 25 requests in one call.
+        CHECK(res.body.find("submit_outbound_request_batch for up to 25 requests in one call") !=
+              std::string::npos);
+        // "submit_outbound_request" is a prefix of the batch tool's name, so it is counted only
+        // where it stands by itself: the single tool is named on its own as well.
+        std::size_t single_alone = 0;
+        constexpr std::string_view kSingle = "submit_outbound_request";
+        for (auto at = res.body.find(kSingle); at != std::string::npos;
+             at = res.body.find(kSingle, at + 1)) {
+            const auto next = at + kSingle.size();
+            if (next >= res.body.size() || res.body[next] != '_')
+                ++single_alone;
+        }
+        CHECK(single_alone >= 1);
     }
     {
         // The batch route is gated by the same pair and gives the same answer.
@@ -1339,7 +1351,8 @@ TEST_CASE("AuthRoutes::require_permission - a supervised MCP token cannot submit
         CHECK_FALSE(fix.ar->require_permission(req, res, "OutboundRequest", "Execute"));
         CHECK(res.status == 403);
         CHECK(res.body.find("approval") != std::string::npos);
-        CHECK(res.body.find("submit_outbound_request_batch") != std::string::npos);
+        CHECK(res.body.find("submit_outbound_request_batch for up to 25 requests in one call") !=
+              std::string::npos);
         CHECK(res.body.find("caller_key") != std::string::npos);
     }
     for (const auto* raw : {&*op, &*ro}) {

@@ -27,6 +27,11 @@ using Json = nlohmann::json;
     return g;
 }
 
+[[nodiscard]] GateRefusal stopping_refusal() {
+    return internal_refusal(kBatchServerStoppingReason, "the server is stopping",
+                            "retry shortly; no approval was created or consumed", true);
+}
+
 } // namespace
 
 std::optional<std::string> build_batch_ticket_subject(const BatchArguments& batch,
@@ -81,7 +86,7 @@ std::optional<std::string> build_batch_ticket_subject(const BatchArguments& batc
 BatchGateResult evaluate_batch_gate(const Json& arguments, std::string_view principal,
                                     const OutboundRequestPorts& ports) noexcept {
     try {
-        if (!ports.dry_run || !ports.batch_room)
+        if (!ports.dry_run || !ports.batch_room || !ports.stopping)
             return internal_refusal("not_wired", "service unavailable", {}, false);
         // 1. A federated principal cannot submit, so it is refused before anything is read.
         if (is_federated_principal(principal)) {
@@ -108,6 +113,8 @@ BatchGateResult evaluate_batch_gate(const Json& arguments, std::string_view prin
         std::int64_t new_bytes = 0;
         std::int64_t new_items = 0;
         for (std::size_t i = 0; i < batch->items.size(); ++i) {
+            if (ports.stopping())
+                return stopping_refusal();
             SubmitRequest request = make_submit_request(
                 batch->items[i], principal, std::string_view{}, std::string_view{}, ttl);
             const auto dry = ports.dry_run(request);
@@ -139,7 +146,9 @@ BatchGateResult evaluate_batch_gate(const Json& arguments, std::string_view prin
             return refusal_for(room.error());
 
         // 6. The ticket's subject, which is never cut short.
-        const auto subject = build_batch_ticket_subject(*batch, digests);
+        if (ports.stopping())
+            return stopping_refusal();
+        auto subject = build_batch_ticket_subject(*batch, digests);
         if (!subject)
             return internal_refusal("digest_unavailable",
                                     "the approval subject could not be computed",
@@ -155,7 +164,7 @@ BatchGateResult evaluate_batch_gate(const Json& arguments, std::string_view prin
             g.caller_fault = true;
             return g;
         }
-        return GateProceed{*subject};
+        return GateProceed{std::move(*subject)};
     } catch (...) {
         return internal_refusal("internal", "the submit could not be checked",
                                 "retry shortly; no approval was created or consumed", true);

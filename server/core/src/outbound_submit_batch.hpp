@@ -12,16 +12,20 @@
 ///
 /// WHAT STOPS A BATCH. A refusal that is the item's own fault (`SubmitRefusal::caller_fault`)
 /// refuses that item and the next one is tried. Any other error stops the batch: every later item
-/// is `NotAttempted`. So does the time limit, which is checked before each item. An item that
-/// carries an ordering key is not attempted when an earlier item of the same connection and
-/// ordering key was not queued (`Queued` and `Existing` both count as queued).
+/// is `NotAttempted`. So do the time limit and a stopping server, which are checked before each
+/// item but the first. An item that carries an ordering key is not attempted when an earlier item
+/// of the same connection and ordering key was not queued (`Queued` and `Existing` both count as
+/// queued).
 ///
-/// A batch is safe to send again: every item has a caller key, so a stored item answers `Existing`.
+/// SENDING IT AGAIN. Every item has a caller key, so an item an earlier call stored answers
+/// `Existing`, in whatever state it is now. `NotAttempted` speaks of this call only: an earlier call
+/// may have stored the item.
 ///
 /// AUDIT. The enqueue service writes the rows of each item that passes its checks, marked with the
 /// item's place. The runner writes two rows for the call (kBatchAuditAction): `attempted` before
 /// the first item, and `success` (every item queued or existing) or `failure` after the last. When
-/// the first cannot be stored, no item is submitted.
+/// the first cannot be stored, no item is submitted. The last holds the counts and, when the batch
+/// stopped, the reason and the item it stopped at. No row closes a batch whose process died.
 ///
 /// No variable value, caller key or ordering key reaches an audit row, a log line or an answer.
 /// No store, no httplib. The clock is a port.
@@ -106,6 +110,7 @@ enum class BatchResult : std::uint8_t { Queued, Existing, Refused, NotAttempted,
 
 /// The reasons of a `NotAttempted` entry that are not the name of the error that stopped the batch.
 inline constexpr std::string_view kBatchTimeLimitReason = "batch_time_limit";
+inline constexpr std::string_view kBatchServerStoppingReason = "server_stopping";
 inline constexpr std::string_view kBatchEarlierItemReason = "earlier_item_not_queued";
 
 struct BatchEntry {
@@ -121,7 +126,8 @@ struct BatchEntry {
 
 struct BatchOutcome {
     std::vector<BatchEntry> entries; ///< one per item, in order
-    bool audit_persisted = true;     ///< false when any row owed for this call was not stored
+    /// false when a row of the call, or an item's success row, was not stored
+    bool audit_persisted = true;
     /// Set when the first item met an error that stopped the batch, or the first audit row could
     /// not be stored: no item has a result, so the call answers as a single submit with this error
     /// does. The entries are then not shown.
@@ -130,12 +136,13 @@ struct BatchOutcome {
     [[nodiscard]] std::size_t count(BatchResult result) const noexcept;
 };
 
-/// How the runner reaches the service, the audit store and the clock. All three are required; an
-/// unset one answers `call_error` Unavailable.
+/// How the runner reaches the service, the audit store, the clock and the server's stop signal. All
+/// four are required; an unset one answers `call_error` Unavailable.
 struct BatchPorts {
     std::function<std::expected<Accepted, RequestError>(const SubmitRequest&)> submit;
     SubmitAuditSink audit; ///< false or a throw: the row was not stored
     std::function<std::chrono::steady_clock::time_point()> now;
+    std::function<bool()> stopping; ///< true, or a throw: the server is stopping
 };
 
 /// Runs a parsed batch. `ttl` is the lifetime every item is queued with. Never throws for a fault

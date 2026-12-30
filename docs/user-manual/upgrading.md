@@ -231,7 +231,7 @@ section of this page): every writer runs this build. What it does:
 - **Limits.** One test per connection in 60 seconds and two at once in a server process, held in memory (a
   restart clears them). Refusals: `429` `test_too_soon` and `503` `test_busy`, both with `Retry-After`; an unexpected error answers `503` `test_failed`, also with `Retry-After`. Any other
   scheme answers `409` `test_not_supported`.
-- **Step-up.** The step-up table classifies the route `kRequired`, so the central check gates 60
+- **Step-up.** The step-up table classifies the route `kRequired`, so the central check gates 61
   routes (59 ordinary rows and the 2 factor-credential rows). `OutboundConnection:Write` and MFA step-up on a
   browser session are needed; an API token is not asked for MFA. There is no MCP tool and no second approver.
 - **A new audit action** `outbound.connection.credential.test`: an `attempted` row, then `success` for `ok` and
@@ -737,10 +737,10 @@ item becomes an ordinary request with its own result. There is no schema change,
 [outbound requests](outbound-requests.md#submitting-many-requests-at-once).
 
 - **Not one transaction.** The items are queued one at a time, in order. A fault of the item itself refuses
-  that item and the next is tried; a fault of the server, a lost commit or the 15 second limit stops the
+  that item and the next is tried; a fault of the server, a lost commit, the 15 second limit or a stopping server stops the
   batch and the later items are `not_attempted`. A queued item stays queued. Read the entry of each item, not
   the status alone. Over MCP the approval is spent even when the batch stops part way, so sending the batch
-  again needs a new approval; a stored item then answers `existing`.
+  again needs a new approval; a stored item then answers `existing`. Send the same payloads with the same caller keys.
 - **Every item needs a `caller_key`**, which is optional on a single REST submit, and no two items may share
   the same connection, definition and caller key.
 - **Limits.** A REST body of at most 1 MiB and 5,000 JSON values (its own body-cap class,
@@ -750,10 +750,11 @@ item becomes an ordinary request with its own result. There is no schema change,
 - **Rights and checks.** `OutboundRequest:Execute`, the single submit's checks in the same order, and MFA step-up
   on a browser session (one more `kRequired` row: 59 ordinary rows and the 2 factor-credential rows, 61 routes).
   An API token that holds the permission can submit a batch without MFA or an approval: protect it like an
-  administrator credential. Over MCP the approver must hold `OutboundRequest:Execute`.
+  administrator credential. Over MCP the approver must hold `OutboundRequest:Execute`. The message of the single
+  submit's `403` `approval_required` names both MCP tools, so a client matches `reason`, not the message.
 - **Audit.** A new action, `outbound.request.submit_batch`, writes an `attempted` row before the first item and
   a closing `success` or `failure` row with the counts. A `failure` on that row does not mean that nothing was
-  queued. Each item writes the `outbound.request.submit` rows of a single submit, with `item=N/M` in the detail.
+  queued. Each item that passes the service's checks writes the `outbound.request.submit` rows of a single submit, with `item=N/M` in the detail.
   The metric `yuzu_server_outbound_submit_refused_total{reason}` has no new reason.
 - **The API rate limit** counts a batch call once.
 - **One new OpenAPI operation.** The document gains `postOutboundRequestsBatch`, typed. No existing `operationId` changed, so a generated client only gains one method.

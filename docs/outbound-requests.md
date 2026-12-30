@@ -308,8 +308,8 @@ happens to a later one, and nothing is undone.
 
 | Field | Required | Meaning |
 |---|---|---|
-| `items` | yes | 1 to 100 objects over REST, 1 to 25 over MCP. An item has the fields of a single MCP submit: `connection_id`, `pack`, `definition_id`, `variables` (strings), `caller_key` and, optionally, `ordering_key`, with the same value rules. An item holds neither `ttl_seconds` nor `approval_id` |
-| `ttl_seconds` | no | one lifetime for every item, 1 second up to 7 days over REST (default 24 hours) and up to 24 hours over MCP (default 24 hours, counted from the creation of the approval) |
+| `items` | yes | 1 to 100 objects over REST, 1 to 25 over MCP. An item has the fields of a single MCP submit: `connection_id`, `pack`, `definition_id`, `variables` (strings), `caller_key` and, optionally, `ordering_key`, with the same value rules, except that a value or name over a length limit refuses the whole call at the shape check, where a single submit refuses only itself. An item holds neither `ttl_seconds` nor `approval_id` |
+| `ttl_seconds` | no | one lifetime for every item, 1 second up to 7 days over REST (default 24 hours) and up to 24 hours over MCP (default 24 hours, counted from the creation of the approval). Every item is queued with the lifetime left when the batch starts, so an item queued late in the batch ends later than the first by the time the batch had run (15 seconds at most, plus that item's own waits) |
 | `approval_id` | MCP only | the approval of the ticket, as for a single MCP submit; over REST it is an unknown field |
 
 `caller_key` is required in every item on both surfaces, although a single REST submit may leave it out:
@@ -328,30 +328,37 @@ for each item.
 **Two steps.** First the whole call is read for shape. A fault refuses the call whole and nothing is queued. The
 faults are: a malformed body, an unknown field, a missing `items`, no item or too many (`too_many_items`), an item
 a single MCP submit would refuse, a `ttl_seconds` or `approval_id` inside an item, a lifetime out of range, more
-than 1 MiB of variable names and values (`batch_too_large`), or two items with the same connection id, definition id
+than 1 MiB of variable names and values (`batch_too_large`, which only MCP can meet: a REST body is capped at 1 MiB,
+so its variables cannot be over 1 MiB), or two items with the same connection id, definition id
 and caller key (`duplicate_caller_key`, refused even when the two payloads are equal; the pack is not compared,
 because the store keys a caller key by connection and definition id). The `reason` is a closed token
 (`bad_arguments`, `bad_variables`, `bad_caller_key`, `bad_ordering_key`, `bad_ttl`, `too_many_items`,
 `batch_too_large` or `duplicate_caller_key`, and over REST `bad_body`) and the message is fixed text, which starts
-"item N: " when it names an item (counted from 1); neither holds a value or a key. Over REST the answer is `400`
-(`413` for a body over 1 MiB), the route writes one `denied` row under `outbound.request.submit_batch` (target id
-`new`, the reason in the detail) and counts one refusal under `bad_request`. Over MCP the approval gate refuses the call
-before a ticket is made (see below). The same caller key on another connection or another definition is allowed, and
-equal payloads under different keys queue twice, as for single submits.
+"item N: " when it names an item (counted from 1); neither holds a value or a key. Three of the messages name the
+call: "the call takes only items, ttl_seconds and, over MCP, approval_id", "the call holds more items than it may
+(100 over REST, 25 over MCP)" and "ttl_seconds is above the longest lifetime of this call (7 days over REST, 24 hours
+over MCP)". Over REST the answer is `400` and the route writes one `denied` row under
+`outbound.request.submit_batch` (target id `new`, the reason in the detail) and counts one refusal under
+`bad_request`. A body over 1 MiB is answered `413`: it writes no row and is only counted. Over MCP the approval gate
+refuses the call before a ticket is made (see below). The same caller key on another connection or another
+definition is allowed, and equal payloads under different keys queue twice, as for single submits.
 
 Then the items are submitted in order. A submit that fails does so exactly as a single submit does, with
 the refusal of that error.
 
 **The answer.** `200` with the counts `queued`, `existing`, `refused`, `not_attempted` and `unknown`, one
 entry in `items` for each item in order, and `audit_persisted: false` only when an audit row owed for the call
-was not stored, an item's `success` row included (over REST `Sec-Audit-Failed: true` too). Each entry has a `result`:
+was not stored: the opening row, the closing row or the `success` row of an item (over REST `Sec-Audit-Failed: true`
+too). A lost `failure` row of an item does not set it. When the call is answered with an error (the first item met a
+server fault, or the opening row was not stored), REST sets `Sec-Audit-Failed: true` on the `429` or `503`, and MCP
+puts `audit_persisted: false` in the error. Each entry has a `result`:
 
 | `result` | The entry also holds |
 |---|---|
 | `queued` | `request_id`, `state`: a new request |
 | `existing` | `request_id`, `state`: the same caller key and payload returned a stored request (see [Caller key and deduplication](#caller-key-and-deduplication)) |
 | `refused` | `reason`, `message` and, when the refusal has one, `remediation`: the refusal a single submit gives for that error (the item's own fault) |
-| `not_attempted` | `reason` and, when waiting helps, `retry_after_ms`: nothing was stored for the item |
+| `not_attempted` | `reason` and, when waiting helps, `retry_after_ms`: this call did not queue the item. An earlier call may have stored it, so send again with the same caller key, never a new one |
 | `unknown` | `reason` `outcome_unknown`, `message`, `remediation`: the commit was lost, so the item may or may not be queued (a submit that throws reads the same way); send the batch again with the same caller keys |
 
 **What stops a batch.**
@@ -361,7 +368,7 @@ was not stored, an item's `success` row included (over REST `Sec-Audit-Failed: t
   definition, a paused connection, a definition the connection does not allow, a key used for another
   payload.
 - **A fault of the server stops the batch**: a full queue, a busy or unavailable store, an audit store
-  that cannot take a row, an unreadable row. The item that met it and every later item is `not_attempted`
+  that cannot take a row, a stored connection row that cannot be decoded. The item that met it and every later item is `not_attempted`
   with the name of the error as its `reason` and the same retry hint as a single submit (`429`: 30
   seconds, `503`: 5 seconds). Otherwise 100 items could each wait out a 2 to 5 second store timeout.
 - **A lost commit** (`outcome_unknown`) makes that item `unknown` and stops the batch: every later item is
@@ -370,26 +377,57 @@ was not stored, an item's `success` row included (over REST `Sec-Audit-Failed: t
 - **The time limit.** Time is checked before each item. When the batch has run 15 seconds, every item
   not yet started is `not_attempted` with the reason `batch_time_limit`. One item can run past the limit
   by its own store timeouts.
-- **An earlier item with the same ordering key** that was not queued (see below).
+- **A stopping server.** Before each item but the first, the runner asks whether the server is stopping. When
+  it is, or when the question cannot be answered, that item and every later one is `not_attempted` with the
+  reason `server_stopping` and no retry hint. The question is asked before the clock is read.
+- **An earlier item with the same ordering key** that was not queued (see below). This is a hold, not a stop.
+
+After a stop, every later item carries the reason of the stop, keyed items too. The reason
+`earlier_item_not_queued` appears only while the batch goes on.
+
+A stop is recorded twice: the closing row of the call ends its detail with ` stopped=<reason> at=<i>/<total>`
+(the reason is `batch_time_limit`, `server_stopping` or the name of the server fault, `outcome_unknown`
+included, and `i` is the place of the item at which the batch stopped), and one WARN line in the server log says the same with
+the correlation id. A held item is not a stop and is not recorded there.
 
 When the first item meets a server fault, or the audit row that opens the call cannot be stored, no
 item has a result and the call is answered as a single submit would answer that error: `429` or `503` with
 the same retry hint, and a lost commit of the first item as `503` `outcome_unknown` with no hint, so a simple client backs
 off correctly (a lost commit of a later item is an `unknown` entry in a `200`). Once any item has a result (queued, existing, refused or unknown), the answer is `200`
-with every entry. A batch whose items were all refused for their own faults is `200` too.
+with every entry. A batch whose items were all refused for their own faults is `200` too. A call whose opening row
+was not stored reached no item and is not counted as a refusal in
+`yuzu_server_outbound_submit_refused_total`; a refusal of the first item is counted by the service.
 
 **Ordering keys.** Items are queued in list order. When an item that has an ordering key was not queued
 (`refused`, `not_attempted` or `unknown`), every later item with the same connection and ordering key is
 `not_attempted` with the reason `earlier_item_not_queued`, and no other item is held back. `queued` and
-`existing` both count as queued for this. Otherwise a later update could be sent without the request
+`existing` both count as queued for this: an `existing` request is held in whatever state it is now, so it can be
+`expired`, `cancelled` or `dead`, and a later item of its ordering key is queued all the same. Read its `state`. Otherwise a later update could be sent without the request
 before it, and the caller cannot step in between the items as they can between single calls. The order
 the sender uses is the order the items were stored, as for single submits ([Ordering key](#ordering-key)).
 
-**Sending the same batch again** is safe: a stored item answers `existing`, and the others are tried.
-Two limits carry over from a single submit. The checks run before the key lookup, so when a connection was
-paused or deleted since the first call, even an item that is stored is refused. Over MCP every item is
-checked before a ticket is minted or used, so one such item refuses the whole repeat until the connection
-runs again. And a caller key is held for the dedup horizon after its request ended ([Retention](#retention)).
+**Sending the same batch again** is safe: a stored item answers `existing`, and the others are tried. Send the
+same payloads with the same caller keys, never new keys: a `not_attempted` item may have been stored by an earlier call,
+and a new key would queue it a second time.
+Limits that carry over from a single submit:
+
+- The checks run before the key lookup, so when a connection was paused or deleted since the first call, even an
+  item that is stored is refused. Over MCP every item is checked before a ticket is minted or used, so one such item
+  refuses the whole repeat until the connection runs again.
+- A caller key is held for the dedup horizon after its request ended ([Retention](#retention)).
+- The payload digest covers the pack version, the pack digest and the registry version. An item stored under
+  another version of the pack answers `refused` with `key_conflict` in a repeat, and over MCP that refuses the whole
+  repeat. The request is stored: read it, and do not give the item a new key.
+
+More points for a repeat:
+
+- **Stops at the same place.** When the items already stored use up the 15 seconds, each repeat stops at the same
+  place. Send only the items not stored yet, or smaller batches.
+- **A lost answer.** A closed client connection or a proxy time-out does not stop a batch: it goes on queueing.
+  Repeat that batch and read its answer before sending newer work on the same ordering key. A proxy time-out should be
+  at least 30 seconds.
+- **A damaged connection row.** A stored connection row that cannot be decoded is a server fault, so it stops the batch
+  at that item on every repeat. Send the batch without that connection's items and repair the connection.
 
 **Room in the queue.** The caps of [The queue cap](#the-queue-cap) are checked for each item when it is
 stored, and a batch gets no extra room: when the queue fills, the item that meets the cap and the items after
@@ -400,7 +438,7 @@ own pace.
 
 **The API rate limit.** The per-source-address limit of the REST API (`--rate-limit`) is charged once for
 each HTTP request, before the route runs, so one batch call is one charge however many items it holds.
-The queue caps above, and the 2,500 requests of one submitter, still bound what a submitter can queue.
+The queue caps above, and the 2,500 requests of one submitter, also bound what a submitter can queue.
 
 **Over MCP: one approval for the whole batch.** `submit_outbound_request_batch` is held for an approval ticket
 at the supervised tier, as `submit_outbound_request` is, and the approval is spent by the one call that
@@ -414,7 +452,8 @@ approver must hold `OutboundRequest:Execute`, as for a single submit, and cannot
   submit, nor the reverse.
 - **What the approval is bound to.** The payload digest, the caller key and the ordering key of every
   item, the order of the items, and the lifetime. A re-call that differs in any of them does not match the
-  ticket, is answered `request_changed` and spends nothing.
+  ticket, is answered `request_changed` and spends nothing. One approval covers all the items and is spent when
+  the batch starts (see below).
 - **The text is never cut short.** A batch whose text is over 16 KiB is refused, before a ticket is
   minted, as `batch_too_large_to_approve`. A usual item takes a few hundred bytes, so 25 of them fit; the largest
   legal item (32 variables with long names) takes about 2.4 KiB, so six of them fit and seven do not.
@@ -423,10 +462,14 @@ approver must hold `OutboundRequest:Execute`, as for a single submit, and cannot
   without writing, as a single submit is. A refusal that belongs to an item names the first such item
   ("item N: ") and mints or spends no approval. When every item is already stored, the call is answered
   with those requests (`existing`) and needs no ticket. Otherwise the queue is asked for room for the
-  new items together, then the text is built and its length checked. The checks are advisory: the runner
-  decides again for each item.
+  new items together (a refusal for lack of room, `queue_full`, names no item), then the text is built and its length checked. The checks are advisory: the runner
+  decides again for each item. A refusal that is a store fault names the item at which it was met, which is not
+  that item's fault.
+- **A stopping server.** The gate asks whether the server is stopping before each item and again before the approval
+  text is built. When it is, the call is refused as an internal error with the reason `server_stopping`, the message
+  "the server is stopping" and `retry_after_ms` 5000. No approval is created or spent.
 - **An approval is spent even when the batch stops part way.** After the ticket is used, a later fault (the
-  queue filled, a store fault, the 15 second limit) can leave part of the batch unqueued. That approval
+  queue filled, a store fault, the 15 second limit, a stopping server) can leave part of the batch unqueued. That approval
   is spent: send the same batch again with a new approval, and the stored items answer `existing`.
 - **The lifetime** is counted from the creation of the approval, as for a single submit; an approval older
   than the lifetime asked for is refused before it is used.
@@ -434,16 +477,25 @@ approver must hold `OutboundRequest:Execute`, as for a single submit, and cannot
 **Audit.** Each item that passes the checks of the service writes the rows of a single submit,
 `outbound.request.submit` `attempted` and then `success` or `failure`, with `item=3/40` (its place and the number of
 items) in the detail after the surface, token and approval ids. No `attempted` row, no queued request. An item that the
-service refuses before its `attempted` row, and an item not attempted, write no row of their own. The call writes two
+service refuses before its `attempted` row writes no row of its own, and nor does an item not attempted, with one
+exception: the item that met a server fault while being stored can have written its own `attempted` and `failure`
+rows although it is answered `not_attempted`. Later items write none. The call writes two
 rows of its own, `outbound.request.submit_batch` with the target id `batch`: `attempted` before the first item
 (`items=`, `surface=` and, when there are any, `token=` and `approval=`), and after the last item a closing `success`
 (every item `queued` or `existing`) or `failure` (anything else) with `items=`, `queued=`, `existing=`, `refused=`,
-`not_attempted=` and `unknown=`. When the first row cannot be stored, no item is submitted. When the first item
-meets a server fault the closing `failure` row is still written. A `failure` on the closing row does not mean that
+`not_attempted=` and `unknown=`, followed by ` stopped=<reason> at=<i>/<total>` when the batch stopped (see above).
+When the first row cannot be stored, no item is submitted. When the first item
+meets a server fault the closing `failure` row is also written. A `failure` on the closing row does not mean that
 nothing was queued: read the entries of the answer, or the requests. The correlation id joins the rows of one call;
-no batch id is stored on a request. A lost `success` row of an item is repaired later as for a single submit, and the
-repaired row carries no item place. A row of the call, or the `success` row of an item, that could not be stored sets
-`audit_persisted: false` in the answer and, over REST, `Sec-Audit-Failed: true`.
+no batch id is stored on a request. If the server process dies during a batch, the `attempted` row of the call has
+no closing row, for good: that means the outcome is unknown, and is not a fault of the audit trail. A lost
+`success` row of an item is repaired later as for a single submit; the repaired row carries no item place and no
+approval id, and the correlation id is the system's own (the `attempted` row of the item has them).
+
+Over MCP the call also writes the generic row `mcp.submit_outbound_request_batch`. It says `success` whenever the call
+was answered with results, even when the closing batch row says `failure`. A repeat whose items are all stored is
+answered in the approval gate: only the `mcp.submit_outbound_request_batch` row is written, and no
+`outbound.request.submit_batch` row. The same repeat over REST writes both batch rows.
 
 No variable value, caller key or ordering key reaches an audit row, a log line, an answer or an approval text.
 
@@ -1106,8 +1158,8 @@ variable value or the caller key (only whether there was one).
 A batch writes the rows of a submit for each item that passes the checks of the service, marked with the
 item's place (`item=3/40`), and two rows of its own, `outbound.request.submit_batch` with the target id
 `batch`: `attempted` before the first item and a closing `success` or `failure` after the last, with the number
-of items and the counts of the five results. A `failure` on the closing row means that at least one item was
-not queued or already stored; it does not mean that nothing was queued. A call refused before any item
+of items and the counts of the five results, and, when the batch stopped, ` stopped=<reason> at=<i>/<total>`. A `failure` on the closing row means that at least one item was
+neither queued nor already stored; it does not mean that nothing was queued. A call refused before any item
 (a federated principal, a malformed body) writes one `denied` row under the same action. See
 [Batch submit](#batch-submit).
 

@@ -904,15 +904,15 @@ Full design: `docs/auth-mfa-design.md`. Summary:
 - **Step-up on high-risk surfaces** — `cfg.mfa_step_up_window_secs` (300 s
   default) controls how long after a TOTP proof high-risk endpoints
   accept the session as "stepped up." PR 2 introduced the gate on 11
-  sites and the `/login/mfa/stepup` proof route; it covers 63 mutating
+  sites and the `/login/mfa/stepup` proof route; it covers 64 mutating
   routes (61 enforced by the chokepoint plus the 3 JIT-elevation routes) (user delete and role change, token, session, engine-principal,
   RBAC-assignment and enforcement-toggle lifecycle, password reset and
   unlock, Guardian rule write / push / policy-generation raise and guard update / delete,
   Guardian Baseline create / update / deploy / delete,
-  removals-feed epoch bump, outbound request submit,
+  removals-feed epoch bump, outbound request submit, outbound batch submit,
   software-package write, software-deploy start, approval approve and reject
   (`POST /api/approvals/{id}/approve|reject`), MFA recovery-code
-  regeneration and MFA disable, JIT elevation). 60 are enforced by the
+  regeneration and MFA disable, JIT elevation). 61 are enforced by the
   central chokepoint described under "MFA step-up chokepoint" below (59
   `kRequired` rows and the 2 `kFactorCredential` rows, MFA recovery-code
   regeneration and MFA disable); the three JIT-elevation routes apply their
@@ -1135,7 +1135,7 @@ by each handler.
   calls may be deleted once handlers consume the centrally resolved session or the
   repeated resolves are removed (#6200); the pin stays until then. Until then
   the in-handler calls remain
-  as defence in depth (62 distinct labels: one per enforced row, 60 (58
+  as defence in depth (63 distinct labels: one per enforced row, 61 (59
   `kRequired` and 2 `kFactorCredential`), plus the two the elevation path uses).
 - **Audit.** Refusals written by the chokepoint go through
   `AuthRoutes::audit_log`, so the actor is the resolved session. Every row is
@@ -1310,7 +1310,7 @@ gate applied.
   starts at `0` ("never assigned") and the trigger assigns a value from the next enrolment change, so an enrolled account in a database an earlier build
   wrote (unsupported) reads generation `0`, is refused `503` (audit `reason=mfa_proof_unavailable`), and
   must have its factor cleared with `yuzu-server --mfa-reset <user>` (under `--mfa-enforcement=required`, or `admin-only` for an administrator, the user enrols again at next sign-in).
-- **Decisions are not re-checked under the row lock.** The approve and reject decision, the 58 ordinary
+- **Decisions are not re-checked under the row lock.** The approve and reject decision, the 59 ordinary
   step-up routes and the JIT elevation routes compare the generation once, at the gate read; only the
   factor-changing operations (Settings disable, recovery-code regeneration, the sign-in stamp) compare it
   again under the `auth.users` row lock. A clear that commits between the gate read and the decision lets
@@ -3028,7 +3028,7 @@ session hitting any step-up-gated route (the 61 listed in the REST API
 reference under "Step-up envelope on high-risk endpoints": token, session,
 engine-principal and RBAC lifecycle, Guardian rule and guard writes, software
 deploy, approval approve/reject, user delete/role change, MFA recovery-code regeneration and disable),
-or any of the three JIT-elevation routes (63 routes in all; the elevation routes apply the same check in their own handler),
+or any of the three JIT-elevation routes (64 routes in all; the elevation routes apply the same check in their own handler),
 receives a `403` with `"MFA step-up is not available for SAML sessions in this
 release"`, regardless of `--mfa-enforcement` mode (the one exception is a disabled window: with
 `--mfa-step-up-window-secs` at `0` or less, SAML sessions pass the 59 `kRequired` routes enforced by the

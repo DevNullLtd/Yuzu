@@ -407,7 +407,7 @@ Derived directly from `server/core/src/body_cap_policy.hpp`'s `kBodyCapTable` (l
 | any | `/api/v1/file-search/jobs` | 4 MiB | `file_search_jobs` | The ninth `requires_measurable=true` class: the file search job routes (see [File Search Jobs](#file-search-jobs)). The create body names at most 10,000 device ids of at most 256 bytes, which is under 2.6 MiB with the other fields (a `static_assert` in `file_search_job_api.hpp` pins the worst case under this cap); the value budget is 12,000. Any method, so `GET /api/v1/file-search/jobs/{id}`, `GET .../{id}/results` and `POST .../{id}/cancel` share the class: a chunked or length-less `POST` is refused `411` before the handler's own gates run. |
 | any | `/api/v1/outbound/connections` | 96 KiB | `outbound_connections` | The tenth `requires_measurable=true` class: the outbound connection routes (see [Outbound Connections](#outbound-connections)). A create, replace or stage body holds a secret and at most 256 definition references; 96 KiB mirrors the handler's own `kConnectionBodyMaxBytes` (a `static_assert` pins the pair), with a value budget of 2,000. Any method, so the bodiless `pause` and `resume` `POST`s must send `Content-Length: 0`; the `credential/*` routes fall under it too. |
 | any | `/api/v1/outbound/requests` | 1 MiB | `outbound_requests` | The eleventh `requires_measurable=true` class: the outbound request routes (see [Outbound Requests](#outbound-requests)). A submit body holds the variables of one request definition (at most 32, each at most 4,096 bytes, up to six bytes of JSON text per byte), so 1 MiB mirrors the handler's `kSubmitBodyMaxBytes`, derived there by a `static_assert` from those limits; the value budget of 1,000 mirrors `kSubmitBodyMaxJsonValues` (a legal body holds about 40). Any method: the list and get `GET`s carry no body. |
-| any | `/api/v1/outbound/requests/batch` | 1 MiB | `outbound_requests_batch` | The twelfth `requires_measurable=true` class: the batch submit (see [Outbound Requests](#outbound-requests)). Its body is capped at the same 1 MiB as a single submit, and its own class carries a value budget of 5,000 (`kBatchBodyMaxJsonValues`): the server counts the `[`, `{` and `,` outside strings, a legal item of 32 variables and six fields counts 38, and 100 such items count 3,902 with the envelope, so a legal batch is never refused. A longer prefix than the row above, so it wins for this path only, by whole path segments: `/api/v1/outbound/requests/batchevil` stays on the `outbound_requests` row. |
+| any | `/api/v1/outbound/requests/batch` | 1 MiB | `outbound_requests_batch` | The twelfth `requires_measurable=true` class: the batch submit (see [Outbound Requests](#outbound-requests)). Its body is capped at the same 1 MiB as a single submit, and its own class carries a value budget of 5,000 (`kBatchBodyMaxJsonValues`): the server counts the `[`, `{` and `,` outside strings, a legal item of 32 variables and six fields counts 38, or 39 with the comma that separates it from the next, and 100 such items count 3,902 with the envelope, so a legal batch is never refused. A longer prefix than the row above, so it wins for this path only, by whole path segments: `/api/v1/outbound/requests/batchevil` stays on the `outbound_requests` row. |
 | any (catch-all) | *(empty prefix: matches everything not listed above)* | 4 MiB | `default` | Applies to ordinary JSON/form mutation routes not called out individually. Reviewed defaults (no table row of their own): the instruction authoring twins under `/api/v1/instructions` and `/api/v1/instruction-sets`, including `POST /api/v1/instructions/import`, which is therefore 4 MiB where the legacy `POST /api/instructions/import` is 16 MiB (`instruction_import`). |
 
 † = a reasoned margin over a real, cited handler-level check — the pre-routing gate sees the RAW body while the handler checks a DECODED/PARSED value (form-decoded, JSON-unescaped, or multipart-extracted), so the two numbers are never expected to match exactly. Reasoned headroom, not a measured worst case; getting the margin wrong rejects legitimate traffic (the `echo_dashboard_sql`/`echo_result_set_sql` history above is a shipped example).
@@ -15159,7 +15159,7 @@ is refused):
 | `items` | yes | 1 to 100 objects. Each has the fields of the single submit above (`connection_id`, `pack`, `definition_id`, `variables`, `caller_key`, `ordering_key`) and the same value rules, except that `caller_key` is **required**. An item holds neither `ttl_seconds` nor `approval_id` |
 | `ttl_seconds` | no | integer, 1 second to 7 days, default 24 hours: one lifetime for every item |
 
-The names and values of all the variables of all the items together are at most 1 MiB. Two items may not share the same
+The names and values of all the variables of all the items together are at most 1 MiB (`batch_too_large`, which only MCP can meet, because a REST body is capped at 1 MiB). A name or value over a length limit in one item refuses the whole call at the shape check, where a single submit refuses only itself. Two items may not share the same
 connection id, definition id and caller key, even when their payloads are equal (the pack is not compared). The same
 caller key on another connection or definition is allowed. The body is also limited to 5,000 structural JSON values
 (a single submit body: 1,000).
@@ -15167,7 +15167,7 @@ caller key on another connection or definition is allowed. The body is also limi
 A call with a shape fault is refused whole, with nothing queued: `400` with the `reason` and a fixed `message` that starts
 `item N: ` (counted from 1) when it names an item, such as `too_many_items` or `duplicate_caller_key`, or `bad_body` for a
 body that is not one JSON object with unique keys, or `413` for a body over 1 MiB. The route writes one `denied` row,
-`outbound.request.submit_batch` with the target id `new`, for a `400`. Otherwise the items are submitted one at a time, in order, each as a single submit, and the answer is `200`.
+`outbound.request.submit_batch` with the target id `new`, for a `400`; a `413` writes no row and is only counted. Otherwise the items are submitted one at a time, in order, each as a single submit, and the answer is `200`.
 `data` is:
 
 ```json
@@ -15184,18 +15184,28 @@ body that is not one JSON object with unique keys, or `413` for a body over 1 Mi
 ```
 
 with one entry for each item, in order, and `audit_persisted: false` (and `Sec-Audit-Failed: true`) only when a row
-owed for the call was not stored. A `refused` entry is the refusal a single submit gives for an item's own fault; a
-`not_attempted` entry has a closed `reason` and `retry_after_ms` when waiting helps; an `unknown` entry means the commit of
-that item was lost, so it may or may not be queued: send the batch again.
+owed for the call was not stored: the opening row, the closing row or the `success` row of an item (a lost `failure` row
+of an item does not set it). The header is also set on the `429` or `503` below. A `refused` entry is the refusal a single submit gives for an item's own fault; a
+`not_attempted` entry has a closed `reason` and `retry_after_ms` when waiting helps, and means that this call did not
+queue the item (an earlier call may have stored it); an `unknown` entry means the commit of
+that item was lost, so it may or may not be queued: send the batch again. An `existing` entry holds the request in
+whatever state it is in now, `expired`, `cancelled` and `dead` included.
 
-A server fault (queue full, store or audit store unavailable or busy) stops the batch: the item that met it and every later one
+A server fault (queue full, store or audit store unavailable or busy, a stored connection row that cannot be decoded) stops the batch: the item that met it and every later one
 are `not_attempted`. A lost commit makes its item `unknown` and stops the batch. No item is started once the batch has run
-15 seconds (`batch_time_limit`), but the first is always started. An item that has an ordering key is `not_attempted`
-(`earlier_item_not_queued`) when an earlier item of the same connection and ordering key was not queued. When the first item
+15 seconds (`batch_time_limit`), but the first is always started. A server that is stopping stops it too: the item
+before which that is seen and every later one is `not_attempted` with `server_stopping` and no hint. After a stop every
+later item carries the reason of the stop, keyed items too. An item that has an ordering key is `not_attempted`
+(`earlier_item_not_queued`) when an earlier item of the same connection and ordering key was not queued, and the
+batch goes on. When the first item
 meets a server fault, or the first audit row of the call cannot be stored, nothing has a result and the call is answered
 as the single submit would answer that error: `429` with `Retry-After: 30`, or `503` with `Retry-After: 5`, or `503`
-`outcome_unknown` with no hint. The same batch can always be sent again: a stored item answers `existing`. A paused or deleted
-connection refuses even an item that is stored.
+`outcome_unknown` with no hint. The same batch can be sent again with the same caller keys, never new ones: a stored
+item answers `existing`. A paused or deleted
+connection refuses even an item that is stored, and an item stored under another version of its pack answers `refused`
+`key_conflict`. A closed client connection or a proxy time-out does not stop a batch; set a proxy time-out of at least 30 seconds.
+The steps after a stop or a lost answer are in
+[After a stopped batch or a lost answer](outbound-requests.md#after-a-stopped-batch-or-a-lost-answer).
 
 | Status | When |
 |---|---|
@@ -15209,9 +15219,9 @@ connection refuses even an item that is stored.
 
 The per-source rate limit counts the call once, however many items it holds. Not one transaction: a queued item stays queued
 whatever happens to a later one. Audited as `outbound.request.submit_batch` (target id `batch`: an `attempted` row before the first
-item and a closing `success` or `failure` row with the counts), and each item that passes the service's checks writes the rows of a
+item and a closing `success` or `failure` row with the counts and, when the batch stopped, ` stopped=<reason> at=<i>/<total>`), and each item that passes the service's checks writes the rows of a
 single submit marked `item=N/M`. A `failure` on the closing row does not mean that nothing was queued. See
-[Outbound requests](outbound-requests.md#batch-submit).
+[Outbound requests](outbound-requests.md#submitting-many-requests-at-once).
 
 #### `GET /api/v1/outbound/requests`
 
@@ -18086,7 +18096,7 @@ curl -s -X POST https://yuzu.example.com/login/mfa/stepup \
 
 #### Step-up envelope on high-risk endpoints
 
-A fresh MFA proof is required on 61 named high-risk routes (listed below; 59 ordinary rows and the 2 factor-credential rows, `POST /api/settings/mfa/recovery-codes` and `/disable`) for MFA-enrolled local accounts and OIDC sessions per `--mfa-enforcement`; un-enrolled accounts and API-token and MCP-token callers pass (the two factor-credential rows accept only a local session, see the bullet below), and engine principals are denied. The three JIT-elevation routes, whose handlers apply their own stricter check, are separate. Other mutating routes and all MCP tools are not MFA-step-up gated in this release. The 60 are checked by one central step-up check that runs after the session is resolved and after the server-wide same-site check (a cross-site or header-less cookie write is answered `403` `cross-site request refused` before it), and **before** the route's own authorization, own same-site copy and body checks. These routes return `401` with an MFA step-up envelope when the calling session's `mfa_verified_at` is older than `mfa_step_up_window_secs` (the JIT-elevation routes at the end of this list use a 300s window instead when that flag is `0` or less; a positive value is used as it is).
+A fresh MFA proof is required on 61 named high-risk routes (listed below; 59 ordinary rows and the 2 factor-credential rows, `POST /api/settings/mfa/recovery-codes` and `/disable`) for MFA-enrolled local accounts and OIDC sessions per `--mfa-enforcement`; un-enrolled accounts and API-token and MCP-token callers pass (the two factor-credential rows accept only a local session, see the bullet below), and engine principals are denied. The three JIT-elevation routes, whose handlers apply their own stricter check, are separate. Other mutating routes and all MCP tools are not MFA-step-up gated in this release. The 61 are checked by one central step-up check that runs after the session is resolved and after the server-wide same-site check (a cross-site or header-less cookie write is answered `403` `cross-site request refused` before it), and **before** the route's own authorization, own same-site copy and body checks. These routes return `401` with an MFA step-up envelope when the calling session's `mfa_verified_at` is older than `mfa_step_up_window_secs` (the JIT-elevation routes at the end of this list use a 300s window instead when that flag is `0` or less; a positive value is used as it is).
 
 Other outcomes of that check:
 

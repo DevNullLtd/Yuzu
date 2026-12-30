@@ -578,6 +578,8 @@ void OutboundRequestRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             caller.token_id = session->api_token_id;
 
         const auto outcome = deps_.batch_fn(*batch, batch->ttl.value_or(ob::kDefaultTtl), caller);
+        if (!outcome.audit_persisted)
+            res.set_header("Sec-Audit-Failed", "true");
         if (outcome.call_error) {
             // No item has a result: the answer is the single submit's for this error. The service
             // counts a refusal of the first item; a call whose own first audit row was not stored
@@ -585,8 +587,6 @@ void OutboundRequestRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             refuse_with(res, ob::submit_refusal_of(*outcome.call_error));
             return;
         }
-        if (!outcome.audit_persisted)
-            res.set_header("Sec-Audit-Failed", "true");
         res.status = 200;
         res.set_content(ok_json(ob::batch_view(outcome)), "application/json");
     });

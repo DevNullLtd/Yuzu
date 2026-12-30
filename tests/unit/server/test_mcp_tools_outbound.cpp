@@ -259,6 +259,11 @@ json error_of(const httplib::Response& res) {
     return body["error"];
 }
 
+/// True when the error carries a machine reason in its data.
+bool names_reason(const json& error) {
+    return error.contains("data") && error["data"].contains("reason");
+}
+
 } // namespace
 
 TEST_CASE("outbound tools: three reads and no tool that changes a connection",
@@ -741,6 +746,9 @@ struct Harness {
     std::optional<std::string> existing_key;
     std::int32_t dry_body_bytes{10};
     bool wire_batch{true};
+    bool wire_stopping{true};
+    bool stop_now{false}; // the server is stopping
+    int stop_calls{0};
     int room_calls{0};
     std::optional<ob::RequestError> room_error;
     std::int64_t last_room_bytes{-1};
@@ -850,6 +858,11 @@ struct Harness {
                     return std::unexpected(*room_error);
                 return true;
             };
+            if (wire_stopping)
+                p.stopping = [this] {
+                    ++stop_calls;
+                    return stop_now;
+                };
             if (wire_batch)
                 p.submit_batch = [this](const ob::BatchArguments& batch, std::chrono::seconds ttl,
                                         const ob::BatchCaller& caller) {
@@ -2445,6 +2458,19 @@ TEST_CASE("outbound batch tool: the description answers what an agentic worker a
                                "retry_after_ms",
                                "ordering_key"})
         CHECK(d.find(needle) != std::string::npos);
+    // Whole phrases: a short word matches anywhere, a phrase pins what the text promises.
+    for (const char* phrase :
+         {"Sending the same batch again, with the same caller keys, does not queue a stored item "
+          "twice",
+          "An existing item may have ended unsent, so read its state.",
+          "not_attempted means only that this call did not queue the item.",
+          "queue_full names no item and carries retry_after_ms 30000",
+          "a store fault or a stopping server 5000",
+          "the limit of 15 seconds stopped the batch, the server was stopping, or an earlier item "
+          "of the same connection and ordering_key was not queued"})
+        CHECK(d.find(phrase) != std::string::npos);
+    // The promise this text replaced is gone.
+    CHECK(d.find("is safe") == std::string::npos);
     // The limits the text states are the code's.
     static_assert(ob::kMcpBatchMaxItems == 25);
     static_assert(ob::kBatchTimeLimit == std::chrono::seconds{15});
@@ -2554,6 +2580,33 @@ TEST_CASE("outbound batch tool: a call error answers as a single submit with tha
         CHECK(c.last_error_message == std::string{ob::request_error_message(row.error)});
         CHECK(c.audits == std::vector<std::string>{std::string{row.audit_result} + "|reason=" +
                                                    std::string{ob::request_error_name(row.error)}});
+    }
+}
+
+TEST_CASE("outbound batch tool: a call error says when an audit row of the call was lost",
+          "[mcp][outbound_request][outbound_batch][audit_flag]") {
+    using E = ob::RequestError;
+    for (const E error : {E::QueueFull, E::Busy, E::OutcomeUnknown, E::AuditUnavailable,
+                          E::KeyConflict}) {
+        INFO(ob::request_error_name(error));
+        // A row of the call was not stored: the error says so.
+        DirectCall lost;
+        lost.outcome.call_error = error;
+        lost.outcome.audit_persisted = false;
+        const auto reply = lost.run(batch_args(2), std::chrono::seconds{60});
+        REQUIRE(reply.contains("error"));
+        CHECK(reply["error"]["audit_ok"] == false);
+        // Every row was stored (and the tool's own row too): it does not.
+        DirectCall whole;
+        whole.outcome.call_error = error;
+        const auto ok = whole.run(batch_args(2), std::chrono::seconds{60});
+        REQUIRE(ok.contains("error"));
+        CHECK(ok["error"]["audit_ok"] == true);
+        // The tool's own row not stored says so as it did before.
+        DirectCall own;
+        own.outcome.call_error = error;
+        own.audit_succeeds = false;
+        CHECK(own.run(batch_args(2), std::chrono::seconds{60})["error"]["audit_ok"] == false);
     }
 }
 
@@ -2777,7 +2830,11 @@ TEST_CASE("outbound batch ticket[pg]: the approved ticket runs the batch with wh
 
     // The ticket was spent: the same call again is refused and runs nothing.
     const auto again = s.h.call("submit_outbound_request_batch", args);
-    CHECK(again.contains("error"));
+    REQUIRE(again.contains("error"));
+    CHECK(again["error"]["code"] == kPermissionDenied);
+    CHECK(again["error"]["message"] == "approval already used (one-time ticket)");
+    CHECK(again["error"]["data"]["remediation"].get<std::string>().find(
+              "without approval_id to obtain a fresh approval ticket") != std::string::npos);
     CHECK(s.h.batch_calls == 1);
 }
 
@@ -2803,7 +2860,10 @@ TEST_CASE("outbound batch ticket[pg]: an approval is spent even when the batch s
     CHECK(s.h.batch_calls == 1);
     // A repeat needs a new approval: the ticket of the first call is spent.
     CHECK(s.ticket(id)->consumed_at != 0);
-    CHECK(s.h.call("submit_outbound_request_batch", args).contains("error"));
+    const auto repeat = s.h.call("submit_outbound_request_batch", args);
+    REQUIRE(repeat.contains("error"));
+    CHECK(repeat["error"]["code"] == kPermissionDenied);
+    CHECK(repeat["error"]["message"] == "approval already used (one-time ticket)");
     CHECK(s.h.batch_calls == 1);
 }
 
@@ -2822,6 +2882,75 @@ TEST_CASE("outbound batch ticket[pg]: a call error after the approval is answere
     const auto lost = error_of(t.approved_call(batch_args(2)));
     CHECK(lost["code"] == kInternalError);
     CHECK(lost["data"]["retry_after_ms"].is_null());
+}
+
+TEST_CASE("outbound batch ticket[pg]: a call error after the approval says when an audit row was "
+          "lost",
+          "[pg][mcp][outbound_request][outbound_batch]") {
+    SupervisedBatch lost;
+    lost.h.batch_outcome.call_error = ob::RequestError::QueueFull;
+    lost.h.batch_outcome.audit_persisted = false;
+    const auto e = error_of(lost.approved_call(batch_args(2)));
+    CHECK(e["code"] == kInternalError);
+    REQUIRE(e["data"].contains("audit_persisted"));
+    CHECK(e["data"]["audit_persisted"] == false);
+
+    SupervisedBatch whole;
+    whole.h.batch_outcome.call_error = ob::RequestError::QueueFull;
+    const auto ok = error_of(whole.approved_call(batch_args(2)));
+    CHECK(ok["code"] == kInternalError);
+    CHECK_FALSE(ok["data"].contains("audit_persisted"));
+}
+
+TEST_CASE("outbound batch ticket[pg]: a stopping server mints no ticket and spends none, and the "
+          "same call goes through once it runs",
+          "[pg][mcp][outbound_request][outbound_batch][outbound_stopping]") {
+    SupervisedBatch s;
+    // No ticket yet: the call is refused before one is made.
+    s.h.stop_now = true;
+    const auto first = error_of(s.h.call("submit_outbound_request_batch", batch_args(3)));
+    CHECK(first["code"] == kInternalError);
+    CHECK(first["data"]["reason"] == "server_stopping");
+    CHECK(first["data"]["retry_after_ms"] == 5000);
+    CHECK(first["message"] == "the server is stopping");
+    CHECK(s.pending() == 0);
+    CHECK(s.h.batch_calls == 0);
+
+    // A ticket made before the server began to stop.
+    s.h.stop_now = false;
+    const auto id = s.mint(batch_args(3));
+    REQUIRE_FALSE(id.empty());
+    REQUIRE(s.appr->approve(id, "reviewer-bob", "ok"));
+    auto args = batch_args(3);
+    args["approval_id"] = id;
+
+    s.h.stop_now = true;
+    const auto refused = error_of(s.h.call("submit_outbound_request_batch", args));
+    CHECK(refused["code"] == kInternalError);
+    CHECK(refused["data"]["reason"] == "server_stopping");
+    CHECK(refused["data"]["retry_after_ms"] == 5000);
+    CHECK(s.h.batch_calls == 0);
+    REQUIRE(s.ticket(id).has_value());
+    CHECK(s.ticket(id)->consumed_at == 0);
+
+    // The server runs again: the same call, with the same approval, goes through.
+    s.h.stop_now = false;
+    const auto out = structured_of(s.h.call("submit_outbound_request_batch", args));
+    CHECK(out["queued"] == 3);
+    CHECK(s.h.batch_calls == 1);
+    CHECK(s.ticket(id)->consumed_at != 0);
+}
+
+TEST_CASE("outbound batch tool: a server that did not wire its stop signal refuses the batch "
+          "call",
+          "[pg][mcp][outbound_request][outbound_batch][outbound_stopping]") {
+    SupervisedBatch s;
+    s.h.wire_stopping = false;
+    const auto e = error_of(s.h.call("submit_outbound_request_batch", batch_args(2)));
+    CHECK(e["code"] == kInternalError);
+    CHECK(e["data"]["reason"] == "not_wired");
+    CHECK(s.pending() == 0);
+    CHECK(s.h.batch_calls == 0);
 }
 
 TEST_CASE("outbound batch ticket[pg]: a change to any item, key, order or lifetime does not match "
@@ -2881,7 +3010,12 @@ TEST_CASE("outbound batch ticket[pg]: a change to any item, key, order or lifeti
     // other tool do not use it.
     auto single = submit_args();
     single["approval_id"] = id;
-    CHECK(error_of(s.h.call(kSubmit, single))["code"] == kPermissionDenied);
+    const auto probe = error_of(s.h.call(kSubmit, single));
+    CHECK(probe["code"] == kPermissionDenied);
+    // The ordinary mismatch answer: another tool's ticket names no `request_changed` reason, and
+    // so tells the caller nothing of the ticket it is not the owner of.
+    CHECK(probe["message"] == "approval_id does not match this tool and arguments");
+    CHECK_FALSE(names_reason(probe));
     CHECK(s.h.submit_calls == 0);
 
     // The ticket still works for the call it was approved for.
@@ -2904,6 +3038,8 @@ TEST_CASE("outbound batch ticket[pg]: a single submit's approval cannot be used 
     args["approval_id"] = single_id;
     const auto e = error_of(s.h.call("submit_outbound_request_batch", args));
     CHECK(e["code"] == kPermissionDenied);
+    CHECK(e["message"] == "approval_id does not match this tool and arguments");
+    CHECK_FALSE(names_reason(e));
     CHECK(s.h.batch_calls == 0);
     const auto t = s.ticket(single_id);
     REQUIRE(t.has_value());

@@ -611,6 +611,15 @@ request has not moved on. A supervised MCP token needs a new approval for the re
 call used its ticket. Read the request again just before you repeat a cancel: if the first one was not made
 and another operator replayed the request since, the second one ends the replayed request.
 
+## A batch stopped, or its answer was lost
+
+A batch is not one transaction, so a part of it can be queued when the call ends badly. Three signs say to
+look: an `unknown` item in the answer (its commit was lost), an `outbound.request.submit_batch` `attempted` row with
+no closing row (the server process ended during the batch, so the outcome is unknown), and a closing `failure` row
+while some items are queued. Find the rows by the correlation id and send the same batch again with the same
+caller keys. The steps are in
+[After a stopped batch or a lost answer](user-manual/outbound-requests.md#after-a-stopped-batch-or-a-lost-answer).
+
 ## Walk-through: ServiceNow (guarantee class D)
 
 The ServiceNow pack in this release is class D: the vendor offers no way to look up a record by the

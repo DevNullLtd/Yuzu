@@ -236,6 +236,7 @@ struct OutboundRequestPorts {
     SubmitFn submit;
     BatchRoomFn batch_room;
     BatchFn submit_batch;
+    std::function<bool()> stopping; ///< true once the server is stopping; read by the batch gate
     AttributionFn attribution;
     ListFn list;
     GetFn get;

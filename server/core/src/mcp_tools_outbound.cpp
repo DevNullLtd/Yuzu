@@ -276,16 +276,18 @@ constexpr const char* kGetRequestOutputSchema =
 /// A refused submit or read of the enqueue service or the request store, answered. A caller fault
 /// (and a request id nothing has) is invalid params with no hint; everything else is an internal
 /// error that carries the fixed wait of the refusal, when waiting helps.
-void refuse_request(const ToolCallContext& ctx, outbound::RequestError error) {
+/// `rows_stored` is false when an audit row the call wrote itself was not stored.
+void refuse_request(const ToolCallContext& ctx, outbound::RequestError error,
+                    bool rows_stored = true) {
     const outbound::SubmitRefusal refusal = outbound::submit_refusal_of(error);
     const std::string reason{refusal.reason};
     if (refusal.caller_fault) {
-        const bool audit_ok = ctx.audit("denied", "reason=" + reason);
+        const bool audit_ok = ctx.audit("denied", "reason=" + reason) && rows_stored;
         answer(ctx, ctx.a4_error(kInvalidParams, refusal.message, refusal.remediation, -1, {},
                                  audit_ok)); // retry-hint-exempt: caller fault or unknown id
         return;
     }
-    const bool audit_ok = ctx.audit("failure", "reason=" + reason);
+    const bool audit_ok = ctx.audit("failure", "reason=" + reason) && rows_stored;
     // A refusal waiting cannot cure (a lost commit) carries no hint: the caller must first find out
     // whether the request exists, by repeating the call with the same caller key.
     const std::int64_t retry_ms = refusal.retry_after_seconds > 0
@@ -439,7 +441,7 @@ void handle_submit_outbound_request_batch(const ToolCallContext& ctx) {
         caller.attribution = ports.attribution(ctx.req);
     const auto outcome = ports.submit_batch(*batch, *ctx.submit_remaining_ttl, caller);
     if (outcome.call_error) {
-        refuse_request(ctx, *outcome.call_error);
+        refuse_request(ctx, *outcome.call_error, outcome.audit_persisted);
         return;
     }
     // The detail holds counts only: never a variable, a key or the approval id.
@@ -1013,15 +1015,17 @@ constexpr ToolRecord kToolRecords[] = {
      "most 16 KiB: a longer one is refused before an approval is made, so send fewer items. "
      "Before an approval is made or used every item is checked and the queue is asked for room "
      "for all the new items; one item that would be refused refuses the whole call and is named "
-     "(invalid params, no retry hint; queue_full carries retry_after_ms 30000, a store or audit "
-     "fault 5000). The answer holds one result for each item, in order: queued; existing (this "
-     "caller_key and payload were queued before); refused (that item's own fault, with reason, "
-     "message and remediation, and the next item is tried); not_attempted (a server fault or the "
-     "limit of 15 seconds stopped the batch, or an earlier item of the same connection and "
-     "ordering_key was not queued; retry_after_ms when waiting helps); or unknown "
-     "(outcome_unknown: "
-     "it may or may not be queued). Sending the same batch again is safe: stored items answer "
-     "existing and the rest are tried. It needs a new approval, because an approval is spent once "
+     "(invalid params, no retry hint; queue_full names no item and carries retry_after_ms 30000, "
+     "a store fault or a stopping server 5000). The answer holds one result for each item, in "
+     "order: queued; existing (this caller_key and payload were queued before); refused (that "
+     "item's own fault, with reason, message and remediation, and the next item is tried); "
+     "not_attempted (a server fault or the limit of 15 seconds stopped the batch, the server was "
+     "stopping, or an earlier item of the same connection and ordering_key was not queued; "
+     "retry_after_ms when waiting helps); or unknown (outcome_unknown: it may or may not be "
+     "queued). Sending the same batch again, with the same caller keys, does not queue a stored "
+     "item twice: it answers existing, and the rest are tried. An existing item may have ended "
+     "unsent, so read its state. not_attempted means only that this call did not queue the item. "
+     "It needs a new approval, because an approval is spent once "
      "the batch starts, even when it stops part way. A call whose items are all stored answers "
      "with those requests and needs none. A paused connection refuses even a stored item, so the "
      "whole repeat is refused until it runs again. Success means queued, not delivered: poll "

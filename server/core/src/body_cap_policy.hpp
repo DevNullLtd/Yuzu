@@ -62,7 +62,7 @@
 /// cap. Chunked request bodies are legal HTTP, and this repo does not
 /// control every client that will ever talk to these routes, so the bit
 /// DEFAULTS OFF and is opted into per class, not per table. It is ON for
-/// ten classes: `/mcp/` (that surface's own protocol/client contract already requires
+/// twelve classes: `/mcp/` (that surface's own protocol/client contract already requires
 /// `Content-Length` on every framed body - see `web_utils.hpp:577`'s
 /// `mcp_body_unmeasurable` rationale - so refusing an unmeasurable MCP body
 /// costs a conforming client nothing), `upload_session`, `upload_commit` (a carve-out of
@@ -76,7 +76,9 @@
 /// gates run in the handler, after httplib has buffered the body) `file_search_jobs` (the file
 /// search job routes, whose create body names up to 10000 device ids and whose gates run in the
 /// handler, after httplib has buffered the body) and `outbound_connections` (the body holds a
-/// secret and the gates run in the handler, after httplib has buffered the body). Every other
+/// secret and the gates run in the handler, after httplib has buffered the body), and
+/// `outbound_requests` and `outbound_requests_batch` (the bodies hold request variables, and the
+/// gates run in the handler in the same way). Every other
 /// class below — public REST (bundles), SCIM, certificate import (REST + dashboard), the
 /// plugin trust bundle, product-pack/workflow authoring, and the OTA upload — keeps it
 /// OFF and falls back to httplib's 100 MiB backstop for a body it cannot
@@ -87,10 +89,10 @@
 /// KNOWN LIMITATION, recorded deliberately, not implied away: because of the
 /// default above, a chunked or Content-Length-less body is NOT refused BEFORE
 /// BEING READ on any class that keeps `requires_measurable` off (all but the
-/// ten listed above); this table's pre-routing chokepoint
+/// twelve listed above); this table's pre-routing chokepoint
 /// admits it, up to httplib's own 100 MiB backstop, without checking this
 /// table's cap at all. A comment or doc that says chunked bodies are
-/// "refused" without naming all ten classes that require a measurable body is wrong.
+/// "refused" without naming all twelve classes that require a measurable body is wrong.
 /// This is a recorded adjudication, not an oversight — see the paragraph
 /// above for why — kept in sync with `docs/user-manual/rest-api.md` "Pre-Auth
 /// Request Body Caps".

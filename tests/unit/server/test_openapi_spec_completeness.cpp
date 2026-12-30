@@ -4571,4 +4571,24 @@ TEST_CASE("openapi_spec_json(): the outbound batch submit states its bounds, res
     CHECK(mentions("5,000 JSON values"));
     CHECK(mentions(std::to_string(ob::kBatchTimeLimit.count()) + " seconds"));
     CHECK(mentions("100 outbound requests"));
+    // The stopping server, what not_attempted says, and what a repeat does.
+    CHECK(mentions(ob::kBatchServerStoppingReason));
+    CHECK(mentions("checked before each item but the first"));
+    CHECK(mentions("not_attempted means that this call did not queue the item; an earlier call "
+                   "may have."));
+    CHECK(mentions("send the same body again with the same caller keys"));
+    CHECK(mentions("An existing item may have ended unsent, so read its state."));
+    CHECK(mentions("A closed connection does not stop a batch."));
+    CHECK(mentions("with the counts and, when the batch stopped, the reason and the item"));
+    CHECK(mentions("A closing row or an item's success row that was not stored keeps the status, "
+                   "sets Sec-Audit-Failed"));
+    // A body over 1 MiB is refused with 413 before it is read, so its variables cannot be counted
+    // against that bound: the 400 does not name it.
+    CHECK_FALSE(mentions("variable names and values over 1 MiB together"));
+    CHECK_FALSE(post["responses"]["400"]["description"].get<std::string>().find(
+                    "too many bytes of variables") != std::string::npos);
+    // The header is named for both the 200 and the error answers that stopped the first item.
+    const std::string header_text =
+        post["responses"]["200"]["headers"]["Sec-Audit-Failed"]["description"].get<std::string>();
+    CHECK(header_text.find("a row of the call or an item's success row") != std::string::npos);
 }

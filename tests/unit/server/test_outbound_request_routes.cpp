@@ -2524,7 +2524,25 @@ TEST_CASE("batch: 100 items are accepted, 101 are refused, with their own reason
     const auto res = h.post_batch(batch_body(static_cast<int>(kRestBatchMaxItems) + 1).dump());
     CHECK(res->status == 400);
     CHECK(body_of(*res)["error"]["reason"] == std::string{kBatchTooManyItemsReason});
+    CHECK(body_of(*res)["error"]["message"] ==
+          "the call holds more items than it may (100 over REST, 25 over MCP)");
     CHECK(h.batches.size() == 1);
+    // An argument the call does not take says what it does take, and names no value.
+    auto extra = batch_body(1);
+    extra["approval_id"] = "SECRETVALUE";
+    const auto unknown = h.post_batch(extra.dump());
+    CHECK(unknown->status == 400);
+    CHECK(body_of(*unknown)["error"]["message"] ==
+          "the call takes only items, ttl_seconds and, over MCP, approval_id");
+    CHECK_FALSE(has(unknown->body, "SECRETVALUE"));
+    // A lifetime over the longest says both transports' limits.
+    auto long_ttl = batch_body(1);
+    long_ttl["ttl_seconds"] = 7 * 24 * 60 * 60 + 1;
+    const auto ttl = h.post_batch(long_ttl.dump());
+    CHECK(ttl->status == 400);
+    CHECK(body_of(*ttl)["error"]["message"] ==
+          "ttl_seconds is above the longest lifetime of this call "
+          "(7 days over REST, 24 hours over MCP)");
 }
 
 TEST_CASE("batch: the same key on another connection or definition is not a repeat",
@@ -2704,6 +2722,49 @@ TEST_CASE("batch: an error that stopped the first item answers exactly as the si
         CHECK_FALSE(res->has_header("Location"));
         // The entries are not shown.
         CHECK_FALSE(has(res->body, "\"items\""));
+    }
+}
+
+TEST_CASE("batch: an error that stopped the first item says when an audit row of the call was "
+          "lost",
+          "[outbound_request_routes][batch][submit][audit_flag]") {
+    struct Row {
+        RequestError error;
+        int status;
+        const char* retry_after; // "": none
+    };
+    const Row rows[] = {
+        {RequestError::QueueFull, 429, "30"},
+        {RequestError::Busy, 503, "5"},
+        {RequestError::AuditUnavailable, 503, "5"},
+        {RequestError::OutcomeUnknown, 503, ""},
+    };
+    for (const auto& row : rows) {
+        INFO(request_error_name(row.error));
+        // A row of the call was not stored: the status and the wait are the single submit's, and
+        // the header says the trail has a gap.
+        BatchOutcome lost = all_queued(2);
+        lost.call_error = row.error;
+        lost.audit_persisted = false;
+        Harness h;
+        h.batch_answer = lost;
+        h.start();
+        const auto res = h.post_batch(batch_body(2).dump());
+        CHECK(res->status == row.status);
+        CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+        CHECK(res->get_header_value("Retry-After") == row.retry_after);
+        CHECK_FALSE(has(res->body, "\"items\""));
+
+        // Every row stored: the same answer, with no such header.
+        BatchOutcome whole = all_queued(2);
+        whole.call_error = row.error;
+        Harness g;
+        g.batch_answer = whole;
+        g.start();
+        const auto ok = g.post_batch(batch_body(2).dump());
+        CHECK(ok->status == row.status);
+        CHECK_FALSE(ok->has_header("Sec-Audit-Failed"));
+        CHECK(ok->get_header_value("Retry-After") == row.retry_after);
     }
 }
 

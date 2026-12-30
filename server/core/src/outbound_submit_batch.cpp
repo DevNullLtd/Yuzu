@@ -45,7 +45,8 @@ read_ttl(const Json& call, const BatchLimits& limits) {
     if (seconds < 1)
         return call_fault("bad_ttl", "ttl_seconds must be at least 1");
     if (seconds > limits.max_ttl.count())
-        return call_fault("bad_ttl", "ttl_seconds is above the longest lifetime of this call");
+        return call_fault("bad_ttl", "ttl_seconds is above the longest lifetime of this call "
+                                     "(7 days over REST, 24 hours over MCP)");
     return std::optional<std::chrono::seconds>{std::chrono::seconds{seconds}};
 }
 
@@ -68,7 +69,8 @@ std::expected<BatchArguments, BatchFault> parse_batch(const Json& call, const Ba
     for (const auto& [key, value] : call.items()) {
         (void)value;
         if (!known_call_key(key, limits))
-            return call_fault("bad_arguments", "an argument is not one this call takes");
+            return call_fault("bad_arguments",
+                              "the call takes only items, ttl_seconds and, over MCP, approval_id");
     }
 
     BatchArguments out;
@@ -87,7 +89,8 @@ std::expected<BatchArguments, BatchFault> parse_batch(const Json& call, const Ba
     if (items == call.end() || !items->is_array() || items->empty())
         return call_fault("bad_arguments", "items must be an array with at least one item");
     if (items->size() > limits.max_items)
-        return call_fault(kBatchTooManyItemsReason, "the call holds more items than it may");
+        return call_fault(kBatchTooManyItemsReason,
+                          "the call holds more items than it may (100 over REST, 25 over MCP)");
 
     std::set<std::tuple<std::int64_t, std::string, std::string>> used;
     std::size_t variable_bytes = 0;
@@ -144,6 +147,14 @@ BatchOutcome run_batch(const BatchArguments& batch, std::chrono::seconds ttl,
     BatchOutcome out;
     out.entries.resize(total);
 
+    // Why and at which item the batch stopped; empty while it has not.
+    std::string stopped;
+    const auto note_stop = [&](std::size_t at, std::string_view reason) {
+        stopped = " stopped=" + std::string{reason} + " at=" + std::to_string(at + 1) + "/" +
+                  std::to_string(total);
+        spdlog::warn("outbound_submit_batch: a batch stopped:{} correlation_id={}", stopped,
+                     audit_token(caller.correlation_id));
+    };
     // Every item from `from` on is not attempted, for `reason`.
     const auto stop_from = [&](std::size_t from, std::string_view reason, std::int64_t retry_ms) {
         for (std::size_t i = from; i < total; ++i) {
@@ -156,7 +167,7 @@ BatchOutcome run_batch(const BatchArguments& batch, std::chrono::seconds ttl,
         out.call_error = error;
         stop_from(0, request_error_name(error), hint_ms(submit_refusal_of(error)));
     };
-    if (!ports.submit || !ports.audit || !ports.now) {
+    if (!ports.submit || !ports.audit || !ports.now || !ports.stopping) {
         fail_call(RequestError::Unavailable);
         return out;
     }
@@ -166,6 +177,14 @@ BatchOutcome run_batch(const BatchArguments& batch, std::chrono::seconds ttl,
         } catch (...) {
             spdlog::warn("outbound_submit_batch: the clock threw");
             return std::nullopt;
+        }
+    };
+    const auto stopping = [&] {
+        try {
+            return ports.stopping();
+        } catch (...) {
+            spdlog::warn("outbound_submit_batch: the stop signal threw");
+            return true;
         }
     };
     const auto start = clock();
@@ -208,8 +227,14 @@ BatchOutcome run_batch(const BatchArguments& batch, std::chrono::seconds ttl,
     for (std::size_t i = 0; i < total; ++i) {
         const SubmitArguments& item = batch.items[i];
         if (i > 0) {
+            if (stopping()) {
+                note_stop(i, kBatchServerStoppingReason);
+                stop_from(i, kBatchServerStoppingReason, -1);
+                break;
+            }
             const auto now = clock();
             if (!now || *now - *start >= kBatchTimeLimit) {
+                note_stop(i, kBatchTimeLimitReason);
                 stop_from(i, kBatchTimeLimitReason, -1);
                 break;
             }
@@ -257,6 +282,7 @@ BatchOutcome run_batch(const BatchArguments& batch, std::chrono::seconds ttl,
             continue;
         }
         // A fault of the server stops the batch.
+        note_stop(i, refusal.reason);
         if (error == RequestError::OutcomeUnknown) {
             entry.result = BatchResult::Unknown;
             entry.reason = refusal.reason;
@@ -279,7 +305,7 @@ BatchOutcome run_batch(const BatchArguments& batch, std::chrono::seconds ttl,
                   " existing=" + std::to_string(out.count(BatchResult::Existing)) +
                   " refused=" + std::to_string(out.count(BatchResult::Refused)) +
                   " not_attempted=" + std::to_string(out.count(BatchResult::NotAttempted)) +
-                  " unknown=" + std::to_string(out.count(BatchResult::Unknown)));
+                  " unknown=" + std::to_string(out.count(BatchResult::Unknown)) + stopped);
     out.audit_persisted = out.audit_persisted && closed;
     return out;
 }

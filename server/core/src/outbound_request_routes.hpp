@@ -38,9 +38,10 @@
 /// fault and fixed text, and nothing is queued. Then `batch_fn` runs the items in order. An error
 /// that stopped the first item, or the first audit row not stored (`call_error`), answers exactly
 /// as the single submit answers that error. Every other outcome is 200 with `batch_view`: a batch
-/// whose items were all refused, or were queued in part, is 200 too. A closing audit row that was
-/// not stored keeps the 200, sets `Sec-Audit-Failed` and puts `audit_persisted: false` in the
-/// answer. The body-cap row of the path has its own class (body_cap_policy.hpp).
+/// whose items were all refused, or were queued in part, is 200 too. A row of the call, or an
+/// item's success row, that was not stored keeps the status and sets `Sec-Audit-Failed`, on an
+/// error answer too; a 200 also puts `audit_persisted: false` in the answer. The body-cap row of
+/// the path has its own class (body_cap_policy.hpp).
 ///
 /// AUDIT: the submit itself is audited by the enqueue service (`outbound.request.submit`:
 /// attempted, then success or failure; a lost success row keeps the 2xx, sets `Sec-Audit-Failed`
