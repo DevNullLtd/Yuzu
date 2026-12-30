@@ -51,7 +51,7 @@ struct LuksProbe {
     LuksProbeResult result = LuksProbeResult::unread;
     int error = 0; ///< errno of a failed open or read
     std::string md_holder{}; ///< the running md array that holds a device with a LUKS signature
-    bool full_header = false; ///< offset 0 gave a full header, so an md array is running
+    bool full_header = false; ///< offset 0 gave a full header, which an md array does when running
 };
 
 struct LuksScan {

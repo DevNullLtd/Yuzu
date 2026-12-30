@@ -226,7 +226,8 @@ TEST_CASE("luks signature: a header beside another filesystem's signature is dam
             for (const std::uint64_t at : places) {
                 for (const std::string_view magic : magics) {
                     CAPTURE(int{version}, at, magic);
-                    const LuksProbe found = probe_holding(luks_header(version, 0), at, magic, kDevice);
+                    const LuksProbe found =
+                        probe_holding(luks_header(version, 0), at, magic, kDevice);
                     REQUIRE(found.result == LuksProbeResult::damaged);
                     REQUIRE(found.full_header);
                     // the same bytes one place along are not that signature
@@ -242,10 +243,13 @@ TEST_CASE("luks signature: a header beside another filesystem's signature is dam
         for (const std::uint64_t slot : {0, 4, 127}) {
             CAPTURE(slot);
             const std::uint64_t at = 0x20000 + slot * 1024;
-            CHECK(probe_holding(luks_header(1, 0), at, magic, kDevice).result == LuksProbeResult::damaged);
-            CHECK(probe_holding(luks_header(1, 0), at + 1, magic, kDevice).result == LuksProbeResult::luks);
+            CHECK(probe_holding(luks_header(1, 0), at, magic, kDevice).result ==
+                  LuksProbeResult::damaged);
+            CHECK(probe_holding(luks_header(1, 0), at + 1, magic, kDevice).result ==
+                  LuksProbeResult::luks);
         }
-        CHECK(probe_holding(luks_header(1, 0), 0x40000, magic, kDevice).result == LuksProbeResult::luks);
+        CHECK(probe_holding(luks_header(1, 0), 0x40000, magic, kDevice).result ==
+              LuksProbeResult::luks);
     }
     // a device that ends before the signature's place is a LUKS device still
     CHECK(probe_holding(luks_header(1, 0), 1080, "\x53\xef", 1024).result == LuksProbeResult::luks);
