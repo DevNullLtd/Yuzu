@@ -494,11 +494,11 @@ inline bool parse_apache_conf(std::string_view text, const FileCtx& f, ApacheSta
                 sec.ordinal = ++st.vhosts_opened;
             if (sp != std::string_view::npos) {
                 const auto a = detail::apache_args(inner.substr(sp));
-                if (!a) { // an unterminated quote in the section line: the line is dropped, the source is partial
+                // an unterminated quote in the section line: the source is partial and the section is still opened (with
+                // no endpoint), so its closing tag pops it and not the section around it
+                if (!a)
                     out.end().partial(reason::malformed_config);
-                    return true;
-                }
-                if (!a->empty())
+                else if (!a->empty())
                     sec.endpoint = (*a)[0];
             }
             if (!detail::may_open(st.sections.size(), sec.name, out.end()) || !detail::name_fits(sec.endpoint, out.end()))
@@ -517,6 +517,8 @@ inline bool parse_apache_conf(std::string_view text, const FileCtx& f, ApacheSta
         auto* vh = detail::apache_vhost(st);
         const std::string scope = vh ? "vhost:" + std::to_string(vh->ordinal) : "global";
         if (name == "serverroot" && !args.empty()) {
+            if (!detail::name_fits(args[0], out.end()))
+                return false; // held for every later relative path: bounded like every kept name
             st.server_root = args[0];
         } else if ((name == "include" || name == "includeoptional") && !args.empty()) {
             const auto depth = st.sections.size();

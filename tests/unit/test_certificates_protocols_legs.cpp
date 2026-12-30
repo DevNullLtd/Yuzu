@@ -2779,3 +2779,21 @@ TEST_CASE("protocols legs: a server opened inside a server keeps the outer block
     CHECK(one_with("server:1|443|", "/etc/ssl/outer.pem"));
     CHECK(one_with("server:1|ssl_protocols", "TLSv1.3"));
 }
+
+TEST_CASE("protocols legs: an Apache ServerRoot over the name bound is refused, and an open quote keeps its section",
+          "[protocols][legs]") {
+    Fake big;
+    big.files["/etc/apache2/apache2.conf"] = "ServerRoot /" + std::string(kMaxProtoMetaBytes, 'r') + "\nSSLProtocol all\n";
+    const auto over = collect(find(plan_linux(), "linux.apache"), big);
+    CHECK(over.end.reason() == reason::config_over_parse_bound);
+    CHECK(over.rows.empty());
+
+    // the open quote is on the inner section line: its closing tag pops it, so the next line is still the vhost's
+    Fake open;
+    open.files["/etc/apache2/apache2.conf"] = "<VirtualHost *:443>\n<IfModule \"m>\n</IfModule>\nSSLProtocol all\n</VirtualHost>\n";
+    const auto g = collect(find(plan_linux(), "linux.apache"), open);
+    CHECK(g.end.reason() == reason::malformed_config);
+    CHECK(std::count_if(g.rows.begin(), g.rows.end(), [](const std::string& r) {
+              return r.find("vhost:1|sslprotocol|all") != std::string::npos;
+          }) == 1);
+}
