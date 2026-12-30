@@ -252,8 +252,9 @@ Linux capture no notifications.
   `loss_unrecorded=<volumes>`. The mark is held in memory: after a restart the stored position is read again.
 - **Not available.** A volume whose journal cannot be read when its position is captured (it has none, or the
   open of its volume device is refused) is kept by reconciliation only, and `status` says so (section 7.2).
-  Windows decides the volume-device open per volume. Measured 2026-12-30 on one Windows 11 host: a standard-user
-  token was refused on the system drive and admitted on a VHDX data volume. A volume whose open is refused is
+  Windows decides the volume-device open per volume. Measured 2026-12-30 on one Windows 11 host: a non-elevated
+  token of an administrator account (Administrators deny-only, medium integrity) was refused on the system drive
+  and admitted on a VHDX data volume; no standard user account was used. A volume whose open is refused is
   `reconcile_only`. Imprint creates and resizes no journal and enables no privilege.
 
 **Evidence that a file is unchanged.** One decision, `judge_unchanged`, is made by the walk, for each entry
