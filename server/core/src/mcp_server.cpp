@@ -73,7 +73,7 @@
 #include "inventory_model.hpp"  // the generic inventory tools: shared parse, projection, paging
 #include "software_inventory_store.hpp"  // query_installed_software (typed daily-sync store)
 #include "software_licensing_store.hpp"  // query_software_licenses (ADR-3018 discovery store)
-#include "software_curation_api.hpp"    // SAM-29: the five curation twins' shared body
+#include "software_curation_api.hpp"    // SAM-29: the curation twins' shared body
 #include "software_curation_routes.hpp"  // SAM-29: curation_keys::kMaxKeyBytes (the reject key bound)
 #include "software_lifecycle_api.hpp"    // SAM-29: the three lifecycle-rule twins' shared body
 #include "software_lifecycle_import.hpp" // SAM-29: lifecycle_import::kImportMaxBytes (the content bound)
@@ -789,6 +789,8 @@ static_assert(kMaxFacetValueBytes == 2048,
 // #undef'd right after it.
 #define YUZU_MCP_RESULT_SET_ROW_PROPS R"j("id":{"type":"string"},"name":{"type":"string"},"owner_principal":{"type":"string"},"created_at":{"type":"integer"},"ttl_at":{"type":"integer"},"last_used_at":{"type":"integer"},"pinned":{"type":"boolean"},"parent_id":{"type":"string"},"source_kind":{"type":"string"},"status":{"type":"string","description":"pending, materialized or failed. failed: the fill was abandoned because the execution stored more than 100000 response rows; the set then reads device_count 0, agents_failed 0 and partial false, and the reason is in the server log only"},"source_execution_id":{"type":"string"},"device_count":{"type":"integer"},"agents_failed":{"type":"integer","description":"Agents that answered with a failure (or without the matcher's column, or with a constrained, unavailable or permission_denied answer when the definition sets partialWhenConstrained and the matcher's column is one it declares) and never matched; they are absent from the membership. Agents that never answered are counted in agents_unanswered. 0 for a failed set"},"agents_unanswered":{"type":"integer","description":"Targeted agents absent from the membership because they never answered before the set was filled, or because their answer was not fully stored; a set made from an inventory query also counts the devices left out of that read for the per-device limit (with a parent_id, only members of the parent, or all of them when more than 100 were left out), and each device whose version_gte or version_lte value could not be compared and that no condition matched. 1 can mean not known complete rather than an exact count. 0 for a failed set"},"partial":{"type":"boolean","description":"True when agents_failed or agents_unanswered is above zero: the set may be missing devices. A set created from a parent's members carries the parent's counters, summed along a lineage, so partial is the reliable signal. False for a failed set"})j"
 #define YUZU_MCP_RESULT_SET_ROW_REQUIRED R"j("id","name","owner_principal","created_at","ttl_at","last_used_at","pinned","parent_id","source_kind","status","source_execution_id","device_count","agents_failed","agents_unanswered","partial")j"
+#define YUZU_MCP_PRODUCT_ROW_PROPS R"j("product_id":{"type":"integer"},"norm_key":{"type":"string"},"vendor":{"type":"string"},"title":{"type":"string"},"edition":{"type":"string"},"platform":{"type":"string"},"category":{"type":"string"},"origin":{"type":"string"},"governance_status":{"type":"string","enum":["approved","prohibited","evaluation","none"]},"managed":{"type":"boolean"})j"
+#define YUZU_MCP_PRODUCT_ROW_REQUIRED R"j(["product_id","norm_key","vendor","title","edition","platform","category","origin","governance_status","managed"])j"
 static const ToolDef kTools[] = {
     {"list_agents",
      "List the connected agents the caller may read, with hostname, OS, architecture, "
@@ -6571,9 +6573,47 @@ static const ToolDef kTools[] = {
      "/api/v1/hardware/{id}/actions. A served list is audited as hardware.actions.view.",
      R"j({"type":"object","properties":{"agent_id":{"type":"string","minLength":1,"maxLength":256,"description":"The device's agent_id, from list_hardware_ci or list_agents"},"plugin":{"type":"string","maxLength":128,"description":"Only this plugin's actions (exact name); omitted or empty lists every plugin"}},"required":["agent_id"],"additionalProperties":false})j",
      R"j({"type":"object","properties":{"agent_id":{"type":"string"},"state":{"type":"string","enum":["ready","offline"]},"definition_parameters_included":{"type":"boolean"},"actions":{"type":"array","items":{"type":"object","properties":{"plugin":{"type":"string"},"plugin_version":{"type":"string"},"action":{"type":"string"},"description":{"type":"string"},"dispatchable":{"type":"boolean","description":"False when the pair would be refused as unclassified, ambiguous or a bad name"},"classification":{"type":["object","null"],"description":"null when the pair is not in the capability catalogue, is ambiguous or has a bad name","properties":{"dispatch_class":{"type":"string","enum":["ReadOnly","Mutating","Destructive"]},"mutability":{"type":"string","enum":["None","Reversible","Irreversible"]},"securable":{"type":"string"},"operation":{"type":"string"},"risk_tier":{"type":"string","enum":["Low","Medium","High","Critical"]},"execute_gate":{"type":"string","enum":["None","AdminOrApproval","AlwaysApproval","Unspecified"]}},"required":["dispatch_class","mutability","securable","operation","risk_tier","execute_gate"]},"parameters":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"type":{"type":"string","enum":["string","integer","number","boolean"]},"description":{"type":"string"},"required":{"type":"boolean"},"sensitive":{"type":"boolean"},"default":{"type":["string","null"]},"enum":{"type":"array","items":{"type":"string"}}},"required":["name","type","description","required","sensitive","default","enum"]}},"example":{"type":["string","null"],"description":"A captured key=value invocation"}},"required":["plugin","plugin_version","action","description","dispatchable","classification","parameters","example"]}},"audit_persisted":{"type":"boolean","description":"Present (false) only when an audit row of this call could not be stored"}},"required":["agent_id","state","definition_parameters_included","actions"]})j"},
+    // ── AM-40: the catalogue product governance twins ──
+    // list_software_products mirrors GET /api/v1/inventory/software/normalization/products and
+    // set_software_product_governance mirrors PUT .../products/governance-status; each calls the
+    // SAME function its REST route calls (software_curation_api). Appended at the VERY END of
+    // kTools[] per the standing governance note above.
+    {"list_software_products",
+     "The canonical software products of the product registry, in norm_key order, each with its "
+     "governance_status (approved, prohibited, evaluation or none) and managed flag. Both are "
+     "labels: no rule acts on them. Use it to read the norm_key that "
+     "set_software_product_governance takes. limit is 1 to 10000 (default 10000); truncated is "
+     "true when more products follow, and there is no cursor. Input is strict: an unknown key or "
+     "an out-of-range limit is refused. A degraded store read is a retryable error, never an "
+     "empty list. Read-only. Audited as mcp.list_software_products. Mirrors GET "
+     "/api/v1/inventory/software/normalization/products. Requires Inventory:Read (global grant).",
+     R"j({"type":"object","properties":{"limit":{"type":"integer","default":10000,"minimum":1,"maximum":10000,"description":"Most products to return"}},"additionalProperties":false})j",
+     R"j({"type":"object","properties":{"items":{"type":"array","items":{"type":"object","properties":{)j" YUZU_MCP_PRODUCT_ROW_PROPS R"j(},"required":)j" YUZU_MCP_PRODUCT_ROW_REQUIRED R"j(}},"count":{"type":"integer"},"truncated":{"type":"boolean"},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit row for this read failed to persist"}},"required":["items","count","truncated"]})j"},
+    {"set_software_product_governance",
+     "Set the governance_status (approved, prohibited, evaluation or none) and managed flag of one "
+     "catalogue product, named by its norm_key as list_software_products shows it. All three "
+     "arguments are required. Both values are labels: no rule acts on them, neither changes how "
+     "titles resolve, and a pack replace keeps them. An unknown norm_key is refused and nothing "
+     "changes. SUPERVISED tier only (readonly and operator tokens are refused). Approval-gated: the "
+     "first call returns an approval_id (-32006) and changes nothing; once an administrator "
+     "approves it, repeat the identical call with that approval_id. Audited like the REST route: a "
+     "requested row is written BEFORE the change and the change is refused (retryable, nothing "
+     "changed) if that row cannot be stored. There is no outcome row, so after a failed store "
+     "write read the product with list_software_products before repeating. Mirrors PUT "
+     "/api/v1/inventory/software/normalization/products/governance-status. Requires "
+     "Inventory:Write (global grant).",
+     R"j({"type":"object","properties":{)j"
+     R"j("norm_key":{"type":"string","minLength":1,"maxLength":770,"description":"The product's norm_key as list_software_products shows it; at most 770 bytes of UTF-8 with no control byte"},)j"
+     R"j("governance_status":{"type":"string","enum":["approved","prohibited","evaluation","none"],"maxLength":16},)j"
+     R"j("managed":{"type":"boolean","description":"Whether the product is a managed application"},)j"
+     R"j("approval_id":{"type":"string","maxLength":128,"description":"SUPERVISED tier: the approval ticket id from a prior approval_required (-32006) response, supplied after an admin approves it. Re-send exactly the same other arguments as the call that minted it."})j"
+     R"j(},"required":["norm_key","governance_status","managed"],"additionalProperties":false})j",
+     R"j({"type":"object","properties":{)j" YUZU_MCP_PRODUCT_ROW_PROPS R"j(,"audit_persisted":{"type":"boolean","description":"Present and false only when an audit row failed to persist"}},"required":)j" YUZU_MCP_PRODUCT_ROW_REQUIRED R"j(})j"},
 };
 #undef YUZU_MCP_RESULT_SET_ROW_PROPS
 #undef YUZU_MCP_RESULT_SET_ROW_REQUIRED
+#undef YUZU_MCP_PRODUCT_ROW_PROPS
+#undef YUZU_MCP_PRODUCT_ROW_REQUIRED
 
 static_assert(software_catalogue::kCursorMaxBytes == mcp::kMcpCursorMaxLen,
               "the catalogue cursor bound must equal the MCP cursor input bound");
@@ -6599,6 +6639,7 @@ static const char* const kWriteToolsRaw[] = {
     // SAM-29: lifecycle-rule import and delete, and the normalisation curation writes (Inventory:Write).
     "import_software_lifecycle_rules", "delete_software_lifecycle_rules", "curate_software_alias",
     "reject_software_curation", "replace_software_normalization_pack",
+    "set_software_product_governance",
     "set_tag",         "delete_tag",     "execute_instruction", "execute_instruction_definition",
     "execute_workflow",
     // #2146 batch C: instruction-definition and instruction-set authoring twins. The five
@@ -6812,6 +6853,8 @@ static const ToolSecurityEntry kToolSecurityRows[] = {
     {"curate_software_alias", {"Inventory", "Write"}},
     {"reject_software_curation", {"Inventory", "Write"}},
     {"replace_software_normalization_pack", {"Inventory", "Write"}},
+    {"list_software_products", {"Inventory", "Read"}},
+    {"set_software_product_governance", {"Inventory", "Write"}},
     // SAM-21: the components lookup is the second twin of the fleet-read admit-then-filter gate,
     // so `confined` like query_installed_software. The sync status row is {Execution, Read}, NOT
     // {Execution, Execute}: this row feeds the tier, the approval rule and the readOnlyHint
@@ -7809,6 +7852,9 @@ static const std::unordered_map<std::string, ToolAnnotation> kToolAnnotation = {
     {"reject_software_curation", {ToolEffect::Destructive, true, "Reject a software curation entry"}},
     {"replace_software_normalization_pack",
      {ToolEffect::Destructive, false, "Replace the software normalisation pack"}},
+    {"list_software_products", {ToolEffect::ReadOnly, true, "List catalogue software products"}},
+    {"set_software_product_governance",
+     {ToolEffect::Destructive, true, "Set software product governance status"}},
     {"query_software_components", {ToolEffect::ReadOnly, true, "Query software components"}},
     {"get_software_sync_status", {ToolEffect::ReadOnly, true, "Get software sync status"}},
     // File search job twins: create is an Execute-class tool (the floor test treats every Execute
@@ -15592,7 +15638,7 @@ McpServer::HandlerFn McpServer::build_handler(
             // Each tool returns field for field what its REST route returns in `data`, because
             // both call the SAME function (software_lifecycle_api.cpp, software_curation_api.cpp):
             // the same gate, limits, refusals and audit rows. The gate is the GLOBAL Inventory
-            // pair the REST routes take (perm_fn: Read for the three reads, Write for the five
+            // pair the REST routes take (perm_fn: Read for the four reads, Write for the six
             // writes), after the tier check; a service-scoped token is refused by the generic C8
             // gate (every row is the default `denied` class), as REST refuses it. Handler order:
             // tier, permission, store wired, strict arguments, then the shared function. The domain
@@ -15604,7 +15650,9 @@ McpServer::HandlerFn McpServer::build_handler(
                 tool_name == "get_software_normalization_status" ||
                 tool_name == "list_software_curation_queue" ||
                 tool_name == "curate_software_alias" || tool_name == "reject_software_curation" ||
-                tool_name == "replace_software_normalization_pack") {
+                tool_name == "replace_software_normalization_pack" ||
+                tool_name == "list_software_products" ||
+                tool_name == "set_software_product_governance") {
                 namespace sla = software_lifecycle_api;
                 namespace sua = software_curation_api;
                 namespace sra = software_read_api;
@@ -15615,6 +15663,8 @@ McpServer::HandlerFn McpServer::build_handler(
                                   kMaxPackBytes == 1048576 && kMaxFieldBytes == 256 &&
                                   kCurationQueueMaxLimit == 500 &&
                                   curation_keys::kMaxKeyBytes == 2402 &&
+                                  sua::kProductListMaxLimit == 10000 &&
+                                  sua::kMaxNormKeyBytes == 770 &&
                                   (curation_keys::kMaxKeyBytes + 2) / 3 * 4 == 3204 &&
                                   (curation_keys::kMaxKeyBytes + 24 + 2) / 3 * 4 == 3236 &&
                                   kLifecycleImportFormatTokens.size() == 2 &&
@@ -15649,6 +15699,8 @@ McpServer::HandlerFn McpServer::build_handler(
                                                                {AT::kString, "approval_id", 0, 128}};
                 static constexpr sra::ArgSpec kPackArgs[] = {{AT::kString, "content", 0, kMaxPackBytes},
                                                              {AT::kString, "approval_id", 0, 128}};
+                static constexpr sra::ArgSpec kProductListArgs[] = {
+                    {AT::kInt, "limit", 1, sua::kProductListMaxLimit}};
                 // The ticket-gated tool that takes no other argument: the recall carries the
                 // ticket id, so a strict check that refused it would make every ticket unredeemable.
                 static constexpr sra::ArgSpec kTicketOnlyArgs[] = {{AT::kString, "approval_id", 0, 128}};
@@ -15817,6 +15869,27 @@ McpServer::HandlerFn McpServer::build_handler(
                     }
                     finish_curation(sua::reject(product_registry_store_, *key, audit_sink),
                                     std::string{});
+                } else if (tool_name == "list_software_products") {
+                    if (!strict(kProductListArgs))
+                        return;
+                    const bool has_limit = args.is_object() && args.contains("limit");
+                    const std::string limit_text =
+                        has_limit ? std::to_string(args["limit"].get<std::int64_t>()) : std::string{};
+                    finish_curation(
+                        sua::list_products(product_registry_store_,
+                                           has_limit ? std::optional<std::string_view>{limit_text}
+                                                     : std::nullopt),
+                        std::string{});
+                } else if (tool_name == "set_software_product_governance") {
+                    // No strict() here: it knows no boolean, and the shared function refuses an
+                    // unknown or mistyped field itself, audited as REST is. The ticket id of an
+                    // approved recall is not one of its fields.
+                    nlohmann::json body = args;
+                    if (body.is_object())
+                        body.erase("approval_id");
+                    finish_curation(
+                        sua::set_governance(product_registry_store_, body, audit_sink),
+                        "norm_key=" + audit_token(param_str(args, "norm_key").substr(0, 64)));
                 } else {
                     // replace_software_normalization_pack
                     if (!strict(kPackArgs))

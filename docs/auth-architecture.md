@@ -964,8 +964,8 @@ by each handler.
   class (`kPendingRuling`) for routes whose classification is still being
   decided, which the chokepoint treats as exempt: 73 REST rows today, a count
   pinned in a `static_assert` (`kPendingRulingMax`) that can only shrink. The
-  table has 287 mutating REST rows: 59 `kRequired`, 2 `kFactorCredential`, 3 `kOwnGate`,
-  150 `kExempt` and 73 `kPendingRuling`. Policy fragment create and re-approve, the two routes
+  table has 288 mutating REST rows: 59 `kRequired`, 2 `kFactorCredential`, 3 `kOwnGate`,
+  151 `kExempt` and 73 `kPendingRuling`. Policy fragment create and re-approve, the two routes
   that store a fragment's authorised-pair record, are exempt under their own class
   (`kPolicySnapshotApproval`, owner ruling 2026-12-02); the rest of the policy routes are
   `kPolicyLifecycle`.
@@ -1236,11 +1236,11 @@ by each handler.
   73 REST rows are still `kPendingRuling` (among them CA revoke and
   issue-code-signing, and `PUT /api/config/*`), and MCP is governed by the MCP tier
   and approval ladder (`docs/mcp-server.md`). The MCP tools are classified in
-  a second table, `step_up_mcp_policy.hpp` (101 rows: 41 `kExempt`, 60
+  a second table, `step_up_mcp_policy.hpp` (102 rows: 42 `kExempt`, 60
   `kPendingRuling`, none `kRequired`), which is data only and changes no MCP
   behaviour. The exempt rows draw on a closed list of 11 reasons; the two newest
   (`kLifecycleRules`, `kReferenceDataReplace`) are the REST twins' own reasons,
-  carried by the five software lifecycle-rule and curation writes (SAM-29), whose
+  carried by six software lifecycle-rule, curation and product-governance writes, whose
   REST rows are exempt pending an owner ruling on MFA step-up: when it comes, the
   REST and MCP rows move together. The pending rows are a frozen baseline of 44 whose count only goes down,
   plus a separate list of tools added after it (today sixteen), legal only for a tool
