@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <array>
 #include <optional>
+#include <ranges>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -52,13 +53,19 @@ inline std::vector<std::string_view> split_commas(std::string_view v) {
     return out;
 }
 
+/// A name ipsec.conf reads as a certificate file without a `/`.
+[[nodiscard]] inline bool has_cert_extension(std::string_view ref) {
+    return ref.ends_with(".pem") || ref.ends_with(".crt") || ref.ends_with(".der") || ref.ends_with(".cer");
+}
+
 /// The one rule of a certificate list (swanctl certs and cacerts, ipsec.conf leftcert and rightcert). It is split at
 /// commas first and `bind(reference)` emits one row per piece, at most kMaxPendingRefs (more is block_ref_cap).
 /// When a piece is a reference opaque_ref cuts, the boundaries cannot be known (a URI and a PIN can hold a comma), so
 /// the WHOLE value is one row: `bind(value)` cuts it, and a value that is not cut as a whole (a path leads it) is
-/// `withhold()`, a row that shows nothing. That one row is complete when the value is one URI (a URI holds no blank,
-/// so none follows its first comma) and otherwise ends the source partial (unsupported_layout). False when the sink
-/// stops.
+/// `withhold()`, a row that shows nothing. That one row is complete when the value is one URI: no blank follows its
+/// first comma (a URI holds none) and no later piece reads as another reference (one opaque_ref cuts, one led by `/`
+/// or `%`, one with a certificate extension). Otherwise it ends the source partial (unsupported_layout). False when
+/// the sink stops.
 template <typename Bind, typename Withhold>
 inline bool bind_list(std::string_view value, ParseEnd& end, Bind&& bind, Withhold&& withhold) {
     const auto pieces = split_commas(value);
@@ -70,7 +77,11 @@ inline bool bind_list(std::string_view value, ParseEnd& end, Bind&& bind, Withho
                 return false;
         return true;
     }
-    const bool one_uri = !uri_scheme(value).empty() && value.find_first_of(" \t", value.find(',')) == std::string_view::npos;
+    const auto another = [](std::string_view p) {
+        return p.starts_with('/') || p.starts_with('%') || has_cert_extension(p) || opaque_ref(p).has_value();
+    };
+    const bool one_uri = !uri_scheme(value).empty() && value.find_first_of(" \t", value.find(',')) == std::string_view::npos &&
+                         std::ranges::none_of(pieces | std::views::drop(1), another);
     if (pieces.size() > 1 && !one_uri)
         end.partial(reason::unsupported_layout);
     return opaque_ref(value) ? bind(value) : withhold(); // the view itself: nothing is copied out of the file's buffer
@@ -225,8 +236,8 @@ inline bool ipsec_conf_lines(std::string_view text, const FileCtx& f, Emitter& o
             return bind_list(
                 kv->value, out.end(),
                 [&](std::string_view ref) {
-                    const bool file = !ref.starts_with('%') && (ref.find('/') != std::string_view::npos || ref.ends_with(".pem") ||
-                                                                ref.ends_with(".crt") || ref.ends_with(".der") || ref.ends_with(".cer"));
+                    const bool file =
+                        !ref.starts_with('%') && (ref.find('/') != std::string_view::npos || has_cert_extension(ref));
                     if (file)
                         return out.emit(path_binding(f, Role::both, no, scope, "-", "/etc/ipsec.d/certs", ref, use));
                     return out.emit(unreadable_binding(f, no, scope, RefKind::none, ref, use));

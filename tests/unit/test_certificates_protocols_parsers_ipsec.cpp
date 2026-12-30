@@ -508,6 +508,18 @@ TEST_CASE("protocols ipsec: a cut certificate value that holds a comma ends the 
         CHECK(B(single.rows[0]).ref == "pkcs11:");
         CHECK(single.end.state() == CoverageState::complete);
     }
+    // A list written without blanks is a list too: a later piece that reads as another reference is named as the gap.
+    for (const auto* tail : {"/etc/swanctl/x509/b.pem", "pkcs11:b", "b.pem", "%smartcard"}) {
+        const std::string value = std::string("pkcs11:object=a,") + tail;
+        for (const char* key : {"certs", "cacerts"})
+            cut(swanctl(key, value), "pkcs11:", std::string("swanctl ") + key + " " + value);
+        cut(leftcert(value), "pkcs11:", "leftcert " + value);
+        const auto right = run([&](Emitter& out) {
+            REQUIRE(parse_ipsec_conf("conn a\n  rightcert=" + value + "\n",
+                                     ctx("linux.strongswan", "strongswan", Family::ipsec, "/etc/ipsec.conf"), out, nullptr));
+        });
+        cut(right, "pkcs11:", "rightcert " + value);
+    }
     // ipsec.conf leftcert is never split, but the same cut holding a comma is the same gap, on both its branches:
     // a `.pem` or `/` makes it a file reference, anything else a nickname.
     cut(leftcert("pkcs11:token=x, b.pem"), "pkcs11:", "leftcert file branch, URI first");
