@@ -2539,9 +2539,9 @@ products, the real-time status, per-volume encryption and watched services). The
   default. A settings write must carry the field; `[]` lists none. A device takes the list of the
   one document that applies to it; lists are not merged, so a group document that lists no name
   watches nothing on its devices even when the fleet-wide document lists names. On Linux a name is
-  the unit's own name as `systemctl list-units --type=service` prints it, with or without
-  `.service`; an alias is not matched and reads `not_found`. Removing every name clears a device's
-  stored service rows at its next report.
+  the unit's own name as `systemctl list-units --type=service` prints it or an alias of that unit,
+  with or without `.service`. Removing every name clears a device's stored service rows at its next
+  report.
 - **A status-only section keeps its rows.** When a section is not `ok` the server records the new
   status and reason and leaves the rows it holds for that section; `confirmed_at` moves only when
   the section is `ok`, so a reader sees how old the rows are. A hash-only report touches the

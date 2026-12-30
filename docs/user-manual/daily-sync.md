@@ -757,10 +757,12 @@ this is the agent's side.
   with no rows. A change to the list takes effect at the device's next `protection` collection, not
   when the settings arrive.
 - **How a name matches.** Windows: the service name, not the display name, without regard to case.
-  Linux: the unit's own name as `systemctl list-units --type=service` prints it, with or without
-  `.service` (`systemd-journald`, say). An alias is not matched and reads `not_found`: on Debian and
-  Ubuntu the SSH server's unit is `ssh.service` and `sshd` is an alias. macOS: the exact launchd
-  label. The plugin lists only labels made of letters, digits, `-`, `_`, `.` and `@`, so a watched
+  Linux: the unit's own name as `systemctl list-units --type=service` prints it (`systemd-journald`,
+  say) or an alias of that unit, with or without `.service`: on Debian and Ubuntu the SSH server's
+  unit is `ssh.service`, and `sshd` reads its state. The plugin asks `systemctl show` for the names
+  of each watched unit. A name `systemctl` cannot be asked about (a space, `:` or `$`, a template
+  such as `getty@`, a leading `@`) is compared with the listed unit names only. macOS: the exact
+  launchd label. The plugin lists only labels made of letters, digits, `-`, `_`, `.` and `@`, so a watched
   name holding a space, `:` or `$` matches no listed job and reads `not_found`. The agent sees only
   the launchd domain it runs in (as the packaged root daemon, the system domain: LaunchDaemons), so
   a per-user LaunchAgent is not in that list and reads `not_found` even while it runs.
@@ -789,8 +791,8 @@ this is the agent's side.
   - A name is listed and the `services` switch is off: `disabled` with `switched_off`; the plugin is
     not loaded: `unavailable` with `agent:plugin_not_loaded`.
   - `unavailable` with `agent:rc=<n>`: the plugin's read failed. `systemctl` or `launchctl` could
-    not run or exited non-zero, its output was cut or could not be trusted, or the Windows
-    enumeration failed.
+    not run or exited non-zero, its output was cut or could not be trusted (on Linux the alias read
+    included), or the Windows enumeration failed.
   - `constrained` with `services:row_cap`: more than 512 jobs on macOS. `constrained` with
     `agent:truncated`: the plugin's answer is over the agent's capture limit.
   - `unavailable` with `agent:result_undeclared` (the plugin declared no result),
