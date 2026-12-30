@@ -794,7 +794,7 @@ record is the same clamp-join over 43 fields, and its first 22 fields equal the 
 **Independent optional sections.** The 15 original actions keep abort-on-failure (a failed
 required action skips the cycle). The seventeen optional section actions (`chassis`, `baseboard`,
 `swap`, `machine_id`, `disk_actions` `volumes`, `partitions`, `topology`, `san_inventory`
-`fc_hba`, `iscsi`, and the eight OS and posture reads of the 2026-12-29 entry) never abort it on a typed section status; a section action that does not answer on its worker, or whose answer's provenance ends in `:deadline_exceeded`, `:call_in_progress` or `:abandoned_call_pending`, skips the whole cycle (2026-12-08 and 2026-12-10 entries). All twenty
+`fc_hba`, `iscsi`, and the eight OS and posture reads of the 2026-12-29 entry) never abort it on a typed section status; a section action that does not answer on its worker, or whose answer's provenance list has a token ending in `:deadline_exceeded`, `:call_in_progress` or `:abandoned_call_pending`, skips the whole cycle (2026-12-08 and 2026-12-10 entries). All twenty
 section-bearing actions, including `processors`, `memory` and
 `disks`, map to a section status from the ABI4 typed result:
 
@@ -808,7 +808,7 @@ section-bearing actions, including `processors`, `memory` and
 | capture truncated | `unavailable` | `agent:truncated` |
 | `disk_actions`, `san_inventory`, `bitlocker`, `mgmt_posture` or `virtualization` not loaded | `unavailable` | `agent:plugin_not_loaded` |
 | `bitlocker`, `mgmt_posture` or `virtualization` switched off | `disabled` | `switched_off` |
-| provenance ends in `:deadline_exceeded`, `:call_in_progress` or `:abandoned_call_pending` | none: the cycle is skipped | see below |
+| a provenance token ends in `:deadline_exceeded`, `:call_in_progress` or `:abandoned_call_pending` | none: the cycle is skipped | see below |
 | a mount point was redacted | `constrained` | `agent:mount_points_redacted`, placed before any plugin reason |
 
 **No rows from a failed section.** A section whose level is `unavailable` or
@@ -2276,11 +2276,11 @@ collector worker only waits on the leg's own answer.
 
 **What changes in the writer.** The `volumes` action is dispatched on every OS, in the order
 `volumes`, `partitions`, `topology`, `fc_hba`, `iscsi`, and the writer carries seventeen section limits on every OS. A
-section answer whose typed provenance ends in `:deadline_exceeded`, `:call_in_progress` or
+section answer with a typed provenance token ending in `:deadline_exceeded`, `:call_in_progress` or
 `:abandoned_call_pending` (what `forward_bounded_failure` writes, tested by `carries_bounded_cause`)
 counts as not answered, exactly like a collector timeout: `collect` returns nothing, no later
 section is dispatched, the scheduler's last acknowledged hash stays and the server keeps the stored
-volume rows. A typed section status that does not end in one of those causes (for example a WMI
+volume rows. A typed section status with no token ending in one of those causes (for example a WMI
 token such as `wmi_deadline_exceeded`) keeps its place in the blob. The rule is generic: a later
 section whose action forwards a bounded cause skips the cycle the same way.
 

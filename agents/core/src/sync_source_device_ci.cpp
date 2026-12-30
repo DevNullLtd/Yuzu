@@ -843,7 +843,9 @@ SyncSource make_device_ci_source(
             // and the stored record stands, as for a collector timeout (ADR-3008 D4).
             // forward_runner_failure writes exactly this token for a plugin's own tool deadline.
             if (carries_bounded_cause(dst.provenance) ||
-                dst.provenance == "subprocess_runner:deadline") {
+                any_provenance_token(dst.provenance, [](std::string_view token) {
+                    return token == "subprocess_runner:deadline";
+                })) {
                 spdlog::warn("sync: device_ci section action '{}' did not complete ({}) — "
                              "skipping this cycle",
                              action, dst.provenance);

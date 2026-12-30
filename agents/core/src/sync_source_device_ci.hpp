@@ -360,10 +360,10 @@ YUZU_EXPORT CiEncryption ci_encryption_summary(std::string_view captured, bool p
 /// none.
 inline constexpr std::chrono::seconds kDeviceCiSectionLimit{60};
 
-/// True when the required (abort-on-failure) `action` answered with a provenance ending in a bounded
-/// cause, so the stored record stands as it does for a section action (ADR-3008 D4). `memory` only:
-/// Windows `disks` forwards the same causes and keeps its rows. A run that completed and failed is
-/// not one: it is reported.
+/// True when the required (abort-on-failure) `action` answered with a provenance token ending in a
+/// bounded cause, so the stored record stands as it does for a section action (ADR-3008 D4).
+/// `memory` only: Windows `disks` forwards the same causes and keeps its rows. A run that completed
+/// and failed is not one: it is reported.
 [[nodiscard]] constexpr bool required_action_skips_cycle(std::string_view action,
                                                          std::string_view provenance) noexcept {
     return action == "memory" && carries_bounded_cause(provenance);
@@ -396,12 +396,12 @@ struct DeviceCiPosturePlugins {
 /// answers with a failure keeps its typed status; a section whose worker timed out, found its
 /// plugin busy or could not start skips the cycle (`collect` returns `std::nullopt`), because the
 /// server replaces a device's stored values with what a report says. So does a section whose
-/// answer's provenance ends in a bounded cause (`<source>:deadline_exceeded`, `:call_in_progress`
-/// or `:abandoned_call_pending`, as forward_bounded_failure writes it): the plugin's own bounded
-/// read did not complete, and the stored record stands (ADR-3008 D4); `subprocess_runner:deadline`,
-/// a plugin's own tool at its deadline, is treated the same. All section actions are dispatched on
-/// every OS. `runner`, when set, replaces the real bounded call (a test seam;
-/// production passes none).
+/// answer's provenance list has a token ending in a bounded cause (`<source>:deadline_exceeded`,
+/// `:call_in_progress` or `:abandoned_call_pending`, as forward_bounded_failure writes it): the
+/// plugin's own bounded read did not complete, and the stored record stands (ADR-3008 D4); a
+/// `subprocess_runner:deadline` token, a plugin's own tool at its deadline, is treated the same.
+/// All section actions are dispatched on every OS. `runner`, when set, replaces the real bounded
+/// call (a test seam; production passes none).
 YUZU_EXPORT SyncSource make_device_ci_source(
     const YuzuPluginDescriptor* hardware, const YuzuPluginDescriptor* device_identity,
     const YuzuPluginDescriptor* os_info, const YuzuPluginDescriptor* network_config,

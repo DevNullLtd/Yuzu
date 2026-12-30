@@ -2071,6 +2071,21 @@ TEST_CASE("device_ci collect(): a diskutil deadline skips the cycle, another fai
     CHECK(dispatched("topology")); // the cycle went on
 }
 
+TEST_CASE("device_ci collect(): a cut-short read anywhere in the provenance list skips the cycle",
+          "[sync][device_ci][v2][collect]") {
+    for (const char* list :
+         {"windows:mgmt_posture:join_info:deadline_exceeded,windows:mgmt_posture:enrollments:win32_"
+          "13",
+          "subprocess_runner:deadline,macos:mgmt_posture:profiles:unrecognised"}) {
+        CAPTURE(list);
+        reset_ci_fakes();
+        g_ci[6].typed["posture"] = {YUZU_RESULT_STATUS_CONSTRAINED, list};
+        CHECK_FALSE(collect_ci().has_value());
+        CHECK(dispatched("posture"));
+        CHECK_FALSE(dispatched("host")); // the cycle ended at the posture read
+    }
+}
+
 TEST_CASE("device_ci collect(): a hardware answer carrying wmi_deadline_exceeded keeps its status",
           "[sync][device_ci][v2][collect]") {
     // The rule reads a ':' before the cause: a typed WMI token that merely ends in one is data.

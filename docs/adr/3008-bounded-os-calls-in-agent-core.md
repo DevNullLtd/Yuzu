@@ -150,10 +150,10 @@ call together.
   `forward_bounded_failure()` writes `<prefix>:<cause>`; `shares` and `filesystem_posture` carry the
   same cause token through their own status writers.
 - Echo skips the tick on a user or mapped-drive read that did not complete, and keeps its baseline.
-- The `device_ci` daily-sync source skips the cycle on a section action whose answer's provenance ends
-  in one of these causes (`carries_bounded_cause()`) or reads `subprocess_runner:deadline`, and on the
-  required `memory` action whose answer's provenance ends in one, and the stored record stands
-  (ADR-0016).
+- The `device_ci` daily-sync source skips the cycle on a section action whose answer's provenance, a
+  comma-separated list, has a token ending in one of these causes (`carries_bounded_cause()`) or a
+  token `subprocess_runner:deadline`, and on the required `memory` action whose answer's provenance
+  has a token ending in one, and the stored record stands (ADR-0016).
 - The `CONSTRAINED` rule above covers reporting actions. A dispatched Echo collect reports the
   events it recorded and sets no status; the skip shows in `echo.status` health and in `snapshot`.
 - The return code follows each plugin's existing convention: an unanswered read returns 1 in
