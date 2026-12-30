@@ -11,7 +11,7 @@ A unit test cannot guard this: TSan reports the race only when the first use in
 the process is itself concurrent, and any earlier single-threaded call hides it.
 Hence a text check, which does not depend on test order.
 
-Scope: the trees that ship (server, agents, common, sdk). Test fixtures under
+Scope: the trees that ship (server, agents, common, sdk, gateway). Test fixtures under
 tests/ still use the classic calls. This is a name check only: it cannot see an
 OpenSSL function that calls CONF_set_nconf internally and is not listed here.
 Only a line that starts with `//` is skipped: a name in a block comment, or in a
@@ -26,10 +26,11 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "scripts" / "ci"))
 import bounded_git  # noqa: E402  (bounded git listing, #9637)
 
-ROOTS = ["server", "agents", "common", "sdk"]
+ROOTS = ["server", "agents", "common", "sdk", "gateway"]
 EXTS = (".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".hxx", ".mm", ".m", ".ipp")
-# Every public function that calls CONF_set_nconf in 3.6.5 (directly or through one of the
-# others), and CONF_set_default_method, which writes the static itself.
+# The public functions that call CONF_set_nconf in normal use in 3.6.5, and
+# CONF_set_default_method, which writes the static itself. Not covered: NCONF_load* calls
+# CONF_free when a file does not parse.
 PATTERN = re.compile(
     r"\b(?:X509V3_EXT_(?:conf|conf_nid|add_conf|CRL_add_conf|REQ_add_conf)"
     r"|X509V3_set_conf_lhash"

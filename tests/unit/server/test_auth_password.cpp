@@ -246,10 +246,14 @@ TEST_CASE("verify_password: an unknown user costs a PBKDF2, like a wrong passwor
     mgr.set_auth_db(db.get());
     seed_local(*db, "tim", kOld, Role::admin);
     using clock = std::chrono::steady_clock;
-    const auto time_once = [&](const std::string& user) {
+    const auto time_once = [&](const std::string& user, VerifyFailure expected) {
         const auto t0 = clock::now();
-        (void)mgr.verify_password(user, "not-the-password");
-        return std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - t0);
+        const auto result = mgr.verify_password(user, "not-the-password");
+        const auto took = clock::now() - t0;
+        // A store error returns without hashing: such a sample would decide the check.
+        REQUIRE_FALSE(result.has_value());
+        REQUIRE(result.error() == expected);
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(took);
     };
     // Alternate the two users and keep each one's fastest sample, so a change in load
     // reaches both sides; two separate blocks of samples do not cancel it (#9197). The
@@ -260,8 +264,8 @@ TEST_CASE("verify_password: an unknown user costs a PBKDF2, like a wrong passwor
     auto unknown = std::chrono::nanoseconds::max();
     int rounds = 0;
     while (rounds < kMinRounds || (rounds < kMaxRounds && unknown * 2 <= known)) {
-        known = std::min(known, time_once("tim"));
-        unknown = std::min(unknown, time_once("nobody-here"));
+        known = std::min(known, time_once("tim", VerifyFailure::kBadCredential));
+        unknown = std::min(unknown, time_once("nobody-here", VerifyFailure::kUnknownUser));
         ++rounds;
     }
     INFO("known " << known.count() << " ns, unknown " << unknown.count() << " ns, rounds "
