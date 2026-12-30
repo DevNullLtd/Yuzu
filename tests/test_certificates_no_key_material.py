@@ -849,6 +849,27 @@ def profile_wipe_findings(name: str, src: str) -> list[str]:
     return out
 
 
+XML_GUARD_FILE = "protocols_parsers_servers.hpp"
+XML_GUARD_DTOR = re.compile(r"~XmlDocGuard\s*\(\s*\)\s*\{")
+
+
+def xml_wipe_findings(name: str, src: str) -> list[str]:
+    """ADR-3010 D10c: an XML document's text and attribute values are overwritten before it is freed. xmlFreeDoc is
+    named only in ~XmlDocGuard, after overwrite_xml_text, and every xmlReadMemory asks for XML_PARSE_NODICT (a value
+    the dictionary owns is not overwritten)."""
+    ident = lexh.lex(src, keep_strings=False)
+    out = [f"{name}: an xmlReadMemory call without XML_PARSE_NODICT"
+           for m in re.finditer(r"\bxmlReadMemory\s*\(", ident)
+           if "XML_PARSE_NODICT" not in ident[m.end():_matching_paren(ident, m.end() - 1)]]
+    frees = len(re.findall(r"\bxmlFreeDoc\b", ident))
+    if name != XML_GUARD_FILE:
+        return out + [f"{name}: names xmlFreeDoc (a document is owned by XmlDocGuard)"] * bool(frees)
+    body = _function_body(ident, XML_GUARD_DTOR)
+    if frees != 1 or not re.search(r"\boverwrite_xml_text\s*\(\s*d\s*\)\s*;\s*xmlFreeDoc\s*\(\s*d\s*\)", body):
+        out.append(f"{name}: ~XmlDocGuard does not call overwrite_xml_text(d) just before the one xmlFreeDoc(d)")
+    return out
+
+
 PEM_SCAN_FILE = "certificates_scan.hpp"
 PEM_STRIP_FILE = "cert_object.hpp"
 PEM_INTO_HEADER = re.compile(r"\bvoid\s+scan_pem_labelled_into\s*\(\s*PemScan\s*&\s*(\w+)\s*,[^)]*\)\s*\{")
@@ -1521,6 +1542,7 @@ def scan() -> list[str]:
         out.extend(hand_wipe_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(copy_out_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(profile_wipe_findings(path.name, path.read_text(encoding="utf-8")))
+        out.extend(xml_wipe_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(pem_wipe_guard_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(shell_pace_findings(path.name, path.read_text(encoding="utf-8")))
         out.extend(wiring_findings(path.name, path.read_text(encoding="utf-8")))
@@ -2455,6 +2477,19 @@ def self_check() -> list[str]:
     for file, bad in profile_bad:
         if not profile_wipe_findings(file, bad):
             errs.append(f"self-check: did not flag a mutated profile shape of {file}: {bad!r}")
+    xml_good = ("~XmlDocGuard() { if (d != nullptr) { overwrite_xml_text(d); xmlFreeDoc(d); } }\n"
+                "auto g = xmlReadMemory(p, n, a, b, XML_PARSE_NONET | XML_PARSE_NODICT);\n")
+    if xml_wipe_findings(XML_GUARD_FILE, xml_good):
+        errs.append(f"self-check: flagged the good XML guard shape: {xml_wipe_findings(XML_GUARD_FILE, xml_good)}")
+    for bad in (xml_good.replace("overwrite_xml_text(d); ", ""),                                       # no overwrite
+                xml_good.replace("overwrite_xml_text(d); xmlFreeDoc(d);", "xmlFreeDoc(d); overwrite_xml_text(d);"),
+                xml_good.replace("overwrite_xml_text(d); ", "// overwrite_xml_text(d);\n"),             # a comment only
+                xml_good + "void f(xmlDocPtr x) { xmlFreeDoc(x); }\n",                                 # a second free
+                xml_good.replace(" | XML_PARSE_NODICT", "")):
+        if not xml_wipe_findings(XML_GUARD_FILE, bad):
+            errs.append(f"self-check: did not flag a mutated XML guard shape: {bad!r}")
+    if not xml_wipe_findings("elsewhere.hpp", "void f(xmlDocPtr x) { xmlFreeDoc(x); }\n"):
+        errs.append("self-check: did not flag xmlFreeDoc outside the guard's file")
     # no hand-wipe guard and no hand cleanse: each spelling is named in live code, and is not named in a
     # comment, a string or an `#if 0` branch (the decoy); the two cleansing sites of the keystore file are the only ones
     for guard in ("WipeOnExit", "WipeBytesOnExit", "WipeObjectsOnExit", "WipePemBodiesOnExit", "WipePemBodiesOnThrow",

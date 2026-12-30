@@ -20,6 +20,7 @@
 
 #include <yuzu/agent/win_registry_read.hpp>
 
+#include <libxml/dict.h>
 #include <libxml/parser.h>
 #include <libxml/tree.h>
 
@@ -722,12 +723,45 @@ inline bool parse_sql_server(const FileCtx& f, std::string_view instance, const 
 
 namespace detail {
 
+/// Overwrites in place the content of every text and CDATA node, under elements and under their attributes,
+/// through a volatile pointer: a document can hold a Wi-Fi key or a password. Node-owned buffers only: an entity
+/// reference is never entered (its content belongs to the entity) and a buffer the document's dictionary owns is
+/// left alone. libxml2's own parse buffers are not reached. Run by ~XmlDocGuard.
+inline void overwrite_xml_text(xmlDocPtr doc) noexcept {
+    if (doc == nullptr)
+        return;
+    const auto overwrite = [doc](xmlNodePtr n) noexcept {
+        if ((n->type != XML_TEXT_NODE && n->type != XML_CDATA_SECTION_NODE) || n->content == nullptr ||
+            (doc->dict != nullptr && xmlDictOwns(doc->dict, n->content) == 1))
+            return;
+        for (volatile xmlChar* p = n->content; *p != 0; ++p)
+            *p = 0; // floor-ok: ~XmlDocGuard runs this
+    };
+    for (xmlNodePtr n = doc->children; n != nullptr;) {
+        overwrite(n);
+        if (n->type == XML_ELEMENT_NODE) {
+            for (xmlAttrPtr a = n->properties; a != nullptr; a = a->next)
+                for (xmlNodePtr v = a->children; v != nullptr; v = v->next)
+                    overwrite(v);
+            if (n->children != nullptr) {
+                n = n->children;
+                continue;
+            }
+        }
+        while (n->next == nullptr && n->parent != nullptr && n->parent->type == XML_ELEMENT_NODE)
+            n = n->parent;
+        n = n->next;
+    }
+}
+
 struct XmlDocGuard {
     xmlDocPtr d = nullptr;
     explicit XmlDocGuard(xmlDocPtr doc) : d(doc) {}
     ~XmlDocGuard() {
-        if (d != nullptr)
+        if (d != nullptr) {
+            overwrite_xml_text(d);
             xmlFreeDoc(d);
+        }
     }
     XmlDocGuard(XmlDocGuard&& o) noexcept : d(o.d) { o.d = nullptr; }
     XmlDocGuard(const XmlDocGuard&) = delete;
@@ -754,7 +788,8 @@ using XmlBuf = std::unique_ptr<xmlChar, void (*)(void*)>;
         return XmlDocGuard{nullptr};
     }
     XmlDocGuard g{xmlReadMemory(text.data(), static_cast<int>(text.size()), "config.xml", nullptr,
-                                XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING | XML_PARSE_BIG_LINES)};
+                                XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING | XML_PARSE_BIG_LINES |
+                                    XML_PARSE_NODICT)}; // NODICT: every value is the node's own buffer
     if (g.d == nullptr || g.d->intSubset != nullptr || g.d->extSubset != nullptr) {
         end.partial(reason::malformed_xml);
         return XmlDocGuard{nullptr};
