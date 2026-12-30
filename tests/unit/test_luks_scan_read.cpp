@@ -422,7 +422,7 @@ TEST_CASE("luks scan: a header on a disk the kernel holds partitions of is damag
     using yuzu::agent::detail::has_partitions;
     CHECK(has_partitions(sys.path, "sdb"));
     CHECK_FALSE(has_partitions(sys.path, "sdc"));
-    CHECK_FALSE(has_partitions(sys.path, "absent"));
+    CHECK(has_partitions(sys.path, "absent")); // the listing fails
 
     const auto judge = [](const Header& held, bool partitioned) {
         return yuzu::agent::detail::judge_device(

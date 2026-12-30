@@ -371,7 +371,8 @@ inline std::string md_array_holding(const std::filesystem::path& root, const std
 
 /// Whether the kernel holds partitions of the device @p name under @p root (/sys/class/block): a
 /// child with a `partition` attribute. A whole-disk LUKS volume has none, so beside one a header
-/// at offset 0 is left over from before the disk was partitioned.
+/// at offset 0 is left over from before the disk was partitioned. A listing that fails counts as
+/// partitioned, so the device reads unknown.
 inline bool has_partitions(const std::filesystem::path& root, const std::string& name) {
     std::error_code ec;
     for (std::filesystem::directory_iterator it{root / name, ec}, end; !ec && it != end;
@@ -380,7 +381,7 @@ inline bool has_partitions(const std::filesystem::path& root, const std::string&
         if (std::filesystem::exists(it->path() / "partition", missing))
             return true;
     }
-    return false;
+    return static_cast<bool>(ec);
 }
 
 /// Whether sysfs under @p root gives @p name the device number @p major_number:@p minor_number,
