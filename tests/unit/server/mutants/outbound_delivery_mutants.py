@@ -97,8 +97,8 @@ MUTANTS = [
         ('set(RequestState::NeedsResolution, attempt_result::kAmbiguous, reason::kAmbiguousSend);',
          'set(RequestState::RetryWait, attempt_result::kAmbiguous, reason::kAmbiguousSend);')]),
     ("15-throttle-end-forgets-the-group-hold", "outbound_sender.cpp", [
-        ("out.group_hold = std::min(d.seconds, kRetryAfterHorizonCap);",
-         "out.group_hold = std::chrono::seconds{0};")]),
+        ("reason::kThrottleBeyondHorizon);\n            out.group_hold = std::min(d.seconds, kRetryAfterHorizonCap);",
+         "reason::kThrottleBeyondHorizon);\n            out.group_hold = std::chrono::seconds{0};")]),
     ("16-reference-bound-removed", "outbound_sender.cpp", [
         ("in.reference->size() <= kMaxExternalRefBytes)", "true)")]),
     ("17-pacer-hold-not-applied", "outbound_sender.cpp", [
@@ -107,11 +107,11 @@ MUTANTS = [
         ("if (settle_with(spec))\n            count_settled(spec);",
          "settle_with(spec);\n        count_settled(spec);")]),
     ("19-reference-written-to-the-audit-row", "outbound_sender.cpp", [
-        ('(spec.external_ref ? " has_ref=true" : " has_ref=false");',
-         '(spec.external_ref ? " has_ref=true ref=" + *spec.external_ref : std::string{" has_ref=false"});')]),
+        ('(spec.external_ref ? " has_ref=true" : " has_ref=false") +',
+         '(spec.external_ref ? " has_ref=true ref=" + *spec.external_ref : std::string{" has_ref=false"}) +')]),
     ("20-paced-release-has-no-delay", "outbound_sender.cpp", [
-        ("void give_back_waiting(std::chrono::milliseconds wait) {\n        const auto f = fence();\n        if (!f) {\n            spdlog::warn(\"outbound_sender: request {}: no leadership to release the claim\",\n                         rec_.id);\n            return;\n        }\n        ReleaseSpec spec;\n        spec.to = RequestState::RetryWait;\n        spec.reason = std::string{reason::kPaced};\n        spec.delay =\n            std::max(std::chrono::seconds{1}, std::chrono::ceil<std::chrono::seconds>(wait));",
-         "void give_back_waiting(std::chrono::milliseconds wait) {\n        const auto f = fence();\n        if (!f) {\n            spdlog::warn(\"outbound_sender: request {}: no leadership to release the claim\",\n                         rec_.id);\n            return;\n        }\n        ReleaseSpec spec;\n        spec.to = RequestState::RetryWait;\n        spec.reason = std::string{reason::kPaced};\n        spec.delay = std::chrono::seconds{0};")]),
+        ("void give_back_waiting(std::chrono::milliseconds wait) {\n        if (looking()) { // never reached by a look: its twins above branch first\n            look_defer(look_wait(wait));\n            return;\n        }\n        const auto f = fence();\n        if (!f) {\n            spdlog::warn(\"outbound_sender: request {}: no leadership to release the claim\",\n                         rec_.id);\n            return;\n        }\n        const ReleaseSpec spec = held_release(\n            std::string{reason::kPaced},\n            std::max(std::chrono::seconds{1}, std::chrono::ceil<std::chrono::seconds>(wait)));",
+         "void give_back_waiting(std::chrono::milliseconds wait) {\n        if (looking()) { // never reached by a look: its twins above branch first\n            look_defer(look_wait(wait));\n            return;\n        }\n        const auto f = fence();\n        if (!f) {\n            spdlog::warn(\"outbound_sender: request {}: no leadership to release the claim\",\n                         rec_.id);\n            return;\n        }\n        const ReleaseSpec spec = held_release(\n            std::string{reason::kPaced},\n            std::chrono::seconds{0});\n        static_cast<void>(wait);")]),
     ("21-minimum-interval-ignored", "outbound_sender.cpp", [
         ("pacer_(deps_.min_send_interval)", "pacer_(std::chrono::milliseconds{0})")]),
     # --- the pacer ---
@@ -139,14 +139,14 @@ MUTANTS = [
     # --- the reconciler ---
     ("30-reconciler-clears-the-flag-before-the-audit-write", "outbound_audit_reconciler.cpp", [
         ("            bool stored = false;\n            try {",
-         "            (void)(submit ? deps_.backend.mark_submit_audit_written(request.id)\n                          : deps_.backend.mark_audit_written(request.id, request.attempt_no));\n            bool stored = false;\n            try {")]),
+         "            (void)(submit ? deps_.backend.mark_submit_audit_written(request.id)\n                          : deps_.backend.mark_audit_written(request.id, request.attempt_no, request.outcome_reason.value_or(\"x\")));\n            bool stored = false;\n            try {")]),
     ("31-reconciler-clears-the-flag-when-the-audit-failed", "outbound_audit_reconciler.cpp", [
         ("            if (!stored) {", "            if (false) {")]),
     ("32-reconciler-does-not-stop-at-a-failure", "outbound_audit_reconciler.cpp", [
         ('the pass stops");\n                return false;', 'the pass stops");\n                return true;')]),
     ("33-reconciler-drops-the-reconciled-mark", "outbound_audit_reconciler.cpp", [
-        ('(r.external_ref ? " has_ref=true" : " has_ref=false") + " reconciled=true";',
-         '(r.external_ref ? " has_ref=true" : " has_ref=false");')]),
+        ('probe_audit_suffix(*r.outcome_reason) + " reconciled=true";',
+         'probe_audit_suffix(*r.outcome_reason);')]),
     ("34-reconciler-writes-a-request-with-an-empty-reason", "outbound_audit_reconciler.cpp", [
         ("if (!r.outcome_reason || r.outcome_reason->empty())", "if (!r.outcome_reason)")]),
     ("35-reconciler-ignores-the-leader-gate", "outbound_audit_reconciler.cpp", [
@@ -156,8 +156,8 @@ MUTANTS = [
         ('(r.external_ref ? " has_ref=true" : " has_ref=false")',
          '(r.external_ref ? " has_ref=true ref=" + *r.external_ref : std::string{" has_ref=false"})')]),
     ("42-release-replaces-the-reason-of-an-owed-row", "outbound_request_store.cpp", [
-        ('outcome_reason = CASE WHEN "\n            "r.audit_owed AND $3 = \'retry_wait\' THEN r.outcome_reason ELSE $4 END, "',
-         'outcome_reason = $4, "')]),
+        ('"r.audit_owed AND $3 = \'retry_wait\' THEN r.outcome_reason ELSE $4 END, "',
+         '"false THEN r.outcome_reason ELSE $4 END, "')]),
     ("43-reclaim-replaces-the-reason-of-an-owed-row", "outbound_request_store.cpp", [
         ('" THEN \'claim_lost_after_intent\' WHEN r.audit_owed THEN r.outcome_reason ELSE "\n            "\'claim_lost_before_intent\' END, next_attempt_at',
          '" THEN \'claim_lost_after_intent\' ELSE \'claim_lost_before_intent\' END, "\n            "next_attempt_at')]),
@@ -178,8 +178,12 @@ MUTANTS = [
         ("std::vector<std::string>{std::to_string(ttl.count()), excluded_array}",
          'std::vector<std::string>{std::to_string(ttl.count()), std::string{"{}"}}')]),
     ("50-exclusion-set-truncated-to-one", "outbound_request_store.cpp", [
-        ("for (const std::int64_t id : excluded_connections)\n",
-         "for (const std::int64_t id : excluded_connections.first(std::min<std::size_t>("
+        ("        return std::unexpected(Error::BadTtl);\n    std::vector<std::string> excluded_text;\n"
+         "    excluded_text.reserve(excluded_connections.size());\n"
+         "    for (const std::int64_t id : excluded_connections)\n",
+         "        return std::unexpected(Error::BadTtl);\n    std::vector<std::string> excluded_text;\n"
+         "    excluded_text.reserve(excluded_connections.size());\n"
+         "    for (const std::int64_t id : excluded_connections.first(std::min<std::size_t>("
          "excluded_connections.size(), 1)))\n")]),
     # --- the quota group: the hold, the admission and the budget ---
     ("51-throttle-hold-not-applied-to-the-group", "outbound_sender.cpp", [
@@ -189,7 +193,8 @@ MUTANTS = [
     ("53-quota-wait-ignored", "outbound_sender.cpp", [
         ("if (!admission.admitted()) {", "if (false) {")]),
     ("54-ticket-not-marked-sent", "outbound_sender.cpp", [
-        ("        if (ticket_)\n            quota_.mark_sent(*ticket_);\n", "")]),
+        ("        // in apply_holds.\n        if (ticket_)\n            quota_.mark_sent(*ticket_);\n",
+         "        // in apply_holds.\n")]),
     ("55-reset-header-not-a-delay", "outbound_sender.cpp", [
         ("if (read || outcome != ContractOutcome::Throttled || !reading || !reading->reset_in)\n"
          "        return read;", "return read;")]),

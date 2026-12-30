@@ -6,6 +6,7 @@
 #include "outbound_connection.hpp"
 #include "outbound_pack.hpp"
 #include "outbound_request.hpp"
+#include "outbound_request_read_scope.hpp"
 #include "outbound_request_types.hpp"
 
 #include <catch2/catch_tostring.hpp>
@@ -70,7 +71,7 @@ inline outbound::RequestError error_of(const std::expected<T, outbound::RequestE
 template <class Store>
 inline std::expected<outbound::TransitionOutcome, outbound::RequestError>
 cancel_now(Store& store, std::string_view id) {
-    const auto head = store.head_of(id);
+    const auto head = store.head_of(id, outbound::RequestReadScope::all());
     if (!head)
         return std::unexpected(head.error());
     return store.cancel(id, head->state, head->attempt_no);

@@ -344,19 +344,28 @@ MUTANTS = [
 ADMIT_BLOCK = "        if (!admit_circuit())\n            return BeforeSend::Stop;\n"
 PACER_IF = "        if (const auto wait = pacer_.wait_needed(rec_.connection_id, now());\n"
 INTENT_TRIED = "        intent_tried_ = true;\n"
-PROCEED = "        return BeforeSend::Proceed;\n"
+INTENT_REFUSED = ('            spdlog::info("outbound_sender: request {}: the intent was refused; not sent", '
+                  'rec_.id);\n'
+                  "            return BeforeSend::Stop;\n"
+                  "        }\n")
+PROCEED = INTENT_REFUSED + "        return BeforeSend::Proceed;\n"
 SNAPSHOT_LINE = "        const Connection& snapshot = *connection;\n"
 NOTE_RESULT = ("            note_circuit(breaker_signal(result.core.outcome, result.core.reason, "
                "result.core.status,\n"
                "                                        mapped.throttled));\n")
-MAP_LINE = "            const MappedResult mapped = map_result(in, jitter_);\n"
-THROW_NOTE = "            note_circuit(BreakerSignal::Failure);\n"
-FEED = ("        if (deps_.circuit) {\n"
-        "            // A claim under a newer leader term empties the breaker before the list is "
+AFTER_NOTE = "            // The circuit signal above is the send's own result."
+MAP_LINE = "            const MappedResult mapped =\n                check ? map_probe_result(probe_in, jitter_) : map_result(in, jitter_);\n"
+THROW_NOTE = ("            note_circuit(BreakerSignal::Failure);\n"
+              "            settle_with(exception_result());\n")
+FEED = ("    if (deps_.circuit) {\n"
+        "        // A claim or a look under a newer leader term empties the breaker before the list is "
         "read.\n"
-        "            if (deps_.circuit->append_open(excluded, f->epoch, claimed_at).cleared)\n"
-        "                refresh_circuit_gauge(*deps_.circuit, deps_.metrics);\n"
-        "        }\n")
+        "        if (deps_.circuit->append_open(excluded, f.epoch, at).cleared)\n"
+        "            refresh_circuit_gauge(*deps_.circuit, deps_.metrics);\n"
+        "    }\n")
+CLAIM_ASK = "        const std::vector<std::int64_t> excluded = excluded_connections(*f, claimed_at);\n"
+LOOK_ASK = "        const std::vector<std::int64_t> excluded = excluded_connections(*f, started);\n"
+LOOK_READ = "        const auto next = deps_.backend.next_duplicate_look(*f, excluded);\n"
 CLAIM_CALL = "        const auto claimed = deps_.backend.claim_next(*f, kClaimTtl, excluded);\n"
 CLEAR_LINE = "                (void)deps_.circuit->clear();\n"
 SEED_CALL = "    OutboundCircuitBreaker::seed_metrics(*m);\n"
@@ -379,21 +388,22 @@ WIRING_MUTANTS = [
     ("w05-admission-twice", "one admission per attempt", "gate", "sender_cpp", [
         (ADMIT_BLOCK, ADMIT_BLOCK + ADMIT_BLOCK)]),
     ("w06-throttle-flag-not-passed", "a throttled answer is neutral", "gate", "sender_cpp", [
-        ("mapped.throttled));\n", "false));\n")]),
+        (NOTE_RESULT + AFTER_NOTE, NOTE_RESULT.replace("mapped.throttled", "false") + AFTER_NOTE)]),
     ("w07-result-not-noted", "the send result reaches the breaker", "gate", "sender_cpp", [
-        (NOTE_RESULT, "")]),
+        (NOTE_RESULT + AFTER_NOTE, AFTER_NOTE)]),
     ("w08-result-noted-before-the-result-table", "the breaker reads the settled facts", "gate",
-     "sender_cpp", [(NOTE_RESULT, ""), (MAP_LINE, NOTE_RESULT + MAP_LINE)]),
+     "sender_cpp", [(NOTE_RESULT + AFTER_NOTE, AFTER_NOTE), (MAP_LINE, NOTE_RESULT + MAP_LINE)]),
     ("w09-transport-throw-not-noted", "a throwing transport is a failure", "gate", "sender_cpp", [
-        (THROW_NOTE, "")]),
+        (THROW_NOTE, "            settle_with(exception_result());\n")]),
     ("w10-transport-throw-noted-as-success", "a throwing transport is a failure", "gate",
-     "sender_cpp", [("note_circuit(BreakerSignal::Failure);", "note_circuit(BreakerSignal::Success);")]),
+     "sender_cpp", [(THROW_NOTE, THROW_NOTE.replace("Failure", "Success"))]),
     ("w11-breaker-call-between-intent-and-send", "no breaker call between the intent and the send",
-     "gate", "sender_cpp", [(PROCEED, "        note_circuit(BreakerSignal::Neutral);\n" + PROCEED)]),
+     "gate", "sender_cpp", [(PROCEED, INTENT_REFUSED + "        note_circuit(BreakerSignal::Neutral);\n"
+                "        return BeforeSend::Proceed;\n")]),
     ("w12-claim-feed-removed", "open connections are left out of the claim", "gate", "sender_cpp", [
         (FEED, "")]),
     ("w13-claim-feed-after-the-claim", "the list is built before the claim", "gate", "sender_cpp", [
-        (FEED, ""), (CLAIM_CALL, CLAIM_CALL + FEED)]),
+        (CLAIM_ASK + CLAIM_CALL, CLAIM_CALL + CLAIM_ASK)]),
     ("w14-claim-list-not-passed", "the claim receives the list", "gate", "sender_cpp", [
         ("claim_next(*f, kClaimTtl, excluded)", "claim_next(*f, kClaimTtl, {})")]),
     ("w15-leader-loss-clear-removed", "a replica that is not the leader holds no state", "gate",
@@ -410,11 +420,17 @@ WIRING_MUTANTS = [
     ("w20-breaker-metrics-seeded-after-the-senders-own", "the breaker's series are described first",
      "gate", "sender_cpp", [(SEED_CALL, ""), (FIRST_DESCRIBE, FIRST_DESCRIBE + SEED_CALL)]),
     ("w22-claim-feed-without-the-epoch", "a claim under a newer term empties the breaker", "gate",
-     "sender_cpp", [("append_open(excluded, f->epoch, claimed_at)",
-                     "append_open(excluded, 0, claimed_at)")]),
+     "sender_cpp", [("append_open(excluded, f.epoch, at)",
+                     "append_open(excluded, 0, at)")]),
     ("w23-claim-feed-gauge-not-refreshed", "the gauge follows an emptied table", "gate",
-     "sender_cpp", [("                refresh_circuit_gauge(*deps_.circuit, deps_.metrics);\n        }\n"
-                     "        const auto claimed", "        }\n        const auto claimed")]),
+     "sender_cpp", [("            refresh_circuit_gauge(*deps_.circuit, deps_.metrics);\n    }\n"
+                     "    return excluded;", "    }\n    return excluded;")]),
+    ("w24-look-list-built-after-the-read", "the look's list is built before the look is read",
+     "gate", "sender_cpp", [(LOOK_ASK + LOOK_READ, LOOK_READ + LOOK_ASK)]),
+    ("w25-look-list-not-passed", "the look receives the list", "gate", "sender_cpp", [
+        (LOOK_READ, LOOK_READ.replace("excluded)", "std::vector<std::int64_t>{})"))]),
+    ("w26-look-list-asked-under-another-fence", "the look's list and read share one fence",
+     "gate", "sender_cpp", [(LOOK_ASK, LOOK_ASK.replace("(*f,", "(*g,"))]),
     ("w21-sender-deps-holds-a-raw-pointer", "the breaker is shared, not borrowed", "gate",
      "sender_hpp", [(DEPS_MEMBER, "    OutboundCircuitBreaker* circuit = nullptr;\n")]),
 ]

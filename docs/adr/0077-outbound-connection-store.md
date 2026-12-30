@@ -101,6 +101,14 @@ administrator, so it must not let the server be pointed at internal addresses.
     stored credential keeps the staged one, and an update that carries a credential, or moves the
     connection to `none`, drops it and says so in its audit row. Stage, promote and discard are REST only, under
     `OutboundConnection:Write` and MFA step-up, with no second approver and no expiry.
+12. **A staged OAuth credential can be tested.** `open_next` reads the connection by flag, opens the staged
+    blob, checks its binding against the row and validates it as a promote does, and writes nothing, holds no
+    database connection while the codec works and takes no KEK operation lock. A separate trial component calls
+    the connection's token endpoint once with it, through the call the sender uses and a transport of its own,
+    and reports `ok`, `refused`, `unavailable` or `invalid_response` with a status class. It keeps no token and
+    reads or changes none of the sender's token cache, failure memory, pacing or circuit breaker. It is limited
+    to one call per connection per minute and two at once, in the memory of one process, so no column or table
+    is added. Nothing is stored; the audit log holds the result. A promote needs no pass.
 
 ## Consequences
 
@@ -121,8 +129,12 @@ administrator, so it must not let the server be pointed at internal addresses.
 - A `401` for the old secret that reaches a send already on the wire after a promote holds the
   connection for up to 15 minutes; the hold is not compared with the revision that was sent, and a
   promote releases no hold. Tracked in #10711.
+- A test asks the vendor for a real token that stays valid there until it expires, and a wrong secret is a
+  failed login at the vendor. A vendor that cancels earlier tokens when it issues one can disturb a live
+  send; the limits above bound how often a test can do that. A pass does not show that the resource accepts the
+  token.
 - A staged credential has no expiry and no metric or alert; its time is shown over REST only
-  (`next_staged_at`). Tracked in #10945. Stage, promote and discard are open to an API token with
+  (`next_staged_at`). Tracked in #10945. Stage, promote, discard and test are open to an API token with
   `OutboundConnection:Write`, which is not asked for MFA; this is accepted.
 - A network-specific NAT64 prefix inside `2000::/3` is not seen by the guard (accepted for now).
 - Nothing is enforced at send time by this change. The sender, when it arrives, must check the

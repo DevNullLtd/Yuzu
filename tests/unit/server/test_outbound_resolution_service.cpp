@@ -31,6 +31,9 @@ namespace {
 
 constexpr const char* kId = "11111111-2222-3333-4444-555555555555";
 
+/// The scope of the submitter of the fake request (see FakeBackend::owner).
+const RequestReadScope kOwnScope = RequestReadScope::own("alice");
+
 /// A one-request backend that behaves as the store's guarded statements do, and records the order
 /// of its calls together with the audit rows (`events`).
 struct FakeBackend final : ResolutionBackend {
@@ -59,6 +62,8 @@ struct FakeBackend final : ResolutionBackend {
     std::chrono::seconds last_ttl{0};
     std::optional<RequestError> mark_error;
     std::vector<std::pair<std::string, std::int32_t>> marked;
+    std::vector<std::string> marked_reasons; ///< the reason each mark named
+    bool mark_keeps_flag = false;            ///< the mark answers false and leaves the flag set
     /// The state and attempt every cancel was made from, in order.
     std::vector<std::pair<S, std::int32_t>> cancels;
     /// Called at the start of every cancel with its number (1 for the first): lets a test move the
@@ -83,6 +88,11 @@ struct FakeBackend final : ResolutionBackend {
     std::function<void(FakeBackend&)> after_first_variables_read;
     bool first_variables_done = false;
     bool strip_variables = false; ///< the record comes back with no variables (payload gone)
+    std::string owner = "alice";  ///< the submitter of the request
+    /// The submitter of the scope of every `record_with_variables_of`, in order (nullopt: all).
+    mutable std::vector<std::optional<std::string>> variables_scopes;
+    /// The submitter of the scope of every `head_of`, in order (nullopt: all).
+    mutable std::vector<std::optional<std::string>> head_scopes;
 
     FakeBackend() {
         head.state = S::NeedsResolution;
@@ -95,8 +105,12 @@ struct FakeBackend final : ResolutionBackend {
             events->push_back(what);
     }
     bool open() const override { return is_open; }
-    Result<RequestHead> head_of(std::string_view) const override {
+    Result<RequestHead> head_of(std::string_view, const RequestReadScope& scope) const override {
         ++head_reads;
+        head_scopes.push_back(scope.submitter());
+        // As the store: a request of another submitter is not read, and answers as an unknown id.
+        if (scope.submitter() && *scope.submitter() != owner)
+            return std::unexpected(RequestError::NotFound);
         if (head_error)
             return std::unexpected(*head_error);
         auto answer = head;
@@ -119,6 +133,9 @@ struct FakeBackend final : ResolutionBackend {
         r.generation = head.generation;
         r.outcome_reason = head.outcome_reason;
         r.audit_owed = head.audit_owed;
+        if (head.check_open)
+            r.probe_deadline_ms = 4'102'444'800'000;
+        r.duplicate_found = head.duplicate_found;
         return r;
     }
     Result<RequestRecord> record_of(std::string_view id) const override {
@@ -134,13 +151,18 @@ struct FakeBackend final : ResolutionBackend {
         const auto* pack = cat.find_pack("example_api");
         r.pack_version = 1;
         r.pack_digest_hex = to_hex(pack->digest());
-        r.submitter = "alice";
+        r.submitter = owner;
         r.expires_at_ms = 4'102'444'800'000;
         r.variables = *canonical_variable_bytes(*def, {{"title", "TITLE-VALUE"}});
         return r;
     }
-    Result<RequestRecord> record_with_variables_of(std::string_view id) const override {
+    Result<RequestRecord> record_with_variables_of(std::string_view id,
+                                                   const RequestReadScope& scope) const override {
         log("read:variables");
+        variables_scopes.push_back(scope.submitter());
+        // As the store: a request of another submitter is not read, and answers as an unknown id.
+        if (scope.submitter() && *scope.submitter() != owner)
+            return std::unexpected(RequestError::NotFound);
         if (variables_error)
             return std::unexpected(*variables_error);
         auto answer = full_record(id);
@@ -183,18 +205,22 @@ struct FakeBackend final : ResolutionBackend {
             log("change:replay");
             return std::unexpected(RequestError::QueueFull);
         }
-        // As the store's guarded change: a `dead` request at the attempt, whose payload is held
-        // and that does not owe the sender's row.
+        // As the store's guarded change: a `dead` request at the attempt, whose payload is held,
+        // that does not owe the sender's row and on which no check found more than one row.
         return finish("replay",
                       !head.audit_owed && head.state == S::Dead && head.attempt_no == attempt &&
-                          !dropped,
+                          !dropped && !head.duplicate_found,
                       S::Pending, reason::kOperatorReplayed, true);
     }
-    Result<bool> mark_audit_written(std::string_view id, std::int32_t attempt) override {
+    Result<bool> mark_audit_written(std::string_view id, std::int32_t attempt,
+                                    std::string_view outcome_reason) override {
         log("mark");
         if (mark_error)
             return std::unexpected(*mark_error);
         marked.emplace_back(std::string{id}, attempt);
+        marked_reasons.emplace_back(outcome_reason);
+        if (mark_keeps_flag)
+            return false;
         head.audit_owed = false;
         if (after_mark)
             after_mark(*this);
@@ -246,7 +272,11 @@ struct FakeBackend final : ResolutionBackend {
                                                  std::chrono::seconds ttl) override {
         last_attempt = attempt;
         last_ttl = ttl;
-        return finish("send_again", resolvable(attempt), S::Pending, reason::kOperatorResend, true);
+        // As the store's guard: a request whose check is open, or found more than one row, is not
+        // sent again.
+        return finish("send_again",
+                      resolvable(attempt) && !head.check_open && !head.duplicate_found, S::Pending,
+                      reason::kOperatorResend, true);
     }
     Result<TransitionOutcome> resolve_abandon(std::string_view, std::int32_t attempt) override {
         last_attempt = attempt;
@@ -889,7 +919,33 @@ TEST_CASE("resolution service: an owed sender row is written, and its flag clear
         CHECK(h.rows[1].detail.find("attempt=2") != std::string::npos);
         REQUIRE(h.backend.marked.size() == 1);
         CHECK(h.backend.marked[0].second == 2);
+        // The flag is cleared for the reason the row was built from.
+        REQUIRE(h.backend.marked_reasons.size() == 1);
+        CHECK(h.backend.marked_reasons[0] == "claim_lost_after_intent");
         CHECK_FALSE(h.backend.head.audit_owed);
+    }
+}
+
+TEST_CASE("resolution service: a flag the clear leaves set is never resolved over",
+          "[outbound_resolution][outbound_probe]") {
+    // The request holds another reason than the one the owed row was built from (the sweep of an
+    // overdue check changed it): the clear answers false and the flag stays. The change then
+    // matches nothing, the row is written once more for the reason now held, and a request that
+    // still owes is refused, never resolved.
+    for (const auto action :
+         {ResolveAction::Delivered, ResolveAction::SendAgain, ResolveAction::Abandon}) {
+        Harness h;
+        h.backend.head.audit_owed = true;
+        h.backend.mark_keeps_flag = true;
+        const auto r = h.service.resolve(h.actor, h.command(action));
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error().error == Err::WrongState);
+        CHECK(h.backend.changes == 2);
+        CHECK(h.backend.marked_reasons.size() == 2);
+        CHECK(h.backend.head.state == S::NeedsResolution);
+        CHECK(h.backend.head.generation == 1);
+        CHECK(h.backend.head.audit_owed);
+        CHECK(h.rows.size() == 4); // attempted, the owed row twice, the refusal
     }
 }
 
@@ -1646,7 +1702,7 @@ TEST_CASE("resolution service: a preview shows the next send and writes no audit
     Harness h;
     h.make_dead();
     h.audit_down = true; // a preview does not need the audit store
-    const auto p = h.service.preview(h.actor, kId);
+    const auto p = h.service.preview(h.actor, kId, kOwnScope);
     REQUIRE(p.has_value());
     CHECK(p->request_id == kId);
     CHECK(p->state == S::Dead);
@@ -1671,7 +1727,7 @@ TEST_CASE("resolution service: a preview works on a needs_resolution request and
           "[outbound_resolution][outbound_replay]") {
     Harness h;
     h.backend.conn->paused = true;
-    const auto p = h.service.preview(h.actor, kId);
+    const auto p = h.service.preview(h.actor, kId, kOwnScope);
     REQUIRE(p.has_value());
     CHECK(p->state == S::NeedsResolution);
     CHECK(p->next_generation == 2);
@@ -1684,7 +1740,7 @@ TEST_CASE("resolution service: a preview of a request no action works on is wron
                              S::Cancelled, S::Abandoned}) {
         Harness h;
         h.backend.head.state = state;
-        const auto p = h.service.preview(h.actor, kId);
+        const auto p = h.service.preview(h.actor, kId, kOwnScope);
         REQUIRE_FALSE(p.has_value());
         CHECK(p.error().error == Err::WrongState);
         REQUIRE(p.error().current_state.has_value());
@@ -1700,7 +1756,7 @@ TEST_CASE("resolution service: a preview refuses what the sender would refuse an
     Harness removed;
     removed.make_dead();
     removed.backend.conn.reset();
-    const auto p = removed.service.preview(removed.actor, kId);
+    const auto p = removed.service.preview(removed.actor, kId, kOwnScope);
     REQUIRE_FALSE(p.has_value());
     CHECK(p.error().error == Err::NotReplayable);
     REQUIRE(p.error().refusal.has_value());
@@ -1709,7 +1765,7 @@ TEST_CASE("resolution service: a preview refuses what the sender would refuse an
     Harness not_allowed;
     not_allowed.make_dead();
     not_allowed.backend.conn->spec.allowed.clear();
-    const auto q = not_allowed.service.preview(not_allowed.actor, kId);
+    const auto q = not_allowed.service.preview(not_allowed.actor, kId, kOwnScope);
     REQUIRE_FALSE(q.has_value());
     REQUIRE(q.error().refusal.has_value());
     CHECK(*q.error().refusal == PreviewRefusal::DefinitionNotAllowed);
@@ -1717,56 +1773,263 @@ TEST_CASE("resolution service: a preview refuses what the sender would refuse an
     Harness stripped;
     stripped.make_dead();
     stripped.backend.strip_variables = true;
-    CHECK(error_of_preview(stripped.service.preview(stripped.actor, kId)) == Err::PayloadExpired);
+    CHECK(error_of_preview(stripped.service.preview(stripped.actor, kId, kOwnScope)) ==
+          Err::PayloadExpired);
 
     // The store says the payload was dropped: payload_expired, as for a replay.
     Harness dropped;
     dropped.make_dead();
     dropped.backend.dropped = true;
-    CHECK(error_of_preview(dropped.service.preview(dropped.actor, kId)) == Err::PayloadExpired);
+    CHECK(error_of_preview(dropped.service.preview(dropped.actor, kId, kOwnScope)) ==
+          Err::PayloadExpired);
     CHECK(dropped.rows.empty());
 
     Harness dropped_missing;
     dropped_missing.make_dead();
     dropped_missing.backend.dropped_error = RequestError::NotFound;
-    CHECK(error_of_preview(dropped_missing.service.preview(dropped_missing.actor, kId)) ==
+    CHECK(error_of_preview(
+              dropped_missing.service.preview(dropped_missing.actor, kId, kOwnScope)) ==
           Err::NotFound);
 
     Harness dropped_fault;
     dropped_fault.make_dead();
     dropped_fault.backend.dropped_error = RequestError::DbError;
-    CHECK(error_of_preview(dropped_fault.service.preview(dropped_fault.actor, kId)) ==
+    CHECK(error_of_preview(dropped_fault.service.preview(dropped_fault.actor, kId, kOwnScope)) ==
           Err::Unavailable);
 
     Harness missing;
     missing.make_dead();
     missing.backend.variables_error = RequestError::NotFound;
-    CHECK(error_of_preview(missing.service.preview(missing.actor, kId)) == Err::NotFound);
+    CHECK(error_of_preview(missing.service.preview(missing.actor, kId, kOwnScope)) ==
+          Err::NotFound);
 
     Harness fault;
     fault.make_dead();
     fault.backend.variables_error = RequestError::DbError;
-    CHECK(error_of_preview(fault.service.preview(fault.actor, kId)) == Err::Unavailable);
+    CHECK(error_of_preview(fault.service.preview(fault.actor, kId, kOwnScope)) == Err::Unavailable);
     CHECK(fault.counter("preview", "failed") == "1");
 
     Harness conn_fault;
     conn_fault.make_dead();
     conn_fault.backend.conn_error = ConnectionError::DbError;
-    CHECK(error_of_preview(conn_fault.service.preview(conn_fault.actor, kId)) == Err::Unavailable);
+    CHECK(error_of_preview(conn_fault.service.preview(conn_fault.actor, kId, kOwnScope)) ==
+          Err::Unavailable);
 
     Harness closed;
     closed.make_dead();
     closed.backend.is_open = false;
-    CHECK(error_of_preview(closed.service.preview(closed.actor, kId)) == Err::Unavailable);
+    CHECK(error_of_preview(closed.service.preview(closed.actor, kId, kOwnScope)) ==
+          Err::Unavailable);
     CHECK(closed.events.empty());
 
     Harness bad;
     bad.make_dead();
-    CHECK(error_of_preview(bad.service.preview(bad.actor, "not-an-id")) == Err::BadRequest);
+    CHECK(error_of_preview(bad.service.preview(bad.actor, "not-an-id", kOwnScope)) ==
+          Err::BadRequest);
     Actor nobody = bad.actor;
     nobody.principal.clear();
-    CHECK(error_of_preview(bad.service.preview(nobody, kId)) == Err::BadRequest);
+    CHECK(error_of_preview(bad.service.preview(nobody, kId, kOwnScope)) == Err::BadRequest);
     CHECK(bad.events.empty());
+}
+
+// --- the preview and the read scope
+// -------------------------------------------------------------------
+
+namespace {
+
+/// Everything a caller or an operator of the service can see of a refused preview.
+struct SeenRefusal {
+    Err error = Err::kCount;
+    std::optional<S> state;
+    std::optional<PreviewRefusal> refusal;
+    std::string applied, refused, failed;
+    std::size_t audit_rows = 0;
+    bool operator==(const SeenRefusal&) const = default;
+};
+
+SeenRefusal refusal_seen(Harness& h, const RequestReadScope& scope) {
+    const auto p = h.service.preview(h.actor, kId, scope);
+    REQUIRE_FALSE(p.has_value());
+    return {p.error().error,
+            p.error().current_state,
+            p.error().refusal,
+            h.counter("preview", "applied"),
+            h.counter("preview", "refused"),
+            h.counter("preview", "failed"),
+            h.rows.size()};
+}
+
+/// Makes the request what the store answers for an id nobody submitted: nothing to read, from the
+/// first read, the head.
+void make_unknown(Harness& h) {
+    h.make_dead();
+    h.backend.head_error = RequestError::NotFound;
+    h.backend.dropped_error = RequestError::NotFound;
+    h.backend.variables_error = RequestError::NotFound;
+}
+
+} // namespace
+
+TEST_CASE("resolution service: a preview reads under the scope it is given, and the scope is not "
+          "widened",
+          "[outbound_resolution][outbound_replay][outbound_read_scope]") {
+    Harness own;
+    own.make_dead();
+    const auto p = own.service.preview(own.actor, kId, kOwnScope);
+    REQUIRE(p.has_value());
+    CHECK(p->request_id == kId);
+    REQUIRE(own.backend.variables_scopes.size() == 1);
+    CHECK(own.backend.variables_scopes[0] == std::optional<std::string>{"alice"});
+
+    // The actor is not the scope: the scope is whatever the caller's gate decided.
+    Harness carol;
+    carol.make_dead();
+    carol.backend.owner = "carol";
+    CHECK(carol.service.preview(carol.actor, kId, RequestReadScope::own("carol")).has_value());
+    REQUIRE(carol.backend.variables_scopes.size() == 1);
+    CHECK(carol.backend.variables_scopes[0] == std::optional<std::string>{"carol"});
+
+    // An all scope reads another submitter's request.
+    Harness all;
+    all.make_dead();
+    all.backend.owner = "bob";
+    const auto q = all.service.preview(all.actor, kId, RequestReadScope::all());
+    REQUIRE(q.has_value());
+    REQUIRE(all.backend.variables_scopes.size() == 1);
+    CHECK_FALSE(all.backend.variables_scopes[0].has_value());
+}
+
+TEST_CASE("resolution service: another submitter's request previews as an unknown id does, in "
+          "every field",
+          "[outbound_resolution][outbound_replay][outbound_read_scope]") {
+    Harness unknown;
+    make_unknown(unknown);
+    const auto want = refusal_seen(unknown, kOwnScope);
+    CHECK(want.error == Err::NotFound);
+    CHECK_FALSE(want.state.has_value());
+    CHECK_FALSE(want.refusal.has_value());
+
+    // Control: a refusal that is not an unknown id reads differently, so the comparison can fail.
+    Harness wrong_state;
+    wrong_state.backend.head.state = S::Pending;
+    CHECK_FALSE(refusal_seen(wrong_state, kOwnScope) == want);
+
+    Harness foreign;
+    foreign.make_dead();
+    foreign.backend.owner = "bob";
+    CHECK(refusal_seen(foreign, kOwnScope) == want);
+
+    // Its payload was dropped: not payload_expired.
+    Harness foreign_dropped;
+    foreign_dropped.make_dead();
+    foreign_dropped.backend.owner = "bob";
+    foreign_dropped.backend.dropped = true;
+    CHECK(refusal_seen(foreign_dropped, kOwnScope) == want);
+
+    // Its row cannot be read: not unavailable.
+    Harness foreign_unreadable;
+    foreign_unreadable.make_dead();
+    foreign_unreadable.backend.owner = "bob";
+    foreign_unreadable.backend.variables_error = RequestError::UnreadableRow;
+    CHECK(refusal_seen(foreign_unreadable, kOwnScope) == want);
+
+    // The same two faults on the caller's own request are told apart.
+    Harness own_dropped;
+    own_dropped.make_dead();
+    own_dropped.backend.dropped = true;
+    CHECK(refusal_seen(own_dropped, kOwnScope).error == Err::PayloadExpired);
+    Harness own_unreadable;
+    own_unreadable.make_dead();
+    own_unreadable.backend.variables_error = RequestError::UnreadableRow;
+    CHECK(refusal_seen(own_unreadable, kOwnScope).error == Err::Unavailable);
+
+    // Another submitter's request reads as unknown under a scope of the empty name, too.
+    Harness empty_name;
+    empty_name.make_dead();
+    CHECK(refusal_seen(empty_name, RequestReadScope::own("")) == want);
+}
+
+TEST_CASE("resolution service: another submitter's request whose check is open or found more "
+          "than one row previews as an unknown id does",
+          "[outbound_resolution][outbound_replay][outbound_probe][outbound_read_scope]") {
+    Harness unknown;
+    make_unknown(unknown);
+    const auto want = refusal_seen(unknown, kOwnScope);
+    CHECK(want.error == Err::NotFound);
+    CHECK_FALSE(want.state.has_value());
+
+    struct Shape {
+        const char* name;
+        bool dead;
+        bool check_open;
+        bool duplicate_found;
+        Err refusal; ///< what the request's own submitter, or an all scope, is told
+    };
+    const Shape shapes[] = {
+        {"needs_resolution, check open", false, true, false, Err::CheckOpen},
+        {"needs_resolution, check found more than one row", false, false, true,
+         Err::DuplicateFound},
+        {"dead, check found more than one row", true, false, true, Err::DuplicateFound},
+    };
+    const auto build = [](Harness& h, const Shape& shape, const char* owner) {
+        if (shape.dead)
+            h.make_dead();
+        h.backend.head.check_open = shape.check_open;
+        h.backend.head.duplicate_found = shape.duplicate_found;
+        h.backend.owner = owner;
+    };
+    for (const auto& shape : shapes) {
+        INFO(shape.name);
+        // Another submitter's request: nothing but an unknown id's answer, with no state, the
+        // same counts and no audit row, and nothing of it was read after the scoped head.
+        Harness foreign;
+        build(foreign, shape, "bob");
+        CHECK(refusal_seen(foreign, kOwnScope) == want);
+        CHECK(foreign.backend.head_scopes ==
+              std::vector<std::optional<std::string>>{std::optional<std::string>{"alice"}});
+        CHECK(foreign.backend.variables_scopes.empty());
+        CHECK(foreign.events.empty());
+
+        // Controls: the submitter and an all scope are told the check state.
+        Harness own;
+        build(own, shape, "alice");
+        const auto own_seen = refusal_seen(own, kOwnScope);
+        CHECK(own_seen.error == shape.refusal);
+        CHECK(own_seen.state.has_value());
+        CHECK_FALSE(own_seen == want);
+
+        Harness all;
+        build(all, shape, "bob");
+        const auto all_seen = refusal_seen(all, RequestReadScope::all());
+        CHECK(all_seen.error == shape.refusal);
+        CHECK(all_seen.state.has_value());
+        REQUIRE(all.backend.head_scopes.size() == 1);
+        CHECK_FALSE(all.backend.head_scopes[0].has_value());
+    }
+}
+
+TEST_CASE("resolution service: replay and send_again act on another submitter's request",
+          "[outbound_resolution][outbound_replay][outbound_read_scope]") {
+    Harness replay;
+    replay.make_dead();
+    replay.backend.owner = "bob";
+    const auto replayed = replay.service.replay(replay.actor, replay.replay_command());
+    REQUIRE(replayed.has_value());
+    CHECK(replay.backend.changes == 1);
+    REQUIRE_FALSE(replay.backend.variables_scopes.empty());
+    for (const auto& scope : replay.backend.variables_scopes)
+        CHECK_FALSE(scope.has_value());
+
+    Harness again;
+    again.backend.owner = "bob";
+    auto command = again.command(ResolveAction::SendAgain);
+    command.preview_token = again.token();
+    const auto resolved = again.service.resolve(again.actor, command);
+    REQUIRE(resolved.has_value());
+    CHECK(again.backend.changes == 1);
+    REQUIRE_FALSE(again.backend.variables_scopes.empty());
+    for (const auto& scope : again.backend.variables_scopes)
+        CHECK_FALSE(scope.has_value());
 }
 
 // --- the preview token on send_again
@@ -2269,4 +2532,268 @@ TEST_CASE("resolution service: a request that is being sent is in_flight for a c
         CHECK(h.events ==
               std::vector<std::string>{"audit:attempted", "change:abandon", "audit:denied"});
     }
+}
+
+// --- the open check -----------------------------------------------------------------------------
+
+TEST_CASE("resolution service: send_again of a request whose check is open is check_open, before "
+          "anything is written",
+          "[outbound_resolution][outbound_probe]") {
+    Harness h;
+    h.backend.head.check_open = true;
+    const auto r = h.service.resolve(h.actor, h.command(ResolveAction::SendAgain));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().error == Err::CheckOpen);
+    REQUIRE(r.error().current_state.has_value());
+    CHECK(*r.error().current_state == S::NeedsResolution);
+    CHECK(h.events.empty());
+    CHECK(h.rows.empty());
+    CHECK(h.backend.changes == 0);
+    CHECK(h.counter("send_again", "refused") == "1");
+    CHECK(h.counter("send_again", "failed") == "0");
+}
+
+TEST_CASE("resolution service: send_again of a request whose check found more than one row is "
+          "duplicate_found, for good",
+          "[outbound_resolution][outbound_probe]") {
+    Harness h;
+    h.backend.head.duplicate_found = true; // the check ended: check_open is false
+    h.backend.head.outcome_reason = std::string{reason::kProbeFoundMany};
+    const auto r = h.service.resolve(h.actor, h.command(ResolveAction::SendAgain));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().error == Err::DuplicateFound);
+    CHECK(h.events.empty());
+    CHECK(h.backend.changes == 0);
+
+    // With a token too, and with the duplicate risk confirmed: still refused before any row.
+    auto command = h.command(ResolveAction::SendAgain);
+    command.preview_token = h.token();
+    CHECK(error_of(h.service.resolve(h.actor, command)) == Err::DuplicateFound);
+    CHECK(h.events.empty());
+
+    // Both set (a record that was read between two statements): the end of the check wins.
+    h.backend.head.check_open = true;
+    CHECK(error_of(h.service.resolve(h.actor, h.command(ResolveAction::SendAgain))) ==
+          Err::DuplicateFound);
+    CHECK(h.counter("send_again", "refused") == "3");
+}
+
+TEST_CASE("resolution service: an open check is refused whatever attempt number the caller saw",
+          "[outbound_resolution][outbound_probe]") {
+    Harness h;
+    h.backend.head.check_open = true;
+    auto command = h.command(ResolveAction::SendAgain);
+    command.expected_attempt_no = 1; // the request is at attempt 2
+    CHECK(error_of(h.service.resolve(h.actor, command)) == Err::CheckOpen);
+    CHECK(h.events.empty());
+}
+
+TEST_CASE("resolution service: delivered and abandon are allowed while a check is open and after "
+          "it found more than one row",
+          "[outbound_resolution][outbound_probe]") {
+    for (const auto action : {ResolveAction::Delivered, ResolveAction::Abandon}) {
+        for (const bool duplicate : {false, true}) {
+            Harness h;
+            h.backend.head.check_open = !duplicate;
+            h.backend.head.duplicate_found = duplicate;
+            const auto r = h.service.resolve(h.actor, h.command(action));
+            REQUIRE(r.has_value());
+            CHECK(r->state == (action == ResolveAction::Delivered ? S::Delivered : S::Abandoned));
+            CHECK(h.backend.changes == 1);
+        }
+    }
+}
+
+TEST_CASE("resolution service: send_again is allowed once the check ended with no row and "
+          "nothing was found twice",
+          "[outbound_resolution][outbound_probe]") {
+    Harness h;
+    h.backend.head.outcome_reason = std::string{reason::kProbeFoundNone};
+    const auto r = h.service.resolve(h.actor, h.command(ResolveAction::SendAgain));
+    REQUIRE(r.has_value());
+    CHECK(r->state == S::Pending);
+    CHECK(r->generation == 2);
+}
+
+TEST_CASE("resolution service: a request in another state is refused as wrong_state, check flags "
+          "or not",
+          "[outbound_resolution][outbound_probe]") {
+    // A check in progress is `sending`: the open-check refusal is for needs_resolution only, so an
+    // operator is told the request is being sent, as for any other attempt in flight.
+    Harness h;
+    h.backend.head.state = S::Sending;
+    h.backend.head.check_open = true;
+    CHECK(error_of(h.service.resolve(h.actor, h.command(ResolveAction::SendAgain))) ==
+          Err::WrongState);
+}
+
+TEST_CASE("resolution service: a check that opened after the first read is refused from the fresh "
+          "read, with the same answer",
+          "[outbound_resolution][outbound_probe]") {
+    Harness h;
+    h.backend.after_first_read = [](FakeBackend& b) {
+        b.head.check_open = true;
+    };
+    const auto r = h.service.resolve(h.actor, h.command(ResolveAction::SendAgain));
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().error == Err::CheckOpen);
+    // The store's guard was asked once (and did not match); the service did not try again.
+    CHECK(h.events ==
+          std::vector<std::string>{"audit:attempted", "change:send_again", "audit:denied"});
+    CHECK(h.backend.changes == 1);
+    CHECK(h.backend.head.state == S::NeedsResolution);
+    CHECK(h.counter("send_again", "refused") == "1");
+
+    // The same for a duplicate found since the first read.
+    Harness d;
+    d.backend.after_first_read = [](FakeBackend& b) {
+        b.head.duplicate_found = true;
+    };
+    CHECK(error_of(d.service.resolve(d.actor, d.command(ResolveAction::SendAgain))) ==
+          Err::DuplicateFound);
+    CHECK(d.backend.changes == 1);
+}
+
+TEST_CASE("resolution service: a delivered request that a duplicate look flagged is wrong_state for "
+          "a send again and a replay",
+          "[outbound_resolution][outbound_duplicate]") {
+    Harness h;
+    h.backend.head.state = S::Delivered;
+    h.backend.head.duplicate_found = true;
+    CHECK(error_of(h.service.resolve(h.actor, h.command(ResolveAction::SendAgain))) ==
+          Err::WrongState);
+    CHECK(error_of(h.service.replay(h.actor, h.replay_command())) == Err::WrongState);
+    CHECK(h.backend.head.state == S::Delivered);
+}
+
+TEST_CASE("resolution service: a preview of a request whose check is open or found more than one "
+          "row is refused",
+          "[outbound_resolution][outbound_probe]") {
+    {
+        Harness h;
+        h.backend.head.check_open = true;
+        const auto p = h.service.preview(h.actor, kId, kOwnScope);
+        REQUIRE_FALSE(p.has_value());
+        CHECK(error_of_preview(p) == Err::CheckOpen);
+        REQUIRE(p.error().current_state.has_value());
+        CHECK(*p.error().current_state == S::NeedsResolution);
+        // No payload, variable or connection was read for it, and no row was written.
+        CHECK(h.events.empty());
+        CHECK(h.rows.empty());
+        CHECK(h.counter("preview", "refused") == "1");
+    }
+    {
+        Harness h;
+        h.backend.head.duplicate_found = true;
+        CHECK(error_of_preview(h.service.preview(h.actor, kId, kOwnScope)) == Err::DuplicateFound);
+        CHECK(h.events.empty());
+    }
+    {
+        // After a check that found nothing the preview works.
+        Harness h;
+        h.backend.head.outcome_reason = std::string{reason::kProbeFoundNone};
+        CHECK(h.service.preview(h.actor, kId, kOwnScope).has_value());
+    }
+    {
+        // A `dead` request carries no such refusal.
+        Harness h;
+        h.make_dead();
+        h.backend.head.check_open = true;
+        CHECK(h.service.preview(h.actor, kId, kOwnScope).has_value());
+    }
+    {
+        // A request that cannot be read is not_found or unavailable.
+        Harness h;
+        h.backend.head_error = RequestError::NotFound;
+        CHECK(error_of_preview(h.service.preview(h.actor, kId, kOwnScope)) == Err::NotFound);
+        h.backend.head_error = RequestError::Unavailable;
+        CHECK(error_of_preview(h.service.preview(h.actor, kId, kOwnScope)) == Err::Unavailable);
+    }
+}
+
+TEST_CASE("resolution service: replay and preview of a dead request whose check found more than "
+          "one row are duplicate_found, before anything is written",
+          "[outbound_resolution][outbound_replay][outbound_probe]") {
+    // Control: the same dead request without the finding is previewed and replayed.
+    {
+        Harness h;
+        h.make_dead();
+        CHECK(h.service.preview(h.actor, kId, kOwnScope).has_value());
+        CHECK(h.service.replay(h.actor, h.replay_command()).has_value());
+    }
+    Harness h;
+    h.make_dead();
+    h.backend.head.duplicate_found = true;
+    const auto command = h.replay_command();
+    h.events.clear();
+    const auto r = h.service.replay(h.actor, command);
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().error == Err::DuplicateFound);
+    REQUIRE(r.error().current_state.has_value());
+    CHECK(*r.error().current_state == S::Dead);
+    CHECK(h.events.empty());
+    CHECK(h.rows.empty());
+    CHECK(h.backend.changes == 0);
+    CHECK(h.counter("replay", "refused") == "1");
+    CHECK(h.counter("replay", "failed") == "0");
+
+    const auto p = h.service.preview(h.actor, kId, kOwnScope);
+    REQUIRE_FALSE(p.has_value());
+    CHECK(error_of_preview(p) == Err::DuplicateFound);
+    CHECK(h.events.empty());
+    CHECK(h.rows.empty());
+    CHECK(h.counter("preview", "refused") == "1");
+    // The request stays as it was.
+    CHECK(h.backend.head.state == S::Dead);
+    CHECK(h.backend.head.generation == 1);
+}
+
+TEST_CASE("resolution service: a finding of more than one row that arrives between the first and "
+          "the second read refuses the replay from the fresh read",
+          "[outbound_resolution][outbound_replay][outbound_probe]") {
+    Harness h;
+    h.make_dead();
+    h.backend.after_first_read = [](FakeBackend& b) {
+        b.head.duplicate_found = true;
+    };
+    const auto r = h.service.replay(h.actor, h.replay_command());
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().error == Err::DuplicateFound);
+    REQUIRE(r.error().current_state.has_value());
+    CHECK(*r.error().current_state == S::Dead);
+    // The store's guard was asked once and matched nothing; the service did not try again.
+    CHECK(h.backend.changes == 1);
+    REQUIRE_FALSE(h.events.empty());
+    CHECK(h.events.back() == "audit:denied");
+    REQUIRE_FALSE(h.rows.empty());
+    CHECK(h.rows.back().result == "denied");
+    CHECK(h.rows.back().detail.find("reason=duplicate_found") != std::string::npos);
+    CHECK(h.backend.head.state == S::Dead);
+    CHECK(h.counter("replay", "refused") == "1");
+}
+
+TEST_CASE("resolution service: a replay already applied answers as a repeat even when a check "
+          "found more than one row since",
+          "[outbound_resolution][outbound_replay][outbound_probe]") {
+    Harness h;
+    h.make_dead();
+    const auto command = h.replay_command();
+    REQUIRE(h.service.replay(h.actor, command).has_value());
+    h.backend.head.duplicate_found = true; // the late finding arrives after the replay
+    const auto again = h.service.replay(h.actor, command);
+    REQUIRE(again.has_value());
+    CHECK(again->repeat);
+    CHECK(again->state == S::Pending);
+}
+
+TEST_CASE("resolution service: the two check refusals have fixed names, messages and no retry "
+          "hint",
+          "[outbound_resolution][outbound_probe]") {
+    CHECK(resolution_error_name(Err::CheckOpen) == "check_open");
+    CHECK(resolution_error_name(Err::DuplicateFound) == "duplicate_found");
+    CHECK(retry_after_seconds(Err::CheckOpen) == 0);
+    CHECK(retry_after_seconds(Err::DuplicateFound) == 0);
+    CHECK(resolution_error_message(Err::DuplicateFound) ==
+          "the check found more than one row, so the request cannot be sent again");
+    CHECK_FALSE(resolution_error_message(Err::CheckOpen).empty());
 }

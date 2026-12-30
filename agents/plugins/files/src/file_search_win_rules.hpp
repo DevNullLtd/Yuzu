@@ -103,6 +103,7 @@ using yuzu::shared::fs_walk::win_rules::kErrorInvalidParameter;
 using yuzu::shared::fs_walk::win_rules::kErrorMoreData;
 using yuzu::shared::fs_walk::win_rules::kErrorObjectNotExternallyBacked;
 using yuzu::shared::fs_walk::win_rules::split_label;
+using yuzu::shared::fs_walk::win_rules::Label;
 using yuzu::shared::fs_walk::win_rules::volume_root_path;
 using yuzu::shared::fs_walk::win_rules::TagFamily;
 using yuzu::shared::fs_walk::win_rules::Listed;
@@ -724,6 +725,23 @@ windows_mount_table(const yuzu::agent::win::Volumes& listing, const VolumeAsk& a
             return std::nullopt;
         }
     }
+    return table;
+}
+
+/// The mount table of a named root: the ONE entry of the volume that holds it. nullopt for a malformed label, when
+/// `stop` is set before the volume is asked about (no ask is made) or once the ask has returned, and when the ask did
+/// not answer. A query in flight runs to its own bound.
+[[nodiscard]] inline std::optional<yuzu::shared::MountTable>
+named_root_mount_table(std::string_view root, const std::function<Asked(const Label&)>& ask,
+                       const std::function<bool()>& stop) {
+    const auto label = split_label(root);
+    if (!label || stop())
+        return std::nullopt;
+    const Asked asked = ask(*label);
+    if (stop() || asked.status != AskStatus::answered)
+        return std::nullopt;
+    yuzu::shared::MountTable table;
+    table.entries.push_back(mount_entry_of(label->volume, asked.facts));
     return table;
 }
 

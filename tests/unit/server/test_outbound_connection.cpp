@@ -155,8 +155,55 @@ TEST_CASE("connection: a host is a lower-case DNS name or an IP literal",
         INFO(bad);
         CHECK(with_host(bad) == Err::BadHost);
     }
-    CHECK_FALSE(with_host(std::string(253, 'a')).has_value());
+    // 253 bytes is the longest name: four labels of at most 63 bytes (63 + 1 + 63 + 1 + 63 + 1 +
+    // 61).
+    CHECK_FALSE(with_host(std::string(63, 'a') + "." + std::string(63, 'b') + "." +
+                          std::string(63, 'c') + "." + std::string(61, 'd'))
+                    .has_value());
     CHECK_FALSE(with_host("localhost").has_value()); // a name: judged when it is resolved
+}
+
+TEST_CASE("connection: a host label is at most 63 bytes", "[outbound_connection][security]") {
+    const auto label = [](std::size_t n) {
+        return std::string(n, 'a');
+    };
+    // The same rule for the host and the token host, in every position of the name.
+    CHECK_FALSE(with_host(label(63) + ".example.com").has_value());
+    CHECK(with_host(label(64) + ".example.com") == Err::BadHost);
+    CHECK_FALSE(with_host("www." + label(63)).has_value());
+    CHECK(with_host("www." + label(64)) == Err::BadHost);
+    CHECK_FALSE(with_host("www." + label(63) + ".com").has_value());
+    CHECK(with_host("www." + label(64) + ".com") == Err::BadHost);
+    CHECK(with_host(label(64)) == Err::BadHost);
+    CHECK_FALSE(with_host(label(63)).has_value());
+    // A long label is judged by its own length, not the name's: a long name of short labels is
+    // fine.
+    CHECK_FALSE(with_host(label(20) + "." + label(20) + "." + label(20) + "." + label(20) + "." +
+                          label(20) + "." + label(20) + "." + label(20) + "." + label(20) + "." +
+                          label(20) + "." + label(20) + ".example.com")
+                    .has_value());
+    // A digit, a hyphen and an underscore count as label bytes, and the dots do not.
+    CHECK_FALSE(with_host(std::string(31, '1') + "-" + std::string(31, '_')).has_value());
+    CHECK(with_host(std::string(31, '1') + "-" + std::string(32, '_')) == Err::BadHost);
+    // A trailing dot and an empty label are refused, whatever the length of the other labels.
+    CHECK(with_host(label(63) + ".") == Err::BadHost);
+    CHECK(with_host(label(63) + "..com") == Err::BadHost);
+    // The token host.
+    const auto token = [](std::string host) {
+        return with_oauth([&](OAuthSettings& o) { o.token_host = std::move(host); });
+    };
+    CHECK_FALSE(token(label(63) + ".example.com").has_value());
+    CHECK(token(label(64) + ".example.com") == Err::BadHost);
+    CHECK(token("login." + label(64)) == Err::BadHost);
+    CHECK_FALSE(token("login." + label(63)).has_value());
+    // An IP literal has no such labels.
+    CHECK_FALSE(with_host("93.184.216.34").has_value());
+    CHECK_FALSE(with_host("2606:4700::1111").has_value());
+}
+
+TEST_CASE("connection: a host name with underscores is accepted", "[outbound_connection]") {
+    CHECK_FALSE(with_host("my_service.example.com").has_value());
+    CHECK_FALSE(with_host("_dmarc.example.com").has_value());
 }
 
 TEST_CASE("connection: a literal host that is not a public address is refused",
@@ -642,6 +689,82 @@ TEST_CASE("connection: an extra field value may not hold the client secret",
     // A different value is fine, and no credential means nothing to compare.
     s.oauth.extra = {{"audience", "https://api.example.com"}};
     CHECK_FALSE(cred_for(s, "client", "s3cret-value").has_value());
+    CHECK(validate_credential(s, std::nullopt) == Err::CredentialRequired);
+}
+
+TEST_CASE("connection: the scope may not hold the client secret",
+          "[outbound_connection][security]") {
+    auto s = oauth_spec();
+    // The scope is stored and returned in the clear, so a secret in it is refused like one in an
+    // extra field value: whole, or as a part of a longer scope token or of one of several.
+    s.oauth.scope = "s3cret-value";
+    CHECK(cred_for(s, "client", "s3cret-value") == Err::BadOAuth);
+    s.oauth.scope = "read pre-s3cret-value-post write";
+    CHECK(cred_for(s, "client", "s3cret-value") == Err::BadOAuth);
+    s.oauth.scope = "read s3cret-value";
+    CHECK(cred_for(s, "client", "s3cret-value") == Err::BadOAuth);
+    // The comparison starts at kOAuthSecretEchoMinBytes, as for an extra field value: 7 bytes pass
+    // and 8 bytes are refused.
+    s.oauth.scope = "abcdefg";
+    CHECK_FALSE(cred_for(s, "client", "abcdefg").has_value());
+    s.oauth.scope = "abcdefgh";
+    CHECK(cred_for(s, "client", "abcdefgh") == Err::BadOAuth);
+    // The same under client authentication `form`.
+    s.oauth.client_auth = OAuthClientAuth::Form;
+    CHECK(cred_for(s, "client", "abcdefgh") == Err::BadOAuth);
+    CHECK_FALSE(cred_for(s, "client", "abcdefg").has_value());
+    // A different scope is fine, an empty scope too, and no credential means nothing to compare.
+    s.oauth.scope = "read write";
+    CHECK_FALSE(cred_for(s, "client", "s3cret-value").has_value());
+    s.oauth.scope = "";
+    CHECK_FALSE(cred_for(s, "client", "s3cret-value").has_value());
+    s.oauth.scope = "s3cret-value";
+    CHECK(validate_credential(s, std::nullopt) == Err::CredentialRequired);
+    // The overload that takes a scheme alone has no scope to compare.
+    CHECK_FALSE(validate_credential(AuthScheme::OAuth2ClientCredentials,
+                                    CredentialInput{as_bytes("client"), as_bytes("s3cret-value")})
+                    .has_value());
+    // The scope and an extra field are each compared.
+    s.oauth.scope = "read";
+    s.oauth.extra = {{"audience", "s3cret-value"}};
+    CHECK(cred_for(s, "client", "s3cret-value") == Err::BadOAuth);
+    s.oauth.scope = "s3cret-value";
+    s.oauth.extra = {{"audience", "https://api.example.com"}};
+    CHECK(cred_for(s, "client", "s3cret-value") == Err::BadOAuth);
+}
+
+TEST_CASE("connection: the token path may not hold the client secret",
+          "[outbound_connection][security]") {
+    auto s = oauth_spec();
+    // The path is stored and returned in the clear: whole, or as a part of a longer path.
+    s.oauth.token_path = "/s3cret-value";
+    CHECK(cred_for(s, "client", "s3cret-value") == Err::BadOAuth);
+    s.oauth.token_path = "/oauth/pre-s3cret-value-post/token";
+    CHECK(cred_for(s, "client", "s3cret-value") == Err::BadOAuth);
+    s.oauth.token_path = "/tenant/s3cret-value";
+    CHECK(cred_for(s, "client", "s3cret-value") == Err::BadOAuth);
+    // 8 bytes are refused and 7 bytes are not, as for the scope and an extra field value.
+    s.oauth.token_path = "/abcdefg";
+    CHECK_FALSE(cred_for(s, "client", "abcdefg").has_value());
+    s.oauth.token_path = "/abcdefgh";
+    CHECK(cred_for(s, "client", "abcdefgh") == Err::BadOAuth);
+    s.oauth.client_auth = OAuthClientAuth::Form;
+    CHECK(cred_for(s, "client", "abcdefgh") == Err::BadOAuth);
+    CHECK_FALSE(cred_for(s, "client", "abcdefg").has_value());
+    // Ordinary token paths are accepted with an ordinary secret.
+    for (const char* path : {"/oauth2/token", "/oauth_token.do", "/oauth/token",
+                             "/0a1b2c3d-1111-2222-3333-444455556666/oauth2/v2.0/token"}) {
+        INFO(path);
+        s.oauth.token_path = path;
+        CHECK_FALSE(cred_for(s, "client-secret-1", "s3cret-value").has_value());
+    }
+    // Only the secret is compared: a path that carries the client id is accepted.
+    s.oauth.token_path = "/tenant-0a1b2c3d/oauth2/token";
+    CHECK_FALSE(cred_for(s, "tenant-0a1b2c3d", "s3cret-value").has_value());
+    s.oauth.token_path = "/client-identifier/token";
+    CHECK_FALSE(cred_for(s, "client-identifier", "s3cret-value").has_value());
+    // No credential means nothing to compare.
+    s.oauth.token_path = "/s3cret-value";
     CHECK(validate_credential(s, std::nullopt) == Err::CredentialRequired);
 }
 
