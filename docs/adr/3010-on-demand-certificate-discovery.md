@@ -877,12 +877,13 @@ container metadata) and the parser's transient copy of each token of an image co
 allocations); libxml2's own transient parse buffers, such as encoding conversion and attribute normalisation (the parsed tree of a
 profile or of a protocols XML configuration holds every value of the document, a payload password included, and its
 text and attribute values are overwritten before the document guard frees it); the protocols parsers' string copies of
-configuration words and values; the plain copy of public file structure (`detail::public_text`,
-the one such copy the key-material gate allows besides the SSH key blob: the header bytes of a signed PE or Mach-O image read
-through `RangeReader::read`, and the `/etc/passwd` account list); the vectors an OS certificate-store
-call returns and the vector a firmware-variable read returns (the OS call hands back a plain vector); the plain copies of an accepted SSH key's public
-blob that the line reader and the key decoder keep (`ReadKey::blob`); the working state of the hash while a found object's bytes are digested (its block buffer
-holds the last bytes of the input) and a digest that travels through a return slot the compiler does not elide;
+configuration words and values; the plain copy of public file structure (`detail::public_text`, the one such copy the
+key-material gate allows besides the key decoder's plain copy of an accepted SSH key's public blob: the header bytes of
+a signed PE or Mach-O image read through `RangeReader::read`, and the `/etc/passwd` account list); the vectors an OS
+certificate-store call returns and the vector a firmware-variable read returns (the OS call hands back a plain vector);
+the plain copies of an accepted SSH key's public blob that the key decoder keeps (`KeyFacts::plain_blob` and
+`ca_plain_blob`); the working state of the hash while a found object's bytes are digested (its block buffer holds the
+last bytes of the input) and a digest that travels through a return slot the compiler does not elide;
 the decoded body of a sealed cursor token (a signed state value handed to the caller in clear) and the DER of an NSS
 certificate row (a plain row copy). A tier 2 file is read whole only on a certificate or PKCS#7
 block at the start of a line, a DER sequence or a keystore magic. A tier 1 `.pem` or a PKCS#12 does put key-bearing

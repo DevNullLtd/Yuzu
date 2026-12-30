@@ -97,9 +97,9 @@ the plugin uses (win_cert_store_read, keychain_read) and the shared extractor he
   9c. every `base64_decode` call in a scanned file spells the SecretBytes instantiation, so a decoded body is held in
      the wiping type from its first byte; a file that decodes no secret is named, with its reason, in BASE64_ALLOWED;
   9d. a plain copy out of the wiping type: no scanned file builds a std::string or std::vector from the `.view()` of
-     one except the two sites of COPY_OUT_SITES (`public_text` in certificates_discover.hpp, the one copy of public file
-     structure: the headers of a signed PE or Mach-O image and the Linux account list, and the blob of an accepted SSH key
-     in cert_ssh_blob.hpp);
+     one except the one site of COPY_OUT_SITES (`public_text` in certificates_discover.hpp, the one copy of public file
+     structure: the headers of a signed PE or Mach-O image and the Linux account list). The plain copies of an accepted
+     SSH key's public blob are the key decoder's `KeyFacts::plain_blob` and `ca_plain_blob` (cert_ssh_blob.hpp);
 
   8. no object is ever fetched (a certificate, a revocation list, a signed relative and a firmware variable all
      carry URLs: an issuer, a distribution point, an OCSP responder, a timestamp authority): no file the gate reads
