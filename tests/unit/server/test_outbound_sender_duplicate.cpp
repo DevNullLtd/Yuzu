@@ -1033,6 +1033,7 @@ TEST_CASE("duplicate look: a held look is read again once the hold ends",
     CHECK(rig.step(0).kind == DuplicateStep::Kind::Defer);
     // Resumed, and due again (the store's wait has passed).
     rig.backend.conn->paused = false;
+    REQUIRE(rig.backend.looks.size() == 1);
     rig.backend.looks[0].hidden = false;
     rig.clock += 10s;
     rig.tick();
@@ -1097,6 +1098,7 @@ TEST_CASE("duplicate look: an exception in the read defers the look and counts a
     CHECK(rig.rows.size() == 1);
     // A read made counts against the interval, a thrown one too.
     rig.transport.throws = false;
+    REQUIRE(rig.backend.looks.size() == 1);
     rig.backend.looks[0].hidden = false;
     rig.clock += 5s;
     rig.tick();
@@ -1145,6 +1147,7 @@ TEST_CASE("duplicate look: a 429, a 401 and a Retry-After hold as for a check",
         rig.tick();
         REQUIRE(rig.backend.steps.size() == 1);
         CHECK(rig.step(0).delay == kAuthHold);
+        REQUIRE(rig.backend.looks.size() == 1);
         rig.backend.looks[0].hidden = false; // due again
         rig.clock += 10s;
         rig.tick();
@@ -1665,6 +1668,7 @@ TEST_CASE("duplicate look: a refused access token, or a token the vendor rejects
         CHECK(rig.step(1).generation == 2);
         CHECK(rig.step(1).delay == 1s);
         // The connection is not held: the next look goes, with a new token.
+        REQUIRE(rig.backend.looks.size() == 1);
         rig.backend.looks[0].hidden = false;
         rig.clock += 10s;
         rig.tick();
