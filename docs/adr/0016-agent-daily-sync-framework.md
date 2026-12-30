@@ -1542,7 +1542,8 @@ polled when, in what state.
   otherwise, including a device with no facet record. The rule is one SQL fragment
   (`kRowStatusCaseSql`) used by the reads, the status filter, the rollup and the live totals, and
   its C++ twin is pinned equal to it by a test over every (status, enabled) pair. An unconfirmed
-  row may be stale or missing and is never proof of absence; it is returned by default.
+  row may be stale or missing and is never proof of absence; it is returned by default. (Amended
+  2026-12-30: the age rule.)
 - **Totals.** `totals` is `{installs, devices, as_of}` (components: `{instances, devices,
   devices_unconfirmed, as_of}`). `installs` and `instances` count install ROWS everywhere (a
   device with two architectures counts twice), `devices` distinct devices, so a rollup-served and a
@@ -1891,7 +1892,7 @@ Five REST v1 reads over the typed installed-software store, all `Inventory:Read`
 
 - Tombstones for removed packages: dropped. A removal is already a hard delete plus a `remove` ledger row carrying the name, publisher and version, so no read needs a `removed_at` filter and the change feed is the record of removals.
 - Reading the reserved slot 14 (`uninstall_string`): dropped. The slot stays reserved and empty in the v3 record (#5186), stays in the hash as an empty slot, and no read exposes it; nothing in the host or feed views needs it. (**Superseded 2026-11-21:** slot 14 is now the stored attribute field on the v3 path, see the 2026-11-21 Update; no uninstall string is collected, and the field is still on no read route.)
-- A separate freshness field per row: dropped. The row `status` (`current`, `unconfirmed`, `disabled`) and `last_confirmed_at`, derived from the facet state, already say how fresh a row is, and the hosts read exposes both per facet.
+- A separate freshness field per row: dropped. The row `status` (`current`, `unconfirmed`, `disabled`) and `last_confirmed_at`, derived from the facet state, already say how fresh a row is, and the hosts read exposes both per facet. (Amended 2026-12-30: `status` also reads the age of the device's report.)
 - Device record fields on the host rows (OS, serial, system UUID, MAC addresses, agent version): dropped. A host row carries `agent_id`, the roster `hostname`, `last_seen` and the facet states, the same hostname join the lookup rows use. The full device record is served by the hardware list under the behavioural-PII access audit (`emit_behavioral_audit`), while these five routes audit set-and-proceed, so joining those fields here would change this route's audit contract and data tier, which this change neither planned nor reviewed. The runbook sends the operator to `GET /api/v1/devices/{id}` for the OS and the agent version. Which fields belong on a host row is tracked by #7784.
 - A `scope` parameter on the hosts list: dropped as unbacked, the same ruling that leaves `scope=expr` off the installs route; nothing in this read model resolves a scope expression. The hosts list reads `q`, `last_synced_before`, `limit` and `cursor` only, and the caller's gate scope is applied on every page, so a request cannot widen or narrow it.
 
@@ -2426,6 +2427,13 @@ required actions have no limit and are not in that figure. The section actions t
 single-flight keys `hardware`, `disk_actions`, `san_inventory`, `os_info`, `device_identity`,
 `bitlocker`, `mgmt_posture` and `virtualization`; `bitlocker` is also the key of the `protection`
 source, so a stuck `bitlocker` worker of either source makes the other skip its cycle.
+
+### 2026-12-30 -- row status and hardware status follow a 72 hour window
+
+Amends the 2026-11-09 row status rule.
+
+- **Software rows.** A row reads `current` only when its facet last reported a `full` or `delta` section AND the server received that device's installed-software report (`inventory_state.last_seen`, hash-only reports included) within the last 72 hours, on the database clock. `disabled` wins over silence. A device with no report record reads `unconfirmed`.
+- **Hardware list and record.** `status` follows the device's last heartbeat over the same 72 hours.
 
 ## Routed-concern invariants
 

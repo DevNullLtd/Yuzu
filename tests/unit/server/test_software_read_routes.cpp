@@ -71,7 +71,8 @@ bool component_incomplete(const SoftwareHostRow& h, const std::string& kind) {
     for (const auto& f : h.facets) {
         if (f.facet != "components")
             continue;
-        if (software_list::derive_component_status(f.status, f.enabled, f.token) != "current")
+        if (software_list::derive_component_status(f.status, f.enabled, f.token, f.device_stale) !=
+            "current")
             return true;
         return !kind.empty() && ("," + f.token).contains("," + kind + "=");
     }

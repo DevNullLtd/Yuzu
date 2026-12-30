@@ -1046,6 +1046,23 @@ TEST_CASE("mcp hardware twins: get_hardware_ci reads back the OS and posture val
     CHECK(ci["timezone"].is_null()); // not sent
 }
 
+TEST_CASE("mcp hardware twins: get_hardware_ci carries the device status", "[mcp][hardware]") {
+    Twin t;
+    HardwareCiDetail heard = full_detail("now");
+    heard.identity->last_seen_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                       std::chrono::system_clock::now().time_since_epoch())
+                                       .count();
+    t.ci_by_id["now"] = heard;
+    t.ci_by_id["old"] = full_detail("old"); // the fixture's receipt time is years old
+
+    for (const auto& [id, want] : {std::pair{"now", "current"}, std::pair{"old", "unconfirmed"}}) {
+        INFO("device " << id);
+        const json mcp = t.call("get_hardware_ci", {{"agent_id", id}});
+        REQUIRE_FALSE(mcp.contains("error"));
+        CHECK(mcp["result"]["structuredContent"]["status"] == want);
+    }
+}
+
 // ───────────────────────── output schema conformance ───────────────────────────
 
 TEST_CASE("mcp hardware twins: every answer conforms to the published output schema",
