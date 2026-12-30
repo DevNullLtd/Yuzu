@@ -3044,13 +3044,13 @@ public:
                         else if (pname == "antivirus")
                             protection_plugins.antivirus = handle.descriptor();
                         else if (pname == "bitlocker")
-                            protection_plugins.bitlocker = ci_posture.bitlocker =
-                                handle.descriptor();
+                            protection_plugins.bitlocker = handle.descriptor();
                         else if (pname == "mgmt_posture")
                             ci_posture.mgmt_posture = handle.descriptor();
                         else if (pname == "virtualization")
                             ci_posture.virtualization = handle.descriptor();
                     }
+                    ci_posture.bitlocker = protection_plugins.bitlocker; // one lookup, two sources
                     if (cfg_.inventory_disable) {
                         // Deploy-time opt-out (ADR-0016 / works-council co-determination
                         // control): never start the daily-sync thread — NO source collects
