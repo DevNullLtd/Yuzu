@@ -6431,6 +6431,25 @@ TEST_CASE("scan profile: the unwrapped property list of a signed profile is wipe
     }
 }
 
+TEST_CASE("scan profile: a top-level payload list that is not an array, and a binary list, are partial",
+          "[certificates_scan][profile]") {
+    for (const std::string body : {std::string{"<key>PayloadContent</key><string>x</string>"},
+                                   std::string{"<key>PayloadContent</key><dict/>"},
+                                   std::string{"<key>DeveloperCertificates</key><data>QUJD</data>"},
+                                   std::string{}}) {
+        const std::string doc = body.empty() ? "bplist00" + std::string(64, '\0')
+                                             : "<plist version=\"1.0\"><dict>" + body + "</dict></plist>";
+        INFO(body);
+        auto budget = sc::production_budget({});
+        yuzu::shared::SecretBytes scratch;
+        const cd::ParsedFile parsed = scan::parse_scan_file("a.mobileconfig", doc, budget, scratch, nullptr);
+        CHECK(parsed.objects.empty());
+        REQUIRE(parsed.gaps.size() == 1);
+        CHECK(parsed.gaps[0].state == cd::CoverageState::partial);
+        CHECK(parsed.gaps[0].reason.view() == "format_unsupported");
+    }
+}
+
 // ---- the key-derivation work of a scan: one count over all its slices ----
 
 namespace {

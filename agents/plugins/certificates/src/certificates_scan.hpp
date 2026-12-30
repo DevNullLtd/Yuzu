@@ -611,7 +611,7 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
 /// A configuration or provisioning profile: only its certificate payloads leave it (certificates_profiles.hpp), each with
 /// `profile.kind` and `profile.payload`. A signed profile (a CMS SignedData) is unwrapped to its property list first; a
 /// SignedData that cms::read_signed_data does not read (a segmented eContent included) is `partial|format_unsupported` for
-/// the file, never a silent miss, and a binary property list is `unsupported|format_unsupported`. A root, pkcs1, pem or
+/// the file, never a silent miss, and so is a binary property list and a payload list that is not an array. A root, pkcs1, pem or
 /// developer payload is read by the certificate parser. A pkcs12 payload is read with NO delivered password (the profile's
 /// own password is never read, so a locked one is `keystore_locked`). A payload is a certificate to this reader, never a
 /// place: no object has an offset. The unwrapped plist, every payload buffer and `scratch` are wiping buffers.
