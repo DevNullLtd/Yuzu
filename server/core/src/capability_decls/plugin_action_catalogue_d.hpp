@@ -462,8 +462,8 @@ inline constexpr std::array<CommandCapability, 39> kPluginActionCatalogueD{{
     },
 
     // ── bitlocker (agents/plugins/bitlocker/src/bitlocker_plugin.cpp) ──────
-    // Single action, a status query (Win32_EncryptableVolume WMI / libblkid+
-    // sysfs / fdesetup+diskutil) — no encrypt/decrypt/enable action exists.
+    // Single action, a status query (Win32_EncryptableVolume WMI / LUKS header
+    // reads / fdesetup+diskutil) — no encrypt/decrypt/enable action exists.
     // Conservatively
     // above the Read floor given the sensitivity of encryption-status data.
     {

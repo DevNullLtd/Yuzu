@@ -1795,7 +1795,7 @@ See `docs/yaml-dsl-spec.md` § `spec.visualization` for the chart configuration 
 |---|---|
 | `security.vuln_scan.summary` | pie — vulnerabilities by severity |
 | `security.antivirus.defender_status` | pie — Defender real-time protection (the `av_status` row); pie — status reads, failed ones included (the status row) |
-| `security.encryption.state` | pie — volume protection (BitLocker / LUKS / FileVault) |
+| `security.encryption.state` | pie — encryption volumes (BitLocker / LUKS / FileVault) |
 | `security.firewall.state` | column (multi-series) — firewall state per profile |
 | `security.certificates.discover` | pie — certificates by issuer (top-N + Other) |
 | `device.os_info.os_name` | pie — OS distribution across the fleet |

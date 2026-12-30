@@ -18,8 +18,14 @@ Not a meson test: it is run by hand, one C++ build at a time:
   nice -n 19 python3 <this file> --build DIR --report FILE
 
 usage: outbound_token_mutants.py --build DIR [--only SUBSTR] [--jobs N] [--report FILE]
+                                 [--baseline-only] [--check-anchors]
 --build is a configured and built meson directory whose source tree is at the commit under test.
 Exit 0 only when the baseline passes and every selected mutant is killed.
+
+  --baseline-only   build, link and run the unmodified copy, print its case count, and stop (no
+                    mutant). Run it as soon as the suite is written or changed, before a final run.
+  --check-anchors   no build: apply every patch of every mutant to the real file in memory (an
+                    anchor that is not found exactly once is an ERROR). Needs no --build.
 """
 import argparse
 import concurrent.futures
@@ -100,8 +106,8 @@ MUTANTS = [
         ("if (!e.token.empty() && t < e.usable_until) {", "if (!e.token.empty()) {")]),
     ("23-lifetime-counted-from-after-the-send", "outbound_token.cpp", [
         ("    out.fetched_at = now_();\n", ""),
-        ("    const StringWipe wipe_body{sent.core.response_body};",
-         "    const StringWipe wipe_body{sent.core.response_body};\n    out.fetched_at = now_();")]),
+        ("    out.token = std::move(call.token);",
+         "    out.fetched_at = now_();\n    out.token = std::move(call.token);")]),
     ("24-failures-not-reset-by-a-success", "outbound_token.cpp", [
         ("                mine->failures = 0;\n", "")]),
     ("25-expires-in-ignored", "outbound_token.cpp", [
@@ -112,6 +118,31 @@ MUTANTS = [
          "!it->second.fetching && !it->second.token.empty()) {")]),
     ("27-exception-guard-never-resets", "outbound_token.cpp", [
         ("        if (done_)\n            return;\n        try {", "        if (true)\n            return;\n        try {")]),
+    ("28-call-ignores-the-deadline-it-is-given", "outbound_token.cpp", [
+        ("transport.send(*request, Deadline{SteadyClock::now() + deadline});",
+         "transport.send(*request, Deadline{SteadyClock::now() + kTokenFetchDeadline});")]),
+    ("29-fetch-passes-a-fixed-deadline", "outbound_token.cpp", [
+        ("policy, *opened, cfg_.fetch_deadline);", "policy, *opened, kTokenFetchDeadline);")]),
+    ("30-429-read-as-refused", "outbound_token.cpp", [
+        ("if (status == 408 || status == 425 || status == 429 || (status >= 500 && status <= 599)) {",
+         "if (status == 408 || status == 425 || (status >= 500 && status <= 599)) {")]),
+    ("31-call-reads-retry-after-from-every-status", "outbound_token.cpp", [
+        ("    if (status >= 400 && status <= 499) {\n        fail(TokenFaultKind::Refused);\n        return out;",
+         "    if (status >= 400 && status <= 499) {\n        fail(TokenFaultKind::Refused);\n"
+         "        const auto wall = std::chrono::system_clock::now();\n"
+         "        out.retry_after = read_throttle(ThrottleSource::RetryAfter, "
+         "HeaderView{core.response_headers}, EvalContext{wall, wall + kRetryAfterHorizonCap});\n"
+         "        return out;")]),
+    ("32-unbuildable-credential-leaves-a-note", "outbound_token.cpp", [
+        ("        // call is made, and the operator has to change the credential or the style.\n        out.kind = TokenFaultKind::Refused;\n        return out;",
+         "        // call is made, and the operator has to change the credential or the style.\n        out.kind = TokenFaultKind::Refused;\n        out.note = TokenFetchNote{\"refused\", \"none\"};\n        return out;")]),
+    ("33-call-takes-the-policy-from-the-request-default", "outbound_token.cpp", [
+        ("    auto request =\n        build_token_request(oauth, url_scheme, policy, credential.user(), credential.secret());",
+         "    auto request = build_token_request(oauth, url_scheme, DestinationPolicy::legacy_delivery(),\n"
+         "                                       credential.user(), credential.secret());")]),
+    ("34-call-takes-the-scheme-from-a-constant", "outbound_token.cpp", [
+        ("        build_token_request(oauth, url_scheme, policy, credential.user(), credential.secret());",
+         "        build_token_request(oauth, \"https\", policy, credential.user(), credential.secret());")]),
 ]
 
 
@@ -227,13 +258,38 @@ def build_and_run(build, args, work, name, target, patches, cache):
     raise RuntimeError(f"{name}: no usable test summary (rc {run.returncode}):\n{out[-2000:]}")
 
 
+def check_anchors(selected):
+    """Resolve every patch against the real file with no build. True when every anchor is found
+    exactly once and every patch changes its file."""
+    ok = True
+    for name, target, patches in selected:
+        try:
+            before = (REPO / SRC / target).read_text(encoding="utf-8")
+            if patch(before, patches, name) == before:
+                raise ValueError(f"{name}: the patch of {target} changed nothing")
+            print(f"{name}: anchors ok ({target})")
+        except ValueError as e:
+            ok = False
+            print(f"{name}: ERROR: {e}")
+    print("ANCHORS OK" if ok else "FAILED")
+    return ok
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--build", required=True, type=Path)
+    ap.add_argument("--build", type=Path)
     ap.add_argument("--only", default="")
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--report")
+    ap.add_argument("--baseline-only", action="store_true",
+                    help="build and run the unmodified copy only, then stop")
+    ap.add_argument("--check-anchors", action="store_true",
+                    help="resolve every patch on the real files; no build")
     args = ap.parse_args()
+    if args.check_anchors:
+        return 0 if check_anchors([m for m in MUTANTS if args.only in m[0]]) else 1
+    if args.build is None:
+        ap.error("--build is required (except with --check-anchors)")
     before = hashes()
     selected = [m for m in MUTANTS if args.only in m[0]]
     if not selected:
@@ -257,6 +313,8 @@ def main():
         note(f"baseline: {cases} cases, {failed} failed, {skipped} skipped")
         if failed or skipped or not cases:
             ok = False
+        elif args.baseline_only:
+            pass
         else:
             for name, target, patches in selected:
                 try:
@@ -271,7 +329,8 @@ def main():
     if hashes() != before:
         note("ERROR: a real source file changed during the run")
         ok = False
-    scope = "PARTIAL RUN" if args.only else "ALL MUTANTS KILLED"
+    scope = ("BASELINE ONLY" if args.baseline_only
+             else "PARTIAL RUN" if args.only else "ALL MUTANTS KILLED")
     note(scope if ok else "FAILED")
     if args.report:
         Path(args.report).write_text("\n".join(lines) + "\n")
