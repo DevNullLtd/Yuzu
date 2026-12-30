@@ -502,11 +502,12 @@ shows that nothing was sent. It shows that only when all four are true:
 - `outcome` is absent or `not_sent`;
 - `state` is not `sending`, `needs_resolution`, `delivered` or `abandoned`.
 
-If you cannot read the request, search. `outcome` shows only the last settled attempt: a request that the
-vendor throttled, that then could not be sent, and that a send-time check then refused reads `not_sent` with
-`attempt_no` 3. `generation` matters because a claim that was lost after the send started leaves no
+If `state` is `delivered`, do not submit the work again. If you cannot read the request, search.
+`outcome` shows only the last settled attempt: a request that the vendor throttled, that then could not be
+sent, and that a send-time check then refused reads `not_sent` with `attempt_no` 3. `generation` matters because a claim that was lost after the send started leaves no
 `outcome`: if an operator then used `send_again` and the request was cancelled or expired before the next
-claim, `attempt_no` is still 1, but the vendor may have the record. `attempt_no` also counts claims that sent
+claim, `attempt_no` is still 1, but the vendor may have the record. `state` matters because an operator can
+resolve such a request as `delivered`, and that writes no `outcome` either. `attempt_no` also counts claims that sent
 nothing, and a replay raises `generation` too, so the rule sometimes asks for a search that was not needed.
 The `outbound.request.outcome` audit rows of the request can show what each attempt did, but a missing row
 does not show that nothing was sent. A cancel replaces the reason and keeps `outcome`, `attempt_no` and

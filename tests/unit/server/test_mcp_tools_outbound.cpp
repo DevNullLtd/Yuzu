@@ -3026,7 +3026,11 @@ void check_search_before_new_submit(const std::string& text) {
     CHECK(has_text(text, "search the vendor for the record unless the request shows that nothing "
                          "was sent"));
     CHECK(has_text(text, "attempt_no is 0 or 1"));
+    CHECK(has_text(text, "generation is 1"));
     CHECK(has_text(text, "outcome is absent or not_sent"));
+    // All four: a claim lost after the send started, then resolved as delivered, writes no outcome.
+    CHECK(has_text(text, "state is not sending, needs_resolution, delivered or abandoned"));
+    CHECK(has_text(text, "state is delivered or the record is there"));
     CHECK(has_text(text, "finds nothing is not proof"));
 }
 
@@ -3046,9 +3050,6 @@ void check_cancel_text(const std::string& text) {
     // The condition is not the reason, which the cancel has replaced.
     CHECK_FALSE(has_text(text, ob::reason::kRejectedByVendor));
     CHECK_FALSE(has_text(text, ob::reason::kThrottleBeyondHorizon));
-    // A send_again after a lost claim leaves attempt_no and outcome as they were and raises only
-    // the generation, and the request can then be cancelled before its next claim.
-    CHECK(has_text(text, "generation is 1"));
     CHECK(has_text(text, "If you cannot read the request, search"));
 }
 
@@ -3074,10 +3075,7 @@ TEST_CASE("outbound resolution tools: the replay, preview and cancel description
         return h.served_tool(tool)["description"].get<std::string>();
     };
     check_replay_text(description_of(kReplay));
-    const auto preview = description_of(kPreview);
-    check_search_before_new_submit(preview);
-    CHECK(has_text(preview, "generation is 1"));
-    CHECK(has_text(preview, "state is not needs_resolution or abandoned"));
+    check_search_before_new_submit(description_of(kPreview));
     check_cancel_text(description_of(kCancel));
 }
 

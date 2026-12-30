@@ -799,11 +799,11 @@ TEST_CASE("every refusal that advises a new request asks for the vendor search f
         CHECK(has(advice, "attempt_no is 0 or 1"));
         CHECK(has(advice, "outcome is absent or not_sent"));
         CHECK(has(advice, "generation is 1"));
-        CHECK(has(advice, "state is not needs_resolution or abandoned"));
+        CHECK(has(advice, "state is not sending, needs_resolution, delivered or abandoned"));
         CHECK(has(advice, "If you cannot read it, search"));
         CHECK_FALSE(has(text, reason::kRejectedByVendor));
         CHECK_FALSE(has(text, reason::kThrottleBeyondHorizon));
-        CHECK(has(advice, "Do not submit if the record is there"));
+        CHECK(has(advice, "Do not submit if state is delivered or the record is there"));
         CHECK(has(advice, "finds nothing is not proof"));
     }
     CHECK(advising == std::set<std::string>{"effect_unknown", "not_replayable", "payload_expired"});

@@ -15223,7 +15223,7 @@ Send a `dead` request again. **Permission:** `OutboundRequest:Write` (Administra
 browser session. A token of the supervised tier or lower is refused with `403`; use `replay_outbound_request`.
 Yuzu treats a `dead` request as having had no effect in its current generation (it was refused before a send, or the
 vendor's answer is read as a rejection or a throttle), so a replay needs no duplicate-risk confirmation. Search the vendor for the
-record before you replay, unless [the request shows that nothing was sent](../outbound-runbook.md#when-to-search-the-vendor-first) (`attempt_no` is 0 or 1 and `outcome` is absent or `not_sent`): Yuzu does not check that the vendor created nothing before it answered. The `effect_unknown` check reads only the attempt of the
+record before you replay, unless [the request shows that nothing was sent](../outbound-runbook.md#when-to-search-the-vendor-first): Yuzu does not check that the vendor created nothing before it answered. The `effect_unknown` check reads only the attempt of the
 latest claim: when an operator sent the request again earlier (`generation` above 1 after a `send_again`),
 read the earlier attempts in the audit rows of the request and search the vendor before you replay. The request goes back to `pending` with the generation raised by
 one (so the vendor sees a new idempotency key) and a full default lifetime. It keeps its submitter, its caller key,
