@@ -231,14 +231,13 @@ section of this page): every writer runs this build. What it does:
 - **Limits.** One test per connection in 60 seconds and two at once in a server process, held in memory (a
   restart clears them). Refusals: `429` `test_too_soon` and `503` `test_busy`, both with `Retry-After`; an unexpected error answers `503` `test_failed`, also with `Retry-After`. Any other
   scheme answers `409` `test_not_supported`.
-- **One more step-up row.** The step-up table classifies the route `kRequired`, so the central check gates 60
+- **Step-up.** The step-up table classifies the route `kRequired`, so the central check gates 60
   routes (58 ordinary rows and the 2 factor-credential rows). `OutboundConnection:Write` and MFA step-up on a
   browser session are needed; an API token is not asked for MFA. There is no MCP tool and no second approver.
 - **A new audit action** `outbound.connection.credential.test`: an `attempted` row, then `success` for `ok` and
   `failure` for the other results, with ` test_result=` and ` status_class=` in the detail. A delete of a
   connection that held a credential writes `credential=removed` in its `attempted` and `success` rows.
-- **One new OpenAPI operation.** The document has `postOutboundConnectionsByIdCredentialTest`, typed. No other
-  `operationId` differs, so a generated client has one more method.
+- **One new OpenAPI operation.** The document has `postOutboundConnectionsByIdCredentialTest`, typed.
 
 ## ⚠️ Breaking: outbound connections refuse a client secret in a clear field and a host label over 63 bytes (REST)
 
