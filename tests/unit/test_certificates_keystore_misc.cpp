@@ -501,3 +501,20 @@ TEST_CASE("cert9: a trust value counts only when its column holds exactly four b
     CHECK(trust_of("x'000002'") == ",,");
     CHECK(trust_of("x'0000000002'") == ",,");
 }
+
+TEST_CASE("cert9: a trust row joins its own issuer and serial split, not another split of the same bytes",
+          "[certificates_keystore][cert9]") {
+    // issuer 01 / serial 0002 and issuer 0100 / serial 02 are the same octets around a NUL separator
+    const auto trust_of = [](const std::string& issuer, const std::string& serial) {
+        const auto image = image_of((std::string(kNssPublic) +
+                                     "INSERT INTO nssPublic VALUES (1, x'00000001', x'6e', x'3003020100', x'01', x'0002', NULL, NULL, NULL, NULL), "
+                                     "(2, x'0000000b', NULL, NULL, " + issuer + ", " + serial + ", x'00000002', NULL, NULL, NULL);")
+                                        .c_str());
+        const auto got = ks::read_cert9(image, sc::kMaxCertsPerSource);
+        REQUIRE(got.has_value());
+        REQUIRE(got->certs.size() == 1);
+        return got->certs[0].trust;
+    };
+    CHECK(trust_of("x'01'", "x'0002'") == "C,,"); // the control
+    CHECK(trust_of("x'0100'", "x'02'").empty());
+}

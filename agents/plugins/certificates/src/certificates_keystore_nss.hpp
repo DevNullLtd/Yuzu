@@ -246,7 +246,8 @@ struct Cutoff {
             fail(NssEnd::over_cap);
             break;
         }
-        const std::string identity = *issuer + '\0' + *serial;
+        // length-prefixed: no two (issuer, serial) pairs share a key
+        const std::string identity = std::to_string(issuer->size()) + ':' + *issuer + *serial;
         if (klass == 1) {
             auto nickname = nss_detail::charged_blob_of(stmt.get(), 1, retained_left);
             auto der = nss_detail::charged_blob_of(stmt.get(), 2, retained_left);
