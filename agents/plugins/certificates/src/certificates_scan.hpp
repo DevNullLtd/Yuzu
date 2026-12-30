@@ -418,7 +418,7 @@ inline constexpr std::string_view kSignFormatKey = "sign.format";
     case cms::Role::timestamp_signer: return "timestamp_signer";
     case cms::Role::timestamp_chain: return "timestamp_chain";
     }
-    return "chain";
+    std::unreachable(); // every enumerator returns above
 }
 
 [[nodiscard]] inline std::string_view bytes_view(const std::vector<unsigned char>& v) noexcept {
@@ -605,7 +605,7 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
     case profiles::Payload::pkcs12: return "pkcs12";
     case profiles::Payload::developer: return "developer";
     }
-    return "root";
+    std::unreachable(); // every enumerator returns above
 }
 
 /// A configuration or provisioning profile: only its certificate payloads leave it (certificates_profiles.hpp), each with
