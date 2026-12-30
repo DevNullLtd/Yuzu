@@ -62,8 +62,12 @@ namespace yuzu::certificates_keystore {
 struct NssCert {
     std::string der;
     std::string nickname;
-    std::string trust; ///< `ssl,email,objsign` flags, empty when the certificate has no trust row
+    /// `ssl,email,objsign` flags; empty when NSS records no trust row for the certificate; kNssTrustUnread when the
+    /// read ended before the end of the table and no row for it was read.
+    std::string trust;
 };
+
+inline constexpr std::string_view kNssTrustUnread = "unread";
 
 enum class NssEnd {
     complete,
@@ -275,9 +279,12 @@ struct Cutoff {
             trust.emplace(identity, nss_detail::trust_flags(col(5), col(6), col(7), col(8)));
         }
     }
-    for (const auto& [identity, index] : keys)
+    for (const auto& [identity, index] : keys) {
         if (const auto it = trust.find(identity); it != trust.end())
             out.certs[index].trust = it->second;
+        else if (out.end != NssEnd::complete) // the row may be one the cut left unread, a distrust record included
+            out.certs[index].trust = kNssTrustUnread;
+    }
     return out;
 }
 

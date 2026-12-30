@@ -338,7 +338,7 @@ The field, property and column keys a `field`, `prop` or `occ` row carries and a
 | `java.entry_type` | text | `prop` row | Java keystore entry: trusted_certificate or key_entry_chain (the key itself is never parsed) |
 | `p12.friendly_name` | text | `prop` row | PKCS#12 friendly name of the certificate's bag |
 | `p12.local_key_id` | bytes | `prop` row | PKCS#12 local key id of the certificate's bag |
-| `nss.trust` | text | `prop` row | NSS trust flags of a cert9 certificate: ssl, email and object signing (for example CT,C,C) |
+| `nss.trust` | text | `prop` row | NSS trust flags of a cert9 certificate: ssl, email and object signing (for example CT,C,C), or unread when the database read ended before its trust row |
 | `key.association` | text | `prop` row | present, none or unknown: the key associated with the certificate, never parsed or returned |
 | `key.provider` | text | `prop` row | the key provider's raw name |
 | `key.exportable` | text | `prop` row | always unknown |

@@ -372,7 +372,7 @@ inline constexpr KeyInfo kKeyTable[] = {
     {"java.entry_type", FieldType::text, KeyWhere::prop, "Java keystore entry: trusted_certificate or key_entry_chain (the key itself is never parsed)"},
     {"p12.friendly_name", FieldType::text, KeyWhere::prop, "PKCS#12 friendly name of the certificate's bag"},
     {"p12.local_key_id", FieldType::bytes, KeyWhere::prop, "PKCS#12 local key id of the certificate's bag"},
-    {"nss.trust", FieldType::text, KeyWhere::prop, "NSS trust flags of a cert9 certificate: ssl, email and object signing (for example CT,C,C)"},
+    {"nss.trust", FieldType::text, KeyWhere::prop, "NSS trust flags of a cert9 certificate: ssl, email and object signing (for example CT,C,C), or unread when the database read ended before its trust row"},
     {"key.association", FieldType::text, KeyWhere::prop, "present, none or unknown: the key associated with the certificate, never parsed or returned"},
     {"key.provider", FieldType::text, KeyWhere::prop, "the key provider's raw name"},
     {"key.exportable", FieldType::text, KeyWhere::prop, "always unknown"},

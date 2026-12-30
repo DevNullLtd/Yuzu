@@ -518,3 +518,33 @@ TEST_CASE("cert9: a trust row joins its own issuer and serial split, not another
     CHECK(trust_of("x'01'", "x'0002'") == "C,,"); // the control
     CHECK(trust_of("x'0100'", "x'02'").empty());
 }
+
+TEST_CASE("cert9: a certificate whose trust row the cut left unread says so", "[certificates_keystore][cert9][bounds]") {
+    // certificate 1 first, then `rows` trust rows for other certificates, its own row the last
+    const auto image = [](int rows) {
+        return image_of((std::string(kNssPublic) +
+                         "INSERT INTO nssPublic VALUES (1, x'00000001', x'6e', x'3003020100', x'aa', x'bb', NULL, NULL, NULL, NULL); "
+                         "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < " +
+                         std::to_string(rows) +
+                         ") INSERT INTO nssPublic SELECT i + 1, x'0000000b', NULL, NULL, CAST(i AS BLOB), x'01', x'00000002', "
+                         "NULL, NULL, NULL FROM n; UPDATE nssPublic SET a81 = x'aa', a82 = x'bb' WHERE id = " +
+                         std::to_string(rows + 1) + ";")
+                            .c_str());
+    };
+    const auto at_cap = ks::read_cert9(image(2), 2);
+    REQUIRE(at_cap->certs.size() == 1);
+    CHECK(at_cap->certs[0].trust == "C,,"); // the control: its row is within the cap
+    const auto past = ks::read_cert9(image(3), 2);
+    REQUIRE(past->certs.size() == 1);
+    CHECK(past->end == ks::NssEnd::over_cap);
+    CHECK(past->certs[0].trust == "unread");
+    // through the scan parser, at the production cap
+    const int cap = static_cast<int>(sc::kMaxCertsPerSource);
+    const auto whole = scan::parse_scan_file("cert9.db", image(cap));
+    REQUIRE(whole.objects.size() == 1);
+    CHECK(prop(whole.objects[0], "nss.trust") == "C,,");
+    const auto cut = scan::parse_scan_file("cert9.db", image(cap + 1));
+    REQUIRE(cut.objects.size() == 1);
+    CHECK(prop(cut.objects[0], "nss.trust") == "unread");
+    CHECK(has_gap(cut, "resource_exhausted"));
+}
