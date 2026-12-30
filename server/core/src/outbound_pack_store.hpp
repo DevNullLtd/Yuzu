@@ -44,8 +44,7 @@ namespace yuzu::server::outbound {
 inline constexpr const char* kStoredPackMismatchMetric =
     "yuzu_server_outbound_stored_pack_mismatch";
 
-/// Why a pack was not recorded. Running out of memory is not caught: it leaves the call as an
-/// exception.
+/// Why a pack was not recorded.
 enum class PackRecordFault : std::uint8_t {
     InvalidPack, ///< parse_pack refused the bytes (or failed inside); nothing was written
     /// The store is not open, there is no connection, a statement or the commit failed or answered

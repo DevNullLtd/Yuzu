@@ -26,7 +26,7 @@ This describes the build on a fresh database.
   a statement fails, or a shipped pack cannot be recorded or read back. The log line begins
   `[PG] Refusing to start`, and the lines before it, which begin `OutboundPackStore:` or
   `PgMigrationRunner:`, name the cause. [The runbook](../outbound-runbook.md#the-server-refuses-to-start-on-the-pack-store) lists
-  each line, its cause and the safe repair.
+  the log lines with their causes and repairs.
 - **A start that is not refused.** If the database already holds a shipped pack's name and version
   with other bytes than the server's copy, the server logs an error that names the pack, the
   version and both digests, sets `yuzu_server_outbound_stored_pack_mismatch` to the number of such
