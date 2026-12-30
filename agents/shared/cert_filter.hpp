@@ -661,16 +661,82 @@ namespace detail {
     return key.starts_with("ext.") || key.starts_with("name.") || key.starts_with("x509.");
 }
 
+/// The extension each typed extension key is read from: the key, or the key and a dot-led suffix.
+inline constexpr std::pair<std::string_view, std::string_view> kExtensionKeys[] = {
+    {"x509.ext.basic_constraints", kExtBasicConstraints},
+    {"x509.ext.key_usage", kExtKeyUsage},
+    {"x509.ext.eku", kExtEku},
+    {"x509.san", kExtSan},
+    {"x509.ian", kExtIan},
+    {"x509.ext.ski", kExtSki},
+    {"x509.ext.aki", kExtAki},
+    {"x509.ext.cdp", kExtCdp},
+    {"x509.ext.freshest_crl", kExtFreshest},
+    {"x509.ext.aia", kExtAia},
+    {"x509.ext.sia", kExtSia},
+    {"x509.ext.policy", kExtPolicies},
+    {"x509.ext.policy_mapping", kExtPolicyMappings},
+    {"x509.ext.policy_constraints", kExtPolicyConstraints},
+    {"x509.ext.inhibit_any_policy", kExtInhibitAny},
+    {"x509.ext.name_constraints", kExtNameConstraints},
+    {"x509.ext.pkup", kExtPkup},
+    {"x509.ext.tls_feature", kExtTlsFeature},
+    {"x509.ext.subject_dir_attr", kExtSubjectDirAttrs},
+    {"x509.ext.qc", kExtQc},
+    {"x509.ext.ms_template", kExtMsTemplateV1},
+    {"x509.ext.ms_template", kExtMsTemplateV2},
+    {"x509.ext.ms_app_policy", kExtMsAppPolicies},
+    {"x509.ext.ms_ca_version", kExtMsCaVersion},
+    {"x509.ext.ms_sid", kExtMsSid},
+    {"x509.ext.netscape.cert_type", kExtNsType},
+    {"x509.ext.netscape.comment", kExtNsComment},
+    {"x509.ext.ct_poison", kExtCtPoison},
+    {"x509.ext.sct", kExtSctList},
+};
+
+/// True when `key` is read from the extension `oid`: its typed keys, or the raw `ext.<oid>` pair.
+[[nodiscard]] inline bool key_reads_extension(std::string_view key, std::string_view oid) noexcept {
+    if (key.starts_with("ext.")) {
+        std::string_view named = key.substr(4);
+        if (named.ends_with(".critical"))
+            named.remove_suffix(9);
+        return named == oid;
+    }
+    return std::ranges::any_of(kExtensionKeys, [&](const auto& k) {
+        return k.second == oid && key.starts_with(k.first) &&
+               (key.size() == k.first.size() || key[k.first.size()] == '.');
+    });
+}
+
+/// True when the decode cannot answer `key` on this object. A typed key of an extension whose record is `failed`
+/// cannot be answered; the raw `ext.<oid>` value can, it was read before the typed decode. On an object that did
+/// not decode, a decoded key is answered only where the record of its extension says that part was read.
+[[nodiscard]] inline bool cannot_judge(std::string_view key, const ObjectRecord& rec) noexcept {
+    if (!is_decoded_key(key))
+        return false;
+    const bool raw = key.starts_with("ext.");
+    bool read = false;
+    for (const ExtRecord& e : rec.exts) {
+        if (!key_reads_extension(key, e.oid))
+            continue;
+        if (!raw && e.decode == DecodeStatus::failed)
+            return true;
+        read = read || raw || e.decode == DecodeStatus::ok;
+    }
+    return rec.decode != DecodeStatus::ok && !read;
+}
+
 } // namespace detail
 
-/// True when every predicate holds for this object at this occurrence. An object whose decode is not `ok`
-/// cannot be judged on what a decode gives (an absent field there is a failure, not a fact), so a predicate
-/// on a decoded key (is_decoded_key) is treated as met for it and the object is delivered with its decode status: a sweep never
-/// reads as complete over an object it could not read. Predicates on the occurrence still apply.
+/// True when every predicate holds for this object at this occurrence. What a decode cannot answer (an absent
+/// field there is a failure, not a fact) is treated as met, so the object is delivered with its decode status
+/// and a sweep never reads as complete over something it could not read: a typed key of an extension that
+/// failed to decode, and on an object that did not decode every decoded key its extension records do not answer
+/// (detail::cannot_judge). Predicates on the occurrence and on the whole-object digests always apply.
 [[nodiscard]] inline bool matches_all(std::span<const Predicate> preds, const ObjectRecord& rec,
                                       std::span<const unsigned char> bytes, const Occurrence& occ) {
     for (const Predicate& p : preds) {
-        if (rec.decode != DecodeStatus::ok && detail::is_decoded_key(p.key))
+        if (detail::cannot_judge(p.key, rec))
             continue;
         const bool any = detail::any_value(p.key, rec, bytes, occ, [&](FieldType t, std::string_view v) {
             return p.op == Op::exists || p.op == Op::absent || detail::value_matches(p, t, v);

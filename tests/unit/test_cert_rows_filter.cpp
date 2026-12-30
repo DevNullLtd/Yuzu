@@ -821,6 +821,40 @@ TEST_CASE("cert_filter: a whole-object digest is judged on an object that did no
     CHECK(hit("x509.spki_sha256 eq " + std::string(64, '0')));
 }
 
+TEST_CASE("cert_filter: an extension predicate is skipped only for the extension that failed to decode",
+          "[cert_filter]") {
+    // basicConstraints fails its typed decode, 1.2.3.4.5.6.7 is raw; the certificate itself decodes
+    const Bytes der = from_hex(corpus::kOddExtensionsHex);
+    const auto odd = yuzu::cert_x509::decode_x509({der.data(), der.size()}, std::nullopt);
+    REQUIRE(odd.decode == cert::DecodeStatus::ok);
+    const auto hit = [](const std::string& where, const cert::ObjectRecord& rec, std::span<const unsigned char> b) {
+        const auto p = cert::parse_where(where);
+        REQUIRE(p.error.empty());
+        return cert::matches_all(p.predicates, rec, b, {});
+    };
+    // the failed one keeps the object
+    CHECK(hit("x509.ext.basic_constraints.ca eq true", odd, der));
+    CHECK(hit("x509.ext.basic_constraints.path_len absent", odd, der));
+    // its siblings, and its own raw bytes, are facts
+    CHECK_FALSE(hit("x509.ext.eku exists", odd, der));
+    CHECK_FALSE(hit("x509.san contains example", odd, der));
+    CHECK_FALSE(hit("ext.1.2.3.4.5.6.7 eq 00", odd, der));
+    CHECK_FALSE(hit("ext.2.5.29.19 eq ff", odd, der));
+    CHECK(hit("ext.2.5.29.19 eq 040100", odd, der));
+
+    // an object that did not decode: a record that was read answers, everything else is not judged
+    cert::ObjectRecord rec;
+    rec.exts = {{0, "2.5.29.37", false, cert::DecodeStatus::ok, {}},
+                {1, "2.5.29.19", true, cert::DecodeStatus::failed, {}}};
+    rec.fields = {{"x509.ext.eku", cert::FieldType::oid, "1.3.6.1.5.5.7.3.1", std::nullopt}};
+    CHECK(hit("x509.ext.eku eq 1.3.6.1.5.5.7.3.1", rec, {}));
+    CHECK_FALSE(hit("x509.ext.eku eq 1.3.6.1.5.5.7.3.2", rec, {}));
+    CHECK_FALSE(hit("ext.2.5.29.37.critical eq true", rec, {}));
+    CHECK(hit("x509.ext.basic_constraints.ca eq true", rec, {}));
+    CHECK(hit("x509.ext.key_usage exists", rec, {}));
+    CHECK(hit("x509.subject_name contains nothing", rec, {}));
+}
+
 TEST_CASE("cert_filter: lt and gt are refused on a text, oid, bytes or boolean key, and a bad value is refused",
           "[cert_filter]") {
     CHECK(cert::parse_where("x509.subject_name lt a").error == "operator_not_for_type");
