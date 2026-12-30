@@ -569,7 +569,7 @@ TEST_CASE("v2 scalars land positionally in the 43 fields", "[device_ci][parse][v
         f[34] = "a|b\\c\xFF"
                 "d";                    // timezone: the agent has already unescaped the pipe
         f[37] = std::string(1100, 'Z'); // directory_site
-        DeviceCiRecord p = parse_device_ci_blob(build_blob_v2(f, {}));
+        DeviceCiRecord p = parse_device_ci_blob(build_blob_v2(f, v2_records()));
         CHECK(p.timezone == "a|b\\c\xEF\xBF\xBD"
                             "d");
         CHECK(p.directory_site == std::string(1024, 'Z'));
@@ -594,7 +594,7 @@ TEST_CASE("v2 scalars land positionally in the 43 fields", "[device_ci][parse][v
     SECTION("extra scalar positions are ignored") {
         auto f = v2_scalars();
         f.emplace_back("extra");
-        DeviceCiRecord p = parse_device_ci_blob(build_blob_v2(f, {}));
+        DeviceCiRecord p = parse_device_ci_blob(build_blob_v2(f, v2_records()));
         CHECK(p.machine_id_source == "etc_machine_id");
         CHECK(p.hypervisor == "hyperv");
     }
@@ -860,6 +860,59 @@ TEST_CASE("v2 duplicate status records: the last wins; a server disclosure still
         CHECK(c->rows.size() == 32);
         CHECK(c->level == "constrained");
         CHECK(c->reason == "server_cap:32");
+    }
+}
+
+TEST_CASE("v2 OS and posture values are checked against their section and vocabulary",
+          "[device_ci][parse][v2]") {
+    struct Position {
+        std::size_t at;
+        const char* section;
+        std::string DeviceCiRecord::* field;
+        const char* refused; // outside the vocabulary; nullptr = free text
+    };
+    const Position positions[] = {
+        {33, "os_display_version", &DeviceCiRecord::os_display_version, nullptr},
+        {34, "timezone", &DeviceCiRecord::timezone, nullptr},
+        {35, "last_boot", &DeviceCiRecord::last_boot, "yesterday"},
+        {36, "install_date", &DeviceCiRecord::os_install_date, "-1"},
+        {37, "site", &DeviceCiRecord::directory_site, nullptr},
+        {38, "encryption", &DeviceCiRecord::encryption_summary, "encrypted"},
+        {39, "mgmt", &DeviceCiRecord::mdm_enrolled, "yes"},
+        {40, "mgmt", &DeviceCiRecord::mdm_provider, nullptr},
+        {41, "virt", &DeviceCiRecord::vm_flag, "true"},
+        {42, "virt", &DeviceCiRecord::hypervisor, nullptr},
+    };
+    for (const auto& p : positions) {
+        CAPTURE(p.at, p.section);
+        const std::string sent = v2_scalars()[p.at];
+        const auto parse = [&](const std::string& value, const char* level) {
+            auto f = v2_scalars();
+            f[p.at] = value;
+            std::vector<std::vector<std::string>> recs;
+            if (level)
+                recs.push_back({"status", p.section, level, "agent:x"});
+            return parse_device_ci_blob(build_blob_v2(f, recs));
+        };
+        for (const char* readable : {"ok", "constrained"})
+            CHECK(parse(sent, readable).*p.field == sent);
+        for (const char* unreadable : {"unavailable", "permission_denied", "disabled", ""}) {
+            DeviceCiRecord r = parse(sent, unreadable);
+            CHECK((r.*p.field).empty());
+            const auto* s = find_section(r, p.section);
+            REQUIRE(s != nullptr);
+            CHECK(s->level == unreadable); // the sender's status stands
+            CHECK(s->reason == "agent:x");
+        }
+        CHECK((parse(sent, nullptr).*p.field).empty()); // no status record for the section
+        if (p.refused) {
+            DeviceCiRecord r = parse(p.refused, "ok");
+            CHECK((r.*p.field).empty());
+            const auto* s = find_section(r, p.section);
+            REQUIRE(s != nullptr);
+            CHECK(s->level == "constrained");
+            CHECK(s->reason == "agent:x;server:value_shape");
+        }
     }
 }
 

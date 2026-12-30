@@ -131,6 +131,42 @@ bool machine_id_hash_shape_ok(std::string_view h) {
 }
 
 constexpr const char* kMachineIdShapeNote = "server:machine_id_shape";
+constexpr const char* kValueShapeNote = "server:value_shape";
+
+bool any_text(std::string_view) {
+    return true;
+}
+bool epoch_text(std::string_view v) {
+    return std::ranges::all_of(v, [](char c) { return c >= '0' && c <= '9'; });
+}
+bool summary_word(std::string_view v) {
+    return v == "full" || v == "partial" || v == "none";
+}
+bool bool_word(std::string_view v) {
+    return v == "true" || v == "false";
+}
+bool yes_no_word(std::string_view v) {
+    return v == "yes" || v == "no";
+}
+
+// The OS and posture scalars (positions 33-42): the section each belongs to and its vocabulary.
+struct PostureScalar {
+    std::string DeviceCiRecord::* field;
+    const char* section;
+    bool (*valid)(std::string_view);
+};
+constexpr PostureScalar kPostureScalars[] = {
+    {&DeviceCiRecord::os_display_version, "os_display_version", any_text},
+    {&DeviceCiRecord::timezone, "timezone", any_text},
+    {&DeviceCiRecord::last_boot, "last_boot", epoch_text},
+    {&DeviceCiRecord::os_install_date, "install_date", epoch_text},
+    {&DeviceCiRecord::directory_site, "site", any_text},
+    {&DeviceCiRecord::encryption_summary, "encryption", summary_word},
+    {&DeviceCiRecord::mdm_enrolled, "mgmt", bool_word},
+    {&DeviceCiRecord::mdm_provider, "mgmt", any_text},
+    {&DeviceCiRecord::vm_flag, "virt", yes_no_word},
+    {&DeviceCiRecord::hypervisor, "virt", any_text},
+};
 // At most this many distinct unregistered tokens appear in the once-per-blob debug line.
 constexpr std::size_t kMaxLoggedDropped = 8;
 
@@ -268,6 +304,22 @@ DeviceCiRecord parse_v2(const std::string& blob) {
         for (std::size_t c = 0; c < row.size() && c + 1 < f.size(); ++c)
             row[c] = std::move(f[c + 1]);
         a.sec.rows.push_back(std::move(row));
+    }
+
+    // Trust boundary: a value is kept only under its section reading `ok` or `constrained`, and
+    // only inside its vocabulary. One outside it is blanked and disclosed on the section.
+    for (const auto& p : kPostureScalars) {
+        const auto i = device_ci_section_index(p.section);
+        std::string& value = rec.*p.field;
+        if (!i || value.empty())
+            continue;
+        auto& a = acc[*i];
+        if (a.sec.level != "ok" && a.sec.level != "constrained") {
+            value.clear();
+        } else if (!p.valid(value)) {
+            value.clear();
+            a.note = kValueShapeNote;
+        }
     }
 
     for (std::size_t i = 0; i < kDeviceCiSectionCount; ++i) {

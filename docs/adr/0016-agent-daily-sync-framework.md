@@ -2403,7 +2403,9 @@ maker. `encryption_summary` is `full`, `partial` or `none`, from the `encryption
 `decrypting` or `unknown` volume, a partial listing, no volume) leaves it blank and the `encryption`
 section reads `constrained|agent:encryption_unknown`. A Linux listing names encrypted containers
 only, an empty one included, so it leaves it blank and the section reads
-`unavailable|agent:encryption_summary_not_derivable`.
+`unavailable|agent:encryption_summary_not_derivable`. The server keeps one of these values only under
+a section that reads `ok` or `constrained`, and blanks one outside its vocabulary (the summary, the two
+yes/no and true/false words and the two unix times), with `server:value_shape` on the section.
 
 **Fleet switches.** `mgmt_posture`, `virtualization` and `bitlocker`, on by default, gate their
 reads: a switched-off plugin is not dispatched and its section reads `disabled|switched_off`. The

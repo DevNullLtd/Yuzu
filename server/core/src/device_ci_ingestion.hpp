@@ -41,7 +41,9 @@ namespace yuzu::server {
 /// machine-id, OS and posture scalars), then kind-tagged list records and per-section `status`
 /// records. Every field is scrubbed + clamped like v1; an unregistered status section
 /// or unknown kind is ignored; list rows past a kind's cap are dropped and the section
-/// is marked `constrained` / `server_cap:<n>`; a `machine_id_hash` that is not hex (or
+/// is marked `constrained` / `server_cap:<n>`; an OS or posture scalar is kept only under its
+/// section reading `ok` or `constrained` and inside its vocabulary (else blank, with
+/// `server:value_shape` on a readable section); a `machine_id_hash` that is not hex (or
 /// "-") is blanked and the `machine_id` section marked `constrained` /
 /// `server:machine_id_shape`. `blob_version` is 2 and `content_hash`
 /// is the sha256 of the received bytes (empty if the digest failed — the store then
