@@ -2858,6 +2858,20 @@ TEST_CASE("protocols legs: each Apache main file decides for itself whether its 
     CHECK(defaults(global + vhost, global + vhost).empty());
 }
 
+TEST_CASE("protocols legs: nginx server blocks are numbered once across a source's main files", "[protocols][legs]") {
+    Fake f;
+    const std::string server = "server {\n listen 443 ssl;\n ssl_certificate /etc/ssl/a.pem;\n}\n";
+    f.files["/opt/homebrew/etc/nginx/nginx.conf"] = server;
+    f.files["/usr/local/etc/nginx/nginx.conf"] = server;
+    const auto g = collect(find(plan_macos(), "mac.nginx"), f);
+    const auto count = [&](std::string_view needle) {
+        return std::count_if(g.rows.begin(), g.rows.end(),
+                             [&](const std::string& r) { return r.find(needle) != std::string::npos; });
+    };
+    CHECK(count("|server:1|443|") == 1);
+    CHECK(count("|server:2|443|") == 1);
+}
+
 TEST_CASE("protocols legs: an absent IncludeOptional target is not a gap, an absent Include target is", "[protocols][legs]") {
     const auto run_one = [](std::string_view directive) {
         Fake f;

@@ -555,6 +555,7 @@ public:
     /// ONE, at `apache_default_at`, the first main file that needs it (empty: none does).
     ApacheState apache;
     std::string apache_default_at;
+    std::size_t nginx_servers = 0; ///< server blocks opened by the source's main files so far
 
     Emitter& out() { return out_; }
     ParseEnd& end() { return end_; }
@@ -985,8 +986,12 @@ inline FileParse nginx_parse(std::string conf_prefix) {
     return [conf_prefix](Src& s, const std::string& path, std::string_view text) {
         NginxState st;
         st.conf_prefix = conf_prefix;
+        st.servers_opened = s.nginx_servers; // a block's scope is its ordinal in the source
         const auto f = s.ctx(path);
-        return parse_nginx_conf(text, f, st, s.out(), s.include_fn({conf_prefix, false})) && finish_nginx_conf(f, st, s.out());
+        const bool more =
+            parse_nginx_conf(text, f, st, s.out(), s.include_fn({conf_prefix, false})) && finish_nginx_conf(f, st, s.out());
+        s.nginx_servers = st.servers_opened;
+        return more;
     };
 }
 
