@@ -25,9 +25,10 @@
  *     entry only when the send reports success; a false return OR a throw retains
  *     the entry and STOPS the drain (the stream is down - do not burn N syscalls).
  *   - SEPARATE coalescing domains. compliance / health each coalesce to the latest
- *     per rule independently; a health event never overwrites a pending compliance
- *     event for the same rule. Lifecycle is NOT a domain this class accepts - see
- *     GuardianLifecycleLog below and enqueue()'s rejection of it.
+ *     per rule independently (fix results are capped, not latest-wins); a health
+ *     event never overwrites a pending compliance event for the same rule.
+ *     Lifecycle is NOT a domain this class accepts - see GuardianLifecycleLog below
+ *     and enqueue()'s rejection of it.
  *   - generation-tagged, purged on rule update/disable: a stale verdict from a
  *     superseded generation is dropped. The result of a fix write is kept and sent.
  *   - event_id + timestamp fixed at ENQUEUE (the caller sets them; this stays free
@@ -173,24 +174,31 @@ enum class SendResult {
 };
 
 /// FIFO, per-(domain,rule_id)-coalesced, capacity-bounded emit buffer. A Compliance
-/// entry that reports a fix attempt has a slot of its own, one for success and one for
-/// failure, so neither a later verdict nor a result of the other outcome overwrites it.
-/// Two unsent results of one rule and outcome fold into the later one, which moves to
-/// the tail and counts the earlier in collapsed_count. A stalled-write health report has a slot of
-/// its own too. drop_rule keeps fix results: the write they describe was made.
+/// entry that reports a fix attempt never shares a slot with a verdict: each unsent
+/// result has a slot of its own, up to kMaxPendingFixResults per rule and outcome
+/// (success, failure). Past that, a new result folds into the newest of them, which
+/// moves to the tail and counts the replaced one in collapsed_count (the replaced
+/// result's event_id is then never sent). A stalled-write health report has a slot
+/// apart from the other health reports. drop_rule and purge_stale keep fix results:
+/// the write they describe was made.
 /// Non-thread-safe by design: the runtime serialises access under its registry
 /// mutex. A std::list preserves enqueue order with O(1) coalesce-in-place (the
 /// index maps a key to the node, whose iterator stays valid across other edits)
 /// and O(1) pop of a drained head.
 class GuardianOutbox {
 public:
+    /// Unsent fix results one rule may hold per outcome. Bounds a rule that is rewritten
+    /// over and over, which could otherwise fill the buffer and block other rules.
+    static constexpr std::size_t kMaxPendingFixResults = 16;
+
     explicit GuardianOutbox(std::size_t capacity) : capacity_(capacity) {}
 
-    /// Buffer `e`, coalescing to the latest for its (domain, rule_id). Returns
-    /// false iff a NEW key would exceed capacity - the caller then leaves the eval
+    /// Buffer `e`, coalescing to the latest for its (domain, rule_id); a fix result
+    /// takes a new slot until its rule and outcome hold kMaxPendingFixResults. Returns
+    /// false iff a NEW slot would exceed capacity - the caller then leaves the eval
     /// pending (does NOT commit its decider copy) and this bumps the backpressure
-    /// counter. Coalescing an existing key never grows the buffer, so it always
-    /// succeeds and replaces the payload/id/timestamp/generation in place.
+    /// counter. Coalescing never grows the buffer, so it always succeeds and replaces
+    /// the payload/id/timestamp/generation.
     ///
     /// Also returns false (no counter bump - this is a caller bug, not a capacity
     /// condition) for a Lifecycle-domain entry: this class's coalescing semantics
@@ -202,13 +210,16 @@ public:
             return false;
         const Key k = key_of(e);
         const auto it = index_.find(k);
-        if (it != index_.end()) {
+        if (it != index_.end() && it->second.count >= slots_of(k)) {
+            const auto newest = it->second.newest;
             const bool fix = k.fix != 0;
             if (fix)
-                e.drift.collapsed_count += it->second->drift.collapsed_count + 1;
-            *it->second = std::move(e); // coalesce: latest observation wins
+                e.drift.collapsed_count += newest->drift.collapsed_count + 1;
+            if (is_fix_result(k))
+                ++fix_results_folded_;
+            *newest = std::move(e); // coalesce: latest observation wins
             if (fix) // a result keeps emit order: it must not be sent ahead of older entries
-                pending_.splice(pending_.end(), pending_, it->second);
+                pending_.splice(pending_.end(), pending_, newest);
             return true;
         }
         if (pending_.size() >= capacity_) {
@@ -216,12 +227,14 @@ public:
             return false; // never evict a buffered entry
         }
         pending_.push_back(std::move(e));
-        index_.emplace(k, std::prev(pending_.end()));
+        Slots& held = index_[k];
+        held.newest = std::prev(pending_.end());
+        ++held.count;
         return true;
     }
 
     /// Atomically buffer a SET of entries: both-or-neither. Returns false iff the
-    /// NEW keys among them would exceed capacity, in which case NONE are buffered
+    /// NEW slots among them would exceed capacity, in which case NONE are buffered
     /// (and the backpressure counter bumps once) so the caller leaves the whole eval
     /// pending. Used for the health-recovery pair (guard.healthy + the verdict) which
     /// must land together or not at all - a partial commit would advance decider state
@@ -231,14 +244,19 @@ public:
             if (e.domain == OutboxDomain::Lifecycle) // see enqueue()'s rejection note
                 return false;
         }
-        std::size_t new_keys = 0;
-        std::unordered_set<Key, KeyHash> adding;
+        std::size_t new_slots = 0;
+        std::unordered_map<Key, std::size_t, KeyHash> adding;
         for (const auto& e : entries) {
             const Key k = key_of(e);
-            if (index_.find(k) == index_.end() && adding.insert(k).second)
-                ++new_keys;
+            const auto it = index_.find(k);
+            const std::size_t held = it == index_.end() ? 0 : it->second.count;
+            std::size_t& more = adding[k];
+            if (held + more < slots_of(k)) {
+                ++more;
+                ++new_slots;
+            }
         }
-        if (pending_.size() + new_keys > capacity_) {
+        if (pending_.size() + new_slots > capacity_) {
             ++backpressure_drops_;
             return false;
         }
@@ -266,7 +284,7 @@ public:
             }
             if (r != SendResult::Sent)
                 break;
-            index_.erase(key_of(front));
+            release_slot(key_of(front));
             pending_.pop_front();
             ++sent;
         }
@@ -297,7 +315,7 @@ public:
     bool pop_front_if(std::string_view event_id) {
         if (pending_.empty() || pending_.front().event_id != event_id)
             return false;
-        index_.erase(key_of(pending_.front()));
+        release_slot(key_of(pending_.front()));
         pending_.pop_front();
         if (pending_.empty())
             ++empty_epoch_;
@@ -310,8 +328,8 @@ public:
         bool removed = false;
         for (auto it = pending_.begin(); it != pending_.end();) {
             // Only a matching entry builds its Key, which allocates.
-            if (it->rule_id == rule_id && (key_of(*it).fix == 0 || key_of(*it).fix == 3)) {
-                index_.erase(key_of(*it));
+            if (it->rule_id == rule_id && !is_fix_result(key_of(*it))) {
+                release_slot(key_of(*it));
                 it = pending_.erase(it);
                 removed = true;
             } else {
@@ -323,12 +341,14 @@ public:
     }
 
     /// Drop pending entries for a rule that predate `active_generation` (a
-    /// superseded generation must never send). Entries at or above it are kept.
+    /// superseded generation must never send). Entries at or above it are kept, and
+    /// so are fix results of any generation.
     void purge_stale(const std::string& rule_id, std::uint64_t active_generation) {
         bool removed = false;
         for (auto it = pending_.begin(); it != pending_.end();) {
-            if (it->rule_id == rule_id && it->generation < active_generation) {
-                index_.erase(key_of(*it));
+            if (it->rule_id == rule_id && it->generation < active_generation &&
+                !is_fix_result(key_of(*it))) {
+                release_slot(key_of(*it));
                 it = pending_.erase(it);
                 removed = true;
             } else {
@@ -344,6 +364,9 @@ public:
     [[nodiscard]] std::size_t capacity() const { return capacity_; }
     /// Count of rejected enqueues (never-evicted backpressure), for telemetry.
     [[nodiscard]] std::uint64_t backpressure_drops() const { return backpressure_drops_; }
+    /// Count of fix results folded into a newer one at the per-rule cap, each one an
+    /// event_id that is never sent.
+    [[nodiscard]] std::uint64_t fix_results_folded() const { return fix_results_folded_; }
     /// #3972: counts removals that left the list EMPTY (pop_front_if, drop_rule, purge_stale);
     /// never bumped by enqueue/enqueue_all/coalesce. A reader that remembered the value when
     /// it started waiting on this list can tell "the list emptied since" from "same head
@@ -376,9 +399,28 @@ private:
         }
     };
 
+    /// The pending entries of one key. Entries of a key leave in the order they were
+    /// added (drop_rule and purge_stale remove only single-slot keys), so `newest` stays
+    /// valid while `count` is not zero.
+    struct Slots {
+        std::size_t count{0};
+        std::list<OutboxEntry>::iterator newest;
+    };
+    [[nodiscard]] static bool is_fix_result(const Key& k) { return k.fix == 1 || k.fix == 2; }
+    [[nodiscard]] static std::size_t slots_of(const Key& k) {
+        return is_fix_result(k) ? kMaxPendingFixResults : 1;
+    }
+    /// One entry of `k` is leaving the list.
+    void release_slot(const Key& k) {
+        const auto it = index_.find(k);
+        if (it != index_.end() && --it->second.count == 0)
+            index_.erase(it);
+    }
+
     std::size_t capacity_;
     std::list<OutboxEntry> pending_;
-    std::unordered_map<Key, std::list<OutboxEntry>::iterator, KeyHash> index_;
+    std::unordered_map<Key, Slots, KeyHash> index_;
+    std::uint64_t fix_results_folded_{0};
     std::uint64_t backpressure_drops_{0};
     std::uint64_t empty_epoch_{0};
 };
@@ -387,7 +429,7 @@ private:
 /// entries (ADR-0021 Stage 2 rung 7, audit-on-arm). Deliberately NOT the same
 /// structure as GuardianOutbox: that class coalesces per (domain, rule_id) -
 /// latest wins - and its drop_rule()/purge_stale() erase a rule's entries
-/// (drop_rule keeps fix results). Both are correct and desired for a live
+/// (both keep fix results). Both are correct and desired for a live
 /// compliance/health verdict (only the latest matters, and a withdrawn rule's
 /// stale verdict must not send) but WRONG for an audit trail: a rule armed then
 /// quickly disabled must not have its "armed" evidence silently coalesced away

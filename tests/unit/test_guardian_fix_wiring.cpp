@@ -768,16 +768,18 @@ TEST_CASE("fix outbox: results keep their own slots and outlive the rule", "[gua
     REQUIRE(box.enqueue(entry("latest-drift", false, false)));
     CHECK(box.size() == 3); // the failure, the success, and the latest verdict
     REQUIRE(box.enqueue(entry("failed-2", true, false)));
-    CHECK(box.size() == 3);
-    CHECK(box.front_copy()->event_id == "latest-drift");
+    CHECK(box.size() == 4); // the second failure does not replace the first
+    CHECK(box.front_copy()->event_id == "failed-1");
     box.drop_rule("r1"); // the verdict goes; what was written stays
-    CHECK(box.size() == 2);
-    CHECK(box.front_copy()->event_id == "succeeded");
-    REQUIRE(box.pop_front_if("succeeded"));
-    const auto last = box.front_copy();
-    REQUIRE(last.has_value());
-    CHECK(last->event_id == "failed-2"); // moved to the tail: sends stay in emit order
-    CHECK(last->drift.collapsed_count == 1); // counts the failure it replaced
+    CHECK(box.size() == 3);
+    for (const char* id : {"failed-1", "succeeded", "failed-2"}) { // emit order
+        const auto head = box.front_copy();
+        REQUIRE(head.has_value());
+        CHECK(head->event_id == id);
+        CHECK(head->drift.collapsed_count == 0);
+        REQUIRE(box.pop_front_if(id));
+    }
+    CHECK(box.empty());
 }
 
 TEST_CASE("fix wiring: the engine builds the fix path only for an active spark path with actions",

@@ -7,6 +7,7 @@
 #include "guardian_outbox.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <cstdint>
 #include <optional>
@@ -516,4 +517,182 @@ TEST_CASE("guardian outbox: a later health event keeps an unsent stalled-write r
     CHECK(ob.size() == 2);
     ob.drop_rule("a"); // a withdrawn rule sends neither
     CHECK(ob.size() == 0);
+}
+
+namespace {
+/// The result of one fix write of `rule`.
+OutboxEntry fixr(const std::string& rule, const std::string& event_id, bool success = true,
+                 std::uint64_t gen = 1) {
+    auto e = comp(rule, gen, event_id, 100, "x");
+    e.drift.remediation_attempted = true;
+    e.drift.remediation_success = success;
+    return e;
+}
+std::vector<OutboxEntry> drain_entries(GuardianOutbox& ob) {
+    std::vector<OutboxEntry> got;
+    ob.drain([&](const OutboxEntry& e) {
+        got.push_back(e);
+        return SendResult::Sent;
+    });
+    return got;
+}
+std::vector<std::string> drain_ids(GuardianOutbox& ob) {
+    std::vector<std::string> ids;
+    for (const auto& e : drain_entries(ob))
+        ids.push_back(e.event_id);
+    return ids;
+}
+/// `n` results of one rule and outcome, ids "<prefix>0".."<prefix>n-1".
+void enqueue_fixes(GuardianOutbox& ob, const std::string& rule, const std::string& prefix, int n,
+                   bool success = true) {
+    for (int i = 0; i < n; ++i)
+        REQUIRE(ob.enqueue(fixr(rule, prefix + std::to_string(i), success)));
+}
+} // namespace
+
+TEST_CASE("guardian outbox: two unsent fix results of one rule and outcome are both sent",
+          "[spark][outbox][fix]") {
+    GuardianOutbox ob{8};
+    const bool success = GENERATE(true, false);
+    CAPTURE(success);
+    REQUIRE(ob.enqueue(fixr("a", "r1", success)));
+    REQUIRE(ob.enqueue(fixr("a", "r2", success)));
+    CHECK(ob.size() == 2);
+    const auto got = drain_entries(ob);
+    REQUIRE(got.size() == 2);
+    CHECK(got[0].event_id == "r1");
+    CHECK(got[1].event_id == "r2");
+    CHECK(got[0].drift.collapsed_count == 0);
+    CHECK(got[1].drift.collapsed_count == 0);
+}
+
+TEST_CASE("guardian outbox: fix results past the per-rule cap fold into the newest and are counted",
+          "[spark][outbox][fix]") {
+    GuardianOutbox ob{4096};
+    enqueue_fixes(ob, "a", "ok", 19);
+    CHECK(ob.size() == 16);
+    CHECK(ob.fix_results_folded() == 3);
+    // The other outcome and another rule have caps of their own.
+    enqueue_fixes(ob, "a", "bad", 16, false);
+    enqueue_fixes(ob, "b", "b", 16);
+    CHECK(ob.size() == 48);
+    CHECK(ob.fix_results_folded() == 3);
+
+    const auto got = drain_entries(ob);
+    REQUIRE(got.size() == 48);
+    for (int i = 0; i < 15; ++i) {
+        CHECK(got[i].event_id == "ok" + std::to_string(i));
+        CHECK(got[i].drift.collapsed_count == 0);
+    }
+    CHECK(got[15].event_id == "ok18"); // the newest, carrying the three it replaced
+    CHECK(got[15].drift.collapsed_count == 3);
+}
+
+TEST_CASE("guardian outbox: a fold past the cap moves to the tail, keeping emit order",
+          "[spark][outbox][fix]") {
+    GuardianOutbox ob{64};
+    enqueue_fixes(ob, "a", "r", 16);
+    REQUIRE(ob.enqueue(comp("b", 1, "verdict", 100, "x")));
+    REQUIRE(ob.enqueue(fixr("a", "late")));
+    const auto ids = drain_ids(ob);
+    REQUIRE(ids.size() == 17);
+    CHECK(ids[14] == "r14");
+    CHECK(ids[15] == "verdict");
+    CHECK(ids[16] == "late");
+}
+
+TEST_CASE("guardian outbox: one flapping rule cannot take the buffer", "[spark][outbox][fix]") {
+    GuardianOutbox ob{4096};
+    for (int i = 0; i < 5000; ++i)
+        REQUIRE(ob.enqueue(fixr("a", "r" + std::to_string(i), i % 2 == 0)));
+    CHECK(ob.size() == 32);
+    CHECK(ob.backpressure_drops() == 0);
+    REQUIRE(ob.enqueue(comp("b", 1, "verdict", 100, "x")));
+}
+
+TEST_CASE("guardian outbox: fix results stay FIFO with verdicts and health, which still coalesce",
+          "[spark][outbox][fix]") {
+    GuardianOutbox ob{16};
+    REQUIRE(ob.enqueue(fixr("a", "f1")));
+    REQUIRE(ob.enqueue(comp("a", 1, "v1", 100, "x")));
+    REQUIRE(ob.enqueue(OutboxEntry::health("a", 1, "h1", 101, false, "io")));
+    REQUIRE(ob.enqueue(fixr("a", "f2")));
+    REQUIRE(ob.enqueue(comp("a", 1, "v2", 102, "y")));
+    REQUIRE(ob.enqueue(OutboxEntry::health("a", 1, "h2", 103, true, "")));
+    auto s1 = OutboxEntry::health("a", 1, "s1", 104, false, "stalled");
+    s1.write_stalled = true;
+    auto s2 = s1;
+    s2.event_id = "s2";
+    REQUIRE(ob.enqueue(std::move(s1)));
+    REQUIRE(ob.enqueue(std::move(s2)));
+    CHECK(ob.fix_results_folded() == 0); // latest-wins slots are not fix folds
+    CHECK(drain_ids(ob) == std::vector<std::string>{"f1", "v2", "h2", "f2", "s2"});
+}
+
+TEST_CASE("guardian outbox: drop_rule and purge_stale keep every unsent fix result",
+          "[spark][outbox][fix]") {
+    GuardianOutbox ob{16};
+    REQUIRE(ob.enqueue(fixr("a", "f1")));
+    REQUIRE(ob.enqueue(fixr("a", "f2")));
+    REQUIRE(ob.enqueue(fixr("a", "f3", false)));
+    REQUIRE(ob.enqueue(comp("a", 1, "v", 100, "x")));
+    REQUIRE(ob.enqueue(OutboxEntry::health("a", 1, "h", 101, false, "io")));
+    SECTION("drop_rule") {
+        ob.drop_rule("a");
+    }
+    SECTION("purge_stale") {
+        ob.purge_stale("a", 2);
+    }
+    CHECK(drain_ids(ob) == std::vector<std::string>{"f1", "f2", "f3"});
+}
+
+TEST_CASE("guardian outbox: a popped fix result frees exactly its own slot",
+          "[spark][outbox][fix]") {
+    GuardianOutbox ob{4096};
+    enqueue_fixes(ob, "a", "r", 16);
+    REQUIRE(ob.pop_front_if("r0"));
+    REQUIRE(ob.enqueue(fixr("a", "s0"))); // the freed slot
+    CHECK(ob.size() == 16);
+    CHECK(ob.fix_results_folded() == 0);
+    REQUIRE(ob.enqueue(fixr("a", "s1"))); // full again: folds into s0
+    CHECK(ob.size() == 16);
+    CHECK(ob.fix_results_folded() == 1);
+
+    // Every slot freed one at a time, then a full round again.
+    for (int i = 1; i < 16; ++i)
+        REQUIRE(ob.pop_front_if("r" + std::to_string(i)));
+    REQUIRE(ob.pop_front_if("s1"));
+    CHECK(ob.empty());
+    enqueue_fixes(ob, "a", "t", 17);
+    CHECK(ob.size() == 16);
+    CHECK(ob.fix_results_folded() == 2);
+}
+
+TEST_CASE("guardian outbox: a drained fix result frees its slot", "[spark][outbox][fix]") {
+    GuardianOutbox ob{4096};
+    enqueue_fixes(ob, "a", "r", 16);
+    REQUIRE(drain_ids(ob).size() == 16);
+    enqueue_fixes(ob, "a", "s", 16);
+    CHECK(ob.size() == 16);
+    CHECK(ob.fix_results_folded() == 0);
+}
+
+TEST_CASE("guardian outbox: a full buffer refuses another fix result, and a pair is all or none",
+          "[spark][outbox][fix]") {
+    GuardianOutbox ob{2};
+    REQUIRE(ob.enqueue(fixr("a", "f1")));
+    REQUIRE(ob.enqueue(comp("b", 1, "v", 100, "x")));
+    CHECK_FALSE(ob.enqueue(fixr("a", "f2")));
+    CHECK_FALSE(ob.enqueue_all({fixr("a", "f2")}));
+    CHECK(ob.backpressure_drops() == 2);
+    CHECK(ob.fix_results_folded() == 0);
+    CHECK(drain_ids(ob) == std::vector<std::string>{"f1", "v"});
+
+    // Two results of one rule are two slots: room for one admits neither.
+    REQUIRE(ob.enqueue(comp("b", 1, "v2", 100, "x")));
+    std::vector<OutboxEntry> pair;
+    pair.push_back(fixr("a", "p1"));
+    pair.push_back(fixr("a", "p2"));
+    CHECK_FALSE(ob.enqueue_all(std::move(pair)));
+    CHECK(drain_ids(ob) == std::vector<std::string>{"v2"});
 }
