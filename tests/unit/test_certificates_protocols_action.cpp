@@ -2424,3 +2424,21 @@ TEST_CASE("protocols resolver: the slice clock is asked between the decoded obje
     CHECK(b.resolve == Resolve::resolved);
     CHECK(f.calls.size() == reads + 1);
 }
+
+TEST_CASE("protocols source: the digest of a mixed row set is pinned and a setting is delivered as the leg emitted it",
+          "[protocols][source]") {
+    auto script = std::make_shared<Script>();
+    script->rows = {setting_row("k0"), Row{sha1_binding_of(kThumb)}, setting_row("k1")};
+    const auto spec = scripted("t.one", Family::tls, "alpha", script);
+    Fake fake;
+    const auto c = protocol_source(spec, slice_state(fake)).read("", 100, 1u << 20);
+    REQUIRE(c.items.size() == 3);
+    CHECK(c.items[0].row == format_row(script->rows[0]));
+    CHECK(c.items[1].row != format_row(script->rows[1])); // the binding was resolved, on a copy
+    CHECK(c.items[2].row == format_row(script->rows[2]));
+    // the digest is of the rows as the leg emitted them: a cursor sealed over it stays valid between builds
+    std::string hex;
+    for (const auto byte : digest_of_rows(*script, 3))
+        hex += std::string{"0123456789abcdef"[byte >> 4], "0123456789abcdef"[byte & 0xF]};
+    CHECK(hex == "6606adceb0b0140e78f50cbab4ae9a95");
+}
