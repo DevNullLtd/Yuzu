@@ -830,6 +830,7 @@ TEST_CASE("protocols servers: an ssl_conf_command or SSLOpenSSLConfCmd value tha
         const auto& s = S(r.rows[0]);
         CHECK(s.key == key);
         CHECK(s.value == "-");
+        CHECK(s.scope.ends_with(";value_withheld=pin_name"));
         CHECK(s.origin == Origin::explicit_);
         const auto all = format_row(r.rows[0]) + s.scope + s.key + s.value + s.locator;
         for (const auto* needle : {"pin-value", "pin-source", "PIN-Value", "PIN-VALUE", "S3CRET", "?", "pkcs11"})
@@ -882,15 +883,17 @@ TEST_CASE("protocols servers: make_setting withholds a value that names a PIN an
     const auto s = make_setting(f, Role::server, Origin::explicit_, 7, "http", "ssl_conf_command", std::move(big));
     CHECK(s.value == "-");
     CHECK(s.value.capacity() < 64); // the 64 KiB token's heap buffer is gone, not just shortened
-    // Everything but the value is untouched.
+    // The scope says why; origin, key and locator are as written.
     CHECK(s.origin == Origin::explicit_);
-    CHECK(s.scope == "http");
+    CHECK(s.scope == "http;value_withheld=pin_name");
     CHECK(s.key == "ssl_conf_command");
     CHECK(s.locator == "/etc/nginx/nginx.conf:7");
     // A value that names neither PIN word is unchanged, and so is a bare URI scheme.
     CHECK(make_setting(f, Role::server, Origin::explicit_, 1, "http", "k", "TLSv1.2 TLSv1.3").value == "TLSv1.2 TLSv1.3");
     CHECK(make_setting(f, Role::server, Origin::explicit_, 1, "http", "k", "pkcs11:token=x;object=k").value ==
           "pkcs11:token=x;object=k");
+    CHECK(make_setting(f, Role::server, Origin::explicit_, 1, "http", "k", "TLSv1.2 TLSv1.3").scope == "http");
+    CHECK(make_setting(f, Role::server, Origin::explicit_, 1, "http", "k", "pkcs11:token=x;object=k").scope == "http");
 }
 
 TEST_CASE("protocols servers: a quoted nginx argument keeps every backslash nginx keeps", "[protocols][servers]") {
