@@ -21,6 +21,7 @@
 #include <windows.h>
 
 #include "guard_win_handle.hpp" // agents/core/src
+#include "win_trusted_scratch_dir.hpp"
 #endif
 
 #include <catch2/catch_test_macros.hpp>
@@ -226,7 +227,8 @@ TEST_CASE("a real Windows mapped-file listing of this process holds its own exec
 // of its file. A failure here means a name says nothing about which file is mapped.
 TEST_CASE("a mapped image renamed and replaced is listed under its new name with its own identity",
           "[mapped_files][bounded_os_call][agent]") {
-    const auto dir = yuzu::test::unique_temp_path("yuzu_test_mapped_");
+    const yuzu::test::ProgramDataScratch scratch; // the temp volume may not be one the hash trusts
+    const auto dir = scratch.dir() / yuzu::test::unique_temp_path("yuzu_test_mapped_").filename();
     REQUIRE(std::filesystem::create_directory(dir));
     yuzu::test::ScopeExit remove{[&] {
         std::error_code ec;

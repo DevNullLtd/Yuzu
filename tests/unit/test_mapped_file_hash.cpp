@@ -32,6 +32,7 @@
 #include <windows.h>
 
 #include "guard_win_handle.hpp" // agents/core/src
+#include "win_trusted_scratch_dir.hpp"
 
 #include <win_str.hpp>
 #endif
@@ -192,7 +193,9 @@ DescriptorHashRead hashed(const MappedFileHashRequest& request) {
 
 TEST_CASE("the listed file is hashed by its NT name, and only while the name is that file",
           "[mapped_files][bounded_os_call][agent]") {
-    const yuzu::test::TempDir dir{"yuzu_test_mapped_"};
+    const yuzu::test::ProgramDataScratch scratch; // the temp volume may not be one the hash trusts
+    yuzu::test::TempDir dir{"yuzu_test_mapped_"};
+    dir.path = scratch.dir() / dir.path.filename();
     REQUIRE(std::filesystem::create_directory(dir.path));
     const auto path = dir.path / "mapped.bin";
     std::ofstream(path, std::ios::binary) << "first contents of a mapped file\n";

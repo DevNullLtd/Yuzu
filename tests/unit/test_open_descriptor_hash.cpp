@@ -26,6 +26,7 @@
 
 #include "guard_win_handle.hpp" // agents/core/src
 #include "win_held_file.hpp"    // hash_held_file_on_worker, HeldHashCache (agents/core/src)
+#include "win_trusted_scratch_dir.hpp"
 #endif
 
 #include <catch2/catch_test_macros.hpp>
@@ -1000,6 +1001,8 @@ namespace {
 
 using WinHandle = yuzu::agent::detail::ScopedWinHandle<&yuzu::agent::detail::close_handle_>;
 
+using yuzu::test::Volume;
+
 constexpr DWORD kShareAll = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
 std::uint64_t value_of(const WinHandle& handle) {
@@ -1049,85 +1052,17 @@ WinHandle open_for_read(const std::filesystem::path& path, DWORD share) {
 }
 
 /// Whether the leg believes the stamp of the volume `handle` is on: it refuses every other volume.
-bool volume_name(const WinHandle& handle, std::string& narrow) {
-    wchar_t name[MAX_PATH + 1] = {};
-    if (!::GetVolumeInformationByHandleW(handle.get(), nullptr, 0, nullptr, nullptr, nullptr, name,
-                                         static_cast<DWORD>(std::size(name))))
-        return false;
-    narrow.clear();
-    for (const wchar_t* c = name; *c != L'\0'; ++c)
-        narrow.push_back(*c < 0x80 ? static_cast<char>(*c) : '?');
-    return true;
-}
-
 bool volume_trusted(const WinHandle& handle) {
     std::string narrow;
-    REQUIRE(volume_name(handle, narrow));
+    REQUIRE(yuzu::test::volume_name(handle.get(), narrow));
     return sh::stamp_trusted_windows_volume(narrow);
 }
-
-/// Whether the leg believes the stamp of the volume that holds the directory `dir`. A directory that cannot be opened
-/// or asked is untrusted, and nothing throws: a scratch directory's constructor calls this after it made the directory.
-bool directory_volume_trusted(const std::filesystem::path& dir) {
-    const WinHandle handle{::CreateFileW(dir.c_str(), FILE_READ_ATTRIBUTES, kShareAll, nullptr, OPEN_EXISTING,
-                                         FILE_FLAG_BACKUP_SEMANTICS, nullptr)};
-    std::string narrow;
-    return handle && volume_name(handle, narrow) && sh::stamp_trusted_windows_volume(narrow);
-}
-
-/// Where a fixture file goes: the temp directory, or a directory under %ProgramData% (the system drive).
-enum class Volume { trusted_if_possible, temp };
-
-/// A directory of its own under %ProgramData%, made only when the temp volume is not trusted and the system drive's
-/// volume is; `path` is empty otherwise. The runner's temp directory can be on a volume that is not named NTFS, and
-/// the trust rule is that name alone, so a fixture file there reads as untrusted. Removed with its contents.
-struct ProgramDataScratch {
-    std::filesystem::path path;
-    std::string note; // why `path` is empty: a failure then names the step that was not taken
-    explicit ProgramDataScratch(Volume volume) {
-        if (volume == Volume::temp) {
-            note = "the case asked for the temp volume";
-            return;
-        }
-        if (directory_volume_trusted(std::filesystem::temp_directory_path())) {
-            note = "the temp volume is trusted";
-            return;
-        }
-        wchar_t base[MAX_PATH + 1] = {};
-        const DWORD length = ::GetEnvironmentVariableW(L"ProgramData", base, static_cast<DWORD>(std::size(base)));
-        if (length == 0 || length >= std::size(base)) {
-            note = "the temp volume is untrusted and %ProgramData% is unset or too long";
-            return;
-        }
-        const auto dir =
-            std::filesystem::path{base} / yuzu::test::unique_temp_path("yuzu_test_descriptor_hash_dir_").filename();
-        std::error_code ec;
-        if (!std::filesystem::create_directory(dir, ec)) {
-            note = "the temp volume is untrusted and %ProgramData% cannot hold a directory (" + ec.message() + ")";
-            return;
-        }
-        if (directory_volume_trusted(dir)) {
-            path = dir;
-        } else {
-            std::filesystem::remove(dir, ec);
-            note = "neither the temp volume nor the %ProgramData% volume is trusted";
-        }
-    }
-    ~ProgramDataScratch() {
-        if (!path.empty()) {
-            std::error_code ec;
-            std::filesystem::remove_all(path, ec);
-        }
-    }
-    ProgramDataScratch(const ProgramDataScratch&) = delete;
-    ProgramDataScratch& operator=(const ProgramDataScratch&) = delete;
-};
 
 /// A file of known bytes, written and closed: a case opens it as it needs. It is on the temp volume when that volume
 /// is trusted, else under %ProgramData% when that volume is, else on the temp volume (the cases then skip, or fail
 /// where CI requires them). `Volume::temp` keeps it on the temp volume whatever that volume is.
 struct WinFile {
-    ProgramDataScratch scratch; // declared first: destroyed after the file
+    yuzu::test::ProgramDataScratch scratch; // declared first: destroyed after the file
     yuzu::test::TempDbFile file;
     std::vector<unsigned char> bytes;
     explicit WinFile(unsigned char salt = 0, Volume volume = Volume::trusted_if_possible)
