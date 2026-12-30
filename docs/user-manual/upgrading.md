@@ -239,6 +239,52 @@ section of this page): every writer runs this build. What it does:
   connection that held a credential writes `credential=removed` in its `attempted` and `success` rows.
 - **One new OpenAPI operation.** The document has `postOutboundConnectionsByIdCredentialTest`, typed.
 
+## Behaviour change: an outbound connection can carry TLS trust settings (REST and MCP read)
+
+An outbound connection can name the certificate authorities it trusts, the server keys it accepts and the
+lowest TLS version it speaks (`tls` on `POST` and `PUT /api/v1/outbound/connections`). See [TLS trust
+settings](outbound-connections.md#tls-trust-settings) and [the connection
+reference](../outbound-connections.md#tls-trust-settings).
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics
+section of this page): every writer runs this build. What it does:
+
+- **Schema version 5 of `outbound_connection_store`.** The table `connection_tls` holds one row for a
+  connection that has settings: `ca_pem`, `spki_pins` (one comma-joined text) and `min_version`
+  (`1.2` or `1.3`, checked), with a check that a row never holds only defaults, and a foreign key to
+  `connection` that cascades on delete. A connection without settings has no row. The server reads the table
+  at start and refuses to start without it. A row that cannot be read back in its canonical form is a failed
+  read, never an empty answer. A database dump holds the settings in the clear: they are public data.
+- **A CA bundle is the only trust for its connection.** The operating system's trust store is not used for
+  it, so the bundle must hold the root that the vendor's chain ends in. Pins are checked in addition to the
+  chain and the host name, and judge the server's own certificate only. The floor is `1.2` or `1.3`; nothing
+  lower can be stored or used.
+- **A change to the bundle or the pins needs the credential.** The sealed credential carries a digest of the
+  bundle and the pins when either is set. A replace that changes them without a credential is `400`
+  `credential_required`; with one, a staged next credential is dropped, as for a change of host. A change of
+  the floor alone keeps the credential. A connection with no bundle and no pins seals its credential as a
+  connection without settings does. A row whose bundle or pins differ from the sealed ones is refused
+  `credential_mismatch` on a send, a stage, a promote and a test, whichever way they differ. With scheme `none`
+  nothing is sealed, so a direct database edit of the settings is not detected.
+- **A replace must state `tls`** for a connection that has settings: the object, or `null` to remove it.
+  Leaving it out is `409` `tls_required`. A body with an object that sets nothing is `400` `bad_tls`; other
+  faults in `tls` are `400` `bad_body` with fixed text.
+- **A refusal is "not sent".** A certificate that fails the bundle, the host name or a pin, a server below the
+  floor, or settings that cannot be applied end the attempt before any request byte is written. The request
+  waits in `retry_wait` with the reason `not_sent` and is tried again, until it is delivered or expires. See the
+  [runbook](../outbound-runbook.md#a-vendors-certificate-is-refused).
+- **The token endpoint.** An `oauth2_client_credentials` connection uses all its settings for a token endpoint
+  at the connection's host and port, and the floor only for any other. The cached token is dropped when any
+  setting changes, and the test of a staged credential follows the same rule.
+- **Reads and audit.** The REST view returns `tls`: `null`, or `{ca_pem, ca_certificates, spki_pins,
+  min_version}`. The MCP reads return `null` or `{custom_ca, spki_pins, min_version}`. The create, update and
+  delete audit rows end with `tls=none` or `tls=ca:<n>,pins:<n>,min:<v>,trust:<16 hex digits>`, and an update
+  that changes them adds `tls_before=...`; no certificate or pin is audited. A client that checks the fields
+  of a connection should tolerate `tls`.
+- **Nothing else is added.** No route, permission, step-up row, metric or flag. The body limit of the
+  connection routes stays 96 KiB.
+- **To do.** Keep a spare pin before a vendor renews with a new key (a pin is the key, not the certificate).
+  Send `tls` on every replace of a connection that has it.
+
 ## ⚠️ Breaking: outbound connections refuse a client secret in a clear field and a host label over 63 bytes (REST)
 
 **In short.** Affected: automation that creates, replaces or stages outbound connections. To do: keep the client secret out of the scope, the token path and the extra fields, use host names whose labels are at most 63 bytes, and expect `400` `bad_oauth` and `400` `bad_host` for the rest.

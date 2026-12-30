@@ -1,0 +1,340 @@
+#!/usr/bin/env python3
+"""Mutation suite for the TLS trust settings of an outbound connection: the module
+(outbound_tls.cpp) and its use by the transport (outbound_transport.cpp).
+
+Each mutant is one text patch applied to a COPY of the server sources in a fresh temporary
+directory. The two sources and the unit tests of the module and of the transport, with the fake
+vendor fixture, are compiled with the compile commands of an existing build directory, the runner's
+own main, and linked against that build's libraries; only those objects come from the copy. The
+real files are only ever read: their SHA-256 is checked before and after the run. Only the cases
+tagged [outbound_tls] and [outbound_tls_transport] are run.
+
+  * The unmodified copy (baseline) must pass, run at least one case and skip none.
+  * A mutant is KILLED when the build succeeds, the run reports the baseline's case count and at
+    least one case fails. A build failure, a timeout, a crash or a patch whose anchor is not found
+    exactly once is an ERROR, never a kill.
+  * No test of these units needs Postgres.
+
+A few rules are held twice (the strict reader refuses a second begin marker inside a block, and
+the library refuses it too; the system store is switched off and the library does not load it
+beside a custom bundle); no mutant is written for the second copy, because no test can tell it
+from the first.
+
+Not a meson test: it is run by hand, one C++ build at a time:
+  nice -n 19 python3 <this file> --build DIR --report FILE
+
+usage: outbound_tls_mutants.py --build DIR [--only SUBSTR] [--jobs N] [--report FILE]
+                               [--baseline-only] [--check-anchors]
+--build is a configured and built meson directory whose source tree is at the commit under test.
+Exit 0 only when the baseline passes and every selected mutant is killed.
+
+  --baseline-only   build, link and run the unmodified copy, print its case count, and stop (no
+                    mutant). Run it as soon as the suite is written or changed, before a final run.
+  --check-anchors   no build: apply every patch of every mutant to the real file in memory (an
+                    anchor that is not found exactly once is an ERROR). Needs no --build.
+"""
+import argparse
+import concurrent.futures
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[4]
+SRC = "server/core/src"
+SOURCES = tuple(f"{SRC}/{n}.cpp" for n in ("outbound_tls", "outbound_transport"))
+TESTS = ("tests/unit/test_runner_main.cpp",) + tuple(f"tests/unit/server/{n}.cpp" for n in (
+    "fake_vendor/fake_vendor", "test_outbound_tls", "test_outbound_transport"))
+CASES = "[outbound_tls],[outbound_tls_transport]"
+
+# name, file under server/core/src, [(old, new)]. Every anchor must occur exactly once.
+MUTANTS = [
+    # ── outbound_tls.cpp ────────────────────────────────────────────────────
+    ("01-size-bound-removed", "outbound_tls.cpp", [
+        ("    if (pem.size() > kMaxCaBundleBytes)\n        return std::unexpected(TlsFault::CaTooLarge);\n",
+         "")]),
+    ("02-certificate-cap-off-by-one", "outbound_tls.cpp", [
+        ("if (entries.size() == kMaxCaCertificates)", "if (entries.size() == kMaxCaCertificates + 1)")]),
+    ("03-authority-check-removed", "outbound_tls.cpp", [
+        ("if (X509_check_ca(cert.get()) == 0)", "if (false)")]),
+    ("04-trailing-der-bytes-allowed", "outbound_tls.cpp", [
+        ("if (!cert || cursor != pem.data + pem.len)", "if (!cert)")]),
+    ("05-text-before-a-block-allowed", "outbound_tls.cpp", [
+        ("if (!pem.substr(pos).starts_with(kBegin))", "if (false)")]),
+    ("06-digest-over-the-text-not-the-der", "outbound_tls.cpp", [
+        ("    const auto digest =\n        sha256_bytes(std::string_view(reinterpret_cast<const char*>(der.data()), der.size()));",
+         "    const auto digest = sha256_bytes(block);")]),
+    ("07-expiry-off-by-a-second", "outbound_tls.cpp", [
+        ("static_cast<std::int64_t>(days) * kSecondsPerDay + seconds;",
+         "static_cast<std::int64_t>(days) * kSecondsPerDay + seconds + 1;")]),
+    ("08-pins-not-sorted", "outbound_tls.cpp", [
+        ("    std::ranges::sort(pins);\n", "")]),
+    ("09-duplicate-pin-allowed", "outbound_tls.cpp", [
+        ("if (std::ranges::adjacent_find(pins) != pins.end())", "if (false)")]),
+    ("10-pin-unused-bits-ignored", "outbound_tls.cpp", [
+        ("return (base64_value(text[kSpkiPinChars - 2]) & 0x03) == 0;", "return true;")]),
+    ("11-pin-alphabet-url-safe", "outbound_tls.cpp", [
+        ('"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";',
+         '"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";')]),
+    ("12-pin-count-cap-off-by-one", "outbound_tls.cpp", [
+        ("if (pins.size() > kMaxSpkiPins)", "if (pins.size() >= kMaxSpkiPins)")]),
+    ("13-floor-in-the-digest", "outbound_tls.cpp", [
+        ("    append_field(input, settings.ca_pem);\n",
+         "    append_field(input, settings.ca_pem);\n    append_field(input, name(settings.min_version));\n")]),
+    ("14-digest-without-lengths", "outbound_tls.cpp", [
+        ("    out += std::to_string(field.size());\n    out += ':';\n", "")]),
+    ("15-digest-ignores-the-pins", "outbound_tls.cpp", [
+        ("    for (const auto& pin : settings.spki_pins)\n        append_field(input, pin);\n", "")]),
+    ("16-any-pin-list-matches", "outbound_tls.cpp", [
+        ("return std::ranges::find(pins, seen) != pins.end();", "return true;")]),
+    ("17-only-the-first-pin-is-tried", "outbound_tls.cpp", [
+        ("return std::ranges::find(pins, seen) != pins.end();", "return pins.front() == seen;")]),
+    ("18-error-queue-left-alone", "outbound_tls.cpp", [
+        ("    ~ErrorQueueGuard() { ERR_clear_error(); }", "    ~ErrorQueueGuard() {}")]),
+    ("19-validate-accepts-a-non-canonical-bundle", "outbound_tls.cpp", [
+        ("        if (*bundle != settings.ca_pem)\n            return TlsFault::NotCanonical;\n", "")]),
+    ("20-validate-accepts-unsorted-pins", "outbound_tls.cpp", [
+        ("        if (*pins != settings.spki_pins)\n            return TlsFault::NotCanonical;\n", "")]),
+    ("21-validate-accepts-all-defaults", "outbound_tls.cpp", [
+        ("    if (!settings.narrows_trust() && settings.min_version == TlsFloor::Tls12)\n        return TlsFault::Empty;\n",
+         "")]),
+    ("22-validate-accepts-a-floor-outside-the-two", "outbound_tls.cpp", [
+        ("    if (settings.min_version != TlsFloor::Tls12 && settings.min_version != TlsFloor::Tls13)\n        return TlsFault::NotCanonical;\n",
+         "")]),
+    # ── outbound_transport.cpp ──────────────────────────────────────────────
+    ("30-pin-match-accepts-the-certificate", "outbound_transport.cpp", [
+        ("return httplib::SSLVerifierResponse::NoDecisionMade;",
+         "return httplib::SSLVerifierResponse::CertificateAccepted;")]),
+    ("31-pin-answers-swapped", "outbound_transport.cpp", [
+        ("return httplib::SSLVerifierResponse::NoDecisionMade;",
+         "return httplib::SSLVerifierResponse::CertificateRejected;"),
+        ("                return httplib::SSLVerifierResponse::CertificateRejected;\n            });",
+         "                return httplib::SSLVerifierResponse::NoDecisionMade;\n            });")]),
+    ("32-pin-mismatch-makes-no-decision", "outbound_transport.cpp", [
+        ("                return httplib::SSLVerifierResponse::CertificateRejected;\n            });",
+         "                return httplib::SSLVerifierResponse::NoDecisionMade;\n            });")]),
+    ("33-pin-verifier-set-without-pins", "outbound_transport.cpp", [
+        ("        if (!tls.spki_pins.empty()) {", "        if (true) {")]),
+    ("34-process-wide-ca-kept-beside-the-bundle", "outbound_transport.cpp", [
+        ("if (!own_ca && !cfg.ca_cert_path.empty())", "if (!cfg.ca_cert_path.empty())")]),
+    ("35-floor-not-applied", "outbound_transport.cpp", [
+        ("if (!version || !httplib::tls::set_min_version(ctx, *version))", "if (!version)")]),
+    ("36-floor-13-is-12", "outbound_transport.cpp", [
+        ("        return httplib::tls::Version::TLS1_3;", "        return httplib::tls::Version::TLS1_2;")]),
+    ("37-bundle-load-not-read-back", "outbound_transport.cpp", [
+        ("            if (!store_holds_exactly(ctx, tls.ca_pem))\n                return false;\n", "")]),
+    ("38-settings-failure-ignored", "outbound_transport.cpp", [
+        ("    if (tls_applies && !apply_tls(cli, call))\n        return false;\n",
+         "    if (tls_applies)\n        (void)apply_tls(cli, call);\n")]),
+    ("39-settings-failure-reads-as-a-refused-handshake", "outbound_transport.cpp", [
+        ('        spdlog::warn("OutboundTransport: send to {}: the TLS trust settings could not be applied",\n'
+         '                     url_log_host(call.request.url));\n'
+         '        out.core = core_of(OutcomeReason::LocalResourceUnavailable);',
+         '        spdlog::warn("OutboundTransport: send to {}: the TLS trust settings could not be applied",\n'
+         '                     url_log_host(call.request.url));\n'
+         '        out.core = core_of(OutcomeReason::PreWriteError);')]),
+    ("40-settings-applied-to-a-plain-address", "outbound_transport.cpp", [
+        ('const bool tls_applies = call.target.scheme == "https" && call.request.tls.has_value();',
+         "const bool tls_applies = call.request.tls.has_value();")]),
+]
+
+
+def hashes():
+    files = sorted((REPO / SRC).glob("outbound_*"))
+    files += [REPO / t for t in TESTS]
+    return {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
+
+
+def patch(text, patches, name):
+    for old, new in patches:
+        if text.count(old) != 1:
+            raise ValueError(f"{name}: anchor found {text.count(old)} times: {old[:60]!r}")
+        text = text.replace(old, new)
+    return text
+
+
+class Build:
+    """The compile and link commands of an existing build directory, retargeted to a copy."""
+
+    def __init__(self, build):
+        self.dir = build.resolve()
+        db = json.loads((self.dir / "compile_commands.json").read_text())
+        root = None
+        self.commands = {}
+        for entry in db:
+            path = Path(os.path.normpath(os.path.join(entry["directory"], entry["file"])))
+            if path.name == "server.cpp" and path.parent.name == "src":
+                root = path.parents[3]
+        if root is None:
+            raise RuntimeError("server.cpp is not in compile_commands.json")
+        self.root = root
+        for entry in db:
+            path = Path(os.path.normpath(os.path.join(entry["directory"], entry["file"])))
+            if path.is_relative_to(root):
+                self.commands.setdefault(path.relative_to(root).as_posix(), entry)
+        lines = (self.dir / "build.ninja").read_text().split("\n")
+        start = next(i for i, ln in enumerate(lines) if ln.startswith("build tests/yuzu_server_tests:"))
+        args = next(ln for ln in lines[start + 1:] if ln.lstrip().startswith("LINK_ARGS"))
+        self.link_args = shlex.split(args.split("=", 1)[1])
+
+    def compile(self, rel, tree, out):
+        entry = self.commands[rel]
+        args = shlex.split(entry["command"])
+        if Path(args[0]).name == "ccache":
+            args = args[1:]
+        cmd, skip = [], False
+        for a in args:
+            if skip:
+                skip = False
+            elif a in ("-o", "-MF", "-MQ", "-MT"):
+                skip = True
+            elif a in ("-c", "-MD", "-MMD", entry["file"]):
+                continue
+            else:
+                # include paths of the copied directories point at the copy
+                for d in (SRC, "tests/unit"):
+                    a = re.sub(rf"^(-I|-iquote|-isystem)?(\.\./)+{d}(?=$|/)",
+                               lambda m: (m.group(1) or "") + str(tree / d), a)
+                cmd.append(a)
+        cmd += ["-g0", "-c", str(tree / rel), "-o", str(out)]
+        done = subprocess.run(cmd, cwd=entry["directory"], capture_output=True, text=True,
+                              timeout=1800)
+        if done.returncode != 0:
+            raise RuntimeError(f"compile of {rel} failed:\n{done.stderr[:3000]}")
+
+    def link(self, objects, out):
+        cmd = ["c++", "-o", str(out), *map(str, objects), *self.link_args]
+        done = subprocess.run(cmd, cwd=self.dir, capture_output=True, text=True, timeout=1800)
+        if done.returncode != 0:
+            raise RuntimeError(f"link failed:\n{done.stderr[:3000]}")
+
+
+def build_and_run(build, args, work, name, target, patches, cache):
+    """(case count, failed count, skipped count) of the patched copy; raises otherwise. `cache`
+    holds the baseline objects, reused for every unit the patch cannot reach."""
+    tree = work / name
+    shutil.copytree(REPO / SRC, tree / SRC)
+    shutil.copytree(REPO / "tests/unit", tree / "tests/unit",
+                    ignore=shutil.ignore_patterns("*.cpp"))
+    for rel in TESTS:
+        shutil.copy(REPO / rel, tree / rel)
+    if target:
+        path = tree / SRC / target
+        path.write_text(patch(path.read_text(), patches, name))
+    objects, todo = [], []
+    for rel in SOURCES + TESTS:
+        reuse = rel in cache and (target is None or (target.endswith(".cpp")
+                                                     and Path(rel).name != target))
+        out = cache[rel] if reuse else tree / (Path(rel).stem + ".o")
+        objects.append(out)
+        if not reuse:
+            todo.append((rel, out))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        for f in [pool.submit(build.compile, rel, tree, out) for rel, out in todo]:
+            f.result()
+    if target is None:
+        cache.update(dict(zip(SOURCES + TESTS, objects)))
+    exe = tree / "t"
+    build.link(objects, exe)
+    run = subprocess.run([str(exe), CASES], capture_output=True, text=True, timeout=900)
+    out = run.stdout + run.stderr
+    ok = re.search(r"^All tests passed \(\d+ assertions? in (\d+) test cases?\)", out, re.M)
+    if ok and run.returncode == 0:
+        return int(ok.group(1)), 0, 0
+    bad = re.search(r"^test cases:\s+(\d+) \|.*$", out, re.M)
+    if bad and run.returncode >= 0:
+        line = bad.group(0)
+        failed = re.search(r"(\d+) failed", line)
+        skipped = re.search(r"(\d+) skipped", line)
+        return (int(bad.group(1)), int(failed.group(1)) if failed else 0,
+                int(skipped.group(1)) if skipped else 0)
+    raise RuntimeError(f"{name}: no usable test summary (rc {run.returncode}):\n{out[-2000:]}")
+
+
+def check_anchors(selected):
+    """Resolve every patch against the real file with no build. True when every anchor is found
+    exactly once and every patch changes its file."""
+    ok = True
+    for name, target, patches in selected:
+        try:
+            before = (REPO / SRC / target).read_text(encoding="utf-8")
+            if patch(before, patches, name) == before:
+                raise ValueError(f"{name}: the patch of {target} changed nothing")
+            print(f"{name}: anchors ok ({target})")
+        except ValueError as e:
+            ok = False
+            print(f"{name}: ERROR: {e}")
+    print("ANCHORS OK" if ok else "FAILED")
+    return ok
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--build", type=Path)
+    ap.add_argument("--only", default="")
+    ap.add_argument("--jobs", type=int, default=4)
+    ap.add_argument("--report")
+    ap.add_argument("--baseline-only", action="store_true",
+                    help="build and run the unmodified copy only, then stop")
+    ap.add_argument("--check-anchors", action="store_true",
+                    help="resolve every patch on the real files; no build")
+    args = ap.parse_args()
+    if args.check_anchors:
+        return 0 if check_anchors([m for m in MUTANTS if args.only in m[0]]) else 1
+    if args.build is None:
+        ap.error("--build is required (except with --check-anchors)")
+    before = hashes()
+    selected = [m for m in MUTANTS if args.only in m[0]]
+    if not selected:
+        print("no mutant matches --only")
+        return 2
+    commit = subprocess.run(["git", "-C", str(REPO), "rev-parse", "HEAD"], capture_output=True,
+                            text=True).stdout.strip()
+    dirty = subprocess.run(["git", "-C", str(REPO), "status", "--porcelain"], capture_output=True,
+                           text=True).stdout.strip()
+    lines = [f"commit {commit}" + (" (tree NOT clean)" if dirty else " (clean tree)")]
+
+    def note(line):
+        print(line, flush=True)
+        lines.append(line)
+
+    build = Build(args.build)
+    ok = True
+    with tempfile.TemporaryDirectory(prefix="yuzu_test_mut_") as td:
+        work, cache = Path(td), {}
+        cases, failed, skipped = build_and_run(build, args, work, "baseline", None, [], cache)
+        note(f"baseline: {cases} cases, {failed} failed, {skipped} skipped")
+        if failed or skipped or not cases:
+            ok = False
+        elif args.baseline_only:
+            pass
+        else:
+            for name, target, patches in selected:
+                try:
+                    n, f, _ = build_and_run(build, args, work, name, target, patches, cache)
+                    verdict = (f"KILLED (run, {f} cases failed)" if n == cases and f
+                               else f"SURVIVED ({n} cases, {f} failed)")
+                except (RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
+                    verdict = f"ERROR: {e}"
+                ok = ok and verdict.startswith("KILLED")
+                note(f"{name}: {verdict}")
+                shutil.rmtree(work / name, ignore_errors=True)
+    if hashes() != before:
+        note("ERROR: a real source file changed during the run")
+        ok = False
+    scope = ("BASELINE ONLY" if args.baseline_only
+             else "PARTIAL RUN" if args.only else "ALL MUTANTS KILLED")
+    note(scope if ok else "FAILED")
+    if args.report:
+        Path(args.report).write_text("\n".join(lines) + "\n")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

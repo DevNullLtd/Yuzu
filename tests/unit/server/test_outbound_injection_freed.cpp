@@ -540,7 +540,7 @@ TEST_CASE("T-FREED a token call leaves no copy of the credential or of the answe
             try {
                 const TokenCall call = call_token_endpoint(
                     transport, oauth, "https", yuzu::server::DestinationPolicy::public_only(),
-                    credential, std::chrono::seconds{10});
+                    std::nullopt, credential, std::chrono::seconds{10});
                 (void)call;
             } catch (const std::runtime_error&) {
                 threw = true;

@@ -46,6 +46,18 @@ holds the `#include` directive, so a commented-out include neither satisfies nor
  12. A-NS0. `status_fact(` is defined once and called once, and httplib's `res.status` is read
      only as its argument: "no status" becomes 0 in exactly one place.
  13. EC1. Exactly one `set_follow_location(` call in outbound_transport.cpp, with `false`.
+ 14. TLS pins. The word CertificateAccepted never appears (an accept would skip the library's chain
+     and host name checks). Exactly one `set_session_verifier(` call, inside an
+     `if (!<settings>.spki_pins.empty())` block, whose lambda holds exactly two returns: NoDecisionMade
+     right after `if (peer_key_is_pinned(...))`, then CertificateRejected last. These two are the
+     only SSLVerifierResponse members the file names.
+ 15. TLS bundle. Exactly one `set_ca_cert_path(` call, guarded by `!own_ca`; exactly one
+     `load_ca_cert_store(` call, after `enable_system_ca(false)` and followed by the refusal
+     `if (!store_holds_exactly(...)) return false;`.
+ 16. TLS floor. Exactly one `set_min_version(` call, whose result is checked (`!httplib::tls::
+     set_min_version(`).
+ 17. TLS refusal to apply. `if (!configure(...))` ends the attempt with LocalResourceUnavailable
+     and a return, before `cli.send(`.
 
 Red until outbound_transport.cpp exists (rules 4, 5 and 7 report it missing). The self-test mutates
 in-memory copies (of the real tree, plus a synthetic transport .cpp while the real one is absent)
@@ -259,6 +271,92 @@ def interface_problems(b):
     return found
 
 
+VERIFIER_CALL = re.compile(r"\bset_session_verifier\s*\(")
+RESPONSE_NAME = re.compile(r"\bSSLVerifierResponse\s*::\s*(\w+)")
+VERDICT = r"httplib\s*::\s*SSLVerifierResponse\s*::\s*"
+
+
+def matching_paren(b, open_pos):
+    """Offset of the ')' that closes the '(' at `open_pos` of blanked text `b`."""
+    depth = 0
+    for j in range(open_pos, len(b)):
+        if b[j] == "(":
+            depth += 1
+        elif b[j] == ")":
+            depth -= 1
+            if depth == 0:
+                return j
+    return len(b)
+
+
+def tls_problems(b):
+    """Rules 14-17 over the blanked transport .cpp."""
+    found = []
+    # 14. the pin verifier never accepts
+    if re.search(r"\bCertificateAccepted\b", b):
+        found.append(f"{CPP}: names CertificateAccepted (an accept skips the chain and host name checks)")
+    names = set(RESPONSE_NAME.findall(b))
+    if names != {"NoDecisionMade", "CertificateRejected"}:
+        found.append(f"{CPP}: SSLVerifierResponse members named: {sorted(names)}; only NoDecisionMade and "
+                     "CertificateRejected, both, are allowed")
+    calls = list(VERIFIER_CALL.finditer(b))
+    if len(calls) != 1:
+        found.append(f"{CPP}: expected exactly one set_session_verifier( call, found {len(calls)}")
+    else:
+        m = calls[0]
+        body = b[m.end():matching_paren(b, m.end() - 1)]
+        first = re.search(r"\bif\s*\(\s*peer_key_is_pinned\s*\([^;{}]*\)\s*\)\s*return\s+" + VERDICT
+                          + r"NoDecisionMade\s*;", body)
+        last = re.search(r"\breturn\s+" + VERDICT + r"CertificateRejected\s*;\s*\}\s*$", body)
+        if not first or not last or len(re.findall(r"\breturn\b", body)) != 2 or first.start() > last.start():
+            found.append(f"{CPP}: the pin verifier must return NoDecisionMade only right after "
+                         "`if (peer_key_is_pinned(...))` and CertificateRejected otherwise, and nothing else")
+        start, _ = enclosing_scope(b, m.start())
+        if not re.search(r"\bif\s*\(\s*!\s*[\w.]*spki_pins\s*\.\s*empty\s*\(\s*\)\s*\)\s*$",
+                         b[max(0, start - 160):start]):
+            found.append(f"{CPP}: set_session_verifier( must sit inside `if (!<settings>.spki_pins.empty())`")
+    # 15. the bundle replaces the process-wide file and is read back
+    cps = list(re.finditer(r"\bset_ca_cert_path\s*\(", b))
+    if len(cps) != 1:
+        found.append(f"{CPP}: expected exactly one set_ca_cert_path( call, found {len(cps)}")
+    elif not re.search(r"\bif\s*\(\s*!\s*own_ca\s*&&\s*!\s*\w+\s*\.\s*ca_cert_path\s*\.\s*empty\s*\(\s*\)\s*\)"
+                       r"\s*\w+\s*\.\s*$", b[max(0, cps[0].start() - 160):cps[0].start()]):
+        found.append(f"{CPP}: set_ca_cert_path( must be guarded by `if (!own_ca && ...)`: a connection's own "
+                     "bundle replaces the process-wide file")
+    loads = list(re.finditer(r"\bload_ca_cert_store\s*\(", b))
+    if len(loads) != 1:
+        found.append(f"{CPP}: expected exactly one load_ca_cert_store( call, found {len(loads)}")
+    else:
+        after = b[loads[0].end():]
+        before = b[:loads[0].start()]
+        if not re.search(r"\benable_system_ca\s*\(\s*false\s*\)", before[-400:]):
+            found.append(f"{CPP}: enable_system_ca(false) must precede load_ca_cert_store(")
+        if not re.match(r"[^;]*;\s*if\s*\(\s*!\s*store_holds_exactly\s*\([^;{}]*\)\s*\)\s*return\s+false\s*;", after):
+            found.append(f"{CPP}: load_ca_cert_store( must be followed by "
+                         "`if (!store_holds_exactly(...)) return false;`")
+    # 16. the floor is applied and the result is checked
+    floors = list(re.finditer(r"\bset_min_version\s*\(", b))
+    if len(floors) != 1:
+        found.append(f"{CPP}: expected exactly one set_min_version( call, found {len(floors)}")
+    elif not re.search(r"!\s*httplib\s*::\s*tls\s*::\s*$", b[max(0, floors[0].start() - 40):floors[0].start()]):
+        found.append(f"{CPP}: the result of set_min_version( must be checked (`!httplib::tls::set_min_version(`)")
+    # 17. settings that cannot be applied end the attempt before send
+    cf = re.search(r"\bif\s*\(\s*!\s*configure\s*\(", b)
+    if not cf:
+        found.append(f"{CPP}: the result of configure( must be checked: `if (!configure(...))`")
+    else:
+        brace = b.find("{", matching_paren(b, b.find("(", cf.start())))
+        s0, e0 = brace_scope(b, brace)
+        block = b[s0:e0]
+        if (not re.search(r"\bOutcomeReason\s*::\s*LocalResourceUnavailable\b", block)
+                or not re.search(r"\breturn\s*;", block)):
+            found.append(f"{CPP}: a failed configure( must end the attempt with LocalResourceUnavailable and a return")
+        send = re.search(r"\bcli\s*\.\s*send\s*\(", b)
+        if send and send.start() < s0:
+            found.append(f"{CPP}: the configure( check must come before cli.send(")
+    return found
+
+
 ENUM_BODY = re.compile(r"enum\s+class\s+OutboundBodyCap\b[^{]*\{(.*?)\};", re.S)
 
 
@@ -387,6 +485,8 @@ def problems(srcs):
         found.extend(path_encode_problems(b))
         # 8-13. the 0.2a interface
         found.extend(interface_problems(b))
+        # 14-17. the TLS trust settings of a request
+        found.extend(tls_problems(b))
     # 6. the helper installs no logger
     if HELPER not in srcs:
         found.append(f"{HELPER}: missing")
@@ -418,11 +518,40 @@ private:
     bool cut_ = false;
 };
 constexpr int status_fact(int s) noexcept { return s < 100 ? 0 : s; }
+bool apply_tls(httplib::Client& cli, const Call& call) {
+    const TlsSettings& tls = *call.request.tls;
+    if (!tls.ca_pem.empty()) {
+        cli.enable_system_ca(false);
+        cli.load_ca_cert_store(tls.ca_pem.data(), tls.ca_pem.size());
+        if (!store_holds_exactly(ctx, tls.ca_pem))
+            return false;
+    }
+    if (!version || !httplib::tls::set_min_version(ctx, *version))
+        return false;
+    if (!tls.spki_pins.empty()) {
+        cli.set_session_verifier([&pins = tls.spki_pins](httplib::tls::session_t session) {
+            if (peer_key_is_pinned(static_cast<const ssl_st*>(session), pins))
+                return httplib::SSLVerifierResponse::NoDecisionMade;
+            return httplib::SSLVerifierResponse::CertificateRejected;
+        });
+    }
+    return true;
+}
+bool configure(httplib::Client& cli, const Call& call) {
+    const bool own_ca = tls_applies && !call.request.tls->ca_pem.empty();
+    if (!own_ca && !cfg.ca_cert_path.empty())
+        cli.set_ca_cert_path(cfg.ca_cert_path);
+    return apply_tls(cli, call);
+}
 void exchange(CloseGuard& guard, Watchdog& wd, const std::string& base) {
     httplib::Client cli(base);
     harden_outbound_client(cli, OutboundBodyCap::StatusOnly);
     cli.set_path_encode(false);
     cli.set_follow_location(false);
+    if (!configure(cli, call)) {
+        out.core = core_of(OutcomeReason::LocalResourceUnavailable);
+        return;
+    }
     cli.set_header_writer([&guard, deadline](httplib::Stream& s, httplib::Headers& h) -> ssize_t {
         if (Clock::now() >= deadline) {
             st.header_refused_at_deadline = true;
@@ -635,6 +764,43 @@ class SelfTest(unittest.TestCase):
         self.assertTrue(probs(sub("set_follow_location(false);", "")))
         # a comment satisfies nothing
         self.assertTrue(probs(sub("cli.set_follow_location(false);", "// cli.set_follow_location(false);")))
+
+    def test_tls_rules_14_to_17_each_fire(self):
+        src = self.srcs[CPP]
+        def probs(text):
+            return [p for p in self.mutated(CPP, text) if p.startswith(CPP) and p not in self.base]
+        def sub(old, new, count=1):
+            self.assertIn(old, src)
+            return src.replace(old, new, count)
+        yes = "httplib::SSLVerifierResponse::NoDecisionMade"
+        no = "httplib::SSLVerifierResponse::CertificateRejected"
+        # 14. a pin match accepts, the two answers swap, a mismatch makes no decision, a second
+        # verifier, the pin guard dropped, the match test dropped, a third return
+        self.assertTrue(probs(sub(yes, "httplib::SSLVerifierResponse::CertificateAccepted")))
+        self.assertTrue(probs(sub(yes, "@@").replace(no, yes).replace("@@", no)))
+        self.assertTrue(probs(sub(no, yes)))
+        self.assertTrue(probs(src + "\nvoid z(httplib::Client& c) { c.set_session_verifier(nullptr); }\n"))
+        self.assertTrue(probs(sub("if (!tls.spki_pins.empty()) {", "if (true) {")))
+        self.assertTrue(probs(sub("if (peer_key_is_pinned(", "if (!peer_key_is_pinned(")))
+        self.assertTrue(probs(sub("return " + no + ";", "return " + no + ";\n                return " + no + ";")))
+        # a comment satisfies nothing, and a comment names nothing
+        self.assertTrue(probs(sub("cli.set_session_verifier(", "// cli.set_session_verifier(")))
+        self.assertEqual(self.mutated(CPP, src + "\n// CertificateAccepted is never returned\n"), self.base)
+        # 15. the process-wide file kept beside the bundle, the system store left on, the load
+        # unchecked, a second load
+        self.assertTrue(probs(sub("if (!own_ca && !cfg.ca_cert_path.empty())", "if (!cfg.ca_cert_path.empty())")))
+        self.assertTrue(probs(sub("cli.enable_system_ca(false);", "")))
+        self.assertTrue(probs(sub("if (!store_holds_exactly(ctx, tls.ca_pem))", "if (false)")))
+        self.assertTrue(probs(src + "\nvoid y(httplib::Client& c) { c.load_ca_cert_store(\"\", 0); }\n"))
+        self.assertTrue(probs(src + "\nvoid x(httplib::Client& c) { c.set_ca_cert_path(\"p\"); }\n"))
+        # 16. the floor not applied, or applied and not checked
+        self.assertTrue(probs(sub("if (!version || !httplib::tls::set_min_version(ctx, *version))", "if (!version)")))
+        self.assertTrue(probs(sub("!httplib::tls::set_min_version(", "httplib::tls::set_min_version(")))
+        # 17. a failure to apply ignored, or reported as another reason
+        self.assertTrue(probs(sub("if (!configure(cli, call, ip, st, guard)) {",
+                                  "if (configure(cli, call, ip, st, guard), false) {")))
+        self.assertTrue(probs(sub("OutcomeReason::LocalResourceUnavailable);\n        return;",
+                                  "OutcomeReason::PreWriteError);\n        return;")))
 
     def test_missing_cpp_is_reported(self):
         m = dict(self.srcs)

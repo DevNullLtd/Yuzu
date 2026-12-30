@@ -76,7 +76,7 @@ held and denied by the same rows, with other outcomes: see "What each exit befor
 | The pack digest is not the one the request was made against | denial `pack_changed` |
 | The connection row fails the write-time rules | denial `connection_invalid` |
 | The row changed between the read and the credential open | hold `connection_changed` |
-| The credential was sealed for another destination (tamper) | denial `credential_mismatch` |
+| The credential was sealed for another destination, or for another CA bundle or set of pins than the row holds (tamper) | denial `credential_mismatch` |
 | No sealed credential on a scheme that needs one | denial `credential_missing` |
 | The credential cannot be decrypted (the key may recover) | hold `credential_unavailable` |
 | OAuth: the token endpoint is down, answered with a transient status, or answered with something that is not a usable token | hold `token_unavailable` |
@@ -133,6 +133,16 @@ of a class C request"); it never sends the mutation again. The table below is fo
 | A read that failed | `retry_wait` | `read_failed` | backoff |
 | Ambiguous (a timeout or reset after bytes were written, a 5xx by default, an answer a rule marks ambiguous) | `needs_resolution` | `ambiguous_send` | none. Waits for an operator; never repeated. For a class C mutation the same state carries an open check, which the sender sends after the settle delay; the request waits for an operator once the check ends without a row. |
 | The sender threw after the intent | `needs_resolution` | `sender_exception` | none (treated as an ambiguous send; a class C mutation gets its open check as above) |
+
+**TLS trust settings.** Every request the sender prepares for a connection (a send, the automatic check of a
+class C request and the duplicate look) carries the connection's TLS settings, and so does every call to
+its token endpoint (the token endpoint gets them by the table in [TLS trust
+settings](outbound-connections.md#tls-trust-settings)). A certificate that fails the connection's CA bundle,
+the host name or a pin, a server below the connection's version floor, and settings that cannot be applied,
+each end the attempt as not sent: no request byte reaches the vendor, the request goes to `retry_wait` with
+the reason `not_sent` and the backoff below, with no cap on attempts. The circuit breaker counts a
+refused certificate or version as a failure, as for any other TLS failure, and settings that cannot be applied
+as neither. A TLS refusal at a token endpoint is a `token_unavailable` hold.
 
 The attempt's own result text names what happened: `delivered`, `rejected`, `auth_failed`,
 `throttled`, `not_sent`, `no_effect`, `read_failed`, `delivered_reference_unknown`, `ambiguous` or
@@ -454,7 +464,7 @@ rules). In step 5:
 - **A hit** needs a token that is still fresh (its life less a margin of 2 minutes, or a quarter of
   its life when that is shorter) and a fingerprint of the connection row that equals the one taken
   when the token was fetched: the connection's id, revision, host, port, path prefix, token host,
-  token port, token path and scheme. A hit skips the credential open. Any update moves the revision,
+  token port, token path, scheme and TLS settings (CA bundle, pins and version floor). A hit skips the credential open. Any update moves the revision,
   and a row edited directly in the database moves a covered field, so either drops the token, wipes
   it and sends the next attempt through the credential open and its destination check.
 - **A miss** makes the token call outside any lock. Another request for the same connection that
@@ -917,7 +927,8 @@ What the sender and its wiring borrow, and what is cleared or joined before the 
   other non-public ranges are refused. Only `https` is used.
 - **Proxy**: the transport does not use an HTTP proxy.
 - **Trust store**: the server's TLS client uses the operating system's trust store (the transport's
-  `ca_cert_path` is empty).
+  `ca_cert_path` is empty), unless the connection holds a CA bundle, which is then the only trust for it
+  ([TLS trust settings](outbound-connections.md#tls-trust-settings)).
 - **Headers**: the transport sets no `User-Agent`.
 - **Shutdown**: stopping the server can wait for the sends in flight, designed to be about 31 seconds (the 30
   second deadline plus the transport's drain wait; all workers send at the same time, so the wait is

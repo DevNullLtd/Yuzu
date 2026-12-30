@@ -138,6 +138,13 @@ std::string audit_target(std::string_view digits) {
     return id ? std::to_string(*id) : std::string{"invalid-id"};
 }
 
+/// Does a replace leave out the TLS settings of a connection that has them? A replace says what
+/// becomes of them: its own settings, or null for none. A stale revision does not count, so the
+/// store's `changed` answers it and the caller reads the connection before it chooses.
+bool tls_left_out(const ob::ConnectionRequest& body, const ob::Connection& current) {
+    return !body.tls_stated && current.spec.tls && body.revision == current.revision;
+}
+
 ob::CredentialChange snapshot_credential(const ob::ConnectionSpec& spec) {
     return spec.auth == ob::AuthScheme::None ? ob::CredentialChange::None
                                              : ob::CredentialChange::Kept;
@@ -487,6 +494,11 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                  const auto current = target_of(req, res, kUpdate, raw);
                  if (!current)
                      return;
+                 if (tls_left_out(*body, *current)) {
+                     refuse_error(req, res, kUpdate, target, ob::ConnectionError::TlsRequired,
+                                  body->spec.slug);
+                     return;
+                 }
                  if (!body->credential &&
                      ob::oauth_credential_must_be_resent(current->spec, body->spec)) {
                      refuse_error(req, res, kUpdate, target,

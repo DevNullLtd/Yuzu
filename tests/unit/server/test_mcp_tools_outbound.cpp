@@ -314,13 +314,88 @@ TEST_CASE("outbound tools: an oauth connection shows the scheme name and no toke
     // Both answers satisfy the served output schemas, so the schemas list the new scheme name.
     CHECK(yuzu::test::schema_violation(h.served_tool(kList)["outputSchema"], listed) == "");
     CHECK(yuzu::test::schema_violation(h.served_tool(kGet)["outputSchema"], got) == "");
-    // The projection keeps its seven keys: the token endpoint, style, scope and fields stay out.
-    CHECK(got.size() == 7);
+    // The projection keeps its eight keys: the token endpoint, style, scope and fields stay out.
+    CHECK(got.size() == 8);
     const auto text = listed.dump() + got.dump();
     for (const std::string needle :
          {"token-host-marker", "9443", "token-path-marker", "scope-marker", "extra-value-marker",
           "client_auth", "has_credential", "oauth\""})
         CHECK(text.find(needle) == std::string::npos);
+}
+
+TEST_CASE("outbound tools: tls is a summary, null without settings, never a certificate or a pin",
+          "[mcp][outbound_connection][outbound_tls]") {
+    const std::string pem_marker = "ca-pem-marker-zzz";
+    const std::string pin_a = "1wIqvuIJSf7rsW1LTfLX8jbTLE4WASkBMsehAfuGBT4=";
+    const std::string pin_b = "5mw8kLRA7ehzkxJDEeJV/byMn6iHelQagW8vPOv4BRU=";
+    Harness h;
+    // 3: a custom CA, two pins and the floor 1.3. 4: pins only. 5: the floor only.
+    h.connections.push_back(make_connection(3, "narrowed"));
+    h.connections.back().spec.tls = ob::TlsSettings{"-----BEGIN CERTIFICATE-----\n" + pem_marker +
+                                                        "\n-----END CERTIFICATE-----\n",
+                                                    {pin_a, pin_b},
+                                                    ob::TlsFloor::Tls13};
+    h.connections.push_back(make_connection(4, "pinned"));
+    h.connections.back().spec.tls = ob::TlsSettings{"", {pin_a}, ob::TlsFloor::Tls12};
+    h.connections.push_back(make_connection(5, "floored"));
+    h.connections.back().spec.tls = ob::TlsSettings{"", {}, ob::TlsFloor::Tls13};
+
+    const auto listed = structured_of(*h.call(kList, json::object()));
+    REQUIRE(listed.at("total") == 5);
+    const auto summary = [](bool custom_ca, int pins, const char* floor) {
+        json s = json::object();
+        s["custom_ca"] = custom_ca;
+        s["spki_pins"] = pins;
+        s["min_version"] = floor;
+        return s;
+    };
+    // Without settings: null, so a caller can tell none from the defaults written out.
+    CHECK(listed.at("connections").at(0).at("tls").is_null());
+    CHECK(listed.at("connections").at(1).at("tls").is_null());
+    CHECK(listed.at("connections").at(2).at("tls") == summary(true, 2, "1.3"));
+    CHECK(listed.at("connections").at(3).at("tls") == summary(false, 1, "1.2"));
+    CHECK(listed.at("connections").at(4).at("tls") == summary(false, 0, "1.3"));
+
+    const auto got = structured_of(*h.call(kGet, {{"id", 3}}));
+    CHECK(got.at("tls") == summary(true, 2, "1.3"));
+    CHECK(got == ob::connection_projection(h.connections[2]));
+    CHECK(got.at("tls").size() == 3);
+
+    // Both answers satisfy the served schemas, and none holds the certificate text or a pin.
+    CHECK(yuzu::test::schema_violation(h.served_tool(kList)["outputSchema"], listed) == "");
+    CHECK(yuzu::test::schema_violation(h.served_tool(kGet)["outputSchema"], got) == "");
+    const auto text = listed.dump() + got.dump();
+    for (const std::string& needle : {pem_marker, pin_a, pin_b, std::string{"BEGIN"}})
+        CHECK(text.find(needle) == std::string::npos);
+
+    // Both schemas require the key; the get schema types its members.
+    const auto schema = h.served_tool(kGet)["outputSchema"];
+    const auto required = schema.at("required").get<std::vector<std::string>>();
+    CHECK(std::find(required.begin(), required.end(), "tls") != required.end());
+    const auto list_item =
+        h.served_tool(kList)["outputSchema"].at("properties").at("connections").at("items");
+    const auto list_required = list_item.at("required").get<std::vector<std::string>>();
+    CHECK(std::find(list_required.begin(), list_required.end(), "tls") != list_required.end());
+    CHECK(list_item.at("properties").at("tls") == schema.at("properties").at("tls"));
+    const auto tls = schema.at("properties").at("tls");
+    CHECK(tls.at("type") == json::array({"object", "null"}));
+    CHECK(tls.at("properties").at("custom_ca").at("type") == "boolean");
+    CHECK(tls.at("properties").at("spki_pins").at("type") == "integer");
+    CHECK(tls.at("properties").at("min_version").at("enum") == json::array({"1.2", "1.3"}));
+    CHECK(tls.at("additionalProperties") == false);
+    // A summary with a certificate member would not pass.
+    auto leaked = got;
+    leaked["tls"]["ca_pem"] = pem_marker;
+    CHECK(yuzu::test::schema_violation(schema, leaked) != "");
+    auto no_tls = got;
+    no_tls.erase("tls");
+    CHECK(yuzu::test::schema_violation(schema, no_tls) != "");
+
+    // The audit rows of the reads name no setting.
+    for (const auto& row : h.audit_log) {
+        CHECK(row.find(pem_marker) == std::string::npos);
+        CHECK(row.find(pin_a) == std::string::npos);
+    }
 }
 
 TEST_CASE("outbound tools: the quota group is read through both twins and named by the schema",

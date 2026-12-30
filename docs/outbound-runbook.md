@@ -654,6 +654,50 @@ early) is dropped, and a request whose pack rule declares that `401` as `auth_fa
 after about a second with a new token. If the new token is refused too, the request waits 15 minutes
 as for any refused credential ([outbound sender](outbound-sender.md#a-rejected-token)).
 
+## A vendor's certificate is refused
+
+This applies to a connection that holds [TLS trust settings](outbound-connections.md#tls-trust-settings): a
+CA bundle, key pins or a version floor. When the vendor's TLS server fails them, **no byte of the request is
+sent**, the result is "not sent", and there is no duplicate risk. You do not need to `resolve` the request.
+It stays `retry_wait` with the reason `not_sent`, is tried again after a backoff (1 second up to 15
+minutes, with jitter), and ends `expired` at its own expiry (24 hours by default) if the cause persists.
+There is no cap on the number of attempts, and each attempt writes an `attempt` row with the result `not_sent`.
+
+What fails, and what to check:
+
+| Cause | What to check |
+|---|---|
+| The vendor's chain does not end in the connection's CA bundle (`ca_pem`) | The bundle is the only trust for this connection, so it must hold the root that the vendor's chain ends in. The vendor may have moved to another authority. Read the connection: `tls.ca_certificates` shows each certificate's `sha256` and `not_after`, and an expired root refuses every send |
+| The vendor's certificate has no matching pin | The vendor renewed with a new key. A pin is the key, not the certificate. Make the new pin ([how](outbound-connections.md#tls-trust-settings)) and check it against the vendor |
+| The host name does not match, or the certificate is expired | These checks run whatever the bundle and the pins say. Fix them at the vendor |
+| The vendor offers less than the connection's floor | `min_version` is `"1.3"` and the vendor speaks TLS 1.2. Lower the floor to `"1.2"` or ask the vendor |
+| The settings cannot be applied | A stored bundle that cannot be loaded. The request is not sent, and the settings are never dropped to reach the vendor on weaker terms. Replace the connection with a bundle that loads |
+
+**To change the bundle or the pins**, send one replace (`PUT`) that carries the whole `tls` object and the
+credential. A change to either needs the credential in the same call (`400` `credential_required`
+otherwise), and drops a staged next credential; a change of the floor alone does not. Requests that were
+waiting are tried again at their next due time with the new settings, so a repair needs no other action. A
+request that ended `expired` meanwhile is submitted again with a new caller key. A send that is on the wire
+when the replace commits finishes on the settings it started with.
+
+**A rotation without refusals.** Ask the vendor for the new certificate before it goes live. Add its pin
+beside the current one in one replace, wait for the vendor to switch, then remove the old pin in another.
+With one pin and no spare, a renewal that changes the key refuses every send until you replace the pin.
+
+**What you see.**
+
+- The request list shows `retry_wait` with `not_sent`, and the attempts count grows.
+- With a pin that matches none, and with settings that cannot be applied, the server log carries one fixed
+  warning with the connection's host. No certificate text, pin or error text is logged.
+- The refusals count toward the connection's circuit breaker, as for any TLS failure: five in a row open
+  it for 30 seconds (see [When a connection's breaker is open](#when-a-connections-breaker-is-open)). Settings
+  that cannot be applied count for nothing.
+- For `oauth2_client_credentials`, a refusal at the token endpoint is a `token_unavailable` hold (see
+  [the token endpoint](#the-token-endpoint-refuses-or-is-down)). The token endpoint at the connection's own
+  host and port uses the same settings; at another host or port it uses the version floor only.
+- A direct database edit of the bundle or the pins of a connection that has a credential is refused
+  `credential_mismatch` on the next send. With scheme `none` it is not detected.
+
 ## A vendor secret is to be changed
 
 Change a connection's secret with a staged credential, not a replace. When the vendor accepts both secrets,

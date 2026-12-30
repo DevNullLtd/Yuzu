@@ -5,8 +5,10 @@
  */
 #include "outbound_connection_admin.hpp"
 
+#include "fake_vendor/fake_vendor.hpp" // a real certificate authority and a leaf
 #include "outbound_connection_support.hpp"
 #include "outbound_credential_trial.hpp" // TrialResult
+#include "outbound_tls.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 #include <nlohmann/json.hpp>
@@ -20,6 +22,7 @@
 
 using namespace yuzu::server::outbound;
 using yuzu::test::spec_for;
+namespace fv = yuzu::test::fake_vendor;
 namespace net = yuzu::server::net;
 
 namespace {
@@ -71,6 +74,48 @@ ConnectionSpec oauth_spec(OAuthClientAuth client_auth = OAuthClientAuth::Form) {
     spec.oauth.scope = "scope-marker read";
     spec.oauth.extra = {{"audience", "extra-value-marker"}, {"resource", "r 2"}};
     return spec;
+}
+
+/// The canonical form of the test authority's certificate: what a body's `ca_pem` becomes.
+std::string canonical_ca() {
+    const auto bundle = canonical_ca_bundle(fv::shared_test_pki().ca_pem);
+    REQUIRE(bundle.has_value());
+    return *bundle;
+}
+
+/// Eight valid pins (the Base64 text of the SHA-256 of a fixed label), in the order they sort in.
+const std::vector<std::string>& sorted_pins() {
+    static const std::vector<std::string> kPins{"1wIqvuIJSf7rsW1LTfLX8jbTLE4WASkBMsehAfuGBT4=",
+                                                "5mw8kLRA7ehzkxJDEeJV/byMn6iHelQagW8vPOv4BRU=",
+                                                "VWAycU+jea+q4DO/u7nA7CwXT14PBJ3P2d/47euGAYk=",
+                                                "Zc1VyRHcqoSzQIjKTv3Nxua0VB5h7G1rKXuF9PBcMsY=",
+                                                "eBO9XpUAgT3xzm9JRmC7sPpUEDiap3g1D9/D+Cmcjw0=",
+                                                "ghVzYq5F7MChRvwdeNlGB5iCKSrBCd4A+cWG6AKuE3w=",
+                                                "ipu5wOovN5SS/TunLKtWncysVYP5wbmn4HPl8sZboEg=",
+                                                "wKxzWf623c7ABxBAdaTS91n3rt2GdyUZPrGayTH04kI="};
+    return kPins;
+}
+
+/// The same pins, out of order.
+nlohmann::json shuffled_pins() {
+    const auto& p = sorted_pins();
+    return nlohmann::json::array({p[7], p[2], p[0], p[5], p[1], p[6], p[3], p[4]});
+}
+
+/// A create body with the `tls` object `tls`.
+nlohmann::json body_with_tls(nlohmann::json tls) {
+    auto b = full_body();
+    b["tls"] = std::move(tls);
+    return b;
+}
+
+/// TLS settings that narrow trust: the test authority, two pins and the floor 1.3.
+TlsSettings tls_settings() {
+    TlsSettings s;
+    s.ca_pem = canonical_ca();
+    s.spki_pins = {sorted_pins()[0], sorted_pins()[1]};
+    s.min_version = TlsFloor::Tls13;
+    return s;
 }
 
 Connection stored() {
@@ -235,6 +280,7 @@ TEST_CASE("refusal_of: every store error has a status, fixed text and an audit c
         switch (error) {
         case E::SlugTaken:
         case E::TooManyConnections:
+        case E::TlsRequired:
         case E::Changed:
         case E::NextMissing:
         case E::TestNotSupported:
@@ -339,6 +385,7 @@ TEST_CASE("connection_view: the fields of a read, availability included",
         {"auth_scheme", "api_key_header"},
         {"api_key_header", "X-Service-Key"},
         {"quota_group", "vendor_a"},
+        {"tls", nullptr},
         {"has_credential", true},
         {"paused", true},
         {"revision", 3},
@@ -646,6 +693,7 @@ TEST_CASE("connection_projection: no path, header name or has_credential",
         {"auth_scheme", "api_key_header"},
         {"origin", "https://records.example.com:443"},
         {"quota_group", "vendor_a"},
+        {"tls", nullptr},
         {"allowed_definitions",
          nlohmann::json::array({{{"pack", "example_api"}, {"definition_id", "create_record"}},
                                 {{"pack", "example_api"}, {"definition_id", "get_record"}}})}};
@@ -967,7 +1015,8 @@ TEST_CASE("connection_projection: an oauth connection shows the scheme name and 
     const auto p = connection_projection(c);
     CHECK(p.at("auth_scheme") == "oauth2_client_credentials");
     CHECK(p.at("origin") == "https://records.example.com:443");
-    CHECK(p.size() == 7); // id, slug, paused, auth_scheme, origin, quota_group, allowed_definitions
+    // id, slug, paused, auth_scheme, origin, quota_group, tls, allowed_definitions
+    CHECK(p.size() == 8);
     const auto text = p.dump();
     // The slug of oauth_spec() is "tokens", which is shown on purpose; a bare "token" needle would
     // match it, so the token-endpoint key names are searched as "token_".
@@ -1024,4 +1073,385 @@ TEST_CASE("audit detail: an oauth connection names the token origin and style, n
         connection_audit_detail("c", spec_for(AuthScheme::Basic), CredentialChange::Set);
     CHECK(other.find("token_url") == std::string::npos);
     CHECK(other.find("client_auth") == std::string::npos);
+}
+
+// ---- TLS trust settings ----
+namespace {
+
+/// An object with the one member `key`.
+nlohmann::json member(const char* key, nlohmann::json value) {
+    auto object = nlohmann::json::object();
+    object[key] = std::move(value);
+    return object;
+}
+
+/// The words of an audit detail after `key`, up to the next space.
+std::string words_after(const std::string& detail, std::string_view key) {
+    const auto at = detail.find(key);
+    REQUIRE(at != std::string::npos);
+    const auto start = at + key.size();
+    return detail.substr(start, detail.find(' ', start) - start);
+}
+
+} // namespace
+
+TEST_CASE("connection body: a tls object is read with the bundle and the pins canonical",
+          "[outbound_connection_admin][outbound_tls]") {
+    // The bundle has white space around its block and the pins are out of order: what is read is
+    // the canonical form of both.
+    const auto pem = "\n  " + fv::shared_test_pki().ca_pem + "\n\n";
+    nlohmann::json tls = nlohmann::json::object();
+    tls["ca_pem"] = pem;
+    tls["spki_pins"] = shuffled_pins();
+    tls["min_version"] = "1.3";
+    const auto create = parse_connection_body(body_with_tls(tls).dump(), BodyMode::Create);
+    REQUIRE(create.has_value());
+    CHECK(create->tls_stated);
+    REQUIRE(create->spec.tls.has_value());
+    CHECK(create->spec.tls->ca_pem == canonical_ca());
+    CHECK(create->spec.tls->spki_pins == sorted_pins());
+    CHECK(create->spec.tls->min_version == TlsFloor::Tls13);
+    CHECK_FALSE(validate_tls(*create->spec.tls).has_value());
+
+    auto replace_body = body_with_tls(tls);
+    replace_body["revision"] = 4;
+    const auto replace = parse_connection_body(replace_body.dump(), BodyMode::Replace);
+    REQUIRE(replace.has_value());
+    CHECK(replace->tls_stated);
+    CHECK(replace->spec.tls == create->spec.tls);
+}
+
+TEST_CASE("connection body: tls left out is not stated, null is stated and means none",
+          "[outbound_connection_admin][outbound_tls]") {
+    auto left_out = full_body();
+    const auto none = parse_connection_body(left_out.dump(), BodyMode::Create);
+    REQUIRE(none.has_value());
+    CHECK_FALSE(none->tls_stated);
+    CHECK_FALSE(none->spec.tls.has_value());
+
+    left_out["revision"] = 2;
+    const auto replace_none = parse_connection_body(left_out.dump(), BodyMode::Replace);
+    REQUIRE(replace_none.has_value());
+    CHECK_FALSE(replace_none->tls_stated);
+    CHECK_FALSE(replace_none->spec.tls.has_value());
+
+    auto stated = body_with_tls(nlohmann::json(nullptr));
+    const auto create = parse_connection_body(stated.dump(), BodyMode::Create);
+    REQUIRE(create.has_value());
+    CHECK(create->tls_stated);
+    CHECK_FALSE(create->spec.tls.has_value());
+    stated["revision"] = 2;
+    const auto replace = parse_connection_body(stated.dump(), BodyMode::Replace);
+    REQUIRE(replace.has_value());
+    CHECK(replace->tls_stated);
+    CHECK_FALSE(replace->spec.tls.has_value());
+}
+
+TEST_CASE("connection body: each member of tls is optional and a bare object reads as defaults",
+          "[outbound_connection_admin][outbound_tls]") {
+    const auto read = [](const nlohmann::json& tls) {
+        auto parsed = parse_connection_body(body_with_tls(tls).dump(), BodyMode::Create);
+        REQUIRE(parsed.has_value());
+        REQUIRE(parsed->spec.tls.has_value());
+        return *parsed->spec.tls;
+    };
+    const auto floor_only = read(member("min_version", "1.3"));
+    CHECK(floor_only.ca_pem.empty());
+    CHECK(floor_only.spki_pins.empty());
+    CHECK(floor_only.min_version == TlsFloor::Tls13);
+    CHECK_FALSE(floor_only.narrows_trust());
+
+    const auto pins_only = read(member("spki_pins", shuffled_pins()));
+    CHECK(pins_only.ca_pem.empty());
+    CHECK(pins_only.spki_pins == sorted_pins());
+    CHECK(pins_only.min_version == TlsFloor::Tls12);
+
+    const auto ca_only = read(member("ca_pem", fv::shared_test_pki().ca_pem));
+    CHECK(ca_only.ca_pem == canonical_ca());
+    CHECK(ca_only.spki_pins.empty());
+    CHECK(ca_only.min_version == TlsFloor::Tls12);
+
+    // Every member at its default is read as written; validate_tls is what refuses it.
+    const std::vector<nlohmann::json> bare_objects{nlohmann::json::object(), member("ca_pem", ""),
+                                                   member("spki_pins", nlohmann::json::array()),
+                                                   member("min_version", "1.2")};
+    for (const auto& tls : bare_objects) {
+        INFO(tls.dump());
+        const auto bare = read(tls);
+        CHECK(bare == TlsSettings{});
+        CHECK(validate_tls(bare) == TlsFault::Empty);
+    }
+}
+
+TEST_CASE("connection body: a bad tls object is refused with fixed text and no echo",
+          "[outbound_connection_admin][outbound_tls]") {
+    const auto& pki = fv::shared_test_pki();
+    const std::string one = canonical_ca();
+    REQUIRE(one.size() * 13 <= kMaxCaBundleBytes); // so thirteen of them fail on their number
+    std::string thirteen;
+    for (int i = 0; i < 13; ++i)
+        thirteen += one;
+    const std::string key_block =
+        "-----BEGIN PRIVATE KEY-----\nzzz-key-marker\n-----END PRIVATE KEY-----\n";
+    constexpr std::string_view kShape =
+        "tls must be null or an object with optional ca_pem, spki_pins and min_version";
+    constexpr std::string_view kNotCerts = "tls.ca_pem must hold only PEM certificates";
+    constexpr std::string_view kPinShape = "tls.spki_pins must be a list of strings";
+    constexpr std::string_view kPinForm =
+        "tls.spki_pins entries must each be the Base64 text of a SHA-256 value (44 characters)";
+    constexpr std::string_view kVersion = "tls.min_version must be 1.2 or 1.3";
+    const auto& pins = sorted_pins();
+    auto nine = nlohmann::json::array();
+    for (const auto& pin : pins)
+        nine.push_back(pin);
+    nine.push_back("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
+    auto in_array = [](nlohmann::json value) {
+        auto list = nlohmann::json::array();
+        list.push_back(std::move(value));
+        return list;
+    };
+
+    struct Case {
+        nlohmann::json tls;
+        std::string_view message;
+    };
+    std::vector<Case> cases;
+    const auto add = [&](nlohmann::json tls, std::string_view message) {
+        cases.push_back(Case{std::move(tls), message});
+    };
+    add(nlohmann::json("https"), kShape);
+    add(nlohmann::json::array(), kShape);
+    add(nlohmann::json(5), kShape);
+    add(member("client_cert_pem", "zzz-key-marker"), kShape);
+    add(member("zzz-key-marker", 1), kShape);
+    add(member("ca_pem", 5), "tls.ca_pem must be a string");
+    add(member("ca_pem", nlohmann::json(nullptr)), "tls.ca_pem must be a string");
+    add(member("ca_pem", "zzz-key-marker is not a certificate"), kNotCerts);
+    add(member("ca_pem", key_block), kNotCerts);
+    add(member("ca_pem", one + key_block), kNotCerts);
+    add(member("ca_pem", "x" + one), kNotCerts);
+    add(member("ca_pem", pki.leaf_cert_pem),
+        "tls.ca_pem holds a certificate that is not a certificate authority");
+    add(member("ca_pem", thirteen), "tls.ca_pem is limited to 12 certificates");
+    add(member("ca_pem", std::string(kMaxCaBundleBytes + 1, 'a')),
+        "tls.ca_pem is limited to 24576 bytes");
+    add(member("spki_pins", "zzz-key-marker"), kPinShape);
+    add(member("spki_pins", in_array(5)), kPinShape);
+    add(member("spki_pins", in_array(nlohmann::json(nullptr))), kPinShape);
+    add(member("spki_pins", in_array("")), kPinForm);
+    add(member("spki_pins", in_array("zzz-key-marker")), kPinForm);
+    add(member("spki_pins", nlohmann::json::array({pins[0], pins[0]})),
+        "tls.spki_pins names a pin twice");
+    add(member("spki_pins", nine), "tls.spki_pins is limited to 8 entries");
+    add(member("min_version", "1.1"), kVersion);
+    add(member("min_version", "1.0"), kVersion);
+    add(member("min_version", "TLS1.3"), kVersion);
+    add(member("min_version", ""), kVersion);
+    add(member("min_version", 1.3), kVersion);
+    add(member("min_version", nlohmann::json(nullptr)), kVersion);
+
+    for (std::size_t i = 0; i < cases.size(); ++i) {
+        INFO("case " << i);
+        for (const auto mode : {BodyMode::Create, BodyMode::Replace}) {
+            auto body = body_with_tls(cases[i].tls);
+            if (mode == BodyMode::Replace)
+                body["revision"] = 4;
+            const auto req = parse_connection_body(body.dump(), mode);
+            REQUIRE_FALSE(req.has_value());
+            CHECK(req.error().message == cases[i].message);
+            CHECK(req.error().message.find("zzz-key-marker") == std::string_view::npos);
+            CHECK(req.error().message.find("BEGIN") == std::string_view::npos);
+        }
+    }
+}
+
+TEST_CASE("refusal_of: bad tls is a 400 and a missing tls is a 409 that says what to send",
+          "[outbound_connection_admin][outbound_tls]") {
+    CHECK(connection_error_name(ConnectionError::BadTls) == "bad_tls");
+    CHECK(connection_error_name(ConnectionError::TlsRequired) == "tls_required");
+    const auto bad = refusal_of(ConnectionError::BadTls);
+    CHECK(bad.status == 400);
+    CHECK(bad.caller_fault);
+    CHECK_FALSE(bad.retryable);
+    CHECK(bad.message.find("tls") != std::string_view::npos);
+
+    const auto required = refusal_of(ConnectionError::TlsRequired);
+    CHECK(required.status == 409);
+    CHECK(required.caller_fault);
+    CHECK_FALSE(required.retryable);
+    CHECK(required.message.find("TLS settings") != std::string_view::npos);
+    CHECK(required.remediation.find("send tls") != std::string_view::npos);
+    CHECK(required.remediation.find("null") != std::string_view::npos);
+    CHECK(refusal_of(ConnectionError::Changed).message != required.message);
+}
+
+TEST_CASE("connection_view: tls is null without settings and complete with them",
+          "[outbound_connection_admin][outbound_tls]") {
+    auto c = stored();
+    REQUIRE(connection_view(c, catalogue()).contains("tls"));
+    CHECK(connection_view(c, catalogue())["tls"].is_null());
+
+    c.spec.tls = tls_settings();
+    const nlohmann::json view = connection_view(c, catalogue())["tls"];
+    REQUIRE(view.is_object());
+    CHECK(view.size() == 4);
+    CHECK(view["ca_pem"] == canonical_ca());
+    CHECK(view["spki_pins"] == nlohmann::json({sorted_pins()[0], sorted_pins()[1]}));
+    CHECK(view["min_version"] == "1.3");
+    const auto described = describe_ca_bundle(canonical_ca());
+    REQUIRE(described.size() == 1);
+    REQUIRE(view["ca_certificates"].size() == 1);
+    const auto& cert = view["ca_certificates"][0];
+    CHECK(cert.size() == 2);
+    CHECK(cert["sha256"] == described[0].sha256);
+    CHECK(cert["sha256"].get<std::string>().size() == 64);
+    CHECK(cert["not_after"] == described[0].not_after);
+    CHECK(described[0].not_after > 0);
+
+    // A floor on its own: no bundle, no certificate entries, no pins.
+    c.spec.tls = TlsSettings{};
+    c.spec.tls->min_version = TlsFloor::Tls13;
+    nlohmann::json floor_only = nlohmann::json::object();
+    floor_only["ca_pem"] = "";
+    floor_only["ca_certificates"] = nlohmann::json::array();
+    floor_only["spki_pins"] = nlohmann::json::array();
+    floor_only["min_version"] = "1.3";
+    CHECK(connection_view(c, catalogue())["tls"] == floor_only);
+
+    // Two certificates, two entries in the order of the bundle.
+    c.spec.tls = TlsSettings{};
+    const auto both =
+        canonical_ca_bundle(fv::shared_test_pki().ca_pem + fv::shared_test_pki().untrusted_ca_pem);
+    REQUIRE(both.has_value());
+    c.spec.tls->ca_pem = *both;
+    const nlohmann::json two = connection_view(c, catalogue())["tls"]["ca_certificates"];
+    REQUIRE(two.size() == 2);
+    CHECK(two[0]["sha256"] != two[1]["sha256"]);
+
+    // An oauth connection carries the settings next to its token endpoint.
+    c.spec = oauth_spec();
+    c.spec.tls = tls_settings();
+    const auto oauth_view = connection_view(c, catalogue());
+    CHECK(oauth_view.contains("oauth"));
+    CHECK(oauth_view["tls"]["min_version"] == "1.3");
+}
+
+TEST_CASE("connection_projection: tls shows a count and a flag, never a certificate or a pin",
+          "[outbound_connection_admin][outbound_tls]") {
+    auto c = stored();
+    CHECK(connection_projection(c)["tls"].is_null());
+
+    c.spec.tls = tls_settings();
+    const auto p = connection_projection(c);
+    nlohmann::json expected = nlohmann::json::object();
+    expected["custom_ca"] = true;
+    expected["spki_pins"] = 2;
+    expected["min_version"] = "1.3";
+    CHECK(p["tls"] == expected);
+    CHECK(p["tls"]["spki_pins"].is_number_unsigned());
+    const auto text = p.dump();
+    CHECK(text.find("BEGIN") == std::string::npos);
+    CHECK(text.find("ca_pem") == std::string::npos);
+    CHECK(text.find("sha256") == std::string::npos);
+    for (const auto& pin : sorted_pins())
+        CHECK(text.find(pin) == std::string::npos);
+
+    // Pins without a bundle: no custom CA. A bundle without pins: none counted.
+    c.spec.tls = TlsSettings{};
+    c.spec.tls->spki_pins = sorted_pins();
+    expected["custom_ca"] = false;
+    expected["spki_pins"] = 8;
+    expected["min_version"] = "1.2";
+    CHECK(connection_projection(c)["tls"] == expected);
+    c.spec.tls = TlsSettings{};
+    c.spec.tls->ca_pem = canonical_ca();
+    expected["custom_ca"] = true;
+    expected["spki_pins"] = 0;
+    CHECK(connection_projection(c)["tls"] == expected);
+}
+
+TEST_CASE("audit detail: tls is none, or counts, the floor and the start of the trust digest",
+          "[outbound_connection_admin][outbound_tls]") {
+    auto spec = spec_for(AuthScheme::Basic);
+    CHECK(connection_audit_detail("c", spec, CredentialChange::None).find(" tls=none ") !=
+          std::string::npos);
+
+    spec.tls = tls_settings();
+    const auto digest = tls_trust_digest(*spec.tls);
+    REQUIRE(digest.has_value());
+    const auto detail = connection_audit_detail("c", spec, CredentialChange::Set);
+    INFO(detail);
+    const std::string words = " tls=ca:1,pins:2,min:1.3,trust:" + digest->substr(0, 16) + " ";
+    REQUIRE(detail.find(words) != std::string::npos);
+    CHECK(detail.find(words) < detail.find(" credential="));
+    CHECK(detail.find("tls_before") == std::string::npos);
+    // Counts and a digest prefix only: no certificate text, pin or longer digest prefix.
+    CHECK(detail.find("BEGIN") == std::string::npos);
+    CHECK(detail.find(digest->substr(0, 17)) == std::string::npos);
+    for (const auto& pin : sorted_pins())
+        CHECK(detail.find(pin) == std::string::npos);
+
+    // Two certificates are counted as two; pins alone name no certificate.
+    const auto both =
+        canonical_ca_bundle(fv::shared_test_pki().ca_pem + fv::shared_test_pki().untrusted_ca_pem);
+    REQUIRE(both.has_value());
+    spec.tls = TlsSettings{};
+    spec.tls->ca_pem = *both;
+    CHECK(connection_audit_detail("c", spec, CredentialChange::None)
+              .find(" tls=ca:2,pins:0,min:1.2,trust:") != std::string::npos);
+    spec.tls = TlsSettings{};
+    spec.tls->spki_pins = sorted_pins();
+    CHECK(connection_audit_detail("c", spec, CredentialChange::None)
+              .find(" tls=ca:0,pins:8,min:1.2,trust:") != std::string::npos);
+}
+
+TEST_CASE("audit detail: a replace names the tls before only when it differs",
+          "[outbound_connection_admin][outbound_tls]") {
+    const auto counts_of = [](const std::string& words) {
+        return words.substr(0, words.find("trust:"));
+    };
+    const auto trust_of = [](const std::string& words) {
+        return words.substr(words.find("trust:"));
+    };
+    auto before = spec_for(AuthScheme::Basic);
+    auto after = before;
+
+    // Neither has settings: no before.
+    CHECK(connection_audit_detail("c", after, CredentialChange::Kept, &before).find("tls_before") ==
+          std::string::npos);
+
+    // Settings added.
+    after.tls = tls_settings();
+    const auto added = connection_audit_detail("c", after, CredentialChange::Set, &before);
+    CHECK(words_after(added, " tls_before=") == "none");
+    CHECK(added.find(" tls=ca:1,pins:2,min:1.3,trust:") != std::string::npos);
+
+    // Settings removed.
+    const auto removed = connection_audit_detail("c", before, CredentialChange::Set, &after);
+    CHECK(words_after(removed, " tls=") == "none");
+    CHECK(words_after(removed, " tls_before=") == words_after(added, " tls="));
+
+    // The same settings: no before.
+    CHECK(connection_audit_detail("c", after, CredentialChange::Kept, &after).find("tls_before") ==
+          std::string::npos);
+
+    // One pin changed: the trust moves, the counts and the floor stay.
+    auto pin_changed = after;
+    pin_changed.tls->spki_pins[1] = sorted_pins()[2];
+    const auto moved = connection_audit_detail("c", pin_changed, CredentialChange::Set, &after);
+    const auto moved_now = words_after(moved, " tls=");
+    const auto moved_then = words_after(moved, " tls_before=");
+    CHECK(counts_of(moved_now) == counts_of(moved_then));
+    CHECK(trust_of(moved_now) != trust_of(moved_then));
+
+    // The floor alone: the trust digest does not move, the floor does.
+    auto floor_changed = after;
+    floor_changed.tls->min_version = TlsFloor::Tls12;
+    const auto lowered =
+        connection_audit_detail("c", floor_changed, CredentialChange::Kept, &after);
+    const auto now = words_after(lowered, " tls=");
+    const auto then = words_after(lowered, " tls_before=");
+    CHECK(now.find("min:1.2") != std::string::npos);
+    CHECK(then.find("min:1.3") != std::string::npos);
+    CHECK(trust_of(now) == trust_of(then));
 }

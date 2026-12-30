@@ -27,11 +27,23 @@
 /// (`set_path_encode(false)`, A-PE1); httplib sends a query only when it is non-empty, so a lone
 /// trailing "?" is not sent. httplib is given the vetted IP literal for a name
 /// (`set_hostname_addr_map`, S11), so it never resolves; a literal host needs no map (N11).
+///
+/// TLS TRUST SETTINGS (`PreparedRequest::tls`, https only). A custom CA bundle replaces every other
+/// trust source of the client (`configure` does not set the process-wide CA file for it, and the
+/// system store is switched off): the client's store is then read back and must hold exactly the
+/// bundle's certificates. The version floor is set on the client's TLS context and the result is
+/// checked. Key pins use the one session verifier, which answers only "no decision" (the library's
+/// chain and host name checks then run) or "rejected": it never accepts, because an accept would
+/// skip those checks. A setting that cannot be applied ends the attempt NotSent
+/// `LocalResourceUnavailable`, before `send`: nothing falls back to other trust. A refusal by the
+/// chain, the host name, a pin or the floor is a failed handshake, before any request byte.
 
 #include "outbound_transport.hpp"
 
 #include "outbound_http_client.hpp"
 #include "outbound_send_classify.hpp"
+#include "outbound_tls.hpp"
+#include "sha256_hex.hpp"
 
 #include <httplib.h>
 #include <spdlog/spdlog.h>
@@ -48,6 +60,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -388,9 +401,100 @@ void install_request_hooks(const Call& call, httplib::Request& req, AttemptState
     };
 }
 
+// ── TLS trust settings ───────────────────────────────────────────────────────
+
+/// The certificates of a client's trust store, as the library lists them. Each is freed when this
+/// goes out of scope.
+class StoreCerts {
+public:
+    explicit StoreCerts(httplib::tls::ctx_t ctx) { (void)httplib::tls::get_ca_certs(ctx, certs_); }
+    ~StoreCerts() {
+        for (const auto cert : certs_)
+            httplib::tls::free_cert(cert);
+    }
+    StoreCerts(const StoreCerts&) = delete;
+    StoreCerts& operator=(const StoreCerts&) = delete;
+    [[nodiscard]] const std::vector<httplib::tls::cert_t>& certs() const noexcept { return certs_; }
+
+private:
+    std::vector<httplib::tls::cert_t> certs_;
+};
+
+/// Does the trust store of `ctx` hold exactly the certificates of `bundle`, and nothing else? The
+/// library ignores a failed load, so the store is read back rather than trusted.
+[[nodiscard]] bool store_holds_exactly(httplib::tls::ctx_t ctx, std::string_view bundle) {
+    const auto expected = describe_ca_bundle(bundle);
+    if (expected.empty())
+        return false;
+    std::set<std::string> want;
+    for (const auto& e : expected)
+        want.insert(e.sha256);
+    const StoreCerts held(ctx);
+    std::set<std::string> have;
+    for (const auto cert : held.certs()) {
+        std::vector<unsigned char> der;
+        if (!httplib::tls::get_cert_der(cert, der))
+            return false;
+        // `unsigned char` bytes viewed as `char`: the view ends with `der`.
+        const auto digest = yuzu::server::sha256_hex(
+            std::string_view(reinterpret_cast<const char*>(der.data()), der.size()));
+        if (!digest)
+            return false;
+        have.insert(*digest);
+    }
+    return have == want;
+}
+
+[[nodiscard]] std::optional<httplib::tls::Version> floor_version(TlsFloor floor) noexcept {
+    if (floor == TlsFloor::Tls12)
+        return httplib::tls::Version::TLS1_2;
+    if (floor == TlsFloor::Tls13)
+        return httplib::tls::Version::TLS1_3;
+    return std::nullopt;
+}
+
+/// Applies the request's TLS settings to a client built for an https target. False when any of
+/// them cannot be applied; the attempt then ends before `send` and nothing falls back to other
+/// trust. The pin list is read by the verifier for as long as the client lives: it belongs to the
+/// request, which outlives every attempt.
+[[nodiscard]] bool apply_tls(httplib::Client& cli, const Call& call) noexcept {
+    try {
+        const TlsSettings& tls = *call.request.tls;
+        const auto ctx = cli.tls_context();
+        if (ctx == nullptr)
+            return false;
+        if (!tls.ca_pem.empty()) {
+            cli.enable_system_ca(false);
+            cli.load_ca_cert_store(tls.ca_pem.data(), tls.ca_pem.size());
+            if (!store_holds_exactly(ctx, tls.ca_pem))
+                return false;
+        }
+        const auto version = floor_version(tls.min_version);
+        if (!version || !httplib::tls::set_min_version(ctx, *version))
+            return false;
+        if (!tls.spki_pins.empty()) {
+            // The only session verifier of this file. It answers "no decision" (the library's
+            // chain and host name checks then run) or "rejected", never an accept.
+            cli.set_session_verifier([&pins = tls.spki_pins, host = url_log_host(call.request.url)](
+                                         httplib::tls::session_t session) {
+                if (peer_key_is_pinned(static_cast<const ssl_st*>(session), pins))
+                    return httplib::SSLVerifierResponse::NoDecisionMade;
+                spdlog::warn("OutboundTransport: send to {}: no key pin matched the server "
+                             "certificate",
+                             host);
+                return httplib::SSLVerifierResponse::CertificateRejected;
+            });
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 /// Every setter of the tested surface (spec §2.3 step 4b) other than the construction-site three.
-void configure(httplib::Client& cli, const Call& call, const std::string& ip, AttemptState& st,
-               CloseGuard& guard) {
+/// False when the request's TLS settings cannot be applied: no socket exists then.
+[[nodiscard]] bool configure(httplib::Client& cli, const Call& call, const std::string& ip,
+                             AttemptState& st, CloseGuard& guard) {
     const TransportConfig& cfg = call.cfg;
     cli.set_follow_location(false); // EC1
     cli.set_compress(false);        // S3
@@ -409,8 +513,13 @@ void configure(httplib::Client& cli, const Call& call, const std::string& ip, At
     // S9: verification on; the TLS 1.2 floor is 0.59.0's default (N4).
     cli.enable_server_certificate_verification(true);
     cli.enable_server_hostname_verification(true);
-    if (!cfg.ca_cert_path.empty())
+    // The process-wide CA file is a test seam; a connection's own bundle replaces it.
+    const bool tls_applies = call.target.scheme == "https" && call.request.tls.has_value();
+    const bool own_ca = tls_applies && !call.request.tls->ca_pem.empty();
+    if (!own_ca && !cfg.ca_cert_path.empty())
         cli.set_ca_cert_path(cfg.ca_cert_path);
+    if (tls_applies && !apply_tls(cli, call))
+        return false;
     // S11: a name connects to its vetted address only; a literal needs no map (N11).
     if (!ip.empty())
         cli.set_hostname_addr_map({{call.target.host, ip}});
@@ -482,6 +591,7 @@ void configure(httplib::Client& cli, const Call& call, const std::string& ip, At
         sample_ack(st, guard);
         st.body_not_identity = !response_is_identity_encoded(r);
     });
+    return true;
 }
 
 /// A-NS0: the ONE place httplib's status becomes `SendFacts::status`. httplib's "no status" is -1
@@ -558,7 +668,13 @@ void exchange(const Call& call, const std::string& ip, CloseGuard& guard, Watchd
     httplib::Client cli(call.target.base);
     harden_outbound_client(cli, OutboundBodyCap::StatusOnly);
     cli.set_path_encode(false); // A-PE1: the target is already encoded; send it as given
-    configure(cli, call, ip, st, guard);
+    if (!configure(cli, call, ip, st, guard)) {
+        // No socket exists yet: nothing was sent, and the settings are not dropped.
+        spdlog::warn("OutboundTransport: send to {}: the TLS trust settings could not be applied",
+                     url_log_host(call.request.url));
+        out.core = core_of(OutcomeReason::LocalResourceUnavailable);
+        return;
+    }
 
     bool send_ok = false;
     bool threw = false;

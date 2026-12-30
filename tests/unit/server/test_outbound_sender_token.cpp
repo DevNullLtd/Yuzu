@@ -231,7 +231,8 @@ public:
     std::vector<PreparedRequest> resource_requests;
 
     static bool is_token(const PreparedRequest& request) {
-        return request.url.find("://login") != std::string::npos;
+        return request.url.find("://login") != std::string::npos &&
+               request.url.find("/oauth/token") != std::string::npos;
     }
 
     SendResult send(const PreparedRequest& request, Deadline) override {
@@ -941,4 +942,135 @@ TEST_CASE("sender token[security]: no client credential or access token reaches 
         INFO(needle);
         CHECK(everything.find(needle) == std::string::npos);
     }
+}
+
+// --- the TLS trust settings of the connection ---------------------------------------------------
+
+namespace {
+
+/// A throwaway root certificate authority, used only to give the settings a bundle that parses.
+constexpr const char* kTlsTestRoot =
+    "-----BEGIN CERTIFICATE-----\n"
+    "MIIBlDCCATmgAwIBAgIUf4uFJee9dWPuhk8bZVQWq5OZ+howCgYIKoZIzj0EAwIw\n"
+    "FjEUMBIGA1UEAwwLVGVzdCBSb290IEQwIBcNMjYxMjMwMTYzMDA3WhgPMjEyNjEy\n"
+    "MDYxNjMwMDdaMBYxFDASBgNVBAMMC1Rlc3QgUm9vdCBEMFkwEwYHKoZIzj0CAQYI\n"
+    "KoZIzj0DAQcDQgAEAYA0EHODmoLP5CGaOTlWFyq3j62+FINABFsiBWYws2FDzcI9\n"
+    "DRW0W4ZwRnvtDNRsFff0XpQKNySGzSesafvYoqNjMGEwHQYDVR0OBBYEFJ2dnjho\n"
+    "3VoB7ChHBPXEp9ZaFQByMB8GA1UdIwQYMBaAFJ2dnjho3VoB7ChHBPXEp9ZaFQBy\n"
+    "MA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEGMAoGCCqGSM49BAMCA0kA\n"
+    "MEYCIQCY0cuVTsD3BRlWs4sAQmmcRiKpetCBWwsWQy7rhg3C5QIhANnTkbXsVXmZ\n"
+    "aQ+CptxgnIBFP4A/Rabq57BqVcRAZmMq\n"
+    "-----END CERTIFICATE-----\n";
+
+/// Settings with a CA bundle, two pins and the given floor.
+TlsSettings trust_settings(TlsFloor floor = TlsFloor::Tls13) {
+    const auto ca = canonical_ca_bundle(kTlsTestRoot);
+    REQUIRE(ca.has_value());
+    TlsSettings settings;
+    settings.ca_pem = *ca;
+    settings.spki_pins = {std::string(43, 'A') + "=",
+                          "jEi7U4li8aavfAlW4ksvcCxZ7lywns1Vmmm6oKtjtHo="};
+    settings.min_version = floor;
+    return settings;
+}
+
+TlsSettings floor_only() {
+    TlsSettings settings;
+    settings.min_version = TlsFloor::Tls13;
+    return settings;
+}
+
+} // namespace
+
+TEST_CASE("sender token tls: the resource gets every setting, the token endpoint of another host "
+          "only the floor",
+          "[outbound_sender][outbound_sender_token][outbound_tls]") {
+    Rig rig;
+    rig.backend.conn->spec.tls = trust_settings();
+    rig.queue(1);
+    CHECK(rig.tick() == 1);
+    REQUIRE(rig.transport.token_requests.size() == 1);
+    REQUIRE(rig.transport.resource_requests.size() == 1);
+    CHECK(rig.transport.resource_requests[0].tls == std::optional<TlsSettings>{trust_settings()});
+    CHECK(rig.transport.token_requests[0].tls == std::optional<TlsSettings>{floor_only()});
+}
+
+TEST_CASE("sender token tls: a token endpoint on another port gets only the floor, on the "
+          "connection's own host and port every setting",
+          "[outbound_sender][outbound_sender_token][outbound_tls]") {
+    SECTION("the same host, another port") {
+        Rig rig;
+        rig.backend.conn->spec.host = "login.example.com";
+        rig.backend.conn->spec.tls = trust_settings();
+        rig.backend.conn->spec.oauth.token_host = "login.example.com";
+        rig.backend.conn->spec.oauth.token_port = 8443;
+        rig.queue(1);
+        CHECK(rig.tick() == 1);
+        REQUIRE(rig.transport.token_requests.size() == 1);
+        CHECK(rig.transport.token_requests[0].tls == std::optional<TlsSettings>{floor_only()});
+        REQUIRE(rig.transport.resource_requests.size() == 1);
+        CHECK(rig.transport.resource_requests[0].tls ==
+              std::optional<TlsSettings>{trust_settings()});
+    }
+    SECTION("the same host and port") {
+        Rig rig;
+        rig.backend.conn->spec.host = "login.example.com";
+        rig.backend.conn->spec.tls = trust_settings();
+        rig.queue(1);
+        CHECK(rig.tick() == 1);
+        REQUIRE(rig.transport.token_requests.size() == 1);
+        CHECK(rig.transport.token_requests[0].tls == std::optional<TlsSettings>{trust_settings()});
+        REQUIRE(rig.transport.resource_requests.size() == 1);
+        CHECK(rig.transport.resource_requests[0].tls ==
+              std::optional<TlsSettings>{trust_settings()});
+    }
+}
+
+TEST_CASE("sender token tls: with the floor at its default another host's token request has none",
+          "[outbound_sender][outbound_sender_token][outbound_tls]") {
+    Rig rig;
+    rig.backend.conn->spec.tls = trust_settings(TlsFloor::Tls12);
+    rig.queue(1);
+    CHECK(rig.tick() == 1);
+    REQUIRE(rig.transport.token_requests.size() == 1);
+    CHECK_FALSE(rig.transport.token_requests[0].tls.has_value());
+    REQUIRE(rig.transport.resource_requests.size() == 1);
+    CHECK(rig.transport.resource_requests[0].tls ==
+          std::optional<TlsSettings>{trust_settings(TlsFloor::Tls12)});
+}
+
+TEST_CASE("sender token tls: a connection with no settings sends none to either endpoint",
+          "[outbound_sender][outbound_sender_token][outbound_tls]") {
+    Rig rig;
+    rig.queue(1);
+    CHECK(rig.tick() == 1);
+    REQUIRE(rig.transport.token_requests.size() == 1);
+    REQUIRE(rig.transport.resource_requests.size() == 1);
+    CHECK_FALSE(rig.transport.token_requests[0].tls.has_value());
+    CHECK_FALSE(rig.transport.resource_requests[0].tls.has_value());
+}
+
+TEST_CASE("sender token tls: a settings change under an unchanged revision fetches a new token",
+          "[outbound_sender][outbound_sender_token][outbound_tls]") {
+    Rig rig;
+    rig.backend.conn->spec.tls = trust_settings(TlsFloor::Tls12);
+    rig.queue(1);
+    CHECK(rig.tick() == 1);
+    REQUIRE(rig.transport.token_calls == 1);
+    // The same settings: the cached token is used.
+    rig.queue(1);
+    CHECK(rig.tick() == 1);
+    CHECK(rig.transport.token_calls == 1);
+    // A row whose settings were changed without a new revision.
+    rig.backend.conn->spec.tls->spki_pins.pop_back();
+    rig.queue(1);
+    CHECK(rig.tick() == 1);
+    CHECK(rig.transport.token_calls == 2);
+    // The floor alone also drops the token, and reaches the new token request.
+    rig.backend.conn->spec.tls->min_version = TlsFloor::Tls13;
+    rig.queue(1);
+    CHECK(rig.tick() == 1);
+    REQUIRE(rig.transport.token_calls == 3);
+    CHECK(rig.transport.token_requests[2].tls == std::optional<TlsSettings>{floor_only()});
+    CHECK(rig.transport.resource_requests[3].tls->min_version == TlsFloor::Tls13);
 }

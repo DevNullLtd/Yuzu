@@ -51,7 +51,8 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[4]
 SRC = "server/core/src"
 SOURCES = tuple(f"{SRC}/{n}.cpp" for n in (
-    "outbound_request", "outbound_request_store", "outbound_sender", "outbound_backoff",
+    "outbound_request", "outbound_request_store", "outbound_sender", "outbound_tls",
+    "outbound_backoff",
     "outbound_send_pacer", "outbound_audit_reconciler", "outbound_connection_store", "auth"))
 TESTS = ("tests/unit/test_runner_main.cpp",) + tuple(f"tests/unit/server/{n}.cpp" for n in (
     "test_outbound_sender", "test_outbound_request_store_claim", "test_outbound_backoff",
@@ -177,6 +178,22 @@ MUTANTS = [
         ("            deps_.metrics->gauge(kAuditOwedOldestMetric).set(static_cast<double>(*oldest));\n",
          "            deps_.metrics->gauge(kAuditOwedOldestMetric).set(static_cast<double>(*oldest));\n"
          "        else\n            deps_.metrics->gauge(kAuditOwedOldestMetric).set(0);\n")]),
+    # The request is prepared with no TLS settings. Killed by "sender: the connection's TLS
+    # settings are on the mutation it sends" and its twins for a read and a check.
+    ("41-prepared-request-drops-the-tls-settings", "outbound_sender.cpp", [
+        ("            made->request.tls = snapshot.spec.tls;\n", "")]),
+    # Only the floor is carried. Killed by the same cases (the CA bundle and the pins are absent).
+    ("42-prepared-request-carries-only-the-floor", "outbound_sender.cpp", [
+        ("            made->request.tls = snapshot.spec.tls;\n",
+         "            if (snapshot.spec.tls)\n"
+         "                made->request.tls =\n"
+         "                    TlsSettings{std::string{}, {}, snapshot.spec.tls->min_version};\n")]),
+    # The pins are dropped and the rest kept. Killed by the same cases.
+    ("43-prepared-request-drops-the-pins", "outbound_sender.cpp", [
+        ("            made->request.tls = snapshot.spec.tls;\n",
+         "            made->request.tls = snapshot.spec.tls;\n"
+         "            if (made->request.tls)\n"
+         "                made->request.tls->spki_pins.clear();\n")]),
 ]
 # name, old, new, check (14 or 16 of tests/test_outbound_seam_lexical.py)
 WIRING_MUTANTS = [

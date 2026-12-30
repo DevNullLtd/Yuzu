@@ -34,6 +34,9 @@ rule. It is lexical: a floor under the unit tests, not a proof. Rules:
  11. ASCII: every string literal in both files is ASCII (metric HELP texts reach the exposition).
  12. the access token bound leaves room for `Bearer ` in kMaxHeaderValueBytes: the header holds
      `kMaxAccessTokenBytes = kMaxHeaderValueBytes - 7`.
+ 13. the connection's TLS settings reach the token request: `call_token_endpoint` sets
+     `request->tls = tls` before its one send, and `fetch` passes `token_endpoint_tls(` of the
+     snapshot's spec as the settings (the address table lives in that one function).
 
 The self-test mutates in-memory copies of the real files and requires each rule to fire, and a
 comment to satisfy nothing.
@@ -243,6 +246,18 @@ def check_all(files):
     # 12. the token bound leaves room for "Bearer "
     if not re.search(r"kMaxAccessTokenBytes\s*=\s*kMaxHeaderValueBytes\s*-\s*7\s*;", hpp_lit):
         found.append(f"{HPP}: kMaxAccessTokenBytes is not kMaxHeaderValueBytes - 7 (rule 12)")
+
+    # 13. the TLS settings of the connection reach the token request
+    call_body = body_of(cpp_code, "TokenCall call_token_endpoint(") or ""
+    set_at = re.search(r"\brequest\s*->\s*tls\s*=\s*tls\s*;", call_body)
+    send_at = re.search(r"(?:\.|->)\s*send\s*\(", call_body)
+    if set_at is None or send_at is None or set_at.start() > send_at.start():
+        found.append(f"{CPP}: call_token_endpoint does not set request->tls = tls before its "
+                     f"send (rule 13)")
+    fetch_body = body_of(cpp_code, "OAuthTokenSource::fetch(") or ""
+    if not re.search(r"\bcall_token_endpoint\s*\([^;]*\btoken_endpoint_tls\s*\(\s*snapshot\s*\.\s*spec"
+                     r"\s*\)", fetch_body):
+        found.append(f"{CPP}: fetch does not pass token_endpoint_tls(snapshot.spec) (rule 13)")
     return sorted(found)
 
 
@@ -331,8 +346,8 @@ class SelfTest(unittest.TestCase):
                           "OAuthTokenSource::Fetched OAuthTokenSource::fetch(const Connection& snapshot) {\n"
                           "    p->send(*x, d);"), 5)
         # the helper is no longer called from fetch
-        self.fires(mutate(self.real, CPP, "TokenCall call = call_token_endpoint(",
-                          "TokenCall call = call_other("), 5)
+        self.fires(mutate(self.real, CPP, "TokenCall call =\n        call_token_endpoint(",
+                          "TokenCall call =\n        call_other("), 5)
 
     def test_rule6_unbounded_wait(self):
         self.fires(mutate(self.real, CPP, "cv_.wait_until(lock, give_up);", "cv_.wait(lock);"), 6)
@@ -369,6 +384,20 @@ class SelfTest(unittest.TestCase):
 
     def test_rule12_bound(self):
         self.fires(mutate(self.real, HPP, "kMaxHeaderValueBytes - 7", "kMaxHeaderValueBytes"), 12)
+
+    def test_rule13_tls_settings(self):
+        self.fires(mutate(self.real, CPP, "request->tls = tls;", ""), 13)
+        self.fires(mutate(self.real, CPP, "request->tls = tls;", "request->tls = std::nullopt;"),
+                   13)
+        self.fires(mutate(self.real, CPP,
+                          "    request->tls = tls;\n    SendResult sent = transport.send(*request, "
+                          "Deadline{SteadyClock::now() + deadline});",
+                          "    SendResult sent = transport.send(*request, Deadline{SteadyClock::now() "
+                          "+ deadline});\n    request->tls = tls;"), 13)
+        self.fires(mutate(self.real, CPP, "token_endpoint_tls(snapshot.spec)", "snapshot.spec.tls"),
+                   13)
+        self.fires(mutate(self.real, CPP, "token_endpoint_tls(snapshot.spec)", "std::nullopt"), 13)
+        self.fires(mutate(self.real, CPP, "request->tls = tls;", "// request->tls = tls;"), 13)
 
     def test_comments_satisfy_and_trip_nothing(self):
         mutated = mutate(self.real, CPP, "OAuthTokenSource::~OAuthTokenSource() {",

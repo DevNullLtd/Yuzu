@@ -53,6 +53,11 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
+
 #include <dirent.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -60,10 +65,12 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -1594,6 +1601,391 @@ TEST_CASE("outbound_transport: a declared length within the cap that fails near 
     CHECK(tr.r.core.status == 200);
     CHECK(tr.r.core.reason != R::SuccessOverCap);
     YUZU_CHECK_SEND(tr.r, O::EffectAssumed, R::SuccessTruncated);
+}
+
+// ── The TLS trust settings of a request ──────────────────────────────────────
+
+namespace {
+
+struct TlsBioFree {
+    void operator()(BIO* b) const noexcept { BIO_free(b); }
+};
+struct TlsX509Free {
+    void operator()(X509* x) const noexcept { X509_free(x); }
+};
+
+/// The pin of the key in `pem`, made by OpenSSL's own calls (not the module under test): Base64 of
+/// the SHA-256 of the SubjectPublicKeyInfo.
+std::string spki_pin_of(const std::string& pem) {
+    const std::unique_ptr<BIO, TlsBioFree> bio{
+        BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size()))};
+    REQUIRE(bio);
+    const std::unique_ptr<X509, TlsX509Free> cert{
+        PEM_read_bio_X509(bio.get(), nullptr, nullptr, nullptr)};
+    REQUIRE(cert);
+    X509_PUBKEY* key = X509_get_X509_PUBKEY(cert.get());
+    REQUIRE(key != nullptr);
+    const int n = i2d_X509_PUBKEY(key, nullptr);
+    REQUIRE(n > 0);
+    std::vector<unsigned char> spki(static_cast<std::size_t>(n));
+    unsigned char* p = spki.data();
+    REQUIRE(i2d_X509_PUBKEY(key, &p) == n);
+    std::array<unsigned char, 32> digest{};
+    unsigned int len = 0;
+    REQUIRE(EVP_Digest(spki.data(), spki.size(), digest.data(), &len, EVP_sha256(), nullptr) == 1);
+    std::array<unsigned char, 64> text{};
+    REQUIRE(EVP_EncodeBlock(text.data(), digest.data(), static_cast<int>(digest.size())) == 44);
+    return std::string(reinterpret_cast<const char*>(text.data()), 44);
+}
+
+/// A well-formed pin that stands for no key a test vendor has.
+std::string other_pin() {
+    std::array<unsigned char, 32> digest{};
+    digest.fill(7);
+    std::array<unsigned char, 64> text{};
+    REQUIRE(EVP_EncodeBlock(text.data(), digest.data(), static_cast<int>(digest.size())) == 44);
+    return std::string(reinterpret_cast<const char*>(text.data()), 44);
+}
+
+ob::TlsSettings tls_settings(std::string ca, std::vector<std::string> pins,
+                             ob::TlsFloor floor = ob::TlsFloor::Tls12) {
+    ob::TlsSettings s;
+    s.ca_pem = std::move(ca);
+    s.spki_pins = std::move(pins);
+    s.min_version = floor;
+    return s;
+}
+
+std::string canonical_ca(const std::string& pem) {
+    const auto r = ob::canonical_ca_bundle(pem);
+    REQUIRE(r);
+    return *r;
+}
+
+fv::ListenerOptions tls_listener(fv::TlsProfile profile = fv::TlsProfile::Valid,
+                                 int max_version = 0) {
+    fv::ListenerOptions o;
+    o.tls = true;
+    o.tls_profile = profile;
+    o.tls_max_version = max_version;
+    return o;
+}
+
+ob::PreparedRequest tls_request(const fv::Listener& l, std::optional<ob::TlsSettings> tls) {
+    auto r = post(l.host_url(), "{}");
+    r.tls = std::move(tls);
+    return r;
+}
+
+/// The test CA file is the process-wide trust of the baseline config: this config has none, so
+/// what a request trusts is only what it brings.
+ob::TransportConfig bare_config() {
+    auto c = test_config();
+    c.ca_cert_path.clear();
+    return c;
+}
+
+ob::HttplibOutboundTransport make_transport(const ob::TransportConfig& cfg) {
+    return ob::HttplibOutboundTransport(cfg, fixed_lookup({"127.0.0.1"}),
+                                        std::make_shared<net::ResolverPool>());
+}
+
+/// `n` connections reached the vendor and not one carried a request byte.
+void expect_no_request_byte(const fv::Listener& l, std::size_t n) {
+    const auto cs = settled(l, n);
+    INFO(describe(cs));
+    REQUIRE(cs.size() == n);
+    for (const auto& c : cs) {
+        CHECK(c.app_bytes_received == 0);
+        CHECK_FALSE(c.head_complete);
+        CHECK(c.status_sent == -1);
+    }
+}
+
+std::size_t count_of(const std::string& text, std::string_view needle) {
+    std::size_t n = 0;
+    for (auto at = text.find(needle); at != std::string::npos; at = text.find(needle, at + 1))
+        ++n;
+    return n;
+}
+
+} // namespace
+
+TEST_CASE("outbound_transport: a CA bundle of the request is the trust of that send (TLS)",
+          "[outbound_transport][outbound_tls_transport]") {
+    const auto& pki = fv::shared_test_pki();
+
+    SECTION("the bundle that holds the vendor's authority is accepted, with no process-wide file") {
+        fv::Listener l{tls_listener()};
+        REQUIRE(l.ok());
+        auto t = make_transport(bare_config());
+        const auto tr = timed_send(t, tls_request(l, tls_settings(canonical_ca(pki.ca_pem), {})),
+                                   deadline_in(3s));
+        YUZU_CHECK_SEND(tr.r, O::Definite, R::Complete);
+        const auto cs = settled(l, 1);
+        REQUIRE(cs.size() == 1);
+        CHECK(cs[0].tls_handshake_done);
+        CHECK(cs[0].head_complete);
+    }
+    SECTION("a bundle of two authorities is read whole") {
+        fv::Listener l{tls_listener()};
+        REQUIRE(l.ok());
+        auto t = make_transport(bare_config());
+        const auto tr = timed_send(
+            t, tls_request(l, tls_settings(canonical_ca(pki.untrusted_ca_pem + pki.ca_pem), {})),
+            deadline_in(3s));
+        YUZU_CHECK_SEND(tr.r, O::Definite, R::Complete);
+    }
+    SECTION("with no setting and no process-wide file the vendor's authority is not trusted") {
+        fv::Listener l{tls_listener()};
+        REQUIRE(l.ok());
+        auto t = make_transport(bare_config());
+        const auto tr = timed_send(t, tls_request(l, std::nullopt), deadline_in(3s));
+        YUZU_CHECK_SEND(tr.r, O::NotSent, R::PreWriteError);
+        expect_no_request_byte(l, 1);
+    }
+    SECTION("another authority's bundle refuses the vendor, also where the process-wide file "
+            "would accept it") {
+        fv::Listener l{tls_listener()};
+        REQUIRE(l.ok());
+        auto t = make_transport(test_config());
+        // Control: with no setting the process-wide file accepts the vendor.
+        const auto control = timed_send(t, tls_request(l, std::nullopt), deadline_in(3s));
+        YUZU_CHECK_SEND(control.r, O::Definite, R::Complete);
+        const auto refused =
+            timed_send(t, tls_request(l, tls_settings(canonical_ca(pki.untrusted_ca_pem), {})),
+                       deadline_in(3s));
+        YUZU_CHECK_SEND(refused.r, O::NotSent, R::PreWriteError);
+        const auto cs = settled(l, 2);
+        REQUIRE(cs.size() == 2);
+        CHECK(cs[0].head_complete);
+        CHECK(cs[1].app_bytes_received == 0);
+        CHECK_FALSE(cs[1].head_complete);
+        CHECK(cs[1].status_sent == -1);
+    }
+    SECTION("a vendor signed by the bundle's authority but named otherwise is refused") {
+        fv::Listener l{tls_listener(fv::TlsProfile::HostnameMismatch)};
+        REQUIRE(l.ok());
+        auto t = make_transport(bare_config());
+        const auto tr = timed_send(t, tls_request(l, tls_settings(canonical_ca(pki.ca_pem), {})),
+                                   deadline_in(3s));
+        YUZU_CHECK_SEND(tr.r, O::NotSent, R::PreWriteError);
+        expect_no_request_byte(l, 1);
+    }
+}
+
+TEST_CASE("outbound_transport: key pins are checked in addition to the chain and the name (TLS)",
+          "[outbound_transport][outbound_tls_transport]") {
+    const auto& pki = fv::shared_test_pki();
+    const std::string leaf_pin = spki_pin_of(pki.leaf_cert_pem);
+    const std::string ca_pin = spki_pin_of(pki.ca_pem);
+    REQUIRE(leaf_pin != ca_pin);
+    REQUIRE(leaf_pin != other_pin());
+
+    SECTION("a matching pin, alone or in either place of two") {
+        for (const auto& pins :
+             {std::vector<std::string>{leaf_pin}, std::vector<std::string>{other_pin(), leaf_pin},
+              std::vector<std::string>{leaf_pin, other_pin()}}) {
+            CAPTURE(pins.size());
+            fv::Listener l{tls_listener()};
+            REQUIRE(l.ok());
+            auto t = make_transport(test_config());
+            const auto tr = timed_send(t, tls_request(l, tls_settings("", pins)), deadline_in(3s));
+            YUZU_CHECK_SEND(tr.r, O::Definite, R::Complete);
+        }
+    }
+    SECTION("a pin that matches nothing refuses the vendor, with one fixed warning") {
+        fv::Listener l{tls_listener()};
+        REQUIRE(l.ok());
+        auto t = make_transport(test_config());
+        ob::SendResult r;
+        std::string log;
+        {
+            yuzu::test::LogCapture logs;
+            r = t.send(tls_request(l, tls_settings("", {other_pin()})), deadline_in(3s));
+            logs.stop();
+            log = logs.text();
+        }
+        YUZU_CHECK_SEND(r, O::NotSent, R::PreWriteError);
+        expect_no_request_byte(l, 1);
+        CHECK(count_of(log, "no key pin matched the server certificate") == 1);
+        CHECK(count_of(log, "vendor.test") >= 1);
+        CHECK(log.find(other_pin()) == std::string::npos);
+        CHECK(log.find(leaf_pin) == std::string::npos);
+    }
+    SECTION("the pin of the issuing authority does not match: the vendor's own key is judged") {
+        fv::Listener l{tls_listener()};
+        REQUIRE(l.ok());
+        auto t = make_transport(test_config());
+        const auto tr = timed_send(t, tls_request(l, tls_settings("", {ca_pin})), deadline_in(3s));
+        YUZU_CHECK_SEND(tr.r, O::NotSent, R::PreWriteError);
+        expect_no_request_byte(l, 1);
+    }
+    SECTION("a text that is no pin never matches") {
+        fv::Listener l{tls_listener()};
+        REQUIRE(l.ok());
+        auto t = make_transport(test_config());
+        const auto tr = timed_send(
+            t, tls_request(l, tls_settings("", {"not a pin", leaf_pin + " "})), deadline_in(3s));
+        YUZU_CHECK_SEND(tr.r, O::NotSent, R::PreWriteError);
+        expect_no_request_byte(l, 1);
+    }
+    SECTION("a matching pin does not excuse a wrong host name") {
+        fv::Listener l{tls_listener(fv::TlsProfile::HostnameMismatch)};
+        REQUIRE(l.ok());
+        auto t = make_transport(test_config());
+        const auto pinned = spki_pin_of(pki.mismatch_cert_pem);
+        const auto unpinned = timed_send(t, tls_request(l, std::nullopt), deadline_in(3s));
+        const auto tr = timed_send(t, tls_request(l, tls_settings("", {pinned})), deadline_in(3s));
+        YUZU_CHECK_SEND(unpinned.r, O::NotSent, R::PreWriteError);
+        YUZU_CHECK_SEND(tr.r, O::NotSent, R::PreWriteError);
+        expect_no_request_byte(l, 2);
+    }
+    SECTION("a matching pin does not excuse a chain the client does not trust") {
+        fv::Listener l{tls_listener(fv::TlsProfile::Untrusted)};
+        REQUIRE(l.ok());
+        auto t = make_transport(test_config());
+        const auto pinned = spki_pin_of(pki.untrusted_cert_pem);
+        const auto unpinned = timed_send(t, tls_request(l, std::nullopt), deadline_in(3s));
+        const auto tr = timed_send(t, tls_request(l, tls_settings("", {pinned})), deadline_in(3s));
+        YUZU_CHECK_SEND(unpinned.r, O::NotSent, R::PreWriteError);
+        YUZU_CHECK_SEND(tr.r, O::NotSent, R::PreWriteError);
+        expect_no_request_byte(l, 2);
+    }
+    SECTION("a pin and a bundle together: both must hold") {
+        fv::Listener l{tls_listener()};
+        REQUIRE(l.ok());
+        auto t = make_transport(bare_config());
+        const auto good = timed_send(
+            t, tls_request(l, tls_settings(canonical_ca(pki.ca_pem), {leaf_pin})), deadline_in(3s));
+        const auto bad_pin =
+            timed_send(t, tls_request(l, tls_settings(canonical_ca(pki.ca_pem), {other_pin()})),
+                       deadline_in(3s));
+        const auto bad_ca = timed_send(
+            t, tls_request(l, tls_settings(canonical_ca(pki.untrusted_ca_pem), {leaf_pin})),
+            deadline_in(3s));
+        YUZU_CHECK_SEND(good.r, O::Definite, R::Complete);
+        YUZU_CHECK_SEND(bad_pin.r, O::NotSent, R::PreWriteError);
+        YUZU_CHECK_SEND(bad_ca.r, O::NotSent, R::PreWriteError);
+        const auto cs = settled(l, 3);
+        REQUIRE(cs.size() == 3);
+        CHECK(cs[0].head_complete);
+        for (std::size_t i = 1; i < cs.size(); ++i) {
+            CHECK(cs[i].app_bytes_received == 0);
+            CHECK(cs[i].status_sent == -1);
+        }
+    }
+}
+
+TEST_CASE("outbound_transport: the version floor of a request (TLS)",
+          "[outbound_transport][outbound_tls_transport]") {
+    SECTION("a floor of 1.3 against a vendor that stops at 1.2 is refused, nothing is sent") {
+        fv::Listener l{tls_listener(fv::TlsProfile::Valid, TLS1_2_VERSION)};
+        REQUIRE(l.ok());
+        auto t = make_transport(test_config());
+        const auto tr = timed_send(t, tls_request(l, tls_settings("", {}, ob::TlsFloor::Tls13)),
+                                   deadline_in(3s));
+        YUZU_CHECK_SEND(tr.r, O::NotSent, R::PreWriteError);
+        const auto cs = settled(l, 1);
+        REQUIRE(cs.size() == 1);
+        CHECK_FALSE(cs[0].tls_handshake_done);
+        CHECK(cs[0].app_bytes_received == 0);
+        CHECK(cs[0].status_sent == -1);
+    }
+    SECTION("a floor of 1.3 against a vendor that speaks 1.3 is accepted") {
+        fv::Listener l{tls_listener()};
+        REQUIRE(l.ok());
+        auto t = make_transport(test_config());
+        const auto tr = timed_send(t, tls_request(l, tls_settings("", {}, ob::TlsFloor::Tls13)),
+                                   deadline_in(3s));
+        YUZU_CHECK_SEND(tr.r, O::Definite, R::Complete);
+        const auto cs = settled(l, 1);
+        REQUIRE(cs.size() == 1);
+        CHECK(cs[0].tls_version == "TLSv1.3");
+    }
+    SECTION("a floor of 1.2 accepts a vendor that stops at 1.2") {
+        fv::Listener l{tls_listener(fv::TlsProfile::Valid, TLS1_2_VERSION)};
+        REQUIRE(l.ok());
+        auto t = make_transport(test_config());
+        const auto tr = timed_send(t, tls_request(l, tls_settings("", {}, ob::TlsFloor::Tls12)),
+                                   deadline_in(3s));
+        YUZU_CHECK_SEND(tr.r, O::Definite, R::Complete);
+        const auto cs = settled(l, 1);
+        REQUIRE(cs.size() == 1);
+        CHECK(cs[0].tls_version == "TLSv1.2");
+    }
+    SECTION("the floor holds beside a bundle and a pin") {
+        const auto& pki = fv::shared_test_pki();
+        fv::Listener l{tls_listener(fv::TlsProfile::Valid, TLS1_2_VERSION)};
+        REQUIRE(l.ok());
+        auto t = make_transport(bare_config());
+        const auto tr = timed_send(
+            t,
+            tls_request(l, tls_settings(canonical_ca(pki.ca_pem), {spki_pin_of(pki.leaf_cert_pem)},
+                                        ob::TlsFloor::Tls13)),
+            deadline_in(3s));
+        YUZU_CHECK_SEND(tr.r, O::NotSent, R::PreWriteError);
+        expect_no_request_byte(l, 1);
+    }
+}
+
+TEST_CASE("outbound_transport: settings at their defaults, a plain http address, and settings "
+          "that cannot be applied (TLS)",
+          "[outbound_transport][outbound_tls_transport]") {
+    SECTION("settings at their defaults behave as no settings") {
+        fv::Listener l{tls_listener()};
+        REQUIRE(l.ok());
+        auto t = make_transport(test_config());
+        const auto none = timed_send(t, tls_request(l, std::nullopt), deadline_in(3s));
+        const auto defaults = timed_send(t, tls_request(l, tls_settings("", {})), deadline_in(3s));
+        YUZU_CHECK_SEND(none.r, O::Definite, R::Complete);
+        YUZU_CHECK_SEND(defaults.r, O::Definite, R::Complete);
+        CHECK(none.r.core == defaults.r.core);
+    }
+    SECTION("settings are not used for a plain http address") {
+        fv::Listener l;
+        REQUIRE(l.ok());
+        auto t = make_transport(test_config());
+        auto r = post(l.url(), "{}");
+        r.tls = tls_settings("", {other_pin()}, ob::TlsFloor::Tls13);
+        const auto tr = timed_send(t, r, deadline_in(3s));
+        YUZU_CHECK_SEND(tr.r, O::Definite, R::Complete);
+    }
+    SECTION("a bundle that cannot be read ends the attempt before a socket exists") {
+        fv::Listener l{tls_listener()};
+        REQUIRE(l.ok());
+        auto t = make_transport(test_config());
+        ob::SendResult r;
+        std::string log;
+        {
+            yuzu::test::LogCapture logs;
+            r = t.send(tls_request(l, tls_settings("yuzu_test_not_a_bundle", {})), deadline_in(3s));
+            logs.stop();
+            log = logs.text();
+        }
+        YUZU_CHECK_SEND(r, O::NotSent, R::LocalResourceUnavailable);
+        CHECK(r.attempts == 1);
+        CHECK(count_of(log, "the TLS trust settings could not be applied") == 1);
+        CHECK(count_of(log, "vendor.test") >= 1);
+        CHECK(log.find("yuzu_test_not_a_bundle") == std::string::npos);
+        // No connection was made: the vendor sees nothing, not even a handshake.
+        std::this_thread::sleep_for(kQuiet);
+        CHECK(l.accepted() == 0);
+    }
+    SECTION("a bundle that holds no authority, and a floor outside the two, are not applied") {
+        fv::Listener l{tls_listener()};
+        REQUIRE(l.ok());
+        auto t = make_transport(test_config());
+        const auto leaf_only =
+            timed_send(t, tls_request(l, tls_settings(fv::shared_test_pki().leaf_cert_pem, {})),
+                       deadline_in(3s));
+        const auto odd_floor = timed_send(
+            t, tls_request(l, tls_settings("", {}, static_cast<ob::TlsFloor>(9))), deadline_in(3s));
+        YUZU_CHECK_SEND(leaf_only.r, O::NotSent, R::LocalResourceUnavailable);
+        YUZU_CHECK_SEND(odd_floor.r, O::NotSent, R::LocalResourceUnavailable);
+        std::this_thread::sleep_for(kQuiet);
+        CHECK(l.accepted() == 0);
+    }
 }
 
 #endif // !YUZU_TSAN_BUILD
