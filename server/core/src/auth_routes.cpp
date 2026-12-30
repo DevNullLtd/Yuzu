@@ -1,4 +1,5 @@
 #include "auth_routes.hpp"
+#include "rate_limiter.hpp" // write_rate_limited_response (#8307)
 #include "request_credential_pin.hpp"
 #include "oidc_writer_gate.hpp"
 
@@ -2979,35 +2980,67 @@ std::string AuthRoutes::device_cookie_limiter_key(const httplib::Request& req) c
     if (req.method != "POST" || (req.path != "/login" && req.path != "/login/mfa"))
         return {};
     const auto claim = device_claim(req);
-    return claim ? std::to_string(claim->user_id) : std::string{};
+    return claim ? device_cookie::account_key(*claim) : std::string{};
+}
+
+namespace {
+thread_local bool device_only_admission = false;
+}
+
+void AuthRoutes::note_device_only_admission(bool device_only) {
+    device_only_admission = device_only;
+}
+
+bool AuthRoutes::take_device_only_admission() {
+    return std::exchange(device_only_admission, false);
+}
+
+std::optional<bool> AuthRoutes::device_account_matches(const device_cookie::Claim& claim,
+                                                       const std::string& username) const {
+    auto* db = auth_mgr_.auth_db_ptr();
+    if (!db || !device_key_ ||
+        (!cfg_.break_glass_user.empty() && username == cfg_.break_glass_user))
+        return false;
+    const auto account = db->device_account(username);
+    if (!account)
+        return std::nullopt;
+    return *account && (*account)->id == claim.user_id &&
+           device_cookie::detail::equal_const_time(
+               claim.pw_tag, device_cookie::password_tag(*device_key_, (*account)->password_hash));
+}
+
+bool AuthRoutes::refuse_device_only(const httplib::Request& req, httplib::Response& res,
+                                    const std::optional<std::string>& username) const {
+    const auto claim = device_claim(req);
+    if (claim && username && device_account_matches(*claim, *username).value_or(false))
+        return false;
+    write_rate_limited_response(res);
+    return true;
 }
 
 Pbkdf2Budget::Slot AuthRoutes::try_device_lane(const httplib::Request& req,
                                                const std::string& username) {
     const auto claim = device_claim(req);
-    auto* db = auth_mgr_.auth_db_ptr();
-    if (!claim || !db || (!cfg_.break_glass_user.empty() && username == cfg_.break_glass_user))
+    if (!claim || (!cfg_.break_glass_user.empty() && username == cfg_.break_glass_user))
         return {};
     const auto count = [this](const char* result) {
         if (auto* m = auth_mgr_.metrics_registry())
             m->counter("yuzu_auth_device_lane_total", {{"result", result}}).increment();
     };
     // Slot first, so the database read below is bounded by the lane and the per-account rate.
-    auto slot = pbkdf2_budget_.try_acquire_device(claim->user_id);
+    auto slot = pbkdf2_budget_.try_acquire_device(device_cookie::account_key(*claim));
     if (!slot.ok()) {
         count(slot.refusal() == Pbkdf2Refusal::kRate           ? "rate_limited"
               : slot.refusal() == Pbkdf2Refusal::kPerPrincipal ? "account_busy"
                                                                : "lane_full");
         return slot;
     }
-    const auto account = db->device_account(username);
-    if (!account) {
+    const auto matches = device_account_matches(*claim, username);
+    if (!matches) {
         count("store_error");
         return {};
     }
-    if (!*account || (*account)->id != claim->user_id ||
-        !device_cookie::detail::equal_const_time(
-            claim->pw_tag, device_cookie::password_tag(*device_key_, (*account)->password_hash))) {
+    if (!*matches) {
         count("mismatch");
         return {};
     }
@@ -3570,6 +3603,9 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
     sink.Post("/login", [this](const httplib::Request& req, httplib::Response& res) {
         auto username = extract_form_value(req.body, "username");
         auto password = extract_form_value(req.body, "password");
+        // #8307: the cookie's bucket alone admits only a request naming the cookie's account.
+        if (take_device_only_admission() && refuse_device_only(req, res, username))
+            return;
 
         // The configured break-glass account is EXEMPT from failed-login lockout
         // while in hardened mode (governance Hermes-F / UP-13 / security-LOW): the
@@ -4172,6 +4208,21 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
 
         auto pending = extract_form_value(req.body, "mfa_pending_token");
         auto code = extract_form_value(req.body, "code");
+
+        // #8307: as on /login, judged on the pending login's account, BEFORE the entry is taken.
+        if (take_device_only_admission()) {
+            std::optional<std::string> pending_user;
+            {
+                std::lock_guard lock(mfa_pending_mu_);
+                reap_mfa_pending_locked();
+                const auto it = mfa_pending_.find(pending);
+                if (it != mfa_pending_.end() && it->second.kind != PendingKind::enrollment &&
+                    !it->second.break_glass)
+                    pending_user = it->second.username;
+            }
+            if (refuse_device_only(req, res, pending_user))
+                return;
+        }
 
         // Look up + atomically take ownership of the entry under the
         // lock — without the move, two concurrent submits with the same

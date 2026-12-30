@@ -284,24 +284,29 @@ TEST_CASE("login_sizing at the real pool sizes: caps, lanes and the boot warning
     CHECK(yuzu::server::login_sizing(10, 1).per_source_covers_lane == false);
 }
 
-TEST_CASE("device lane: extra to the cap, one per account, rate and lane bounded (#8307)",
+TEST_CASE("device lane: extra to the cap, one per key, rate and lane bounded (#8307)",
           "[pbkdf2_budget][device]") {
     using yuzu::server::Pbkdf2Refusal;
     Pbkdf2Budget b{16}; // device lane of 2
     b.set_device_min_interval(std::chrono::milliseconds(0));
     {
-        auto a = b.try_acquire_device(1);
-        auto again = b.try_acquire_device(1);
-        auto c = b.try_acquire_device(2);
-        auto full = b.try_acquire_device(3);
+        auto a = b.try_acquire_device("1:aa");
+        auto again = b.try_acquire_device("1:aa");
+        auto c = b.try_acquire_device("2:bb");
+        auto full = b.try_acquire_device("3:cc");
         CHECK(a.ok());
         CHECK(again.refusal() == Pbkdf2Refusal::kPerPrincipal);
         CHECK(c.ok());
         CHECK(full.refusal() == Pbkdf2Refusal::kClassFull);
         CHECK(b.in_flight() == 0); // outside the cap and its gauge
     }
-    CHECK(b.try_acquire_device(3).ok()); // released
+    {
+        auto released = b.try_acquire_device("3:cc");
+        CHECK(released.ok());
+        // Idle entries past the interval are dropped, so the state does not grow with keys.
+        CHECK(b.device_state_count() == 1);
+    }
     b.set_device_min_interval(std::chrono::minutes(10));
-    CHECK(b.try_acquire_device(3).refusal() == Pbkdf2Refusal::kRate);
-    CHECK(b.try_acquire_device(4).ok());
+    CHECK(b.try_acquire_device("3:cc").refusal() == Pbkdf2Refusal::kRate);
+    CHECK(b.try_acquire_device("3:dd").ok()); // the same account, another password tag
 }

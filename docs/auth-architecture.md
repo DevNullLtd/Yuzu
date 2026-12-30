@@ -2260,13 +2260,17 @@ account policy)"* — this ships **both** halves.
   signed, the body is unread before routing). Standing invariants: (1) it is never a credential:
   `resolve_session` and the request credential pin do not read it; (2) it is set only where a
   completed local sign-in sets the session cookie, never under sso-only or for the break-glass
-  account; (3) admission order is reserved lane, ordinary lane, device lane
+  account; (3) a cookie only ADDS admission: the source's limiter bucket is charged first and
+  the cookie's bucket only when it refuses, and the hash lanes go reserved, ordinary, device
   (`Pbkdf2Budget::try_acquire_device`, outside the cap, one in flight and one admission per
-  second per account); (4) the database is read only after the device slot is held, and a
-  mismatch or read error answers exactly the ordinary `429`, so there is no name oracle;
-  (5) the limiter moves to the account's own instance only for `POST /login` and `/login/mfa`
-  with a verified MAC and expiry, no database; (6) lockout is unchanged; (7) the key is stored
-  only as a `SecretCodec` envelope (`auth.device_cookie_keys`, in the KEK scan), loaded once at
+  second per key); both keys are `user_id` plus the MAC-verified `pw_tag`, so a cookie for an
+  older password spends nothing of the current one; (4) extra allowance is for the cookie's
+  account only: a request the cookie's bucket alone admitted (`Admission::device_only`, handed
+  to the route per worker thread) is judged on the submitted or pending account before anything
+  else, and in the lane the database is read only after the slot is held; a mismatch or read
+  error answers exactly the ordinary `429`, so there is no name oracle; (5) the limiter fallback
+  is only for `POST /login` and `/login/mfa` with a verified MAC and expiry, no database; (6)
+  lockout is unchanged; (7) the key is stored only as a `SecretCodec` envelope (`auth.device_cookie_keys`, in the KEK scan), loaded once at
   boot; a load failure turns the lane off and never fails boot. `pw_tag` is what makes a
   password change or reset end the cookie. Operator text: `docs/user-manual/authentication.md`
   "Known-device sign-ins during a login flood".

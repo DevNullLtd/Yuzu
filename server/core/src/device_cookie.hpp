@@ -42,9 +42,16 @@ struct Key {
 
 struct Claim {
     std::int64_t user_id{0};
+
     std::int64_t issued{0};
     std::string pw_tag;
 };
+
+/// The key of a claim's limiter bucket and lane state: the account AND the password tag, so a
+/// cookie for an older password spends nothing that belongs to the current one.
+inline std::string account_key(const Claim& c) {
+    return std::to_string(c.user_id) + ":" + c.pw_tag;
+}
 
 /// `__Host-` needs Secure, which a browser refuses on plain HTTP (same rule as the OIDC bind
 /// cookie).

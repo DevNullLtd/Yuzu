@@ -64,8 +64,13 @@ def check(files):
                     "then fall back to the class")
     ordinary = flat_a.find("auto slot = pbkdf2_budget_.try_acquire(cls,")
     device = flat_a.find("try_device_lane(req, *device_username)")
-    if not (0 <= ordinary < device) or "pbkdf2_budget_.try_acquire_device(claim->user_id)" not in flat_a:
+    if not (0 <= ordinary < device) or "pbkdf2_budget_.try_acquire_device(device_cookie::account_key(*claim))" not in flat_a:
         errs.append("the known-device lane must be tried after the ordinary class, on the cookie's account")
+    # #8307: a request only the cookie's bucket admitted is judged on its account by both routes.
+    for judged in ("if (take_device_only_admission() && refuse_device_only(req, res, username))",
+                   "if (refuse_device_only(req, res, pending_user))"):
+        if judged not in flat_a:
+            errs.append("a device-only admission must be judged by the route: " + judged)
     if not re.search(r"const auto client = client_key::resolve_login_client_key\(\s*req\s*,\s*client_key_cfg_\s*\);", a):
         errs.append("acquire_pbkdf2 must resolve through resolve_login_client_key(req, client_key_cfg_)")
     # #10879: the password lockout's source (reserve / refund, and the recognised-address mark).
@@ -95,6 +100,8 @@ def check(files):
             errs.append("server.cpp must refuse when the admission is not admitted")
         if f"client_key::count_degraded(metrics_, {name}.key.note);" not in fs:
             errs.append("server.cpp must count the admission's key note")
+        if f"AuthRoutes::note_device_only_admission({name}.device_only);" not in fs:
+            errs.append("server.cpp must hand the admission's device_only to the route")
     if ("const client_key::LimiterSet rate_limiters{ login_rate_limiter_, api_rate_limiter_, "
             "reserved_login_rate_limiter_, reserved_api_rate_limiter_, "
             "device_login_rate_limiter_};") not in fs:
@@ -151,9 +158,9 @@ def check(files):
     if not re.search(r"is_reserved_peer\(\s*req\.remote_addr\s*,\s*cfg\s*\)", b):
         errs.append("limiter_key_for's non-login bucket must judge reservedness on the TCP peer")
     fh = re.sub(r"\s+", " ", h)
-    if ("auto key = limiter_key_for(req, is_login, cfg); const bool ok = is_login && !key.reserved && "
-            "!device_key.empty() ? set.login_device.allow(device_key) : "
-            "limiter_for(set, is_login, key.reserved).allow(key.key);") not in fh:
+    if ("if (limiter_for(set, is_login, key.reserved).allow(key.key)) return {true, std::move(key)}; "
+            "const bool device = is_login && !key.reserved && !device_key.empty() && "
+            "set.login_device.allow(device_key); return {device, std::move(key), device};") not in fh:
         errs.append("admit_rate_limit must spend the token on the limiter the key's reservedness picks")
     if "if (reserved) return is_login ? set.login_reserved : set.api_reserved; return is_login ? set.login : set.api;" not in fh:
         errs.append("limiter_for must map (is_login, reserved) to the four limiters")
@@ -192,6 +199,9 @@ def main():
         "set out of order": ("server.cpp", "login_rate_limiter_, api_rate_limiter_, reserved_login_rate_limiter_,", "api_rate_limiter_, login_rate_limiter_, reserved_login_rate_limiter_,"),
         "device lane never tried": ("auth_routes.cpp", "try_device_lane(req, *device_username)", "ignored(req, *device_username)"),
         "device key forged": ("server.cpp", "auth_routes_->device_cookie_limiter_key(req)", "req.get_header_value(\"Cookie\")"),
+        "device-only not handed on": ("server.cpp", "AuthRoutes::note_device_only_admission(admission.device_only);", ""),
+        "device-only unjudged at /login": ("auth_routes.cpp", "refuse_device_only(req, res, username)", "false"),
+        "device-only unjudged at /login/mfa": ("auth_routes.cpp", "if (refuse_device_only(req, res, pending_user))", "if (false)"),
         "device limiter for reserved": ("client_key_http.hpp", "is_login && !key.reserved && !device_key.empty()", "!device_key.empty()"),
         "probe ignores reservedness": ("server.cpp", "client_key::is_reserved_peer(req.remote_addr, client_key_cfg_)", "false"),
         "reserved lane never tried": ("auth_routes.cpp", "client.reserved && (route", "false && (route"),

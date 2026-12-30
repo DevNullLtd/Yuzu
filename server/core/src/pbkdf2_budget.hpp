@@ -31,10 +31,11 @@
 ///     hashing. It does not count toward `in_flight()` or the peak.
 ///   - kDevice (a login-route or sign-in MFA recovery-code hash carrying a known-device cookie,
 ///     #8307) is another small EXTRA lane of `lanes_for_cap(C).device` = min(4, max(1, C/8))
-///     slots outside C, taken only after the ordinary class refused: one slot per account and at
-///     most one admission per account per `kDeviceMinInterval`. Callers use
-///     `try_acquire_device`, keyed on the account id of a VERIFIED cookie (so the key space is
-///     bounded by the account count). It does not count toward `in_flight()` or the peak.
+///     slots outside C, taken only after the ordinary class refused: one slot per account key and
+///     at most one admission per key per `kDeviceMinInterval`. Callers use `try_acquire_device`,
+///     keyed on the account id and password tag of a VERIFIED cookie; idle entries older than
+///     the interval are dropped, so the state holds only recent and in-flight keys. It does not
+///     count toward `in_flight()` or the peak.
 /// Per-source keys are per class ("bg:" prefix for break-glass), so an unauthenticated hash from
 /// an address never blocks that address's break-glass attempt and vice versa.
 /// Header-only, no I/O.
@@ -217,23 +218,26 @@ public:
         return Slot{this, cls, std::move(key)};
     }
 
-    /// A device-lane slot for the account `user_id` of a verified known-device cookie.
-    [[nodiscard]] Slot try_acquire_device(std::int64_t user_id) {
-        std::string key = std::to_string(user_id);
+    /// A device-lane slot for `key`, the account key of a verified known-device cookie.
+    [[nodiscard]] Slot try_acquire_device(std::string key) {
         std::lock_guard lk(mu_);
         const auto now = std::chrono::steady_clock::now();
-        auto it = device_accounts_.find(key);
-        if (it != device_accounts_.end() && it->second.in_flight)
-            return Slot{Pbkdf2Refusal::kPerPrincipal};
-        if (it != device_accounts_.end() && now - it->second.admitted_at < device_interval_)
-            return Slot{Pbkdf2Refusal::kRate};
+        std::erase_if(device_accounts_, [&](const auto& e) {
+            return !e.second.in_flight && now - e.second.admitted_at >= device_interval_;
+        });
+        const auto it = device_accounts_.find(key);
+        if (it != device_accounts_.end())
+            return Slot{it->second.in_flight ? Pbkdf2Refusal::kPerPrincipal : Pbkdf2Refusal::kRate};
         if (device_ >= lanes_for_cap(cap_).device)
             return Slot{Pbkdf2Refusal::kClassFull};
-        if (it == device_accounts_.end())
-            it = device_accounts_.try_emplace(key).first; // may throw: nothing counted yet
-        it->second = {now, true};
+        device_accounts_.try_emplace(key, DeviceAccountState{now, true}); // may throw first
         ++device_;
         return Slot{this, Pbkdf2Class::kDevice, std::move(key)};
+    }
+    /// Test seam: how many account keys the device lane holds state for.
+    std::size_t device_state_count() const {
+        std::lock_guard lk(mu_);
+        return device_accounts_.size();
     }
 
 private:
@@ -254,7 +258,7 @@ private:
         }
         if (cls == Pbkdf2Class::kDevice) {
             --device_;
-            // The entry stays: it carries the admission time. One per account, so bounded.
+            // The entry stays: it carries the admission time, until the next acquire drops it.
             if (auto it = device_accounts_.find(key); it != device_accounts_.end())
                 it->second.in_flight = false;
             return;

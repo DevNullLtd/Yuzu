@@ -352,6 +352,9 @@ public:
     /// cookie is issued or honoured, with a warning and `yuzu_auth_device_key_ready` 0. Does
     /// nothing under sso-only.
     void load_device_cookie_key();
+    /// Set by the pre-routing handler for the login request it is about to hand to a route:
+    /// whether only the known-device bucket admitted it. Per worker thread; the route consumes it.
+    static void note_device_only_admission(bool device_only);
     /// The pre-routing limiter's device key for `req`: non-empty only for POST /login and
     /// /login/mfa whose known-device cookie verifies (MAC and expiry, no database).
     [[nodiscard]] std::string device_cookie_limiter_key(const httplib::Request& req) const;
@@ -1801,7 +1804,16 @@ private:
                                       const std::string* device_username = nullptr);
 
     // ── Known-device cookie (#8307) ───────────────────────────────────────────
-    std::optional<device_cookie::Key> device_key_; ///< written once, before serving
+    std::optional<device_cookie::Key> device_key_;
+    /// Whether `username` is the active account `claim` was issued to, password unchanged.
+    /// nullopt: the account could not be read.
+    std::optional<bool> device_account_matches(const device_cookie::Claim& claim,
+                                               const std::string& username) const;
+    /// True (and `res` is the limiter's 429) when this request was admitted by the known-device
+    /// bucket alone and is not about the cookie's account.
+    bool refuse_device_only(const httplib::Request& req, httplib::Response& res,
+                            const std::optional<std::string>& username) const;
+    static bool take_device_only_admission(); ///< written once, before serving
     /// The verified claim of `req`'s cookie; nullopt under sso-only or with no key.
     [[nodiscard]] std::optional<device_cookie::Claim>
     device_claim(const httplib::Request& req) const;

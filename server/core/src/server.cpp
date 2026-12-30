@@ -19120,8 +19120,8 @@ private:
             // on who a client is); the API bucket is the TCP peer.
             // ONE function (client_key_http.hpp) decides the key and, for a reserved source
             // (#10879), the reserved limiter instance, so the unit tests exercise exactly this.
-            // #8307: a verified known-device cookie (HMAC only, no database) moves a password
-            // login to the account's own bucket.
+            // #8307: a verified known-device cookie (HMAC only, no database) gives a password
+            // login the account's own bucket when the source's bucket refuses.
             const auto device_key =
                 auth_routes_ ? auth_routes_->device_cookie_limiter_key(req) : std::string{};
             const auto admission = client_key::admit_rate_limit(rate_limiters, req, is_login,
@@ -19131,6 +19131,8 @@ private:
                 write_rate_limited_response(res);
                 return httplib::Server::HandlerResponse::Handled;
             }
+            // Set for every request that reaches a route, so no earlier one's answer survives.
+            AuthRoutes::note_device_only_admission(admission.device_only);
 
             // Pre-auth request-body cap (R3, call site 2 of
             // `enforce_pre_auth_body_cap` — see that lambda's header

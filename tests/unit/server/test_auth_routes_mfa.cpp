@@ -4457,6 +4457,15 @@ struct DeviceHarness : AuthRoutesHarness {
         REQUIRE(r);
         return r->status;
     }
+    /// The limiter and lane key of a `yuzu_device=v1.<kid>.<uid>.<issued>.<tag>.<mac>` pair.
+    static std::string account_key(const std::string& pair) {
+        std::vector<std::string> parts;
+        std::istringstream in(pair);
+        for (std::string part; std::getline(in, part, '.');)
+            parts.push_back(part);
+        REQUIRE(parts.size() == 6);
+        return parts[2] + ":" + parts[4];
+    }
     double lane(const char* result) {
         return metrics.counter("yuzu_auth_device_lane_total", {{"result", result}}).value();
     }
@@ -4586,18 +4595,18 @@ TEST_CASE("known-device lane: one in flight per account, a bounded lane, a per-a
           "[pg][auth][routes][device][concurrency][8307]") {
     DeviceHarness h;
     const auto carol = h.sign_in_cookie("carol", "carolpassword1");
-    const auto carol_id = (*h.auth_db->device_account("carol"))->id;
-    const auto dave_id = (*h.auth_db->device_account("dave"))->id;
+    const auto carol_key = DeviceHarness::account_key(carol);
+    const auto dave_key = DeviceHarness::account_key(h.sign_in_cookie("dave", "davepassword1"));
     auto& budget = h.auth_routes->pbkdf2_budget();
     auto held = yuzu::test::fill_pbkdf2_budget(budget); // cap 8: device lane of 1
     {
-        auto own = budget.try_acquire_device(carol_id);
+        auto own = budget.try_acquire_device(carol_key);
         REQUIRE(own.ok());
         CHECK(h.status_of("carol", "carolpassword1", carol) == 429);
         CHECK(h.lane("account_busy") == 1.0);
     }
     {
-        auto other = budget.try_acquire_device(dave_id);
+        auto other = budget.try_acquire_device(dave_key);
         REQUIRE(other.ok());
         CHECK(h.status_of("carol", "carolpassword1", carol) == 429);
         CHECK(h.lane("lane_full") == 1.0);
@@ -4608,7 +4617,7 @@ TEST_CASE("known-device lane: one in flight per account, a bounded lane, a per-a
     CHECK(h.lane("rate_limited") == 1.0);
 }
 
-TEST_CASE("known-device cookie: the address limiter does not refuse its holder",
+TEST_CASE("known-device cookie: the limiter only ever adds admission, per password",
           "[pg][auth][routes][device][rate_limiter][8307]") {
     namespace ck = yuzu::server::client_key;
     DeviceHarness h;
@@ -4616,25 +4625,110 @@ TEST_CASE("known-device cookie: the address limiter does not refuse its holder",
     RateLimiter login{1}, api{1}, rl{1}, ra{1}, device{1};
     const ck::LimiterSet set{login, api, rl, ra, device};
     const ck::TrustedProxyConfig proxies{};
-    const auto admit = [&](const std::string& cookie, const char* path, const char* method) {
+    const auto admit = [&](const std::string& cookie, const char* ip, const char* path = "/login",
+                           const char* method = "POST") {
         httplib::Request req;
         req.method = method;
         req.path = path;
-        req.remote_addr = "203.0.113.9";
+        req.remote_addr = ip;
         if (!cookie.empty())
             req.set_header("Cookie", cookie);
         const auto key = h.auth_routes->device_cookie_limiter_key(req);
-        return std::pair{ck::admit_rate_limit(set, req, true, proxies, key).admitted, key};
+        return std::pair{ck::admit_rate_limit(set, req, true, proxies, key), key};
     };
-    while (login.allow("203.0.113.9")) {}
-    CHECK_FALSE(admit("", "/login", "POST").first);
-    CHECK(admit(carol, "/login", "POST").first);
-    CHECK_FALSE(admit(carol, "/login", "POST").first); // the account's own bucket is bounded
-    auto tampered = carol;
-    tampered.back() = tampered.back() == '0' ? '1' : '0';
-    CHECK(admit(tampered, "/login/mfa", "POST").second.empty());
-    CHECK(admit(carol, "/login/mfa/stepup", "POST").second.empty());
-    CHECK(admit(carol, "/auth/oidc/start", "GET").second.empty());
+    const auto drain = [](RateLimiter& l, const std::string& key) {
+        while (l.allow(key)) {}
+    };
+
+    SECTION("an empty account bucket does not refuse an address that still has tokens") {
+        drain(device, DeviceHarness::account_key(carol));
+        const auto a = admit(carol, "203.0.113.9").first;
+        CHECK(a.admitted);
+        CHECK_FALSE(a.device_only);
+    }
+    SECTION("an empty address bucket falls back to the account's, which is bounded") {
+        drain(login, "203.0.113.9");
+        CHECK_FALSE(admit("", "203.0.113.9").first.admitted);
+        const auto a = admit(carol, "203.0.113.9").first;
+        CHECK(a.admitted);
+        CHECK(a.device_only);
+        CHECK_FALSE(admit(carol, "203.0.113.9").first.admitted);
+    }
+    SECTION("a cookie for an older password spends nothing of the current one") {
+        h.admin_reset("carol", "carolpassword2");
+        const auto current = h.sign_in_cookie("carol", "carolpassword2");
+        REQUIRE(DeviceHarness::account_key(current) != DeviceHarness::account_key(carol));
+        drain(login, "203.0.113.9");
+        while (admit(carol, "203.0.113.9").first.admitted) {}
+        CHECK(admit(current, "203.0.113.9").first.admitted);
+    }
+    SECTION("no key without a verified cookie on a password login") {
+        auto tampered = carol;
+        tampered.back() = tampered.back() == '0' ? '1' : '0';
+        CHECK(admit(tampered, "203.0.113.9", "/login/mfa").second.empty());
+        CHECK(admit(carol, "203.0.113.9", "/login/mfa/stepup").second.empty());
+        CHECK(admit(carol, "203.0.113.9", "/auth/oidc/start", "GET").second.empty());
+    }
+}
+
+TEST_CASE("known-device cookie: a stale cookie spends nothing of the current cookie's lane",
+          "[pg][auth][routes][device][concurrency][8307]") {
+    DeviceHarness h;
+    const auto stale = h.sign_in_cookie("carol", "carolpassword1");
+    h.admin_reset("carol", "carolpassword2");
+    const auto current = h.sign_in_cookie("carol", "carolpassword2");
+    auto& budget = h.auth_routes->pbkdf2_budget();
+    budget.set_device_min_interval(std::chrono::minutes(10));
+    auto held = yuzu::test::fill_pbkdf2_budget(budget);
+    CHECK(h.status_of("carol", "carolpassword2", stale) == 429);
+    CHECK(h.lane("mismatch") == 1.0);
+    CHECK(h.status_of("carol", "carolpassword2", current) == 200);
+}
+
+TEST_CASE("known-device cookie: its bucket alone admits only its own account",
+          "[pg][auth][routes][device][rate_limiter][mfa][8307]") {
+    DeviceHarness h;
+    const auto carol = h.sign_in_cookie("carol", "carolpassword1");
+    const auto init = h.auth_db->mfa_init_enrollment("dave", "Yuzu", std::nullopt);
+    REQUIRE(init.has_value());
+    REQUIRE(
+        h.auth_db->mfa_verify_enrollment("dave", h.totp_at(init->secret_base32, 0), std::nullopt)
+            .has_value());
+    // What server.cpp does for a request only the cookie's bucket admitted.
+    const auto post = [&](const char* path, const std::string& body, const std::string& cookie) {
+        AuthRoutes::note_device_only_admission(true);
+        auto r = h.sink.dispatch("POST", path, body, kFormType, {{"Cookie", cookie}});
+        REQUIRE(r);
+        return r;
+    };
+    const auto creds = [&](const char* user, const char* pw) {
+        return form({{"username", user}, {"password", pw}});
+    };
+
+    CHECK(post("/login", creds("carol", "carolpassword1"), carol)->status == 200);
+    // Another account, right or wrong password, and an unknown name: the limiter's own 429.
+    for (const auto& body : {creds("dave", "davepassword1"), creds("dave", "wrong-password-1"),
+                             creds("no-such-user", "carolpassword1")}) {
+        const auto r = post("/login", body, carol);
+        CHECK(r->status == 429);
+        CHECK(r->get_header_value("Retry-After") == "1");
+        CHECK(DeviceHarness::set_cookies(*r).empty());
+    }
+    CHECK(post("/login", creds("carol", "carolpassword1"), "")->status == 429);
+
+    auto step1 = h.login("dave", "davepassword1");
+    REQUIRE((step1 && step1->status == 202));
+    const auto pending =
+        nlohmann::json::parse(step1->body).at("mfa_pending_token").get<std::string>();
+    const auto code =
+        form({{"mfa_pending_token", pending}, {"code", h.totp_at(init->secret_base32)}});
+    CHECK(post("/login/mfa", code, carol)->status == 429);
+    CHECK(post("/login/mfa", form({{"mfa_pending_token", "nope"}, {"code", "000000"}}), carol)
+              ->status == 429);
+    // The refusal took nothing: dave's own request still completes that pending login.
+    const auto done = h.sink.Post("/login/mfa", code, kFormType);
+    REQUIRE(done);
+    CHECK(done->status == 200);
 }
 
 TEST_CASE("known-device cookie: a password change or reset ends it, an unlock does not",
