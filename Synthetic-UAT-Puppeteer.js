@@ -153,7 +153,7 @@ const COMMANDS = [
   ['bitlocker state', 'Disk encryption state', 'any'],
 
   // ─── Certificates (read-only) ───
-  ['certificates list', 'Certificate list', 'any'],
+  ['certificates discover', 'Certificate discovery', 'any'],
 
   // ─── Services ───
   ['services list',    'Services list',    'rows'],

@@ -6,6 +6,7 @@
 #include "outbound_connection.hpp"
 #include "outbound_pack.hpp"
 #include "outbound_request.hpp"
+#include "outbound_request_read_scope.hpp"
 #include "outbound_request_types.hpp"
 
 #include <catch2/catch_tostring.hpp>
@@ -32,7 +33,7 @@ namespace outbound = ::yuzu::server::outbound;
 
 inline const char* request_pack_json() {
     return R"json({
-  "pack_format": 1, "registry_version": 5, "name": "example_api", "version": 1,
+  "pack_format": 1, "registry_version": 6, "name": "example_api", "version": 1,
   "evidence": {"receiver_dedup": {"source": "vendor_documentation",
       "reference": "Example API guide, section 4", "note": "One effect per key for 24 hours."}},
   "definitions": [
@@ -70,7 +71,7 @@ inline outbound::RequestError error_of(const std::expected<T, outbound::RequestE
 template <class Store>
 inline std::expected<outbound::TransitionOutcome, outbound::RequestError>
 cancel_now(Store& store, std::string_view id) {
-    const auto head = store.head_of(id);
+    const auto head = store.head_of(id, outbound::RequestReadScope::all());
     if (!head)
         return std::unexpected(head.error());
     return store.cancel(id, head->state, head->attempt_no);

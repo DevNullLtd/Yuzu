@@ -109,6 +109,11 @@ exactly once in server.cpp (the argument build_classified_command hands the chok
 occurs exactly once in file_search_plugin.cpp (the only read of the parameter); `run_search_call(` occurs
 exactly once in file_search_shell.cpp (the wrapper around the live slice). A missing or a second one is named.
 
+PART 5, the frames of one slice. The agent sends a slice's rows in frames of `kOutputFlushThreshold` bytes, and the
+server stores one row per frame up to a per-agent cap, so `kSliceRowBytes // kOutputFlushThreshold + 1` must fit
+both the store's default and the server setting (rule id `frame-count`). The four numbers are read from their
+source lines as products of integer literals; one that cannot be read that way is named.
+
 GREP LIMIT: lexical, and the forbidden list is exact spellings, not the whole class: a write, sync or read
 call spelled any other way is not seen. The match open is `PosixFs::match_facts` in agents/shared/fs_walk_posix.hpp,
 which opens the leaf through `shared::open_file_no_follow_at` (`kFileFlags` in posix_secure_read.hpp); that
@@ -128,6 +133,7 @@ Usage: python3 -I tests/test_file_search_source_tripwire.py [--selftest]
 from __future__ import annotations
 
 import importlib.util
+import math
 import os
 import re
 import sys
@@ -302,6 +308,54 @@ SRC_REQUIRED: list[tuple[str, str, str, str]] = [
      "return read_os(req, until);",
      "on macOS a worker whose dataless policy did not take refuses with `unreadable` before it reads, or a read "
      "could download a file"),
+    # A stop request reaches the mount read of each shell.
+    ("posix-mount-read-stop", POSIX_CPP,
+     "auto table = fsw::read_mount_table(keep_for(root), fsw::kMaxKeptMounts, stop);",
+     "the Linux mount read is given the stop flag, which it asks before every read of the table"),
+    ("win-named-root-stop", WIN_CPP,
+     "return wr::named_root_mount_table(root, [depth_limited](const wr::Label& label) {\n"
+     "return ask_volume(label.volume, kVolumeQueryDeadline, label.components.empty(), depth_limited);\n}, stop);",
+     "the Windows named-root mount read is the rule that asks the stop flag before and after the volume query"),
+    ("log-slice-source", PLUGIN_CPP,
+     "if (const std::string failed = fs_plugin::failed_slice_log_text(action, r); !failed.empty())\n"
+     "spdlog::warn(\"{}\", failed);",
+     "the failed-slice WARN is the text that names the unit source"),
+    ("log-slice-given-up", PLUGIN_CPP,
+     "if (const std::string given_up = fs_plugin::given_up_log_text(action, r); !given_up.empty())\n"
+     "spdlog::info(\"{}\", given_up);",
+     "a slice that gave up on a busy or abandoned read says so"),
+    ("firmlink-probe-question", POSIX_CPP,
+     "auto mounts = yuzu::shared::file_search::firmlink_probe_for(root, table);\nif (!mounts)\n"
+     "return std::nullopt;\nauto answer = yuzu::agent::read_macos_firmlinks(std::move(*mounts),",
+     "the macOS firmlink read takes its mount paths from the probe question, and there is no read when the question "
+     "answers none"),
+    ("walk-environment-check", POSIX_CPP,
+     "const WorkerEnvironment environment;\nif (!environment.ok())\n"
+     "throw std::runtime_error(\"files: the worker read environment did not take\");\nbody();",
+     "the walk does not run on a worker whose capability drop or dataless policy did not take"),
+    # What ok() answers from: the pin above holds the refusal, these two hold what it reads.
+    ("walk-cap-read-back", POSIX_CPP,
+     "cap_dropped_ = yuzu::shared::thread_caps::effective_lacks(yuzu::shared::thread_caps::kCapDacReadSearch);",
+     "on Linux the worker reads its capability set back after the drop and keeps that answer"),
+    ("walk-environment-ok", POSIX_CPP,
+     "#if defined(__APPLE__)\nreturn dataless_off_.ok();\n#else\nreturn cap_dropped_;\n#endif",
+     "the worker environment answers from what took: the dataless policy on macOS, the read-back capability on Linux"),
+]
+
+# (id, a part of the real source, what replaces it): the form a required statement exists to rule out.
+SRC_SWAPS: list[tuple[str, str, str]] = [
+    ("posix-mount-read-stop", "fsw::kMaxKeptMounts, stop);", "fsw::kMaxKeptMounts);"),
+    ("win-named-root-stop", "depth_limited);\n}, stop);", "depth_limited);\n}, [] { return false; });"),
+    ("log-slice-source", "spdlog::warn(\"{}\", failed);",
+     "spdlog::warn(\"files: {} {} slice failed: {}\", action, r.query, r.reason);"),
+    ("firmlink-probe-question", "read_macos_firmlinks(std::move(*mounts),",
+     "read_macos_firmlinks(yuzu::shared::file_search::firmlink_probe_mounts(table),"),
+    ("walk-environment-check", "if (!environment.ok())\nthrow", "body();\nif (!environment.ok())\nthrow"),
+    ("walk-cap-read-back",
+     "cap_dropped_ = yuzu::shared::thread_caps::effective_lacks(yuzu::shared::thread_caps::kCapDacReadSearch);",
+     "cap_dropped_ = true;"),
+    ("walk-environment-ok", "return dataless_off_.ok();", "return true;"),
+    ("walk-environment-ok", "return cap_dropped_;", "return true;"),
 ]
 
 
@@ -570,6 +624,44 @@ def binding_problems(texts: dict[str, str]) -> list[tuple[str, str]]:
     return found
 
 
+# ---- part 5 ----
+
+# name -> (file, a pattern whose group is the value, a product of integer literals)
+FRAME_SIZES = {
+    "kSliceRowBytes": (os.path.join(PLUGIN_SRC, "file_search_rows.hpp"), r"\bkSliceRowBytes\s*=\s*([^;]+);"),
+    "kOutputFlushThreshold": (os.path.join("agents", "core", "src", "agent.cpp"),
+                              r"\bkOutputFlushThreshold\s*=\s*([^;]+);"),
+    "kDefaultResponseMaxRowsPerAgent": (os.path.join(SERVER_SRC, "response_store.hpp"),
+                                        r"\bkDefaultResponseMaxRowsPerAgent\s*=\s*([^;]+);"),
+    "response_max_rows_per_agent": (os.path.join(SERVER_INCLUDE, "yuzu", "server", "server.hpp"),
+                                    r"\bint\s+response_max_rows_per_agent\s*\{([^}]+)\}"),
+}
+FRAME_HINT = (" (this gate pins that one files search slice, sent in frames of kOutputFlushThreshold bytes, fits the "
+              "server's stored rows per agent: change the byte budget, the frame size or both row caps together)")
+
+
+def load_frames(root: str = REPO_ROOT) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for path, _pattern in FRAME_SIZES.values():
+        with open(os.path.join(root, path), encoding="utf-8", errors="replace") as fh:
+            out[path] = canonical(fh.read())
+    return out
+
+
+def frame_problems(texts: dict[str, str]) -> list[tuple[str, str]]:
+    value: dict[str, int] = {}
+    for name, (path, pattern) in FRAME_SIZES.items():
+        found = re.search(pattern, texts.get(path, ""))
+        literals = [re.fullmatch(r"\s*(\d+)(?:ull|ul|u|l)?\s*", factor, re.IGNORECASE)
+                    for factor in (found.group(1).split("*") if found else [""])]
+        if not all(literals):
+            return [("frame-count", f"{name}: {path} gives no product of integer literals{FRAME_HINT}")]
+        value[name] = math.prod(int(m.group(1)) for m in literals)
+    frames = value["kSliceRowBytes"] // value["kOutputFlushThreshold"] + 1
+    return [("frame-count", f"one slice is {frames} frames, over {cap} = {value[cap]}{FRAME_HINT}")
+            for cap in ("kDefaultResponseMaxRowsPerAgent", "response_max_rows_per_agent") if frames > value[cap]]
+
+
 def problems(src: dict[str, str], srv: dict[str, str], agents: dict[str, str],
              binding: dict[str, str]) -> list[tuple[str, str]]:
     return source_problems(src) + cover_problems(srv) + opener_problems(agents) + binding_problems(binding)
@@ -587,7 +679,7 @@ def selftest() -> int:
     src, srv, agents, binding = load_sources(), load_server(), load_agents(), load_binding()
     base = problems(src, srv, agents, binding)
     expect(base == [], "the real tree must pass the gate: " + "; ".join(m for _, m in base))
-    expect(len(SRC_FORBIDDEN) >= 16 and len(SRC_REQUIRED) >= 1, "the rule lists must not shrink silently")
+    expect(len(SRC_FORBIDDEN) >= 16 and len(SRC_REQUIRED) >= 21, "the rule lists must not shrink silently")
 
     def src_ids(extra_path: str, spelling: str, replace: dict[str, str] | None = None) -> set[str]:
         texts = dict(src, **(replace or {}))
@@ -962,6 +1054,12 @@ def selftest() -> int:
             expect("fm-flags-write" in ids, "fm-flags-write: deleting the only fm_flags write was NOT detected")
         ids = {r for r, _ in source_problems(dict(src, **{path: canonical("// " + snippet + "\n")}))}
         expect(rid in ids, f"{rid}: a comment mentioning its statement satisfied it")
+    for rid, old, new in SRC_SWAPS:
+        path = next(p for r, p, _snippet, _why in SRC_REQUIRED if r == rid)
+        text, old = src.get(path, ""), canonical(old).strip()
+        expect(old in text, f"{rid}: the swap does not match the real source (stale snippet)")
+        expect(rid in {r for r, _ in source_problems(dict(src, **{path: text.replace(old, canonical(new).strip(), 1)}))},
+               f"{rid}: `{new}` in place of `{old}` was NOT detected")
 
     # The capability raise stays at the head of open_posix, once: moved over the reads, or doubled, is named.
     reader_text = src.get(READER_CPP, "")
@@ -1092,6 +1190,19 @@ def selftest() -> int:
         "if (caller.continuation_binding == b) {}")})),
            "binding-wiring: a comparison must not count as an assignment")
 
+    frames = load_frames()
+    expect(frame_problems(frames) == [], "frame-count: the real tree must pass")
+    for name, (path, pattern) in FRAME_SIZES.items():
+        line = re.search(pattern, frames[path])
+        if not line:
+            expect(False, f"frame-count: {name} has no line to mutate (stale gate)")
+            continue
+        for bad, what in ((line.group(1) + "*2*2" if name == "kSliceRowBytes" else "kElsewhere", "a mutated value"),
+                          ("", "a missing value")):
+            text = frames[path].replace(line.group(0), line.group(0).replace(line.group(1), bad), 1)
+            expect([r for r, _ in frame_problems(dict(frames, **{path: text}))] != [],
+                   f"frame-count: {what} of {name} was NOT detected")
+
     print(f"selftest: {len(failures)} failure(s)")
     return 1 if failures else 0
 
@@ -1099,7 +1210,7 @@ def selftest() -> int:
 def main() -> int:
     if "--selftest" in sys.argv[1:]:
         return selftest()
-    found = problems(load_sources(), load_server(), load_agents(), load_binding())
+    found = problems(load_sources(), load_server(), load_agents(), load_binding()) + frame_problems(load_frames())
     for rid, msg in found:
         print(f"FAIL [{rid}]: {msg}", file=sys.stderr)
     if found:

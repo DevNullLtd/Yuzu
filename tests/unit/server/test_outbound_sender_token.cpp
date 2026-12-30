@@ -141,10 +141,13 @@ public:
         queue.erase(queue.begin());
         return std::optional<RequestRecord>{std::move(r)};
     }
-    RequestResult<bool> record_send_intent(std::string_view, std::string_view,
-                                           const LeaderFence&) override {
+    RequestResult<bool> record_send_intent(std::string_view, std::string_view, const LeaderFence&,
+                                           std::optional<std::chrono::seconds>) override {
         note("intent");
         return true;
+    }
+    RequestResult<std::size_t> end_overdue_probes(std::size_t, const LeaderFence&) override {
+        return std::size_t{0};
     }
     RequestResult<bool> settle(std::string_view, std::string_view, const SettleSpec& spec,
                                const LeaderFence&) override {
@@ -163,7 +166,8 @@ public:
         note("late");
         return true;
     }
-    RequestResult<bool> mark_audit_written(std::string_view, std::int32_t) override {
+    RequestResult<bool> mark_audit_written(std::string_view, std::int32_t,
+                                           std::string_view) override {
         note("mark");
         return true;
     }

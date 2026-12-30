@@ -154,6 +154,13 @@ jobs:
           YUZU_REQUIRE_NODE=1 python3 tests/test_operate_live_retry_behaviour.py
           YUZU_REQUIRE_NODE=1 python3 tests/test_dashboard_gap_reread_behaviour.py
 
+      # The dashboard script's activity marker: only the operator's own input counts as activity.
+      # The meson entry skips without node, so run it here too and fail rather than skip.
+      - name: Session activity marker behaviour
+        run: |
+          node --version
+          YUZU_REQUIRE_NODE=1 python3 tests/test_session_activity_marker.py
+
       # #2146: the Actions tab's Run helper refuses a parameter it would otherwise leave out. The
       # meson entry skips without node, so run it here too and fail rather than skip.
       - name: Hardware action Run behaviour
@@ -270,6 +277,9 @@ jobs:
 
       - name: Spark Guardian baseline-persistence drift gate (#5605)
         run: python3 -I tests/test_guardian_baseline_fleet_tags_lexical.py
+
+      - name: Spark Guardian stalled fix write alert drift gate (#10620)
+        run: python3 -I tests/test_guardian_fix_writes_stalled_alert_lexical.py
 
       # Which stored rows are in the Forensics read tier: the interaction and certificates flags, the
       # ordinary file_search rows, no second tier or audit verb, and job_match's one reader. The self-test

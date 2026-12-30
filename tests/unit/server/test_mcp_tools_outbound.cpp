@@ -25,12 +25,20 @@
 #include "mcp_tool_deps.hpp"
 #include "outbound_connection_admin.hpp"
 #include "outbound_connection_health.hpp"
+#include "openapi_spec_access.hpp"
+#include "outbound_registry.hpp"
 
 #include "outbound_connection_pg_support.hpp"
+#include "outbound_enqueue_service.hpp"
+#include "outbound_request_read_scope.hpp"
+#include "outbound_request_support.hpp"
+#include "outbound_request_visibility.hpp"
 #include "approval_manager.hpp"
 #include "mcp_jsonrpc.hpp"
 #include "mcp_policy.hpp"
+#include "outbound_resolution_routes.hpp"
 #include "outbound_resolution_service.hpp"
+#include "outbound_submit_common.hpp"
 #include "outbound_submit_ticket.hpp"
 #include "step_up_mcp_policy.hpp"
 #include "pg/pg_exec.hpp"
@@ -275,8 +283,8 @@ TEST_CASE("outbound tools: every tier reads the projection, matching the served 
         h.tier = tier;
         const auto list = h.call("list_outbound_connections", json::object());
         const auto listed = structured_of(*list);
-        CHECK(listed["total"] == 2);
-        CHECK(listed["connections"][0] == ob::connection_projection(h.connections[0]));
+        CHECK(listed.at("total") == 2);
+        CHECK(listed.at("connections").at(0) == ob::connection_projection(h.connections[0]));
         CHECK(yuzu::test::schema_violation(
                   h.served_tool("list_outbound_connections")["outputSchema"], listed) == "");
         CHECK(h.audit_rows_of("list_outbound_connections") == std::vector<std::string>{"success"});
@@ -298,11 +306,11 @@ TEST_CASE("outbound tools: an oauth connection shows the scheme name and no toke
     Harness h;
     h.connections.push_back(make_oauth_connection(3, "tokens"));
     const auto listed = structured_of(*h.call(kList, json::object()));
-    REQUIRE(listed["total"] == 3);
+    REQUIRE(listed.at("total") == 3);
     const auto got = structured_of(*h.call(kGet, {{"id", 3}}));
-    CHECK(got["auth_scheme"] == "oauth2_client_credentials");
+    CHECK(got.at("auth_scheme") == "oauth2_client_credentials");
     CHECK(got == ob::connection_projection(h.connections[2]));
-    CHECK(listed["connections"][2] == got);
+    CHECK(listed.at("connections").at(2) == got);
     // Both answers satisfy the served output schemas, so the schemas list the new scheme name.
     CHECK(yuzu::test::schema_violation(h.served_tool(kList)["outputSchema"], listed) == "");
     CHECK(yuzu::test::schema_violation(h.served_tool(kGet)["outputSchema"], got) == "");
@@ -322,23 +330,24 @@ TEST_CASE("outbound tools: the quota group is read through both twins and named 
     h.connections[1].spec.quota_group.clear();
 
     const auto listed = structured_of(*h.call(kList, json::object()));
-    CHECK(listed["connections"][0]["quota_group"] == "vendor_a");
-    CHECK(listed["connections"][1]["quota_group"] == "");
+    CHECK(listed.at("connections").at(0).at("quota_group") == "vendor_a");
+    CHECK(listed.at("connections").at(1).at("quota_group") == "");
     CHECK(yuzu::test::schema_violation(h.served_tool(kList)["outputSchema"], listed) == "");
 
     const auto got = structured_of(*h.call(kGet, {{"id", 1}}));
-    CHECK(got["quota_group"] == "vendor_a");
+    CHECK(got.at("quota_group") == "vendor_a");
     CHECK(yuzu::test::schema_violation(h.served_tool(kGet)["outputSchema"], got) == "");
 
     // The field is a required property of both schemas, and the schemas stay closed.
     for (const char* tool : {kList, kGet}) {
         INFO(tool);
         const auto schema = h.served_tool(tool)["outputSchema"];
-        const auto& item =
-            std::string{tool} == kList ? schema["properties"]["connections"]["items"] : schema;
-        CHECK(item["properties"]["quota_group"]["type"] == "string");
-        CHECK(std::find(item["required"].begin(), item["required"].end(), "quota_group") !=
-              item["required"].end());
+        const auto& item = std::string{tool} == kList
+                               ? schema.at("properties").at("connections").at("items")
+                               : schema;
+        CHECK(item.at("properties").at("quota_group").at("type") == "string");
+        CHECK(std::find(item.at("required").begin(), item.at("required").end(), "quota_group") !=
+              item.at("required").end());
         CHECK(item["additionalProperties"] == false);
     }
 }
@@ -490,7 +499,8 @@ TEST_CASE("outbound health tool: read-only, no arguments, both permissions",
     CHECK(tool["inputSchema"]["additionalProperties"] == false);
     CHECK(tool["inputSchema"]["properties"].empty());
     CHECK(tool["annotations"]["readOnlyHint"] == true);
-    CHECK(tool["description"].get<std::string>().find("OutboundRequest:Read") != std::string::npos);
+    CHECK(tool["description"].get<std::string>().find("OutboundRequestAll:Read") !=
+          std::string::npos);
 
     // A call that names an argument is a caller fault and reads nothing.
     CHECK(error_of(*h.call(kHealth, {{"limit", 1}}))["code"] == kInvalidParams);
@@ -498,14 +508,14 @@ TEST_CASE("outbound health tool: read-only, no arguments, both permissions",
     CHECK(h.audit_rows_of(kHealth) == std::vector<std::string>{"denied"});
 }
 
-TEST_CASE("outbound health tool: the connection read and the request read are both needed",
+TEST_CASE("outbound health tool: the connection read and the all-submitters read are both needed",
           "[mcp][outbound_connection][outbound_connection_health]") {
     SECTION("both pass: both are asked, in order") {
         Harness h;
         h.health_report = sample_health();
         REQUIRE(h.call(kHealth, json::object())->status == 200);
         CHECK(h.perm_calls ==
-              std::vector<std::string>{"OutboundConnection:Read", "OutboundRequest:Read"});
+              std::vector<std::string>{"OutboundConnection:Read", "OutboundRequestAll:Read"});
     }
     SECTION("no OutboundConnection:Read") {
         Harness h;
@@ -515,14 +525,44 @@ TEST_CASE("outbound health tool: the connection read and the request read are bo
         CHECK(h.health_calls == 0);
         CHECK(res->body.find("first") == std::string::npos);
     }
-    SECTION("no OutboundRequest:Read: the counts cover every submitter") {
+    SECTION("no OutboundRequestAll:Read: the counts cover every submitter") {
         Harness h;
         h.health_report = sample_health();
-        h.deny_securable = "OutboundRequest";
+        h.deny_securable = "OutboundRequestAll";
         const auto res = h.call(kHealth, json::object());
         CHECK(res->status == 403);
         CHECK(h.health_calls == 0);
         CHECK(res->body.find("first") == std::string::npos);
+        CHECK(h.perm_calls ==
+              std::vector<std::string>{"OutboundConnection:Read", "OutboundRequestAll:Read"});
+    }
+    SECTION("OutboundRequest:Read is not asked: refusing only it changes nothing") {
+        Harness h;
+        h.health_report = sample_health();
+        h.deny_securable = "OutboundRequest";
+        const auto res = h.call(kHealth, json::object());
+        CHECK(res->status == 200);
+        CHECK(h.health_calls == 1);
+        CHECK(h.perm_calls ==
+              std::vector<std::string>{"OutboundConnection:Read", "OutboundRequestAll:Read"});
+    }
+}
+
+TEST_CASE(
+    "outbound health tool: the all-submitters read is a read at every tier, never approval-gated",
+    "[mcp][outbound_connection][outbound_connection_health]") {
+    for (const char* tier : {"readonly", "operator", "supervised"}) {
+        INFO("tier: " << tier);
+        CHECK(tier_allows(tier, "OutboundRequestAll", "Read"));
+        CHECK_FALSE(requires_approval(tier, "OutboundRequestAll", "Read"));
+    }
+    for (const std::string tier : {"readonly", "operator", "supervised"}) {
+        INFO("tier: " << tier);
+        Harness h;
+        h.tier = tier;
+        h.health_report = sample_health();
+        CHECK(h.call(kHealth, json::object())->status == 200);
+        CHECK(h.health_calls == 1);
     }
 }
 
@@ -677,6 +717,9 @@ struct Harness {
     std::optional<ob::RequestError> dry_error;
     std::optional<ob::RequestError> submit_error;
     std::optional<ob::KeyMatch> existing;
+    /// When set, the dry run and the submit go to this real service and the two errors above are
+    /// not used.
+    ob::OutboundEnqueueService* service{nullptr};
     ob::SubmitRequest last_submit;
     std::vector<ob::RequestRecord> records;
     std::optional<ob::RequestError> read_error;
@@ -684,6 +727,17 @@ struct Harness {
     std::optional<ob::ListCursor> last_after;
     std::size_t last_limit{0};
     bool wire_ports{true};
+
+    // The read scope. Own resolves to the session's username, All to every submitter, and
+    // Unavailable to the store-unavailable error. The list and get ports keep only the rows the
+    // scope they are handed allows, as the store does.
+    enum class ScopeMode { Own, All, Unavailable };
+    ScopeMode scope_mode{ScopeMode::Own};
+    bool wire_scope{true};
+    bool wire_session{true};
+    std::vector<std::string> scope_usernames; // the username each resolution was given
+    int store_reads{0};                       // calls of the list and get ports
+    std::optional<ob::RequestReadScope> last_scope;
 
     void start() {
         auto auth_fn = [this](const httplib::Request&,
@@ -717,6 +771,8 @@ struct Harness {
 
         ToolDeps deps;
         deps.session_fn = [this](const httplib::Request&) -> std::optional<auth::Session> {
+            if (!wire_session)
+                return std::nullopt;
             auth::Session s;
             s.username = username;
             s.role = auth::Role::admin;
@@ -729,7 +785,8 @@ struct Harness {
             p.dry_run = [this](const ob::SubmitRequest& r)
                 -> std::expected<ob::DryRunResult, ob::RequestError> {
                 ++dry_run_calls;
-                (void)r;
+                if (service != nullptr)
+                    return service->dry_run(r);
                 if (dry_error)
                     return std::unexpected(*dry_error);
                 ob::DryRunResult out;
@@ -745,6 +802,8 @@ struct Harness {
                     const ob::SubmitRequest& r) -> std::expected<ob::Accepted, ob::RequestError> {
                 ++submit_calls;
                 last_submit = r;
+                if (service != nullptr)
+                    return service->submit(r);
                 if (submit_error)
                     return std::unexpected(*submit_error);
                 ob::Accepted a;
@@ -752,25 +811,46 @@ struct Harness {
                 a.state = ob::RequestState::Pending;
                 return a;
             };
-            p.list = [this](const ob::ListFilter& f, const std::optional<ob::ListCursor>& after,
+            if (wire_scope)
+                p.read_scope = [this](const httplib::Request&, const std::string& user)
+                    -> std::expected<ob::RequestReadScope, ob::RequestError> {
+                    scope_usernames.push_back(user);
+                    switch (scope_mode) {
+                    case ScopeMode::All:
+                        return ob::RequestReadScope::all();
+                    case ScopeMode::Unavailable:
+                        return std::unexpected(ob::RequestError::Unavailable);
+                    case ScopeMode::Own:
+                        break;
+                    }
+                    return ob::RequestReadScope::own(user);
+                };
+            p.list = [this](const ob::RequestReadScope& scope, const ob::ListFilter& f,
+                            const std::optional<ob::ListCursor>& after,
                             std::size_t limit) -> std::expected<ob::ListPage, ob::RequestError> {
+                ++store_reads;
+                last_scope = scope;
                 last_filter = f;
                 last_after = after;
                 last_limit = limit;
                 if (read_error)
                     return std::unexpected(*read_error);
                 ob::ListPage page;
-                page.rows = records;
-                if (!records.empty() && records.size() >= 2)
+                for (const auto& r : records)
+                    if (!scope.submitter() || *scope.submitter() == r.submitter)
+                        page.rows.push_back(r);
+                if (page.rows.size() >= 2)
                     page.next = ob::ListCursor{1000, kRequestId};
                 return page;
             };
-            p.get =
-                [this](std::string_view id) -> std::expected<ob::RequestRecord, ob::RequestError> {
+            p.get = [this](std::string_view id, const ob::RequestReadScope& scope)
+                -> std::expected<ob::RequestRecord, ob::RequestError> {
+                ++store_reads;
+                last_scope = scope;
                 if (read_error)
                     return std::unexpected(*read_error);
                 for (const auto& r : records)
-                    if (r.id == id)
+                    if (r.id == id && (!scope.submitter() || *scope.submitter() == r.submitter))
                         return r;
                 return std::unexpected(ob::RequestError::NotFound);
             };
@@ -991,6 +1071,82 @@ TEST_CASE("outbound request tools: get shows has_ordering_key and blocked_by, ne
     }
 }
 
+TEST_CASE("outbound request tools: a dead request on which a check found more than one row "
+          "offers no replay",
+          "[mcp][outbound_request][outbound_probe]") {
+    Harness h;
+    auto plain = make_record(kRequestId, ob::RequestState::Dead);
+    auto flagged = make_record("0b0c4f60-1111-4222-8333-000000000004", ob::RequestState::Dead);
+    flagged.duplicate_found = true;
+    auto keyed = make_record("0b0c4f60-1111-4222-8333-000000000005", ob::RequestState::Dead);
+    keyed.duplicate_found = true;
+    keyed.ordering_key = "k";
+    keyed.ordering_seq = 1;
+    h.records = {plain, flagged, keyed};
+    const auto schema = h.served_tool(kGet)["outputSchema"];
+
+    const auto a = structured_of(h.call(kGet, {{"id", plain.id}}));
+    CHECK(yuzu::test::schema_violation(schema, a) == "");
+    CHECK(a["accepted_actions"] == json::array({"replay"}));
+
+    const auto b = structured_of(h.call(kGet, {{"id", flagged.id}}));
+    CHECK(yuzu::test::schema_violation(schema, b) == "");
+    CHECK(b["accepted_actions"] == json::array());
+    REQUIRE(b.contains("check"));
+    CHECK(b["check"] == json{{"open", false}, {"duplicate_found", true}});
+
+    const auto c = structured_of(h.call(kGet, {{"id", keyed.id}}));
+    CHECK(yuzu::test::schema_violation(schema, c) == "");
+    CHECK(c["accepted_actions"] == json::array({"cancel"}));
+}
+
+TEST_CASE("outbound request tools: get shows the check only while it is open or found more than "
+          "one row",
+          "[mcp][outbound_request][outbound_probe]") {
+    Harness h;
+    auto plain = make_record(kRequestId, ob::RequestState::NeedsResolution);
+    auto open =
+        make_record("0b0c4f60-1111-4222-8333-000000000002", ob::RequestState::NeedsResolution);
+    open.probe_deadline_ms = 1'800'000'000'000;
+    auto many =
+        make_record("0b0c4f60-1111-4222-8333-000000000003", ob::RequestState::NeedsResolution);
+    many.duplicate_found = true;
+    h.records = {plain, open, many};
+    const auto schema = h.served_tool(kGet)["outputSchema"];
+    REQUIRE(schema["properties"].contains("check"));
+    const auto& check_schema = schema["properties"]["check"];
+    CHECK(check_schema["additionalProperties"] == false);
+    CHECK(check_schema["required"] == json::array({"open", "duplicate_found"}));
+    CHECK(check_schema["properties"]["deadline_ms"]["type"] == "integer");
+    // The check is not a required field of the request.
+    CHECK(std::find(schema["required"].begin(), schema["required"].end(), "check") ==
+          schema["required"].end());
+
+    const auto a = structured_of(h.call(kGet, {{"id", plain.id}}));
+    CHECK(yuzu::test::schema_violation(schema, a) == "");
+    CHECK_FALSE(a.contains("check"));
+    CHECK(a["accepted_actions"] == json::array({"delivered", "send_again", "abandon"}));
+
+    const auto b = structured_of(h.call(kGet, {{"id", open.id}}));
+    CHECK(yuzu::test::schema_violation(schema, b) == "");
+    REQUIRE(b.contains("check"));
+    CHECK(b["check"] ==
+          json{{"open", true}, {"deadline_ms", 1'800'000'000'000}, {"duplicate_found", false}});
+    CHECK(b["accepted_actions"] == json::array({"delivered", "abandon"}));
+
+    const auto c = structured_of(h.call(kGet, {{"id", many.id}}));
+    CHECK(yuzu::test::schema_violation(schema, c) == "");
+    REQUIRE(c.contains("check"));
+    CHECK(c["check"] == json{{"open", false}, {"duplicate_found", true}});
+    CHECK_FALSE(c["check"].contains("deadline_ms"));
+    CHECK(c["accepted_actions"] == json::array({"delivered", "abandon"}));
+
+    // The list rows carry no check.
+    const auto listed = structured_of(h.call(kList, json::object()));
+    for (const auto& item : listed["requests"])
+        CHECK_FALSE(item.contains("check"));
+}
+
 TEST_CASE("outbound request tools: operator and readonly tokens are refused a submit",
           "[mcp][outbound_request]") {
     for (const std::string tier : {"readonly", "operator"}) {
@@ -1070,6 +1226,30 @@ TEST_CASE("outbound request tools: the reads work for every tier, with views tha
     }
 }
 
+TEST_CASE("outbound request tools: the credential reasons of a check show as one neutral reason",
+          "[mcp][outbound_request][outbound_probe][security]") {
+    Harness h;
+    const char* stored[] = {"probe_credential_unavailable", "probe_credential_mismatch",
+                            "probe_credential_missing"};
+    for (const char* reason : stored) {
+        auto r = make_record(kRequestId, ob::RequestState::NeedsResolution);
+        r.outcome_reason = reason;
+        h.records = {r};
+
+        const auto listed = structured_of(h.call(kList, json::object()));
+        INFO(reason);
+        REQUIRE(listed.contains("requests"));
+        REQUIRE(listed["requests"].size() == 1);
+        REQUIRE(listed["requests"][0].contains("outcome_reason"));
+        CHECK(listed["requests"][0]["outcome_reason"] == "probe_credential_problem");
+
+        const auto got = structured_of(h.call(kGet, {{"id", kRequestId}}));
+        REQUIRE(got.contains("outcome_reason"));
+        CHECK(got["outcome_reason"] == "probe_credential_problem");
+        CHECK(got.dump().find(reason) == std::string::npos);
+    }
+}
+
 TEST_CASE("outbound request tools: the list arguments are strict and reach the store",
           "[mcp][outbound_request]") {
     Harness h;
@@ -1111,8 +1291,8 @@ TEST_CASE("outbound request tools: a store fault on a read carries the fixed wai
           "[mcp][outbound_request]") {
     Harness h;
     h.records = {make_record(kRequestId, ob::RequestState::Pending)};
-    for (const auto error :
-         {ob::RequestError::DbError, ob::RequestError::Unavailable, ob::RequestError::Busy}) {
+    for (const auto error : {ob::RequestError::DbError, ob::RequestError::UnreadableRow,
+                             ob::RequestError::Unavailable, ob::RequestError::Busy}) {
         h.read_error = error;
         for (const char* tool : {kList, kGet}) {
             const auto e =
@@ -1166,6 +1346,208 @@ TEST_CASE("outbound request tools: a lost audit row on a read is reported",
     const auto got = structured_of(h.call(kGet, {{"id", kRequestId}}));
     CHECK(got["audit_persisted"] == false);
     CHECK(yuzu::test::schema_violation(h.served_tool(kGet)["outputSchema"], got) == "");
+}
+
+// ---- the read scope: which submitters' rows a read returns ------------------------------------
+
+namespace {
+
+constexpr const char* kBobRequestId = "0b0c4f60-1111-4222-8333-0000000000b0";
+
+/// alice owns two rows, bob one. The harness user is alice.
+void fill_two_submitters(Harness& h) {
+    h.records = {make_record(kRequestId, ob::RequestState::Delivered),
+                 make_record("0b0c4f60-1111-4222-8333-000000000002", ob::RequestState::Dead),
+                 make_record(kBobRequestId, ob::RequestState::Pending)};
+    h.records[2].submitter = "bob";
+}
+
+json args_for(const char* tool, const std::string& id) {
+    return std::string{tool} == kGet ? json{{"id", id}} : json::object();
+}
+
+std::vector<std::string> ids_of(const json& listed) {
+    std::vector<std::string> out;
+    REQUIRE(listed.contains("requests"));
+    for (const auto& item : listed["requests"]) {
+        REQUIRE(item.contains("id"));
+        out.push_back(item["id"].get<std::string>());
+    }
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("outbound request tools: a caller without the all-submitters read sees its own rows",
+          "[mcp][outbound_request][outbound_read_scope]") {
+    Harness h;
+    h.tier = "readonly";
+    h.username = "alice";
+    fill_two_submitters(h);
+
+    const auto listed = structured_of(h.call(kList, json::object()));
+    CHECK(ids_of(listed) ==
+          std::vector<std::string>{kRequestId, "0b0c4f60-1111-4222-8333-000000000002"});
+    REQUIRE(h.last_scope.has_value());
+    REQUIRE(h.last_scope->submitter().has_value());
+    CHECK(*h.last_scope->submitter() == "alice");
+
+    const auto own = structured_of(h.call(kGet, {{"id", kRequestId}}));
+    CHECK(own["id"] == kRequestId);
+    CHECK(own["submitter"] == "alice");
+
+    const auto other = h.call(kGet, {{"id", kBobRequestId}});
+    CHECK(error_of(other)["code"] == kInvalidParams);
+    // The username each resolution received is the session's: once per call.
+    CHECK(h.scope_usernames == std::vector<std::string>{"alice", "alice", "alice"});
+    CHECK(h.store_reads == 3);
+}
+
+TEST_CASE("outbound request tools: the username handed to the scope is the session's",
+          "[mcp][outbound_request][outbound_read_scope]") {
+    Harness h;
+    h.username = "carol";
+    h.records = {make_record(kRequestId, ob::RequestState::Delivered)};
+    h.records[0].submitter = "carol";
+    const auto listed = structured_of(h.call(kList, json::object()));
+    CHECK(ids_of(listed) == std::vector<std::string>{kRequestId});
+    REQUIRE(h.last_scope.has_value());
+    REQUIRE(h.last_scope->submitter().has_value());
+    CHECK(*h.last_scope->submitter() == "carol");
+    CHECK(h.scope_usernames == std::vector<std::string>{"carol"});
+}
+
+TEST_CASE("outbound request tools: a caller with the all-submitters read sees every row",
+          "[mcp][outbound_request][outbound_read_scope]") {
+    Harness h;
+    h.scope_mode = Harness::ScopeMode::All;
+    fill_two_submitters(h);
+
+    const auto listed = structured_of(h.call(kList, json::object()));
+    CHECK(ids_of(listed) == std::vector<std::string>{
+                                kRequestId, "0b0c4f60-1111-4222-8333-000000000002", kBobRequestId});
+    REQUIRE(h.last_scope.has_value());
+    CHECK_FALSE(h.last_scope->submitter().has_value());
+
+    const auto other = structured_of(h.call(kGet, {{"id", kBobRequestId}}));
+    CHECK(other["id"] == kBobRequestId);
+    CHECK(other["submitter"] == "bob");
+    CHECK_FALSE(h.last_scope->submitter().has_value());
+}
+
+TEST_CASE("outbound request tools: another submitter's id answers exactly as an unknown id",
+          "[mcp][outbound_request][outbound_read_scope]") {
+    Harness h;
+    fill_two_submitters(h);
+    const std::string unknown = "0b0c4f60-1111-4222-8333-0000000000ff";
+
+    auto strip = [](json e) {
+        // The correlation id differs per call by design.
+        if (e.contains("data") && e["data"].is_object())
+            e["data"].erase("correlation_id");
+        return e;
+    };
+    const auto hidden = strip(error_of(h.call(kGet, {{"id", kBobRequestId}})));
+    const auto absent = strip(error_of(h.call(kGet, {{"id", unknown}})));
+    CHECK(hidden == absent);
+    CHECK(hidden["code"] == kInvalidParams);
+    CHECK(hidden.dump().find("bob") == std::string::npos);
+    CHECK(hidden.dump().find(kBobRequestId) == std::string::npos);
+    // The audit rows of the two calls are the same too.
+    const auto rows = h.audit_rows_of("get_outbound_request");
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0] == rows[1]);
+}
+
+TEST_CASE("outbound request tools: a refused permission asks for no scope and reads nothing",
+          "[mcp][outbound_request][outbound_read_scope]") {
+    Harness h;
+    h.tier = "readonly";
+    h.perm_result = false;
+    fill_two_submitters(h);
+    for (const char* tool : {kList, kGet}) {
+        const auto res =
+            h.rpc({{"jsonrpc", "2.0"},
+                   {"id", 1},
+                   {"method", "tools/call"},
+                   {"params", {{"name", tool}, {"arguments", args_for(tool, kRequestId)}}}});
+        CHECK(res->status == 403);
+    }
+    CHECK(h.scope_usernames.empty());
+    CHECK(h.store_reads == 0);
+    CHECK(h.perm_calls == std::vector<std::string>{"OutboundRequest:Read", "OutboundRequest:Read"});
+}
+
+TEST_CASE("outbound request tools: a scope that cannot be resolved fails closed with a retry hint "
+          "and reads nothing",
+          "[mcp][outbound_request][outbound_read_scope]") {
+    Harness h;
+    h.tier = "readonly";
+    h.scope_mode = Harness::ScopeMode::Unavailable;
+    fill_two_submitters(h);
+    for (const char* tool : {kList, kGet}) {
+        INFO(tool);
+        const auto body = h.call(tool, args_for(tool, kRequestId));
+        const auto e = error_of(body);
+        CHECK(e["code"] == kInternalError);
+        REQUIRE(e.contains("data"));
+        CHECK(e["data"]["retry_after_ms"] == 5000);
+        CHECK(h.audit_rows_of(tool) == std::vector<std::string>{"failure"});
+        // Neither answer carries a row.
+        CHECK(body.dump().find("vendor_prod") == std::string::npos);
+        CHECK(body.dump().find("bob") == std::string::npos);
+    }
+    CHECK(h.store_reads == 0);
+}
+
+TEST_CASE("outbound request tools: no scope closure wired fails closed and reads nothing",
+          "[mcp][outbound_request][outbound_read_scope]") {
+    Harness h;
+    h.tier = "readonly";
+    h.wire_scope = false;
+    fill_two_submitters(h);
+    for (const char* tool : {kList, kGet}) {
+        INFO(tool);
+        const auto e = error_of(h.call(tool, args_for(tool, kRequestId)));
+        CHECK(e["code"] == kInternalError);
+        CHECK(h.audit_rows_of(tool) == std::vector<std::string>{"failure"});
+    }
+    CHECK(h.store_reads == 0);
+    CHECK(h.scope_usernames.empty());
+}
+
+TEST_CASE("outbound request tools: a session that cannot be read fails closed and reads nothing",
+          "[mcp][outbound_request][outbound_read_scope]") {
+    Harness h;
+    h.tier = "readonly";
+    h.wire_session = false;
+    fill_two_submitters(h);
+    for (const char* tool : {kList, kGet}) {
+        INFO(tool);
+        const auto e = error_of(h.call(tool, args_for(tool, kRequestId)));
+        CHECK(e["code"] == kInternalError);
+        REQUIRE(e.contains("data"));
+        CHECK(e["data"]["retry_after_ms"] == 5000);
+        CHECK(h.audit_rows_of(tool) == std::vector<std::string>{"failure"});
+    }
+    CHECK(h.store_reads == 0);
+    CHECK(h.scope_usernames.empty());
+}
+
+TEST_CASE("outbound request tools: the read descriptions say whose rows the caller sees",
+          "[mcp][outbound_request][outbound_read_scope]") {
+    Harness h;
+    for (const char* tool : {kList, kGet}) {
+        INFO(tool);
+        const auto description = h.served_tool(tool)["description"].get<std::string>();
+        CHECK(description.find("OutboundRequest:Read") != std::string::npos);
+        CHECK(description.find("OutboundRequestAll:Read") != std::string::npos);
+    }
+    // An empty list is empty for the caller's own view of the queue.
+    const auto list_description = h.served_tool(kList)["description"].get<std::string>();
+    CHECK(list_description.find("An empty list means no request you may read matches the filter "
+                                "now; it does not mean none was ever queued.") !=
+          std::string::npos);
 }
 
 // ---- the approval ticket, against a real approval store ----------------------------------------
@@ -1359,6 +1741,102 @@ TEST_CASE("outbound submit ticket[pg]: a refusal that is already certain mints n
         CHECK(s.pending() == 0);
         CHECK(s.h.submit_calls == 0);
     }
+}
+
+namespace {
+
+/// A class ProbeReconcile mutation and the read that finds its record: the read is a check
+/// request, which no submitter queues.
+const char* const kCheckRequestPack =
+    R"({"pack_format":1,"registry_version":6,"name":"example_api","version":1,"definitions":[)"
+    R"({"id":"create_ticket","effect":"mutation","method":"post","path_segments":["records"],)"
+    R"("variables":[{"name":"title","type":"string","data_class":"operational","max_len":64}],)"
+    R"("body_template":{"ref":{"$wire_key":true},"title":{"$var":"title"}},)"
+    R"("guarantee":{"class":"probe_reconcile","body_pointer":"/ref","probe":"find_record",)"
+    R"("settle_delay_seconds":30,"on_absent":"hold"}},)"
+    R"({"id":"find_record","effect":"read","method":"get","path_segments":["records"],)"
+    R"("query":[{"name":"filter","value":{"$key_filter":"ref"}},{"name":"limit","value":"2"}],)"
+    R"("matches":{"result_pointer":"/result","key_pointer":"/ref","reference_pointer":"/id"}}]})";
+
+/// The store seam of the real enqueue service with nothing behind it: it holds a connection that
+/// allows both definitions of the pack above and counts what the service asks of it.
+class CountingBackend final : public ob::SubmitBackend {
+public:
+    ob::Connection conn = yuzu::test::request_connection();
+    mutable int connection_reads = 0;
+    int enqueues = 0;
+
+    CountingBackend() {
+        conn.spec.allowed = {{"example_api", "create_ticket"}, {"example_api", "find_record"}};
+    }
+
+    bool open() const override { return true; }
+    std::expected<ob::Connection, ob::ConnectionError> connection(std::int64_t) const override {
+        ++connection_reads;
+        return conn;
+    }
+    std::expected<ob::EnqueueOutcome, ob::RequestError> enqueue(const ob::NewRequest&) override {
+        ++enqueues;
+        return std::unexpected(ob::RequestError::Unavailable);
+    }
+    std::expected<std::optional<ob::KeyHit>, ob::RequestError>
+    find_by_key(const ob::Sha256Digest&, std::string_view) const override {
+        return std::optional<ob::KeyHit>{};
+    }
+    std::expected<bool, ob::RequestError> has_room(std::string_view, std::int32_t) const override {
+        return true;
+    }
+};
+
+} // namespace
+
+TEST_CASE("outbound submit ticket[pg]: a check request is refused by the real service, with no "
+          "ticket minted and nothing read or stored",
+          "[pg][mcp][outbound_request]") {
+    Supervised s;
+    CountingBackend backend;
+    const auto catalogue = yuzu::test::request_catalogue(kCheckRequestPack);
+    std::vector<ob::SubmitAuditRow> audit_rows;
+    ob::OutboundEnqueueService service{backend, catalogue,
+                                       [&audit_rows](const ob::SubmitAuditRow& row) {
+                                           audit_rows.push_back(row);
+                                           return true;
+                                       }};
+    s.h.service = &service;
+
+    auto args = submit_args();
+    args["connection_id"] = 7;
+    args["pack"] = "example_api";
+    args["definition_id"] = "find_record";
+    args["variables"] = json::object();
+    const auto e = error_of(s.h.call(kSubmit, args));
+    CHECK(e["code"] == kInvalidParams);
+    CHECK(e["message"] ==
+          std::string{ob::request_error_message(ob::RequestError::DefinitionNotAllowed)});
+    CHECK(e["data"]["reason"] == "definition_not_allowed");
+    CHECK(e["data"]["retry_after_ms"].is_null());
+    const auto remediation = e["data"]["remediation"].get<std::string>();
+    CHECK(remediation.find("a check request (a read with `matches`) cannot be submitted") !=
+          std::string::npos);
+
+    // The dry run before the mint refused it: no ticket, no submit, no read of the connection, no
+    // stored request and no audit row of the service.
+    CHECK(s.h.dry_run_calls == 1);
+    CHECK(s.h.submit_calls == 0);
+    CHECK(s.pending() == 0);
+    CHECK(backend.connection_reads == 0);
+    CHECK(backend.enqueues == 0);
+    CHECK(audit_rows.empty());
+
+    // The mutation that names the check is not refused by the definition rule: its dry run reads
+    // the connection and a ticket is minted for it.
+    auto keyed = submit_args();
+    keyed["connection_id"] = 7;
+    keyed["pack"] = "example_api";
+    keyed["definition_id"] = "create_ticket";
+    keyed["variables"] = {{"title", "hello"}};
+    CHECK_FALSE(s.mint(keyed).empty());
+    CHECK(backend.connection_reads > 0);
 }
 
 TEST_CASE("outbound submit ticket[pg]: a refusal at the recall does not spend the approval",
@@ -1663,6 +2141,19 @@ struct Harness {
     std::string last_preview_id;
     ob::ReplayPreview preview_result;
 
+    // The read scope of the preview: `scope_closure` wires `outbound_request_ports.read_scope`.
+    enum class ScopeMode { Own, All, Unavailable };
+    bool scope_closure{true};
+    ScopeMode scope_mode{ScopeMode::Own};
+    std::string scope_name;                      ///< the closure answers own(this); "": the user
+    std::vector<std::string> scope_usernames;    ///< the username each scope call was given
+    std::vector<std::string> scope_events;       ///< "scope" and "preview", in call order
+    std::vector<ob::RequestReadScope> preview_scopes; ///< the scope of each preview call
+    /// Ids that belong to another submitter (NotFound under an own scope) and ids no request has
+    /// (NotFound under every scope).
+    std::vector<std::string> foreign_ids;
+    std::vector<std::string> unknown_ids;
+
     Harness() {
         result.request_id = kRequestId;
         result.state = ob::RequestState::Cancelled;
@@ -1747,16 +2238,41 @@ struct Harness {
                 return result;
             };
             deps.outbound_preview_fn =
-                [this](const ob::Actor& actor,
-                       std::string_view id) -> ob::ResolutionService::Result<ob::ReplayPreview> {
+                [this](const ob::Actor& actor, std::string_view id,
+                       const ob::RequestReadScope& scope)
+                -> ob::ResolutionService::Result<ob::ReplayPreview> {
                 ++preview_calls;
                 last_actor = actor;
                 last_preview_id = std::string{id};
+                preview_scopes.push_back(scope);
+                scope_events.push_back("preview");
+                const auto listed = [&](const std::vector<std::string>& ids) {
+                    return std::find(ids.begin(), ids.end(), id) != ids.end();
+                };
+                if (listed(unknown_ids) || (listed(foreign_ids) && scope.submitter()))
+                    return std::unexpected(ob::ResolutionFailure{ob::ResolutionError::NotFound,
+                                                                 std::nullopt});
                 if (failure)
                     return std::unexpected(*failure);
                 return preview_result;
             };
         }
+        if (scope_closure)
+            deps.outbound_request_ports.read_scope =
+                [this](const httplib::Request&, const std::string& user)
+                -> std::expected<ob::RequestReadScope, ob::RequestError> {
+                scope_usernames.push_back(user);
+                scope_events.push_back("scope");
+                switch (scope_mode) {
+                case ScopeMode::All:
+                    return ob::RequestReadScope::all();
+                case ScopeMode::Unavailable:
+                    return std::unexpected(ob::RequestError::Unavailable);
+                case ScopeMode::Own:
+                    break;
+                }
+                return ob::RequestReadScope::own(scope_name.empty() ? user : scope_name);
+            };
         mcp.set_tool_deps(std::move(deps));
 
         handler = mcp.build_handler(
@@ -2007,6 +2523,19 @@ TEST_CASE("outbound resolution tools: the descriptions and schemas answer the ag
     }
 }
 
+TEST_CASE("outbound resolution tools: the attempt number comes from a read that shows another "
+          "submitter's request only with OutboundRequestAll:Read",
+          "[mcp][outbound_resolution][outbound_read_scope]") {
+    Harness h;
+    for (const char* tool : {kResolve, kReplay}) {
+        INFO(tool);
+        const auto description = h.served_tool(tool)["description"].get<std::string>();
+        CHECK(description.find("pass the attempt_no that get_outbound_request showed (it shows "
+                               "another submitter's request only to a caller who holds "
+                               "OutboundRequestAll:Read)") != std::string::npos);
+    }
+}
+
 TEST_CASE("outbound resolution tools: the step-up rows are data only and name the REST twins",
           "[mcp][outbound_resolution][stepup]") {
     for (const char* tool : {kCancel, kResolve}) {
@@ -2226,13 +2755,15 @@ TEST_CASE("outbound resolution[pg]: every refusal of the service maps to a fixed
     for (const auto& c :
          {Case{ob::ResolutionError::BadRequest, std::nullopt, kInvalidParams, false},
           Case{ob::ResolutionError::NotFound, std::nullopt, kInvalidParams, false},
-          Case{ob::ResolutionError::WrongState, ob::RequestState::Delivered, kInvalidParams,
-               false},
+          Case{ob::ResolutionError::WrongState, ob::RequestState::Delivered, kInvalidParams, false},
           Case{ob::ResolutionError::AttemptMismatch, ob::RequestState::NeedsResolution,
                kInvalidParams, false},
           Case{ob::ResolutionError::InFlight, ob::RequestState::Sending, kInvalidParams, false},
-          Case{ob::ResolutionError::DuplicateRiskUnconfirmed, std::nullopt, kInvalidParams,
+          Case{ob::ResolutionError::DuplicateRiskUnconfirmed, std::nullopt, kInvalidParams, false},
+          Case{ob::ResolutionError::CheckOpen, ob::RequestState::NeedsResolution, kInvalidParams,
                false},
+          Case{ob::ResolutionError::DuplicateFound, ob::RequestState::NeedsResolution,
+               kInvalidParams, false},
           Case{ob::ResolutionError::Unavailable, std::nullopt, kInternalError, true}}) {
         INFO(std::string{ob::resolution_error_name(c.error)});
         Supervised s;
@@ -2409,6 +2940,38 @@ TEST_CASE("outbound replay tools: classification, annotations and the write set"
     // The preview changes nothing; the registry marks it a write only because it holds Write.
     CHECK(preview["annotations"]["destructiveHint"] == false);
     CHECK(preview["annotations"]["idempotentHint"] == true);
+}
+
+TEST_CASE("outbound preview: the served guarantee schema lists every guarantee class",
+          "[mcp][outbound_replay][preview]") {
+    Harness h;
+    const auto schema = h.served_tool(kPreview)["outputSchema"]["properties"]["guarantee"];
+    REQUIRE(schema.contains("enum"));
+    // The served list is the registry's list, in registry order: a class added to the registry
+    // without this schema fails here.
+    json expected = json::array();
+    for (std::size_t i = 0; i < static_cast<std::size_t>(ob::GuaranteeClass::kCount); ++i)
+        expected.push_back(std::string{ob::name(static_cast<ob::GuaranteeClass>(i))});
+    CHECK(schema["enum"] == expected);
+    CHECK(schema["enum"] == json::array({"receiver_dedup", "none", "probe_reconcile"}));
+    CHECK(yuzu::test::schema_violation(schema, "probe_reconcile") == "");
+    CHECK_FALSE(yuzu::test::schema_violation(schema, "probe-reconcile").empty());
+    CHECK_FALSE(yuzu::test::schema_violation(schema, "hold").empty());
+}
+
+TEST_CASE("outbound preview: the OpenAPI guarantee schema lists the same classes as the MCP tool",
+          "[rest][outbound_replay][preview]") {
+    const auto spec = json::parse(yuzu::server::openapi_spec_json());
+    const auto& guarantee = spec["components"]["schemas"]["OutboundRequestPreview"]["properties"]
+                                ["data"]["properties"]["guarantee"];
+    REQUIRE(guarantee.contains("enum"));
+    json expected = json::array();
+    for (std::size_t i = 0; i < static_cast<std::size_t>(ob::GuaranteeClass::kCount); ++i)
+        expected.push_back(std::string{ob::name(static_cast<ob::GuaranteeClass>(i))});
+    CHECK(guarantee["enum"] == expected);
+    Harness h;
+    CHECK(guarantee["enum"] ==
+          h.served_tool(kPreview)["outputSchema"]["properties"]["guarantee"]["enum"]);
 }
 
 TEST_CASE("outbound replay tools: the replay and the preview both need a ticket at the supervised "
@@ -2718,6 +3281,10 @@ TEST_CASE("outbound replay[pg]: every refusal of the service maps to a fixed ans
           Case{ob::ResolutionError::NotReplayable, ob::RequestState::Dead,
                ob::PreviewRefusal::PackChanged, kInvalidParams, 0},
           Case{ob::ResolutionError::QueueFull, std::nullopt, std::nullopt, kInternalError, 30000},
+          Case{ob::ResolutionError::CheckOpen, ob::RequestState::NeedsResolution, std::nullopt,
+               kInvalidParams, 0},
+          Case{ob::ResolutionError::DuplicateFound, ob::RequestState::NeedsResolution, std::nullopt,
+               kInvalidParams, 0},
           Case{ob::ResolutionError::Unavailable, std::nullopt, std::nullopt, kInternalError,
                5000}}) {
         INFO(std::string{ob::resolution_error_name(c.error)});
@@ -3017,6 +3584,104 @@ TEST_CASE("outbound preview[pg]: an engine principal, a missing grant and unwire
         s.h.wire_closures = false;
         CHECK(error_of(s.approved_call(kPreview, {{"id", kRequestId}}))["code"] == kInternalError);
     }
+}
+
+// ---- the preview reads under the caller's read scope ---------------------------------------
+
+TEST_CASE("outbound preview[pg]: the scope the service is given is the resolver's, decided for "
+          "the session",
+          "[pg][mcp][outbound_replay][preview][outbound_read_scope]") {
+    {
+        Supervised s;
+        s.h.scope_name = "resolved-name"; // not the session's: the tool must not build a scope
+        (void)structured_of(s.approved_call(kPreview, {{"id", kRequestId}}));
+        CHECK(s.h.scope_usernames == std::vector<std::string>{"alice"});
+        REQUIRE(s.h.preview_calls == 1);
+        REQUIRE(s.h.preview_scopes.size() == 1);
+        REQUIRE(s.h.preview_scopes[0].submitter().has_value());
+        CHECK(*s.h.preview_scopes[0].submitter() == "resolved-name");
+        CHECK(s.h.scope_events == std::vector<std::string>{"scope", "preview"});
+    }
+    {
+        Supervised s;
+        s.h.scope_mode = Harness::ScopeMode::All;
+        (void)structured_of(s.approved_call(kPreview, {{"id", kRequestId}}));
+        REQUIRE(s.h.preview_scopes.size() == 1);
+        CHECK_FALSE(s.h.preview_scopes[0].submitter().has_value());
+    }
+}
+
+TEST_CASE("outbound preview[pg]: a scope that cannot be decided is refused with a retry hint and "
+          "the service is not asked",
+          "[pg][mcp][outbound_replay][preview][outbound_read_scope]") {
+    Supervised s;
+    s.h.scope_mode = Harness::ScopeMode::Unavailable;
+    const auto e = error_of(s.approved_call(kPreview, {{"id", kRequestId}}));
+    CHECK(e["code"] == kInternalError);
+    const auto refusal = ob::resolution_refusal_of(ob::ResolutionError::Unavailable);
+    CHECK(e["message"] == std::string{refusal.message});
+    CHECK(e["data"]["remediation"] == std::string{refusal.remediation});
+    CHECK(e["data"]["retry_after_ms"] == 5000);
+    CHECK(s.h.scope_usernames.size() == 1);
+    CHECK(s.h.preview_calls == 0);
+
+    // Control: with a decided scope the same call reaches the service.
+    Supervised decided;
+    (void)structured_of(decided.approved_call(kPreview, {{"id", kRequestId}}));
+    CHECK(decided.h.preview_calls == 1);
+}
+
+TEST_CASE("outbound preview[pg]: an unwired scope closure is an unwired tool and the service is "
+          "not asked",
+          "[pg][mcp][outbound_replay][preview][outbound_read_scope]") {
+    Supervised s;
+    s.h.scope_closure = false;
+    CHECK(error_of(s.approved_call(kPreview, {{"id", kRequestId}}))["code"] == kInternalError);
+    CHECK(s.h.preview_calls == 0);
+}
+
+TEST_CASE("outbound preview[pg]: another submitter's id is refused as an unknown id is, apart "
+          "from the correlation id",
+          "[pg][mcp][outbound_replay][preview][outbound_read_scope]") {
+    const std::string unknown_id = "0b0c4f60-1111-4222-8333-000000000002";
+    Supervised s;
+    s.h.foreign_ids = {kRequestId};
+    s.h.unknown_ids = {unknown_id};
+
+    const auto reasons = [&](const json& id_args) {
+        s.h.audit_log.clear();
+        const auto e = error_of(s.approved_call(kPreview, id_args));
+        std::vector<std::string> rows;
+        for (const auto& row : s.h.audit_rows_of(kPreview))
+            if (row.find("reason=") != std::string::npos)
+                rows.push_back(row);
+        return std::make_pair(e, rows);
+    };
+    const auto foreign = reasons({{"id", kRequestId}});
+    const auto unknown = reasons({{"id", unknown_id}});
+    CHECK(foreign.first["code"] == kInvalidParams);
+    CHECK(foreign.first["message"] == unknown.first["message"]);
+    CHECK(foreign.first["code"] == unknown.first["code"]);
+    CHECK(foreign.first["data"]["remediation"] == unknown.first["data"]["remediation"]);
+    CHECK(foreign.first["data"]["retry_after_ms"] == unknown.first["data"]["retry_after_ms"]);
+    // Each answer has its own correlation id, so the comparison above is not vacuous.
+    CHECK(foreign.first["data"]["correlation_id"] != unknown.first["data"]["correlation_id"]);
+    // The refusal row of each names the same reason and nothing of the id.
+    REQUIRE_FALSE(foreign.second.empty());
+    CHECK(foreign.second == unknown.second);
+    for (const auto& row : foreign.second)
+        CHECK(row.find(kRequestId) == std::string::npos);
+
+    // Controls: the holder of the wider read previews the same id, and the own id is shown.
+    Supervised all;
+    all.h.foreign_ids = {kRequestId};
+    all.h.scope_mode = Harness::ScopeMode::All;
+    CHECK(structured_of(all.approved_call(kPreview, {{"id", kRequestId}}))["request_id"] ==
+          kRequestId);
+    Supervised own;
+    own.h.foreign_ids = {unknown_id};
+    CHECK(structured_of(own.approved_call(kPreview, {{"id", kRequestId}}))["request_id"] ==
+          kRequestId);
 }
 
 } // namespace outbound_resolution_tools

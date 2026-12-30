@@ -17,6 +17,7 @@
 #include "../test_helpers.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <yuzu/metrics.hpp>
 
 #include <libpq-fe.h>
@@ -26,6 +27,7 @@
 #include <map>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -485,11 +487,14 @@ TEST_CASE("request store[pg]: settle sets audit_owed in the same statement; mark
                   "outbound_request_store.request WHERE id = '" +
                   rec.id + "'") == "1");
 
-    CHECK(f.store->mark_audit_written(rec.id, 2).value() == false); // another attempt's number
+    CHECK(f.store->mark_audit_written(rec.id, 2, f.column(rec.id, "outcome_reason")).value() ==
+          false); // another attempt's number
     CHECK(f.column(rec.id, "audit_owed") == "true");
-    CHECK(f.store->mark_audit_written(rec.id, 1).value() == true);
+    CHECK(f.store->mark_audit_written(rec.id, 1, f.column(rec.id, "outcome_reason")).value() ==
+          true);
     CHECK(f.column(rec.id, "audit_owed") == "false");
-    CHECK(f.store->mark_audit_written(rec.id, 1).value() == false); // once
+    CHECK(f.store->mark_audit_written(rec.id, 1, f.column(rec.id, "outcome_reason")).value() ==
+          false); // once
 }
 
 TEST_CASE("request store[pg]: a late result is insert-only evidence and changes no request",
@@ -697,7 +702,8 @@ TEST_CASE("request store[pg]: a request still owed its submit row is claimed and
                          fence())
                 .value());
     CHECK(f.column(settled.id, "audit_owed") == "true");
-    CHECK(f.store->mark_audit_written(settled.id, 1).value());
+    CHECK(
+        f.store->mark_audit_written(settled.id, 1, f.column(settled.id, "outcome_reason")).value());
     CHECK(f.column(settled.id, "audit_owed") == "false");
     CHECK(f.column(settled.id, "submit_audit_owed") == "true");
 
@@ -780,7 +786,7 @@ TEST_CASE("request store: a store that did not open refuses the sender's writes"
     CHECK(error_of(store.release_unsent(id, id, ReleaseSpec{}, fence())) == Err::Unavailable);
     CHECK(error_of(store.record_late_result(id, id, "x")) == Err::Unavailable);
     CHECK(error_of(store.reclaim_expired(1, fence())) == Err::Unavailable);
-    CHECK(error_of(store.mark_audit_written(id, 1)) == Err::Unavailable);
+    CHECK(error_of(store.mark_audit_written(id, 1, "r")) == Err::Unavailable);
 }
 
 // --- the sender over the real request store (fake transport, fake connection reads) ------------
@@ -815,9 +821,14 @@ public:
                std::span<const std::int64_t> excluded) override {
         return store.claim_next(f, ttl, excluded);
     }
-    RequestResult<bool> record_send_intent(std::string_view id, std::string_view t,
-                                           const LeaderFence& f) override {
-        return store.record_send_intent(id, t, f);
+    RequestResult<bool>
+    record_send_intent(std::string_view id, std::string_view t, const LeaderFence& f,
+                       std::optional<std::chrono::seconds> probe_delay) override {
+        return store.record_send_intent(id, t, f, probe_delay);
+    }
+    RequestResult<std::size_t> end_overdue_probes(std::size_t limit,
+                                                  const LeaderFence& f) override {
+        return store.end_overdue_probes(limit, f);
     }
     RequestResult<bool> settle(std::string_view id, std::string_view t, const SettleSpec& s,
                                const LeaderFence& f) override {
@@ -833,8 +844,9 @@ public:
                                            std::string_view r) override {
         return store.record_late_result(id, t, r);
     }
-    RequestResult<bool> mark_audit_written(std::string_view id, std::int32_t n) override {
-        return store.mark_audit_written(id, n);
+    RequestResult<bool> mark_audit_written(std::string_view id, std::int32_t n,
+                                           std::string_view reason) override {
+        return store.mark_audit_written(id, n, reason);
     }
     RequestResult<std::int64_t> count_audit_owed() const override {
         return store.count_audit_owed();
@@ -877,7 +889,7 @@ public:
 };
 
 const char* kE2ePack = R"json({
-  "pack_format": 1, "registry_version": 5, "name": "example_api", "version": 1,
+  "pack_format": 1, "registry_version": 6, "name": "example_api", "version": 1,
   "evidence": {"receiver_dedup": {"source": "vendor_documentation",
       "reference": "Example API guide, section 4", "note": "One effect per key for 24 hours."}},
   "definitions": [
@@ -894,6 +906,24 @@ const char* kE2ePack = R"json({
    {"id": "ping", "effect": "read", "method": "get"}]
 })json";
 
+/// The same pack with the mutation as a class C one: its check is the read `find_record`, which
+/// finds the record by the wire key the mutation carries in its body.
+const char* kE2eProbePack = R"json({
+  "pack_format": 1, "registry_version": 6, "name": "example_api", "version": 1,
+  "definitions": [
+   {"id": "create_record", "effect": "mutation", "method": "post",
+    "path_segments": ["api", "records"],
+    "variables": [{"name": "title", "type": "string", "data_class": "operational", "max_len": 200}],
+    "body_template": {"title": {"$var": "title"}, "ref": {"$wire_key": true}},
+    "rules": [{"status_lo": 201, "status_hi": 201, "pointer": "/id", "outcome": "delivered"}],
+    "guarantee": {"class": "probe_reconcile", "body_pointer": "/ref", "probe": "find_record",
+                  "settle_delay_seconds": 30, "on_absent": "hold"}},
+   {"id": "find_record", "effect": "read", "method": "get", "path_segments": ["api", "records"],
+    "query": [{"name": "filter", "value": {"$key_filter": "ref"}},
+              {"name": "limit", "value": "2"}],
+    "matches": {"result_pointer": "/result", "key_pointer": "/ref"}}]
+})json";
+
 struct E2e {
     Fixture f;
     DefinitionCatalogue catalogue;
@@ -903,16 +933,21 @@ struct E2e {
     std::int64_t epoch = kEpoch;
     std::vector<std::string> audits;
     bool audit_up = true;
+    /// The detail of every outcome row the sender stored, in order.
+    std::vector<std::string> outcome_details;
+    /// Runs when the sender is about to store an outcome row: stands for another actor (the sweep
+    /// of an overdue check) acting between the sender's settle and its flag clear.
+    std::function<void()> on_outcome_audit;
     std::chrono::steady_clock::time_point clock = std::chrono::steady_clock::now();
     OutboundSender sender;
 
-    static DefinitionCatalogue make_catalogue() {
+    static DefinitionCatalogue make_catalogue(const char* pack_json) {
         std::vector<Pack> packs;
-        packs.push_back(std::move(*parse_pack(kE2ePack)));
+        packs.push_back(std::move(*parse_pack(pack_json)));
         return DefinitionCatalogue{std::move(packs)};
     }
-    explicit E2e(std::size_t workers = 1)
-        : catalogue(make_catalogue()), backend(*f.store),
+    explicit E2e(std::size_t workers = 1, const char* pack_json = kE2ePack)
+        : catalogue(make_catalogue(pack_json)), backend(*f.store),
           sender(
               SenderDeps{backend,
                          catalogue,
@@ -921,6 +956,15 @@ struct E2e {
                          [this](const SubmitAuditRow& row) {
                              if (!audit_up && row.action == "outbound.request.outcome")
                                  return false;
+                             if (row.action == "outbound.request.outcome") {
+                                 outcome_details.push_back(row.detail);
+                                 if (on_outcome_audit) {
+                                     // Moved out first, so the hook runs once and may be replaced.
+                                     const auto hook = std::move(on_outcome_audit);
+                                     on_outcome_audit = nullptr;
+                                     hook();
+                                 }
+                             }
                              audits.push_back(row.action);
                              return true;
                          },
@@ -1131,7 +1175,7 @@ TEST_CASE("request store[pg]: a retry_wait request waits for its turn like any o
     finish(f, rec, S::RetryWait); // back to retry_wait, due again at once (no delay given)
     // The settle left the attempt's outcome row owed, and the claim does not take a retry_wait
     // request that owes it: the sender's own write stores the row and clears the flag.
-    REQUIRE(f.store->mark_audit_written(a1, 1).value());
+    REQUIRE(f.store->mark_audit_written(a1, 1, f.column(a1, "outcome_reason")).value());
     // a2 has waited longer than the retried a1, so it goes next; a1 then waits behind it.
     const auto next = f.claim();
     CHECK(next.id == a2);
@@ -1325,7 +1369,7 @@ TEST_CASE("request store[pg]: list_audit_owed is oldest first, bounded, settled 
         std::ranges::none_of(during->rows, [&](const RequestRecord& r) { return r.id == ids[2]; }));
     // A cleared flag is gone from the list.
     // Both flags were set (the submit flag at enqueue), so both are cleared.
-    REQUIRE(f.store->mark_audit_written(ids[3], 1).value());
+    REQUIRE(f.store->mark_audit_written(ids[3], 1, f.column(ids[3], "outcome_reason")).value());
     REQUIRE(f.store->mark_submit_audit_written(ids[3]).value());
     const auto after = f.store->list_audit_owed(100, std::chrono::seconds{10});
     REQUIRE(after.has_value());
@@ -1376,7 +1420,7 @@ TEST_CASE("request store[pg]: an owed retry_wait request is not claimed until it
 
     // The earlier attempt's row is stored: the retry is claimed as usual, and the flag now
     // belongs to no attempt.
-    REQUIRE(f.store->mark_audit_written(id, 1).value());
+    REQUIRE(f.store->mark_audit_written(id, 1, f.column(id, "outcome_reason")).value());
     const auto again = f.claim();
     CHECK(again.id == id);
     CHECK(again.attempt_no == 2);
@@ -1430,7 +1474,7 @@ TEST_CASE("request store[pg]: no statement of the store leaves a pending request
     // with the flag clear.
     CHECK_FALSE(f.store->resolve_send_again(id, 1, std::chrono::seconds{3600}).value().applied);
     CHECK(f.column(id, "state") == "needs_resolution");
-    REQUIRE(f.store->mark_audit_written(id, 1).value());
+    REQUIRE(f.store->mark_audit_written(id, 1, f.column(id, "outcome_reason")).value());
     REQUIRE(f.store->resolve_send_again(id, 1, std::chrono::seconds{3600}).value().applied);
     CHECK(f.column(id, "state") == "pending");
     CHECK(f.column(id, "audit_owed") == "false");
@@ -1468,7 +1512,7 @@ TEST_CASE("request store[pg]: no statement of the store leaves a pending request
     CHECK(f.column(dead_id, "audit_owed") == "true");
     CHECK(pending_and_owed() == "0");
     // Once the row is stored the replay applies: pending, a new generation, the flag clear.
-    REQUIRE(f.store->mark_audit_written(dead_id, 1).value());
+    REQUIRE(f.store->mark_audit_written(dead_id, 1, f.column(dead_id, "outcome_reason")).value());
     REQUIRE(f.store->replay_dead(dead_id, 1, std::chrono::seconds{3600}).value().applied);
     CHECK(f.column(dead_id, "state") == "pending");
     CHECK(f.column(dead_id, "generation") == "2");
@@ -1522,12 +1566,12 @@ TEST_CASE("request store[pg]: the oldest owed row is the age of the oldest owed 
     CHECK(oldest >= 7200);
     CHECK(oldest < 7260);
     // The oldest one's row is stored: the next oldest (a dead request) is the answer.
-    REQUIRE(f.store->mark_audit_written(retry, 1).value());
+    REQUIRE(f.store->mark_audit_written(retry, 1, f.column(retry, "outcome_reason")).value());
     const auto next = f.store->oldest_audit_owed_age_seconds().value();
     CHECK(next >= 1800);
     CHECK(next < 1860);
     // A pending request counts: with only it left the answer is its age.
-    REQUIRE(f.store->mark_audit_written(dead, 1).value());
+    REQUIRE(f.store->mark_audit_written(dead, 1, f.column(dead, "outcome_reason")).value());
     const auto last = f.store->oldest_audit_owed_age_seconds().value();
     CHECK(last >= 60);
     CHECK(last < 120);
@@ -1997,4 +2041,246 @@ TEST_CASE("sender over the store[pg]: a request the vendor keeps rejecting is se
                     "('pending','sending','retry_wait','needs_resolution')") ==
           std::to_string(kMaxQueuedRequests));
     CHECK(e.transport.sends == sends);
+}
+
+// --- the check of an unclear send, over the real request store ----------------------------------
+// A class C mutation whose send is unclear waits with an open check; the sender's check reads the
+// vendor and ends it. Nothing here sends the mutation again: the transport sees one POST and one
+// GET, whatever the check finds.
+
+namespace {
+
+void answer_unclear(E2e& e) {
+    e.transport.result = {};
+    e.transport.result.core.outcome = SendOutcome::Ambiguous;
+    e.transport.result.core.reason = OutcomeReason::DeadlineExceeded;
+}
+
+void answer_definite(E2e& e, int status, const std::string& body) {
+    e.transport.result = {};
+    e.transport.result.core.outcome = SendOutcome::Definite;
+    e.transport.result.core.reason = OutcomeReason::Complete;
+    e.transport.result.core.status = status;
+    e.transport.result.core.response_body = body;
+}
+
+/// What the check reads: `n` rows, each holding the request's own wire key.
+std::string check_rows(const std::string& id, int n) {
+    const std::string key = *derive_wire_key(id, 1);
+    std::string out = "{\"result\":[";
+    for (int i = 0; i < n; ++i)
+        out += std::string{i != 0 ? "," : ""} + "{\"ref\":\"" + key + "\"}";
+    return out + "]}";
+}
+
+void make_check_due(E2e& e, const std::string& id) {
+    e.f.sql("UPDATE outbound_request_store.request SET probe_next_at = now() - interval '1 "
+            "second' WHERE id = '" +
+            id + "'");
+}
+
+void make_check_overdue(E2e& e, const std::string& id) {
+    e.f.sql("UPDATE outbound_request_store.request SET probe_deadline = now() - interval '1 "
+            "second', probe_next_at = now() - interval '2 seconds' WHERE id = '" +
+            id + "'");
+}
+
+/// The result of attempt `n` of the request ("" when it has none).
+std::string result_of_attempt(E2e& e, const std::string& id, int n) {
+    return e.f.value("SELECT coalesce(result, '') FROM outbound_request_store.attempt WHERE "
+                     "request_id = '" +
+                     id + "' AND attempt_no = " + std::to_string(n));
+}
+
+/// The sender sends the mutation once and its answer is unclear: the request waits in
+/// needs_resolution with an open check, and the sender has stored its outcome row.
+std::string unclear_send(E2e& e, const std::string& key) {
+    const auto id = e.enqueue(key);
+    answer_unclear(e);
+    REQUIRE(e.sender.tick() == 1);
+    REQUIRE(e.f.column(id, "state") == "needs_resolution");
+    REQUIRE(e.f.column(id, "outcome_reason") == "ambiguous_send");
+    REQUIRE(e.f.column(id, "probe_deadline IS NOT NULL") == "true");
+    REQUIRE(e.f.column(id, "audit_owed") == "false");
+    return id;
+}
+
+} // namespace
+
+TEST_CASE("sender over the store[pg]: a check of an unclear send ends delivered or held, and send "
+          "again follows what it found",
+          "[pg][outbound_request][outbound_claim][outbound_sender][outbound_probe]") {
+    const int found = GENERATE(1, 0, 2);
+    INFO("rows the check found: " << found);
+    E2e e{1, kE2eProbePack};
+    std::vector<std::string> methods;
+    e.transport.on_request = [&](const PreparedRequest& request) {
+        methods.push_back(request.method);
+    };
+    const auto id = unclear_send(e, "k1");
+    make_check_due(e, id);
+    answer_definite(e, 200, check_rows(id, found));
+    CHECK(e.sender.tick() == 1);
+    // One POST for the mutation and one GET for the check, never a second POST.
+    CHECK(methods == std::vector<std::string>{"POST", "GET"});
+    CHECK(e.f.column(id, "audit_owed") == "false");
+    CHECK(e.f.column(id, "probe_deadline IS NULL AND probe_next_at IS NULL") == "true");
+    REQUIRE_FALSE(e.outcome_details.empty());
+    CHECK(e.outcome_details.back().find(" probe=true") != std::string::npos);
+    if (found == 1) {
+        CHECK(e.f.column(id, "state") == "delivered");
+        CHECK(e.f.column(id, "outcome_reason") == "probe_found");
+        CHECK(e.f.column(id, "duplicate_found") == "false");
+    } else if (found == 0) {
+        CHECK(e.f.column(id, "state") == "needs_resolution");
+        CHECK(e.f.column(id, "outcome_reason") == "probe_found_none");
+        CHECK(e.f.column(id, "duplicate_found") == "false");
+    } else {
+        CHECK(e.f.column(id, "state") == "needs_resolution");
+        CHECK(e.f.column(id, "outcome_reason") == "probe_found_many");
+        CHECK(e.f.column(id, "duplicate_found") == "true");
+    }
+    CHECK(e.sender.tick() == 0);
+
+    // The operator's send again: allowed only after none. It queues the resend; the sender is not
+    // ticked again here, so the transport count stays at the mutation and the check.
+    const auto attempt = std::stoi(e.f.column(id, "attempt_no"));
+    const auto again = e.f.store->resolve_send_again(id, attempt, kDefaultTtl);
+    REQUIRE(again.has_value());
+    CHECK(again->applied == (found == 0));
+    if (found == 0) {
+        CHECK(e.f.column(id, "state") == "pending");
+        CHECK(e.f.column(id, "generation") == "2");
+    } else {
+        CHECK(e.f.column(id, "generation") == "1");
+        CHECK(e.f.column(id, "state") == (found == 1 ? "delivered" : "needs_resolution"));
+    }
+    CHECK(e.transport.sends == 2);
+}
+
+TEST_CASE("sender over the store[pg]: a check that found more than one row but settled stale "
+          "still refuses send again for good",
+          "[pg][outbound_request][outbound_claim][outbound_sender][outbound_probe]") {
+    E2e e{1, kE2eProbePack};
+    std::vector<std::string> methods;
+    e.transport.on_request = [&](const PreparedRequest& request) {
+        methods.push_back(request.method);
+    };
+    const auto id = unclear_send(e, "k1");
+    make_check_due(e, id);
+    answer_definite(e, 200, check_rows(id, 2));
+    // A new leader takes over while the check is in flight: the former leader's settle is stale.
+    e.transport.during_send = [&] {
+        e.f.sql("UPDATE leader_elector.leader_state SET current_leader_epoch = " +
+                std::to_string(kEpoch + 1));
+    };
+    CHECK(e.sender.tick() == 1);
+    e.transport.during_send = nullptr;
+    CHECK(e.f.column(id, "state") == "sending"); // the former leader changed no state
+    CHECK(result_of_attempt(e, id, 2) == "probe_found_many");
+    CHECK(e.f.column(id, "duplicate_found") == "true"); // the finding is recorded all the same
+
+    // The new leader recovers the claim: the check is reclaimed and still open.
+    e.epoch = kEpoch + 1;
+    e.f.sql("UPDATE outbound_request_store.request SET claim_expires_at = now() - interval '1 "
+            "second' WHERE id = '" +
+            id + "'");
+    CHECK(e.sender.tick() == 0);
+    CHECK(e.f.column(id, "state") == "needs_resolution");
+    CHECK(e.f.column(id, "outcome_reason") == "probe_lost");
+    CHECK(e.f.column(id, "probe_deadline IS NOT NULL") == "true");
+    // Its time runs out and the sweep ends it.
+    make_check_overdue(e, id);
+    CHECK(e.sender.tick() == 0);
+    CHECK(e.f.column(id, "outcome_reason") == "probe_timed_out");
+    CHECK(e.f.column(id, "probe_deadline IS NULL") == "true");
+    // Once the owed row is stored, send again is refused: the request was found twice.
+    const auto attempt = std::stoi(e.f.column(id, "attempt_no"));
+    REQUIRE(e.f.store->mark_audit_written(id, attempt, "probe_timed_out").value());
+    const auto again = e.f.store->resolve_send_again(id, attempt, kDefaultTtl);
+    REQUIRE(again.has_value());
+    CHECK_FALSE(again->applied);
+    CHECK(e.f.column(id, "state") == "needs_resolution");
+    CHECK(e.f.column(id, "generation") == "1");
+    CHECK(methods == std::vector<std::string>{"POST", "GET"});
+}
+
+TEST_CASE("sender over the store[pg]: a check that runs out while its row is being stored leaves "
+          "the flag set, and the reconciler writes one row for the timeout",
+          "[pg][outbound_request][outbound_claim][outbound_sender][outbound_reconciler]"
+          "[outbound_probe]") {
+    E2e e{1, kE2eProbePack};
+    const auto id = unclear_send(e, "k1");
+    make_check_due(e, id);
+    answer_unclear(e); // the check gets no usable answer: it asks again
+    // The sweep ends the check between the sender's settle and its flag clear.
+    e.on_outcome_audit = [&] {
+        make_check_overdue(e, id);
+        const auto ended = e.f.store->end_overdue_probes(10, fence());
+        REQUIRE(ended.has_value());
+        CHECK(*ended == 1);
+    };
+    CHECK(e.sender.tick() == 1);
+    REQUIRE(e.outcome_details.size() == 2);
+    CHECK(e.outcome_details[1].find("reason=probe_retry") != std::string::npos);
+    // The sender's row was for probe_retry; the request now holds probe_timed_out, so the flag
+    // stays set.
+    CHECK(e.f.column(id, "outcome_reason") == "probe_timed_out");
+    CHECK(e.f.column(id, "audit_owed") == "true");
+    CHECK(e.f.column(id, "probe_deadline IS NULL") == "true");
+
+    StoreReconcilerBackend backend{*e.f.store};
+    std::vector<SubmitAuditRow> rows;
+    OutboundAuditReconciler reconciler{ReconcilerDeps{backend,
+                                                      [&](const SubmitAuditRow& row) {
+                                                          rows.push_back(row);
+                                                          return true;
+                                                      },
+                                                      [] { return false; }, [] { return true; },
+                                                      nullptr}};
+    e.f.sql("UPDATE outbound_request_store.request SET updated_at = now() - interval '1 minute'");
+    CHECK(reconciler.pass().written == 1);
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0].detail.find("reason=probe_timed_out") != std::string::npos);
+    CHECK(e.f.column(id, "audit_owed") == "false");
+    CHECK(reconciler.pass().written == 0);
+    CHECK(e.transport.sends == 2); // the mutation once, the check once
+}
+
+TEST_CASE("sender over the store[pg]: with no sweep in between, the sender's flag clear stands",
+          "[pg][outbound_request][outbound_claim][outbound_sender][outbound_probe]") {
+    E2e e{1, kE2eProbePack};
+    const auto id = unclear_send(e, "k1");
+    make_check_due(e, id);
+    answer_unclear(e);
+    CHECK(e.sender.tick() == 1);
+    CHECK(e.f.column(id, "outcome_reason") == "probe_retry");
+    CHECK(e.f.column(id, "audit_owed") == "false");
+    CHECK(e.f.column(id, "probe_deadline IS NOT NULL") == "true");
+    CHECK(e.outcome_details.size() == 2);
+}
+
+TEST_CASE("sender over the store[pg]: a sweep that keeps the reason of the unclear send leaves no "
+          "row for the timeout",
+          "[pg][outbound_request][outbound_claim][outbound_sender][outbound_probe]") {
+    E2e e{1, kE2eProbePack};
+    const auto id = e.enqueue("k1");
+    answer_unclear(e);
+    // The check's time runs out while the sender stores the row of the unclear send. The row owes
+    // with the reason of that send, which the sweep keeps, so the sender's clear matches.
+    e.on_outcome_audit = [&] {
+        make_check_overdue(e, id);
+        const auto ended = e.f.store->end_overdue_probes(10, fence());
+        REQUIRE(ended.has_value());
+        CHECK(*ended == 1);
+    };
+    CHECK(e.sender.tick() == 1);
+    CHECK(e.f.column(id, "state") == "needs_resolution");
+    CHECK(e.f.column(id, "outcome_reason") == "ambiguous_send");
+    CHECK(e.f.column(id, "probe_deadline IS NULL") == "true");
+    CHECK(e.f.column(id, "audit_owed") == "false");
+    // One row, for the unclear send: nothing records that the check timed out.
+    REQUIRE(e.outcome_details.size() == 1);
+    CHECK(e.outcome_details[0].find("reason=ambiguous_send") != std::string::npos);
+    CHECK(e.transport.sends == 1);
 }

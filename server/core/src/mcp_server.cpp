@@ -21,6 +21,7 @@
 #include "mcp_orientation.hpp" // shared initialize.instructions / yuzu://about source (2g PR 1)
 #include "me_response.hpp" // shared get_me body builder (REST /api/v1/me + legacy /api/me twin)
 #include "rbac_enforcement_read.hpp" // shared builder behind get_rbac_enforcement (REST twin: GET /api/v1/rbac/enforcement, #6033)
+#include "mcp_baseline_lifecycle_gate.hpp" // the Baseline lifecycle tools' approval gate
 #include "mcp_policy.hpp"
 #include "request_credential_pin.hpp" // request_pin::refused_principal
 #include "hardware_routes.hpp"   // HardwareRoutes::*Fn: the static_asserts pinning ToolDeps
@@ -5337,10 +5338,11 @@ static const ToolDef kTools[] = {
      "scope -- like its REST twin (#2146 Batch B3 review), a caller with Response:Read sees "
      "every connected agent's process/connection/listener data fleet-wide, regardless of "
      "management-group membership. Answers kInternalError when an operator has "
-     "disabled the visualization feature (yuzu_viz_disabled / --viz-disable). Requires "
-     "Response:Read.",
+     "disabled the visualization feature (yuzu_viz_disabled / --viz-disable). Answers a "
+     "retryable kInternalError (retry_after_ms) and returns no topology when its access record "
+     "cannot be saved. Requires Response:Read.",
      R"j({"type":"object","properties":{"include_vuln":{"type":"boolean","default":false,"description":"Join known-CVE severity onto each process by name (best-effort; often inert if the fleet has no version-bearing inventory match)"},"fresh":{"type":"boolean","default":false,"description":"Force a live re-fetch, invalidating the shared 60s cache for every caller"},"machines_max":{"type":"integer","minimum":1,"maximum":100000,"default":5000,"description":"Refuse (do not truncate) a snapshot with more machines than this"}}})j",
-     R"j({"type":"object","properties":{"schema":{"type":"string"},"schema_minor":{"type":"integer"},"generated_at":{"type":"integer"},"include_vuln":{"type":"boolean"},"machines":{"type":"array","items":{"type":"object","properties":{"agent_id":{"type":"string"},"hostname":{"type":"string"},"os":{"type":"string"},"local_ips":{"type":"array","items":{"type":"string"}},"processes":{"type":"array","items":{"type":"object","properties":{"pid":{"type":"integer"},"ppid":{"type":"integer"},"name":{"type":"string"},"user":{"type":"string"},"category":{"type":"string"},"worst_severity":{"type":"string"},"cve_count":{"type":"integer"}},"required":["pid","ppid","name","user","category"]}},"connections":{"type":"array","items":{"type":"object","properties":{"proto":{"type":"string"},"src_pid":{"type":"integer"},"src_addr":{"type":"string"},"src_port":{"type":"integer"},"dst_addr":{"type":"string"},"dst_port":{"type":"integer"},"scope":{"type":"string","enum":["local","internal_fleet","external"]},"state":{"type":"string"},"dst_agent_id":{"type":"string"},"dst_pid":{"type":"integer"}},"required":["proto","src_pid","src_addr","src_port","dst_addr","dst_port","scope","state"]}},"listeners":{"type":"array","items":{"type":"object","properties":{"proto":{"type":"string"},"port":{"type":"integer"},"pid":{"type":"integer"},"process_name":{"type":"string"},"local_addr":{"type":"string"}},"required":["proto","port"]}},"stale":{"type":"boolean"},"ts":{"type":"integer"},"truncated_processes":{"type":"boolean"},"truncated_connections":{"type":"boolean"}},"required":["agent_id","hostname","os","local_ips","processes","connections","listeners","stale","ts"]}},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit write for this read itself failed"},"offline_roster_degraded":{"type":"boolean","description":"Present (true) only when the durable offline-host read failed; machines is then live-only (stale hosts missing), not an error"},"offline_roster_truncated":{"type":"boolean","description":"Present (true) only when more offline hosts exist than the durable read returns (the newest 100000 are merged); stale hosts beyond them are missing, so absence from machines is not proof a host does not exist. Not an error."}},"required":["schema","schema_minor","generated_at","include_vuln","machines"]})j"},
+     R"j({"type":"object","properties":{"schema":{"type":"string"},"schema_minor":{"type":"integer"},"generated_at":{"type":"integer"},"include_vuln":{"type":"boolean"},"machines":{"type":"array","items":{"type":"object","properties":{"agent_id":{"type":"string"},"hostname":{"type":"string"},"os":{"type":"string"},"local_ips":{"type":"array","items":{"type":"string"}},"processes":{"type":"array","items":{"type":"object","properties":{"pid":{"type":"integer"},"ppid":{"type":"integer"},"name":{"type":"string"},"user":{"type":"string"},"category":{"type":"string"},"worst_severity":{"type":"string"},"cve_count":{"type":"integer"}},"required":["pid","ppid","name","user","category"]}},"connections":{"type":"array","items":{"type":"object","properties":{"proto":{"type":"string"},"src_pid":{"type":"integer"},"src_addr":{"type":"string"},"src_port":{"type":"integer"},"dst_addr":{"type":"string"},"dst_port":{"type":"integer"},"scope":{"type":"string","enum":["local","internal_fleet","external"]},"state":{"type":"string"},"dst_agent_id":{"type":"string"},"dst_pid":{"type":"integer"}},"required":["proto","src_pid","src_addr","src_port","dst_addr","dst_port","scope","state"]}},"listeners":{"type":"array","items":{"type":"object","properties":{"proto":{"type":"string"},"port":{"type":"integer"},"pid":{"type":"integer"},"process_name":{"type":"string"},"local_addr":{"type":"string"}},"required":["proto","port"]}},"stale":{"type":"boolean"},"ts":{"type":"integer"},"truncated_processes":{"type":"boolean"},"truncated_connections":{"type":"boolean"}},"required":["agent_id","hostname","os","local_ips","processes","connections","listeners","stale","ts"]}},"offline_roster_degraded":{"type":"boolean","description":"Present (true) only when the durable offline-host read failed; machines is then live-only (stale hosts missing), not an error"},"offline_roster_truncated":{"type":"boolean","description":"Present (true) only when more offline hosts exist than the durable read returns (the newest 100000 are merged); stale hosts beyond them are missing, so absence from machines is not proof a host does not exist. Not an error."}},"required":["schema","schema_minor","generated_at","include_vuln","machines"]})j"},
 
     {"get_host_topology",
      "Per-host slice of the fleet topology -- one machine's processes, open connections, and "
@@ -5352,9 +5354,11 @@ static const ToolDef kTools[] = {
      "not-found here means 'not in the live snapshot right now', not 'never existed'. Answers "
      "kInternalError when an operator has disabled the visualization feature "
      "(yuzu_viz_disabled / --viz-disable). NOT confined by the caller's management-group "
-     "scope -- like its REST twin (#2146 Batch B3 review). Requires Response:Read.",
+     "scope -- like its REST twin (#2146 Batch B3 review). Answers a retryable kInternalError "
+     "(retry_after_ms) and returns no topology when its access record cannot be saved. "
+     "Requires Response:Read.",
      R"j({"type":"object","properties":{"agent_id":{"type":"string","minLength":1,"maxLength":256,"description":"The agent to slice out of the current fleet topology snapshot"}},"required":["agent_id"]})j",
-     R"j({"type":"object","properties":{"schema":{"type":"string"},"schema_minor":{"type":"integer"},"generated_at":{"type":"integer"},"stale":{"type":"boolean"},"machine":{"type":"object","properties":{"agent_id":{"type":"string"},"hostname":{"type":"string"},"os":{"type":"string"},"local_ips":{"type":"array","items":{"type":"string"}},"processes":{"type":"array","items":{"type":"object","properties":{"pid":{"type":"integer"},"ppid":{"type":"integer"},"name":{"type":"string"},"user":{"type":"string"},"category":{"type":"string"},"worst_severity":{"type":"string"},"cve_count":{"type":"integer"}},"required":["pid","ppid","name","user","category"]}},"connections":{"type":"array","items":{"type":"object","properties":{"proto":{"type":"string"},"src_pid":{"type":"integer"},"src_addr":{"type":"string"},"src_port":{"type":"integer"},"dst_addr":{"type":"string"},"dst_port":{"type":"integer"},"scope":{"type":"string","enum":["local","internal_fleet","external"]},"state":{"type":"string"},"dst_agent_id":{"type":"string"},"dst_pid":{"type":"integer"}},"required":["proto","src_pid","src_addr","src_port","dst_addr","dst_port","scope","state"]}},"listeners":{"type":"array","items":{"type":"object","properties":{"proto":{"type":"string"},"port":{"type":"integer"},"pid":{"type":"integer"},"process_name":{"type":"string"},"local_addr":{"type":"string"}},"required":["proto","port"]}},"stale":{"type":"boolean"},"ts":{"type":"integer"},"truncated_processes":{"type":"boolean"},"truncated_connections":{"type":"boolean"}},"required":["agent_id","hostname","os","local_ips","processes","connections","listeners","stale","ts"]},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit write for this read itself failed"}},"required":["schema","schema_minor","generated_at","stale","machine"]})j"},
+     R"j({"type":"object","properties":{"schema":{"type":"string"},"schema_minor":{"type":"integer"},"generated_at":{"type":"integer"},"stale":{"type":"boolean"},"machine":{"type":"object","properties":{"agent_id":{"type":"string"},"hostname":{"type":"string"},"os":{"type":"string"},"local_ips":{"type":"array","items":{"type":"string"}},"processes":{"type":"array","items":{"type":"object","properties":{"pid":{"type":"integer"},"ppid":{"type":"integer"},"name":{"type":"string"},"user":{"type":"string"},"category":{"type":"string"},"worst_severity":{"type":"string"},"cve_count":{"type":"integer"}},"required":["pid","ppid","name","user","category"]}},"connections":{"type":"array","items":{"type":"object","properties":{"proto":{"type":"string"},"src_pid":{"type":"integer"},"src_addr":{"type":"string"},"src_port":{"type":"integer"},"dst_addr":{"type":"string"},"dst_port":{"type":"integer"},"scope":{"type":"string","enum":["local","internal_fleet","external"]},"state":{"type":"string"},"dst_agent_id":{"type":"string"},"dst_pid":{"type":"integer"}},"required":["proto","src_pid","src_addr","src_port","dst_addr","dst_port","scope","state"]}},"listeners":{"type":"array","items":{"type":"object","properties":{"proto":{"type":"string"},"port":{"type":"integer"},"pid":{"type":"integer"},"process_name":{"type":"string"},"local_addr":{"type":"string"}},"required":["proto","port"]}},"stale":{"type":"boolean"},"ts":{"type":"integer"},"truncated_processes":{"type":"boolean"},"truncated_connections":{"type":"boolean"}},"required":["agent_id","hostname","os","local_ips","processes","connections","listeners","stale","ts"]}},"required":["schema","schema_minor","generated_at","stale","machine"]})j"},
     // ── B5 (api-parity #2146) — offload-target MCP twins ──────────────────
     // Mirrors offload_routes.cpp's /api/v1/offload-targets* surface exactly:
     // same Infrastructure:Read/Write gate per route, same OffloadWriteError
@@ -7463,7 +7467,9 @@ constexpr std::string_view kRbacSecurables[] = {
     // Outbound connections (PR 1.4): mirrors rbac_store.cpp's types[] addition.
     "OutboundConnection",
     // Outbound requests (PR 1.8): mirrors rbac_store.cpp's types[] addition.
-    "OutboundRequest"};
+    "OutboundRequest",
+    // The all-submitters read of outbound requests: mirrors rbac_store.cpp's types[] addition.
+    "OutboundRequestAll"};
 
 // Borrowed (name, input_schema_json) row for the registration validator's
 // 4th sequence (#2405). Views are valid only for the duration of the call.
@@ -11487,6 +11493,16 @@ McpServer::HandlerFn McpServer::build_handler(
             // and handed to the handler in the context. Empty for every other call.
             std::optional<std::chrono::seconds> submit_remaining_ttl;
 
+            // deploy_guardian_baseline / delete_guardian_baseline only: what the Baseline lifecycle
+            // gate (mcp_baseline_lifecycle_gate.hpp) settled, handed to the handler in the context.
+            // `baseline_gate` is its verdict; `baseline_effect_digest` is the member-state digest
+            // the call may deploy (set at a waiver and on a bound ticket); `baseline_ticket_consumed`
+            // is set only after consume_ticket spent an approved ticket for this call.
+            BaselineGateVerdict baseline_gate;
+            std::string baseline_effect_digest;
+            bool baseline_ticket_consumed = false;
+            std::optional<std::int64_t> baseline_approved_updated_at;
+
             // ── C8: Generic tier + approval checks via catalogue().security ──
             // Look up the tool's (securable_type, operation) pair and run
             // tier_allows() / requires_approval() generically.  This fires
@@ -11543,10 +11559,36 @@ McpServer::HandlerFn McpServer::build_handler(
                     return;
                 }
 
+                // Guardian Baseline deploy and delete: the tool's own permission, then the checks the
+                // operation would refuse anyway, BEFORE any ticket is minted, recalled or spent
+                // (order: tier -> RBAC -> probe -> mint, as execute_workflow below). A refused call
+                // mints and spends nothing and a caller without the permission learns nothing about
+                // the Baseline. A deploy that is observe-only (every member and every dropped
+                // previous member in audit mode) is waived: no ticket for this call.
+                if (is_baseline_lifecycle_tool(tool_name)) {
+                    if (!perm_fn(req, res, std::string(sec_type), std::string(sec_op)))
+                        return;
+                    baseline_gate = evaluate_baseline_lifecycle_gate(
+                        tool_name, args, req, tool_deps_);
+                    if (baseline_gate.kind == BaselineGateVerdict::Kind::Refuse) {
+                        const bool audit_ok =
+                            mcp_audit(baseline_gate.audit_result, baseline_gate.audit_detail) &&
+                            baseline_gate.domain_row_persisted;
+                        res.set_content(a4_error(baseline_gate.code, baseline_gate.message,
+                                                 baseline_gate.remediation,
+                                                 baseline_gate.retry_after_ms, {}, audit_ok),
+                                        "application/json");
+                        return;
+                    }
+                    if (baseline_gate.kind == BaselineGateVerdict::Kind::Waive)
+                        baseline_effect_digest = baseline_gate.digest;
+                }
+
                 // requires_approval_for_tool: false for the closed mcp_policy.hpp
-                // kApprovalExemptTools list (each name and its owner ruling are recorded there);
-                // every other tool is unchanged.
-                if (requires_approval_for_tool(tier, tool_name, sec_type, sec_op)) {
+                // kApprovalExemptTools list (each name and its owner ruling are recorded there),
+                // true for the kApprovalForcedTools list; every other tool is unchanged.
+                if (baseline_gate.kind != BaselineGateVerdict::Kind::Waive &&
+                    requires_approval_for_tool(tier, tool_name, sec_type, sec_op)) {
                     // A service-scoped session can never run execute_instruction or
                     // create_result_set_from_echo_query: each handler's first gate is the global
                     // Execution:Execute check, which refuses it (the pair is not on the empty
@@ -11624,6 +11666,15 @@ McpServer::HandlerFn McpServer::build_handler(
                     }
                     const std::string args_canon = *args_canon_opt;
                     std::string canon = args_canon;
+                    // A deploy's ticket is bound to the member state and content the gate read (the
+                    // Baseline, each member's id, enabled flag, mode and definition, and for a
+                    // redeploy the dropped previous members); a delete's to the Baseline it names
+                    // (lifecycle, version token and snapshot digest). An approval covers exactly
+                    // what the approver saw; a call the gate could not read carries the arguments
+                    // alone.
+                    if (baseline_gate.kind == BaselineGateVerdict::Kind::Bind &&
+                        !baseline_gate.canon_prefix.empty())
+                        canon = baseline_gate.canon_prefix + args_canon;
                     // The continuation parameter of a covered read (approval_continuation.hpp),
                     // else empty. Set below, for execute_instruction only, once the row is
                     // classified; read again at the recall's cover arm.
@@ -12674,6 +12725,10 @@ McpServer::HandlerFn McpServer::build_handler(
                     const std::string mint_remediation =
                         tool_name == "submit_outbound_request"
                             ? std::string{yuzu::server::outbound::kApproverRemediation}
+                        : tool_name == "deploy_guardian_baseline"
+                            ? std::string{yuzu::server::outbound::kBaselineDeployApproverRemediation}
+                        : tool_name == "delete_guardian_baseline"
+                            ? std::string{yuzu::server::outbound::kBaselineDeleteApproverRemediation}
                         : (tool_name == "cancel_outbound_request" ||
                            tool_name == "resolve_outbound_request" ||
                            tool_name == "replay_outbound_request" ||
@@ -13570,6 +13625,11 @@ McpServer::HandlerFn McpServer::build_handler(
                         // set AFTER the "approved" row above so that row itself (result
                         // "approved", not "failure") never counts.
                         approval_ticket_just_consumed = true;
+                        if (baseline_gate.kind == BaselineGateVerdict::Kind::Bind) {
+                            baseline_ticket_consumed = true;
+                            baseline_effect_digest = baseline_gate.digest;
+                            baseline_approved_updated_at = baseline_gate.updated_at;
+                        }
                     }
                     // Ticket consumed → fall through to the tool handler below.
                     // NOTE: the per-handler perm_fn (real RBAC op) has not run
@@ -13640,7 +13700,10 @@ McpServer::HandlerFn McpServer::build_handler(
                                           ctx_a4_error,
                                           &tool_result,
                                           &tool_deps_,
-                                          submit_remaining_ttl};
+                                          submit_remaining_ttl,
+                                          baseline_effect_digest,
+                                          baseline_ticket_consumed,
+                                          baseline_approved_updated_at};
                 dispatch_registry_handler(registry_handler, tool_name, ctx);
                 return;
             }
@@ -33751,6 +33814,16 @@ McpServer::HandlerFn McpServer::build_handler(
             // viz.host_topology) rather than the generic mcp.<tool_name>
             // (api-twin-recipe.md §4) so the audit trail reads the same
             // regardless of transport.
+            // Both tools write their success row before the reply is handed over. When it is
+            // not saved the topology is withheld: the retryable internal error the hardware
+            // tools answer (mcp_tools_hardware.cpp, answer_audit_withheld), no audit_persisted.
+            const auto viz_audit_withheld = [&]() {
+                res.set_content(a4_error(kInternalError,
+                                         "audit subsystem unavailable, request not served",
+                                         "retry the request",
+                                         /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs, {}, true),
+                                "application/json");
+            };
             if (tool_name == "get_fleet_topology") {
                 const auto viz_t_start = std::chrono::steady_clock::now();
                 if (!tier_allows(tier, "Response", "Read")) {
@@ -33914,8 +33987,10 @@ McpServer::HandlerFn McpServer::build_handler(
                         " include_vuln=" + (include_vuln ? "1" : "0") +
                         (viz_offline_degraded ? " offline_roster_degraded=1" : "") +
                         (viz_offline_truncated ? " offline_roster_truncated=1" : "") + " via MCP");
-                if (!audit_ok)
-                    j["audit_persisted"] = false;
+                if (!audit_ok) {
+                    viz_audit_withheld();
+                    return;
+                }
                 if (viz_offline_degraded)
                     j["offline_roster_degraded"] = true;
                 if (viz_offline_truncated)
@@ -34048,8 +34123,10 @@ McpServer::HandlerFn McpServer::build_handler(
                     const bool audit_ok = yuzu::server::detail::try_persist_audit(
                         audit_fn, req, "viz.host_topology", "success", "HostTopology", agent_id,
                         "via MCP");
-                    if (!audit_ok)
-                        j["audit_persisted"] = false;
+                    if (!audit_ok) {
+                        viz_audit_withheld();
+                        return;
+                    }
                     if (metrics) {
                         const auto viz_host_elapsed =
                             std::chrono::steady_clock::now() - viz_host_t_start;

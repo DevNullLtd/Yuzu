@@ -108,6 +108,37 @@ ReceiverDedupDecl& decl_of(RequestDefinition& d) {
     return std::get<ReceiverDedupDecl>(*d.guarantee);
 }
 
+/// A valid probe read: GET /records?filter=<ref filter>&limit=2, with the answer declared.
+RequestDefinition probe_read() {
+    RequestDefinition d;
+    d.id = "find_record";
+    d.effect = Effect::Read;
+    d.method = HttpMethod::Get;
+    d.path_segments = {Constant{"records"}};
+    d.query = {QueryParam{"filter", KeyFilter{"ref"}}, QueryParam{"limit", Constant{"2"}}};
+    d.rules = {OutcomeRule{200, 299, std::nullopt, std::nullopt, RuleOutcome::Delivered}};
+    d.matches = ProbeMatch{ptr("/result"), ptr("/ref"), ptr("/id")};
+    return d;
+}
+
+/// A valid class C mutation: the key rides in the body at /ref, the check is `find_record`.
+RequestDefinition mutation_c() {
+    RequestDefinition d = mutation_d();
+    d.id = "create_probed";
+    d.body_template = json::parse(R"({"ref":{"$wire_key":true},"name":{"$var":"item"}})");
+    ProbeReconcileDecl c;
+    c.body_pointer = ptr("/ref");
+    c.probe = "find_record";
+    c.settle_delay = std::chrono::seconds{30};
+    c.on_absent = OnAbsent::Hold;
+    d.guarantee = c;
+    return d;
+}
+
+ProbeReconcileDecl& probe_decl_of(RequestDefinition& d) {
+    return std::get<ProbeReconcileDecl>(*d.guarantee);
+}
+
 std::optional<Code> code_of(const RequestDefinition& d) {
     const auto f = validate_definition(d);
     return f ? std::optional<Code>{f->code} : std::nullopt;
@@ -170,8 +201,12 @@ TEST_CASE("parse_pack_pointer: well-formed pointers parse, malformed ones are a 
         CHECK(p.error() == Code::BadPointer);
     }
     CHECK(parse_pack_pointer("/" + std::string(255, 'a')).has_value());
-    CHECK(parse_pack_pointer("/" + std::string(256, 'a')).error() == Code::BadPointer);
-    CHECK(parse_pack_pointer("/a\0b"s).error() == Code::BadPointer);
+    const auto too_long = parse_pack_pointer("/" + std::string(256, 'a'));
+    REQUIRE_FALSE(too_long.has_value());
+    CHECK(too_long.error() == Code::BadPointer);
+    const auto with_nul = parse_pack_pointer("/a\0b"s);
+    REQUIRE_FALSE(with_nul.has_value());
+    CHECK(with_nul.error() == Code::BadPointer);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -183,6 +218,8 @@ TEST_CASE("validate_definition: the fixtures are valid", "[outbound_definition]"
     CHECK_FALSE(validate_definition(read_plain()).has_value());
     CHECK_FALSE(validate_definition(mutation_a_body()).has_value());
     CHECK_FALSE(validate_definition(mutation_a_header()).has_value());
+    CHECK_FALSE(validate_definition(mutation_c()).has_value());
+    CHECK_FALSE(validate_definition(probe_read()).has_value());
 }
 
 TEST_CASE("T-SHP definition shape: method, body, class and repeat_safe follow the effect",
@@ -1675,7 +1712,9 @@ TEST_CASE("validate_definitions: 64 accepted, 65 refused; a fault carries the me
     CHECK_FALSE(over->index.has_value());
     // The count is judged before any member.
     defs[0].method = HttpMethod::Post;
-    CHECK(validate_definitions(defs)->code == Code::TooManyEntries);
+    const auto counted = validate_definitions(defs);
+    REQUIRE(counted.has_value());
+    CHECK(counted->code == Code::TooManyEntries);
 
     defs.resize(3);
     defs[0].method = HttpMethod::Get;
@@ -1782,6 +1821,9 @@ TEST_CASE("T-SWEEP guarantee class: every class validates", "[outbound_definitio
         case GuaranteeClass::None:
             d = mutation_d();
             break;
+        case GuaranteeClass::ProbeReconcile:
+            d = mutation_c();
+            break;
         case GuaranteeClass::kCount:
             break;
         }
@@ -1801,8 +1843,23 @@ TEST_CASE("T-CLS guarantee class: refusals per class", "[outbound_definition]") 
     d = mutation_a_body();
     decl_of(d).window = std::chrono::seconds{0};
     CHECK(code_of(d) == Code::BoundOutOfRange);
+    CHECK(where_of(d) == "guarantee.window_seconds");
+    decl_of(d).window = std::chrono::seconds{30 * 24 * 3600 + 1};
+    CHECK(where_of(d) == "guarantee.window_seconds");
     CHECK(guarantee_class(GuaranteeDecl{NoGuaranteeDecl{}}) == GuaranteeClass::None);
     CHECK(guarantee_class(GuaranteeDecl{ReceiverDedupDecl{}}) == GuaranteeClass::ReceiverDedup);
+    ProbeReconcileDecl probe_decl;
+    CHECK(guarantee_class(GuaranteeDecl{probe_decl}) == GuaranteeClass::ProbeReconcile);
+    // Class C: the key is in the body once, at the declared pointer.
+    d = mutation_c();
+    d.body_template = json::parse(R"({"name":{"$var":"item"}})");
+    CHECK(code_of(d) == Code::KeyPointerFault);
+    d = mutation_c();
+    probe_decl_of(d).settle_delay = std::chrono::seconds{0};
+    CHECK(code_of(d) == Code::BoundOutOfRange);
+    d = mutation_c();
+    d.repeat_safe = true;
+    CHECK(code_of(d) == Code::ClassAndRepeatSafe);
 }
 
 TEST_CASE("T-SWEEP variable type: every type validates", "[outbound_definition]") {
@@ -1864,6 +1921,11 @@ TEST_CASE("contract rows: every swept enum has a complete table naming real test
     STATIC_REQUIRE(rows_complete<GuaranteeClass>(kRowsGuaranteeClass));
     STATIC_REQUIRE(rows_complete<VariableType>(kRowsVariableType));
     STATIC_REQUIRE(rows_complete<KeyCarrier>(kRowsKeyCarrier));
+    STATIC_REQUIRE(rows_complete<OnAbsent>(kRowsOnAbsent));
+    for (const auto& r : kRowsOnAbsent) {
+        CHECK(r.positive_test == "T-SWEEP on absent: every value validates");
+        CHECK(r.negative_test == "T-ABS on absent: refusals per value");
+    }
     for (const auto& r : kRowsGuaranteeClass) {
         CHECK(r.positive_test == "T-SWEEP guarantee class: every class validates");
         CHECK(r.negative_test == "T-CLS guarantee class: refusals per class");
@@ -1903,4 +1965,331 @@ TEST_CASE("T-AMB the ambiguous-only predicate is the validator's and the evaluat
     CHECK_FALSE(meets_ambiguous_only(404, 404));
     CHECK_FALSE(meets_ambiguous_only(404, 406));
     CHECK(meets_ambiguous_only(407, 407));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Class C (probe_reconcile) and the probe read
+// ---------------------------------------------------------------------------------------------
+
+TEST_CASE("T-SWEEP on absent: every value validates", "[outbound_definition]") {
+    for (std::size_t v = 0; v < static_cast<std::size_t>(OnAbsent::kCount); ++v) {
+        const auto on_absent = static_cast<OnAbsent>(v);
+        auto d = mutation_c();
+        probe_decl_of(d).on_absent = on_absent;
+        INFO(name(on_absent));
+        CHECK_FALSE(validate_definition(d).has_value());
+    }
+}
+
+TEST_CASE("T-ABS on absent: refusals per value", "[outbound_definition]") {
+    auto d = mutation_c();
+    probe_decl_of(d).on_absent = OnAbsent::kCount;
+    const auto f = validate_definition(d);
+    REQUIRE(f.has_value());
+    CHECK(f->code == Code::BoundOutOfRange);
+    CHECK(f->where == "guarantee.on_absent");
+    probe_decl_of(d).on_absent = static_cast<OnAbsent>(200);
+    CHECK(code_of(d) == Code::BoundOutOfRange);
+}
+
+TEST_CASE("class C: the declaration, its bounds and the key in the body", "[outbound_definition]") {
+    run(
+        {
+            {"the fixture", [](auto&) {}, std::nullopt},
+            {"settle delay 1 s",
+             [](auto& d) { probe_decl_of(d).settle_delay = std::chrono::seconds{1}; },
+             std::nullopt},
+            {"settle delay 0 s",
+             [](auto& d) { probe_decl_of(d).settle_delay = std::chrono::seconds{0}; },
+             Code::BoundOutOfRange},
+            {"settle delay 3600 s",
+             [](auto& d) { probe_decl_of(d).settle_delay = std::chrono::seconds{3600}; },
+             std::nullopt},
+            {"settle delay 3601 s",
+             [](auto& d) { probe_decl_of(d).settle_delay = std::chrono::seconds{3601}; },
+             Code::BoundOutOfRange},
+            {"settle delay negative",
+             [](auto& d) { probe_decl_of(d).settle_delay = std::chrono::seconds{-1}; },
+             Code::BoundOutOfRange},
+            {"body pointer not the key's place",
+             [](auto& d) { probe_decl_of(d).body_pointer = ptr("/other"); }, Code::KeyPointerFault},
+            {"body pointer hand-built with halves that disagree",
+             [](auto& d) { probe_decl_of(d).body_pointer.text = "/other"; }, Code::CarrierFault},
+            {"no wire key in the body",
+             [](auto& d) { d.body_template = json::parse(R"({"ref":"x"})"); },
+             Code::KeyPointerFault},
+            {"no body at all", [](auto& d) { d.body_template.reset(); }, Code::KeyPointerFault},
+            {"two wire keys in the body",
+             [](auto& d) {
+                 d.body_template =
+                     json::parse(R"({"ref":{"$wire_key":true},"again":{"$wire_key":true}})");
+             },
+             Code::KeyPointerFault},
+            {"two wire keys in the body, the first at the declared pointer",
+             [](auto& d) {
+                 d.body_template =
+                     json::parse(R"({"ref":{"$wire_key":true},"tail":{"$wire_key":true}})");
+             },
+             Code::KeyPointerFault},
+            {"the key also as one path segment",
+             [](auto& d) { d.path_segments.push_back(WireKeyRef{}); }, std::nullopt},
+            {"the key as two path segments",
+             [](auto& d) {
+                 d.path_segments.push_back(WireKeyRef{});
+                 d.path_segments.push_back(WireKeyRef{});
+             },
+             Code::KeyPointerFault},
+            {"the key as a header part",
+             [](auto& d) { d.headers[0].value.push_back(WireKeyRef{}); },
+             Code::WireKeyWithoutClass},
+            {"the key as a query value",
+             [](auto& d) {
+                 d.query.push_back(QueryParam{"k", WireKeyRef{}});
+             },
+             Code::WireKeyWithoutClass},
+            {"a key filter in the mutation's query",
+             [](auto& d) {
+                 d.query.push_back(QueryParam{"k", KeyFilter{"ref"}});
+             },
+             Code::KeyFilterFault},
+            {"probe empty", [](auto& d) { probe_decl_of(d).probe.clear(); },
+             Code::ProbeReferenceFault},
+            {"probe upper case", [](auto& d) { probe_decl_of(d).probe = "Find"; },
+             Code::ProbeReferenceFault},
+            {"probe 65 bytes", [](auto& d) { probe_decl_of(d).probe = "a" + std::string(64, 'a'); },
+             Code::ProbeReferenceFault},
+            {"probe 64 bytes", [](auto& d) { probe_decl_of(d).probe = "a" + std::string(63, 'a'); },
+             std::nullopt},
+        },
+        mutation_c);
+    auto d = mutation_c();
+    probe_decl_of(d).body_pointer.text = "/other";
+    CHECK(where_of(d) == "guarantee.body_pointer");
+    d = mutation_c();
+    probe_decl_of(d).probe.clear();
+    CHECK(where_of(d) == "guarantee.probe");
+    d = mutation_c();
+    probe_decl_of(d).settle_delay = std::chrono::seconds{0};
+    CHECK(where_of(d) == "guarantee.settle_delay_seconds");
+    // A class D mutation may not hold a wire key.
+    d = mutation_d();
+    d.body_template = json::parse(R"({"ref":{"$wire_key":true}})");
+    CHECK(code_of(d) == Code::WireKeyWithoutClass);
+}
+
+TEST_CASE("probe read: `matches` only on a GET with no variables", "[outbound_definition]") {
+    run(
+        {
+            {"the fixture", [](auto&) {}, std::nullopt},
+            {"no reference pointer", [](auto& d) { d.matches->reference_pointer.reset(); },
+             std::nullopt},
+            {"result at the root", [](auto& d) { d.matches->result_pointer = ptr(""); },
+             std::nullopt},
+            {"HEAD", [](auto& d) { d.method = HttpMethod::Head; }, Code::ProbeMatchFault},
+            {"a variable declared",
+             [](auto& d) {
+                 d.variables = {string_var("item")};
+                 d.query.push_back(QueryParam{"who", VariableRef{"item"}});
+             },
+             Code::ProbeMatchFault},
+            {"a variable declared and unused", [](auto& d) { d.variables = {string_var("item")}; },
+             Code::ProbeMatchFault},
+            {"key pointer at the root", [](auto& d) { d.matches->key_pointer = ptr(""); },
+             Code::ProbeMatchFault},
+            {"reference pointer at the root",
+             [](auto& d) { d.matches->reference_pointer = ptr(""); }, Code::ProbeMatchFault},
+            {"result pointer hand-built with halves that disagree",
+             [](auto& d) { d.matches->result_pointer.text = "/other"; }, Code::ProbeMatchFault},
+            {"key pointer hand-built with halves that disagree",
+             [](auto& d) { d.matches->key_pointer.text = "/other"; }, Code::ProbeMatchFault},
+            {"reference pointer hand-built with halves that disagree",
+             [](auto& d) { d.matches->reference_pointer->text = "/other"; }, Code::ProbeMatchFault},
+            {"result pointer too long",
+             [](auto& d) {
+                 d.matches->result_pointer.text = "/" + std::string(256, 'a');
+                 d.matches->result_pointer.ptr = json::json_pointer{d.matches->result_pointer.text};
+             },
+             Code::ProbeMatchFault},
+        },
+        probe_read);
+    auto d = mutation_c();
+    d.matches = ProbeMatch{ptr("/result"), ptr("/ref"), std::nullopt};
+    CHECK(code_of(d) == Code::ProbeMatchFault);
+    d = mutation_d();
+    d.matches = ProbeMatch{ptr("/result"), ptr("/ref"), std::nullopt};
+    CHECK(code_of(d) == Code::ProbeMatchFault);
+    d = probe_read();
+    d.method = HttpMethod::Head;
+    CHECK(where_of(d) == "matches");
+    // Each pointer is named by its own place.
+    d = probe_read();
+    d.matches->result_pointer.text = "/other";
+    CHECK(where_of(d) == "matches.result_pointer");
+    d = probe_read();
+    d.matches->key_pointer.text = "/other";
+    CHECK(where_of(d) == "matches.key_pointer");
+    d = probe_read();
+    d.matches->reference_pointer->text = "/other";
+    CHECK(where_of(d) == "matches.reference_pointer");
+    d = probe_read();
+    d.matches->key_pointer = ptr("");
+    CHECK(where_of(d) == "matches.key_pointer");
+    d = probe_read();
+    d.matches->reference_pointer = ptr("");
+    CHECK(where_of(d) == "matches.reference_pointer");
+}
+
+TEST_CASE("probe read: exactly one key filter, only as a query value of a `matches` read",
+          "[outbound_definition]") {
+    run(
+        {
+            {"one filter", [](auto&) {}, std::nullopt},
+            {"no filter", [](auto& d) { d.query[0].value = Constant{"x"}; }, Code::KeyFilterFault},
+            {"no query at all", [](auto& d) { d.query.clear(); }, Code::KeyFilterFault},
+            {"two filters",
+             [](auto& d) {
+                 d.query.push_back(QueryParam{"other", KeyFilter{"ref"}});
+             },
+             Code::KeyFilterFault},
+            {"the filter in a path segment",
+             [](auto& d) { d.path_segments.push_back(KeyFilter{"ref"}); }, Code::KeyFilterFault},
+            {"the filter in a header value",
+             [](auto& d) {
+                 d.headers = {HeaderTemplate{"X-Probe", {Constant{"a"}, KeyFilter{"ref"}}}};
+             },
+             Code::KeyFilterFault},
+            {"the filter in a header value alone",
+             [](auto& d) {
+                 d.headers = {HeaderTemplate{"X-Probe", {KeyFilter{"ref"}}}};
+             },
+             Code::KeyFilterFault},
+            {"field of one letter", [](auto& d) { d.query[0].value = KeyFilter{"a"}; },
+             std::nullopt},
+            {"field with a digit and an underscore",
+             [](auto& d) { d.query[0].value = KeyFilter{"Ref_2"}; }, std::nullopt},
+            {"field of 64 bytes",
+             [](auto& d) { d.query[0].value = KeyFilter{"a" + std::string(63, 'b')}; },
+             std::nullopt},
+            {"field of 65 bytes",
+             [](auto& d) { d.query[0].value = KeyFilter{"a" + std::string(64, 'b')}; },
+             Code::KeyFilterFault},
+            {"field empty", [](auto& d) { d.query[0].value = KeyFilter{""}; },
+             Code::KeyFilterFault},
+            {"field starting with a digit", [](auto& d) { d.query[0].value = KeyFilter{"1a"}; },
+             Code::KeyFilterFault},
+            {"field starting with an underscore",
+             [](auto& d) { d.query[0].value = KeyFilter{"_a"}; }, Code::KeyFilterFault},
+            {"field with a hyphen", [](auto& d) { d.query[0].value = KeyFilter{"a-b"}; },
+             Code::KeyFilterFault},
+            {"field with an equals sign", [](auto& d) { d.query[0].value = KeyFilter{"a=b"}; },
+             Code::KeyFilterFault},
+            {"field with a space", [](auto& d) { d.query[0].value = KeyFilter{"a b"}; },
+             Code::KeyFilterFault},
+            {"field with an ampersand", [](auto& d) { d.query[0].value = KeyFilter{"a&b"}; },
+             Code::KeyFilterFault},
+            {"field with a NUL", [](auto& d) { d.query[0].value = KeyFilter{"a\0b"s}; },
+             Code::KeyFilterFault},
+            {"field with a non-ASCII letter",
+             [](auto& d) { d.query[0].value = KeyFilter{"caf\xC3\xA9"}; }, Code::KeyFilterFault},
+        },
+        probe_read);
+    // A key filter on a plain read, a HEAD read or a mutation is refused wherever it sits.
+    auto d = read_plain();
+    d.query.push_back(QueryParam{"filter", KeyFilter{"ref"}});
+    CHECK(code_of(d) == Code::KeyFilterFault);
+    d = mutation_d();
+    d.query.push_back(QueryParam{"filter", KeyFilter{"ref"}});
+    CHECK(code_of(d) == Code::KeyFilterFault);
+    d = mutation_d();
+    d.path_segments.push_back(KeyFilter{"ref"});
+    CHECK(code_of(d) == Code::KeyFilterFault);
+    d = mutation_a_header();
+    d.headers[0].value.push_back(KeyFilter{"ref"});
+    CHECK(code_of(d) == Code::KeyFilterFault);
+    d = probe_read();
+    d.query.push_back(QueryParam{"other", KeyFilter{"ref"}});
+    CHECK(where_of(d) == "query");
+    d = probe_read();
+    d.path_segments.push_back(KeyFilter{"ref"});
+    CHECK(where_of(d) == "path_segments[1]");
+    d = probe_read();
+    d.query[0].value = KeyFilter{"a-b"};
+    CHECK(where_of(d) == "query[0].value");
+}
+
+TEST_CASE("probe read: a filter name that repeats another query name is refused",
+          "[outbound_definition]") {
+    auto d = probe_read();
+    d.query.push_back(QueryParam{"Filter", Constant{"x"}});
+    CHECK(code_of(d) == Code::DuplicateQueryName);
+}
+
+TEST_CASE("validate_definitions: a class C probe names a read with `matches` in the set",
+          "[outbound_definition]") {
+    const auto c = mutation_c();
+    const auto probe = probe_read();
+    CHECK_FALSE(validate_definitions(std::vector{c, probe}).has_value());
+    CHECK_FALSE(validate_definitions(std::vector{probe, c}).has_value());
+
+    // No member of that id.
+    auto f = validate_definitions(std::vector{c});
+    REQUIRE(f.has_value());
+    CHECK(f->code == Code::ProbeReferenceFault);
+    CHECK(f->where == "guarantee.probe");
+    CHECK(f->definition_id == "create_probed");
+    CHECK(f->index == std::optional<std::size_t>{0});
+
+    // A member of that id with no `matches`.
+    auto plain = read_plain();
+    plain.id = "find_record";
+    f = validate_definitions(std::vector{plain, c});
+    REQUIRE(f.has_value());
+    CHECK(f->code == Code::ProbeReferenceFault);
+    CHECK(f->index == std::optional<std::size_t>{1});
+
+    // A member of that id that is a mutation.
+    auto other = mutation_d();
+    other.id = "find_record";
+    f = validate_definitions(std::vector{c, other});
+    REQUIRE(f.has_value());
+    CHECK(f->code == Code::ProbeReferenceFault);
+    CHECK(f->index == std::optional<std::size_t>{0});
+
+    // The id of the mutation itself.
+    auto self = c;
+    probe_decl_of(self).probe = self.id;
+    f = validate_definitions(std::vector{self});
+    REQUIRE(f.has_value());
+    CHECK(f->code == Code::ProbeReferenceFault);
+
+    // Two class C mutations may share one probe; one that names nothing is the fault.
+    auto c2 = c;
+    c2.id = "create_probed_two";
+    CHECK_FALSE(validate_definitions(std::vector{c, c2, probe}).has_value());
+    probe_decl_of(c2).probe = "missing";
+    f = validate_definitions(std::vector{c, c2, probe});
+    REQUIRE(f.has_value());
+    CHECK(f->definition_id == "create_probed_two");
+    CHECK(f->index == std::optional<std::size_t>{1});
+
+    // A member that is invalid on its own is reported before the set rule, and a repeated id
+    // before it as well.
+    auto bad_probe = probe;
+    bad_probe.matches->key_pointer = ptr("");
+    f = validate_definitions(std::vector{c, bad_probe});
+    REQUIRE(f.has_value());
+    CHECK(f->code == Code::ProbeMatchFault);
+    CHECK(f->index == std::optional<std::size_t>{1});
+    f = validate_definitions(std::vector{c, probe, probe});
+    REQUIRE(f.has_value());
+    CHECK(f->code == Code::DuplicateId);
+    // A set with no class C member needs no probe, and a probe nobody names is allowed.
+    CHECK_FALSE(validate_definitions(std::vector{probe}).has_value());
+}
+
+TEST_CASE("definition fault names: the three probe codes have their own stable names",
+          "[outbound_definition]") {
+    CHECK(definition_fault_name(Code::ProbeMatchFault) == "probe_match_fault");
+    CHECK(definition_fault_name(Code::KeyFilterFault) == "key_filter_fault");
+    CHECK(definition_fault_name(Code::ProbeReferenceFault) == "probe_reference_fault");
 }

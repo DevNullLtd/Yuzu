@@ -229,12 +229,14 @@ constexpr ExpectedResolution kExpected[] = {
     // lookalike sibling nor the guardian_rule_authoring prefix swallows it.
     {"POST",   "/api/v1/guaranteed-state/policy-generation/raise",     1u * 1024, false, "guardian_policy_generation"},
     {"POST",   "/api/v1/guaranteed-state/policy-generation-evil/raise", 4u * 1024 * 1024, false, "default"},
-    // body_cap_policy.hpp guardian_baseline row: the Guardian Baseline create and update routes
-    // (rest_api_v1.cpp). ANY method. A name, a description and up to 500 rule ids: 256 KiB. A
+    // body_cap_policy.hpp guardian_baseline row: the Guardian Baseline create, update, deploy and
+    // delete routes (rest_api_v1.cpp). ANY method. A name, a description and up to 500 rule ids: 256 KiB. A
     // segment-boundary probe proves a lookalike sibling does not inherit it.
     {"POST",   "/api/v1/guaranteed-state/baselines",                   256u * 1024, false, "guardian_baseline"},
     {"PUT",    "/api/v1/guaranteed-state/baselines/0123456789ab",      256u * 1024, false, "guardian_baseline"},
     {"GET",    "/api/v1/guaranteed-state/baselines/0123456789ab",      256u * 1024, false, "guardian_baseline"},
+    {"POST",   "/api/v1/guaranteed-state/baselines/0123456789ab/deploy", 256u * 1024, false, "guardian_baseline"},
+    {"DELETE", "/api/v1/guaranteed-state/baselines/0123456789ab",      256u * 1024, false, "guardian_baseline"},
     {"POST",   "/api/v1/guaranteed-state/baselines-evil",              4u * 1024 * 1024, false, "default"},
     // body_cap_policy.hpp users row — the /api/v1/users REST v1 subtree
     // (#5342 password routes + unlock + elevation-eligibility). ANY method;
@@ -315,6 +317,11 @@ constexpr ExpectedResolution kExpected[] = {
     {"POST",   "/api/v1/outbound/connections",                         96u * 1024, true, "outbound_connections"},
     {"PUT",    "/api/v1/outbound/connections/7",                       96u * 1024, true, "outbound_connections"},
     {"POST",   "/api/v1/outbound/connections/7/pause",                 96u * 1024, true, "outbound_connections"},
+    // The stage, promote and discard of a next credential fall under the same row by segment
+    // match: the stage body carries a secret, so each must be measurable too.
+    {"POST",   "/api/v1/outbound/connections/7/credential/stage",      96u * 1024, true, "outbound_connections"},
+    {"POST",   "/api/v1/outbound/connections/7/credential/promote",    96u * 1024, true, "outbound_connections"},
+    {"POST",   "/api/v1/outbound/connections/7/credential/discard",    96u * 1024, true, "outbound_connections"},
     {"POST",   "/api/v1/outbound/connectionsevil",                     4u * 1024 * 1024, false, "default"},
     // Outbound requests: a submit body carries the variables of one definition; the same row
     // covers the list and the get (no body).
@@ -688,6 +695,9 @@ TEST_CASE("resolve_body_cap: requires_measurable is ON for /mcp/ and upload_sess
     CHECK(resolve_body_cap("POST", "/api/v1/file-search/jobs").requires_measurable);
     CHECK(resolve_body_cap("POST", "/api/v1/outbound/connections").requires_measurable);
     CHECK(resolve_body_cap("POST", "/api/v1/outbound/connections/7/pause").requires_measurable);
+    CHECK(resolve_body_cap("POST", "/api/v1/outbound/connections/7/credential/stage").requires_measurable);
+    CHECK(resolve_body_cap("POST", "/api/v1/outbound/connections/7/credential/promote").requires_measurable);
+    CHECK(resolve_body_cap("POST", "/api/v1/outbound/connections/7/credential/discard").requires_measurable);
     CHECK(resolve_body_cap("POST", "/api/v1/outbound/requests").requires_measurable);
     CHECK(resolve_body_cap("POST", "/api/v1/outbound/requests").max_json_values == 1'000);
     CHECK(resolve_body_cap("GET", "/api/v1/file-search/jobs/abc123").requires_measurable);

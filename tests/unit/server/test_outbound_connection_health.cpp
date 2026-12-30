@@ -125,6 +125,67 @@ TEST_CASE("health: a held request beats ok", "[outbound_health]") {
     CHECK(health_of(false, 1, false) == Health::NeedsResolution);
 }
 
+TEST_CASE("health: requests whose check is open are not held, and a held one beside them is",
+          "[outbound_health]") {
+    const auto health_with = [](std::int64_t needs_resolution, std::int64_t checking, bool known) {
+        const std::vector<Connection> cs{conn(1, "one")};
+        auto row = counts(1, 0, 0, 0, needs_resolution);
+        row.depth.checking = checking;
+        const std::vector<ConnectionQueueCounts> qs{row};
+        const auto report = build_health(cs, qs, known, {});
+        REQUIRE(report.connections.size() == 1);
+        return report.connections[0];
+    };
+    // Every request in needs_resolution waits for the sender's check: nothing is held.
+    CHECK(health_with(3, 3, true).health == Health::Ok);
+    CHECK(health_with(3, 3, false).health == Health::Unknown);
+    // One of them waits for an operator.
+    CHECK(health_with(3, 2, true).health == Health::NeedsResolution);
+    CHECK(health_with(1, 0, true).health == Health::NeedsResolution);
+    // The count of needs_resolution keeps every request in that state, checks included.
+    const auto c = health_with(3, 2, true);
+    CHECK(c.queue.needs_resolution == 3);
+    CHECK(c.queue.checking == 2);
+    // `checking` is a part of needs_resolution: the total does not count it again.
+    CHECK(c.queue.total() == 3);
+    // A pause and an open circuit still come first.
+    const std::vector<Connection> paused{conn(1, "one", true)};
+    auto row = counts(1, 0, 0, 0, 3);
+    row.depth.checking = 3;
+    CHECK(build_health(paused, std::vector<ConnectionQueueCounts>{row}, true, {})
+              .connections[0]
+              .health == Health::Paused);
+}
+
+TEST_CASE("health: the checking counts of several count rows of one connection are added up",
+          "[outbound_health]") {
+    const std::vector<Connection> cs{conn(1, "one")};
+    auto a = counts(1, 0, 0, 0, 2);
+    a.depth.checking = 1;
+    auto b = counts(1, 0, 0, 0, 5);
+    b.depth.checking = 4;
+    const auto report = build_health(cs, std::vector<ConnectionQueueCounts>{a, b}, true, {});
+    REQUIRE(report.connections.size() == 1);
+    CHECK(report.connections[0].queue.needs_resolution == 7);
+    CHECK(report.connections[0].queue.checking == 5);
+}
+
+TEST_CASE("health_json: the key set of the queue is the same with a check open",
+          "[outbound_health]") {
+    const std::vector<Connection> cs{conn(1, "one")};
+    auto row = counts(1, 0, 0, 0, 3);
+    row.depth.checking = 2;
+    const auto j = health_json(build_health(cs, std::vector<ConnectionQueueCounts>{row}, true, {}));
+    REQUIRE(j.contains("connections"));
+    REQUIRE(j["connections"].size() == 1);
+    const auto& queue = j["connections"][0]["queue"];
+    CHECK(keys(queue) ==
+          std::set<std::string>{"pending", "sending", "retry_wait", "needs_resolution", "total"});
+    CHECK(queue["needs_resolution"] == 3);
+    CHECK(queue["total"] == 3);
+    CHECK(j["connections"][0]["health"] == "needs_resolution");
+}
+
 TEST_CASE("health: ok needs the breaker to be known", "[outbound_health]") {
     CHECK(health_of(false, 0, true) == Health::Ok);
     // A failure run short of the threshold is still ok.

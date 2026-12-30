@@ -416,8 +416,8 @@ TEST_CASE("policy dispatch seam: the Forensics-tier pairs a policy may dispatch 
             allowed.emplace(std::string(cap.plugin), std::string(cap.action));
     });
     const std::set<std::pair<std::string, std::string>> reviewed{
-        {"certificates", "list"},      {"certificates", "details"}, {"certificates", "discover"},
-        {"certificates", "protocols"}, {"imprint", "status"},       {"interaction", "survey_result"}};
+        {"certificates", "discover"}, {"certificates", "protocols"}, {"imprint", "status"},
+        {"interaction", "survey_result"}};
     CHECK(allowed == reviewed);
 }
 

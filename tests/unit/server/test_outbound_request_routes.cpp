@@ -8,6 +8,10 @@
 #include "outbound_request_routes.hpp"
 
 #include "body_cap_policy.hpp"
+#include "outbound_enqueue_service.hpp"
+#include "outbound_request_read_scope.hpp"
+#include "outbound_request_support.hpp"
+#include "outbound_request_visibility.hpp"
 #include "step_up_policy.hpp"
 #include "test_route_sink.hpp"
 
@@ -15,6 +19,7 @@
 #include <nlohmann/json.hpp>
 #include <yuzu/metrics.hpp>
 
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -65,6 +70,13 @@ struct AuditRow {
     return r;
 }
 
+/// A request the fake store holds, with the submitter it belongs to. `unreadable` makes the checked
+/// read of it fail with a store fault, as a row the parser refuses does.
+struct StoredRow {
+    RequestRecord record;
+    bool unreadable{false};
+};
+
 struct Harness {
     // The session and the gates.
     std::string username{"alice"};
@@ -83,6 +95,8 @@ struct Harness {
 
     // The service and the stores.
     std::vector<SubmitRequest> submitted;
+    /// When set, a submit goes to it and `submit_answer` is not used.
+    std::function<std::expected<Accepted, RequestError>(const SubmitRequest&)> submit_override;
     std::expected<Accepted, RequestError> submit_answer{
         Accepted{"11111111-2222-3333-4444-555555555555", RequestState::Pending, false, true}};
     std::expected<RequestRecord, RequestError> get_answer{sample_record()};
@@ -98,7 +112,22 @@ struct Harness {
         std::vector<AttemptEvidence>{}};
     std::expected<RequestHead, RequestError> head_answer{std::unexpected(RequestError::DbError)};
     int attempts_calls{0};
+    /// The submitter filter (nullopt = all) of each attempts read, in order.
+    std::vector<std::optional<std::string>> attempt_scopes;
     int head_calls{0};
+    // Read scope. The closure is wired by default and answers `scope_answer`; each call records the
+    // username it was given. `get_calls` counts the reads of one request, `seen_submitters` holds
+    // the submitter filter (nullopt = all) of every get, list and head read, in order.
+    bool wire_scope{true};
+    std::expected<RequestReadScope, RequestError> scope_answer{RequestReadScope::all()};
+    std::vector<std::string> scope_usernames;
+    std::vector<std::optional<std::string>> seen_submitters;
+    int get_calls{0};
+    /// The gates and the store reads in the order they ran: auth, perm, scope, get, list, head.
+    std::vector<std::string> events;
+    // When `rows` is not empty, get, list and head read it through the scope, as the store does: a
+    // row of another submitter is NotFound, an unreadable row is a store fault only when visible.
+    std::vector<StoredRow> rows;
 
     yuzu::MetricsRegistry metrics;
     OutboundRequestRoutes routes;
@@ -113,11 +142,13 @@ struct Harness {
                     res.status = 401;
                     return std::nullopt;
                 }
+                events.push_back("auth");
                 return session();
             };
             deps.perm_fn = [this](const httplib::Request&, httplib::Response& res,
                                   const std::string& type, const std::string& op) {
                 perm_calls.push_back(type + ":" + op);
+                events.push_back("perm");
                 if (denied_op && *denied_op == op) {
                     res.status = 403;
                     res.set_content(R"({"error":{"code":403,"message":"no"}})", "application/json");
@@ -149,19 +180,49 @@ struct Harness {
         };
         deps.submit_fn = [this](const SubmitRequest& request) {
             submitted.push_back(request);
+            if (submit_override)
+                return submit_override(request);
             return submit_answer;
         };
-        deps.get_fn = [this](std::string_view) {
-            return get_answer;
+        deps.get_fn =
+            [this](std::string_view id,
+                   const RequestReadScope& scope) -> std::expected<RequestRecord, RequestError> {
+            ++get_calls;
+            events.push_back("get");
+            seen_submitters.push_back(scope.submitter());
+            if (rows.empty())
+                return get_answer;
+            const auto* row = find_visible(id, scope);
+            if (row == nullptr)
+                return std::unexpected(RequestError::NotFound);
+            if (row->unreadable)
+                return std::unexpected(RequestError::UnreadableRow);
+            return row->record;
         };
-        deps.list_fn = [this](const ListFilter& filter, const std::optional<ListCursor>& after,
-                              std::size_t limit) {
+        deps.list_fn = [this](const RequestReadScope& scope, const ListFilter& filter,
+                              const std::optional<ListCursor>& after, std::size_t limit) {
             ++list_calls;
+            events.push_back("list");
+            seen_submitters.push_back(scope.submitter());
             last_filter = filter;
             last_after = after;
             last_limit = limit;
-            return list_answer;
+            if (rows.empty())
+                return list_answer;
+            ListPage page;
+            for (const auto& row : rows) {
+                if (visible(row.record, scope))
+                    page.rows.push_back(row.record);
+            }
+            return std::expected<ListPage, RequestError>{std::move(page)};
         };
+        if (wire_scope) {
+            deps.read_scope_fn = [this](const httplib::Request&, const std::string& user) {
+                scope_usernames.push_back(user);
+                events.push_back("scope");
+                return scope_answer;
+            };
+        }
         deps.slug_fn = [this](std::int64_t id) -> std::optional<std::string> {
             const auto it = slugs.find(id);
             if (it == slugs.end())
@@ -171,16 +232,35 @@ struct Harness {
         deps.ready_fn = [this] {
             return ready;
         };
-        deps.attempts_fn = [this](std::string_view) {
+        deps.attempts_fn = [this](std::string_view, const RequestReadScope& scope) {
             ++attempts_calls;
+            attempt_scopes.push_back(scope.submitter());
             return attempts_answer;
         };
-        deps.head_fn = [this](std::string_view) {
+        deps.head_fn =
+            [this](std::string_view id,
+                   const RequestReadScope& scope) -> std::expected<RequestHead, RequestError> {
             ++head_calls;
+            events.push_back("head");
+            seen_submitters.push_back(scope.submitter());
+            if (!rows.empty() && find_visible(id, scope) == nullptr)
+                return std::unexpected(RequestError::NotFound);
             return head_answer;
         };
         deps.metrics = &metrics;
         routes.register_routes(sink, std::move(deps));
+    }
+
+    [[nodiscard]] static bool visible(const RequestRecord& record, const RequestReadScope& scope) {
+        return !scope.submitter().has_value() || *scope.submitter() == record.submitter;
+    }
+    [[nodiscard]] const StoredRow* find_visible(std::string_view id,
+                                                const RequestReadScope& scope) const {
+        for (const auto& row : rows) {
+            if (row.record.id == id && visible(row.record, scope))
+                return &row;
+        }
+        return nullptr;
     }
 
     [[nodiscard]] auth::Session session() const {
@@ -223,6 +303,42 @@ bool has(const std::string& text, std::string_view needle) {
     return text.find(needle) != std::string::npos;
 }
 
+/// A class ProbeReconcile mutation and the read that finds its record: the read is a check
+/// request, which no submitter queues.
+const char* const kCheckRequestPack =
+    R"({"pack_format":1,"registry_version":6,"name":"example_api","version":1,"definitions":[)"
+    R"({"id":"create_ticket","effect":"mutation","method":"post","path_segments":["records"],)"
+    R"("variables":[{"name":"title","type":"string","data_class":"operational","max_len":64}],)"
+    R"("body_template":{"ref":{"$wire_key":true},"title":{"$var":"title"}},)"
+    R"("guarantee":{"class":"probe_reconcile","body_pointer":"/ref","probe":"find_record",)"
+    R"("settle_delay_seconds":30,"on_absent":"hold"}},)"
+    R"({"id":"find_record","effect":"read","method":"get","path_segments":["records"],)"
+    R"("query":[{"name":"filter","value":{"$key_filter":"ref"}},{"name":"limit","value":"2"}],)"
+    R"("matches":{"result_pointer":"/result","key_pointer":"/ref","reference_pointer":"/id"}}]})";
+
+/// The store seam of the real enqueue service with nothing behind it: it holds a connection that
+/// allows both definitions of the pack above and counts what the service asks of it.
+class CountingBackend final : public SubmitBackend {
+public:
+    Connection conn = yuzu::test::request_connection();
+    mutable int connection_reads = 0;
+    int enqueues = 0;
+
+    CountingBackend() {
+        conn.spec.allowed = {{"example_api", "create_ticket"}, {"example_api", "find_record"}};
+    }
+
+    bool open() const override { return true; }
+    std::expected<Connection, ConnectionError> connection(std::int64_t) const override {
+        ++connection_reads;
+        return conn;
+    }
+    std::expected<EnqueueOutcome, RequestError> enqueue(const NewRequest&) override {
+        ++enqueues;
+        return std::unexpected(RequestError::Unavailable);
+    }
+};
+
 } // namespace
 
 // --- the shared predicate and refusal table ---------------------------------------------------
@@ -258,10 +374,18 @@ TEST_CASE("submit_refusal_of: every error has a fixed answer and the hints are t
     CHECK(submit_refusal_of(RequestError::QueueFull).status == 429);
     CHECK(submit_refusal_of(RequestError::QueueFull).retry_after_seconds == 30);
     for (const auto e : {RequestError::AuditUnavailable, RequestError::Unavailable,
-                         RequestError::Busy, RequestError::DbError}) {
+                         RequestError::Busy, RequestError::DbError, RequestError::UnreadableRow}) {
         CHECK(submit_refusal_of(e).status == 503);
         CHECK(submit_refusal_of(e).retry_after_seconds == 5);
     }
+    // An unreadable stored row is answered, named and retried exactly as a failed query.
+    const auto unreadable = submit_refusal_of(RequestError::UnreadableRow);
+    const auto failed = submit_refusal_of(RequestError::DbError);
+    CHECK(unreadable.status == failed.status);
+    CHECK(unreadable.reason == failed.reason);
+    CHECK(unreadable.message == failed.message);
+    CHECK(unreadable.remediation == failed.remediation);
+    CHECK(unreadable.retry_after_seconds == failed.retry_after_seconds);
     // A lost commit: 503 with no hint, whose remediation names the key.
     const auto lost = submit_refusal_of(RequestError::OutcomeUnknown);
     CHECK(lost.status == 503);
@@ -270,6 +394,12 @@ TEST_CASE("submit_refusal_of: every error has a fixed answer and the hints are t
     CHECK(submit_refusal_of(RequestError::KeyConflict).status == 409);
     CHECK(submit_refusal_of(RequestError::ConnectionPaused).status == 409);
     CHECK(submit_refusal_of(RequestError::DefinitionNotAllowed).status == 409);
+    // Its remediation names the connection's allowed definitions and says a check request cannot be
+    // submitted.
+    const auto not_allowed =
+        std::string{submit_refusal_of(RequestError::DefinitionNotAllowed).remediation};
+    CHECK(has(not_allowed, "allowed definitions"));
+    CHECK(has(not_allowed, "a check request (a read with `matches`) cannot be submitted"));
     for (const auto e :
          {RequestError::BadSubmitter, RequestError::BadCallerKey, RequestError::BadOrderingKey,
           RequestError::BadTtl, RequestError::UnknownDefinition, RequestError::UnknownConnection,
@@ -285,6 +415,22 @@ TEST_CASE("neutral_outcome_reason: the three credential reasons become one, othe
         CHECK(neutral_outcome_reason(r) == kNeutralCredentialReason);
     CHECK(neutral_outcome_reason("rejected_by_vendor") == "rejected_by_vendor");
     CHECK(neutral_outcome_reason("connection_paused") == "connection_paused");
+}
+
+TEST_CASE("neutral_outcome_reason: the three credential reasons of a check become one, others stay",
+          "[outbound_request_routes][common][outbound_probe]") {
+    for (const auto* r :
+         {"probe_credential_unavailable", "probe_credential_mismatch", "probe_credential_missing"})
+        CHECK(neutral_outcome_reason(r) == kNeutralProbeCredentialReason);
+    CHECK(kNeutralProbeCredentialReason == "probe_credential_problem");
+    // The neutral reason of a check still starts with the check prefix, so its operator text is
+    // the one for a check that ended before it was sent.
+    CHECK(kNeutralProbeCredentialReason.starts_with(reason::kProbePrefix));
+    CHECK(check_reason_text(kNeutralProbeCredentialReason) == "the check ended before it was sent");
+    // The reasons of a check that name no credential fault are shown as stored.
+    CHECK(neutral_outcome_reason("probe_retry") == "probe_retry");
+    CHECK(neutral_outcome_reason("probe_rejected_by_vendor") == "probe_rejected_by_vendor");
+    CHECK(neutral_outcome_reason("probe_credential_other") == "probe_credential_other");
 }
 
 // --- the pinned limits ------------------------------------------------------------------------
@@ -470,8 +616,9 @@ TEST_CASE("submit: a service that is not open answers 503 with the 5 second hint
     CHECK(res->get_header_value("Retry-After") == "5");
     CHECK(body_of(*res)["error"]["retry_after_ms"] == 5000);
     CHECK(h.submitted.empty());
+    // A read that is not served is not a refused submit: only the submit above counts.
     CHECK(h.call("GET", kBase)->status == 503);
-    CHECK(has(h.counters(), "yuzu_server_outbound_submit_refused_total{reason=\"unavailable\"} 2"));
+    CHECK(has(h.counters(), "yuzu_server_outbound_submit_refused_total{reason=\"unavailable\"} 1"));
 }
 
 // --- the strict parser ------------------------------------------------------------------------
@@ -894,6 +1041,59 @@ TEST_CASE("submit: the named statuses of the answers", "[outbound_request_routes
     CHECK(has(body_of(*res)["error"]["remediation"].get<std::string>(), "same caller key"));
 }
 
+TEST_CASE("submit: a check request is 409 definition_not_allowed through the real service, and "
+          "nothing is read or stored",
+          "[outbound_request_routes][submit]") {
+    Harness h;
+    CountingBackend backend;
+    const auto catalogue = yuzu::test::request_catalogue(kCheckRequestPack);
+    std::vector<SubmitAuditRow> audit_rows;
+    OutboundEnqueueService service{backend, catalogue, [&audit_rows](const SubmitAuditRow& row) {
+                                       audit_rows.push_back(row);
+                                       return true;
+                                   }};
+    service.set_metrics(&h.metrics);
+    h.submit_override = [&service](const SubmitRequest& request) {
+        return service.submit(request);
+    };
+    h.start();
+
+    auto body = valid_body();
+    body["definition_id"] = "find_record";
+    body["variables"] = json::object();
+    const auto res = h.post(body.dump());
+
+    CHECK(res->status == 409);
+    const auto j = body_of(*res);
+    REQUIRE(j.contains("error"));
+    CHECK(j["error"]["reason"] == "definition_not_allowed");
+    CHECK(j["error"]["message"] ==
+          std::string{request_error_message(RequestError::DefinitionNotAllowed)});
+    REQUIRE(j["error"].contains("remediation"));
+    const auto remediation = j["error"]["remediation"].get<std::string>();
+    CHECK(has(remediation, "a check request (a read with `matches`) cannot be submitted"));
+    CHECK(has(remediation, "allowed definitions"));
+    CHECK_FALSE(res->has_header("Retry-After"));
+
+    // The service refused it before it read the connection, queued it or wrote an audit row.
+    REQUIRE(h.submitted.size() == 1);
+    CHECK(h.submitted[0].definition_id == "find_record");
+    CHECK(backend.connection_reads == 0);
+    CHECK(backend.enqueues == 0);
+    CHECK(audit_rows.empty());
+    CHECK(has(h.counters(),
+              "yuzu_server_outbound_submit_refused_total{reason=\"definition_not_allowed\"} 1"));
+
+    // The mutation that names the check is submittable on the same rig: the refusal is the
+    // definition's own, not the pack's or the connection's.
+    body["definition_id"] = "create_ticket";
+    body["variables"] = {{"title", "hello"}};
+    const auto other = h.post(body.dump());
+    CHECK(other->status != 409);
+    CHECK(backend.connection_reads > 0);
+    CHECK(backend.enqueues == 1);
+}
+
 // --- the reads --------------------------------------------------------------------------------
 
 TEST_CASE("list: filters, cursor and limit reach the store; a page names its next cursor",
@@ -949,6 +1149,8 @@ TEST_CASE("list: a bad query is 400 and never reaches the store, never the first
         CHECK(h.call("GET", std::string{kBase} + q)->status == 400);
     }
     CHECK(h.list_calls == 0);
+    // A list is not a submit: the bad queries are not counted as refused submits.
+    CHECK(has(h.counters(), "yuzu_server_outbound_submit_refused_total{reason=\"bad_request\"} 0"));
     // The page cap is 100.
     CHECK(h.call("GET", std::string{kBase} + "?limit=100")->status == 200);
     CHECK(h.last_limit == 100);
@@ -1061,10 +1263,10 @@ TEST_CASE("views: the fields, in milliseconds, with the slug and the advisory au
         body_of(*h.call("GET", std::string{kBase} + "/abc"))["data"].contains("connection_slug"));
 }
 
-TEST_CASE("get: a request the checked read refuses but whose columns read is 422 unreadable_row",
+TEST_CASE("get: an unreadable stored row whose columns read is 422 unreadable_row",
           "[outbound_request_routes][get][resolution]") {
     Harness h;
-    h.get_answer = std::unexpected(RequestError::DbError);
+    h.get_answer = std::unexpected(RequestError::UnreadableRow);
     h.head_answer = RequestHead{};
     h.start();
     const auto res = h.call("GET", std::string{kBase} + "/0b9b1f0e-6f0a-4c36-9f55-0f2f6f3a1111");
@@ -1080,18 +1282,39 @@ TEST_CASE("get: a request the checked read refuses but whose columns read is 422
     CHECK_FALSE(has(res->body, "CALLERKEYMARKER"));
 }
 
-TEST_CASE("get: a store fault whose columns do not read either stays a 503; other faults do not "
-          "ask for the columns",
+TEST_CASE("get: a failed query is 503 with the retry hint and never asks for the columns",
           "[outbound_request_routes][get][resolution]") {
     Harness h;
     h.get_answer = std::unexpected(RequestError::DbError);
+    h.head_answer = RequestHead{}; // the columns would read, so only the error code keeps it a 503
+    h.start();
+    const auto res = h.call("GET", std::string{kBase} + "/0b9b1f0e-6f0a-4c36-9f55-0f2f6f3a1111");
+    CHECK(res->status == 503);
+    CHECK(res->get_header_value("Retry-After") == "5");
+    CHECK(body_of(*res)["error"]["retry_after_ms"] == 5000);
+    CHECK(h.head_calls == 0);
+    CHECK(body_of(*res)["error"]["reason"] == "db_error");
+    CHECK_FALSE(has(res->body, "unreadable"));
+    CHECK_FALSE(has(res->body, "cancel"));
+    CHECK_FALSE(has(res->body, "abandon"));
+}
+
+TEST_CASE("get: an unreadable stored row whose columns do not read either is a 503; other faults "
+          "do not ask for the columns",
+          "[outbound_request_routes][get][resolution]") {
+    Harness h;
+    h.get_answer = std::unexpected(RequestError::UnreadableRow);
     h.head_answer = std::unexpected(RequestError::DbError);
     h.start();
     const auto a = h.call("GET", std::string{kBase} + "/abc");
     CHECK(a->status == 503);
     CHECK(a->get_header_value("Retry-After") == "5");
+    CHECK(body_of(*a)["error"]["retry_after_ms"] == 5000);
     CHECK(h.head_calls == 1);
-    for (const auto e : {RequestError::NotFound, RequestError::Unavailable, RequestError::Busy}) {
+    CHECK_FALSE(has(a->body, "cancel"));
+    CHECK_FALSE(has(a->body, "abandon"));
+    for (const auto e : {RequestError::NotFound, RequestError::Unavailable, RequestError::Busy,
+                         RequestError::DbError}) {
         h.get_answer = std::unexpected(e);
         (void)h.call("GET", std::string{kBase} + "/abc");
     }
@@ -1168,6 +1391,34 @@ TEST_CASE("views: a dead request accepts replay, and cancel as well when it has 
     CHECK(j["accepted_actions"] == json::array({"replay"}));
 }
 
+TEST_CASE("views: a dead request on which a check found more than one row offers no replay, and "
+          "keeps cancel only when it holds an ordering key",
+          "[outbound_request_routes][views][resolution][outbound_probe]") {
+    Harness h;
+    h.start();
+    auto r = sample_record();
+    r.state = RequestState::Dead;
+    r.outcome_reason = "rejected_by_vendor";
+    // Without the finding: replay.
+    h.get_answer = r;
+    auto j = body_of(*h.call("GET", std::string{kBase} + "/abc"))["data"];
+    CHECK(j["accepted_actions"] == json::array({"replay"}));
+    CHECK_FALSE(j.contains("check"));
+
+    // The finding arrived after the resend ended dead: unkeyed, nothing; keyed, cancel only.
+    r.duplicate_found = true;
+    h.get_answer = r;
+    j = body_of(*h.call("GET", std::string{kBase} + "/abc"))["data"];
+    CHECK(j["accepted_actions"] == json::array());
+    REQUIRE(j.contains("check"));
+    CHECK(j["check"] == json{{"open", false}, {"duplicate_found", true}});
+    r.ordering_key = "k";
+    r.ordering_seq = 1;
+    h.get_answer = r;
+    j = body_of(*h.call("GET", std::string{kBase} + "/abc"))["data"];
+    CHECK(j["accepted_actions"] == json::array({"cancel"}));
+}
+
 TEST_CASE("views: accepted actions follow the state, and an operator's reason is marked",
           "[outbound_request_routes][views][resolution]") {
     using std::string_view;
@@ -1204,6 +1455,90 @@ TEST_CASE("views: accepted actions follow the state, and an operator's reason is
     // The list view carries neither marker.
     CHECK_FALSE(request_item_view(r, "records").contains("accepted_actions"));
     CHECK_FALSE(request_item_view(r, "records").contains("resolved_by_operator"));
+}
+
+TEST_CASE("views: the check is shown only while it is open or found more than one row, and then "
+          "send_again is not an action",
+          "[outbound_request_routes][views][resolution][outbound_probe]") {
+    using std::string_view;
+    CHECK(accepted_actions(RequestState::NeedsResolution, false, true) ==
+          std::vector<string_view>{"delivered", "abandon"});
+    CHECK(accepted_actions(RequestState::NeedsResolution, false, false) ==
+          std::vector<string_view>{"delivered", "send_again", "abandon"});
+    // The flag changes nothing for another state, except that a dead request is not replayed
+    // (it can still release its key).
+    CHECK(accepted_actions(RequestState::Dead, false, true).empty());
+    CHECK(accepted_actions(RequestState::Dead, true, true) == std::vector<string_view>{"cancel"});
+    CHECK(accepted_actions(RequestState::Dead, false, false) == std::vector<string_view>{"replay"});
+    CHECK(accepted_actions(RequestState::Pending, false, true) ==
+          std::vector<string_view>{"cancel"});
+
+    Harness h;
+    h.start();
+    auto r = sample_record();
+    r.state = RequestState::NeedsResolution;
+    r.outcome_reason = "ambiguous_send";
+    h.get_answer = r;
+    auto j = body_of(*h.call("GET", std::string{kBase} + "/abc"))["data"];
+    CHECK_FALSE(j.contains("check"));
+
+    r.probe_deadline_ms = 1'800'000'000'000;
+    h.get_answer = r;
+    j = body_of(*h.call("GET", std::string{kBase} + "/abc"))["data"];
+    REQUIRE(j.contains("check"));
+    CHECK(j["check"] ==
+          json{{"open", true}, {"deadline_ms", 1'800'000'000'000}, {"duplicate_found", false}});
+    CHECK(j["accepted_actions"] == json::array({"delivered", "abandon"}));
+
+    // The check ended with more than one row: closed, no deadline.
+    r.probe_deadline_ms.reset();
+    r.duplicate_found = true;
+    r.outcome_reason = "probe_found_many";
+    h.get_answer = r;
+    j = body_of(*h.call("GET", std::string{kBase} + "/abc"))["data"];
+    REQUIRE(j.contains("check"));
+    CHECK(j["check"] == json{{"open", false}, {"duplicate_found", true}});
+    CHECK(j["accepted_actions"] == json::array({"delivered", "abandon"}));
+
+    // A check that ended with none: nothing to show, and send_again is allowed.
+    r.duplicate_found = false;
+    r.outcome_reason = "probe_found_none";
+    h.get_answer = r;
+    j = body_of(*h.call("GET", std::string{kBase} + "/abc"))["data"];
+    CHECK_FALSE(j.contains("check"));
+    CHECK(j["accepted_actions"] == json::array({"delivered", "send_again", "abandon"}));
+
+    // The list view carries no check.
+    r.probe_deadline_ms = 1'800'000'000'000;
+    CHECK_FALSE(request_item_view(r, "records").contains("check"));
+}
+
+TEST_CASE("check reasons: each has a sentence, none says the record does not exist, others have "
+          "none",
+          "[outbound_request_routes][views][outbound_probe]") {
+    CHECK(check_reason_text(reason::kProbeFoundNone) ==
+          "the check did not find a record this account can see");
+    CHECK(check_reason_text(reason::kProbeFoundMany) == "the check found more than one row");
+    // A check that ran out of time says where a late result is read, and that no check may have
+    // been sent; it never says that no record exists.
+    CHECK(check_reason_text(reason::kProbeTimedOut) ==
+          "the check ended at its time limit without an answer: the attempts may hold a late "
+          "result, and it can also mean that no check was sent");
+    for (const auto token :
+         {reason::kProbeFound, reason::kProbeFoundReferenceUnknown, reason::kProbeFoundNone,
+          reason::kProbeFoundMany, reason::kProbeRetry, reason::kProbeTimedOut, reason::kProbeLost,
+          std::string_view{"probe_not_permitted"}}) {
+        INFO(token);
+        const auto text = check_reason_text(token);
+        CHECK_FALSE(text.empty());
+        CHECK(text.find("does not exist") == std::string_view::npos);
+        CHECK(text.find("no record") == std::string_view::npos);
+    }
+    // A reason of the engine that is not the check's has no check sentence.
+    for (const auto token :
+         {reason::kAmbiguousSend, reason::kClaimLostAfterIntent, reason::kOperatorDelivered,
+          std::string_view{""}, std::string_view{"probe"}})
+        CHECK(check_reason_text(token).empty());
 }
 
 TEST_CASE("get: a needs_resolution request lists its attempts as evidence, and no other state does",
@@ -1291,6 +1626,29 @@ TEST_CASE("views: the credential reasons are one neutral reason",
           std::string{kNeutralCredentialReason});
 }
 
+TEST_CASE("views: the credential reasons of a check are one neutral reason",
+          "[outbound_request_routes][views][outbound_probe][security]") {
+    Harness h;
+    h.start();
+    for (const char* reason : {"probe_credential_unavailable", "probe_credential_mismatch",
+                               "probe_credential_missing"}) {
+        auto r = sample_record();
+        r.state = RequestState::NeedsResolution;
+        r.outcome_reason = reason;
+        h.get_answer = r;
+        const auto res = h.call("GET", std::string{kBase} + "/abc");
+        INFO(reason);
+        const auto body = body_of(*res);
+        REQUIRE(body.contains("data"));
+        REQUIRE(body["data"].contains("outcome_reason"));
+        CHECK(body["data"]["outcome_reason"] == std::string{kNeutralProbeCredentialReason});
+        CHECK_FALSE(has(res->body, reason));
+        // The list view builder is the one the single view builds on.
+        CHECK(request_item_view(r, "records")["outcome_reason"] ==
+              std::string{kNeutralProbeCredentialReason});
+    }
+}
+
 TEST_CASE("views: a hostile vendor reference is data, escaped in the body",
           "[outbound_request_routes][views]") {
     Harness h;
@@ -1314,4 +1672,324 @@ TEST_CASE("the routes seed the three surface refusal reasons at zero",
         CHECK(has(text, std::string{"yuzu_server_outbound_submit_refused_total{reason=\""} +
                             reason + "\"} 0"));
     }
+}
+
+// --- read scope: a caller reads the requests they submitted, or all of them ---------------------
+
+namespace {
+
+constexpr const char* kAliceId = "aaaaaaaa-0000-4000-8000-000000000001";
+constexpr const char* kBobId = "bbbbbbbb-0000-4000-8000-000000000002";
+constexpr const char* kUnknownId = "cccccccc-0000-4000-8000-000000000003";
+
+[[nodiscard]] StoredRow stored_row(const char* id, const char* submitter, bool unreadable = false) {
+    StoredRow row;
+    row.record = sample_record();
+    row.record.id = id;
+    row.record.submitter = submitter;
+    row.unreadable = unreadable;
+    return row;
+}
+
+[[nodiscard]] std::string path_of(const char* id) {
+    return std::string{kBase} + "/" + id;
+}
+
+/// The ids of the requests in a list answer, in order. Fails the case when the answer is not a
+/// list.
+[[nodiscard]] std::vector<std::string> listed_ids(const httplib::Response& res) {
+    std::vector<std::string> ids;
+    REQUIRE(res.status == 200);
+    const auto j = json::parse(res.body);
+    REQUIRE(j.contains("data"));
+    REQUIRE(j["data"].contains("requests"));
+    for (const auto& item : j["data"]["requests"]) {
+        REQUIRE(item.contains("id"));
+        ids.push_back(item["id"].get<std::string>());
+    }
+    return ids;
+}
+
+/// The body of an answer with the correlation id removed, so two answers compare on what they say.
+[[nodiscard]] json without_correlation(const httplib::Response& res) {
+    auto j = json::parse(res.body);
+    if (j.contains("error") && j["error"].is_object())
+        j["error"].erase("correlation_id");
+    return j;
+}
+
+} // namespace
+
+TEST_CASE("read scope: the gates run in order and the scope is asked the session's username",
+          "[outbound_request_routes][scope]") {
+    Harness h;
+    h.username = "carol";
+    h.rows = {stored_row(kAliceId, "alice")};
+    h.start();
+    CHECK(h.call("GET", kBase)->status == 200);
+    CHECK(h.call("GET", path_of(kAliceId))->status == 200);
+    CHECK(h.events == std::vector<std::string>{"auth", "perm", "scope", "list", "auth", "perm",
+                                               "scope", "get"});
+    CHECK(h.scope_usernames == std::vector<std::string>{"carol", "carol"});
+    REQUIRE(h.perm_calls.size() == 2);
+    CHECK(h.perm_calls[0] == "OutboundRequest:Read");
+    CHECK(h.perm_calls[1] == "OutboundRequest:Read");
+}
+
+TEST_CASE("read scope: an own scope lists and reads only that submitter's requests",
+          "[outbound_request_routes][scope]") {
+    Harness h;
+    h.scope_answer = RequestReadScope::own("alice");
+    h.rows = {stored_row(kBobId, "bob"), stored_row(kAliceId, "alice")};
+    h.start();
+    CHECK(listed_ids(*h.call("GET", kBase)) == std::vector<std::string>{kAliceId});
+    CHECK(h.call("GET", path_of(kAliceId))->status == 200);
+    CHECK(h.call("GET", path_of(kBobId))->status == 404);
+    REQUIRE(h.seen_submitters.size() == 3);
+    for (const auto& seen : h.seen_submitters) {
+        REQUIRE(seen.has_value());
+        CHECK(*seen == "alice");
+    }
+}
+
+TEST_CASE("read scope: an all scope lists and reads every submitter's requests",
+          "[outbound_request_routes][scope]") {
+    Harness h;
+    h.scope_answer = RequestReadScope::all();
+    h.rows = {stored_row(kBobId, "bob"), stored_row(kAliceId, "alice")};
+    h.start();
+    CHECK(listed_ids(*h.call("GET", kBase)) == std::vector<std::string>{kBobId, kAliceId});
+    CHECK(h.call("GET", path_of(kBobId))->status == 200);
+    CHECK(h.call("GET", path_of(kAliceId))->status == 200);
+    REQUIRE(h.seen_submitters.size() == 3);
+    for (const auto& seen : h.seen_submitters)
+        CHECK_FALSE(seen.has_value());
+}
+
+TEST_CASE("read scope: a caller refused OutboundRequest:Read never reaches the scope or the store",
+          "[outbound_request_routes][scope][auth]") {
+    Harness h;
+    h.denied_op = "Read";
+    h.rows = {stored_row(kAliceId, "alice")};
+    h.start();
+    CHECK(h.call("GET", kBase)->status == 403);
+    CHECK(h.call("GET", path_of(kAliceId))->status == 403);
+    CHECK(h.scope_usernames.empty());
+    CHECK(h.list_calls == 0);
+    CHECK(h.get_calls == 0);
+    CHECK(h.head_calls == 0);
+}
+
+TEST_CASE("read scope: an unauthenticated caller is refused before the scope is asked",
+          "[outbound_request_routes][scope][auth]") {
+    Harness h;
+    h.authenticated = false;
+    h.start();
+    CHECK(h.call("GET", kBase)->status == 401);
+    CHECK(h.call("GET", path_of(kAliceId))->status == 401);
+    CHECK(h.scope_usernames.empty());
+    CHECK(h.list_calls == 0);
+    CHECK(h.get_calls == 0);
+}
+
+TEST_CASE("read scope: a store that is not ready answers before the scope is asked",
+          "[outbound_request_routes][scope]") {
+    Harness h;
+    h.ready = false;
+    h.start();
+    CHECK(h.call("GET", kBase)->status == 503);
+    CHECK(h.call("GET", path_of(kAliceId))->status == 503);
+    CHECK(h.scope_usernames.empty());
+    CHECK(h.list_calls == 0);
+    CHECK(h.get_calls == 0);
+}
+
+TEST_CASE("read scope: a scope that cannot be decided answers the store-unavailable 503 and reads "
+          "nothing",
+          "[outbound_request_routes][scope]") {
+    // The answer a store that is not open gives, as the reference.
+    Harness reference;
+    reference.ready = false;
+    reference.start();
+    const auto expected = reference.call("GET", kBase);
+    REQUIRE(expected->status == 503);
+
+    for (const auto error :
+         {RequestError::Unavailable, RequestError::DbError, RequestError::Busy}) {
+        Harness h;
+        h.scope_answer = std::unexpected(error);
+        h.rows = {stored_row(kAliceId, "alice")};
+        h.start();
+        for (const auto& path : {std::string{kBase}, path_of(kAliceId)}) {
+            INFO(path);
+            const auto res = h.call("GET", path);
+            CHECK(res->status == 503);
+            CHECK(res->get_header_value("Retry-After") ==
+                  expected->get_header_value("Retry-After"));
+            CHECK(res->get_header_value("Retry-After") == "5");
+            CHECK(without_correlation(*res) == without_correlation(*expected));
+            CHECK(res->get_header_value("Cache-Control") == "no-store, private");
+        }
+        CHECK(h.scope_usernames.size() == 2);
+        CHECK(h.list_calls == 0);
+        CHECK(h.get_calls == 0);
+        CHECK(h.head_calls == 0);
+    }
+}
+
+TEST_CASE("read scope: a read whose scope is undecided does not count as a refused submit",
+          "[outbound_request_routes][scope][metrics]") {
+    Harness h;
+    h.scope_answer = std::unexpected(RequestError::Unavailable);
+    h.start();
+    CHECK(h.call("GET", kBase)->status == 503);
+    CHECK(h.call("GET", path_of(kAliceId))->status == 503);
+    const auto text = h.counters();
+    CHECK(has(text, "yuzu_server_outbound_submit_refused_total{reason=\"unavailable\"} 0"));
+    // A submit that is not served still counts.
+    h.ready = false;
+    CHECK(h.post(valid_body().dump())->status == 503);
+    CHECK(has(h.counters(), "yuzu_server_outbound_submit_refused_total{reason=\"unavailable\"} 1"));
+}
+
+TEST_CASE("read scope: a route with no scope closure answers the store-unavailable 503 and reads "
+          "nothing",
+          "[outbound_request_routes][scope]") {
+    Harness reference;
+    reference.ready = false;
+    reference.start();
+    const auto expected = reference.call("GET", kBase);
+    REQUIRE(expected->status == 503);
+
+    Harness h;
+    h.wire_scope = false;
+    h.rows = {stored_row(kAliceId, "alice")};
+    h.start();
+    for (const auto& path : {std::string{kBase}, path_of(kAliceId)}) {
+        INFO(path);
+        const auto res = h.call("GET", path);
+        CHECK(res->status == 503);
+        CHECK(res->get_header_value("Retry-After") == "5");
+        CHECK(without_correlation(*res) == without_correlation(*expected));
+    }
+    CHECK(h.list_calls == 0);
+    CHECK(h.get_calls == 0);
+    CHECK(h.head_calls == 0);
+    // A caller the gates refuse still gets the gate's answer, not the wiring fault.
+    h.denied_op = "Read";
+    CHECK(h.call("GET", kBase)->status == 403);
+}
+
+TEST_CASE("read scope: another submitter's id answers exactly as an unknown id",
+          "[outbound_request_routes][scope][get]") {
+    Harness h;
+    h.scope_answer = RequestReadScope::own("alice");
+    h.rows = {stored_row(kAliceId, "alice"), stored_row(kBobId, "bob")};
+    h.start();
+    const auto others = h.call("GET", path_of(kBobId));
+    const auto unknown = h.call("GET", path_of(kUnknownId));
+    REQUIRE(others->status == 404);
+    REQUIRE(unknown->status == 404);
+    CHECK(others->status == unknown->status);
+    CHECK(without_correlation(*others) == without_correlation(*unknown));
+    CHECK(others->get_header_value("Cache-Control") == unknown->get_header_value("Cache-Control"));
+    CHECK(others->get_header_value("Content-Type") == unknown->get_header_value("Content-Type"));
+    CHECK(others->get_header_value("Retry-After") == unknown->get_header_value("Retry-After"));
+    CHECK_FALSE(has(others->body, "bob"));
+    CHECK_FALSE(has(others->body, kBobId));
+    // The same id read by a caller who may see it is an answer.
+    h.scope_answer = RequestReadScope::all();
+    CHECK(h.call("GET", path_of(kBobId))->status == 200);
+}
+
+TEST_CASE("read scope: 422 unreadable_row answers only for a request the caller may see",
+          "[outbound_request_routes][scope][get][resolution]") {
+    Harness h;
+    h.scope_answer = RequestReadScope::own("alice");
+    h.head_answer = RequestHead{};
+    h.rows = {stored_row(kAliceId, "alice", true), stored_row(kBobId, "bob", true)};
+    h.start();
+    const auto mine = h.call("GET", path_of(kAliceId));
+    CHECK(mine->status == 422);
+    CHECK(h.head_calls == 1);
+    // Another submitter's unreadable row is the unknown-id answer, and its columns are not read.
+    const auto theirs = h.call("GET", path_of(kBobId));
+    const auto unknown = h.call("GET", path_of(kUnknownId));
+    CHECK(theirs->status == 404);
+    CHECK(without_correlation(*theirs) == without_correlation(*unknown));
+    CHECK(h.head_calls == 1);
+    // A scope that sees every row answers 422 for it.
+    h.scope_answer = RequestReadScope::all();
+    CHECK(h.call("GET", path_of(kBobId))->status == 422);
+    CHECK(h.head_calls == 2);
+}
+
+TEST_CASE("read scope: the column read of an unreadable row carries the same scope as the read",
+          "[outbound_request_routes][scope][get][resolution]") {
+    Harness h;
+    h.scope_answer = RequestReadScope::own("alice");
+    h.head_answer = RequestHead{};
+    h.rows = {stored_row(kAliceId, "alice", true)};
+    h.start();
+    REQUIRE(h.call("GET", path_of(kAliceId))->status == 422);
+    REQUIRE(h.seen_submitters.size() == 2); // the get, then the head
+    for (const auto& seen : h.seen_submitters) {
+        REQUIRE(seen.has_value());
+        CHECK(*seen == "alice");
+    }
+}
+
+TEST_CASE("read scope: the attempts of a visible request are read only after the scoped read",
+          "[outbound_request_routes][scope][get][resolution]") {
+    Harness h;
+    h.scope_answer = RequestReadScope::own("alice");
+    auto mine = stored_row(kAliceId, "alice");
+    mine.record.state = RequestState::NeedsResolution;
+    auto theirs = stored_row(kBobId, "bob");
+    theirs.record.state = RequestState::NeedsResolution;
+    h.rows = {mine, theirs};
+    h.start();
+    CHECK(h.call("GET", path_of(kBobId))->status == 404);
+    CHECK(h.attempts_calls == 0);
+    CHECK(h.call("GET", path_of(kAliceId))->status == 200);
+    CHECK(h.attempts_calls == 1);
+}
+
+TEST_CASE("read scope: the attempts are read with the scope the get resolved for itself",
+          "[outbound_request_routes][scope][get][resolution]") {
+    for (const bool all : {false, true}) {
+        INFO((all ? "all" : "own"));
+        Harness h;
+        h.scope_answer = all ? RequestReadScope::all() : RequestReadScope::own("alice");
+        auto mine = stored_row(kAliceId, "alice");
+        mine.record.state = RequestState::NeedsResolution;
+        h.rows = {mine};
+        h.start();
+        REQUIRE(h.call("GET", path_of(kAliceId))->status == 200);
+        REQUIRE(h.attempts_calls == 1);
+        REQUIRE(h.attempt_scopes.size() == 1);
+        CHECK(h.attempt_scopes[0] == (all ? std::nullopt : std::optional<std::string>{"alice"}));
+        // One resolver call serves the get and its attempts.
+        REQUIRE(h.scope_usernames.size() == 1);
+    }
+}
+
+TEST_CASE("read scope: list filters and the cursor reach the store together with the scope",
+          "[outbound_request_routes][scope][list]") {
+    Harness h;
+    h.scope_answer = RequestReadScope::own("alice");
+    h.start();
+    const auto res =
+        h.call("GET", std::string{kBase} + "?state=dead&connection_id=7&limit=5&cursor=" +
+                          encode_list_cursor(ListCursor{1700000001000, kBobId}));
+    REQUIRE(res->status == 200);
+    REQUIRE(h.seen_submitters.size() == 1);
+    REQUIRE(h.seen_submitters[0].has_value());
+    CHECK(*h.seen_submitters[0] == "alice");
+    REQUIRE(h.last_filter.has_value());
+    CHECK(h.last_filter->state == RequestState::Dead);
+    CHECK(h.last_filter->connection_id == 7);
+    CHECK(h.last_limit == 5);
+    REQUIRE(h.last_after.has_value());
+    CHECK(h.last_after->id == kBobId);
 }

@@ -19,6 +19,7 @@
 #include "../test_helpers.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <yuzu/metrics.hpp>
 
 #include <libpq-fe.h>
@@ -229,7 +230,8 @@ struct Fixture {
     /// reclaim and the settle leave `audit_owed` set, and no resolve statement matches a request
     /// that still owes that row; in production the resolution service stores the row first.
     void clear_owed(const std::string& id) const {
-        const auto cleared = store->mark_audit_written(id, std::stoi(column(id, "attempt_no")));
+        const auto cleared = store->mark_audit_written(id, std::stoi(column(id, "attempt_no")),
+                                                       column(id, "outcome_reason"));
         REQUIRE(cleared.has_value());
         REQUIRE(*cleared);
         REQUIRE(column(id, "audit_owed") == "false");
@@ -257,18 +259,27 @@ public:
 
     std::function<void()> before_first_change;
     std::function<void()> after_first_miss;
+    /// Runs once, at the start of the first flag clear: stands for the sweep of an overdue check
+    /// acting after the service stored the owed row and before it clears the flag.
+    std::function<void()> before_mark;
     int changes = 0; ///< change statements made
 
     [[nodiscard]] bool open() const override { return inner_.open(); }
-    [[nodiscard]] Result<RequestHead> head_of(std::string_view id) const override {
-        return inner_.head_of(id);
+    [[nodiscard]] Result<RequestHead> head_of(std::string_view id,
+                                              const RequestReadScope& scope) const override {
+        return inner_.head_of(id, scope);
     }
     [[nodiscard]] Result<RequestRecord> record_of(std::string_view id) const override {
         return inner_.record_of(id);
     }
-    [[nodiscard]] Result<bool> mark_audit_written(std::string_view id,
-                                                  std::int32_t attempt_no) override {
-        return inner_.mark_audit_written(id, attempt_no);
+    [[nodiscard]] Result<bool> mark_audit_written(std::string_view id, std::int32_t attempt_no,
+                                                  std::string_view outcome_reason) override {
+        if (before_mark) {
+            const auto hook = std::move(before_mark);
+            before_mark = nullptr;
+            hook();
+        }
+        return inner_.mark_audit_written(id, attempt_no, outcome_reason);
     }
     [[nodiscard]] Result<TransitionOutcome> cancel(std::string_view id, RequestState from,
                                                    std::int32_t attempt_no) override {
@@ -288,8 +299,8 @@ public:
         return change([&] { return inner_.resolve_abandon(id, attempt_no); });
     }
     [[nodiscard]] Result<RequestRecord>
-    record_with_variables_of(std::string_view id) const override {
-        return inner_.record_with_variables_of(id);
+    record_with_variables_of(std::string_view id, const RequestReadScope& scope) const override {
+        return inner_.record_with_variables_of(id, scope);
     }
     [[nodiscard]] Result<TransitionOutcome>
     replay_dead(std::string_view id, std::int32_t attempt_no, std::chrono::seconds ttl) override {
@@ -412,7 +423,7 @@ TEST_CASE("request store[pg]: cancel ends a request only in the state and attemp
     // what the first read saw: the row is pending again and the replay stands.
     const auto head = f.enqueue_ordered("k-cancel-replayed", "order-replayed", 31);
     f.make_dead(head, 2);
-    const auto seen = f.store->head_of(head);
+    const auto seen = f.store->head_of(head, RequestReadScope::all());
     REQUIRE(seen.has_value());
     REQUIRE(seen->state == S::Dead);
     REQUIRE(seen->attempt_no == 2);
@@ -424,7 +435,7 @@ TEST_CASE("request store[pg]: cancel ends a request only in the state and attemp
     CHECK(f.column(head, "generation") == "2");
     CHECK(f.column(head, "outcome_reason") == "operator_replayed");
     // The same row, read as it is now, can be cancelled (the replay was not an end).
-    const auto now = f.store->head_of(head);
+    const auto now = f.store->head_of(head, RequestReadScope::all());
     REQUIRE(now.has_value());
     CHECK(now->state == S::Pending);
     CHECK(cancel_now(*f.store, head)->applied);
@@ -464,6 +475,10 @@ TEST_CASE("request store[pg]: cancel does not match a request that still owes th
     f.sql("UPDATE outbound_request_store.request SET state = 'retry_wait', "
           "outcome_reason = 'upstream_unavailable' WHERE id = '" +
           waiting + "'");
+    // The flag is cleared by the reason its row names, so the pending request needs one too.
+    f.sql("UPDATE outbound_request_store.request SET outcome_reason = 'upstream_unavailable' "
+          "WHERE id = '" +
+          pending + "'");
     // A dead request that carries an ordering key, as the sender leaves it before its own outcome
     // row is stored.
     f.sql("UPDATE outbound_request_store.request SET state = 'dead', outcome = 'rejected', "
@@ -491,7 +506,8 @@ TEST_CASE("request store[pg]: cancel does not match a request that still owes th
 
     // Once the row is stored and the flag cleared, the same cancel applies.
     for (const auto& id : {pending, waiting, dead}) {
-        const auto cleared = f.store->mark_audit_written(id, std::stoi(f.column(id, "attempt_no")));
+        const auto cleared = f.store->mark_audit_written(id, std::stoi(f.column(id, "attempt_no")),
+                                                         f.column(id, "outcome_reason"));
         REQUIRE(cleared.has_value());
         CHECK(*cleared);
         const auto applied = cancel_now(*f.store, id);
@@ -734,14 +750,14 @@ TEST_CASE("request store[pg]: every operator action works on a row whose variabl
     // the variables were never read or rewritten
     CHECK(f.column(a, "variables") == "\\xffffffff");
     CHECK(f.column(c, "variables") == "\\xffffffff");
-    CHECK(f.store->head_of(a)->state == S::Abandoned);
+    CHECK(f.store->head_of(a, RequestReadScope::all())->state == S::Abandoned);
 }
 
 TEST_CASE("request store[pg]: head_of answers the columns an operator action needs",
           "[pg][outbound_request][outbound_resolution]") {
     Fixture f;
     const auto id = f.needs_resolution("k-head");
-    const auto head = f.store->head_of(id);
+    const auto head = f.store->head_of(id, RequestReadScope::all());
     REQUIRE(head.has_value());
     CHECK(head->state == S::NeedsResolution);
     CHECK(head->attempt_no == 1);
@@ -751,14 +767,15 @@ TEST_CASE("request store[pg]: head_of answers the columns an operator action nee
     CHECK(head->audit_owed);
 
     const auto pending = f.enqueue("k-head-pending");
-    const auto fresh = f.store->head_of(pending);
+    const auto fresh = f.store->head_of(pending, RequestReadScope::all());
     REQUIRE(fresh.has_value());
     CHECK(fresh->attempt_no == 0);
     CHECK_FALSE(fresh->outcome_reason.has_value());
     CHECK_FALSE(fresh->audit_owed);
 
-    CHECK(error_of(f.store->head_of("00000000-0000-0000-0000-000000000000")) == Err::NotFound);
-    CHECK(error_of(f.store->head_of("x")) == Err::BadId);
+    CHECK(error_of(f.store->head_of("00000000-0000-0000-0000-000000000000",
+                                    RequestReadScope::all())) == Err::NotFound);
+    CHECK(error_of(f.store->head_of("x", RequestReadScope::all())) == Err::BadId);
 }
 
 TEST_CASE("request store[pg]: attempts_for lists the attempt evidence, late results included",
@@ -766,7 +783,7 @@ TEST_CASE("request store[pg]: attempts_for lists the attempt evidence, late resu
     Fixture f;
     std::string token;
     const auto id = f.needs_resolution("k-evidence", &token);
-    auto list = f.store->attempts_for(id);
+    auto list = f.store->attempts_for(id, RequestReadScope::all());
     REQUIRE(list.has_value());
     REQUIRE(list->size() == 1);
     CHECK((*list)[0].attempt_no == 1);
@@ -779,7 +796,7 @@ TEST_CASE("request store[pg]: attempts_for lists the attempt evidence, late resu
     const auto late = f.store->record_late_result(id, token, "ok");
     REQUIRE(late.has_value());
     REQUIRE(*late);
-    list = f.store->attempts_for(id);
+    list = f.store->attempts_for(id, RequestReadScope::all());
     REQUIRE(list.has_value());
     REQUIRE(list->size() == 1);
     REQUIRE((*list)[0].result.has_value());
@@ -789,10 +806,136 @@ TEST_CASE("request store[pg]: attempts_for lists the attempt evidence, late resu
     CHECK(*(*list)[0].settled_at_ms >= (*list)[0].send_intent_at_ms);
     CHECK(f.column(id, "state") == "needs_resolution");
 
-    const auto none = f.store->attempts_for(f.enqueue("k-no-attempt"));
+    const auto none = f.store->attempts_for(f.enqueue("k-no-attempt"), RequestReadScope::all());
     REQUIRE(none.has_value());
     CHECK(none->empty());
-    CHECK(error_of(f.store->attempts_for("x")) == Err::BadId);
+    CHECK(error_of(f.store->attempts_for("x", RequestReadScope::all())) == Err::BadId);
+}
+
+TEST_CASE("request store[pg]: attempts_for answers a request the scope does not admit as an "
+          "unknown id",
+          "[pg][outbound_request][outbound_resolution][outbound_read_scope]") {
+    Fixture f;
+    const auto mine = f.needs_resolution("k-scope-mine");
+    const auto theirs = f.needs_resolution("k-scope-theirs");
+    f.sql("UPDATE outbound_request_store.request SET submitter = 'bob' WHERE id = '" + theirs +
+          "'");
+    const auto count = [&](const std::string& id, const RequestReadScope& scope) {
+        const auto list = f.store->attempts_for(id, scope);
+        REQUIRE(list.has_value());
+        return list->size();
+    };
+    // Positive controls: every submitter's scope and the submitter's own read the attempt.
+    CHECK(count(mine, RequestReadScope::all()) == 1);
+    CHECK(count(theirs, RequestReadScope::all()) == 1);
+    CHECK(count(mine, RequestReadScope::own("alice")) == 1);
+    CHECK(count(theirs, RequestReadScope::own("bob")) == 1);
+
+    // Another submitter's request reads as an unknown id does: an empty list, no error.
+    const std::string unknown = "00000000-0000-4000-8000-000000000000";
+    CHECK(count(unknown, RequestReadScope::all()) == 0);
+    CHECK(count(theirs, RequestReadScope::own("alice")) == 0);
+    CHECK(count(mine, RequestReadScope::own("bob")) == 0);
+    CHECK(count(unknown, RequestReadScope::own("alice")) == 0);
+
+    // The comparison is exact, and the empty name matches no request: it is not all().
+    CHECK(count(mine, RequestReadScope::own("Alice")) == 0);
+    CHECK(count(mine, RequestReadScope::own("")) == 0);
+    CHECK(count(theirs, RequestReadScope::own("")) == 0);
+}
+
+TEST_CASE("request store[pg]: the service previews through the store under the caller's scope",
+          "[pg][outbound_request][outbound_resolution][outbound_read_scope]") {
+    Fixture f;
+    const auto pending = f.enqueue("k-preview-scope-pending");
+    const auto dead = f.enqueue("k-preview-scope-dead");
+    f.make_dead(dead);
+    ServiceRig rig{*f.store};
+    const auto refusal = [&](const std::string& id, const RequestReadScope& scope) {
+        const auto p = rig.service.preview(rig.actor, id, scope);
+        REQUIRE_FALSE(p.has_value());
+        return p.error();
+    };
+    // A request the scope admits is read: a pending one is refused for its state, and the answer
+    // names that state, so the record was read. A dead one gets past the state check and stops at
+    // the connection, which this backend does not have (unavailable).
+    for (const auto& scope : {RequestReadScope::own("alice"), RequestReadScope::all()}) {
+        const auto wrong = refusal(pending, scope);
+        CHECK(wrong.error == ResolutionError::WrongState);
+        REQUIRE(wrong.current_state.has_value());
+        CHECK(*wrong.current_state == S::Pending);
+        CHECK(refusal(dead, scope).error == ResolutionError::Unavailable);
+    }
+    // A request the scope does not admit is not found, as an id nobody submitted is, and the
+    // answer names no state.
+    for (const auto& scope : {RequestReadScope::own("bob"), RequestReadScope::own("")}) {
+        for (const auto& id : {pending, dead}) {
+            const auto none = refusal(id, scope);
+            CHECK(none.error == ResolutionError::NotFound);
+            CHECK_FALSE(none.current_state.has_value());
+        }
+    }
+    const auto unknown = refusal("00000000-0000-4000-8000-000000000000",
+                                 RequestReadScope::own("alice"));
+    CHECK(unknown.error == ResolutionError::NotFound);
+    CHECK_FALSE(unknown.current_state.has_value());
+    CHECK(rig.rows.empty());
+}
+
+TEST_CASE("request store[pg]: another submitter's request whose check is open or found more than "
+          "one row previews as an unknown id does",
+          "[pg][outbound_request][outbound_resolution][outbound_probe][outbound_read_scope]") {
+    Fixture f;
+    const auto open_check = f.needs_resolution("k-pv-check-open");
+    const auto many = f.needs_resolution("k-pv-many");
+    const auto dead_many = f.enqueue("k-pv-dead-many");
+    f.make_dead(dead_many);
+    f.sql("UPDATE outbound_request_store.request SET probe_deadline = now() + interval '1 hour', "
+          "probe_next_at = now() + interval '1 hour' WHERE id = '" +
+          open_check + "'");
+    f.sql("UPDATE outbound_request_store.request SET duplicate_found = true WHERE id IN ('" + many +
+          "', '" + dead_many + "')");
+    f.sql("UPDATE outbound_request_store.request SET submitter = 'bob' WHERE id IN ('" +
+          open_check + "', '" + many + "', '" + dead_many + "')");
+    ServiceRig rig{*f.store};
+    const auto refusal = [&](const std::string& id, const RequestReadScope& scope) {
+        const auto p = rig.service.preview(rig.actor, id, scope);
+        REQUIRE_FALSE(p.has_value());
+        return p.error();
+    };
+    const auto unknown = refusal("00000000-0000-4000-8000-000000000000",
+                                 RequestReadScope::own("alice"));
+    CHECK(unknown.error == ResolutionError::NotFound);
+    CHECK_FALSE(unknown.current_state.has_value());
+
+    struct Shape {
+        const std::string& id;
+        ResolutionError refusal;
+        S state;
+    };
+    const Shape shapes[] = {
+        {open_check, ResolutionError::CheckOpen, S::NeedsResolution},
+        {many, ResolutionError::DuplicateFound, S::NeedsResolution},
+        {dead_many, ResolutionError::DuplicateFound, S::Dead},
+    };
+    for (const auto& shape : shapes) {
+        INFO(shape.id);
+        // Another submitter's request answers exactly as an id nobody submitted does.
+        for (const auto& scope : {RequestReadScope::own("alice"), RequestReadScope::own("")}) {
+            const auto none = refusal(shape.id, scope);
+            CHECK(none.error == unknown.error);
+            CHECK(none.current_state == unknown.current_state);
+            CHECK(none.refusal.has_value() == unknown.refusal.has_value());
+        }
+        // Controls: its submitter and an all scope are told the check state.
+        for (const auto& scope : {RequestReadScope::own("bob"), RequestReadScope::all()}) {
+            const auto told = refusal(shape.id, scope);
+            CHECK(told.error == shape.refusal);
+            REQUIRE(told.current_state.has_value());
+            CHECK(*told.current_state == shape.state);
+        }
+    }
+    CHECK(rig.rows.empty());
 }
 
 TEST_CASE("request store[pg]: the needs_resolution gauges follow the queue",
@@ -1282,7 +1425,7 @@ TEST_CASE("request store[pg]: a replayed keyed head that is not sent before its 
     const auto follower = f.enqueue_ordered("k-held-follower", "order-held", 7);
     f.make_dead(head);
     const auto blocked = [&](const std::string& id) {
-        const auto record = f.store->get(id, false);
+        const auto record = f.store->get(id, RequestReadScope::all(), false);
         REQUIRE(record.has_value());
         return record->blocked_by;
     };
@@ -1448,7 +1591,7 @@ TEST_CASE("request store[pg]: a cancel and a replay queued on one dead head both
     Fixture f;
     const auto id = f.enqueue_ordered("k-queued-pair", "order-queued", 7);
     f.make_dead(id);
-    const auto seen = f.store->head_of(id);
+    const auto seen = f.store->head_of(id, RequestReadScope::all());
     REQUIRE(seen.has_value());
     REQUIRE(seen->state == S::Dead);
 
@@ -1625,7 +1768,7 @@ TEST_CASE("resolution service[pg]: a replayed head whose claim is lost after the
 
     // The follower stays held behind the head, and nothing is claimed: one attempt for the
     // generation and no second one.
-    const auto held = f.store->get(follower, false);
+    const auto held = f.store->get(follower, RequestReadScope::all(), false);
     REQUIRE(held.has_value());
     REQUIRE(held->blocked_by.has_value());
     CHECK(*held->blocked_by == head);
@@ -1817,7 +1960,7 @@ TEST_CASE("request store[pg]: a commit that fails after a cancel or a resolve ma
     for (const auto& id : {again, delivered, abandon})
         f.clear_owed(id);
     const auto pending = f.enqueue("k-lost-cancel");
-    const auto head = f.store->head_of(pending);
+    const auto head = f.store->head_of(pending, RequestReadScope::all());
     REQUIRE(head.has_value());
     fail_commit_after_update(f);
 
@@ -2015,7 +2158,7 @@ TEST_CASE("resolution service[pg]: a cancel is applied when the sender stored it
     // The first cancel matches nothing (the row is owed); then the sender stores its row and
     // clears the flag, so the fresh read shows a request that is not owed and is still waiting.
     rig.backend.after_first_miss = [&] {
-        REQUIRE(f.store->mark_audit_written(id, 1).value());
+        REQUIRE(f.store->mark_audit_written(id, 1, f.column(id, "outcome_reason")).value());
     };
     const auto done = rig.service.cancel(rig.actor, id, std::nullopt);
     REQUIRE(done.has_value());
@@ -2130,4 +2273,96 @@ TEST_CASE("resolution service[pg]: a cancel of a request that is being sent is i
     CHECK(rig.rows[1].result == "denied");
     CHECK(rig.count_rows("outbound.request.outcome", "recorded") == 0);
     CHECK(rig.count_rows(kCancelAuditAction, "failure") == 0);
+}
+
+// --- an owed row and the sweep of an overdue check
+// ------------------------------------------------
+
+namespace {
+
+SettleSpec check_settle(ProbeStep step, std::string reason, std::chrono::seconds delay) {
+    SettleSpec spec;
+    spec.to = S::NeedsResolution;
+    spec.result = reason;
+    spec.reason = std::move(reason);
+    spec.probe = step;
+    spec.probe_delay = delay;
+    return spec;
+}
+
+/// A request whose unclear send opened a check, whose check asked again (reason probe_retry) and
+/// whose outcome row for that is still owed; the attempt number is 2 and the check is open.
+std::string owing_check(Fixture& f, const std::string& key) {
+    const auto id = f.enqueue(key);
+    const auto sent = f.claim();
+    REQUIRE(sent.id == id);
+    REQUIRE(f.store->record_send_intent(id, *sent.attempt_token, fence(), std::chrono::seconds{60})
+                .value());
+    REQUIRE(f.store
+                ->settle(id, *sent.attempt_token,
+                         check_settle(ProbeStep::Open, "ambiguous_send", std::chrono::seconds{60}),
+                         fence())
+                .value());
+    f.clear_owed(id);
+    f.sql("UPDATE outbound_request_store.request SET probe_next_at = now() - interval '1 second' "
+          "WHERE id = '" +
+          id + "'");
+    const auto check = f.claim();
+    REQUIRE(check.id == id);
+    REQUIRE(check.claim_is_probe);
+    REQUIRE(f.store->record_send_intent(id, *check.attempt_token, fence()).value());
+    REQUIRE(f.store
+                ->settle(id, *check.attempt_token,
+                         check_settle(ProbeStep::Again, "probe_retry", std::chrono::seconds{30}),
+                         fence())
+                .value());
+    REQUIRE(f.column(id, "audit_owed") == "true");
+    REQUIRE(f.column(id, "outcome_reason") == "probe_retry");
+    REQUIRE(f.column(id, "attempt_no") == "2");
+    return id;
+}
+
+} // namespace
+
+TEST_CASE("resolution service[pg]: an owed row whose check is swept before its flag clear is "
+          "written again for the reason the request holds now",
+          "[pg][outbound_request][outbound_resolution][outbound_probe]") {
+    const bool sweep = GENERATE(true, false);
+    INFO("the sweep runs between the owed row and its flag clear: " << sweep);
+    Fixture f;
+    const auto id = owing_check(f, "k-swept");
+    ServiceRig rig{*f.store};
+    if (sweep) {
+        rig.backend.before_mark = [&] {
+            f.sql("UPDATE outbound_request_store.request SET probe_deadline = now() - interval '1 "
+                  "second', probe_next_at = now() - interval '2 seconds' WHERE id = '" +
+                  id + "'");
+            const auto ended = f.store->end_overdue_probes(10, fence());
+            REQUIRE(ended.has_value());
+            CHECK(*ended == 1);
+        };
+    }
+    ResolveCommand command;
+    command.id = id;
+    command.action = ResolveAction::Delivered;
+    command.expected_attempt_no = 2;
+    const auto done = rig.service.resolve(rig.actor, command);
+    REQUIRE(done.has_value());
+    CHECK(f.column(id, "state") == "delivered");
+    CHECK(f.column(id, "audit_owed") == "false");
+    CHECK(f.column(id, "probe_deadline IS NULL") == "true");
+
+    // The sender's row for probe_retry; with the sweep, a second one for probe_timed_out, because
+    // the first clear found another reason and left the flag set (the change then matched
+    // nothing). The operator's change is made once the flag is clear, never over an owed row.
+    std::vector<std::string> owed_rows;
+    for (const auto& row : rig.rows) {
+        if (row.action == "outbound.request.outcome")
+            owed_rows.push_back(row.detail);
+    }
+    REQUIRE(owed_rows.size() == (sweep ? 2U : 1U));
+    CHECK(owed_rows[0].find("reason=probe_retry") != std::string::npos);
+    if (sweep)
+        CHECK(owed_rows[1].find("reason=probe_timed_out") != std::string::npos);
+    CHECK(rig.backend.changes == (sweep ? 2 : 1));
 }

@@ -597,6 +597,30 @@ TEST_CASE("collection settings routes: a caller without the global grant is refu
     CHECK_FALSE(rig.store->get(rig.root)->has_value());
 }
 
+TEST_CASE("collection settings routes: a missing grant on an enforcement view this server cannot "
+          "confirm is a 503 on a group route, and the fleet list keeps its 403",
+          "[pg][routes][collection_settings][unconfirmed_view]") {
+    RoutesRig rig;
+    const auto nobody = rig.cookie("nobody_uc");
+    const std::string list_path = "/api/v1/inventory/software/collection-settings";
+    // Healthy and fresh: a definitive refusal on both.
+    REQUIRE(rig.call("GET", rig.doc_path(rig.group_p), nobody)->status == 403);
+    REQUIRE(rig.call("GET", list_path, nobody)->status == 403);
+
+    // The stored flag is gone, so this server's refresh cannot confirm it, and its view ages past
+    // the bound. The cached flag still says RBAC is on.
+    exec_sql(rig.rbac_bundle.dsn(), "DELETE FROM rbac_store.rbac_meta WHERE key = 'rbac_enabled'");
+    rig.rbac.age_refresh_state_for_test(std::chrono::milliseconds(5200));
+    REQUIRE(rbac_enforcement_label(&rig.rbac) == RbacEnforcementLabel::kEnabled);
+    REQUIRE(rig.rbac.rbac_enabled_view_degraded());
+
+    const auto group_read = rig.call("GET", rig.doc_path(rig.group_p), nobody);
+    CHECK(group_read->status == 503);
+    // The fleet list is gated by the plain permission check, whose answer is the same 403.
+    CHECK(rig.call("GET", list_path, nobody)->status == 403);
+    CHECK(rig.rbac.rbac_enabled_view_degraded());
+}
+
 TEST_CASE("collection settings routes: with RBAC enforcement off, reads follow the legacy rule and "
           "writes need the administrator role",
           "[pg][routes][collection_settings]") {

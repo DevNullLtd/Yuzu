@@ -305,6 +305,8 @@ TEST_CASE("governor counters: every trailer is counted under the one outcome it 
     CHECK(cg::outcome_of("invalid", "secret_not_delivered", false) == O::secret_refused);
     CHECK(cg::outcome_of("internal_error", "slice_failed", false) == O::failed);
     CHECK(cg::outcome_of("internal_error", "action_failed", false) == O::failed);
+    CHECK(cg::outcome_of("refused", "place_changed", false) == O::invalid); // a delete that changed nothing
+    CHECK(cg::outcome_of("failed", "delete_unverified", false) == O::failed); // a delete the OS did not answer as asked
     CHECK_FALSE(cg::outcome_of("busy", "something_else", false).has_value());
     for (const char* cause : {"call_in_progress", "deadline_exceeded", "abandoned_call_pending"})
         CHECK_FALSE(cg::outcome_of("busy", cause, false).has_value()); // a read's cause is no admission
