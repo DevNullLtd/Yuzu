@@ -2460,6 +2460,8 @@ if build_server
       'unit/server/test_outbound_panel_render.cpp', # outbound REST engine (PR 2.7): the panel renderer (pure, no PG)
       'unit/server/test_outbound_panel_routes.cpp', # outbound REST engine (PR 2.7): the panel fragment, script route and script pins (TestRouteSink, no PG)
       'unit/server/test_mcp_tools_outbound.cpp', # outbound REST engine (PR 1.4): list/get_outbound_connection MCP tools
+      'unit/server/test_outbound_submit_batch.cpp', # outbound REST engine: batch shape and runner over fakes; repeat, order and caps on PG
+      'unit/server/test_outbound_submit_batch_ticket.cpp', # outbound REST engine: batch ticket subject and gate checks (pure, no PG)
       'unit/server/test_outbound_submit_ticket.cpp', # outbound REST engine (PR 1.8): MCP submit arguments, ticket subject, gate checks (pure, no PG)
       'unit/server/test_oidc_egress_policy.cpp', # #5692: pure address-class policy for OIDC fetches
       'unit/server/test_oidc_egress.cpp', # #5692: the policy applied to real fetches (pin, refusal, cross-host)

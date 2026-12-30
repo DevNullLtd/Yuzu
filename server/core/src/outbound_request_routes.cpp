@@ -1,11 +1,14 @@
 /// @file outbound_request_routes.cpp
-/// `/api/v1/outbound/requests` route registration, the strict body parser and the request views -
-/// see outbound_request_routes.hpp for the gate, answer and audit contract.
+/// `/api/v1/outbound/requests` route registration (the single and the batch submit, the list and
+/// the get), the strict body parser and the request views - see outbound_request_routes.hpp for the
+/// gate, answer and audit contract.
 
 #include "outbound_request_routes.hpp"
 
 #include <charconv>
+#include <chrono>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <map>
 #include <optional>
@@ -16,7 +19,7 @@
 #include <spdlog/spdlog.h>
 #include <yuzu/metrics.hpp>
 
-#include "body_cap_policy.hpp" // the pre-routing twin of kSubmitBodyMaxBytes
+#include "body_cap_policy.hpp" // the pre-routing twin of kSubmitBodyMaxBytes and kBatchBodyMaxBytes
 #include "outbound_strict_json.hpp"
 #include "rest_a4_envelope_http.hpp"
 #include "rest_admin_session_denials.hpp"
@@ -39,7 +42,19 @@ static_assert(resolve_body_cap("POST", "/api/v1/outbound/requests").max_json_val
               "body_cap_policy.hpp's /api/v1/outbound/requests row must mirror "
               "outbound::kSubmitBodyMaxJsonValues");
 
+static_assert(resolve_body_cap("POST", "/api/v1/outbound/requests/batch").max_body_bytes ==
+                  ob::kBatchBodyMaxBytes,
+              "body_cap_policy.hpp's /api/v1/outbound/requests/batch row must mirror "
+              "outbound::kBatchBodyMaxBytes");
+static_assert(resolve_body_cap("POST", "/api/v1/outbound/requests/batch").max_json_values ==
+                  ob::kBatchBodyMaxJsonValues,
+              "body_cap_policy.hpp's /api/v1/outbound/requests/batch row must mirror "
+              "outbound::kBatchBodyMaxJsonValues");
+
 constexpr const char* kSubmitVerb = "outbound.request.submit";
+constexpr const char* kBatchVerb = "outbound.request.submit_batch";
+static_assert(std::string_view{kBatchVerb} == ob::kBatchAuditAction,
+              "the route's batch audit verb must be the one the runner writes");
 constexpr std::int64_t kDefaultPage = 50;
 /// The start of every reason an operator action writes (outbound_request.hpp, `reason`).
 constexpr std::string_view kOperatorReasonPrefix = "operator_";
@@ -352,12 +367,15 @@ void OutboundRequestRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                    ob::kStoreUnavailableRetrySeconds);
     };
 
-    // The service and its stores are open (and, for a read, the scope closure is wired). 503 with
-    // the store wait when not. Only a submit is counted: the metric counts refused submits.
-    const auto ready = [this, answer_unavailable](httplib::Response& res, bool reading) {
+    // The service and its stores are open (and, for a read, the scope closure is wired; for a
+    // batch, the runner). 503 with the store wait when not. Only a submit is counted: the metric
+    // counts refused submits.
+    const auto ready = [this, answer_unavailable](httplib::Response& res, bool reading,
+                                                  bool batch = false) {
         const bool wired =
-            reading ? static_cast<bool>(deps_.get_fn && deps_.list_fn && deps_.read_scope_fn)
-                    : static_cast<bool>(deps_.submit_fn);
+            reading
+                ? static_cast<bool>(deps_.get_fn && deps_.list_fn && deps_.read_scope_fn)
+                : (batch ? static_cast<bool>(deps_.batch_fn) : static_cast<bool>(deps_.submit_fn));
         if (wired && deps_.ready_fn && deps_.ready_fn())
             return true;
         answer_unavailable(res, /*counted=*/!reading);
@@ -401,52 +419,72 @@ void OutboundRequestRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
     };
 
     // One row of the route's own for a refusal it makes before the service runs.
-    const auto refuse_audited = [this, count](const httplib::Request& req, httplib::Response& res,
-                                              int status, std::string_view message,
-                                              std::string_view reason, std::string_view remediation,
-                                              std::string_view metric_reason) {
-        count(metric_reason);
-        (void)detail::emit_behavioral_audit(
-            deps_.audit_fn, req, res, kSubmitVerb, "denied", kTargetType, "new",
-            "reason=" + std::string{reason} +
-                " correlation_id=" + detail::ensure_correlation_id(res));
-        rest_error(res, status, message, reason, remediation);
-    };
+    const auto refuse_audited =
+        [this, count](const httplib::Request& req, httplib::Response& res, const char* verb,
+                      int status, std::string_view message, std::string_view reason,
+                      std::string_view remediation, std::string_view metric_reason) {
+            count(metric_reason);
+            (void)detail::emit_behavioral_audit(
+                deps_.audit_fn, req, res, verb, "denied", kTargetType, "new",
+                "reason=" + std::string{reason} +
+                    " correlation_id=" + detail::ensure_correlation_id(res));
+            rest_error(res, status, message, reason, remediation);
+        };
 
-    sink.Post("/api/v1/outbound/requests", [this, unwired, ready, count,
-                                            refuse_audited](const httplib::Request& req,
-                                                            httplib::Response& res) {
+    // The gates a submit and a batch share, in order: prepare, unwired, auth_fn, an engine
+    // principal, perm_fn (OutboundRequest:Execute), a federated principal, the same-site check,
+    // step-up, ready. `verb` is the route's audit verb. `step_up` is the route's own step-up call,
+    // so each route passes its own label as a literal. Gives the session, or nullopt when the call
+    // has been answered.
+    const auto submit_gate =
+        [this, unwired, ready, count, refuse_audited](
+            const httplib::Request& req, httplib::Response& res, const char* verb, bool batch,
+            const std::function<bool(const std::optional<auth::Session>&)>& step_up)
+        -> std::optional<auth::Session> {
         (void)prepare(res);
         if (unwired(res))
-            return;
-        const auto session = deps_.auth_fn(req, res);
+            return std::nullopt;
+        auto session = deps_.auth_fn(req, res);
         if (!session)
-            return;
+            return std::nullopt;
         if (session->is_engine()) {
             count(ob::kRefusedForbidden);
-            if (detail::deny_engine_session(*session, req, res, deps_.audit_fn, kSubmitVerb,
+            if (detail::deny_engine_session(*session, req, res, deps_.audit_fn, verb,
                                             kTargetType.c_str(), "new"))
-                return;
+                return std::nullopt;
         }
         // The permission gate also refuses a service-scoped token, and an MCP-tier token by the
         // tier policy (a supervised token is told to use the MCP tool and its approval ticket).
         if (!deps_.perm_fn(req, res, kTargetType, "Execute")) {
             count(ob::kRefusedForbidden);
-            return;
+            return std::nullopt;
         }
         // The root principal of a token is its owner, so a token of a federated owner is refused
         // here too.
         if (ob::is_federated_principal(session->username)) {
-            refuse_audited(req, res, 403, ob::kFederatedMessage, ob::kFederatedReason,
+            refuse_audited(req, res, verb, 403, ob::kFederatedMessage, ob::kFederatedReason,
                            ob::kFederatedRemediation, ob::kRefusedForbidden);
-            return;
+            return std::nullopt;
         }
-        if (deps_.write_gate.refuse_cross_site(deps_.audit_fn, req, res, kSubmitVerb))
-            return;
-        if (deps_.step_up_fn &&
-            !deps_.step_up_fn(req, res, *session, "POST /api/v1/outbound/requests"))
-            return;
-        if (!ready(res, false))
+        if (deps_.write_gate.refuse_cross_site(deps_.audit_fn, req, res, verb))
+            return std::nullopt;
+        if (!step_up(session))
+            return std::nullopt;
+        if (!ready(res, false, batch))
+            return std::nullopt;
+        return session;
+    };
+
+    sink.Post("/api/v1/outbound/requests", [this, submit_gate, count,
+                                            refuse_audited](const httplib::Request& req,
+                                                            httplib::Response& res) {
+        const auto session = submit_gate(
+            req, res, kSubmitVerb, /*batch=*/false,
+            [&](const std::optional<auth::Session>& session) {
+                return !deps_.step_up_fn ||
+                       deps_.step_up_fn(req, res, *session, "POST /api/v1/outbound/requests");
+            });
+        if (!session)
             return;
 
         if (req.body.size() > ob::kSubmitBodyMaxBytes) {
@@ -456,8 +494,8 @@ void OutboundRequestRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         }
         const auto body = ob::parse_submit_body(req.body);
         if (!body) {
-            refuse_audited(req, res, 400, body.error().message, body.error().reason, {},
-                           ob::kRefusedBadRequest);
+            refuse_audited(req, res, kSubmitVerb, 400, body.error().message, body.error().reason,
+                           {}, ob::kRefusedBadRequest);
             return;
         }
 
@@ -496,6 +534,61 @@ void OutboundRequestRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         res.set_header("Location", "/api/v1/outbound/requests/" + accepted->request_id);
         res.status = accepted->existing ? 200 : 202;
         res.set_content(ok_json(std::move(data)), "application/json");
+    });
+
+    // The batch submit: the same gate under its own verb and label, then the call is read whole
+    // and refused whole, and the runner submits the items in order (outbound_submit_batch.hpp).
+    sink.Post("/api/v1/outbound/requests/batch", [this, submit_gate, count,
+                                                  refuse_audited](const httplib::Request& req,
+                                                                  httplib::Response& res) {
+        const auto session = submit_gate(
+            req, res, kBatchVerb, /*batch=*/true, [&](const std::optional<auth::Session>& session) {
+                return !deps_.step_up_fn ||
+                       deps_.step_up_fn(req, res, *session, "POST /api/v1/outbound/requests/batch");
+            });
+        if (!session)
+            return;
+
+        if (req.body.size() > ob::kBatchBodyMaxBytes) {
+            count(ob::kRefusedBadRequest);
+            rest_error(res, 413, "request body too large", "body_too_large");
+            return;
+        }
+        const auto doc = ob::parse_strict(req.body, ob::kBatchBodyMaxBytes);
+        if (!doc || !doc->is_object()) {
+            refuse_audited(req, res, kBatchVerb, 400, kNotObject, "bad_body", {},
+                           ob::kRefusedBadRequest);
+            return;
+        }
+        const auto batch = ob::parse_batch(*doc, ob::kRestBatchLimits);
+        if (!batch) {
+            refuse_audited(req, res, kBatchVerb, 400, ob::batch_fault_text(batch.error()),
+                           batch.error().reason, {}, ob::kRefusedBadRequest);
+            return;
+        }
+
+        ob::BatchCaller caller;
+        caller.principal = session->username;
+        caller.correlation_id = detail::ensure_correlation_id(res);
+        caller.surface = ob::SubmitSurface::Rest;
+        if (deps_.attribution_fn)
+            caller.attribution = deps_.attribution_fn(req);
+        // Recorded for the day tokens can be recalled; a token id past the column is not recorded.
+        if (!session->api_token_id.empty() && session->api_token_id.size() <= ob::kMaxTokenIdBytes)
+            caller.token_id = session->api_token_id;
+
+        const auto outcome = deps_.batch_fn(*batch, batch->ttl.value_or(ob::kDefaultTtl), caller);
+        if (outcome.call_error) {
+            // No item has a result: the answer is the single submit's for this error. The service
+            // counts a refusal of the first item; a call whose own first audit row was not stored
+            // reached no item and is not counted.
+            refuse_with(res, ob::submit_refusal_of(*outcome.call_error));
+            return;
+        }
+        if (!outcome.audit_persisted)
+            res.set_header("Sec-Audit-Failed", "true");
+        res.status = 200;
+        res.set_content(ok_json(ob::batch_view(outcome)), "application/json");
     });
 
     sink.Get("/api/v1/outbound/requests", [this, read_gate, slug_of](const httplib::Request& req,

@@ -329,6 +329,10 @@ constexpr ExpectedResolution kExpected[] = {
     {"POST",   "/api/v1/outbound/requests",                            1024u * 1024, true, "outbound_requests"},
     {"GET",    "/api/v1/outbound/requests",                            1024u * 1024, true, "outbound_requests"},
     {"GET",    "/api/v1/outbound/requests/0b9b1f0e-6f0a-4c36-9f55-0f2f6f3a1111", 1024u * 1024, true, "outbound_requests"},
+    {"POST",   "/api/v1/outbound/requests/0b9b1f0e-6f0a/cancel",       1024u * 1024, true, "outbound_requests"},
+    // The batch submit has its own row (same size, a larger value budget), by segment match.
+    {"POST",   "/api/v1/outbound/requests/batch",                      1024u * 1024, true, "outbound_requests_batch"},
+    {"POST",   "/api/v1/outbound/requests/batchevil",                  1024u * 1024, true, "outbound_requests"},
     {"POST",   "/api/v1/outbound/requestsevil",                        4u * 1024 * 1024, false, "default"},
     // Catch-all default — ordinary JSON/form traffic.
     {"POST",   "/api/v1/some-ordinary-mutation-route",    4u * 1024 * 1024,   false, "default"},
@@ -380,6 +384,7 @@ constexpr std::string_view kExpectedPathClasses[] = {
     "crypto_revocation_sources",
     "outbound_connections",
     "outbound_requests",
+    "outbound_requests_batch",
     "software_curation",
     "software_alias_pack",
     "software_collection_settings",
@@ -556,7 +561,8 @@ TEST_CASE("kBodyCapTable: the row count is locked", "[body_cap]") {
     // + file_search_jobs(1: the file search job routes, 4 MiB and 12000 values).
     // + outbound_connections(1: the outbound connection routes, 96 KiB and 2000 values).
     // + outbound_requests(1: the outbound request routes, 1 MiB and 1000 values).
-    CHECK(std::size(kBodyCapTable) == 51);
+    // + outbound_requests_batch(1: the batch submit, 1 MiB and 5000 values).
+    CHECK(std::size(kBodyCapTable) == 52);
 }
 
 // The guardian_baseline row is derived from the write bounds (guardian_baseline_ops_types.hpp),
@@ -703,6 +709,11 @@ TEST_CASE("resolve_body_cap: requires_measurable is ON for /mcp/ and upload_sess
               .requires_measurable);
     CHECK(resolve_body_cap("POST", "/api/v1/outbound/requests").requires_measurable);
     CHECK(resolve_body_cap("POST", "/api/v1/outbound/requests").max_json_values == 1'000);
+    CHECK(resolve_body_cap("POST", "/api/v1/outbound/requests/batch").requires_measurable);
+    CHECK(resolve_body_cap("POST", "/api/v1/outbound/requests/batch").max_json_values == 5'000);
+    // The longer row outranks the shorter one for the batch path only.
+    CHECK(resolve_body_cap("POST", "/api/v1/outbound/requests/0b9b1f0e-6f0a/cancel")
+              .max_json_values == 1'000);
     CHECK(resolve_body_cap("GET", "/api/v1/file-search/jobs/abc123").requires_measurable);
     CHECK(resolve_body_cap("POST", "/api/v1/file-search/jobs/abc123/cancel").requires_measurable);
     // The bodyless feed read stays on the catch-all, which does not require one.

@@ -15,6 +15,10 @@
  * .../resolve (in `namespace outbound_resolution_tools`, below): fake ToolDeps closures for
  * ResolutionService; the cases that mint, approve and consume a real approval ticket carry [pg].
  *
+ * The cases for `submit_outbound_request_batch` (many submits in one call, one approval) sit in the
+ * same namespace as the single submit's, over the same fake closures: its tool record, its
+ * handler called directly, and its approval ticket against Postgres.
+ *
  * The PR 2.4 cases for `replay_outbound_request` (approval-gated like the two above, its ticket
  * binding the preview token) and `preview_outbound_request` (a read of what the next send would be,
  * also approval-gated at the supervised tier, its ticket naming the request) sit in the same
@@ -38,6 +42,8 @@
 #include "mcp_policy.hpp"
 #include "outbound_resolution_routes.hpp"
 #include "outbound_resolution_service.hpp"
+#include "outbound_submit_batch.hpp"
+#include "outbound_submit_batch_ticket.hpp"
 #include "outbound_submit_common.hpp"
 #include "outbound_submit_ticket.hpp"
 #include "step_up_mcp_policy.hpp"
@@ -55,7 +61,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <expected>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -721,6 +729,29 @@ struct Harness {
     /// not used.
     ob::OutboundEnqueueService* service{nullptr};
     ob::SubmitRequest last_submit;
+
+    // The batch tool. The dry run fails for the item with caller key `dry_fail_key` and answers an
+    // existing request for the item with caller key `existing_key`; `content_digest` makes the
+    // payload digest depend on the item (the single tool's tests keep one constant digest).
+    // `batch_room` and the batch runner are fakes too: the runner answers `batch_outcome`, or one
+    // queued entry per item when that holds none.
+    bool content_digest{false};
+    std::optional<std::string> dry_fail_key;
+    std::optional<ob::RequestError> dry_fail_error;
+    std::optional<std::string> existing_key;
+    std::int32_t dry_body_bytes{10};
+    bool wire_batch{true};
+    int room_calls{0};
+    std::optional<ob::RequestError> room_error;
+    std::int64_t last_room_bytes{-1};
+    std::int64_t last_room_requests{-1};
+    std::string last_room_submitter;
+    int batch_calls{0};
+    ob::BatchArguments last_batch;
+    std::chrono::seconds last_batch_ttl{0};
+    ob::BatchCaller last_batch_caller;
+    ob::BatchOutcome batch_outcome;
+
     std::vector<ob::RequestRecord> records;
     std::optional<ob::RequestError> read_error;
     ob::ListFilter last_filter;
@@ -789,11 +820,54 @@ struct Harness {
                     return service->dry_run(r);
                 if (dry_error)
                     return std::unexpected(*dry_error);
+                if (dry_fail_key && r.caller_key == dry_fail_key)
+                    return std::unexpected(dry_fail_error.value_or(ob::RequestError::BadVariables));
                 ob::DryRunResult out;
                 out.payload_digest[0] = 0x77;
+                if (content_digest) {
+                    std::string text =
+                        r.pack + "|" + r.definition_id + "|" + std::to_string(r.connection_id) +
+                        "|" + r.ordering_key.value_or("-") + "|" + r.caller_key.value_or("-");
+                    for (const auto& [name, value] : r.variables)
+                        text += "|" + name + "=" + value;
+                    if (const auto d = ob::digest_fields(
+                            std::vector<std::string_view>{std::string_view{text}}))
+                        out.payload_digest = *d;
+                }
+                out.body_bytes = dry_body_bytes;
                 out.existing = existing;
+                if (existing_key && r.caller_key == existing_key)
+                    out.existing = ob::KeyMatch{kRequestId, ob::RequestState::Pending};
                 return out;
             };
+            p.batch_room = [this](std::string_view submitter, std::int64_t bytes,
+                                  std::int64_t requests) -> std::expected<bool, ob::RequestError> {
+                ++room_calls;
+                last_room_submitter = std::string{submitter};
+                last_room_bytes = bytes;
+                last_room_requests = requests;
+                if (room_error)
+                    return std::unexpected(*room_error);
+                return true;
+            };
+            if (wire_batch)
+                p.submit_batch = [this](const ob::BatchArguments& batch, std::chrono::seconds ttl,
+                                        const ob::BatchCaller& caller) {
+                    ++batch_calls;
+                    last_batch = batch;
+                    last_batch_ttl = ttl;
+                    last_batch_caller = caller;
+                    ob::BatchOutcome out = batch_outcome;
+                    if (out.entries.empty() && !out.call_error) {
+                        for (std::size_t i = 0; i < batch.items.size(); ++i) {
+                            ob::BatchEntry e;
+                            e.result = ob::BatchResult::Queued;
+                            e.request_id = "req-" + std::to_string(i + 1);
+                            out.entries.push_back(e);
+                        }
+                    }
+                    return out;
+                };
             p.attribution = [](const httplib::Request&) {
                 return ob::SubmitAttribution{"agent", "203.0.113.9", "mcp-client", "", "admin"};
             };
@@ -1835,7 +1909,8 @@ public:
     find_by_key(const ob::Sha256Digest&, std::string_view) const override {
         return std::optional<ob::KeyHit>{};
     }
-    std::expected<bool, ob::RequestError> has_room(std::string_view, std::int32_t) const override {
+    std::expected<bool, ob::RequestError> has_room(std::string_view, std::int64_t,
+                                                   std::int64_t) const override {
         return true;
     }
 };
@@ -2137,6 +2212,895 @@ TEST_CASE(
     CHECK(lost["data"]["retry_after_ms"].is_null());
     CHECK(lost["data"]["remediation"].get<std::string>().find("same caller key") !=
           std::string::npos);
+}
+
+// ---- submit_outbound_request_batch --------------------------------------------------------------
+
+namespace {
+
+constexpr const char* kSubmitBatch = "submit_outbound_request_batch";
+
+json batch_item(int n) {
+    return {{"connection_id", 3},
+            {"pack", "fixture"},
+            {"definition_id", "create_ticket"},
+            {"variables", {{"summary", "VARIABLE-MARKER-" + std::to_string(n)}, {"priority", "2"}}},
+            {"caller_key", "CALLER-KEY-MARKER-" + std::to_string(n)}};
+}
+
+json batch_args(int count = 3) {
+    json items = json::array();
+    for (int i = 1; i <= count; ++i)
+        items.push_back(batch_item(i));
+    return {{"items", items}};
+}
+
+/// What a tool-result wraps is the payload itself, so a direct call is read as JSON.
+std::string plain_tool_result(std::string_view payload, const char*) {
+    return std::string{payload};
+}
+
+/// The handler of the batch tool called with a context built by hand, as the registry calls it:
+/// no approval gate in front, so the lifetime that remains is whatever the test passes.
+struct DirectCall {
+    ob::BatchOutcome outcome;
+    int batch_calls{0};
+    ob::BatchArguments last_batch;
+    std::chrono::seconds last_ttl{0};
+    ob::BatchCaller last_caller;
+    bool wire_batch{true};
+    bool wire_session{true};
+    bool wire_attribution{true};
+    bool perm_result{true};
+    bool audit_succeeds{true};
+    std::string tier{"supervised"};
+    std::string username{"alice"};
+    std::string token_id{"tok-1"};
+    std::vector<std::string> perm_calls;
+    std::vector<std::string> audits; // "result|detail"
+    long last_retry_hint{-2};
+    std::string last_error_message;
+    std::string last_error_remediation;
+    int last_error_code{0};
+
+    json run(const json& args, std::optional<std::chrono::seconds> remaining) {
+        ToolDeps deps;
+        deps.session_fn = [this](const httplib::Request&) -> std::optional<auth::Session> {
+            if (!wire_session)
+                return std::nullopt;
+            auth::Session s;
+            s.username = username;
+            s.role = auth::Role::admin;
+            s.mcp_tier = tier;
+            s.api_token_id = token_id;
+            return s;
+        };
+        deps.outbound_request_ports.submit_batch = nullptr;
+        if (wire_batch)
+            deps.outbound_request_ports.submit_batch = [this](const ob::BatchArguments& b,
+                                                              std::chrono::seconds ttl,
+                                                              const ob::BatchCaller& c) {
+                ++batch_calls;
+                last_batch = b;
+                last_ttl = ttl;
+                last_caller = c;
+                return outcome;
+            };
+        if (wire_attribution)
+            deps.outbound_request_ports.attribution = [](const httplib::Request&) {
+                return ob::SubmitAttribution{"agent", "203.0.113.9", "mcp-client", "", "admin"};
+            };
+
+        httplib::Request req;
+        httplib::Response res;
+        res.set_header("X-Correlation-Id", "corr-1");
+        const json id = 1;
+        const ToolCallContext::PermFn perm = [this](const httplib::Request&, httplib::Response&,
+                                                    const std::string& type,
+                                                    const std::string& op) {
+            perm_calls.push_back(type + ":" + op);
+            return perm_result;
+        };
+        const ToolCallContext::AuditFn audit = [this](const std::string& result,
+                                                      const std::string& detail) {
+            audits.push_back(result + "|" + detail);
+            return audit_succeeds;
+        };
+        const ToolCallContext::A4ErrorFn a4 = [this](int code, std::string_view message,
+                                                     std::string_view remediation, long retry,
+                                                     std::string_view, bool audit_ok) {
+            last_error_code = code;
+            last_error_message = std::string{message};
+            last_error_remediation = std::string{remediation};
+            last_retry_hint = retry;
+            return json{{"error", {{"code", code}, {"audit_ok", audit_ok}}}}.dump();
+        };
+        const auto records = outbound_tool_records();
+        const auto it = std::find_if(records.begin(), records.end(), [](const ToolRecord& r) {
+            return std::string_view{r.name} == kSubmitBatch;
+        });
+        REQUIRE(it != records.end());
+        const ToolCallContext ctx{
+            req, res, id, args, tier, perm, audit, a4, &plain_tool_result, &deps, remaining};
+        it->handler(ctx);
+        // A refused permission is answered by the permission closure, which here writes nothing.
+        return res.body.empty() ? json::object() : json::parse(res.body);
+    }
+};
+
+} // namespace
+
+TEST_CASE("outbound batch tool: classification, annotations and the approver row",
+          "[mcp][outbound_request][outbound_batch]") {
+    const auto rows = tool_security_rows_for_test();
+    const auto it = std::find_if(rows.begin(), rows.end(),
+                                 [](const ToolSecurityRow& r) { return r.name == kSubmitBatch; });
+    REQUIRE(it != rows.end());
+    CHECK(it->securable == "OutboundRequest");
+    CHECK(it->operation == "Execute");
+    CHECK(it->service_scope == ServiceScopeClassForTest::kDenied);
+    const auto writes = write_tool_names_for_test();
+    CHECK(std::find(writes.begin(), writes.end(), kSubmitBatch) != writes.end());
+
+    Harness h;
+    const auto tool = h.served_tool(kSubmitBatch);
+    REQUIRE_FALSE(tool.empty());
+    // The annotations are the single tool's.
+    const auto single = h.served_tool(kSubmit);
+    CHECK(tool["annotations"]["readOnlyHint"] == false);
+    CHECK(tool["annotations"]["destructiveHint"] == true);
+    CHECK(tool["annotations"]["idempotentHint"] == false);
+    CHECK(tool["annotations"] == single["annotations"]);
+
+    // Approval-gated at the supervised tier, and no tier below it may call it.
+    CHECK(requires_approval_for_tool("supervised", kSubmitBatch, "OutboundRequest", "Execute"));
+    CHECK_FALSE(tool_exempt_from_approval(kSubmitBatch));
+    // Its ticket is decided only by an approver who holds OutboundRequest:Execute.
+    const auto* approver = ob::approver_permission_for("mcp.submit_outbound_request_batch");
+    REQUIRE(approver != nullptr);
+    CHECK(approver->securable == "OutboundRequest");
+    CHECK(approver->operation == "Execute");
+}
+
+TEST_CASE("outbound batch tool: operator and readonly tokens are refused and nothing is read",
+          "[mcp][outbound_request][outbound_batch]") {
+    for (const std::string tier : {"readonly", "operator"}) {
+        INFO("tier: " << tier);
+        Harness h;
+        h.tier = tier;
+        const auto e = error_of(h.call(kSubmitBatch, batch_args()));
+        CHECK(e["code"] == kTierDenied);
+        CHECK(h.batch_calls == 0);
+        CHECK(h.dry_run_calls == 0);
+        CHECK(h.room_calls == 0);
+    }
+    // A supervised call with no approval manager wired mints nothing and runs nothing.
+    Harness h;
+    const auto e = error_of(h.call(kSubmitBatch, batch_args()));
+    CHECK(e["code"] == kTierDenied);
+    CHECK(h.batch_calls == 0);
+}
+
+TEST_CASE("outbound batch tool: the input schema bounds the items, requires a key for each and "
+          "bounds the lifetime",
+          "[mcp][outbound_request][outbound_batch]") {
+    Harness h;
+    const auto tool = h.served_tool(kSubmitBatch);
+    const auto& schema = tool["inputSchema"];
+    CHECK(schema["additionalProperties"] == false);
+    CHECK(schema["required"] == json::array({"items"}));
+    const auto& props = schema["properties"];
+    CHECK(props["items"]["type"] == "array");
+    CHECK(props["items"]["minItems"] == 1);
+    CHECK(props["items"]["maxItems"] == ob::kMcpBatchMaxItems);
+    CHECK(props["ttl_seconds"]["minimum"] == 1);
+    CHECK(props["ttl_seconds"]["maximum"] == ob::kMcpMaxTtl.count());
+    CHECK(props["approval_id"]["type"] == "string");
+    const auto& item = props["items"]["items"];
+    CHECK(item["type"] == "object");
+    CHECK(item["additionalProperties"] == false);
+    // The caller key is required here, where a single REST submit may leave it out. An item holds
+    // neither a lifetime nor an approval id.
+    const auto& required = item["required"];
+    for (const char* key : {"connection_id", "pack", "definition_id", "variables", "caller_key"})
+        CHECK(std::find(required.begin(), required.end(), key) != required.end());
+    CHECK(std::find(required.begin(), required.end(), "ordering_key") == required.end());
+    CHECK_FALSE(item["properties"].contains("ttl_seconds"));
+    CHECK_FALSE(item["properties"].contains("approval_id"));
+    CHECK(item["properties"]["caller_key"]["pattern"] == "^[A-Za-z0-9._:-]{1,128}$");
+    CHECK(item["properties"]["ordering_key"]["pattern"] == "^[A-Za-z0-9._:-]{1,128}$");
+    CHECK(item["properties"]["variables"]["additionalProperties"]["maxLength"] == 4096);
+    // The served output schema is the one the handler and the gate answer with.
+    CHECK(tool["outputSchema"] == json::parse(ob::kMcpBatchOutputSchema));
+}
+
+TEST_CASE("outbound batch tool: the description answers what an agentic worker asks",
+          "[mcp][outbound_request][outbound_batch]") {
+    Harness h;
+    const auto tool = h.served_tool(kSubmitBatch);
+    const std::string d = tool["description"].get<std::string>();
+    CHECK(d.size() < 4096);
+    for (const char* needle : {"independent",
+                               "not one transaction",
+                               "not_attempted",
+                               "existing",
+                               "unknown",
+                               "refused",
+                               "caller_key",
+                               "approval_id",
+                               "second administrator",
+                               "MFA",
+                               "OutboundRequest:Execute",
+                               "25 items",
+                               "15 seconds",
+                               "16 KiB",
+                               "same arguments",
+                               "never a value",
+                               "paused",
+                               "spent",
+                               "retry_after_ms",
+                               "ordering_key"})
+        CHECK(d.find(needle) != std::string::npos);
+    // The limits the text states are the code's.
+    static_assert(ob::kMcpBatchMaxItems == 25);
+    static_assert(ob::kBatchTimeLimit == std::chrono::seconds{15});
+    static_assert(ob::kBatchSubjectMaxBytes == 16u * 1024);
+}
+
+TEST_CASE("outbound batch tool: the handler refuses a call that did not come through the approval "
+          "gate",
+          "[mcp][outbound_request][outbound_batch][security]") {
+    DirectCall c;
+    const auto reply = c.run(batch_args(), std::nullopt);
+    CHECK(reply["error"]["code"] == kPermissionDenied);
+    CHECK(c.last_error_code == kPermissionDenied);
+    CHECK(c.batch_calls == 0);
+    CHECK(c.audits == std::vector<std::string>{"denied|reason=approval_required"});
+    // Its own tier and permission checks ran first.
+    REQUIRE_FALSE(c.perm_calls.empty());
+    CHECK(c.perm_calls.front() == "OutboundRequest:Execute");
+    // The fixed text names no value or key of the call.
+    for (const char* needle : {"VARIABLE-MARKER", "CALLER-KEY-MARKER"}) {
+        CHECK(c.last_error_message.find(needle) == std::string::npos);
+        CHECK(c.last_error_remediation.find(needle) == std::string::npos);
+    }
+}
+
+TEST_CASE("outbound batch tool: the handler runs the batch with the lifetime that remains, for the "
+          "session's principal",
+          "[mcp][outbound_request][outbound_batch]") {
+    DirectCall c;
+    for (int i = 1; i <= 2; ++i) {
+        ob::BatchEntry e;
+        e.result = i == 1 ? ob::BatchResult::Queued : ob::BatchResult::Existing;
+        e.request_id = "req-" + std::to_string(i);
+        c.outcome.entries.push_back(e);
+    }
+    auto args = batch_args(2);
+    args["ttl_seconds"] = 7200;
+    args["approval_id"] = "abc123";
+    const auto reply = c.run(args, std::chrono::seconds{3600});
+    REQUIRE(reply.contains("result"));
+    CHECK(reply["result"]["queued"] == 1);
+    CHECK(reply["result"]["existing"] == 1);
+    CHECK(reply["result"]["items"].size() == 2);
+    CHECK(yuzu::test::schema_violation(json::parse(ob::kMcpBatchOutputSchema), reply["result"]) ==
+          "");
+
+    REQUIRE(c.batch_calls == 1);
+    // What is left of the approval's lifetime, not the lifetime asked for.
+    CHECK(c.last_ttl == std::chrono::seconds{3600});
+    CHECK(c.last_caller.principal == "alice");
+    CHECK(c.last_caller.surface == ob::SubmitSurface::Mcp);
+    CHECK(c.last_caller.token_id == "tok-1");
+    CHECK(c.last_caller.correlation_id == "corr-1");
+    CHECK(c.last_caller.attribution.source_ip == "203.0.113.9");
+    CHECK(c.last_caller.attribution.principal_role == "admin");
+    // The items reach the runner in the order sent, and the approval id with them.
+    REQUIRE(c.last_batch.items.size() == 2);
+    CHECK(c.last_batch.items[0].caller_key == "CALLER-KEY-MARKER-1");
+    CHECK(c.last_batch.items[1].caller_key == "CALLER-KEY-MARKER-2");
+    CHECK(c.last_batch.approval_id == "abc123");
+    CHECK(c.perm_calls.front() == "OutboundRequest:Execute");
+
+    // The one success row counts the results; it holds no value, key or approval id.
+    REQUIRE(c.audits.size() == 1);
+    CHECK(c.audits[0].starts_with("success|"));
+    CHECK(c.audits[0].find("items=2") != std::string::npos);
+    CHECK(c.audits[0].find("queued=1") != std::string::npos);
+    CHECK(c.audits[0].find("existing=1") != std::string::npos);
+    for (const char* needle : {"VARIABLE-MARKER", "CALLER-KEY-MARKER", "abc123"})
+        CHECK(c.audits[0].find(needle) == std::string::npos);
+}
+
+TEST_CASE("outbound batch tool: a token id longer than the audit bound is cut",
+          "[mcp][outbound_request][outbound_batch]") {
+    DirectCall c;
+    c.token_id = std::string(ob::kMaxTokenIdBytes + 50, 't');
+    (void)c.run(batch_args(1), std::chrono::seconds{60});
+    REQUIRE(c.batch_calls == 1);
+    CHECK(c.last_caller.token_id.size() == ob::kMaxTokenIdBytes);
+}
+
+TEST_CASE("outbound batch tool: a call error answers as a single submit with that error does",
+          "[mcp][outbound_request][outbound_batch]") {
+    using E = ob::RequestError;
+    struct Row {
+        E error;
+        int code;
+        long retry_ms; // -1: none
+        const char* audit_result;
+    };
+    const Row rows[] = {
+        {E::QueueFull, kInternalError, 30000, "failure"},
+        {E::AuditUnavailable, kInternalError, 5000, "failure"},
+        {E::Unavailable, kInternalError, 5000, "failure"},
+        {E::OutcomeUnknown, kInternalError, -1, "failure"},
+        {E::KeyConflict, kInvalidParams, -1, "denied"},
+    };
+    for (const auto& row : rows) {
+        INFO(ob::request_error_name(row.error));
+        DirectCall c;
+        c.outcome.call_error = row.error;
+        const auto reply = c.run(batch_args(2), std::chrono::seconds{60});
+        REQUIRE(reply.contains("error"));
+        CHECK_FALSE(reply.contains("result"));
+        CHECK(c.last_error_code == row.code);
+        CHECK(c.last_retry_hint == row.retry_ms);
+        CHECK(c.last_error_message == std::string{ob::request_error_message(row.error)});
+        CHECK(c.audits == std::vector<std::string>{std::string{row.audit_result} + "|reason=" +
+                                                   std::string{ob::request_error_name(row.error)}});
+    }
+}
+
+TEST_CASE("outbound batch tool: a lost success row is reported in the answer",
+          "[mcp][outbound_request][outbound_batch]") {
+    DirectCall c;
+    c.audit_succeeds = false;
+    const auto reply = c.run(batch_args(1), std::chrono::seconds{60});
+    REQUIRE(reply.contains("result"));
+    CHECK(reply["result"]["audit_persisted"] == false);
+
+    // A row the runner could not store is reported the same way, from the outcome.
+    DirectCall d;
+    d.outcome.audit_persisted = false;
+    const auto reply2 = d.run(batch_args(1), std::chrono::seconds{60});
+    CHECK(reply2["result"]["audit_persisted"] == false);
+
+    DirectCall e;
+    const auto reply3 = e.run(batch_args(1), std::chrono::seconds{60});
+    CHECK_FALSE(reply3["result"].contains("audit_persisted"));
+}
+
+TEST_CASE("outbound batch tool: arguments the shape refuses run nothing",
+          "[mcp][outbound_request][outbound_batch]") {
+    auto too_many = batch_args(26);
+    auto no_key = batch_args(2);
+    no_key["items"][1].erase("caller_key");
+    auto twice = batch_args(2);
+    twice["items"][1]["caller_key"] = twice["items"][0]["caller_key"];
+    auto item_ttl = batch_args(2);
+    item_ttl["items"][0]["ttl_seconds"] = 60;
+    for (const auto& args :
+         {json::object(), json{{"items", json::array()}}, too_many, no_key, twice, item_ttl}) {
+        INFO(args.dump().substr(0, 80));
+        DirectCall c;
+        const auto reply = c.run(args, std::chrono::seconds{60});
+        CHECK(reply["error"]["code"] == kInvalidParams);
+        CHECK(c.batch_calls == 0);
+        REQUIRE(c.audits.size() == 1);
+        CHECK(c.audits[0].starts_with("denied|invalid arguments: "));
+        for (const char* needle : {"VARIABLE-MARKER", "CALLER-KEY-MARKER"})
+            CHECK(c.audits[0].find(needle) == std::string::npos);
+    }
+}
+
+TEST_CASE("outbound batch tool: the handler's own checks refuse before anything runs",
+          "[mcp][outbound_request][outbound_batch]") {
+    SECTION("a tier that may not execute") {
+        DirectCall c;
+        c.tier = "operator";
+        const auto reply = c.run(batch_args(), std::chrono::seconds{60});
+        CHECK(reply["error"]["code"] == kTierDenied);
+        CHECK(c.batch_calls == 0);
+    }
+    SECTION("the permission is gone") {
+        DirectCall c;
+        c.perm_result = false;
+        (void)c.run(batch_args(), std::chrono::seconds{60});
+        CHECK(c.batch_calls == 0);
+        CHECK(c.perm_calls.back() == "OutboundRequest:Execute");
+    }
+    SECTION("a federated principal") {
+        for (const char* who : {"oidc:https://idp.example/u1", "saml:alice", "engine:worker"}) {
+            INFO(who);
+            DirectCall c;
+            c.username = who;
+            const auto reply = c.run(batch_args(), std::chrono::seconds{60});
+            CHECK(reply["error"]["code"] == kPermissionDenied);
+            CHECK(c.last_retry_hint == -1);
+            CHECK(c.batch_calls == 0);
+            CHECK(c.audits == std::vector<std::string>{std::string{"denied|reason="} +
+                                                       std::string{ob::kFederatedReason}});
+        }
+    }
+    SECTION("a session that cannot be read") {
+        DirectCall c;
+        c.wire_session = false;
+        const auto reply = c.run(batch_args(), std::chrono::seconds{60});
+        CHECK(reply["error"]["code"] == kInternalError);
+        CHECK(c.last_retry_hint > 0);
+        CHECK(c.batch_calls == 0);
+    }
+    SECTION("an unwired runner answers an internal error with no hint and runs nothing") {
+        DirectCall c;
+        c.wire_batch = false;
+        const auto reply = c.run(batch_args(), std::chrono::seconds{60});
+        CHECK(reply["error"]["code"] == kInternalError);
+        CHECK(c.last_retry_hint == -1);
+        CHECK(c.batch_calls == 0);
+    }
+}
+
+// ---- the approval ticket of a batch, against a real approval store ------------------------------
+
+namespace {
+
+/// A supervised fixture for the batch tool: the single tool's fixture, over the same fakes, with
+/// the digest depending on the item.
+struct SupervisedBatch {
+    yuzu::test::ApprovalManagerPg appr;
+    Harness h;
+    SupervisedBatch() {
+        appr->create_tables();
+        h.approvals = appr.get();
+        h.content_digest = true;
+    }
+
+    std::string mint(const json& args) {
+        const auto first = h.call(kSubmitBatch, args);
+        if (!first.contains("error") || !first["error"].contains("code") ||
+            first["error"]["code"] != kApprovalRequired)
+            return {};
+        if (!first["error"].contains("data") || !first["error"]["data"].contains("approval_id"))
+            return {};
+        return first["error"]["data"]["approval_id"].get<std::string>();
+    }
+
+    [[nodiscard]] std::size_t pending() const {
+        const auto count = appr->pending_count_checked();
+        REQUIRE(count.has_value());
+        return static_cast<std::size_t>(*count);
+    }
+
+    void age(const std::string& id, std::int64_t seconds) {
+        auto lease = appr.pool().acquire();
+        REQUIRE(lease);
+        const auto res = yuzu::server::pg::exec_params(
+            lease.get(),
+            "UPDATE approval_manager.approvals SET submitted_at = submitted_at - $1::bigint "
+            "WHERE id = $2",
+            std::vector<std::string>{std::to_string(seconds), id});
+        REQUIRE(res.status() == PGRES_COMMAND_OK);
+    }
+
+    [[nodiscard]] std::optional<Approval> ticket(const std::string& id) const {
+        const auto r = appr->get_checked(id);
+        REQUIRE(r.has_value());
+        return *r;
+    }
+
+    /// An approved ticket for `args`, then the call that uses it.
+    json approved_call(const json& args) {
+        const auto id = mint(args);
+        REQUIRE_FALSE(id.empty());
+        REQUIRE(appr->approve(id, "reviewer-bob", "ok"));
+        auto with_ticket = args;
+        with_ticket["approval_id"] = id;
+        return h.call(kSubmitBatch, with_ticket);
+    }
+};
+
+} // namespace
+
+TEST_CASE(
+    "outbound batch ticket[pg]: the ticket's subject names lengths only, and the mint says who "
+    "approves",
+    "[pg][mcp][outbound_request][outbound_batch]") {
+    SupervisedBatch s;
+    auto args = batch_args(3);
+    args["items"][1]["ordering_key"] = "ORDERING-KEY-MARKER";
+    const auto first = s.h.call(kSubmitBatch, args);
+    REQUIRE(first.contains("error"));
+    CHECK(first["error"]["code"] == kApprovalRequired);
+    REQUIRE(first["error"]["data"].contains("approval_id"));
+    const std::string id = first["error"]["data"]["approval_id"].get<std::string>();
+    const std::string remediation = first["error"]["data"]["remediation"].get<std::string>();
+    CHECK(remediation.find("second administrator") != std::string::npos);
+    CHECK(remediation.find("MFA") != std::string::npos);
+    CHECK(remediation.find("OutboundRequest:Execute") != std::string::npos);
+    // Every item was read before the ticket, and nothing was queued.
+    CHECK(s.h.dry_run_calls == 3);
+    CHECK(s.h.room_calls == 1);
+    CHECK(s.h.batch_calls == 0);
+
+    const auto stored = s.ticket(id);
+    REQUIRE(stored.has_value());
+    CHECK(stored->definition_id == "mcp.submit_outbound_request_batch");
+    CHECK(stored->submitted_by == "alice");
+    CHECK(ob::is_batch_subject(stored->scope_expression));
+    CHECK_FALSE(ob::is_submit_subject(stored->scope_expression));
+    CHECK(stored->scope_expression.find("items: 3") != std::string::npos);
+    CHECK(stored->scope_expression.find("summary: 17 bytes") != std::string::npos);
+    CHECK(stored->scope_expression.find("ordering_key: present") != std::string::npos);
+    for (const auto* needle : {"VARIABLE-MARKER", "CALLER-KEY-MARKER", "ORDERING-KEY-MARKER"})
+        CHECK(stored->scope_expression.find(needle) == std::string::npos);
+
+    // A second call with the same arguments is handed the same ticket, not a new one.
+    CHECK(s.mint(args) == id);
+    CHECK(s.pending() == 1);
+}
+
+TEST_CASE("outbound batch ticket[pg]: the approved ticket runs the batch with what is left of the "
+          "lifetime, in the order sent",
+          "[pg][mcp][outbound_request][outbound_batch]") {
+    SupervisedBatch s;
+    const auto id = s.mint(batch_args(3));
+    REQUIRE_FALSE(id.empty());
+    REQUIRE(s.appr->approve(id, "reviewer-bob", "ok"));
+    // The approval was created an hour ago: 23 hours are left of the 24 asked for.
+    s.age(id, 3600);
+    auto args = batch_args(3);
+    args["approval_id"] = id;
+    const auto reply = s.h.call(kSubmitBatch, args);
+    const auto out = structured_of(reply);
+    CHECK(out["queued"] == 3);
+    CHECK(out["items"].size() == 3);
+    CHECK(yuzu::test::schema_violation(s.h.served_tool(kSubmitBatch)["outputSchema"], out) == "");
+
+    REQUIRE(s.h.batch_calls == 1);
+    constexpr auto kTtlTolerance = std::chrono::seconds{30};
+    CHECK(s.h.last_batch_ttl <= std::chrono::hours{23} + kTtlTolerance);
+    CHECK(s.h.last_batch_ttl >= std::chrono::hours{23} - kTtlTolerance);
+    REQUIRE(s.h.last_batch.items.size() == 3);
+    for (std::size_t i = 0; i < 3; ++i)
+        CHECK(s.h.last_batch.items[i].caller_key == "CALLER-KEY-MARKER-" + std::to_string(i + 1));
+    CHECK(s.h.last_batch.approval_id == id);
+    CHECK(s.h.last_batch_caller.principal == "alice");
+    CHECK(s.h.last_batch_caller.surface == ob::SubmitSurface::Mcp);
+    CHECK(s.h.last_batch_caller.token_id == "tok-1");
+
+    // The ticket was spent: the same call again is refused and runs nothing.
+    const auto again = s.h.call(kSubmitBatch, args);
+    CHECK(again.contains("error"));
+    CHECK(s.h.batch_calls == 1);
+}
+
+TEST_CASE("outbound batch ticket[pg]: an approval is spent even when the batch stops part way",
+          "[pg][mcp][outbound_request][outbound_batch]") {
+    SupervisedBatch s;
+    ob::BatchEntry done;
+    done.result = ob::BatchResult::Queued;
+    done.request_id = "req-1";
+    ob::BatchEntry stopped;
+    stopped.result = ob::BatchResult::NotAttempted;
+    stopped.reason = "queue_full";
+    stopped.retry_after_ms = 30000;
+    s.h.batch_outcome.entries = {done, stopped, stopped};
+    const auto id = s.mint(batch_args(3));
+    REQUIRE_FALSE(id.empty());
+    REQUIRE(s.appr->approve(id, "reviewer-bob", "ok"));
+    auto args = batch_args(3);
+    args["approval_id"] = id;
+    const auto out = structured_of(s.h.call(kSubmitBatch, args));
+    CHECK(out["queued"] == 1);
+    CHECK(out["not_attempted"] == 2);
+    CHECK(s.h.batch_calls == 1);
+    // A repeat needs a new approval: the ticket of the first call is spent.
+    CHECK(s.ticket(id)->consumed_at != 0);
+    CHECK(s.h.call(kSubmitBatch, args).contains("error"));
+    CHECK(s.h.batch_calls == 1);
+}
+
+TEST_CASE("outbound batch ticket[pg]: a call error after the approval is answered as a single "
+          "submit's is",
+          "[pg][mcp][outbound_request][outbound_batch]") {
+    SupervisedBatch s;
+    s.h.batch_outcome.call_error = ob::RequestError::QueueFull;
+    const auto e = error_of(s.approved_call(batch_args(2)));
+    CHECK(e["code"] == kInternalError);
+    CHECK(e["data"]["retry_after_ms"] == 30000);
+    CHECK(s.h.batch_calls == 1);
+
+    SupervisedBatch t;
+    t.h.batch_outcome.call_error = ob::RequestError::OutcomeUnknown;
+    const auto lost = error_of(t.approved_call(batch_args(2)));
+    CHECK(lost["code"] == kInternalError);
+    CHECK(lost["data"]["retry_after_ms"].is_null());
+}
+
+TEST_CASE("outbound batch ticket[pg]: a change to any item, key, order or lifetime does not match "
+          "and spends nothing",
+          "[pg][mcp][outbound_request][outbound_batch][security]") {
+    SupervisedBatch s;
+    const auto base = batch_args(3);
+    const auto id = s.mint(base);
+    REQUIRE_FALSE(id.empty());
+    REQUIRE(s.appr->approve(id, "reviewer-bob", "ok"));
+
+    const auto change = [&](const std::string& what) {
+        auto args = base;
+        if (what == "caller key")
+            args["items"][1]["caller_key"] = "ANOTHER-KEY";
+        else if (what == "variable length")
+            args["items"][0]["variables"]["summary"] = "a different length";
+        else if (what == "variable value, same length")
+            args["items"][2]["variables"]["summary"] = "VARIABLE-MARKER-9";
+        else if (what == "variable name")
+            args["items"][0]["variables"] = {{"other", "VARIABLE-MARKER-1"}, {"priority", "2"}};
+        else if (what == "connection")
+            args["items"][1]["connection_id"] = 4;
+        else if (what == "definition")
+            args["items"][1]["definition_id"] = "update_ticket";
+        else if (what == "pack")
+            args["items"][2]["pack"] = "other";
+        else if (what == "order")
+            std::swap(args["items"][0], args["items"][2]);
+        else if (what == "ordering key added")
+            args["items"][1]["ordering_key"] = "record-a";
+        else if (what == "an item added")
+            args["items"].push_back(batch_item(4));
+        else if (what == "an item removed")
+            args["items"].erase(args["items"].size() - 1);
+        else if (what == "lifetime")
+            args["ttl_seconds"] = 60;
+        args["approval_id"] = id;
+        return args;
+    };
+    for (const std::string what :
+         {"caller key", "variable length", "variable value, same length", "variable name",
+          "connection", "definition", "pack", "order", "ordering key added", "an item added",
+          "an item removed", "lifetime"}) {
+        INFO(what);
+        const auto e = error_of(s.h.call(kSubmitBatch, change(what)));
+        CHECK(e["code"] == kPermissionDenied);
+        CHECK(e["data"]["reason"] == "request_changed");
+        CHECK(e["message"] == std::string{ob::kDigestMismatchMessage});
+        CHECK(s.h.batch_calls == 0);
+        const auto t = s.ticket(id);
+        REQUIRE(t.has_value());
+        CHECK(t->consumed_at == 0);
+    }
+
+    // A single submit's ticket is not a batch's, nor the reverse: the same items sent through the
+    // other tool do not use it.
+    auto single = submit_args();
+    single["approval_id"] = id;
+    CHECK(error_of(s.h.call(kSubmit, single))["code"] == kPermissionDenied);
+    CHECK(s.h.submit_calls == 0);
+
+    // The ticket still works for the call it was approved for.
+    auto same = base;
+    same["approval_id"] = id;
+    CHECK(structured_of(s.h.call(kSubmitBatch, same))["queued"] == 3);
+    CHECK(s.h.batch_calls == 1);
+}
+
+TEST_CASE("outbound batch ticket[pg]: a single submit's approval cannot be used for a batch",
+          "[pg][mcp][outbound_request][outbound_batch][security]") {
+    SupervisedBatch s;
+    const auto single_id = [&] {
+        const auto first = s.h.call(kSubmit, submit_args());
+        REQUIRE(first.contains("error"));
+        return first["error"]["data"]["approval_id"].get<std::string>();
+    }();
+    REQUIRE(s.appr->approve(single_id, "reviewer-bob", "ok"));
+    auto args = batch_args(1);
+    args["approval_id"] = single_id;
+    const auto e = error_of(s.h.call(kSubmitBatch, args));
+    CHECK(e["code"] == kPermissionDenied);
+    CHECK(s.h.batch_calls == 0);
+    const auto t = s.ticket(single_id);
+    REQUIRE(t.has_value());
+    CHECK(t->consumed_at == 0);
+}
+
+TEST_CASE("outbound batch ticket[pg]: a bad item mints no ticket and spends none",
+          "[pg][mcp][outbound_request][outbound_batch]") {
+    using E = ob::RequestError;
+    for (const auto error :
+         {E::UnknownDefinition, E::BadVariables, E::ConnectionPaused, E::DefinitionNotAllowed,
+          E::KeyConflict, E::QueueFull, E::AuditUnavailable, E::Unavailable}) {
+        INFO(ob::request_error_name(error));
+        for (const int bad : {1, 2, 3}) {
+            INFO("item " << bad);
+            SupervisedBatch s;
+            s.h.dry_fail_key = "CALLER-KEY-MARKER-" + std::to_string(bad);
+            s.h.dry_fail_error = error;
+            const auto e = error_of(s.h.call(kSubmitBatch, batch_args(3)));
+            CHECK(e["data"]["reason"] == std::string{ob::request_error_name(error)});
+            CHECK(
+                e["message"].get<std::string>().starts_with("item " + std::to_string(bad) + ": "));
+            CHECK(s.pending() == 0);
+            CHECK(s.h.batch_calls == 0);
+            CHECK(s.h.room_calls == 0);
+            // The refusal writes no ticket, and its text holds no value or key.
+            for (const char* needle : {"VARIABLE-MARKER", "CALLER-KEY-MARKER"})
+                CHECK(e.dump().find(needle) == std::string::npos);
+        }
+    }
+}
+
+TEST_CASE("outbound batch ticket[pg]: an item refused at the recall does not spend the approval",
+          "[pg][mcp][outbound_request][outbound_batch]") {
+    SupervisedBatch s;
+    const auto id = s.mint(batch_args(3));
+    REQUIRE_FALSE(id.empty());
+    REQUIRE(s.appr->approve(id, "reviewer-bob", "ok"));
+    auto args = batch_args(3);
+    args["approval_id"] = id;
+
+    // The connection of the last item is paused between the approval and the call.
+    s.h.dry_fail_key = "CALLER-KEY-MARKER-3";
+    s.h.dry_fail_error = ob::RequestError::ConnectionPaused;
+    const auto refused = error_of(s.h.call(kSubmitBatch, args));
+    CHECK(refused["code"] == kInvalidParams);
+    CHECK(refused["data"]["reason"] == "connection_paused");
+    CHECK(s.h.batch_calls == 0);
+    CHECK(s.ticket(id)->consumed_at == 0);
+
+    // The connection runs again: the same approval is used.
+    s.h.dry_fail_key.reset();
+    CHECK(structured_of(s.h.call(kSubmitBatch, args))["queued"] == 3);
+    CHECK(s.h.batch_calls == 1);
+}
+
+TEST_CASE("outbound batch ticket[pg]: a queue with no room for all the new items mints no ticket",
+          "[pg][mcp][outbound_request][outbound_batch]") {
+    SupervisedBatch s;
+    s.h.room_error = ob::RequestError::QueueFull;
+    const auto e = error_of(s.h.call(kSubmitBatch, batch_args(3)));
+    CHECK(e["code"] == kInternalError);
+    CHECK(e["data"]["reason"] == "queue_full");
+    CHECK(e["data"]["retry_after_ms"] == 30000);
+    CHECK(s.pending() == 0);
+    CHECK(s.h.batch_calls == 0);
+}
+
+TEST_CASE("outbound batch ticket[pg]: room is asked for the new items only, with their bytes",
+          "[pg][mcp][outbound_request][outbound_batch]") {
+    SupervisedBatch s;
+    s.h.dry_body_bytes = 40;
+    s.h.existing_key = "CALLER-KEY-MARKER-2";
+    CHECK_FALSE(s.mint(batch_args(4)).empty());
+    CHECK(s.h.room_calls == 1);
+    CHECK(s.h.last_room_submitter == "alice");
+    CHECK(s.h.last_room_requests == 3);
+    CHECK(s.h.last_room_bytes == 120);
+}
+
+TEST_CASE("outbound batch ticket[pg]: a batch whose approval text is over 16 KiB is refused before "
+          "a ticket",
+          "[pg][mcp][outbound_request][outbound_batch]") {
+    SupervisedBatch s;
+    json call = batch_args(25);
+    for (auto& item : call["items"]) {
+        json vars = json::object();
+        for (int v = 0; v < 32; ++v)
+            vars["variable_" + std::to_string(v)] = "x";
+        item["variables"] = vars;
+    }
+    const auto e = error_of(s.h.call(kSubmitBatch, call));
+    CHECK(e["code"] == kInvalidParams);
+    CHECK(e["data"]["reason"] == std::string{ob::kBatchSubjectTooLongReason});
+    CHECK(e["data"]["retry_after_ms"].is_null());
+    CHECK(s.pending() == 0);
+    CHECK(s.h.batch_calls == 0);
+
+    // A batch that fits is minted.
+    CHECK_FALSE(s.mint(batch_args(25)).empty());
+}
+
+TEST_CASE("outbound batch ticket[pg]: a shape fault mints no ticket and reads nothing",
+          "[pg][mcp][outbound_request][outbound_batch]") {
+    SupervisedBatch s;
+    auto no_key = batch_args(2);
+    no_key["items"][0].erase("caller_key");
+    auto twice = batch_args(2);
+    twice["items"][1]["caller_key"] = twice["items"][0]["caller_key"];
+    for (const auto& args : {json{{"items", json::array()}}, batch_args(26), no_key, twice}) {
+        INFO(args.dump().substr(0, 60));
+        const auto e = error_of(s.h.call(kSubmitBatch, args));
+        CHECK(e["code"] == kInvalidParams);
+        CHECK(s.pending() == 0);
+        CHECK(s.h.dry_run_calls == 0);
+        CHECK(s.h.batch_calls == 0);
+    }
+}
+
+TEST_CASE("outbound batch ticket[pg]: a batch of stored requests is the answer, with no ticket",
+          "[pg][mcp][outbound_request][outbound_batch]") {
+    SupervisedBatch s;
+    s.h.existing = ob::KeyMatch{kRequestId, ob::RequestState::RetryWait};
+    const auto reply = s.h.call(kSubmitBatch, batch_args(3));
+    const auto out = structured_of(reply);
+    CHECK(out["existing"] == 3);
+    CHECK(out["queued"] == 0);
+    REQUIRE(out["items"].size() == 3);
+    for (const auto& item : out["items"]) {
+        CHECK(item["result"] == "existing");
+        CHECK(item["request_id"] == kRequestId);
+        CHECK(item["state"] == "retry_wait");
+    }
+    CHECK(yuzu::test::schema_violation(s.h.served_tool(kSubmitBatch)["outputSchema"], out) == "");
+    CHECK(s.pending() == 0);
+    CHECK(s.h.batch_calls == 0);
+    CHECK(s.h.room_calls == 0);
+    CHECK(s.h.audit_rows_of(kSubmitBatch) == std::vector<std::string>{"success"});
+
+    // One new item among stored ones needs the ticket.
+    SupervisedBatch t;
+    t.h.existing_key = "CALLER-KEY-MARKER-1";
+    CHECK_FALSE(t.mint(batch_args(3)).empty());
+}
+
+TEST_CASE("outbound batch ticket[pg]: a federated principal is refused before any ticket",
+          "[pg][mcp][outbound_request][outbound_batch]") {
+    for (const char* who : {"oidc:https://idp.example/u1", "saml:alice", "engine:worker"}) {
+        INFO(who);
+        SupervisedBatch s;
+        s.h.username = who;
+        const auto e = error_of(s.h.call(kSubmitBatch, batch_args()));
+        CHECK(e["code"] == kPermissionDenied);
+        CHECK(e["data"]["reason"] == "federated_principal");
+        CHECK(s.pending() == 0);
+        CHECK(s.h.dry_run_calls == 0);
+        CHECK(s.h.batch_calls == 0);
+    }
+}
+
+TEST_CASE("outbound batch ticket[pg]: the permission is checked before the stores are read",
+          "[pg][mcp][outbound_request][outbound_batch]") {
+    SupervisedBatch s;
+    s.h.perm_result = false;
+    const auto res = s.h.rpc({{"jsonrpc", "2.0"},
+                              {"id", 1},
+                              {"method", "tools/call"},
+                              {"params", {{"name", kSubmitBatch}, {"arguments", batch_args()}}}});
+    CHECK(res->status == 403);
+    CHECK(s.h.dry_run_calls == 0);
+    CHECK(s.pending() == 0);
+    CHECK(s.h.perm_calls.front() == "OutboundRequest:Execute");
+}
+
+TEST_CASE("outbound batch ticket[pg]: an approval that outlived the lifetime asked for is refused "
+          "before it is consumed",
+          "[pg][mcp][outbound_request][outbound_batch]") {
+    SupervisedBatch s;
+    auto args = batch_args(2);
+    args["ttl_seconds"] = 60;
+    const auto id = s.mint(args);
+    REQUIRE_FALSE(id.empty());
+    REQUIRE(s.appr->approve(id, "reviewer-bob", "ok"));
+    s.age(id, 120);
+    args["approval_id"] = id;
+    const auto e = error_of(s.h.call(kSubmitBatch, args));
+    CHECK(e["code"] == kInvalidParams);
+    CHECK(e["data"]["reason"] == "ticket_ttl_elapsed");
+    CHECK(s.h.batch_calls == 0);
+    CHECK(s.ticket(id)->consumed_at == 0);
+    CHECK(s.h.audit_rows_of(kSubmitBatch).back() == "denied");
+}
+
+TEST_CASE("outbound batch ticket[pg]: a lifetime over 24 hours mints no ticket",
+          "[pg][mcp][outbound_request][outbound_batch]") {
+    SupervisedBatch s;
+    auto args = batch_args(2);
+    args["ttl_seconds"] = 86401;
+    const auto e = error_of(s.h.call(kSubmitBatch, args));
+    CHECK(e["code"] == kInvalidParams);
+    CHECK(s.pending() == 0);
+    CHECK(s.h.dry_run_calls == 0);
 }
 
 } // namespace outbound_request_tools

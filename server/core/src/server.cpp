@@ -380,6 +380,7 @@
 #include "outbound_request_visibility.hpp" // the one read-scope resolver (REST and MCP)
 #include "outbound_resolution_routes.hpp" // /api/v1/outbound/requests/{id}/cancel, /resolve (PR 1.9)
 #include "outbound_resolution_service.hpp" // operator cancel, resolve, replay and preview
+#include "outbound_submit_batch.hpp" // many submits in one call (REST and MCP)
 #include "outbound_submitter_authority.hpp" // PR 1.8: the sender's OutboundRequest:Execute check
 #include "outbound_submitter_authority_reads.hpp" // the production reads behind that check
 #include "outbound_audit_reconciler.hpp" // PR 1.7: the audit_owed reconciler
@@ -24424,6 +24425,24 @@ private:
                 .health_fn = outbound_health_fn,
                 .trial = outbound_credential_trial_.get()});
 
+        // The batch runner over the enqueue service, for the REST route and the MCP tool. The service
+        // is read once per call; stop() resets it only after the web server has stopped.
+        const OutboundRequestRoutes::BatchFn outbound_batch_fn =
+            [this](const outbound::BatchArguments& batch, std::chrono::seconds ttl,
+                   const outbound::BatchCaller& caller) {
+                outbound::BatchPorts ports;
+                if (auto* service = outbound_enqueue_service_.get()) {
+                    ports.submit = [service](const outbound::SubmitRequest& request) {
+                        return service->submit(request);
+                    };
+                    ports.audit = [service](const outbound::SubmitAuditRow& row) {
+                        return service->write_batch_row(row);
+                    };
+                    ports.now = [] { return std::chrono::steady_clock::now(); };
+                }
+                return outbound::run_batch(batch, ttl, caller, ports);
+            };
+
         // OutboundRequestRoutes - /api/v1/outbound/requests (PR 1.8): submit, list and read one.
         // perm_fn gates the OutboundRequest securable (Execute to submit, Read to read the
         // caller's own requests; OutboundRequestAll:Read, through read_scope_fn, to read every
@@ -24448,6 +24467,7 @@ private:
                         return std::unexpected(outbound::RequestError::Unavailable);
                     return outbound_enqueue_service_->submit(request);
                 },
+                .batch_fn = outbound_batch_fn,
                 .get_fn = [this](std::string_view id, const outbound::RequestReadScope& scope)
                     -> std::expected<outbound::RequestRecord, outbound::RequestError> {
                     if (!outbound_request_store_)
@@ -27986,6 +28006,14 @@ private:
                 if (!outbound_enqueue_service_)
                     return std::unexpected(outbound::RequestError::Unavailable);
                 return outbound_enqueue_service_->submit(request);
+            };
+            tool_deps.outbound_request_ports.submit_batch = outbound_batch_fn;
+            tool_deps.outbound_request_ports.batch_room =
+                [this](std::string_view submitter, std::int64_t body_bytes, std::int64_t requests)
+                -> std::expected<bool, outbound::RequestError> {
+                if (!outbound_enqueue_service_)
+                    return std::unexpected(outbound::RequestError::Unavailable);
+                return outbound_enqueue_service_->room_for(submitter, body_bytes, requests);
             };
             tool_deps.outbound_request_ports.list =
                 [this](const outbound::RequestReadScope& scope, const outbound::ListFilter& filter,

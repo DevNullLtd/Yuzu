@@ -13,6 +13,7 @@
 #include "sha256_hex.hpp"
 #include "approvals_page_render.hpp"
 #include "mcp_instruction_authoring.hpp"
+#include "outbound_submit_batch_ticket.hpp"
 #include "web_utils.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -1021,4 +1022,34 @@ TEST_CASE("approvals_page_render: a row the viewer cannot decide says so, and on
     REQUIRE(row_a1 != std::string::npos);
     CHECK(html.substr(row_a1, html.find(">", row_a1) - row_a1).find("data-can-decide") ==
           std::string::npos);
+}
+
+TEST_CASE("approvals_page_render: a batch ticket the viewer cannot decide says so, and the longest "
+          "batch text is shown in full",
+          "[ui][approvals][render]") {
+    // A batch ticket needs the same extra permission of its approver as a single submit does.
+    ApprovalListView v;
+    v.now = kNow;
+    v.can_decide = true;
+    auto batch = make_row("b1", "pending");
+    batch.definition_id = "mcp.submit_outbound_request_batch";
+    batch.mcp = true;
+    batch.can_decide = false;
+    v.rows = {batch};
+    const auto html = render_approvals_page(v);
+    const auto row = html.find("data-id=\"b1\"");
+    REQUIRE(row != std::string::npos);
+    CHECK(html.substr(row, html.find(">", row) - row).find("data-can-decide=\"0\"") !=
+          std::string::npos);
+
+    // The longest approval text of a batch is never clipped, so the approver can read all of it.
+    namespace ob = yuzu::server::outbound;
+    STATIC_REQUIRE(ob::kBatchSubjectMaxBytes <= kScopeAttrBytes);
+    auto full = make_row("b2", "pending");
+    full.definition_id = "mcp.submit_outbound_request_batch";
+    full.scope_expression = std::string(ob::kBatchSubjectMaxBytes, 'S');
+    CHECK_FALSE(scope_is_clipped(full.scope_expression));
+    const auto full_html = render_approvals_page(make_view({full}));
+    CHECK(full_html.find("data-scope-clipped") == std::string::npos);
+    CHECK(count_of(full_html, " data-scope=\"" + full.scope_expression + "\"") == 1);
 }

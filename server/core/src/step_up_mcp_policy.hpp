@@ -170,6 +170,8 @@ inline constexpr McpStepUpPolicyEntry kMcpStepUpPolicy[] = {
     // supervised tier's approval ticket is what gates the tool. The row is on kMcpPendingBecauseRestTwinRequired
     // because the REST twin is kRequired and no MCP consumer enforces kRequired yet.
     step_up_mcp_detail::pending("submit_outbound_request",              "POST",   R"(/api/v1/outbound/requests)"),
+    // The batch tool is on the same list for the same reason; its REST twin is the batch route.
+    step_up_mcp_detail::pending("submit_outbound_request_batch",        "POST",   R"(/api/v1/outbound/requests/batch)"),
     // OutboundRequest:Write: a cancel ends a queued request, a resolve settles one whose send outcome is unknown
     // (and may allow a second send) and a replay sends a dead one again. Data only: the supervised tier's approval
     // ticket gates all three tools. All three are on kMcpPendingBecauseRestTwinRequired for the same reason as the
@@ -243,7 +245,7 @@ inline constexpr std::size_t kMcpPendingBaselineMax = 44;
 /// kRequired cannot be listed here and must be kExempt. Many baseline tools also have a kRequired
 /// twin; this list is not the only such group. The class of these entries needs a maintainer
 /// ruling once an MCP step-up consumer exists. Sorted, unique.
-inline constexpr std::array<std::string_view, 15> kMcpPendingBecauseRestTwinRequired = {
+inline constexpr std::array<std::string_view, 16> kMcpPendingBecauseRestTwinRequired = {
     "bump_device_removals_epoch",
     "cancel_outbound_request",
     "create_guardian_baseline",
@@ -257,6 +259,7 @@ inline constexpr std::array<std::string_view, 15> kMcpPendingBecauseRestTwinRequ
     "resolve_outbound_request",
     "set_runtime_config",
     "submit_outbound_request",
+    "submit_outbound_request_batch",
     "update_guardian_baseline",
     "update_revocation_source",
 };

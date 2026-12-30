@@ -26,6 +26,14 @@
 // connection was paused, the audit store failed) does: the caller retries with the same caller_key,
 // which answers the stored request if one was made.
 //
+// Batch submit: submit_outbound_request_batch queues 1 to 25 items in one call, each through the
+// enqueue service as an ordinary request. It is approval-gated like the single submit, with one
+// ticket for the whole batch: the gate calls evaluate_batch_gate (outbound_submit_batch_ticket.hpp)
+// before it mints or consumes a ticket. The handler runs only behind that gate and refuses a call
+// that carries no remaining lifetime; it repeats the tier, permission and principal checks and
+// runs the batch (run_batch, outbound_submit_batch.hpp) with the lifetime that remains of the
+// approval. An error that stops the first item answers as the single submit does with that error.
+//
 // Operator actions (PR 1.9): cancel_outbound_request and resolve_outbound_request, twins of POST
 // /api/v1/outbound/requests/{id}/cancel and .../resolve (outbound_resolution_routes.cpp). Both are
 // OutboundRequest:Write, so the supervised tier needs an approval ticket for each (the generic gate
@@ -76,6 +84,8 @@
 #include "outbound_connection_health.hpp" // health_json
 #include "outbound_request_routes.hpp"    // request_item_view, request_view
 #include "outbound_resolution_routes.hpp" // parse_cancel_body, parse_resolve_body, resolution_refusal_of
+#include "outbound_submit_batch.hpp"      // parse_batch, batch_view, BatchCaller
+#include "outbound_submit_batch_ticket.hpp" // kMcpBatchOutputSchema
 #include "outbound_submit_common.hpp"     // is_federated_principal, submit_refusal_of
 #include "outbound_submit_ticket.hpp"     // parse_submit_arguments, OutboundRequestPorts
 
@@ -250,6 +260,9 @@ constexpr const char* kRequestSecurable = "OutboundRequest";
 constexpr const char* kSubmitInputSchema =
     R"j({"type":"object","properties":{"connection_id":{"type":"integer","minimum":1,"description":"The connection to send through, from list_outbound_connections. It must allow the pack and definition below and must not be paused"},"pack":{"type":"string","minLength":1,"maxLength":128,"description":"The name of the installed request pack, as listed in the connection's allowed_definitions"},"definition_id":{"type":"string","minLength":1,"maxLength":128,"description":"The request definition in that pack, as listed in the connection's allowed_definitions"},"variables":{"type":"object","additionalProperties":{"type":"string","maxLength":4096},"description":"The definition's variables by name. Every value is a string, whatever the variable's type (numbers and booleans as text). At most 32 variables, each at most 4096 bytes. Values reach the vendor and are never shown in an approval, a list or a get"},"caller_key":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9._:-]{1,128}$","description":"Required. Your own key for this request (letters, digits and . _ : -, at most 128): the same key with the same payload answers the stored request instead of queuing another, and the same key with a different payload is refused as key_conflict. Reuse the key to retry; a fresh key queues a second request"},"ordering_key":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9._:-]{1,128}$","description":"Optional. Orders this request after the earlier ones that carry the same ordering_key from the same submitter on the same connection: Yuzu does not start sending it until every earlier one has ended (delivered, cancelled, expired or abandoned). A request that ends dead holds the key until an operator cancels it, or replays it and it then ends; one that waits in needs_resolution holds it until an operator resolves it, or until the sender's check of an unclear class C send finds the record and marks it delivered. So later requests of the key wait, and they can expire while they wait. Order is the order requests are queued, which for this tool is when the approval is used. It does not promise the order in which the vendor receives or applies requests while an earlier attempt may still be in flight, and requests of different submitters or connections are not ordered against each other. The key is part of the payload the caller_key is bound to, and of the approval"},"ttl_seconds":{"type":"integer","minimum":1,"maximum":86400,"description":"How long the request may wait to be sent, counted from the creation of the approval, at most 86400 (24 hours); a larger value is refused, not reduced. Default 86400. What is left of it when the approval is used becomes the request's lifetime"},"approval_id":{"type":"string","minLength":1,"maxLength":128,"description":"Approval ticket id from a prior kApprovalRequired response; supply it after a second administrator has approved, with exactly the same other arguments"}},"required":["connection_id","pack","definition_id","variables","caller_key"],"additionalProperties":false})j";
 
+constexpr const char* kSubmitBatchInputSchema =
+    R"j({"type":"object","properties":{"items":{"type":"array","minItems":1,"maxItems":25,"description":"The requests to queue, 1 to 25, in the order they are queued","items":{"type":"object","properties":{"connection_id":{"type":"integer","minimum":1,"description":"The connection to send through, from list_outbound_connections. It must allow the pack and definition and must not be paused"},"pack":{"type":"string","minLength":1,"maxLength":128,"description":"The installed request pack, as listed in the connection's allowed_definitions"},"definition_id":{"type":"string","minLength":1,"maxLength":128,"description":"The request definition in that pack"},"variables":{"type":"object","additionalProperties":{"type":"string","maxLength":4096},"description":"The definition's variables by name. Every value is a string. At most 32 variables, each at most 4096 bytes. Values reach the vendor and are never shown in an approval, a list or a get"},"caller_key":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9._:-]{1,128}$","description":"Required. Your key for this item (letters, digits and . _ : -, at most 128), different for every item of the same connection and definition. The same key with the same payload answers the stored request; with another payload it is refused as key_conflict"},"ordering_key":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9._:-]{1,128}$","description":"Optional. Orders this item as the ordering_key of submit_outbound_request does. An item is not attempted when an earlier item of the same connection and ordering_key was not queued"}},"required":["connection_id","pack","definition_id","variables","caller_key"],"additionalProperties":false}},"ttl_seconds":{"type":"integer","minimum":1,"maximum":86400,"description":"How long every request may wait to be sent, counted from the creation of the approval, at most 86400 (24 hours); a larger value is refused, not reduced. Default 86400. What is left of it when the approval is used is the lifetime of every item"},"approval_id":{"type":"string","minLength":1,"maxLength":128,"description":"Approval ticket id from a prior approval_required response; supply it after a second administrator has approved, with exactly the same other arguments"}},"required":["items"],"additionalProperties":false})j";
+
 constexpr const char* kListRequestsInputSchema =
     R"j({"type":"object","properties":{"state":{"type":"string","enum":["pending","sending","retry_wait","needs_resolution","delivered","dead","cancelled","expired","abandoned"],"description":"Only requests in this state"},"connection_id":{"type":"integer","minimum":1,"description":"Only requests of this connection, from list_outbound_connections"},"limit":{"type":"integer","minimum":1,"maximum":100,"description":"Most requests to return, newest first. Default 50"},"cursor":{"type":"string","minLength":1,"maxLength":128,"description":"The next_cursor of the previous page; omit for the first page"}},"additionalProperties":false})j";
 constexpr const char* kGetRequestInputSchema =
@@ -371,6 +384,73 @@ void handle_submit_outbound_request(const ToolCallContext& ctx) {
     succeed(ctx, std::move(body), outbound::kMcpSubmitOutputSchema,
             "request_id=" + accepted->request_id +
                 " existing=" + (accepted->existing ? "true" : "false"));
+}
+
+/// A call that carries no remaining lifetime did not come through the approval gate, which is the
+/// only caller that sets one: the handler does not run it.
+void refuse_ungated(const ToolCallContext& ctx) {
+    const bool audit_ok = ctx.audit("denied", "reason=approval_required");
+    answer(ctx, ctx.a4_error(kPermissionDenied, "this tool runs only after its approval is used",
+                             "call without approval_id to request an approval, then call again "
+                             "with the approval_id once a second administrator has approved it",
+                             -1, {},
+                             audit_ok)); // retry-hint-exempt: the call must come through the gate
+}
+
+void handle_submit_outbound_request_batch(const ToolCallContext& ctx) {
+    const ToolDeps* deps = ctx.deps;
+    if (deps == nullptr || !deps->outbound_request_ports.submit_batch || !deps->session_fn) {
+        answer_unwired(ctx, "service unavailable", "dependency unwired; failing closed", {},
+                       "submit_outbound_request_batch: ToolDeps or its closure unwired - "
+                       "misconfigured call site; failing closed");
+        return;
+    }
+    const auto& ports = deps->outbound_request_ports;
+    // The approval gate in mcp_server.cpp has already admitted this call, and consumed its ticket.
+    // The checks below are the handler's own, so a call that reaches it by another path is held to
+    // them too.
+    if (!admitted(ctx, kRequestSecurable, "Execute"))
+        return;
+    const auto session = deps->session_fn(ctx.req);
+    if (!session) {
+        refuse_session(ctx);
+        return;
+    }
+    if (outbound::is_federated_principal(session->username)) {
+        refuse_federated(ctx);
+        return;
+    }
+    if (!ctx.submit_remaining_ttl) {
+        refuse_ungated(ctx);
+        return;
+    }
+    const auto batch = outbound::parse_batch(ctx.args, outbound::kMcpBatchLimits);
+    if (!batch) {
+        refuse_arguments(ctx, outbound::batch_fault_text(batch.error()));
+        return;
+    }
+
+    outbound::BatchCaller caller;
+    caller.principal = session->username;
+    caller.correlation_id = ctx.res.get_header_value("X-Correlation-Id");
+    caller.token_id = session->api_token_id.substr(0, outbound::kMaxTokenIdBytes);
+    caller.surface = outbound::SubmitSurface::Mcp;
+    if (ports.attribution)
+        caller.attribution = ports.attribution(ctx.req);
+    const auto outcome = ports.submit_batch(*batch, *ctx.submit_remaining_ttl, caller);
+    if (outcome.call_error) {
+        refuse_request(ctx, *outcome.call_error);
+        return;
+    }
+    // The detail holds counts only: never a variable, a key or the approval id.
+    using outbound::BatchResult;
+    succeed(ctx, outbound::batch_view(outcome), outbound::kMcpBatchOutputSchema,
+            "items=" + std::to_string(outcome.entries.size()) +
+                " queued=" + std::to_string(outcome.count(BatchResult::Queued)) +
+                " existing=" + std::to_string(outcome.count(BatchResult::Existing)) +
+                " refused=" + std::to_string(outcome.count(BatchResult::Refused)) +
+                " not_attempted=" + std::to_string(outcome.count(BatchResult::NotAttempted)) +
+                " unknown=" + std::to_string(outcome.count(BatchResult::Unknown)));
 }
 
 /// The slug of `connection_id`, from `ports` (memoised for one answer); empty when unknown.
@@ -917,6 +997,39 @@ constexpr ToolRecord kToolRecords[] = {
      kSubmitInputSchema, outbound::kMcpSubmitOutputSchema, "OutboundRequest", "Execute",
      ServiceScopeClass::denied, ToolEffect::Destructive, false, "Submit outbound request",
      &handle_submit_outbound_request},
+    {"submit_outbound_request_batch",
+     "Queue 1 to 25 items, each an outbound request, in one call: a call to an external service "
+     "through a connection and a request definition of an installed pack, as "
+     "submit_outbound_request queues one (find connection_id, pack and definition_id with "
+     "list_outbound_connections; every item needs a caller_key). Items are independent and the "
+     "call is not one transaction: they are queued in list order, each as an ordinary request, and "
+     "a queued item stays queued whatever happens to a later one. One approval covers the whole "
+     "batch. At the supervised tier the first call returns approval_required with an approval_id; "
+     "a second administrator with MFA approves it (the approver needs OutboundRequest:Execute); "
+     "then call again with the same arguments plus approval_id. The approver sees the item count, "
+     "the lifetime and, for each item, the connection id, pack, definition id, whether it has an "
+     "ordering_key, each variable's name and length and a digest; never a value or a key. A change "
+     "to any item, key, the order or ttl_seconds needs a new approval. The approval text is at "
+     "most 16 KiB: a longer one is refused before an approval is made, so send fewer items. "
+     "Before an approval is made or used every item is checked and the queue is asked for room "
+     "for all the new items; one item that would be refused refuses the whole call and is named "
+     "(invalid params, no retry hint; queue_full carries retry_after_ms 30000, a store or audit "
+     "fault 5000). The answer holds one result for each item, in order: queued; existing (this "
+     "caller_key and payload were queued before); refused (that item's own fault, with reason, "
+     "message and remediation, and the next item is tried); not_attempted (a server fault or the "
+     "limit of 15 seconds stopped the batch, or an earlier item of the same connection and "
+     "ordering_key was not queued; retry_after_ms when waiting helps); or unknown "
+     "(outcome_unknown: "
+     "it may or may not be queued). Sending the same batch again is safe: stored items answer "
+     "existing and the rest are tried. It needs a new approval, because an approval is spent once "
+     "the batch starts, even when it stops part way. A call whose items are all stored answers "
+     "with those requests and needs none. A paused connection refuses even a stored item, so the "
+     "whole repeat is refused until it runs again. Success means queued, not delivered: poll "
+     "get_outbound_request. Not idempotent. Local administrator accounts only; operator and "
+     "readonly tokens and service-scoped tokens are refused. Requires OutboundRequest:Execute.",
+     kSubmitBatchInputSchema, outbound::kMcpBatchOutputSchema, "OutboundRequest", "Execute",
+     ServiceScopeClass::denied, ToolEffect::Destructive, false, "Submit outbound request batch",
+     &handle_submit_outbound_request_batch},
     {"list_outbound_requests",
      "List outbound requests, newest first, optionally by state or connection_id: each one's id, "
      "connection, pack, definition, state, outcome and its reason, attempt count and times in "

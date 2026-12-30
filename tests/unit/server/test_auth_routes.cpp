@@ -1327,6 +1327,20 @@ TEST_CASE("AuthRoutes::require_permission - a supervised MCP token cannot submit
         CHECK(res.body.find("approval") != std::string::npos);
         CHECK(res.body.find("submit_outbound_request") != std::string::npos);
         CHECK(res.body.find("caller_key") != std::string::npos);
+        // The answer names the batch tool too, for several requests in one call.
+        CHECK(res.body.find("submit_outbound_request_batch") != std::string::npos);
+    }
+    {
+        // The batch route is gated by the same pair and gives the same answer.
+        auto req = request_with_header("Authorization", "Bearer " + *sup);
+        req.method = "POST";
+        req.path = "/api/v1/outbound/requests/batch";
+        httplib::Response res;
+        CHECK_FALSE(fix.ar->require_permission(req, res, "OutboundRequest", "Execute"));
+        CHECK(res.status == 403);
+        CHECK(res.body.find("approval") != std::string::npos);
+        CHECK(res.body.find("submit_outbound_request_batch") != std::string::npos);
+        CHECK(res.body.find("caller_key") != std::string::npos);
     }
     for (const auto* raw : {&*op, &*ro}) {
         auto req = request_with_header("Authorization", "Bearer " + *raw);

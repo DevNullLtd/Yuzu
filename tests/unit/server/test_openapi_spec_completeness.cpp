@@ -53,6 +53,8 @@
 #include "license_store.hpp"
 #include "openapi_body_check.hpp"
 #include "openapi_spec_access.hpp"
+#include "outbound_request.hpp"      // kMaxTtl: the lifetime bound the batch path states
+#include "outbound_submit_batch.hpp" // the limits, result words and reasons the batch path states
 #include "rest_api_v1.hpp"
 #include "result_set_model.hpp"
 #include "settings_model.hpp"
@@ -2646,7 +2648,7 @@ TEST_CASE("openapi documents: every operation has a unique, well-formed and pinn
     // docs/user-manual/upgrading.md and in the change's changelog fragment. The count is
     // derived from the document (it is the number of operations); the one hand-kept number
     // for it lives in the typed-response test's exclusion list, not here.
-    static const std::string kOperationIdChecksum = "\"9c269953b3beaf49\"";
+    static const std::string kOperationIdChecksum = "\"ab1ac4fa2c51d45a\"";
     static const std::regex kShape("^[a-z][A-Za-z0-9]*$");
     for (const bool with_guides : {false, true}) {
         INFO("form: " << form_name(with_guides));
@@ -4494,4 +4496,77 @@ TEST_CASE("openapi_spec_json(): the check of an outbound request says only class
                     "probe_reconcile) is looked at") != std::string::npos);
     CHECK(spec.find("A delivered request that was sent more than once is read once more") ==
           std::string::npos);
+}
+
+// The batch submit states its bounds, its result words and its refusals where a consumer reads
+// them.
+TEST_CASE("openapi_spec_json(): the outbound batch submit states its bounds, result words and "
+          "refusals",
+          "[openapi][outbound][batch]") {
+    namespace ob = yuzu::server::outbound;
+    const json spec = json::parse(openapi_spec_json(), nullptr, /*allow_exceptions=*/false);
+    REQUIRE_FALSE(spec.is_discarded());
+    REQUIRE(spec["paths"].contains("/outbound/requests/batch"));
+    const json& path = spec["paths"]["/outbound/requests/batch"];
+    REQUIRE(path.contains("post"));
+    CHECK(path.size() == 1);
+    const json& post = path["post"];
+    CHECK(post["operationId"] == "postOutboundRequestsBatch");
+    CHECK(post["tags"][0] == "Outbound Requests");
+
+    // The request: 1 to the REST limit of items, a caller key on each, one lifetime, no approval.
+    const json& body = post["requestBody"]["content"]["application/json"]["schema"];
+    CHECK(body["additionalProperties"] == false);
+    CHECK(body["required"] == json::array({"items"}));
+    CHECK_FALSE(body["properties"].contains("approval_id"));
+    CHECK(body["properties"]["ttl_seconds"]["maximum"] == ob::kMaxTtl.count());
+    const json& items = body["properties"]["items"];
+    CHECK(items["minItems"] == 1);
+    CHECK(items["maxItems"] == ob::kRestBatchMaxItems);
+    const json& item = items["items"];
+    CHECK(item["additionalProperties"] == false);
+    CHECK_FALSE(item["properties"].contains("ttl_seconds"));
+    CHECK_FALSE(item["properties"].contains("approval_id"));
+    const auto& required = item["required"];
+    CHECK(std::find(required.begin(), required.end(), "caller_key") != required.end());
+
+    // The answer: the five result words of the code, and the refusals that are the single submit's.
+    const json& responses = post["responses"];
+    CHECK(responses["200"]["content"]["application/json"]["schema"]["$ref"] ==
+          "#/components/schemas/OutboundRequestBatchResult");
+    for (const char* code : {"400", "401", "403", "411", "413", "429", "503"}) {
+        INFO(code);
+        CHECK(responses.contains(code));
+    }
+    CHECK_FALSE(responses.contains("202"));
+    CHECK(responses["200"]["headers"].contains("Sec-Audit-Failed"));
+    const json& schema = spec["components"]["schemas"]["OutboundRequestBatchResult"];
+    const json& words = schema["properties"]["data"]["properties"]["items"]["items"]["properties"]
+                              ["result"]["enum"];
+    json from_code = json::array();
+    for (const auto word :
+         {ob::BatchResult::Queued, ob::BatchResult::Existing, ob::BatchResult::Refused,
+          ob::BatchResult::NotAttempted, ob::BatchResult::Unknown})
+        from_code.push_back(std::string{ob::batch_result_name(word)});
+    CHECK(words == from_code);
+    for (const auto& word : from_code) {
+        INFO(word);
+        CHECK(schema["properties"]["data"]["properties"].contains(word.get<std::string>()));
+    }
+
+    // The text names the audit verb, the limits and the two reasons the runner adds.
+    const std::string text = post["description"].get<std::string>();
+    const auto mentions = [&](std::string_view needle) {
+        return text.find(needle) != std::string::npos;
+    };
+    CHECK(mentions(ob::kBatchAuditAction));
+    CHECK(mentions(ob::kBatchTimeLimitReason));
+    CHECK(mentions(ob::kBatchEarlierItemReason));
+    CHECK(mentions("not one transaction"));
+    CHECK(mentions("a failure row on the call does not mean that nothing was queued"));
+    CHECK(mentions("Sec-Audit-Failed"));
+    CHECK(mentions("1 MiB"));
+    CHECK(mentions("5,000 JSON values"));
+    CHECK(mentions(std::to_string(ob::kBatchTimeLimit.count()) + " seconds"));
+    CHECK(mentions("100 outbound requests"));
 }

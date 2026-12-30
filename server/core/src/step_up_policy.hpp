@@ -230,6 +230,8 @@ inline constexpr StepUpPolicyEntry kStepUpPolicy[] = {
     // Outbound requests (outbound_request_routes.cpp): a submit can cause an external write.
     // The reads have no row.
     {"POST",   R"(/api/v1/outbound/requests)",                                   StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/outbound/requests"},
+    // The batch submit (outbound_request_routes.cpp) queues up to 100 such requests in one call.
+    {"POST",   R"(/api/v1/outbound/requests/batch)",                             StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/outbound/requests/batch"},
     // Cancel, resolve and replay (outbound_resolution_routes.cpp): each ends a customer-visible
     // request for good or queues another send of one, and a resolve may allow a second send. The
     // request id is a uuid.
