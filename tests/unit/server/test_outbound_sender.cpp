@@ -474,6 +474,8 @@ struct Rig {
                           {"probe_api", "find_record"},        {"probe_api", "create_ref"},
                           {"probe_api", "find_ref"},           {"probe_api", "create_strict"},
                           {"probe_api", "find_strict"}};
+        for (const char* id : {"create_record", "create_checked", "find_record"})
+            c.spec.allowed.push_back({"conditions_api", id});
         backend.conn = c;
         backend.queue.push_back(record());
         SenderDeps deps{backend,
