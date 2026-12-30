@@ -29,11 +29,14 @@
 #include <openssl/x509_vfy.h>
 
 #include <algorithm>
+#include <array>
+#include <barrier>
 #include <chrono>
 #include <cstddef>
 #include <cstdlib>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace yuzu::server::pki;
@@ -763,6 +766,58 @@ TEST_CASE("x509_ca: build CRL over revoked serials", "[pki][crl]") {
     auto empty = build_crl(ca.cert, ca.key, {}, validity_days_from_now(7), 2);
     REQUIRE(empty);
     REQUIRE_FALSE(empty->empty());
+}
+
+// #11194. Coverage of concurrent issuance, NOT the guard against going back to
+// X509V3_EXT_conf_nid: TSan sees that race only when the first use in the process is
+// concurrent, and earlier cases here run first. tests/test_no_openssl_classic_conf_lexical.py
+// is the guard.
+TEST_CASE("x509_ca: CA, leaf and CRL can be built on several threads at once (#11194)",
+          "[pki][ca][leaf][crl][concurrency]") {
+    constexpr std::size_t kThreads = 6;
+    struct Result {
+        bool ca = false;
+        bool leaf_chains = false;
+        bool crl = false;
+    };
+    std::array<Result, kThreads> results{};
+    std::barrier gate{static_cast<std::ptrdiff_t>(kThreads)};
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (auto& r : results) {
+        threads.emplace_back([&r, &gate] {
+            // No Catch2 macro on these threads: a throw here would terminate the shard.
+            gate.arrive_and_wait();
+            try {
+                const auto key = generate_private_key(KeyAlgo::EcP256);
+                if (!key)
+                    return;
+                CaParams p;
+                p.subject = {"Concurrent CA", "Yuzu"};
+                p.validity = validity_years_from_now(1);
+                const auto cert = self_sign_ca(*key, p);
+                r.ca = cert.has_value();
+                if (!cert)
+                    return;
+                LeafParams lp;
+                lp.subject = {"leaf", "Yuzu"};
+                lp.validity = validity_days_from_now(30);
+                lp.usage.client_auth = true;
+                const auto leaf = issue_leaf(*cert, *key, KeyAlgo::EcP256, lp);
+                r.leaf_chains = leaf && verify_chain(leaf->cert_pem, *cert);
+                r.crl = build_crl(*cert, *key, {}, validity_days_from_now(7), 1).has_value();
+            } catch (...) {
+                // The slot keeps its false fields, which fail below.
+            }
+        });
+    }
+    for (auto& t : threads)
+        t.join();
+    for (const auto& r : results) {
+        CHECK(r.ca);
+        CHECK(r.leaf_chains);
+        CHECK(r.crl);
+    }
 }
 
 TEST_CASE("x509_ca: build_crl fails closed on a bad serial", "[pki][crl][security]") {
