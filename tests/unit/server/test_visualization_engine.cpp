@@ -17,6 +17,7 @@
 #include "result_parsing.hpp"
 #include "response_store.hpp"
 #include "visualization_engine.hpp"
+#include "bundled_content.hpp" // kBundledDefinitions
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -361,4 +362,28 @@ TEST_CASE("VisualizationEngine: unknown plugin falls back to default 2-column sc
         got[j["labels"][i].get<std::string>()] = j["series"][0]["data"][i].get<double>();
     CHECK(got["alpha"] == 3);
     CHECK(got["beta"] == 1);
+}
+
+TEST_CASE("VisualizationEngine: the shipped Defender charts count a failed read",
+          "[visualization][engine]") {
+    std::string spec;
+    for (const auto& raw : yuzu::server::kBundledDefinitions) {
+        const auto envelope = nlohmann::json::parse(raw);
+        if (envelope.at("id") == "security.antivirus.defender_status")
+            spec = envelope.at("visualization").dump();
+    }
+    const std::vector<StoredResponse> responses{
+        make_resp("read", "status|status|supported|-\nav_status|enabled|2026-09-06"),
+        make_resp("unread",
+                  "status|status|constrained|antivirus:defender_namespace_unavailable")};
+    VisualizationEngine eng;
+    const auto labels = [&](int chart) {
+        const auto r = eng.transform_at(spec, chart, "antivirus", responses);
+        REQUIRE(r.ok);
+        return nlohmann::json::parse(r.json).at("labels").get<std::vector<std::string>>();
+    };
+    CHECK(labels(0) == std::vector<std::string>{"enabled"});
+    CHECK(labels(1) == std::vector<std::string>{
+                           "status|constrained|antivirus:defender_namespace_unavailable",
+                           "status|supported|-"});
 }

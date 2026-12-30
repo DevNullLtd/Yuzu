@@ -9,11 +9,15 @@
  * server maintenance thread is a thin caller; this is where the rule lives.
  */
 
+#include "../../../agents/plugins/antivirus/src/antivirus_parsers.hpp" // the rows the plugin writes
 #include "../../../agents/plugins/processes/src/processes_rows.hpp" // the rows the plugin writes
 #include "result_set_matcher.hpp"
 #include "live_model.hpp"
 #include "result_parsing.hpp"
 #include "unverified_frame_registry.hpp"
+#include "bundled_content.hpp" // kBundledDefinitions
+
+#include <inventory_status_row.hpp>
 
 #include <catch2/catch_test_macros.hpp>
 #include <nlohmann/json.hpp>
@@ -1611,6 +1615,54 @@ TEST_CASE("matcher: processes.list and query columns bind on the rows the plugin
     CHECK_FALSE(hashed_matches(kQuerySchema, "row_kind", "found", found));
     CHECK_FALSE(hashed_matches(kQuerySchema, "pid", "true", found));
     CHECK_FALSE(hashed_matches(kQuerySchema, "row_kind", "found", "found|false"));
+}
+
+// The shipped antivirus definitions, bound as admission binds them, over the rows the plugin writes.
+namespace {
+std::string antivirus_matcher(std::string_view definition, const std::string& column,
+                              const std::string& value) {
+    nlohmann::json m{{"column", column}, {"op", "eq"}, {"value", value}};
+    for (const auto& raw : yuzu::server::kBundledDefinitions) {
+        const auto envelope = nlohmann::json::parse(raw);
+        if (envelope.at("id") == definition)
+            bind_declared_columns(m, envelope.at("result_schema").get<std::string>(), "antivirus");
+    }
+    return m.dump();
+}
+} // namespace
+
+TEST_CASE("matcher: the shipped antivirus definitions bind the plugin's rows",
+          "[result_set][matcher]") {
+    namespace av = yuzu::antivirus;
+    using yuzu::shared::StatusLevel;
+    const std::string products =
+        yuzu::shared::format_status_row("products", StatusLevel::supported, "") + "\n" +
+        *av::format_av_product_row("Windows Defender", "active");
+    const std::string status =
+        yuzu::shared::format_status_row("status", StatusLevel::supported, "") + "\n" +
+        av::format_av_status_row("disabled", "2026-09-06");
+    const auto id = [](const char* name) { return std::string("security.antivirus.") + name; };
+
+    CHECK(response_matches(antivirus_matcher(id("products"), "name", "Windows Defender"), kOk,
+                           products));
+    CHECK(response_matches(antivirus_matcher(id("products"), "state", "active"), kOk, products));
+    // The status row is one field wider than declared: never a data row.
+    CHECK_FALSE(response_matches(antivirus_matcher(id("products"), "name", "products"), kOk,
+                                 products));
+    for (const char* name : {"defender_status", "xprotect_status"}) {
+        CAPTURE(name);
+        const auto off = antivirus_matcher(id(name), "value", "disabled");
+        // Detail rows are as wide as the columns, so a column matcher reads them.
+        CHECK(response_matches(antivirus_matcher(id(name), "value", "5380"), kOk,
+                               "definition_version|5380|-"));
+        CHECK(response_matches(off, kOk, status));
+        CHECK_FALSE(response_matches(antivirus_matcher(id(name), "value", "enabled"), kOk, status));
+        // A read that did not complete is unresolved, not a clean non-match.
+        const auto unread = yuzu::shared::format_status_row("status", StatusLevel::constrained,
+                                                            "defender:no_status_instance");
+        CHECK_FALSE(response_matches(off, kOk, unread));
+        CHECK(constrained_answer_is_unresolved(off, kPluginResultConstrained));
+    }
 }
 
 TEST_CASE("matcher: every cell of a windows_updates installed row binds its declared column",
