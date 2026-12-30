@@ -55,15 +55,16 @@ Apart from the placeholder keys `$var`, `$wire_key`, `$key_filter` and `$request
 names of the definition model, except `window_seconds` (the member is `window`) and
 `guarantee.class` (the model holds the class as the declaration's type). Enumerator values
 are the registry names, exact case. Every object refuses a key that is not listed for it. Nothing
-is defaulted except the keys marked optional. JSON `null` is accepted only for `rules[].literal`
-and inside a body template (not as the whole template).
+is defaulted except the keys marked optional. JSON `null` is accepted only for a literal
+(`rules[].literal`, a condition's `value`, an `equals`) and inside a body template (not as the whole
+template).
 
 ### Root object
 
 | Key | Type | Required | Rule |
 |---|---|---|---|
 | `pack_format` | integer | yes | exactly 1 |
-| `registry_version` | integer | yes | exactly the server's registry version (6) |
+| `registry_version` | integer | yes | 6 or 7; what the pack may use depends on it, see [Caps and versions](#caps-and-versions) |
 | `name` | string | yes | `[a-z][a-z0-9_]{0,63}`, unique among the shipped packs |
 | `version` | integer | yes | 1 to 4294967295; the pack author's revision number |
 | `throttle` | object | optional | the response headers that carry a request budget; see Throttle declaration |
@@ -108,11 +109,14 @@ as it is: the pack author chooses which variables a header carries.
 **Rule**: `status_lo` and `status_hi` (100 to 599) and `outcome` (`delivered`, `rejected`,
 `auth_failed`, `throttled`, `ambiguous`, `effect_assumed`) are required; `pointer` (a JSON pointer
 string) is optional; `literal` is optional: `null`, a string, a boolean or an integer that fits
-int64. No `literal` key means no literal; `"literal": null` compares with JSON null.
+int64. No `literal` key means no literal; `"literal": null` compares with JSON null. `when` is an
+optional array of 1 to 4 conditions, for registry version 7: see [Conditions](#conditions-when).
 
-**Extraction**: `name` and `source` (`json_pointer`, `response_header`) are required;
+**Extraction**: `name` and `source` (`json_pointer`, `response_header`, `first_element`) are required;
 `json_pointer` requires `pointer` and refuses `header`; `response_header` requires `header` and
-refuses `pointer`; `is_reference` (boolean) is optional.
+refuses `pointer`; `first_element`, for registry version 7, requires `list`, `field`, `equals` and
+`pointer` and refuses `header`: see [First element](#first-element-of-a-list). `is_reference`
+(boolean) is optional.
 
 **Guarantee**: `class` (`receiver_dedup`, `none`, `probe_reconcile`) is required. `none` takes no
 other key. `receiver_dedup` requires `carrier` (`header`, `body_pointer`), `scope` (`credential`,
@@ -125,6 +129,65 @@ other key. `receiver_dedup` requires `carrier` (`header`, `body_pointer`), `scop
 
 **Matches**: `result_pointer` and `key_pointer` (JSON pointer strings) are required;
 `reference_pointer` is optional. No other key.
+
+## Conditions: `when`
+
+A rule may carry conditions on the response body. All of them must hold, and so must the rule's own
+`pointer` when it has one. A pack that uses them states registry version 7.
+
+| Key | Required | Rule |
+|---|---|---|
+| `pointer` | exactly one of `pointer` and `count` | a JSON pointer to the value to compare |
+| `count` | see `pointer` | an object with exactly `list`, `field` and `equals`: the number of elements of the array at `list` whose value at `field` equals `equals`. `list` may be `""` (the body is the array); `field` may not |
+| `op` | yes | `eq`, `ne`, `lt`, `le`, `gt`, `ge`, `in` |
+| `value` | yes, except with `in` | one literal: any type for `eq` and `ne`, an integer for the other four and for every `count` |
+| `values` | yes, with `in` | an array of 1 to 32 literals of one type, not null; not with `count` |
+
+A string literal is at most 256 bytes. A definition may read at most 10 lists, its `count` conditions
+and its `first_element` extractions together. A `rejected` rule for a 2xx status needs a `pointer`
+of its own or a condition with `pointer` and `eq` or `in`: "is not", "more than" and a count do not
+name what the vendor said.
+
+A condition is true, false or in doubt:
+
+| What the response holds | Condition |
+|---|---|
+| a value of the literal's type | the comparison decides |
+| no value at the pointer, or null | false for every `op`, `ne` included. Compared with `null` itself, a null value makes `eq` true and any other value makes `ne` true |
+| a value of another type (a float is not an integer), or a pointer that steps into a string, a number or a boolean | in doubt |
+| `count`: no list, or null | false. It is not a count of zero; an empty array is |
+| `count`: not an array, more than 1,000 elements, an element that is not an object, has no `field` or has one of another type | in doubt |
+
+When every condition is true the rule matches. When one is false it does not match, and the next rule
+is tried. Otherwise one is in doubt, and no later rule and no status default is used: a mutation is
+`effect_assumed` on a 2xx status and `ambiguous` on any other, and a read is `read_failed`. The
+request then waits for an operator, or for its check request, instead of being read as done or as
+refused.
+
+This rule says a batch was delivered only when no item failed:
+
+```json
+{"status_lo": 200, "status_hi": 200, "outcome": "delivered",
+ "when": [{"pointer": "/state", "op": "in", "values": ["done", "closed"]},
+          {"count": {"list": "/items", "field": "/state", "equals": "failed"},
+           "op": "eq", "value": 0}]}
+```
+
+## First element of a list
+
+An extraction with `source` `first_element` reads the array at `list`, takes the first element whose
+value at `field` equals `equals`, and reads `pointer` inside that element. `field` and `pointer` may
+not be `""`.
+
+```json
+{"name": "ref", "source": "first_element", "list": "/items", "field": "/state",
+ "equals": "created", "pointer": "/id", "is_reference": true}
+```
+
+The value is `absent` when no element matches, when the array is missing, null, not an array or
+longer than 1,000 elements, and when an element before the first match cannot be compared (it is not
+an object, or has no `field` or one of another type): that element could have been the first. A
+reference that cannot be read makes a `delivered` answer `effect_assumed`, as for every source.
 
 ## Class C: `probe_reconcile` and its check request
 
@@ -246,10 +309,20 @@ that a note is present and well formed; whether it is true is a matter for revie
 | Definitions in a pack | 64 (`kMaxDefinitionsPerPack`) |
 | Parts in one header value | 16 (`kMaxHeaderValueParts`) |
 | Evidence reference, note | 256 and 1,024 bytes |
+| Conditions in one rule | 4 (`kMaxConditionsPerRule`) |
+| Literals in one `in` set | 32 (`kMaxConditionSetLiterals`) |
+| Lists one definition reads | 10 (`kMaxConditionListsPerDefinition`) |
+| Elements of a list that is read | 1,000 (`kMaxConditionListElements`); 10,000 for one response (`kMaxConditionVisits`) |
 
-`registry_version` must equal the server's `kOutboundRegistryVersion`: a higher one is
-`registry_version_too_new`, a lower one `registry_version_too_old` (the pack must be revised for
-the new registry). A change to any registry enum or bound, or to the list of statuses that may be
+The server accepts packs that state registry version 6 or 7 (`kMinOutboundRegistryVersion` to
+`kOutboundRegistryVersion`): a higher one is `registry_version_too_new`, a lower one
+`registry_version_too_old` (the pack must be revised). A pack may use only what its stated version
+has: `when` in a version 6 pack is `unknown_key`, and `first_element` is `unknown_name`. The stated
+version is part of the pack's bytes and of its digest, so do not raise it in a pack that uses nothing
+new: requests queued under the other bytes would end `dead`, reason `pack_changed`.
+
+A version that only adds leaves the lowest accepted version alone. A change that refuses, renders or
+judges something an accepted version allows in another way raises it. A change to any registry enum or bound, or to the list of statuses that may be
 read as "the vendor did not act", raises the version. The one exception is `AuthScheme`: a pack has
 no key that names an authentication scheme, so an `AuthScheme` enumerator does not raise it. `pack_format` and `registry_version` are
 judged before the unknown-key check, so a later format reports its version, not a key.

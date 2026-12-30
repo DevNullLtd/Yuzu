@@ -164,7 +164,8 @@ Owner: `server/core/src/outbound_encoders.hpp`.
 
 ## Registry
 
-Owner: `server/core/src/outbound_registry.hpp`. Registry version 6 (`kOutboundRegistryVersion`).
+Owner: `server/core/src/outbound_registry.hpp`. Registry version 7 (`kOutboundRegistryVersion`);
+a pack may state version 6 or 7 (`kMinOutboundRegistryVersion`).
 Each enum is closed: a fixed number of enumerators, one stable snake_case `name()` each, and
 `"unknown"` for anything else. A pack names an enumerator by that text, except for `AuthScheme`,
 which a pack never names. Adding an enumerator raises the version, unless it is an `AuthScheme`
@@ -183,7 +184,8 @@ in the PR that adds it.
 | `DedupScope` | `credential`, `account`, `endpoint` |
 | `SameKeyDifferentPayload` | `refused`, `returns_original`, `undocumented` |
 | `RuleOutcome` | `delivered`, `rejected`, `auth_failed`, `throttled`, `ambiguous`, `effect_assumed` |
-| `ExtractionSource` | `json_pointer`, `response_header` |
+| `ExtractionSource` | `json_pointer`, `response_header`, `first_element` |
+| `ConditionOp` | `eq`, `ne`, `lt`, `le`, `gt`, `ge`, `in` |
 | `ThrottleSource` | `retry_after` |
 | `ResetForm` | `epoch_seconds`, `delta_seconds`, `http_date` |
 | `ThrottleScope` | `group`, `definition` |
@@ -195,7 +197,7 @@ in the PR that adds it.
 The renderer acts on `EncoderPosition` and `BodyEncoding` and checks the auth header name for
 `AuthScheme`, and the Retry-After reader acts on `ThrottleSource` and, for a declared budget, on
 `ResetForm`. The credential injector acts on `AuthScheme`, and the response evaluator acts on
-`RuleOutcome` and `ExtractionSource`.
+`RuleOutcome` and `ExtractionSource`, and the condition evaluator on `ConditionOp`.
 
 Registry version 2 (PR 1.1c-1) added three bounds (below) and widened what
 `kMaxRequestBodyBytes` bounds, from the serialised body template to the rendered body as well.
@@ -204,7 +206,8 @@ and one extracted value. Registry version 4 (PR 1.2) added the pack bounds, `Evi
 more reserved headers and the stricter definition rules below. Registry version 5 includes the
 throttle declaration of a pack: `ResetForm`, `ThrottleScope` and two bounds (below). Registry
 version 6 includes the guarantee class `probe_reconcile`, the `OnAbsent` enum and two settle-delay
-bounds (below). A change to the list of statuses that may be read as "the vendor did not act"
+bounds (below). Registry version 7 includes response conditions: `ConditionOp`, the extraction source
+`first_element` and five bounds (below). A change to the list of statuses that may be read as "the vendor did not act"
 (`kNoEffectStatuses`) raises the version too.
 
 Left out of the registry on purpose, because nothing calls them: a general lookup read role, a
@@ -288,7 +291,10 @@ fault is reported.
   the budget reader (below): a throttle header name of at most 64 bytes
   (`kMaxThrottleHeaderNameBytes`) and a declared limit or remaining count held at 1,000,000,000
   (`kMaxBudgetCount`). Registry version 6 holds, for class C, a settle delay of 1 second to 1 hour
-  (`kMinProbeSettleDelay`, `kMaxProbeSettleDelay`). A key filter field is at most 64 bytes
+  (`kMinProbeSettleDelay`, `kMaxProbeSettleDelay`). Registry version 7 holds, for conditions: 4 in a rule
+  (`kMaxConditionsPerRule`), 32 literals in a set (`kMaxConditionSetLiterals`), 1,000 elements in a
+  list that is read (`kMaxConditionListElements`), 10,000 elements visited for one response
+  (`kMaxConditionVisits`) and 10 lists read by one definition (`kMaxConditionListsPerDefinition`). A key filter field is at most 64 bytes
   (`kMaxKeyFilterFieldLen`, in the encoders).
 - Reserved headers (any letter case, plus every name starting `Proxy-` or `X-Forwarded-`):
   Host, Content-Length, Transfer-Encoding, Connection, Expect, Accept-Encoding, Authorization,
@@ -502,7 +508,8 @@ the rest of this file it reports facts and never decides; the quota engine
 
 ## Response evaluation
 
-Owner: `server/core/src/outbound_outcome_rules.{hpp,cpp}` (`evaluate_response`, `to_contract`).
+Owner: `server/core/src/outbound_outcome_rules.{hpp,cpp}` (`evaluate_response`, `to_contract`) and,
+for a rule's conditions, `server/core/src/outbound_conditions.{hpp,cpp}` (`conditions_hold`).
 Pure: no I/O, no clock (`now` is passed in), no secret type; stateless, so safe to call from
 several threads. `evaluate_response` runs `validate_definition` on the definition on every call
 (see "Fail closed" below). The outcomes are
@@ -517,7 +524,7 @@ The steps, in order:
    `external_ref` (at most 256 bytes; a longer one is not stored), and acts on the outcome as the
    table in `docs/outbound-sender.md` says.
 1. The rules, in order. A rule is considered when its status range holds the status (both ends
-   included). A rule with no pointer matches. A rule with a pointer needs the body as strict JSON
+   included). A rule with no pointer and no conditions matches. A rule with either needs the body as strict JSON
    (`parse_strict`, at most 1 MiB), read at most once; the rules read it only when such a rule is
    reached (extraction reads it too, when a spec reads a JSON pointer). With the body parsed, the
    value at the pointer is read with a const lookup (`pointer_get`): a missing value, `/-` and a
@@ -534,8 +541,13 @@ The steps, in order:
    when a status default such as 401 or 429 exists: no default is substituted), and a read is
    `read_failed`. A rule whose status range does not hold the status is skipped and never stops
    the evaluation, and a rule without a pointer that comes before a pointer rule still decides.
-   Keep pointer rules off statuses that carry no body: a 204, or a 3xx with an empty body, under a
-   pointer rule is the case above.
+   Conditions (`when`) are read after the rule's pointer, and only when it matched or there is none.
+   A false condition makes the rule not match, whatever the others are. Otherwise a condition in
+   doubt stops the evaluation exactly as an unusable body does, with the same outcomes: no later
+   rule, not-processed status or table row is consulted. What is false and what is in doubt is in
+   [`outbound-pack-format.md`](outbound-pack-format.md#conditions-when).
+   Keep pointer rules, and rules with conditions, off statuses that carry no body: a 204, or a 3xx with an empty body, under such a
+   rule is the case above.
 2. On a mutation, a status in the definition's not-processed list is `no_effect`, with `by_rule`
    false. A rule that matched comes first, so a status that is both in the list and in a rule
    takes the rule's outcome. A read has no list.
@@ -581,7 +593,8 @@ nothing: `ambiguous` on a mutation and `read_failed` on a read, with `undecidabl
 false and no `rule_index`; an effect outside the enum gives `ambiguous`. The rules, the
 not-processed list and the table are not consulted and nothing is extracted. Every refusal of the
 validator does this, among them: a not-processed status outside 400-599 or ambiguous-only; a 2xx
-rule that says `rejected`, `auth_failed` or `throttled` with no pointer; `delivered` outside 2xx; a
+rule that says `rejected`, `auth_failed` or `throttled` with no pointer and no condition
+that names a value; `delivered` outside 2xx; a
 rule whose range reaches outside 100-599; a no-effect outcome on an ambiguous-only status or a
 3xx; `effect_assumed` outside 3xx; a rule outcome outside the enum; `ambiguous` or
 `effect_assumed` in a read; a not-processed list or an extraction on a read; a pointer whose
@@ -632,7 +645,9 @@ Owner: `server/core/src/outbound_outcome_rules.{hpp,cpp}` (`extract_one` and the
 - Only a `delivered` mutation extracts. A read never does, and neither does any other outcome.
 - A JSON pointer spec reads the parsed body: a string as it is, an integer as decimal, a boolean
   as `true` or `false`. An object, an array, a float or null is `NotScalar`; a missing value is
-  `Absent`. If the body is not usable, every pointer spec is `Absent`. A response header spec
+  `Absent`. If the body is not usable, every pointer and first-element spec is `Absent`. A
+  first-element spec finds the first matching element of its list (`first_match`) and reads its
+  pointer there by the same rules; no match, and a match in doubt, are `Absent`. A response header spec
   reads the headers whatever the state of the body: the first header of that name, ignoring
   case, kept as opaque text (never parsed as a URL or a date); none is `Absent`. A header
   reference therefore survives an unusable body.
@@ -796,12 +811,13 @@ and in the 1.11 contract suite, which are outside this floor.
 - `server/core/src/outbound_render.hpp`, `server/core/src/outbound_render.cpp`
 - `server/core/src/outbound_retry_after.hpp`, `server/core/src/outbound_retry_after.cpp`
 - `server/core/src/outbound_outcome_rules.hpp`, `server/core/src/outbound_outcome_rules.cpp`
+- `server/core/src/outbound_conditions.hpp`, `server/core/src/outbound_conditions.cpp`
 - `server/core/src/outbound_prepare.hpp`, `server/core/src/outbound_credential_injection.hpp`
 - `tests/unit/server/test_outbound_encoders.cpp`, `tests/unit/server/test_outbound_strict_json.cpp`
 - `tests/unit/server/test_outbound_registry.cpp`, `tests/unit/server/test_outbound_definition_validate.cpp`
 - `tests/unit/server/test_outbound_render.cpp`, `tests/unit/server/test_outbound_retry_after.cpp`,
   `tests/unit/server/outbound_sweep_support.hpp`
-- `tests/unit/server/test_outbound_outcome_rules.cpp`,
+- `tests/unit/server/test_outbound_conditions.cpp`, `tests/unit/server/test_outbound_outcome_rules.cpp`,
   `tests/unit/server/test_outbound_extraction.cpp`, `tests/unit/server/test_outbound_prepare.cpp`,
   `tests/unit/server/test_outbound_injection.cpp`
 - `tests/test_outbound_seam_lexical.py`

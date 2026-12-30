@@ -33,7 +33,8 @@ schema change.
 4. **Deduplication.** `UNIQUE (namespace_key, caller_key)` is the anchor. The namespace is a SHA-256
    over submitter, connection id and definition id (length-prefixed), so keys never collide across
    submitters and one submitter cannot learn another's keys. The payload digest also covers the pack
-   name, version, a SHA-256 of the pack document (`Pack::digest()`), the registry version and the
+   name, version, a SHA-256 of the pack document (`Pack::digest()`), the registry version the pack
+   states and the
    canonical variable bytes. The same key and payload returns the first request, even when it is
    finished or the queue is full; another payload is `key_conflict`. A request with no key is never
    deduplicated.
