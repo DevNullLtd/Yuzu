@@ -30,6 +30,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <optional>
 #include <span>
 #include <string_view>
 
@@ -41,6 +42,12 @@ namespace {
 void require(bool ok) {
     if (!ok)
         std::abort();
+}
+
+constexpr yuzu::shared::cert::BudgetLimits kSmall{.steps = 8, .objects = 2, .bytes = 1024};
+
+void require_capped(const yuzu::shared::cert::Budget& budget) {
+    require(budget.steps() <= kSmall.steps && budget.objects() <= kSmall.objects && budget.bytes() <= kSmall.bytes);
 }
 
 bool inside(std::span<const unsigned char> whole, std::span<const unsigned char> part) {
@@ -66,6 +73,9 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
             for (const auto& s : sd->signer_infos)
                 require(inside(body, s.issuer) && inside(body, s.serial) && inside(body, s.unsigned_attrs));
         }
+        yuzu::shared::cert::Budget small(kSmall, {}, std::nullopt, {});
+        (void)cms::read_signed_data(body, small);
+        require_capped(small);
         break;
     }
     case 1: {
@@ -74,6 +84,9 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         require(roles.certs.size() <= yuzu::shared::cert::kMaxCertsPerSource);
         for (const auto& rc : roles.certs)
             require(inside(body, rc.der));
+        yuzu::shared::cert::Budget small(kSmall, {}, std::nullopt, {});
+        require(cms::signer_roles(body, small).certs.size() <= kSmall.objects);
+        require_capped(small);
         break;
     }
     case 2: {
@@ -84,6 +97,9 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         for (const auto& key : file.keys)
             (void)jwk::decode_jwk(std::span<const unsigned char>(
                 reinterpret_cast<const unsigned char*>(key.canonical.data()), key.canonical.size()));
+        yuzu::shared::cert::Budget small(kSmall, {}, std::nullopt, {});
+        require(jwk::parse_jwk_file(text, small).keys.size() <= kSmall.objects);
+        require_capped(small);
         break;
     }
     default:
