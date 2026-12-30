@@ -124,7 +124,8 @@ disk (`file_search_governor.hpp`). The handle-hash figures were measured on one 
 states; a release build, a rotating disk, a network share and ReFS are **unmeasured**. The walk and hash deadlines on
 a real rotating disk and on a Windows cold cache are **unmeasured** (owner ruling 2026-12-18, ADR-3008 D6).
 The store-call deadline on a store at the default budget and the length of a reconcile pass on a large volume
-are **unmeasured**, and so are the two change-journal reads.
+are **unmeasured**. The two change-journal reads are measured on one SSD host only (ADR-3008 D6); a rotating disk, the
+first read after a restart and a release build are **unmeasured**.
 
 ## 5. Fleet latency targets
 
