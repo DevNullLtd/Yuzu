@@ -27,6 +27,11 @@ struct TokenAdminPolicy {
     std::int64_t max_lineage_secs{std::int64_t{kDefaultSsoAdminTokenMaxLifetimeDays} * 86400};
     bool unlimited{false}; ///< no lifetime limit; max_lineage_secs is then unused
 
+    /// Administrator authority is switched off (day count -1): no token is eligible.
+    [[nodiscard]] constexpr bool off() const noexcept {
+        return !unlimited && max_lineage_secs == 0;
+    }
+
     /// How old the owner's administrator-group fact may be. It follows the
     /// lifetime limit; with no lifetime limit it is the default 90 days, never
     /// unbounded.
@@ -36,8 +41,8 @@ struct TokenAdminPolicy {
     }
 };
 
-/// Policy for a configured day count. 0 means no lifetime limit. A negative
-/// count (the option refuses it) admits nothing.
+/// Policy for a configured day count. 0 means no lifetime limit. -1 switches the
+/// authority off: a negative count admits nothing.
 [[nodiscard]] constexpr TokenAdminPolicy make_token_admin_policy(int max_lifetime_days) noexcept {
     if (max_lifetime_days == 0)
         return {0, true};

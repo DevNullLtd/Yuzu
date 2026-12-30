@@ -97,13 +97,13 @@ TEST_CASE("Token authority options: the default is 90 days", "[token][admin][opt
 TEST_CASE("Token authority options: the flag binds and the range is enforced",
           "[token][admin][options]") {
     ScopedEnv env(kEnv, std::nullopt);
-    for (const int days : {0, 1, 30, 36500}) {
+    for (const int days : {-1, 0, 1, 30, 36500}) {
         CAPTURE(days);
         Config cfg;
         REQUIRE(parse({"--sso-admin-token-max-lifetime-days=" + std::to_string(days)}, cfg));
         CHECK(cfg.sso_admin_token_max_lifetime_days == days);
     }
-    for (const char* bad : {"-1", "36501", "1.5", "abc"}) {
+    for (const char* bad : {"-2", "36501", "1.5", "abc"}) {
         CAPTURE(bad);
         Config cfg;
         CHECK_FALSE(parse({std::string{"--sso-admin-token-max-lifetime-days="} + bad}, cfg));
@@ -124,7 +124,7 @@ TEST_CASE("Token authority options: the environment spelling is bound and checke
         CHECK(cfg2.sso_admin_token_max_lifetime_days == 55);
     }
     // The parser keeps the default for a value it will not take, so boot asks and refuses.
-    for (const char* bad : {"36501", "-1", "7d"}) {
+    for (const char* bad : {"36501", "-2", "7d"}) {
         CAPTURE(bad);
         ScopedEnv env(kEnv, bad);
         Config cfg;
@@ -149,4 +149,6 @@ TEST_CASE("Token authority options: 0 is warned about at boot", "[token][admin][
     CHECK(warning.find("90 days") != std::string::npos);
     cfg.sso_admin_token_max_lifetime_days = 1;
     CHECK(token_authority_options_warning(cfg).empty());
+    cfg.sso_admin_token_max_lifetime_days = -1;
+    CHECK(token_authority_options_warning(cfg).find("switched off") != std::string::npos);
 }

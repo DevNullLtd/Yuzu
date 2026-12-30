@@ -299,7 +299,7 @@ struct Config {
     std::string oidc_redirect_uri;  // Callback URL (auto-computed from web port if empty)
     std::string oidc_admin_group;   // Entra group ID that maps to admin role
     // --sso-admin-token-max-lifetime-days: longest API-token lineage that can carry an SSO
-    // administrator's authority; 0 = no limit. See server_token_authority_options.hpp.
+    // administrator's authority; 0 = no limit, -1 = authority off. See server_token_authority_options.hpp.
     int sso_admin_token_max_lifetime_days{90};
     bool oidc_skip_tls_verify{
         false}; // Disable TLS cert verification for OIDC (insecure, for dev only)

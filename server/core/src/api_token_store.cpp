@@ -880,7 +880,9 @@ void ApiTokenStore::set_issuance_gate(IssuanceGateFn fn) {
 }
 
 void ApiTokenStore::set_sso_admin_token_policy(TokenAdminPolicy policy) {
-    sso_admin_token_policy_ = policy;
+    // With the authority off, create and rotate keep the default rule, so that no token made
+    // while it is off could carry the authority once it is switched back on at that limit.
+    sso_admin_token_policy_ = policy.off() ? TokenAdminPolicy{} : policy;
     sso_admin_token_policy_wired_ = true;
 }
 

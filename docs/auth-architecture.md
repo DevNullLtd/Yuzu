@@ -1916,7 +1916,9 @@ auto-reverts — so a compromised everyday session is not a standing admin sessi
   service-scoped token and an MCP-tier token whatever the creator's role, and otherwise
   requires the EFFECTIVE role to be `admin`. That role is the account's legacy
   `Session::role`, or a live JIT elevation, never an RBAC grant: an RBAC Administrator
-  grant alone does not count, and an engine principal is refused. Any administrator account session passes,
+  grant alone does not count (the one exception is an eligible OpenID Connect administrator
+  token, which resolves `admin` through its `Administrator` grant, see "SSO administrator
+  token authority"), and an engine principal is refused. Any administrator account session passes,
   including an administrator API token that is not MCP-tier. Unlike the `oidc_*` rule
   above, an active JIT elevation is admitted, as it is on those Settings routes. `Infrastructure:Write` alone
   does not suffice. The refusal precedes the store-open check and the body parse and is
@@ -7178,13 +7180,15 @@ An API token of an `oidc:` principal is resolved to `admin` by `AuthRoutes::synt
 
 **Invariants.**
 
-- **Four durable facts, all read at use time.** (1) The token is eligible (`token_admin_eligibility.hpp`, pure: human, exact lower-case `oidc:` prefix, no scope, no MCP tier, lineage lifetime within `--sso-admin-token-max-lifetime-days`; an untrustworthy lineage is ineligible under every setting). (2) and (3) One statement on `RbacAdminAuthorityOwner::sso_principal_admin_authority`, reusing `kAuthenticatableAdminGrantsFrom`: a user-type `Administrator` grant, an active `identity_source = 'oidc'` row, and a sign-in record asserted within the freshness window on the database clock, under the configured issuer, naming the configured group by the same exact-byte rule as `resolve_role_from_groups` (compared in C++). The window is the lifetime option, or 90 days when it is `0`. (4) `ApiTokenStore::token_row_authoritative`, a primary-key read of this session's own token row; the fresh row must still be eligible and name the same principal.
+- **Four durable facts, all read at use time.** (1) The token is eligible (`token_admin_eligibility.hpp`, pure: human, exact lower-case `oidc:` prefix, no scope, no MCP tier, lineage lifetime within `--sso-admin-token-max-lifetime-days`; an untrustworthy lineage is ineligible under every setting). (2) and (3) One statement on `RbacAdminAuthorityOwner::sso_principal_admin_authority`, reusing `kAuthenticatableAdminGrantsFrom`: a user-type `Administrator` grant, an active `identity_source = 'oidc'` row, and a sign-in record asserted within the freshness window on the database clock, under the configured issuer, naming the configured group by the same exact-byte rule as `resolve_role_from_groups` (compared in C++). The window is the lifetime option, or 90 days when it is `0`; with `-1` no token is eligible. (4) `ApiTokenStore::token_row_authoritative`, a primary-key read of this session's own token row; the fresh row must still be eligible and name the same principal.
 - **Fail to `user`; a dead token is `401`.** An unanswered or negative read leaves `user`. A revoked, expired or missing token row gives no session.
 - **Two sequential leases, never nested, no lock, no cache, no request-local reuse.** A reused yes would keep authority after it was withdrawn.
-- **The record has three writers.** The OIDC sign-in upsert writes it, and `clear_sso_admin_fact` and `soft_delete_user_in_txn` clear it (`tests/test_idp_admin_fact_write_seam.py`). A sign-in that resolves `user` always clears, first in `clear_sso_admin_fact` before the refusal checks and again in the upsert. A failed early clear is counted and audited, and the upsert tries again. **Residual:** if the upsert also fails or is never reached, the earlier record stays until a later write removes it, it ages out, or an operator unassigns the grant or revokes the tokens. A build that writes the record but predates this rule does not clear it first. An asserting sign-in does not write to an inactive row, and keeps a newer record when its transaction began before the last write. The write is serialised per principal by an advisory lock.
+- **The record has three writers.** The OIDC sign-in upsert writes it, and `clear_sso_admin_fact` and `soft_delete_user_in_txn` clear it (`tests/test_idp_admin_fact_write_seam.py`). A sign-in that resolves `user` always clears, first in `clear_sso_admin_fact` before the refusal checks and again in the upsert. A failed early clear is counted and audited, and the upsert tries again. **Residual:** if the upsert also fails or is never reached, the earlier record stays until a later write removes it, it ages out, or an operator unassigns the grant or revokes the tokens. An asserting sign-in does not write to an inactive row, and keeps a newer record when its transaction began before the last write. The write is serialised per principal by an advisory lock.
 - **One policy, one setting.** `server.cpp` gives the token store the same Config value the synthesis reads, and `run()` refuses to serve if it is unwired. `tests/test_token_admin_authority_tripwire.py` is a best-effort lexical pin of the call sites.
 
 **Bearer creation rule.** A token that could carry administrator authority is created or rotated by a bearer only if the bearer could carry it too and the new token expires no later than the bearer, so a chain of tokens ends when its first one would have.
+
+**Off switch.** `--sso-admin-token-max-lifetime-days=-1` makes every token ineligible. The token store then applies the create and rotate rules at the 90-day default, so no token made while the authority is off can carry it when it is switched back on at that limit.
 
 **One setting per replica.** The lifetime option is read at boot by each replica; replicas with different values decide differently.
 
@@ -7204,8 +7208,7 @@ An API token of an `oidc:` principal is resolved to `admin` by `AuthRoutes::synt
 - SCIM deprovisioning revokes tokens (seen at once for these tokens) but leaves the grant, the active `oidc:` row and the record. A deprovision whose token sweep did not converge is not caught here: the recheck does not read the SCIM link.
 - A sign-in refused after its write, or whose commit acknowledgement was lost, can leave a fresh record with no session.
 - An identity provider that reuses a subject passes the grant to the new holder; their first sign-in rewrites the record.
-- An older binary neither writes nor clears the record. Mixed versions and rollback are outside the deployment contract.
-- A revoke or grant removal that commits while a request is in flight does not stop work that request has already admitted. Audit rows keep the actor; `principal_role` is the role at the time the row is written.
+- A revoke or grant removal that commits while a request is in flight does not stop work that request has already admitted. Audit rows keep the actor; `principal_role` is the role a gate admitted the request with when one ran, otherwise the role when the row is written.
 - A request with both an `Authorization: Bearer` and an `X-Yuzu-Token` header is answered by the Bearer token once it validates: a dead administrator row gives `401` without trying the other header, although the stream recheck tries both.
 - With RBAC enforcement off, an administrator token passes the topology-floor reads (`Forensics:Read`, `AuditLog:Read`, app-usage).
 - Raising the lifetime option, or setting `0`, makes already-issued tokens eligible after restart. A rotated lineage with no recorded origin reads as shorter than it was granted.

@@ -378,6 +378,13 @@ TEST_CASE("token admin authority: which tokens the rule covers", "[pg][auth][tok
               r.alice + "'");
         r.expect(never, auth::Role::user, "no_group_fact");
     }
+    SECTION("authority switched off") {
+        const auto token = r.mint(r.alice);
+        r.expect(token, auth::Role::admin, "admin");
+        r.cfg.sso_admin_token_max_lifetime_days = -1;
+        r.expect(token, auth::Role::user, "lifetime_ineligible");
+        r.expect(r.mint(r.alice, 0), auth::Role::user, "lifetime_ineligible");
+    }
 }
 
 TEST_CASE("token admin authority: an unanswered read leaves user", "[pg][auth][token_authority]") {

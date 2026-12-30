@@ -278,8 +278,9 @@ public:
     /// administrator authority (`token_admin_eligibility` under the configured policy) and the
     /// caller's own row is not, the create is refused with `kIssuanceBearerIneligibleMsg`. This
     /// judges the two tokens' own fields only, never a role grant or the identity provider's
-    /// group. Interactive callers are not subject to it, and rotation needs no such check (the
-    /// successor keeps the predecessor's class and lineage).
+    /// group. Interactive callers are not subject to it. Rotation needs no class check (the
+    /// successor keeps the predecessor's class and lineage); the bearer expiry rule still
+    /// applies to it.
     ///
     /// Errors: `token issuance refused` (gate refused, caller recheck failed, unrecognised
     /// caller, ineligible bearer; REST 403 / MCP kPermissionDenied), `... unavailable - try again`

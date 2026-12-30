@@ -20,14 +20,18 @@ namespace yuzu::server {
 /// stays far inside int64.
 inline constexpr int kMaxSsoAdminTokenMaxLifetimeDays = 36500;
 
+/// The value that switches SSO administrator token authority off.
+inline constexpr int kSsoAdminTokenAuthorityOff = -1;
+
 inline void register_token_authority_options(CLI::App& app, Config& cfg) {
     app.add_option("--sso-admin-token-max-lifetime-days", cfg.sso_admin_token_max_lifetime_days,
                    "Longest lifetime, in days, of an API token that can carry its single sign-on "
-                   "owner's administrator authority (default: 90, range 0 to 36500). The same "
+                   "owner's administrator authority (default: 90, range -1 to 36500). The same "
                    "number of days bounds how old the owner's last administrator sign-in may be. "
-                   "0 removes the token lifetime limit; the sign-in age limit is then 90 days.")
+                   "0 removes the token lifetime limit; the sign-in age limit is then 90 days. "
+                   "-1 switches the authority off: no API token acts as administrator through it.")
         ->default_val(kDefaultSsoAdminTokenMaxLifetimeDays)
-        ->check(CLI::Range(0, kMaxSsoAdminTokenMaxLifetimeDays))
+        ->check(CLI::Range(kSsoAdminTokenAuthorityOff, kMaxSsoAdminTokenMaxLifetimeDays))
         ->envname("YUZU_SSO_ADMIN_TOKEN_MAX_LIFETIME_DAYS");
 }
 
@@ -40,12 +44,16 @@ inline void register_token_authority_options(CLI::App& app, Config& cfg) {
     if (value.empty() ||
         app.get_option("--sso-admin-token-max-lifetime-days")->count() != 0)
         return {};
-    return "YUZU_SSO_ADMIN_TOKEN_MAX_LIFETIME_DAYS must be a whole number of days from 0 to " +
+    return "YUZU_SSO_ADMIN_TOKEN_MAX_LIFETIME_DAYS must be a whole number of days from -1 to " +
            std::to_string(kMaxSsoAdminTokenMaxLifetimeDays);
 }
 
 /// Boot warning text for a posture the operator should see, or empty.
 [[nodiscard]] inline std::string token_authority_options_warning(const Config& cfg) {
+    if (cfg.sso_admin_token_max_lifetime_days == kSsoAdminTokenAuthorityOff)
+        return "--sso-admin-token-max-lifetime-days=-1: single sign-on administrator authority on "
+               "API tokens is switched off. Token create and rotate limits stay as at the default "
+               "90 days.";
     if (cfg.sso_admin_token_max_lifetime_days != 0)
         return {};
     return "--sso-admin-token-max-lifetime-days=0: no lifetime limit applies to API tokens that "

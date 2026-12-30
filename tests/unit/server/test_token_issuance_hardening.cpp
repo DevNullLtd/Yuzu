@@ -1248,6 +1248,12 @@ TEST_CASE("issuance: a bearer that may not carry administrator authority cannot 
         CHECK(store.sso_admin_token_policy_wired());
         CHECK(mint_as(bearer, now + 30 * kDay).has_value());
     }
+    SECTION("authority switched off: create keeps the default rule") {
+        const ApiToken bearer = seed_token(store, principal, "bearer", 0);
+        store.set_sso_admin_token_policy(make_token_admin_policy(-1));
+        refused_and_nothing_written(bearer, now + 30 * kDay);
+        CHECK(mint_as(bearer, now + 91 * kDay).has_value());
+    }
     SECTION("the configured limit applies to both the target and the bearer") {
         const ApiToken bearer = seed_token(store, principal, "bearer", now + 30 * kDay);
         store.set_sso_admin_token_policy(make_token_admin_policy(7));

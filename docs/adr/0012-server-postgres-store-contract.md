@@ -777,5 +777,5 @@ transaction through a cross-store query owner, rule 3) removes the exception. It
 `sso_principal_admin_authority` joins the `Administrator` grant with the two administrator-group columns
 on `auth.users`, in one autocommit statement on one lease, with no lock and no cache, so it is outside the
 owner's lock order. It runs when the API token of an OpenID Connect principal is resolved to a session.
-The columns are written by the sign-in upsert and cleared by the account soft delete, both in the auth
-store's own code. See `docs/auth-architecture.md` "SSO administrator token authority".
+The columns are written by the sign-in upsert and cleared by `clear_sso_admin_fact` and by the
+account soft delete, all in the auth store's own code. See `docs/auth-architecture.md` "SSO administrator token authority".
