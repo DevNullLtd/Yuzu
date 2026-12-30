@@ -3632,7 +3632,7 @@ TEST_CASE("outbound connection routes[pg]: a replace must say what becomes of th
     {
         // A connection with no settings gets the same answer, so a racing replace that adds
         // settings cannot make the stated number come true.
-        const auto bare = h.create(create_body("bare-stale"));
+        const auto bare = h.create(create_body("bare_stale"));
         auto stale = replace_body(h.stored(bare));
         stale["revision"] = h.stored(bare).revision + 1;
         h.audit.clear();
