@@ -958,7 +958,12 @@ TEST_CASE("set_governance writes both tags, leaves the dimension alone, and a pa
           "re-upsert keeps them",
           "[pg][product_registry][governance]") {
     PROD_SHARED(store, pool);
-    const auto pack = seed_pack();
+    // One row next_pack does not carry: the seed's own last row shares its product with others.
+    const auto parsed = yuzu::server::parse_normalization_pack(
+        std::string{yuzu::server::kSoftwareNormalizationSeed} +
+        ",acme-tool,,acme,acme-tool,,other,acme-tool\n");
+    REQUIRE(parsed.has_value());
+    const auto& pack = *parsed;
     REQUIRE(store.load_pack_if_empty(pack, "seed").has_value());
     const std::string key = pack.rows.front().norm_key;
     curation_exec(pool, "INSERT INTO product_registry_store.title_dimension (raw_name, "
@@ -983,7 +988,7 @@ TEST_CASE("set_governance writes both tags, leaves the dimension alone, and a pa
         CHECK((*row)->managed);
     };
     kept();
-    // next_pack drops the last row: that product's row and values must survive too.
+    // next_pack omits that product: its row and values must survive too.
     const std::string omitted = pack.rows.back().norm_key;
     REQUIRE(omitted != key);
     REQUIRE(store.set_governance(omitted, "approved", true).has_value());
