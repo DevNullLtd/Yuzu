@@ -1773,6 +1773,50 @@ TEST_CASE("imprint db: a removal held while its row id went to another directory
     CHECK(count_of(s, "SELECT count(*) FROM dirs WHERE doomed = 1") == "0");
 }
 
+TEST_CASE("imprint db: held names are dropped at most a batch a write, of one listing or of the volume",
+          "[imprint][db][enumeration][notify]") {
+    Store s{"yuzu_test_imprint_drop_held_"};
+    const auto stale = fence_now(*s.db);
+    SettingsChange list;
+    list.excluded_dirs = std::vector<std::string>{host_dir("/srv/x")};
+    REQUIRE(s.db->update_settings(list).has_value());
+    const auto fence = fence_now(*s.db);
+    std::vector<EnumeratedFile> entries;
+    for (uint8_t i = 1; i <= 5; ++i)
+        entries.push_back(enumerated("d", "n" + std::to_string(i), i, 1));
+    REQUIRE(*s.db->apply_enumeration(fence, s.volume, entries, {}, position(fence, "c"), 100) ==
+            EnumerationStore::stored);
+    const auto absent = s.db->absent_in_range(s.volume, "d", {}, {}, 10);
+    REQUIRE(absent.has_value());
+    REQUIRE(absent->size() == 5);
+    const auto hold = [&](int64_t listing, std::span<const AbsentName> names) {
+        NotifyWrite write;
+        write.hold_for = listing;
+        REQUIRE(*s.db->apply_enumeration(fence, s.volume, {}, {}, position(fence, "c"), 100, names, {}, {}, &write) ==
+                EnumerationStore::stored);
+    };
+    hold(0, std::span{*absent}.first(3));
+    hold(1, std::span{*absent}.subspan(3));
+    const auto held = [&] {
+        return count_of(s, "SELECT coalesce(group_concat(listing, ''), '') FROM (SELECT listing FROM held_names "
+                           "ORDER BY listing)");
+    };
+    REQUIRE(held() == "00011");
+    CHECK(s.db->drop_held(stale, s.volume, 2)->stale);
+    CHECK(held() == "00011");
+    const auto drop = [&](std::optional<int64_t> listing) {
+        const auto step = s.db->drop_held(fence, s.volume, 2, listing);
+        REQUIRE(step.has_value());
+        return std::pair<int64_t, bool>{step->removed, step->done};
+    };
+    CHECK(drop(0) == std::pair<int64_t, bool>{2, false});
+    CHECK(drop(0) == std::pair<int64_t, bool>{1, true});
+    CHECK(held() == "11");
+    CHECK(drop(std::nullopt) == std::pair<int64_t, bool>{2, false}); // a full batch: the next call finds none
+    CHECK(drop(std::nullopt) == std::pair<int64_t, bool>{0, true});
+    CHECK(held().empty());
+}
+
 TEST_CASE("imprint db: a placeholder entry is stored skipped and never costs a digest",
           "[imprint][db][enumeration]") {
     Store s{"yuzu_test_imprint_enum_placeholder_"};
@@ -4627,8 +4671,8 @@ TEST_CASE("imprint db: held names stay until their removal, drop by listing and 
     CHECK(s.db->absent_in_range(s.volume, "d", {}, {}, 10, true)->empty());
     CHECK(s.db->absent_in_range(s.volume, "d", {}, {}, 10)->size() == 3); // the walk skips none
 
-    CHECK(*s.db->drop_held(stale, s.volume, 1) == FencedWrite::stale);
-    CHECK(*s.db->drop_held(fence, s.volume, 1) == FencedWrite::stored);
+    CHECK(s.db->drop_held(stale, s.volume, 10, 1)->stale);
+    CHECK(s.db->drop_held(fence, s.volume, 10, 1)->removed == 2);
     const auto left = *s.db->held_names(s.volume, 10);
     REQUIRE(left.size() == 1);
     CHECK(left[0].name == "a");

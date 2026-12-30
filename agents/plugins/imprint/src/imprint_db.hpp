@@ -785,10 +785,12 @@ public:
                     std::span<const ListedName> listed, std::size_t limit, bool skip_held = false);
     /// Up to `limit` of the names held for the volume's change batch.
     [[nodiscard]] std::expected<std::vector<AbsentName>, std::string> held_names(int64_t volume_id, std::size_t limit);
-    /// Drops the volume's held names, or those of one listing of the batch in hand; nothing is written when the
-    /// volume holds none. A stale fence drops nothing.
-    [[nodiscard]] std::expected<FencedWrite, std::string>
-    drop_held(const WriteFence& fence, int64_t volume_id, std::optional<int64_t> listing = std::nullopt);
+    /// Drops up to `batch_rows` of the volume's held names, or of those of one listing of the batch in hand, in one
+    /// transaction; `done` says none of them is left, so call it until then. Nothing is written when the volume holds
+    /// none. A stale fence drops nothing.
+    [[nodiscard]] std::expected<PurgeStep, std::string> drop_held(const WriteFence& fence, int64_t volume_id,
+                                                                  int64_t batch_rows,
+                                                                  std::optional<int64_t> listing = std::nullopt);
     /// Removes what the store holds in `dir_row` and everything below it, by row, a bounded batch per
     /// call in one transaction: it descends to a directory with no directory below it, removes up to
     /// `batch_rows` of its names (a file goes with its last name, a file with a name outside the scope

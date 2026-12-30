@@ -1394,13 +1394,15 @@ Drained list_pending(const StepCtx& ctx, const SyncedUnit& volume, const Baselin
     NotifyListing& listing = state.pending.back();
     const auto id = static_cast<int64_t>(state.pending.size()) - 1; // its place in the batch, as held_names keys it
     if (listing.drop_held) {
-        const auto dropped = ctx.db.drop_held(ctx.fence, volume.volume_id, id);
+        const auto dropped = ctx.db.drop_held(ctx.fence, volume.volume_id, kPurgeBatchRows, id);
         if (!dropped) {
             spdlog::warn("Imprint: held names could not be dropped: {}", dropped.error());
             return Drained::store_error;
         }
-        if (*dropped == FencedWrite::stale)
+        if (dropped->stale)
             return Drained::stale;
+        if (!dropped->done)
+            return Drained::busy; // the rest goes before this listing is listed again
         listing.drop_held = false;
     }
     const std::string root = volume_path(unit, listing.scope.dir);
@@ -1498,6 +1500,26 @@ Drained list_pending(const StepCtx& ctx, const SyncedUnit& volume, const Baselin
     return Drained::busy;
 }
 
+/// Drops the names held for a batch that is no longer in hand, at most kPurgeBatchRows a write, until none is left:
+/// nothing is read or listed before that. Set: the volume's turn ends here, and a later one carries on.
+std::optional<Drained> drop_left_held(const StepCtx& ctx, int64_t volume_id, const fsr::SliceGovernor& governor) {
+    for (;;) {
+        const auto dropped = ctx.db.drop_held(ctx.fence, volume_id, kPurgeBatchRows);
+        if (!dropped) {
+            spdlog::warn("Imprint: held names could not be dropped: {}", dropped.error());
+            return Drained::store_error;
+        }
+        if (dropped->stale)
+            return Drained::stale;
+        if (dropped->done)
+            return std::nullopt;
+        if (ctx.stop() || ctx.boundary.now() >= governor.deadline())
+            return Drained::busy;
+        if (governor.yield_due())
+            return Drained::idle; // the device is busy
+    }
+}
+
 /// One volume's turn: the next journal batch when none is in hand, then the directories it names, inside one slice.
 /// The position moves only past what is stored; a batch larger than a slice is finished in later steps. Once every
 /// listing is stored the names it held are removed, a bounded batch a write, and the position goes with the last.
@@ -1513,15 +1535,20 @@ Drained drain_volume(const StepCtx& ctx, const SyncedUnit& volume, const Exclusi
     }
     if (state.unrecorded && *progress) // the row first: nothing is read or listed until it is stored
         return notify_gap(ctx, volume, **progress, state.unrecorded->cause, state);
-    if (!record->notify_position_set || !*progress || (*progress)->policy != ctx.fence.policy)
-        return Drained::idle;
-    if (state.stored != record->notify_position) { // a pass or a sync captured anew: what was in hand is dropped
+    const bool readable = record->notify_position_set && *progress && (*progress)->policy == ctx.fence.policy;
+    // A pass or a sync captured anew: what was in hand is dropped.
+    if (readable && state.stored != record->notify_position) {
         state.stored = state.ahead = record->notify_position;
         state.pending.clear();
         state.in_hand = false;
         state.persisted_at = ctx.boundary.now();
     }
     fsr::SliceGovernor governor(limits, {ctx.boundary.now, ctx.boundary.nap}, &load);
+    if (!state.in_hand) // with or without a position: lost records on a journal that is gone leave none
+        if (const auto ended = drop_left_held(ctx, volume.volume_id, governor))
+            return *ended;
+    if (!readable)
+        return Drained::idle;
     if (!state.in_hand) {
         const NotifyBatch batch = ctx.boundary.notify_read(
             unit, state.ahead,
@@ -1540,13 +1567,6 @@ Drained drain_volume(const StepCtx& ctx, const SyncedUnit& volume, const Exclusi
                               : notify_stuck(ctx, volume, **progress, kNotifyCauseStalled, state);
         }
         state.more = batch.more;
-        // A batch is read anew: whatever was held is found again by its listings.
-        if (const auto dropped = ctx.db.drop_held(ctx.fence, volume.volume_id); !dropped) {
-            spdlog::warn("Imprint: held names could not be dropped: {}", dropped.error());
-            return Drained::store_error;
-        } else if (*dropped == FencedWrite::stale) {
-            return Drained::stale;
-        }
         for (const auto& scope : batch.scopes)
             state.pending.push_back({scope, {}, {}, {}, false});
         state.pending_position = batch.next_position;

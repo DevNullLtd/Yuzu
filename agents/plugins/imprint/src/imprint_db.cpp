@@ -2723,25 +2723,31 @@ std::expected<std::vector<AbsentName>, std::string> ImprintDb::held_names(int64_
     return out;
 }
 
-std::expected<FencedWrite, std::string> ImprintDb::drop_held(const WriteFence& fence, int64_t volume_id,
-                                                             std::optional<int64_t> listing) {
+std::expected<PurgeStep, std::string> ImprintDb::drop_held(const WriteFence& fence, int64_t volume_id,
+                                                           int64_t batch_rows, std::optional<int64_t> listing) {
     const auto held = held_names(volume_id, 1);
     if (!held)
         return std::unexpected(held.error());
     if (held->empty())
-        return FencedWrite::stored;
-    return in_write_txn([&]() -> std::expected<FencedWrite, std::string> {
+        return PurgeStep{.done = true};
+    return in_write_txn([&]() -> std::expected<PurgeStep, std::string> {
         const auto holds = fence_holds_locked(fence);
         if (!holds)
             return std::unexpected(std::move(holds.error()));
         if (!*holds)
-            return FencedWrite::stale;
-        if (auto r = listing ? run_write(db_.get(), "DELETE FROM held_names WHERE volume_id = ?1 AND listing = ?2",
-                                         volume_id, *listing)
-                             : run_write(db_.get(), "DELETE FROM held_names WHERE volume_id = ?1", volume_id);
-            !r)
-            return std::unexpected(std::move(r.error()));
-        return FencedWrite::stored;
+            return PurgeStep{.stale = true};
+        // At most `limit` rows, by the table's key: they bound this transaction's write-ahead log.
+        const int64_t limit = std::max<int64_t>(batch_rows, 1);
+        const std::string sql = std::format(
+            "DELETE FROM held_names WHERE (volume_id, parent_row, is_dir, name_row, name) IN (SELECT volume_id, "
+            "parent_row, is_dir, name_row, name FROM held_names WHERE volume_id = ?1{} LIMIT ?2) RETURNING 1, 0",
+            listing ? " AND listing = ?3" : "");
+        const auto gone = listing ? select_pairs(db_.get(), sql.c_str(), volume_id, limit, *listing)
+                                  : select_pairs(db_.get(), sql.c_str(), volume_id, limit);
+        if (!gone)
+            return std::unexpected(std::move(gone.error()));
+        const auto removed = static_cast<int64_t>(gone->size());
+        return PurgeStep{.removed = removed, .done = removed < limit};
     });
 }
 
