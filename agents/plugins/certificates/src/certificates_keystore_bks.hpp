@@ -84,11 +84,18 @@ struct BksStore {
             out.end = StoreEnd::truncated;
             return out;
         }
+        const auto take_cert = [&] {
+            const auto got = detail::read_cert(r, /*typed=*/true, budget);
+            if (got.cert)
+                entry.certs.push_back(*got.cert);
+            out.tally.foreign |= got.foreign;
+            out.tally.capped |= got.capped;
+        };
         for (std::uint32_t c = 0; c < chain && r.ok() && !out.tally.capped; ++c)
-            detail::read_cert(r, /*typed=*/true, entry.certs, out.tally, budget);
+            take_cert();
         if (r.ok() && !out.tally.capped) {
             if (type == 1) {
-                detail::read_cert(r, /*typed=*/true, entry.certs, out.tally, budget);
+                take_cert();
             } else if (type == 2) {
                 (void)r.u8();
                 (void)r.utf();
