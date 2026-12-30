@@ -329,6 +329,12 @@ namespace detail {
             // every object's DER is a wiping buffer: a throw mid-loop leaves no rejected key body behind
             facts.undecodable_block = !parsed.gaps.empty();
             for (auto& object : parsed.objects) {
+                // the slice's clock is asked between two decodes: one step of the file's budget each. A stop keeps
+                // and applies nothing
+                if (!budget.step() && budget.stopped() == yuzu::shared::cert::BudgetStop::stop) {
+                    res.out_of_time = true;
+                    return res;
+                }
                 // discover's own recognition rule, by its own production decoder: an object counts as a
                 // certificate only when it walked as one, so a body framed by a label alone (a PKCS#8 key under
                 // CERTIFICATE) is handed to the decoder and rejected: never counted, its digest discarded and

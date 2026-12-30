@@ -2389,3 +2389,38 @@ TEST_CASE("protocols collection: a holder keeps the collection for the next slic
     CHECK(texts(after) == rows_of(*script, 4, 6));
     CHECK(after.finished);
 }
+
+TEST_CASE("protocols resolver: the slice clock is asked between the decoded objects of a file", "[protocols][action]") {
+    Fake f;
+    f.files["/etc/ssl/three.pem"] = pem("CERTIFICATE", kLeaf) + pem("CERTIFICATE", kLeaf) + pem("CERTIFICATE", kLeaf);
+    int asks = 0, stop_at = 0;
+    auto bd = f.boundaries();
+    bd.out_of_time = [&] { return ++asks == stop_at; };
+    {
+        ResolveMemo memo(false, false);
+        auto b = path_binding("/etc/ssl/three.pem");
+        CHECK_FALSE(resolve_binding(b, bd, memo).out_of_time);
+    }
+    const int whole = asks;
+    int framing = 0; // the asks of the parse alone
+    {
+        auto budget = yuzu::shared::cert::production_budget([&] { return ++framing == 0; });
+        (void)yuzu::certificates_discover::parse_cert_file("three.pem", f.files["/etc/ssl/three.pem"], budget);
+    }
+    CHECK(whole == 1 + framing + 3); // on entry, the parse, then once per object
+
+    ResolveMemo memo(false, false);
+    auto b = path_binding("/etc/ssl/three.pem");
+    const auto resolve_before = b.resolve;
+    asks = 0;
+    stop_at = whole; // the ask before the third decode
+    CHECK(resolve_binding(b, bd, memo).out_of_time);
+    CHECK(b.resolve == resolve_before);
+    CHECK(b.cert_id == "-");
+    // nothing was kept: the next call with a live clock reads the file again and resolves it whole
+    stop_at = 0;
+    const auto reads = f.calls.size();
+    CHECK_FALSE(resolve_binding(b, bd, memo).out_of_time);
+    CHECK(b.resolve == Resolve::resolved);
+    CHECK(f.calls.size() == reads + 1);
+}
