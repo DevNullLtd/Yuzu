@@ -539,9 +539,18 @@ TEST_CASE("protocols ipsec: a reference that names no secret is shown as written
     REQUIRE(nick.rows.size() == 1);
     CHECK(B(nick.rows[0]).ref == "Server-Cert");
     CHECK(B(nick.rows[0]).resolve == Resolve::unsupported_ref); // a nickname is not a file, as before
-    // A `token:nickname` whose token is one word reads as a scheme and is cut to `token:` (fail-safe: it can
-    // never show a PIN; the nickname is lost).
-    CHECK(make_binding(f, Role::server, 1, "x", "-", RefKind::none, "NSS:Server-Cert").ref == "NSS:");
+    // a `token:nickname`, or a file name with a colon, is a name: only a listed scheme, or one before `//`, is cut
+    for (const std::string ref : {"NSS:Server-Cert", "host:443.pem"}) {
+        const auto b = make_binding(f, Role::server, 1, "x", "-", RefKind::none, ref);
+        CHECK(b.ref == ref);
+        CHECK(b.resolve == Resolve::not_attempted);
+    }
+    for (const auto& [ref, cut] : {std::pair<std::string, std::string>{"pkcs11:token=corp;object=host", "pkcs11:"},
+                                   {"PKCS11:token=corp", "PKCS11:"},
+                                   {"file:/etc/x.pem", "file:"},
+                                   {"data:MIIB", "data:"},
+                                   {"sftp://user:hunter2@host/x.pem", "sftp:"}})
+        CHECK(make_binding(f, Role::server, 1, "x", "-", RefKind::path, ref).ref == cut);
 }
 
 TEST_CASE("protocols ipsec: every CA directive is a trust anchor and every certificate a presented binding",

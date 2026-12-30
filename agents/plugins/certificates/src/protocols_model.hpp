@@ -548,11 +548,16 @@ template <typename Parse>
 }
 
 namespace detail {
-/// The scheme of a URI-form reference (`pkcs11:`, `engine:`, `data:`, `store:`, `blob://`, `keystore://`):
-/// two or more scheme characters (RFC 3986: a letter, then letters, digits, `+`, `-` or `.`) and a `:`. One
-/// letter and a `:` is a Windows drive, not a scheme. It is read past leading blanks, control bytes and quote
-/// characters, which a quoted value (`" pkcs11:..."`) keeps and a reader strips. Empty when the reference is
-/// not URI-form.
+/// The URI schemes a certificate reference is written in. A `name:rest` with another name is a file or a
+/// `token:nickname`, not a URI.
+inline constexpr std::array<std::string_view, 7> kUriSchemes = {"pkcs11", "engine", "data", "store", "blob",
+                                                                "keystore", "file"};
+
+/// The scheme of a URI-form reference: one of kUriSchemes (ASCII case folded) and a `:`, or any scheme name
+/// (RFC 3986: a letter, then letters, digits, `+`, `-` or `.`) followed by `://`, whose authority can hold a
+/// password. One letter and a `:` is a Windows drive, not a scheme. It is read past leading blanks, control bytes
+/// and quote characters, which a quoted value (`" pkcs11:..."`) keeps and a reader strips. Empty when the
+/// reference is not URI-form.
 [[nodiscard]] inline std::string_view uri_scheme(std::string_view r) {
     std::size_t skip = 0;
     while (skip < r.size() && (static_cast<unsigned char>(r[skip]) <= ' ' || r[skip] == 0x7f || r[skip] == '"' || r[skip] == '\''))
@@ -563,7 +568,13 @@ namespace detail {
     std::size_t i = 1;
     while (i < r.size() && (std::isalnum(static_cast<unsigned char>(r[i])) != 0 || r[i] == '+' || r[i] == '-' || r[i] == '.'))
         ++i;
-    return i >= 2 && i < r.size() && r[i] == ':' ? r.substr(0, i) : std::string_view{};
+    if (i < 2 || i >= r.size() || r[i] != ':')
+        return {};
+    const auto name = r.substr(0, i);
+    const bool listed = std::ranges::any_of(kUriSchemes, [&](std::string_view scheme) {
+        return std::ranges::equal(name, scheme, [](char a, char b) { return std::tolower(static_cast<unsigned char>(a)) == b; });
+    });
+    return listed || r.substr(i + 1).starts_with("//") ? name : std::string_view{};
 }
 
 /// What a row may show of a certificate reference that can carry a secret: nullopt when the reference may
