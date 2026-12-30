@@ -133,11 +133,6 @@ struct FakePorts {
     }
 };
 
-const ob::GateRefusal& refusal_of(const ob::GateResult& r) {
-    REQUIRE(std::holds_alternative<ob::GateRefusal>(r));
-    return std::get<ob::GateRefusal>(r);
-}
-
 const ob::GateRefusal& refusal_of(const ob::BatchGateResult& r) {
     REQUIRE(std::holds_alternative<ob::GateRefusal>(r));
     return std::get<ob::GateRefusal>(r);
@@ -545,23 +540,30 @@ TEST_CASE("batch gate: a queue with no room for all the new items refuses the ca
 
 TEST_CASE("batch gate: a subject over 16 KiB is refused before a ticket, at the exact limit",
           "[outbound_submit_batch_ticket]") {
-    // Items of 32 variables each: find how many items fit in kBatchSubjectMaxBytes.
-    const auto items_with_variables = [](int count) {
+    // `count` items of 32 variables each. `extra` bytes are added to the variable names, at most 30
+    // to a name, so the shown names stay under the clip and every byte is shown.
+    const auto items_with_variables = [](int count, std::size_t extra = 0) {
         json call = batch_json(count);
         for (auto& item : call["items"]) {
             json vars = json::object();
-            for (int v = 0; v < 32; ++v)
-                vars["variable_" + std::to_string(v)] = "x";
+            for (int v = 0; v < 32; ++v) {
+                const std::size_t pad = extra < 30 ? extra : 30;
+                extra -= pad;
+                vars["variable_" + std::to_string(v) + std::string(pad, 'p')] = "x";
+            }
             item["variables"] = vars;
         }
         return call;
     };
-    int fits = 0;
-    for (int n = 1; n <= 25; ++n) {
-        const auto batch = parsed(items_with_variables(n));
+    const auto size_of = [](const json& call) {
+        const auto batch = parsed(call);
         const auto subject = ob::build_batch_ticket_subject(batch, digests_for(batch.items.size()));
         REQUIRE(subject.has_value());
-        if (subject->size() > ob::kBatchSubjectMaxBytes)
+        return subject->size();
+    };
+    int fits = 0;
+    for (int n = 1; n <= 25; ++n) {
+        if (size_of(items_with_variables(n)) > ob::kBatchSubjectMaxBytes)
             break;
         fits = n;
     }
@@ -569,13 +571,21 @@ TEST_CASE("batch gate: a subject over 16 KiB is refused before a ticket, at the 
     REQUIRE(fits >= 1);
     REQUIRE(fits < 25);
 
+    // The text of `fits` items is made exactly kBatchSubjectMaxBytes long, then one byte longer.
+    const std::size_t room = ob::kBatchSubjectMaxBytes - size_of(items_with_variables(fits));
+    REQUIRE(room <= static_cast<std::size_t>(fits) * 32 * 30);
+    const json exact = items_with_variables(fits, room);
+    REQUIRE(size_of(exact) == ob::kBatchSubjectMaxBytes);
+    const json one_over = items_with_variables(fits, room + 1);
+    REQUIRE(size_of(one_over) == ob::kBatchSubjectMaxBytes + 1);
+
     FakePorts ok;
-    const auto proceed = ob::evaluate_batch_gate(items_with_variables(fits), "alice", ok.ports());
+    const auto proceed = ob::evaluate_batch_gate(exact, "alice", ok.ports());
     REQUIRE(std::holds_alternative<ob::GateProceed>(proceed));
-    CHECK(std::get<ob::GateProceed>(proceed).subject.size() <= ob::kBatchSubjectMaxBytes);
+    CHECK(std::get<ob::GateProceed>(proceed).subject.size() == ob::kBatchSubjectMaxBytes);
 
     FakePorts over;
-    const auto r = ob::evaluate_batch_gate(items_with_variables(fits + 1), "alice", over.ports());
+    const auto r = ob::evaluate_batch_gate(one_over, "alice", over.ports());
     const auto& refusal = refusal_of(r);
     CHECK(refusal.code == ob::GateCode::InvalidParams);
     CHECK(refusal.caller_fault);
@@ -583,7 +593,13 @@ TEST_CASE("batch gate: a subject over 16 KiB is refused before a ticket, at the 
     CHECK(refusal.remediation.find("no approval was created or consumed") != std::string::npos);
     CHECK_FALSE(refusal.message.starts_with("item "));
     // The text is never cut short and no ticket is made: the dry runs ran, the answer is a refusal.
-    CHECK(over.dry_calls == fits + 1);
+    CHECK(over.dry_calls == fits);
+
+    // More items than fit, with no padding, are refused as well.
+    FakePorts more;
+    const auto m = ob::evaluate_batch_gate(items_with_variables(fits + 1), "alice", more.ports());
+    CHECK(refusal_of(m).reason == std::string{ob::kBatchSubjectTooLongReason});
+    CHECK(more.dry_calls == fits + 1);
 }
 
 TEST_CASE("batch gate: a port that throws is an internal refusal that spends nothing",

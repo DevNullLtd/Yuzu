@@ -1024,10 +1024,12 @@ TEST_CASE("approvals_page_render: a row the viewer cannot decide says so, and on
           std::string::npos);
 }
 
-TEST_CASE("approvals_page_render: a batch ticket the viewer cannot decide says so, and the longest "
-          "batch text is shown in full",
+TEST_CASE("approvals_page_render: a batch row marked undecidable says so, and the longest batch "
+          "text is shown in full",
           "[ui][approvals][render]") {
-    // A batch ticket needs the same extra permission of its approver as a single submit does.
+    // A row that the caller marks undecidable (the page routes do so for a ticket whose approver
+    // needs a permission the viewer lacks; kApproverPermissions has a row for a batch ticket) is
+    // rendered with `data-can-decide="0"`.
     ApprovalListView v;
     v.now = kNow;
     v.can_decide = true;

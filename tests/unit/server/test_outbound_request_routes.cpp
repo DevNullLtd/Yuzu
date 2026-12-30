@@ -2365,10 +2365,14 @@ TEST_CASE("batch and single submit: every shared gate answers the same, apart fr
                without_correlation(*a) == without_correlation(*b)));
         CHECK(a->get_header_value("Retry-After") == b->get_header_value("Retry-After"));
         REQUIRE(single.audit.size() == batch.audit.size());
+        // A row's detail may end in the correlation id of its own request, which differs.
+        const auto without_cid = [](const std::string& detail) {
+            return detail.substr(0, detail.find(" correlation_id="));
+        };
         for (std::size_t i = 0; i < single.audit.size(); ++i) {
             CHECK(single.audit[i].result == batch.audit[i].result);
             CHECK(single.audit[i].target_type == batch.audit[i].target_type);
-            CHECK(single.audit[i].detail == batch.audit[i].detail);
+            CHECK(without_cid(single.audit[i].detail) == without_cid(batch.audit[i].detail));
         }
         CHECK(single.counters() == batch.counters());
     }

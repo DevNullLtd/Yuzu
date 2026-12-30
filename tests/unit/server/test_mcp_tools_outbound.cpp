@@ -2218,8 +2218,6 @@ TEST_CASE(
 
 namespace {
 
-constexpr const char* kSubmitBatch = "submit_outbound_request_batch";
-
 json batch_item(int n) {
     return {{"connection_id", 3},
             {"pack", "fixture"},
@@ -2317,7 +2315,7 @@ struct DirectCall {
         };
         const auto records = outbound_tool_records();
         const auto it = std::find_if(records.begin(), records.end(), [](const ToolRecord& r) {
-            return std::string_view{r.name} == kSubmitBatch;
+            return std::string_view{r.name} == "submit_outbound_request_batch";
         });
         REQUIRE(it != records.end());
         const ToolCallContext ctx{
@@ -2333,17 +2331,18 @@ struct DirectCall {
 TEST_CASE("outbound batch tool: classification, annotations and the approver row",
           "[mcp][outbound_request][outbound_batch]") {
     const auto rows = tool_security_rows_for_test();
-    const auto it = std::find_if(rows.begin(), rows.end(),
-                                 [](const ToolSecurityRow& r) { return r.name == kSubmitBatch; });
+    const auto it = std::find_if(rows.begin(), rows.end(), [](const ToolSecurityRow& r) {
+        return r.name == "submit_outbound_request_batch";
+    });
     REQUIRE(it != rows.end());
     CHECK(it->securable == "OutboundRequest");
     CHECK(it->operation == "Execute");
     CHECK(it->service_scope == ServiceScopeClassForTest::kDenied);
     const auto writes = write_tool_names_for_test();
-    CHECK(std::find(writes.begin(), writes.end(), kSubmitBatch) != writes.end());
+    CHECK(std::find(writes.begin(), writes.end(), "submit_outbound_request_batch") != writes.end());
 
     Harness h;
-    const auto tool = h.served_tool(kSubmitBatch);
+    const auto tool = h.served_tool("submit_outbound_request_batch");
     REQUIRE_FALSE(tool.empty());
     // The annotations are the single tool's.
     const auto single = h.served_tool(kSubmit);
@@ -2353,8 +2352,9 @@ TEST_CASE("outbound batch tool: classification, annotations and the approver row
     CHECK(tool["annotations"] == single["annotations"]);
 
     // Approval-gated at the supervised tier, and no tier below it may call it.
-    CHECK(requires_approval_for_tool("supervised", kSubmitBatch, "OutboundRequest", "Execute"));
-    CHECK_FALSE(tool_exempt_from_approval(kSubmitBatch));
+    CHECK(requires_approval_for_tool("supervised", "submit_outbound_request_batch",
+                                     "OutboundRequest", "Execute"));
+    CHECK_FALSE(tool_exempt_from_approval("submit_outbound_request_batch"));
     // Its ticket is decided only by an approver who holds OutboundRequest:Execute.
     const auto* approver = ob::approver_permission_for("mcp.submit_outbound_request_batch");
     REQUIRE(approver != nullptr);
@@ -2368,7 +2368,7 @@ TEST_CASE("outbound batch tool: operator and readonly tokens are refused and not
         INFO("tier: " << tier);
         Harness h;
         h.tier = tier;
-        const auto e = error_of(h.call(kSubmitBatch, batch_args()));
+        const auto e = error_of(h.call("submit_outbound_request_batch", batch_args()));
         CHECK(e["code"] == kTierDenied);
         CHECK(h.batch_calls == 0);
         CHECK(h.dry_run_calls == 0);
@@ -2376,7 +2376,7 @@ TEST_CASE("outbound batch tool: operator and readonly tokens are refused and not
     }
     // A supervised call with no approval manager wired mints nothing and runs nothing.
     Harness h;
-    const auto e = error_of(h.call(kSubmitBatch, batch_args()));
+    const auto e = error_of(h.call("submit_outbound_request_batch", batch_args()));
     CHECK(e["code"] == kTierDenied);
     CHECK(h.batch_calls == 0);
 }
@@ -2385,7 +2385,7 @@ TEST_CASE("outbound batch tool: the input schema bounds the items, requires a ke
           "bounds the lifetime",
           "[mcp][outbound_request][outbound_batch]") {
     Harness h;
-    const auto tool = h.served_tool(kSubmitBatch);
+    const auto tool = h.served_tool("submit_outbound_request_batch");
     const auto& schema = tool["inputSchema"];
     CHECK(schema["additionalProperties"] == false);
     CHECK(schema["required"] == json::array({"items"}));
@@ -2417,7 +2417,7 @@ TEST_CASE("outbound batch tool: the input schema bounds the items, requires a ke
 TEST_CASE("outbound batch tool: the description answers what an agentic worker asks",
           "[mcp][outbound_request][outbound_batch]") {
     Harness h;
-    const auto tool = h.served_tool(kSubmitBatch);
+    const auto tool = h.served_tool("submit_outbound_request_batch");
     const std::string d = tool["description"].get<std::string>();
     CHECK(d.size() < 4096);
     for (const char* needle : {"independent",
@@ -2658,7 +2658,7 @@ struct SupervisedBatch {
     }
 
     std::string mint(const json& args) {
-        const auto first = h.call(kSubmitBatch, args);
+        const auto first = h.call("submit_outbound_request_batch", args);
         if (!first.contains("error") || !first["error"].contains("code") ||
             first["error"]["code"] != kApprovalRequired)
             return {};
@@ -2697,7 +2697,7 @@ struct SupervisedBatch {
         REQUIRE(appr->approve(id, "reviewer-bob", "ok"));
         auto with_ticket = args;
         with_ticket["approval_id"] = id;
-        return h.call(kSubmitBatch, with_ticket);
+        return h.call("submit_outbound_request_batch", with_ticket);
     }
 };
 
@@ -2710,7 +2710,7 @@ TEST_CASE(
     SupervisedBatch s;
     auto args = batch_args(3);
     args["items"][1]["ordering_key"] = "ORDERING-KEY-MARKER";
-    const auto first = s.h.call(kSubmitBatch, args);
+    const auto first = s.h.call("submit_outbound_request_batch", args);
     REQUIRE(first.contains("error"));
     CHECK(first["error"]["code"] == kApprovalRequired);
     REQUIRE(first["error"]["data"].contains("approval_id"));
@@ -2752,11 +2752,12 @@ TEST_CASE("outbound batch ticket[pg]: the approved ticket runs the batch with wh
     s.age(id, 3600);
     auto args = batch_args(3);
     args["approval_id"] = id;
-    const auto reply = s.h.call(kSubmitBatch, args);
+    const auto reply = s.h.call("submit_outbound_request_batch", args);
     const auto out = structured_of(reply);
     CHECK(out["queued"] == 3);
     CHECK(out["items"].size() == 3);
-    CHECK(yuzu::test::schema_violation(s.h.served_tool(kSubmitBatch)["outputSchema"], out) == "");
+    CHECK(yuzu::test::schema_violation(
+              s.h.served_tool("submit_outbound_request_batch")["outputSchema"], out) == "");
 
     REQUIRE(s.h.batch_calls == 1);
     constexpr auto kTtlTolerance = std::chrono::seconds{30};
@@ -2771,7 +2772,7 @@ TEST_CASE("outbound batch ticket[pg]: the approved ticket runs the batch with wh
     CHECK(s.h.last_batch_caller.token_id == "tok-1");
 
     // The ticket was spent: the same call again is refused and runs nothing.
-    const auto again = s.h.call(kSubmitBatch, args);
+    const auto again = s.h.call("submit_outbound_request_batch", args);
     CHECK(again.contains("error"));
     CHECK(s.h.batch_calls == 1);
 }
@@ -2792,13 +2793,13 @@ TEST_CASE("outbound batch ticket[pg]: an approval is spent even when the batch s
     REQUIRE(s.appr->approve(id, "reviewer-bob", "ok"));
     auto args = batch_args(3);
     args["approval_id"] = id;
-    const auto out = structured_of(s.h.call(kSubmitBatch, args));
+    const auto out = structured_of(s.h.call("submit_outbound_request_batch", args));
     CHECK(out["queued"] == 1);
     CHECK(out["not_attempted"] == 2);
     CHECK(s.h.batch_calls == 1);
     // A repeat needs a new approval: the ticket of the first call is spent.
     CHECK(s.ticket(id)->consumed_at != 0);
-    CHECK(s.h.call(kSubmitBatch, args).contains("error"));
+    CHECK(s.h.call("submit_outbound_request_batch", args).contains("error"));
     CHECK(s.h.batch_calls == 1);
 }
 
@@ -2862,7 +2863,7 @@ TEST_CASE("outbound batch ticket[pg]: a change to any item, key, order or lifeti
           "connection", "definition", "pack", "order", "ordering key added", "an item added",
           "an item removed", "lifetime"}) {
         INFO(what);
-        const auto e = error_of(s.h.call(kSubmitBatch, change(what)));
+        const auto e = error_of(s.h.call("submit_outbound_request_batch", change(what)));
         CHECK(e["code"] == kPermissionDenied);
         CHECK(e["data"]["reason"] == "request_changed");
         CHECK(e["message"] == std::string{ob::kDigestMismatchMessage});
@@ -2882,7 +2883,7 @@ TEST_CASE("outbound batch ticket[pg]: a change to any item, key, order or lifeti
     // The ticket still works for the call it was approved for.
     auto same = base;
     same["approval_id"] = id;
-    CHECK(structured_of(s.h.call(kSubmitBatch, same))["queued"] == 3);
+    CHECK(structured_of(s.h.call("submit_outbound_request_batch", same))["queued"] == 3);
     CHECK(s.h.batch_calls == 1);
 }
 
@@ -2897,7 +2898,7 @@ TEST_CASE("outbound batch ticket[pg]: a single submit's approval cannot be used 
     REQUIRE(s.appr->approve(single_id, "reviewer-bob", "ok"));
     auto args = batch_args(1);
     args["approval_id"] = single_id;
-    const auto e = error_of(s.h.call(kSubmitBatch, args));
+    const auto e = error_of(s.h.call("submit_outbound_request_batch", args));
     CHECK(e["code"] == kPermissionDenied);
     CHECK(s.h.batch_calls == 0);
     const auto t = s.ticket(single_id);
@@ -2917,7 +2918,7 @@ TEST_CASE("outbound batch ticket[pg]: a bad item mints no ticket and spends none
             SupervisedBatch s;
             s.h.dry_fail_key = "CALLER-KEY-MARKER-" + std::to_string(bad);
             s.h.dry_fail_error = error;
-            const auto e = error_of(s.h.call(kSubmitBatch, batch_args(3)));
+            const auto e = error_of(s.h.call("submit_outbound_request_batch", batch_args(3)));
             CHECK(e["data"]["reason"] == std::string{ob::request_error_name(error)});
             CHECK(
                 e["message"].get<std::string>().starts_with("item " + std::to_string(bad) + ": "));
@@ -2943,7 +2944,7 @@ TEST_CASE("outbound batch ticket[pg]: an item refused at the recall does not spe
     // The connection of the last item is paused between the approval and the call.
     s.h.dry_fail_key = "CALLER-KEY-MARKER-3";
     s.h.dry_fail_error = ob::RequestError::ConnectionPaused;
-    const auto refused = error_of(s.h.call(kSubmitBatch, args));
+    const auto refused = error_of(s.h.call("submit_outbound_request_batch", args));
     CHECK(refused["code"] == kInvalidParams);
     CHECK(refused["data"]["reason"] == "connection_paused");
     CHECK(s.h.batch_calls == 0);
@@ -2951,7 +2952,7 @@ TEST_CASE("outbound batch ticket[pg]: an item refused at the recall does not spe
 
     // The connection runs again: the same approval is used.
     s.h.dry_fail_key.reset();
-    CHECK(structured_of(s.h.call(kSubmitBatch, args))["queued"] == 3);
+    CHECK(structured_of(s.h.call("submit_outbound_request_batch", args))["queued"] == 3);
     CHECK(s.h.batch_calls == 1);
 }
 
@@ -2959,7 +2960,7 @@ TEST_CASE("outbound batch ticket[pg]: a queue with no room for all the new items
           "[pg][mcp][outbound_request][outbound_batch]") {
     SupervisedBatch s;
     s.h.room_error = ob::RequestError::QueueFull;
-    const auto e = error_of(s.h.call(kSubmitBatch, batch_args(3)));
+    const auto e = error_of(s.h.call("submit_outbound_request_batch", batch_args(3)));
     CHECK(e["code"] == kInternalError);
     CHECK(e["data"]["reason"] == "queue_full");
     CHECK(e["data"]["retry_after_ms"] == 30000);
@@ -2990,7 +2991,7 @@ TEST_CASE("outbound batch ticket[pg]: a batch whose approval text is over 16 KiB
             vars["variable_" + std::to_string(v)] = "x";
         item["variables"] = vars;
     }
-    const auto e = error_of(s.h.call(kSubmitBatch, call));
+    const auto e = error_of(s.h.call("submit_outbound_request_batch", call));
     CHECK(e["code"] == kInvalidParams);
     CHECK(e["data"]["reason"] == std::string{ob::kBatchSubjectTooLongReason});
     CHECK(e["data"]["retry_after_ms"].is_null());
@@ -3010,7 +3011,7 @@ TEST_CASE("outbound batch ticket[pg]: a shape fault mints no ticket and reads no
     twice["items"][1]["caller_key"] = twice["items"][0]["caller_key"];
     for (const auto& args : {json{{"items", json::array()}}, batch_args(26), no_key, twice}) {
         INFO(args.dump().substr(0, 60));
-        const auto e = error_of(s.h.call(kSubmitBatch, args));
+        const auto e = error_of(s.h.call("submit_outbound_request_batch", args));
         CHECK(e["code"] == kInvalidParams);
         CHECK(s.pending() == 0);
         CHECK(s.h.dry_run_calls == 0);
@@ -3022,7 +3023,7 @@ TEST_CASE("outbound batch ticket[pg]: a batch of stored requests is the answer, 
           "[pg][mcp][outbound_request][outbound_batch]") {
     SupervisedBatch s;
     s.h.existing = ob::KeyMatch{kRequestId, ob::RequestState::RetryWait};
-    const auto reply = s.h.call(kSubmitBatch, batch_args(3));
+    const auto reply = s.h.call("submit_outbound_request_batch", batch_args(3));
     const auto out = structured_of(reply);
     CHECK(out["existing"] == 3);
     CHECK(out["queued"] == 0);
@@ -3032,11 +3033,13 @@ TEST_CASE("outbound batch ticket[pg]: a batch of stored requests is the answer, 
         CHECK(item["request_id"] == kRequestId);
         CHECK(item["state"] == "retry_wait");
     }
-    CHECK(yuzu::test::schema_violation(s.h.served_tool(kSubmitBatch)["outputSchema"], out) == "");
+    CHECK(yuzu::test::schema_violation(
+              s.h.served_tool("submit_outbound_request_batch")["outputSchema"], out) == "");
     CHECK(s.pending() == 0);
     CHECK(s.h.batch_calls == 0);
     CHECK(s.h.room_calls == 0);
-    CHECK(s.h.audit_rows_of(kSubmitBatch) == std::vector<std::string>{"success"});
+    CHECK(s.h.audit_rows_of("submit_outbound_request_batch") ==
+          std::vector<std::string>{"success"});
 
     // One new item among stored ones needs the ticket.
     SupervisedBatch t;
@@ -3050,7 +3053,7 @@ TEST_CASE("outbound batch ticket[pg]: a federated principal is refused before an
         INFO(who);
         SupervisedBatch s;
         s.h.username = who;
-        const auto e = error_of(s.h.call(kSubmitBatch, batch_args()));
+        const auto e = error_of(s.h.call("submit_outbound_request_batch", batch_args()));
         CHECK(e["code"] == kPermissionDenied);
         CHECK(e["data"]["reason"] == "federated_principal");
         CHECK(s.pending() == 0);
@@ -3063,10 +3066,11 @@ TEST_CASE("outbound batch ticket[pg]: the permission is checked before the store
           "[pg][mcp][outbound_request][outbound_batch]") {
     SupervisedBatch s;
     s.h.perm_result = false;
-    const auto res = s.h.rpc({{"jsonrpc", "2.0"},
-                              {"id", 1},
-                              {"method", "tools/call"},
-                              {"params", {{"name", kSubmitBatch}, {"arguments", batch_args()}}}});
+    const auto res = s.h.rpc(
+        {{"jsonrpc", "2.0"},
+         {"id", 1},
+         {"method", "tools/call"},
+         {"params", {{"name", "submit_outbound_request_batch"}, {"arguments", batch_args()}}}});
     CHECK(res->status == 403);
     CHECK(s.h.dry_run_calls == 0);
     CHECK(s.pending() == 0);
@@ -3084,12 +3088,12 @@ TEST_CASE("outbound batch ticket[pg]: an approval that outlived the lifetime ask
     REQUIRE(s.appr->approve(id, "reviewer-bob", "ok"));
     s.age(id, 120);
     args["approval_id"] = id;
-    const auto e = error_of(s.h.call(kSubmitBatch, args));
+    const auto e = error_of(s.h.call("submit_outbound_request_batch", args));
     CHECK(e["code"] == kInvalidParams);
     CHECK(e["data"]["reason"] == "ticket_ttl_elapsed");
     CHECK(s.h.batch_calls == 0);
     CHECK(s.ticket(id)->consumed_at == 0);
-    CHECK(s.h.audit_rows_of(kSubmitBatch).back() == "denied");
+    CHECK(s.h.audit_rows_of("submit_outbound_request_batch").back() == "denied");
 }
 
 TEST_CASE("outbound batch ticket[pg]: a lifetime over 24 hours mints no ticket",
@@ -3097,7 +3101,7 @@ TEST_CASE("outbound batch ticket[pg]: a lifetime over 24 hours mints no ticket",
     SupervisedBatch s;
     auto args = batch_args(2);
     args["ttl_seconds"] = 86401;
-    const auto e = error_of(s.h.call(kSubmitBatch, args));
+    const auto e = error_of(s.h.call("submit_outbound_request_batch", args));
     CHECK(e["code"] == kInvalidParams);
     CHECK(s.pending() == 0);
     CHECK(s.h.dry_run_calls == 0);
