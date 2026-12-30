@@ -663,13 +663,13 @@
             "provenance": "",
             "status": "UNDECLARED"
           },
-          "row_count": 241,
+          "row_count": 159,
           "rows": [
-            "app|7-Zip 26.02 (x64)|26.02|Igor Pavlov|-|C:/Program Files/7-Zip/|-",
-            "app|Age of Empires II: Definitive Edition|-|Forgotten Empires|-|D:/SteamLibrary/steamapps/common/AoE2DE|-",
-            "app|Application Verifier x64 External Package (DesktopEditions)|10.1.26100.7705|Microsoft|20260617|-|-",
-            "app|Application Verifier x64 External Package (OnecoreUAP)|10.1.26100.7705|Microsoft|20260617|-|-",
-            "app|BCD and Boot|10.1.22621.5337|Microsoft|20260908|-|-"
+            "app|7-Zip 26.04 (x64 edition)|26.04.00.0|Igor Pavlov|20261012|-|-",
+            "app|7-Zip 26.05 (x64)|26.05|Igor Pavlov|-|C:\\Program Files\\7-Zip/|-",
+            "app|AMD Chipset Software|5.11.14.2053|Advanced Micro Devices, Inc.|-|-|-",
+            "app|AMD DVR64|1.0.2|Advanced Micro Devices, Inc.|20250823|-|-",
+            "app|AMD GPIO2 Driver|2.2.0.130|Advanced Micro Devices, Inc.|20250823|C:\\AMD\\Chipset_Software\\Binaries\\GPIO2 Driver/|-"
           ],
           "truncated": false
         },
@@ -683,13 +683,13 @@
             "provenance": "",
             "status": "UNDECLARED"
           },
-          "row_count": 57,
+          "row_count": 33,
           "rows": [
             "found|true",
-            "app|Microsoft .NET Host - 6.0.11 (x64)|48.47.50420|Microsoft Corporation",
-            "app|Microsoft .NET Host - 6.0.20 (x86)|48.83.63169|Microsoft Corporation",
-            "app|Microsoft .NET Host - 8.0.28 (x64)|64.112.53549|Microsoft Corporation",
-            "app|Microsoft .NET Host - 8.0.28 (x86)|64.112.53549|Microsoft Corporation"
+            "app|Microsoft .NET Host - 8.0.33 (x64)|64.132.61667|Microsoft Corporation",
+            "app|Microsoft .NET Host - 8.0.33 (x86)|64.132.61667|Microsoft Corporation",
+            "app|Microsoft .NET Host - 9.0.22 (x64)|72.88.61666|Microsoft Corporation",
+            "app|Microsoft .NET Host - 9.0.22 (x86)|72.88.61666|Microsoft Corporation"
           ],
           "truncated": false
         },
@@ -703,13 +703,12 @@
             "provenance": "",
             "status": "UNDECLARED"
           },
-          "row_count": 10,
+          "row_count": 4,
           "rows": [
-            "user_app|jsmith|Signal 8.18.0|8.18.0|Signal Messenger, LLC|-",
-            "user_app|jsmith|Discord|1.0.9255|Discord Inc.|20212118",
-            "user_app|jsmith|NordPass|7.9.5|NordPass Team|-",
-            "user_app|jsmith|Inno Setup version 6.7.3|6.7.3|jrsoftware.org|20260714",
-            "user_app|jsmith|ninja|1.13.2|ninja-build|20260617"
+            "user_app|jsmith|Inno Setup version 6.7.3|6.7.3|jrsoftware.org|20261029",
+            "user_app|jsmith|Photos|26.218.1108.0006|Microsoft Corporation|-",
+            "user_app|jsmith|Microsoft OneDrive|26.218.1108.0006|Microsoft Corporation|-",
+            "user_app|jsmith|Python 3.14.6 (64-bit)|3.14.6150.0|Python Software Foundation|-"
           ],
           "truncated": false
         },
@@ -719,27 +718,27 @@
           "params": "",
           "rc": 0,
           "result_status": {
-            "completeness": "UNKNOWN",
+            "completeness": "FULL",
             "provenance": "",
-            "status": "UNDECLARED"
+            "status": "OK"
           },
-          "row_count": 241,
+          "row_count": 159,
           "rows": [
-            "inv|7-Zip 26.02 (x64)|26.02|Igor Pavlov||app|windows||||||",
-            "inv|Age of Empires II: Definitive Edition||Forgotten Empires||app|windows||||||",
-            "inv|Application Verifier x64 External Package (DesktopEditions)|10.1.26100.7705|Microsoft|20260617|app|windows||||||",
-            "inv|Application Verifier x64 External Package (OnecoreUAP)|10.1.26100.7705|Microsoft|20260617|app|windows||||||",
-            "inv|BCD and Boot|10.1.22621.5337|Microsoft|20260908|app|windows||||||"
+            "inv|7-Zip 26.04 (x64 edition)|26.04.00.0|Igor Pavlov|2026-10-12|app|windows|||||||",
+            "inv|7-Zip 26.05 (x64)|26.05|Igor Pavlov||app|windows|||||||C:\\Program Files\\7-Zip\\",
+            "inv|AMD Chipset Software|5.11.14.2053|Advanced Micro Devices, Inc.||app|windows|||||||",
+            "inv|AMD DVR64|1.0.2|Advanced Micro Devices, Inc.|2025-08-23|app|windows|||||||",
+            "inv|AMD GPIO2 Driver|2.2.0.130|Advanced Micro Devices, Inc.|2025-08-23|app|windows|||||||C:\\AMD\\Chipset_Software\\Binaries\\GPIO2 Driver\\"
           ],
           "truncated": false
         }
       ],
       "stamp": {
-        "date": "2026-09-21",
+        "date": "2026-12-30",
         "host_class": "bare-metal",
         "leg_hash": "41d3c7502afe",
         "os": "windows",
-        "os_version": "Windows 10.0.26200 x86_64",
+        "os_version": "Windows 10.0.26300 x86_64",
         "privilege": "LocalSystem (elevated; profile name redacted to jsmith)"
       }
     }

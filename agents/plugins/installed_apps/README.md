@@ -195,69 +195,63 @@ Provenance and completeness are agent-log only (the wire carries the status enum
 > **Capture predates a row-format change.** The Windows sample below was captured before `list` stopped folding every backslash to `/`: current agents keep interior backslashes (`C:\Program Files\7-Zip/` for an install location ending in a backslash). The sample shows `/` and awaits a Windows recapture.
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Windows 10.0.26200 x86_64 · bare-metal · 2026-09-21 · LocalSystem (elevated; profile name redacted to jsmith) · leg-hash 41d3c7502afe
+**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-30 · LocalSystem (elevated; profile name redacted to jsmith) · leg-hash 41d3c7502afe
 
 ```
 == action=list
-app|7-Zip 26.02 (x64)|26.02|Igor Pavlov|-|C:/Program Files/7-Zip/|-
-app|Age of Empires II: Definitive Edition|-|Forgotten Empires|-|D:/SteamLibrary/steamapps/common/AoE2DE|-
-app|Application Verifier x64 External Package (DesktopEditions)|10.1.26100.7705|Microsoft|20260617|-|-
-app|Application Verifier x64 External Package (OnecoreUAP)|10.1.26100.7705|Microsoft|20260617|-|-
-app|BCD and Boot|10.1.22621.5337|Microsoft|20260908|-|-
-app|Baldur's Gate 3|-|Larian Studios|-|D:/SteamLibrary/steamapps/common/Baldurs Gate 3|-
-app|Battle.net|-|Blizzard Entertainment|-|C:/Program Files (x86)/Battle.net|-
-app|CCleaner 7|7.11.1522.1958|Piriform|-|C:/Program Files/Piriform/CCleaner 7|-
-app|CMake|4.3.3|Kitware|20260617|C:/Program Files/CMake/|-
-app|Cities: Skylines II|-|Colossal Order Ltd.|-|D:/SteamLibrary/steamapps/common/Cities Skylines II|-
-app|Crusader Kings III|-|Paradox Development Studio|-|D:/SteamLibrary/steamapps/common/Crusader Kings III|-
-app|DayZ|-|Bohemia Interactive|-|D:/SteamLibrary/steamapps/common/DayZ|-
-… 12 of 241 rows shown
+app|7-Zip 26.04 (x64 edition)|26.04.00.0|Igor Pavlov|20261012|-|-
+app|7-Zip 26.05 (x64)|26.05|Igor Pavlov|-|C:\Program Files\7-Zip/|-
+app|AMD Chipset Software|5.11.14.2053|Advanced Micro Devices, Inc.|-|-|-
+app|AMD DVR64|1.0.2|Advanced Micro Devices, Inc.|20250823|-|-
+app|AMD GPIO2 Driver|2.2.0.130|Advanced Micro Devices, Inc.|20250823|C:\AMD\Chipset_Software\Binaries\GPIO2 Driver/|-
+app|AMD Install Manager|26.20.26316.0352|Advanced Micro Devices, Inc.|20261113|C:\Program Files\AMD\AMDInstallManager/|-
+app|AMD Interface Driver|2.0.0.14|Advanced Micro Devices, Inc.|20250823|C:\AMD\Chipset_Software\Binaries\Interface_Driver/|-
+app|AMD MicroPEP Driver|1.0.42.0|Advanced Micro Devices, Inc.|20250823|C:\AMD\Chipset_Software\Binaries\UPEP Driver/|-
+app|AMD PSP Driver|5.25.0.0|Advanced Micro Devices, Inc.|20250823|C:\AMD\Chipset_Software\Binaries\PSP Driver/|-
+app|AMD Settings|2025.0526.0334.2068|Advanced Micro Devices, Inc.|20250823|-|-
+app|AMD Software|25.6.1|Advanced Micro Devices, Inc.|-|C:\Program Files\AMD\CIM\BIN64|-
+app|AMD WVR64|1.0.2|Advanced Micro Devices, Inc.|20250823|-|-
+… 12 of 159 rows shown
 [result_status] UNDECLARED / UNKNOWN
 
 == action=query name=Microsoft
 found|true
-app|Microsoft .NET Host - 6.0.11 (x64)|48.47.50420|Microsoft Corporation
-app|Microsoft .NET Host - 6.0.20 (x86)|48.83.63169|Microsoft Corporation
-app|Microsoft .NET Host - 8.0.28 (x64)|64.112.53549|Microsoft Corporation
-app|Microsoft .NET Host - 8.0.28 (x86)|64.112.53549|Microsoft Corporation
-app|Microsoft .NET Host FX Resolver - 6.0.11 (x64)|48.47.50420|Microsoft Corporation
-app|Microsoft .NET Host FX Resolver - 6.0.20 (x86)|48.83.63169|Microsoft Corporation
-app|Microsoft .NET Host FX Resolver - 8.0.28 (x64)|64.112.53549|Microsoft Corporation
-app|Microsoft .NET Host FX Resolver - 8.0.28 (x86)|64.112.53549|Microsoft Corporation
-app|Microsoft .NET Runtime - 6.0.11 (x64)|48.47.50420|Microsoft Corporation
-app|Microsoft .NET Runtime - 6.0.20 (x86)|48.83.63169|Microsoft Corporation
-app|Microsoft .NET Runtime - 8.0.28 (x64)|64.112.53549|Microsoft Corporation
-… 12 of 57 rows shown
+app|Microsoft .NET Host - 8.0.33 (x64)|64.132.61667|Microsoft Corporation
+app|Microsoft .NET Host - 8.0.33 (x86)|64.132.61667|Microsoft Corporation
+app|Microsoft .NET Host - 9.0.22 (x64)|72.88.61666|Microsoft Corporation
+app|Microsoft .NET Host - 9.0.22 (x86)|72.88.61666|Microsoft Corporation
+app|Microsoft .NET Host FX Resolver - 8.0.33 (x64)|64.132.61667|Microsoft Corporation
+app|Microsoft .NET Host FX Resolver - 8.0.33 (x86)|64.132.61667|Microsoft Corporation
+app|Microsoft .NET Host FX Resolver - 9.0.22 (x64)|72.88.61666|Microsoft Corporation
+app|Microsoft .NET Host FX Resolver - 9.0.22 (x86)|72.88.61666|Microsoft Corporation
+app|Microsoft .NET Runtime - 8.0.33 (x64)|64.132.61667|Microsoft Corporation
+app|Microsoft .NET Runtime - 8.0.33 (x64)|8.0.33.36622|Microsoft Corporation
+app|Microsoft .NET Runtime - 8.0.33 (x86)|64.132.61667|Microsoft Corporation
+… 12 of 33 rows shown
 [result_status] UNDECLARED / UNKNOWN
 
 == action=list_per_user
-user_app|jsmith|Signal 8.18.0|8.18.0|Signal Messenger, LLC|-
-user_app|jsmith|Discord|1.0.9255|Discord Inc.|20212118
-user_app|jsmith|NordPass|7.9.5|NordPass Team|-
-user_app|jsmith|Inno Setup version 6.7.3|6.7.3|jrsoftware.org|20260714
-user_app|jsmith|ninja|1.13.2|ninja-build|20260617
-user_app|jsmith|Node.js (LTS)|24.16.0|Node.js Foundation|20260617
-user_app|jsmith|Microsoft Visual Studio Code (User)|1.128.1|Microsoft Corporation|20260715
-user_app|jsmith|Python 3.12.10 (64-bit)|3.12.10150.0|Python Software Foundation|-
-user_app|jsmith|MSYS2|20260611|The MSYS2 Developers|Wed Jun 17 17:28:18 2026
-user_app|jsmith|Paradox Launcher v2|1.0.0.0|Paradox Interactive|-
+user_app|jsmith|Inno Setup version 6.7.3|6.7.3|jrsoftware.org|20261029
+user_app|jsmith|Photos|26.218.1108.0006|Microsoft Corporation|-
+user_app|jsmith|Microsoft OneDrive|26.218.1108.0006|Microsoft Corporation|-
+user_app|jsmith|Python 3.14.6 (64-bit)|3.14.6150.0|Python Software Foundation|-
 [result_status] UNDECLARED / UNKNOWN
 
 == action=list_inventory
-inv|7-Zip 26.02 (x64)|26.02|Igor Pavlov||app|windows||||||
-inv|Age of Empires II: Definitive Edition||Forgotten Empires||app|windows||||||
-inv|Application Verifier x64 External Package (DesktopEditions)|10.1.26100.7705|Microsoft|20260617|app|windows||||||
-inv|Application Verifier x64 External Package (OnecoreUAP)|10.1.26100.7705|Microsoft|20260617|app|windows||||||
-inv|BCD and Boot|10.1.22621.5337|Microsoft|20260908|app|windows||||||
-inv|Baldur's Gate 3||Larian Studios||app|windows||||||
-inv|Battle.net||Blizzard Entertainment||app|windows||||||
-inv|CCleaner 7|7.11.1522.1958|Piriform||app|windows||||||
-inv|CMake|4.3.3|Kitware|20260617|app|windows||||||
-inv|Cities: Skylines II||Colossal Order Ltd.||app|windows||||||
-inv|Crusader Kings III||Paradox Development Studio||app|windows||||||
-inv|DayZ||Bohemia Interactive||app|windows||||||
-… 12 of 241 rows shown
-[result_status] UNDECLARED / UNKNOWN
+inv|7-Zip 26.04 (x64 edition)|26.04.00.0|Igor Pavlov|2026-10-12|app|windows|||||||
+inv|7-Zip 26.05 (x64)|26.05|Igor Pavlov||app|windows|||||||C:\Program Files\7-Zip\
+inv|AMD Chipset Software|5.11.14.2053|Advanced Micro Devices, Inc.||app|windows|||||||
+inv|AMD DVR64|1.0.2|Advanced Micro Devices, Inc.|2025-08-23|app|windows|||||||
+inv|AMD GPIO2 Driver|2.2.0.130|Advanced Micro Devices, Inc.|2025-08-23|app|windows|||||||C:\AMD\Chipset_Software\Binaries\GPIO2 Driver\
+inv|AMD Install Manager|26.20.26316.0352|Advanced Micro Devices, Inc.|2026-11-13|app|windows|||||||C:\Program Files\AMD\AMDInstallManager\
+inv|AMD Interface Driver|2.0.0.14|Advanced Micro Devices, Inc.|2025-08-23|app|windows|||||||C:\AMD\Chipset_Software\Binaries\Interface_Driver\
+inv|AMD MicroPEP Driver|1.0.42.0|Advanced Micro Devices, Inc.|2025-08-23|app|windows|||||||C:\AMD\Chipset_Software\Binaries\UPEP Driver\
+inv|AMD PSP Driver|5.25.0.0|Advanced Micro Devices, Inc.|2025-08-23|app|windows|||||||C:\AMD\Chipset_Software\Binaries\PSP Driver\
+inv|AMD Settings|2025.0526.0334.2068|Advanced Micro Devices, Inc.|2025-08-23|app|windows|||||||
+inv|AMD Software|25.6.1|Advanced Micro Devices, Inc.||app|windows|||||||C:\Program Files\AMD\CIM\BIN64
+inv|AMD WVR64|1.0.2|Advanced Micro Devices, Inc.|2025-08-23|app|windows|||||||
+… 12 of 159 rows shown
+[result_status] OK / FULL
 ```
 
 **macOS** — captured: macos macOS 27.3.1 arm64 · bare-metal · 2026-12-29 · euid 501 (account redacted to jsmith; user-profile paths redacted) · leg-hash 41d3c7502afe
