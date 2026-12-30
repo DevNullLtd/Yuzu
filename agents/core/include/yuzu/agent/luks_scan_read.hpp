@@ -215,7 +215,7 @@ struct EndSignature {
 /// 65536 devices, so they are not read; their checksums would tell them apart.
 inline constexpr EndSignature kEndSignatures[]{
     {{1, 257}, 0, {"\xde\x11\xde\x11"}},                  // DDF
-    {{2, 8}, 0, {"Intel Raid ISM Cfg Sig. "}},           // Intel, 512 B and 4 KiB sectors
+    {{2, 16}, 0, {"Intel Raid ISM Cfg Sig. "}},          // Intel, 512 B and 4 KiB sectors
     {{2}, 0, {"NVIDIA  "}},                              // NVIDIA
     {{1}, 0, {"$XIDE$"}},                                // LSI
     {{1}, 96, {"\x00\x00\x00\x2f"sv}},                    // Silicon Image

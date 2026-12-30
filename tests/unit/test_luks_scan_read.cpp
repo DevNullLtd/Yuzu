@@ -286,7 +286,7 @@ TEST_CASE("luks signature: a header on a device with RAID metadata at its end is
     };
     const Member members[] = {
         {{1, 257}, 0, "\xde\x11\xde\x11"},
-        {{2, 8}, 0, "Intel Raid ISM Cfg Sig. "},
+        {{2, 16}, 0, "Intel Raid ISM Cfg Sig. "}, // two sectors of 512 B or 4 KiB
         {{2}, 0, "NVIDIA  "},
         {{1}, 0, "$XIDE$"},
         {{1}, 96, "\x00\x00\x00\x2f"sv},
