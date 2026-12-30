@@ -232,7 +232,8 @@ Linux capture no notifications.
   name goes, so it keeps its row and digest. The held names are then removed at most 500 a write, and the
   position goes with the write that removes the last. A stop or a restart part way leaves the position, so the
   batch is read again, the names still held are dropped and its listings find them again. A listing that starts
-  again drops the names it held, and lost records drop every one of the volume's.
+  again drops the names it held, and lost records drop every one of the volume's. Dropped names go at most 500 a
+  write, and all of them go before a batch is read or the listing is listed again.
 - **Position.** The stored position moves only past records whose directories are stored and whose removed names
   are gone. Records that ask for nothing move it at most once an hour.
 - **Lost records.** A journal that was deleted, made again or wrapped past the position, one that is being
@@ -508,7 +509,9 @@ The hard ceiling is the budget less a 16 MiB write-ahead-log allowance, in whole
 transaction's log is bounded only by what that transaction writes. A slice of the walk is at most 400 names
 or 512 KiB, which wrote at most 14 MiB of log on a measured store of 4 million files, inside the allowance;
 an eviction or removal batch of 500 names wrote 12 MiB. A change batch's removal write also deletes the held
-rows that name its removals, at most 500, which that figure does not include. A merge of coverage rows (below) is several transactions of at most 500 names, with the log folded back
+rows that name its removals, at most 500, which that figure does not include; a write that drops held names
+instead (section 4) deletes at most 500 of them and nothing else. A merge of coverage rows (below) is several
+transactions of at most 500 names, with the log folded back
 between them: the parent's row is stored first, so a merge that is cut short names more as uncovered than it
 removed, never less. Another connection that holds a read open on the store
 keeps the log from being folded back; admission reads the log, and the store reads `capped` while database
