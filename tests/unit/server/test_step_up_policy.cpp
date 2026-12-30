@@ -121,8 +121,8 @@ TEST_CASE(
 
 TEST_CASE("step-up policy: the table's total and per-class row counts are pinned",
           "[stepup][policy]") {
-    // Executable pins for the table counts (288 mutating REST routes: 60 required, 2
-    // factor-credential, 3 own-gate, 150 exempt, 73 pending; #2146 batch C added the eight v1
+    // Executable pins for the table counts (289 mutating REST routes: 60 required, 2
+    // factor-credential, 3 own-gate, 151 exempt, 73 pending; #2146 batch C added the eight v1
     // instruction-definition and instruction-set authoring rows (create, update, delete, import,
     // yaml, validate-yaml, set create, set delete); #2146 batch B added the two v1 execution
     // cancel/rerun rows, the v1 commands row, the v1 instruction-definition execute row and the
@@ -140,8 +140,9 @@ TEST_CASE("step-up policy: the table's total and per-class row counts are pinned
     // read-shaped POST row, the Guardian Baseline create, update, deploy and delete routes added
     // four required rows, and the four-eyes P3 person mapping added its set PUT and clear POST rows). A row
     // added or reclassified without these numbers moving together fails here.
-    CHECK(kStepUpPolicyCount == 288);
-    CHECK(count_class(StepUpClass::kExempt) == 150);
+    // The product governance route added one exempt PUT row.
+    CHECK(kStepUpPolicyCount == 289);
+    CHECK(count_class(StepUpClass::kExempt) == 151);
     CHECK(count_class(StepUpClass::kPendingRuling) == 73);
     CHECK(count_class(StepUpClass::kRequired) + count_class(StepUpClass::kFactorCredential) +
               count_class(StepUpClass::kOwnGate) + count_class(StepUpClass::kStrong) +
@@ -453,4 +454,13 @@ TEST_CASE("step-up policy: unclassified-route sweep names exactly the missing mu
         const Routes routes = {{"PUT", "/api/v1/tokens"}};
         CHECK(step_up_unclassified_routes(routes).size() == 1);
     }
+}
+
+TEST_CASE("step-up policy: the product governance PUT is exempt reference data",
+          "[stepup][policy][governance]") {
+    const auto* e = step_up_policy_for(
+        "PUT", R"(/api/v1/inventory/software/normalization/products/governance-status)");
+    REQUIRE(e != nullptr);
+    CHECK(e->cls == StepUpClass::kExempt);
+    CHECK(e->reason == step_up_detail::kReferenceDataReplace);
 }

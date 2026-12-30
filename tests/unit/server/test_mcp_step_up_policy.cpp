@@ -297,7 +297,7 @@ TEST_CASE("mcp step-up policy: the pending rows are the baseline plus the post-b
     CHECK(pending_rows() == 61);
     CHECK(baseline_pending_rows() + second_list_pending_rows() == pending_rows());
     CHECK(second_list_pending_rows() == kMcpPendingBecauseRestTwinRequired.size());
-    // The MCP table shape: 102 rows, 41 exempt, 61 pending (#6087 added the two DEX score policy
+    // The MCP table shape: 103 rows, 42 exempt, 61 pending (#6087 added the two DEX score policy
     // write twins, both exempt kOperationalData; #2146 batch B added the two
     // execution twins, both exempt: cancel_execution kCancelsRecord, record_execution_rerun
     // kCreatesRerunRecord; and execute_instruction_definition and execute_workflow, both exempt
@@ -311,14 +311,15 @@ TEST_CASE("mcp step-up policy: the pending rows are the baseline plus the post-b
     // cancel_outbound_request and resolve_outbound_request, both pending (twins kRequired). PR 2.4
     // added replay_outbound_request, pending (its twin is kRequired), and preview_outbound_request,
     // exempt (a read of what the next send would be). The Guardian Baseline create and update twins
-    // added two more, both pending (twins kRequired); the deploy and delete twins added two more,
-    // both pending (twins kRequired). Four-eyes P3 added set_account_person and
+    // added two more, both pending (twins kRequired). The product governance write twin added one
+    // exempt row, kReferenceDataReplace as its REST twin; the deploy and delete twins added two
+    // more, both pending (twins kRequired). Four-eyes P3 added set_account_person and
     // clear_account_person, both pending (twins kRequired).
-    CHECK(std::size(kMcpStepUpPolicy) == 102);
+    CHECK(std::size(kMcpStepUpPolicy) == 103);
     std::size_t exempt = 0;
     for (const auto& e : kMcpStepUpPolicy)
         exempt += (e.cls == StepUpClass::kExempt) ? 1 : 0;
-    CHECK(exempt == 41);
+    CHECK(exempt == 42);
 }
 
 TEST_CASE("mcp step-up policy: the SAM-29 writes are exempt with their REST twin's reason and pattern",
@@ -339,7 +340,9 @@ TEST_CASE("mcp step-up policy: the SAM-29 writes are exempt with their REST twin
         {"reject_software_curation", step_up_detail::kOperationalData, "POST",
          R"(/api/v1/inventory/software/normalization/queue/([A-Za-z0-9_-]+)/reject)"},
         {"replace_software_normalization_pack", step_up_detail::kReferenceDataReplace, "POST",
-         R"(/api/v1/inventory/software/normalization/pack)"}};
+         R"(/api/v1/inventory/software/normalization/pack)"},
+        {"set_software_product_governance", step_up_detail::kReferenceDataReplace, "PUT",
+         R"(/api/v1/inventory/software/normalization/products/governance-status)"}};
     for (const auto& want : expected) {
         INFO("tool: " << std::string(want.tool));
         const auto* row = mcp_step_up_policy_for(want.tool);
