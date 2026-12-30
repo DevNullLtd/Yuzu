@@ -64,6 +64,7 @@ the crash upload, a failed run uploads `out/artifacts` as the
 | `fuzz_cert_ssh` | the whole SSH key file read (authorized_keys, known_hosts and bare public key grammars) and the decode of each blob | any account can write these files; a line, a base64 token and every length inside a blob are attacker-chosen |
 | `fuzz_cert_keybox` | the whole GnuPG keybox read: blob framing, secret check, keyblock split and the decode of each certificate | every blob offset and length comes from the file, and a secret blob must give no object at all |
 | `fuzz_cert_p11kit` | the whole p11-kit file read: stanzas, their trust attributes, certificate blocks and the decode of each | a planted trust file decides what the agent reports as trusted or distrusted |
+| `fuzz_cert_profiles` | the certificate payloads of configuration and provisioning profiles, through libxml2 | a planted profile reaches libxml2 and the walk over its tree; only certificate payloads may come out, inside every bound |
 
 The container needs no meson/vcpkg. A target compiles from in-tree sources, the STL and header-only nlohmann and
 spdlog; a full-parser target also links OpenSSL, SQLite or libxml2. `build.sh` compiles those three from the pinned
@@ -99,7 +100,6 @@ in `tests/fuzz/corpus/`.
   highest-value remaining parsers; both link RE2 (+abseil), which needs an
   instrumented from-source build in this container. Add via pinned clones in
   the Dockerfile once the harness set has soaked.
-- `certificates_profiles.hpp` (certificate payloads of configuration and provisioning profiles) has no target yet. Its hostile-input cases run in the unit suite (`tests/unit/test_certificates_profiles.cpp`).
 - Dependabot watch on this Dockerfile's `base-builder` digest.
 
 (The batch-fuzzing + corpus-pruning leg shipped as `cflite-batch.yml` —

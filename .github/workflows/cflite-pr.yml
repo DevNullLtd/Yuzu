@@ -60,6 +60,7 @@ on:
       - 'agents/core/include/yuzu/agent/cert_page_budget*'
       - 'agents/core/include/yuzu/agent/keychain_read*'
       - 'sdk/include/yuzu/plugin.hpp'
+      - 'agents/core/include/yuzu/agent/win_registry_read*'
       - 'agents/shared/network_fstype*'
       - 'agents/shared/mount_table_read*'
       - 'agents/shared/posix_secure_read*'

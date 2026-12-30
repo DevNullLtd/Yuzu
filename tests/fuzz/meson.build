@@ -187,6 +187,12 @@ fuzz_targets = {
     'deps': [spdlog_dep, fuzz_openssl_dep],
     'inc': cert_parser_inc,
   },
+  # The libxml2 profile read (certificates_profiles.hpp), with the document guard that overwrites the tree's text.
+  'fuzz_cert_profiles': {
+    'sources': files('fuzz_cert_profiles.cpp'),
+    'deps': [spdlog_dep, fuzz_openssl_dep, libxml2_dep],
+    'inc': cert_parser_inc,
+  },
 }
 
 foreach name, spec : fuzz_targets

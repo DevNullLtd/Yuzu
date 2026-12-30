@@ -187,3 +187,9 @@ build_target fuzz_cert_p11kit \
   $CERT_PARSER \
   "$SRC_DIR/tests/fuzz/fuzz_cert_p11kit.cpp" \
   $CRYPTO
+
+# The libxml2 profile read (certificates_profiles.hpp).
+build_target fuzz_cert_profiles \
+  $CERT_PARSER \
+  "$SRC_DIR/tests/fuzz/fuzz_cert_profiles.cpp" \
+  "$DEPS/lib/libxml2.a" -lm $CRYPTO
