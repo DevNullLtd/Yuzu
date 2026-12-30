@@ -473,6 +473,14 @@ MUTANTS = [
     ("59-log-line-is-not-an-error", ("store",), T_COUNTED, [
         (STORE_CPP, replace_once('spdlog::error("OutboundPackStore: the stored copy of pack {}',
                                  'spdlog::info("OutboundPackStore: the stored copy of pack {}'))]),
+    # 60 the packs after a fault are still recorded
+    ("60-a-fault-does-not-stop-the-list", ("store",), T_START, [
+        (STORE_CPP, replace_once("            recorded = false;\n            break;",
+                                 "            recorded = false;\n            continue;"))]),
+    # 61 the metric is not a gauge
+    ("61-metric-is-described-as-a-counter", ("store",), T_COUNTED, [
+        (STORE_CPP, replace_once('                     "gauge");',
+                                 '                     "counter");'))]),
 ]
 assert len({m[0] for m in MUTANTS}) == len(MUTANTS)
 

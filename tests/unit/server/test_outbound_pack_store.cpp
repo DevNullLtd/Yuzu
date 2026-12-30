@@ -326,6 +326,19 @@ TEST_CASE("pack store[pg]: a fresh database is migrated and a second open change
                 std::string{kS} + "' AND NOT t.tgisinternal") == before);
 }
 
+TEST_CASE("pack store[pg]: a schema that cannot be migrated leaves the store closed",
+          "[pg][outbound_pack_store]") {
+    YUZU_REQUIRE_PG_MIGRATION_DB(db);
+    // A table of the store's name that no migration of this store made.
+    run_sql(db.dsn(),
+            std::string{"CREATE SCHEMA "} + kS + "; CREATE TABLE " + kS + ".pack (x int)");
+    PgPool pool{{.conninfo = db.dsn(), .size = 1}};
+    LogCapture log;
+    OutboundPackStore store{pool};
+    CHECK_FALSE(store.is_open());
+    CHECK(has(log.text(), "OutboundPackStore: schema migration failed"));
+}
+
 TEST_CASE("pack store[pg]: a new version is stored once with every column and its definitions in "
           "order",
           "[pg][outbound_pack_store]") {
@@ -600,6 +613,7 @@ TEST_CASE("pack store[pg]: the database refuses a pack row that does not hold to
     Fixture f;
     const auto content = text_bytes("some pack bytes");
     const std::string pack = std::string{kS} + ".pack";
+    // Each row has its own bytes, so none is refused for a repeated digest.
     // The digest of other bytes.
     CHECK(sql_refused(f.dsn(), insert_pack_sql("n1", 1, "shipped", "", content,
                                                "sha256(" + text_bytes("other bytes") + ")")));
@@ -612,16 +626,21 @@ TEST_CASE("pack store[pg]: the database refuses a pack row that does not hold to
     CHECK(sql_refused(f.dsn(), insert_pack_sql("n4", 1, "shipped", "",
                                                "convert_to(repeat('a', 1048577), 'UTF8')")));
     // A shipped pack with a recorder, an imported one without.
-    CHECK(sql_refused(f.dsn(), insert_pack_sql("n5", 1, "shipped", "someone", content)));
-    CHECK(sql_refused(f.dsn(), insert_pack_sql("n6", 1, "imported", "", content)));
+    CHECK(sql_refused(
+        f.dsn(), insert_pack_sql("n5", 1, "shipped", "someone", text_bytes("bytes 5"))));
+    CHECK(sql_refused(f.dsn(), insert_pack_sql("n6", 1, "imported", "", text_bytes("bytes 6"))));
     // A source of another name, with a recorder so that only the name is wrong.
-    CHECK(sql_refused(f.dsn(), insert_pack_sql("n7", 1, "bundled", "someone", content)));
-    CHECK(sql_refused(f.dsn(), insert_pack_sql("n8", 1, "Shipped", "someone", content)));
+    CHECK(sql_refused(
+        f.dsn(), insert_pack_sql("n7", 1, "bundled", "someone", text_bytes("bytes 7"))));
+    CHECK(sql_refused(
+        f.dsn(), insert_pack_sql("n8", 1, "Shipped", "someone", text_bytes("bytes 8"))));
     // A version, a registry version or a pack format below one.
-    CHECK(sql_refused(f.dsn(), insert_pack_sql("n9", 0, "shipped", "", content)));
-    CHECK(sql_refused(f.dsn(), insert_pack_sql("n10", 1, "shipped", "", content, "", 1, 0)));
+    CHECK(sql_refused(f.dsn(), insert_pack_sql("n9", 0, "shipped", "", text_bytes("bytes 9"))));
+    CHECK(sql_refused(
+        f.dsn(), insert_pack_sql("n10", 1, "shipped", "", text_bytes("bytes 10"), "", 1, 0)));
     // A pack format below one.
-    CHECK(sql_refused(f.dsn(), insert_pack_sql("n11", 1, "shipped", "", content, "", 0)));
+    CHECK(sql_refused(
+        f.dsn(), insert_pack_sql("n11", 1, "shipped", "", text_bytes("bytes 11"), "", 0)));
     CHECK(f.packs() == "0");
     // The limits themselves are accepted: one byte, and exactly one MiB.
     f.sql(insert_pack_sql("ok1", 1, "shipped", "", "convert_to('x', 'UTF8')"));
@@ -690,6 +709,7 @@ TEST_CASE("pack store[pg]: an imported row with a shipped name and version does 
     LogCapture log;
     CHECK(record_shipped_packs(*f.store, Embedded{{"a.json", bytes}}, "build-one", f.metrics));
     CHECK(f.metrics.gauge(kStoredPackMismatchMetric).value() == 0);
+    CHECK_FALSE(has(log.text(), "[error]"));
 }
 
 TEST_CASE("pack store[pg]: the same name and version with other bytes is a mismatch, and nothing "
@@ -778,13 +798,18 @@ TEST_CASE("pack store[pg]: a mismatch is counted, logged by name and both digest
     const Embedded embedded{{"a.json", program_a}, {"b.json", program_b}, {"c.json", bytes_c}};
     CHECK(record_shipped_packs(*f.store, embedded, "build-two", f.metrics));
     CHECK(f.metrics.gauge(kStoredPackMismatchMetric).value() == 2);
+    // The name and type the alert rule and the metrics page use.
+    const auto exposition = f.metrics.serialize();
+    CHECK(has(exposition, "# HELP yuzu_server_outbound_stored_pack_mismatch "));
+    CHECK(has(exposition, "# TYPE yuzu_server_outbound_stored_pack_mismatch gauge"));
+    CHECK(has(exposition, "\nyuzu_server_outbound_stored_pack_mismatch 2"));
     const auto text = log.text();
     CHECK(has(text, "[error] OutboundPackStore: the stored copy of pack pack_a version 1"));
     CHECK(has(text, "pack_a"));
     CHECK(has(text, hex_of(stored_a)));
     CHECK(has(text, hex_of(program_a)));
-    CHECK(has(text, "pack_c"));
-    CHECK(has(text, hex_of(bytes_c)));
+    CHECK(has(text, "the stored copy of pack pack_c version 1"));
+    CHECK(has(text, "stored digest none, program digest " + hex_of(bytes_c)));
     // No pack bytes: not a text of either copy.
     CHECK_FALSE(has(text, "Example API guide"));
     CHECK_FALSE(has(text, "Idempotency-Key"));
@@ -945,9 +970,12 @@ TEST_CASE("pack store[pg]: the start call records every pack, and a pack that ca
     CHECK(f.definitions() == "4");
     CHECK(f.metrics.gauge(kStoredPackMismatchMetric).value() == 0);
     Fixture g;
-    const Embedded bad{{"a.json", pack_text("pack_a", 1)}, {"b.json", "not json"}};
+    const Embedded bad{{"a.json", pack_text("pack_a", 1)},
+                       {"b.json", "not json"},
+                       {"c.json", pack_text("pack_c", 1)}};
     CHECK_FALSE(record_shipped_packs(*g.store, bad, "build-one", g.metrics));
-    // The pack before the bad one is recorded whole; the bad one is not, and nothing is a mismatch.
+    // The pack before the bad one is recorded whole; the bad one and those after it are not, and
+    // nothing is a mismatch.
     CHECK(g.packs() == "1");
     CHECK(g.definitions() == "2");
     CHECK(g.metrics.gauge(kStoredPackMismatchMetric).value() == 0);
@@ -973,8 +1001,9 @@ std::pair<std::string, std::string> split_bar(const std::string& row) {
 /// Every key and check of the two tables: "table|name|type|definition".
 std::vector<std::string> constraint_rows(const Fixture& f) {
     return lines_of(f.value(
-        std::string{"SELECT c.conrelid::regclass::text || '|' || c.conname || '|' || c.contype || "
-                    "'|' || pg_get_constraintdef(c.oid) FROM pg_constraint c JOIN pg_namespace n "
+        std::string{"SELECT c.conrelid::regclass::text || '|' || c.conname || '|' || "
+                    "c.contype::text || '|' || pg_get_constraintdef(c.oid) FROM "
+                    "pg_constraint c JOIN pg_namespace n "
                     "ON n.oid = c.connamespace WHERE n.nspname = '"} +
         kS + "' AND c.contype IN ('p','u','f','c') ORDER BY 1"));
 }
