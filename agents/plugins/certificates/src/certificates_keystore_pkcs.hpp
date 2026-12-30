@@ -789,30 +789,42 @@ struct PbeInfo {
     return info;
 }
 
+/// What one MAC check gave: whether the budget admitted its derivation, and whether the password matched.
+struct MacCheck {
+    bool admitted = false;
+    bool matched = false;
+};
+
 /// THE one PKCS#12 MAC derivation: budget first.
-[[nodiscard]] inline bool budgeted_verify_mac(sc::Budget& budget, PKCS12* p12, const char* pw, std::uint64_t iterations,
-                                              bool& matched) {
-    matched = false;
+[[nodiscard]] inline MacCheck budgeted_verify_mac(sc::Budget& budget, PKCS12* p12, const char* pw,
+                                                  std::uint64_t iterations) {
     if (!budget.admit_kdf(iterations))
-        return false;
-    matched = PKCS12_verify_mac(p12, pw, pw ? -1 : 0) == 1;
+        return {};
+    const bool matched = PKCS12_verify_mac(p12, pw, pw ? -1 : 0) == 1;
     ERR_clear_error();
-    return true;
+    return {true, matched};
 }
+
+/// What one safe decrypt gave: whether the budget admitted its derivation, and whether there is plaintext.
+struct Decryption {
+    bool admitted = false;
+    bool decrypted = false;
+};
 
 /// THE one PKCS#12 safe decrypt: budget first, then the private context's `PKCS12_pbe_crypt_ex`. The plaintext is
 /// copied into `scratch` and OpenSSL's copy is cleansed and freed at once. `decrypted` is false when OpenSSL could
 /// not decrypt (a wrong password, a cipher it lacks).
-[[nodiscard]] inline bool budgeted_decrypt(sc::Budget& budget, OSSL_LIB_CTX* ctx, const PKCS7* safe,
-                                          std::uint64_t iterations, sc::KdfUse use, const char* pw,
-                                          yuzu::shared::SecretBytes& scratch, bool& decrypted) {
-    decrypted = false;
+[[nodiscard]] inline Decryption budgeted_decrypt(sc::Budget& budget, OSSL_LIB_CTX* ctx, const PKCS7* safe,
+                                                 std::uint64_t iterations, sc::KdfUse use, const char* pw,
+                                                 yuzu::shared::SecretBytes& scratch) {
+    Decryption out;
     if (!budget.admit_kdf(iterations, use))
-        return false;
+        return out;
+    out.admitted = true;
     const PKCS7_ENC_CONTENT* enc = safe->d.encrypted->enc_data;
     const ASN1_OCTET_STRING* cipher = enc->enc_data;
     if (cipher == nullptr || cipher->length <= 0)
-        return true;
+        return out;
     unsigned char* raw = nullptr;
     int plain_len = 0;
     const bool crypted = PKCS12_pbe_crypt_ex(enc->algorithm, pw, pw ? -1 : 0, cipher->data, cipher->length, &raw, &plain_len,
@@ -821,10 +833,10 @@ struct PbeInfo {
     const std::unique_ptr<unsigned char, PlainDeleter> plain(raw, PlainDeleter{plain_len > 0 ? static_cast<std::size_t>(plain_len) : 0});
     if (crypted && plain && plain_len > 0) {
         scratch.assign(std::string_view(reinterpret_cast<const char*>(plain.get()), static_cast<std::size_t>(plain_len)));
-        decrypted = true;
+        out.decrypted = true;
     }
     ERR_clear_error();
-    return true;
+    return out;
 }
 
 } // namespace detail
@@ -881,13 +893,13 @@ struct PbeInfo {
         for (const OpenedWith candidate : candidates(operator_password)) {
             if (mac_unreadable)
                 break;
-            bool matched = false;
-            if (!detail::budgeted_verify_mac(budget, p12.get(), password_of(candidate, operator_password), mac.iterations,
-                                             matched)) {
+            const detail::MacCheck check = detail::budgeted_verify_mac(
+                budget, p12.get(), password_of(candidate, operator_password), mac.iterations);
+            if (!check.admitted) {
                 note_refusal();
                 break;
             }
-            if (matched) {
+            if (check.matched) {
                 password = candidate;
                 break;
             }
@@ -923,17 +935,17 @@ struct PbeInfo {
             const std::span<const OpenedWith> tries = password ? std::span<const OpenedWith>(&*password, 1)
                                                                : candidates(operator_password);
             for (std::size_t t = 0; t < tries.size() && !opened; ++t) {
-                bool decrypted = false;
-                if (!detail::budgeted_decrypt(budget, ctx.get(), safe, info.iterations,
-                                              t == 0 ? sc::KdfUse::safe : sc::KdfUse::check,
-                                              password_of(tries[t], operator_password), scratch, decrypted)) {
+                const detail::Decryption got = detail::budgeted_decrypt(
+                    budget, ctx.get(), safe, info.iterations, t == 0 ? sc::KdfUse::safe : sc::KdfUse::check,
+                    password_of(tries[t], operator_password), scratch);
+                if (!got.admitted) {
                     note_refusal();
                     all_read = false;
                     break;
                 }
                 // a fresh walk per attempt (a wrong password that half-parses never pollutes the file's walk), under
                 // the file's one budget
-                if (!decrypted)
+                if (!got.decrypted)
                     continue;
                 detail::SafeContents probe = detail::walk_safe_contents(
                     {reinterpret_cast<const unsigned char*>(scratch.data()), scratch.size()}, budget);
