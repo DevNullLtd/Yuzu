@@ -411,7 +411,7 @@ void register_health_routes(HttpRouteSink& sink, Deps deps) {
         // /readyz row.
         bool outbound_connection_ok =
             deps.outbound_connection_store && deps.outbound_connection_store->is_open();
-        // Outbound pack record (ADR-0080): born on Postgres, latched at boot; mirrors its /readyz
+        // Outbound pack record (ADR-0082): born on Postgres, latched at boot; mirrors its /readyz
         // row. A stored pack that differs from the program's does not show here: that is the
         // gauge yuzu_server_outbound_stored_pack_mismatch.
         bool outbound_pack_ok = deps.outbound_pack_store && deps.outbound_pack_store->is_open();
@@ -755,7 +755,7 @@ void register_health_routes(HttpRouteSink& sink, Deps deps) {
             // Outbound connections (ADR-0077): born on Postgres, fail-closed at boot.
             {"outbound_connection_store",
              deps.outbound_connection_store && deps.outbound_connection_store->is_open()},
-            // Outbound pack record (ADR-0080): born on Postgres, fail-closed at boot.
+            // Outbound pack record (ADR-0082): born on Postgres, fail-closed at boot.
             {"outbound_pack_store", deps.outbound_pack_store && deps.outbound_pack_store->is_open()},
             // Outbound request queue (ADR-0078): born on Postgres, fail-closed at boot.
             {"outbound_request_store",

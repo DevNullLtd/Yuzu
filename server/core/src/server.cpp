@@ -9698,7 +9698,7 @@ public:
             }
         }
 
-        // OutboundPackStore (ADR-0080): the record of every shipped pack version. The start is
+        // OutboundPackStore (ADR-0082): the record of every shipped pack version. The start is
         // refused when the store cannot open or a pack cannot be recorded. A stored version with
         // other contents is logged and counted, and the start goes on: nothing sends from this
         // store, the sender uses the catalogue loaded above.

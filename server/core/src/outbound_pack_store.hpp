@@ -4,7 +4,7 @@
 /// The Postgres store of outbound request packs: schema `outbound_pack_store`, tables `pack` (one
 /// row per stored version, with the exact bytes) and `definition` (one row per definition of a
 /// stored version). It follows the server store contract (ADR-0012); its own decisions are in
-/// docs/adr/0080-outbound-pack-store.md.
+/// docs/adr/0082-outbound-pack-store.md.
 ///
 /// What it is for: a record of every shipped pack version this database has seen, with its digest
 /// and where it came from. Nothing sends from it: the sender, the connection checks and the replay

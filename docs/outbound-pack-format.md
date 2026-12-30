@@ -60,7 +60,7 @@ missing. To get the digest of a file, run `sha256sum content/packs/<name>.json`.
 
 ## Stored copies
 
-At every start the server records each shipped pack in its database (ADR-0080). A new name and
+At every start the server records each shipped pack in its database (ADR-0082). A new name and
 version is stored with its exact bytes and digest. A name and version that is already stored is read
 back and compared with the program's copy. If the stored row holds other bytes, the server logs an
 error that names the pack, the version and both digests, raises

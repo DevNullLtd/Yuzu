@@ -3,7 +3,7 @@
 
 `tests/outbound_pack_digests.json` lists every pack file under `content/packs/*.json` with its name,
 version and the SHA-256 of its bytes. A server keeps the first digest it records for a name and
-version (docs/adr/0080-outbound-pack-store.md), so a pack whose bytes change without a new version
+version (docs/adr/0082-outbound-pack-store.md), so a pack whose bytes change without a new version
 makes every database that recorded the old bytes report a mismatch. This gate keeps the list and
 the tree equal, and, in CI, keeps a listed entry from being changed or dropped.
 

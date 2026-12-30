@@ -1,4 +1,4 @@
-# ADR-0080: Outbound pack store on PostgreSQL
+# ADR-0082: Outbound pack store on PostgreSQL
 
 - **Status:** Accepted (by merge of the PR that adds it, per `docs/agents/domain.md`, ADR Acceptance
   Convention; no further acceptance gate).
