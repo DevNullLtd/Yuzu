@@ -415,11 +415,17 @@ TEST_CASE("collection settings resolve: carried component kill switches",
               with_lines(line("antivirus") + line("bitlocker") + line("components")));
         CHECK(text({{"antivirus", false}, {"bitlocker", false}}) == base);
     }
-    SECTION("an mgmt_posture or virtualization kill adds exactly its own line, after the rest") {
+    SECTION("an mgmt_posture or virtualization kill adds exactly its own line, in name order") {
+        const auto before = [&](std::string s, const std::string& next, const std::string& key) {
+            s.insert(s.find("plugin." + next + "="), line(key));
+            return s;
+        };
         CHECK(text({{"mgmt_posture", true}, {"virtualization", true}}) ==
-              with_lines(line("mgmt_posture") + line("virtualization")));
+              before(before(base, "middleware", "mgmt_posture"), "windows_optional_features",
+                     "virtualization"));
         CHECK(text({{"components", true}, {"virtualization", true}}) ==
-              with_lines(line("components") + line("virtualization")));
+              before(with_lines(line("components")), "windows_optional_features",
+                     "virtualization"));
     }
     SECTION("an action=native kill adds exactly the native line") {
         CHECK(text({{"components_native", true}}) ==
