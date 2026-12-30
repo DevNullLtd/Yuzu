@@ -591,7 +591,8 @@ _DB_CALL_RE = re.compile(r"\b(?:exec_params|exec|PQexec\w*|PQsend\w*)\s*\(")
 
 def check19b(store_text):
     """Problems with the pack store's look-up: not defined exactly once, or its body does not make
-    exactly one database call. A source scan: it does not read the SQL."""
+    exactly one database call. A source scan: it does not read the SQL, and
+    it does not see a read moved to another function or a call that a loop makes twice."""
     bodies = _LOOK_UP_RE.findall(_strip_comments(store_text))
     if len(bodies) != 1:
         return ["look_up is not defined exactly once"]

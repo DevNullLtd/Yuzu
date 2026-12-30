@@ -1322,9 +1322,9 @@ trigger and `setval` statements above change no stored pack; run them with every
 
 A restore ([server administration](user-manual/server-admin.md#backing-up-postgresql-state)) returns
 every store in the database to the state of the backup. For outbound requests that is a danger: a
-request that was sent after the backup is waiting again, and while its 24 hour lifetime lasts the
-sender sends it a second time.
-Accounts, roles and certificates that were removed or revoked after the backup return too, and the
+request that was sent after the backup is waiting again, and until its lifetime ends
+(24 hours by default, at most 7 days) the sender sends it a second time. A request that was
+cancelled after the backup is waiting again too. Accounts, roles and certificates that were removed or revoked after the backup return too, and the
 audit rows since then are lost. So:
 
 1. Stop every replica and keep them all stopped until step 3 is done. Do not start one to look.
@@ -1338,11 +1338,16 @@ audit rows since then are lost. So:
    UPDATE outbound_connection_store.connection SET paused = TRUE;
    ```
 
-4. Start the server. It sends no request on a paused connection. List the requests in `pending`,
-   `retry_wait` and `needs_resolution`, search the vendor for each one, and cancel or resolve those
-   the vendor already has.
-5. Resume the connections that were not paused in the backup. Remove or revoke again what the
-   restore brought back.
+   This direct change writes no audit row, so record it yourself.
+4. Start the server. It sends no request on a paused connection. First remove or revoke again every
+   account, role, token, certificate and connection that was removed or revoked after the backup.
+5. List the requests in `pending`, `sending`, `retry_wait` and `needs_resolution`, and search the
+   vendor for each one. Cancel or resolve those the vendor already has, those that were cancelled
+   after the backup, and those you cannot account for. Read the lists again until no request is
+   `sending` and every request left is one you want sent.
+6. Resume only the connections that should send. Keep paused those that were paused in the backup
+   and those that were paused after it. The audit rows since the backup are lost with the restore, so
+   ask the operators, or use a copy of the audit trail kept elsewhere.
 
 ## What the audit trail records
 
