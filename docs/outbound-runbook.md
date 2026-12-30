@@ -504,6 +504,8 @@ shows that nothing was sent. It shows that only when all four are true:
 
 If `state` is `delivered`, do not submit the work again (a pack page can name an exception, such as a
 [redirect from a wrong path](outbound-servicenow-pack.md#known-limits)). If you cannot read the request, search.
+Search also after a restored backup or a promoted lagging standby: the request can then show less than was
+sent (see [the sender's operator notes](outbound-sender.md#for-the-operator)).
 `outcome` shows only the last settled attempt: a request that the vendor throttled, that then could not be
 sent, and that a send-time check then refused reads `not_sent` with `attempt_no` 3. `generation` matters because a claim that was lost after the send started leaves no
 `outcome`: if an operator then used `send_again` and the request was cancelled or expired before the next
