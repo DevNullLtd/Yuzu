@@ -104,17 +104,27 @@ first snapshot, which also spans that run's closing probe. So a full replay on t
 deleted route row plus a 40 s degraded window in 5 of 6 windows by these snapshots, and in 6 of 6 by the gateway-1
 log (below); gateway-2 and gateway-3 did not move.
 
-**The mechanism (added 2026-12-30, from the saved gateway-1 log; #11036).** This is the rule working as written. In
-`maybe_full_replay/3`, `Batch` is the number of heartbeats in one flush (`length(Chunk)` in
-`yuzu_gw_heartbeat_buffer`, a 1 s flush), not the number of agents the gateway holds [code]. Each of the six arm B
-windows was followed by "does not know 1 of the 1 session(s)" (four windows) or "1 of the 2" (two), then
-"re-proxying 33 agent(s)" [measured; the log is on the measuring host only]. One unknown session therefore satisfies
-`Unknown*2>=Batch` in a flush of one or two, and `verdict_floor(33)` is 1 [code]. In a flush of three or more it does
-not, so this is likely and not certain: the earlier invalid run `chaos-degraded-read-101744` named a session in B1
-and B2 and started no full replay, which fits a larger flush [inferred; the log gives the size only when a full
-replay starts]. The comment on the function says a small node is meant to replay everything on one unknown session,
-at most once per 60 s cooldown. That the degraded-read fault plays no part, and the deleted row alone is enough, is
-[inferred] and was not tested.
+**Revised 2026-12-30.** The text here used to say the full replay followed "in 5 of 6 windows for certain and probably
+all 6" and that the mechanism was not established; the saved gateway-1 log shows 6 of 6 and the cause below.
+
+**The mechanism (from that log; #11036).** The rule did what its code says. In
+`maybe_full_replay/3`, `Batch` is the number of heartbeats in one `BatchHeartbeat` request (`length(Chunk)` in
+`yuzu_gw_heartbeat_buffer`; a 1 s flush sends one or more such requests, normally one at this size), not the number of
+agents the gateway holds [code]. Each of the six arm B windows was followed by "does not know 1 of the 1 session(s)"
+(four windows) or "1 of the 2" (two), then "re-proxying 33 agent(s)" [measured; the log is on the measuring host only].
+One unknown session therefore satisfies `Unknown*2>=Batch` in a request of one or two, and `verdict_floor(33)` is 1
+[code]. In a request of three or more it does not, so a deleted row does not always start a full replay.
+
+The earlier invalid run `chaos-degraded-read-101744` named a session in B1 and B2 and started no full replay; its B3
+did ("1 of the 2"). A larger request would explain B1 and B2, but the size is logged only when a full replay starts.
+Other paths that suppress the trigger (the 60 s cooldown, an open breaker, a skipped cast, a listed session not counted
+as directory-unknown) were not excluded [inferred].
+
+**This was already known.** The CH-3 run ([ws9696-ch3-lone-unknown-session.md](ws9696-ch3-lone-unknown-session.md),
+PR #10413) deleted one route row with no database fault and saw a full replay in 6 of 10 trials, so the degraded-read
+fault is not needed to produce it. The code comments intend a small node to replay everything on little evidence, with
+a 60 s cooldown after a full replay ends; **whether a lone unknown session should do so is open (#10414).** The limit
+is per gateway node, and repeated full replays for the same node are not explained by one lost row.
 
 Arm A (no row deleted by the harness) had no full replay. It is "no row deleted by the harness", not "no unknown
 session": the `heartbeat` label rose in every arm-A window, as it does at rest. This is not a result about what a
@@ -210,8 +220,8 @@ Found in review and not fixed here; this is a lab harness run by hand, one run a
   started in 8 of 8 trials past it. That is consistent with the rule, at a count too small to call a rate.
 - **[measured]** Two replicas losing Postgres for 40 s, with no route row deleted by the harness, was followed by
   no full replay in 6 of 6 windows; with one row deleted it was followed by a full replay on the holding gateway
-  in 6 of 6 windows by the gateway log (5 of 6 by the counter snapshots), as the rule provides on a node this small
-  (see Degraded read); every window was proven degraded.
+  in 6 of 6 windows by the gateway log (5 of 6 by the counter snapshots), as the rule allows on a node this small
+  when the request holds one or two heartbeats (see Degraded read; open as #10414); every window was proven degraded.
 - **[measured]** Restarting both replicas together, twice, 20, 45 and 75 s apart started no full replay in 9 of 9 rounds, and
   the REST API answered again after the second restart at 31, 56 and 86 s, each the gap plus about 11 s. That
   column is NOT a measure of agents re-registering: the route directory stays in Postgres across a server
@@ -226,7 +236,10 @@ Found in review and not fixed here; this is a lab harness run by hand, one run a
 ## Evidence kept
 
 The runs' summaries, per-window and per-trial CSVs, per-gateway metric snapshots and SHA-256 manifests are
-under the rig's state directory on the machine that ran them. None of it is in this repository and no
+under the rig's state directory on the machine that ran them. The gateway-1 log behind the mechanism
+section is not in that directory or its manifests: it was saved on 2026-12-29 to
+`~/.local/share/yuzu/evidence/9696-chaos-2026-12/logs/yuzu-ha-gw-2r-gateway-1-1.log` (listed in the `SHA256SUMS`
+beside `logs/`; SHA-256 `c56f6f05a7b13a4736fa5957de06da89accf8105cffcc955df94a8a58f616c53`), on the same machine only, with no retention period set. None of it is in this repository and no
 retention period is stated, so the counts above cannot be re-audited from the repository alone.
 
 ## Reproducing
