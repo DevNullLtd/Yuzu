@@ -349,7 +349,7 @@ SNAPSHOT_LINE = "        const Connection& snapshot = *connection;\n"
 NOTE_RESULT = ("            note_circuit(breaker_signal(result.core.outcome, result.core.reason, "
                "result.core.status,\n"
                "                                        mapped.throttled));\n")
-MAP_LINE = "            const MappedResult mapped = map_result(in, jitter_);\n"
+MAP_LINE = "            const MappedResult mapped =\n                check ? map_probe_result(probe_in, jitter_) : map_result(in, jitter_);\n"
 THROW_NOTE = "            note_circuit(BreakerSignal::Failure);\n"
 FEED = ("        if (deps_.circuit) {\n"
         "            // A claim under a newer leader term empties the breaker before the list is "

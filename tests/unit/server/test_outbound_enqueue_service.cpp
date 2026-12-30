@@ -690,6 +690,8 @@ TEST_CASE("submit: refusals are counted by reason and the set is closed", "[outb
     CHECK(text.find("pack=") == std::string::npos);
     CHECK(text.find("connection=") == std::string::npos);
     CHECK(text.find("definition=") == std::string::npos);
+    // A stored row that cannot be shown is no submit refusal and adds no series.
+    CHECK(text.find("unreadable_row") == std::string::npos);
 }
 
 // --- PR 1.8: submit surface changes -----------------------------------------------------------
@@ -840,7 +842,8 @@ TEST_CASE("retry hints: queue full 30 s, store and audit faults 5 s, the rest no
           "[outbound_enqueue][outbound_submit]") {
     CHECK(retry_after_seconds(Err::QueueFull) == 30);
     CHECK(retry_after_seconds(Err::QueueFull) == kQueueFullRetrySeconds);
-    for (const auto e : {Err::Busy, Err::AuditUnavailable, Err::Unavailable, Err::DbError})
+    for (const auto e :
+         {Err::Busy, Err::AuditUnavailable, Err::Unavailable, Err::DbError, Err::UnreadableRow})
         CHECK(retry_after_seconds(e) == 5);
     // No hint where waiting does not help, and none for a lost commit: the caller must first
     // find out whether the request exists.

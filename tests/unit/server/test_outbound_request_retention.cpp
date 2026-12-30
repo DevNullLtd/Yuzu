@@ -259,10 +259,10 @@ void add_pre_ordering_requests(const Fixture& f, int n, int age_days, const std:
           ", 'seeded_reason' FROM generate_series(1, " + std::to_string(n) + ") g");
 }
 
-/// Rewinds the database to what a build with migration 4 left: no ordering key, sequence number or
-/// sequence, the prune, payload-drop and per-submitter indexes as that build made them, the
-/// recorded version 4 and no recorded hash for version 5. Dropping the two columns takes with it
-/// every index that names them.
+/// Sets the database to schema version 4: none of the check columns of migration 6, no ordering
+/// key, sequence number or sequence, the prune, payload-drop and per-submitter indexes in their
+/// version 4 form, the recorded version 4 and no recorded hash for version 5 or 6. Dropping the
+/// columns takes with it every constraint and index that names them.
 void rewind_to_version_4(const Fixture& f) {
     const std::string prunable =
         "CASE WHEN state IN ('delivered','dead','cancelled','expired','abandoned') "
@@ -272,7 +272,10 @@ void rewind_to_version_4(const Fixture& f) {
         "CASE WHEN state IN ('delivered','dead','cancelled','expired','abandoned') "
         "AND payload_dropped_at IS NULL "
         "THEN (EXTRACT(EPOCH FROM (updated_at AT TIME ZONE 'UTC')) * 1000)::bigint END";
-    f.sql("ALTER TABLE outbound_request_store.request DROP COLUMN ordering_key;"
+    f.sql("ALTER TABLE outbound_request_store.request DROP COLUMN probe_deadline, DROP COLUMN "
+          "probe_next_at, DROP COLUMN probe_checks, DROP COLUMN probe_delay_s, DROP COLUMN "
+          "duplicate_found, DROP COLUMN claim_is_probe;"
+          "ALTER TABLE outbound_request_store.request DROP COLUMN ordering_key;"
           "ALTER TABLE outbound_request_store.request DROP COLUMN ordering_seq;"
           "DROP SEQUENCE IF EXISTS outbound_request_store.request_ordering_seq;"
           "CREATE INDEX request_prune_idx ON outbound_request_store.request ((" +
@@ -285,7 +288,7 @@ void rewind_to_version_4(const Fixture& f) {
           "(submitter) WHERE state IN ('pending','sending','retry_wait','needs_resolution');"
           "UPDATE public.schema_meta SET version = 4 WHERE store = 'outbound_request_store';"
           "DELETE FROM public.yuzu_schema_migrations WHERE store = 'outbound_request_store' AND "
-          "version = 5");
+          "version IN (5, 6)");
 }
 
 /// `n` tombstones whose request row was deleted `age_days` ago, keys `<tag>-1` .. `<tag>-n`.
@@ -792,14 +795,14 @@ TEST_CASE("payload retention[pg]: a request whose payload was dropped is still r
     f.settle("payload");
     CHECK(f.retention->run_payload_pass() == 1);
 
-    const auto rec = f.store->get(id);
+    const auto rec = f.store->get(id, RequestReadScope::all());
     REQUIRE(rec.has_value());
     CHECK(rec->id == id);
     CHECK(rec->state == RequestState::Delivered);
     CHECK(rec->payload_digest_hex == std::string(64, 'c'));
     CHECK(rec->caller_key == "k-dropped");
     CHECK(rec->body_bytes == 10);
-    const auto with_variables = f.store->get(id, true);
+    const auto with_variables = f.store->get(id, RequestReadScope::all(), true);
     REQUIRE(with_variables.has_value());
     REQUIRE(with_variables->variables.has_value());
     CHECK(with_variables->variables->empty());
@@ -1410,7 +1413,7 @@ TEST_CASE("request retention[pg]: rows from before the ordering key keep their w
         REQUIRE(upgraded.is_open());
     }
     CHECK(f.value("SELECT version FROM public.schema_meta WHERE store = "
-                  "'outbound_request_store'") == "5");
+                  "'outbound_request_store'") == "6");
     // No row has a key or a sequence number, and the indexes are the ones that serve the new text.
     CHECK(f.requests("ordering_key IS NULL AND ordering_seq IS NULL") == "6");
     CHECK(f.value("SELECT count(*) FROM pg_indexes WHERE schemaname = 'outbound_request_store' "
@@ -1898,4 +1901,36 @@ TEST_CASE("tombstone retention[pg]: a pass deletes at most its cap",
     CHECK(f.tombstones() == "2");
     CHECK(f.retention->run_tombstone_pass() == 1);
     CHECK(f.tombstones() == "1");
+}
+
+TEST_CASE("request retention[pg]: a request whose check is open keeps its row and its variables at "
+          "any age",
+          "[pg][outbound_request][outbound_retention][outbound_probe]") {
+    Fixture f;
+    // A needs_resolution request that waits for the check of its unclear send, 400 days since it
+    // last changed, beside one ended request the passes may remove and a recent one that makes the
+    // table more than a would-wipe.
+    const std::string checking =
+        add(f, {.state = "needs_resolution", .age_days = 400, .key = "k-checking"});
+    f.sql("UPDATE outbound_request_store.request SET probe_next_at = now() + interval '1 hour', "
+          "probe_deadline = now() + interval '2 hours' WHERE id = '" +
+          checking + "'");
+    add(f, {.age_days = 400, .key = "k-goes"});
+    add(f, {.age_days = 1, .key = "k-recent"});
+    add_bulk_requests(f, 5, 1, "recent");
+
+    // Neither retention expression selects it: the request is not an ended request.
+    CHECK(f.requests("id = '" + checking + "' AND (" + std::string{kPrunableAtSql} +
+                     ") IS NULL AND (" + std::string{kPayloadDroppableAtSql} + ") IS NULL") == "1");
+
+    f.settle("payload");
+    CHECK(f.retention->run_payload_pass() == 1);
+    CHECK(f.requests("id = '" + checking +
+                     "' AND payload_dropped_at IS NULL AND "
+                     "convert_from(variables, 'UTF8') = 'variables-text'") == "1");
+    f.settle("request");
+    CHECK(f.retention->run_request_pass() == 1);
+    CHECK(f.retention->run_request_pass() == 0);
+    CHECK(f.requests("id = '" + checking + "' AND probe_deadline IS NOT NULL") == "1");
+    CHECK(f.requests() == "7");
 }

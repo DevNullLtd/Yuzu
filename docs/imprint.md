@@ -118,7 +118,9 @@ index gets its own volume row in state `unsupported` and a coverage row naming w
 file ids are not stable (the FAT family, or any Windows volume that is not NTFS) and a Windows drive that
 is not fixed (`not_fixed`). A Windows volume reached only through a folder (`mounted_folder`) is not a drive
 of its own: it has no volume row, and the volume that holds the folder carries one `excluded` coverage row
-for it. A mount table the reader could not read whole, or one that holds more than 16,384 mounts, is not
+for it. A mount table the reader could not read whole, one that holds more than 16,384 kept mounts plus
+covered network or overlay mount points (one that is both counting twice), or on Linux one whose
+overlays cost more than the shared plan's judging bound, is not
 walked at all: the plan changes no row, and a volume it does not name is not reported detached. A Linux or
 macOS device indexes a removable volume while it is attached and keeps its entries after it is detached. A
 Windows device indexes its fixed NTFS drives that have a drive letter (ADR-3019 D3).
