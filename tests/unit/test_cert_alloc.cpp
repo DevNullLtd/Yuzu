@@ -170,3 +170,23 @@ TEST_CASE("cert alloc: the words of an nginx statement at the word bound are mov
     CHECK(g_peak > static_cast<std::ptrdiff_t>(text.size()));
     CHECK(g_peak < static_cast<std::ptrdiff_t>(text.size() * 9 / 4));
 }
+
+TEST_CASE("cert alloc: a NetworkManager psk is left in no block that is freed", "[cert_alloc]") {
+    namespace cp = yuzu::certificates_protocols;
+    const std::string needle = "seeded-wifi-passphrase-of-more-than-a-small-string";
+    const std::string text = "[wifi-security]\nkey-mgmt=wpa-psk\npsk=" + needle + "\n";
+    cp::ParseEnd end;
+    std::size_t rows = 0;
+    const cp::RowSink sink = [&rows](const cp::Row&) {
+        ++rows;
+        return true;
+    };
+    cp::Emitter out(sink, end);
+    const cp::FileCtx file{"linux.networkmanager", "networkmanager", cp::Family::tls, "system-connections/1"};
+    g_needle = needle;
+    g_needle_freed = 0;
+    CHECK(cp::parse_nm_keyfile(text, file, out));
+    g_needle = {};
+    CHECK(g_needle_freed == 0);
+    CHECK(rows == 1); // key-mgmt, so the file was read
+}
