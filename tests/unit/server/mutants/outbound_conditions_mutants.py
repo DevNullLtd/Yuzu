@@ -16,7 +16,8 @@ Not a meson test: it is run by hand, one C++ build at a time:
   nice -n 19 python3 -I <this file> --vcpkg DIR --report FILE
 
 usage: outbound_conditions_mutants.py --vcpkg DIR [--cxx CXX] [--only SUBSTR] [--report FILE]
-                                      [--check-anchors]
+                                      [--baseline-only] [--check-anchors]
+--baseline-only builds and runs the unmodified copy and stops.
 --check-anchors resolves every patch against the real files and builds nothing.
 Exit 0 only when the baseline passes and every selected mutant is killed.
 """
@@ -128,6 +129,7 @@ def main():
     ap.add_argument("--cxx", default="g++")
     ap.add_argument("--only", default="")
     ap.add_argument("--report")
+    ap.add_argument("--baseline-only", action="store_true")
     ap.add_argument("--check-anchors", action="store_true")
     args = ap.parse_args()
     selected = [m for m in MUTANTS if args.only in m[0]]
@@ -158,7 +160,7 @@ def main():
     cases, failed = HARNESS.build_and_run(args, "baseline", None, [])
     note(f"baseline: {cases} cases, {failed} failed")
     ok = bool(cases) and not failed
-    for name, target, patches in selected if ok else []:
+    for name, target, patches in selected if ok and not args.baseline_only else []:
         try:
             n, f = HARNESS.build_and_run(args, name, target, patches)
             verdict = "KILLED (run)" if n == cases and f else f"SURVIVED ({n} cases, {f} failed)"
@@ -169,7 +171,7 @@ def main():
     if HARNESS.hashes() != before:
         note("ERROR: a real source file changed during the run")
         ok = False
-    note(("PARTIAL RUN" if args.only else "ALL MUTANTS KILLED") if ok else "FAILED")
+    note(("PARTIAL RUN" if args.only or args.baseline_only else "ALL MUTANTS KILLED") if ok else "FAILED")
     if args.report:
         Path(args.report).write_text("\n".join(lines) + "\n")
     return 0 if ok else 1
