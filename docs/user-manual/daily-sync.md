@@ -759,8 +759,9 @@ this is the agent's side.
 - **How a name matches.** Windows: the service name, not the display name, without regard to case.
   Linux: the unit's own name as `systemctl list-units --type=service` prints it (`systemd-journald`,
   say) or an alias of that unit, with or without `.service`: on Debian and Ubuntu the SSH server's
-  unit is `ssh.service`, and `sshd` reads its state. The plugin asks `systemctl show` for the names
-  of each watched unit. A name `systemctl` cannot be asked about (a space, `:` or `$`, a template
+  unit is `ssh.service`, and `sshd` reads its state while that unit is enabled. systemd holds the
+  alias only for an enabled unit, so list `ssh` where the server is started by `ssh.socket`. The
+  plugin asks `systemctl show` for the names of each watched unit. A name `systemctl` cannot be asked about (a space, `:` or `$`, a template
   such as `getty@`, a leading `@`) is compared with the listed unit names only. macOS: the exact
   launchd label. The plugin lists only labels made of letters, digits, `-`, `_`, `.` and `@`, so a watched
   name holding a space, `:` or `$` matches no listed job and reads `not_found`. The agent sees only
