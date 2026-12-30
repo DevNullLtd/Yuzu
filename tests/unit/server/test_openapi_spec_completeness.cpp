@@ -2646,7 +2646,7 @@ TEST_CASE("openapi documents: every operation has a unique, well-formed and pinn
     // docs/user-manual/upgrading.md and in the change's changelog fragment. The count is
     // derived from the document (it is the number of operations); the one hand-kept number
     // for it lives in the typed-response test's exclusion list, not here.
-    static const std::string kOperationIdChecksum = "\"c7cdffe03059f051\"";
+    static const std::string kOperationIdChecksum = "\"9c269953b3beaf49\"";
     static const std::regex kShape("^[a-z][A-Za-z0-9]*$");
     for (const bool with_guides : {false, true}) {
         INFO("form: " << form_name(with_guides));
@@ -4424,10 +4424,30 @@ TEST_CASE("openapi_spec_json(): the outbound credential routes name their 409 an
         CHECK(has((*op)["responses"]["200"]["description"], "{id, revision, next_revision}"));
         CHECK(has((*op)["description"], "new_next_revision"));
     }
+    // The test: its 409 tokens, the wait of its 429, and a closed reply.
+    const json& test = operation("/credential/test", "post");
+    for (const char* token :
+         {"test_not_supported", "changed", "next_missing", "next_unusable", "error.reason"})
+        CHECK(has(answer_409(test), token));
+    CHECK(has(test["responses"]["429"]["description"], "test_too_soon"));
+    CHECK(test["responses"]["429"]["headers"].contains("Retry-After"));
+    CHECK(has(test["responses"]["503"]["description"], "test_busy"));
+    CHECK(
+        has(test["responses"]["503"]["description"], "test_failed; retry_after_ms is one minute"));
+    CHECK(has(test["responses"]["503"]["headers"]["Retry-After"]["description"], "test_failed"));
+    CHECK(has(test["description"], "does not show that the resource accepts that token"));
+    const json& reply =
+        spec["components"]["schemas"]["OutboundCredentialTestResult"]["properties"]["data"];
+    CHECK(reply["required"].size() == 5);
+    CHECK(reply["properties"].size() == 6); // and audit_persisted
+    CHECK(reply["properties"]["result"]["enum"] ==
+          json({"ok", "refused", "unavailable", "invalid_response"}));
+    CHECK(reply["properties"]["status_class"]["enum"] ==
+          json({"2xx", "3xx", "4xx", "5xx", "none"}));
     // A delete takes a staged credential with it.
     CHECK(has(operation("", "delete")["description"], "staged next credential"));
 
-    // The guide lists the three credential writes under Write and their audit verbs. Only the
+    // The guide lists the four credential operations under Write and their audit verbs. Only the
     // document with guides carries it.
     const json guided = json::parse(yuzu::server::openapi_spec_with_guides_json(), nullptr,
                                     /*allow_exceptions=*/false);
@@ -4439,11 +4459,11 @@ TEST_CASE("openapi_spec_json(): the outbound credential routes name their 409 an
     }
     REQUIRE(guide != nullptr);
     const std::string permissions = (*guide)["access"]["permissions"].dump();
-    CHECK(permissions.find("stage, promote and discard") != std::string::npos);
+    CHECK(permissions.find("stage, test, promote and discard") != std::string::npos);
     const std::string audit = (*guide)["access"]["audit"].dump();
     for (const char* verb :
          {"outbound.connection.credential.stage", "outbound.connection.credential.promote",
-          "outbound.connection.credential.discard"})
+          "outbound.connection.credential.discard", "outbound.connection.credential.test"})
         CHECK(audit.find(verb) != std::string::npos);
     const std::string notes = (*guide)["access"]["notes"].dump();
     CHECK(notes.find("outbound.connection.credential.*") != std::string::npos);

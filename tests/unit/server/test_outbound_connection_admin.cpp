@@ -6,6 +6,7 @@
 #include "outbound_connection_admin.hpp"
 
 #include "outbound_connection_support.hpp"
+#include "outbound_credential_trial.hpp" // TrialResult
 
 #include <catch2/catch_test_macros.hpp>
 #include <nlohmann/json.hpp>
@@ -236,7 +237,16 @@ TEST_CASE("refusal_of: every store error has a status, fixed text and an audit c
         case E::TooManyConnections:
         case E::Changed:
         case E::NextMissing:
+        case E::TestNotSupported:
             status = 409;
+            break;
+        case E::TestTooSoon:
+            status = 429; // a caller fault: the same connection was tested within the minute
+            break;
+        case E::TestBusy:
+            status = 503; // the server's own limit, not a fault of the caller
+            retry = true;
+            caller = false;
             break;
         case E::NextUnusable:
         case E::CurrentUnusable:
@@ -262,7 +272,7 @@ TEST_CASE("refusal_of: every store error has a status, fixed text and an audit c
         CHECK(r.retryable == retry);
         CHECK(r.caller_fault == caller);
     }
-    CHECK(refusal_of(E::DbError).remediation.find("read the connection") != std::string_view::npos);
+    CHECK(refusal_of(E::DbError).remediation == "read the connection to see its current state");
     const auto group = refusal_of(E::BadQuotaGroup);
     CHECK(group.status == 400);
     CHECK(group.message.find("quota_group") != std::string_view::npos);
@@ -406,6 +416,28 @@ TEST_CASE("credential body: a promote and a discard read only their numbers",
     CHECK_FALSE(discard->credential.has_value());
 }
 
+TEST_CASE("credential body: a test reads the two numbers and nothing else",
+          "[outbound_connection_admin]") {
+    const auto test =
+        parse_credential_body(R"j({"revision":4,"next_revision":2})j", CredentialOp::Test);
+    REQUIRE(test.has_value());
+    CHECK(test->revision == 4);
+    CHECK(test->next_revision == 2);
+    CHECK_FALSE(test->credential.has_value());
+    // The same keys as a promote, no others: a credential or an unknown key is refused.
+    for (const char* body :
+         {R"j({"revision":4})j", R"j({"next_revision":2})j", R"j({})j",
+          R"j({"revision":0,"next_revision":2})j", R"j({"revision":4,"next_revision":-1})j",
+          R"j({"revision":4,"next_revision":2,"credential":{"secret":"s"}})j",
+          R"j({"revision":4,"next_revision":2,"x":1})j",
+          R"j({"revision":4,"revision":4,"next_revision":2})j"}) {
+        INFO(body);
+        const auto refused = parse_credential_body(body, CredentialOp::Test);
+        REQUIRE_FALSE(refused.has_value());
+        CHECK_FALSE(refused.error().message.empty());
+    }
+}
+
 TEST_CASE("credential body: the keys of each operation are exact and the numbers are integers",
           "[outbound_connection_admin]") {
     struct Case {
@@ -491,7 +523,7 @@ TEST_CASE("refusal_of: a missing or unusable staged credential is a fixed 409",
     CHECK(unusable.message != missing.message);
     CHECK(unusable.remediation ==
           "if the encryption key was rotated on another server, make sure this server's keys "
-          "directory holds the new key file, restart this server and promote again; otherwise "
+          "directory holds the new key file, restart this server, then try again; otherwise "
           "check the connection's host and token endpoint, then stage the credential again or "
           "discard it");
 }
@@ -522,6 +554,61 @@ TEST_CASE("refusal_of: an unusable current credential is a fixed 409 that stages
         CHECK(refusal_of(error).status == 503);
         CHECK(refusal_of(error).retryable);
     }
+}
+
+TEST_CASE("refusal_of: the three answers of a credential test are fixed and named",
+          "[outbound_connection_admin]") {
+    const auto unsupported = refusal_of(ConnectionError::TestNotSupported);
+    CHECK(unsupported.status == 409);
+    CHECK(unsupported.message ==
+          "the connection's auth_scheme has no token endpoint to test a credential against");
+    CHECK(unsupported.caller_fault);
+    CHECK_FALSE(unsupported.retryable);
+    const auto soon = refusal_of(ConnectionError::TestTooSoon);
+    CHECK(soon.status == 429);
+    CHECK(soon.message == "a credential test of this connection ran within the last minute or is "
+                          "running");
+    CHECK(soon.caller_fault);
+    // The hint is the denial's own time, which only the route has: the refusal carries none.
+    CHECK_FALSE(soon.retryable);
+    const auto busy = refusal_of(ConnectionError::TestBusy);
+    CHECK(busy.status == 503);
+    CHECK(busy.message == "the server is already running as many credential tests as it allows");
+    CHECK_FALSE(busy.caller_fault);
+    CHECK(busy.retryable);
+    CHECK(connection_error_name(ConnectionError::TestNotSupported) == "test_not_supported");
+    CHECK(connection_error_name(ConnectionError::TestTooSoon) == "test_too_soon");
+    CHECK(connection_error_name(ConnectionError::TestBusy) == "test_busy");
+    CHECK(unsupported.message != soon.message);
+    CHECK(soon.message != busy.message);
+}
+
+TEST_CASE("credential test: the outcome row is the attempted row plus the two fixed names",
+          "[outbound_connection_admin]") {
+    const auto spec = spec_for(AuthScheme::Basic, "records");
+    const auto attempted = credential_audit_detail("cid-1", spec, 3, 2);
+    CHECK(credential_test_detail(attempted, TrialResult{"ok", "2xx"}) ==
+          attempted + " test_result=ok status_class=2xx");
+    // The result and the class are told apart, so a swap shows.
+    CHECK(credential_test_detail(attempted, TrialResult{"unavailable", "none"}) ==
+          attempted + " test_result=unavailable status_class=none");
+    CHECK(credential_test_detail(attempted, TrialResult{"refused", "4xx"}) ==
+          attempted + " test_result=refused status_class=4xx");
+}
+
+TEST_CASE("credential test: the reply names the tested numbers, the result and the class only",
+          "[outbound_connection_admin]") {
+    const auto view =
+        credential_test_view(7, CredentialNumbers{4, 9}, TrialResult{"invalid_response", "3xx"});
+    CHECK(view == nlohmann::json{{"id", 7},
+                                 {"revision", 4},
+                                 {"next_revision", 9},
+                                 {"result", "invalid_response"},
+                                 {"status_class", "3xx"}});
+    // Both numbers are told apart, and both texts are strings.
+    CHECK(view.at("revision") != view.at("next_revision"));
+    CHECK(view.at("result").is_string());
+    CHECK(view.at("status_class").is_string());
 }
 
 TEST_CASE("audit detail: a credential row names the connection and the numbers, never a value",
@@ -887,6 +974,22 @@ TEST_CASE("connection_projection: an oauth connection shows the scheme name and 
     for (const std::string needle : {"auth.example.com", "token-path-marker", "scope-marker",
                                      "extra-value-marker", "token_", "client_auth", "form"})
         CHECK(text.find(needle) == std::string::npos);
+}
+
+TEST_CASE("audit detail: the credential word of a write is set, kept, removed or none",
+          "[outbound_connection_admin]") {
+    const auto spec = spec_for(AuthScheme::Basic, "records");
+    const auto word = [&](CredentialChange change) {
+        const auto detail = connection_audit_detail("cid-1", spec, change);
+        const auto at = detail.find(" credential=");
+        REQUIRE(at != std::string::npos);
+        const auto start = at + std::string_view{" credential="}.size();
+        return detail.substr(start, detail.find(' ', start) - start);
+    };
+    CHECK(word(CredentialChange::Set) == "set");
+    CHECK(word(CredentialChange::Kept) == "kept");
+    CHECK(word(CredentialChange::Removed) == "removed");
+    CHECK(word(CredentialChange::None) == "none");
 }
 
 TEST_CASE("audit detail: an oauth connection names the token origin and style, nothing else",
