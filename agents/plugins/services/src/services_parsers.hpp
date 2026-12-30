@@ -318,8 +318,8 @@ inline constexpr std::size_t kMaxResolveUnits = 32;
 
 /// The units to ask `systemctl show` about for a `resolve` parameter (names joined by ','). A name
 /// reaches argv only if is_safe_service_name accepts it; `.service` is appended when absent. A
-/// name systemd cannot be asked about (a template, a leading '@', over its 255-byte limit) is left
-/// out rather than refused, and so is every name past kMaxResolveUnits.
+/// name systemd cannot be asked about (a template, a leading '@', nothing before `.service`, over
+/// its 255-byte limit) is left out rather than refused, and so is every name past kMaxResolveUnits.
 [[nodiscard]] inline std::vector<std::string> systemd_resolve_units(std::string_view resolve) {
     std::vector<std::string> units;
     while (!resolve.empty() && units.size() < kMaxResolveUnits) {
@@ -331,7 +331,8 @@ inline constexpr std::size_t kMaxResolveUnits = 32;
         std::string unit{name};
         if (!unit.ends_with(".service"))
             unit += ".service";
-        if (unit.front() != '@' && !unit.ends_with("@.service") && unit.size() <= 255)
+        if (unit != ".service" && unit.front() != '@' && !unit.ends_with("@.service") &&
+            unit.size() <= 255)
             units.push_back(std::move(unit));
     }
     return units;
