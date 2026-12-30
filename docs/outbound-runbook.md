@@ -39,10 +39,9 @@ never sends the request again by itself, and a check that finds nothing is not p
 exists. For every other pack the server has no way to look, so the decision is yours, and it asks you
 to confirm it each time. This is the case of a request in `needs_resolution`. Yuzu treats a `dead`
 request as having had no effect in its current generation, so sending it again
-([replay](#a-dead-request-is-to-be-sent-again)) asks for no such confirmation. When the vendor's answer
-ended the request (reason `rejected_by_vendor` or `throttle_beyond_horizon`), that rests on how Yuzu
-reads the answer: search the vendor for the record before you replay the request or submit the work
-again. It does not cover an earlier generation either: if an operator sent the request again before,
+([replay](#a-dead-request-is-to-be-sent-again)) asks for no such confirmation. That rests on how Yuzu
+reads the vendor's answers: search the vendor for the record before you replay the request or submit the
+work again, unless [the request shows that nothing was sent](#when-to-search-the-vendor-first). It does not cover an earlier generation either: if an operator sent the request again before,
 read the earlier attempts first.
 
 ## What each state means, and what you can do
@@ -53,9 +52,9 @@ read the earlier attempts first.
 | `sending` | the sender holds it and is sending now | none. `cancel` is refused (`in_flight`); wait for the attempt to finish |
 | `retry_wait` | not sent or not delivered; the sender will try again | `cancel` if it should not be tried again. Otherwise wait, and fix the cause (a paused connection, a refused credential, a token endpoint that is down or refuses the client, a vendor that keeps failing: see "When a connection's breaker is open"). A vendor throttle or a quota group hold needs no fix: see "When the vendor throttles". A `pending` or `retry_wait` request behind an open breaker keeps its state until the breaker closes |
 | `needs_resolution` | the outcome is unknown: the request may or may not have reached the vendor | decide, then `resolve` (below). The one thing that moves it on without you is the sender's check of a class C request, which marks it `delivered` when it finds one row; every other request in this state waits for you. If it has an ordering key, the later requests of the key wait until it is resolved. A request that shows a `check` object (class C) is waiting for the sender's check: see [a request waits for its check](#a-request-waits-for-its-check). `send_again` is refused for it until the check ends |
-| `delivered` | finished: sent, or marked delivered by an operator | none |
-| `dead` | finished: refused by the vendor or ended by a send-time check | `preview`, then `replay` it to send it again as the same request ([A `dead` request is to be sent again](#a-dead-request-is-to-be-sent-again)), or leave it. A `replay` is refused `409` `duplicate_found` when a check found more than one row for the request ([a request waits for its check](#a-request-waits-for-its-check)). Or submit a new request with a new caller key. If the reason is `rejected_by_vendor` or `throttle_beyond_horizon`, search the vendor for the record before either. A `dead` request that has an ordering key still holds its key: `replay` it (it is then sent in its place and holds the key until it ends), or `cancel` it to release the key and let the later requests be sent ([A key is blocked](#a-key-is-blocked)) |
-| `expired` | finished undelivered: it ran out of life before it was delivered | none. Submit again with a new caller key |
+| `delivered` | finished: sent, or marked delivered by an operator | none, unless the single get shows `check.duplicate_found` true: see [a delivered request is flagged as a possible duplicate](#a-delivered-request-is-flagged-as-a-possible-duplicate) |
+| `dead` | finished: refused by the vendor or ended by a send-time check | `preview`, then `replay` it to send it again as the same request ([A `dead` request is to be sent again](#a-dead-request-is-to-be-sent-again)), or leave it. A `replay` is refused `409` `duplicate_found` when a check found more than one row for the request ([a request waits for its check](#a-request-waits-for-its-check)). Or submit a new request with a new caller key. Search the vendor for the record before either, unless [the request shows that nothing was sent](#when-to-search-the-vendor-first). A `dead` request that has an ordering key still holds its key: `replay` it (it is then sent in its place and holds the key until it ends), or `cancel` it to release the key and let the later requests be sent ([A key is blocked](#a-key-is-blocked)) |
+| `expired` | finished undelivered: it ran out of life before it was delivered | none. Submit again with a new caller key, but first search the vendor for the record unless [the request shows that nothing was sent](#when-to-search-the-vendor-first) |
 | `cancelled` | finished: an operator cancelled it while it was queued and not being sent, or released it from `dead` with an ordering key | none |
 | `abandoned` | finished: an operator decided it was not delivered and should not be sent again | none |
 
@@ -104,17 +103,19 @@ What that looks like:
 
 After five consecutive failed sends to one connection (the vendor is unreachable, times out, resets
 or answers 5xx), the sender stops sending that connection's queued requests for 30 seconds, then
-sends one request to test the vendor. A failed test doubles the wait, up to 240 seconds. The queued
-requests stay `pending` or `retry_wait`, with their attempt number and reason as they were, and no
-audit or `attempt` row is written for them. A throttle answer (429) does not count. A token endpoint that is down or refuses the client does not count either: that
-is a hold before anything is sent to the vendor.
+sends one request (or makes the read of one duplicate look) to test the vendor. A failed test
+doubles the wait, up to 240 seconds. The queued requests stay `pending` or `retry_wait`, with their
+attempt number and reason as they were, and no audit or `attempt` row is written for them. A
+throttle answer (429) does not count. A token endpoint that is down or refuses the client does not
+count either: that is a hold before anything is sent to the vendor.
 
 What you see: the gauge `yuzu_server_outbound_circuit_connections{state="open"}` above 0, the
 `warn` log line "circuit open" with the connection id, and an `outbound.request.circuit_opened` audit
 row unless the same connection already wrote one in the last 5 minutes. The age of the oldest due
 request does not show it. The gauge counts a circuit as `open` until
-the connection's next claim finds its wait over, so a connection with nothing queued can keep it
-above 0. The log line is not throttled and shows each time the circuit opened. What to do:
+the connection's next claim, or the next duplicate look on it, finds its wait over, so a connection
+with nothing queued can keep it above 0. The log line is not throttled and shows each time the
+circuit opened. What to do:
 
 1. Find the connection from the audit row or the log line, and check the vendor. In the Outbound
    connections panel of the Integrations page (it needs `OutboundConnection:Read` and
@@ -129,10 +130,11 @@ above 0. The log line is not throttled and shows each time the circuit opened. W
    resuming or editing the connection does not reset the breaker.
 3. A request that is still queued when its own expiry passes ends `expired`, and until then it holds
    a queue slot. A long outage can fill the queue, and new submits are then refused.
-4. The test is a real request. If it fails with an ambiguous answer (a timeout or a reset after the
-   request may have been written) it waits in `needs_resolution` for you like any ambiguous send;
-   at the longest wait that is at most about 360 tests a day. A restart or a change of leader starts
-   the breaker closed, so up to five more requests can go to a vendor that was already failing.
+4. The test is a real request, or the read of a duplicate look. If a request that is the test ends
+   with an ambiguous answer (a timeout or a reset after the request may have been written) it waits
+   in `needs_resolution` for you like any ambiguous send; at the longest wait that is at most about
+   360 tests a day. A restart or a change of leader starts the breaker closed, so up to five more
+   requests can go to a vendor that was already failing.
 5. A check of a class C request counts toward the breaker as a send does. A vendor whose search fails or
    times out while its writes work can therefore open the circuit and stop that connection's sends too.
 
@@ -270,8 +272,10 @@ answered an empty first page with a link to a later page. To judge the credentia
    what the request would have created, before you send again.
 
 Then decide as in [How to decide](#how-to-decide-delivered-or-not-delivered). The check looks only at
-the current generation of the request: after an earlier `send_again`, a late record of an earlier
-generation is not looked for, so read the earlier attempts too.
+the current generation of the request: after an earlier `send_again`, a record of an earlier
+generation is not looked for by the check, so read the earlier attempts too. (A request that ends
+`delivered` after more than one send is read once more for every generation, see [a delivered request
+is flagged as a possible duplicate](#a-delivered-request-is-flagged-as-a-possible-duplicate).)
 
 **The attempt number.** Each check is a claim and raises the request's attempt number. A resolve
 that names the attempt you read before a check ran is answered `attempt_mismatch` and changes
@@ -319,6 +323,55 @@ for a late result and search the vendor before you send again.
 Every `resolve` needs `expected_attempt_no`, the attempt number you read in step 1. If the request
 has moved on since (another operator acted, or the sender made another attempt), the call is refused
 with `attempt_mismatch` and nothing changes; read the request again.
+
+## A delivered request is flagged as a possible duplicate
+
+A class C request can leave two records at the vendor when it was sent more than once: after an
+unclear send an operator's `send_again` (or a `replay`) sends it with a new generation, and so with a
+new key, and the first send may have taken effect after all. For such a request that ends `delivered`,
+the sender reads the vendor once more, an hour after the delivery and once for each generation, and
+adds up the records it sees. **It only reads.** Nothing is sent again, merged or deleted, and the
+request's state, reason and reference do not change.
+
+**How you find out.** The single get (REST and MCP) of the `delivered` request shows
+`check: {"open": false, "duplicate_found": true}`. A request that was not flagged shows no `check`,
+and the request lists never show it. The audit trail has the rows `outbound.request.duplicate_check`
+for the request (the result `recorded` and `result=duplicate`, with the `generations` read and the
+`rows` seen), and the counter `yuzu_server_outbound_duplicate_checks_total{result="duplicate"}` rises.
+There is no alert for it. The server log has one error line with the request id and the connection id.
+To find the requests a look flagged, read
+`GET /api/v1/audit?action=outbound.request.duplicate_check&limit=1000` (it needs `AuditLog:Read`) and
+keep the rows whose detail holds `result=duplicate`. The answer holds 100 rows unless you ask for
+more, and 1,000 at most, so narrow it with `since` and page with `offset` (10,000 at most) until a
+page is not full.
+To be told of a new one, add a rule of your own on
+`increase(yuzu_server_outbound_duplicate_checks_total{result="duplicate"}[1h]) > 0`. The flag is set
+once and never cleared. No action is offered for the request: it is finished.
+
+**What to do.**
+
+1. Read the request: `GET /api/v1/outbound/requests/{id}`. Note the `generation` (above 1: an
+   operator sent it again; at 1 the sender may have retried it, or a check found the second record
+   after a single send) and the `external_ref` when it has one. The flag can also come from the late
+   finding of a check (see "A finding that arrives late" above); only a look writes
+   `outbound.request.duplicate_check` rows, so the audit trail tells which.
+2. Search the vendor, with an account that can see what the request would have created, by the
+   reference, or by the record the request describes. The vendor may hold two records for it.
+3. Keep one record, and close or delete the other at the vendor: Yuzu does not close it for you.
+   When the request has an `external_ref`, keep the record it names unless you have a reason not to:
+   Yuzu keeps that reference.
+4. If you cannot tell which to keep, ask the owner of the record in the vendor system.
+
+**What a look does not say.** Nothing on the request or in the metrics shows that a look is still to
+come. It is due an hour after the delivery and is over by seven days after it, or on the first idle
+pass after that. A look that ended `clear` or `not_checked` leaves nothing on the request, and
+neither is proof that there is no duplicate: the account may not see a record, and the vendor may
+index slowly. The look is made once for each request, an hour or more after the delivery. It is made
+only for a request sent more than once (a request sent once is not looked at), only while it is
+`delivered`, and only on a sender pass that found nothing to send or check, so on a server that is
+never idle it waits until it is. A look that cannot get a usable answer is tried again, at least 15
+minutes later each time, and ends as `not_checked` seven days after the delivery. No shipped pack is
+class C.
 
 ## A key is blocked
 
@@ -390,9 +443,10 @@ key stays blocked until the audit store is back. Restore the audit store first, 
 **What happens next.** The sender sends the next waiting request of the key at its next pass, in the order
 the requests were queued; each of them is sent only after the one before it has ended. A cancelled
 request is not sent and is not repeated, so decide first whether the work it asked for still matters: if
-it does, submit it again with a new caller key, and it will queue behind the requests already waiting. If
-the request was `dead` with the reason `rejected_by_vendor` or `throttle_beyond_horizon`, or its
-`generation` is above 1, search the vendor for the record before you submit the work again.
+it does, submit it again with a new caller key, and it will queue behind the requests already waiting. Search
+the vendor for the record before you submit the work again, unless
+[the request shows that nothing was sent](#when-to-search-the-vendor-first) (the cancel replaces the
+reason with `operator_cancelled` and keeps `outcome`, `attempt_no` and `generation`).
 If you need the work done before the requests that waited, cancel those waiting requests too and submit
 them again in the order you want.
 
@@ -408,9 +462,9 @@ the cancel, the 30 and 180 day retention windows run from the cancel.
 
 **A new request does not clear a held key.** A request submitted with the same ordering key, from the
 same account and on the same connection, queues behind the `dead` head and waits for it. To make the
-work go out, replay the `dead` head or cancel it first (search the vendor before you send the work again
-when [the replay steps](#a-dead-request-is-to-be-sent-again) ask for it). Submitting another request is
-not the fix for a keyed `dead` head.
+work go out, replay the `dead` head, or cancel it first and submit the work again. Search
+the vendor for the record before either, unless [the request shows that nothing was sent](#when-to-search-the-vendor-first).
+Submitting another request is not the fix for a keyed `dead` head.
 
 **A removed connection.** The sender ends a request for a removed connection as `dead` when it claims it.
 For each keyed request that is claimed this way the `dead` request holds its key, and the next waiting
@@ -460,8 +514,7 @@ one, its ordering key and its place in the key's order.
    that is missing or was sealed for another destination, a vendor that rejected the payload (a
    replay sends the same variables: it cannot correct them, so submit a new request for that, after you
    have searched the vendor for the record).
-3. Search the vendor for the record if the reason is `rejected_by_vendor` or `throttle_beyond_horizon`, or
-   if `generation` is above 1. If the record is there, do not replay the request and do not submit the work
+3. Search the vendor for the record, unless [the request shows that nothing was sent](#when-to-search-the-vendor-first). If the record is there, do not replay the request and do not submit the work
    again. The text after these steps says why.
 4. Preview it: `GET /api/v1/outbound/requests/{id}/preview` (or `preview_outbound_request`). Read what the
    next send would be: the method, URL, headers and body, with personal values replaced by a stand-in
@@ -472,7 +525,7 @@ one, its ordering key and its place in the key's order.
    fix that and preview again. A refusal that cannot be corrected (a deleted connection, which a new
    one never matches, or a pack that changed) means a new request: submit it, and cancel a keyed `dead`
    request first, because a new request on its key queues behind it. `payload_expired` means the
-   variables were removed 30 days after the request ended: submit a new request. Over MCP the preview
+   variables were removed 30 days after the request ended: submit a new request, after the search of step 3. Over MCP the preview
    needs `OutboundRequest:Write` and its own approval ticket, so one replay costs two approvals. If the
    connection is paused, resume it before the replay (see below).
 5. Replay it: `POST /api/v1/outbound/requests/{id}/replay` with `expected_attempt_no` (the `attempt_no`
@@ -482,9 +535,8 @@ one, its ordering key and its place in the key's order.
    lifetime (24 hours).
 
 There is no duplicate-risk confirmation, because Yuzu treats a `dead` request as having had no effect in
-its current generation. If the reason is `rejected_by_vendor` or `throttle_beyond_horizon`, the vendor
-answered the request, and Yuzu does not check that the vendor created nothing before it answered: search
-the vendor for the record before you replay. The server refuses the replay when the attempt of the latest
+its current generation. Yuzu does not check that the vendor created nothing before it answered: search
+the vendor for the record before you replay, unless [the request shows that nothing was sent](#when-to-search-the-vendor-first). The server refuses the replay when the attempt of the latest
 claim is recorded as one that may have had an effect.
 **It does not look at the attempts of earlier claims.** If an operator sent the request again before
 (`generation` above 1, and `outbound.request.resolve` rows with `send_again` in the audit trail for the
@@ -493,6 +545,32 @@ vendor acted. Read the earlier attempts in the audit rows of the request (`outbo
 `outbound.request.outcome`) and search the vendor for the record before you replay. Check also that the
 work was not submitted again under a new caller key and delivered: a replay of the old request would send
 it a second time.
+
+### When to search the vendor first
+
+Search the vendor for the record before you replay a request or submit its work again, unless the request
+shows that nothing was sent. It shows that only when all four are true:
+
+- `attempt_no` is 0 or 1;
+- `generation` is 1;
+- `outcome` is absent or `not_sent`;
+- `state` is not `sending`, `needs_resolution`, `delivered` or `abandoned`.
+
+If `state` is `delivered`, do not submit the work again (a pack page can name an exception, such as a
+[redirect from a wrong path](outbound-servicenow-pack.md#known-limits)). If you cannot read the request, search.
+Search also after a restored backup or a promoted lagging standby: the request can then show less than was
+sent (see [the sender's operator notes](outbound-sender.md#for-the-operator)).
+`outcome` shows only the last settled attempt: a request that the vendor throttled, that then could not be
+sent, and that a send-time check then refused reads `not_sent` with `attempt_no` 3. `generation` matters because a claim that was lost after the send started leaves no
+`outcome`: if an operator then used `send_again` and the request was cancelled or expired before the next
+claim, `attempt_no` is still 1, but the vendor may have the record. `state` matters because an operator can
+resolve such a request as `delivered`, and that writes no `outcome` either. `attempt_no` also counts claims that sent
+nothing, and a replay raises `generation` too, so the rule sometimes asks for a search that was not needed.
+The `outbound.request.outcome` audit rows of the request can show what each attempt did, but a missing row
+does not show that nothing was sent. A cancel replaces the reason and keeps `outcome`, `attempt_no` and
+`generation`. A search that finds nothing is not proof that the record is not there.
+
+### Pauses and refusals
 
 **A paused connection.** A replay is accepted on a paused connection (the preview shows `paused: true`, and
 a pause after the preview does not change the token), and the answer does not say that the request is
@@ -610,30 +688,48 @@ no send fails; a send that races the promote waits 60 seconds. The calls are in 
 1. Create the new secret at the vendor and leave the old one valid. Read the connection and note
    `revision` and `next_revision`.
 2. **Stage** the new secret. No send changes. If you stage the wrong one, stage again or **discard** it.
-3. **Promote** once the vendor accepts both secrets, with the `next_revision` the stage reply carries. A send
+3. **Test** it if you want to (optional, `oauth2_client_credentials` only; see [Testing the staged
+   credential](user-manual/outbound-connections.md#testing-the-staged-credential)). The answer is `200` with a
+   `result` and a `status_class`; a promote needs no pass.
+4. Make sure that the secret you staged is the new one: a test also passes when it is the one already in use, and
+   Yuzu never shows a secret. Compare the value you sent in the stage with the new one in the vendor's console or
+   your vault (a vendor's sign-in log may name the secret a test used). If you are not sure, stage again. Then
+   **promote** once the vendor accepts both secrets, with the `next_revision` the stage reply carries. A send
    on the wire finishes on the old secret; the next send uses the new one. A send that read the connection
    just before the promote is held for 60 seconds (`connection_changed`), not failed, and goes out on the new
    secret.
-4. Watch the first sends: `yuzu_server_outbound_retries_total{reason="auth_failed"}` and the connection's
+5. Watch the first sends: `yuzu_server_outbound_retries_total{reason="auth_failed"}` and the connection's
    requests. Only when they succeed, revoke the old secret at the vendor.
+   After the revoke, sends can keep working for a while on a token the vendor already issued, so a send that
+   works just after it proves nothing. Promote before you revoke.
 
 What to expect and what to do when it goes wrong:
 
 | Situation | What happens | Do |
 |---|---|---|
-| The vendor allows one secret at a time | the old secret stops when the new one is made, so a send before the promote is refused `401`; the connection and its requests are held for up to 15 minutes, and a promote releases neither | pause the connection and wait until its `sending` count is 0, stage, change the secret at the vendor, promote, then resume. A paused connection's requests are held and tried again every 60 seconds with no send; a request still ends `expired` at its own expiry, and a new submit is refused `409`. A hold already in place is not released by the pause |
+| The vendor allows one secret at a time | the old secret stops when the new one is made, so a send before the promote is refused `401`; the connection and its requests are held for up to 15 minutes, and a promote releases neither | pause the connection and wait until its `sending` count is 0, stage, change the secret at the vendor, test it if you want to (it works while the connection is paused and sends no request), check that the value you staged is the new secret (step 4 above), promote, then resume. A paused connection's requests are held and tried again every 60 seconds with no send; a request still ends `expired` at its own expiry, and a new submit is refused `409`. A hold already in place is not released by the pause |
 | The vendor already refused the old secret before the promote (no overlap) | requests that met the `401`, and those queued behind them, keep retry times up to 15 minutes out, and the leader holds the connection for as long; a promote releases neither | wait for the time to pass, or cancel a request that must not wait. A request still ends `expired` at its own expiry |
 | A send that was on the wire at the promote is refused `401` | the vendor can refuse the old secret on a send that left before the promote; the hold above follows, although the new credential works. A token call refused for the old client secret (`token_refused`) holds the same way | wait, or cancel what must not wait |
 | The wrong secret was promoted | the vendor's `401` holds the connection and its requests 15 minutes at a time | stage the right secret and promote it; requests held meanwhile follow the row above |
-| The secret leaked | the old secret is still valid at the vendor until you revoke it | stage the new one and promote at once, then revoke the old one at the vendor straight after the promote. Do not wait for the first sends. For a vendor that allows one secret at a time, use the pause steps of the first row. A send on the wire at that moment can meet a `401` and be held up to 15 minutes. If the leaked secret is the staged one, discard it, then stage a new one. Tokens already issued may stay valid. The old sealed value stays in dead row versions, the write-ahead log and backups |
-| `409 next_unusable` on a promote | the staged credential is damaged, sealed for another destination, or fails the write rules | first rule out a KEK rotation this server did not see (two rows down): a discard drops a healthy staged credential. Then check the connection's host and token endpoint, and stage it again or discard it; the current credential is untouched |
+| The secret leaked | the old secret is still valid at the vendor until you revoke it | in this order: stage the new one, compare the value you sent with the new one in the vendor's console or your vault, promote, then revoke the old one at the vendor straight away. Do not wait for the first sends. For a vendor that allows one secret at a time, use the pause steps of the first row. A send on the wire at that moment can meet a `401` and be held up to 15 minutes. If the leaked secret is the staged one, discard it, then stage a new one. Tokens already issued may stay valid. The old sealed value stays in dead row versions, the write-ahead log and backups |
+| A test answers `result` `ok` | the token endpoint issued a token the sender would accept for this client id and secret | `ok` covers the sign-in only. It does not show that the resource API accepts the token, that the client has the permissions or sees the records, or that the connection's other settings let a send go out: promote, then watch the first sends. The vendor keeps the test token valid until it expires |
+| A test answers `refused` (`status_class` `4xx`) | the token endpoint refused this client id and secret, or the vendor's policy refuses the client | check the client id, the secret, the client authentication style (`basic` or `form`), the scope and the extra fields on the connection and at the vendor, then stage again. A vendor can refuse a new secret until it has spread it: wait and test again before you stage another. A wrong secret is a failed login at the vendor: repeated tests can trip a lockout that also hits live sends, so the limits (one per connection per 60 seconds) stand. Do not promote it |
+| A test answers `unavailable` (`status_class` `5xx` or `none`, a `4xx` of `408`, `425` or `429`, a `2xx` that came encoded, or any class when the answer was cut short or over 1 MiB) | the endpoint was unreachable or slow, the destination was refused at call time, the endpoint said to try later, or its answer was encoded, cut short or over the transport's 1 MiB body cap | check the endpoint, the token host, port and path, then test again after the minute. This says nothing about the secret. The reply does not say which cause it was: when `status_class` is `none`, the server's info log has one line, `OutboundTransport: send to <host>: outcome ... reason ...`, with the transport's outcome and reason. Treat a `4xx` here as a possible throttle; the vendor's sign-in log shows which it was. After a `429`, wait for the vendor's own time before you test again; the reply shows only the class, and a test inside the vendor's wait can extend the throttle |
+| A test answers `invalid_response` | the endpoint answered with a status the other results do not cover (a redirect, which is never followed, or a `2xx` other than `200`), or with a `200` whose body is not a token the sender accepts. A vendor that answers `200` with an error body for a refused secret reads this way too | check that the token host, port and path name the token endpoint, and the client id, the secret and the client authentication style |
+| `429 test_too_soon` or `503 test_busy` on a test | this connection was tested in the last 60 seconds or is being tested; or two tests are running in the server | wait for the time in `Retry-After`: the time left of the minute once the earlier call has started, and 10 seconds before that or for `test_busy`. A restart clears the limits |
+| `503 test_failed` on a test | an unexpected error ended the test. Nothing stored changed | wait 60 seconds (`Retry-After: 60`), because the call may have been made and the minute may be used, then test again. The server log has one warning line for it with the connection id and no error text, and the audit log has a `failure` row with `reason=test_failed` |
+| The reply of a test did not arrive | the call may have been made | find the `outbound.connection.credential.test` rows of this test in the audit log: match the time and the `next_revision` you sent in the `attempted` row, because the last rows can belong to an earlier test. With auditing on, no such `attempted` row means that no call was made. The outcome row with the same `cid` holds the answer in `test_result` and `status_class`, or a `reason=` when the test gave no result. An `attempted` row alone means that the result is not recorded: treat the minute as used, wait for it to pass and test again |
+| `409 test_not_supported` on a test | the connection's scheme is not `oauth2_client_credentials` | there is no token endpoint to ask; promote a staged credential of such a connection without a test |
+| The vendor cancels earlier tokens when it issues one, and you tested | the next live send meets a `401`: it is tried again after about a second with a new token if a pack rule declares that `401` as `auth_failed` and the sender's token had been accepted before; otherwise the connection is held for up to 15 minutes | pause the connection, wait until its `sending` count is 0, test, then promote before you resume. Pausing alone does not avoid the `401`: the sender keeps a cached token, until it expires, while paused, and a resume without a promote still meets the `401` while that token is cached. Or accept that one send may be refused |
+| `409 next_unusable` on a promote or a test | the staged credential is damaged, sealed for another destination, or fails the write rules (a scope, a token path or the value of an extra field that holds the staged secret, for example) | first rule out a KEK rotation this server did not see (two rows down): a discard drops a healthy staged credential. Then check the connection's host and token endpoint, and stage it again or discard it; the current credential is untouched |
 | `409 current_unusable` on a stage | the current credential is missing, does not open, or was sealed for another destination than the connection names; nothing was staged | first rule out a KEK rotation this server did not see (next row): a replace drops a healthy staged credential. Then check the host and token endpoint, and replace the connection with its credential (`PUT`). A stage does not repair a damaged current credential; a promote of a credential staged earlier does when the current one is missing or does not open |
 | `409 next_unusable` or `current_unusable` for a healthy credential | another server did not see a KEK rotation (see below) | make sure that server's keys directory holds the new `secrets-kek-v<N>.key`, restart that server, then try again |
 | `409 changed` | another call moved `revision` or `next_revision`, or a replace dropped the staged credential | read the connection and decide again. If your own promote's reply was lost and nothing else changed the connection, `has_next_credential` is `false` and `revision` is one higher than the one you sent: the promote was applied, do not repeat it |
-| `503` | a KEK rotation or re-wrap is running, or the store or the audit log is unavailable. A lost commit reply is also a `503` and an audit `failure` row for a change that may have been applied | read the connection first. The call was not applied if the number it moves (`next_revision`, and `revision` for a promote) is still the one you sent; then retry |
+| `503` | a KEK rotation or re-wrap is running (a test is not refused for this), or the store or the audit log is unavailable. A lost commit reply is also a `503` and an audit `failure` row for a change that may have been applied | read the connection first. The call was not applied if the number it moves (`next_revision`, and `revision` for a promote) is still the one you sent; then retry. A test moves no number and changes nothing stored: retry it |
 | A request in `needs_resolution` | a promote does not send it again; `send_again` makes a new wire key and still asks for the duplicate-risk confirmation. While its check is open `send_again` is refused (`check_open`), and a check held by a pause ends at its own time limit, not as `expired` | resolve it as usual ([How to decide](#how-to-decide-delivered-or-not-delivered)) |
 
-The reply of a stage, promote or discard holds the numbers that call committed. When another call changed
+The reply of a stage, promote or discard holds the numbers that call committed. The reply of a test holds the
+numbers it tested, a `result` and a `status_class`, and a test changes neither number. When another call changed
 the connection first, or it could not be read back, it holds only `id`, `revision` and `next_revision`. The success row of the audit log
 carries `new_revision` and `new_next_revision`, and a promote is linked to its stage by the stage's
 `new_next_revision`, which is the promote's `next_revision`.
@@ -645,7 +741,7 @@ A server loads its key versions when it starts. Until it is restarted: (a) a pro
 the new version seals the current credential under it, and this server cannot open it, so its sends are held
 (`credential_unavailable`, tried again every minute); (b) a create, or a replace with a credential, made on this
 server seals under the old version after the re-wrap finished, which keeps that version in use, while a stage or
-promote on it is normally refused; (c) a stage on one server and a promote
+promote on it is normally refused; (c) a stage on one server and a promote or a test
 on the other can answer `next_unusable` for a healthy credential, and a stage can answer `current_unusable`;
 staging again does not help until both agree. Its decrypt failure reads `kek_unresolvable`, as a missing key
 file does too, so check first whether that server was restarted after the rotation.
@@ -672,8 +768,8 @@ starting points: change them in your copy of the file if your traffic differs.
 
 A request that ends `dead` is not sent again by itself: read it, decide, and either replay it (see
 [A `dead` request is to be sent again](#a-dead-request-is-to-be-sent-again)) or submit a new request with a new
-caller key if it should still happen. When the reason is `rejected_by_vendor` or `throttle_beyond_horizon`,
-search the vendor for the record before either. If the `dead` request has an ordering key, replay or
+caller key if it should still happen. Search the vendor for the record before
+either, unless [the request shows that nothing was sent](#when-to-search-the-vendor-first). If the `dead` request has an ordering key, replay or
 cancel it first: a new request on the same key queues behind it ([A key is blocked](#a-key-is-blocked)). Every alert is a count or a gauge over all replicas of one
 server job; none names a request, a connection or a submitter. Read the requests themselves for
 the detail: `GET /api/v1/outbound/requests?state=<state>` (or `list_outbound_requests`), then
@@ -717,9 +813,9 @@ first scrape interval after a restart is therefore not seen by them; the alerts 
   `OutboundRequestAll:Read` to see every submitter's. The reason is on the
   request. The alert does not split by reason; the request read is where the reason is. An `expired` request writes no audit row of its own when it
   ends (see [What the audit trail records](#what-the-audit-trail-records)).
-- **Do.** Decide whether the action still matters. If it does and the reason is `rejected_by_vendor` or
-  `throttle_beyond_horizon`, search the vendor for the record first: the vendor answered the request, and
-  Yuzu does not check that it created nothing before it answered. If the record is there, do not send the
+- **Do.** Decide whether the action still matters. If it does, search the vendor for the
+  record first, unless [the request shows that nothing was sent](#when-to-search-the-vendor-first): Yuzu does not check
+  that the vendor created nothing before it answered. If the record is there, do not send the
   work again. Otherwise fix the cause (a missing credential, a definition that is no longer allowed, a
   vendor that rejects the payload) and then `replay` a `dead` request when its cause did not depend on the payload, or submit a new request with a
   new caller key (for a `dead` request that has an ordering key, `cancel` it first: the new request
@@ -734,7 +830,7 @@ first scrape interval after a restart is therefore not seen by them; the alerts 
   (`outbound.request.resolve`, `outbound.request.replay`, `outbound.request.outcome`) show the earlier
   attempts. A replay of a `dead` request asks for no confirmation and checks only the attempt of the
   latest claim, so the same search applies before you replay a request whose `generation` is above 1 after
-  a `send_again`, and before you replay one that the vendor's answer ended (the two reasons above).
+  a `send_again`, and before you replay any other request, unless [the request shows that nothing was sent](#when-to-search-the-vendor-first).
   A `dead` request can also be sent again as the same request: [A `dead` request is to be sent
   again](#a-dead-request-is-to-be-sent-again).
   If the `dead` request has an ordering key (`has_ordering_key` on the single get), it also holds the
@@ -938,23 +1034,31 @@ when it began.
   sealed credential was sealed for a different destination than the connection now names. The
   last is the one that can mean a tampered or mis-restored connection. For a send its requests end `dead`. The automatic check of an
   unclear send that meets one of the last two ends instead, and its request waits in `needs_resolution` with
-  `probe_credential_problem`.
-  The same mismatch is counted when a **stage** opens the current credential or a **promote** opens the
-  staged one: no request is involved, the stage or promote answers `409` and nothing is changed. The
-  `credential_unavailable` counter counts both the unopened and the missing case, for sends only; a stage
-  does not move it.
+  `probe_credential_problem`. A duplicate look that meets one of the last two ends as `not_checked`, and its
+  request stays `delivered`.
+  The same mismatch is counted when a **stage** opens the current credential or a **promote** or a **test** opens the
+  staged one: no request is involved, the stage, promote or test answers `409` and nothing is changed. The
+  `credential_unavailable` counter counts both the unopened and the missing case, for a send, the automatic check of an unclear send and the
+  duplicate look of a delivered request only; a stage,
+  a promote and a test do not move it.
 - **Read.** `yuzu_server_outbound_retries_total{reason="auth_failed"}`,
   `yuzu_server_outbound_credential_unavailable_total` and
   `yuzu_server_outbound_credential_binding_mismatch_total` tell which; the connection's own record
   tells which connection. The `outbound_connection.credential.binding_mismatch` audit row names the
-  column: `credential` is a send or a stage, `next_credential` a promote. Tell a send from a stage by the
+  column: `credential` is a send, its automatic check, a duplicate look or a stage, `next_credential` a promote
+  or a test. Tell a send from a stage by the
   audit log: a stage that was refused has an `outbound.connection.credential.stage` `failure` row with
-  `reason=current_unusable`, and a refused promote an `outbound.connection.credential.promote` `failure`
+  `reason=current_unusable`, and a refused promote an `outbound.connection.credential.promote` or `.test` `failure`
   row with `reason=next_unusable`; a send has neither. A stage row does not rule out sends: a send and a stage
   share one mismatch row per column and connection every 5 minutes on each server process, so also read
   `yuzu_server_outbound_authorization_refused_total`, which only sends move. A `secret.decrypt_failure` row for
-  `outbound_connection_store` comes from a send, a stage (current credential), a promote (staged one) or a
-  re-wrap, and its `column` says which credential.
+  `outbound_connection_store` comes from a send, its automatic check, a duplicate look, a stage (current credential), a promote
+  or a test (staged one) or a re-wrap, and its `column` says which credential. A test moves none of the sender's counters, except
+  that a staged value that does not decrypt moves the decrypt failure counter, and one sealed for another
+  destination moves the mismatch counter; look in the audit log for a
+  recent `outbound.connection.credential.test` row for the connection. A `refused` result of a test is not a
+  hold on the connection. After a test at a vendor that cancels earlier tokens the credential itself may be
+  fine: the `401` is the cancelled token (see [A vendor secret is to be changed](#a-vendor-secret-is-to-be-changed)).
 - **Do.** Correct the credential on the connection, or the destination it is bound to: replace the
   connection with its credential. For a staged credential that is bound elsewhere, stage it again or
   discard it. To change a working secret, stage and promote it
@@ -1008,10 +1112,12 @@ when it began.
   `request_payload_drop_idx` is missing, invalid or not partial, or one of the other objects of the
   store (the dedup record table, its trigger, the cascade, the retention index, the six check columns, the
   four checks `request_probe_times_together`, `request_probe_open_state`, `request_probe_claim_state` and
-  `request_probe_delay_state`, or the index `request_probe_idx`) is missing. Nothing is
-  repaired for you. Restore the database from a backup, or recreate the named object with the
-  definition its migration gives it (the migration texts are in the source,
-  `server/core/src/outbound_request_store.cpp`; migrations 4 to 6), then start the server again. No
+  `request_probe_delay_state`, the five duplicate look columns, their checks
+  `request_effect_sends_nonneg`, `request_dup_generation_positive`, `request_dup_rows_nonneg` and
+  `request_dup_result_known`, or the indexes `request_probe_idx` and `request_duplicate_look_idx`)
+  is missing. Nothing is repaired for you. Restore the database from a backup, or recreate the named
+  object with the definition its migration gives it (the migration texts are in the source,
+  `server/core/src/outbound_request_store.cpp`; migrations 4 to 7), then start the server again. No
   migration has a down-migration (see [upgrading](user-manual/upgrading.md)).
 - **Before a restore of the request table alone, or a manual change of the ordering sequence.** Stop every
   server replica first, restore, then start the replicas. The sequence `request_ordering_seq` is owned by
@@ -1114,16 +1220,25 @@ After the change it writes the outcome row. The rows name the
 action, the request id, the generation, the state before and after, the attempt number and the
 operator. The free-text `note` you may add goes to the audit row only. The vendor reference is never
 written to the audit row (only whether one was given and its length), and neither is the preview token of a
-replay. A `send_again` or replay refused as `check_open` or `duplicate_found` on the first read of the request writes no row; one refused only on the second read writes `attempted` and then a `denied` row. A replay refused as `wrong_state`, `attempt_mismatch`, `payload_expired`, `effect_unknown`,
-`not_replayable` (with the refusal) or `preview_stale` writes an `attempted` row and then a `denied`
-row with the reason. A replay refused as `queue_full` writes `attempted` and then a `failure` row
-(`reason=queue_full`). An action whose commit failed after its statement matched writes a `failure` row
-with `reason=outcome_unknown`, and the call answers `503` `outcome_unknown`: read the request to see
-whether the change was made, then make the same call again. A request that does not exist when it is first read, a request store that is not open, and a repeat of an
-action that already took effect when the request is first read write no row; a malformed body writes one
-`denied` row. A preview writes no `outbound.request.*` audit row, except
-the `outbound.request.preview` denied row that an engine principal's refused call writes. The system also writes the rows it writes for any call: over MCP the generic `mcp.preview_outbound_request` row, and over REST the standard `auth.permission_required` denied row when the permission gate refuses the caller (`auth.approval_required` for a supervised MCP-tier token). See the
-[audit log](user-manual/audit-log.md).
+replay. A `send_again` or replay refused as `check_open` or `duplicate_found` on the first read of
+the request writes no row; one refused only on the second read writes `attempted` and then a
+`denied` row. The sender's duplicate look of a delivered request writes
+`outbound.request.duplicate_check` rows of its own (see [a delivered request is flagged as a
+possible duplicate](#a-delivered-request-is-flagged-as-a-possible-duplicate)). A replay refused as
+`wrong_state`, `attempt_mismatch`, `payload_expired`, `effect_unknown`, `not_replayable` (with the
+refusal) or `preview_stale` writes an `attempted` row and then a `denied` row with the reason. A
+replay refused as `queue_full` writes `attempted` and then a `failure` row (`reason=queue_full`). An
+action whose commit failed after its statement matched writes a `failure` row with
+`reason=outcome_unknown`, and the call answers `503` `outcome_unknown`: read the request to see
+whether the change was made, then make the same call again. A request that does not exist when it is
+first read, a request store that is not open, and a repeat of an action that already took effect
+when the request is first read write no row; a malformed body writes one `denied` row. A preview
+writes no `outbound.request.*` audit row, except the `outbound.request.preview` denied row that an
+engine principal's refused call writes. The system also writes the rows it writes for any call: over
+MCP the generic `mcp.preview_outbound_request` row, and over REST the standard
+`auth.permission_required` denied row when the permission gate refuses the caller
+(`auth.approval_required` for a supervised MCP-tier token). See the [audit
+log](user-manual/audit-log.md).
 
 Ending a request as `expired` writes no audit row of its own; the count is logged. What stays for an
 expired request is its record in the store, whose variable values are removed 30 days after it ended
@@ -1180,7 +1295,10 @@ and the rows of any attempt that was made).
 ## Known limits
 
 - Yuzu cannot verify an operator's "delivered" or "not delivered".
-- Sending again accepts a possible duplicate (class D).
+- Sending again accepts a possible duplicate (class D). For a class C request the sender's duplicate
+  look may flag one after the request is delivered; it is only a flag, and a clear look is not proof
+  (see [a delivered request is flagged as a possible
+  duplicate](#a-delivered-request-is-flagged-as-a-possible-duplicate)).
 - A request that still owes the sender's outcome row when you cancel, resolve or replay it gets that
   row written first, so the owed row is written after your `attempted` row and before your outcome row.
   The sender itself (which may only just have settled the request and not yet stored its own row) or
@@ -1200,9 +1318,8 @@ and the rows of any attempt that was made).
   hint until the row is readable or the audit debt is cleared. Mitigation: contact the administrator
   of the platform.
 - A cancelled, abandoned, dead or expired request keeps its caller key; a retry as a new request needs
-  a new key (a `dead` request can instead be replayed as the same request). When the vendor's answer ended
-  the request (`rejected_by_vendor` or `throttle_beyond_horizon`), search the vendor for the record before
-  either.
+  a new key (a `dead` request can instead be replayed as the same request). Search the
+  vendor for the record before either, unless [the request shows that nothing was sent](#when-to-search-the-vendor-first).
 - A `503` `outcome_unknown` from `cancel`, `resolve` or `replay` means the commit failed and it is not
   known whether the change was made. It has no `Retry-After`, the server does not retry it, and it is not
   the `503` of an audit or request store that is down (that one changed nothing). Read the request: its
@@ -1214,8 +1331,8 @@ and the rows of any attempt that was made).
   keeps them until an operator cancels it, or replays it and it then ends. A replay sends the stored variables, so it cannot correct
   them. A request whose latest claim's attempt may have reached the vendor is refused (`effect_unknown`);
   the check does not cover the attempts of earlier claims, so after an earlier `send_again` read those
-  attempts and search the vendor first. Search it first too when the reason is `rejected_by_vendor` or
-  `throttle_beyond_horizon`, for each request of a backlog: Yuzu does not check that the vendor created
+  attempts and search the vendor first. Search it first for each request of a backlog,
+  unless [the request shows that nothing was sent](#when-to-search-the-vendor-first): Yuzu does not check that the vendor created
   nothing before it answered. There is no bulk replay and no count limit on the replays of
   one request. A replay on a paused connection waits at most the request's 24 hour lifetime, then the
   request ends `expired`: resume the connection first. After an outage, replay a large `dead` backlog
