@@ -5,9 +5,9 @@
 |---|---|
 | **What it does** | Reports OS name, version, build, architecture, system uptime, display version, time zone, last boot and install date |
 | **Version** | 1.0.0 |
-| **Kind** | Collector · read-only · gathered (device.os_info.os_name, device.os_info.os_version, device.os_info.os_build, device.os_info.os_arch, device.os_info.uptime, device.os_info.os_display_version, device.os_info.timezone, device.os_info.last_boot, device.os_info.install_date) |
+| **Kind** | Collector · read-only · gathered (device.os_info.os_name, device.os_info.os_version, device.os_info.os_build, device.os_info.os_arch, device.os_info.uptime, device.os_info.os_display_version, device.os_info.timezone, device.os_info.last_boot, device.os_info.install_date, device.os_info.support_end) |
 | **Platforms** | Windows ✅ · macOS ✅ · Linux ✅ |
-| **Actions** | `install_date` (definition `device.os_info.install_date`) · `last_boot` (definition `device.os_info.last_boot`) · `os_arch` (definition `device.os_info.os_arch`) · `os_build` (definition `device.os_info.os_build`) · `os_display_version` (definition `device.os_info.os_display_version`) · `os_name` (definition `device.os_info.os_name`) · `os_version` (definition `device.os_info.os_version`) · `timezone` (definition `device.os_info.timezone`) · `uptime` (definition `device.os_info.uptime`) |
+| **Actions** | `install_date` (definition `device.os_info.install_date`) · `last_boot` (definition `device.os_info.last_boot`) · `os_arch` (definition `device.os_info.os_arch`) · `os_build` (definition `device.os_info.os_build`) · `os_display_version` (definition `device.os_info.os_display_version`) · `os_name` (definition `device.os_info.os_name`) · `os_version` (definition `device.os_info.os_version`) · `support_end` (definition `device.os_info.support_end`) · `timezone` (definition `device.os_info.timezone`) · `uptime` (definition `device.os_info.uptime`) |
 | **Security** | securable `Inventory` · operation Read · risk Low · dispatch ReadOnly · approval gate None |
 | **Roles** | execute: endpoint-admin, endpoint-operator · author: content-author |
 <!-- END GENERATED -->
@@ -62,6 +62,7 @@ flowchart LR
 | `os_display_version` | ✅ supported · rung 1 · bounded registry read: CurrentVersion DisplayVersion, else ReleaseId | ✅ supported · rung 1 · SystemVersion.plist + sysctlbyname | ✅ supported · rung 1 · /etc/os-release VERSION_ID |
 | `os_name` | ✅ supported · rung 1 · bounded registry read: CurrentVersion ProductName + build-number correction | ✅ supported · rung 1 · SystemVersion.plist + sysctlbyname | ✅ supported · rung 1 · /etc/os-release |
 | `os_version` | ✅ supported · rung 1 · RtlGetVersion (ntdll) | ✅ supported · rung 1 · uname(2) + SystemVersion.plist + sysctlbyname | ✅ supported · rung 1 · uname(2) |
+| `support_end` | ⛔ unsupported | ⛔ unsupported | ✅ supported · rung 1 · /etc/os-release SUPPORT_END |
 | `timezone` | ✅ supported · rung 1 · bounded registry read: TimeZoneInformation TimeZoneKeyName | ✅ supported · rung 1 · readlink /etc/localtime | ✅ supported · rung 1 · readlink /etc/localtime, else /etc/timezone |
 | `uptime` | ✅ supported · rung 1 · GetTickCount64 | ✅ supported · rung 1 · sysctl(2) KERN_BOOTTIME | ✅ supported · rung 1 · /proc/uptime |
 
@@ -73,6 +74,7 @@ flowchart LR
 - **`last_boot` / Windows** — moves only on a restart or when the system clock is stepped
 - **`last_boot` / macOS** — moves only on a restart or when the system clock is stepped
 - **`last_boot` / Linux** — moves only on a restart or when the system clock is stepped
+- **`support_end` / Linux** — a date only where the distribution declares one
 - **`timezone` / Windows** — the name is the operating system's own; Windows names are not IANA names
 - **`timezone` / macOS** — the name is the operating system's own
 - **`timezone` / Linux** — the name is the operating system's own
@@ -135,7 +137,7 @@ Pipe-delimited `key|value` lines via `write_output()` — no row discriminator (
 
 | Field | Type | Values | Available | Example | Description |
 |---|---|---|---|---|---|
-| `os_name` | string | - | Windows, Linux, macOS | `Windows 11 Pro` | The OS product name as read by the platform-specific leg (registry ProductName on Windows, corrected for the Windows 11 naming quirk; PRETTY_NAME from /etc/os-release on Linux; ProductName + ProductVersion from SystemVersion.plist on macOS). Values: free text. |
+| `os_name` | string | - | Windows, Linux, macOS | `Windows 11 Pro` | The OS product name as read by the platform-specific leg (registry ProductName on Windows, corrected for the Windows 11 naming quirk; PRETTY_NAME from /etc/os-release, else /usr/lib/os-release, on Linux; ProductName + ProductVersion from SystemVersion.plist on macOS). Values: free text. |
 
 **`device.os_info.os_version` — `os_version|os_product_version`**
 
@@ -143,6 +145,14 @@ Pipe-delimited `key|value` lines via `write_output()` — no row discriminator (
 |---|---|---|---|---|---|
 | `os_version` | string | - | Windows, Linux, macOS | `10.0.26200` | The kernel/version string: Major.Minor.Build from RtlGetVersion on Windows; the uname(2) kernel release on Linux and macOS. Values: free text. |
 | `os_product_version` | string | - | macOS | `26.6.2` | macOS-only: the user-facing product version read from SystemVersion.plist's ProductVersion key (sysctl kern.osproductversion fallback); not emitted on Windows or Linux. Values: free text. |
+
+**`device.os_info.support_end` — `os_id|os_version_id|support_end`**
+
+| Field | Type | Values | Available | Example | Description |
+|---|---|---|---|---|---|
+| `os_id` | string | - | Linux | `fedora` | ID from /etc/os-release, else /usr/lib/os-release. "-" when absent or unreadable. Values: free text, or "-". |
+| `os_version_id` | string | - | Linux | `41` | VERSION_ID from /etc/os-release, else /usr/lib/os-release. "-" when absent or unreadable. Values: free text, or "-". |
+| `support_end` | string | - | Linux | `2026-12-15` | SUPPORT_END from /etc/os-release, else /usr/lib/os-release, as YYYY-MM-DD. "-" when the distribution declares none or the value could not be read. Values: a date, or "-". |
 
 **`device.os_info.timezone` — `timezone`**
 
@@ -224,20 +234,20 @@ install_date_epoch|1777276105
 [result_status] OK / FULL
 ```
 
-**macOS** — captured: macos macOS 27.2.1 arm64 · bare-metal · 2026-12-19 · euid 501 · leg-hash dcc94fce5269
+**macOS** — captured: macos macOS 27.3.1 arm64 · bare-metal · 2026-12-30 · euid 501 · leg-hash 8971e6e52c5a
 
 ```
 == action=os_name
-os_name|macOS 27.2.1
+os_name|macOS 27.3.1
 [result_status] UNDECLARED / UNKNOWN
 
 == action=os_version
-os_version|27.2.0
-os_product_version|27.2.1
+os_version|27.3.0
+os_product_version|27.3.1
 [result_status] UNDECLARED / UNKNOWN
 
 == action=os_build
-os_build|26B131
+os_build|26C91
 [result_status] UNDECLARED / UNKNOWN
 
 == action=os_arch
@@ -245,12 +255,12 @@ os_arch|arm64
 [result_status] UNDECLARED / UNKNOWN
 
 == action=uptime
-uptime_seconds|1982096
-uptime_display|22d 22h 34m
+uptime_seconds|510259
+uptime_display|5d 21h 44m
 [result_status] UNDECLARED / UNKNOWN
 
 == action=os_display_version
-os_display_version|27.2.1
+os_display_version|27.3.1
 [result_status] OK / FULL
 
 == action=timezone
@@ -258,12 +268,16 @@ timezone|Europe/London
 [result_status] OK / FULL
 
 == action=last_boot
-last_boot_epoch|1795702700
+last_boot_epoch|1798107894
 [result_status] OK / FULL
 
 == action=install_date
 install_date_epoch|1787151343
 [result_status] OK / FULL
+
+== action=support_end
+status|support_end|unsupported|macos:os_info:support_end:unsupported
+[result_status] UNAVAILABLE / PARTIAL / macos:os_info:support_end:unsupported
 ```
 
 **Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-19 · euid 0 · leg-hash dcc94fce5269
