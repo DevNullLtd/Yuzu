@@ -8,10 +8,12 @@
 ///   POST /api/v1/inventory/software/normalization/aliases
 ///   POST /api/v1/inventory/software/normalization/queue/{key}/reject
 ///   POST /api/v1/inventory/software/normalization/pack
+///   GET  /api/v1/inventory/software/normalization/products?limit
+///   PUT  /api/v1/inventory/software/normalization/products/governance-status
 ///
-/// The queue and the pack are fleet-wide derived data with no per-device scope: every route needs
+/// The queue, the pack and the products are fleet-wide data with no per-device scope: every route needs
 /// a GLOBAL grant (`Inventory:Read` to read, `Inventory:Write` to change), so a management-group
-/// confined caller and a service-scoped token are refused. Every POST is audited BEFORE the store
+/// confined caller and a service-scoped token are refused. Every POST and PUT is audited BEFORE the store
 /// is touched and fails closed (503 + `Sec-Audit-Failed`) when the audit row cannot be stored.
 /// The store owns the dimension invalidation contract (product_registry_store.hpp).
 

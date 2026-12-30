@@ -2297,6 +2297,15 @@ The server turns every distinct installed-software title into a stable identity 
 - **Metrics and alerts.** `yuzu_software_titles{norm_status}`, `yuzu_software_unnormalized_ratio` (install-weighted, the headline coverage figure), `yuzu_software_normalization_curation_queue_size`, `yuzu_software_normalization_pack_info{pack_version}` and the job's run, duration and last-success series. `YuzuSoftwareNormalizationStale` fires when no clean tick has completed for over two hours; `YuzuSoftwareNormalizationFailing` fires when two hourly ticks fail within three hours. The ratio is not exported until the title list has had a first non-empty read, and it keeps its last value if the list later becomes empty; an empty list is never reported as a perfect score.
 - **When the catalogue rollup stalls.** The job's title list is rebuilt by the hourly catalogue rollup, so it inherits that rollup's limits, including its scale ceiling of about 6,000 endpoints. When the rollup stops completing, the title list stops refreshing, the normalisation gauges freeze at their last values and no new title is picked up, while the job itself keeps ticking cleanly, so neither normalisation alert fires. The signal is the catalogue rollup's own alerts (`YuzuInventoryCatalogRollupStale` and `YuzuInventoryCatalogRollupFailing`): check them first.
 
+### Product governance status
+
+Each catalogue product carries two labels an operator sets through the [REST API](rest-api.md#catalogue-product-governance-status) or MCP:
+
+- **`governance_status`**: `approved`, `prohibited`, `evaluation` or `none` (the default).
+- **`managed`**: whether the product is a managed application (default `false`).
+
+No rule acts on either value: marking a product `prohibited` blocks, removes and alerts on nothing. Setting them does not change how titles resolve to products, and replacing the alias pack keeps them. There is no page for them. `GET /api/v1/inventory/software/normalization/products` lists them, and the MCP tools `list_software_products` and `set_software_product_governance` list and set them (see [MCP tools](mcp.md)).
+
 ### Software lifecycle (server store)
 
 The server keeps the dates after which a software title or an operating system version is past support, so a later software view can say whether an installed version is supported. The store, the evaluator and the REST routes that import, list and remove the imported rule set exist so far: nothing reads the evaluated state yet (no REST route, MCP tool, page or background job), and no host reports lifecycle dates yet.
