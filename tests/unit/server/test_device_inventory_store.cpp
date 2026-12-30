@@ -4622,7 +4622,7 @@ TEST_CASE("the keyset statement without changed_since is the unfiltered statemen
     constexpr const char* kTail =
         " FROM device_inventory_store.device_ci WHERE true ORDER BY agent_id COLLATE \"C\" ASC LIMIT $1::bigint";
     CHECK(base.sql.ends_with(std::string(", content_hash") + kTail));
-    CHECK(base.sql.find("machine_id_source, changed_at, content_hash FROM") != std::string::npos);
+    CHECK(base.sql.find("hypervisor, changed_at, content_hash FROM") != std::string::npos);
     CHECK(base.sql.find("changed_since") == std::string::npos);
     CHECK(base.sql.find("changed_at >=") == std::string::npos);
     CHECK(base.params == std::vector<std::string>{"100"});
