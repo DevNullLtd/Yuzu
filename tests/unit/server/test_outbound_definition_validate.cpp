@@ -1655,7 +1655,8 @@ TEST_CASE("condition: a success may be called ambiguous only under a condition",
     auto d = mutation_d();
     d.rules = {OutcomeRule{200, 200, ptr("/error"), std::nullopt, kAmbiguous}};
     CHECK(code_of(d) == bad);
-    // The other outcomes stay where they were, and a read has no ambiguous answer.
+    // The other outcomes are refused on a 2xx with a condition too, and a read has no ambiguous
+    // answer.
     for (const auto o :
          {RuleOutcome::EffectAssumed, RuleOutcome::AuthFailed, RuleOutcome::Throttled}) {
         INFO(name(o));

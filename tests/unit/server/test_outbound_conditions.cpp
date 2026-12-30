@@ -353,7 +353,8 @@ TEST_CASE("conditions: false wins over doubt, doubt over true, in any order",
     CHECK(eval(std::vector{t, d, f}, doc) == Truth::False);
 }
 
-TEST_CASE("condition: one that validation refuses is doubt", "[outbound_conditions]") {
+TEST_CASE("condition: no subject or two, no literal or an unknown operator is doubt",
+          "[outbound_conditions]") {
     const char* body = R"({"n":5,"items":[]})";
     auto both = on("/n", Op::Equal, {num(5)});
     both.count = match("/items", "/s", "b"s);

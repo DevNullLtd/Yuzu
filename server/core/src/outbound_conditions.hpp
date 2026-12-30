@@ -66,9 +66,9 @@ private:
 };
 
 /// Do all of `conditions` hold in `doc`? False when any is False, whatever the others are;
-/// otherwise Doubt when any is Doubt; otherwise True, for no conditions as well. A condition that
-/// validate_definition would refuse (no or two subjects, no literal, an operator outside the enum)
-/// is Doubt.
+/// otherwise Doubt when any is Doubt; otherwise True, for no conditions as well. A condition with
+/// no subject or two, no literal, or an operator outside the enum is Doubt. A caller passes
+/// conditions that validate_definition accepts.
 [[nodiscard]] Truth conditions_hold(std::span<const Condition> conditions,
                                     const nlohmann::json& doc, VisitBudget& budget);
 

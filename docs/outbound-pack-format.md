@@ -148,8 +148,9 @@ and its `first_element` extractions together. A `rejected` rule for a 2xx status
 of its own (not `""` without a `literal`) or a condition with `pointer` and `eq` or `in`: "is not",
 "more than" and a count do not name what the vendor said.
 
-A missing key, or one the condition does not take, is refused as elsewhere in a pack. Literals of the
-wrong type or number and a `field` of `""` are refused as `condition_fault`, at a place such as
+A missing key, or one the condition does not take, is refused as elsewhere in a pack. A float, an
+array or an object as a literal is `wrong_type`. Literals the operator does not take, too many or too
+few of them, and a `field` of `""` are refused as `condition_fault`, at a place such as
 `rules[1].when[0]`; too many conditions in a rule at `rules[1].when`; too many lists at `rules`, or at
 `extraction` when the rules alone are within the limit. An empty `when` is `missing_key`. In a pack that
 states `registry_version` 6, `when` is `unknown_key` and `first_element` is `unknown_name`: state 7.
@@ -173,9 +174,10 @@ request when it is class C, and is not sent again by itself. For class C the che
 can end the request `delivered` when the vendor has the record, whatever the answer said of the items.
 A read that failed is asked again after the backoff.
 
-Only an answer that arrived whole is judged by the rules. A 2xx answer that was cut short, is over
-the size cap or is not identity-encoded ends the mutation `delivered` with the reason
-`delivered_reference_unknown`, whatever conditions the pack has.
+The rules judge only an answer the transport read as complete. When the whole request was written, a
+2xx answer the transport saw cut short, over the size cap or not identity-encoded ends the mutation
+`delivered` with the reason `delivered_reference_unknown`, whatever conditions the pack has. An
+answer that states no length and is ended early by a clean close looks complete, so the rules judge it.
 
 A rule with `when` may say `ambiguous` for a 2xx status, for an answer that says the work was only
 partly done. Without `when` that is refused as `rule_outcome_not_allowed`.
@@ -203,8 +205,8 @@ and an answer without `items`, still match no rule.
 
 On a read, a 2xx answer that no rule matches is `delivered`, so a condition on a `delivered` rule
 guards nothing there. Refuse the rest with a second rule. This check request counts the rows only when
-the vendor says the list is complete; any other answer that has a list is refused, and the check is
-asked again:
+the vendor says the list is complete; any other answer that has a list is refused or in doubt, and the
+check is asked again:
 
 ```json
 [{"status_lo": 200, "status_hi": 200, "outcome": "delivered",
@@ -212,12 +214,13 @@ asked again:
  {"status_lo": 200, "status_hi": 200, "outcome": "rejected", "pointer": "/result"}]
 ```
 
-Three more limits to plan for:
+Four more limits to plan for:
 
 - On a 401 or a 429, a condition in doubt also replaces the status default. The request is then
-  `ambiguous` (a read is `read_failed`), and the connection or quota group is not held. Leave
+  `ambiguous` (a read is `read_failed`), and the status alone does not hold the connection or the quota group. Leave
   conditions off those two statuses unless the vendor's answer needs them.
 - A list that grows past 1,000 elements is in doubt, however its elements read.
+- The record of the request does not say which rule decided, or that a condition was in doubt.
 - A count sees the one answer only. If the vendor pages the list, it counts the first page.
 
 ## First element of a list

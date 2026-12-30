@@ -6,14 +6,14 @@
 // Input: a pack, a line holding only "%%", then a response body. Without that line the whole input
 // is a body, judged by the pack below, so the evaluator is reached from the first run.
 //
-// Every definition of an accepted pack judges the body under each status that has its own row in
-// the evaluator. Nothing here is guarded: neither the parser nor the evaluator may throw on any
-// bytes. Checked besides memory safety and UB: the same input gives the same answer; an answer that
-// could not be decided is never "delivered" or "rejected" and never a record count; a rule whose
-// conditions are in doubt, reached first, stops the evaluation and leaves a mutation ambiguous; and
-// one whose conditions hold, reached first, is the rule that decides. The last two are held against
-// conditions_hold, so they check how its answer is used, not the comparison itself: the unit tests
-// check that.
+// Every definition of an accepted pack judges the body under a status of each kind that the
+// evaluator tells apart. Nothing here is guarded: neither the parser nor the evaluator may throw on
+// any bytes. Checked besides memory safety and UB: the same input gives the same answer; an answer
+// that could not be decided is never "delivered" or "rejected" and never a record count; a rule
+// whose conditions are in doubt, reached first, stops the evaluation and leaves a mutation
+// ambiguous; and one whose conditions hold, reached first, is the rule that decides. The last two
+// are held against conditions_hold, so they check how its answer is used, not the comparison
+// itself: the unit tests check that.
 //
 // Registered in tests/fuzz/meson.build AND .clusterfuzzlite/build.sh, with the OpenSSL stand-in
 // headers of tests/fuzz/openssl_stub first on the include path. Keep the two in sync.
@@ -88,7 +88,7 @@ void judge(const ob::RequestDefinition& def, std::string_view body) {
     const std::chrono::system_clock::time_point now{std::chrono::seconds{1'000'000'000}};
     const ob::EvalContext ctx{now, now + std::chrono::hours{1}};
     const auto doc = ob::parse_strict(body, ob::kMaxResponseBodyBytes);
-    for (const int status : {200, 201, 302, 400, 401, 404, 429, 500}) {
+    for (const int status : {100, 200, 201, 302, 400, 401, 404, 408, 429, 500}) {
         const ob::CompleteResponse response{status, {}, body, false};
         const auto once = ob::evaluate_response(def, response, ctx);
         const auto again = ob::evaluate_response(def, response, ctx);

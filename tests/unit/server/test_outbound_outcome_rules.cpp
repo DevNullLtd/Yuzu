@@ -368,7 +368,7 @@ TEST_CASE("when: stands beside the rule's own pointer, and both must hold", "[ou
     CHECK(got(d, 200, R"({"ok":true,"n":"2"})").undecidable);
 }
 
-TEST_CASE("when: a partly failed list is not delivered, and a list in doubt says neither",
+TEST_CASE("when: a partly failed list is an assumed effect, and a list in doubt says neither",
           "[outbound_outcome]") {
     const auto d = mutation(
         {when_rule(

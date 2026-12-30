@@ -129,7 +129,7 @@ TEST_CASE("submit: a good request is stored once, bound to its pack and payload"
 
 TEST_CASE("submit: the payload digest binds the registry version the pack states",
           "[outbound_enqueue]") {
-    // Twice the same pack but for that number, neither of them picked because it is a bound.
+    // The same pack twice, stating 6 and then 7: the digest binds the number each states.
     for (const std::uint32_t version : {6u, 7u}) {
         INFO(version);
         std::string json = yuzu::test::request_pack_json();

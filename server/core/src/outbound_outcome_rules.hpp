@@ -109,8 +109,9 @@ namespace yuzu::server::outbound {
 ///   AuthFailed: the credential was refused.
 ///   Throttled: the vendor asked us to slow down.
 ///   Ambiguous: the response does not settle whether the request took effect.
-///   EffectAssumed: assume the effect happened (a redirect, or a success whose reference or body
-///                  could not be read, or a transport result that says the same).
+///   EffectAssumed: assume the effect happened (a redirect, or a success whose reference could not
+///                  be read, or whose body could not for a rule without conditions, or a transport
+///                  result that says the same).
 ///   NoEffect: the request did not reach the vendor, or the vendor says it did not process it.
 ///   ReadFailed: a read that did not return what it asked for.
 enum class ContractOutcome : std::uint8_t {
