@@ -557,8 +557,8 @@ value.
   1 second to at most 15 minutes, no cap on attempts, until it is delivered or expires (24 hours by
   default). A request that expires this way ends `expired`. A refusal by the bundle, the host name, a pin
   or the floor counts as a failure for the [circuit breaker](outbound-circuit-breaker.md); settings that
-  cannot be applied do not count either way. A pin that matches none, and settings that cannot be applied,
-  each log one fixed warning with the connection's host; no certificate text, pin or error text is logged. For what to do, see [the operator
+  cannot be applied do not count either way. A pin that matches none logs a
+  fixed warning with the connection's host for each address tried, and settings that cannot be applied log one; no certificate text, pin or error text is logged. For what to do, see [the operator
   runbook](outbound-runbook.md#a-vendors-certificate-is-refused).
 - **Only `https` is used,** so the settings apply to every send.
 

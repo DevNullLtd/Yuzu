@@ -467,9 +467,9 @@ from the server's network position, `openssl s_client -connect api.example.com:4
 -CAfile ca.pem -verify_return_error -verify_hostname api.example.com </dev/null` must end with `Verify return
 code: 0 (ok)`. Yuzu accepts a bundle that holds only certificate authority certificates and does not test it
 against the vendor, so these are saved and then refuse every send: an intermediate certificate alone (the
-chain must end in a self-signed root), an expired root, and a root whose key OpenSSL finds too weak. A server's own certificate that is
-self-signed is accepted only when it is marked as a certificate authority; one marked `CA:FALSE` is refused
-when you save it. After saving, read the connection and compare each `ca_certificates[].sha256` with `openssl
+chain must end in a self-signed root), an expired root, and a root whose key OpenSSL finds too weak. A certificate that
+OpenSSL does not treat as a certificate authority, such as a server's own self-signed certificate marked
+`CA:FALSE`, is refused when you save it. After saving, read the connection and compare each `ca_certificates[].sha256` with `openssl
 x509 -in ca.pem -outform DER | openssl dgst -sha256 -hex`, then send one request through it. The steps, and what
 to do when it is refused, are in the [runbook](../outbound-runbook.md#a-vendors-certificate-is-refused).
 
@@ -509,7 +509,7 @@ below the floor, or settings that cannot be applied ends the attempt before any 
 request is `retry_wait` with the reason `not_sent`, tried again after a backoff of up to 15 minutes, without
 a limit on the number of attempts, until it is delivered or expires; it never reaches `needs_resolution`
 for this cause, except that the automatic check of an unclear class C request is a read refused the same way and
-leaves the request in `needs_resolution` (`probe_retry`, then `probe_timed_out` and an operator). A pin that matches none, and settings that cannot be applied, each log one fixed warning with the connection's host. Nothing from the certificate is logged. See
+leaves the request in `needs_resolution` (`probe_retry`, then `probe_timed_out` and an operator). A pin that matches none logs a fixed warning with the connection's host for each address tried, and settings that cannot be applied log one. Nothing from the certificate is logged. See
 [the runbook](../outbound-runbook.md#a-vendors-certificate-is-refused).
 
 **What the refusals say.**

@@ -754,16 +754,17 @@ differ between versions.
 A bundle is accepted when it holds only certificate authority certificates, whatever else is true of them, so
 these are saved and then refuse every send: an intermediate certificate alone (the chain must end in a
 self-signed root), an expired root (expiry is not judged when a bundle is saved), and a root whose key
-OpenSSL finds too weak (a 1024-bit RSA key, for one). A server's own certificate that is self-signed is
-accepted only when it is marked as a certificate authority (`CA:TRUE`); one marked `CA:FALSE`, or a version 3
-certificate with no mark, is refused when you save it. A pin is exactly the Base64 text of the key's SHA-256, 44 characters
+OpenSSL finds too weak (a 1024-bit RSA key, for one). A certificate that
+OpenSSL does not treat as a certificate authority is refused when you save it, a server's own self-signed
+certificate included: one marked `CA:FALSE`, or a version 3 certificate with neither `CA:TRUE` nor the
+`keyCertSign` key usage. A pin is exactly the Base64 text of the key's SHA-256, 44 characters
 ending in `=`: not the `sha256//` form of curl and not hex.
 
 **What you see.**
 
 - The request list shows `retry_wait` with `not_sent`, and the attempts count grows.
-- With a pin that matches none, and with settings that cannot be applied, the server log carries one fixed
-  warning with the connection's host. No certificate text, pin or error text is logged. A refusal by the
+- With a pin that matches none, the server log carries a fixed warning with the connection's host for each
+  address tried; with settings that cannot be applied it carries one. No certificate text, pin or error text is logged. A refusal by the
   chain, the host name or the floor logs only the ordinary line for a send that was not sent, so read the
   connection and test the vendor (above) to tell the causes apart.
 - The refusals count toward the connection's circuit breaker, as for any TLS failure: five in a row open
@@ -782,8 +783,9 @@ ending in `=`: not the `sha256//` form of curl and not hex.
 **Limits, and what to check on a schedule.**
 
 - Nothing warns before a certificate in a bundle expires: no metric, alert, log line or audit row. Once the
-  root has expired every send is refused, the queue fills with `retry_wait` requests, and the first alert
-  is `YuzuOutboundRequestExpiredUnsent` when they reach their expiry, 24 hours later by default. Read each
+  root has expired every send is refused, the queue fills with `retry_wait` requests, and the alert
+  for it is `YuzuOutboundRequestExpiredUnsent` when they reach their expiry, 24 hours later by default
+  (`YuzuOutboundQueueNearCap` fires sooner if they fill the queue). Read each
   connection that has a bundle on a schedule (monthly, and well before a renewal) and look at the earliest
   `tls.ca_certificates[].not_after`.
 - A pin is the key of the server's own certificate. It does not replace a revocation check, and none is
