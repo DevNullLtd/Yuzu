@@ -77,9 +77,9 @@ that reads it. It claims no control: the store is a record, not an integrity con
    that adds import must take that cost into account.
 5. **The structure is checked at every start.** The store is open only when the schema migrated and
    every table, column, key, CHECK and trigger is present, each trigger is in its ordinary state,
-   and the two tables have no other trigger. A migration that fails, a part that is not so,
-   a failed statement or a pack the parser refuses refuses the whole server start, as for the other
-   outbound stores. A read that fails is an error, never "not
+   and the two tables have no other trigger. A migration that fails, a part that is missing or
+   changed, an added trigger, a failed statement or a pack the parser refuses refuses the whole
+   server start, as for the other outbound stores. A read that fails is an error, never "not
    stored". The check reads the columns, then the keys and checks, then the triggers, and stops at
    the first kind that fails: the log names each part of that kind that is missing or altered, and
    each trigger that is found but not expected. A CHECK is known by its name, not its expression. The
@@ -93,8 +93,8 @@ that reads it. It claims no control: the store is a record, not an integrity con
    nothing. The sender, the connection checks and the replay preview use the server's copy. The
    sample alert `YuzuOutboundStoredPackMismatch` reads the gauge. A mismatch writes no audit row: the
    server takes no action on it and no person acts, the store claims no control, and its signals are
-   the error log line, the gauge, and the sample alert where an operator loads it (keeping the log is
-   the operator's). A later feature that sends from a stored version must
+   the error log line, the gauge, and the sample alert if an operator loads it; how long the
+   log is kept is the operator's choice. A later feature that sends from a stored version must
    check that version when it uses it, refuse a bad one, and decide whether that refusal is audited.
    The parser accepts exactly one registry version, so after `kOutboundRegistryVersion` is raised
    it refuses a stored version that states another one. A later feature that parses a stored
@@ -132,8 +132,8 @@ that reads it. It claims no control: the store is a record, not an integrity con
   stored row changes no send. The pack does: a request records the pack's digest when it is queued,
   and a request whose pack has another digest when it is about to be sent ends `dead` with `pack_changed`
   and is not sent. So installing a build that ships a pack with a new version also ends the requests
-  still to be sent for that pack; let that queue empty first. The digest list gate exists to keep a
-  changed pack from being shipped by accident.
+  still to be sent for that pack; let the requests of that pack finish first. The digest list gate
+  exists to keep a changed pack from being shipped by accident.
 - A start is refused when the pack store cannot migrate or be checked, or a pack cannot be recorded
   or read back. There is no switch to skip it. The runbook lists the lines and the safe repairs.
 - The gauge is set once, when the server starts. It clears only on a start that finds no mismatch.

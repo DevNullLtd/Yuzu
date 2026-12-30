@@ -539,8 +539,7 @@ TEST_CASE("pack store[pg]: two stores recording at once leave one row and both a
     // reads as a mismatch with no stored digest). This is a probabilistic net: two stores on
     // separate connections start together on a new pack each round, and the rounds are as many as
     // a few seconds allow. No case forces the commit of one call between two statements of the
-    // other, so no deterministic case exists for the single statement; the mutants of the look-up
-    // are what pin it.
+    // other; tests/test_outbound_seam_lexical.py (check 19b) pins the single statement in the source.
     Fixture f;
     PgPool pool2{{.conninfo = f.dsn(), .size = 2}};
     OutboundPackStore other{pool2};
@@ -854,19 +853,24 @@ TEST_CASE("pack store[pg]: a stored digest that is not the server's is a mismatc
 TEST_CASE("pack store[pg]: the server's bytes held by an imported entry are a mismatch with no "
           "stored digest",
           "[pg][outbound_pack_store]") {
-    Fixture f;
     const auto bytes = pack_text("example_api", 1);
-    // The same bytes under another name, brought in by a person.
-    f.sql(insert_pack_sql("renamed", 9, "imported", "someone", text_bytes(bytes)));
-    const auto before = f.everything();
-    const auto r = f.store->record_shipped("a.json", bytes, "build-one");
-    REQUIRE(r.has_value());
-    CHECK(r->state == State::Mismatch);
-    CHECK(r->name == "example_api");
-    CHECK(r->version == 1);
-    CHECK(r->shipped_digest == hex_of(bytes));
-    CHECK(r->stored_digest.empty());
-    CHECK(f.everything() == before);
+    // The same bytes brought in by a person, under another name and under the pack's own: an
+    // imported row is never the shipped version's row.
+    for (const auto& [name, version] :
+         {std::pair{std::string{"renamed"}, 9}, std::pair{std::string{"example_api"}, 1}}) {
+        INFO("imported as " << name << " " << version);
+        Fixture f;
+        f.sql(insert_pack_sql(name, version, "imported", "someone", text_bytes(bytes)));
+        const auto before = f.everything();
+        const auto r = f.store->record_shipped("a.json", bytes, "build-one");
+        REQUIRE(r.has_value());
+        CHECK(r->state == State::Mismatch);
+        CHECK(r->name == "example_api");
+        CHECK(r->version == 1);
+        CHECK(r->shipped_digest == hex_of(bytes));
+        CHECK(r->stored_digest.empty());
+        CHECK(f.everything() == before);
+    }
 }
 
 TEST_CASE("pack store[pg]: a mismatch is counted, logged by name and both digests, and the start "

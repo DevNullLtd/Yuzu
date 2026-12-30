@@ -69,6 +69,8 @@ Live from the pack store PR:
  19. among production sources only `server.cpp`, `health_routes.cpp` / `health_routes.hpp` and the
      store's own two files include `outbound_pack_store.hpp`: the store is a record, nothing sends
      from it.
+19b. the pack store's `look_up` makes one database call: the key and the digest are read in one
+     snapshot, so another server's commit is seen by both or by neither.
 Check 3 has no target yet (no file includes an outbound store): it is a function with a synthetic
 mutant (a self-test input that must fail) so a target-less check cannot rot. A later PR makes it
 live and extends ONE_ONE_FILES.
@@ -581,6 +583,20 @@ def check19(files):
         if rel not in PACK_STORE_INCLUDERS
         and any(i.rpartition("/")[2] == PACK_STORE_HEADER for i in _INCLUDE_RE.findall(text))
     )
+
+
+_LOOK_UP_RE = re.compile(r"\blook_up\s*\(\s*PGconn\b[^;{}]*\)\s*\{(.*?)\n\}", re.DOTALL)
+_DB_CALL_RE = re.compile(r"\b(?:exec_params|exec|PQexec\w*|PQsend\w*)\s*\(")
+
+
+def check19b(store_text):
+    """Problems with the pack store's look-up: not defined exactly once, or its body does not make
+    exactly one database call. A source scan: it does not read the SQL."""
+    bodies = _LOOK_UP_RE.findall(_strip_comments(store_text))
+    if len(bodies) != 1:
+        return ["look_up is not defined exactly once"]
+    calls = len(_DB_CALL_RE.findall(bodies[0]))
+    return [] if calls == 1 else [f"look_up makes {calls} database calls, not one"]
 
 
 # --- the credential test's wiring and teardown order (check 16b) -------------------------------
@@ -1281,6 +1297,17 @@ class Check19(unittest.TestCase):
         self.assertEqual(["server/core/src/rest_api_v1.cpp"], check19(
             {"server/core/src/rest_api_v1.cpp": '#include "server/core/src/outbound_pack_store.hpp"\n'}))
         self.assertEqual([], check19({"server/core/src/rest_api_v1.cpp": "// " + self.INC}))
+
+    def test_the_look_up_is_one_statement(self):
+        text = (ROOT / "server/core/src/outbound_pack_store.cpp").read_text(encoding="utf-8")
+        self.assertEqual([], check19b(text))
+        call = "    const pg::PgResult res = pg::exec_params("
+        head = "std::optional<Look> look_up("
+        at = text.index(call, text.index(head))
+        self.assertTrue(check19b(text[:at] + "    pg::exec_params(conn, a, b);\n" + text[at:]))
+        self.assertTrue(check19b(text[:at] + "    PQexec(conn, a);\n" + text[at:]))
+        self.assertTrue(check19b(text[:at] + text[at:].replace("exec_params(", "other(", 1)))
+        self.assertTrue(check19b(""))
 
 
 class Check16b(unittest.TestCase):

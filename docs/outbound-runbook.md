@@ -1252,16 +1252,18 @@ when it began.
      the alert for a fixed period (for example 30 days) and set a date to look again. Report the log
      line, with both digests, to the project.
   2. A build whose pack file has a higher `version` stores the new version beside the old one, and
-     its start reports 0. Installing it also changes the pack the sender uses, so every request
+     its start reports 0. Install it on this database only if the notes of that release support
+     that. Installing it also changes the pack the sender uses, so every request
      still to be sent for that pack ends `dead` (`pack_changed`). Let the requests of
      that pack finish first:
      - Stop the callers that submit requests for that pack. Do not pause the connection: a paused
-       connection holds its requests, and they never finish.
+       connection holds its requests until they end `expired`, unsent.
      - List `GET /api/v1/outbound/requests?state=<state>` (or `list_outbound_requests`) for `pending`,
        `sending` and `retry_wait`, and wait until none names the pack. Use a role with
        `OutboundRequestAll:Read`, or the list shows only your own requests, and read every page.
      - List `needs_resolution` too. Those wait for a check or for you: let an open check end, and
-       resolve the others.
+       resolve the others. A request resolved with `send_again` waits to be sent again, so read all
+       four lists once more before you install.
 
      A `dead` request keeps its caller key: to send the same payload again, use a new one.
   3. In an evaluation or test database that holds nothing you need, create a new database and
@@ -1284,7 +1286,8 @@ on `pack`, `definition_no_change` and `definition_no_truncate` on `definition`. 
 `OutboundPackStore: found but not expected (triggers): <text>` for one it finds and does not expect.
 The text is `<table>:<name>:<type>:<state>:<guard>`: the type is 27 (UPDATE and DELETE) or 34
 (TRUNCATE) for the store's own, the state is `O` on, `D` switched off, `A` always or `R` replica
-sessions only, and the guard is `true` when the trigger calls the store's own function. Repair as the
+sessions only, and the guard is `true` when the trigger calls the store's own, unaltered function and has no `WHEN`
+condition. Repair as the
 role that owns the tables, with every replica stopped, and put a name with capital letters in double
 quotes:
 
@@ -1294,7 +1297,7 @@ quotes:
   digest of the versions this server ships.
 - **Another name is found with the guard `true`, and one of the four is missing:** it was renamed.
   `ALTER TRIGGER <name> ON outbound_pack_store.<table> RENAME TO <the missing name>;`.
-- **Another name is found with the guard `false`:** someone added it. Find out who uses it first (it can
+- **Another name is found with the guard `false`, or while none of the four is missing:** someone added it. Find out who uses it first (it can
   belong to a database audit tool), then `DROP TRIGGER <name> ON outbound_pack_store.<table>;`. The
   server does not start while it is there. Never drop one of the four.
 - **One of the four is missing and was not renamed, or is found with state `O`:** it is missing or
@@ -1319,16 +1322,27 @@ trigger and `setval` statements above change no stored pack; run them with every
 
 A restore ([server administration](user-manual/server-admin.md#backing-up-postgresql-state)) returns
 every store in the database to the state of the backup. For outbound requests that is a danger: a
-request that was sent after the backup is waiting again, and the sender sends it a second time.
+request that was sent after the backup is waiting again, and while its 24 hour lifetime lasts the
+sender sends it a second time.
 Accounts, roles and certificates that were removed or revoked after the backup return too, and the
 audit rows since then are lost. So:
 
 1. Stop every replica and keep them all stopped until step 3 is done. Do not start one to look.
 2. Restore a backup that was made before the damage, with its `--ca-dir`.
-3. Inspect the restored queue in the database (`outbound_request_store`) and decide what may be sent.
-   The pause flag is in the database too, so the restore sets it back.
-4. Start the server. Then check the vendor for requests sent twice, and remove or revoke again what
-   the restore brought back.
+3. Before you start a server, note which connections are paused, then pause them all in the
+   restored database, as a role that can write to it (the restore put each pause flag back to its
+   value in the backup):
+
+   ```sql
+   SELECT id, paused FROM outbound_connection_store.connection ORDER BY id;
+   UPDATE outbound_connection_store.connection SET paused = TRUE;
+   ```
+
+4. Start the server. It sends no request on a paused connection. List the requests in `pending`,
+   `retry_wait` and `needs_resolution`, search the vendor for each one, and cancel or resolve those
+   the vendor already has.
+5. Resume the connections that were not paused in the backup. Remove or revoke again what the
+   restore brought back.
 
 ## What the audit trail records
 

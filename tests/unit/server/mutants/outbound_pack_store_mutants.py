@@ -468,7 +468,7 @@ MUTANTS = [
         (STORE_CPP, replace_once("pack WHERE (source = 'shipped' AND name = $1",
                                  "pack WHERE (name = $1"))]),
     # 45b the flag that says "this is the version's row" ignores the source
-    ("45b-look-up-flag-ignores-the-source", ("store",), T_IMPORTED, [
+    ("45b-look-up-flag-ignores-the-source", ("store",), T_HELD, [
         (STORE_CPP, replace_once('"SELECT (source = \'shipped\' AND name = $1',
                                  '"SELECT (name = $1'))]),
     # 46 only the digest is compared
