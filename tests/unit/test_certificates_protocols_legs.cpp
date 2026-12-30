@@ -1525,6 +1525,21 @@ TEST_CASE("protocols legs: a NetworkManager keyfile or an OpenVPN profile named 
 TEST_CASE("protocols legs: a parser that ends its source at a state bound stops the whole source, coverage partial",
           "[protocols][legs]") {
     Fake f;
+    std::string deep;
+    for (std::size_t i = 0; i <= kMaxBlockDepth; ++i)
+        deep += "location /a {\n";
+    f.files["/etc/nginx/nginx.conf"] = "http { include big.conf; ssl_protocols TLSv1.3; }\n";
+    f.files["/etc/nginx/big.conf"] = deep;
+    const auto g = collect(find(plan_linux(), "linux.nginx"), f);
+    CHECK(g.end.state() == CoverageState::partial);
+    CHECK(g.end.reason() == reason::config_over_parse_bound);
+    CHECK_FALSE(g.end.interrupted);
+    CHECK(g.rows.empty()); // the line after the include was never read, and no default row was claimed
+}
+
+TEST_CASE("protocols legs: an nginx include with a statement over the word bound leaves the rest of the source read",
+          "[protocols][legs]") {
+    Fake f;
     std::string words = "ssl_protocols";
     for (int i = 0; i < 2000; ++i)
         words += " TLSv1.2";
@@ -1534,7 +1549,8 @@ TEST_CASE("protocols legs: a parser that ends its source at a state bound stops 
     CHECK(g.end.state() == CoverageState::partial);
     CHECK(g.end.reason() == reason::config_over_parse_bound);
     CHECK_FALSE(g.end.interrupted);
-    CHECK(g.rows.empty()); // the line after the include was never read, and no default row was claimed
+    REQUIRE(g.rows.size() == 1);
+    CHECK(g.rows[0].ends_with("|http|ssl_protocols|TLSv1.3"));
 }
 
 TEST_CASE("protocols legs: WinRM is unsupported with its closed reason and makes no boundary call", "[protocols][legs]") {

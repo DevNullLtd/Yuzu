@@ -233,7 +233,7 @@ using Reason = ::yuzu::shared::cert::Reason;
 
 /// Open blocks (nginx blocks, Apache sections, swanctl path) a parser holds at once.
 inline constexpr std::size_t kMaxBlockDepth = 32;
-/// Words of one nginx statement held before its `;`.
+/// Words of one nginx statement held before its `;`: one more skips that statement alone (the source is partial).
 inline constexpr std::size_t kMaxStatementWords = 1024;
 /// Section names an openssl.cnf chain may name (ssl_conf section entries).
 inline constexpr std::size_t kMaxOpensslScopeNames = 64;

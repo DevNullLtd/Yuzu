@@ -251,6 +251,7 @@ inline bool parse_nginx_conf(std::string_view text, const FileCtx& f, NginxState
                              const IncludeFn& inc) {
     detail::NginxLexer lex(text);
     std::vector<detail::NginxTok> stmt;
+    bool over_bound = false; // the statement passed the word bound: its words are discarded up to its `;`, `{` or `}`
     for (;;) {
         auto tok = lex.next();
         using K = detail::NginxTok::K;
@@ -260,13 +261,18 @@ inline bool parse_nginx_conf(std::string_view text, const FileCtx& f, NginxState
             return true;
         }
         if (tok.kind == K::word) {
-            if (stmt.size() >= kMaxStatementWords) { // a statement is held until its `;`: one more word ends the source
+            if (over_bound)
+                continue;
+            if (stmt.size() >= kMaxStatementWords) { // a statement is held until its `;`: one more word skips it
                 out.end().partial(reason::config_over_parse_bound);
-                return false;
+                stmt.clear();
+                over_bound = true;
+                continue;
             }
             stmt.push_back(std::move(tok));
             continue;
         }
+        over_bound = false; // with no statement held, `{` opens an unnamed block and `}` closes as usual
         if (tok.kind == K::close) {
             if (st.blocks.empty()) {
                 out.end().partial(reason::malformed_config);
