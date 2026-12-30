@@ -7809,6 +7809,15 @@ test('no conn-less libpq escape references',
   timeout: 30,
 )
 
+# #11194: shipped code never calls OpenSSL's classic CONF API, which sets an unsynchronised
+# static on first use. Also runs in .github/workflows/docs-lint.yml on every PR.
+test('no OpenSSL classic CONF calls',
+  _python3_test,
+  args: [files('test_no_openssl_classic_conf_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
 # ADR-0012 s3: the RBAC last-Administrator guard's cross-schema SQL lives only in the
 # query owner, and its one shared SQL fragment has exactly one definition (PR #4985).
 test('rbac cross-schema query-owner seam',
