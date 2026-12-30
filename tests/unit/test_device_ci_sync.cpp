@@ -237,7 +237,7 @@ CiSectionInputs all_ok_inputs() {
     in.last_boot = cap("last_boot_epoch|1700000041");
     in.install_date = cap("install_date_epoch|1650000000");
     in.site = cap("site|HQ");
-    in.encryption = cap("volume|C:|FullyEncrypted|100|XTS_AES_128|Protection On");
+    in.encryption = cap("status|state|supported|-\nencryption|C:|encrypted|xts_aes_128");
     in.mgmt = cap("status|posture|supported|-\nplane|intune\nmdm_enrolled|true\n"
                   "mdm_provider|MS DM Server\ntenant_id|-");
     in.virt = cap("host|yes|guest|hyperv|Virtual Machine|cpuid|high");
@@ -1129,6 +1129,12 @@ TEST_CASE("device_ci collect(): all actions ok yields a v2 blob and its hash",
     REQUIRE(p.status.size() == std::size(kCiV2Sections));
     for (const auto& [sec, st] : p.status) {
         CAPTURE(sec);
+#if defined(__linux__) // the Linux listing names encrypted containers only
+        if (sec == "encryption") {
+            CHECK(st == Rec{"unavailable", "agent:encryption_summary_not_derivable"});
+            continue;
+        }
+#endif
         CHECK(st == Rec{"ok", ""});
     }
     CHECK(p.scalar[0] == "Dell Inc.");
@@ -1386,9 +1392,8 @@ TEST_CASE("device_ci collect(): a plugin's own tool deadline skips the cycle",
     CHECK(dispatched("state"));
     CHECK_FALSE(dispatched("posture")); // the cycle ended there
 
-    reset_ci_fakes(); // the Windows bitlocker query at its WMI deadline: rc 1 and a bounded cause
-    g_ci[8].rc["state"] = 1;
-    g_ci[8].typed["state"] = {YUZU_RESULT_STATUS_CONSTRAINED, "bitlocker:wmi:deadline_exceeded"};
+    reset_ci_fakes(); // the Windows bitlocker query at its WMI deadline: a bounded cause
+    g_ci[8].typed["state"] = {YUZU_RESULT_STATUS_UNAVAILABLE, "bitlocker:deadline_exceeded"};
     CHECK_FALSE(collect_ci().has_value());
     CHECK(dispatched("state"));
     CHECK_FALSE(dispatched("posture"));
@@ -1397,15 +1402,22 @@ TEST_CASE("device_ci collect(): a plugin's own tool deadline skips the cycle",
 TEST_CASE("device_ci collect(): a truncated volume listing gives no encryption summary",
           "[sync][device_ci][v2][collect]") {
     reset_ci_fakes();
-    g_ci[8].out["state"] = "volume|C:|FullyEncrypted|100|XTS_AES_128|Protection On";
-    g_ci[8].typed["state"] = {YUZU_RESULT_STATUS_OK, "bitlocker:volume_enumeration_truncated"};
+    g_ci[8].out["state"] = "status|state|constrained|bitlocker:volume_enumeration_truncated\n"
+                           "encryption|C:|encrypted|xts_aes_128";
+    g_ci[8].typed["state"] = {YUZU_RESULT_STATUS_CONSTRAINED,
+                              "bitlocker:volume_enumeration_truncated"};
     g_ci[8].partial.insert("state");
     const auto r = collect_ci();
     REQUIRE(r.has_value());
     const auto p = parse_blob(r->first);
     CHECK(p.scalar.at(38).empty());
+#if defined(__linux__)
+    CHECK(p.status.at("encryption") == Rec{"unavailable", "agent:encryption_summary_not_derivable;"
+                                                          "bitlocker:volume_enumeration_truncated"});
+#else
     CHECK(p.status.at("encryption") ==
           Rec{"constrained", "agent:encryption_unknown;bitlocker:volume_enumeration_truncated"});
+#endif
 }
 
 TEST_CASE("device_ci collect(): a failed OS or posture read blanks its values and sends the record",
@@ -1534,37 +1546,40 @@ TEST_CASE("device_ci value rules: MDM and virtualization rows", "[sync][device_c
 }
 
 TEST_CASE("device_ci value rules: encryption summary", "[sync][device_ci][values]") {
-    const auto row = [](const char* protection) {
-        return std::string("volume|C:|FullyEncrypted|100|XTS_AES_128|") + protection + "\n";
+    const auto row = [](const char* state) {
+        return std::string("encryption|C:|") + state + "|-\n";
     };
-    const std::string on = row("Protection On");
-    const std::string off = row("Protection Off");
+    const std::string head = "status|state|supported|-\n";
+    const std::string on = row("encrypted");
+    const std::string off = row("not_encrypted");
     const std::string unknown = "agent:encryption_unknown";
     const std::string underivable = "agent:encryption_summary_not_derivable";
     struct Case {
         std::string captured;
         bool partial;
+        bool containers_only;
         std::string summary;
         std::string reason;
     };
     const Case cases[] = {
-        {"filevault|enabled\nvolume|Data|APFS|encrypted", false, "full", ""},
-        {"filevault|disabled", false, "none", ""},
-        {"filevault|unknown|", false, "", unknown},
-        {on + on, false, "full", ""},
-        {off + off, false, "none", ""},
-        {on + off, false, "partial", ""},
-        {on + row("Protection Unknown"), false, "", unknown},
-        {on, true, "", unknown}, // a truncated volume listing is not the whole machine
-        {"volume|none|no_encrypted_volumes", false, "", underivable}, // a Linux empty listing
-        {"volume|none|no_encryptable_volumes", false, "", unknown},
-        {"volume|sda3|crypto_LUKS|active", false, "", underivable},
-        {"error|permission_denied: administrator privilege required", false, "", unknown},
-        {"", false, "", unknown},
+        {head + on + on, false, false, "full", ""},
+        {head + off + off, false, false, "none", ""},
+        {head + row("suspended"), false, false, "none", ""},
+        {head + on + off, false, false, "partial", ""},
+        {head + on + row("unknown"), false, false, "", unknown},
+        {head + on + row("encrypting"), false, false, "", unknown},
+        {head + off + row("decrypting"), false, false, "", unknown},
+        {head + on, true, false, "", unknown}, // a partial answer is not the whole machine
+        {head, false, false, "", unknown},     // a supported answer with no volume
+        {head + on, false, true, "", underivable},
+        {head, false, true, "", underivable},
+        {"error|permission_denied: administrator privilege required", false, false, "", unknown},
+        {"", false, false, "", unknown},
     };
     for (const auto& c : cases) {
-        CAPTURE(c.captured);
-        const auto got = yuzu::agent::ci_encryption_summary(c.captured, c.partial);
+        CAPTURE(c.captured, c.partial, c.containers_only);
+        const auto got =
+            yuzu::agent::ci_encryption_summary(c.captured, c.partial, c.containers_only);
         CHECK(got.summary == c.summary);
         CHECK(got.reason == c.reason);
     }
@@ -1573,12 +1588,13 @@ TEST_CASE("device_ci value rules: encryption summary", "[sync][device_ci][values
 TEST_CASE("device_ci v2: an encryption answer with no summary says so on its section",
           "[sync][device_ci][v2][values]") {
     auto in = all_ok_inputs();
-    in.encryption = cap("volume|C:|FullyEncrypted|100|XTS_AES_128|Protection Unknown");
+    in.encryption = cap("status|state|supported|-\nencryption|C:|unknown|-");
     auto p = parse_blob(device_ci_canonical_blob_v2(sample(), in));
     CHECK(p.status.at("encryption") == Rec{"constrained", "agent:encryption_unknown"});
     CHECK(p.scalar.at(38).empty());
 
-    in.encryption = cap("volume|sda3|crypto_LUKS|active");
+    in.encryption = cap("status|state|supported|-\nencryption|sda3|encrypted|-");
+    in.encryption_containers_only = true;
     p = parse_blob(device_ci_canonical_blob_v2(sample(), in));
     CHECK(p.status.at("encryption") ==
           Rec{"unavailable", "agent:encryption_summary_not_derivable"});

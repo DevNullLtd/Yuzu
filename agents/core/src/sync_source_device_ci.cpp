@@ -369,7 +369,8 @@ std::string device_ci_canonical_blob_v2(const CiRecord& rec, const CiSectionInpu
         {&in.virt, "host", "virt", in.virtualization_loaded},
     };
     const CiEncryption encryption =
-        ci_encryption_summary(in.encryption.captured, in.encryption.partial);
+        ci_encryption_summary(in.encryption.captured, in.encryption.partial,
+                              in.encryption_containers_only);
     // A new reason leads the reason slot, so the clamp never drops it.
     const auto lead_reason = [](SectionStatus& st, std::string_view token) {
         st.reason = clamp_field(std::string(token) + (st.reason.empty() ? "" : ";" + st.reason),
@@ -592,40 +593,25 @@ CiVmFacts ci_vm_facts(std::string_view captured) {
     return facts;
 }
 
-CiEncryption ci_encryption_summary(std::string_view captured, bool partial_answer) {
-    const CiEncryption unknown{{}, std::string(kReasonEncryptionUnknown)};
+CiEncryption ci_encryption_summary(std::string_view captured, bool partial_answer,
+                                   bool containers_only) {
+    if (containers_only)
+        return {{}, std::string(kReasonEncryptionUnderivable)};
     std::size_t on = 0, off = 0, other = 0;
-    bool containers = false;
     for (auto line : split_lines(captured)) {
         const auto t = split_pipe(line, /*unescaped_only=*/true);
-        if (t.size() >= 2 && t[0] == "filevault") { // the macOS answer, whatever the volume rows
-            if (t[1] == "enabled")
-                return {"full", {}};
-            if (t[1] == "disabled")
-                return {"none", {}};
-            return unknown;
-        }
-        if (t[0] != "volume")
+        if (t.size() != 4 || t[0] != "encryption")
             continue;
-        if (t.size() == 6) {
-            if (t[5] == "Protection On")
-                ++on;
-            else if (t[5] == "Protection Off")
-                ++off;
-            else
-                ++other;
-        } else if (t.size() == 4 || (t.size() == 3 && t[2] == "no_encrypted_volumes")) {
-            containers = true; // a Linux listing: encrypted containers only, an empty one included
-        }
+        if (t[2] == "encrypted")
+            ++on;
+        else if (t[2] == "not_encrypted" || t[2] == "suspended")
+            ++off;
+        else
+            ++other;
     }
-    if (on + off + other > 0) {
-        if (other > 0 || partial_answer)
-            return unknown;
-        return {off == 0 ? "full" : on == 0 ? "none" : "partial", {}};
-    }
-    if (containers)
-        return {{}, std::string(kReasonEncryptionUnderivable)};
-    return unknown;
+    if (partial_answer || other > 0 || on + off == 0)
+        return {{}, std::string(kReasonEncryptionUnknown)};
+    return {off == 0 ? "full" : on == 0 ? "none" : "partial", {}};
 }
 
 bool core_identity_unavailable(const CiRecord& rec) {
@@ -753,6 +739,9 @@ SyncSource make_device_ci_source(
 
         LocalDispatcher dispatcher;
         CiSectionInputs inputs;
+#if defined(__linux__)
+        inputs.encryption_containers_only = true; // the LUKS scan lists encrypted devices only
+#endif
         // Dispatcher result -> the section writer's input (typed metadata + captured stdout).
         auto to_action_result = [](LocalDispatcher::Result&& r) {
             CiActionResult a;

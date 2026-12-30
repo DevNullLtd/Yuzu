@@ -200,6 +200,7 @@ struct CiSectionInputs {
     CiActionResult install_date;       ///< os_info -> install_date
     CiActionResult site;               ///< device_identity -> site
     CiActionResult encryption;         ///< bitlocker state -> encryption
+    bool encryption_containers_only{false}; ///< the listing names encrypted containers only (Linux)
     CiActionResult mgmt;               ///< mgmt_posture posture -> mgmt
     CiActionResult virt;               ///< virtualization host -> virt
     bool disk_actions_loaded{false};
@@ -340,18 +341,19 @@ struct CiVmFacts {
 };
 YUZU_EXPORT CiVmFacts ci_vm_facts(std::string_view captured);
 
-/// The bitlocker `state` answer in one word. A `filevault|enabled` / `disabled` row gives `full` /
-/// `none`. Otherwise the Windows six-cell `volume` rows give `full` when every volume reads
-/// `Protection On`, `none` when every volume reads `Protection Off` and `partial` otherwise.
-/// `summary` is "" with `reason` `agent:encryption_unknown` when the answer does not say (a
-/// `Protection Unknown` volume, a `partial_answer` volume listing, a `filevault|unknown` row, no
-/// usable row), and with `agent:encryption_summary_not_derivable` for a Linux answer, four-cell
-/// `volume` rows or `volume|none|no_encrypted_volumes`: it lists encrypted containers only.
+/// The bitlocker `state` answer in one word, from its `encryption|<volume>|<state>|<method>` rows
+/// (protection_row_schema.hpp): `full` when every volume is `encrypted`, `none` when every volume is
+/// `not_encrypted` or `suspended` (protection off) and `partial` otherwise. `summary` is "" with
+/// `reason` `agent:encryption_unknown` when the answer does not say (an `encrypting`, `decrypting`
+/// or `unknown` volume, a `partial_answer`, no encryption row), and with
+/// `agent:encryption_summary_not_derivable` when `containers_only`: a Linux answer lists encrypted
+/// containers only, so it can never say that every volume is encrypted.
 struct CiEncryption {
     std::string summary;
     std::string reason;
 };
-YUZU_EXPORT CiEncryption ci_encryption_summary(std::string_view captured, bool partial_answer);
+YUZU_EXPORT CiEncryption ci_encryption_summary(std::string_view captured, bool partial_answer,
+                                               bool containers_only);
 
 /// The limit of one device_ci section action (chassis, baseboard, swap, machine_id, volumes,
 /// partitions, topology, fc_hba, iscsi and the OS and posture reads). The 15 required actions have
