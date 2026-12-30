@@ -708,8 +708,9 @@ Check read_evidence(std::optional<EvidenceNote>& out, const Json& root,
 
 // --- the root --------------------------------------------------------------------------------
 
-/// pack_format and registry_version, judged before the unknown-key check.
-Check check_versions(const Json& root) {
+/// pack_format and registry_version, judged before the unknown-key check. The registry version goes
+/// into `out`.
+Check check_versions(std::uint32_t& out, const Json& root) {
     if (!root.is_object())
         return make_fault(Code::WrongType, std::string{});
     if (auto f = require_keys(root, std::string{}, {"pack_format"}))
@@ -726,8 +727,10 @@ Check check_versions(const Json& root) {
         return make_fault(Code::WrongType, "registry_version");
     if (registry.is_number_unsigned() && registry.get<std::uint64_t>() > kOutboundRegistryVersion)
         return make_fault(Code::RegistryVersionTooNew, "registry_version");
-    if (!registry.is_number_unsigned() || registry.get<std::uint64_t>() < kOutboundRegistryVersion)
+    if (!registry.is_number_unsigned() ||
+        registry.get<std::uint64_t>() < kMinOutboundRegistryVersion)
         return make_fault(Code::RegistryVersionTooOld, "registry_version");
+    out = static_cast<std::uint32_t>(registry.get<std::uint64_t>());
     return std::nullopt;
 }
 
@@ -740,7 +743,8 @@ std::expected<Pack, PackFault> parse_pack(std::string_view bytes) {
             return std::unexpected(
                 PackFault{Code::Json, std::string{}, std::string{}, doc.error()});
         const Json& root = *doc;
-        if (auto f = check_versions(root))
+        Pack pack;
+        if (auto f = check_versions(pack.registry_version_, root))
             return std::unexpected(std::move(*f));
         if (auto f = check_keys(root, std::string{},
                                 {"pack_format", "registry_version", "name", "version", "throttle",
@@ -749,7 +753,6 @@ std::expected<Pack, PackFault> parse_pack(std::string_view bytes) {
         if (auto f = require_keys(root, std::string{}, {"name", "version", "definitions"}))
             return std::unexpected(std::move(*f));
 
-        Pack pack;
         if (auto f = read_into(pack.name_, root, "name", std::string{}, read_string))
             return std::unexpected(std::move(*f));
         if (!is_identifier(pack.name_))

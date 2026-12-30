@@ -410,10 +410,11 @@ digest_fields(const std::vector<std::string_view>& fields);
                                                         std::string_view definition_id);
 
 /// What a caller key is bound to: pack name, pack version, pack digest, definition id, connection
-/// id, registry version and the canonical variable bytes (canonical_variable_bytes). The same key
-/// with another payload digest is a conflict. A request with an ordering key also binds it: two
-/// more fields, the literal `ordering_key` and the key, follow the variables. Without a key nothing
-/// is appended, so an unkeyed digest is the same value as before ordering keys existed.
+/// id, the registry version the pack states and the canonical variable bytes
+/// (canonical_variable_bytes). The same key with another payload digest is a conflict. A request
+/// with an ordering key also binds it: two more fields, the literal `ordering_key` and the key,
+/// follow the variables. Without a key nothing is appended, so an unkeyed digest is the same value
+/// as before ordering keys existed.
 [[nodiscard]] std::optional<Sha256Digest>
 payload_digest(std::string_view pack, std::uint32_t pack_version, const Sha256Digest& pack_digest,
                std::string_view definition_id, std::int64_t connection_id,

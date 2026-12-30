@@ -798,6 +798,7 @@ TEST_CASE("T-PACK pack_format and registry_version: equal accepted; older, newer
           "[outbound_pack]") {
     static_assert(kPackFormatVersion == 1);
     static_assert(kOutboundRegistryVersion == 6);
+    static_assert(kMinOutboundRegistryVersion == 6);
     expect_ok(minimal());
     const auto with = [](const char* key, json v) {
         auto j = minimal();

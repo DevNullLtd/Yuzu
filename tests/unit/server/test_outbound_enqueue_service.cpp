@@ -119,9 +119,11 @@ TEST_CASE("submit: a good request is stored once, bound to its pack and payload"
     CHECK(row.ttl == kDefaultTtl);
     CHECK(static_cast<std::size_t>(row.body_bytes) ==
           std::string{R"({"title":"secret-title-value"})"}.size());
-    // The stored variables are the exact bytes the digest covers.
-    CHECK(row.payload_digest == *payload_digest("example_api", 1, row.pack_digest, "create_record",
-                                                7, kOutboundRegistryVersion, row.variables));
+    // The stored variables are the exact bytes the digest covers. The pack states registry version
+    // 6, and the digest binds that number, not the highest one the server reads.
+    REQUIRE(rig.catalogue.find_pack("example_api")->registry_version() == 6);
+    CHECK(row.payload_digest ==
+          *payload_digest("example_api", 1, row.pack_digest, "create_record", 7, 6, row.variables));
     CHECK(row.variables.find("secret-title-value") != std::string::npos);
 }
 
@@ -596,12 +598,11 @@ TEST_CASE("submit: an ordering key is stored, bound into the payload digest and 
     CHECK(with_key.ordering_key == "record:42");
     CHECK_FALSE(without.ordering_key.has_value());
     CHECK(with_key.payload_digest == *payload_digest("example_api", 1, with_key.pack_digest,
-                                                     "create_record", 7, kOutboundRegistryVersion,
-                                                     with_key.variables, "record:42"));
+                                                     "create_record", 7, 6, with_key.variables,
+                                                     "record:42"));
     // The unkeyed row's digest is the one computed with no ordering key at all.
     CHECK(without.payload_digest == *payload_digest("example_api", 1, without.pack_digest,
-                                                    "create_record", 7, kOutboundRegistryVersion,
-                                                    without.variables));
+                                                    "create_record", 7, 6, without.variables));
     CHECK(with_key.payload_digest != without.payload_digest);
     // The audit rows say only whether there was a key, never its value.
     CHECK(rig.rows.at(1).detail.find("ordered=true") != std::string::npos);

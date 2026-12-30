@@ -51,6 +51,12 @@ namespace yuzu::server::outbound {
 /// follow kMaxEvidenceNoteBytes. Version 6 includes the probe-and-reconcile guarantee class, its
 /// `OnAbsent` enum and the two settle-delay bounds that follow kMaxDedupWindow.
 inline constexpr std::uint32_t kOutboundRegistryVersion = 6;
+/// The lowest registry version a pack may state. A pack that states a version from this one up to
+/// kOutboundRegistryVersion is read, and may use only what its own version has. This holds while a
+/// new version only adds: a change that refuses, renders or judges differently something an
+/// accepted version allows must raise this constant to the version that makes the change.
+inline constexpr std::uint32_t kMinOutboundRegistryVersion = 6;
+static_assert(kMinOutboundRegistryVersion <= kOutboundRegistryVersion);
 
 /// Whether a request may change the vendor's state.
 enum class Effect : std::uint8_t { Read, Mutation, kCount };

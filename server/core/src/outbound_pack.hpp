@@ -46,7 +46,7 @@ enum class PackFaultCode : std::uint8_t {
     UnknownName,           ///< an enumerator spelling the registry does not have
     PackFormatVersion,     ///< pack_format is not kPackFormatVersion
     RegistryVersionTooNew, ///< the pack needs a newer server
-    RegistryVersionTooOld, ///< the pack must be revised for this registry
+    RegistryVersionTooOld, ///< below kMinOutboundRegistryVersion: the pack must be revised
     BadName,               ///< pack name is not an identifier
     BadNumber,             ///< an integer outside the field's range
     BadPointer,            ///< parse_pack_pointer refused the text
@@ -132,6 +132,9 @@ class Pack {
 public:
     [[nodiscard]] const std::string& name() const noexcept { return name_; }
     [[nodiscard]] std::uint32_t version() const noexcept { return version_; }
+    /// The registry version the pack states: kMinOutboundRegistryVersion to
+    /// kOutboundRegistryVersion.
+    [[nodiscard]] std::uint32_t registry_version() const noexcept { return registry_version_; }
     /// The definitions, in pack order. The span borrows from this object.
     [[nodiscard]] std::span<const RequestDefinition> definitions() const noexcept {
         return definitions_;
@@ -157,6 +160,7 @@ private:
 
     std::string name_;
     std::uint32_t version_ = 0;
+    std::uint32_t registry_version_ = 0;
     std::vector<RequestDefinition> definitions_;
     std::optional<EvidenceNote> receiver_dedup_evidence_;
     std::optional<BudgetHeaders> throttle_;
