@@ -49,15 +49,18 @@ enum class ProcVisibility { visible, hidden, unknown };
 /// The verdict of one /proc mount's comma-separated super-options: `hidepid=<v>` absent, 0, off, 1 or noaccess ->
 /// visible (under hidepid=1 the open is refused with EPERM, not ENOENT; measured as permission_denied for uid 65534 on a
 /// WSL2 6.18 kernel, README Privileges); any other value (2, invisible, 4, ptraceable, or one this code does not know)
-/// -> hidden. Kernels before 5.8 print the number, later ones the name, so both are accepted.
-[[nodiscard]] inline ProcVisibility hidepid_visibility(std::string_view super_options) {
+/// -> hidden. Kernels before 5.8 print the number, later ones the name, so both are accepted. A caller that reads the
+/// files inside /proc/<pid> (pgrep does) passes `needs_contents`: 1 and noaccess hide those too.
+[[nodiscard]] inline ProcVisibility hidepid_visibility(std::string_view super_options,
+                                                       bool needs_contents = false) {
     ProcVisibility v = ProcVisibility::visible;
     while (!super_options.empty()) {
         const std::size_t c = super_options.find(',');
         const std::string_view o = super_options.substr(0, c);
         if (o.starts_with("hidepid=")) {
             const std::string_view val = o.substr(8);
-            if (!(val == "0" || val == "off" || val == "1" || val == "noaccess"))
+            const bool open_only = !needs_contents && (val == "1" || val == "noaccess");
+            if (!(val == "0" || val == "off" || open_only))
                 v = ProcVisibility::hidden;
         }
         if (c == std::string_view::npos)
@@ -70,7 +73,8 @@ enum class ProcVisibility { visible, hidden, unknown };
 /// A line counts when its mount point (field 5) is exactly `/proc` and the filesystem type after the ` - ` separator is
 /// `proc`. The LAST counting line decides (a later mount covers an earlier one) through hidepid_visibility over its
 /// super-options. No counting line -> unknown.
-[[nodiscard]] inline ProcVisibility proc_visibility(std::string_view mountinfo) {
+[[nodiscard]] inline ProcVisibility proc_visibility(std::string_view mountinfo,
+                                                    bool needs_contents = false) {
     std::optional<ProcVisibility> verdict;
     mount_text::for_each_line(mountinfo, [&](std::string_view line) {
         const std::size_t sep = line.find(" - ");
@@ -96,7 +100,7 @@ enum class ProcVisibility { visible, hidden, unknown };
             return;
         std::string_view opts = post.substr(t2 + 1);
         opts = opts.substr(0, opts.find(' '));
-        verdict = hidepid_visibility(opts);
+        verdict = hidepid_visibility(opts, needs_contents);
     });
     return verdict.value_or(ProcVisibility::unknown);
 }

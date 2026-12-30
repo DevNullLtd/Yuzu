@@ -240,6 +240,12 @@ yuzu::antivirus::Host posix_host() {
             return std::string{};
         return std::nullopt;
     };
+    h.read_mounts = []() -> std::optional<std::string> {
+        auto r = yuzu::shared::read_file_no_follow("/proc/self/mountinfo", std::size_t{4} << 20);
+        if (r.ok())
+            return std::move(r.data);
+        return std::nullopt;
+    };
 #else
     h.pgrep = "/usr/bin/pgrep";
 #endif

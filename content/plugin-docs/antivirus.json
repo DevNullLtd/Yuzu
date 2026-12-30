@@ -386,7 +386,7 @@
     },
     {
       "grant": "None — `pgrep` and the `/opt/*` existence checks need no capability.",
-      "if_refused": "A failed `pgrep` or `PlistBuddy` invocation is classified once and forwarded as the action's typed result with the worst runner failure kept; the answer is `constrained` with the runner's token, never a fabricated product list. A `pgrep` exit other than 0 or 1, or an install path or ClamAV database file that cannot be examined (any stat error but not-found), answers `constrained` with `antivirus:probe_failed`, never an empty `supported` list or a `-` date.",
+      "if_refused": "A failed `pgrep` or `PlistBuddy` invocation is classified once and forwarded as the action's typed result with the worst runner failure kept; the answer is `constrained` with the runner's token, never a fabricated product list. A `pgrep` exit other than 0 or 1, or an install path or ClamAV database file that cannot be examined (any stat error but not-found), answers `constrained` with `antivirus:probe_failed`, never an empty `supported` list or a `-` date. A `/proc` that hides other accounts' processes answers `constrained` with `antivirus:processes_hidden`.",
       "measured": "2026-12-29, VM, euid 0",
       "os": "Linux",
       "runs_as": "agent daemon (docs describe default/unprivileged; sample was captured as root on a VM)"
@@ -465,6 +465,12 @@
       "provenance": "`antivirus:deadline_exceeded`, `antivirus:call_in_progress`, `antivirus:abandoned_call_pending`",
       "status": "`CONSTRAINED`",
       "when": "a path check (macOS/Linux) or a WMI query (Windows, `antivirus:deadline_exceeded`) did not answer in its deadline; the daily sync skips the cycle"
+    },
+    {
+      "completeness": "partial",
+      "provenance": "`antivirus:processes_hidden`",
+      "status": "`CONSTRAINED`",
+      "when": "Linux `products`: `/proc` is mounted with `hidepid` other than `0`/`off`, or the mount table could not be read, so another account's process may not be seen. A product with a process to look for that is installed and not seen is `unknown`. A `gid=` exemption is not evaluated"
     },
     {
       "completeness": "partial",

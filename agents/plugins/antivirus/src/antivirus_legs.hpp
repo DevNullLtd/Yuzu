@@ -36,6 +36,7 @@
 #include <yuzu/agent/subprocess_runner.hpp>
 
 #include <inventory_status_row.hpp>
+#include <proc_visibility.hpp>
 #include <wmi_error_token.hpp>
 
 #include <algorithm>
@@ -113,6 +114,8 @@ struct Host {
     /// the file could not be read. Unset on macOS, where pgrep lists no defunct process and is
     /// asked for root's processes only.
     std::function<std::optional<std::string>(const std::string& pid)> read_status;
+    /// The /proc/self/mountinfo text, nullopt when it could not be read. Linux only.
+    std::function<std::optional<std::string>()> read_mounts;
 };
 
 inline constexpr std::chrono::seconds kToolDeadline{5};
@@ -128,6 +131,7 @@ inline constexpr std::string_view kTokenProductsTruncated = "antivirus:products_
 inline constexpr std::string_view kTokenProductUnnamed = "antivirus:product_unnamed";
 inline constexpr std::string_view kTokenBundleUnreadable = "xprotect:bundle_unreadable";
 inline constexpr const char* kTokenProbeFailed = "antivirus:probe_failed";
+inline constexpr const char* kTokenProcessesHidden = "antivirus:processes_hidden";
 inline constexpr const char* kTokenSecurityCenterUnavailable =
     "antivirus:securitycenter2_unavailable";
 inline constexpr const char* kTokenSecurityCenterDenied = "antivirus:securitycenter2_access_denied";
@@ -316,7 +320,7 @@ inline constexpr std::array<Probe, 3> kMacosProbes = {{
 
 inline void probe_vendors(Tools& tools, std::span<const Probe> table,
                           std::span<const std::string> bundle_ids,
-                          std::vector<AvProduct>& found) {
+                          std::vector<AvProduct>& found, bool processes_hidden = false) {
     for (const auto& p : table) {
         if (!p.bundle_prefix.empty() &&
             std::ranges::any_of(bundle_ids, [&](const std::string& id) {
@@ -328,9 +332,13 @@ inline void probe_vendors(Tools& tools, std::span<const Probe> table,
         });
         // The process is not tied to the files, so a name with no install is not `active`.
         const bool running = !p.process.empty() && tools.running(p.process);
+        // Not seeing a process is no evidence it is stopped when other accounts' are hidden.
+        const bool unseen = processes_hidden && !p.process.empty();
         if (running || installed)
-            found.push_back({std::string(p.name),
-                             !installed ? "unknown" : running ? "active" : "installed"});
+            found.push_back({std::string(p.name), !installed ? "unknown"
+                                                  : running  ? "active"
+                                                  : unseen   ? "unknown"
+                                                             : "installed"});
     }
 }
 
@@ -378,8 +386,17 @@ wmi_failure(std::string_view error, const char* unavailable, const char* denied)
 [[nodiscard]] inline Answer linux_products(const Host& h) {
     detail::Tools tools(h);
     std::vector<AvProduct> found;
-    detail::probe_vendors(tools, detail::kLinuxProbes, {}, found);
-    return products_answer(found, tools.failure(), {});
+    // pgrep reads each process's files, so a view that is not known to be open is a partial one.
+    const auto mounts = h.read_mounts ? h.read_mounts() : std::nullopt;
+    const bool hidden = !mounts || yuzu::shared::proc_visibility(*mounts, true) !=
+                                       yuzu::shared::ProcVisibility::visible;
+    detail::probe_vendors(tools, detail::kLinuxProbes, {}, found, hidden);
+    auto a = products_answer(found, tools.failure(), {});
+    if (hidden && a.level == yuzu::shared::StatusLevel::supported) {
+        a.level = yuzu::shared::StatusLevel::constrained;
+        a.token = std::string(kTokenProcessesHidden);
+    }
+    return a;
 }
 
 /// macOS `antivirus.products`: the XProtect bundle, the endpoint-security extension registry,
