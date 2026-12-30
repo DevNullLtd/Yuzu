@@ -681,7 +681,8 @@ agent_test_exe = executable(
     'unit/test_sccm_parsers.cpp',             # Wave 3 PR33d: pure SCM-status mirror + real authority-key/IDispatch decision logic
     'unit/test_sccm_win_actions.cpp',         # Wave 3 PR33d remediation: real sccm.dll driven (Windows SCM/COM)
     'unit/test_bitlocker_windows_wmi.cpp',    # Wave 3: pure WMI-row -> BitLocker output-row mapping
-    'unit/test_bitlocker_linux_parsers.cpp',  # Wave 3: pure dm-crypt uuid / LUKS state parser
+    'unit/test_bitlocker_linux_parsers.cpp',  # Wave 3: pure LUKS device rows and scan-answer rules
+    'unit/test_luks_scan_read.cpp',           # read_luks_devices_bounded over its _for_test seam (agents/core/include/yuzu/agent/luks_scan_read.hpp)
     'unit/test_antivirus_local_dispatcher.cpp', # Wave 3 gate remediation: real antivirus.dll driven
                                                 # end to end via LocalDispatcher (Windows-only; a no-op
                                                 # TU elsewhere via the file's own #ifdef _WIN32 guard)
@@ -5062,6 +5063,15 @@ test('components definition columns',
 test('middleware definition columns',
   _python3_test,
   args: [files('test_middleware_definition.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
+# security.encryption.state (content/definitions/bitlocker.yaml): row_kind first with the discriminator, then the
+# three cells the plugin writes after it.
+test('bitlocker definition columns',
+  _python3_test,
+  args: [files('test_bitlocker_definition.py')],
   suite: 'docs',
   timeout: 30,
 )
