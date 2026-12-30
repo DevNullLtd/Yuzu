@@ -614,7 +614,10 @@ int do_set_start_mode_macos(yuzu::CommandContext& ctx, std::string_view name,
 // services_macos_launchd.hpp.
 const YuzuActionDescriptor kActionDescriptors[] = {
     {"list",
-     /* linux   = */ {YUZU_SUPPORT_SUPPORTED, 2, "runner argv 'systemctl list-units'", nullptr},
+     /* linux   = */
+     {YUZU_SUPPORT_SUPPORTED, 2,
+      "runner argv 'systemctl list-units', plus 'systemctl show --property=Id,Names' with resolve",
+      nullptr},
      /* macos   = */ {YUZU_SUPPORT_SUPPORTED, 2, "runner argv 'launchctl list'", nullptr},
      /* windows = */ {YUZU_SUPPORT_SUPPORTED, 1, "win32_service_api", nullptr}},
     {"running",
