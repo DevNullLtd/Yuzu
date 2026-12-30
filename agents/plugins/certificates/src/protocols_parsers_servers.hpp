@@ -415,6 +415,7 @@ struct ApacheState {
     std::string server_root; ///< `ServerRoot`; the leg seeds it with the configured root
     std::vector<ApacheSection> sections;
     std::size_t vhosts_opened = 0; ///< counted across every file of the source: a block's scope is its ordinal
+    // these two judge ONE server configuration: the leg clears them before each main file
     bool vhost_without_protocols = false; ///< a TLS VirtualHost closed without its own SSLProtocol
     bool global_protocols_set = false;    ///< SSLProtocol seen outside every VirtualHost
 };
@@ -487,7 +488,7 @@ inline bool parse_apache_conf(std::string_view text, const FileCtx& f, ApacheSta
                 }
                 const auto sec = std::move(st.sections.back());
                 st.sections.pop_back();
-                // No default row here: a global SSLProtocol applies wherever it sits (finish_apache_conf).
+                // No default row here: a global SSLProtocol applies wherever it sits (apache_needs_default).
                 if (sec.name == "virtualhost" && sec.ssl_engine && !sec.set_protocols)
                     st.vhost_without_protocols = true;
                 return true;
@@ -558,16 +559,23 @@ inline bool parse_apache_conf(std::string_view text, const FileCtx& f, ApacheSta
     });
 }
 
-/// After every file of an Apache source, when the parse ran to its end: a section still open is malformed;
-/// and TLS VirtualHosts that relied on an inherited SSLProtocol the whole source never set globally give ONE
-/// default row at scope `global` while the source ended complete (decided here because the directive applies
-/// wherever it sits).
+/// TLS VirtualHosts relied on an inherited SSLProtocol that the configuration never set outside one. Decided after a
+/// main file and everything it includes, because the directive applies wherever it sits.
+[[nodiscard]] inline bool apache_needs_default(const ApacheState& st) {
+    return st.vhost_without_protocols && !st.global_protocols_set;
+}
+
+/// The one default row of an Apache source, at scope `global`, only while the source ended complete.
+[[nodiscard]] inline bool emit_apache_default(const FileCtx& f, Emitter& out) {
+    return emit_default_if_complete(out, f, Role::server, "global", "sslprotocol", kImplementationDefault);
+}
+
+/// After one configuration, when the parse ran to its end: a section still open is malformed, and the default row
+/// is written when it is needed.
 inline bool finish_apache_conf(const FileCtx& f, const ApacheState& st, Emitter& out) {
     if (!st.sections.empty())
         out.end().partial(reason::malformed_config);
-    if (st.vhost_without_protocols && !st.global_protocols_set)
-        return emit_default_if_complete(out, f, Role::server, "global", "sslprotocol", kImplementationDefault);
-    return true;
+    return !apache_needs_default(st) || emit_apache_default(f, out);
 }
 
 // ---------------------------------------------------------------------------

@@ -2831,6 +2831,33 @@ TEST_CASE("protocols legs: Apache virtual hosts are numbered across a source and
     CHECK(count("|global|sslprotocol|") == 1);
 }
 
+TEST_CASE("protocols legs: each Apache main file decides for itself whether its virtual hosts need the default row",
+          "[protocols][legs]") {
+    const std::string debian = "/etc/apache2/apache2.conf";
+    const std::string redhat = "/etc/httpd/conf/httpd.conf";
+    const std::string vhost = "<VirtualHost *:443>\nSSLEngine on\n</VirtualHost>\n";
+    const std::string global = "SSLProtocol all\n";
+    const auto defaults = [&](const std::string& first, const std::string& second) {
+        Fake f;
+        f.files[debian] = first;
+        f.files[redhat] = second;
+        const auto g = collect(find(plan_linux(), "linux.apache"), f);
+        CHECK(g.end.state() == CoverageState::complete);
+        std::vector<std::string> out;
+        for (const auto& r : g.rows)
+            if (r.find("|global|sslprotocol|implementation_default") != std::string::npos)
+                out.push_back(r);
+        return out;
+    };
+    const auto one_at = [](const std::vector<std::string>& rows, const std::string& path) {
+        return rows.size() == 1 && rows[0].find(path) != std::string::npos;
+    };
+    CHECK(one_at(defaults(global + vhost, vhost), redhat));
+    CHECK(one_at(defaults(vhost, global + vhost), debian));
+    CHECK(one_at(defaults(vhost, vhost), debian));
+    CHECK(defaults(global + vhost, global + vhost).empty());
+}
+
 TEST_CASE("protocols legs: an absent IncludeOptional target is not a gap, an absent Include target is", "[protocols][legs]") {
     const auto run_one = [](std::string_view directive) {
         Fake f;

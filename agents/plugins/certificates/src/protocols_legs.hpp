@@ -550,10 +550,11 @@ public:
     Src(const Src&) = delete;
     Src& operator=(const Src&) = delete;
 
-    /// Apache's state, one for the source across its main files, so virtual hosts are numbered once and the default
-    /// row is decided once; `apache_main` is the last main file parsed (empty for any other source).
+    /// Apache's state, one for the source across its main files, so virtual hosts are numbered once. Each main file
+    /// is its own server configuration, so whether it needs the default row is judged per file; the source writes
+    /// ONE, at `apache_default_at`, the first main file that needs it (empty: none does).
     ApacheState apache;
-    std::string apache_main;
+    std::string apache_default_at;
 
     Emitter& out() { return out_; }
     ParseEnd& end() { return end_; }
@@ -953,8 +954,8 @@ using FileParse = std::function<bool(Src&, const std::string& path, std::string_
                     return src.finish(true);
             }
         }
-        if (!src.apache_main.empty())
-            finish_apache_conf(src.ctx(src.apache_main), src.apache, src.out()); // false: the sink stopped, as below
+        if (!src.apache_default_at.empty()) // false: the sink stopped, as below
+            (void)emit_apache_default(src.ctx(src.apache_default_at), src.out());
         return src.finish(true);
     };
     return s;
@@ -993,12 +994,14 @@ inline FileParse apache_parse(std::string server_root) {
     return [server_root](Src& s, const std::string& path, std::string_view text) {
         ApacheState& st = s.apache;
         st.server_root = server_root;
-        s.apache_main = path;
+        st.vhost_without_protocols = st.global_protocols_set = false;
         const bool more = parse_apache_conf(text, s.ctx(path), st, s.out(), s.include_fn({server_root, false}),
                                             s.include_fn({server_root, false}, true));
         if (more && !st.sections.empty())
             s.out().end().partial(reason::malformed_config); // a section this main file left open
         st.sections.clear();
+        if (more && s.apache_default_at.empty() && apache_needs_default(st))
+            s.apache_default_at = path;
         return more;
     };
 }
