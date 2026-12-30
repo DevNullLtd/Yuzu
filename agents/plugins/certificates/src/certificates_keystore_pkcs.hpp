@@ -536,9 +536,15 @@ struct SafeWalk {
     return der::oid_to_string(der::content_of(b, t)).value_or(std::string{});
 }
 
-/// The two attributes of a bag that matter, from its attribute SET.
-inline void read_attributes(std::span<const unsigned char> b, const der::Tlv& set, std::optional<std::string>& friendly,
-                            std::optional<std::string>& key_id) {
+/// The two attributes of a bag that matter.
+struct BagAttributes {
+    std::optional<std::string> friendly_name;
+    std::optional<std::string> local_key_id; ///< hex
+};
+
+/// The attributes of a bag, from its attribute SET.
+[[nodiscard]] inline BagAttributes read_attributes(std::span<const unsigned char> b, const der::Tlv& set) {
+    BagAttributes out;
     der::Reader attrs = der::Reader::children(b, set);
     while (const auto attr = attrs.next()) {
         der::Reader f = der::Reader::children(b, *attr);
@@ -553,12 +559,19 @@ inline void read_attributes(std::span<const unsigned char> b, const der::Tlv& se
         const std::string oid = oid_text(b, *id);
         if (oid == kOidFriendlyName && value->is_universal(der::kBmp)) {
             if (auto text = der::to_utf8(der::kBmp, der::content_of(b, *value)))
-                friendly = std::move(*text);
+                out.friendly_name = std::move(*text);
         } else if (oid == kOidLocalKeyId && value->is_universal(der::kOctetString)) {
-            key_id = der::hex(der::content_of(b, *value));
+            out.local_key_id = der::hex(der::content_of(b, *value));
         }
     }
+    return out;
 }
+
+/// What the walk of one SafeContents gave. `walk` holds what was read before a failure too.
+struct SafeContents {
+    SafeWalk walk;
+    bool well_formed = false;
+};
 
 /// Walks one SafeContents (a SEQUENCE OF SafeBag) under the file's `budget`: each bag is one nested read and each
 /// certificate one delivered object, charged with its octets. A refusal ends the walk with what it took kept and the
@@ -566,25 +579,32 @@ inline void read_attributes(std::span<const unsigned char> b, const der::Tlv& se
 /// malformed. A certificate bag gives its certificate; a key bag is counted, and one with no localKeyID makes the key
 /// answer unknown; every other bag is skipped. False when the structure is not a SafeContents (also how a wrong
 /// password on a safe that has no MAC shows itself: the decrypt "succeeds" into noise).
-[[nodiscard]] inline bool walk_safe_contents(std::span<const unsigned char> b, SafeWalk& w, sc::Budget& budget) {
+[[nodiscard]] inline SafeContents walk_safe_contents(std::span<const unsigned char> b, sc::Budget& budget) {
+    SafeContents out;
+    SafeWalk& w = out.walk;
+    const auto done = [&out] {
+        out.well_formed = true;
+        return std::move(out);
+    };
     const auto root = der::read(b, 0, b.size());
     if (!root || !root->is_universal(der::kSequence) || root->end() != b.size())
-        return false;
+        return out;
     der::Reader bags = der::Reader::children(b, *root);
     while (!bags.empty()) {
         if (!budget.step())
-            return true;
+            return done();
         const auto bag = bags.next();
         if (!bag || !bag->is_universal(der::kSequence))
-            return false;
+            return out;
         der::Reader f = der::Reader::children(b, *bag);
         const auto id = f.next();
         const auto value = f.next();
         if (!id || !value || !id->is_universal(der::kOid) || !value->is(der::kContext, 0))
-            return false;
-        std::optional<std::string> friendly, key_id;
+            return out;
+        BagAttributes bag_attrs;
         if (const auto attrs = f.next(); attrs && attrs->is_universal(der::kSet))
-            read_attributes(b, *attrs, friendly, key_id);
+            bag_attrs = read_attributes(b, *attrs);
+        auto& [friendly, key_id] = bag_attrs;
         const std::string oid = oid_text(b, *id);
         if (oid == kOidKeyBag || oid == kOidShroudedKeyBag) { // counted, never parsed
             if (key_id && w.key_ids.size() < sc::kMaxCertsPerSource)
@@ -597,12 +617,12 @@ inline void read_attributes(std::span<const unsigned char> b, const der::Tlv& se
             der::Reader cb = der::Reader::children(b, *value);
             const auto bag_value = cb.next();
             if (!bag_value || !bag_value->is_universal(der::kSequence))
-                return false;
+                return out;
             der::Reader c = der::Reader::children(b, *bag_value);
             const auto cert_id = c.next();
             const auto cert_val = c.next();
             if (!cert_id || !cert_val || !cert_id->is_universal(der::kOid) || !cert_val->is(der::kContext, 0))
-                return false;
+                return out;
             if (oid_text(b, *cert_id) != kOidX509Cert) {
                 w.foreign = true; // an sdsi certificate: not an X.509 one, and said so
                 continue;
@@ -610,14 +630,14 @@ inline void read_attributes(std::span<const unsigned char> b, const der::Tlv& se
             der::Reader o = der::Reader::children(b, *cert_val);
             const auto octets = o.next();
             if (!octets || !octets->is_universal(der::kOctetString))
-                return false;
+                return out;
             const auto der_bytes = der::content_of(b, *octets);
             if (!budget.admit_object(der_bytes.size()))
-                return true;
+                return done();
             w.certs.push_back({yuzu::shared::SecretOctets(der_bytes), std::move(friendly), std::move(key_id)});
         }
     }
-    return true;
+    return done();
 }
 
 /// How the cipher of a safe is reached.
@@ -880,8 +900,10 @@ struct PbeInfo {
         PKCS7* safe = sk_PKCS7_value(safes.get(), i);
         const int type = OBJ_obj2nid(safe->type);
         if (type == NID_pkcs7_data && safe->d.data != nullptr) {
-            if (!detail::walk_safe_contents({safe->d.data->data, static_cast<std::size_t>(safe->d.data->length)}, walk,
-                                            budget)) {
+            detail::SafeContents read =
+                detail::walk_safe_contents({safe->d.data->data, static_cast<std::size_t>(safe->d.data->length)}, budget);
+            walk.absorb(std::move(read.walk));
+            if (!read.well_formed) {
                 gap(cd::CoverageState::partial, "unreadable_file");
                 all_read = false;
             }
@@ -911,13 +933,15 @@ struct PbeInfo {
                 }
                 // a fresh walk per attempt (a wrong password that half-parses never pollutes the file's walk), under
                 // the file's one budget
-                detail::SafeWalk probe;
-                if (decrypted && detail::walk_safe_contents({reinterpret_cast<const unsigned char*>(scratch.data()), scratch.size()},
-                                                            probe, budget)) {
+                if (!decrypted)
+                    continue;
+                detail::SafeContents probe = detail::walk_safe_contents(
+                    {reinterpret_cast<const unsigned char*>(scratch.data()), scratch.size()}, budget);
+                if (probe.well_formed) {
                     opened = true;
                     if (!password)
                         password = tries[t];
-                    walk.absorb(std::move(probe));
+                    walk.absorb(std::move(probe.walk));
                 }
             }
             guessed = guessed || !has_mac;
