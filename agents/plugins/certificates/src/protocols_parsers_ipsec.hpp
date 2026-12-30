@@ -243,8 +243,10 @@ struct OpenvpnScan {
 
 /// The one walk over an OpenVPN file: `fn(line_no, line)` sees every directive line outside an inline block
 /// (`<key>` ... `</key>`); blank and comment lines and the blocks are never offered, and the blocks are not read.
+/// With `enter_connection` a `<connection>` block is not one of them: it holds directives, so its lines are offered
+/// (an inline block inside it is still skipped).
 template <typename Fn>
-inline OpenvpnScan for_each_openvpn_directive(std::string_view text, Fn&& fn) {
+inline OpenvpnScan for_each_openvpn_directive(std::string_view text, Fn&& fn, bool enter_connection = false) {
     std::string skip;
     OpenvpnScan scan;
     scan.ok = for_each_line(text, [&](std::size_t no, std::string_view raw) {
@@ -256,6 +258,8 @@ inline OpenvpnScan for_each_openvpn_directive(std::string_view text, Fn&& fn) {
                 skip.clear();
             return true;
         }
+        if (enter_connection && (line == "<connection>" || line == "</connection>"))
+            return true;
         if (line[0] == '<') {
             const auto close = line.find('>');
             skip = "</" + std::string(line.substr(1, close == std::string_view::npos ? 0 : close - 1)) + ">";
@@ -268,7 +272,8 @@ inline OpenvpnScan for_each_openvpn_directive(std::string_view text, Fn&& fn) {
 }
 
 /// client if the file says `client` or `remote`, server if `server`, `server-bridge` or `mode server`,
-/// both if it says both, else unknown. Inline blocks are not looked into.
+/// both if it says both, else unknown. A `<connection>` block's lines count (its `remote`); other inline blocks are
+/// not looked into.
 inline Role openvpn_role(std::string_view text) {
     bool client = false, server = false;
     for_each_openvpn_directive(text, [&](std::size_t, std::string_view line) {
@@ -276,7 +281,7 @@ inline Role openvpn_role(std::string_view text) {
         client |= word == "client" || word == "remote";
         server |= word == "server" || word == "server-bridge" || (word == "mode" && lower_ascii(line).find("server") != std::string::npos);
         return true;
-    });
+    }, /*enter_connection=*/true);
     return client && server ? Role::both : client ? Role::client : server ? Role::server : Role::unknown;
 }
 

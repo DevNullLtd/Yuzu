@@ -922,3 +922,16 @@ TEST_CASE("protocols ipsec: a WLAN or wired profile with a DOCTYPE or an entity 
     CHECK(ok.rows.size() == 1);
     CHECK(ok.end.state() == CoverageState::complete);
 }
+
+TEST_CASE("protocols openvpn: a remote inside a connection block gives the client role, a key block reaches no row",
+          "[protocols][openvpn]") {
+    const std::string text = "<connection>\nremote vpn.example.com 1194\n<key>\nS3CRET-nested\n</key>\n</connection>\n"
+                             "<key>\nS3CRET-inline\n</key>\ntls-version-min 1.2\n";
+    const auto r = run([&](Emitter& out) {
+        REQUIRE(parse_openvpn_conf(text, ctx("linux.openvpn", "openvpn", Family::tls, "/etc/openvpn/a.conf"), out));
+    });
+    REQUIRE(r.rows.size() == 1);
+    CHECK(S(r.rows[0]).role == Role::client);
+    CHECK(r.end.state() == CoverageState::complete);
+    CHECK(format_row(r.rows[0]).find("S3CRET") == std::string::npos);
+}
