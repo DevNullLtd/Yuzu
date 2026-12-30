@@ -331,45 +331,50 @@ struct Look {
     bool same{false};          ///< Version only: digest, bytes and digest-of-bytes all equal
 };
 
-/// Looks the pack up by its key, and only when no row has it, by its digest. Two plain reads, so a
-/// start that finds every pack stored takes no row or insert lock and uses no id. Returns nothing,
-/// logged, when a statement fails or an answer has the wrong shape.
+/// Looks the pack up in ONE statement, so one snapshot: every row that is the shipped row of its
+/// name and version, or holds its digest. A row of the key is preferred; a row that only holds the
+/// digest is Digest; no row is Nothing. A read, so a start that finds every pack stored takes no
+/// row or insert lock and uses no id. Returns nothing, logged, when the statement fails, an answer
+/// has the wrong shape, or more than one row is the key's or more than one other row holds the
+/// digest.
 std::optional<Look> look_up(PGconn* conn, const std::string& name, const std::string& version,
                             const std::string& digest_hex, const std::string& content_hex) {
-    const pg::PgResult by_key = pg::exec_params(
+    const pg::PgResult res = pg::exec_params(
         conn,
-        "SELECT encode(digest, 'hex'), content = decode($3, 'hex'), digest = sha256(content) "
-        "FROM outbound_pack_store.pack WHERE source = 'shipped' AND name = $1 AND version = "
-        "$2::bigint",
-        std::vector<std::string>{name, version, content_hex});
-    const int rows = by_key.status() == PGRES_TUPLES_OK ? PQntuples(by_key.get()) : -1;
-    const bool shaped =
-        rows == 0 ||
-        (rows == 1 && PQnfields(by_key.get()) == 3 && is_digest_hex(text_at(by_key, 0, 0)) &&
-         (text_at(by_key, 0, 1) == "t" || text_at(by_key, 0, 1) == "f") &&
-         (text_at(by_key, 0, 2) == "t" || text_at(by_key, 0, 2) == "f"));
-    if (!shaped) {
-        spdlog::error("OutboundPackStore: {}", failure(by_key, "look-up failed"));
-        return std::nullopt;
+        "SELECT (source = 'shipped' AND name = $1 AND version = $2::bigint), "
+        "encode(digest, 'hex'), content = decode($3, 'hex'), digest = sha256(content) "
+        "FROM outbound_pack_store.pack WHERE (source = 'shipped' AND name = $1 AND version = "
+        "$2::bigint) OR digest = decode($4, 'hex')",
+        std::vector<std::string>{name, version, content_hex, digest_hex});
+    const auto is_bool = [&](int row, int column) {
+        return text_at(res, row, column) == "t" || text_at(res, row, column) == "f";
+    };
+    const int rows = res.status() == PGRES_TUPLES_OK ? PQntuples(res.get()) : -1;
+    bool shaped = rows >= 0 && rows <= 2 && (rows == 0 || PQnfields(res.get()) == 4);
+    int key_rows = 0;
+    int key_at = -1;
+    for (int row = 0; shaped && row < rows; ++row) {
+        shaped = is_bool(row, 0) && is_digest_hex(text_at(res, row, 1)) && is_bool(row, 2) &&
+                 is_bool(row, 3);
+        if (shaped && text_at(res, row, 0) == "t") {
+            ++key_rows;
+            key_at = row;
+        }
     }
-    if (rows == 1) {
-        Look look;
-        look.held = Held::Version;
-        look.stored_digest = std::string{text_at(by_key, 0, 0)};
-        look.same = look.stored_digest == digest_hex && text_at(by_key, 0, 1) == "t" &&
-                    text_at(by_key, 0, 2) == "t";
-        return look;
-    }
-    const pg::PgResult by_digest = pg::exec_params(
-        conn, "SELECT 1 FROM outbound_pack_store.pack WHERE digest = decode($1, 'hex')",
-        std::vector<std::string>{digest_hex});
-    const int held = by_digest.status() == PGRES_TUPLES_OK ? PQntuples(by_digest.get()) : -1;
-    if (held < 0 || held > 1 || (held == 1 && PQnfields(by_digest.get()) != 1)) {
-        spdlog::error("OutboundPackStore: {}", failure(by_digest, "look-up by digest failed"));
+    // At most one row is the key's and at most one other row holds the digest.
+    if (!shaped || key_rows > 1 || rows - key_rows > 1) {
+        spdlog::error("OutboundPackStore: {}", failure(res, "look-up failed"));
         return std::nullopt;
     }
     Look look;
-    look.held = held == 1 ? Held::Digest : Held::Nothing;
+    if (key_rows == 1) {
+        look.held = Held::Version;
+        look.stored_digest = std::string{text_at(res, key_at, 1)};
+        look.same = look.stored_digest == digest_hex && text_at(res, key_at, 2) == "t" &&
+                    text_at(res, key_at, 3) == "t";
+    } else if (rows == 1) {
+        look.held = Held::Digest;
+    }
     return look;
 }
 

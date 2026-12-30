@@ -917,7 +917,9 @@ must carry a visible `docs-unchanged: <section> — <reason>` line, which
 the job prints. It diffs the `refs/pull/<N>/merge` commit against that
 commit's first parent, so the change it judges is exactly the PR's own,
 however far the target branch has moved since `base.sha` was recorded;
-the spawn scan's grandfathering base is taken the same way. The two
+the spawn scan's grandfathering base is taken the same way, and so is the
+base of the outbound pack digest list (a step of `docs-lint-changelog-docs`,
+which feeds the `CHANGELOG order` check). The three
 bases come from `scripts/ci/pr-merge-parent.sh`, which fails the job
 closed when the checked-out merge commit does not merge the PR's head
 (push again for a fresh run: a re-run reuses the same event); its

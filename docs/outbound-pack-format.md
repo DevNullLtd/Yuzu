@@ -76,7 +76,7 @@ The comparison covers the bytes and digest of the versions this server ships, an
 A pack whose bytes change under the same `version` is a different pack to the sender: a request
 records the pack's digest when it is queued, and a request whose pack has another digest when it is
 about to be sent ends `dead` with `pack_changed` and is not sent. This is why the digest list requires a
-new `version` for changed bytes, and why the requests queued for a pack should be sent before a
+new `version` for changed bytes, and why the requests queued for a pack should finish before a
 build that changes it is installed.
 
 The server does not start when the pack store cannot be created or checked, or when a shipped pack

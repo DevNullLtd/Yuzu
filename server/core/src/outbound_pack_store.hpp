@@ -79,15 +79,15 @@ public:
 
     [[nodiscard]] bool is_open() const noexcept { return open_; }
 
-    /// Parses `bytes`, then in one READ COMMITTED transaction looks up the shipped row of that name
-    /// and version and, if there is none, any row that holds the digest. Only when neither exists
-    /// does it insert the pack and its definitions, and it then looks again. A call that finds the
-    /// pack stored writes nothing, takes no row or insert lock and uses no id. The stored bytes and
-    /// digest are compared with `bytes`. `file` is the content file name and `build` the server
-    /// version; both are recorded with a new row only. Two servers may call it at once: one adds
-    /// the row, the other waits for it and compares. A Database fault is also returned when the
-    /// insert stored no row and no row holds the version or the bytes, which means the id sequence
-    /// is behind the stored ids.
+    /// Parses `bytes`, then in one READ COMMITTED transaction looks up, in one statement, the
+    /// shipped row of that name and version and any row that holds the digest. Only when neither
+    /// exists does it insert the pack and its definitions, and it then looks again. A call that
+    /// finds the pack stored writes nothing, takes no row or insert lock and uses no id. The stored
+    /// bytes and digest are compared with `bytes`. `file` is the content file name and `build` the
+    /// server version; both are recorded with a new row only. Two servers may call it at once: one
+    /// adds the row, the other waits for it and compares. A Database fault is also returned when
+    /// the insert stored no row and no row holds the version or the bytes, which means the id
+    /// sequence is behind the stored ids.
     [[nodiscard]] std::expected<PackRecord, PackRecordFault>
     record_shipped(std::string_view file, std::string_view bytes, std::string_view build);
 

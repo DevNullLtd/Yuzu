@@ -33,6 +33,8 @@ Left out, and why:
     database.
   * `NOT a.attisdropped` in the columns probe: a dropped column's row is renamed, so no expected
     text matches it, and the probe is not exact.
+  * The look-up's row-count bound (`rows <= 2`): three rows imply more than one row of the version
+    or of the digest, which the next test refuses, so the bound changes nothing.
   * The insert answering more than one row or another column count, and the look-ups answering
     other columns than the statements name: no database state does it (the suite header says so).
   * A check replaced by another expression under the same name: the keys-and-checks probe reads only
@@ -121,6 +123,8 @@ T_IMPORTED = ("pack store[pg]: an imported row with a shipped name and version d
               "shipped pack")
 T_OTHERBYTES = ("pack store[pg]: the same name and version with other bytes is a mismatch, and "
                 "nothing is written")
+T_KEYROW = ("pack store[pg]: the row of the version is the one compared when another row holds "
+            "the server's bytes")
 T_ALTERED = "pack store[pg]: stored bytes that were altered under the same digest are a mismatch"
 T_DIGEST = ("pack store[pg]: a stored digest that is not the server's is a mismatch even when the "
             "bytes are equal")
@@ -233,8 +237,8 @@ CHANGE_EXPECTED_DEFINITION = '"definition:definition_no_change:27:O:true",'
 GUARD_RAISE = ('"  RAISE EXCEPTION \'outbound_pack_store: % on % is refused\', TG_OP, '
                'TG_TABLE_NAME\\n"\n'
                '    "    USING ERRCODE = \'integrity_constraint_violation\';\\n"')
-SAME = ('look.same = look.stored_digest == digest_hex && text_at(by_key, 0, 1) == "t" &&\n'
-        '                    text_at(by_key, 0, 2) == "t";')
+SAME = ('look.same = look.stored_digest == digest_hex && text_at(res, key_at, 2) == "t" &&\n'
+        '                    text_at(res, key_at, 3) == "t";')
 INSERT_FAULT = ('spdlog::error("OutboundPackStore: {}", failure(added, "pack insert failed"));\n'
                 '                return std::unexpected(Fault::Database);')
 MISSING_LOG = ('spdlog::error("OutboundPackStore: missing or altered ({}): {}", probe.what, '
@@ -419,7 +423,7 @@ MUTANTS = [
     ("35-file-and-build-are-swapped", ("store",), T_COLUMNS, [
         (STORE_CPP, replace_once(FILE_BUILD,
                                  'content_hex, std::string{build}, std::string{file}});'))]),
-    # 36 a conflict on the digest is an error, not an answer
+    # 36 a conflict on the id is an error with another log line, not "the insert stored no row"
     ("36-conflict-names-only-the-version-key", ("store",), T_SEQUENCE, [
         (STORE_CPP, replace_once("ON CONFLICT DO NOTHING RETURNING id",
                                  "ON CONFLICT (source, name, version) DO NOTHING RETURNING id"))]),
@@ -459,19 +463,23 @@ MUTANTS = [
         (STORE_CPP, replace_once("            if (inserted) {\n", "            if (true) {\n"))]),
 
     # --- record_shipped: the look-ups and the answer ---
-    # 45 the look-up reads a row of another source
-    ("45-read-back-ignores-the-source", ("store",), T_IMPORTED, [
-        (STORE_CPP, replace_once("WHERE source = 'shipped' AND name = $1",
-                                 "WHERE name = $1"))]),
+    # 45 the look-up selects a row of another source as the version's
+    ("45-look-up-selects-a-row-of-another-source", ("store",), T_IMPORTED, [
+        (STORE_CPP, replace_once("pack WHERE (source = 'shipped' AND name = $1",
+                                 "pack WHERE (name = $1"))]),
+    # 45b the flag that says "this is the version's row" ignores the source
+    ("45b-look-up-flag-ignores-the-source", ("store",), T_IMPORTED, [
+        (STORE_CPP, replace_once('"SELECT (source = \'shipped\' AND name = $1',
+                                 '"SELECT (name = $1'))]),
     # 46 only the digest is compared
     ("46-only-the-digest-is-compared", ("store",), T_ALTERED, [
-        (STORE_CPP, replace_once(SAME, "const bool same = record.stored_digest == digest_hex;"))]),
+        (STORE_CPP, replace_once(SAME, "look.same = look.stored_digest == digest_hex;"))]),
     # 47 only the bytes are compared
     ("47-only-the-bytes-are-compared", ("store",), T_DIGEST, [
-        (STORE_CPP, replace_once(SAME, 'const bool same = text_at(stored, 0, 1) == "t";'))]),
+        (STORE_CPP, replace_once(SAME, 'look.same = text_at(res, key_at, 2) == "t";'))]),
     # 48 only the stored digest being the stored bytes' own is compared
     ("48-only-the-digest-of-the-stored-bytes-is-compared", ("store",), T_OTHERBYTES, [
-        (STORE_CPP, replace_once(SAME, 'const bool same = text_at(stored, 0, 2) == "t";'))]),
+        (STORE_CPP, replace_once(SAME, 'look.same = text_at(res, key_at, 3) == "t";'))]),
     # 49 a mismatch answers as a database fault
     ("49-mismatch-answers-as-a-fault", ("store",), T_OTHERBYTES + "; " + T_COUNTED, [
         (STORE_CPP, replace_once(STATE_FROM_LOOK,
@@ -510,7 +518,7 @@ MUTANTS = [
         (STORE_CPP, replace_once('record->stored_digest.empty() ? "none" : record->stored_digest,',
                                  '"none",'))]),
     # 57 the log line has no server digest
-    ("57-log-line-lacks-the-program-digest", ("store",), T_COUNTED, [
+    ("57-log-line-lacks-the-server-digest", ("store",), T_COUNTED, [
         (STORE_CPP, replace_once(MISMATCH_LOG_TAIL, MISMATCH_LOG_TAIL.replace(
             "record->shipped_digest);", "std::string{});")))]),
     # 58 the log line carries the pack's bytes
@@ -553,8 +561,19 @@ MUTANTS = [
                                  "        if (true) {\n"))]),
     # 66 the digest is never looked up
     ("66-digest-is-not-looked-up", ("store",), T_HELD, [
-        (STORE_CPP, replace_once("look.held = held == 1 ? Held::Digest : Held::Nothing;",
-                                 "look.held = Held::Nothing;"))]),
+        (STORE_CPP, replace_once("        look.held = Held::Digest;", "        look.held = Held::Nothing;"))]),
+    # 66b the flag is ignored: every selected row counts as the version's
+    ("66b-look-up-flag-is-ignored", ("store",), T_HELD, [
+        (STORE_CPP, replace_once('if (shaped && text_at(res, row, 0) == "t") {',
+                                 "if (shaped) {"))]),
+    # 66c the version's row is not preferred: a row that holds the digest wins
+    ("66c-look-up-does-not-prefer-the-version-row", ("store",), T_KEYROW, [
+        (STORE_CPP, replace_once("    if (key_rows == 1) {\n", "    if (key_rows == 1 && rows == 1) {\n")),
+        (STORE_CPP, replace_once("    } else if (rows == 1) {\n", "    } else if (rows >= 1) {\n"))]),
+    # 66d more than one row of the version, or of the digest, is accepted
+    ("66d-look-up-accepts-more-than-one-row", ("store",), T_WRONG, [
+        (STORE_CPP, replace_once("if (!shaped || key_rows > 1 || rows - key_rows > 1) {",
+                                 "if (!shaped) {"))]),
     # 67 the second look-up is assumed to find the row
     ("67-second-look-up-is-assumed", ("store",), T_WRONG + "; " + T_SEQUENCE, [
         (STORE_CPP, replace_once("            look = look_up(conn, record.name, version, digest_hex, content_hex);",

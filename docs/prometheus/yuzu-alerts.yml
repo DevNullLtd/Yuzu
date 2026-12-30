@@ -11267,10 +11267,10 @@ groups:
         annotations:
           summary: "A stored outbound pack differs from the server's copy ({{ $labels.job }}, {{ $labels.instance }})"
           description: >-
-            On {{ $labels.instance }}, {{ $value | printf "%.0f" }} shipped outbound packs have no
-            stored version equal to the server's copy, as found when it started. The stored row
+            On {{ $labels.instance }}, shipped outbound packs with no stored version equal to the
+            server's copy, as found when it started: {{ $value | printf "%.0f" }}. The stored row
             changes no send. A pack with changed bytes ends the requests still to be sent for it
-            (`pack_changed`), so let that queue empty before installing a build that changes a pack.
+            (`pack_changed`), so let those requests finish before installing a build that changes a pack.
             The server log names each pack, its version and both digests; the runbook says what to
             do. The value clears when that server restarts and finds none.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#a-stored-pack-differs-from-the-servers-copy"

@@ -1253,12 +1253,17 @@ when it began.
      line, with both digests, to the project.
   2. A build whose pack file has a higher `version` stores the new version beside the old one, and
      its start reports 0. Installing it also changes the pack the sender uses, so every request
-     still to be sent for that pack ends `dead` (`pack_changed`). Let the queue of
-     that pack empty first: list `GET /api/v1/outbound/requests?state=<state>` (or
-     `list_outbound_requests`) for `pending`, `sending`, `retry_wait` and `needs_resolution`, and
-     wait until none names the pack. Use a role with `OutboundRequestAll:Read`, or the list shows only
-     your own requests, and read every page. A `dead` request keeps its caller key: to send the same
-     payload again, use a new one.
+     still to be sent for that pack ends `dead` (`pack_changed`). Let the requests of
+     that pack finish first:
+     - Stop the callers that submit requests for that pack. Do not pause the connection: a paused
+       connection holds its requests, and they never finish.
+     - List `GET /api/v1/outbound/requests?state=<state>` (or `list_outbound_requests`) for `pending`,
+       `sending` and `retry_wait`, and wait until none names the pack. Use a role with
+       `OutboundRequestAll:Read`, or the list shows only your own requests, and read every page.
+     - List `needs_resolution` too. Those wait for a check or for you: let an open check end, and
+       resolve the others.
+
+     A `dead` request keeps its caller key: to send the same payload again, use a new one.
   3. In an evaluation or test database that holds nothing you need, create a new database and
      start the server on it.
   Each replica clears its own value when it restarts and finds no mismatch.
@@ -1273,22 +1278,57 @@ every replica before you repair a database object. A stored pack that differs fr
 does not refuse the start (see [A stored pack
 differs](#a-stored-pack-differs-from-the-servers-copy)).
 
+**Triggers.** The store has four triggers that refuse changes: `pack_no_change` and `pack_no_truncate`
+on `pack`, `definition_no_change` and `definition_no_truncate` on `definition`. The log lines are
+`OutboundPackStore: missing or altered (triggers): <text>` for one it expects and does not find, and
+`OutboundPackStore: found but not expected (triggers): <text>` for one it finds and does not expect.
+The text is `<table>:<name>:<type>:<state>:<guard>`: the type is 27 (UPDATE and DELETE) or 34
+(TRUNCATE) for the store's own, the state is `O` on, `D` switched off, `A` always or `R` replica
+sessions only, and the guard is `true` when the trigger calls the store's own function. Repair as the
+role that owns the tables, with every replica stopped, and put a name with capital letters in double
+quotes:
+
+- **One of the four names is found with state `D`, `A` or `R`:**
+  `ALTER TABLE outbound_pack_store.<table> ENABLE TRIGGER <name>;`. Find out who switched it off:
+  rows could be changed while it was off, and the comparison at start covers only the bytes and
+  digest of the versions this server ships.
+- **Another name is found with the guard `true`, and one of the four is missing:** it was renamed.
+  `ALTER TRIGGER <name> ON outbound_pack_store.<table> RENAME TO <the missing name>;`.
+- **Another name is found with the guard `false`:** someone added it. Find out who uses it first (it can
+  belong to a database audit tool), then `DROP TRIGGER <name> ON outbound_pack_store.<table>;`. The
+  server does not start while it is there. Never drop one of the four.
+- **One of the four is missing and was not renamed, or is found with state `O`:** it is missing or
+  changed. Read "a missing or changed part" in the table.
+
 | Log line | Cause | Action |
 |---|---|---|
-| `OutboundPackStore: found but not expected (triggers): <table>:<name>:<type>:<state>:<flag>`, where the name is `pack_no_change` or `pack_no_truncate` on `pack`, or `definition_no_change` or `definition_no_truncate` on `definition`, and the state is `D`, `A` or `R` | One of the store's own four triggers is switched off (`D`), always on (`A`) or on for replica sessions only (`R`). The log also has a `missing or altered (triggers)` line with the text the server expects | `ALTER TABLE outbound_pack_store.<table> ENABLE TRIGGER <name>;` as the role that owns the table, once for each trigger named, then start the server |
-| The same line with any other name | Someone added a trigger to `pack` or `definition`. If the log also has a `missing or altered (triggers)` line, one of the four was renamed instead | Added: `DROP TRIGGER <name> ON outbound_pack_store.<table>;` as the table owner, then start the server. Renamed: `ALTER TRIGGER <name> ON outbound_pack_store.<table> RENAME TO <the name in the missing line>;`. Never drop one of the four |
-| `OutboundPackStore: missing or altered (<columns, keys and checks, or triggers>): <text>`, with no line of the first kind for the same trigger; or one of the four triggers found with state `O` | A table, column, key, check or trigger is missing or changed. The check stops at the first of the three kinds that fails | The server repairs nothing. This needs a restore of the database as described in [server administration](user-manual/server-admin.md#backing-up-postgresql-state). A restore returns every store in the database to the state of the backup, so read what that takes back first |
+| `OutboundPackStore: missing or altered (columns)` or `(keys and checks)`, or a trigger that the list above sends here | A missing or changed part. The check reads the columns, then the keys and checks, then the triggers, and stops at the first kind that fails | The server repairs nothing. This needs a restore of the database from a backup made before the damage: read [restoring the database for the pack store](#restoring-the-database-for-the-pack-store) first |
 | A `PgMigrationRunner:` line that names `outbound_pack_store` and says `is at version 0 in schema_meta but its schema already contains tables` | The migration record does not fit the tables | As the row above |
-| A `PgMigrationRunner:` line that names `outbound_pack_store` and says it `recorded migration v1` with another SHA-256, or that a recorded hash `is not a lowercase SHA-256` | The recorded migration is not the one this build has, or the record is damaged | Do not change the database. Follow [the section on a recorded migration that differs](user-manual/upgrading.md#behaviour-change-a-postgres-store-refuses-to-open-when-its-recorded-migration-differs-from-this-build-the-server-stops-except-for-three-stores) |
+| A `PgMigrationRunner:` line that names `outbound_pack_store` and says it `recorded migration v1` with another SHA-256, or that a recorded hash `is not a lowercase SHA-256` | The recorded migration is not the one this build has, or the record is damaged | Change nothing in the database until you have read, and then follow, [the section on a recorded migration that differs](user-manual/upgrading.md#behaviour-change-a-postgres-store-refuses-to-open-when-its-recorded-migration-differs-from-this-build-the-server-stops-except-for-three-stores) |
 | Any other `PgMigrationRunner:` line that names `outbound_pack_store` (most end in the PostgreSQL message), or `OutboundPackStore: schema migration failed` with no such line before it | The schema could not be created, or its record could not be read: a lock wait, a timeout, a lost connection, or a role that lacks a privilege (it needs `CREATE` on the database at every start) | Clear the cause the message gives. With no message, treat it as a lost connection. Then start the server |
-| An `OutboundPackStore:` line with `no database connection`, `the schema cannot be read`, `begin failed`, `isolation level failed`, `look-up failed`, `look-up by digest failed`, `pack insert failed`, `definition insert failed` or `commit failed`; most end in the PostgreSQL message | No connection, a statement timeout (30 seconds by default), a lock wait (10 seconds by default), or another error the message names. `definition insert failed` with no message means that something in the database dropped a definition row, for example a rule | Find the session that holds the lock (`pg_stat_activity`, `pg_locks`) or end the outage, then start the server. A lock held by DDL, a restore or `VACUUM FULL` is released when that work ends. For any other error, clear the cause the message gives; remove a rule that someone added |
-| `OutboundPackStore: <pack> <version>: the insert stored no row, and no row holds this version or these bytes; check that the sequence of pack.id is not behind the stored ids` | The sequence of `pack.id` is behind the stored ids, as after a restore of the table's rows without its sequence | `SELECT setval('outbound_pack_store.pack_id_seq', (SELECT COALESCE(MAX(id), 0) + 1 FROM outbound_pack_store.pack), false);` as the role that owns the sequence, then start the server |
-| `OutboundPackStore: <pack> <version>: the insert returned a bad id`, or `the stored row differs from the one just written` | The sequence of `pack.id` gives a value below 1, or something in the database changes a row as it is written | For the id, the `setval` of the row above. For the second, find what changes the row (a trigger added while the server was starting) and remove it |
+| An `OutboundPackStore:` line with `no database connection`, `the schema cannot be read`, `begin failed`, `isolation level failed`, `look-up failed`, `pack insert failed`, `definition insert failed` or `commit failed`; most end in the PostgreSQL message | No connection, a statement timeout (30 seconds by default), a lock wait (10 seconds by default), or another error the message names. `definition insert failed` with no message means that something in the database dropped a definition row, for example a rule | Find the session that holds the lock (`pg_stat_activity`, `pg_locks`) or end the outage, then start the server. A lock held by DDL, a restore or `VACUUM FULL` is released when that work ends. For any other error, clear the cause the message gives; remove a rule that someone added |
+| `OutboundPackStore: <pack> <version>: the insert stored no row, and no row holds this version or these bytes; check that the sequence of pack.id is not behind the stored ids` | The sequence of `pack.id` is behind the stored ids, as after a restore of the table's rows without its sequence | `SELECT setval('outbound_pack_store.pack_id_seq', (SELECT COALESCE(MAX(id), 0) + 1 FROM outbound_pack_store.pack), false);` as the role that owns the sequence, then start the server. Each refused start uses one id, so a small gap also closes by itself after some starts |
+| `OutboundPackStore: <pack> <version>: the insert returned a bad id`, or `the stored row differs from the one just written` | The sequence of `pack.id` gives a value below 1, or something in the database changes a row as it is written | For the id, the `setval` of the row above. For the row, find what changes the row (a trigger added while the server was starting) and remove it |
+| `OutboundPackStore: <pack> <version>: <any other text>` | An unexpected error inside the server | Start the server again. If the line returns, report it to the project |
 
 If the unit stops after the failures (`start-limit-hit`: three starts in 60 seconds), fix the cause
 first, then clear the state with `systemctl reset-failed yuzu-server` and start it again. The
-`ENABLE TRIGGER`, `DROP TRIGGER` and `setval` statements above change no stored pack; run them with
-every replica stopped.
+trigger and `setval` statements above change no stored pack; run them with every replica stopped.
+
+### Restoring the database for the pack store
+
+A restore ([server administration](user-manual/server-admin.md#backing-up-postgresql-state)) returns
+every store in the database to the state of the backup. For outbound requests that is a danger: a
+request that was sent after the backup is waiting again, and the sender sends it a second time.
+Accounts, roles and certificates that were removed or revoked after the backup return too, and the
+audit rows since then are lost. So:
+
+1. Stop every replica and keep them all stopped until step 3 is done. Do not start one to look.
+2. Restore a backup that was made before the damage, with its `--ca-dir`.
+3. Inspect the restored queue in the database (`outbound_request_store`) and decide what may be sent.
+   The pause flag is in the database too, so the restore sets it back.
+4. Start the server. Then check the vendor for requests sent twice, and remove or revoke again what
+   the restore brought back.
 
 ## What the audit trail records
 

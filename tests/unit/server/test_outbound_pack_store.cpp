@@ -534,35 +534,41 @@ TEST_CASE("pack store[pg]: the bytes come back exactly and two versions of one n
 
 TEST_CASE("pack store[pg]: two stores recording at once leave one row and both answer",
           "[pg][outbound_pack_store]") {
-    // Catches: a conflict answered as added, or as a fault, for the call that lost the race.
+    // Catches: a conflict answered as added, or as a fault, for the call that lost the race, and a
+    // look-up that is not one statement (a second statement can see a row the first did not, which
+    // reads as a mismatch with no stored digest). This is a probabilistic net: two stores on
+    // separate connections start together on a new pack each round, and the rounds are as many as
+    // a few seconds allow. No case forces the commit of one call between two statements of the
+    // other, so no deterministic case exists for the single statement; the mutants of the look-up
+    // are what pin it.
     Fixture f;
     PgPool pool2{{.conninfo = f.dsn(), .size = 2}};
     OutboundPackStore other{pool2};
     REQUIRE(other.is_open());
-    constexpr int kRounds = 12;
+    constexpr int kRounds = 300;
     int added = 0;
     int stored = 0;
-    int faults = 0;
+    int others = 0;
     for (int round = 0; round < kRounds; ++round) {
         const auto bytes = pack_text("raced_" + std::to_string(round), 1);
         std::expected<PackRecord, Fault> a = std::unexpected(Fault::Database);
         std::expected<PackRecord, Fault> b = std::unexpected(Fault::Database);
-        // The calls may or may not overlap; the case below makes one wait for the other.
+        // The calls may or may not overlap; the waiting case below makes one wait for the other.
         Together pair{[&] { a = f.store->record_shipped("a.json", bytes, "build-a"); },
                       [&] {
                           b = other.record_shipped("a.json", bytes, "build-b");
                       }};
         pair.run();
         for (const auto* r : {&a, &b}) {
-            if (!r->has_value())
-                ++faults;
-            else if ((*r)->state == State::Added)
+            if (r->has_value() && (*r)->state == State::Added)
                 ++added;
-            else if ((*r)->state == State::AlreadyStored)
+            else if (r->has_value() && (*r)->state == State::AlreadyStored)
                 ++stored;
+            else
+                ++others; // a fault or a mismatch: neither is right here
         }
     }
-    CHECK(faults == 0);
+    CHECK(others == 0);
     // Exactly one of the two of each pair added the row and the other compared with it.
     CHECK(added == kRounds);
     CHECK(stored == kRounds);
@@ -790,6 +796,24 @@ TEST_CASE("pack store[pg]: the same name and version with other bytes is a misma
     CHECK(r->shipped_digest == hex_of(program));
     CHECK(r->stored_digest == hex_of(stored_copy));
     CHECK(r->shipped_digest != r->stored_digest);
+    CHECK(f.everything() == before);
+}
+
+TEST_CASE("pack store[pg]: the row of the version is the one compared when another row holds the "
+          "server's bytes",
+          "[pg][outbound_pack_store]") {
+    // Catches: a look-up that lets the row holding the digest win over the row of the version, or
+    // that reads the flag of the wrong row: the stored digest would then be empty or the server's.
+    Fixture f;
+    const auto stored_copy = pack_text("example_api", 1, 300);
+    const auto program = pack_text("example_api", 1, 200);
+    REQUIRE(f.store->record_shipped("a.json", stored_copy, "build-one").has_value());
+    f.sql(insert_pack_sql("renamed", 9, "imported", "someone", text_bytes(program)));
+    const auto before = f.everything();
+    const auto r = f.store->record_shipped("a.json", program, "build-two");
+    REQUIRE(r.has_value());
+    CHECK(r->state == State::Mismatch);
+    CHECK(r->stored_digest == hex_of(stored_copy));
     CHECK(f.everything() == before);
 }
 
@@ -1053,15 +1077,20 @@ TEST_CASE("pack store[pg]: an id sequence behind the stored ids is a database fa
           "mismatch",
           "[pg][outbound_pack_store]") {
     // Catches: a store that reads "the insert stored no row" as "the bytes are under another
-    // entry". By reading, it fails on a store that answers every missing look-up as a mismatch:
-    // the second call below would answer Mismatch with no stored digest, the start call would
-    // return true and the gauge would be 1.
+    // entry". Such a store would answer the first call below with Mismatch and no stored digest,
+    // the start call would return true and the gauge would be 1.
     Fixture f;
     const auto a = pack_text("pack_a", 1);
     const auto b = pack_text("pack_b", 1);
     REQUIRE(f.store->record_shipped("a.json", a, "build-one").has_value());
     // The next id is the one pack_a holds, as after a restore of the rows without the sequence.
-    f.sql(std::string{"SELECT setval(pg_get_serial_sequence('"} + kS + ".pack', 'id'), 1, false)");
+    // A refused insert still draws an id (a sequence is not rolled back), so each block that needs
+    // the fault sets the sequence back first.
+    const auto sequence_behind = [&] {
+        f.sql(std::string{"SELECT setval(pg_get_serial_sequence('"} + kS +
+              ".pack', 'id'), 1, false)");
+    };
+    sequence_behind();
     const auto before = f.everything();
     {
         LogCapture log;
@@ -1073,6 +1102,7 @@ TEST_CASE("pack store[pg]: an id sequence behind the stored ids is a database fa
         CHECK_FALSE(has(log.text(), "the stored copy of pack"));
     }
     CHECK(f.everything() == before);
+    sequence_behind();
     {
         // The start call: pack_a is found, pack_b is the fault, and nothing is counted.
         LogCapture log;
@@ -1084,12 +1114,14 @@ TEST_CASE("pack store[pg]: an id sequence behind the stored ids is a database fa
     CHECK(f.metrics.gauge(kStoredPackMismatchMetric).value() == 0);
     CHECK(f.packs() == "1");
     CHECK(f.definitions() == "2");
-    // With the sequence past the stored ids the same call stores the pack.
-    f.sql(std::string{"SELECT setval(pg_get_serial_sequence('"} + kS + ".pack', 'id'), 1, true)");
+    // The refused call used id 1, so the next call gets id 2, which is free: a gap of one heals
+    // itself.
     const auto later = f.store->record_shipped("b.json", b, "build-one");
     REQUIRE(later.has_value());
     CHECK(later->state == State::Added);
     CHECK(f.packs() == "2");
+    CHECK(f.value(std::string{"SELECT string_agg(id::text, ',' ORDER BY id) FROM "} + kS +
+                  ".pack") == "1,2");
 }
 
 TEST_CASE("pack store[pg]: a start whose packs are all stored takes no lock",
@@ -1297,7 +1329,7 @@ TEST_CASE("pack store[pg]: a write that goes wrong part way is a database fault 
         f.sql(insert_pack_sql("other_two", 1, "shipped", "", text_bytes(bytes)));
         LogCapture log;
         CHECK(fault_of(f.store->record_shipped("a.json", bytes, "build-one")) == Fault::Database);
-        CHECK(has(log.text(), "look-up by digest failed"));
+        CHECK(has(log.text(), "look-up failed"));
         CHECK(f.packs() == "2");
     }
 }

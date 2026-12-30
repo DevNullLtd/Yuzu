@@ -30,14 +30,15 @@ that reads it. It claims no control: the store is a record, not an integrity con
    reader list a version without parsing it.
 2. **Recording at start.** For each shipped pack the server hands the store the file name and the
    exact bytes. The store parses them with the engine's one pack parser, so nothing that parser
-   refuses is stored. In one transaction it looks up the `shipped` row of that name and version,
-   and, if there is none, whether any row holds the digest. If a row of that name and version
-   exists, it compares the stored bytes and digest with the server's. If only the digest exists, the
+   refuses is stored. In one transaction, one statement looks up the `shipped` row of that name and
+   version and any row that holds the digest. It is one statement so that both answers come from one
+   snapshot: with two, a row that another server commits between them would read as the same bytes
+   under another entry. If a row of that name and version exists, it compares the stored bytes and digest with the server's. If only the digest exists, the
    result is a mismatch with no stored digest. If neither exists, it inserts the pack and its
-   definitions, then looks up again. So a start whose packs are all stored writes nothing, takes no
+   definitions, then looks up again the same way. So a start whose packs are all stored writes nothing, takes no
    row or insert lock and uses no identity value. Two servers that both find nothing both insert:
-   the second waits for the first to commit, at most the pool's 10 second
-   lock timeout, then reads the committed row and compares. An insert that stored no row, when no
+   the second waits for the first to commit, then reads the committed row and compares; if the
+   first has not committed within the pool's 10 second lock timeout, the second start is refused. An insert that stored no row, when no
    row holds the version or the bytes, is a database fault and refuses the start (the sequence of
    `pack.id` is behind the stored ids). The file name and the server version are recorded with a new
    row only. Each pack that matches is logged at info level with its digest.
@@ -49,7 +50,8 @@ that reads it. It claims no control: the store is a record, not an integrity con
      imported pack whose bytes a later release ships would hold the digest: the shipped row could
      not be stored, and every start would report a mismatch with no stored digest although the
      contents are identical. The change that adds import must handle that case, by a migration that
-     makes the key per source or in another way it justifies.
+     makes the key per source together with a look-up by digest that reads `shipped` rows only, or in
+     another way it justifies.
    - A CHECK ties `digest` to `content` (SHA-256 computed by PostgreSQL), and `content` is 1 to
      1,048,576 bytes.
    - `source` is `shipped` or `imported`. A CHECK makes `source = 'shipped'` exactly when
@@ -74,13 +76,14 @@ that reads it. It claims no control: the store is a record, not an integrity con
    derived column cannot fill it by UPDATE unless its migration switches the trigger off. The change
    that adds import must take that cost into account.
 5. **The structure is checked at every start.** The store is open only when the schema migrated and
-   every table, column, key, CHECK and trigger is present and switched on. A migration that fails,
-   a missing or disabled part, a failed statement or a pack the parser refuses refuses the whole
-   server start, as for the other outbound stores. A read that fails is an error, never "not
+   every table, column, key, CHECK and trigger is present, each trigger is in its ordinary state,
+   and the two tables have no other trigger. A migration that fails, a part that is not so,
+   a failed statement or a pack the parser refuses refuses the whole server start, as for the other
+   outbound stores. A read that fails is an error, never "not
    stored". The check reads the columns, then the keys and checks, then the triggers, and stops at
    the first kind that fails: the log names each part of that kind that is missing or altered, and
-   each trigger that is found but not expected. A CHECK is known by its name, not its expression. A trigger stays in its ordinary state: `ALTER TABLE ... ENABLE TRIGGER` gives
-   that state.
+   each trigger that is found but not expected. A CHECK is known by its name, not its expression. The
+   ordinary state of a trigger is `O`, which `ALTER TABLE ... ENABLE TRIGGER` restores.
 6. **A stored pack with different contents does not refuse the start.** When the stored row for a
    shipped name and version holds other bytes than the server's copy, or the server's bytes are
    stored under another entry, the server logs an error that names the pack, the version, the
@@ -88,9 +91,10 @@ that reads it. It claims no control: the store is a record, not an integrity con
    counts it in the gauge `yuzu_server_outbound_stored_pack_mismatch`, and starts. Nothing reads the
    stored copy, so refusing would stop the whole server, and every other feature with it, to protect
    nothing. The sender, the connection checks and the replay preview use the server's copy. The
-   alert `YuzuOutboundStoredPackMismatch` fires on the gauge. A mismatch writes no audit row: the
+   sample alert `YuzuOutboundStoredPackMismatch` reads the gauge. A mismatch writes no audit row: the
    server takes no action on it and no person acts, the store claims no control, and its signals are
-   the error log line, the gauge and the alert. A later feature that sends from a stored version must
+   the error log line, the gauge, and the sample alert where an operator loads it (keeping the log is
+   the operator's). A later feature that sends from a stored version must
    check that version when it uses it, refuse a bad one, and decide whether that refusal is audited.
    The parser accepts exactly one registry version, so after `kOutboundRegistryVersion` is raised
    it refuses a stored version that states another one. A later feature that parses a stored
@@ -115,12 +119,13 @@ that reads it. It claims no control: the store is a record, not an integrity con
     twice, or when the list is malformed. In the CI job `docs-lint-changelog-docs` the gate also
     reads the list at the first parent of the merge commit the job checked out and fails when an
     entry there is changed or missing; the run prints how many entries it compared. So a pack whose
-    bytes change needs a new version and a new entry, and an existing entry is never edited. A person
-    can still edit the list in the same change as the pack; that shows in review.
+    bytes change needs a new version and a new entry, and an existing entry is never edited. An entry
+    that the base does not list yet can be edited together with its pack; that shows in review.
 
 ## Consequences
 
-- A database that has started this build holds every pack this build ships. The first start adds
+- A database that has started this build holds every pack this build ships, except one that is
+  reported as a mismatch. The first start adds
   the current ServiceNow table pack, version 3.
 - A shipped pack whose bytes change under an existing version makes every database that holds the
   stored bytes report a mismatch at each start, until a build with a new version is installed. The

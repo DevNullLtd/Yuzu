@@ -16816,7 +16816,7 @@ tests:
             value: 1
 
   # CASE - a stored pack that differs from the server's copy raises the warning after five
-  # minutes, no sooner and no later, and it clears when a restart finds none. RED if the series
+  # minutes, checked at 4 and at 6 minutes, and it clears when a restart finds none. RED if the series
   # name, the 5m hold (in either direction) or the severity changes.
   - interval: 1m
     name: outbound stored pack mismatch - a mismatch fires after five minutes, then clears
