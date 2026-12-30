@@ -160,18 +160,39 @@ A condition is true, false or in doubt:
 
 When every condition is true the rule matches. When one is false it does not match, and the next rule
 is tried. Otherwise one is in doubt, and no later rule and no status default is used: a mutation is
-`effect_assumed` on a 2xx status and `ambiguous` on any other, and a read is `read_failed`. The
-request then waits for an operator, or for its check request, instead of being read as done or as
-refused.
+`ambiguous`, whatever the status, and a read is `read_failed`. A body that cannot be read as JSON
+does the same to a rule with `when`. An `ambiguous` mutation waits for an operator, or for its check
+request when it is class C, and is not sent again by itself. For class C the check then decides: it
+can end the request `delivered` when the vendor has the record, whatever the answer said of the items.
+A read that failed is asked again after the backoff.
 
-This rule says a batch was delivered only when no item failed:
+Only an answer that arrived whole is judged by the rules. A 2xx answer that was cut short, is over
+the size cap or is not identity-encoded ends the mutation `delivered` with the reason
+`delivered_reference_unknown`, whatever conditions the pack has.
+
+A rule with `when` may say `ambiguous` for a 2xx status, for an answer that says the work was only
+partly done. Without `when` that is refused as `rule_outcome_not_allowed`.
+
+**A 2xx answer that no rule matches is not a refusal.** On a mutation it is `effect_assumed`, and the
+request ends `delivered` with the reason `delivered_reference_unknown`. So a condition on the
+`delivered` rule alone does not hold a request back: name the other answers too. Put the refusals
+first, then what is unclear, then `delivered`:
 
 ```json
-{"status_lo": 200, "status_hi": 200, "outcome": "delivered",
- "when": [{"pointer": "/state", "op": "in", "values": ["done", "closed"]},
-          {"count": {"list": "/items", "field": "/state", "equals": "failed"},
-           "op": "eq", "value": 0}]}
+[{"status_lo": 200, "status_hi": 200, "outcome": "rejected",
+  "when": [{"pointer": "/state", "op": "eq", "value": "failed"}]},
+ {"status_lo": 200, "status_hi": 200, "outcome": "ambiguous",
+  "when": [{"count": {"list": "/items", "field": "/state", "equals": "failed"},
+            "op": "gt", "value": 0}]},
+ {"status_lo": 200, "status_hi": 200, "outcome": "delivered",
+  "when": [{"pointer": "/state", "op": "in", "values": ["done", "closed"]},
+           {"count": {"list": "/items", "field": "/state", "equals": "failed"},
+            "op": "eq", "value": 0}]}]
 ```
+
+A failed batch is refused even when its list cannot be read, because that rule comes first. A batch
+with a failed item, or with an item that cannot be read, is `ambiguous`. A state that no rule names,
+and an answer without `items`, still match no rule.
 
 ## First element of a list
 

@@ -54,6 +54,10 @@ MUTANTS = [
     ("03-rule-with-only-when-ignores-the-body", RULES, [
         ("if (rule.pointer.has_value() || !rule.when.empty()) {",
          "if (rule.pointer.has_value()) {")]),
+    ("03a-doubt-on-a-success-is-assumed", RULES, [
+        ("rule.when.empty() && in_range(status, 200, 299)", "in_range(status, 200, 299)")]),
+    ("03b-pointer-only-rule-is-ambiguous", RULES, [
+        ("rule.when.empty() && in_range(status, 200, 299)", "false")]),
     ("04-doubt-wins-over-false", COND, [
         ("        if (holds == Truth::False)\n            return holds;\n        if (holds == Truth::Doubt)\n            all = holds;",
          "        if (holds == Truth::Doubt)\n            return holds;\n        if (holds == Truth::False)\n            all = holds;")]),
@@ -105,6 +109,10 @@ MUTANTS = [
     ("23-any-condition-justifies-rejected", DEFN, [
         ("return c.pointer.has_value() && (c.op == ConditionOp::Equal || c.op == ConditionOp::InSet);",
          "return c.pointer.has_value();")]),
+    ("23a-ambiguous-success-without-a-condition", DEFN, [
+        ("if (!mutation || (meets_2xx && r.when.empty()))", "if (!mutation)")]),
+    ("23b-ambiguous-success-never-allowed", DEFN, [
+        ("if (!mutation || (meets_2xx && r.when.empty()))", "if (!mutation || meets_2xx)")]),
     ("24-mixed-set-allowed", DEFN, [
         ("{ return v.index() == first.index(); }", "{ return v.index() != 0; }")]),
     ("25-root-field-allowed", DEFN, [("&& !m.field.text.empty() &&", "&&")]),

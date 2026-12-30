@@ -316,7 +316,7 @@ validator does not detect a rule that an earlier rule shadows.
 | `delivered` | the range is not wholly inside 200-299 |
 | `rejected` | the range meets 200-299 and has no pointer, or its pointer is the empty root and it has no literal |
 | `auth_failed`, `throttled` | the range meets 200-299 |
-| `ambiguous` | on a read, or the range meets 200-299 |
+| `ambiguous` | on a read, or the range meets 200-299 and the rule has no condition (`when`) |
 | `effect_assumed` | on a read, or (mutation) the range is not wholly inside 300-399 |
 | any outcome but `ambiguous` or `effect_assumed` | (mutation) the range meets 300-399 |
 | any outcome but `ambiguous` | (mutation) the range holds a status in 100-199 or 400-599 that is not one of 400, 401, 403, 404, 405, 406, 410, 411, 412, 413, 414, 415, 422, 428, 429 and 431 |
@@ -537,14 +537,17 @@ The steps, in order:
    If the body is not usable (empty, not identity-encoded, or refused by the parser: a duplicate
    key, too deep, too many values, not UTF-8, malformed, over 1 MiB), a pointer rule that is
    reached cannot be decided, and the evaluation stops there with `undecidable` set: a mutation
-   with a 2xx status is `effect_assumed`, a mutation with any other status is `ambiguous` (even
+   with a 2xx status is `effect_assumed` (`ambiguous` when the rule has conditions, below), a
+   mutation with any other status is `ambiguous` (even
    when a status default such as 401 or 429 exists: no default is substituted), and a read is
    `read_failed`. A rule whose status range does not hold the status is skipped and never stops
    the evaluation, and a rule with neither a pointer nor conditions that comes before one still decides.
    Conditions (`when`) are read after the rule's pointer, and only when it matched or there is none.
    A false condition makes the rule not match, whatever the others are. Otherwise a condition in
-   doubt stops the evaluation exactly as an unusable body does, with the same outcomes: no later
-   rule, not-processed status or table row is consulted. What is false and what is in doubt is in
+   doubt stops the evaluation with `undecidable` set: no later
+   rule, not-processed status or table row is consulted. A mutation is then `ambiguous`, on a 2xx
+   status too, and a read is `read_failed`; an unusable body under a rule that has conditions gives
+   the same. What is false and what is in doubt is in
    [`outbound-pack-format.md`](outbound-pack-format.md#conditions-when).
    Keep pointer rules, and rules with conditions, off statuses that carry no body: a 204, or a 3xx with an empty body, under such a
    rule is the case above.
@@ -583,7 +586,8 @@ has been checked (`evaluate_probe`, "Probe evaluation" below). Every other outco
 `throttled`, `rejected`, the table's `read_failed`) is as for any read. `classify_send_result` reaches
 this through `evaluate_response`, so it too never says `delivered` for a check request.
 
-A rule may map a status range to `ambiguous` on a mutation, which overrides the status default. A
+A rule may map a status range to `ambiguous` on a mutation, which overrides the status default (a
+2xx status only when the rule has conditions). A
 rule that yields `ambiguous` has `by_rule` set. What happens after an `ambiguous` (waiting for an
 operator, a probe) is not decided here.
 

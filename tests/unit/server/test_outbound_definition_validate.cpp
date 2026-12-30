@@ -1640,6 +1640,30 @@ TEST_CASE("condition: a success read as rejected needs a condition that names a 
     CHECK(code_of(d) == Code::RuleOnAmbiguousOnlyStatus);
 }
 
+TEST_CASE("condition: a success may be called ambiguous only under a condition",
+          "[outbound_definition]") {
+    using Op = ConditionOp;
+    constexpr auto kAmbiguous = RuleOutcome::Ambiguous;
+    const std::optional<Code> bad = Code::RuleOutcomeNotAllowed;
+    CHECK(code_when({count_of_failed(Op::Greater, {num(0)})}, kAmbiguous) == std::nullopt);
+    CHECK(code_when({on("/s", Op::NotEqual, {"ok"s})}, kAmbiguous) == std::nullopt);
+    CHECK(code_when({}, kAmbiguous) == bad);
+    // The rule's own pointer is not a condition.
+    auto d = mutation_d();
+    d.rules = {OutcomeRule{200, 200, ptr("/error"), std::nullopt, kAmbiguous}};
+    CHECK(code_of(d) == bad);
+    // The other outcomes stay where they were, and a read has no ambiguous answer.
+    for (const auto o :
+         {RuleOutcome::EffectAssumed, RuleOutcome::AuthFailed, RuleOutcome::Throttled}) {
+        INFO(name(o));
+        CHECK(code_when({on("/s", Op::Equal, {"x"s})}, o).has_value());
+    }
+    auto r = read_plain();
+    r.rules = {OutcomeRule{
+        200, 200, std::nullopt, std::nullopt, kAmbiguous, {on("/s", Op::Equal, {"x"s})}}};
+    CHECK(code_of(r) == bad);
+}
+
 TEST_CASE("T-SHP extraction: a first element needs its list, field and pointer, and no header",
           "[outbound_definition]") {
     const auto code_with = [](auto edit) {

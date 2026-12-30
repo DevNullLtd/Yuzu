@@ -269,13 +269,75 @@ TEST_CASE("when: a true condition decides, a false one falls through, doubt stop
     for (const char* body : {R"({"state":7})", R"({"state":{}})", "[]", "7", "", "not json"}) {
         INFO(body);
         const auto doubt = got(d, 200, body);
-        CHECK(doubt.outcome == Out::EffectAssumed);
+        CHECK(doubt.outcome == Out::Ambiguous);
         CHECK(doubt.undecidable);
         CHECK_FALSE(doubt.by_rule);
         CHECK_FALSE(doubt.rule_index.has_value());
     }
     // Another status never reads the body.
     check_unmatched(got(d, 500, "not json"), Out::Ambiguous);
+}
+
+TEST_CASE("when: a success that a condition cannot be read from is ambiguous, whatever the order",
+          "[outbound_outcome]") {
+    const auto delivered =
+        when_rule(200, 200, {count_cond("failed", ConditionOp::Equal, 0)}, RuleOutcome::Delivered);
+    const auto rejected =
+        when_rule(200, 200, {cond("/state", ConditionOp::Equal, "failed"s)}, RuleOutcome::Rejected);
+    std::string long_list = R"({"state":"done","items":[)";
+    for (int i = 0; i < 1'001; ++i)
+        long_list += i == 0 ? R"({"state":"ok"})" : R"(,{"state":"ok"})";
+    long_list += "]}";
+    const auto unclear = [](const Got& e) {
+        return e.outcome == Out::Ambiguous && e.undecidable && !e.by_rule;
+    };
+    // The delivered rule first: a list it cannot read hides the refusal after it, and is unclear.
+    const auto first = mutation({delivered, rejected});
+    CHECK(unclear(got(first, 200, R"({"state":"failed","items":"x"})")));
+    CHECK(unclear(got(first, 200, R"({"state":"done","items":[{}]})")));
+    CHECK(unclear(got(first, 200, long_list)));
+    // The refusal first: it decides before the list is read.
+    const auto last = mutation({rejected, delivered});
+    CHECK(got(last, 200, R"({"state":"failed","items":"x"})").outcome == Out::Rejected);
+    CHECK(unclear(got(last, 200, R"({"state":"done","items":"x"})")));
+    // A rule with a pointer and no conditions assumes the effect when the body is not usable; with
+    // conditions beside the pointer it does not.
+    auto rule = lit_rule(200, 200, "/ok", true, RuleOutcome::Delivered);
+    CHECK(got(mutation({rule}), 200, "not json").outcome == Out::EffectAssumed);
+    rule.when = {cond("/n", ConditionOp::Equal, std::int64_t{1})};
+    CHECK(unclear(got(mutation({rule}), 200, "not json")));
+}
+
+TEST_CASE("when: refusal, unclear and delivered rules in the order the pack page shows",
+          "[outbound_outcome]") {
+    Condition done = cond("/state", ConditionOp::InSet, "done"s);
+    done.values.push_back("closed"s);
+    const auto d =
+        mutation({when_rule(200, 200, {cond("/state", ConditionOp::Equal, "failed"s)},
+                            RuleOutcome::Rejected),
+                  when_rule(200, 200, {count_cond("failed", ConditionOp::Greater, 0)},
+                            RuleOutcome::Ambiguous),
+                  when_rule(200, 200, {done, count_cond("failed", ConditionOp::Equal, 0)},
+                            RuleOutcome::Delivered)});
+    CHECK(got(d, 200, R"({"state":"failed","items":"x"})").outcome == Out::Rejected);
+    CHECK(got(d, 200, R"({"state":"done","items":[{"state":"failed"}]})").outcome ==
+          Out::Ambiguous);
+    CHECK(got(d, 200, R"({"state":"done","items":[{}]})").outcome == Out::Ambiguous);
+    CHECK(got(d, 200, R"({"state":"closed","items":[{"state":"ok"}]})").outcome == Out::Delivered);
+    // A state no rule names, and an answer with no list, match no rule.
+    check_unmatched(got(d, 200, R"({"state":"new","items":[]})"), Out::EffectAssumed);
+    check_unmatched(got(d, 200, R"({"state":"done"})"), Out::EffectAssumed);
+}
+
+TEST_CASE("when: a rule may call a success ambiguous", "[outbound_outcome]") {
+    const auto d = mutation({when_rule(200, 200, {count_cond("failed", ConditionOp::Greater, 0)},
+                                       RuleOutcome::Ambiguous),
+                             status_rule(200, 200, RuleOutcome::Delivered)});
+    const auto partly = got(d, 200, R"({"items":[{"state":"ok"},{"state":"failed"}]})");
+    CHECK(partly.outcome == Out::Ambiguous);
+    CHECK(partly.by_rule);
+    CHECK_FALSE(partly.undecidable);
+    CHECK(got(d, 200, R"({"items":[{"state":"ok"}]})").outcome == Out::Delivered);
 }
 
 TEST_CASE("when: doubt on a status that is not a success is ambiguous, and on a read failed",

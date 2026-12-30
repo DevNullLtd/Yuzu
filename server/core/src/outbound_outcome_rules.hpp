@@ -27,14 +27,15 @@
 ///      only when such a rule is reached (extraction parses it too, when a spec reads a JSON
 ///      pointer). If the body is not usable (empty, not identity-encoded, or refused by the
 ///      parser), the rule cannot be decided and the evaluation stops: a mutation with a 2xx status
-///      is `EffectAssumed`, any other status on a mutation is `Ambiguous`, a read is `ReadFailed`,
-///      and `undecidable` is set. A rule whose status range does not hold the status is skipped
-///      and never stops the evaluation, whatever the body.
-///      A rule with `when` needs the body in the same way, and its conditions must hold as well as
-///      its pointer. A condition that is false makes the rule not match. A condition in doubt (see
-///      outbound_conditions.hpp) stops the evaluation exactly as an unusable body does: no later
-///      rule and no table row is consulted. A pointer condition of the rule that does not hold is
-///      read first, so such a rule does not match whatever its `when` says.
+///      is `EffectAssumed` when the rule has no `when` and `Ambiguous` when it has, any other
+///      status on a mutation is `Ambiguous`, a read is `ReadFailed`, and `undecidable` is set. A
+///      rule whose status range does not hold the status is skipped and never stops the evaluation,
+///      whatever the body. A rule with `when` needs the body in the same way, and its conditions
+///      must hold as well as its pointer. A condition that is false makes the rule not match. A
+///      condition in doubt (see outbound_conditions.hpp) stops the evaluation exactly as an
+///      unusable body does: no later rule and no table row is consulted. A pointer condition of the
+///      rule that does not hold is read first, so such a rule does not match whatever its `when`
+///      says.
 ///   2. A mutation whose not-processed list holds the status is `NoEffect`.
 ///   3. Otherwise a fixed table by status. On a mutation only a rule can say `Delivered`: a 2xx or
 ///      3xx status no rule matched is `EffectAssumed`; 401 is `AuthFailed`; 429 is `Throttled`; any

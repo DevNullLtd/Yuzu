@@ -94,12 +94,13 @@ Truth rule_matches(const OutcomeRule& rule, const Json& doc, VisitBudget& budget
     return conditions_hold(rule.when, doc, budget);
 }
 
-/// A rule needed the body and it was unusable, or a condition was in doubt: a mutation with a
-/// success status is an assumed effect, any other mutation status is ambiguous, a read failed.
-void set_undecidable(Evaluation& e, bool mutation, int status) {
-    e.outcome = !mutation                    ? Out::ReadFailed
-                : in_range(status, 200, 299) ? Out::EffectAssumed
-                                             : Out::Ambiguous;
+/// `rule` needed the body and it was unusable, or one of its conditions was in doubt: a read failed
+/// and a mutation is ambiguous. The one exception is a mutation's success status under a rule with
+/// a pointer and no conditions, which is an assumed effect: conditions are there because the status
+/// alone does not say what the vendor did.
+void set_undecidable(Evaluation& e, const OutcomeRule& rule, bool mutation, int status) {
+    const bool assumed = rule.when.empty() && in_range(status, 200, 299);
+    e.outcome = !mutation ? Out::ReadFailed : assumed ? Out::EffectAssumed : Out::Ambiguous;
     e.undecidable = true;
 }
 
@@ -158,7 +159,7 @@ void decide(const RequestDefinition& def, const CompleteResponse& response, Lazy
             const Json* doc = body.get();
             const Truth matches = doc != nullptr ? rule_matches(rule, *doc, budget) : Truth::Doubt;
             if (matches == Truth::Doubt) {
-                set_undecidable(e, mutation, response.status);
+                set_undecidable(e, rule, mutation, response.status);
                 return;
             }
             if (matches == Truth::False)

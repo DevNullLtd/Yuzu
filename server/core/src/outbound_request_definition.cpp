@@ -598,7 +598,8 @@ Check check_rule(const OutcomeRule& r, bool mutation, const std::string& where) 
             return fail(Code::RuleOutcomeNotAllowed, where);
         break;
     case RuleOutcome::Ambiguous:
-        if (!mutation || meets_2xx)
+        // A success status alone is never unclear; what the body says under it can be.
+        if (!mutation || (meets_2xx && r.when.empty()))
             return fail(Code::RuleOutcomeNotAllowed, where);
         break;
     case RuleOutcome::EffectAssumed:
