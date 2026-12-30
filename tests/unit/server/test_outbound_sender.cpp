@@ -292,6 +292,14 @@ public:
             return std::unexpected(*overdue_error);
         return overdue_ended;
     }
+    RequestResult<std::optional<DuplicateLook>>
+    next_duplicate_look(const LeaderFence&, std::span<const std::int64_t>) override {
+        return std::optional<DuplicateLook>{}; // no delivered request is waiting for a look
+    }
+    RequestResult<bool> record_duplicate_step(const LeaderFence&, std::string_view,
+                                              const DuplicateStep&) override {
+        return false;
+    }
     RequestResult<bool> settle(std::string_view, std::string_view, const SettleSpec& spec,
                                const LeaderFence&) override {
         note("settle");
@@ -1071,6 +1079,13 @@ TEST_CASE("sender: the attempt's result text names what happened", "[outbound_se
     CHECK(map_result(input(C::NoEffect, T::Definite), kCeiling).spec.result == "no_effect");
     CHECK(map_result(input(C::AuthFailed, T::Definite), kCeiling).spec.result == "auth_failed");
     CHECK(map_result(input(C::Throttled, T::Definite), kCeiling).spec.result == "throttled");
+    // The texts that ask for a vendor search leave it out only for an absent or `not_sent` outcome,
+    // so the two ways a vendor's answer ends a request dead must store another value.
+    CHECK(map_result(input(C::Rejected, T::Definite), kCeiling).spec.result == "rejected");
+    auto ended = input(C::Throttled, T::Definite);
+    ended.expired = true;
+    CHECK(map_result(ended, kCeiling).spec.to == S::Dead);
+    CHECK(map_result(ended, kCeiling).spec.result == "throttled");
     CHECK(map_result(input(C::EffectAssumed, T::EffectAssumed), kCeiling).spec.result ==
           "delivered_reference_unknown");
 }
@@ -2907,6 +2922,14 @@ public:
     RequestResult<std::size_t> end_overdue_probes(std::size_t limit,
                                                   const LeaderFence& f) override {
         return inner_.end_overdue_probes(limit, f);
+    }
+    RequestResult<std::optional<DuplicateLook>>
+    next_duplicate_look(const LeaderFence& f, std::span<const std::int64_t> excluded) override {
+        return inner_.next_duplicate_look(f, excluded);
+    }
+    RequestResult<bool> record_duplicate_step(const LeaderFence& f, std::string_view id,
+                                              const DuplicateStep& step) override {
+        return inner_.record_duplicate_step(f, id, step);
     }
     RequestResult<bool> settle(std::string_view id, std::string_view token, const SettleSpec& spec,
                                const LeaderFence& f) override {

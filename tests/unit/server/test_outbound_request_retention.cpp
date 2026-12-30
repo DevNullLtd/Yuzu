@@ -259,9 +259,10 @@ void add_pre_ordering_requests(const Fixture& f, int n, int age_days, const std:
           ", 'seeded_reason' FROM generate_series(1, " + std::to_string(n) + ") g");
 }
 
-/// Sets the database to schema version 4: none of the check columns of migration 6, no ordering
-/// key, sequence number or sequence, the prune, payload-drop and per-submitter indexes in their
-/// version 4 form, the recorded version 4 and no recorded hash for version 5 or 6. Dropping the
+/// Sets the database to schema version 4: none of the check columns of migration 6 or the duplicate
+/// look columns of migration 7, no ordering key, sequence number or sequence, the prune,
+/// payload-drop and per-submitter indexes in their version 4 form, the recorded version 4 and no
+/// recorded hash for version 5, 6 or 7. Dropping the
 /// columns takes with it every constraint and index that names them.
 void rewind_to_version_4(const Fixture& f) {
     const std::string prunable =
@@ -275,6 +276,9 @@ void rewind_to_version_4(const Fixture& f) {
     f.sql("ALTER TABLE outbound_request_store.request DROP COLUMN probe_deadline, DROP COLUMN "
           "probe_next_at, DROP COLUMN probe_checks, DROP COLUMN probe_delay_s, DROP COLUMN "
           "duplicate_found, DROP COLUMN claim_is_probe;"
+          "ALTER TABLE outbound_request_store.request DROP COLUMN effect_sends, DROP COLUMN "
+          "dup_next_at, DROP COLUMN dup_generation, DROP COLUMN dup_rows, DROP COLUMN "
+          "dup_result;"
           "ALTER TABLE outbound_request_store.request DROP COLUMN ordering_key;"
           "ALTER TABLE outbound_request_store.request DROP COLUMN ordering_seq;"
           "DROP SEQUENCE IF EXISTS outbound_request_store.request_ordering_seq;"
@@ -288,7 +292,7 @@ void rewind_to_version_4(const Fixture& f) {
           "(submitter) WHERE state IN ('pending','sending','retry_wait','needs_resolution');"
           "UPDATE public.schema_meta SET version = 4 WHERE store = 'outbound_request_store';"
           "DELETE FROM public.yuzu_schema_migrations WHERE store = 'outbound_request_store' AND "
-          "version IN (5, 6)");
+          "version IN (5, 6, 7)");
 }
 
 /// `n` tombstones whose request row was deleted `age_days` ago, keys `<tag>-1` .. `<tag>-n`.
@@ -1413,7 +1417,7 @@ TEST_CASE("request retention[pg]: rows from before the ordering key keep their w
         REQUIRE(upgraded.is_open());
     }
     CHECK(f.value("SELECT version FROM public.schema_meta WHERE store = "
-                  "'outbound_request_store'") == "6");
+                  "'outbound_request_store'") == "7");
     // No row has a key or a sequence number, and the indexes are the ones that serve the new text.
     CHECK(f.requests("ordering_key IS NULL AND ordering_seq IS NULL") == "6");
     CHECK(f.value("SELECT count(*) FROM pg_indexes WHERE schemaname = 'outbound_request_store' "

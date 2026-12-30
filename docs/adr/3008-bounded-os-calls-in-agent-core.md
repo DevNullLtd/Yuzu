@@ -189,9 +189,9 @@ call together.
 ### D5. The plugin boundary
 
 - Of the headers this decision adds, a plugin includes `bounded_status.hpp`, `binary_version_read.hpp`,
-  `process_detail_read.hpp`, `account_name_read.hpp`, `open_descriptor_read.hpp` and `macos_firmlinks_read.hpp` (each of which itself includes only `bounded_status.hpp` of this decision's headers),
+  `process_detail_read.hpp`, `account_name_read.hpp`, `open_descriptor_read.hpp`, `macos_firmlinks_read.hpp` and `path_stat_read.hpp` (each of which itself includes only `bounded_status.hpp` of this decision's headers),
   `file_content_read.hpp`, `file_content_write.hpp`, `efi_variable_read.hpp`, `walk_read.hpp`, `action_slot.hpp`,
-  `pkgdb_changes_read.hpp`, `pkgdb_files_read.hpp` and the `win_*.hpp` headers only (among them
+  `luks_scan_read.hpp`, `pkgdb_changes_read.hpp`, `pkgdb_files_read.hpp` and the `win_*.hpp` headers only (among them
   `win_profile_list_read.hpp`, read by the certificates `discover` and `scan` Windows shells). It does not include
   `bounded_single_flight.hpp`. `action_slot.hpp` is not a bounded read: it keeps one process-wide slot per certificates
   action, held for a whole call by a guard whose destructor is the only release, with the slot built on the driver's
@@ -321,13 +321,24 @@ Two Linux reads of the package databases (`yuzu::agent`) run on the driver, each
 | `read_package_files_bounded` | `pkgdb_files_read.hpp` | `kPackageFilesDeadline` | 9500 ms | `g_package_files_slot` | the wait for the slot and the file lists of one package name from the dpkg and rpm databases |
 | `read_package_changes_bounded` | `pkgdb_changes_read.hpp` | `kPackageChangesDeadline` | 20000 ms | `g_changes_slot` (the seam has its own, `g_changes_test_slot`) | the wait for the slot, the roster of every installed package from the dpkg status files and the rpm database, and for dpkg one no-follow `fstatat` of each package's list file, then the update-journal check and a second roster stamp, so a dpkg run in between refuses the read; the reader polls the deadline every 256 packages. A caller deadline longer than the constant is cut to it |
 
+One Linux scan of the block devices (`yuzu::agent`, the `bitlocker` plugin) runs on the driver on its own slot:
+
+| Function (`yuzu::agent`) | Header | Constant | Deadline | Slot | One deadline covers |
+|---|---|---|---|---|---|
+| `read_luks_devices_bounded` | `luks_scan_read.hpp` | `kLuksScanDeadline` | 9500 ms | `g_luks_scan_slot` | the wait for the slot, the listing of `/sys/class/block` and, per listed device, a read-only open, the check of the node's device number and the reads of the LUKS header on that descriptor (offset 0, then the LUKS2 second header positions where there is no header there, or, where there is a valid one, one read of the first 2 MiB, up to 4 MiB for the largest LUKS2 header area, and one of the last 2 MiB), then, for a device with a LUKS signature, the sysfs listing of its holders and partitions; the scan checks the deadline between two devices |
+
+`kLuksScanDeadline` is the value of `kPackageFilesDeadline`, the nearest bounded read of a Linux database. Measured 2026-12-29 on a local WSL Linux host (kernel 6.18, a privileged container, 29 listed block devices: virtual disks, loop, RAM and device-mapper devices, one of them an open LUKS volume; a debug build; the whole `bitlocker` capture run as an account with the two capabilities of the packaged unit; ten runs each): at most 58 ms with the page cache warm and 153 ms with it dropped before each run, so the deadline is more than 60 times the worst of these. A host with slow, failing or many more block devices was not measured. The 58 ms and 153 ms figures are of the listing and the offset 0 reads. A device with no header there costs up to nine more 512-byte reads; with them, a Linux container on a local Mac host (arm64, 43 listed block devices, six of them loop images made for the run) took at most 7 ms (ten runs warm, ten with caches dropped). A device with a valid header costs that one larger read; a container on the same host (44 listed block devices, six of them LUKS loop images) took at most 17 ms over them (ten runs, caches dropped before each). Those runs did not make the read of the last 2 MiB, whose cost is not measured.
+
 One macOS read of the file search (`yuzu::agent`, `macos_firmlinks_read.hpp`, the all-volumes root and the root `/`) runs on the driver on its own slot:
 
 | Function (`yuzu::agent`) | Header | Constant | Deadline | Slot | One deadline covers |
 |---|---|---|---|---|---|
 | `read_macos_firmlinks` | `macos_firmlinks_read.hpp` | `kFirmlinksReadDeadline` | 2000 ms | `g_firmlinks_slot` | one no-follow read of `/usr/share/firmlinks` and an open of both sides of each probeable pair as directories, with no link at any hop |
+| `read_path_stat` | `path_stat_read.hpp` | `kPathStatDeadline` | 2000 ms | `g_path_stat_slot` | one `stat()` of one path, links followed; a second call waits behind a healthy one inside its own deadline, and a stat that never returns makes every later path read answer `Abandoned` until it does |
 
 Measurement for `read_macos_firmlinks` (2026-12-14, one macOS 27.2.1 arm64 host under a build load, a debug build of agent-core, a list of 19 pairs of which 18 verified; a throwaway program with the same call, not committed): 96 calls in eight processes, the first call of each included, every one answered `Completed` with a verified list. The calls took 0.111 ms at the fastest, about 0.12 ms at the median and 1.742 ms at the slowest, the first call of one process. `kFirmlinksReadDeadline` holds only if the worst healthy time is 500 ms or less (4x, D6): it is, by a factor of about 290, so the constant stays at 2000 ms. Not covered: a host whose root volume is slow or network-backed, and a cold boot.
+
+Measurement for `read_path_stat` (2026-12-29, one macOS 27.3.1 arm64 host under load, a debug build of agent-core; a throwaway program with the same call, not committed): 288 calls in three processes over the XProtect bundle plist and three vendor install paths, every one `Completed`, 0.017 ms at the fastest, about 0.03 ms at the median and 2.6 ms at the slowest. `kPathStatDeadline` holds while the worst healthy time is 500 ms or less (4x, D6). Linux has not been measured.
 
 One macOS call of the user-session bridge, `read_gui_sessions` (`yuzu::agent`, internal to agent-core, not in the include directory a plugin sees), runs on the driver on its own slot, `g_gui_sessions_slot`. Its two neighbours are not driver calls. `kick_session_helper` holds no slot: each `launchctl` run is bounded and reaped by the subprocess runner's own deadline (`run_bounded_subprocess`, ADR-3002), and all the runs of one start fit inside `kSessionKickDeadline`. The three runs of a start that finds no job loaded (a kickstart that answers not loaded, the bootstrap, the kickstart) took 67 to 69 ms in total over five runs of a stand-in job on one Mac (unprivileged, macOS 27.2.1, arm64); four times that is far inside the 5000 ms bound. The channel's connect wait (`kMacConnectBound`) is a wait on a condition.
 
@@ -748,7 +759,9 @@ cold cache, stay unmeasured and are recorded as such; the D6 four-times rule is 
   plugin's reads of the attributes under `/sys/class/dmi/id` are of this kind: the directory is the
   kernel's, each attribute name is a literal, no path comes from a caller, and each is one no-follow read
   capped at 256 bytes (`read_file_no_follow_at`); `model_name` reads `sys_vendor`, `product_name` and
-  `product_version` this way. A new fixed-path read of the same kind joins this entry only when the file
+  `product_version` this way. The `antivirus` plugin's reads of `/proc/<pid>/status`, for each pid `pgrep`
+  lists (the pid is digits only; capped at 64 KiB), are of this kind: each is one no-follow read
+  (`read_file_no_follow`). A new fixed-path read of the same kind joins this entry only when the file
   belongs to the kernel or the base system and no path comes from a caller; any other path needs its own
   agent-core function (D1).
 - The `device_identity` reads of `/etc/sssd/sssd.conf` on Linux, on the plugin's action thread with no
