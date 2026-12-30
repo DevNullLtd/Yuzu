@@ -154,7 +154,7 @@ A condition is true, false or in doubt:
 |---|---|
 | a value of the literal's type | the comparison decides |
 | no value at the pointer, or null | false for every `op`, `ne` included. Compared with `null` itself, a null value makes `eq` true and any other value makes `ne` true |
-| a value of another type (a float is not an integer), or a pointer that steps into a string, a number or a boolean | in doubt |
+| a value of another type (a float is not an integer), or a pointer that steps into a string, a number or a boolean, or into an array by a name instead of an index | in doubt |
 | `count`: no list, or null | false. It is not a count of zero; an empty array is |
 | `count`: not an array, more than 1,000 elements, an element that is not an object, has no `field` or has one of another type | in doubt |
 

@@ -42,8 +42,10 @@ Lookup look_up(const Json& doc, const PackPointer& p) {
     }
     if (parent == nullptr || parent->is_object() || parent->is_null())
         return {};
+    // An index is "0" or digits with no leading zero (RFC 6901); any other step is a name.
     const bool index =
-        !step.empty() && std::ranges::all_of(step, [](char c) { return c >= '0' && c <= '9'; });
+        step == "0" || (!step.empty() && step.front() != '0' &&
+                        std::ranges::all_of(step, [](char c) { return c >= '0' && c <= '9'; }));
     return {parent->is_array() && index ? Truth::False : Truth::Doubt, nullptr};
 }
 

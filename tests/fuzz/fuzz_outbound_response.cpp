@@ -8,14 +8,20 @@
 //
 // Every definition of an accepted pack judges the body under each status that has its own row in
 // the evaluator. Nothing here is guarded: neither the parser nor the evaluator may throw on any
-// bytes. Checked besides memory safety and UB: the same input gives the same answer, and an answer
-// that could not be decided is never "delivered" or "rejected".
+// bytes. Checked besides memory safety and UB: the same input gives the same answer; an answer that
+// could not be decided is never "delivered" or "rejected" and never a record count; and a rule
+// whose conditions are in doubt, reached first, stops the evaluation (held against
+// conditions_hold).
 //
 // Registered in tests/fuzz/meson.build AND .clusterfuzzlite/build.sh, with the OpenSSL stand-in
 // headers of tests/fuzz/openssl_stub first on the include path. Keep the two in sync.
 
+#include "outbound_conditions.hpp"
 #include "outbound_outcome_rules.hpp"
 #include "outbound_pack.hpp"
+#include "outbound_strict_json.hpp"
+
+#include <nlohmann/json.hpp>
 
 #include <chrono>
 #include <cstddef>
@@ -38,7 +44,7 @@ constexpr std::string_view kPack = R"json({
        "when": [{"count": {"list": "/items", "field": "/state", "equals": "failed"},
                  "op": "eq", "value": 0},
                 {"pointer": "/n", "op": "ge", "value": 1}]},
-      {"status_lo": 201, "status_hi": 201, "pointer": "/id", "outcome": "delivered",
+      {"status_lo": 201, "status_hi": 201, "outcome": "delivered",
        "when": [{"count": {"list": "", "field": "/a/b", "equals": null}, "op": "lt", "value": 2}]}],
     "extraction": [
       {"name": "ref", "source": "first_element", "list": "/items", "field": "/state",
@@ -47,14 +53,34 @@ constexpr std::string_view kPack = R"json({
     "guarantee": {"class": "none"}},
    {"id": "get_record", "effect": "read", "method": "get", "path_segments": ["records"],
     "rules": [{"status_lo": 200, "status_hi": 299, "outcome": "rejected",
-               "when": [{"pointer": "/error", "op": "eq", "value": true}]}]}
+               "when": [{"pointer": "/error", "op": "eq", "value": true}]}]},
+   {"id": "find_record", "effect": "read", "method": "get", "path_segments": ["records"],
+    "query": [{"name": "filter", "value": {"$key_filter": "ref"}}],
+    "matches": {"result_pointer": "/items", "key_pointer": "/ref", "reference_pointer": "/id"}}
   ]
 })json";
+
+/// What the rules of `def` say of `doc` before the first one that has a pointer of its own: True
+/// when one of them matches, Doubt when one is in doubt, False when none does either.
+ob::Truth leading_rules(const ob::RequestDefinition& def, int status, const nlohmann::json& doc) {
+    ob::VisitBudget budget;
+    for (const auto& rule : def.rules) {
+        if (status < rule.status_lo || status > rule.status_hi)
+            continue;
+        if (rule.pointer.has_value())
+            break;
+        const auto holds = ob::conditions_hold(rule.when, doc, budget);
+        if (holds != ob::Truth::False)
+            return holds;
+    }
+    return ob::Truth::False;
+}
 
 void judge(const ob::RequestDefinition& def, std::string_view body) {
     using Out = ob::ContractOutcome;
     const std::chrono::system_clock::time_point now{std::chrono::seconds{1'000'000'000}};
     const ob::EvalContext ctx{now, now + std::chrono::hours{1}};
+    const auto doc = ob::parse_strict(body, ob::kMaxResponseBodyBytes);
     for (const int status : {200, 201, 302, 400, 401, 404, 429, 500}) {
         const ob::CompleteResponse response{status, {}, body, false};
         const auto once = ob::evaluate_response(def, response, ctx);
@@ -66,8 +92,15 @@ void judge(const ob::RequestDefinition& def, std::string_view body) {
         if (once.evaluation.undecidable && (once.evaluation.outcome == Out::Delivered ||
                                             once.evaluation.outcome == Out::Rejected))
             std::abort();
-        if (def.matches.has_value())
-            (void)ob::evaluate_probe(def, "abc123", response, ctx);
+        if (doc.has_value() && leading_rules(def, status, *doc) == ob::Truth::Doubt &&
+            !once.evaluation.undecidable)
+            std::abort();
+        if (def.matches.has_value()) {
+            const auto probe = ob::evaluate_probe(def, "abc123", response, ctx);
+            if (probe.finding.has_value() &&
+                (probe.evaluation.undecidable || probe.evaluation.outcome != Out::Delivered))
+                std::abort();
+        }
     }
 }
 

@@ -196,7 +196,7 @@ in the PR that adds it.
 
 The renderer acts on `EncoderPosition` and `BodyEncoding` and checks the auth header name for
 `AuthScheme`, and the Retry-After reader acts on `ThrottleSource` and, for a declared budget, on
-`ResetForm`. The credential injector acts on `AuthScheme`, and the response evaluator acts on
+`ResetForm`. The credential injector acts on `AuthScheme`, the response evaluator acts on
 `RuleOutcome` and `ExtractionSource`, and the condition evaluator on `ConditionOp`.
 
 Registry version 2 (PR 1.1c-1) added three bounds (below) and widened what

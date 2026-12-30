@@ -13,7 +13,8 @@
 /// A comparison with the value at a pointer:
 ///   - no value there is False, for every operator, `ne` included. That is a missing key, an index
 ///     past the end of an array, or a null (except when the literal is null);
-///   - a pointer that steps into a string, a number or a boolean, or into an array by a name, is
+///   - a pointer that steps into a string, a number or a boolean, or into an array by a name
+///     (anything but an index: `01` and `-` are names), is
 ///     Doubt: the document has another shape than the pack expects;
 ///   - with the null literal, `eq` is true for null and `ne` for any other value;
 ///   - with any other literal, a value of another JSON type is Doubt, a float included. Integers

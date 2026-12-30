@@ -171,7 +171,11 @@ TEST_CASE("condition: a path the document does not have is false or doubt by its
         CHECK(at("/a/b", body) == Truth::Doubt);
         CHECK(at("/a/b/c", body) == Truth::Doubt);
     }
-    CHECK(at("/a/-", R"({"a":["p"]})") == Truth::Doubt);
+    // "-" and a number with a leading zero are not indexes.
+    for (const char* p : {"/a/-", "/a/01", "/a/00", "/a/1x", "/a/"}) {
+        INFO(p);
+        CHECK(at(p, R"({"a":["p","q"]})") == Truth::Doubt);
+    }
     CHECK(at("/a", R"("text")") == Truth::Doubt);
     CHECK(at("/a", "[1]") == Truth::Doubt);
 }

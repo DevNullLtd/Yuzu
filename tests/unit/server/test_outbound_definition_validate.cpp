@@ -1620,6 +1620,8 @@ TEST_CASE("condition: a success read as rejected needs a condition that names a 
     constexpr auto kRejected = RuleOutcome::Rejected;
     CHECK(code_when({on("/s", Op::Equal, {"failed"s})}, kRejected) == std::nullopt);
     CHECK(code_when({on("/s", Op::InSet, {"failed"s, "void"s})}, kRejected) == std::nullopt);
+    // The null literal is a value, as it is for the rule's own pointer and literal.
+    CHECK(code_when({on("/s", Op::Equal, {kNull})}, kRejected) == std::nullopt);
     const std::optional<Code> bad = Code::RejectedOn2xxNeedsPointer;
     CHECK(code_when({}, kRejected) == bad);
     CHECK(code_when({on("/s", Op::NotEqual, {"ok"s})}, kRejected) == bad);

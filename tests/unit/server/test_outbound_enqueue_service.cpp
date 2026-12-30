@@ -127,6 +127,29 @@ TEST_CASE("submit: a good request is stored once, bound to its pack and payload"
     CHECK(row.variables.find("secret-title-value") != std::string::npos);
 }
 
+TEST_CASE("submit: the payload digest binds the registry version the pack states",
+          "[outbound_enqueue]") {
+    // Twice the same pack but for that number, neither of them picked because it is a bound.
+    for (const std::uint32_t version : {6u, 7u}) {
+        INFO(version);
+        std::string json = yuzu::test::request_pack_json();
+        const std::string six = R"("registry_version": 6)";
+        const auto at = json.find(six);
+        REQUIRE(at != std::string::npos);
+        json.replace(at, six.size(), R"("registry_version": )" + std::to_string(version));
+        Rig rig;
+        rig.catalogue = yuzu::test::request_catalogue(json);
+        REQUIRE(rig.catalogue.find_pack("example_api")->registry_version() == version);
+        REQUIRE(rig.service.submit(rig.request()).has_value());
+        const auto& row = rig.backend.stored.at(0);
+        CHECK(row.payload_digest == *payload_digest("example_api", 1, row.pack_digest,
+                                                    "create_record", 7, version, row.variables));
+        CHECK(row.payload_digest != *payload_digest("example_api", 1, row.pack_digest,
+                                                    "create_record", 7, 13 - version,
+                                                    row.variables));
+    }
+}
+
 TEST_CASE("submit: the audit rows are an attempt and an outcome and hold no request value",
           "[outbound_enqueue]") {
     Rig rig;

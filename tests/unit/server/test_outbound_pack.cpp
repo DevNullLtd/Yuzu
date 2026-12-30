@@ -999,6 +999,14 @@ TEST_CASE("T-PACK conditions: strict keys, types and names", "[outbound_pack]") 
              Fault::UnknownKey, kFirst},
             {"a list on another source", [](json& j) { first0(j)["source"] = "json_pointer"; },
              Fault::UnknownKey, kFirst},
+            {"a list on a header source",
+             [](json& j) {
+                 first0(j) = {{"name", "ref"},
+                              {"source", "response_header"},
+                              {"header", "Location"},
+                              {"list", "/items"}};
+             },
+             Fault::UnknownKey, kFirst},
         },
         conditional);
 }
