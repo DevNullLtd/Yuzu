@@ -171,7 +171,7 @@ nor the digests.
   view of cloud files that shows a placeholder as one before it opens anything, and a worker that could not be
   given it reads nothing and answers `unsupported`.
 - **Retries.** A pass that ends with files still pending (a timeout, a file another process holds open, a
-  file that changed) is not begun again for an hour, unless entries were stored after that pass began.
+  file that changed) is not begun again for an hour, unless a walk slice or a directory the change journal names has found entries since that pass began; it then begins at the next tick.
 
 **Pace.** The baseline yields to the device. Before a step lists anything it reads the device's load, and a
 busy device ends the step; the check repeats during a walk and during a digest pass, and a device that stays
