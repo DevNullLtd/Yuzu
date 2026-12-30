@@ -37,13 +37,14 @@ namespace detail {
     return slash == std::string_view::npos ? std::string{} : std::string(path.substr(0, slash));
 }
 
-inline std::vector<std::string> split_commas(std::string_view v) {
-    std::vector<std::string> out;
+/// The pieces of a comma list, trimmed, empty ones dropped: views into `v`, so no piece is copied and a PIN stays in
+/// the file's own buffer.
+inline std::vector<std::string_view> split_commas(std::string_view v) {
+    std::vector<std::string_view> out;
     while (!v.empty()) {
         const auto c = v.find(',');
-        const auto part = trim(v.substr(0, c));
-        if (!part.empty())
-            out.emplace_back(part);
+        if (const auto part = trim(v.substr(0, c)); !part.empty())
+            out.push_back(part);
         if (c == std::string_view::npos)
             break;
         v.remove_prefix(c + 1);
@@ -51,16 +52,37 @@ inline std::vector<std::string> split_commas(std::string_view v) {
     return out;
 }
 
-/// True when `value` is a reference opaque_ref cuts. Such a value is ONE reference and is never split, because a
-/// PIN can hold a comma (its tail would read as a path). If it holds a comma it may also have been a LIST of
-/// references, whose other entries then get no row, so the source ends partial (unsupported_layout): a named
-/// gap, never a complete source.
-inline bool cut_list_value(std::string_view value, ParseEnd& end) {
-    if (!opaque_ref(value))
-        return false;
-    if (value.find(',') != std::string_view::npos)
+/// The one rule of a certificate list (swanctl certs and cacerts, ipsec.conf leftcert and rightcert). It is split at
+/// commas first and `bind(reference)` emits one row per piece, at most kMaxPendingRefs (more is block_ref_cap).
+/// When a piece is a reference opaque_ref cuts, the boundaries cannot be known (a URI and a PIN can hold a comma), so
+/// the WHOLE value is one row: `bind(value)` cuts it, and a value that is not cut as a whole (a path leads it) is
+/// `withhold()`, a row that shows nothing. That one row is complete when the value is one URI (a URI holds no blank,
+/// so none follows its first comma) and otherwise ends the source partial (unsupported_layout). False when the sink
+/// stops.
+template <typename Bind, typename Withhold>
+inline bool bind_list(std::string_view value, ParseEnd& end, Bind&& bind, Withhold&& withhold) {
+    const auto pieces = split_commas(value);
+    if (std::ranges::none_of(pieces, [](std::string_view p) { return opaque_ref(p).has_value(); })) {
+        if (pieces.size() > kMaxPendingRefs)
+            end.partial(reason::block_ref_cap);
+        for (std::size_t i = 0; i < pieces.size() && i < kMaxPendingRefs; ++i)
+            if (!bind(pieces[i]))
+                return false;
+        return true;
+    }
+    const bool one_uri = !uri_scheme(value).empty() && value.find_first_of(" \t", value.find(',')) == std::string_view::npos;
+    if (pieces.size() > 1 && !one_uri)
         end.partial(reason::unsupported_layout);
-    return true;
+    return opaque_ref(value) ? bind(value) : withhold(); // the view itself: nothing is copied out of the file's buffer
+}
+
+/// A certificate reference that no read can follow (a nickname, a `%smartcard` selector, a withheld list): the
+/// reference as make_binding cuts it, resolve unsupported_ref.
+[[nodiscard]] inline Binding unreadable_binding(const FileCtx& f, std::size_t line, std::string scope, RefKind kind,
+                                                std::string_view ref, Use use) {
+    auto b = make_binding(f, Role::both, line, std::move(scope), "-", kind, ref, use);
+    b.resolve = Resolve::unsupported_ref;
+    return b;
 }
 
 /// The line without a trailing `#` comment: the `#` ends the line only outside double quotes, as in
@@ -91,8 +113,7 @@ struct SwanctlState {
 };
 
 /// swanctl.conf: connections, their proposals and the certificate files they name. The `secrets`
-/// block is skipped unread. A certs or cacerts value that is cut as one reference and holds a comma ends the
-/// source partial (unsupported_layout): the entries beside the cut one are not read (cut_list_value).
+/// block is skipped unread. A certs or cacerts value is a list, read by detail::bind_list.
 inline bool parse_swanctl_conf(std::string_view text, const FileCtx& f, SwanctlState& st, Emitter& out,
                                const IncludeFn& inc) {
     return for_each_line(text, [&](std::size_t no, std::string_view raw) {
@@ -146,17 +167,15 @@ inline bool parse_swanctl_conf(std::string_view text, const FileCtx& f, SwanctlS
         const bool remote = lower_ascii(st.path.back()).starts_with("remote");
         if ((kv->key == "certs" && local) || (kv->key == "cacerts" && remote)) {
             const std::string dir = st.root + (kv->key == "certs" ? "/x509" : "/x509ca");
-            // A value opaque_ref cuts is ONE reference, not split at its commas (the tail of a PIN would read as a
-            // path), and a comma in it means a list may have hidden: cut_list_value notes the source partial.
-            const auto bind = [&](std::string_view file) {
-                return out.emit(detail::path_binding(f, Role::both, no, scope, "-", dir, file,
-                                                     kv->key == "certs" ? Use::presented : Use::trust_anchor));
-            };
-            if (detail::cut_list_value(kv->value, out.end()))
-                return bind(kv->value); // the view itself: a PIN is never copied out of the file's buffer
-            for (const auto& file : detail::split_commas(kv->value))
-                if (!bind(file))
-                    return false;
+            const Use use = kv->key == "certs" ? Use::presented : Use::trust_anchor;
+            return detail::bind_list(
+                kv->value, out.end(),
+                [&](std::string_view file) {
+                    if (file.starts_with('%')) // a selector such as %smartcard names no file
+                        return out.emit(detail::unreadable_binding(f, no, scope, RefKind::none, file, use));
+                    return out.emit(detail::path_binding(f, Role::both, no, scope, "-", dir, file, use));
+                },
+                [&] { return out.emit(detail::unreadable_binding(f, no, scope, RefKind::path, "-", use)); });
         }
         return true;
     });
@@ -199,15 +218,18 @@ inline bool ipsec_conf_lines(std::string_view text, const FileCtx& f, Emitter& o
             return true;
         if (allow_listed(kIpsecConfKeys, kv->key))
             return out.emit(make_setting(f, Role::both, Origin::explicit_, no, scope, kv->key, std::string(kv->value)));
-        if (kv->key == "leftcert") {
-            detail::cut_list_value(kv->value, out.end()); // the value is one reference either way; the call only notes a hidden list
-            const bool file = kv->value.find('/') != std::string_view::npos || kv->value.ends_with(".pem") ||
-                              kv->value.ends_with(".crt") || kv->value.ends_with(".der") || kv->value.ends_with(".cer");
-            if (file)
-                return out.emit(detail::path_binding(f, Role::both, no, scope, "-", "/etc/ipsec.d/certs", kv->value));
-            auto b = make_binding(f, Role::both, no, scope, "-", RefKind::none, kv->value);
-            b.resolve = Resolve::unsupported_ref;
-            return out.emit(std::move(b));
+        if (kv->key == "leftcert" || kv->key == "leftcert2") {
+            constexpr Use use = Use::presented;
+            return bind_list(
+                kv->value, out.end(),
+                [&](std::string_view ref) {
+                    const bool file = !ref.starts_with('%') && (ref.find('/') != std::string_view::npos || ref.ends_with(".pem") ||
+                                                                ref.ends_with(".crt") || ref.ends_with(".der") || ref.ends_with(".cer"));
+                    if (file)
+                        return out.emit(path_binding(f, Role::both, no, scope, "-", "/etc/ipsec.d/certs", ref, use));
+                    return out.emit(unreadable_binding(f, no, scope, RefKind::none, ref, use));
+                },
+                [&] { return out.emit(unreadable_binding(f, no, scope, RefKind::path, "-", use)); });
         }
         return true;
     });
@@ -215,11 +237,10 @@ inline bool ipsec_conf_lines(std::string_view text, const FileCtx& f, Emitter& o
 
 } // namespace detail
 
-/// ipsec.conf: `conn` sections with their algorithm proposals, `leftcert` as a binding. A Libreswan
+/// ipsec.conf: `conn` sections with their algorithm proposals, `leftcert` and `leftcert2` as bindings. A Libreswan
 /// `leftcert` is an NSS nickname, not a file: it is a binding whose resolve is `unsupported_ref`.
-/// ipsec.secrets is never opened. A `leftcert` is never split, but one that is cut and holds a comma ends the
-/// source partial (unsupported_layout), as in swanctl.conf: a list may have hidden behind the cut. The section
-/// in force is shared across an `include` (detail::ipsec_conf_lines).
+/// ipsec.secrets is never opened. The value is a list, read by detail::bind_list. The section in force is shared
+/// across an `include` (detail::ipsec_conf_lines).
 inline bool parse_ipsec_conf(std::string_view text, const FileCtx& f, Emitter& out, const IncludeFn& inc) {
     std::string scope = "config";
     return detail::ipsec_conf_lines(text, f, out, inc, scope);

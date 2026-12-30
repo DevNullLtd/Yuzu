@@ -448,9 +448,8 @@ TEST_CASE("protocols ipsec: a PKCS#11 PIN reaches no row, whichever parser or sp
                                        ctx("linux.strongswan", "strongswan", Family::ipsec, "/etc/swanctl/swanctl.conf"), st, out, nullptr));
         });
         check(r, std::string("swanctl ") + key + " with a comma in the PIN");
-        // The comma may have split a list the cut hides: the source says so.
-        CHECK(r.end.state() == CoverageState::partial);
-        CHECK(r.end.reason() == reason::unsupported_layout);
+        // one URI that holds a comma is read whole
+        CHECK(r.end.state() == CoverageState::complete);
     }
 
     // A URI behind other text has no scheme to cut at: the reference that names a PIN, folded to ASCII lower
@@ -934,4 +933,59 @@ TEST_CASE("protocols openvpn: a remote inside a connection block gives the clien
     CHECK(S(r.rows[0]).role == Role::client);
     CHECK(r.end.state() == CoverageState::complete);
     CHECK(format_row(r.rows[0]).find("S3CRET") == std::string::npos);
+}
+
+TEST_CASE("protocols ipsec: a certificate list is split at commas first, one row per piece", "[protocols][ipsec]") {
+    const auto swanctl = [](const std::string& value) {
+        SwanctlState st;
+        st.root = "/etc/swanctl";
+        return run([&](Emitter& out) {
+            REQUIRE(parse_swanctl_conf("connections {\n c {\n local {\n certs = " + value + "\n }\n }\n}\n",
+                                       ctx("linux.strongswan", "strongswan", Family::ipsec, "/etc/swanctl/swanctl.conf"), st, out, nullptr));
+        });
+    };
+    const auto ipsec = [](const std::string& key, const std::string& value) {
+        return run([&](Emitter& out) {
+            REQUIRE(parse_ipsec_conf("conn a\n  " + key + "=" + value + "\n",
+                                     ctx("linux.strongswan", "strongswan", Family::ipsec, "/etc/ipsec.conf"), out, nullptr));
+        });
+    };
+    const auto refs = [](const Run& r) {
+        std::vector<std::string> out;
+        for (const auto& row : r.rows)
+            out.push_back(B(row).ref);
+        return out;
+    };
+    using Refs = std::vector<std::string>;
+    for (const bool sw : {true, false}) {
+        INFO(sw);
+        const auto read = [&](const std::string& v) { return sw ? swanctl(v) : ipsec("leftcert", v); };
+        const std::string dir = sw ? "/etc/swanctl/x509/" : "/etc/ipsec.d/certs/";
+        // three pieces, an empty element dropped, a selector that names no file
+        const auto three = read("a.pem, ,b.pem,%smartcard1");
+        CHECK(refs(three) == Refs{dir + "a.pem", dir + "b.pem", "%smartcard1"});
+        CHECK(B(three.rows.back()).resolve == Resolve::unsupported_ref);
+        CHECK(three.end.state() == CoverageState::complete);
+        // one URI that holds a comma is one row, read whole
+        const auto uri = read("pkcs11:object=a,b");
+        CHECK(refs(uri) == Refs{"pkcs11:"});
+        CHECK(uri.end.state() == CoverageState::complete);
+        // a path leads a cut reference: one row that shows nothing, and the gap is named
+        const auto led = read("a.pem, data:MIIBsecret");
+        CHECK(refs(led) == Refs{"-"});
+        CHECK(B(led.rows[0]).resolve == Resolve::unsupported_ref);
+        CHECK(led.end.reason() == reason::unsupported_layout);
+        CHECK(everything(led).find("MIIB") == std::string::npos);
+        // the bound of one list
+        std::string list = "c0.pem";
+        for (std::size_t i = 1; i < kMaxPendingRefs; ++i)
+            list += ",c" + std::to_string(i) + ".pem";
+        const auto at = read(list);
+        CHECK(at.rows.size() == kMaxPendingRefs);
+        CHECK(at.end.state() == CoverageState::complete);
+        const auto past = read(list + ",over.pem");
+        CHECK(past.rows.size() == kMaxPendingRefs);
+        CHECK(past.end.reason() == reason::block_ref_cap);
+    }
+    CHECK(refs(ipsec("leftcert2", "a.pem,b.pem")) == Refs{"/etc/ipsec.d/certs/a.pem", "/etc/ipsec.d/certs/b.pem"});
 }
