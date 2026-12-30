@@ -3787,7 +3787,9 @@ TEST_CASE("outbound connection routes[pg]: a change of the bundle or the pins ne
     const auto done = h.call("PUT", path_of(id), more.dump());
     INFO(done->body);
     REQUIRE(done->status == 200);
-    CHECK(h.stored(id).spec.tls->spki_pins.size() == 3);
+    const auto widened = h.stored(id);
+    REQUIRE(widened.spec.tls.has_value());
+    CHECK(widened.spec.tls->spki_pins.size() == 3);
     CHECK(h.audit.back().detail.find("credential=set") != std::string::npos);
     CHECK(h.audit.back().detail.find(" tls=ca:1,pins:3,") != std::string::npos);
     CHECK(h.audit.back().detail.find(" tls_before=ca:1,pins:2,") != std::string::npos);
@@ -3799,7 +3801,9 @@ TEST_CASE("outbound connection routes[pg]: a change of the bundle or the pins ne
     const auto lowered = h.call("PUT", path_of(id), floor.dump());
     INFO(lowered->body);
     REQUIRE(lowered->status == 200);
-    CHECK(h.stored(id).spec.tls->min_version == TlsFloor::Tls12);
+    const auto relaxed = h.stored(id);
+    REQUIRE(relaxed.spec.tls.has_value());
+    CHECK(relaxed.spec.tls->min_version == TlsFloor::Tls12);
     CHECK(h.audit.back().detail.find("credential=kept") != std::string::npos);
 }
 

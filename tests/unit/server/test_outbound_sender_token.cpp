@@ -1074,6 +1074,8 @@ TEST_CASE("sender token tls: a settings change under an unchanged revision fetch
     CHECK(rig.tick() == 1);
     REQUIRE(rig.transport.token_calls == 3);
     CHECK(rig.transport.token_requests[2].tls == std::optional<TlsSettings>{floor_only()});
+    REQUIRE(rig.transport.resource_requests.size() == 4);
+    REQUIRE(rig.transport.resource_requests[3].tls.has_value());
     CHECK(rig.transport.resource_requests[3].tls->min_version == TlsFloor::Tls13);
 }
 

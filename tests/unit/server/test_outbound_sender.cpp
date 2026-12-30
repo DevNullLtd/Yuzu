@@ -4401,6 +4401,7 @@ TEST_CASE("sender: a settings change between two sends reaches the second send",
     rig.backend.queue = {rig.record()};
     CHECK(rig.tick() == 1);
     REQUIRE(rig.transport.sends == 2);
+    REQUIRE(rig.transport.seen->tls.has_value());
     CHECK(rig.transport.seen->tls->spki_pins.size() == 1);
     rig.backend.conn->spec.tls.reset();
     rig.clock += 1h;
