@@ -705,8 +705,15 @@ cold cache, stay unmeasured and are recorded as such; the D6 four-times rule is 
 `os_display_version`, `timezone`, `last_boot` and `install_date`, `device_identity` `site`,
 `bitlocker` `state`, `mgmt_posture` `posture` and `virtualization` `host` as section actions under
 `kDeviceCiSectionLimit` (60 s, `agents/core/src/sync_source_device_ci.hpp`), with no new constant and
-no new slot; the bounds inside each plugin are as they are for a dispatch. The worst healthy time of
-these eight reads is not recorded here.
+no new slot; the bounds inside each plugin are as they are for a dispatch. Measurement (2026-12-30, debug
+builds, each read five times through `tools/plugin-capture`, so process start and plugin load are
+included and each time is an upper bound): the worst healthy call was 1.9 s on a macOS arm64 host
+(the first call of one process; the others at most 0.33 s), 134 ms in an elevated Windows session and
+133 ms in a Linux virtual machine as root. `kDeviceCiSectionLimit` holds only if the worst healthy
+time is 15 s or less (4x, D6): it is, by a factor of at least 30. `device_identity` `site` answers
+`unsupported_os` on macOS and Linux, and the Linux virtual machine has little for `bitlocker`,
+`mgmt_posture` and `virtualization` to read. Not covered: a slow or network-backed disk, a cold boot,
+a release build, a run as LocalSystem, a domain-joined or MDM-managed Windows host under load.
 
 ### D7. Not covered; stays in #3925
 
