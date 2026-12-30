@@ -88,10 +88,13 @@
 /// the request waits), and the token matches the request as it is now. Then the owed row, one
 /// guarded store change (a new generation, so a new wire key) and the outcome row. A replay that
 /// the store refuses as `queue_full` writes its `attempted` row and then a `failure` row. A replay
-/// does not ask for a duplicate-risk confirmation: a `dead` request had no effect in its current
-/// generation. `send_again` accepts the same token and checks it the same way when it is given. The
-/// service writes no audit row for a preview; the REST route writes only the denied
-/// `outbound.request.preview` row of an engine principal's refused call.
+/// does not ask for a duplicate-risk confirmation: Yuzu treats a `dead` request as having had no
+/// effect in its current generation. The vendor may have answered this or an
+/// earlier attempt, and Yuzu does not check that it created nothing before it answered, so the
+/// operator searches the vendor first unless the request shows that nothing was sent. `send_again`
+/// accepts the same token and checks it the same way when it is given. The service writes no audit
+/// row for a preview; the REST route writes only the denied `outbound.request.preview` row of an
+/// engine principal's refused call.
 ///
 /// DUPLICATE RISK. `send_again` is the one place the engine knowingly allows a second effect: the
 /// vendor may already have acted on the earlier send. It is refused unless the caller sets
@@ -272,7 +275,8 @@ enum class ResolutionError : std::uint8_t {
         return "the request queue or the audit record is unavailable, so nothing was changed";
     case ResolutionError::PayloadExpired:
         return "the request's payload is no longer held, so it cannot be sent again: submit a "
-               "new request";
+               "new request, after a search of the vendor for the record unless the request "
+               "shows that nothing was sent";
     case ResolutionError::PreviewStale:
         return "the request or its connection's settings (revision) has changed since the "
                "preview: preview it again";

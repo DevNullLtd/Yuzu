@@ -570,7 +570,7 @@ def seams():
                       headers / "file_content_write.hpp",
                       headers / "efi_variable_read.hpp", headers / "macos_firmlinks_read.hpp",
                       headers / "path_stat_read.hpp",
-                      headers / "walk_read.hpp",
+                      headers / "walk_read.hpp", headers / "luks_scan_read.hpp",
                       core / "src" / "device_load_read.hpp", core / "src" / "open_descriptor_hash_seam.hpp",
                       core / "src" / "win_held_file.hpp")
             for name in re.findall(r"\b(\w+_for_test)\s*\(", blank(p.read_text(encoding="utf-8")))}
@@ -1001,6 +1001,7 @@ class BoundedOsCall(unittest.TestCase):
         self.assertIn("set_device_load_for_test", self.seams)
         self.assertIn("read_package_files_bounded_for_test", self.seams)
         self.assertIn("read_package_changes_bounded_for_test", self.seams)
+        self.assertIn("read_luks_devices_bounded_for_test", self.seams)
         self.assertIn("set_file_content_for_test", self.seams)
         self.assertIn("set_dataless_guard_failure_for_test", self.seams)
         self.assertIn("set_file_write_for_test", self.seams)

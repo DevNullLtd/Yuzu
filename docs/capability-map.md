@@ -594,14 +594,15 @@ reports `unknown`, never a false-safe guess, and each backend emits its own `rul
 ### 9.3 Disk Encryption Status :white_check_mark: `T1`
 
 `bitlocker` plugin (cross-platform): Windows BitLocker via an in-process
-Win32_EncryptableVolume WMI query + per-volume `GetConversionStatus()`
-method call (rung 1, no subprocess), Linux LUKS via in-process libblkid
-enumeration + plain `/sys/class/block/dm-*/dm/uuid` reads (`list_luks_volumes`,
-rung 1, no subprocess), and macOS FileVault (`fdesetup` + per-APFS-volume
+Win32_EncryptableVolume WMI query + per-volume `GetConversionStatus()` and
+`GetEncryptionMethod()` method calls (rung 1, no subprocess), Linux LUKS via
+agent-core's bounded in-process LUKS header read of each block device
+(`read_luks_devices_bounded`, rung 1, no subprocess),
+and macOS FileVault (`fdesetup` + per-APFS-volume
 `diskutil apfs list`, direct argv through the bounded subprocess runner,
 rung 2) — all three dispatched from the plugin's `state` action.
 
-The `protection` daily-sync source reads the `state` action once a day and stores the per-volume state and method per device on the server (`protection_store`); it is switched off with the plugin's kill switch. The `bitlocker` plugin does not answer in the protection row schema in this build, so the `encryption` section holds a status and no rows.
+The `protection` daily-sync source reads the `state` action once a day and stores the per-volume state and method per device on the server (`protection_store`); it is switched off with the plugin's kill switch. The plugin answers in the protection row schema: a `status|state|...` row first, then one `encryption|<volume>|<state>|<method>` row per volume it reports, which is each encryptable volume on Windows, each LUKS device on Linux, and each APFS volume except Preboot, Recovery, VM, xART, Hardware and Update on macOS.
 
 ### 9.4 Vulnerability Scanning :large_orange_diamond: `T1`
 

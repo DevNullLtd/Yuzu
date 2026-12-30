@@ -324,3 +324,32 @@ TEST_CASE("ComplianceEval: validate case-insensitive keywords",
     CHECK(validate_compliance_expression("result.a == '1' or result.b == '2'").empty());
     CHECK(validate_compliance_expression("not result.a == '1'").empty());
 }
+
+// The expression agents/plugins/bitlocker/README.md gives for a policy check of
+// security.encryption.state, which reads the whole answer as result.output.
+TEST_CASE("ComplianceEval: the documented disk-encryption check is true only for a complete, "
+          "all-encrypted answer",
+          "[compliance_eval][bitlocker]") {
+    const std::string expression =
+        "result.output.startsWith('status|state|supported|') && "
+        "result.output.contains('|encrypted|') && "
+        "!result.output.contains('|not_encrypted|') && "
+        "!result.output.contains('|suspended|') && "
+        "!result.output.contains('|encrypting|') && "
+        "!result.output.contains('|decrypting|') && "
+        "!result.output.contains('|unknown|')";
+    const auto check = [&](const std::string& rows) {
+        return evaluate_compliance(expression, {{"output", rows}});
+    };
+    CHECK(check("status|state|supported|-\nencryption|C:|encrypted|xts_aes_128\n"
+                "encryption|D:|encrypted|-") == ComplianceResult::compliant);
+    for (const char* state : {"not_encrypted", "suspended", "encrypting", "decrypting", "unknown"}) {
+        CAPTURE(state);
+        CHECK(check("status|state|supported|-\nencryption|C:|encrypted|-\nencryption|D:|" +
+                    std::string(state) + "|-") == ComplianceResult::non_compliant);
+    }
+    CHECK(check("status|state|constrained|diskutil:volume_unreadable\n"
+                "encryption|disk3s1|encrypted|-") == ComplianceResult::non_compliant);
+    CHECK(check("status|state|supported|-") == ComplianceResult::non_compliant);
+    CHECK(check("") == ComplianceResult::non_compliant);
+}
