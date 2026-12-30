@@ -247,7 +247,7 @@ struct LabelTotal {
 
 std::vector<LabelTotal>
 group_single(const std::string& plugin, int label_field, int value_field,
-             const WhereSpec& where,
+             const WhereSpec& where, bool all_pipes,
              const std::vector<StoredResponse>& responses) {
     // Use std::map for deterministic ordering — operator dashboards benefit
     // from a stable label sequence across reruns. The label cardinality is
@@ -257,7 +257,7 @@ group_single(const std::string& plugin, int label_field, int value_field,
         if (r.output.empty()) continue;
         for (const auto& line : split_output_lines(r.output)) {
             if (is_echo_protocol_line(line)) continue;
-            auto fields = split_fields(plugin, line);
+            auto fields = all_pipes ? split_all_pipes(line) : split_fields(plugin, line);
             if (!where.matches(fields)) continue;
             auto label = field_or_empty(fields, label_field);
             if (label.empty()) continue;
@@ -436,7 +436,10 @@ void render_single_series(const json& spec, const std::string& plugin,
     auto where = parse_where_spec(spec);
     if (label_field < 0) label_field = 0; // sensible default
 
-    auto buckets = group_single(plugin, label_field, value_field, where, responses);
+    // A key/value plugin's row is key + remainder; this splits it into its wire fields instead.
+    const auto* all = resolve_key(spec, "splitAllPipes", "split_all_pipes");
+    const bool all_pipes = all && all->is_boolean() && all->get<bool>();
+    auto buckets = group_single(plugin, label_field, value_field, where, all_pipes, responses);
     apply_max_categories(buckets, max_n);
 
     std::string series_name = "Count";

@@ -382,7 +382,7 @@ TEST_CASE("VisualizationEngine: the shipped Defender charts count a failed read"
         REQUIRE(r.ok);
         return nlohmann::json::parse(r.json).at("labels").get<std::vector<std::string>>();
     };
-    CHECK(labels(0) == std::vector<std::string>{"enabled|2026-09-06"});
+    CHECK(labels(0) == std::vector<std::string>{"enabled"});
     CHECK(labels(1) == std::vector<std::string>{
                            "status|constrained|antivirus:defender_namespace_unavailable",
                            "status|supported|-"});

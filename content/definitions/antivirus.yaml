@@ -165,18 +165,18 @@ spec:
 
   visualizations:
     # The plugin emits a status row, then one `av_status|<realtime>|<date>`
-    # row per device. Filter to the av_status rows; the label is the rest of
-    # the row, `<realtime>|<date>` (a per-state pie needs the splitter change
-    # tracked in #626).
+    # row per device. Filter to the av_status rows and split them on every
+    # pipe, so the label is the realtime state alone.
     - type: pie
       processor: single_series
       title: Defender real-time protection across the fleet
       whereField: 0
       whereEquals: av_status
       labelField: 1
+      splitAllPipes: true
       valueLabel: Devices
     # A device whose read failed has no av_status row, so the pie above leaves it out. This chart
-    # counts every device by its status row, `status|<level>|<tokens>`.
+    # counts every device by its status row, `status|status|<level>|<tokens>`.
     - type: pie
       processor: single_series
       title: Defender status reads across the fleet
