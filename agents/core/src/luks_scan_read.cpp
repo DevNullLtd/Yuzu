@@ -133,7 +133,8 @@ LuksProbe probe_block_device(const std::string& name) {
             return detail::is_empty_drive(error,
                                           ::ioctl(fd.get(), CDROM_DRIVE_STATUS, CDSL_CURRENT));
         },
-        [&name] { return detail::md_array_holding("/sys/class/block", name); });
+        [&name] { return detail::md_array_holding("/sys/class/block", name); },
+        [&name] { return detail::has_partitions("/sys/class/block", name); });
 }
 
 #endif

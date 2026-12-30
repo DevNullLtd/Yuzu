@@ -323,6 +323,38 @@ TEST_CASE("luks scan: only a device an md array holds is a RAID member", "[luks_
     CHECK(md_array_holding(sys.path, "absent").empty());
 }
 
+TEST_CASE("luks scan: a header on a disk the kernel holds partitions of is damaged",
+          "[luks_scan_read][agent]") {
+    const yuzu::test::TempDir sys{"yuzu_test_sys_partitions_"};
+    std::filesystem::create_directories(sys.path / "sdb" / "sdb1");
+    std::ofstream(sys.path / "sdb" / "sdb1" / "partition") << "1\n";
+    std::filesystem::create_directories(sys.path / "sdc" / "holders");
+    std::filesystem::create_directories(sys.path / "sdc" / "queue");
+
+    using yuzu::agent::detail::has_partitions;
+    CHECK(has_partitions(sys.path, "sdb"));
+    CHECK_FALSE(has_partitions(sys.path, "sdc"));
+    CHECK_FALSE(has_partitions(sys.path, "absent"));
+
+    const auto judge = [](const Header& held, bool partitioned) {
+        return yuzu::agent::detail::judge_device(
+            [&](std::uint64_t offset, unsigned char* out, std::size_t n) -> long {
+                if (offset >= 4096)
+                    return 0;
+                const std::size_t got = std::min<std::size_t>(n, 4096 - offset);
+                std::memset(out, 0, got);
+                if (offset == 0)
+                    std::memcpy(out, held.data(), std::min(got, held.size()));
+                return static_cast<long>(got);
+            },
+            [](int) { return false; }, [] { return std::string(); },
+            [partitioned] { return partitioned; });
+    };
+    CHECK(judge(luks_header(1, 0), false).result == LuksProbeResult::luks);
+    CHECK(judge(luks_header(1, 0), true).result == LuksProbeResult::damaged);
+    CHECK(judge(Header{}, true).result == LuksProbeResult::not_luks);
+}
+
 TEST_CASE("luks scan: the node of a listed name", "[luks_scan_read][agent]") {
     CHECK(yuzu::agent::detail::device_node("sda1") == "/dev/sda1");
     CHECK(yuzu::agent::detail::device_node("cciss!c0d0") == "/dev/cciss/c0d0");
@@ -367,7 +399,8 @@ TEST_CASE("luks scan: an empty drive and a running array's member hold nothing",
                 return read_result;
             },
             [empty](int) { return empty; },
-            [member] { return std::string(member ? "md0" : ""); });
+            [member] { return std::string(member ? "md0" : ""); },
+            [] { return false; });
     };
     constexpr long kFull = yuzu::agent::detail::kLuksHeaderBytes;
     CHECK(judge(kFull, false, false).result == LuksProbeResult::luks);
@@ -382,7 +415,8 @@ TEST_CASE("luks scan: an empty drive and a running array's member hold nothing",
                        return static_cast<long>(n);
                    },
                    [](int) { return false; },
-                   [member] { return std::string(member ? "md0" : ""); });
+                   [member] { return std::string(member ? "md0" : ""); },
+                   [] { return false; });
     };
     CHECK(judge_damaged(false).result == LuksProbeResult::damaged);
     CHECK(judge_damaged(true).md_holder == "md0");
