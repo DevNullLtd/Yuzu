@@ -214,15 +214,18 @@ static std::string oidc_bind_cookie_clear(bool https) {
 // a request start to finish on one thread and the gates are synchronous, so a probe never leaks
 // into another request's audit writes.
 //
-// ONE exception to "a token caller's row is never withheld", and it is not a probe: a stream
-// recheck (#7815). `AuthRoutes::fleet_read_for_stream_recheck` sets `stream_recheck` and an
+// TWO production exceptions to "a token caller's row is never withheld". The first is the
+// read-tier probe, `AuthRoutes::probe_permission_for_read_tier` (#4654): it sets
+// `withhold_all`, and every row written through `audit_log` is withheld for every credential
+// class, because a tier or scope answer is not an access attempt. The second is not a probe: a
+// stream recheck (#7815). `AuthRoutes::fleet_read_for_stream_recheck` sets `stream_recheck` and an
 // `injected_session`; while the marker is set, `require_auth` returns the injected session
 // instead of resolving the request (so the recheck does not slide a cookie session's idle window
 // and does not read the credential twice), and `audit_log` withholds EVERY row for every caller
 // class (a recheck that ran once per stream per tick would otherwise write a row per tick on a
 // degraded store, and after a revoke could not resolve who to attribute it to). The stream's own
-// close row, written with the attach-time principal, replaces them. The marker is set in that one
-// function and nowhere else, and this type is file-local: nothing outside this file can build a
+// close row, written with the attach-time principal, replaces them. The `stream_recheck` marker is set
+// in that one function and nowhere else, and this type is file-local: nothing outside this file can build a
 // scope, so no request path can reach the injection.
 struct AuditProbeScope;
 thread_local AuditProbeScope* g_probe_scope = nullptr;
@@ -244,9 +247,9 @@ struct AuditProbeScope {
     bool stream_recheck = false;                   ///< stream recheck only: see above
     /// When true, `audit_log` writes NOTHING while this scope is the innermost one, for every
     /// credential class. Used only by `probe_permission_for_read_tier` (#4654 owner ruling R6,
-    /// 2026-12-12): a tier answer is not an access attempt, so even a token or engine caller's
-    /// denial row is withheld there. Every other probe leaves it false and keeps the
-    /// cookie-only rule above.
+    /// 2026-12-12; the outbound request read scope asks it too): a tier or scope answer is not an
+    /// access attempt, so even a token or engine caller's denial row is withheld there. Every other
+    /// probe leaves it false and keeps the cookie-only rule above.
     bool withhold_all{false};
     AuditProbeScope* prev;
     AuditProbeScope() : prev(g_probe_scope) { g_probe_scope = this; }
@@ -610,9 +613,13 @@ std::optional<auth::Session> AuthRoutes::synthesize_token_session(const ApiToken
             // case, and a 503 on every token request during a PG blip is a much
             // larger behaviour change. A DbError is still signalled by
             // `yuzu_auth_get_user_role_store_error_total` (incremented inside
-            // get_user_role()).
+            // get_user_role()). The floor is kept; `role_unread` records that a store error
+            // (never a missing account) produced it, for the one gate that answers a retryable
+            // 503 when the admin role it would refuse for could not be read.
             auto legacy_role = auth_mgr_.get_user_role(api_token.principal_id);
             synth.role = legacy_role.value_or(auth::Role::user);
+            synth.role_unread =
+                !legacy_role && legacy_role.error() == auth::AuthManager::GetUserRoleError::DbError;
         }
 
         return synth;
@@ -1135,7 +1142,9 @@ AuthRoutes::TierProbe AuthRoutes::probe_permission_for_read_tier(const httplib::
     if (require_permission_impl(req, discarded, securable_type, operation,
                                 RbacDegradeMapping::UnavailableAs503))
         return TierProbe::kAllowed;
-    // 503: the RBAC read failed. 401: the probe's OWN session lookup (`require_auth`, a second
+    // 503: the answer could not be completed: an RBAC read failed, the enforcement state could
+    // not be confirmed, or the account's role could not be read. 401: the probe's OWN session
+    // lookup (`require_auth`, a second
     // lookup after the route's) found no session: a SessionStore degrade or a session or token
     // that expired between the two. Every caller of this probe has ALREADY authenticated, so a 401
     // here means "could not confirm", not "lacks the permission"; reading it as kDenied would send
@@ -1327,8 +1336,9 @@ bool AuthRoutes::require_permission(const httplib::Request& req, httplib::Respon
                                     const std::string& operation) {
     // Every route keeps ADR-0041's documented answer: an RBAC read that could not be completed
     // is a 403 (deny-on-degrade). Only the callers of probe_permission_unavailable_aware (the
-    // Forensics-tier resolver, the software collection settings per-group routes) opt into the 503
-    // mapping.
+    // Forensics-tier resolver, the software collection settings per-group routes) and of
+    // probe_permission_for_read_tier (the approval read tier and owner admission, the outbound
+    // request read scope) opt into the 503 mapping.
     return require_permission_impl(req, res, securable_type, operation,
                                    RbacDegradeMapping::DenyAs403);
 }
@@ -1376,10 +1386,11 @@ bool AuthRoutes::require_permission_impl(const httplib::Request& req, httplib::R
             return false;
         }
         // The engine decision is `engine_grant_checked`, the same chokepoint the list-read and
-        // fleet-read engine gates use. It reads the grant only on a view proven fresh and
-        // enforced; a view proven fresh and disabled admits nothing; a degraded view, whose
-        // enforcement state cannot be confirmed, is refused without reading a grant, because
-        // RBAC may be genuinely off and an engine has no legacy fallback to land on. Engine
+        // fleet-read engine gates use. It reads the grant whenever the cached enforcement flag
+        // is on, whether or not the view is fresh; a view proven fresh with the flag off admits
+        // nothing; a stale view with the flag off, whose enforcement state cannot be confirmed,
+        // is refused without reading a grant, because RBAC may be genuinely off and an engine
+        // has no legacy fallback to land on. Engine
         // authority stays RBAC-only: an engine is admitted solely through that check, never
         // through a legacy or service-scoped path. `engine_unavailable` is set when the answer
         // could not be completed (a failed grant read or an unconfirmed state), so the opt-in
@@ -1569,13 +1580,31 @@ bool AuthRoutes::require_permission_impl(const httplib::Request& req, httplib::R
     // a wholly unwired store (`rbac_store_==nullptr` → short-circuits to legacy).
     // This is the SAME predicate the ADR-0017 per-row scope filters key on, so the
     // gate and the filter can never disagree on a corrupt store.
-    if (rbac_store_ && rbac_enforcement_in_effect(rbac_store_)) {
-        const auto checked =
-            rbac_store_->check_permission_checked(session->username, securable_type, operation);
-        if (!checked && degrade == RbacDegradeMapping::UnavailableAs503) {
-            // Opt-in only (probe_permission_unavailable_aware): a read that could not be completed
-            // is a retryable outage, not a missing grant. Every other route takes the 403 below.
-            respond_rbac_unavailable(req, res, securable_type, operation, "RBAC");
+    //
+    // The branch is chosen from ONE read of the label: `rbac_enforcement_in_effect` is
+    // `label != kDisabled`, so the branch is the one that predicate gives, for every caller.
+    // The label does nothing else here.
+    const RbacEnforcementLabel enforcement = rbac_enforcement_label(rbac_store_);
+    if (rbac_store_ && enforcement != RbacEnforcementLabel::kDisabled) {
+        const bool opt_in = degrade == RbacDegradeMapping::UnavailableAs503;
+        // Opt-in only: a missing grant in `require_permission_impl` is definitive only when the
+        // stored RBAC setting, read in the same statement as the grant
+        // (`RbacStore::check_permission_confirmed`), is on. A setting that is off, missing or
+        // unreadable is the retryable answer, never a refusal. The default mapping reads
+        // the permission with `check_permission_checked`.
+        const auto checked = opt_in ? rbac_store_->check_permission_confirmed(
+                                          session->username, securable_type, operation)
+                                    : rbac_store_->check_permission_checked(
+                                          session->username, securable_type, operation);
+        if (!checked && opt_in) {
+            // A read that could not be completed is a retryable outage, not a missing grant,
+            // and so is a "no grant" the enforcement state does not support. Every other route
+            // takes the 403 below.
+            respond_rbac_unavailable(req, res, securable_type, operation,
+                                     std::string_view{checked.error()} ==
+                                             kRbacErrEnforcementUnconfirmed
+                                         ? "RBAC enforcement unconfirmed"
+                                         : "RBAC");
             return false;
         }
         if (!checked.value_or(false)) {
@@ -1615,6 +1644,13 @@ bool AuthRoutes::require_permission_impl(const httplib::Request& req, httplib::R
         !floored && legacy_self_service_allow(securable_type, operation);
     if ((operation != "Read" || floored) && !self_service_exempt &&
         auth::effective_role(*session) != auth::Role::admin) {
+        if (degrade == RbacDegradeMapping::UnavailableAs503 && session->role_unread) {
+            // Opt-in only. The admin role this refusal is for could not be read (the session
+            // holds the user floor because the account's role read failed), so the refusal is
+            // the retryable outage it is, not a definitive "not an administrator".
+            respond_rbac_unavailable(req, res, securable_type, operation, "account role unread");
+            return false;
+        }
         const std::string reason =
             (floored ? std::string("topology floor: non-admin role denied ")
                      : std::string("non-admin role denied ")) +

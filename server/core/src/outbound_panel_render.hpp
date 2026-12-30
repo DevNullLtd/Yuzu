@@ -7,8 +7,12 @@
 ///
 /// Two tables:
 ///   - Connections: one row per connection with its auth scheme name, its state pill, its four
-///     queue counts and a Pause or Resume button;
-///   - Held requests: requests in `needs_resolution`, oldest first, with a Resolve button.
+///     queue counts and a Pause or Resume button. The needs-resolution cell shows "N held" for the
+///     requests waiting for an operator (`needs_resolution` less `checking`) and "N checking" for
+///     those whose check is open and waiting in `needs_resolution` (a check being sent is
+///     `sending` and is not counted);
+///   - Held requests: requests in `needs_resolution`, oldest first, with a Resolve button. A row
+///     whose check is open says "checking"; the reason of a check's outcome has its own sentence.
 ///
 /// Rules the renderer follows:
 ///   - every dynamic text node goes through `html_escape_marked`, every attribute value through

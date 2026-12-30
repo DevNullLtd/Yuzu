@@ -5,8 +5,10 @@
 /// built from the account manager and the RBAC store so a test can drive the same wiring the
 /// server uses.
 ///
-/// - `holds_execute` (RBAC enforced): `OutboundRequest:Execute` through the error-aware permission
-///   read. No RBAC store is a read that cannot be made.
+/// - `holds_execute` (RBAC enforced): `OutboundRequest:Execute` through
+///   `RbacStore::check_permission_confirmed`: a failed read, and a missing grant while the stored
+///   RBAC setting (read in the same statement as the grant) is not on, are reads that could not
+///   be completed. No RBAC store is a read that cannot be made.
 /// - `holds_local_admin_role` (RBAC off): the local account's role column, the record submit
 ///   admission reads under RBAC off, through `AuthManager::holds_local_admin_role`. The
 ///   `Administrator` grant row is not read on this path.

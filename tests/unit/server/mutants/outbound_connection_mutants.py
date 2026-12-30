@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Mutation suite for the outbound connection store and its rules (PR 1.3).
 
-It also covers the next credential (stage, promote, discard): the numbers the store compares and
-returns, the check that the current credential opens for the row's destination before a stage, and
-the column the binding mismatch names.
+It also covers the next credential (stage, promote, discard, open_next): the numbers the store
+compares and returns, the check that the current credential opens for the row's destination before
+a stage, and the column the binding mismatch names; the isolation level of a write; the checks
+an update makes before it seals; the lock waits of the id sequence, pause, resume and delete; and
+the rules that compare the client secret with the scope and bound the labels of a host.
 
 Each mutant is one text patch applied to a COPY of the server sources in a fresh temporary
 directory. The sources under test and the connection, store, destination guard, definition,
@@ -24,10 +26,15 @@ The store cases need Postgres: YUZU_TEST_POSTGRES_DSN must be set
 Not a meson test: it is run by hand, one C++ build at a time:
   nice -n 19 python3 <this file> --build DIR --report FILE
 
-usage: outbound_connection_mutants.py --build DIR [--source DIR] [--only SUBSTR] [--jobs N]
-                                      [--report FILE]
+usage: outbound_connection_mutants.py --build DIR [--only SUBSTR] [--jobs N] [--report FILE]
+                                      [--baseline-only] [--check-anchors]
 --build is a configured and built meson directory whose source tree is at the commit under test.
 Exit 0 only when the baseline passes and every selected mutant is killed.
+
+  --baseline-only   build, link and run the unmodified copy, print its case count, and stop (no
+                    mutant). Run it as soon as the suite is written or changed, before a final run.
+  --check-anchors   no build and no database: resolve every patch of every mutant against the real
+                    files (an anchor that is not found exactly once is an ERROR). Needs no --build.
 """
 import argparse
 import concurrent.futures
@@ -89,9 +96,27 @@ MUTANTS = [
     ("13-header-value-cap-removed", "outbound_connection.cpp", [
         ("header_value_bytes(scheme, user.size(), secret.size()) > kMaxHeaderValueBytes)",
          "(static_cast<void>(&header_value_bytes), false))")]),
-    ("14-injector-value-cap-removed", "outbound_credential_injection.hpp", [
-        ("if (value.size() > kMaxHeaderValueBytes)",
-         "if (false && value.size() > kMaxHeaderValueBytes)")]),
+    # The size each scheme works out before it builds a value (the injector's own test file).
+    ("14-injector-basic-value-cap-removed", "outbound_credential_injection.hpp", [
+        ("        return user_bytes < kMaxBasicJoinedBytes &&\n"
+         "               secret_bytes <= kMaxBasicJoinedBytes - 1 - user_bytes;",
+         "        return true;")]),
+    ("14b-injector-bearer-value-cap-removed", "outbound_credential_injection.hpp", [
+        ("        return secret_bytes <= kMaxHeaderValueBytes - kBearerPrefixBytes;",
+         "        return true;")]),
+    ("14c-injector-api-key-value-cap-removed", "outbound_credential_injection.hpp", [
+        ("        return secret_bytes <= kMaxHeaderValueBytes;", "        return true;")]),
+    ("14d-injector-basic-cap-ignores-the-user", "outbound_credential_injection.hpp", [
+        ("        return user_bytes < kMaxBasicJoinedBytes &&\n"
+         "               secret_bytes <= kMaxBasicJoinedBytes - 1 - user_bytes;",
+         "        return secret_bytes <= kMaxBasicJoinedBytes - 1;")]),
+    ("14e-injector-basic-cap-sum-wraps", "outbound_credential_injection.hpp", [
+        ("        return user_bytes < kMaxBasicJoinedBytes &&\n"
+         "               secret_bytes <= kMaxBasicJoinedBytes - 1 - user_bytes;",
+         "        return user_bytes + 1 + secret_bytes <= kMaxBasicJoinedBytes;")]),
+    ("14f-injector-bearer-cap-sum-wraps", "outbound_credential_injection.hpp", [
+        ("        return secret_bytes <= kMaxHeaderValueBytes - kBearerPrefixBytes;",
+         "        return secret_bytes + kBearerPrefixBytes <= kMaxHeaderValueBytes;")]),
     ("15-kek-lock-not-taken", "outbound_connection_store.cpp", [
         ("::yuzu::server::detail::kek_op_try_shared_xact_lock_sql();", '"SELECT true";')]),
     ("16-lock-answer-ignored", "outbound_connection_store.cpp", [
@@ -532,6 +557,92 @@ MUTANTS = [
     ("123-update-moves-next-revision-by-the-column", "outbound_connection_store.cpp", [
         ('CASE WHEN $7::boolean OR next_staged_at IS NULL THEN 0 ELSE 1 END, "',
          'CASE WHEN $7::boolean OR next_credential IS NULL THEN 0 ELSE 1 END, "')]),
+    # --- the scope, the host label, the isolation level, the update's early checks, the lock
+    # waits of single statements, and open_next. Each comment names the test case that kills the
+    # mutant. ---
+    # "connection: the scope may not hold the client secret" (and the store cases of the scope)
+    ("124-scope-not-compared-with-the-secret", "outbound_connection.cpp", [
+        ("if (spec.oauth.scope.find(secret_text) != std::string::npos ||",
+         "if (false ||")]),
+    # "connection: the token path may not hold the client secret" (and the token path sections of
+    # the store case of the scope)
+    ("144-token-path-not-compared-with-the-secret", "outbound_connection.cpp", [
+        ("spec.oauth.token_path.find(secret_text) != std::string::npos)", "false)")]),
+    # same cases (the 7-byte secret in the scope is refused)
+    ("125-secret-echo-threshold-lowered", "outbound_connection.cpp", [
+        ("if (secret.size() >= kOAuthSecretEchoMinBytes) {", "if (secret.size() >= 1) {")]),
+    # "connection: a host label is at most 63 bytes"
+    ("126-host-label-cap-removed", "outbound_connection.cpp", [
+        ("if (++label > kMaxDnsLabelBytes)", "if (++label > kMaxHostBytes)")]),
+    # same case (a label of 63 bytes is fine)
+    ("127-host-label-cap-one-too-low", "outbound_connection.cpp", [
+        ("if (++label > kMaxDnsLabelBytes)", "if (++label >= kMaxDnsLabelBytes)")]),
+    # same case (a name of many short labels is fine)
+    ("128-host-label-count-not-reset-by-a-dot", "outbound_connection.cpp", [
+        ("                return false;\n            label = 0;\n        } else if (",
+         "                return false;\n            label += 0;\n        } else if (")]),
+    # "the connection cap holds when the database starts transactions at REPEATABLE READ" and
+    # "an update that waits for its row sees what committed during the wait"
+    ("129-isolation-level-not-pinned", "outbound_connection_store.cpp", [
+        ('"SET TRANSACTION ISOLATION LEVEL READ COMMITTED"', '"SET TRANSACTION READ WRITE"')]),
+    # "an update with a credential answers a missing row, a moved revision and a changed slug
+    # before it seals"
+    ("130-update-does-not-read-the-row-before-sealing", "outbound_connection_store.cpp", [
+        ("    if (credential) {\n        const auto head = read_row_head(pool_, open_, metrics_, id);",
+         "    if (false && credential) {\n        const auto head = read_row_head(pool_, open_, metrics_, id);")]),
+    ("131-update-early-revision-check-removed", "outbound_connection_store.cpp", [
+        ("if (head->revision != revision)", "if (false)")]),
+    ("132-update-early-slug-check-removed", "outbound_connection_store.cpp", [
+        ("if (head->slug != spec.slug)", "if (false)")]),
+    ("133-update-early-read-fault-collapsed", "outbound_connection_store.cpp", [
+        ("        if (!head)\n            return std::unexpected(head.error());\n        if (head->revision",
+         "        if (!head)\n            return std::unexpected(Error::StoreUnavailable);\n"
+         "        if (head->revision")]),
+    # "an update with a credential gives back the connection of its early read before the write
+    # takes one"
+    ("134-update-holds-a-lease-over-the-early-read", "outbound_connection_store.cpp", [
+        ("    if (credential) {\n        const auto head = read_row_head(pool_, open_, metrics_, id);",
+         "    auto held = pool_.try_acquire_for(kReadTimeout);\n"
+         "    if (credential) {\n        const auto head = read_row_head(pool_, open_, metrics_, id);")]),
+    # "an update that read the row and waits for it is judged on the row it finds"
+    ("135-update-row-gone-under-the-lock-not-answered", "outbound_connection_store.cpp", [
+        ("        if (PQntuples(old.get()) == 0) {", "        if (false) {")]),
+    ("136-update-slug-not-compared-under-the-lock", "outbound_connection_store.cpp", [
+        ("        if (text_at(old, 0, 0) != spec.slug) {", "        if (false) {")]),
+    # "a lock wait that runs out on the id sequence, a pause, a resume or a delete is
+    # StoreUnavailable"
+    ("137-id-allocation-lock-wait-answered-as-db-error", "outbound_connection_store.cpp", [
+        ('return std::unexpected(single_statement_fault(res, "id allocation failed"));',
+         "return std::unexpected(Error::DbError);")]),
+    ("138-single-write-lock-wait-answered-as-db-error", "outbound_connection_store.cpp", [
+        ('return std::unexpected(single_statement_fault(res, "write failed"));',
+         "return std::unexpected(Error::DbError);")]),
+    ("139-single-statement-lock-wait-not-mapped", "outbound_connection_store.cpp", [
+        ('    if (lock_wait_expired(res)) {\n        spdlog::warn("outbound_connection_store: a lock wait',
+         '    if (false && lock_wait_expired(res)) {\n        spdlog::warn("outbound_connection_store: a lock wait')]),
+    # "open_next returns the staged credential and the connection it was checked against"
+    ("140-open-next-swaps-the-user-and-the-secret", "outbound_connection_store.cpp", [
+        ("OpenedCredential{std::move(staged->plain), staged->user_at, staged->user_size,\n"
+         "                                       staged->secret_at, staged->secret_size}};",
+         "OpenedCredential{std::move(staged->plain), staged->secret_at, staged->secret_size,\n"
+         "                                       staged->user_at, staged->user_size}};")]),
+    ("141-open-next-returns-no-connection", "outbound_connection_store.cpp", [
+        ("return OpenedNext{std::move(staged->connection),", "return OpenedNext{Connection{},")]),
+    # same case (every promote case too: the helper's spans)
+    ("142-staged-open-returns-the-user-span-as-the-secret", "outbound_connection_store.cpp", [
+        ("parts->user_size,   parts->secret_at,  parts->secret_size};",
+         "parts->user_size,   parts->user_at,    parts->user_size};")]),
+    # "open_next takes no part in a KEK operation"
+    ("143-open-next-takes-the-kek-lock", "outbound_connection_store.cpp", [
+        ("    auto staged = open_staged(id, revision, next_revision);\n    if (!staged)\n"
+         "        return std::unexpected(staged.error());\n    return OpenedNext{",
+         "    auto staged = open_staged(id, revision, next_revision);\n    if (!staged)\n"
+         "        return std::unexpected(staged.error());\n"
+         "    if (const auto held = in_transaction(pool_, [&](PGconn* conn, Error& fault) {\n"
+         "            if (const auto locked = take_kek_lock(conn, id); !locked) {\n"
+         "                fault = locked.error();\n                return false;\n            }\n"
+         "            return true;\n        });\n        !held)\n"
+         "        return std::unexpected(held.error());\n    return OpenedNext{")]),
 ]
 WIRING_MUTANTS = [
     ("11-codec-enrolment-removed", "out.push_back(outbound_secret_codec_.get());", ""),
@@ -659,13 +770,48 @@ def wiring_mutant(name, old, new):
     return not gate.check14(text) and bool(gate.check14(patch(text, [(old, new)], name)))
 
 
+def check_anchors(selected, wiring):
+    """Resolve every patch against the real files, with no build and no database. True when every
+    anchor is found exactly once and every patch changes its file."""
+    ok = True
+    for name, target, patches in selected:
+        try:
+            before = (REPO / SRC / target).read_text(encoding="utf-8")
+            if patch(before, patches, name) == before:
+                raise ValueError(f"{name}: the patch of {target} changed nothing")
+            print(f"{name}: anchors ok ({target})")
+        except ValueError as e:
+            ok = False
+            print(f"{name}: ERROR: {e}")
+    text = (REPO / SRC / "server.cpp").read_text(encoding="utf-8")
+    for name, old, new in wiring:
+        try:
+            if patch(text, [(old, new)], name) == text:
+                raise ValueError(f"{name}: the patch of server.cpp changed nothing")
+            print(f"{name}: anchors ok (server.cpp)")
+        except ValueError as e:
+            ok = False
+            print(f"{name}: ERROR: {e}")
+    print("ANCHORS OK" if ok else "FAILED")
+    return ok
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--build", required=True, type=Path)
+    ap.add_argument("--build", type=Path)
     ap.add_argument("--only", default="")
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--report")
+    ap.add_argument("--baseline-only", action="store_true",
+                    help="build and run the unmodified copy only, then stop")
+    ap.add_argument("--check-anchors", action="store_true",
+                    help="resolve every patch on the real files; no build, no database")
     args = ap.parse_args()
+    if args.check_anchors:
+        return 0 if check_anchors([m for m in MUTANTS if args.only in m[0]],
+                                  [m for m in WIRING_MUTANTS if args.only in m[0]]) else 1
+    if not args.build:
+        ap.error("--build is required (except with --check-anchors)")
     if not os.environ.get("YUZU_TEST_POSTGRES_DSN"):
         print("YUZU_TEST_POSTGRES_DSN is not set: the store mutants would survive by skipping")
         return 2
@@ -693,6 +839,8 @@ def main():
         note(f"baseline: {cases} cases, {failed} failed, {skipped} skipped")
         if failed or skipped or not cases:
             ok = False
+        elif args.baseline_only:
+            note("BASELINE ONLY")
         else:
             for name, target, patches in selected:
                 try:

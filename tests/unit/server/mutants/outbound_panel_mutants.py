@@ -84,8 +84,11 @@ OPEN = ("    if (c.circuit.known && c.circuit.state == CircuitState::Open) {\n"
         "        return Health::CircuitOpen;\n    }\n")
 HALF = ("    if (c.circuit.known && c.circuit.state == CircuitState::HalfOpen) {\n"
         "        return Health::CircuitHalfOpen;\n    }\n")
-HELD = ("    if (c.queue.needs_resolution > 0) {\n        return Health::NeedsResolution;\n"
-        "    }\n")
+HELD = (
+    "    // A request whose check is open waits for the sender, not for an operator: it does not make the\n"
+    "    // connection read as held. `checking` is a part of `needs_resolution`.\n"
+    "    if (c.queue.needs_resolution - c.queue.checking > 0) {\n        return Health::NeedsResolution;\n"
+    "    }\n")
 UNKNOWN = "    if (!circuit_known) {\n        return Health::Unknown;\n    }\n"
 OPENFLAG = "        if (circuit_known) {\n            h.circuit.known = true;\n"
 
@@ -138,10 +141,9 @@ CORE_MUTANTS = [
     ("r05-pack-raw", RENDER, [("text(r.pack)", "r.pack")]),
     ("r06-request-id-raw", RENDER, [("text(r.id) +", "r.id +")]),
     ("r07-reason-raw", RENDER, [
-        ("text(neutral_outcome_reason(*r.outcome_reason))",
-         "std::string{neutral_outcome_reason(*r.outcome_reason)}")]),
+        ('out += "<span class=\\"mono\\">" + text(shown)', 'out += "<span class=\\"mono\\">" + std::string{shown}')]),
     ("r28-reason-not-neutral", RENDER, [
-        ("text(neutral_outcome_reason(*r.outcome_reason))", "text(*r.outcome_reason)")]),
+        ('out += "<span class=\\"mono\\">" + text(shown)', 'out += "<span class=\\"mono\\">" + text(*r.outcome_reason)')]),
     ("r08-held-slug-raw", RENDER, [("return text(it->second->slug);", "return it->second->slug;")]),
     # ---- the renderer: a value printed raw (attribute)
     ("r09-slug-attribute-raw", RENDER, [("attr(c.slug)", "c.slug")]),
@@ -164,7 +166,7 @@ CORE_MUTANTS = [
     ("r20-attempt-attribute-fixed", RENDER, [
         ('" data-attempt=\\"" + num(r.attempt_no)', '" data-attempt=\\"" + num(1)')]),
     ("r21-held-badge-always", RENDER, [
-        ("if (c.queue.needs_resolution > 0)", "if (c.queue.needs_resolution >= 0)")]),
+        ("if (held > 0)", "if (held >= 0)")]),
     ("r22-empty-list-note-dropped", RENDER, [
         ('out += "This is not an empty list.</div>";', 'out += "</div>";')]),
     ("r23-removed-connection-unnamed", RENDER, [("connection removed</span>", "unknown</span>")]),
@@ -187,12 +189,14 @@ CORE_MUTANTS = [
         ('if (!d->perm_fn(req, res, "OutboundConnection", "Read"))',
          'if (false && !d->perm_fn(req, res, "OutboundConnection", "Read"))')]),
     ("p04-request-read-skipped", ROUTES, [
-        ('if (!d->perm_fn(req, res, "OutboundRequest", "Read"))',
-         'if (false && !d->perm_fn(req, res, "OutboundRequest", "Read"))')]),
+        ('if (!d->perm_fn(req, res, "OutboundRequestAll", "Read"))',
+         'if (false && !d->perm_fn(req, res, "OutboundRequestAll", "Read"))')]),
     ("p05-request-gate-asks-write", ROUTES, [
-        ('"OutboundRequest", "Read"', '"OutboundRequest", "Write"')]),
+        ('"OutboundRequestAll", "Read"', '"OutboundRequest", "Write"')]),
     ("p06-connection-gate-asks-request", ROUTES, [
-        ('"OutboundConnection", "Read"', '"OutboundRequest", "Read"')]),
+        ('"OutboundConnection", "Read"', '"OutboundRequestAll", "Read"')]),
+    ("p06b-request-gate-asks-own-requests", ROUTES, [
+        ('"OutboundRequestAll", "Read"', '"OutboundRequest", "Read"')]),
     ("p07-securable-gates-before-admin", ROUTES, [
         ("if (!d->admin_fn(req, res))", "@@ADMIN@@"),
         ('if (!d->perm_fn(req, res, "OutboundConnection", "Read"))',

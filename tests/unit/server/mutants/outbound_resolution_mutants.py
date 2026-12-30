@@ -76,11 +76,16 @@ DELIVERED_TAIL = (
     "RETURNING state, generation\",\n        {std::string{id}, std::to_string(attempt_no), "
     "std::string{reason::kOperatorDelivered}")
 SEND_AGAIN_TAIL = (
-    "AND NOT audit_owed AND \"\n        \"state = 'needs_resolution' AND attempt_no = $2::integer "
-    "RETURNING state, generation\",\n        {std::string{id}, std::to_string(attempt_no), "
+    "AND NOT audit_owed AND \"\n        \"state = 'needs_resolution' AND attempt_no = $2::integer AND "
+    "probe_deadline IS NULL AND \"\n        \"NOT duplicate_found RETURNING state, generation\",\n        {std::string{id}, std::to_string(attempt_no), "
     "std::string{reason::kOperatorResend}")
 ABANDON_TAIL = (
     "AND NOT audit_owed AND state = 'needs_resolution' AND attempt_no = $2::integer \"")
+
+# The supervised tier's one rule in mcp_policy.hpp: a ticket for every pair that is not a Read and not
+# exempt. The pair mutants make one pair exempt.
+SUPERVISED_RULE = ("        if (operation == \"Read\") return false;\n"
+                   "        return !approval_exempt_pair(securable_type, operation);")
 
 # name, file, [(old, new)]
 MUTANTS = [
@@ -142,7 +147,10 @@ MUTANTS = [
         ('    {"POST",   R"(/api/v1/outbound/requests/([0-9A-Za-z-]{1,64})/resolve)",      '
          'StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/outbound/requests/{id}/resolve"},\n', "")]),
     ("22-supervised-write-pair-removed", "mcp_policy.hpp", [
-        ('        if (securable_type == "OutboundRequest" && operation == "Write") return true;\n', "")]),
+        (SUPERVISED_RULE,
+         '        if (operation == "Read") return false;\n'
+         '        if (securable_type == "OutboundRequest" && operation == "Write") return false;\n'
+         '        return !approval_exempt_pair(securable_type, operation);')]),
     ("23-operator-tier-allowed-write", "mcp_policy.hpp", [
         ('    if (mcp_tier == "operator") {\n        if (operation == "Read") return true;\n',
          '    if (mcp_tier == "operator") {\n        if (operation == "Read") return true;\n'
@@ -164,8 +172,8 @@ MUTANTS = [
          "\"updated_at = now() WHERE id = $1::uuid AND \"\n        \"((state IN")]),
     # 29: after the owed row is stored the change is not made again
     ("29-change-not-made-again-after-the-owed-row", SERVICE, [
-        ("        if (step == Step::Refuse)\n            return deny(now->state, now->attempt_no);",
-         "        if (step != Step::Retry)\n            return deny(now->state, now->attempt_no);")]),
+        ("        if (step == Step::Refuse)\n            return deny(\n                now->state, now->attempt_no,",
+         "        if (step != Step::Retry)\n            return deny(\n                now->state, now->attempt_no,")]),
     # 30 to 32: a resolve statement takes a request that still owes the sender's outcome row
     ("30-delivered-takes-a-request-that-owes-its-row", STORE, [
         (DELIVERED_TAIL, DELIVERED_TAIL.replace("AND NOT audit_owed AND ", "AND ", 1))]),

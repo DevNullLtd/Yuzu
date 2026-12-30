@@ -254,11 +254,11 @@ MUTANTS = [
     # (the pick and its re-check): a keyed head so held is claimed, and the property test's claim
     # of an owed request is refused
     ("12g-claim-takes-an-owed-retry-wait-request", T_OWED_HEAD, [
-        (STORE_CPP, in_region(CLAIM, FN_END, "\"AND NOT (r.audit_owed AND r.state = 'retry_wait') \"",
-                              '""')),
+        (STORE_CPP, in_region(CLAIM, FN_END, "\"now() AND NOT (r.audit_owed AND r.state = 'retry_wait')\";",
+                              '"now()";')),
         (STORE_CPP, in_region(CLAIM, FN_END,
-                              "\"('pending','retry_wait') AND NOT (audit_owed AND state = 'retry_wait') "
-                              "AND \" +", "\"('pending','retry_wait') AND \" +"))]),
+                              "(state IN ('pending','retry_wait') AND NOT (audit_owed AND state = "
+                              "'retry_wait')) ", "(state IN ('pending','retry_wait')) "))]),
     ("13-keyed-position-not-guarded-by-the-highest-stored-one", T_GUARD, [
         (STORE_CPP, in_region(ENQUEUE, FN_END,
                               '"(SELECT COALESCE(max(ordering_seq), 0) + 1 FROM '

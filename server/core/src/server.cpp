@@ -372,10 +372,12 @@
 #include "offload_target_store.hpp"
 #include "outbound_connection_routes.hpp" // /api/v1/outbound/connections (PR 1.4)
 #include "outbound_connection_store.hpp"
+#include "outbound_credential_trial.hpp" // the test of a staged OAuth credential
 #include "outbound_enqueue_service.hpp"
 #include "outbound_request_retention.hpp" // PR 1.10: row and tombstone retention
 #include "outbound_request_routes.hpp" // /api/v1/outbound/requests (PR 1.8)
 #include "outbound_request_store.hpp"
+#include "outbound_request_visibility.hpp" // the one read-scope resolver (REST and MCP)
 #include "outbound_resolution_routes.hpp" // /api/v1/outbound/requests/{id}/cancel, /resolve (PR 1.9)
 #include "outbound_resolution_service.hpp" // operator cancel, resolve, replay and preview
 #include "outbound_submitter_authority.hpp" // PR 1.8: the sender's OutboundRequest:Execute check
@@ -9775,6 +9777,23 @@ public:
                                      .detail = detail_json,
                                      .result = failure ? "failure" : "success"});
                             });
+                        // The test of a staged credential. It has a transport of its own: stop()
+                        // resets the sender's while a request handler may still be running.
+                        outbound_credential_trial_ = std::make_unique<outbound::CredentialTrial>(
+                            outbound::CredentialTrial::Config{
+                                .open =
+                                    [store = outbound_connection_store_.get()](
+                                        std::int64_t id, std::int64_t revision,
+                                        std::int64_t next_revision) {
+                                        return store->open_next(id, revision, next_revision);
+                                    },
+                                .transport = std::make_unique<outbound::HttplibOutboundTransport>(
+                                    outbound::TransportConfig{}, net::LookupFn{},
+                                    std::shared_ptr<net::ResolverPool>{}, nullptr),
+                                .stopping =
+                                    [this] {
+                                        return stop_requested_.load(std::memory_order_acquire);
+                                    }});
                     }
                 }
             }
@@ -14663,6 +14682,9 @@ public:
         outbound_enqueue_service_.reset();
         outbound_submit_backend_.reset();
         outbound_request_store_.reset();
+        // The credential test borrows the connection store. Its callers are request handlers, and
+        // the web listener is joined above.
+        outbound_credential_trial_.reset();
         // The mismatch sink captures this and the audit throttle: cleared with the store still
         // alive, as the codec hook is below.
         if (outbound_connection_store_)
@@ -20634,6 +20656,16 @@ private:
             return outbound::build_health(*connections, *counts, circuit_known, snapshot);
         };
 
+        // Whose outbound requests a read returns: one closure for the REST reads and the MCP
+        // reads, so the two cannot disagree. It reads the account's own grant of
+        // `OutboundRequestAll:Read` through the auth routes (read at call time) and answers every
+        // submitter's requests, the caller's own, or Unavailable when that grant cannot be read.
+        const outbound::ReadScopeFn outbound_read_scope_fn = [this](const httplib::Request& req,
+                                                                    const std::string& username)
+            -> std::expected<outbound::RequestReadScope, outbound::RequestError> {
+            return outbound::resolve_request_read_scope(auth_routes_.get(), req, username);
+        };
+
         // System pages (SYS-5): the six Integrations read fragments (webhooks,
         // offload targets, directory sync) and the page controller script.
         // Reads only; every write the page makes goes to the existing JSON
@@ -24389,14 +24421,16 @@ private:
                 .step_up_fn = step_up_fn,
                 .store = outbound_connection_store_.get(),
                 .catalogue = outbound_catalogue_.get(),
-                .health_fn = outbound_health_fn});
+                .health_fn = outbound_health_fn,
+                .trial = outbound_credential_trial_.get()});
 
         // OutboundRequestRoutes - /api/v1/outbound/requests (PR 1.8): submit, list and read one.
-        // perm_fn gates the OutboundRequest securable (Execute to submit, Read to read; seeded to
-        // Administrator only, Read floored under RBAC off). A federated principal is refused in
-        // the route. The service, the request store and the connection store are read at call
-        // time, so a store that did not open answers 503. The MCP twins are wired in
-        // ToolDeps below.
+        // perm_fn gates the OutboundRequest securable (Execute to submit, Read to read the
+        // caller's own requests; OutboundRequestAll:Read, through read_scope_fn, to read every
+        // submitter's; seeded to Administrator only, Read floored under RBAC off). A federated
+        // principal is refused in the route. The service, the request store and the connection
+        // store are read at call time, so a store that did not open answers 503. The MCP twins
+        // are wired in ToolDeps below.
         outbound_request_routes_ = std::make_unique<OutboundRequestRoutes>();
         outbound_request_routes_->register_routes(
             *web_server_,
@@ -24414,20 +24448,22 @@ private:
                         return std::unexpected(outbound::RequestError::Unavailable);
                     return outbound_enqueue_service_->submit(request);
                 },
-                .get_fn = [this](std::string_view id)
+                .get_fn = [this](std::string_view id, const outbound::RequestReadScope& scope)
                     -> std::expected<outbound::RequestRecord, outbound::RequestError> {
                     if (!outbound_request_store_)
                         return std::unexpected(outbound::RequestError::Unavailable);
-                    return outbound_request_store_->get(id);
+                    return outbound_request_store_->get(id, scope);
                 },
-                .list_fn = [this](const outbound::ListFilter& filter,
+                .list_fn = [this](const outbound::RequestReadScope& scope,
+                                  const outbound::ListFilter& filter,
                                   const std::optional<outbound::ListCursor>& after,
                                   std::size_t limit)
                     -> std::expected<outbound::ListPage, outbound::RequestError> {
                     if (!outbound_request_store_)
                         return std::unexpected(outbound::RequestError::Unavailable);
-                    return outbound_request_store_->list(filter, after, limit);
+                    return outbound_request_store_->list(scope, filter, after, limit);
                 },
+                .read_scope_fn = outbound_read_scope_fn,
                 .slug_fn = [this](std::int64_t id) -> std::optional<std::string> {
                     if (!outbound_connection_store_)
                         return std::nullopt;
@@ -24442,26 +24478,27 @@ private:
                                outbound_request_store_->is_open();
                     },
                 .attempts_fn =
-                    [this](std::string_view id)
+                    [this](std::string_view id, const outbound::RequestReadScope& scope)
                     -> std::expected<std::vector<outbound::AttemptEvidence>,
                                      outbound::RequestError> {
                     if (!outbound_request_store_)
                         return std::unexpected(outbound::RequestError::Unavailable);
-                    return outbound_request_store_->attempts_for(id);
+                    return outbound_request_store_->attempts_for(id, scope);
                 },
-                .head_fn =
-                    [this](std::string_view id)
+                .head_fn = [this](std::string_view id, const outbound::RequestReadScope& scope)
                     -> std::expected<outbound::RequestHead, outbound::RequestError> {
                     if (!outbound_request_store_)
                         return std::unexpected(outbound::RequestError::Unavailable);
-                    return outbound_request_store_->head_of(id);
+                    return outbound_request_store_->head_of(id, scope);
                 },
                 .metrics = &metrics_});
 
         // OutboundResolutionRoutes - POST /api/v1/outbound/requests/{id}/cancel and /resolve
         // (PR 1.9). perm_fn gates OutboundRequest:Write (Administrator only by default); both
         // routes are step-up kRequired. The service writes the audit rows and makes the change;
-        // it is read at call time, so a store that did not open answers 503.
+        // it is read at call time, so a store that did not open answers 503. The preview also
+        // takes the caller's read scope (read_scope_fn), so it shows another submitter's request
+        // only to a caller who holds OutboundRequestAll:Read.
         outbound_resolution_routes_ = std::make_unique<OutboundResolutionRoutes>();
         outbound_resolution_routes_->register_routes(
             *web_server_,
@@ -24498,13 +24535,15 @@ private:
                             outbound::ResolutionError::Unavailable, std::nullopt});
                     return outbound_resolution_service_->replay(actor, command);
                 },
-                .preview_fn = [this](const outbound::Actor& actor, std::string_view id)
+                .preview_fn = [this](const outbound::Actor& actor, std::string_view id,
+                                     const outbound::RequestReadScope& scope)
                     -> outbound::ResolutionService::Result<outbound::ReplayPreview> {
                     if (!outbound_resolution_service_)
                         return std::unexpected(outbound::ResolutionFailure{
                             outbound::ResolutionError::Unavailable, std::nullopt});
-                    return outbound_resolution_service_->preview(actor, id);
+                    return outbound_resolution_service_->preview(actor, id, scope);
                 },
+                .read_scope_fn = outbound_read_scope_fn,
                 .ready_fn =
                     [this] {
                         return outbound_resolution_service_ && outbound_request_store_ &&
@@ -27949,19 +27988,21 @@ private:
                 return outbound_enqueue_service_->submit(request);
             };
             tool_deps.outbound_request_ports.list =
-                [this](const outbound::ListFilter& filter,
+                [this](const outbound::RequestReadScope& scope, const outbound::ListFilter& filter,
                        const std::optional<outbound::ListCursor>& after, std::size_t limit)
                 -> std::expected<outbound::ListPage, outbound::RequestError> {
                 if (!outbound_request_store_)
                     return std::unexpected(outbound::RequestError::Unavailable);
-                return outbound_request_store_->list(filter, after, limit);
+                return outbound_request_store_->list(scope, filter, after, limit);
             };
-            tool_deps.outbound_request_ports.get = [this](std::string_view id)
+            tool_deps.outbound_request_ports.get = [this](std::string_view id,
+                                                          const outbound::RequestReadScope& scope)
                 -> std::expected<outbound::RequestRecord, outbound::RequestError> {
                 if (!outbound_request_store_)
                     return std::unexpected(outbound::RequestError::Unavailable);
-                return outbound_request_store_->get(id, false);
+                return outbound_request_store_->get(id, scope, false);
             };
+            tool_deps.outbound_request_ports.read_scope = outbound_read_scope_fn;
             tool_deps.outbound_request_ports.connection_slug =
                 [this](std::int64_t id) -> std::optional<std::string> {
                 if (!outbound_connection_store_)
@@ -28000,12 +28041,13 @@ private:
                 return outbound_resolution_service_->replay(actor, command);
             };
             tool_deps.outbound_preview_fn = [this](const outbound::Actor& actor,
-                                                   std::string_view id)
+                                                   std::string_view id,
+                                                   const outbound::RequestReadScope& scope)
                 -> outbound::ResolutionService::Result<outbound::ReplayPreview> {
                 if (!outbound_resolution_service_)
                     return std::unexpected(outbound::ResolutionFailure{
                         outbound::ResolutionError::Unavailable, std::nullopt});
-                return outbound_resolution_service_->preview(actor, id);
+                return outbound_resolution_service_->preview(actor, id, scope);
             };
             // /crypto widgets: list_crypto_widgets' availability, get_crypto_ca_stats' R2
             // withhold and list_issued_certs' filtered form use the SAME callback as the REST
@@ -29788,6 +29830,8 @@ private:
     std::unique_ptr<const outbound::DefinitionCatalogue> outbound_catalogue_;
     std::unique_ptr<pg::SecretCodec> outbound_secret_codec_;
     std::unique_ptr<outbound::OutboundConnectionStore> outbound_connection_store_;
+    // The test of a staged credential: borrows the connection store, owns its transport.
+    std::unique_ptr<outbound::CredentialTrial> outbound_credential_trial_;
     // Outbound requests (ADR-0078). Declared after the connection store they read, so they are
     // destroyed before it: the service, then the backend, then the request store.
     std::unique_ptr<outbound::OutboundRequestStore> outbound_request_store_;

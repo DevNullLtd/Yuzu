@@ -56,6 +56,11 @@ TESTS = ("tests/unit/test_runner_main.cpp",) + tuple(f"tests/unit/server/{n}.cpp
 # submit ticket cases that kill mutant 10); the rest of the Postgres cases are not needed here.
 CASE_FILTER = "~[pg],[outbound_request]"
 
+# The supervised tier's one rule in mcp_policy.hpp: a ticket for every pair that is not a Read and not
+# exempt. The pair mutants make one pair exempt.
+SUPERVISED_RULE = ("        if (operation == \"Read\") return false;\n"
+                   "        return !approval_exempt_pair(securable_type, operation);")
+
 # name, file, [(old, new)]
 MUTANTS = [
     ("01-route-skips-permission", "outbound_request_routes.cpp", [
@@ -75,7 +80,10 @@ MUTANTS = [
          'StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/outbound/requests"},\n',
          "")]),
     ("06-supervised-pair-removed", "mcp_policy.hpp", [
-        ('if (securable_type == "OutboundRequest" && operation == "Execute")\n            return true;', "")]),
+        (SUPERVISED_RULE,
+         '        if (operation == "Read") return false;\n'
+         '        if (securable_type == "OutboundRequest" && operation == "Execute") return false;\n'
+         '        return !approval_exempt_pair(securable_type, operation);')]),
     ("07-operator-tier-allowed", "mcp_policy.hpp", [
         ('    if (mcp_tier == "operator") {\n        if (operation == "Read") return true;\n',
          '    if (mcp_tier == "operator") {\n        if (operation == "Read") return true;\n'
