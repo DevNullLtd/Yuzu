@@ -2600,3 +2600,27 @@ TEST_CASE("discover file leg: a directory of key files is listed once for their 
     CHECK(tree.lists_of("/keys/a") == 1);
     CHECK(tree.lists_of("/keys/b") == 1);
 }
+
+#if !defined(_WIN32)
+TEST_CASE("discover file leg: the refused-mount list is prepared once per leg however many files and copies read",
+          "[certificates_discover_legs]") {
+    yuzu::test::TempDir tmp{"yuzu_test_certprep_"};
+    REQUIRE(fs::create_directories(tmp.path));
+    const fs::path root = fs::canonical(tmp.path);
+    std::vector<std::string> mounts;
+    for (int i = 0; i < 1000; ++i)
+        mounts.push_back("/mnt/m" + std::to_string(i));
+    const std::size_t before = yuzu::agent::detail::refused_mounts_prepared_for_test();
+    const cd::FileLeg leg = cd::make_posix_file_leg(mounts, {});
+    const cd::FileLeg copy = leg;
+    CHECK(yuzu::agent::detail::refused_mounts_prepared_for_test() == before); // a leg never read through prepares none
+    for (int i = 0; i < 20; ++i) {
+        const fs::path file = root / ("f" + std::to_string(i));
+        write_file(file, "x");
+        CHECK(leg.read_chunk(file.string(), 0, 16).status == cd::rd::ReadStatus::ok);
+        CHECK(copy.read_chunk(file.string(), 0, 16).status == cd::rd::ReadStatus::ok);
+    }
+    CHECK(yuzu::agent::detail::refused_mounts_prepared_for_test() - before == 1);
+    CHECK(leg.read_chunk("/mnt/m7/x", 0, 16).status == cd::rd::ReadStatus::mount_refused);
+}
+#endif

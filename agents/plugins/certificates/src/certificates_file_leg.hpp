@@ -162,10 +162,18 @@ namespace yuzu::certificates_discover {
 using ChunkReadFn = std::function<rd::Chunk(const std::string& path, std::uint64_t offset, std::size_t max_bytes)>;
 
 /// One bounded agent-core content read per call (ADR-3008), the path judged against `mounts`: the chunk reader of the
-/// POSIX leg and of every small file the plugin reads outside one.
+/// POSIX leg and of every small file the plugin reads outside one. The list is prepared once, at the first read, and
+/// every copy of the reader shares it: a plan that builds many legs and reads through one prepares one.
 [[nodiscard]] inline ChunkReadFn bounded_chunk_reader(std::vector<std::string> mounts) {
-    return [mounts = std::move(mounts)](const std::string& path, std::uint64_t offset, std::size_t max_bytes) {
-        return yuzu::agent::chunk_of(yuzu::agent::read_file_content_chunk(path, mounts, offset, max_bytes,
+    struct Refused {
+        std::vector<std::string> mounts;
+        std::shared_ptr<const yuzu::agent::RefusedMounts> prepared;
+    };
+    return [refused = std::make_shared<Refused>(Refused{std::move(mounts), {}})](
+               const std::string& path, std::uint64_t offset, std::size_t max_bytes) {
+        if (!refused->prepared)
+            refused->prepared = yuzu::agent::prepare_refused_mounts(std::move(refused->mounts));
+        return yuzu::agent::chunk_of(yuzu::agent::read_file_content_chunk(refused->prepared, path, offset, max_bytes,
                                                                           yuzu::agent::kFileContentDeadline));
     };
 }
