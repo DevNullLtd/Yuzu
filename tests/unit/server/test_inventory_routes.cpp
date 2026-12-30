@@ -1394,6 +1394,22 @@ TEST_CASE("find software: kind=java reads the components model with the kind pus
     CHECK(bad.calls.empty());
 }
 
+TEST_CASE("find software: a row from a silent device renders unconfirmed on both models",
+          "[inventory][route][find]") {
+    for (const char* query : {"?name=ExampleApp&kind=app", "?name=log4j-core&kind=java"}) {
+        CAPTURE(query);
+        InvHarness h;
+        h.fleet_rows = {find_fleet_row("a001", "4.2.1")};
+        h.fleet_rows.front().device_stale = true;
+        h.component_rows = {find_component_row("a001", "2.14.1")};
+        h.component_rows.front().device_stale = true;
+        auto r = h.sink.Get(std::string(kFind) + query);
+        REQUIRE(r);
+        CHECK(contains(r->body, ">unconfirmed</span>"));
+        CHECK_FALSE(contains(r->body, ">current</span>"));
+    }
+}
+
 TEST_CASE("find software: a confined caller gets rows on its devices and no fleet count",
           "[inventory][route][find]") {
     InvHarness h;
