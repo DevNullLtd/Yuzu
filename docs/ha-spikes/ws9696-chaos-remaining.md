@@ -117,7 +117,7 @@ One unknown session therefore satisfies `Unknown*2>=Batch` in a request of one o
 
 The earlier invalid run `chaos-degraded-read-101744` named a session in B1 and B2 and started no full replay; its B3
 did ("1 of the 2"). A larger request would explain B1 and B2, but the size is logged only when a full replay starts.
-Other paths that suppress the trigger (the 60 s cooldown, an open breaker, a skipped cast, a listed session not counted
+Other paths that suppress the trigger (the 60 s cooldown, a full replay already pending or running, an open breaker, a skipped cast, a listed session not counted
 as directory-unknown) were not excluded [inferred].
 
 **This was already known.** The CH-3 run ([ws9696-ch3-lone-unknown-session.md](ws9696-ch3-lone-unknown-session.md),
