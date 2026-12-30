@@ -277,7 +277,7 @@ GENERAL_NAMES* build_san_gens(const SubjectAltNames& san) {
 // Add an extension by NID built from a config-style string, against ctx.
 // The nconf form, not X509V3_EXT_conf_nid: that one sets an unsynchronised OpenSSL
 // static on first use, a data race when two threads issue at once (#11194). The null
-// CONF is read only for a value starting with '@', which no caller passes.
+// CONF is read only for a value starting with '@'; ours are literals or eku_value().
 bool add_ext(X509* cert, X509V3_CTX* ctx, int nid, const std::string& value) {
     X509_EXTENSION_ptr ext{X509V3_EXT_nconf_nid(nullptr, ctx, nid, value.c_str())};
     if (!ext)

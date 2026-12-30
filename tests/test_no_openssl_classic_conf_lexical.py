@@ -14,7 +14,8 @@ Hence a text check, which does not depend on test order.
 Scope: the trees that ship (server, agents, common, sdk). Test fixtures under
 tests/ still use the classic calls. This is a name check only: it cannot see an
 OpenSSL function that calls CONF_set_nconf internally and is not listed here.
-Lines that start with `//` are skipped. Wired into tests/meson.build (suite
+Only a line that starts with `//` is skipped: a name in a block comment, or in a
+comment after code, still fails. Wired into tests/meson.build (suite
 'docs') and docs-lint.yml.
 """
 import re
@@ -27,8 +28,13 @@ import bounded_git  # noqa: E402  (bounded git listing, #9637)
 
 ROOTS = ["server", "agents", "common", "sdk"]
 EXTS = (".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".hxx", ".mm", ".m", ".ipp")
+# Every public function that calls CONF_set_nconf in 3.6.5 (directly or through one of the
+# others), and CONF_set_default_method, which writes the static itself.
 PATTERN = re.compile(
-    r"\b(?:X509V3_EXT_(?:conf|conf_nid|add_conf|CRL_add_conf|REQ_add_conf)|CONF_set_nconf)\b"
+    r"\b(?:X509V3_EXT_(?:conf|conf_nid|add_conf|CRL_add_conf|REQ_add_conf)"
+    r"|X509V3_set_conf_lhash"
+    r"|CONF_(?:set_nconf|set_default_method|load|load_fp|load_bio|get_section|get_string"
+    r"|get_number|free|dump_fp|dump_bio))\b"
 )
 # The file with both real call sites: it must be among the files read.
 MUST_READ = "server/core/src/x509_ca.cpp"
@@ -51,6 +57,9 @@ def _selfcheck() -> None:
         "X509V3_EXT_CRL_add_conf(a, b, c, d);",
         "X509V3_EXT_REQ_add_conf(a, b, c, d);",
         "auto fp = &CONF_set_nconf; // trailing comment",
+        "CONF_load(nullptr, path, &eline);",
+        "CONF_free(lhash);",
+        "CONF_set_default_method(m);",
     ):
         if hits_in(s) != [1]:
             raise SystemExit(f"selfcheck: failed to match {s!r}")
@@ -58,6 +67,7 @@ def _selfcheck() -> None:
         "X509V3_EXT_nconf_nid(nullptr, ctx, nid, v)",
         "X509V3_EXT_nconf(nullptr, ctx, name, v)",
         "X509V3_EXT_add_nconf(conf, ctx, section, cert)",
+        "NCONF_load(conf, path, &eline); NCONF_free(conf);",
         "  // X509V3_EXT_conf_nid is not used here",
     ):
         if hits_in(s):
@@ -83,7 +93,7 @@ def main() -> int:
         print(
             "FAIL: OpenSSL classic CONF call(s) in shipped code. They set an\n"
             "unsynchronised static on first use, a data race when certificates are\n"
-            "built concurrently (#11194). Use the X509V3_EXT_nconf_* form:"
+            "built concurrently (#11194). Use the X509V3_EXT_nconf_* or NCONF_* form:"
         )
         print("\n".join(hits))
         return 1
