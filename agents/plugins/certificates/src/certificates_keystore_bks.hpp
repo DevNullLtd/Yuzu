@@ -21,6 +21,13 @@
 
 #include "certificates_keystore_java.hpp"
 
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <utility>
+#include <vector>
+
 namespace yuzu::certificates_keystore {
 
 inline constexpr std::size_t kBksMacBytes = 20;
