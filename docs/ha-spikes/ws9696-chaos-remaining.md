@@ -101,14 +101,24 @@ replay had not yet happened. Gateway-1's `server_lost_state` was flat at 92 thro
 first arm-B snapshot), then rose by one after every arm-B window: 92 to 93, 93 to 94, 94 to 95, 95 to 96 between
 windows, 96 to 97 inside window 5 (the one with the slowest restoration, 27 s), and 97 to 98 by the next run's
 first snapshot, which also spans that run's closing probe. So a full replay on the holding gateway followed one
-deleted route row plus a 40 s degraded window in 5 of 6 windows for certain and probably all 6; gateway-2 and
-gateway-3 did not move. **The mechanism is not established.** One unknown session among the 33 or so agents the gateway holds does
-not satisfy `Unknown*2>=Batch` [code], so the rule as read would need a small batch or a truncated list, and
-neither was checked; the gateway logs were not read. Arm A (no row deleted by the harness) had none, and an
-earlier invalid run (`chaos-degraded-read-101744`) did not show it for B1 and B2, so it is not universal. This is
-the same gap as #5649's open question and is not a result about what a production fault does. Arm A is "no row
-deleted by the harness", not "no unknown session": the `heartbeat` label rose in every arm-A window, as it does
-at rest.
+deleted route row plus a 40 s degraded window in 5 of 6 windows by these snapshots, and in 6 of 6 by the gateway-1
+log (below); gateway-2 and gateway-3 did not move.
+
+**The mechanism (added 2026-12-30, from the saved gateway-1 log; #11036).** This is the rule working as written. In
+`maybe_full_replay/3`, `Batch` is the number of heartbeats in one flush (`length(Chunk)` in
+`yuzu_gw_heartbeat_buffer`, a 1 s flush), not the number of agents the gateway holds [code]. Each of the six arm B
+windows was followed by "does not know 1 of the 1 session(s)" (four windows) or "1 of the 2" (two), then
+"re-proxying 33 agent(s)" [measured; the log is on the measuring host only]. One unknown session therefore satisfies
+`Unknown*2>=Batch` in a flush of one or two, and `verdict_floor(33)` is 1 [code]. In a flush of three or more it does
+not, so this is likely and not certain: the earlier invalid run `chaos-degraded-read-101744` named a session in B1
+and B2 and started no full replay, which fits a larger flush [inferred; the log gives the size only when a full
+replay starts]. The comment on the function says a small node is meant to replay everything on one unknown session,
+at most once per 60 s cooldown. That the degraded-read fault plays no part, and the deleted row alone is enough, is
+[inferred] and was not tested.
+
+Arm A (no row deleted by the harness) had no full replay. It is "no row deleted by the harness", not "no unknown
+session": the `heartbeat` label rose in every arm-A window, as it does at rest. This is not a result about what a
+production fault does.
 
 Rig note: this run was made after `max_connections` was raised to 300 (see Confounds).
 
@@ -200,8 +210,8 @@ Found in review and not fixed here; this is a lab harness run by hand, one run a
   started in 8 of 8 trials past it. That is consistent with the rule, at a count too small to call a rate.
 - **[measured]** Two replicas losing Postgres for 40 s, with no route row deleted by the harness, was followed by
   no full replay in 6 of 6 windows; with one row deleted it was followed by a full replay on the holding gateway
-  in 5 of 6 windows for certain and probably 6 of 6 (mechanism not established, see Degraded read); every
-  window was proven degraded.
+  in 6 of 6 windows by the gateway log (5 of 6 by the counter snapshots), as the rule provides on a node this small
+  (see Degraded read); every window was proven degraded.
 - **[measured]** Restarting both replicas together, twice, 20, 45 and 75 s apart started no full replay in 9 of 9 rounds, and
   the REST API answered again after the second restart at 31, 56 and 86 s, each the gap plus about 11 s. That
   column is NOT a measure of agents re-registering: the route directory stays in Postgres across a server
