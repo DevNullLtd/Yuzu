@@ -111,7 +111,7 @@ enum class SshGrammar : std::uint8_t { authorized_keys, known_hosts, bare_keys }
 
 /// One key a text holds: the blob exactly as the line has it, and the properties of its line.
 struct SshObject {
-    std::string blob;
+    SecretBytes blob; ///< wiped when the parse is destroyed
     Kind kind{Kind::ssh_key};
     std::size_t offset{0}; ///< of the line in the text
     std::vector<Prop> props;
@@ -277,7 +277,7 @@ struct SshLine {
         }
         SshObject obj;
         obj.kind = got.key->facts.cert ? Kind::ssh_cert : Kind::ssh_key;
-        obj.blob = std::move(got.key->blob);
+        obj.blob = SecretBytes(std::string_view(got.key->blob));
         obj.offset = line_at;
         obj.props = std::move(got.props);
         out.objects.push_back(std::move(obj));
@@ -290,9 +290,12 @@ namespace detail {
 /// True when the base64 text `token` begins with the encoding of the length-prefixed string `name`, which is how the
 /// blob of a key of type `name` begins. Decided from the text alone: nothing of the token is decoded.
 [[nodiscard]] inline bool token_leads_with_name(std::string_view token, std::string_view name) {
-    std::string lead;
-    yuzu::shared::ssh_blob::detail::put_string(lead, name);
-    const std::string encoded = yuzu::shared::base64_encode(lead, false);
+    SecretBytes lead; // the name behind its four-octet length, as the blob of the type opens
+    lead.reserve(4 + name.size());
+    for (int shift = 24; shift >= 0; shift -= 8)
+        lead.push_back(static_cast<char>((name.size() >> shift) & 0xFF));
+    lead.append(name);
+    const std::string encoded = yuzu::shared::base64_encode(lead.view(), false);
     // a last group of one or two octets also holds bits of the octet after it, which are not known here
     const std::size_t known = lead.size() % 3 == 0 ? encoded.size() : encoded.size() - 1;
     return token.starts_with(std::string_view(encoded).substr(0, known));

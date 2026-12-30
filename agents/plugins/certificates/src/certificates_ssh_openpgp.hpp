@@ -179,7 +179,7 @@ inline void note_unread_text(cd::ParsedFile& out, bool by_name, bool has_text) {
                                                                                 : "ssh_public_key";
     auto parsed = sc::parse_ssh_text(bytes, grammar, budget);
     for (auto& o : parsed.objects) {
-        cd::FileObject f = detail::object_of(o.blob, o.kind, o.offset, std::nullopt, format, false);
+        cd::FileObject f = detail::object_of(o.blob.view(), o.kind, o.offset, std::nullopt, format, false);
         for (auto& p : o.props)
             f.props.push_back(std::move(p));
         out.objects.push_back(std::move(f));
