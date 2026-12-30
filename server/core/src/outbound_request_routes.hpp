@@ -78,6 +78,7 @@
 #include "outbound_request_read_scope.hpp"
 #include "outbound_request_types.hpp"
 #include "outbound_request_visibility.hpp" // ReadScopeFn
+#include "outbound_submit_batch.hpp"
 #include "outbound_submit_common.hpp"
 
 namespace yuzu {
@@ -217,6 +218,9 @@ public:
     /// The seams of the store and the service, so the routes run without a database.
     using SubmitFn = std::function<std::expected<outbound::Accepted, outbound::RequestError>(
         const outbound::SubmitRequest&)>;
+    /// run_batch over the enqueue service (outbound_submit_batch.hpp).
+    using BatchFn = std::function<outbound::BatchOutcome(
+        const outbound::BatchArguments&, std::chrono::seconds ttl, const outbound::BatchCaller&)>;
     /// The attribution of a request (class, address, agent, session, role), as the audit rows of
     /// the other routes carry it. Empty = none recorded (a test seam; server.cpp wires it).
     using AttributionFn = std::function<outbound::SubmitAttribution(const httplib::Request&)>;
@@ -247,6 +251,8 @@ public:
         StepUpFn step_up_fn;
         AttributionFn attribution_fn;
         SubmitFn submit_fn;
+        /// Unset: a batch answers 503.
+        BatchFn batch_fn;
         GetFn get_fn;
         ListFn list_fn;
         /// The scope of a read (outbound_request_visibility.hpp). A read answers 503 without it.

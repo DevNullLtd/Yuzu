@@ -57,6 +57,10 @@ struct Request;
 
 namespace yuzu::server::outbound {
 
+struct BatchArguments; // outbound_submit_batch.hpp
+struct BatchCaller;
+struct BatchOutcome;
+
 /// The longest lifetime an MCP submit may ask for, counted from the creation of its approval.
 inline constexpr std::chrono::seconds kMcpMaxTtl{24 * 60 * 60};
 static_assert(kMcpMaxTtl <= kMaxTtl, "the MCP lifetime cap must not exceed the service maximum");
@@ -161,6 +165,10 @@ inline constexpr std::string_view kOperatorSubjectHeader = "outbound_operator v1
 [[nodiscard]] std::optional<std::string>
 build_operator_ticket_subject(std::string_view tool_name, const nlohmann::json& arguments);
 
+/// `s` for display in a subject: control bytes and bytes outside ASCII become '_'; cut at `clip`
+/// bytes with "..." appended.
+[[nodiscard]] std::string fold_for_subject(std::string_view s, std::size_t clip);
+
 // --- the gate -------------------------------------------------------------------------------
 
 enum class GateCode : std::uint8_t {
@@ -178,6 +186,10 @@ struct GateRefusal {
     std::int64_t retry_after_ms = -1; ///< < 0: none
     bool caller_fault = true;         ///< audit result "denied" (true) or "failure" (false)
 };
+
+/// The gate's answer to a refused request and to refused arguments. Shared with the batch gate.
+[[nodiscard]] GateRefusal refusal_for(RequestError error);
+[[nodiscard]] GateRefusal refusal_for(const ArgumentFault& fault);
 
 /// The call may go on to the ticket. `subject` is the text the ticket is minted and matched with.
 struct GateProceed {
@@ -213,8 +225,17 @@ struct OutboundRequestPorts {
     /// The attribution of the MCP request, for the submit audit rows. Unset = none recorded.
     using AttributionFn = std::function<SubmitAttribution(const httplib::Request&)>;
 
+    /// OutboundEnqueueService::room_for.
+    using BatchRoomFn = std::function<std::expected<bool, RequestError>(
+        std::string_view submitter, std::int64_t body_bytes, std::int64_t requests)>;
+    /// run_batch over the enqueue service (outbound_submit_batch.hpp). The REST route has the same.
+    using BatchFn = std::function<BatchOutcome(const BatchArguments&, std::chrono::seconds ttl,
+                                               const BatchCaller&)>;
+
     DryRunFn dry_run;
     SubmitFn submit;
+    BatchRoomFn batch_room;
+    BatchFn submit_batch;
     AttributionFn attribution;
     ListFn list;
     GetFn get;
@@ -261,6 +282,7 @@ struct ApproverPermission {
 
 inline constexpr ApproverPermission kApproverPermissions[] = {
     {"mcp.submit_outbound_request", "OutboundRequest", "Execute"},
+    {"mcp.submit_outbound_request_batch", "OutboundRequest", "Execute"},
     {"mcp.cancel_outbound_request", "OutboundRequest", "Write"},
     {"mcp.resolve_outbound_request", "OutboundRequest", "Write"},
     {"mcp.replay_outbound_request", "OutboundRequest", "Write"},
