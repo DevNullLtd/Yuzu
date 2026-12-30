@@ -780,10 +780,12 @@ this is the agent's side.
   reason token, and rows only at level `ok`. A section that is not `ok` is status only: the server
   keeps the rows it already holds for that section and shows them with the status, so a plugin
   that fails one day does not erase the last good answer. One section failing does not stop the
-  others when each plugin call answered. A call that gets no answer within 60 seconds skips the
-  whole cycle (`skip_backoff`, a retry one hour later), and the skip is counted on
-  `yuzu_fleet_inventory_sync_skipping{source="protection"}`. A plugin that is not loaded is not a
-  skip: its section reads `unavailable` and the report is still sent.
+  others when each plugin call answered. An `antivirus` or `bitlocker` call that gets no answer
+  within 60 seconds skips the whole cycle (`skip_backoff`, a retry one hour later), and the skip
+  is counted on `yuzu_fleet_inventory_sync_skipping{source="protection"}`. A `services.list` call
+  that gets no answer does not: the report is sent, and only the `service` section reads not
+  answered. A plugin that is not loaded is not a skip: its section reads `unavailable` and the
+  report is still sent.
 - **The `service` section's levels.** Only `ok` carries rows.
   - No settings document applied yet: `unavailable` with `agent:awaiting_settings`, and
     `services.list` is not called. A device that holds no settings document and whose effective
@@ -800,8 +802,9 @@ this is the agent's side.
     `agent:rows_dropped=<n>` (a row of the wrong shape) or `agent:empty_list` (no service row at
     all).
 
-  A `systemctl` or `launchctl` run that hits the plugin's 20 second deadline skips the whole cycle,
-  as a call with no answer does.
+  - `unavailable` with `agent:no_answer`: `services.list` gave no answer (still busy, refused or
+    past 60 seconds), or a `systemctl` or `launchctl` run hit the plugin's 20 second deadline. The
+    other sections are sent as usual.
 - **Where it runs.** Where the `antivirus`, `bitlocker` and `services` plugins are loaded. A plugin
   that is not loaded gives its section the level `unavailable` and the reason
   `agent:plugin_not_loaded`. In this build neither the `antivirus` nor the `bitlocker` plugin
