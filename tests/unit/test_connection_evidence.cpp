@@ -64,3 +64,20 @@ TEST_CASE("A destroy event only corroborates a unique complete perf tuple",
     REQUIRE(rows[1].source == "perf");
     REQUIRE(rows.front().pid == 0);
 }
+
+TEST_CASE("Tracepoint protocol width follows the kernel version", "[agent][connections]") {
+    using yuzu::connections::tracepoint_protocol_width;
+    // One byte before Linux 5.6.
+    REQUIRE(tracepoint_protocol_width("4.18.0-553.el8_10.x86_64") == 1);
+    REQUIRE(tracepoint_protocol_width("5.4.0-200-generic") == 1);
+    REQUIRE(tracepoint_protocol_width("5.5.19") == 1);
+    // Two bytes from 5.6. Minor versions compare as numbers, not text.
+    REQUIRE(tracepoint_protocol_width("5.6.0") == 2);
+    REQUIRE(tracepoint_protocol_width("5.6-rc1") == 2);
+    REQUIRE(tracepoint_protocol_width("5.14.0-687.10.1.el9_8.0.1.x86_64") == 2);
+    REQUIRE(tracepoint_protocol_width("6.1.0") == 2);
+    REQUIRE(tracepoint_protocol_width("7.0.0-48-generic") == 2);
+    // An unreadable version never guesses a width.
+    for (auto release : {"", "5", "5.", "5.x", "linux", ".6", "-5.6", "99999999999.1"})
+        REQUIRE(tracepoint_protocol_width(release) == 0);
+}

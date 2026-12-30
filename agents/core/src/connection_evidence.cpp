@@ -35,6 +35,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 #include <yuzu/agent/scoped_fd.hpp>
 #include <cerrno>
@@ -241,7 +242,15 @@ class Perf {
                 f.width <= 16)
                 fields[name] = f;
         }
-        for (auto key : {"sport", "dport", "family", "protocol"})
+        // The kernel version sets the protocol width. The running kernel's own
+        // layout must agree, so a vendor backport is refused, never misread.
+        utsname kernel{};
+        if (uname(&kernel) != 0)
+            return false;
+        const auto protocol_width = tracepoint_protocol_width(kernel.release);
+        if (!protocol_width || fields["protocol"].width != protocol_width)
+            return false;
+        for (auto key : {"sport", "dport", "family"})
             if (fields[key].width != 2)
                 return false;
         return fields["newstate"].width == 4 && fields["skaddr"].width == 8 &&
@@ -271,8 +280,10 @@ class Perf {
             return v;
         };
         int family = read("family", std::uint16_t{});
-        if ((family != AF_INET && family != AF_INET6) ||
-            read("protocol", std::uint16_t{}) != IPPROTO_TCP)
+        const int protocol = fields.at("protocol").width == 1
+                                 ? int{read("protocol", std::uint8_t{})}
+                                 : int{read("protocol", std::uint16_t{})};
+        if ((family != AF_INET && family != AF_INET6) || protocol != IPPROTO_TCP)
             return;
         auto token = read("skaddr", std::uint64_t{});
         auto state = read("newstate", std::uint32_t{});

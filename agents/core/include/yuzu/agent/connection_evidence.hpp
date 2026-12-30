@@ -2,6 +2,7 @@
 #include <process_detail.hpp>
 #include <yuzu/agent/bounded_status.hpp>
 #include <yuzu/plugin.h>
+#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -9,6 +10,8 @@
 #include <tuple>
 #include <utility>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <vector>
 
 namespace yuzu::connections {
@@ -35,6 +38,19 @@ struct Observation {
     std::uint32_t pid{};
     std::int64_t observed_ms{};
 };
+// Bytes in the protocol field of sock:inet_sock_set_state for a uname release.
+// Linux 5.6 widened it from __u8 to __u16 (EL8's 4.18 has one byte, EL9's 5.14
+// has two). Returns 0 when the release does not start with major.minor.
+inline unsigned tracepoint_protocol_width(std::string_view release) {
+    unsigned major{}, minor{};
+    const auto* end = release.data() + release.size();
+    const auto first = std::from_chars(release.data(), end, major);
+    if (first.ec != std::errc{} || first.ptr == end || *first.ptr != '.')
+        return 0;
+    if (std::from_chars(first.ptr + 1, end, minor).ec != std::errc{})
+        return 0;
+    return major > 5 || (major == 5 && minor >= 6) ? 2 : 1;
+}
 // Corroboration only. A tuple can be reused. Never transfer a PID to
 // a destroy event, or treat that event as proof of establishment.
 inline void mark_peer_matches(std::vector<Observation>& rows) {
