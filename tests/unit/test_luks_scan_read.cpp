@@ -270,7 +270,9 @@ TEST_CASE("luks signature: a header that requires re-encryption is not a plain L
     CHECK(probe_holding(luks_header(2, 0), 4096, R"(["offline-reencrypt"])", kDevice).result ==
           LR::luks);
     // version 1 has no JSON area, and a version 2 one ends at its first NUL and at hdr_size
-    CHECK(probe_holding(luks_header(1, 0), 4096, kRequired, kDevice).result == LR::luks);
+    Header version_1 = luks_header(1, 0);
+    std::memcpy(version_1.data() + 8, "aes", 3); // the cipher name, where version 2 has hdr_size
+    CHECK(probe_holding(version_1, 4096, kRequired, kDevice).result == LR::luks);
     using std::literals::string_view_literals::operator""sv;
     CHECK(probe_holding(luks_header(2, 0), 4096, "{}\0online-reencrypt"sv, kDevice).result ==
           LR::luks);
