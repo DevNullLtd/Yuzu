@@ -9,19 +9,18 @@
 // What must hold (the harness aborts otherwise): a certificate is an owned copy, not empty and not longer than the file;
 // one from a PKCS#12 safe carries no offset, one from a PKCS#7 the container's offset, inside the input; the count and
 // octets stay inside the budget; every range a decode reports lies inside that certificate's own bytes; a gap is partial
-// with a reason of the closed table, and a refusing budget is said; a reader that refuses the input derived nothing; a
+// and carries a non-empty reason, and a refusing budget is said; a reader that refuses the input derived nothing; a
 // second parse under a fresh budget gives the same result; and under small limits the caps hold.
 //
 // Links libcrypto. Registered in tests/fuzz/meson.build AND .clusterfuzzlite/build.sh (keep the two in sync); its sources
 // are in the path filters of both cflite workflows and its row is in the targets table of .clusterfuzzlite/README.md.
 
 #include "../../agents/plugins/certificates/src/certificates_keystore_pkcs.hpp"
-#include "../../agents/plugins/certificates/src/certificates_ssh_openpgp.hpp"
+#include "cert_parsed_checks.hpp"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <optional>
 #include <ranges>
 #include <string_view>
@@ -36,14 +35,7 @@ constexpr sc::BudgetLimits kNormal{.kdf_call = 4096, .kdf_total = 16384, .kdf_sa
 constexpr sc::BudgetLimits kSmall{
     .steps = 64, .objects = 2, .bytes = 1024, .kdf_call = 2048, .kdf_total = 4096, .kdf_safes = 1};
 
-void require(bool ok) {
-    if (!ok)
-        std::abort();
-}
-
-void inside(sc::Span s, std::size_t size) {
-    require(s.off <= size && s.len <= size - s.off);
-}
+using fuzz_cert::require;
 
 std::optional<cd::ParsedFile> parse(unsigned reader, std::string_view in, sc::Budget& budget) {
     if (reader == 0) {
@@ -61,19 +53,7 @@ void check(unsigned reader, std::string_view in, const cd::ParsedFile& parsed, c
         require(o.der.size() != 0 && o.der.size() <= in.size());
         require(reader == 0 ? !o.offset : o.offset && *o.offset <= in.size());
         octets += o.der.size();
-
-        sc::Budget decode_budget({}, {}, std::nullopt, {});
-        const auto bytes = o.der.view();
-        const auto rec = yuzu::certificates_ssh_openpgp::decode_object(o.kind, bytes, std::nullopt, decode_budget);
-        for (const auto& f : rec.fields)
-            if (f.span)
-                inside(*f.span, bytes.size());
-        for (const auto& e : rec.exts)
-            inside(e.value, bytes.size());
-        for (const auto& n : rec.names)
-            inside(n.span, bytes.size());
-        for (const auto& s : rec.sans)
-            inside(s.span, bytes.size());
+        fuzz_cert::decode(o);
     }
     require(parsed.objects.size() <= budget.limits().objects && octets <= budget.limits().bytes);
     bool said = false;
