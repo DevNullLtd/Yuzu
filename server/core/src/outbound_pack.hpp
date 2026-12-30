@@ -132,8 +132,7 @@ class Pack {
 public:
     [[nodiscard]] const std::string& name() const noexcept { return name_; }
     [[nodiscard]] std::uint32_t version() const noexcept { return version_; }
-    /// The registry version the pack states: kMinOutboundRegistryVersion to
-    /// kOutboundRegistryVersion.
+    /// The registry_version the pack declares.
     [[nodiscard]] std::uint32_t registry_version() const noexcept { return registry_version_; }
     /// The definitions, in pack order. The span borrows from this object.
     [[nodiscard]] std::span<const RequestDefinition> definitions() const noexcept {
