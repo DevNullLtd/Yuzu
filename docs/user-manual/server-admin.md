@@ -2769,29 +2769,22 @@ for a global-permission, non-service-scoped caller on the happy path
 beyond `errored_rules` becoming a real, changing number instead of a
 constant `0`.
 
-### vNEXT — macOS antivirus posture is now probed, not asserted
+### vNEXT — macOS antivirus posture rows
 
-The `antivirus` plugin's macOS leg previously hardcoded `av|XProtect|active`
-without reading anything, and its third-party checks grepped for the wrong
-process name. Visible after upgrading agents:
+The `antivirus` plugin's macOS leg reads the XProtect definition bundle and the
+endpoint-security extension registry. Both actions start with a
+`status|<action>|<level>|<tokens or ->` row.
 
-1. **`av|XProtect|<state>` is now a real probe** of the XProtect definition
-   bundle: `active` comes with a new `xprotect_version|<n>` row; `unknown`
-   means the bundle was unreadable (never assumed active). Third-party EDR/AV
-   detected via endpoint-security system extensions emit an additional
-   `edr|<bundle id>|<version>` row each. Integrations keying on the old
-   always-present `av|XProtect|active` row should treat `unknown` as a signal
-   to investigate, not as product-absent.
-2. **The `status` action on macOS returns real XProtect data** (definition
-   version, freshness, Remediator/MRT versions) instead of
-   `status|not_available`. A new darwin-only definition
-   `security.antivirus.xprotect_status` exposes it; being a new id, it seeds
-   on upgraded installs at next boot (unlike edited descriptions, which reach
-   fresh installs only — the amended `security.antivirus.products` text lands
-   there alone).
-3. **Mixed-fleet blend during rollout:** agents not yet upgraded keep emitting
-   the hardcoded XProtect row and process-grep results. Not a server bug; the
-   presence of an `xprotect_version` row identifies an upgraded agent.
+1. **`products` reports XProtect as `av_product|XProtect|<state>`**: `active`
+   comes with an `xprotect_version|<n>|-` row; `unknown` means the bundle was
+   unreadable (never assumed active), and the status row is `constrained` with
+   `xprotect:bundle_unreadable`. Each third-party EDR/AV found through an
+   endpoint-security system extension adds an `av_product` row and an
+   `edr|<bundle id>|<version>` row.
+2. **`status` returns `av_status|unknown|<date>`** with `definition_version`,
+   `remediator_version` and `mrt_version` rows, each `<kind>|<value>|-`. The
+   darwin-only definition `security.antivirus.xprotect_status` exposes it.
+
 ### vNEXT — macOS firewall `state` now reports the Application Firewall (backend key changed)
 
 The `firewall` plugin's macOS `state` action previously reported the pf packet
