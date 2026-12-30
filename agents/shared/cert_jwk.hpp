@@ -298,8 +298,17 @@ struct KeyFacts {
         return std::nullopt;
     KeyFacts f;
     f.kty = *kty;
-    json canon = json::object(); // std::map: members in lexicographic order, dumped without whitespace
-    canon["kty"] = *kty;
+    // The canonical form (members in lexicographic order, no whitespace) is appended into the wiping buffer itself,
+    // never built as a plain string first. Every value in it has passed the base64url decode or is a name of a closed
+    // table, so none needs an escape.
+    const auto write = [&f](std::initializer_list<std::string_view> parts) {
+        std::size_t size = 0;
+        for (const auto part : parts)
+            size += part.size();
+        f.canonical.reserve(size);
+        for (const auto part : parts)
+            f.canonical.append(part);
+    };
     if (*kty == "RSA") {
         const std::string* n = string_member(key, "n");
         const std::string* e = string_member(key, "e");
@@ -312,8 +321,7 @@ struct KeyFacts {
         f.bits = bit_length(nb->view());
         if (f.bits == 0 || bit_length(eb->view()) == 0)
             return std::nullopt;
-        canon["n"] = *n;
-        canon["e"] = *e;
+        write({R"({"e":")", *e, R"(","kty":"RSA","n":")", *n, R"("})"});
     } else {
         const std::string* crv = string_member(key, "crv");
         const std::string* x = string_member(key, "x");
@@ -326,19 +334,18 @@ struct KeyFacts {
         const auto xb = b64url_decode(*x);
         if (!xb || xb->size() != curve->coord_bytes)
             return std::nullopt;
-        canon["crv"] = *crv;
-        canon["x"] = *x;
+        const std::string* y = nullptr;
         if (*kty == "EC") {
-            const std::string* y = string_member(key, "y");
+            y = string_member(key, "y");
             const auto yb = y ? b64url_decode(*y) : std::nullopt;
             if (!yb || yb->size() != curve->coord_bytes)
                 return std::nullopt;
-            canon["y"] = *y;
         }
+        write({R"({"crv":")", *crv, R"(","kty":")", *kty, R"(","x":")", *x, y ? R"(","y":")" : "",
+               y ? std::string_view(*y) : std::string_view{}, R"("})"});
         f.crv = *crv;
         f.bits = curve->bits;
     }
-    f.canonical = yuzu::shared::SecretBytes(std::string_view(canon.dump()));
     return f;
 }
 
