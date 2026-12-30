@@ -54,6 +54,29 @@ OutcomeRule lit_rule(std::uint16_t lo, std::uint16_t hi, std::string_view p, Rul
     return OutcomeRule{lo, hi, ptr(p), std::move(lit), o};
 }
 
+/// A rule with conditions and no pointer of its own.
+OutcomeRule when_rule(std::uint16_t lo, std::uint16_t hi, std::vector<Condition> when,
+                      RuleOutcome o) {
+    OutcomeRule r = status_rule(lo, hi, o);
+    r.when = std::move(when);
+    return r;
+}
+Condition cond(std::string_view p, ConditionOp op, RuleLiteral value) {
+    Condition c;
+    c.pointer = ptr(p);
+    c.op = op;
+    c.values = {std::move(value)};
+    return c;
+}
+/// How many elements of /items have the /state `state`, compared with `n`.
+Condition count_cond(std::string state, ConditionOp op, std::int64_t n) {
+    Condition c;
+    c.count = ElementMatch{ptr("/items"), ptr("/state"), std::move(state)};
+    c.op = op;
+    c.values = {n};
+    return c;
+}
+
 ExtractionSpec json_spec(std::string name, std::string_view p, bool reference = false) {
     ExtractionSpec e;
     e.name = std::move(name);
@@ -224,6 +247,112 @@ TEST_CASE("T21 rules: first match wins, rule_index, by_rule", "[outbound_outcome
 
     // No rule matched: by_rule is false, there is no rule index.
     check_unmatched(got(mutation({}), 200), Out::EffectAssumed);
+}
+
+TEST_CASE("when: a true condition decides, a false one falls through, doubt stops",
+          "[outbound_outcome]") {
+    // A later rule and the status table both say "delivered" or "assumed": what doubt must not
+    // reach.
+    const auto d = mutation({when_rule(200, 200, {cond("/state", ConditionOp::Equal, "failed"s)},
+                                       RuleOutcome::Rejected),
+                             status_rule(200, 200, RuleOutcome::Delivered)});
+    const auto yes = got(d, 200, R"({"state":"failed"})");
+    CHECK(yes.outcome == Out::Rejected);
+    CHECK(yes.rule_index == std::optional<std::size_t>{0});
+    CHECK_FALSE(yes.undecidable);
+    for (const char* body : {R"({"state":"ok"})", R"({"state":null})", "{}"}) {
+        INFO(body);
+        const auto no = got(d, 200, body);
+        CHECK(no.outcome == Out::Delivered);
+        CHECK(no.rule_index == std::optional<std::size_t>{1});
+    }
+    for (const char* body : {R"({"state":7})", R"({"state":{}})", "[]", "7", "", "not json"}) {
+        INFO(body);
+        const auto doubt = got(d, 200, body);
+        CHECK(doubt.outcome == Out::EffectAssumed);
+        CHECK(doubt.undecidable);
+        CHECK_FALSE(doubt.by_rule);
+        CHECK_FALSE(doubt.rule_index.has_value());
+    }
+    // Another status never reads the body.
+    check_unmatched(got(d, 500, "not json"), Out::Ambiguous);
+}
+
+TEST_CASE("when: doubt on a status that is not a success is ambiguous, and on a read failed",
+          "[outbound_outcome]") {
+    const auto when = std::vector{cond("/code", ConditionOp::Equal, std::int64_t{4})};
+    const auto m = mutation({when_rule(400, 400, when, RuleOutcome::Rejected),
+                             status_rule(400, 400, RuleOutcome::Rejected)});
+    CHECK(got(m, 400, R"({"code":4})").outcome == Out::Rejected);
+    const auto doubt = got(m, 400, R"({"code":"4"})");
+    CHECK(doubt.outcome == Out::Ambiguous);
+    CHECK(doubt.undecidable);
+
+    const auto r = read({when_rule(200, 200, when, RuleOutcome::Delivered)});
+    CHECK(got(r, 200, R"({"code":4})").outcome == Out::Delivered);
+    const auto failed = got(r, 200, R"({"code":"4"})");
+    CHECK(failed.outcome == Out::ReadFailed);
+    CHECK(failed.undecidable);
+}
+
+TEST_CASE("when: stands beside the rule's own pointer, and both must hold", "[outbound_outcome]") {
+    auto rule = lit_rule(200, 200, "/ok", true, RuleOutcome::Delivered);
+    rule.when = {cond("/n", ConditionOp::GreaterOrEqual, std::int64_t{2})};
+    const auto d = mutation({rule});
+    CHECK(got(d, 200, R"({"ok":true,"n":2})").by_rule);
+    check_unmatched(got(d, 200, R"({"ok":true,"n":1})"), Out::EffectAssumed);
+    // The pointer is read first: when it does not match, a condition in doubt is not consulted.
+    check_unmatched(got(d, 200, R"({"ok":false,"n":"2"})"), Out::EffectAssumed);
+    CHECK(got(d, 200, R"({"ok":true,"n":"2"})").undecidable);
+}
+
+TEST_CASE("when: a partly failed list is not delivered, and a list in doubt says neither",
+          "[outbound_outcome]") {
+    const auto d = mutation(
+        {when_rule(
+             200, 200,
+             {count_cond("failed", ConditionOp::Equal, 0), cond("/done", ConditionOp::Equal, true)},
+             RuleOutcome::Delivered),
+         when_rule(200, 200, {cond("/done", ConditionOp::Equal, false)}, RuleOutcome::Rejected)});
+    CHECK(got(d, 200, R"({"done":true,"items":[{"state":"ok"}]})").outcome == Out::Delivered);
+    CHECK(got(d, 200, R"({"done":true,"items":[]})").outcome == Out::Delivered);
+    check_unmatched(got(d, 200, R"({"done":true,"items":[{"state":"failed"}]})"),
+                    Out::EffectAssumed);
+    check_unmatched(got(d, 200, R"({"done":true})"), Out::EffectAssumed); // no list is not zero
+    CHECK(got(d, 200, R"({"done":true,"items":[{}]})").undecidable);
+    // A false condition beside the doubt settles that rule, and the next one is read.
+    CHECK(got(d, 200, R"({"done":false,"items":[{}]})").outcome == Out::Rejected);
+}
+
+TEST_CASE("when: a reference from a first element that is not found leaves the effect assumed",
+          "[outbound_outcome]") {
+    ExtractionSpec ref = json_spec("ref", "/id", true);
+    ref.source = ExtractionSource::FirstElement;
+    ref.first = ElementMatch{ptr("/items"), ptr("/state"), "new"s};
+    const auto d = mutation({status_rule(200, 200, RuleOutcome::Delivered)}, {}, {ref});
+    const auto found =
+        eval(d, Resp{200, R"({"items":[{"state":"old","id":1},{"state":"new","id":2}]})", {}});
+    CHECK(found.evaluation.outcome == Out::Delivered);
+    CHECK(found.extracted.reference == std::optional<std::string>{"2"});
+    for (const char* body :
+         {R"({"items":[{"state":"old","id":1}]})", R"({"items":[{"id":1}]})", "{}", "not json"}) {
+        INFO(body);
+        const auto v = eval(d, Resp{200, body, {}});
+        CHECK(v.evaluation.outcome == Out::EffectAssumed);
+        CHECK_FALSE(v.extracted.reference.has_value());
+        REQUIRE(v.extracted.faults.size() == 1);
+        CHECK(v.extracted.faults[0].second == ExtractFault::Absent);
+    }
+}
+
+TEST_CASE("when: a check request reads its rules' conditions, and doubt is no finding",
+          "[outbound_outcome]") {
+    const auto d = probe_read(
+        {when_rule(200, 200, {cond("/partial", ConditionOp::Equal, true)}, RuleOutcome::Rejected)});
+    const auto one = probe(d, 200, R"({"result":[{"ref":"abc123","id":"r1"}]})");
+    CHECK(one.finding == std::optional{ProbeFinding::One});
+    check_passed_through(probe(d, 200, R"({"partial":true,"result":[]})"), Out::Rejected);
+    check_no_finding(probe(d, 200, R"({"partial":"yes","result":[]})"));
 }
 
 TEST_CASE("T22 pointer rule: absent pointer is no match, present needs not null",

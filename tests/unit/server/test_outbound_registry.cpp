@@ -57,9 +57,11 @@ constexpr ContractRow kTwoRows[] = {
 
 } // namespace
 
-TEST_CASE("registry: the version is 6 and every enum is closed at its pinned size",
+TEST_CASE("registry: the version is 7 and every enum is closed at its pinned size",
           "[outbound_registry]") {
-    STATIC_REQUIRE(kOutboundRegistryVersion == 6);
+    STATIC_REQUIRE(kOutboundRegistryVersion == 7);
+    STATIC_REQUIRE(kMinOutboundRegistryVersion == 6);
+    STATIC_REQUIRE(kConditionsRegistryVersion == 7);
     STATIC_REQUIRE(count_of<Effect>() == 2);
     STATIC_REQUIRE(count_of<HttpMethod>() == 6);
     STATIC_REQUIRE(count_of<AuthScheme>() == 5);
@@ -70,7 +72,8 @@ TEST_CASE("registry: the version is 6 and every enum is closed at its pinned siz
     STATIC_REQUIRE(count_of<DedupScope>() == 3);
     STATIC_REQUIRE(count_of<SameKeyDifferentPayload>() == 3);
     STATIC_REQUIRE(count_of<RuleOutcome>() == 6);
-    STATIC_REQUIRE(count_of<ExtractionSource>() == 2);
+    STATIC_REQUIRE(count_of<ExtractionSource>() == 3);
+    STATIC_REQUIRE(count_of<ConditionOp>() == 7);
     STATIC_REQUIRE(count_of<ThrottleSource>() == 1);
     STATIC_REQUIRE(count_of<ResetForm>() == 3);
     STATIC_REQUIRE(count_of<ThrottleScope>() == 2);
@@ -93,7 +96,8 @@ TEST_CASE("registry: every enumerator has one stable snake_case name", "[outboun
     check_names<SameKeyDifferentPayload>({"refused", "returns_original", "undocumented"});
     check_names<RuleOutcome>(
         {"delivered", "rejected", "auth_failed", "throttled", "ambiguous", "effect_assumed"});
-    check_names<ExtractionSource>({"json_pointer", "response_header"});
+    check_names<ExtractionSource>({"json_pointer", "response_header", "first_element"});
+    check_names<ConditionOp>({"eq", "ne", "lt", "le", "gt", "ge", "in"});
     check_names<ThrottleSource>({"retry_after"});
     check_names<ResetForm>({"epoch_seconds", "delta_seconds", "http_date"});
     check_names<ThrottleScope>({"group", "definition"});
