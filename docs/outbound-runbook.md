@@ -39,10 +39,9 @@ never sends the request again by itself, and a check that finds nothing is not p
 exists. For every other pack the server has no way to look, so the decision is yours, and it asks you
 to confirm it each time. This is the case of a request in `needs_resolution`. Yuzu treats a `dead`
 request as having had no effect in its current generation, so sending it again
-([replay](#a-dead-request-is-to-be-sent-again)) asks for no such confirmation. When the vendor's answer
-ended the request (reason `rejected_by_vendor` or `throttle_beyond_horizon`), that rests on how Yuzu
-reads the answer: search the vendor for the record before you replay the request or submit the work
-again. It does not cover an earlier generation either: if an operator sent the request again before,
+([replay](#a-dead-request-is-to-be-sent-again)) asks for no such confirmation. That rests on how Yuzu
+reads the vendor's answers: search the vendor for the record before you replay the request or submit the
+work again, unless [the request shows that nothing was sent](#when-to-search-the-vendor-first). It does not cover an earlier generation either: if an operator sent the request again before,
 read the earlier attempts first.
 
 ## What each state means, and what you can do
@@ -54,8 +53,8 @@ read the earlier attempts first.
 | `retry_wait` | not sent or not delivered; the sender will try again | `cancel` if it should not be tried again. Otherwise wait, and fix the cause (a paused connection, a refused credential, a token endpoint that is down or refuses the client, a vendor that keeps failing: see "When a connection's breaker is open"). A vendor throttle or a quota group hold needs no fix: see "When the vendor throttles". A `pending` or `retry_wait` request behind an open breaker keeps its state until the breaker closes |
 | `needs_resolution` | the outcome is unknown: the request may or may not have reached the vendor | decide, then `resolve` (below). The one thing that moves it on without you is the sender's check of a class C request, which marks it `delivered` when it finds one row; every other request in this state waits for you. If it has an ordering key, the later requests of the key wait until it is resolved. A request that shows a `check` object (class C) is waiting for the sender's check: see [a request waits for its check](#a-request-waits-for-its-check). `send_again` is refused for it until the check ends |
 | `delivered` | finished: sent, or marked delivered by an operator | none, unless the single get shows `check.duplicate_found` true: see [a delivered request is flagged as a possible duplicate](#a-delivered-request-is-flagged-as-a-possible-duplicate) |
-| `dead` | finished: refused by the vendor or ended by a send-time check | `preview`, then `replay` it to send it again as the same request ([A `dead` request is to be sent again](#a-dead-request-is-to-be-sent-again)), or leave it. A `replay` is refused `409` `duplicate_found` when a check found more than one row for the request ([a request waits for its check](#a-request-waits-for-its-check)). Or submit a new request with a new caller key. If the reason is `rejected_by_vendor` or `throttle_beyond_horizon`, search the vendor for the record before either. A `dead` request that has an ordering key still holds its key: `replay` it (it is then sent in its place and holds the key until it ends), or `cancel` it to release the key and let the later requests be sent ([A key is blocked](#a-key-is-blocked)) |
-| `expired` | finished undelivered: it ran out of life before it was delivered | none. Submit again with a new caller key |
+| `dead` | finished: refused by the vendor or ended by a send-time check | `preview`, then `replay` it to send it again as the same request ([A `dead` request is to be sent again](#a-dead-request-is-to-be-sent-again)), or leave it. A `replay` is refused `409` `duplicate_found` when a check found more than one row for the request ([a request waits for its check](#a-request-waits-for-its-check)). Or submit a new request with a new caller key. Search the vendor for the record before either, unless [the request shows that nothing was sent](#when-to-search-the-vendor-first). A `dead` request that has an ordering key still holds its key: `replay` it (it is then sent in its place and holds the key until it ends), or `cancel` it to release the key and let the later requests be sent ([A key is blocked](#a-key-is-blocked)) |
+| `expired` | finished undelivered: it ran out of life before it was delivered | none. Submit again with a new caller key, but first search the vendor for the record unless [the request shows that nothing was sent](#when-to-search-the-vendor-first) |
 | `cancelled` | finished: an operator cancelled it while it was queued and not being sent, or released it from `dead` with an ordering key | none |
 | `abandoned` | finished: an operator decided it was not delivered and should not be sent again | none |
 
@@ -444,9 +443,10 @@ key stays blocked until the audit store is back. Restore the audit store first, 
 **What happens next.** The sender sends the next waiting request of the key at its next pass, in the order
 the requests were queued; each of them is sent only after the one before it has ended. A cancelled
 request is not sent and is not repeated, so decide first whether the work it asked for still matters: if
-it does, submit it again with a new caller key, and it will queue behind the requests already waiting. If
-the request was `dead` with the reason `rejected_by_vendor` or `throttle_beyond_horizon`, or its
-`generation` is above 1, search the vendor for the record before you submit the work again.
+it does, submit it again with a new caller key, and it will queue behind the requests already waiting. Search
+the vendor for the record before you submit the work again, unless
+[the request shows that nothing was sent](#when-to-search-the-vendor-first) (the cancel replaces the
+reason with `operator_cancelled` and keeps `outcome`, `attempt_no` and `generation`).
 If you need the work done before the requests that waited, cancel those waiting requests too and submit
 them again in the order you want.
 
@@ -462,9 +462,9 @@ the cancel, the 30 and 180 day retention windows run from the cancel.
 
 **A new request does not clear a held key.** A request submitted with the same ordering key, from the
 same account and on the same connection, queues behind the `dead` head and waits for it. To make the
-work go out, replay the `dead` head or cancel it first (search the vendor before you send the work again
-when [the replay steps](#a-dead-request-is-to-be-sent-again) ask for it). Submitting another request is
-not the fix for a keyed `dead` head.
+work go out, replay the `dead` head, or cancel it first and submit the work again. Search
+the vendor for the record before either, unless [the request shows that nothing was sent](#when-to-search-the-vendor-first).
+Submitting another request is not the fix for a keyed `dead` head.
 
 **A removed connection.** The sender ends a request for a removed connection as `dead` when it claims it.
 For each keyed request that is claimed this way the `dead` request holds its key, and the next waiting
@@ -514,8 +514,7 @@ one, its ordering key and its place in the key's order.
    that is missing or was sealed for another destination, a vendor that rejected the payload (a
    replay sends the same variables: it cannot correct them, so submit a new request for that, after you
    have searched the vendor for the record).
-3. Search the vendor for the record if the reason is `rejected_by_vendor` or `throttle_beyond_horizon`, or
-   if `generation` is above 1. If the record is there, do not replay the request and do not submit the work
+3. Search the vendor for the record, unless [the request shows that nothing was sent](#when-to-search-the-vendor-first). If the record is there, do not replay the request and do not submit the work
    again. The text after these steps says why.
 4. Preview it: `GET /api/v1/outbound/requests/{id}/preview` (or `preview_outbound_request`). Read what the
    next send would be: the method, URL, headers and body, with personal values replaced by a stand-in
@@ -526,7 +525,7 @@ one, its ordering key and its place in the key's order.
    fix that and preview again. A refusal that cannot be corrected (a deleted connection, which a new
    one never matches, or a pack that changed) means a new request: submit it, and cancel a keyed `dead`
    request first, because a new request on its key queues behind it. `payload_expired` means the
-   variables were removed 30 days after the request ended: submit a new request. Over MCP the preview
+   variables were removed 30 days after the request ended: submit a new request, after the search of step 3. Over MCP the preview
    needs `OutboundRequest:Write` and its own approval ticket, so one replay costs two approvals. If the
    connection is paused, resume it before the replay (see below).
 5. Replay it: `POST /api/v1/outbound/requests/{id}/replay` with `expected_attempt_no` (the `attempt_no`
@@ -536,9 +535,8 @@ one, its ordering key and its place in the key's order.
    lifetime (24 hours).
 
 There is no duplicate-risk confirmation, because Yuzu treats a `dead` request as having had no effect in
-its current generation. If the reason is `rejected_by_vendor` or `throttle_beyond_horizon`, the vendor
-answered the request, and Yuzu does not check that the vendor created nothing before it answered: search
-the vendor for the record before you replay. The server refuses the replay when the attempt of the latest
+its current generation. Yuzu does not check that the vendor created nothing before it answered: search
+the vendor for the record before you replay, unless [the request shows that nothing was sent](#when-to-search-the-vendor-first). The server refuses the replay when the attempt of the latest
 claim is recorded as one that may have had an effect.
 **It does not look at the attempts of earlier claims.** If an operator sent the request again before
 (`generation` above 1, and `outbound.request.resolve` rows with `send_again` in the audit trail for the
@@ -547,6 +545,32 @@ vendor acted. Read the earlier attempts in the audit rows of the request (`outbo
 `outbound.request.outcome`) and search the vendor for the record before you replay. Check also that the
 work was not submitted again under a new caller key and delivered: a replay of the old request would send
 it a second time.
+
+### When to search the vendor first
+
+Search the vendor for the record before you replay a request or submit its work again, unless the request
+shows that nothing was sent. It shows that only when all four are true:
+
+- `attempt_no` is 0 or 1;
+- `generation` is 1;
+- `outcome` is absent or `not_sent`;
+- `state` is not `sending`, `needs_resolution`, `delivered` or `abandoned`.
+
+If `state` is `delivered`, do not submit the work again (a pack page can name an exception, such as a
+[redirect from a wrong path](outbound-servicenow-pack.md#known-limits)). If you cannot read the request, search.
+Search also after a restored backup or a promoted lagging standby: the request can then show less than was
+sent (see [the sender's operator notes](outbound-sender.md#for-the-operator)).
+`outcome` shows only the last settled attempt: a request that the vendor throttled, that then could not be
+sent, and that a send-time check then refused reads `not_sent` with `attempt_no` 3. `generation` matters because a claim that was lost after the send started leaves no
+`outcome`: if an operator then used `send_again` and the request was cancelled or expired before the next
+claim, `attempt_no` is still 1, but the vendor may have the record. `state` matters because an operator can
+resolve such a request as `delivered`, and that writes no `outcome` either. `attempt_no` also counts claims that sent
+nothing, and a replay raises `generation` too, so the rule sometimes asks for a search that was not needed.
+The `outbound.request.outcome` audit rows of the request can show what each attempt did, but a missing row
+does not show that nothing was sent. A cancel replaces the reason and keeps `outcome`, `attempt_no` and
+`generation`. A search that finds nothing is not proof that the record is not there.
+
+### Pauses and refusals
 
 **A paused connection.** A replay is accepted on a paused connection (the preview shows `paused: true`, and
 a pause after the preview does not change the token), and the answer does not say that the request is
@@ -744,8 +768,8 @@ starting points: change them in your copy of the file if your traffic differs.
 
 A request that ends `dead` is not sent again by itself: read it, decide, and either replay it (see
 [A `dead` request is to be sent again](#a-dead-request-is-to-be-sent-again)) or submit a new request with a new
-caller key if it should still happen. When the reason is `rejected_by_vendor` or `throttle_beyond_horizon`,
-search the vendor for the record before either. If the `dead` request has an ordering key, replay or
+caller key if it should still happen. Search the vendor for the record before
+either, unless [the request shows that nothing was sent](#when-to-search-the-vendor-first). If the `dead` request has an ordering key, replay or
 cancel it first: a new request on the same key queues behind it ([A key is blocked](#a-key-is-blocked)). Every alert is a count or a gauge over all replicas of one
 server job; none names a request, a connection or a submitter. Read the requests themselves for
 the detail: `GET /api/v1/outbound/requests?state=<state>` (or `list_outbound_requests`), then
@@ -789,9 +813,9 @@ first scrape interval after a restart is therefore not seen by them; the alerts 
   `OutboundRequestAll:Read` to see every submitter's. The reason is on the
   request. The alert does not split by reason; the request read is where the reason is. An `expired` request writes no audit row of its own when it
   ends (see [What the audit trail records](#what-the-audit-trail-records)).
-- **Do.** Decide whether the action still matters. If it does and the reason is `rejected_by_vendor` or
-  `throttle_beyond_horizon`, search the vendor for the record first: the vendor answered the request, and
-  Yuzu does not check that it created nothing before it answered. If the record is there, do not send the
+- **Do.** Decide whether the action still matters. If it does, search the vendor for the
+  record first, unless [the request shows that nothing was sent](#when-to-search-the-vendor-first): Yuzu does not check
+  that the vendor created nothing before it answered. If the record is there, do not send the
   work again. Otherwise fix the cause (a missing credential, a definition that is no longer allowed, a
   vendor that rejects the payload) and then `replay` a `dead` request when its cause did not depend on the payload, or submit a new request with a
   new caller key (for a `dead` request that has an ordering key, `cancel` it first: the new request
@@ -806,7 +830,7 @@ first scrape interval after a restart is therefore not seen by them; the alerts 
   (`outbound.request.resolve`, `outbound.request.replay`, `outbound.request.outcome`) show the earlier
   attempts. A replay of a `dead` request asks for no confirmation and checks only the attempt of the
   latest claim, so the same search applies before you replay a request whose `generation` is above 1 after
-  a `send_again`, and before you replay one that the vendor's answer ended (the two reasons above).
+  a `send_again`, and before you replay any other request, unless [the request shows that nothing was sent](#when-to-search-the-vendor-first).
   A `dead` request can also be sent again as the same request: [A `dead` request is to be sent
   again](#a-dead-request-is-to-be-sent-again).
   If the `dead` request has an ordering key (`has_ordering_key` on the single get), it also holds the
@@ -1294,9 +1318,8 @@ and the rows of any attempt that was made).
   hint until the row is readable or the audit debt is cleared. Mitigation: contact the administrator
   of the platform.
 - A cancelled, abandoned, dead or expired request keeps its caller key; a retry as a new request needs
-  a new key (a `dead` request can instead be replayed as the same request). When the vendor's answer ended
-  the request (`rejected_by_vendor` or `throttle_beyond_horizon`), search the vendor for the record before
-  either.
+  a new key (a `dead` request can instead be replayed as the same request). Search the
+  vendor for the record before either, unless [the request shows that nothing was sent](#when-to-search-the-vendor-first).
 - A `503` `outcome_unknown` from `cancel`, `resolve` or `replay` means the commit failed and it is not
   known whether the change was made. It has no `Retry-After`, the server does not retry it, and it is not
   the `503` of an audit or request store that is down (that one changed nothing). Read the request: its
@@ -1308,8 +1331,8 @@ and the rows of any attempt that was made).
   keeps them until an operator cancels it, or replays it and it then ends. A replay sends the stored variables, so it cannot correct
   them. A request whose latest claim's attempt may have reached the vendor is refused (`effect_unknown`);
   the check does not cover the attempts of earlier claims, so after an earlier `send_again` read those
-  attempts and search the vendor first. Search it first too when the reason is `rejected_by_vendor` or
-  `throttle_beyond_horizon`, for each request of a backlog: Yuzu does not check that the vendor created
+  attempts and search the vendor first. Search it first for each request of a backlog,
+  unless [the request shows that nothing was sent](#when-to-search-the-vendor-first): Yuzu does not check that the vendor created
   nothing before it answered. There is no bulk replay and no count limit on the replays of
   one request. A replay on a paused connection waits at most the request's 24 hour lifetime, then the
   request ends `expired`: resume the connection first. After an outage, replay a large `dead` backlog

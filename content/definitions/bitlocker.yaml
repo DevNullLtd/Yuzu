@@ -4,7 +4,7 @@
 ##
 ## Sources by platform:
 ##   Windows: Win32_EncryptableVolume WMI, in-process (BitLocker)
-##   Linux:   libblkid + /sys/class/block/dm-* (LUKS)
+##   Linux:   LUKS header of each block device
 ##   macOS:   fdesetup status + diskutil apfs list, bounded subprocess (FileVault)
 
 ---
@@ -13,16 +13,20 @@ kind: InstructionDefinition
 metadata:
   id: security.encryption.state
   displayName: Disk Encryption Status
-  version: 1.0.0
+  version: 2.0.0
   description: >
-    Query disk encryption status on the endpoint. On Windows, queries
-    Win32_EncryptableVolume in-process via WMI to report BitLocker
-    status per volume including conversion status, percentage
-    encrypted, encryption method, and protection state. On Linux,
-    enumerates LUKS volumes in-process via libblkid and reads
-    open/mapped state from /sys/class/block/dm-*. On macOS, queries
-    FileVault status via fdesetup and diskutil. Essential for
-    compliance verification that endpoint storage is encrypted at rest.
+    Query disk encryption status on the endpoint. One row per volume:
+    the volume, its encryption state and its encryption method. On
+    Windows, queries Win32_EncryptableVolume in-process via WMI
+    (BitLocker). On Linux, reads the LUKS header of each block device
+    in-process. On macOS, reads the APFS volumes with diskutil, with the
+    FileVault verdict from fdesetup. The first line of the answer is a
+    status row (status|state|<supported, constrained or unsupported>|<reason>)
+    that says whether the read completed. A policy check reads the whole
+    answer as result.output (no result.state field is bound; see the
+    bitlocker plugin README). On Linux the rows cover LUKS devices only,
+    so neither a policy check nor the chart can establish that a Linux
+    host's storage is encrypted at rest.
   tags: [security, encryption, bitlocker, luks, filevault, compliance]
 
 spec:
@@ -39,68 +43,64 @@ spec:
     properties: {}
 
   result:
+    # Read by the server (docs/yaml-dsl-spec.md, spec.result): a device whose answer is partial and
+    # satisfies no result-set column matcher on a declared column is counted in the set's
+    # agents_failed. A read that did not complete is not a clean non-match.
+    partialWhenConstrained: true
     columns:
+      - name: row_kind
+        type: string
+        discriminator: true
+        values: [status, encryption]
+        description: >-
+          `encryption` for a volume row, `status` for the leading status row. The status row is as wide as a volume row: there `volume` is `state`, `state` is the level (`supported`, `constrained` or `unsupported`) and `method` is the reason tokens, `-` when there are none. A result-set matcher, a dashboard column filter and a stored facet on the other columns skip the status row.
+        example: "encryption"
+        platforms: [windows, linux, darwin]
       - name: volume
         type: string
         description: >-
-          Per-OS volume identifier: drive letter on Windows, block-device basename on Linux, or the APFS volume's display label on macOS. Values: free text.
+          The volume's identifier: the drive letter on Windows (the brace-less volume GUID for a volume without a letter), the block-device name on Linux (`sda3`, `dm-0`), or the APFS disk id on macOS (`disk3s5`). Values: an identifier of at most 64 characters, never a path or a label.
         example: "C:"
         platforms: [windows, linux, darwin]
-      - name: conversion_status
+      - name: state
         type: string
         description: >
-          BitLocker's live conversion/encryption state for the volume,
-          decoded from Win32_EncryptableVolume::GetConversionStatus().
-          Populated only on Windows; Linux and macOS rows do not carry
-          this field.
-        values: [Fully Decrypted, Fully Encrypted, Encryption In Progress, Decryption In Progress, Encryption Paused, Decryption Paused, Unknown]
-        example: "Fully Decrypted"
-        platforms: [windows]
-      - name: percentage_encrypted
-        type: string
-        description: >-
-          Percentage of the volume currently encrypted, from BitLocker's EncryptionPercentage out-parameter. Populated only on Windows. Values: `<integer>%` or `unknown`.
-        example: "0%"
-        platforms: [windows]
-      - name: encryption_method
-        type: string
-        description: >
-          The disk-encryption cipher/mode BitLocker is using for the
-          volume, from GetEncryptionMethod(). Populated only on Windows.
-        values: [None, AES 128 with Diffuser, AES 256 with Diffuser, AES 128, AES 256, Hardware Encryption, XTS-AES 128, XTS-AES 256, Unknown]
-        example: "None"
-        platforms: [windows]
-      - name: protection_status
+          The volume's encryption state. On Windows, from the conversion
+          status and the protection status of Win32_EncryptableVolume
+          (a fully encrypted volume with protection off is suspended). On
+          Linux, a LUKS device is encrypted, except that one whose signature
+          does not show a volume by itself, whose LUKS2 header requires
+          online re-encryption or whose header names the null cipher, is
+          unknown; no other device has a row. On
+          macOS, from the volume's FileVault line, or its conversion progress
+          line.
+        values: [encrypted, suspended, encrypting, decrypting, not_encrypted, unknown]
+        example: "encrypted"
+        platforms: [windows, linux, darwin]
+      - name: method
         type: string
         description: >
-          Whether BitLocker protection is currently on or off for the
-          volume, from Win32_EncryptableVolume::ProtectionStatus.
-          Populated only on Windows.
-        values: [Protection On, Protection Off, Protection Unknown]
-        example: "Protection Off"
-        platforms: [windows]
+          The disk-encryption cipher and mode as one lower-case token,
+          from GetEncryptionMethod() on Windows. `-` when none is named,
+          and always `-` on Linux and macOS.
+        values: ["-", aes_128_diffuser, aes_256_diffuser, aes_128, aes_256, hardware, xts_aes_128, xts_aes_256]
+        example: "xts_aes_128"
+        platforms: [windows, linux, darwin]
     aggregation:
-      groupBy: [protection_status]
+      groupBy: [state]
       operations: [count]
 
   visualization:
-    # bitlocker is a key|value-schema plugin — `result_parsing.hpp` splits
-    # every output line into exactly two fields: a key (always "volume"
-    # on this action) and the whole pipe-delimited descriptor as a
-    # single value string. This means `labelField: 1` gives us one
-    # bucket per distinct volume descriptor rather than per protection
-    # status. Acceptable as a fleet-overview chart ("which BitLocker
-    # volume descriptors do we see, and how many devices share each
-    # one"), but a finer chart that pies just the protection_status
-    # column would need either a plugin output change to emit one row
-    # per (volume, status_field) pair, or a value-substring extractor on
-    # the engine. Both are tracked under issue #626.
+    # The server splits every bitlocker line into the four columns above, so
+    # the field indices count them: 0 is row_kind, 2 is state. The filter
+    # keeps the volume rows and each bucket is one encryption state. A device
+    # whose answer is partial still contributes the volume rows it returned.
     type: pie
     processor: single_series
-    title: BitLocker volumes seen across the fleet
+    title: "Volumes by encryption state across the fleet (partial answers included; Linux: LUKS devices only; macOS: APFS only, support volumes skipped)"
     whereField: 0
-    whereEquals: volume
-    labelField: 1
+    whereEquals: encryption
+    labelField: 2
     maxCategories: 8
     valueLabel: Volumes
 
