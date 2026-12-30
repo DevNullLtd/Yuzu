@@ -540,7 +540,7 @@ The steps, in order:
    with a 2xx status is `effect_assumed`, a mutation with any other status is `ambiguous` (even
    when a status default such as 401 or 429 exists: no default is substituted), and a read is
    `read_failed`. A rule whose status range does not hold the status is skipped and never stops
-   the evaluation, and a rule without a pointer that comes before a pointer rule still decides.
+   the evaluation, and a rule with neither a pointer nor conditions that comes before one still decides.
    Conditions (`when`) are read after the rule's pointer, and only when it matched or there is none.
    A false condition makes the rule not match, whatever the others are. Otherwise a condition in
    doubt stops the evaluation exactly as an unusable body does, with the same outcomes: no later

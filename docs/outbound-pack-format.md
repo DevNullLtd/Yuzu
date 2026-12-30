@@ -321,8 +321,8 @@ has: `when` in a version 6 pack is `unknown_key`, and `first_element` is `unknow
 version is part of the pack's bytes and of its digest, so do not raise it in a pack that uses nothing
 new: requests queued under the other bytes would end `dead`, reason `pack_changed`.
 
-A version that only adds leaves the lowest accepted version alone. A change that refuses, renders or
-judges something an accepted version allows in another way raises it. A change to any registry enum or bound, or to the list of statuses that may be
+A new version that only adds keeps the lowest accepted version. A change that refuses something an
+accepted version allows, or renders or judges it differently, raises the lowest accepted version. A change to any registry enum or bound, or to the list of statuses that may be
 read as "the vendor did not act", raises the version. The one exception is `AuthScheme`: a pack has
 no key that names an authentication scheme, so an `AuthScheme` enumerator does not raise it. `pack_format` and `registry_version` are
 judged before the unknown-key check, so a later format reports its version, not a key.
