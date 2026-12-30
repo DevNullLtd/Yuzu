@@ -82,7 +82,8 @@ LuksProbe probe_device(std::size_t size, const Header& block, std::uint64_t at =
                 std::memcpy(out + (at - offset), block.data(),
                             std::min<std::size_t>(block.size(), got - (at - offset)));
             return static_cast<long>(got);
-        });
+        },
+        size);
 }
 
 /// A device of @p size bytes: @p header at 0, @p bytes at @p at and zeros elsewhere, at most
@@ -104,7 +105,8 @@ LuksProbe probe_holding(const Header& header, std::uint64_t at, std::string_view
                 if (at + i >= offset && at + i < offset + got)
                     out[at + i - offset] = static_cast<unsigned char>(bytes[i]);
             return static_cast<long>(got);
-        });
+        },
+        size);
 }
 
 /// True once the process-wide slot admits and completes a call again.
@@ -175,7 +177,8 @@ TEST_CASE("luks signature: a LUKS2 second header with no primary is damaged, nev
                 return -EIO;
             std::memset(out, 0, n);
             return static_cast<long>(n);
-        });
+        },
+        kDevice);
     CHECK(failed.result == LuksProbeResult::unread);
     CHECK(failed.error == EIO);
 }
@@ -259,6 +262,66 @@ TEST_CASE("luks signature: a header beside another filesystem's signature is dam
     CHECK(failed.error == EIO);
 }
 
+TEST_CASE("luks signature: a header on a device with RAID metadata at its end is damaged",
+          "[luks_scan_read][agent]") {
+    using std::literals::string_view_literals::operator""sv;
+    constexpr std::size_t kDevice = 0x421200; // neither 64 KiB nor 4 KiB aligned
+    const auto at = [](std::uint64_t offset, std::string_view magic) {
+        return probe_holding(luks_header(1, 0), offset, magic, kDevice).result;
+    };
+    // md: 0.90 in either byte order, then 1.0
+    const std::pair<std::uint64_t, std::string_view> arrays[] = {
+        {0x410000, "\xfc\x4e\x2b\xa9"}, {0x410000, "\xa9\x2b\x4e\xfc"},
+        {0x41f000, "\xfc\x4e\x2b\xa9"}};
+    for (const auto& [offset, magic] : arrays) {
+        CAPTURE(offset);
+        CHECK(at(offset, magic) == LuksProbeResult::damaged);
+        CHECK(at(offset + 1, magic) == LuksProbeResult::luks);
+    }
+    // libblkid's places back from the end, written out again so that a slip in the table shows
+    struct Member {
+        std::vector<std::uint64_t> sectors;
+        std::uint64_t byte;
+        std::string_view magic;
+    };
+    const Member members[] = {
+        {{1, 257}, 0, "\xde\x11\xde\x11"},
+        {{2, 8}, 0, "Intel Raid ISM Cfg Sig. "},
+        {{2}, 0, "NVIDIA  "},
+        {{1}, 0, "$XIDE$"},
+        {{1}, 96, "\x00\x00\x00\x2f"sv},
+        {{1}, 256, "DPTM"},
+        {{11}, 0, "\xf3\x16\x78\x5a"},
+        {{11}, 0, "\xfd\x16\x78\x5a"},
+        {{63, 255, 256, 16, 399, 591, 675, 735, 911, 974, 991, 951, 3087}, 0,
+         "Promise Technology, Inc."}};
+    for (const Member& member : members) {
+        for (const std::uint64_t back : member.sectors) {
+            CAPTURE(back, member.magic);
+            const std::uint64_t offset = kDevice - back * 512 + member.byte;
+            CHECK(at(offset, member.magic) == LuksProbeResult::damaged);
+            CHECK(at(offset + 1, member.magic) == LuksProbeResult::luks);
+        }
+    }
+    // an end that fails, or that the device does not hold, is not an end without metadata
+    const LuksProbe failed = probe_holding(luks_header(1, 0), 0, {}, kDevice, 0x300000);
+    CHECK(failed.result == LuksProbeResult::unread);
+    CHECK(failed.error == EIO);
+    const LuksProbe cut = yuzu::agent::detail::probe_luks_signature(
+        [](std::uint64_t offset, unsigned char* out, std::size_t n) -> long {
+            if (offset >= 4096)
+                return 0;
+            const std::size_t got = std::min<std::size_t>(n, 4096 - offset);
+            std::memset(out, 0, got);
+            if (offset == 0)
+                std::memcpy(out, luks_header(1, 0).data(), yuzu::agent::detail::kLuksHeaderBytes);
+            return static_cast<long>(got);
+        },
+        8192);
+    CHECK(cut.result == LuksProbeResult::unread);
+    CHECK(cut.error == EIO);
+}
+
 TEST_CASE("luks signature: a header that requires re-encryption is not a plain LUKS device",
           "[luks_scan_read][agent]") {
     using LR = LuksProbeResult;
@@ -325,7 +388,7 @@ TEST_CASE("luks signature: a header that names the null cipher is not a LUKS dev
 
 TEST_CASE("luks signature: a failed read is unread with its errno", "[luks_scan_read][agent]") {
     const auto probe = yuzu::agent::detail::probe_luks_signature(
-        [](std::uint64_t, unsigned char*, std::size_t) -> long { return -EIO; });
+        [](std::uint64_t, unsigned char*, std::size_t) -> long { return -EIO; }, 4096);
     CHECK(probe.result == LuksProbeResult::unread);
     CHECK(probe.error == EIO);
 }
@@ -372,7 +435,7 @@ TEST_CASE("luks scan: a header on a disk the kernel holds partitions of is damag
                     std::memcpy(out, held.data(), std::min(got, held.size()));
                 return static_cast<long>(got);
             },
-            [](int) { return false; }, [] { return std::string(); },
+            4096, [](int) { return false; }, [] { return std::string(); },
             [partitioned] { return partitioned; });
     };
     CHECK(judge(luks_header(1, 0), false).result == LuksProbeResult::luks);
@@ -423,7 +486,7 @@ TEST_CASE("luks scan: an empty drive and a running array's member hold nothing",
                 std::memcpy(out, header.data(), std::min(n, header.size()));
                 return read_result;
             },
-            [empty](int) { return empty; },
+            yuzu::agent::detail::kLuksHeaderBytes, [empty](int) { return empty; },
             [member] { return std::string(member ? "md0" : ""); },
             [] { return false; });
     };
@@ -439,7 +502,7 @@ TEST_CASE("luks scan: an empty drive and a running array's member hold nothing",
                        std::memcpy(out, held.data(), n);
                        return static_cast<long>(n);
                    },
-                   [](int) { return false; },
+                   0x500000, [](int) { return false; },
                    [member] { return std::string(member ? "md0" : ""); },
                    [] { return false; });
     };

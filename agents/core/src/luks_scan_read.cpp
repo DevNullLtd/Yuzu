@@ -127,12 +127,16 @@ LuksProbe probe_block_device(const std::string& name) {
         !detail::has_device_number("/sys/class/block", name, major(node.st_rdev),
                                    minor(node.st_rdev)))
         return {LuksProbeResult::unread, ENODEV};
+    const off_t device_bytes = ::lseek(fd.get(), 0, SEEK_END);
+    if (device_bytes < 0)
+        return {LuksProbeResult::unread, errno};
 
     return detail::judge_device(
         [&fd](std::uint64_t offset, unsigned char* out, std::size_t size) -> long {
             const ssize_t got = ::pread(fd.get(), out, size, static_cast<off_t>(offset));
             return got >= 0 ? static_cast<long>(got) : -static_cast<long>(errno);
         },
+        static_cast<std::uint64_t>(device_bytes),
         [&fd](int error) {
             return detail::is_empty_drive(error,
                                           ::ioctl(fd.get(), CDROM_DRIVE_STATUS, CDSL_CURRENT));

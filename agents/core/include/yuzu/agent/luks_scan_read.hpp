@@ -43,7 +43,7 @@ namespace yuzu::agent {
 /// What one probe of a listed device found. `damaged` is a LUKS signature that does not show a
 /// volume by itself: no valid primary header (a LUKS2 volume cryptsetup can still open from its
 /// second header, or a leftover of one), or a valid one beside another filesystem's signature or
-/// on a disk the kernel holds partitions of.
+/// RAID metadata, or on a disk the kernel holds partitions of.
 /// `reencrypting` is a LUKS2 header that requires online re-encryption: the data can be part
 /// plaintext. `null_cipher` is a header that names the null cipher: the data is plaintext.
 enum class LuksProbeResult { unread, not_luks, luks, damaged, reencrypting, null_cipher };
@@ -202,6 +202,55 @@ inline bool shows_another_format(std::string_view front) {
     return false;
 }
 
+/// RAID metadata kept only at the end of a device, at libblkid's places: any of `magics` at byte
+/// `byte` of any of `sectors`, counted in 512-byte sectors back from the end (a zero ends the
+/// list).
+struct EndSignature {
+    std::array<std::uint16_t, 13> sectors{};
+    std::uint16_t byte = 0;
+    std::array<std::string_view, 2> magics{};
+};
+
+/// ponytail: JMicron and VIA mark a member with two bytes, which random ciphertext holds once in
+/// 65536 devices, so they are not read; their checksums would tell them apart.
+inline constexpr EndSignature kEndSignatures[]{
+    {{1, 257}, 0, {"\xde\x11\xde\x11"}},                  // DDF
+    {{2, 8}, 0, {"Intel Raid ISM Cfg Sig. "}},           // Intel, 512 B and 4 KiB sectors
+    {{2}, 0, {"NVIDIA  "}},                              // NVIDIA
+    {{1}, 0, {"$XIDE$"}},                                // LSI
+    {{1}, 96, {"\x00\x00\x00\x2f"sv}},                    // Silicon Image
+    {{1}, 256, {"DPTM"}},                                // Adaptec
+    {{11}, 0, {"\xf3\x16\x78\x5a", "\xfd\x16\x78\x5a"}},  // HighPoint
+    {{63, 255, 256, 16, 399, 591, 675, 735, 911, 974, 991, 951, 3087},
+     0,
+     {"Promise Technology, Inc."}},                      // Promise
+};
+
+/// The bytes read from the end of a device with a valid header: past every place above.
+inline constexpr std::size_t kLuksTailBytes = 0x200000;
+
+/// Whether @p tail, the last bytes of a device of @p size bytes, holds md 0.90 or 1.0 metadata or
+/// a signature of kEndSignatures. A place before the start of the device wraps past its end.
+inline bool shows_end_metadata(std::string_view tail, std::uint64_t size) {
+    const std::uint64_t start = size - tail.size();
+    const auto holds = [&](std::uint64_t at, std::string_view magic) {
+        return !magic.empty() && at >= start && at < size &&
+               tail.substr(at - start).starts_with(magic);
+    };
+    // md: version 0.90 (either byte order) is 64 KiB aligned at least 64 KiB from the end,
+    // version 1.0 4 KiB aligned at least 8 KiB from it.
+    if (holds((size & ~std::uint64_t{0xffff}) - 0x10000, "\xfc\x4e\x2b\xa9") ||
+        holds((size & ~std::uint64_t{0xffff}) - 0x10000, "\xa9\x2b\x4e\xfc") ||
+        holds((size & ~std::uint64_t{0xfff}) - 0x2000, "\xfc\x4e\x2b\xa9"))
+        return true;
+    for (const auto& [sectors, byte, magics] : kEndSignatures)
+        for (const std::uint64_t back : sectors)
+            for (const auto magic : magics)
+                if (back != 0 && holds((size / 512 - back) * 512 + byte, magic))
+                    return true;
+    return false;
+}
+
 /// Whether the LUKS2 JSON area @p json requires online re-encryption (any spelling version).
 /// ponytail: the text is searched, not parsed, so a token that quotes the word reads the same: the
 /// safe side.
@@ -242,11 +291,13 @@ long read_full(Read& read, std::uint64_t offset, unsigned char* out, std::size_t
 }
 
 /// Reads the LUKS header at offset 0 and, where there is none, the places a LUKS2 second header can
-/// sit; where there is a valid one, the front of the device for kOtherSignatures.
+/// sit; where there is a valid one, the front of the device for kOtherSignatures and the end of
+/// its @p device_bytes for metadata kept there.
 /// @p read(offset, buffer, size) is pread-shaped: the bytes read, or -errno. A short read of the
 /// header is past the end of the device, so nothing is there; a failed read is `unread` with its
 /// errno.
-template <class Read> LuksProbe probe_luks_signature(Read&& read) {
+template <class Read>
+LuksProbe probe_luks_signature(Read&& read, std::uint64_t device_bytes) {
     std::array<unsigned char, kLuksHeaderBytes> header{};
     long got = read(std::uint64_t{0}, header.data(), header.size());
     if (got < 0)
@@ -268,6 +319,16 @@ template <class Read> LuksProbe probe_luks_signature(Read&& read) {
         const std::string_view bytes{reinterpret_cast<const char*>(front.data()),
                                      static_cast<std::size_t>(got)};
         if (shows_another_format(bytes))
+            return {LuksProbeResult::damaged, 0, {}, true};
+        std::vector<unsigned char> tail(std::min<std::uint64_t>(device_bytes, kLuksTailBytes));
+        got = read_full(read, device_bytes - tail.size(), tail.data(), tail.size());
+        if (got < 0)
+            return {LuksProbeResult::unread, static_cast<int>(-got)};
+        // An end that is not all there says nothing about the data.
+        if (static_cast<std::size_t>(got) != tail.size())
+            return {LuksProbeResult::unread, EIO};
+        if (shows_end_metadata({reinterpret_cast<const char*>(tail.data()), tail.size()},
+                               device_bytes))
             return {LuksProbeResult::damaged, 0, {}, true};
         const std::string_view json =
             json_end != 0 ? bytes.substr(4096, json_end - 4096) : std::string_view{};
@@ -353,14 +414,14 @@ inline bool is_empty_drive(int error, int drive_status) {
     return error == EIO && (drive_status == kCdNoDisc || drive_status == kCdTrayOpen);
 }
 
-/// The verdict on an opened device over its pread-shaped @p read. @p empty_drive(error) says
+/// The verdict on an opened device of @p device_bytes over its pread-shaped @p read. @p empty_drive(error) says
 /// whether a failed read is a drive with no medium, which holds nothing; @p md_holder() the
 /// running md array that holds the device, or empty; @p partitioned() whether the kernel holds
 /// partitions of it.
 template <class Read, class EmptyDrive, class MdHolder, class Partitioned>
-LuksProbe judge_device(Read&& read, EmptyDrive&& empty_drive, MdHolder&& md_holder,
-                       Partitioned&& partitioned) {
-    LuksProbe probe = probe_luks_signature(read);
+LuksProbe judge_device(Read&& read, std::uint64_t device_bytes, EmptyDrive&& empty_drive,
+                       MdHolder&& md_holder, Partitioned&& partitioned) {
+    LuksProbe probe = probe_luks_signature(read, device_bytes);
     if (probe.result == LuksProbeResult::unread)
         return empty_drive(probe.error) ? LuksProbe{LuksProbeResult::not_luks, 0} : probe;
     if (probe.result != LuksProbeResult::not_luks) {
