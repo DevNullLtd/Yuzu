@@ -1272,6 +1272,12 @@ chaos_degraded_read() {
     chaos_end "$gw_before"
 }
 
+chaos_replicas_running() {
+    local c; for c in "$(cname server)" "$(cname server-2)"; do
+        [ "$(docker inspect -f '{{.State.Running}}' "$c" 2>/dev/null)" = true ] || return 1
+    done
+}
+
 # back-to-back (UP-13): restart BOTH server replicas (directory intact), then again after a gap, ROUNDS times per gap.
 # Expectation stated up front, from the CH-1 result and the gateway's rule: a restart with the directory intact lists
 # replay-only ids, so ZERO full replays; this is a restart-convergence observation, not a cooldown test. A server
@@ -1280,6 +1286,7 @@ chaos_back_to_back() {
     local gaps="20 45 75" rounds=3
     while [ $# -gt 0 ]; do case "$1" in --gaps) gaps="$2"; shift 2;; --rounds) rounds="$2"; shift 2;; *) die "chaos back-to-back: unknown arg $1";; esac; done
     chaos_posint --rounds "$rounds"
+    [ -n "${gaps//[[:space:]]/}" ] || die "chaos back-to-back: --gaps is empty, so no round would run"
     local g; for g in $gaps; do chaos_posint "--gaps entry" "$g"; done
     chaos_begin back-to-back "gaps=\"$gaps\" rounds=$rounds"
     local out="$CH_OUT" gw_before r gp t0 conv; gw_before="$(gw_started)"
@@ -1290,9 +1297,12 @@ chaos_back_to_back() {
     local full_d all_d
     for gp in $gaps; do
         for r in $(seq 1 "$rounds"); do
+            # docker restart revives an exited replica, so one that died on its own must be caught before each restart
+            chaos_replicas_running || { fail "gap $gp round $r: a server replica had exited on its own before the first restart"; echo "$gp,$r,na,na,na" >> "$out/rounds.csv"; break 2; }
             docker restart -t 10 "$(cname server)" "$(cname server-2)" >/dev/null 2>&1 || { fail "gap $gp round $r: could not restart the servers"; break 2; }
             t0=$SECONDS
             sleep "$gp"
+            chaos_replicas_running || { fail "gap $gp round $r: a server replica had exited on its own before the second restart"; echo "$gp,$r,na,na,na" >> "$out/rounds.csv"; break 2; }
             docker restart -t 10 "$(cname server)" "$(cname server-2)" >/dev/null 2>&1 || { fail "gap $gp round $r: could not restart the servers the second time"; break 2; }
             # the REST ports are republished on restart: read them again, then log in again
             # NOTE: the route rows persist in Postgres across a server restart, so live_routes is full as soon as the servers

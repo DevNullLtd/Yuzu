@@ -146,7 +146,8 @@ directories]. The citable rerun runs are `chaos-cooldown-010117`, `chaos-degrade
 **What changed in the harness [code].** The cooldown watches the counter for 35 s after the rows are back before
 it records a hold. Degraded-read and back-to-back count from the end of one window to the end of the next, so a
 late replay is counted. A full replay that no trial, window or round counted now fails the run. Back-to-back
-fails a round in which the replicas never accept a login again. The faults injected are the same.
+fails a round in which the replicas never accept a login again, or in which a replica had exited on its own before a
+restart (that last check was added after the runs below). The faults injected are the same.
 
 **Scripts [measured].** The cooldown and degraded-read runs are commit `fa8e99d8f6` (script hash
 `cb287fe3f452`, `dirty_paths=0`). Under that commit an uncounted replay was printed but did not fail the cooldown
