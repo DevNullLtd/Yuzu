@@ -29,9 +29,12 @@
 #include <sqlite3.h>
 
 #include <algorithm>
+#include <atomic>
 #include <map>
 #include <string>
 #include <vector>
+
+#include "cert_corpus_fixtures.hpp"
 
 namespace ks = yuzu::certificates_keystore;
 namespace cd = yuzu::certificates_discover;
@@ -39,11 +42,9 @@ namespace sc = yuzu::shared::cert;
 namespace scan = yuzu::certificates_scan;
 namespace fx = yuzu::test::certkeystore;
 
-namespace {
+using yuzu::test::certcorpus::sha_of;
 
-std::string sha_of(const cd::FileObject& o) {
-    return sc::object_id({o.der.data(), o.der.size()});
-}
+namespace {
 
 std::string prop(const cd::FileObject& o, std::string_view key) {
     const auto it = std::ranges::find_if(o.props, [&](const sc::Prop& p) { return p.key == key; });
@@ -102,7 +103,79 @@ std::string certificate_rows(int n) {
            ") INSERT INTO nssPublic SELECT i, x'00000001', x'6e', x'3003020100', x'aa', x'bb', NULL, NULL, NULL, NULL FROM n;";
 }
 
+// A virtual-table module that only counts its connects, loaded into every connection opened while the guard lives.
+std::atomic<int> g_vtab_connects{0};
+
+int counting_connect(sqlite3* db, void*, int, const char* const*, sqlite3_vtab** out, char**) {
+    ++g_vtab_connects;
+    const int rc = sqlite3_declare_vtab(db, "CREATE TABLE x (id, a0, a3, a11, a81, a82, a62c, a62d, a62e, a62f)");
+    if (rc == SQLITE_OK)
+        *out = new sqlite3_vtab{};
+    return rc;
+}
+
+const sqlite3_module kCountingModule = [] {
+    sqlite3_module m{};
+    m.xCreate = counting_connect;
+    m.xConnect = counting_connect;
+    m.xBestIndex = [](sqlite3_vtab*, sqlite3_index_info*) { return SQLITE_OK; };
+    m.xDisconnect = [](sqlite3_vtab* t) {
+        delete t;
+        return SQLITE_OK;
+    };
+    m.xDestroy = m.xDisconnect;
+    m.xOpen = [](sqlite3_vtab*, sqlite3_vtab_cursor** out) {
+        *out = new sqlite3_vtab_cursor{};
+        return SQLITE_OK;
+    };
+    m.xClose = [](sqlite3_vtab_cursor* c) {
+        delete c;
+        return SQLITE_OK;
+    };
+    m.xFilter = [](sqlite3_vtab_cursor*, int, const char*, int, sqlite3_value**) { return SQLITE_OK; };
+    m.xNext = [](sqlite3_vtab_cursor*) { return SQLITE_OK; };
+    m.xEof = [](sqlite3_vtab_cursor*) { return 1; };
+    m.xColumn = [](sqlite3_vtab_cursor*, sqlite3_context*, int) { return SQLITE_OK; };
+    m.xRowid = [](sqlite3_vtab_cursor*, sqlite3_int64* id) {
+        *id = 0;
+        return SQLITE_OK;
+    };
+    return m;
+}();
+
+int load_counting_module(sqlite3* db, char**, const sqlite3_api_routines*) {
+    return sqlite3_create_module(db, "yz_counting", &kCountingModule, nullptr);
+}
+
+struct CountingModuleLoaded {
+    CountingModuleLoaded() { sqlite3_auto_extension(reinterpret_cast<void (*)()>(load_counting_module)); }
+    ~CountingModuleLoaded() { sqlite3_cancel_auto_extension(reinterpret_cast<void (*)()>(load_counting_module)); }
+    CountingModuleLoaded(const CountingModuleLoaded&) = delete;
+    CountingModuleLoaded& operator=(const CountingModuleLoaded&) = delete;
+};
+
 } // namespace
+
+TEST_CASE("cert9: a virtual table named nssPublic is never connected", "[certificates_keystore][cert9][bounds]") {
+    const CountingModuleLoaded loaded;
+    const std::string virt = image_of("CREATE VIRTUAL TABLE nssPublic USING yz_counting");
+    // the control for the counter: a statement prepared without the refusal does connect the module
+    g_vtab_connects = 0;
+    CHECK(plan_of("CREATE VIRTUAL TABLE nssPublic USING yz_counting", std::string(ks::kNssDataQuery)).size() > 0);
+    CHECK(g_vtab_connects > 0);
+    g_vtab_connects = 0;
+    const auto got = ks::read_cert9(virt, sc::kMaxCertsPerSource);
+    REQUIRE(got.has_value());
+    CHECK(got->end == ks::NssEnd::unreadable);
+    CHECK(got->certs.empty());
+    CHECK(g_vtab_connects == 0);
+    // the control: the same column names as an ordinary table read
+    const std::string plain = certificate_rows(1);
+    const auto ok = ks::read_cert9(image_of(plain.c_str()), sc::kMaxCertsPerSource);
+    REQUIRE(ok.has_value());
+    CHECK(ok->end == ks::NssEnd::complete);
+    CHECK(ok->certs.size() == 1);
+}
 
 TEST_CASE("cert9: the certificates, their nicknames and the trust flags of a database written by NSS", "[certificates_keystore][cert9]") {
     std::string bytes = cert9();
@@ -322,6 +395,23 @@ TEST_CASE("cert9: values larger than the image itself end the read over_cap with
     CHECK(fine->certs.size() == 8);
 }
 
+TEST_CASE("cert9: a computed trust value over the value limit is refused before any copy",
+          "[certificates_keystore][cert9][bounds]") {
+    const auto read = [](int size) {
+        return ks::read_cert9(image_of((std::string("CREATE TABLE nssPublic (id INTEGER PRIMARY KEY, a0 BLOB, a3 BLOB, a11 BLOB, "
+                                                    "a81 BLOB, a82 BLOB, a62c BLOB GENERATED ALWAYS AS (zeroblob(") +
+                                        std::to_string(size) +
+                                        ")), a62d BLOB, a62e BLOB, a62f BLOB); INSERT INTO nssPublic (id, a0, a81, a82) "
+                                        "VALUES (1, x'0000000b', x'aa', x'bb');")
+                                           .c_str()),
+                              sc::kMaxCertsPerSource);
+    };
+    const auto over = read(ks::kNssValueLimit + 1);
+    REQUIRE(over.has_value());
+    CHECK(over->end == ks::NssEnd::unreadable);
+    CHECK(read(16)->end == ks::NssEnd::complete); // the control
+}
+
 TEST_CASE("cert9: the data query plans no temporary sorter on any schema, so the retained-byte budget holds",
           "[certificates_keystore][cert9][bounds]") {
     // `ORDER BY id` plans a TEMP B-TREE whenever the image has no index on id: the sorter materialises every row
@@ -394,4 +484,67 @@ TEST_CASE("unsupported formats: recognised by name and reported without a read, 
     REQUIRE(got.gaps.size() == 1);
     CHECK(got.gaps[0].state == cd::CoverageState::partial);
     CHECK(got.gaps[0].reason.view() == "format_unsupported");
+}
+
+TEST_CASE("cert9: a trust value counts only when its column holds exactly four bytes", "[certificates_keystore][cert9][bounds]") {
+    const auto trust_of = [](const std::string& server) {
+        const auto image = image_of((std::string(kNssPublic) +
+                                     "INSERT INTO nssPublic VALUES (1, x'00000001', x'6e', x'3003020100', x'aa', x'bb', NULL, NULL, NULL, NULL), "
+                                     "(2, x'0000000b', NULL, NULL, x'aa', x'bb', " + server + ", NULL, NULL, NULL);")
+                                        .c_str());
+        const auto got = ks::read_cert9(image, sc::kMaxCertsPerSource);
+        REQUIRE(got.has_value());
+        REQUIRE(got->certs.size() == 1);
+        return got->certs[0].trust;
+    };
+    CHECK(trust_of("x'00000002'") == "C,,"); // the control
+    CHECK(trust_of("x'000002'") == ",,");
+    CHECK(trust_of("x'0000000002'") == ",,");
+}
+
+TEST_CASE("cert9: a trust row joins its own issuer and serial split, not another split of the same bytes",
+          "[certificates_keystore][cert9]") {
+    // issuer 01 / serial 0002 and issuer 0100 / serial 02 are the same octets around a NUL separator
+    const auto trust_of = [](const std::string& issuer, const std::string& serial) {
+        const auto image = image_of((std::string(kNssPublic) +
+                                     "INSERT INTO nssPublic VALUES (1, x'00000001', x'6e', x'3003020100', x'01', x'0002', NULL, NULL, NULL, NULL), "
+                                     "(2, x'0000000b', NULL, NULL, " + issuer + ", " + serial + ", x'00000002', NULL, NULL, NULL);")
+                                        .c_str());
+        const auto got = ks::read_cert9(image, sc::kMaxCertsPerSource);
+        REQUIRE(got.has_value());
+        REQUIRE(got->certs.size() == 1);
+        return got->certs[0].trust;
+    };
+    CHECK(trust_of("x'01'", "x'0002'") == "C,,"); // the control
+    CHECK(trust_of("x'0100'", "x'02'").empty());
+}
+
+TEST_CASE("cert9: a certificate whose trust row the cut left unread says so", "[certificates_keystore][cert9][bounds]") {
+    // certificate 1 first, then `rows` trust rows for other certificates, its own row the last
+    const auto image = [](int rows) {
+        return image_of((std::string(kNssPublic) +
+                         "INSERT INTO nssPublic VALUES (1, x'00000001', x'6e', x'3003020100', x'aa', x'bb', NULL, NULL, NULL, NULL); "
+                         "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < " +
+                         std::to_string(rows) +
+                         ") INSERT INTO nssPublic SELECT i + 1, x'0000000b', NULL, NULL, CAST(i AS BLOB), x'01', x'00000002', "
+                         "NULL, NULL, NULL FROM n; UPDATE nssPublic SET a81 = x'aa', a82 = x'bb' WHERE id = " +
+                         std::to_string(rows + 1) + ";")
+                            .c_str());
+    };
+    const auto at_cap = ks::read_cert9(image(2), 2);
+    REQUIRE(at_cap->certs.size() == 1);
+    CHECK(at_cap->certs[0].trust == "C,,"); // the control: its row is within the cap
+    const auto past = ks::read_cert9(image(3), 2);
+    REQUIRE(past->certs.size() == 1);
+    CHECK(past->end == ks::NssEnd::over_cap);
+    CHECK(past->certs[0].trust == "unread");
+    // through the scan parser, at the production cap
+    const int cap = static_cast<int>(sc::kMaxCertsPerSource);
+    const auto whole = scan::parse_scan_file("cert9.db", image(cap));
+    REQUIRE(whole.objects.size() == 1);
+    CHECK(prop(whole.objects[0], "nss.trust") == "C,,");
+    const auto cut = scan::parse_scan_file("cert9.db", image(cap + 1));
+    REQUIRE(cut.objects.size() == 1);
+    CHECK(prop(cut.objects[0], "nss.trust") == "unread");
+    CHECK(has_gap(cut, "resource_exhausted"));
 }

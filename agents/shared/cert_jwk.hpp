@@ -84,7 +84,7 @@ inline constexpr std::size_t kMaxMemberChars = 8192;
 
 /// One accepted public key with what the file says of it.
 struct JwkKey {
-    std::string canonical;          ///< the RFC 7638 canonical bytes; empty for an entry whose key was left out (only its x5c is here)
+    yuzu::shared::SecretBytes canonical; ///< the RFC 7638 canonical bytes; empty for an entry whose key was left out (only its x5c is here)
     std::string kid, use, alg;      ///< the members of that name; empty when absent, not text, not printable or over kMaxPiecedPropBytes
     std::size_t kid_over{0}, use_over{0}, alg_over{0}; ///< the real length of that member when over kMaxPiecedPropBytes (its bytes are never copied), else 0
     std::vector<yuzu::shared::SecretBytes> x5c; ///< certificate DER of each `x5c` entry of this key that decodes within its bound
@@ -198,7 +198,7 @@ class Preflight final : public nlohmann::json_sax<json> {
         return false;
     }
 
-    // a value: the file's own value must be an object, every value below it counts against kMaxValues, and an entry
+    // a value below the file's own object: it counts against kMaxValues (of which that object is the first), and an entry
     // of a `keys` array counts against kMaxKeys
     bool element() {
         if (depth_ == 0)
@@ -262,7 +262,8 @@ class Preflight final : public nlohmann::json_sax<json> {
 
 /// What a key that passed the structural checks is.
 struct KeyFacts {
-    std::string canonical, kty, crv;
+    yuzu::shared::SecretBytes canonical;
+    std::string kty, crv;
     std::size_t bits{0};
 };
 
@@ -297,8 +298,17 @@ struct KeyFacts {
         return std::nullopt;
     KeyFacts f;
     f.kty = *kty;
-    json canon = json::object(); // std::map: members in lexicographic order, dumped without whitespace
-    canon["kty"] = *kty;
+    // The canonical form (members in lexicographic order, no whitespace) is appended into the wiping buffer itself,
+    // never built as a plain string first. Every value in it has passed the base64url decode or is a name of a closed
+    // table, so none needs an escape.
+    const auto write = [&f](std::initializer_list<std::string_view> parts) {
+        std::size_t size = 0;
+        for (const auto part : parts)
+            size += part.size();
+        f.canonical.reserve(size);
+        for (const auto part : parts)
+            f.canonical.append(part);
+    };
     if (*kty == "RSA") {
         const std::string* n = string_member(key, "n");
         const std::string* e = string_member(key, "e");
@@ -311,8 +321,7 @@ struct KeyFacts {
         f.bits = bit_length(nb->view());
         if (f.bits == 0 || bit_length(eb->view()) == 0)
             return std::nullopt;
-        canon["n"] = *n;
-        canon["e"] = *e;
+        write({R"({"e":")", *e, R"(","kty":"RSA","n":")", *n, R"("})"});
     } else {
         const std::string* crv = string_member(key, "crv");
         const std::string* x = string_member(key, "x");
@@ -325,19 +334,18 @@ struct KeyFacts {
         const auto xb = b64url_decode(*x);
         if (!xb || xb->size() != curve->coord_bytes)
             return std::nullopt;
-        canon["crv"] = *crv;
-        canon["x"] = *x;
+        const std::string* y = nullptr;
         if (*kty == "EC") {
-            const std::string* y = string_member(key, "y");
+            y = string_member(key, "y");
             const auto yb = y ? b64url_decode(*y) : std::nullopt;
             if (!yb || yb->size() != curve->coord_bytes)
                 return std::nullopt;
-            canon["y"] = *y;
         }
+        write({R"({"crv":")", *crv, R"(","kty":")", *kty, R"(","x":")", *x, y ? R"(","y":")" : "",
+               y ? std::string_view(*y) : std::string_view{}, R"("})"});
         f.crv = *crv;
         f.bits = curve->bits;
     }
-    f.canonical = canon.dump();
     return f;
 }
 
@@ -385,7 +393,7 @@ struct KeyFacts {
                 out.stopped = true;
                 break;
             }
-            const auto facts = detail::check_key(*key);
+            auto facts = detail::check_key(*key);
             const auto chain = key->find("x5c"); // end() for an entry that is no object
             if (!facts) {
                 out.dropped = true; // the key is left out (an oct entry, an unknown kty, a member that did not read)
@@ -397,7 +405,7 @@ struct KeyFacts {
             }
             JwkKey& out_key = out.keys.emplace_back(); // an entry without a key still holds its certificates
             if (facts) {
-                out_key.canonical = facts->canonical;
+                out_key.canonical = std::move(facts->canonical);
                 out_key.kid = detail::bounded_text(*key, "kid", out_key.kid_over);
                 out_key.use = detail::bounded_text(*key, "use", out_key.use_over);
                 out_key.alg = detail::bounded_text(*key, "alg", out_key.alg_over);

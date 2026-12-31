@@ -1393,6 +1393,24 @@ if host_machine.system() != 'windows' and get_option('b_sanitize') == 'none'
   )
 endif
 
+# ── Certificate walks under allocation failure (separate binary, deliberately) ──
+# test_cert_alloc.cpp replaces the global operator new/delete, as the SMBIOS budget binary above does.
+if host_machine.system() != 'windows' and get_option('b_sanitize') == 'none'
+  cert_alloc_exe = executable(
+    'yuzu_cert_alloc_tests',
+    files('unit/test_cert_alloc.cpp'),
+    include_directories: [include_directories('../agents/shared', '../agents/core/include', '../agents/plugins/certificates/src')],
+    dependencies: [yuzu_sdk_dep, catch2_dep, nlohmann_dep, agent_test_openssl_dep, libxml2_dep, spdlog_dep],
+  )
+  test(
+    'certificate allocation failure',
+    cert_alloc_exe,
+    args: ['--allow-running-no-tests', '--durations=yes'],
+    suite: 'agent',
+    timeout: 30,
+  )
+endif
+
 # ── Plugin ABI containment under allocation failure (separate binary, deliberately) ──
 # test_plugin_abi_oom_containment.cpp replaces the global operator new/delete and defines the
 # yuzu_ctx_* host entry points itself (the real ones allocate), so it is not a source of

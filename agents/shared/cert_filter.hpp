@@ -25,8 +25,9 @@
  * `x509.ext.sia.<oid>`, `win.prop.<id>`). Any other key is refused, because a mistyped key would otherwise
  * match nothing, and an empty answer that read complete looks like a clean sweep. The families are typed:
  * `ext.<oid>` is bytes, `ext.<oid>.critical` boolean, a name attribute and an access-method key text, and
- * `win.prop.<id>` bytes (a decimal property id). The part inside a family is checked for FORM (a dotted OID, a
- * decimal id), not for existence: a well-formed OID or id that names nothing is accepted and matches nothing.
+ * `win.prop.<id>` bytes (a decimal property id). The part inside a family is checked for FORM (a canonical OID, a
+ * canonical uint32 id), not for existence: a well-formed OID or id that names nothing is accepted and matches
+ * nothing. A form no decode writes (a leading zero, one arc, a second arc over 39 under 0 or 1) is refused.
  *
  * Every refusal is a closed token: too_many_predicates, unknown_operator, unknown_key, bad_predicate,
  * bad_escape, bad_value, operator_not_for_type, where_too_long.
@@ -41,6 +42,7 @@
 #include <cctype>
 #include <charconv>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -171,11 +173,32 @@ namespace detail {
     return std::nullopt;
 }
 
-/// True for an OID in dotted-decimal form: digits in groups separated by single dots.
-[[nodiscard]] inline bool is_dotted_oid(std::string_view s) noexcept {
-    if (s.empty() || s.front() == '.' || s.back() == '.' || s.find("..") != std::string_view::npos)
-        return false;
-    return std::ranges::all_of(s, [](char c) { return (c >= '0' && c <= '9') || c == '.'; });
+/// True for an OID as the decoder writes one (der::oid_to_string): two arcs or more, no leading zero, a first
+/// arc of 0 to 2 and a second arc of at most 39 under 0 or 1. An arc has no width bound (2.25.<uuid>).
+[[nodiscard]] inline bool is_canonical_oid(std::string_view s) noexcept {
+    std::size_t arcs = 0;
+    char first = '0';
+    for (std::size_t at = 0; at <= s.size(); ++arcs) {
+        const std::size_t dot = std::min(s.find('.', at), s.size());
+        const std::string_view arc = s.substr(at, dot - at);
+        if (!all_digits(arc) || (arc.size() > 1 && arc.front() == '0'))
+            return false;
+        if (arcs == 0) {
+            if (arc.size() != 1 || arc.front() > '2')
+                return false;
+            first = arc.front();
+        } else if (arcs == 1 && first != '2' && (arc.size() > 2 || (arc.size() == 2 && arc > "39"))) {
+            return false;
+        }
+        at = dot + 1;
+    }
+    return arcs >= 2;
+}
+
+/// True for a Windows property id as a property is named: a decimal uint32 with no leading zero.
+[[nodiscard]] inline bool is_canonical_prop_id(std::string_view s) noexcept {
+    const auto id = parse_u64(s);
+    return id && *id <= std::numeric_limits<std::uint32_t>::max() && (s.size() == 1 || s.front() != '0');
 }
 
 /// What a filter key resolves to: not a key the plugin can produce (`known` false), or a key and its type.
@@ -196,7 +219,7 @@ struct KeyType {
         const bool critical = oid.ends_with(kCritical);
         if (critical)
             oid.remove_suffix(kCritical.size());
-        if (!is_dotted_oid(oid))
+        if (!is_canonical_oid(oid))
             return {};
         return {true, true, critical ? FieldType::boolean : FieldType::bytes};
     }
@@ -206,15 +229,15 @@ struct KeyType {
         if (dot == std::string_view::npos)
             return {};
         const std::string_view which = rest.substr(0, dot);
-        if ((which != "subject" && which != "issuer") || !is_dotted_oid(rest.substr(dot + 1)))
+        if ((which != "subject" && which != "issuer") || !is_canonical_oid(rest.substr(dot + 1)))
             return {};
         return {true, true, FieldType::text};
     }
     // The four names of the table are table keys (found above); any other access method is a dotted OID.
-    if ((key.starts_with(kAia) && is_dotted_oid(key.substr(kAia.size()))) ||
-        (key.starts_with(kSia) && is_dotted_oid(key.substr(kSia.size()))))
+    if ((key.starts_with(kAia) && is_canonical_oid(key.substr(kAia.size()))) ||
+        (key.starts_with(kSia) && is_canonical_oid(key.substr(kSia.size()))))
         return {true, true, FieldType::text};
-    if (key.starts_with(kWin) && all_digits(key.substr(kWin.size())))
+    if (key.starts_with(kWin) && is_canonical_prop_id(key.substr(kWin.size())))
         return {true, true, FieldType::bytes};
     return {};
 }
@@ -416,7 +439,7 @@ inline constexpr std::pair<std::string_view, std::string_view> kEkuNames[] = {
             const auto named = std::ranges::find(kEkuNames, l, &std::pair<std::string_view, std::string_view>::first);
             if (named != std::end(kEkuNames)) {
                 p.value = std::string(named->second);
-            } else if (std::ranges::all_of(v, [](char ch) { return (ch >= '0' && ch <= '9') || ch == '.'; })) {
+            } else if (detail::is_canonical_oid(v)) {
                 p.value = std::string(v);
             } else {
                 out.error = "bad_value";
@@ -628,23 +651,92 @@ template <class Fn>
 namespace detail {
 
 /// A key read from the decoded object (a `field`, `ext.<oid>` or `name.<which>.<oid>` key), as opposed to the
-/// occurrence (an occ column, a property) or `kind`, which are known without a decode.
+/// occurrence (an occ column, a property), `kind` or a digest of the whole object, which are known without a
+/// decode. The tbsCertificate and SubjectPublicKeyInfo digests need the walk, so they are decoded keys.
 [[nodiscard]] inline bool is_decoded_key(std::string_view key) noexcept {
+    if (key == "x509.sha256" || key == "x509.sha1" || key == "x509.md5")
+        return false;
     if (const KeyInfo* k = find_key(key))
         return k->where == KeyWhere::field;
     return key.starts_with("ext.") || key.starts_with("name.") || key.starts_with("x509.");
 }
 
+/// The extension each typed extension key is read from: the key, or the key and a dot-led suffix.
+inline constexpr std::pair<std::string_view, std::string_view> kExtensionKeys[] = {
+    {"x509.ext.basic_constraints", kExtBasicConstraints},
+    {"x509.ext.key_usage", kExtKeyUsage},
+    {"x509.ext.eku", kExtEku},
+    {"x509.san", kExtSan},
+    {"x509.ian", kExtIan},
+    {"x509.ext.ski", kExtSki},
+    {"x509.ext.aki", kExtAki},
+    {"x509.ext.cdp", kExtCdp},
+    {"x509.ext.freshest_crl", kExtFreshest},
+    {"x509.ext.aia", kExtAia},
+    {"x509.ext.sia", kExtSia},
+    {"x509.ext.policy", kExtPolicies},
+    {"x509.ext.policy_mapping", kExtPolicyMappings},
+    {"x509.ext.policy_constraints", kExtPolicyConstraints},
+    {"x509.ext.inhibit_any_policy", kExtInhibitAny},
+    {"x509.ext.name_constraints", kExtNameConstraints},
+    {"x509.ext.pkup", kExtPkup},
+    {"x509.ext.tls_feature", kExtTlsFeature},
+    {"x509.ext.subject_dir_attr", kExtSubjectDirAttrs},
+    {"x509.ext.qc", kExtQc},
+    {"x509.ext.ms_template", kExtMsTemplateV1},
+    {"x509.ext.ms_template", kExtMsTemplateV2},
+    {"x509.ext.ms_app_policy", kExtMsAppPolicies},
+    {"x509.ext.ms_ca_version", kExtMsCaVersion},
+    {"x509.ext.ms_sid", kExtMsSid},
+    {"x509.ext.netscape.cert_type", kExtNsType},
+    {"x509.ext.netscape.comment", kExtNsComment},
+    {"x509.ext.ct_poison", kExtCtPoison},
+    {"x509.ext.sct", kExtSctList},
+};
+
+/// True when `key` is read from the extension `oid`: its typed keys, or the raw `ext.<oid>` pair.
+[[nodiscard]] inline bool key_reads_extension(std::string_view key, std::string_view oid) noexcept {
+    if (key.starts_with("ext.")) {
+        std::string_view named = key.substr(4);
+        if (named.ends_with(".critical"))
+            named.remove_suffix(9);
+        return named == oid;
+    }
+    return std::ranges::any_of(kExtensionKeys, [&](const auto& k) {
+        return k.second == oid && key.starts_with(k.first) &&
+               (key.size() == k.first.size() || key[k.first.size()] == '.');
+    });
+}
+
+/// True when the decode cannot answer `key` on this object. A typed key of an extension whose record is `failed`
+/// cannot be answered; the raw `ext.<oid>` value can, it was read before the typed decode. On an object that did
+/// not decode, a decoded key is answered only where the record of its extension says that part was read.
+[[nodiscard]] inline bool cannot_judge(std::string_view key, const ObjectRecord& rec) noexcept {
+    if (!is_decoded_key(key))
+        return false;
+    const bool raw = key.starts_with("ext.");
+    bool read = false;
+    for (const ExtRecord& e : rec.exts) {
+        if (!key_reads_extension(key, e.oid))
+            continue;
+        if (!raw && e.decode == DecodeStatus::failed)
+            return true;
+        read = read || raw || e.decode == DecodeStatus::ok;
+    }
+    return rec.decode != DecodeStatus::ok && !read;
+}
+
 } // namespace detail
 
-/// True when every predicate holds for this object at this occurrence. An object whose decode is not `ok`
-/// cannot be judged on what a decode gives (an absent field there is a failure, not a fact), so a predicate
-/// on a decoded key is treated as met for it and the object is delivered with its decode status: a sweep never
-/// reads as complete over an object it could not read. Predicates on the occurrence still apply.
+/// True when every predicate holds for this object at this occurrence. What a decode cannot answer (an absent
+/// field there is a failure, not a fact) is treated as met, so the object is delivered with its decode status
+/// and a sweep never reads as complete over something it could not read: a typed key of an extension that
+/// failed to decode, and on an object that did not decode every decoded key its extension records do not answer
+/// (detail::cannot_judge). Predicates on the occurrence and on the whole-object digests always apply.
 [[nodiscard]] inline bool matches_all(std::span<const Predicate> preds, const ObjectRecord& rec,
                                       std::span<const unsigned char> bytes, const Occurrence& occ) {
     for (const Predicate& p : preds) {
-        if (rec.decode != DecodeStatus::ok && detail::is_decoded_key(p.key))
+        if (detail::cannot_judge(p.key, rec))
             continue;
         const bool any = detail::any_value(p.key, rec, bytes, occ, [&](FieldType t, std::string_view v) {
             return p.op == Op::exists || p.op == Op::absent || detail::value_matches(p, t, v);
