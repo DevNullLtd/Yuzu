@@ -14,7 +14,7 @@
  * The Windows cases use the test's own pid too: sched has the closed shape (no host value
  * pinned), the token links one inspect to the next and one unsupported facet answers one row.
  *
- * Tagged [process_introspect] ONLY: a carved tag would move a case to another shard.
+ * Tagged [processes_inspect] ONLY: a carved tag would move a case to another shard.
  */
 #include <catch2/catch_test_macros.hpp>
 
@@ -60,10 +60,10 @@ namespace {
 #endif
 void require_plugin_or_skip() {
     if (yuzu::test::get_env("MESON_BUILD_ROOT") != nullptr) {
-        FAIL("process_introspect plugin library not found under meson test -- the plugin did not "
+        FAIL("processes inspect library not found under meson test -- the plugin did not "
              "build, or link_depends is not forcing it to build before this test runs");
     }
-    WARN("process_introspect plugin library not found -- skipping the LocalDispatcher round-trip");
+    WARN("processes inspect library not found -- skipping the LocalDispatcher round-trip");
 }
 #if defined(_MSC_VER)
 #pragma warning(pop)
@@ -144,8 +144,8 @@ std::string own_pid() {
 
 } // namespace
 
-TEST_CASE("process_introspect plugin: one action, constrained on all three OSes",
-          "[process_introspect]") {
+TEST_CASE("processes inspect: one action, constrained on all three OSes",
+          "[processes_inspect]") {
     auto plugin = load_plugin();
     if (!plugin) {
         require_plugin_or_skip();
@@ -162,8 +162,8 @@ TEST_CASE("process_introspect plugin: one action, constrained on all three OSes"
     CHECK(d.windows_leg.rung == 1);
 }
 
-TEST_CASE("process_introspect plugin: an unknown action is refused with one non-status line",
-          "[process_introspect]") {
+TEST_CASE("processes inspect: an unknown action is refused with one non-status line",
+          "[processes_inspect]") {
     auto plugin = load_plugin();
     if (!plugin) {
         require_plugin_or_skip();
@@ -177,8 +177,8 @@ TEST_CASE("process_introspect plugin: an unknown action is refused with one non-
     CHECK(rows[0] == "unknown action: no_such_action");
 }
 
-TEST_CASE("process_introspect plugin: invalid parameters are refused with a typed token on every OS",
-          "[process_introspect]") {
+TEST_CASE("processes inspect: invalid parameters are refused with a typed token on every OS",
+          "[processes_inspect]") {
     auto plugin = load_plugin();
     if (!plugin) {
         require_plugin_or_skip();
@@ -207,8 +207,8 @@ TEST_CASE("process_introspect plugin: invalid parameters are refused with a type
 
 #if defined(__linux__)
 
-TEST_CASE("process_introspect plugin (Linux): each facet of the test's own pid has the closed shape",
-          "[process_introspect]") {
+TEST_CASE("processes inspect (Linux): each facet of the test's own pid has the closed shape",
+          "[processes_inspect]") {
     auto plugin = load_plugin();
     if (!plugin) {
         require_plugin_or_skip();
@@ -248,8 +248,8 @@ TEST_CASE("process_introspect plugin (Linux): each facet of the test's own pid h
     }
 }
 
-TEST_CASE("process_introspect plugin (Linux): the start_time token from one inspect guards the next",
-          "[process_introspect]") {
+TEST_CASE("processes inspect (Linux): the start_time token from one inspect guards the next",
+          "[processes_inspect]") {
     auto plugin = load_plugin();
     if (!plugin) {
         require_plugin_or_skip();
@@ -287,8 +287,8 @@ TEST_CASE("process_introspect plugin (Linux): the start_time token from one insp
     CHECK(reused.result_status == YUZU_RESULT_STATUS_UNAVAILABLE);
 }
 
-TEST_CASE("process_introspect plugin (Linux): a pid that cannot exist answers a typed not-found",
-          "[process_introspect]") {
+TEST_CASE("processes inspect (Linux): a pid that cannot exist answers a typed not-found",
+          "[processes_inspect]") {
     auto plugin = load_plugin();
     if (!plugin) {
         require_plugin_or_skip();
@@ -307,8 +307,8 @@ TEST_CASE("process_introspect plugin (Linux): a pid that cannot exist answers a 
 
 #elif defined(__APPLE__)
 
-TEST_CASE("process_introspect plugin (macOS): sched of the test's own pid answers the nice value",
-          "[process_introspect]") {
+TEST_CASE("processes inspect (macOS): sched of the test's own pid answers the nice value",
+          "[processes_inspect]") {
     auto plugin = load_plugin();
     if (!plugin) {
         require_plugin_or_skip();
@@ -336,8 +336,8 @@ TEST_CASE("process_introspect plugin (macOS): sched of the test's own pid answer
     CHECK(r.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
 }
 
-TEST_CASE("process_introspect plugin (macOS): the five unsupported facets answer one status row",
-          "[process_introspect]") {
+TEST_CASE("processes inspect (macOS): the five unsupported facets answer one status row",
+          "[processes_inspect]") {
     auto plugin = load_plugin();
     if (!plugin) {
         require_plugin_or_skip();
@@ -366,8 +366,8 @@ TEST_CASE("process_introspect plugin (macOS): the five unsupported facets answer
     }
 }
 
-TEST_CASE("process_introspect plugin (macOS): the start_time token from one inspect guards the next",
-          "[process_introspect]") {
+TEST_CASE("processes inspect (macOS): the start_time token from one inspect guards the next",
+          "[processes_inspect]") {
     auto plugin = load_plugin();
     if (!plugin) {
         require_plugin_or_skip();
@@ -396,8 +396,8 @@ TEST_CASE("process_introspect plugin (macOS): the start_time token from one insp
     CHECK(reused.result_status == YUZU_RESULT_STATUS_UNAVAILABLE);
 }
 
-TEST_CASE("process_introspect plugin (macOS): a pid that cannot exist answers no_such_process",
-          "[process_introspect]") {
+TEST_CASE("processes inspect (macOS): a pid that cannot exist answers no_such_process",
+          "[processes_inspect]") {
     auto plugin = load_plugin();
     if (!plugin) {
         require_plugin_or_skip();
@@ -414,8 +414,8 @@ TEST_CASE("process_introspect plugin (macOS): a pid that cannot exist answers no
 
 #else // Windows
 
-TEST_CASE("process_introspect plugin (Windows): sched of the test's own pid has the closed shape",
-          "[process_introspect]") {
+TEST_CASE("processes inspect (Windows): sched of the test's own pid has the closed shape",
+          "[processes_inspect]") {
     auto plugin = load_plugin();
     if (!plugin) {
         require_plugin_or_skip();
@@ -437,8 +437,8 @@ TEST_CASE("process_introspect plugin (Windows): sched of the test's own pid has 
     CHECK(r.result_completeness == YUZU_RESULT_COMPLETENESS_PARTIAL);
 }
 
-TEST_CASE("process_introspect plugin (Windows): the start_time token from one inspect guards the next",
-          "[process_introspect]") {
+TEST_CASE("processes inspect (Windows): the start_time token from one inspect guards the next",
+          "[processes_inspect]") {
     auto plugin = load_plugin();
     if (!plugin) {
         require_plugin_or_skip();
@@ -467,8 +467,8 @@ TEST_CASE("process_introspect plugin (Windows): the start_time token from one in
     CHECK(reused.result_status == YUZU_RESULT_STATUS_UNAVAILABLE);
 }
 
-TEST_CASE("process_introspect plugin (Windows): an unsupported facet answers one status row",
-          "[process_introspect]") {
+TEST_CASE("processes inspect (Windows): an unsupported facet answers one status row",
+          "[processes_inspect]") {
     auto plugin = load_plugin();
     if (!plugin) {
         require_plugin_or_skip();

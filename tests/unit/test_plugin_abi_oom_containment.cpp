@@ -98,7 +98,7 @@ int oom_leg(yuzu::CommandContext&) {
     throw std::bad_alloc{};
 }
 
-// process_introspect's leg takes the parsed request as well.
+// The processes inspect leg takes the parsed request as well.
 int oom_inspect_leg(yuzu::CommandContext&, const yuzu::processes::inspect::Request&) {
     g_fail_alloc = true;
     throw std::bad_alloc{};
@@ -349,8 +349,8 @@ TEST_CASE("imprint execute_contained contains a leg that throws under sustained 
                        g_completeness == YUZU_RESULT_COMPLETENESS_UNKNOWN)));
 }
 
-TEST_CASE("process_introspect execute_inspect contains a leg that throws under sustained OOM",
-          "[plugin][abi][oom][process_introspect]") {
+TEST_CASE("processes inspect execute_inspect contains a leg that throws under sustained OOM",
+          "[plugin][abi][oom][processes_inspect]") {
     yuzu::CommandContext ctx{nullptr};
     reset_stubs();
     bool escaped = false;
