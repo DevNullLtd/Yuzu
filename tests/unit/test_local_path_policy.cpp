@@ -1521,6 +1521,12 @@ namespace {
 // The 512 MiB image-hash cap of procfetch and processes (kMaxImageHashBytes in each plugin).
 constexpr std::uintmax_t kImageHashCapForTest = 512ull * 1024 * 1024;
 
+// The least time a processes dispatch on a slow host takes before it can leave a row unhashed for want
+// of budget: two helpers given up on at 30 s each (kMaxStuckHelpers x kPerImageBudget in the plugin).
+// The other way is the 120 s action budget. A helper that throws or cannot be started also counts
+// against the cap, at once: the marker it gives in less than this time fails the case.
+constexpr auto kLeastTimeToSpendTheBudget = std::chrono::seconds(60);
+
 // A child that runs `exe` (argv[0] "sleep", one argument "3600"), killed and reaped on every exit
 // path. The child is the hashed image's owner, so the test asserts on a small, known image instead
 // of this test binary (whose size depends on the build: an ASan+UBSan one exceeds the cap). The
@@ -1727,26 +1733,62 @@ TEST_CASE("processes plugin: list_hashed and list_tree hash a child's image thro
     }
     const std::string want = file_sha256(exe.c_str());
     yuzu::agent::LocalDispatcher dispatcher;
-    const auto hashed = dispatcher.run(plugin.descriptor, "list_hashed");
-    CHECK(hashed.rc == 0);
+    // Both actions hash every image on the host inside one action budget. A row the budget did not
+    // reach carries a marker instead of a hash, and on a busy host under a sanitizer that can be the
+    // child's row. Such a row is not judged, but only when the dispatch really ran that long and
+    // hashed some image: the same marker from a quick dispatch, or from one whose helpers never
+    // return, fails the checks below.
+    struct Dispatched {
+        std::string action;
+        std::string rows;
+        std::chrono::steady_clock::duration took;
+        [[nodiscard]] bool cut(const std::string& hash) const {
+            return took >= kLeastTimeToSpendTheBudget && hashed_some_image() &&
+                   (hash == yuzu::shared::kHashUnavailableSkipped ||
+                    hash == yuzu::shared::kHashUnavailableTimeout);
+        }
+        [[nodiscard]] bool hashed_some_image() const {
+            const auto fields = split_bar(rows); // a digest is never a row's first or last field
+            return std::any_of(fields.begin(), fields.end(),
+                               [](const std::string& f) { return is_lower_hex(f, 64); });
+        }
+    };
+    const auto dispatch = [&](const char* action) {
+        const auto t0 = std::chrono::steady_clock::now();
+        auto r = dispatcher.run(plugin.descriptor, action);
+        CHECK(r.rc == 0);
+        return Dispatched{action, std::move(r.captured), std::chrono::steady_clock::now() - t0};
+    };
+    const auto hashed = dispatch("list_hashed");
     // proc|pid|ppid|name|sha256|path
-    const auto tree = dispatcher.run(plugin.descriptor, "list_tree");
-    CHECK(tree.rc == 0);
+    const auto tree = dispatch("list_tree");
+    const auto tree_sha256_of = [&](pid_t pid) {
+        const auto f = split_bar(row_starting(tree.rows, "proc|" + std::to_string(pid) + "|"));
+        REQUIRE(f.size() >= 6);
+        return f[4];
+    };
+    bool any_cut = false;
+    const auto check_hash = [&](const Dispatched& from, const std::string& got, const std::string& expected) {
+        INFO("action " << from.action);
+        if (from.cut(got))
+            any_cut = true;
+        else
+            CHECK(got == expected);
+    };
     REQUIRE(child.exec_done(exe)); // still running after both dispatches: no row is a zombie's
-    const std::string sha256 = processes_sha256_of(hashed.captured, child.pid());
-    CHECK(is_lower_hex(sha256, 64));
+    REQUIRE(is_lower_hex(want, 64));
     // The VALUE, not the shape: the SHA-256 of that very executable, read independently.
-    CHECK(sha256 == want);
-    const auto t = split_bar(row_starting(tree.captured, "proc|" + std::to_string(child.pid()) + "|"));
-    REQUIRE(t.size() >= 6);
-    CHECK(t[4] == want);
+    check_hash(hashed, processes_sha256_of(hashed.rows, child.pid()), want);
+    check_hash(tree, tree_sha256_of(child.pid()), want);
+    if (big_running) {
+        REQUIRE(big_child->exec_done(big.string()));
+        check_hash(hashed, processes_sha256_of(hashed.rows, big_child->pid()), "hash_unavailable:too_large");
+        check_hash(tree, tree_sha256_of(big_child->pid()), "hash_unavailable:too_large");
+    }
+    if (any_cut)
+        SKIP("the host has more images than one action budget could hash: a row under test was not reached");
     if (!big_running)
         SKIP("cannot create a sparse oversize executable, or exec it from the temp directory (noexec mount?)");
-    REQUIRE(big_child->exec_done(big.string()));
-    CHECK(processes_sha256_of(hashed.captured, big_child->pid()) == "hash_unavailable:too_large");
-    const auto bt = split_bar(row_starting(tree.captured, "proc|" + std::to_string(big_child->pid()) + "|"));
-    REQUIRE(bt.size() >= 6);
-    CHECK(bt[4] == "hash_unavailable:too_large");
 }
 
 #endif // __linux__
