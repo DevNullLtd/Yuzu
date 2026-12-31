@@ -152,7 +152,7 @@ the same caller keys, never new keys. Stored items answer `existing`, and the re
 connection refuses even an item that is stored, as for a single submit, so resume the connection first. Over MCP that
 refuses the whole repeat, because every item is checked before an approval is made or used. An item stored under
 another version of its pack answers `refused` `key_conflict` (over MCP that refuses the whole repeat). The
-request is stored, so read it and do not give it a new key.
+request is stored, so read it, and do not give it a new key unless it ended without being delivered.
 
 **Over MCP** one approval covers all the items. The approver reads the number of items and the lifetime,
 and for each item the connection id, the pack, the definition id, whether an ordering key was given, the name
@@ -193,9 +193,9 @@ holds. The queue limits also bound the submitter.
 A client that lost the answer, or a batch that stopped, leaves some items stored. To find out which:
 
 1. Send the same payload with the same caller keys, never new keys. Read `state` of each `existing` entry.
-2. `key_conflict` after the pack changed means the request is stored: read it, do not give it a new key. Over MCP it
-   refuses the whole repeat, so leave that item out.
-3. A paused connection refuses a repeat: resume it first. Over MCP a repeat needs a new approval.
+2. `key_conflict` after the pack changed means the request is stored: read it, and leave the item
+   out of the repeat. Give it a new key only when the request ended without being delivered.
+3. A paused connection refuses a repeat: resume it first, or leave out the items of a deleted connection. Over MCP a repeat needs a new approval.
 4. A closed client connection or a proxy time-out does not stop a batch. Read the answer of the repeat before sending
    newer work on the same ordering key, and set a proxy time-out of at least 60 seconds.
 5. When repeats stop at the same place (the stored items use up the 15 seconds), or at an item whose connection row

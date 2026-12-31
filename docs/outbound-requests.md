@@ -417,7 +417,8 @@ Limits that carry over from a single submit:
 - A caller key is held for the dedup horizon after its request ended ([Retention](#retention)).
 - The payload digest covers the pack version, the pack digest and the registry version. An item stored under
   another version of the pack answers `refused` with `key_conflict` in a repeat, and over MCP that refuses the whole
-  repeat. The request is stored: read it, and do not give the item a new key.
+  repeat. The request is stored: read it, and do not give the item a new key unless the request ended without
+  being delivered. Leave the item out of the repeat.
 
 More points for a repeat:
 

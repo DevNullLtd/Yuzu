@@ -895,7 +895,8 @@ when it began.
   ordering key counts toward its submitter's 2,500 only, not toward the 10,000 or the byte cap),
   holding at most 64 MiB of rendered
   body bytes. The near-cap alert fires above 8,000 requests on one replica's reading of the table.
-  The refused alert fires when any submit was refused as `queue_full` (the global request cap, one
+  The refused alert does not see a refusal by the MCP approval gate, which is not counted.
+  It fires when any other submit was refused as `queue_full` (the global request cap, one
   submitter's cap, or the 64 MiB body-byte cap, which can be reached with fewer requests); the
   submitter cap shows only in this counter, because no metric carries a submitter.
 - **Read.** `yuzu_server_outbound_queue_depth{state}`; `GET /api/v1/outbound/requests?state=...`
