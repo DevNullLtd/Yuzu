@@ -277,6 +277,9 @@ TEST_CASE("every documented Guardian heartbeat tag is one the emitter actually e
     // field, sparse, so non-zero here).
     emit_guardian_health_heartbeat_tags(emitted,
                                         GuardianHealthStats{.valve_forced_reapplies = 1});
+    // #11101: metrics.md names the three resend-copy tags (sparse, so non-zero here).
+    emit_guardian_health_heartbeat_tags(
+        emitted, GuardianHealthStats{.evicted_current = 1, .replay_stuck = 1, .unacked = 1});
     // #7658: metrics.md names the three Spark runtime catch-counter tags; they have their own
     // struct + emitter (present including 0 only while the Spark path is live).
     yuzu::agent::emit_guardian_spark_fault_tags(emitted,
