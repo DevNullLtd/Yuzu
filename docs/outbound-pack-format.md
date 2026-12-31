@@ -31,9 +31,59 @@ the class.
 2. Rebuild the server. `server/core/scripts/embed_content.py` embeds the file's bytes unchanged
    (`kBundledOutboundPacks`). The build fails on a file that holds a non-ASCII byte, a NUL, a CR or
    the sequence `)BCT"` (write non-ASCII text as `\uXXXX`), and on two files with the same name.
-3. Start the server. It parses and validates every shipped pack.
+3. Add an entry for the file to `tests/outbound_pack_digests.json` (see "The digest list" below).
+4. Start the server. It parses and validates every shipped pack, then records each one in the
+   database (see "Stored copies" below).
 
 The build checks bytes only. The server's C++ parser is the one reader of the content.
+
+## The digest list
+
+`tests/outbound_pack_digests.json` lists every `*.json` file under `content/packs/`, in any
+subfolder, with the pack's `name`, its `version` and the SHA-256 of the file's bytes:
+
+```json
+{"format": 1, "packs": [{"name": "example_api", "version": 1, "sha256": "<64 lower-case hex digits>"}]}
+```
+
+A pack with other bytes is a new version. If you change a pack file in any way, raise its `version`
+and add a new entry; never edit the digest of an entry that exists, and keep the old entry. The
+gate `tests/test_outbound_pack_digests.py` fails when:
+
+- a shipped pack's name, version and digest are not listed;
+- a name and version, or a digest, is listed twice;
+- the list is malformed (an unknown key, a version below 1, a digest that is not 64 lower-case hex
+  digits).
+
+In CI the gate also reads the list at the first parent of the merge commit that the job
+`docs-lint-changelog-docs` checked out, and fails when an entry there is changed or missing. The run
+prints how many entries it compared, or that the base has no list. To get the digest of a file, run
+`sha256sum content/packs/<name>.json`.
+
+## Stored copies
+
+At every start the server records each shipped pack in its database (ADR-0082). It looks up the
+stored row of the pack's name and version. A name and version that is not stored is added with its
+exact bytes and digest. One that is stored is compared with the server's copy: if the stored row
+holds other bytes, or the server's bytes are stored under another entry, the server logs an error
+that names the pack, the version and both digests, raises `yuzu_server_outbound_stored_pack_mismatch`
+and starts. A start whose packs are all stored writes nothing. Sends, connection checks and the
+replay preview use the packs in the server, never the stored copy, so the stored row changes no
+send. A stored version cannot be changed or removed through the server.
+
+The comparison covers the bytes and digest of the versions this server ships, and nothing else.
+
+A pack whose bytes change under the same `version` is a different pack to the sender: a request
+records the pack's digest when it is queued, and a request whose pack has another digest when it is
+about to be sent ends `dead` with `pack_changed` and is not sent. This is why the digest list requires a
+new `version` for changed bytes, and why the requests queued for a pack should finish before a
+build that changes it is installed.
+
+The server does not start when the pack store cannot be created or checked, or when a shipped pack
+cannot be recorded or read back. The log lines are `[PG] Refusing to start: outbound pack store
+migration/open failed` and `[PG] Refusing to start: a shipped outbound pack could not be recorded`;
+the `OutboundPackStore:` and `PgMigrationRunner:` lines before them name the cause (see the [outbound
+runbook](outbound-runbook.md#the-server-refuses-to-start-on-the-pack-store)).
 
 ## Boot refusal
 
