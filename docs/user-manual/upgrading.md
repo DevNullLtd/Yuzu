@@ -11,6 +11,14 @@ A statement elsewhere on this page that a rollback, a mixed fleet or an in-place
 
 Running `dev` between releases? Some entries below describe changes on `dev` that are not in a release yet. For what a `git pull` of `dev` changed, run the repository script `python3 scripts/whats-new.py` (`--versions` for the version bumps, rebuild notes and Docker image bumps); see `changelog.d/README.md`.
 
+## ⚠️ Breaking: per-process inspection is the `inspect` action of `processes`, on `Inventory:Read` with no approval
+
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build.
+
+**What this build does.** `inspect` is an action of the `processes` plugin and reads one facet of one process. Its definition id is `crossplatform.process_introspect.inspect`. It runs on `Inventory:Read` with no approval and is on by default. Its stored rows are ordinary rows: a caller with `Response:Read` over the device reads them, and `Forensics:Read` is not asked. The definition's execute roles are `endpoint-admin` and `endpoint-operator`. Status tokens read `<os>:processes:inspect:<...>`. A result-set column matcher reads `limit` and `sched` rows only. No plugin is named `process_introspect`.
+
+**What to do.** Definitions, workflows, schedules, kill-switch rows and integrations name plugin `processes`, action `inspect`. To keep the action off, send `PUT /api/v1/plugin-config/processes/kill-switch?action=inspect` with `{"enabled":false}`. If only some people may read the process posture found on devices, turn RBAC on and give `Response:Read` to those people alone.
+
 ## Behaviour change: new `outbound_pack_store` schema, and a start that is refused without it
 
 This describes the build on a fresh database.

@@ -118,7 +118,7 @@ only, no approval; `role-gated` = approval gate).
 | `processes` `list_hashed`, `list_tree`; `procfetch` `fetch` | `auto` | **New:** executable path and the hash of the running image (the intent of the grant) |
 | `netstat` `netstat_list`, `attribution` | `auto` | **New:** which process owns a socket, and for `attribution` its executable path. Descriptor targets are read to match sockets and are not returned |
 | `echo` process and network collectors | `auto` (queries) | **New:** socket owners; an executable path where a process runs from removable media |
-| `process_introspect` `inspect` | `role-gated` | Numbers, masks and fixed tokens; **new** only where `hidepid` hid the process |
+| `processes` `inspect` | `auto` | Numbers, masks and fixed tokens; **new** only where `hidepid` hid the process |
 
 ## What the block stops, and what it does not
 
