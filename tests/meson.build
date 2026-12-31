@@ -2237,6 +2237,7 @@ if build_server
       'unit/server/fake_vendor/fake_vendor.cpp', # #9380: loopback fake vendor fixture (raw sockets + OpenSSL server) for the outbound transport tests
       'unit/server/fake_vendor/test_fake_vendor.cpp', # #9380: [fake_vendor] fixture self-tests (no PG)
       'unit/server/test_outbound_transport.cpp', # #9380: outbound transport over the fake vendor, [outbound_transport] (no PG)
+      'unit/server/test_outbound_tls.cpp', # outbound REST engine: TLS trust settings, [outbound_tls] (pure, no PG)
       'unit/server/test_outbound_transport_partb.cpp', # #9380: outbound transport Part B (N-run timing and fault runs), hidden tag [outbound_transport_partb][.] (no PG)
       'unit/server/test_outbound_token.cpp', # outbound REST engine (PR 3.1): OAuth2 client credentials token source over the fake vendor (no PG)
       'unit/server/test_outbound_credential_trial.cpp', # outbound REST engine: the test of a staged OAuth credential over the fake vendor (no PG)
@@ -2465,6 +2466,7 @@ if build_server
       'unit/server/test_outbound_pack.cpp', # outbound REST engine (PR 1.2): pack format v1, caps, evidence, boot-load refusal (pure, no PG)
       'unit/server/outbound_contract/test_outbound_contract.cpp', # outbound REST engine (PR 1.11): vendor contract suite, pure layer and loopback wire layer (no PG)
       'unit/server/test_outbound_connection.cpp', # outbound REST engine (PR 1.3): connection types and write rules (pure, no PG)
+      'unit/server/test_outbound_pack_store.cpp', # outbound REST engine: pack store, [pg][outbound_pack_store] (some cases need no PG)
       'unit/server/test_outbound_connection_store.cpp', # outbound REST engine (PR 1.3): connection store, [pg][outbound_connection] (one case needs no PG)
       'unit/server/test_outbound_request.cpp', # outbound REST engine (PR 1.5): request state table, refusals, digests (pure, no PG)
       'unit/server/test_outbound_enqueue_service.cpp', # outbound REST engine (PR 1.5): enqueue service over a fake backend (no PG)
@@ -5945,6 +5947,15 @@ test('outbound REST engine request read scope lexical gate',
 test('outbound REST engine pack content lexical gate (PR 1.11)',
   _python3_test,
   args: [files('test_outbound_pack_content_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+
+# The shipped outbound packs' digest list: every content/packs file is listed with its name, version
+# and SHA-256. The comparison with the base branch runs in docs-lint. Carries its own self-tests.
+test('outbound REST engine pack digest list',
+  _python3_test,
+  args: [files('test_outbound_pack_digests.py')],
   suite: 'docs',
   timeout: 60,
 )

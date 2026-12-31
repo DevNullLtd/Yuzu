@@ -76,9 +76,9 @@ held and denied by the same rows, with other outcomes: see "What each exit befor
 | The pack digest is not the one the request was made against | denial `pack_changed` |
 | The connection row fails the write-time rules | denial `connection_invalid` |
 | The row changed between the read and the credential open | hold `connection_changed` |
-| The credential was sealed for another destination (tamper) | denial `credential_mismatch` |
+| The credential was sealed for another destination, or for another CA bundle or set of pins than the row holds (tamper) | denial `credential_mismatch` |
 | No sealed credential on a scheme that needs one | denial `credential_missing` |
-| The credential cannot be decrypted (the key may recover) | hold `credential_unavailable` |
+| The credential cannot be decrypted (the key may recover), or the trust settings it is bound to cannot be checked | hold `credential_unavailable` |
 | OAuth: the token endpoint is down, answered with a transient status, or answered with something that is not a usable token | hold `token_unavailable` |
 | OAuth: the token endpoint refused the client (`401`, `403` or another `4xx`) | hold `token_refused` |
 | The render refuses the stored variables | denial `render_fault`; the request's reason is `render_<fault name>`, or `render_bad_variables` when the stored variables cannot be read back |
@@ -133,6 +133,20 @@ of a class C request"); it never sends the mutation again. The table below is fo
 | A read that failed | `retry_wait` | `read_failed` | backoff |
 | Ambiguous (a timeout or reset after bytes were written, a 5xx by default, an answer a rule marks ambiguous) | `needs_resolution` | `ambiguous_send` | none. Waits for an operator; never repeated. For a class C mutation the same state carries an open check, which the sender sends after the settle delay; the request waits for an operator once the check ends without a row. |
 | The sender threw after the intent | `needs_resolution` | `sender_exception` | none (treated as an ambiguous send; a class C mutation gets its open check as above) |
+
+**TLS trust settings.** Every request the sender prepares for a connection (a send, the automatic check of a
+class C request and the duplicate look) carries the connection's TLS settings, and so does every call to
+its token endpoint (the token endpoint gets them by the table in [TLS trust
+settings](outbound-connections.md#tls-trust-settings)). A certificate that fails the connection's CA bundle,
+the host name or a pin, a server below the connection's version floor, and settings that cannot be applied,
+each end the attempt as not sent: no request byte reaches the vendor. A send goes to `retry_wait` with
+the reason `not_sent` and the backoff below, with no cap on attempts. The automatic check of an unclear class C
+request is a read refused the same way: it is a failed read, so the request stays in `needs_resolution`, the
+check asks again (`probe_retry`) and, when its deadline passes, the request shows `probe_timed_out` and waits for an
+operator, as for any check that never gets an answer. The refusal sends nothing, but it settles nothing about
+the earlier send either. The duplicate look is deferred and the request stays `delivered`. The circuit breaker counts a
+refused certificate or version as a failure, as for any other TLS failure, and settings that cannot be applied
+as neither. A TLS refusal at a token endpoint is a `token_unavailable` hold.
 
 The attempt's own result text names what happened: `delivered`, `rejected`, `auth_failed`,
 `throttled`, `not_sent`, `no_effect`, `read_failed`, `delivered_reference_unknown`, `ambiguous` or
@@ -454,7 +468,7 @@ rules). In step 5:
 - **A hit** needs a token that is still fresh (its life less a margin of 2 minutes, or a quarter of
   its life when that is shorter) and a fingerprint of the connection row that equals the one taken
   when the token was fetched: the connection's id, revision, host, port, path prefix, token host,
-  token port, token path and scheme. A hit skips the credential open. Any update moves the revision,
+  token port, token path, scheme and TLS settings (CA bundle, pins and version floor). A hit skips the credential open. Any update moves the revision,
   and a row edited directly in the database moves a covered field, so either drops the token, wipes
   it and sends the next attempt through the credential open and its destination check.
 - **A miss** makes the token call outside any lock. Another request for the same connection that
@@ -779,7 +793,7 @@ counted in `stale_settlements_total`; a settle that failed with a store error is
 | `outbound.request.send_intent` | before the intent insert, once per send or check that gets that far (not for a `claim_too_short` hold). The row of a check ends ` probe=true`. |
 | `outbound.request.outcome` | after a settle, by the sender, or later by the reconciler (`reconciled=true`). The result is `success` for a clean delivery and `recorded` for everything else, including a delivery whose reference could not be read. The detail carries `has_ref=true` or `has_ref=false`, never the reference. The row of a check carries ` probe=true` and, when its reason records a finding, ` finding=none`, ` finding=one` or ` finding=many` (derived from the stored reason, so the sender's row and the reconciler's agree); a delivery by a check whose reference could not be read (`probe_found_reference_unknown`) is `recorded`, not `success`. |
 | `outbound.request.authorization_revoked` | a send-time denial (`denied`) or a hold (`held`; held requests are audited too, throttled to at most one row per connection and reason every 5 minutes; the refusal counter is never throttled). For a check the detail ends ` probe=true`, and a denial names the reason `probe_` plus the refusal's name. |
-| `outbound_connection.credential.binding_mismatch` | a credential sealed for another destination (at most one row per connection and column every 5 minutes on each server process) |
+| `outbound_connection.credential.binding_mismatch` | a credential sealed for another destination, CA bundle or set of pins (at most one row per connection and column every 5 minutes on each server process) |
 | `outbound.request.circuit_opened` | a connection's circuit breaker opened, including a re-open after a failed test (at most one row per connection every 5 minutes; see "Circuit breaker") |
 | `outbound.request.circuit_closed` | a test (a request, or the read of a look) succeeded and the circuit breaker closed (at most one row per connection every 5 minutes, counted apart from the opened rows) |
 | `outbound.request.token_fetch` | one row per token call of an OAuth connection, written best effort and never blocking a send. The detail is `connection=<id> result=<ok\|refused\|unavailable\|invalid_response> status_class=<2xx\|3xx\|4xx\|5xx\|none>`. A failure row is throttled like a held row (one per connection and result per window); a success is not, since it happens once per token life |
@@ -871,7 +885,7 @@ state the settle gave it (an ambiguous send is never repeated; a request that se
 - **Alert rules are samples.** `docs/prometheus/yuzu-alerts.yml` carries a group `yuzu-outbound`
   (dead and expired requests, requests waiting for an operator, a filling queue, a sender that is
   not claiming, an owed audit row, an owed audit row that is holding retries, a refused credential,
-  retention); the three needs-resolution alerts leave out requests whose check is open and before its deadline; it fires only when an operator
+  retention, a stored pack that differs from the server's copy); the three needs-resolution alerts leave out requests whose check is open and before its deadline; it fires only when an operator
   loads that file and routes the alerts, and the [runbook](outbound-runbook.md#alerts-and-what-to-do)
   says what to do for each. Without it the metrics and the audit rows are the signals; an
   operator cancels, resolves or replays a stuck, `needs_resolution` or `dead` request through the REST
@@ -916,7 +930,8 @@ What the sender and its wiring borrow, and what is cleared or joined before the 
   other non-public ranges are refused. Only `https` is used.
 - **Proxy**: the transport does not use an HTTP proxy.
 - **Trust store**: the server's TLS client uses the operating system's trust store (the transport's
-  `ca_cert_path` is empty).
+  `ca_cert_path` is empty), unless the connection holds a CA bundle, which is then the only trust for it
+  ([TLS trust settings](outbound-connections.md#tls-trust-settings)).
 - **Headers**: the transport sets no `User-Agent`.
 - **Shutdown**: stopping the server can wait for the sends in flight, designed to be about 31 seconds (the 30
   second deadline plus the transport's drain wait; all workers send at the same time, so the wait is
@@ -929,13 +944,15 @@ What the sender and its wiring borrow, and what is cleared or joined before the 
   before a send, or a failover to an asynchronous standby that lacks the last commits, a request that
   was already sent can come back queued and be sent again. Stop every replica before a restore and
   keep them stopped until the restored queue has been inspected (the pause flag is stored in the
-  database, so a restore reverts it and pausing the connections first does not help). Expect requests
+  database, so a restore reverts it and pausing the connections first does not help; pause them in the
+  restored database before you start a server, as in
+  [the runbook](outbound-runbook.md#restoring-the-database-for-the-pack-store)). Expect requests
   sent after the backup point to be sent again and check the vendor side. Synchronous commit applies
   to failover only: it lowers the chance that a standby lacks the last commits, and does nothing for
   a restore. Requests can be
   submitted from this release, so this matters now.
 - **Upgrading a fleet**: the deployment contract is a hard cutover (a fresh deployment; no
-  in-place, rolling or mixed-version upgrade), so no drain procedure is given. A replica whose pack digest or definition set differs becomes the leader, ends every queued
+  in-place, rolling or mixed-version upgrade), so this page gives no drain procedure. A replica whose pack digest or definition set differs becomes the leader, ends every queued
   request of that pack `dead` (a changed digest or a definition change is a denial), and the caller
   key of a dead request stays bound.
 - **Key trouble**: a credential that cannot be decrypted holds its requests (they are retried every

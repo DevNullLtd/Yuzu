@@ -11,6 +11,36 @@ A statement elsewhere on this page that a rollback, a mixed fleet or an in-place
 
 Running `dev` between releases? Some entries below describe changes on `dev` that are not in a release yet. For what a `git pull` of `dev` changed, run the repository script `python3 scripts/whats-new.py` (`--versions` for the version bumps, rebuild notes and Docker image bumps); see `changelog.d/README.md`.
 
+## Behaviour change: new `outbound_pack_store` schema, and a start that is refused without it
+
+This describes the build on a fresh database.
+
+- **Schema.** The server creates the `outbound_pack_store` schema (tables `pack` and `definition`,
+  version 1) at its first start and records each shipped outbound request pack in it, with the
+  pack's exact bytes and digest. The first start stores the ServiceNow table pack, version 3. A
+  start whose packs are all stored writes nothing. There is nothing to configure, and `pg_dump`
+  covers the new tables. The database role the server uses must be able to create the schema, its
+  tables and its triggers, as for the other stores.
+- **A start that is refused.** The server does not start when the store cannot be created or
+  checked: the migration fails, a table, column, key, check or trigger is missing or changed, a trigger was added,
+  a statement fails, or a shipped pack cannot be recorded or read back. The log line begins
+  `[PG] Refusing to start`, and the lines before it, which begin `OutboundPackStore:` or
+  `PgMigrationRunner:`, name the cause. [The runbook](../outbound-runbook.md#the-server-refuses-to-start-on-the-pack-store) lists
+  the log lines with their causes and repairs.
+- **A start that is not refused.** If the database already holds a shipped pack's name and version
+  with other bytes than the server's copy, the server logs an error that names the pack, the
+  version and both digests, sets `yuzu_server_outbound_stored_pack_mismatch` to the number of such
+  packs, and starts. The stored row changes no send, because sends use the packs in the server. A
+  pack whose bytes change does end the requests still to be sent for it (`pack_changed`), so let
+  the requests of that pack finish before you install a build that changes it. See [the
+  runbook](../outbound-runbook.md#a-stored-pack-differs-from-the-servers-copy).
+- **What reads the store.** Nothing sends from it, and it has no route, tool or screen. A stored
+  version cannot be changed or removed through the server.
+- **Health.** `/health` and `/readyz` report the store as `outbound_pack_store`. A content mismatch
+  does not show there: watch the gauge `yuzu_server_outbound_stored_pack_mismatch` for it.
+- **Alert.** The sample rules file has `YuzuOutboundStoredPackMismatch` in the group
+  `yuzu-outbound`; nothing loads that file for you.
+
 ## Behaviour change: the device record carries OS and posture values, and its ceiling is 100 KiB
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build.
@@ -199,8 +229,8 @@ This build is supported in a fresh deployment only, where every writer runs it (
 - **A replace can drop a staged credential.** A `PUT` that carries a credential, or that moves the connection to `none`, discards the staged credential, moves `next_revision` and writes
   `staged_credential=dropped` in its audit row; its reply does not say so. A `PUT` that keeps the stored credential keeps the staged one.
 - **A stage opens the current credential first.** It is refused `409` `current_unusable`, with nothing staged, when the
-  current credential is missing, does not open or was sealed for another destination than the connection names. Rule out a key rotation
-  that this server did not see, then replace the connection with its credential to recover; a stage does not repair a damaged current credential, and a promote of a credential staged
+  current credential is missing, does not open or was sealed for another destination, CA bundle or set of key pins than the connection names. Rule out a key rotation
+  that this server did not see, check the host, the token endpoint, the CA bundle and the key pins against a trusted source, then replace the connection with its credential to recover; a stage does not repair a damaged current credential, and a promote of a credential staged
   earlier does when the current one is missing or does not open.
 - **The reply and the audit row carry the numbers the call committed.** A stage, promote or discard answers with the
   connection, or with only `id`, `revision` and `next_revision` when another call changed it first or it could not be read
@@ -255,6 +285,64 @@ section of this page): every writer runs this build. What it does:
   `failure` for the other results, with ` test_result=` and ` status_class=` in the detail. A delete of a
   connection that held a credential writes `credential=removed` in its `attempted` and `success` rows.
 - **One new OpenAPI operation.** The document has `postOutboundConnectionsByIdCredentialTest`, typed.
+
+## Behaviour change: an outbound connection can carry TLS trust settings (REST and MCP read)
+
+An outbound connection can name the certificate authorities it trusts, the server keys it accepts and the
+lowest TLS version it speaks (`tls` on `POST` and `PUT /api/v1/outbound/connections`). See [TLS trust
+settings](outbound-connections.md#tls-trust-settings) and [the connection
+reference](../outbound-connections.md#tls-trust-settings). Only publicly addressed destinations are
+admitted, whatever the settings say, so a CA bundle is for a vendor at a public address whose chain ends in a
+root outside the system store; a vendor on an internal address stays unreachable.
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics
+section of this page): every writer runs this build. What it does:
+
+- **Schema version 5 of `outbound_connection_store`.** The table `connection_tls` holds one row for a
+  connection that has settings: `ca_pem`, `spki_pins` (one comma-joined text) and `min_version`
+  (`1.2` or `1.3`, checked), with a check that a row never holds only defaults, and a foreign key to
+  `connection` that cascades on delete. A connection without settings has no row. The server reads the table
+  at start and refuses to start without it. A row that cannot be read back in its canonical form is a failed
+  read, never an empty answer. A database dump holds the settings in the clear: they are public data.
+- **A CA bundle is the only trust for its connection.** The operating system's trust store is not used for
+  it, so the bundle must hold the root that the vendor's chain ends in, and a server that the store would
+  refuse is accepted when the bundle trusts it. Pins are checked in addition to the
+  chain and the host name, and judge the server's own certificate only. The floor is `1.2` or `1.3`; nothing
+  lower can be stored or used. No certificate expiry is warned of, and revocation is not checked.
+- **A change to the bundle or the pins needs the credential.** The sealed credential carries a digest of the
+  bundle and the pins when either is set. A replace that changes them without a credential is `400`
+  `credential_required`; with one, a staged next credential is dropped, as for a change of host, so add the
+  vendor's next key before the vendor uses it, while the credential is at hand. The same certificates in
+  another order, or one of them twice, are a change of the bundle. A change of
+  the floor alone keeps the credential. A connection with no bundle and no pins seals its credential as a
+  connection without settings does. A row whose bundle or pins differ from the sealed ones, whichever way they
+  differ, is refused: a send answers `credential_mismatch`, a stage `409` `current_unusable`, and a promote
+  or a test `409` `next_unusable`. After an edit outside the API the requests the sender claims end `dead` and
+  need a `replay`; check the bundle and the pins against a trusted source before the credential is sent
+  again (see the [runbook](../outbound-runbook.md#before-you-send-the-credential-again)). With scheme `none`
+  nothing is sealed, so a direct database edit of the settings is not detected.
+- **A replace must state `tls`** for a connection that has settings: the object, or `null` to remove it.
+  Leaving it out is `409` `tls_required`. A body with an object that sets nothing is `400` `bad_tls`; other
+  faults in `tls` are `400` `bad_body` with fixed text.
+- **A refusal is "not sent".** A certificate that fails the bundle, the host name or a pin, a server below the
+  floor, or settings that cannot be applied end the attempt before any request byte is written. The request
+  waits in `retry_wait` with the reason `not_sent` and is tried again, until it is delivered or expires. See the
+  [runbook](../outbound-runbook.md#a-vendors-certificate-is-refused).
+- **The token endpoint.** An `oauth2_client_credentials` connection uses all its settings for a token endpoint
+  at the connection's host and port, and the floor only for any other, so a bundle and pins do not protect
+  the client secret at a token endpoint on another host or port. The cached token is dropped when any
+  setting changes, and the test of a staged credential follows the same rule.
+- **Reads and audit.** The REST view returns `tls`: `null`, or `{ca_pem, ca_certificates, spki_pins,
+  min_version}`; `ca_certificates` is read-only, so a client that reads a connection and replaces it must
+  leave it out of `tls` (it is `400` `bad_body` otherwise). The MCP reads return `null` or `{custom_ca,
+  spki_pins, min_version}`: the certificates and the pins are read over REST. The create, update, delete,
+  pause and resume audit rows carry `tls=none` or `tls=ca:<n>,pins:<n>,min:<v>,trust:<16 hex digits>`
+  (`trust:unknown` when the digest cannot be computed) after the authentication fields, and an update
+  that changes them adds `tls_before=...`; no certificate or pin is audited. A client that checks the fields
+  of a connection should tolerate `tls`.
+- **Nothing else is added.** No route, permission, step-up row, metric or flag. The body limit of the
+  connection routes stays 96 KiB.
+- **To do.** Keep a spare pin before a vendor renews with a new key (a pin is the key, not the certificate).
+  Send `tls` on every replace of a connection that has it.
 
 ## ⚠️ Breaking: outbound connections refuse a client secret in a clear field and a host label over 63 bytes (REST)
 
