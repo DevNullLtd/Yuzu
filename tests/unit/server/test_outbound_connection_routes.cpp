@@ -3687,8 +3687,8 @@ TEST_CASE("outbound connection routes[pg]: a replace must say what becomes of th
     CHECK(bare_put->status == 200);
 }
 
-TEST_CASE("outbound connection routes[pg]: the tls object as read is refused until ca_certificates "
-          "is left out",
+TEST_CASE("outbound connection routes[pg]: the tls object as read is refused until its read-only "
+          "members are left out",
           "[pg][outbound_connection_routes][outbound_tls]") {
     Harness h;
     h.start();
@@ -3697,23 +3697,29 @@ TEST_CASE("outbound connection routes[pg]: the tls object as read is refused unt
     const auto read = json::parse(h.get("/" + std::to_string(id))->body)["data"]["tls"];
     REQUIRE(read.is_object());
     REQUIRE(read.contains("ca_certificates"));
+    REQUIRE(read.contains("client_certificate"));
 
-    // Sent back exactly as read: the read-only member is refused as an unknown key, one denied row,
-    // nothing written.
+    // Sent back exactly as read, and with one of the two read-only members left out: each of them
+    // is refused as an unknown key, one denied row, nothing written.
     auto echoed = replace_body(before);
     echoed["tls"] = read;
-    h.audit.clear();
-    const auto refused = h.call("PUT", path_of(id), echoed.dump());
-    INFO(refused->body);
-    CHECK(refused->status == 400);
-    CHECK(reason_of(*refused) == "bad_body");
-    CHECK(message_of(*refused).find("min_version, client_cert_pem and client_key") !=
-          std::string::npos);
-    REQUIRE(h.audit.size() == 1);
-    CHECK(h.audit[0].result == "denied");
-    CHECK(h.stored(id).revision == before.revision);
+    for (const char* left_out : {"", "ca_certificates", "client_certificate"}) {
+        CAPTURE(left_out);
+        auto body = echoed;
+        body["tls"].erase(left_out);
+        h.audit.clear();
+        const auto refused = h.call("PUT", path_of(id), body.dump());
+        INFO(refused->body);
+        CHECK(refused->status == 400);
+        CHECK(reason_of(*refused) == "bad_body");
+        CHECK(message_of(*refused).find("min_version, client_cert_pem and client_key") !=
+              std::string::npos);
+        REQUIRE(h.audit.size() == 1);
+        CHECK(h.audit[0].result == "denied");
+        CHECK(h.stored(id).revision == before.revision);
+    }
 
-    // The same object without it is accepted and keeps the settings.
+    // The same object without either is accepted and keeps the settings.
     auto accepted = echoed;
     accepted["tls"].erase("ca_certificates");
     accepted["tls"].erase("client_certificate");

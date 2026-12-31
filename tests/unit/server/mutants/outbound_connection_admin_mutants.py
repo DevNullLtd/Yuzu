@@ -472,11 +472,16 @@ MUTANTS = [
          "                 }\n"
          "                 const auto done =\n"
          "                     deps_.store->update(current->id, body->revision, body->spec, credential);")]),
-    # The read-only `ca_certificates` of a tls object read is refused when it is sent back.
+    # The read-only `ca_certificates` of a tls object read is refused when it is sent back, and so is
+    # the read-only `client_certificate`, each of them alone.
     ("119-tls-accepts-the-read-only-member", "outbound_connection_admin.cpp", [
         ('only_keys(value, {"ca_pem", "spki_pins", "min_version", "client_cert_pem", "client_key"})',
          'only_keys(value, {"ca_pem", "spki_pins", "min_version", "client_cert_pem", "client_key",\n'
          '                          "ca_certificates"})')]),
+    ("152-tls-accepts-the-read-only-client-certificate", "outbound_connection_admin.cpp", [
+        ('only_keys(value, {"ca_pem", "spki_pins", "min_version", "client_cert_pem", "client_key"})',
+         'only_keys(value, {"ca_pem", "spki_pins", "min_version", "client_cert_pem", "client_key",\n'
+         '                          "client_certificate"})')]),
     # The MCP schemas: the key is required, so a reply without it does not pass.
     ("113-mcp-get-schema-does-not-require-tls", "mcp_tools_outbound.cpp", [
         ('"quota_group","tls","allowed_definitions"],"additionalProperties":false})j";',
