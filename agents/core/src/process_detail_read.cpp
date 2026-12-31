@@ -32,6 +32,8 @@
 #include <cstring>
 #include <string>
 
+#include <open_descriptors_macos.hpp> // mac_pid_in_range
+
 #include <libproc.h>
 #include <mach/machine.h>
 #include <mach/mach_time.h>
@@ -211,6 +213,10 @@ sh::MacProcSource bind_libproc(std::vector<proc_fdinfo>& descriptors) {
     sh::MacProcSource source;
     source.rusage = [](std::uint32_t pid) {
         sh::MacRusage out;
+        if (!sh::mac_pid_in_range(pid)) { // the signed `int` pid of libproc names no such process
+            out.err = ESRCH;
+            return out;
+        }
         rusage_info_v2 info{};
         errno = 0;
         if (::proc_pid_rusage(static_cast<int>(pid), RUSAGE_INFO_V2,
@@ -243,6 +249,10 @@ sh::MacProcSource bind_libproc(std::vector<proc_fdinfo>& descriptors) {
     };
     source.bsd = [](std::uint32_t pid) {
         sh::MacBsd out;
+        if (!sh::mac_pid_in_range(pid)) {
+            out.err = ESRCH;
+            return out;
+        }
         proc_bsdinfo info{};
         errno = 0;
         // The argument 1 asks for a zombie too: with 0 this flavour answers "no such process" for one.

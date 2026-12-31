@@ -514,17 +514,15 @@ const std::vector<pg::PgMigration>& migrations() {
         {3, migration_v3_sql()},
         // v4 (WP03 F8/F15): durable per-account MFA failure budget, separate from the password
         // lockout columns so a password success cannot reset it. Additive; defaults are inert.
-        {4,
-         "SET LOCAL lock_timeout = '3s'; "
-         "ALTER TABLE users ADD COLUMN mfa_failed_count INTEGER NOT NULL DEFAULT 0, "
-         "ADD COLUMN mfa_locked_until TIMESTAMPTZ, ADD COLUMN mfa_last_attempt_at TIMESTAMPTZ;"},
+        {4, "SET LOCAL lock_timeout = '3s'; "
+            "ALTER TABLE users ADD COLUMN mfa_failed_count INTEGER NOT NULL DEFAULT 0, "
+            "ADD COLUMN mfa_locked_until TIMESTAMPTZ, ADD COLUMN mfa_last_attempt_at TIMESTAMPTZ;"},
         // v5 (#5182): the administrator-group fact written by each OIDC sign-in's identity
         // write. NULL on every existing row (NULL = no sign-in has attested admin); only
         // upsert_sso_identity writes it. Additive, same lock_timeout shape as v4.
-        {5,
-         "SET LOCAL lock_timeout = '3s'; "
-         "ALTER TABLE users ADD COLUMN idp_admin_group TEXT, "
-         "ADD COLUMN idp_admin_asserted_at TIMESTAMPTZ;"},
+        {5, "SET LOCAL lock_timeout = '3s'; "
+            "ALTER TABLE users ADD COLUMN idp_admin_group TEXT, "
+            "ADD COLUMN idp_admin_asserted_at TIMESTAMPTZ;"},
         // v6 (#10879): the per-(user, source) password-attempt tier. `source` is the resolved
         // login client key. `known_at` is the last completed password sign-in from it. The
         // account-wide columns on `users` are the account threshold, counted in a window that
@@ -540,6 +538,12 @@ const std::vector<pg::PgMigration>& migrations() {
          "  locked_until TIMESTAMPTZ,"
          "  known_at TIMESTAMPTZ,"
          "  PRIMARY KEY (user_id, source));"},
+        // v7 (#8307): the known-device cookie key. `secret` is a SecretCodec envelope
+        // (ADR-0010), never the key itself; `id` is the key id carried in the cookie.
+        {7, "CREATE TABLE IF NOT EXISTS device_cookie_keys ("
+            "  id BIGINT PRIMARY KEY CHECK (id = 1),"
+            "  secret BYTEA NOT NULL,"
+            "  created_at TIMESTAMPTZ NOT NULL DEFAULT now());"},
     };
     return kMigrations;
 }
@@ -874,17 +878,22 @@ AuthDB::AuthDB(pg::PgPool& pool, pg::SecretCodec& secret_codec, int cleanup_inte
                                        impl_->binding_memo_ns.load());
     lease.reset(); // release before touching the codec (never hold a lease across other work)
 
-    // ADR-0010: register the sole secret-bearing column. This ctor never
-    // calls `secret_codec.init()` — the codec is only CONSTRUCTED by the
-    // caller at this point; `init()` (substrate-level boot init) runs AFTER
-    // this ctor returns, once `mfa_totp_secret` has been registered and
-    // `auth.users` has been migrated, so the column it validates already
-    // exists (authdb MEDIUM, governance hardening round — this comment
-    // previously had the order backwards: register-then-init, not
-    // init-then-register).
+    // ADR-0010: register the secret-bearing columns (rotation and retirement walk them). This ctor
+    // never calls `secret_codec.init()` — the codec is only CONSTRUCTED by the caller at this
+    // point; `init()` (substrate-level boot init) runs AFTER this ctor returns, once
+    // `mfa_totp_secret` has been registered and `auth.users` has been migrated, so the column it
+    // validates already exists (authdb MEDIUM, governance hardening round — this comment previously
+    // had the order backwards: register-then-init, not init-then-register).
     if (!impl_->secret_codec.register_secret_column({"auth", "users", "mfa_totp_secret", "id"})) {
         spdlog::error(
             "AuthDB: failed to register mfa_totp_secret as a secret column — auth store disabled");
+        return;
+    }
+
+    if (!impl_->secret_codec.register_secret_column(
+            {"auth", "device_cookie_keys", "secret", "id"})) {
+        spdlog::error("AuthDB: failed to register device_cookie_keys.secret as a secret column — "
+                      "auth store disabled");
         return;
     }
 
@@ -1871,6 +1880,80 @@ AuthDB::record_failed_login(const std::string& username, int threshold, int wind
     out.locked = to_bool(col(res.get(), 0, 2));
     out.just_locked = out.locked && (out.failed_count == threshold);
     return out;
+}
+
+// ── Known-device cookie key (#8307) ──────────────────────────────────────────
+
+std::expected<AuthDB::DeviceCookieKey, AuthDBError> AuthDB::load_or_create_device_cookie_key() {
+    if (!is_ready())
+        return std::unexpected(AuthDBError::QueryFailed);
+    const auto secret_id = [](std::int64_t id) {
+        return pg::SecretCodec::SecretId{"auth", "device_cookie_keys", "secret",
+                                         pg::SecretCodec::encode_bigint_pk(id)};
+    };
+    const char* const kRead = "SELECT id, encode(secret, 'hex') FROM auth.device_cookie_keys "
+                              "ORDER BY id DESC LIMIT 1";
+    auto lease = impl_->pool.try_acquire_for(kReadTimeout);
+    if (!lease)
+        return std::unexpected(AuthDBError::StoreBusy);
+    pg::PgResult row = pg::exec_params(lease.get(), kRead, std::vector<std::string>{});
+    if (row.status() != PGRES_TUPLES_OK)
+        return std::unexpected(AuthDBError::QueryFailed);
+    if (PQntuples(row.get()) == 0) {
+        SecureBuffer fresh(32);
+        try {
+            auth::AuthManager::random_fill(fresh.span());
+        } catch (const std::exception& e) {
+            spdlog::warn("known-device cookie key: CSPRNG failure ({})", e.what());
+            return std::unexpected(AuthDBError::EntropyUnavailable);
+        }
+        auto blob = impl_->secret_codec.encrypt(secret_id(1), fresh.span());
+        if (!blob)
+            return std::unexpected(AuthDBError::SecretUnavailable);
+        // Another replica may win the insert: the read below returns whichever row is stored.
+        pg::PgResult ins = pg::exec_params(
+            lease.get(),
+            "INSERT INTO auth.device_cookie_keys (id, secret) VALUES (1, decode($1, 'hex')) "
+            "ON CONFLICT (id) DO NOTHING",
+            std::vector<std::string>{auth::AuthManager::bytes_to_hex(*blob)});
+        if (ins.status() != PGRES_COMMAND_OK)
+            return std::unexpected(AuthDBError::WriteFailed);
+        if (std::string_view(PQcmdTuples(ins.get())) == "1")
+            spdlog::info("known-device cookie key created");
+        row = pg::exec_params(lease.get(), kRead, std::vector<std::string>{});
+        if (row.status() != PGRES_TUPLES_OK || PQntuples(row.get()) != 1)
+            return std::unexpected(AuthDBError::QueryFailed);
+    }
+    DeviceCookieKey key;
+    key.id = to_i64(col(row.get(), 0, 0));
+    const auto blob = auth::AuthManager::hex_to_bytes(col_str(row.get(), 0, 1));
+    lease.reset();
+    auto plain = impl_->secret_codec.decrypt(secret_id(key.id), blob);
+    if (!plain || plain->size() != 32)
+        return std::unexpected(AuthDBError::SecretUnavailable);
+    key.secret = std::move(*plain);
+    return key;
+}
+
+std::expected<std::optional<AuthDB::DeviceAccount>, AuthDBError>
+AuthDB::device_account(const std::string& username) {
+    if (!is_valid_username(username))
+        return std::optional<DeviceAccount>{};
+    if (!is_ready())
+        return std::unexpected(AuthDBError::QueryFailed);
+    auto lease = impl_->pool.try_acquire_for(kReadTimeout);
+    if (!lease)
+        return std::unexpected(AuthDBError::StoreBusy);
+    pg::PgResult res = pg::exec_params(lease.get(),
+                                       "SELECT id, password_hash FROM auth.users "
+                                       "WHERE username = $1 AND is_active AND password_hash <> ''",
+                                       std::vector<std::string>{username});
+    if (res.status() != PGRES_TUPLES_OK)
+        return std::unexpected(AuthDBError::QueryFailed);
+    if (PQntuples(res.get()) == 0)
+        return std::optional<DeviceAccount>{};
+    return std::optional<DeviceAccount>{
+        DeviceAccount{to_i64(col(res.get(), 0, 0)), col_str(res.get(), 0, 1)}};
 }
 
 // ── Password attempt reservation (#8215, #10879) ─────────────────────────────

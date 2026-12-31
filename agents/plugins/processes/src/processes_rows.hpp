@@ -11,10 +11,21 @@
  */
 #pragma once
 
+#include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 
 namespace yuzu::processes {
+
+/// Whether a Linux listing row is written: its status read gave a name, and the start ticks read
+/// before and after it do not differ (a recycled pid would pair one process's name with another's
+/// start time).
+[[nodiscard]] constexpr bool keep_listed_row(bool have_name,
+                                             std::optional<std::uint64_t> ticks_before,
+                                             std::optional<std::uint64_t> ticks_after) {
+    return have_name && !(ticks_before && ticks_after && *ticks_before != *ticks_after);
+}
 
 // A TRAILING backslash is folded to '/'. The server decoder
 // (result_parsing.hpp find_unescaped_pipe) treats `\|` as an escaped pipe, so a

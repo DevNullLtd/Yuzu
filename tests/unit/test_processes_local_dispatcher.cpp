@@ -42,6 +42,7 @@
 
 #include <sha256.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -65,10 +66,14 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <yuzu/agent/scoped_fd.hpp>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h> // _NSGetExecutablePath
+#endif
 
 #include "trusted_scratch_dir.hpp"
 #if defined(__linux__)
 #include <sys/mman.h> // memfd_create
+#include <sys/vfs.h>
 #include <sys/prctl.h> // PR_SET_NAME
 #endif
 #endif
@@ -783,6 +788,124 @@ TEST_CASE("processes plugin: open_files with kind=socket returns only sockets an
     CHECK(row_for(rows, held.listener_number()) != nullptr);
 }
 
+namespace {
+
+/// The file name of this test binary.
+std::string own_executable_name() {
+#if defined(_WIN32)
+    wchar_t module[MAX_PATH] = {};
+    REQUIRE(::GetModuleFileNameW(nullptr, module, MAX_PATH) != 0);
+    return std::filesystem::path{module}.filename().string();
+#elif defined(__APPLE__)
+    char raw[4096] = {};
+    std::uint32_t size = sizeof raw;
+    REQUIRE(::_NSGetExecutablePath(raw, &size) == 0);
+    return std::filesystem::canonical(raw).filename().string();
+#else
+    return std::filesystem::read_symlink("/proc/self/exe").filename().string();
+#endif
+}
+
+/// A mapped file as its row should show it: its file name, an independent SHA-256 and whether a
+/// digest can be vouched for on the filesystem it is on.
+struct MappedSubject {
+    std::string name;
+    std::string digest;
+    bool hashable{false};
+};
+
+MappedSubject mapped_subject(const std::filesystem::path& path) {
+    MappedSubject out;
+#if defined(_WIN32)
+    wchar_t volume[MAX_PATH + 1] = {};
+    REQUIRE(::GetVolumeInformationW(path.root_path().c_str(), nullptr, 0, nullptr, nullptr, nullptr,
+                                    volume, static_cast<DWORD>(std::size(volume))));
+    out.hashable = std::wstring_view{volume} == L"NTFS";
+#else
+    const yuzu::agent::ScopedFd fd{::open(path.c_str(), O_RDONLY | O_CLOEXEC)};
+    REQUIRE(fd.valid());
+    out.hashable = yuzu::shared::posix_fs_trusted(fd.get());
+#if defined(__linux__)
+    // A btrfs maps line carries another device than stat gives: the row then has no digest.
+    struct statfs fs{};
+    REQUIRE(::fstatfs(fd.get(), &fs) == 0);
+    out.hashable =
+        out.hashable && (static_cast<std::uint64_t>(fs.f_type) & 0xFFFFFFFFu) != 0x9123683Eu;
+#endif
+#endif
+    out.name = path.filename().string();
+    std::ifstream in(path, std::ios::binary);
+    out.digest = yuzu::shared::sha256_hex(std::string{std::istreambuf_iterator<char>(in), {}});
+    return out;
+}
+
+} // namespace
+
+// The digest is asserted on the plugin library: a debug build of this test binary can be over the
+// hash byte limit, so its row need only be listed.
+TEST_CASE("processes plugin: open_files with kind=mapped names this test binary and digests the "
+          "loaded plugin",
+          "[processes]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    const std::string exe_name = own_executable_name();
+    const MappedSubject lib = mapped_subject(std::filesystem::canonical(find_plugin()));
+    const auto result = run(*plugin, "open_files", {{"pid", own_pid()}, {"kind", "mapped"}});
+    CHECK(result.rc == 0);
+    INFO(result.captured);
+    const auto rows = descriptor_rows(captured_rows(result.captured));
+    const std::vector<std::string>* exe = nullptr;
+    const std::vector<std::string>* mapped_lib = nullptr;
+    for (const auto& row : rows) {
+        CHECK(row[kColKind] == "mapped");
+        CHECK(row[kColDescriptor].empty());
+        if (row[kColPath].ends_with(exe_name))
+            exe = &row;
+        if (row[kColPath].ends_with(lib.name))
+            mapped_lib = &row;
+    }
+    REQUIRE(exe != nullptr);
+    REQUIRE(mapped_lib != nullptr);
+    if (lib.hashable)
+        CHECK((*mapped_lib)[kColSha256] == lib.digest);
+    else
+        CHECK((*mapped_lib)[kColSha256].starts_with("hash_unavailable:"));
+
+    // Without the kind, no mapped row appears.
+    const auto plain = run(*plugin, "open_files", {{"pid", own_pid()}});
+    for (const auto& row : descriptor_rows(captured_rows(plain.captured)))
+        CHECK(row[kColKind] != "mapped");
+
+    // The reverse lookup over every process. The path filter runs before any hash, so only files
+    // of this name are read.
+    if (lib.hashable) {
+        const auto found = run(*plugin, "open_files",
+                               {{"kind", "mapped"}, {"path", lib.name}, {"sha256", lib.digest}});
+        INFO(found.captured);
+        const auto matches = descriptor_rows(captured_rows(found.captured));
+        CHECK(std::any_of(matches.begin(), matches.end(),
+                          [](const auto& row) { return row[1] == own_pid(); }));
+    }
+}
+
+TEST_CASE("processes plugin: open_files with kind=mapped on a pid that cannot exist is not complete",
+          "[processes]") {
+    auto plugin = load_plugin();
+    if (!plugin) {
+        require_plugin_or_skip();
+        return;
+    }
+    const auto result = run(*plugin, "open_files", {{"pid", "4294967295"}, {"kind", "mapped"}});
+    CHECK(result.rc == 0);
+    INFO(result.captured);
+    CHECK(result.result_status == YUZU_RESULT_STATUS_CONSTRAINED);
+    CHECK(result.result_provenance.find("process_exited") != std::string::npos);
+    CHECK(captured_rows(result.captured).size() == 1); // the summary alone
+}
+
 TEST_CASE("processes plugin: open_files refuses a filter it does not take before it reads anything",
           "[processes]") {
     auto plugin = load_plugin();
@@ -834,5 +957,33 @@ TEST_CASE("processes plugin: open_files leaves this process's descriptor count a
     CHECK((*memory)[kColSha256] == "hash_unavailable:memfd");
 #endif
     CHECK(count() == before);
+}
+#endif
+
+#ifdef _WIN32
+// The Windows twin of the descriptor-count case: hidden by its [.] tag and run alone, since another
+// thread of this process opening or closing a handle between the two counts would move them.
+TEST_CASE("processes plugin: open_files leaves this process's handle count as it found it",
+          "[.][open_files_handles]") {
+    auto plugin = load_plugin();
+    REQUIRE(plugin);
+    const OwnDescriptors held;
+    const auto call = [&] {
+        const auto result = run(*plugin, "open_files", {{"pid", own_pid()}, {"kind", "file"}});
+        REQUIRE(result.rc == 0);
+        const auto rows = descriptor_rows(captured_rows(result.captured));
+        const auto* file = row_for(rows, held.file_number());
+        REQUIRE(file != nullptr);
+        CHECK(held.digest_expected((*file)[kColSha256]));
+    };
+    const auto handles = [] {
+        DWORD count = 0;
+        REQUIRE(::GetProcessHandleCount(::GetCurrentProcess(), &count));
+        return count;
+    };
+    call(); // warm-up: what a first call opens once and keeps
+    const DWORD before = handles();
+    call();
+    CHECK(handles() == before);
 }
 #endif
