@@ -312,6 +312,9 @@ TEST_CASE("classify_engine_store_error: token issuance hardening strings", "[eng
     CHECK(classify_engine_store_error(yuzu::server::kIssuanceRefusedMsg) == E::IssuanceRefused);
     CHECK(confirm_result_label(E::IssuanceRefused) == std::string_view{"client_error"});
 
+    CHECK(classify_engine_store_error(yuzu::server::kIssuanceBearerIneligibleMsg) ==
+          E::IssuanceRefused);
+
     // The undecidable and store-fault states are retryable: a gate, lock or store that could not
     // answer is never read as a refusal, and a refusal is never read as retryable.
     CHECK(classify_engine_store_error(yuzu::server::kIssuanceGateUnavailableMsg) == E::Transient);

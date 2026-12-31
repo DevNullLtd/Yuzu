@@ -93,12 +93,12 @@ inline bool unlock_source_rows_in_txn(PGconn* c, const std::string& username, st
 }
 
 /// The soft-delete statement pair, moved verbatim out of `AuthDB::remove_user`:
-/// deactivate the row (wiping MFA enrollment material in the same UPDATE) and
-/// delete its recovery codes. Runs inside an already-open transaction on `c`.
-/// Returns whether a row was actually deactivated (`false` for an unknown or
-/// already-inactive username: the UPDATE matches nothing and no recovery-code
-/// DELETE runs), or `nullopt` on a statement failure (`err` set from the
-/// connection; the caller must abort the transaction).
+/// deactivate the row (wiping MFA enrollment material and the OIDC
+/// administrator-group fact in the same UPDATE) and delete its recovery codes. Runs inside an
+/// already-open transaction on `c`. Returns whether a row was actually deactivated (`false` for an
+/// unknown or already-inactive username: the UPDATE matches nothing and no recovery-code DELETE
+/// runs), or `nullopt` on a statement failure (`err` set from the connection; the caller must abort
+/// the transaction).
 inline std::optional<bool> soft_delete_user_in_txn(PGconn* c, const std::string& username,
                                                    std::string& err) {
     // AND is_active = TRUE: re-removing an already-inactive row must be a
@@ -108,7 +108,8 @@ inline std::optional<bool> soft_delete_user_in_txn(PGconn* c, const std::string&
     pg::PgResult upd = pg::exec_params(
         c,
         "UPDATE auth.users SET is_active = FALSE, mfa_totp_secret = NULL, mfa_enrolled_at = NULL, "
-        "mfa_disabled_at = now(), mfa_last_counter = 0, updated_at = now() "
+        "mfa_disabled_at = now(), mfa_last_counter = 0, updated_at = now(), "
+        "idp_admin_group = NULL, idp_admin_asserted_at = NULL "
         "WHERE username = $1 AND is_active = TRUE RETURNING id",
         std::vector<std::string>{username});
     if (upd.status() != PGRES_TUPLES_OK) {
