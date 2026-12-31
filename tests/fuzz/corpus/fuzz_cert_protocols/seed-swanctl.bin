@@ -1,0 +1,7 @@
+connections {
+  a {
+    local {
+      certs = a.pem
+    }
+  }
+}
