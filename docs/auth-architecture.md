@@ -7188,7 +7188,7 @@ An API token of an `oidc:` principal is resolved to `admin` by `AuthRoutes::synt
 
 **Bearer creation rule.** A token that could carry administrator authority is created or rotated by a bearer only if the bearer could carry it too and the new token expires no later than the bearer, so a chain of tokens ends when its first one would have.
 
-**Off switch.** `--sso-admin-token-max-lifetime-days=-1` makes every token ineligible. The token store then applies the create and rotate rules at the 90-day default, so no token made while the authority is off can carry it when it is switched back on at that limit.
+**Off switch.** `--sso-admin-token-max-lifetime-days=-1` makes every token ineligible. The limit at switch-on is unknown, so while off the create and rotate rules count a target of any lifetime as able to carry the authority: a bearer creates an `oidc:` token with no scope or MCP tier only if the bearer is itself within 90 days, and neither create nor rotate gives such a token a later expiry than the bearer's. Tokens that already exist, or that a signed-in session creates, are judged at the limit in force after the restart.
 
 **One setting per replica.** The lifetime option is read at boot by each replica; replicas with different values decide differently.
 

@@ -52,8 +52,8 @@ inline void register_token_authority_options(CLI::App& app, Config& cfg) {
 [[nodiscard]] inline std::string token_authority_options_warning(const Config& cfg) {
     if (cfg.sso_admin_token_max_lifetime_days == kSsoAdminTokenAuthorityOff)
         return "--sso-admin-token-max-lifetime-days=-1: single sign-on administrator authority on "
-               "API tokens is switched off. Token create and rotate limits stay as at the default "
-               "90 days.";
+               "API tokens is switched off. A token can create a single sign-on token with no scope "
+               "or MCP tier only if it is itself within 90 days, and not one that outlives it.";
     if (cfg.sso_admin_token_max_lifetime_days != 0)
         return {};
     return "--sso-admin-token-max-lifetime-days=0: no lifetime limit applies to API tokens that "
