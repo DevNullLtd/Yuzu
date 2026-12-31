@@ -3794,6 +3794,7 @@ TEST_CASE("outbound connection routes[pg]: a change of the bundle or the pins ne
     const auto relaxed = h.stored(id);
     REQUIRE(relaxed.spec.tls.has_value());
     CHECK(relaxed.spec.tls->min_version == TlsFloor::Tls12);
+    REQUIRE_FALSE(h.audit.empty());
     CHECK(h.audit.back().detail.find("credential=kept") != std::string::npos);
 }
 

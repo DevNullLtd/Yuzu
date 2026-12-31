@@ -1291,23 +1291,23 @@ TEST_CASE("connection_view: tls is null without settings and complete with them"
           "[outbound_connection_admin][outbound_tls]") {
     auto c = stored();
     REQUIRE(connection_view(c, catalogue()).contains("tls"));
-    CHECK(connection_view(c, catalogue())["tls"].is_null());
+    CHECK(connection_view(c, catalogue()).at("tls").is_null());
 
     c.spec.tls = tls_settings();
-    const nlohmann::json view = connection_view(c, catalogue())["tls"];
+    const nlohmann::json view = connection_view(c, catalogue()).at("tls");
     REQUIRE(view.is_object());
     CHECK(view.size() == 4);
-    CHECK(view["ca_pem"] == canonical_ca());
-    CHECK(view["spki_pins"] == nlohmann::json({sorted_pins()[0], sorted_pins()[1]}));
-    CHECK(view["min_version"] == "1.3");
+    CHECK(view.at("ca_pem") == canonical_ca());
+    CHECK(view.at("spki_pins") == nlohmann::json({sorted_pins()[0], sorted_pins()[1]}));
+    CHECK(view.at("min_version") == "1.3");
     const auto described = describe_ca_bundle(canonical_ca());
     REQUIRE(described.size() == 1);
-    REQUIRE(view["ca_certificates"].size() == 1);
-    const auto& cert = view["ca_certificates"][0];
+    REQUIRE(view.at("ca_certificates").size() == 1);
+    const auto& cert = view.at("ca_certificates")[0];
     CHECK(cert.size() == 2);
-    CHECK(cert["sha256"] == described[0].sha256);
-    CHECK(cert["sha256"].get<std::string>().size() == 64);
-    CHECK(cert["not_after"] == described[0].not_after);
+    CHECK(cert.at("sha256") == described[0].sha256);
+    CHECK(cert.at("sha256").get<std::string>().size() == 64);
+    CHECK(cert.at("not_after") == described[0].not_after);
     CHECK(described[0].not_after > 0);
 
     // A floor on its own: no bundle, no certificate entries, no pins.
@@ -1318,7 +1318,7 @@ TEST_CASE("connection_view: tls is null without settings and complete with them"
     floor_only["ca_certificates"] = nlohmann::json::array();
     floor_only["spki_pins"] = nlohmann::json::array();
     floor_only["min_version"] = "1.3";
-    CHECK(connection_view(c, catalogue())["tls"] == floor_only);
+    CHECK(connection_view(c, catalogue()).at("tls") == floor_only);
 
     // Two certificates, two entries in the order of the bundle.
     c.spec.tls = TlsSettings{};
@@ -1326,22 +1326,22 @@ TEST_CASE("connection_view: tls is null without settings and complete with them"
         canonical_ca_bundle(fv::shared_test_pki().ca_pem + fv::shared_test_pki().untrusted_ca_pem);
     REQUIRE(both.has_value());
     c.spec.tls->ca_pem = *both;
-    const nlohmann::json two = connection_view(c, catalogue())["tls"]["ca_certificates"];
+    const nlohmann::json two = connection_view(c, catalogue()).at("tls").at("ca_certificates");
     REQUIRE(two.size() == 2);
-    CHECK(two[0]["sha256"] != two[1]["sha256"]);
+    CHECK(two[0].at("sha256") != two[1].at("sha256"));
 
     // An oauth connection carries the settings next to its token endpoint.
     c.spec = oauth_spec();
     c.spec.tls = tls_settings();
     const auto oauth_view = connection_view(c, catalogue());
     CHECK(oauth_view.contains("oauth"));
-    CHECK(oauth_view["tls"]["min_version"] == "1.3");
+    CHECK(oauth_view.at("tls").at("min_version") == "1.3");
 }
 
 TEST_CASE("connection_projection: tls shows a count and a flag, never a certificate or a pin",
           "[outbound_connection_admin][outbound_tls]") {
     auto c = stored();
-    CHECK(connection_projection(c)["tls"].is_null());
+    CHECK(connection_projection(c).at("tls").is_null());
 
     c.spec.tls = tls_settings();
     const auto p = connection_projection(c);
@@ -1349,8 +1349,8 @@ TEST_CASE("connection_projection: tls shows a count and a flag, never a certific
     expected["custom_ca"] = true;
     expected["spki_pins"] = 2;
     expected["min_version"] = "1.3";
-    CHECK(p["tls"] == expected);
-    CHECK(p["tls"]["spki_pins"].is_number_unsigned());
+    CHECK(p.at("tls") == expected);
+    CHECK(p.at("tls").at("spki_pins").is_number_unsigned());
     const auto text = p.dump();
     CHECK(text.find("BEGIN") == std::string::npos);
     CHECK(text.find("ca_pem") == std::string::npos);
@@ -1364,12 +1364,12 @@ TEST_CASE("connection_projection: tls shows a count and a flag, never a certific
     expected["custom_ca"] = false;
     expected["spki_pins"] = 8;
     expected["min_version"] = "1.2";
-    CHECK(connection_projection(c)["tls"] == expected);
+    CHECK(connection_projection(c).at("tls") == expected);
     c.spec.tls = TlsSettings{};
     c.spec.tls->ca_pem = canonical_ca();
     expected["custom_ca"] = true;
     expected["spki_pins"] = 0;
-    CHECK(connection_projection(c)["tls"] == expected);
+    CHECK(connection_projection(c).at("tls") == expected);
 }
 
 TEST_CASE("audit detail: tls is none, or counts, the floor and the start of the trust digest",

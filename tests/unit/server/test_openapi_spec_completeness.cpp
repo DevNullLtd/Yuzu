@@ -4480,51 +4480,56 @@ TEST_CASE("openapi_spec_json(): the outbound connection routes document the tls 
     };
 
     // The read view: null or the four members, none required for a reply that holds only an id.
-    const json& view = spec["components"]["schemas"]["OutboundConnection"]["properties"]["tls"];
-    CHECK(view["type"] == "object");
-    CHECK(view["nullable"] == true);
-    CHECK(view["properties"].size() == 4);
-    CHECK(view["required"] == json({"ca_pem", "ca_certificates", "spki_pins", "min_version"}));
-    CHECK(view["properties"]["min_version"]["enum"] == json({"1.2", "1.3"}));
-    const json& certificate = view["properties"]["ca_certificates"]["items"];
-    CHECK(certificate["required"] == json({"sha256", "not_after"}));
+    const json& schemas = spec.at("components").at("schemas");
+    const json& view = schemas.at("OutboundConnection").at("properties").at("tls");
+    CHECK(view.at("type") == "object");
+    CHECK(view.at("nullable") == true);
+    CHECK(view.at("properties").size() == 4);
+    CHECK(view.at("required") == json({"ca_pem", "ca_certificates", "spki_pins", "min_version"}));
+    CHECK(view.at("properties").at("min_version").at("enum") == json({"1.2", "1.3"}));
+    const json& certificate = view.at("properties").at("ca_certificates").at("items");
+    CHECK(certificate.at("required") == json({"sha256", "not_after"}));
 
     // The body: one named schema, nullable, closed, with the limits of the code.
-    const json& input = spec["components"]["schemas"]["OutboundTlsInput"];
-    CHECK(input["nullable"] == true);
-    CHECK(input["additionalProperties"] == false);
-    CHECK(input["properties"].size() == 3);
-    CHECK(input["properties"]["ca_pem"]["maxLength"] == 24576);
-    CHECK(input["properties"]["spki_pins"]["maxItems"] == 8);
-    CHECK(input["properties"]["spki_pins"]["items"]["minLength"] == 44);
-    CHECK(input["properties"]["spki_pins"]["items"]["maxLength"] == 44);
-    CHECK(input["properties"]["min_version"]["enum"] == json({"1.2", "1.3"}));
-    CHECK(has(input["description"], "tls_required"));
-    CHECK(has(input["description"], "credential_required"));
-    CHECK(has(input["description"], "not a secret"));
+    const json& input = schemas.at("OutboundTlsInput");
+    CHECK(input.at("nullable") == true);
+    CHECK(input.at("additionalProperties") == false);
+    CHECK(input.at("properties").size() == 3);
+    CHECK(input.at("properties").at("ca_pem").at("maxLength") == 24576);
+    CHECK(input.at("properties").at("spki_pins").at("maxItems") == 8);
+    CHECK(input.at("properties").at("spki_pins").at("items").at("minLength") == 44);
+    CHECK(input.at("properties").at("spki_pins").at("items").at("maxLength") == 44);
+    CHECK(input.at("properties").at("min_version").at("enum") == json({"1.2", "1.3"}));
+    CHECK(has(input.at("description"), "tls_required"));
+    CHECK(has(input.at("description"), "credential_required"));
+    CHECK(has(input.at("description"), "not a secret"));
 
     const auto body_schema = [&](const char* path, const char* method) -> const json& {
-        REQUIRE(spec["paths"].contains(path));
-        return spec["paths"][path][method]["requestBody"]["content"]["application/json"]["schema"];
+        REQUIRE(spec.at("paths").contains(path));
+        const json& body = spec.at("paths").at(path).at(method).at("requestBody");
+        return body.at("content").at("application/json").at("schema");
     };
     for (const json* schema : {&body_schema("/outbound/connections", "post"),
                                &body_schema("/outbound/connections/{id}", "put")}) {
-        CHECK((*schema)["properties"]["tls"]["$ref"] == "#/components/schemas/OutboundTlsInput");
-        CHECK((*schema)["additionalProperties"] == false);
+        CHECK(schema->at("properties").at("tls").at("$ref") ==
+              "#/components/schemas/OutboundTlsInput");
+        CHECK(schema->at("additionalProperties") == false);
     }
 
     // The replace names its two rules and the answers that carry them.
-    const json& put = spec["paths"]["/outbound/connections/{id}"]["put"];
-    CHECK(has(put["description"], "409 tls_required"));
-    CHECK(has(put["description"], "version floor may change"));
-    CHECK(has(put["responses"]["409"]["description"], "tls_required"));
-    CHECK(has(put["responses"]["409"]["description"], "changed"));
-    CHECK(has(put["responses"]["400"]["description"], "credential_required"));
-    CHECK(has(put["responses"]["400"]["description"], "bad_tls"));
-    const json& post = spec["paths"]["/outbound/connections"]["post"];
-    CHECK(has(post["responses"]["400"]["description"], "bad_tls"));
-    CHECK(has(spec["paths"]["/outbound/connections"]["get"]["description"], "TLS settings"));
-    CHECK(has(spec["paths"]["/outbound/connections/{id}"]["get"]["description"], "TLS settings"));
+    const json& put = spec.at("paths").at("/outbound/connections/{id}").at("put");
+    CHECK(has(put.at("description"), "409 tls_required"));
+    CHECK(has(put.at("description"), "version floor may change"));
+    CHECK(has(put.at("responses").at("409").at("description"), "tls_required"));
+    CHECK(has(put.at("responses").at("409").at("description"), "changed"));
+    CHECK(has(put.at("responses").at("400").at("description"), "credential_required"));
+    CHECK(has(put.at("responses").at("400").at("description"), "bad_tls"));
+    const json& post = spec.at("paths").at("/outbound/connections").at("post");
+    CHECK(has(post.at("responses").at("400").at("description"), "bad_tls"));
+    const json& list = spec.at("paths").at("/outbound/connections").at("get");
+    CHECK(has(list.at("description"), "TLS settings"));
+    const json& get = spec.at("paths").at("/outbound/connections/{id}").at("get");
+    CHECK(has(get.at("description"), "TLS settings"));
 }
 
 // The get of one outbound request declares the answer for a stored row that cannot be parsed.
