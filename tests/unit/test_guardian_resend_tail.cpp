@@ -9,6 +9,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -159,7 +161,7 @@ TEST_CASE("resend tail: only a well-formed matching ack releases", "[guardian][r
     CHECK(tail.bytes() == 0);
 }
 
-TEST_CASE("resend tail: nothing is discarded for its age and the same bytes are held once",
+TEST_CASE("resend tail: nothing is discarded before 7 days and the same bytes are held once",
           "[guardian][resend]") {
     Tail tail(draw_zero);
     CHECK(tail.keep("a", verdict(), t0));
@@ -285,13 +287,14 @@ TEST_CASE("resend tail: a replay round clears the hold", "[guardian][resend]") {
     CHECK(tail.next(now + 1000s).kind == Kind::Send);
 }
 
-TEST_CASE("resend tail: a quiet agent resends its copy after a reconnect with no ack",
+TEST_CASE("resend tail: after an ack was once seen, a reconnect resends with none on the stream",
           "[guardian][resend]") {
     Tail tail(draw_max);
     tail.keep("old", verdict("a"), t0);
     tail.ack(other_ack());
     tail.hold();
-    tail.connected(t0 + 1s);
+    tail.disconnected();
+    tail.connected(t0 + 1s); // the ack was on an earlier stream: it still counts
     tail.keep("new", verdict("b"), t0 + 2s);
     CHECK(tail.next_wake() == t0 + 31s); // start delay drawn at the reconnect, at most 30 s
     CHECK(tail.next(t0 + 30s).kind == Kind::Idle);
@@ -299,23 +302,176 @@ TEST_CASE("resend tail: a quiet agent resends its copy after a reconnect with no
     const auto round = run_round(tail, now);
     CHECK(round.sent == std::vector<std::string>{"old"}); // not what this stream carried
     CHECK_FALSE(round.done.has_value());
+    CHECK(tail.next(now + 2000s).kind == Kind::Idle); // no 15 minute retry without an ack here
+    CHECK_FALSE(tail.next_wake().has_value());
 }
 
-TEST_CASE("resend tail: with no ack a reconnect resend arms no timer and drops nothing",
+TEST_CASE("resend tail: with no ack ever a reconnect resends nothing and a replay still does",
           "[guardian][resend]") {
     Tail tail(draw_zero); // a directly connected agent: no ack ever
     tail.keep("a", verdict(), t0);
     auto now = t0;
-    for (int i = 0; i < 12; ++i) { // past the resend cap: every reconnect still sends it
+    for (int i = 0; i < 12; ++i) {
         now += 1000s;
         tail.connected(now);
-        const auto round = run_round(tail, now);
-        CHECK(round.sent == std::vector<std::string>{"a"});
-        CHECK(tail.next(now + 2000s).kind == Kind::Idle); // no 15 minute retry
+        CHECK(tail.next(now + 60s).kind == Kind::Idle);
         CHECK_FALSE(tail.next_wake().has_value());
     }
+    CHECK(held_now(tail, now) == std::vector<std::string>{"a"});
     CHECK(tail.stats().capped == 0);
     CHECK(tail.stats().unacked == 1);
+}
+
+TEST_CASE("resend tail: a new stream forgets the hold", "[guardian][resend]") {
+    Tail tail(draw_zero);
+    tail.keep("a", verdict(), t0);
+    tail.ack(other_ack());
+    tail.hold();
+    tail.connected(t0 + 1s);
+    auto now = t0 + 1s;
+    CHECK(run_round(tail, now).sent == std::vector<std::string>{"a"});
+    tail.ack(other_ack());
+    CHECK(tail.next(now + 1000s).kind == Kind::Send);
+}
+
+TEST_CASE("resend tail: a replay replaces the reconnect resend", "[guardian][resend]") {
+    Tail tail(draw_max);
+    tail.keep("a", verdict(), t0);
+    tail.ack(other_ack());
+    tail.connected(t0);
+    REQUIRE(tail.replay("gwg-1", t0 + 1s));
+    auto now = t0 + 11s;
+    const auto round = run_round(tail, now);
+    CHECK(round.sent == std::vector<std::string>{"a"});
+    CHECK(round.done == "gwg-1");
+    CHECK(tail.next(t0 + 40s).kind == Kind::Idle);
+}
+
+TEST_CASE("resend tail: a reconnect does not reset the replay floor", "[guardian][resend]") {
+    Tail tail(draw_zero);
+    REQUIRE(tail.replay("one", t0));
+    tail.connected(t0 + 1s);
+    CHECK_FALSE(tail.replay("two", t0 + 2s));
+}
+
+TEST_CASE("resend tail: a failed timer write is retried only after the resend age",
+          "[guardian][resend]") {
+    Tail tail(draw_zero);
+    tail.keep("a", verdict(), t0);
+    tail.ack(other_ack());
+    const auto step = tail.next(t0 + 900s);
+    REQUIRE(step.kind == Kind::Send);
+    tail.sent(step, false, t0 + 900s);
+    CHECK(tail.next(t0 + 901s).kind == Kind::Idle);
+    CHECK(tail.next(t0 + 1800s).kind == Kind::Send);
+}
+
+TEST_CASE("resend tail: the same bytes kept again restart the resend age", "[guardian][resend]") {
+    Tail tail(draw_zero);
+    tail.keep("a", verdict(), t0);
+    tail.ack(other_ack());
+    tail.keep("a", verdict(), t0 + 500s);
+    CHECK(tail.next(t0 + 900s).kind == Kind::Idle);
+    CHECK(tail.next(t0 + 1400s).kind == Kind::Send);
+}
+
+TEST_CASE("resend tail: a report that is evicted at once is not held", "[guardian][resend]") {
+    Tail tail(draw_zero);
+    for (int i = 0; i < 384; ++i)
+        CHECK(tail.keep("f" + std::to_string(i), fix("f" + std::to_string(i)), t0));
+    CHECK_FALSE(tail.keep("obs", observation(), t0)); // observations are evicted first
+    CHECK(tail.stats().unacked == 384);
+}
+
+TEST_CASE("resend tail: a copy older than 7 days is never sent again", "[guardian][resend]") {
+    constexpr auto week = 7 * 24h;
+    const auto run = [&](const std::string& path, Tail::Clock::duration age) {
+        Tail tail(draw_zero);
+        tail.keep("a", verdict(), t0);
+        tail.ack(other_ack());
+        auto now = t0 + age;
+        if (path == "reconnect")
+            tail.connected(now);
+        else if (path == "replay")
+            REQUIRE(tail.replay("gwg-1", now));
+        const auto step = tail.next(now);
+        return std::pair{step.kind, tail.stats()};
+    };
+    for (const char* path : {"reconnect", "replay", "timer"}) {
+        CAPTURE(path);
+        CHECK(run(path, week).first == Kind::Send);
+        const auto [kind, stats] = run(path, week + 1s);
+        CHECK(kind != Kind::Send);
+        CHECK(stats.unacked == 0);
+        CHECK(stats.evicted == 1);
+    }
+    CHECK(run("replay", week + 1s).first == Kind::Done); // the gateway still gets its answer
+}
+
+TEST_CASE("resend tail: keeping the same bytes again does not reset the age", "[guardian][resend]") {
+    Tail tail(draw_zero);
+    tail.keep("a", verdict(), t0);
+    tail.keep("a", verdict(), t0 + 6 * 24h);
+    REQUIRE(tail.replay("gwg-1", t0 + 7 * 24h + 1s));
+    CHECK(tail.next(t0 + 7 * 24h + 1s).kind == Kind::Done);
+    CHECK(tail.stats().unacked == 0);
+}
+
+TEST_CASE("resend tail: the age cap counts wall time a suspend hid from the steady clock",
+          "[guardian][resend]") {
+    auto wall = std::chrono::system_clock::time_point{} + 1000h;
+    Tail tail(draw_zero, [&] { return wall; });
+    tail.keep("a", verdict(), t0);
+    wall += 8 * 24h;
+    REQUIRE(tail.replay("gwg-1", t0 + 1s));
+    CHECK(tail.next(t0 + 1s).kind == Kind::Done);
+    CHECK(tail.stats().unacked == 0);
+}
+
+TEST_CASE("resend tail: an age drop is a counted loss once any ack was ever seen",
+          "[guardian][resend]") {
+    Tail tail(draw_zero);
+    tail.keep("a", verdict(), t0);
+    CHECK(tail.next(t0 + 8 * 24h).kind == Kind::Idle);
+    CHECK(tail.stats().unacked == 0);
+    CHECK(tail.stats().evicted == 0); // no ack ever: not counted
+    tail.keep("b", verdict(), t0);
+    tail.ack(other_ack());
+    tail.connected(t0 + 8 * 24h); // no ack on this stream
+    CHECK(tail.next(t0 + 8 * 24h).kind == Kind::Idle);
+    CHECK(tail.stats().evicted == 1);
+}
+
+TEST_CASE("resend tail: a disconnect while a report is in hand", "[guardian][resend]") {
+    Tail tail(draw_zero);
+    tail.keep("a", verdict("a"), t0);
+    tail.ack(other_ack());
+    REQUIRE(tail.replay("gwg-1", t0));
+    const auto step = tail.next(t0);
+    REQUIRE(step.kind == Kind::Send);
+    tail.disconnected();
+    tail.sent(step, true, t0);
+    CHECK(tail.next(t0 + 1s).kind == Kind::Idle); // no `done` for the dead stream
+    CHECK(tail.stats().unacked == 1);
+}
+
+TEST_CASE("resend tail: a failed write of the old stream does not end the new stream's round",
+          "[guardian][resend]") {
+    Tail tail(draw_zero);
+    tail.keep("a", verdict("a"), t0);
+    tail.keep("b", verdict("b"), t0);
+    tail.ack(other_ack());
+    REQUIRE(tail.replay("gwg-1", t0));
+    const auto old_step = tail.next(t0);
+    REQUIRE(old_step.kind == Kind::Send);
+    tail.connected(t0);
+    const auto first = tail.next(t0); // the reconnect round's first report
+    REQUIRE(first.kind == Kind::Send);
+    tail.sent(old_step, false, t0);
+    tail.sent(first, true, t0);
+    const auto second = tail.next(t0 + 10ms);
+    REQUIRE(second.kind == Kind::Send);
+    CHECK(second.payload == "b");
 }
 
 TEST_CASE("resend tail: a disconnect stops the round and the timer", "[guardian][resend]") {
@@ -562,4 +718,148 @@ TEST_CASE("resender: stop interrupts a start delay", "[guardian][resend]") {
     r.stop();
     CHECK(std::chrono::steady_clock::now() - before < 5s);
     CHECK(wire.log.empty());
+}
+
+// ── the frames ──────────────────────────────────────────────────────────────
+
+namespace {
+
+struct FakeFrame {
+    static constexpr int SUCCESS = 7;
+    struct Millis {
+        std::int64_t ms{0};
+        void set_millis_epoch(std::int64_t v) { ms = v; }
+    };
+    std::string command_id, plugin, action, payload, output;
+    int status{0};
+    Millis sent;
+    void set_command_id(const std::string& v) { command_id = v; }
+    void set_plugin(const std::string& v) { plugin = v; }
+    void set_action(const std::string& v) { action = v; }
+    void set_status(int v) { status = v; }
+    void set_payload(const std::string& v) { payload = v; }
+    void set_output(const std::string& v) { output = v; }
+    Millis* mutable_sent_at() { return &sent; }
+};
+
+} // namespace
+
+TEST_CASE("resend frames: a resent report, a signal reply and a done", "[guardian][resend]") {
+    const auto resend = gr::make_resend_frame<FakeFrame>("bytes");
+    CHECK(resend.plugin == "__guard__");
+    CHECK(resend.action == "event");
+    CHECK(resend.status == FakeFrame::SUCCESS);
+    CHECK(resend.payload == "bytes");
+    CHECK(resend.output == "ack1");
+    CHECK(resend.command_id.empty());
+
+    FakeFrame reply;
+    gr::fill_signal_reply(reply, "hold", "held");
+    CHECK(reply.plugin == "__guard__");
+    CHECK(reply.action == "hold");
+    CHECK(reply.status == FakeFrame::SUCCESS);
+    CHECK(reply.output == "held");
+    CHECK(reply.payload.empty());
+
+    const auto done = gr::make_done_frame<FakeFrame>("gwg-1", 42);
+    CHECK(done.command_id == "gwg-1");
+    CHECK(done.plugin == "__guard__");
+    CHECK(done.action == "replay");
+    CHECK(done.status == FakeFrame::SUCCESS);
+    CHECK(done.output == "done");
+    CHECK(done.sent.ms == 42);
+}
+
+TEST_CASE("resender: without a running thread a replay is busy", "[guardian][resend]") {
+    GuardianResender never(draw_zero);
+    never.keep(FakeEvent{"r", "drift.detected"}, "a");
+    for (const bool has_engine : {true, false}) {
+        const auto reply = never.on_signal("replay", "gwg-1", "", has_engine);
+        REQUIRE(reply.reply != nullptr);
+        CHECK(std::string(reply.reply) == "busy");
+    }
+    Wire wire;
+    GuardianResender stopped(draw_zero);
+    wire.start(stopped);
+    stopped.stop();
+    const auto reply = stopped.on_signal("replay", "gwg-2", "", true);
+    REQUIRE(reply.reply != nullptr);
+    CHECK(std::string(reply.reply) == "busy");
+}
+
+TEST_CASE("resender: with no engine a non-empty copy is replayed", "[guardian][resend]") {
+    Wire wire;
+    GuardianResender r(draw_zero);
+    wire.start(r);
+    r.keep(FakeEvent{"r", "drift.detected"}, "a");
+    CHECK(r.on_signal("replay", "gwg-1", "", false).reply == nullptr);
+    REQUIRE(wire.wait_for_size(2));
+    CHECK(wire.log == std::vector<std::string>{"a", "done:gwg-1"});
+}
+
+TEST_CASE("resender: a reconnect writes the kept copy once an ack was seen", "[guardian][resend]") {
+    Wire wire;
+    GuardianResender r(draw_zero);
+    wire.start(r);
+    r.keep(FakeEvent{"r", "drift.detected"}, "a");
+    (void)r.on_signal("ack", "gwg-a", other_ack(), true);
+    r.disconnected();
+    r.connected();
+    r.keep(FakeEvent{"q", "drift.detected"}, "b"); // carried by the new stream itself
+    REQUIRE(wire.wait_for_size(1));
+    std::this_thread::sleep_for(100ms);
+    r.stop();
+    CHECK(wire.log == std::vector<std::string>{"a"});
+}
+
+TEST_CASE("resender: stop waits for a write in flight", "[guardian][resend]") {
+    Wire wire;
+    wire.block = true;
+    GuardianResender r(draw_zero);
+    wire.start(r);
+    r.keep(FakeEvent{"r", "drift.detected"}, "a");
+    (void)r.on_signal("replay", "gwg-1", "", true);
+    {
+        std::unique_lock lock(wire.mu);
+        REQUIRE(wire.cv.wait_for(lock, 10s, [&] { return wire.blocked; }));
+    }
+    std::atomic<bool> stopped{false};
+    std::thread stopper([&] {
+        r.stop();
+        stopped = true;
+    });
+    std::this_thread::sleep_for(100ms);
+    CHECK_FALSE(stopped.load());
+    {
+        std::lock_guard lock(wire.mu);
+        wire.block = false;
+    }
+    wire.cv.notify_all();
+    stopper.join();
+    CHECK(wire.log == std::vector<std::string>{"a"}); // the stop is seen before the `done`
+}
+
+TEST_CASE("resender: keep, connected, ack and writes from several threads", "[guardian][resend]") {
+    Wire wire;
+    GuardianResender r(draw_zero);
+    wire.start(r);
+    (void)r.on_signal("ack", "gwg-a", other_ack(), true);
+    std::thread keeper([&] {
+        for (int i = 0; i < 500; ++i)
+            r.keep(FakeEvent{"r" + std::to_string(i), "drift.detected"}, "k" + std::to_string(i));
+    });
+    std::thread reconnector([&] {
+        for (int i = 0; i < 100; ++i) {
+            r.disconnected();
+            r.connected();
+            (void)r.on_signal("ack", "gwg-a", gr::report_ref("k" + std::to_string(i)), true);
+            (void)r.stats();
+        }
+    });
+    keeper.join();
+    reconnector.join();
+    r.connected();
+    CHECK(wire.wait_for_size(1));
+    r.stop();
+    CHECK(r.stats().unacked <= 384);
 }

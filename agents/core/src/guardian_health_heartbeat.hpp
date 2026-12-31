@@ -167,10 +167,11 @@ inline constexpr char kGuardianDisarmPendingAgeTag[] = "yuzu.guardian_disarm_pen
 inline constexpr char kGuardianFixWritesStalledTag[] = "yuzu.guardian_fix_writes_stalled";
 
 /// #11101, the agent's copy of sent reports (guardian_resend_tail.hpp), all sparse and rolled up as
-/// a fleet SUM. evicted_current: cumulative reports the copy lost to its size cap, or too large to
-/// keep. replay_stuck: cumulative reports dropped after eight resends while acks were arriving.
+/// a fleet SUM. evicted_current: cumulative reports the copy lost to its size cap or its 7 day age,
+/// or too large to keep. replay_stuck: cumulative reports dropped after eight resends while acks were arriving.
 /// unacked: the CURRENT number of reports held. The two loss counts move only once an ack has been
-/// received on the connection.
+/// received on the connection, except that an age drop counts once any ack has been received since
+/// the process started.
 inline constexpr char kGuardianEvictedCurrentTag[] = "yuzu.guardian_evicted_current";
 inline constexpr char kGuardianReplayStuckTag[] = "yuzu.guardian_replay_stuck";
 inline constexpr char kGuardianUnackedTag[] = "yuzu.guardian_unacked";

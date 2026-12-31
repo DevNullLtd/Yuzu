@@ -11,13 +11,16 @@
 /// joined thread. The mutex is never held across a write. A caller may hold the stream write mutex
 /// when it calls keep(); nothing here takes that mutex while holding this one.
 ///
-/// WHAT RELEASES A COPY: an ack naming it, or the size cap, or the resend cap. Never its age and
-/// never a `done`. The copy is memory only, so a restart or a clean stop loses it.
+/// WHAT RELEASES A COPY: an ack naming it, the size cap, the resend cap, or its age: a copy first
+/// kept more than 7 days ago is never sent again by any path and is dropped (the server's retention
+/// may already have removed the report, and a resend would store it as new). A `done` releases
+/// nothing. The copy is memory only, so a restart or a clean stop loses it.
 ///
-/// A RECONNECT resends the copy whether or not anything has been acknowledged, and a `replay` is
-/// always honoured. THE 15 MINUTE RESEND, the resend cap and the loss counters work only once an ack
-/// has been received on the current connection, so an agent that gets no acks (a directly connected
-/// one) does not resend on a timer.
+/// UNPROMPTED RESENDS NEED AN ACK. A reconnect resends the copy only once an ack has been received
+/// at any time since the agent process started (it stays set across reconnects); THE 15 MINUTE
+/// RESEND, the resend cap and the size-cap loss counter need one on the current connection. A
+/// `replay` is always honoured. So an agent that gets no acks (a directly connected one) resends
+/// only when a gateway asks.
 
 #include <sha256.hpp> // agents/shared
 
@@ -63,6 +66,8 @@ inline constexpr std::chrono::seconds kRetryAge{900};
 inline constexpr std::chrono::milliseconds kRetryJitter{90'000};
 /// A report sent again this many times while acks were arriving is dropped instead of sent again.
 inline constexpr std::uint32_t kResendCap = 8;
+/// A copy first kept longer ago than this is dropped, never sent again.
+inline constexpr std::chrono::hours kMaxAge{7 * 24};
 
 /// `CommandResponse.output` of a report frame the agent keeps: "send me an ack for it".
 inline constexpr char kAckOptIn[] = "ack1";
@@ -86,7 +91,7 @@ struct ReportInfo {
 /// lifecycle journal replays those itself. A template so this header needs no protobuf.
 template <typename Event>
 [[nodiscard]] std::optional<ReportInfo> classify_report(const Event& ev) {
-    const std::string_view type = ev.event_type();
+    const auto& type = ev.event_type(); // a binding, so an event_type() by value stays alive
     if (type == "guard.armed" || type == "guard.disarmed" || type == "guard.errored")
         return std::nullopt;
     if (ev.rule_id() == "__observation__")
@@ -97,10 +102,42 @@ template <typename Event>
     return ReportInfo{ReportClass::Verdict, ev.rule_id() + (health ? "\x1fh" : "\x1fv")};
 }
 
+// The frames the resend paths write. Templates so this header needs no protobuf.
+
+/// A report the copy holds, written again: the same frame the first send built, asking for an ack.
+template <typename Response> [[nodiscard]] Response make_resend_frame(const std::string& payload) {
+    Response resp;
+    resp.set_plugin("__guard__");
+    resp.set_action("event");
+    resp.set_status(Response::SUCCESS);
+    resp.set_payload(payload);
+    resp.set_output(kAckOptIn);
+    return resp;
+}
+
+/// The one reply to a custody signal (`held`, `busy`, `done`). The caller sets the command id.
+template <typename Response>
+void fill_signal_reply(Response& resp, const std::string& action, const char* output) {
+    resp.set_plugin("__guard__");
+    resp.set_action(action);
+    resp.set_status(Response::SUCCESS);
+    resp.set_output(output);
+}
+
+/// The `done` the resender thread writes after the last report of a replay round.
+template <typename Response>
+[[nodiscard]] Response make_done_frame(const std::string& command_id, std::int64_t sent_at_ms) {
+    Response resp;
+    resp.set_command_id(command_id);
+    fill_signal_reply(resp, "replay", "done");
+    resp.mutable_sent_at()->set_millis_epoch(sent_at_ms);
+    return resp;
+}
+
 } // namespace guardian_resend
 
 struct GuardianResendStats {
-    std::uint64_t evicted{0}; ///< cumulative: lost to the size cap (or larger than a report may be)
+    std::uint64_t evicted{0}; ///< cumulative: lost to the size or age cap (or too large to copy)
     std::uint64_t capped{0};  ///< cumulative: dropped after kResendCap resends
     std::uint64_t unacked{0}; ///< current entries held
 };
@@ -110,6 +147,8 @@ public:
     using Clock = std::chrono::steady_clock;
     /// A uniform draw in [0, bound].
     using Rng = std::function<std::uint64_t(std::uint64_t)>;
+    /// The wall clock, read only for the age cap: a steady clock need not count suspend.
+    using Wall = std::function<std::chrono::system_clock::time_point()>;
 
     struct Step {
         enum class Kind { Idle, Send, Done };
@@ -120,7 +159,9 @@ public:
         std::uint64_t round{0}; ///< 0: a timer resend
     };
 
-    explicit GuardianResendTail(Rng rng) : rng_(std::move(rng)) {}
+    explicit GuardianResendTail(Rng rng,
+                                Wall wall = [] { return std::chrono::system_clock::now(); })
+        : rng_(std::move(rng)), wall_(std::move(wall)) {}
 
     /// Keep a copy of a report about to be written. False when it is not held.
     bool keep(std::string_view payload, guardian_resend::ReportInfo info, Clock::time_point now) {
@@ -131,14 +172,23 @@ public:
         }
         std::string ref = gr::report_ref(payload);
         if (const auto it = index_.find(ref); it != index_.end()) {
-            stamp(*it->second, now); // the same bytes are the same report
+            stamp(*it->second, now); // the same bytes are the same report: its age is not reset
             return true;
         }
-        entries_.push_back(Entry{ref, std::string(payload), std::move(info), ++seq_});
-        stamp(entries_.back(), now);
-        index_.emplace(ref, std::prev(entries_.end()));
+        Entry entry{ref, std::string(payload), std::move(info), ++seq_};
+        entry.first_kept = now;
+        entry.first_wall = wall_();
+        stamp(entry, now);
+        entries_.push_back(std::move(entry));
+        try {
+            index_.emplace(ref, std::prev(entries_.end()));
+        } catch (...) {
+            entries_.pop_back(); // never an entry the index does not know
+            throw;
+        }
         bytes_ += payload.size() + gr::kFrameOverheadBytes;
-        while (entries_.size() > gr::kTailEntries || bytes_ > gr::kTailBytes)
+        while (!entries_.empty() &&
+               (entries_.size() > gr::kTailEntries || bytes_ > gr::kTailBytes))
             evict_one();
         return index_.contains(ref);
     }
@@ -150,6 +200,7 @@ public:
             refs.size() > gr::kRefBytes * gr::kMaxAckRefs)
             return false;
         acks_seen_ = true;
+        ack_ever_ = true;
         ++acks_total_;
         for (std::size_t at = 0; at < refs.size(); at += gr::kRefBytes) {
             if (const auto it = index_.find(std::string(refs.substr(at, gr::kRefBytes)));
@@ -177,11 +228,13 @@ public:
         return true;
     }
 
-    /// A new stream is up. What is held now is resent on it, after the reconnect start delay.
+    /// A new stream is up. If any ack has ever been received, what is held now is resent on it,
+    /// after the reconnect start delay.
     void connected(Clock::time_point now) {
         disconnected();
         held_ = false;
-        reconnect_ = Reconnect{now + draw(guardian_resend::kReconnectStagger), seq_};
+        if (ack_ever_)
+            reconnect_ = Reconnect{now + draw(guardian_resend::kReconnectStagger), seq_};
     }
 
     void disconnected() noexcept {
@@ -192,6 +245,7 @@ public:
 
     /// What to do at `now`. After a Send, report the write with sent().
     Step next(Clock::time_point now) {
+        drop_expired(now); // before any path can pick one
         if (!round_ && reconnect_) {
             Round r;
             r.next_at = reconnect_->at;
@@ -261,6 +315,8 @@ private:
         guardian_resend::ReportInfo info;
         std::uint64_t seq{0};
         Clock::time_point due{};
+        Clock::time_point first_kept{};
+        std::chrono::system_clock::time_point first_wall{};
         std::uint64_t acks_mark{0};
         std::uint32_t resends{0};
     };
@@ -306,6 +362,21 @@ private:
         return step;
     }
 
+    /// Older than kMaxAge on either clock. Counted once any ack has ever been received, not only
+    /// on this stream: an age drop usually follows a long outage, before the new stream's first ack.
+    void drop_expired(Clock::time_point now) {
+        namespace gr = guardian_resend;
+        const auto wall = wall_();
+        for (auto it = entries_.begin(); it != entries_.end();) {
+            const auto cur = it++;
+            if (now - cur->first_kept <= gr::kMaxAge && wall - cur->first_wall <= gr::kMaxAge)
+                continue;
+            if (ack_ever_)
+                ++evicted_;
+            erase(cur);
+        }
+    }
+
     bool drop_if_capped(Iter it) {
         if (!acks_seen_ || it->resends < guardian_resend::kResendCap ||
             acks_total_ <= it->acks_mark)
@@ -340,6 +411,8 @@ private:
     /// other verdict, and fix results last (the oldest of the rule that has most of them).
     void evict_one() {
         using guardian_resend::ReportClass;
+        if (entries_.empty())
+            return;
         auto victim = std::find_if(entries_.begin(), entries_.end(), [](const Entry& e) {
             return e.info.cls == ReportClass::Observation;
         });
@@ -368,6 +441,7 @@ private:
     }
 
     Rng rng_;
+    Wall wall_;
     std::list<Entry> entries_; ///< in the order first sent
     std::unordered_map<std::string, Iter> index_;
     std::size_t bytes_{0};
@@ -375,6 +449,7 @@ private:
     std::uint64_t round_ids_{0};
     std::uint64_t acks_total_{0};
     bool acks_seen_{false}; ///< on the current connection
+    bool ack_ever_{false};  ///< since the process started
     bool held_{false};
     std::optional<Round> round_;
     std::optional<Reconnect> reconnect_;
@@ -409,6 +484,7 @@ public:
         write_ = std::move(write);
         done_ = std::move(done);
         thread_ = std::thread([this] { run(); });
+        running_ = true;
     }
 
     /// Terminal: asks the thread to stop (it checks between reports) and joins it.
@@ -416,6 +492,7 @@ public:
         {
             std::lock_guard lock(tail_mu_);
             stop_ = true;
+            running_ = false;
         }
         cv_.notify_all();
         if (thread_.joinable())
@@ -444,6 +521,7 @@ public:
 
     /// The `__guard__` custody actions. A passing fault is answered by silence, never a FAILURE.
     /// With no engine nothing can have been sent, so an empty tail answers a replay at once.
+    /// With no resender thread nothing would write the round, so a replay is answered `busy`.
     [[nodiscard]] SignalReply on_signal(std::string_view action, const std::string& command_id,
                                         std::string_view payload, bool has_engine) noexcept {
         SignalReply out;
@@ -460,7 +538,7 @@ public:
                     out.reply = "held";
                 } else if (!has_engine && tail_.empty())
                     out.reply = "done";
-                else if (!tail_.replay(command_id, Clock::now()))
+                else if (!running_ || !tail_.replay(command_id, Clock::now()))
                     out.reply = "busy";
             }
             cv_.notify_all();
@@ -541,6 +619,7 @@ private:
     Write write_;
     Done done_;
     bool stop_{false};
+    bool running_{false}; ///< the thread was started and not asked to stop
     std::thread thread_;
 };
 

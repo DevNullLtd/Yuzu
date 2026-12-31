@@ -2910,24 +2910,16 @@ public:
                 try {
                     guardian_resend_.start(
                         [this](const std::string& payload) {
-                            pb::CommandResponse resp;
-                            resp.set_plugin("__guard__");
-                            resp.set_action("event");
-                            resp.set_status(pb::CommandResponse::SUCCESS);
-                            resp.set_payload(payload);
-                            resp.set_output(yuzu::agent::guardian_resend::kAckOptIn);
+                            const auto resp = yuzu::agent::guardian_resend::make_resend_frame<
+                                pb::CommandResponse>(payload);
                             std::lock_guard lock(stream_write_mu_);
                             return guardian_sink_stream_ &&
                                    guardian_sink_stream_->Write(resp, grpc::WriteOptions());
                         },
                         [this](const std::string& command_id) {
-                            pb::CommandResponse resp; // the `done` that ends a replay round
-                            resp.set_command_id(command_id);
-                            resp.set_plugin("__guard__");
-                            resp.set_action("replay");
-                            resp.set_status(pb::CommandResponse::SUCCESS);
-                            resp.set_output("done");
-                            resp.mutable_sent_at()->set_millis_epoch(
+                            const auto resp = yuzu::agent::guardian_resend::make_done_frame<
+                                pb::CommandResponse>(
+                                command_id,
                                 std::chrono::duration_cast<std::chrono::milliseconds>(
                                     std::chrono::system_clock::now().time_since_epoch())
                                     .count());
@@ -2936,7 +2928,9 @@ public:
                                    guardian_sink_stream_->Write(resp, grpc::WriteOptions());
                         });
                 } catch (const std::exception& e) {
-                    spdlog::error("Guardian report resend thread did not start: {}", e.what());
+                    spdlog::error("Guardian report resend thread did not start, kept reports will not "
+                                  "be resent: {}",
+                                  e.what());
                 }
 
                 // Step 4: publish this stream as the Guardian sink target and wire
@@ -2949,6 +2943,18 @@ public:
                 // specific `stream` would let it write to a cancelled stream across a
                 // reconnect. The holder is reset on read-loop exit, under the same
                 // mutex, before the stream is torn down.
+                // #11101: an exception unwinding this scope skips the ordinary reset of the sink
+                // below, and the resender could then write to a destroyed stream. Declared after
+                // `stream` and `sub_ctx`, so it runs before them, and ahead of the publication so
+                // a throw right after it is covered. The cancel comes first: it frees a Write that
+                // holds stream_write_mu_ on a stalled stream. A repeat after the ordinary reset
+                // does nothing new.
+                ScopeExit guardian_sink_unwind{[this]() {
+                    cancel_ctx(subscribe_ctx_);
+                    guardian_resend_.disconnected();
+                    std::lock_guard lock(stream_write_mu_);
+                    guardian_sink_stream_.reset();
+                }};
                 if (guardian_) {
                     {
                         std::lock_guard lock(stream_write_mu_);
@@ -4714,10 +4720,8 @@ public:
                             cmd.action(), cmd.command_id(), cmd.payload(), guardian_ != nullptr);
                         if (custody.handled) {
                             if (custody.reply) {
-                                resp.set_plugin("__guard__");
-                                resp.set_action(cmd.action());
-                                resp.set_status(pb::CommandResponse::SUCCESS);
-                                resp.set_output(custody.reply);
+                                yuzu::agent::guardian_resend::fill_signal_reply(resp, cmd.action(),
+                                                                                custody.reply);
                                 std::lock_guard lock(stream_write_mu_);
                                 stream->Write(resp, grpc::WriteOptions());
                             }

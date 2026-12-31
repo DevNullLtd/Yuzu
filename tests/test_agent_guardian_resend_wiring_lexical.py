@@ -14,6 +14,11 @@ gRPC seam (#1492), so nothing else notices if it is removed. Pinned here:
   4. The resender member is declared after guardian_sink_stream_ (destroyed before it) and before
      the DEX observer and the engine (which both send through it).
   5. No GuardianEngine lock and no detached thread in guardian_resend_tail.hpp.
+  6. An exception cannot leave the sink published: a ScopeExit ahead of the publication cancels the
+     subscribe context, then disconnects the resender, then resets the sink under the lock.
+  7. The resender's callbacks write the frames the header builds, under the lock and only while a
+     sink is set; a signal reply is built by the header too.
+  8. The heartbeat is fed the copy's three numbers.
 
 `//` comments are stripped and whitespace collapsed before matching. Carries an in-memory mutation
 self-test. Lexical only.
@@ -55,8 +60,10 @@ def problems(agent_src, tail_src):
         out.append("the custody signals are no longer handled before the engine check and dispatch (2)")
     else:
         block = t[signal.start():engine_check]
-        if "FAILURE" in block or "resp.set_status(pb::CommandResponse::SUCCESS);" not in block:
-            out.append("a custody signal reply is no longer SUCCESS only (2)")
+        if "FAILURE" in block or not re.search(
+                r"guardian_resend::fill_signal_reply\( ?resp, ?cmd\.action\(\), ?custody\.reply ?\);",
+                block):
+            out.append("a custody signal reply is no longer the header's SUCCESS reply (2)")
         if "continue;" not in block:
             out.append("a custody signal can fall through to dispatch (2)")
 
@@ -81,6 +88,26 @@ def problems(agent_src, tail_src):
     if min(order) < 0 or order != sorted(order):
         out.append("guardian_resend_ is no longer declared between the sink stream and its senders (4)")
 
+    unwind = re.search(r"ScopeExit guardian_sink_unwind\{ ?\[this\]\(\) \{ cancel_ctx\(subscribe_ctx_\); "
+                       r"guardian_resend_\.disconnected\(\); std::lock_guard lock\(stream_write_mu_\); "
+                       r"guardian_sink_stream_\.reset\(\); \} ?\}; if \(guardian_\) \{ \{ "
+                       r"std::lock_guard lock\(stream_write_mu_\); guardian_sink_stream_ = stream;", t)
+    if not unwind:
+        out.append("no ScopeExit ahead of the sink publication retracts it on an exception (6)")
+
+    write = (r" ?std::lock_guard lock\(stream_write_mu_\); return guardian_sink_stream_ && "
+             r"guardian_sink_stream_->Write\( ?resp, ?grpc::WriteOptions\(\) ?\); \}")
+    if not re.search(r"const auto resp = yuzu::agent::guardian_resend::make_resend_frame< ?"
+                     r"pb::CommandResponse>\( ?payload ?\);" + write, t) or not re.search(
+            r"const auto resp = yuzu::agent::guardian_resend::make_done_frame< ?"
+            r"pb::CommandResponse>\( ?command_id, ?[^;]*\);" + write, t):
+        out.append("a resender callback no longer writes the header's frame under the lock (7)")
+
+    if not re.search(r"const auto resend = guardian_resend_\.stats\(\);", t) or (
+            ".evicted_current = resend.evicted, .replay_stuck = resend.capped, "
+            ".unacked = resend.unacked" not in t):
+        out.append("the heartbeat is no longer fed the copy's numbers (8)")
+
     if "detach(" in h or re.search(r"\bmtx_\b", h):
         out.append("guardian_resend_tail.hpp detaches a thread or takes an engine lock (5)")
     return out
@@ -94,7 +121,16 @@ AGENT_MUTATIONS = [
     ("connected outside the publishing lock", "guardian_resend_.connected();\n                    }",
      "}\n                    guardian_resend_.connected();"),
     ("start removed", "guardian_resend_.start(", "(void)("),
-    ("disconnected removed", "guardian_resend_.disconnected();", ""),
+    ("disconnected removed",
+     "guardian_resend_.disconnected(); // #11101", "// #11101"),
+    ("unwind guard removed", "ScopeExit guardian_sink_unwind{", "auto unused_unwind = {"),
+    ("unwind guard forgets the resender",
+     "                    guardian_resend_.disconnected();\n                    std::lock_guard",
+     "                    std::lock_guard"),
+    ("resend frame not from the header", "make_resend_frame<", "make_other_frame<"),
+    ("done frame not from the header", "make_done_frame<", "make_other_frame<"),
+    ("signal reply not from the header", "guardian_resend::fill_signal_reply(", "(void)("),
+    ("evicted feed removed", ".evicted_current = resend.evicted,", ""),
     ("join removed", "guardian_resend_.stop();", ""),
     ("member declared after the engine", "    yuzu::agent::GuardianResender guardian_resend_;\n", ""),
 ]
