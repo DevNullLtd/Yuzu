@@ -168,9 +168,11 @@ MUTANTS = [
          "")]),
     ("41-fingerprint-ignores-the-floor", "outbound_connection.cpp", [
         ("        append_field(out, name(spec.tls->min_version));\n", "")]),
-    ("42-fingerprint-ignores-settings-added", "outbound_connection.cpp", [
+    # The "1"/"0" marker alone is not a mutant: the settings are the last fields and each field
+    # carries its length, so a key with settings differs from one without them either way.
+    ("42-fingerprint-ignores-the-settings", "outbound_connection.cpp", [
         ('    append_field(out, spec.tls ? "1" : "0");\n    if (spec.tls) {',
-         '    if (spec.tls) {')]),
+         '    if (false && spec.tls) {')]),
     # -- our client certificate on a token call. Each comment names the test case that kills it
     # (test_outbound_token.cpp, "T-TOK client key: ..."; test_outbound_sender_token.cpp, "sender
     # token client key: ...").
