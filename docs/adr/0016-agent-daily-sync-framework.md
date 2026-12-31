@@ -322,7 +322,8 @@ collects serial + UUID (Windows WMI, Linux `/sys/class/dmi/id` via
 `cap_dac_read_search`, macOS `ioreg`). **Volatile telemetry — disk free space,
 uptime, IP addresses — is deliberately excluded** so the content hash is stable
 and hash-skip suppresses steady-state traffic (an IP that churns on DHCP renewal
-would flap the hash and force a daily full resend).
+would flap the hash and force a daily full resend). `last_boot` is carried (2026-12-29 entry), so a
+restart changes the content hash and `changed_at`; uptime itself is not sent.
 
 **No proto change and no gateway gpb regen.** A new source is a new KEY in the
 existing `plugin_data`/`content_hashes` maps, not a new proto FIELD — §6's regen
@@ -654,10 +655,10 @@ and 0x1E-terminated. A blob whose first byte is not `0x02` parses exactly as bef
 
 | Part | Contents |
 |---|---|
-| `scalar_record` | positions 0-21 = the frozen v1 fields (unchanged order); positions 22-32 appended: `chassis_type`, `chassis_serial`, `chassis_asset_tag`, `chassis_source`, `board_vendor`, `board_product`, `board_serial`, `board_source`, `machine_id_hash`, `machine_id_algorithm`, `machine_id_source`. Missing trailing positions stay blank; extras are ignored. |
-| status record | `status` 1F `<section>` 1F `<level>` 1F `<reason>` — one per registered section, including the three status-only ones (`chassis`, `baseboard`, `machine_id`, whose values are the appended scalars). Last wins. An unregistered section is ignored. |
+| `scalar_record` | positions 0-21 = the frozen v1 fields (unchanged order); positions 22-32 appended: `chassis_type`, `chassis_serial`, `chassis_asset_tag`, `chassis_source`, `board_vendor`, `board_product`, `board_serial`, `board_source`, `machine_id_hash`, `machine_id_algorithm`, `machine_id_source`; positions 33-42 appended: the OS and posture values (2026-12-29 entry), 43 positions in all. Missing trailing positions stay blank; extras are ignored. |
+| status record | `status` 1F `<section>` 1F `<level>` 1F `<reason>` — one per registered section, including the eleven status-only ones (`chassis`, `baseboard`, `machine_id`, `os_display_version`, `timezone`, `last_boot`, `install_date`, `site`, `encryption`, `mgmt`, `virt`, whose values are the appended scalars). Last wins. An unregistered section is ignored. |
 | list row | `<kind>` 1F `<c1>` ... `<cn>` — columns per kind below. A short row is padded blank, extra fields are ignored, an unknown kind is ignored. Each blob's ignored tokens (unknown kinds and sections, the scalar record, status records or kinds that carried extra fields) are named in one debug log line, so version skew is diagnosable. |
-| blob ceiling | 96 KiB (98,304 bytes) total, on the server and, equal by contract, on the agent (`kDeviceCiMaxBlobBytes` in `device_ci_kinds.hpp` and in `sync_source_device_ci.hpp`; the two binaries share no header, so each side's test pins its own constant to the literal 98304). Derived from the section registry below, not from a transport limit: a p99 large host is about 25 KiB, and every kind at its row cap with a p99.9-wide row sums to about 77 KiB (table below). A conforming sender never reaches the ceiling (see "A host over the caps"). Every field is clamped to 1,024 bytes. |
+| blob ceiling | 100 KiB (102,400 bytes) total, on the server and, equal by contract, on the agent (`kDeviceCiMaxBlobBytes` in `device_ci_kinds.hpp` and in `sync_source_device_ci.hpp`; the two binaries share no header, so each side's test pins its own constant to the literal 102400). Derived from the section registry below, not from a transport limit: a p99 large host is about 25 KiB, and every kind at its row cap with a p99.9-wide row sums to about 78 KiB (table below). A conforming sender never reaches the ceiling (see "A host over the caps"). Every field is clamped to 1,024 bytes. |
 
 Section registry (one declaration, `server/core/src/device_ci_kinds.hpp`, shared by the
 parser and the store; the agent-side v2 writer MUST apply the same caps). The row budget is the
@@ -667,7 +668,7 @@ ceiling bounds the blob.
 
 | Section / row kind | Columns | Row cap | Row budget (B) | Cap x budget (B) |
 |---|---|---|---|---|
-| `chassis`, `baseboard`, `machine_id` | status only | n/a | n/a | n/a |
+| `chassis`, `baseboard`, `machine_id`, `os_display_version`, `timezone`, `last_boot`, `install_date`, `site`, `encryption`, `mgmt`, `virt` | status only | n/a | n/a | n/a |
 | `cpu` | idx, model, cores, threads, clock_mhz, socket_designation, stepping | 32 | 96 | 3,072 |
 | `dimm` | slot, size_mb, type, speed_mhz, manufacturer, part_number, serial | 64 | 96 | 6,144 |
 | `disk` | idx, model, size_gb, media_type, interface | 128 | 64 | 8,192 |
@@ -678,8 +679,8 @@ ceiling bounds the blob.
 | `fc_hba` | port_wwn, node_wwn, model, driver, source | 8 | 96 | 768 |
 | `iscsi` | initiator_name, target, portal, source | 6 | 200 | 1,200 |
 | rows subtotal | | | | 75,568 |
-| scalar record + status records | declared budget | | | 3,072 |
-| registry-derived total | 76.8 KiB, 79.99% of the 98,304-byte ceiling | | | 78,640 |
+| scalar record + status records | declared budget | | | 4,096 |
+| registry-derived total | 77.8 KiB, 77.80% of the 102,400-byte ceiling | | | 79,664 |
 
 A `static_assert` in `device_ci_kinds.hpp` holds that total to at most 80% of the ceiling, so
 changing a cap or a budget fails the build until the ceiling is reconsidered on both the server
@@ -703,7 +704,7 @@ server's own `server_cap:<cap>`). If the blob would still exceed the ceiling it 
 sections' tail rows, least valuable first: `topology`, `partition`, `volume`, `iscsi`, `fc_hba`,
 `dimm`, `disk`, `cpu`, `swap` (swap last; see the 2026-11-01 entry), each trimmed section staying `constrained`
 with its kept-of-total. The scalar record and
-the per-section status records are never trimmed (together about 2-3 KiB, budgeted at 3 KiB), so
+the per-section status records are never trimmed (budgeted together at 4 KiB), so
 a record always fits and the base fields always land. Trimmed rows are not stored: the daily
 record is a bounded summary, the live actions return the full data, and the daily record keeps
 no history. Any later report or search over these tables must present a `constrained` host as
@@ -788,12 +789,12 @@ additionally gate emission on an ack-advertised capability". The class "a host t
 produce v2" is empty by construction: a hardware plugin without the action (`unknown action`,
 rc 1), a missing `disk_actions` or `san_inventory` plugin and every planned leg each become a
 typed section status, so the 22 base fields always land. The v1 writer is byte-pinned; the v2 scalar
-record is the same clamp-join over 33 fields, and its first 22 fields equal the v1 blob.
+record is the same clamp-join over 43 fields, and its first 22 fields equal the v1 blob.
 
 **Independent optional sections.** The 15 original actions keep abort-on-failure (a failed
-required action skips the cycle). The nine optional section actions (`chassis`, `baseboard`,
-`swap`, `machine_id`, `disk_actions` `volumes`, `partitions`, `topology`, and `san_inventory`
-`fc_hba`, `iscsi`) never abort it on a typed section status; a section action that does not answer on its worker, or whose answer's provenance ends in `:deadline_exceeded`, `:call_in_progress` or `:abandoned_call_pending`, skips the whole cycle (2026-12-08 and 2026-12-10 entries). All twelve
+required action skips the cycle). The seventeen optional section actions (`chassis`, `baseboard`,
+`swap`, `machine_id`, `disk_actions` `volumes`, `partitions`, `topology`, `san_inventory`
+`fc_hba`, `iscsi`, and the eight OS and posture reads of the 2026-12-29 entry) never abort it on a typed section status; a section action that does not answer on its worker, or whose answer's provenance list has a token ending in `:deadline_exceeded`, `:call_in_progress` or `:abandoned_call_pending`, skips the whole cycle (2026-12-08 and 2026-12-10 entries). All twenty
 section-bearing actions, including `processors`, `memory` and
 `disks`, map to a section status from the ABI4 typed result:
 
@@ -805,8 +806,9 @@ section-bearing actions, including `processors`, `memory` and
 | typed PERMISSION_DENIED | `permission_denied` | same |
 | rc != 0 | `unavailable` | `agent:action_absent` when the output starts `unknown action`, else `agent:rc=<n>` |
 | capture truncated | `unavailable` | `agent:truncated` |
-| `disk_actions` or `san_inventory` not loaded | `unavailable` | `agent:plugin_not_loaded` |
-| provenance ends in `:deadline_exceeded`, `:call_in_progress` or `:abandoned_call_pending` | none: the cycle is skipped | see below |
+| `disk_actions`, `san_inventory`, `bitlocker`, `mgmt_posture` or `virtualization` not loaded | `unavailable` | `agent:plugin_not_loaded` |
+| `bitlocker`, `mgmt_posture` or `virtualization` switched off | `disabled` | `switched_off` |
+| a provenance token ends in `:deadline_exceeded`, `:call_in_progress` or `:abandoned_call_pending` | none: the cycle is skipped | see below |
 | a mount point was redacted | `constrained` | `agent:mount_points_redacted`, placed before any plugin reason |
 
 **No rows from a failed section.** A section whose level is `unavailable` or
@@ -871,7 +873,7 @@ carries two. The token is distinct from the server's own `server_cap:<n>`. `swap
 `used_mb` (volatile); the hardware disk sentinel row and the `disk_actions` volume
 placeholder (volume name `-`) are not rows.
 
-**Ceiling trim.** If the blob still exceeds the 96 KiB ceiling, tail rows are popped kind by
+**Ceiling trim.** If the blob still exceeds the 100 KiB ceiling, tail rows are popped kind by
 kind in the order `topology`, `partition`, `volume`, `iscsi`, `fc_hba`, `dimm`, `disk`, `cpu`,
 `swap`, each trimmed
 kind `constrained` with its final kept-of-total. This clarifies the order recorded
@@ -2228,8 +2230,9 @@ is one `CollectorWorkers` instance, `AgentImpl::collector_workers_`, handed to b
 per-plugin single-flight for plugin captures; it is not the ADR-3008 slot-per-OS-call driver
 (`bounded_single_flight.hpp`).
 
-**What runs on it.** The nine `device_ci` section actions (`chassis`, `baseboard`, `swap`,
-`machine_id`, `volumes`, `partitions`, `topology`, `fc_hba`, `iscsi`) each run on a detached worker
+**What runs on it.** The seventeen `device_ci` section actions (`chassis`, `baseboard`, `swap`,
+`machine_id`, `volumes`, `partitions`, `topology`, `fc_hba`, `iscsi` and the eight OS and posture
+reads of the 2026-12-29 entry) each run on a detached worker
 under `kDeviceCiSectionLimit`, 60 seconds, one at a time. The Windows `partitions` leg runs on a
 worker, under the bounded WMI helper, and the Windows `volumes` leg reads through agent-core's
 bounded `read_volumes`. The 15 required actions stay on the sync thread and have no
@@ -2250,16 +2253,17 @@ unchanged. A test drives a real `SyncScheduler` through the skipped and the reco
 **One key per plugin.** The single-flight key is the plugin name, so it is shared across sources: a
 stuck `hardware` section worker makes `hardware.drivers_inventory` of `installed_software` report
 `timeout` with the token `busy`, and a stuck `drivers_inventory` worker makes `device_ci` skip its
-cycle at its first `hardware` section. The sections take three keys, `hardware` (the key
-`drivers_inventory` uses), `disk_actions` and `san_inventory`; a held ticket on any skips the cycle. A completed
+cycle at its first `hardware` section. The sections take eight keys, `hardware` (the key
+`drivers_inventory` uses), `disk_actions`, `san_inventory`, `os_info`, `device_identity`,
+`bitlocker`, `mgmt_posture` and `virtualization`; a held ticket on any skips the cycle. A completed
 worker frees its slot at once, and a refused slot also skips the cycle.
 
 **Reconnect and shutdown.** The sync thread is joined on reconnect. A `device_ci` section that does
 not answer ends the collection after its own 60-second limit; when every section answers just
-inside its limit the join waits at most 540 seconds. These figures come on top of
+inside its limit the section reads hold the join for at most 1,020 seconds. These figures come on top of
 the installed-software pass: the `hardware` flag is shared, so one stalled `hardware` worker is
 waited out once per pass, by whichever source reaches it first. The 15 required actions have no
-bound. A stop that lands while a source waits out its limit ends in the 20-second shutdown watchdog
+bound and are not in that figure. A stop that lands while a source waits out its limit ends in the 20-second shutdown watchdog
 (exit code 4); an abandoned worker ends in the 3-second drain and `hard_exit(3)`, on both teardown
 paths.
 
@@ -2273,12 +2277,12 @@ bounded worker owns the find handle, every volume handle and the thread error mo
 collector worker only waits on the leg's own answer.
 
 **What changes in the writer.** The `volumes` action is dispatched on every OS, in the order
-`volumes`, `partitions`, `topology`, `fc_hba`, `iscsi`, and the writer carries nine section limits on every OS. A
-section answer whose typed provenance ends in `:deadline_exceeded`, `:call_in_progress` or
+`volumes`, `partitions`, `topology`, `fc_hba`, `iscsi`, and the writer carries seventeen section limits on every OS. A
+section answer with a typed provenance token ending in `:deadline_exceeded`, `:call_in_progress` or
 `:abandoned_call_pending` (what `forward_bounded_failure` writes, tested by `carries_bounded_cause`)
 counts as not answered, exactly like a collector timeout: `collect` returns nothing, no later
 section is dispatched, the scheduler's last acknowledged hash stays and the server keeps the stored
-volume rows. A typed section status that does not end in one of those causes (for example a WMI
+volume rows. A typed section status with no token ending in one of those causes (for example a WMI
 token such as `wmi_deadline_exceeded`) keeps its place in the blob. The rule is generic: a later
 section whose action forwards a bounded cause skips the cycle the same way.
 
@@ -2286,8 +2290,8 @@ section whose action forwards a bounded cause skips the cycle the same way.
 `abandoned_call_pending`) until the call returns or the agent restarts. The agent log names the
 cause; the record on the server stays at its last acknowledged state.
 
-**Reconnect and shutdown.** One reconnect wait covers nine sections on every OS (540 seconds at
-most, as above). The 15-second read deadline sits inside the 60-second section limit, so a wedged
+**Reconnect and shutdown.** One reconnect wait covers seventeen sections on every OS (at most 1,020
+seconds of section reads, as above). The 15-second read deadline sits inside the 60-second section limit, so a wedged
 volume ends the section at the read's own deadline and the collector worker is free again at once.
 
 ### 2026-12-11 — `device_ci` section kinds `fc_hba` and `iscsi`
@@ -2372,6 +2376,58 @@ A sixth sync source, **`protection`**, reports what the `antivirus` and `bitlock
 **Data class.** What software protects a device and which volumes are encrypted is device configuration, not user behaviour: no user name, path or file content is in the report. Per column: a product name is the name of installed software, and a product state, the real-time state, the definitions date (a date, never a time), an encryption state and a method are configuration values from closed vocabularies or grammars; a volume is a drive or device identifier whose grammar refuses a path, a label or a mount point. It is read at the same tier as the other device configuration sources; no read route ships with this change, so the record is reachable only through the store.
 
 **Status map.** Ingest counts `yuzu_inventory_ingest_total{source="protection",outcome}` (stored, touched, need_full, dropped, rejected, error) and times it in `yuzu_inventory_ingest_duration_seconds`; `yuzu_inventory_stale_agents{source="protection"}` counts records older than two days; `yuzu_fleet_inventory_sync_skipping{source="protection"}` counts agents whose skip streak is above zero; a degraded read counts on `yuzu_inventory_read_degrade_total{source="protection"}`. `/readyz` reports `protection_store`, and the server does not start when the store does not open.
+
+### 2026-12-29 — `device_ci`: OS and posture scalars
+
+**Scalars.** The scalar record has 43 positions. Positions 33 to 42 are, in this order,
+`os_display_version`, `timezone`, `last_boot`, `os_install_date`, `directory_site`,
+`encryption_summary`, `mdm_enrolled`, `mdm_provider`, `vm_flag` and `hypervisor`. Store migration 9
+adds them to `device_ci` as `TEXT NOT NULL DEFAULT ''` columns.
+
+**Reads.** Each value comes from a section action on a bounded worker: `os_info`
+`os_display_version`, `timezone`, `last_boot` and `install_date`, `device_identity` `site`,
+`bitlocker` `state`, `mgmt_posture` `posture` and `virtualization` `host`. Each read has one
+status-only section (`os_display_version`, `timezone`, `last_boot`, `install_date`, `site`,
+`encryption`, `mgmt`, `virt`), so the registry has 20 sections. None of the eight is a required
+action: a read that answers with a failure or a truncation, or whose posture plugin (`bitlocker`,
+`mgmt_posture` or `virtualization`) is absent, sends the record with that value blank and a typed
+section status. Without `os_info` or `device_identity`, which also carry required actions, nothing is
+collected. The server stores what the report says, so the blank replaces the stored value. A read that did not complete (timed out, busy, rejected, a bounded cause,
+or `subprocess_runner:deadline`) skips the cycle and the stored record stands.
+
+**Value rules.** A value the answer does not hold is blank. `last_boot` and `os_install_date` are
+decimal unix seconds as text, and `last_boot` is floored to a whole minute before hashing.
+`mdm_enrolled` is `true`, `false` or blank. `vm_flag` is `yes`, `no` or blank. `hypervisor` is taken
+from a `guest` or `host_with_hypervisor` row only, because on other rows that cell is the hardware
+maker. `encryption_summary` is `full`, `partial` or `none`, from the `encryption` rows of the
+`bitlocker` answer: `full` when every volume is `encrypted`, `none` when every volume is
+`not_encrypted` or `suspended`, `partial` otherwise. An answer that does not say (an `encrypting`,
+`decrypting` or `unknown` volume, a partial listing, no volume) leaves it blank and the `encryption`
+section reads `constrained|agent:encryption_unknown`. A Linux listing names encrypted containers
+only, an empty one included, so it leaves it blank and the section reads
+`unavailable|agent:encryption_summary_not_derivable`. The server keeps one of these values only under
+a section that reads `ok` or `constrained`, and blanks one outside its vocabulary (the summary, the two
+yes/no and true/false words and the two unix times), with `server:value_shape` on the section.
+
+**Fleet switches.** `mgmt_posture`, `virtualization` and `bitlocker`, on by default, gate their
+reads: a switched-off plugin is not dispatched and its section reads `disabled|switched_off`. The
+settings delivered to agents carry all three switches.
+
+**Derived role.** `vm_role` is derived when the record is served, is not stored and is outside the
+content hash: `physical` for `vm_flag` `no`, `cloud_pc` for `vm_flag` `yes` with a `model` that
+contains `Cloud PC` or `Windows 365`, `vm` for any other `yes`, and `unknown` for a blank flag. The
+two model names follow the vendor's device-filter guide and were not captured on such a host.
+
+**Ceiling and budget.** The blob ceiling is 100 KiB (102,400 bytes), equal on the agent and the
+server. The declared budget of the scalar record and status records is 4 KiB. Their clamp-bound
+worst case is 85,380 bytes, held under the ceiling by a `static_assert` on each side.
+
+**Bounds per cycle.** `device_ci` has 17 section actions at 60 seconds each, so the section reads
+hold a reconnect for at most 1,020 seconds when every section answers just inside its limit. The 15
+required actions have no limit and are not in that figure. The section actions take the
+single-flight keys `hardware`, `disk_actions`, `san_inventory`, `os_info`, `device_identity`,
+`bitlocker`, `mgmt_posture` and `virtualization`; `bitlocker` is also the key of the `protection`
+source, so a stuck `bitlocker` worker of either source makes the other skip its cycle.
 
 ### 2026-12-29 -- `install_date` is `YYYY-MM-DD` or empty
 
