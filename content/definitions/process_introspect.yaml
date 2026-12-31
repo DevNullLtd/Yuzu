@@ -125,8 +125,9 @@ spec:
     columns:
       - name: row_kind
         type: string
+        discriminator: true
         values: [status, target, limit, sigmask, cap, seccomp, oom, sched]
-        description: 'Row shape discriminator (field 0). Values: status, target, limit, sigmask, cap, seccomp, oom, sched.'
+        description: 'Row shape discriminator (field 0). Values: status, target, limit, sigmask, cap, seccomp, oom, sched. A result-set column matcher reads limit and sched rows only, and no status, target, seccomp, sigmask, cap or oom row.'
         example: sigmask
         platforms: [windows, linux, darwin]
       - name: field_1

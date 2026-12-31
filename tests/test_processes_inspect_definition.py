@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """test_processes_inspect_definition.py -- pins the definition YAML's result columns (the
 row_kind-first, field_1..field_4 name sequence and the row_kind enum) to the row layout
-process_introspect_parsers.hpp emits, the parameter contract (required pid and facet, the
+processes_inspect_parsers.hpp emits, the parameter contract (required pid and facet, the
 closed facet enum, the pid and start_time patterns) and the never-disclosed wording, so a
 reordered or renamed column or a widened parameter fails here rather than only in a dashboard.
 It compares the YAML with the literals below, except the facet enum, which it compares with the
-`kFacetNames` initializer in process_introspect_parsers.hpp (the one list the plugin parses
+`kFacetNames` initializer in processes_inspect_parsers.hpp (the one list the plugin parses
 against), so a facet added to the C++ alone fails here; it reads nothing else from the C++.
 
 Runnable standalone: `python3 tests/test_processes_inspect_definition.py` (how meson runs it;
@@ -19,6 +19,7 @@ import yaml
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFINITION = REPO_ROOT / "content" / "definitions" / "process_introspect.yaml"
+MATCHER_TEST = REPO_ROOT / "tests" / "unit" / "server" / "test_result_set_matcher.cpp"
 PARSERS = (REPO_ROOT / "agents" / "plugins" / "processes" / "src"
            / "processes_inspect_parsers.hpp")
 
@@ -29,7 +30,7 @@ ROW_KINDS = ["status", "target", "limit", "sigmask", "cap", "seccomp", "oom", "s
 def _facets_from_header() -> list:
     """The names in `kFacetNames{...}`; an empty capture is a failure, never a vacuous pass."""
     m = re.search(r"kFacetNames\s*\{([^}]*)\}", PARSERS.read_text(encoding="utf-8"))
-    assert m, "kFacetNames initializer not found in process_introspect_parsers.hpp"
+    assert m, "kFacetNames initializer not found in processes_inspect_parsers.hpp"
     names = re.findall(r'"([a-z_]+)"', m.group(1))
     assert names, "kFacetNames initializer holds no facet names"
     return names
@@ -41,7 +42,7 @@ def _definition() -> dict:
     return docs[0]
 
 
-class ProcessIntrospectDefinitionColumns(unittest.TestCase):
+class ProcessesInspectDefinitionColumns(unittest.TestCase):
     def test_row_kind_leads_and_the_columns_match_the_wire_row(self):
         names = [c["name"] for c in _definition()["spec"]["result"]["columns"]]
         self.assertEqual(names, EXPECTED_COLUMNS)
@@ -51,7 +52,18 @@ class ProcessIntrospectDefinitionColumns(unittest.TestCase):
         self.assertEqual(row_kind["values"], ROW_KINDS)
 
 
-class ProcessIntrospectDefinitionParameters(unittest.TestCase):
+    def test_row_kind_is_the_row_discriminator(self):
+        self.assertIs(_definition()["spec"]["result"]["columns"][0].get("discriminator"), True)
+
+    def test_the_server_tests_copy_of_the_schema_has_the_same_columns(self):
+        schema = re.search(r"kInspectSchema =(.*?);\n", MATCHER_TEST.read_text(encoding="utf-8"),
+                           re.S)
+        self.assertIsNotNone(schema, "kInspectSchema not found in the matcher test")
+        self.assertEqual(re.findall(r'"name":"([a-z0-9_]+)"', schema.group(1)),
+                         [c["name"] for c in _definition()["spec"]["result"]["columns"]])
+
+
+class ProcessesInspectDefinitionParameters(unittest.TestCase):
     def _params(self) -> dict:
         return _definition()["spec"]["parameters"]
 
@@ -100,7 +112,7 @@ class ProcessIntrospectDefinitionParameters(unittest.TestCase):
         self.assertIn("no other plugin or action emits it", text)
 
 
-class ProcessIntrospectDefinitionContract(unittest.TestCase):
+class ProcessesInspectDefinitionContract(unittest.TestCase):
     def test_identity_platforms_gather_approval_and_compatibility_are_pinned(self):
         doc = _definition()
         spec = doc["spec"]
