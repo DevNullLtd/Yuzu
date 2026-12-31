@@ -138,6 +138,20 @@ std::string audit_target(std::string_view digits) {
     return id ? std::to_string(*id) : std::string{"invalid-id"};
 }
 
+/// Does a replace that leaves out the TLS settings name a revision other than the one just read?
+/// The store answers `changed` for it too, unless a racing replace that adds settings has moved the
+/// row to the stated number: it would then accept the replace and remove those settings. The route
+/// answers it first.
+bool tls_left_out_stale(const ob::ConnectionRequest& body, const ob::Connection& current) {
+    return !body.tls_stated && body.revision != current.revision;
+}
+
+/// Does a replace leave out the TLS settings of a connection that has them? A replace says what
+/// becomes of them: its own settings, or null for none.
+bool tls_left_out(const ob::ConnectionRequest& body, const ob::Connection& current) {
+    return !body.tls_stated && current.spec.tls;
+}
+
 ob::CredentialChange snapshot_credential(const ob::ConnectionSpec& spec) {
     return spec.auth == ob::AuthScheme::None ? ob::CredentialChange::None
                                              : ob::CredentialChange::Kept;
@@ -487,6 +501,16 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                  const auto current = target_of(req, res, kUpdate, raw);
                  if (!current)
                      return;
+                 if (tls_left_out_stale(*body, *current)) {
+                     refuse_error(req, res, kUpdate, target, ob::ConnectionError::Changed,
+                                  body->spec.slug);
+                     return;
+                 }
+                 if (tls_left_out(*body, *current)) {
+                     refuse_error(req, res, kUpdate, target, ob::ConnectionError::TlsRequired,
+                                  body->spec.slug);
+                     return;
+                 }
                  if (!body->credential &&
                      ob::oauth_credential_must_be_resent(current->spec, body->spec)) {
                      refuse_error(req, res, kUpdate, target,

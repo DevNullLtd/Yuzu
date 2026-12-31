@@ -712,7 +712,7 @@ namespace detail {
 // ---- splitting a keyring ----
 
 struct PgpCertBytes {
-    std::string bytes;
+    SecretBytes bytes; ///< wiped when the split is destroyed: a keyring is read before it is known to hold no secret
     std::size_t offset{0}; ///< of the certificate's first packet in the stream
 };
 
@@ -742,7 +742,7 @@ struct OpenPgpSplit {
         return out;
     }
 
-    std::string cur;
+    SecretBytes cur;
     std::size_t cur_offset = 0;
     std::size_t cur_packets = 0;
     bool in_cert = false;
@@ -783,7 +783,7 @@ struct OpenPgpSplit {
             if (!finish())
                 return out;
             cur.clear();
-            cur.append(packet, packet_len);
+            cur.append({packet, packet_len});
             cur_offset = at;
             cur_packets = 1;
             in_cert = true;
@@ -800,12 +800,12 @@ struct OpenPgpSplit {
             if (p->tag == 13 || p->tag == 14) {
                 attr_run = false;
                 if (cur_packets <= kMaxCertPackets)
-                    cur.append(packet, packet_len);
+                    cur.append({packet, packet_len});
             } else if (p->tag == 17) {
                 attr_run = true;
             } else if (p->tag == 2) {
                 if (!attr_run && cur_packets <= kMaxCertPackets)
-                    cur.append(packet, packet_len);
+                    cur.append({packet, packet_len});
             } else if (p->tag != 10 && p->tag != 12) {
                 // a packet of another kind ends the walk; the certificate read so far is still judged
                 if (!finish())
@@ -867,14 +867,13 @@ template <class Pred>
                                                                                     const PgpKey& k,
                                                                                     const Sha1HexFn& sha1,
                                                                                     std::string& hex_out) {
-    std::vector<unsigned char> buf;
+    SecretOctets buf; // the reassembled packet: wiped on return and on a throw
     buf.reserve(3 + k.body_len);
     buf.push_back(0x99);
     buf.push_back(static_cast<unsigned char>((k.body_len >> 8) & 0xFF));
     buf.push_back(static_cast<unsigned char>(k.body_len & 0xFF));
-    buf.insert(buf.end(), bytes.begin() + static_cast<std::ptrdiff_t>(k.body_off),
-               bytes.begin() + static_cast<std::ptrdiff_t>(k.body_off + k.body_len));
-    const auto hex = sha1 ? sha1(buf) : std::nullopt;
+    buf.append(bytes.subspan(k.body_off, k.body_len));
+    const auto hex = sha1 ? sha1(buf.view()) : std::nullopt;
     if (!hex || hex->size() != 40)
         return std::nullopt;
     std::array<unsigned char, 20> raw{};
@@ -957,6 +956,8 @@ template <class Pred>
         for (const auto u : detail::pgp_usage(*primary_sig->key_flags))
             add("openpgp.usage", FieldType::text, std::string(u));
     add("openpgp.revoked", FieldType::boolean, revoked ? "true" : "false");
+    // the revocation and expiry above, and each subkey's, are what the packets claim: no signature is verified
+    add("openpgp.claims_verified", FieldType::text, "no");
     if (primary_sig != nullptr)
         add("openpgp.self_sig.hash_alg", FieldType::text, std::string(detail::pgp_hash_name(primary_sig->hash_alg)));
 
@@ -1004,8 +1005,16 @@ template <class Pred>
     return rec;
 }
 
-/// The sniff for a binary keyring: a tag 6 packet header, then (after its length) the version octet 4.
+/// The sniff for a binary keyring: a tag 6 packet header, then (after its length) the version octet 4. A marker (tag 10)
+/// or ring trust (tag 12) packet may open a keyring: up to kMaxLeading of them are stepped over first.
 [[nodiscard]] inline bool openpgp_public_magic(std::string_view head) noexcept {
+    constexpr int kMaxLeading = 4;
+    for (int i = 0; i < kMaxLeading; ++i) {
+        const auto p = next_packet({reinterpret_cast<const unsigned char*>(head.data()), head.size()}, 0);
+        if (!p || (p->tag != 10 && p->tag != 12))
+            break;
+        head.remove_prefix(p->header + p->body);
+    }
     if (head.size() < 3)
         return false;
     const auto b = [&](std::size_t i) { return static_cast<unsigned char>(head[i]); };

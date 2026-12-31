@@ -1019,8 +1019,11 @@ PR-scoped libFuzzer fuzzing of the untrusted-input parsers (target
 inventory: `.clusterfuzzlite/README.md`). Not a required status check, and
 deliberately path-gated to the fuzzed compile closure — the parser families under
 `server/core/src/` and `agents/shared/` (the ordered walker is `agents/shared/fs_walk*.hpp`, the mount-table parser `agents/shared/network_fstype*.hpp` and its reader `agents/shared/mount_table_read*.hpp` with `agents/shared/posix_secure_read*.hpp`), the components
-ZIP reader and native-library adapter under `agents/plugins/components/src/`, and the `files` search sources under
-`agents/plugins/files/src/`, plus `tests/fuzz/`, `.clusterfuzzlite/` and `scripts/ci/cflite_fetch_corpora.py` — so
+ZIP reader and native-library adapter under `agents/plugins/components/src/`, the `files` search sources under
+`agents/plugins/files/src/`, and the certificates plugin under `agents/plugins/certificates/src/` with the headers its
+parsers reach (`agents/shared/secret_bytes*`, `bounded_wait*`, `row_byte_budget*`, `ini_parse*` and `sshd_config_lex*`,
+the agent-core `bounded_status`, `cert_page_budget`, `keychain_read` and `win_registry_read` headers, and the SDK's
+`plugin.h`, `plugin.hpp` and `string_utils.hpp`), plus `tests/fuzz/`, `.clusterfuzzlite/` and `scripts/ci/cflite_fetch_corpora.py` — so
 "why did the fuzz check not run on my PR" is almost always "the PR touches
 nothing a harness compiles". The two workflows share one paths list;
 KEEP-IN-SYNC banners in both plus `.clusterfuzzlite/build.sh` bind them.

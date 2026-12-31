@@ -6,6 +6,13 @@ each success row carry, the `error.reason` token of every refusal, the fixed ref
 credential that cannot be used, the retry time of a refused test in the header and the body, and the
 credential word of a delete.
 
+It also covers the TLS trust settings of a connection: the `tls` member of a body (read, canonical,
+refused without echo), the 409 `tls_required` of a replace that leaves it out, the views, the MCP
+summary and its schema, and the audit words.
+
+The suite does not compile the OpenAPI document, so the wording of its tls schema is checked by
+test_openapi_spec_completeness.cpp only.
+
 Each mutant is one text patch applied to a COPY of the server sources in a fresh temporary
 directory. The sources under test and the administration, REST, MCP, step-up, topology floor test
 files are compiled with the compile commands of an existing build directory, the runner's own
@@ -46,7 +53,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[4]
 SRC = "server/core/src"
 SOURCES = tuple(f"{SRC}/{n}.cpp" for n in (
-    "outbound_connection_admin", "outbound_connection_routes"))
+    "outbound_connection_admin", "outbound_connection_routes", "mcp_tools_outbound"))
 TESTS = ("tests/unit/test_runner_main.cpp",) + tuple(f"tests/unit/server/{n}.cpp" for n in (
     "fake_vendor/fake_vendor", "test_outbound_connection_admin", "test_outbound_connection_routes",
     "test_mcp_tools_outbound", "test_step_up_policy", "test_authz_topology_floor"))
@@ -97,8 +104,9 @@ MUTANTS = [
         ('              {"quota_group", c.spec.quota_group},\n              {"has_credential"',
          '              {"has_credential"')]),
     ("17-quota-group-not-in-projection", "outbound_connection_admin.cpp", [
-        ('                {"quota_group", c.spec.quota_group},\n                {"allowed_definitions"',
-         '                {"allowed_definitions"')]),
+        ('                {"quota_group", c.spec.quota_group},\n'
+         '                {"tls", tls_projection(c.spec.tls)},',
+         '                {"tls", tls_projection(c.spec.tls)},')]),
     ("18-quota-group-not-in-audit-detail", "outbound_connection_admin.cpp", [
         ("audit_token(spec.quota_group)", "std::string{}")]),
     ("19-quota-group-audit-text-unneutralised", "outbound_connection_admin.cpp", [
@@ -122,8 +130,8 @@ MUTANTS = [
     ("25-next-revision-not-in-view", "outbound_connection_admin.cpp", [
         ('              {"next_revision", c.next_revision},\n', "")]),
     ("26-unusable-staged-credential-is-a-caller-fault", "outbound_connection_admin.cpp", [
-        ('"credential again or discard it",\n                false, false};',
-         '"credential again or discard it",\n                false, true};')]),
+        ('"again or discard it",\n                false, false};',
+         '"again or discard it",\n                false, true};')]),
     ("27-discard-body-takes-a-revision", "outbound_connection_admin.cpp", [
         ('!(has_revision && key == "revision")', '!(key == "revision")')]),
     ("28-negative-next-revision-accepted", "outbound_connection_admin.cpp", [
@@ -169,9 +177,11 @@ MUTANTS = [
          '"request body too large");\n            return std::nullopt;')]),
     # "refusal_of: an unusable current credential is a fixed 409 that stages nothing"
     ("40-unusable-current-credential-is-a-caller-fault", "outbound_connection_admin.cpp", [
-        ('"its credential",\n                false, false};', '"its credential",\n                false, true};')]),
+        ('"with its credential",\n                false, false};',
+         '"with its credential",\n                false, true};')]),
     ("41-unusable-current-credential-is-retryable", "outbound_connection_admin.cpp", [
-        ('"its credential",\n                false, false};', '"its credential",\n                true, false};')]),
+        ('"with its credential",\n                false, false};',
+         '"with its credential",\n                true, false};')]),
     # The test of a staged credential: its body, its refusals, its answer and its audit rows.
     ("42-test-body-takes-no-revision", "outbound_connection_admin.cpp", [
         ("const bool has_revision = op != CredentialOp::Discard;",
@@ -321,6 +331,153 @@ MUTANTS = [
          "            static_cast<void>(deps_.audit_fn(req, action.verb, \"failure\", kTargetType, "
          "target,\n                                             ob::refusal_audit_detail(\n"
          "                detail::ensure_correlation_id(res), \"test_failed\", slug)));")]),
+    # The TLS trust settings of a connection.
+    ("78-tls-key-refused", "outbound_connection_admin.cpp", [
+        ('key != "oauth" && key != "tls" &&', 'key != "oauth" &&')]),
+    ("79-tls-not-marked-stated", "outbound_connection_admin.cpp", [
+        ("        out.tls_stated = true;\n", "        out.tls_stated = false;\n")]),
+    ("80-tls-null-reads-as-defaults", "outbound_connection_admin.cpp", [
+        ("    if (value.is_null())\n        return std::optional<TlsSettings>{};",
+         "    if (value.is_null())\n        return std::optional<TlsSettings>{TlsSettings{}};")]),
+    ("81-ca-bundle-not-canonicalised", "outbound_connection_admin.cpp", [
+        ("            settings.ca_pem = std::move(*canonical);", "            settings.ca_pem = *pem;")]),
+    ("82-pins-not-canonicalised", "outbound_connection_admin.cpp", [
+        ("        settings.spki_pins = std::move(*canonical);",
+         "        for (const auto& entry : *it)\n"
+         "            settings.spki_pins.push_back(*entry.get_ptr<const std::string*>());\n"
+         "        static_cast<void>(canonical);")]),
+    ("83-too-many-certificates-text-swapped", "outbound_connection_admin.cpp", [
+        ('return "tls.ca_pem is limited to 12 certificates";',
+         'return "tls.ca_pem is limited to 24576 bytes";')]),
+    ("84-duplicate-pin-text-swapped", "outbound_connection_admin.cpp", [
+        ('return "tls.spki_pins names a pin twice";', 'return "tls.spki_pins is limited to 8 entries";')]),
+    ("85-not-authority-text-swapped", "outbound_connection_admin.cpp", [
+        ('return "tls.ca_pem holds a certificate that is not a certificate authority";',
+         'return "tls.ca_pem must hold only PEM certificates";')]),
+    ("86-tls-floor-not-judged", "outbound_connection_admin.cpp", [
+        ('        if (!floor)\n            return std::unexpected(BodyFault{"tls.min_version must be 1.2 or 1.3"});\n'
+         "        settings.min_version = *floor;",
+         "        settings.min_version = floor.value_or(TlsFloor::Tls12);")]),
+    ("87-tls-pins-must-be-strings-not-judged", "outbound_connection_admin.cpp", [
+        ("            if (pin == nullptr)\n                return std::unexpected(BodyFault{kShape});\n"
+         "            pins.push_back(*pin);",
+         "            if (pin != nullptr)\n                pins.push_back(*pin);")]),
+    ("88-tls-required-is-not-a-409", "outbound_connection_admin.cpp", [
+        ('return caller(409, "the connection has TLS settings and the body does not state them",',
+         'return caller(400, "the connection has TLS settings and the body does not state them",')]),
+    ("89-tls-required-says-nothing-to-send", "outbound_connection_admin.cpp", [
+        ('                      "send tls with the settings to keep, or null to remove them");',
+         "                      {});")]),
+    ("90-tls-required-is-a-server-fault", "outbound_connection_admin.cpp", [
+        ('        return caller(409, "the connection has TLS settings and the body does not state them",\n'
+         '                      "send tls with the settings to keep, or null to remove them");',
+         '        return {409, "the connection has TLS settings and the body does not state them",\n'
+         '                "send tls with the settings to keep, or null to remove them", false, false};')]),
+    ("91-bad-tls-is-a-409", "outbound_connection_admin.cpp", [
+        ('return caller(400, "tls settings are not valid: set a CA bundle, a pin or min_version 1.3, "',
+         'return caller(409, "tls settings are not valid: set a CA bundle, a pin or min_version 1.3, "')]),
+    ("92-view-without-tls", "outbound_connection_admin.cpp", [
+        ('    view["tls"] = tls_json(c.spec.tls);\n', "")]),
+    ("93-view-without-certificate-entries", "outbound_connection_admin.cpp", [
+        ('                {"ca_certificates", std::move(certificates)},\n',
+         '                {"ca_certificates", json::array()},\n')]),
+    ("94-view-without-pins", "outbound_connection_admin.cpp", [
+        ('                {"spki_pins", tls->spki_pins},\n', '                {"spki_pins", json::array()},\n')]),
+    ("95-projection-without-tls", "outbound_connection_admin.cpp", [
+        ('                {"tls", tls_projection(c.spec.tls)},\n', "")]),
+    ("96-projection-shows-the-bundle", "outbound_connection_admin.cpp", [
+        ('    return json{{"custom_ca", !tls->ca_pem.empty()},',
+         '    return json{{"ca_pem", tls->ca_pem}, {"custom_ca", !tls->ca_pem.empty()},')]),
+    ("97-projection-shows-the-pins", "outbound_connection_admin.cpp", [
+        ('                {"spki_pins", tls->spki_pins.size()},\n', '                {"spki_pins", tls->spki_pins},\n')]),
+    ("98-projection-custom-ca-always-true", "outbound_connection_admin.cpp", [
+        ('{"custom_ca", !tls->ca_pem.empty()}', '{"custom_ca", true}')]),
+    ("99-audit-without-tls", "outbound_connection_admin.cpp", [
+        ('    out += " tls=" + tls_audit_words(spec.tls);\n', "")]),
+    ("100-audit-names-every-before", "outbound_connection_admin.cpp", [
+        ("    if (before != nullptr && before->tls != spec.tls)", "    if (before != nullptr)")]),
+    ("101-audit-never-names-the-before", "outbound_connection_admin.cpp", [
+        ("    if (before != nullptr && before->tls != spec.tls)",
+         "    if (false && before != nullptr && before->tls != spec.tls)")]),
+    ("102-audit-shows-the-whole-digest", "outbound_connection_admin.cpp", [
+        ("digest->substr(0, 16)", "*digest")]),
+    ("103-audit-miscounts-certificates", "outbound_connection_admin.cpp", [
+        ("    const auto certificates = describe_ca_bundle(tls->ca_pem).size();",
+         "    const auto certificates = describe_ca_bundle(tls->ca_pem).size() + 1;")]),
+    ("104-audit-counts-no-pins", "outbound_connection_admin.cpp", [
+        ('",pins:" + std::to_string(tls->spki_pins.size())', '",pins:0"')]),
+    ("105-audit-omits-the-floor", "outbound_connection_admin.cpp", [
+        ('",min:" + std::string{name(tls->min_version)} +', '",min:1.2" +')]),
+    ("106-audit-shows-the-bundle", "outbound_connection_admin.cpp", [
+        ('",trust:" + (digest ? digest->substr(0, 16) : std::string{"unknown"});',
+         '",trust:" + (digest ? digest->substr(0, 16) : std::string{"unknown"}) + tls->ca_pem;')]),
+    # The replace handler: tls_required is decided from the body and the connection read.
+    ("107-tls-required-never", "outbound_connection_routes.cpp", [
+        ("    return !body.tls_stated && current.spec.tls;",
+         "    return false && !body.tls_stated && current.spec.tls;")]),
+    ("108-tls-required-without-settings", "outbound_connection_routes.cpp", [
+        ("    return !body.tls_stated && current.spec.tls;", "    return !body.tls_stated;")]),
+    # A replace that leaves out `tls` and names another revision is `changed` in the route.
+    ("109-stale-leave-out-reaches-the-store", "outbound_connection_routes.cpp", [
+        ("    return !body.tls_stated && body.revision != current.revision;",
+         "    return false && !body.tls_stated && body.revision != current.revision;")]),
+    ("110-tls-required-when-stated", "outbound_connection_routes.cpp", [
+        ("    return !body.tls_stated && current.spec.tls;", "    return current.spec.tls.has_value();")]),
+    ("115-stale-answer-when-tls-is-stated", "outbound_connection_routes.cpp", [
+        ("    return !body.tls_stated && body.revision != current.revision;",
+         "    return body.revision != current.revision;")]),
+    ("116-stale-answer-only-for-a-connection-with-settings", "outbound_connection_routes.cpp", [
+        ("    return !body.tls_stated && body.revision != current.revision;",
+         "    return !body.tls_stated && current.spec.tls && body.revision != current.revision;")]),
+    ("117-stale-answer-is-tls-required", "outbound_connection_routes.cpp", [
+        ("                 if (tls_left_out_stale(*body, *current)) {\n"
+         "                     refuse_error(req, res, kUpdate, target, ob::ConnectionError::Changed,",
+         "                 if (tls_left_out_stale(*body, *current)) {\n"
+         "                     refuse_error(req, res, kUpdate, target, ob::ConnectionError::TlsRequired,")]),
+    ("118-stale-answer-after-the-attempted-row", "outbound_connection_routes.cpp", [
+        ("                 if (tls_left_out_stale(*body, *current)) {\n"
+         "                     refuse_error(req, res, kUpdate, target, ob::ConnectionError::Changed,\n"
+         "                                  body->spec.slug);\n"
+         "                     return;\n"
+         "                 }\n", ""),
+        ("                 const auto done =\n"
+         "                     deps_.store->update(current->id, body->revision, body->spec, credential);",
+         "                 if (tls_left_out_stale(*body, *current)) {\n"
+         "                     refuse_error(req, res, kUpdate, target, ob::ConnectionError::Changed,\n"
+         "                                  body->spec.slug);\n"
+         "                     return;\n"
+         "                 }\n"
+         "                 const auto done =\n"
+         "                     deps_.store->update(current->id, body->revision, body->spec, credential);")]),
+    ("111-tls-required-answers-changed", "outbound_connection_routes.cpp", [
+        ("refuse_error(req, res, kUpdate, target, ob::ConnectionError::TlsRequired,",
+         "refuse_error(req, res, kUpdate, target, ob::ConnectionError::Changed,")]),
+    ("112-tls-required-after-the-attempted-row", "outbound_connection_routes.cpp", [
+        ("                 if (tls_left_out(*body, *current)) {\n"
+         "                     refuse_error(req, res, kUpdate, target, ob::ConnectionError::TlsRequired,\n"
+         "                                  body->spec.slug);\n"
+         "                     return;\n"
+         "                 }\n", ""),
+        ("                 const auto done =\n"
+         "                     deps_.store->update(current->id, body->revision, body->spec, credential);",
+         "                 if (tls_left_out(*body, *current)) {\n"
+         "                     refuse_error(req, res, kUpdate, target, ob::ConnectionError::TlsRequired,\n"
+         "                                  body->spec.slug);\n"
+         "                     return;\n"
+         "                 }\n"
+         "                 const auto done =\n"
+         "                     deps_.store->update(current->id, body->revision, body->spec, credential);")]),
+    # The read-only `ca_certificates` of a tls object read is refused when it is sent back.
+    ("119-tls-accepts-the-read-only-member", "outbound_connection_admin.cpp", [
+        ('only_keys(value, {"ca_pem", "spki_pins", "min_version"})',
+         'only_keys(value, {"ca_pem", "spki_pins", "min_version", "ca_certificates"})')]),
+    # The MCP schemas: the key is required, so a reply without it does not pass.
+    ("113-mcp-get-schema-does-not-require-tls", "mcp_tools_outbound.cpp", [
+        ('"quota_group","tls","allowed_definitions"],"additionalProperties":false})j";',
+         '"quota_group","allowed_definitions"],"additionalProperties":false})j";')]),
+    ("114-mcp-list-schema-does-not-require-tls", "mcp_tools_outbound.cpp", [
+        ('"quota_group","tls","allowed_definitions"],"additionalProperties":false}},"total"',
+         '"quota_group","allowed_definitions"],"additionalProperties":false}},"total"')]),
 ]
 
 

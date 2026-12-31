@@ -353,6 +353,21 @@ static_assert(errno_rows_unique(kReadStatusRows));
     return out;
 }
 
+/// The refused mounts of a PosixFs, in the spellings it tests them in. Built once and shared by every PosixFs made from
+/// it, so a caller that opens many files over one long mount list spells the list once.
+struct PreparedMounts {
+    std::unordered_set<std::string> hops; // network_mounts (and any respelled), collapsed: the hop and entry tests
+    std::vector<std::string> judged;      // network_mounts alone, in the spelling open_checked judges a path in
+};
+
+[[nodiscard]] inline PreparedMounts prepare_mounts(const std::vector<std::string>& network_mounts) {
+    PreparedMounts out;
+    out.judged = judged_mounts(network_mounts);
+    for (const auto& m : network_mounts)
+        out.hops.insert(kept_spelling(m));
+    return out;
+}
+
 } // namespace posix_detail
 
 // What acquire() answers: the directory reached, or why not. With the descriptor stack on, `held` is a
@@ -580,22 +595,32 @@ namespace posix_detail {
 
 } // namespace posix_detail
 
+/// Names the PosixFs constructor over a prepared mount set, so that no braced argument of the other one can mean it.
+struct FromPrepared {
+    explicit FromPrepared() = default;
+};
+
 class PosixFs {
 public:
     explicit PosixFs(const std::vector<std::string>& network_mounts = {}, AccessLog log = {},
                      PosixFsOptions opts = {})
-        : judged_(posix_detail::judged_mounts(network_mounts)), log_(std::move(log)), opts_(std::move(opts)) {
+        : log_(std::move(log)), opts_(std::move(opts)) {
         if (!opts_.read_dir)
             opts_.read_dir = [](DIR* d) { return ::readdir(d); };
         // The three sets keep their own input ranges; each stores the one collapsed spelling a path is compared in.
-        for (const auto& m : network_mounts)
-            mounts_.insert(posix_detail::kept_spelling(m));
+        auto refused = std::make_shared<posix_detail::PreparedMounts>(posix_detail::prepare_mounts(network_mounts));
         for (const auto& m : opts_.folded_mounts)
             folded_.insert(posix_detail::judged_spelling(posix_detail::kept_spelling(m)));
         for (const auto& m : opts_.respelled) {
             respelled_.insert(posix_detail::kept_spelling(m));
-            mounts_.insert(posix_detail::kept_spelling(m));
+            refused->hops.insert(posix_detail::kept_spelling(m));
         }
+        refused_ = std::move(refused);
+    }
+
+    /// Over a set prepared once (never null), with the default options and no access log: nothing of the list is copied.
+    PosixFs(FromPrepared, std::shared_ptr<const posix_detail::PreparedMounts> refused) : refused_(std::move(refused)) {
+        opts_.read_dir = [](DIR* d) { return ::readdir(d); };
     }
 
     // Opens `path` (absolute) one component at a time from "/". Never a path-string open below "/".
@@ -719,7 +744,7 @@ public:
         const auto parts = components_of(path);
         if (!parts || std::ranges::find(*parts, "..") != parts->end() || std::ranges::find(*parts, ".") != parts->end())
             return fail(ReadStatus::invalid);
-        if (local_path::posix_under_mount(posix_detail::judged_spelling(spelled), judged_))
+        if (local_path::posix_under_mount(posix_detail::judged_spelling(spelled), refused_->judged))
             return fail(ReadStatus::mount_refused);
         if (mode.refuse_pseudo_paths && local_path::posix_pseudo_fs_path(spelled))
             return fail(ReadStatus::mount_refused, 0, local_path::Refusal::pseudo_filesystem);
@@ -910,7 +935,7 @@ private:
                         DirEntry de{e->d_name, DirEntry::Type::other};
                         de.gap = gap;
                         take(std::move(de));
-                    } else if (const auto type = classify_dirent(fd, dir, *e, mounts_, log_)) {
+                    } else if (const auto type = classify_dirent(fd, dir, *e, refused_->hops, log_)) {
                         DirEntry de{e->d_name, *type};
                         de.file_id = static_cast<std::uint64_t>(e->d_ino);
                         take(std::move(de));
@@ -949,7 +974,7 @@ private:
 
     /// The mount test of the walk: `path` is a mount the leg was told never to open.
     [[nodiscard]] bool refused_hop(const std::string& path) const {
-        return mounts_.contains(path) || (!folded_.empty() && folded_.contains(posix_detail::judged_spelling(path)));
+        return refused_->hops.contains(path) || (!folded_.empty() && folded_.contains(posix_detail::judged_spelling(path)));
     }
 
     /// The gap of an entry that is a mount only in another spelling: a `respelled` entry, or one matching a folded
@@ -962,7 +987,7 @@ private:
             return std::nullopt;
         const std::string full = walk_detail::join(dir, name);
         const bool respelled = respelled_.contains(full);
-        if (!respelled && mounts_.contains(full))
+        if (!respelled && refused_->hops.contains(full))
             return std::nullopt;
         if (!folded_.empty() && folded_.contains(posix_detail::judged_spelling(full)))
             return GapCause::network_mount;
@@ -1127,10 +1152,9 @@ private:
     // kMaxPositionDepth + 1 in all (a Position names at most kMaxPositionDepth directories).
     static constexpr std::size_t kMaxHeld = yuzu::shared::file_search::kMaxPositionDepth;
 
-    std::unordered_set<std::string> mounts_; // network_mounts and options.respelled, collapsed (kept_spelling): the hop and entry tests
-    std::vector<std::string> judged_;        // network_mounts alone, in the spelling open_checked judges a path in
+    std::shared_ptr<const posix_detail::PreparedMounts> refused_; // network_mounts, with options.respelled in its hops
     std::unordered_set<std::string> folded_; // options.folded_mounts, judged: the hop and entry tests of the walk
-    std::unordered_set<std::string> respelled_; // options.respelled: listed as a gap, never entered (also in mounts_)
+    std::unordered_set<std::string> respelled_; // options.respelled: listed as a gap, never entered (also a refused hop)
     AccessLog log_;
     PosixFsOptions opts_;
     mutable std::vector<Held> stack_;
