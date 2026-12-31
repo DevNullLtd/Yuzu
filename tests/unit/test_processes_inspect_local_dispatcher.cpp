@@ -194,11 +194,11 @@ TEST_CASE("processes inspect: invalid parameters are refused with a typed token 
         std::string pid, facet, start_time, token;
     };
     const Case cases[] = {
-        {"abc", "caps", "", "process_introspect:invalid_pid"},
-        {"", "caps", "", "process_introspect:invalid_pid"},
-        {"4242", "", "", "process_introspect:invalid_facet"},
-        {"4242", "all", "", "process_introspect:invalid_facet"},
-        {"4242", "caps", "zz", "process_introspect:invalid_start_time"},
+        {"abc", "caps", "", "processes:inspect:invalid_pid"},
+        {"", "caps", "", "processes:inspect:invalid_pid"},
+        {"4242", "", "", "processes:inspect:invalid_facet"},
+        {"4242", "all", "", "processes:inspect:invalid_facet"},
+        {"4242", "caps", "zz", "processes:inspect:invalid_start_time"},
     };
     for (const auto& c : cases) {
         const auto r = inspect(*plugin, c.pid, c.facet, c.start_time);
@@ -289,7 +289,7 @@ TEST_CASE("processes inspect (Linux): the start_time token from one inspect guar
     CHECK(reused.rc == 0);
     const auto rows = captured_rows(reused.captured);
     REQUIRE(rows.size() == 1);
-    CHECK(rows[0] == "status|inspect|unavailable|linux:process_introspect:pid_reused");
+    CHECK(rows[0] == "status|inspect|unavailable|linux:processes:inspect:pid_reused");
     CHECK(reused.result_status == YUZU_RESULT_STATUS_UNAVAILABLE);
 }
 
@@ -305,8 +305,8 @@ TEST_CASE("processes inspect (Linux): a pid that cannot exist answers a typed no
     const auto rows = captured_rows(r.captured);
     REQUIRE(rows.size() == 1); // no data rows
     // Host-independent: a CI host may mount /proc with hidepid.
-    CHECK((rows[0] == "status|inspect|unavailable|linux:process_introspect:no_such_process" ||
-           rows[0] == "status|inspect|unavailable|linux:process_introspect:no_such_process_or_hidden"));
+    CHECK((rows[0] == "status|inspect|unavailable|linux:processes:inspect:no_such_process" ||
+           rows[0] == "status|inspect|unavailable|linux:processes:inspect:no_such_process_or_hidden"));
     CHECK(r.result_status == YUZU_RESULT_STATUS_UNAVAILABLE);
     CHECK(r.result_completeness == YUZU_RESULT_COMPLETENESS_UNKNOWN);
 }
@@ -325,7 +325,7 @@ TEST_CASE("processes inspect (macOS): sched of the test's own pid answers the ni
     CHECK(r.rc == 0);
     const auto rows = captured_rows(r.captured);
     REQUIRE(rows.size() == 3);
-    CHECK(rows[0] == "status|inspect|constrained|macos:process_introspect:sched:nice_only");
+    CHECK(rows[0] == "status|inspect|constrained|macos:processes:inspect:sched:nice_only");
     const std::string expect_prefix = "target|" + own_pid() + "|";
     CHECK(rows[1].starts_with(expect_prefix));
     CHECK(rows[1].ends_with("|sched"));
@@ -366,7 +366,7 @@ TEST_CASE("processes inspect (macOS): the five unsupported facets answer one sta
         CHECK(r.rc == 0);
         const auto rows = captured_rows(r.captured);
         REQUIRE(rows.size() == 1);
-        CHECK(rows[0] == std::string{"status|inspect|unsupported|macos:process_introspect:"} + c.token);
+        CHECK(rows[0] == std::string{"status|inspect|unsupported|macos:processes:inspect:"} + c.token);
         CHECK(r.result_status == YUZU_RESULT_STATUS_UNAVAILABLE);
         CHECK(r.result_completeness == YUZU_RESULT_COMPLETENESS_UNKNOWN);
     }
@@ -398,7 +398,7 @@ TEST_CASE("processes inspect (macOS): the start_time token from one inspect guar
     const auto reused = inspect(*plugin, own_pid(), "sched", other);
     const auto rows = captured_rows(reused.captured);
     REQUIRE(rows.size() == 1);
-    CHECK(rows[0] == "status|inspect|unavailable|macos:process_introspect:pid_reused");
+    CHECK(rows[0] == "status|inspect|unavailable|macos:processes:inspect:pid_reused");
     CHECK(reused.result_status == YUZU_RESULT_STATUS_UNAVAILABLE);
 }
 
@@ -413,7 +413,7 @@ TEST_CASE("processes inspect (macOS): a pid that cannot exist answers no_such_pr
     CHECK(r.rc == 0);
     const auto rows = captured_rows(r.captured);
     REQUIRE(rows.size() == 1);
-    CHECK(rows[0] == "status|inspect|unavailable|macos:process_introspect:no_such_process");
+    CHECK(rows[0] == "status|inspect|unavailable|macos:processes:inspect:no_such_process");
     CHECK(r.result_status == YUZU_RESULT_STATUS_UNAVAILABLE);
     CHECK(r.result_completeness == YUZU_RESULT_COMPLETENESS_UNKNOWN);
 }
@@ -432,7 +432,7 @@ TEST_CASE("processes inspect (Windows): sched of the test's own pid has the clos
     const auto rows = captured_rows(r.captured);
     REQUIRE(rows.size() == 3);
     CHECK(rows[0] ==
-          "status|inspect|constrained|windows:process_introspect:sched:class_and_affinity");
+          "status|inspect|constrained|windows:processes:inspect:sched:class_and_affinity");
     const std::regex target_shape{R"(^target\|)" + own_pid() +
                                   R"(\|00000000\.[0-9]{1,20}\|sched$)"};
     CHECK(std::regex_match(rows[1], target_shape));
@@ -469,7 +469,7 @@ TEST_CASE("processes inspect (Windows): the start_time token from one inspect gu
     const auto reused = inspect(*plugin, own_pid(), "sched", other);
     const auto rows = captured_rows(reused.captured);
     REQUIRE(rows.size() == 1);
-    CHECK(rows[0] == "status|inspect|unavailable|windows:process_introspect:pid_reused");
+    CHECK(rows[0] == "status|inspect|unavailable|windows:processes:inspect:pid_reused");
     CHECK(reused.result_status == YUZU_RESULT_STATUS_UNAVAILABLE);
 }
 
@@ -485,7 +485,7 @@ TEST_CASE("processes inspect (Windows): an unsupported facet answers one status 
     const auto rows = captured_rows(r.captured);
     REQUIRE(rows.size() == 1);
     CHECK(rows[0] ==
-          "status|inspect|unsupported|windows:process_introspect:caps:no_os_equivalent");
+          "status|inspect|unsupported|windows:processes:inspect:caps:no_os_equivalent");
     CHECK(r.result_status == YUZU_RESULT_STATUS_UNAVAILABLE);
     CHECK(r.result_completeness == YUZU_RESULT_COMPLETENESS_UNKNOWN);
 }

@@ -73,12 +73,12 @@ struct Request {
 parse_request(std::string_view pid, std::string_view facet, std::string_view start_time) {
     const auto p = parse_pid(pid);
     if (!p)
-        return std::unexpected{std::string_view{"process_introspect:invalid_pid"}};
+        return std::unexpected{std::string_view{"processes:inspect:invalid_pid"}};
     const auto f = parse_facet(facet);
     if (!f)
-        return std::unexpected{std::string_view{"process_introspect:invalid_facet"}};
+        return std::unexpected{std::string_view{"processes:inspect:invalid_facet"}};
     if (!start_time.empty() && !valid_start_time_token(start_time))
-        return std::unexpected{std::string_view{"process_introspect:invalid_start_time"}};
+        return std::unexpected{std::string_view{"processes:inspect:invalid_start_time"}};
     return Request{*p, *f, std::string{start_time}};
 }
 
@@ -199,9 +199,9 @@ inline void report(yuzu::CommandContext& ctx, const Inspection& r) {
 
 namespace detail {
 
-inline constexpr std::string_view kTok = "linux:process_introspect:";
-inline constexpr std::string_view kMacTok = "macos:process_introspect:";
-inline constexpr std::string_view kWinTok = "windows:process_introspect:";
+inline constexpr std::string_view kTok = "linux:processes:inspect:";
+inline constexpr std::string_view kMacTok = "macos:processes:inspect:";
+inline constexpr std::string_view kWinTok = "windows:processes:inspect:";
 
 [[nodiscard]] inline Inspection refuse(StatusState s, std::string_view cause,
                                        std::string_view tok = kTok) {

@@ -147,7 +147,7 @@ std::vector<std::string> facet_rows(const Inspection& r) {
                              : std::vector<std::string>{};
 }
 
-std::string tok(const std::string& s) { return "linux:process_introspect:" + s; }
+std::string tok(const std::string& s) { return "linux:processes:inspect:" + s; }
 
 constexpr Facet kAll[] = {Facet::resource_limits, Facet::sigmasks, Facet::caps,
                           Facet::seccomp,         Facet::oom,      Facet::sched};
@@ -883,13 +883,13 @@ TEST_CASE("processes inspect parse_request", "[processes_inspect]") {
     CHECK(parse_request("4242", "caps", "").has_value());
     CHECK(parse_request("4242", "caps", kToken).has_value());
     CHECK(parse_request("4242", "caps", "")->start_time.empty());
-    CHECK(parse_request("", "caps", "").error() == "process_introspect:invalid_pid");
-    CHECK(parse_request("0", "caps", "").error() == "process_introspect:invalid_pid");
-    CHECK(parse_request("4242", "", "").error() == "process_introspect:invalid_facet");
-    CHECK(parse_request("4242", "all", "").error() == "process_introspect:invalid_facet");
-    CHECK(parse_request("4242", "caps", "zz").error() == "process_introspect:invalid_start_time");
+    CHECK(parse_request("", "caps", "").error() == "processes:inspect:invalid_pid");
+    CHECK(parse_request("0", "caps", "").error() == "processes:inspect:invalid_pid");
+    CHECK(parse_request("4242", "", "").error() == "processes:inspect:invalid_facet");
+    CHECK(parse_request("4242", "all", "").error() == "processes:inspect:invalid_facet");
+    CHECK(parse_request("4242", "caps", "zz").error() == "processes:inspect:invalid_start_time");
     CHECK(parse_request("4242", "caps", "0123ABCD.1").error() ==
-          "process_introspect:invalid_start_time");
+          "processes:inspect:invalid_start_time");
 }
 
 TEST_CASE("processes inspect execute_inspect: validation, dispatch and containment",
@@ -907,9 +907,9 @@ TEST_CASE("processes inspect execute_inspect: validation, dispatch and containme
         CHECK(g_exec.leg_calls == 0);
     }
     for (const auto& bad : std::vector<std::pair<const char*, const char*>>{
-             {"pid", "process_introspect:invalid_pid"},
-             {"facet", "process_introspect:invalid_facet"},
-             {"start_time", "process_introspect:invalid_start_time"}}) {
+             {"pid", "processes:inspect:invalid_pid"},
+             {"facet", "processes:inspect:invalid_facet"},
+             {"start_time", "processes:inspect:invalid_start_time"}}) {
         g_exec = ExecArgs{};
         g_exec.leg = &counting_leg;
         if (std::string{bad.first} == "pid")
@@ -1016,7 +1016,7 @@ Inspection run_mac(const MacFake& fk, Facet f, const std::string& start_time = {
     return inspect_macos(req(f, start_time), fk.src());
 }
 
-const std::string kMacTokPrefix = "macos:process_introspect:";
+const std::string kMacTokPrefix = "macos:processes:inspect:";
 
 } // namespace
 
@@ -1341,7 +1341,7 @@ namespace {
 
 constexpr std::uint64_t kWinFiletime = 133000000000000001ULL;
 const std::string kWinToken = "00000000.133000000000000001";
-const std::string kWinTokPrefix = "windows:process_introspect:";
+const std::string kWinTokPrefix = "windows:processes:inspect:";
 
 /// A complete read of pid 4242: opened, alive at both waits, Normal class, CPUs 0-7.
 yuzu::agent::ProcSnapshotResult win_complete() {

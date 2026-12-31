@@ -24,6 +24,8 @@ MATCHER_TEST = REPO_ROOT / "tests" / "unit" / "server" / "test_result_set_matche
 PARSERS = (REPO_ROOT / "agents" / "plugins" / "processes" / "src"
            / "processes_inspect_parsers.hpp")
 
+LEGS = PARSERS.with_name("processes_inspect_legs.hpp")
+
 EXPECTED_COLUMNS = ["row_kind"] + [f"field_{i}" for i in range(1, 5)]
 ROW_KINDS = ["status", "target", "limit", "sigmask", "cap", "seccomp", "oom", "sched"]
 
@@ -132,6 +134,17 @@ class ProcessesInspectDefinitionContract(unittest.TestCase):
         self.assertEqual(spec["compatibility"]["requiredPlugins"], ["processes"])
         self.assertEqual(spec["type"], "question")  # read-only: the catalogue gate relies on it
         self.assertEqual(doc["status"]["phase"], "active")
+
+    def test_every_cited_status_token_uses_a_prefix_of_the_legs_header(self):
+        prefixes = re.findall(r'k(?:Mac|Win)?Tok = "([a-z:_]+)"', LEGS.read_text(encoding="utf-8"))
+        self.assertEqual(prefixes, ["linux:processes:inspect:", "macos:processes:inspect:",
+                                    "windows:processes:inspect:"])
+        cited = re.findall(r"\b(?:linux|macos|windows):[a-z_]+:[a-z_:]+",
+                           DEFINITION.read_text(encoding="utf-8"))
+        self.assertTrue(cited)
+        for token in cited:
+            with self.subTest(token=token):
+                self.assertTrue(token.startswith(tuple(prefixes)), token)
 
     def test_description_states_one_process_and_never_disclosed_and_no_gate(self):
         metadata = _definition()["metadata"]

@@ -1570,7 +1570,7 @@ TEST_CASE("matcher: processes inspect columns read the five-cell rows and no nar
     // The status row has four cells, so it answers no column, the discriminator included.
     CHECK_FALSE(inspect_matches("row_kind", "status", "status|inspect|supported|-"));
     const std::string refused =
-        "status|inspect|unavailable|linux:process_introspect:pid_reused";
+        "status|inspect|unavailable|linux:processes:inspect:pid_reused";
     CHECK_FALSE(inspect_matches("row_kind", "status", refused));
     CHECK_FALSE(inspect_matches("field_2", "unavailable", refused));
 

@@ -17,7 +17,7 @@
 ##   sched            /proc/<pid>/stat (policy, nice, rt priority) and status (Cpus_allowed_list)
 ##   macOS:           libproc only (one proc_pidinfo(PROC_PIDTBSDINFO) call, one
 ##                    proc_pid_rusage(RUSAGE_INFO_V0) call and the kern.bootsessionuuid sysctl), never a task port. sched answers the nice
-##                    value only (CONSTRAINED, macos:process_introspect:sched:nice_only, or
+##                    value only (CONSTRAINED, macos:processes:inspect:sched:nice_only, or
 ##                    sched:malformed for a nice value outside -20 to 20);
 ##                    resource_limits, sigmasks and oom answer `unsupported`
 ##                    (not_exposed_by_libproc) and caps and seccomp answer `unsupported`
@@ -26,7 +26,7 @@
 ##                    torn_read.
 ##   Windows:         one process handle with PROCESS_QUERY_LIMITED_INFORMATION and SYNCHRONIZE
 ##                    only. sched answers the priority class and the primary processor group's CPU
-##                    list (CONSTRAINED, windows:process_introspect:sched:class_and_affinity, or
+##                    list (CONSTRAINED, windows:processes:inspect:sched:class_and_affinity, or
 ##                    sched:unreadable, sched:malformed or sched:affinity_outside_primary_group);
 ##                    resource_limits answers `unsupported` (not_exposed_for_another_process) and
 ##                    sigmasks, caps, seccomp and oom answer `unsupported` (no_os_equivalent).
@@ -133,7 +133,7 @@ spec:
         platforms: [windows, linux, darwin]
       - name: field_3
         type: string
-        description: 'status: reason token(s) for a non-supported read, "-" when complete; tokens look like linux:process_introspect:pid_reused, macos:process_introspect:sched:nice_only or windows:process_introspect:sched:class_and_affinity. target: the facet inspected. limit: the hard limit, a number or unlimited. seccomp: NoNewPrivs, 0 or 1, or "-". sched: the realtime priority, 0 to 99, or "-" on macOS and Windows.'
+        description: 'status: reason token(s) for a non-supported read, "-" when complete; tokens look like linux:processes:inspect:pid_reused, macos:processes:inspect:sched:nice_only or windows:processes:inspect:sched:class_and_affinity. target: the facet inspected. limit: the hard limit, a number or unlimited. seccomp: NoNewPrivs, 0 or 1, or "-". sched: the realtime priority, 0 to 99, or "-" on macOS and Windows.'
         example: unlimited
         platforms: [windows, linux, darwin]
       - name: field_4
