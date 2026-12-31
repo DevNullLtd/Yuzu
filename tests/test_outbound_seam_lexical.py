@@ -59,6 +59,15 @@ Live from PR 3.5:
  16c. `outbound_credential_trial.{hpp,cpp}`: never names `OAuthTokenSource`, starts no thread and
      sleeps never, calls `call_token_endpoint(` once, and logs through one spdlog call whose
      arguments are the format literal, the connection id and the fixed result.
+Live from the TLS trust settings (3.3a):
+ 18. every outbound send path carries the connection's TLS settings: the sender's one
+     `to_prepared_request(` call is followed by `.request.tls = snapshot.spec.tls`, and each of its
+     sends is of `prepared_->request`; `call_token_endpoint` sets `request->tls = tls` before its
+     one send, and both of its callers (the token source and the credential test) pass
+     `token_endpoint_tls(<the connection's spec>)`; the files that send, that construct a
+     `PreparedRequest` and that call `to_prepared_request(` are the known ones, so a new send path
+     fails here until it is classified; the replay preview prepares a request for display only and
+     has no transport.
 Check 3 has no target yet (no file includes an outbound store): it is a function with a synthetic
 mutant (a self-test input that must fail) so a target-less check cannot rot. A later PR makes it
 live and extends ONE_ONE_FILES.
@@ -825,6 +834,195 @@ def check17(sender_text):
                      r"[^}]*\.\s*start\s*\(", code, re.S):
         problems.append("run() does not start its workers through a WorkerGroup")
     return problems
+
+
+# --- every send path carries the TLS settings (check 18) -------------------------------------
+TOKEN_CPP = "server/core/src/outbound_token.cpp"
+PREVIEW_CPP = "server/core/src/outbound_replay_preview.cpp"
+PREPARE_HPP = "server/core/src/outbound_prepare.hpp"
+_SEND_RE = re.compile(r"(?:\.|->)\s*send\s*\(")
+_MAKE_PREPARED_RE = re.compile(r"\bto_prepared_request\s*\(")
+_CONSTRUCT_PREPARED_RE = re.compile(r"\bPreparedRequest\s*(?:\w+\s*)?\{")
+# The transport's own files and the httplib helper are not send paths of a request the engine
+# prepares.
+CHECK18_SKIP = ("outbound_transport.hpp", "outbound_transport.cpp", "outbound_http_client.hpp")
+CHECK18_SENDING = {SENDER_CPP, TOKEN_CPP}
+CHECK18_CONSTRUCTING = {PREPARE_HPP, TOKEN_CPP}
+CHECK18_PREPARING = {SENDER_CPP, PREVIEW_CPP, PREPARE_HPP}
+
+
+def check18(files):
+    """Problems with the send paths of `files` ({repo-relative path: text} of every
+    `server/core/src/outbound_*` source): a file that sends, constructs a `PreparedRequest` or
+    calls `to_prepared_request(` and is not one of the known ones; a `to_prepared_request(` call in
+    the sender not followed by `.request.tls = snapshot.spec.tls`; a send in the sender that is not
+    of `prepared_->request`; `call_token_endpoint` not setting `request->tls = tls` before its send;
+    the token source or the credential test not passing `token_endpoint_tls(` of the connection's
+    spec; the replay preview naming a transport. A source scan, best effort: a send reached through
+    an alias or another name is not seen, and it says nothing about what runs."""
+    problems = []
+    code = {rel: _strip_comments(text) for rel, text in files.items()
+            if rel.rsplit("/", 1)[-1] not in CHECK18_SKIP}
+    for rel, c in sorted(code.items()):
+        if _SEND_RE.search(c) and rel not in CHECK18_SENDING:
+            problems.append(rel + ": sends and is not a classified send path")
+        if _CONSTRUCT_PREPARED_RE.search(c) and rel not in CHECK18_CONSTRUCTING:
+            problems.append(rel + ": constructs a PreparedRequest and is not classified")
+        if _MAKE_PREPARED_RE.search(c) and rel not in CHECK18_PREPARING:
+            problems.append(rel + ": calls to_prepared_request( and is not classified")
+    for rel in sorted(CHECK18_SENDING | {PREVIEW_CPP, TRIAL_CPP}):
+        if rel not in code:
+            problems.append(rel + ": not found")
+
+    sender = code.get(SENDER_CPP, "")
+    calls = list(_MAKE_PREPARED_RE.finditer(sender))
+    if not calls:
+        problems.append(SENDER_CPP + ": no to_prepared_request( call")
+    for m in calls:
+        after = sender[m.end():m.end() + 800]
+        if not re.search(r"\b\w+\s*->\s*request\s*\.\s*tls\s*=\s*snapshot\s*\.\s*spec\s*\.\s*tls\s*;",
+                         after):
+            problems.append(SENDER_CPP + ": a to_prepared_request( call is not followed by "
+                            "request.tls = snapshot.spec.tls")
+    sends = list(_SEND_RE.finditer(sender))
+    if len(sends) != 2:
+        problems.append(SENDER_CPP + ": expected two sends, found " + str(len(sends)))
+    for m in sends:
+        if not re.match(r"\s*prepared_\s*->\s*request\s*,", sender[m.end():]):
+            problems.append(SENDER_CPP + ": a send is not of prepared_->request")
+
+    token = code.get(TOKEN_CPP, "")
+    at = re.search(r"\bTokenCall\s+call_token_endpoint\s*\(", token)
+    body = token[at.start():] if at else ""
+    set_at = re.search(r"\brequest\s*->\s*tls\s*=\s*tls\s*;", body)
+    send_at = _SEND_RE.search(body)
+    if at is None or set_at is None or send_at is None or set_at.start() > send_at.start():
+        problems.append(TOKEN_CPP + ": call_token_endpoint does not set request->tls = tls "
+                        "before its send")
+    fetch_at = token.find("OAuthTokenSource::fetch(")
+    if fetch_at < 0 or not re.search(
+            r"\bcall_token_endpoint\s*\([^;]*\btoken_endpoint_tls\s*\(\s*snapshot\s*\.\s*spec\s*\)",
+            token[fetch_at:]):
+        problems.append(TOKEN_CPP + ": the token source does not pass "
+                        "token_endpoint_tls(snapshot.spec)")
+    trial = code.get(TRIAL_CPP, "")
+    if not re.search(r"\bcall_token_endpoint\s*\([^;]*\btoken_endpoint_tls\s*\(\s*"
+                     r"next\s*->\s*connection\s*\.\s*spec\s*\)", trial):
+        problems.append(TRIAL_CPP + ": the credential test does not pass "
+                        "token_endpoint_tls(next->connection.spec)")
+    preview = code.get(PREVIEW_CPP, "")
+    if re.search(r"\btransport\b|\bOutboundTransport\b", preview):
+        problems.append(PREVIEW_CPP + ": names a transport")
+    return problems
+
+
+def read_outbound_sources(root=ROOT):
+    base = pathlib.Path(root) / "server/core/src"
+    return {
+        "server/core/src/" + e.name: e.read_text(encoding="utf-8", errors="replace")
+        for e in sorted(base.iterdir(), key=lambda x: x.name)
+        if e.is_file() and e.name.startswith("outbound_") and e.suffix in (".cpp", ".hpp")
+    }
+
+
+class Check18(unittest.TestCase):
+    """Every send path of the engine carries the connection's TLS settings."""
+
+    def setUp(self):
+        self.real = read_outbound_sources()
+
+    def bad(self, rel, old, new, count=1):
+        self.assertIn(old, self.real[rel], rel + ": anchor " + repr(old))
+        files = dict(self.real)
+        files[rel] = files[rel].replace(old, new, count)
+        return check18(files)
+
+    def test_the_real_send_paths_are_classified(self):
+        self.assertEqual([], check18(self.real))
+
+    def test_the_gate_is_not_vacuous(self):
+        sender = _strip_comments(self.real[SENDER_CPP])
+        self.assertEqual(1, len(_MAKE_PREPARED_RE.findall(sender)))
+        self.assertEqual(2, len(_SEND_RE.findall(sender)))
+        self.assertEqual(1, len(_SEND_RE.findall(_strip_comments(self.real[TOKEN_CPP]))))
+        for rel in CHECK18_SENDING | {PREVIEW_CPP, TRIAL_CPP, PREPARE_HPP}:
+            self.assertIn(rel, self.real)
+
+    def test_a_comment_satisfies_nothing(self):
+        self.assertTrue(self.bad(SENDER_CPP, "made->request.tls = snapshot.spec.tls;",
+                                 "// made->request.tls = snapshot.spec.tls;"))
+        self.assertTrue(self.bad(TOKEN_CPP, "request->tls = tls;", "// request->tls = tls;"))
+        self.assertEqual([], self.bad(TOKEN_CPP, "TokenCall call_token_endpoint(",
+                                      "// transport.send(*x, d); PreparedRequest r{};\n"
+                                      "TokenCall call_token_endpoint("))
+
+    def test_the_sender_must_set_the_settings_where_it_prepares(self):
+        self.assertTrue(self.bad(SENDER_CPP, "made->request.tls = snapshot.spec.tls;", ""))
+        self.assertTrue(self.bad(SENDER_CPP, "made->request.tls = snapshot.spec.tls;",
+                                 "made->request.tls = std::nullopt;"))
+        self.assertTrue(self.bad(SENDER_CPP, "made->request.tls = snapshot.spec.tls;",
+                                 "made->request.tls = rec_.tls;"))
+        # a second preparation with no assignment of its own
+        self.assertTrue(self.bad(
+            SENDER_CPP, "made->request.tls = snapshot.spec.tls;",
+            "made->request.tls = snapshot.spec.tls;\n}\nvoid g() {\n"
+            "auto other = to_prepared_request(std::move(*rendered), \"https\", hp, policy);\n"
+            "other.reset();\nvoid h() {"))
+
+    def test_the_sender_must_send_what_it_prepared(self):
+        self.assertTrue(self.bad(SENDER_CPP, "deps_.transport.send(prepared_->request,",
+                                 "deps_.transport.send(other_request,"))
+        self.assertTrue(self.bad(SENDER_CPP, "deps_.transport.send(prepared_->request,",
+                                 "deps_.transport.send(PreparedRequest{},"))
+        self.assertTrue(self.bad(SENDER_CPP, "wipe_.arm(&prepared_->request);",
+                                 "wipe_.arm(&prepared_->request);\n"
+                                 "deps_.transport.send(prepared_->request, d);"))
+
+    def test_the_token_call_must_set_the_settings_before_it_sends(self):
+        self.assertTrue(self.bad(TOKEN_CPP, "request->tls = tls;", ""))
+        self.assertTrue(self.bad(TOKEN_CPP, "request->tls = tls;", "request->tls = std::nullopt;"))
+        self.assertTrue(self.bad(
+            TOKEN_CPP, "    request->tls = tls;\n    SendResult sent = transport.send(*request, "
+            "Deadline{SteadyClock::now() + deadline});",
+            "    SendResult sent = transport.send(*request, Deadline{SteadyClock::now() + "
+            "deadline});\n    request->tls = tls;"))
+
+    def test_both_callers_must_pass_the_endpoint_settings(self):
+        self.assertTrue(self.bad(TOKEN_CPP, "token_endpoint_tls(snapshot.spec)",
+                                 "snapshot.spec.tls"))
+        self.assertTrue(self.bad(TOKEN_CPP, "token_endpoint_tls(snapshot.spec)", "std::nullopt"))
+        self.assertTrue(self.bad(TRIAL_CPP, "token_endpoint_tls(next->connection.spec)",
+                                 "next->connection.spec.tls"))
+        self.assertTrue(self.bad(TRIAL_CPP, "token_endpoint_tls(next->connection.spec)",
+                                 "std::nullopt"))
+
+    def test_a_new_send_path_is_refused_until_it_is_classified(self):
+        files = dict(self.real)
+        files["server/core/src/outbound_new_path.cpp"] = "void f() { transport.send(r, d); }\n"
+        self.assertTrue(check18(files))
+        files = dict(self.real)
+        files["server/core/src/outbound_new_path.cpp"] = "void f() { PreparedRequest r{}; }\n"
+        self.assertTrue(check18(files))
+        files = dict(self.real)
+        files["server/core/src/outbound_new_path.cpp"] = "void f() { to_prepared_request(a, b); }\n"
+        self.assertTrue(check18(files))
+        # the transport's own files and the httplib helper are not send paths of this kind
+        files = dict(self.real)
+        files["server/core/src/outbound_transport.cpp"] = "void f() { client.send(r); }\n"
+        files["server/core/src/outbound_http_client.hpp"] = "void f() { client.send(r); }\n"
+        self.assertEqual([], check18(files))
+
+    def test_the_preview_prepares_for_display_and_has_no_transport(self):
+        self.assertTrue(self.bad(PREVIEW_CPP, "to_prepared_request(",
+                                 "transport.send(), to_prepared_request("))
+        self.assertTrue(self.bad(PREVIEW_CPP, "to_prepared_request(",
+                                 "OutboundTransport* t; to_prepared_request("))
+
+    def test_a_missing_file_is_a_problem(self):
+        files = dict(self.real)
+        del files[PREVIEW_CPP]
+        self.assertTrue(check18(files))
+        self.assertTrue(check18({}))
 
 
 # --- the live run ----------------------------------------------------------------------------

@@ -290,10 +290,11 @@ struct TokenCall {
 /// the file comment says. The one place that sends a token request: the token source uses it for a
 /// send, and the test of a staged credential (outbound_credential_trial.hpp) uses it with a
 /// transport of its own. It holds no state and touches no cache. The request and the answer body
-/// are zeroed on every path.
+/// are zeroed on every path. `tls` is what token_endpoint_tls gives for the connection.
 [[nodiscard]] TokenCall call_token_endpoint(OutboundTransport& transport,
                                             const OAuthSettings& oauth, std::string_view url_scheme,
                                             const DestinationPolicy& policy,
+                                            const std::optional<TlsSettings>& tls,
                                             const OpenedCredential& credential,
                                             std::chrono::milliseconds deadline);
 
