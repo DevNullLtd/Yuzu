@@ -1,0 +1,245 @@
+run,scenario,mode,mgmt,when,target,class,invalid
+run-F1-dns-130734,F1,dns,VIP,+10s,on the victim,Y,
+run-F1-dns-130734,F1,dns,VIP,+10s,on the victim,Y,
+run-F1-dns-130734,F1,dns,VIP,+10s,on the victim,Y,
+run-F1-dns-130734,F1,dns,VIP,+10s,"other node, had been on the victim",Y,
+run-F1-dns-130734,F1,dns,VIP,+120s,on the victim,Y,
+run-F1-dns-130734,F1,dns,VIP,+120s,on the victim,Y,
+run-F1-dns-130734,F1,dns,VIP,+120s,on the victim,Y,
+run-F1-dns-130734,F1,dns,VIP,+120s,unaffected node,Y,
+run-F1-dns-130734,F1,dns,VIP,+120s,"other node, had been on the victim",Y,
+run-F1-dns-130734,F1,dns,VIP,+120s,"other node, had been on the victim",Y,
+run-F1-dns-131646,F1,dns,VIP,+10s,on the victim,Y,yes
+run-F1-dns-131646,F1,dns,VIP,+10s,on the victim,Y,yes
+run-F1-dns-131646,F1,dns,VIP,+10s,on the victim,Y,yes
+run-F1-dns-131646,F1,dns,VIP,+10s,"other node, had been on the victim",Y,yes
+run-F1-dns-131646,F1,dns,VIP,+120s,on the victim,Y,yes
+run-F1-dns-131646,F1,dns,VIP,+120s,on the victim,Y,yes
+run-F1-dns-131646,F1,dns,VIP,+120s,on the victim,Y,yes
+run-F1-dns-131646,F1,dns,VIP,+120s,unaffected node,Y,yes
+run-F1-dns-131646,F1,dns,VIP,+120s,"other node, had been on the victim",Y,yes
+run-F1-dns-131646,F1,dns,VIP,+120s,"other node, had been on the victim",Y,yes
+run-F1-dns-133103,F1,dns,VIP,+10s,on the victim,F,yes
+run-F1-dns-133103,F1,dns,VIP,+10s,on the victim,Y,yes
+run-F1-dns-133103,F1,dns,VIP,+10s,on the victim,Y,yes
+run-F1-dns-133103,F1,dns,VIP,+10s,"other node, had been on the victim",Y,yes
+run-F1-dns-133103,F1,dns,VIP,+120s,on the victim,Y,yes
+run-F1-dns-133103,F1,dns,VIP,+120s,on the victim,Y,yes
+run-F1-dns-133103,F1,dns,VIP,+120s,on the victim,Y,yes
+run-F1-dns-133103,F1,dns,VIP,+120s,unaffected node,Y,yes
+run-F1-dns-133103,F1,dns,VIP,+120s,"other node, had been on the victim",Y,yes
+run-F1-dns-133103,F1,dns,VIP,+120s,"other node, had been on the victim",Y,yes
+run-F1-dns-160005,F1,dns,single node,+10s,on the victim,T,yes
+run-F1-dns-160005,F1,dns,single node,+10s,on the victim,U,yes
+run-F1-dns-160005,F1,dns,single node,+10s,on the victim,U,yes
+run-F1-dns-160005,F1,dns,single node,+10s,unaffected node,U,yes
+run-F1-dns-160005,F1,dns,single node,+120s,on the victim,U,yes
+run-F1-dns-160005,F1,dns,single node,+120s,on the victim,U,yes
+run-F1-dns-160005,F1,dns,single node,+120s,on the victim,U,yes
+run-F1-dns-160005,F1,dns,single node,+120s,unaffected node,U,yes
+run-F1-dns-160005,F1,dns,single node,+120s,"other node, had been on the victim",U,yes
+run-F1-dns-160005,F1,dns,single node,+120s,"other node, had been on the victim",U,yes
+run-F1-dns-161652,F1,dns,single node,+10s,on the victim,T,yes
+run-F1-dns-161652,F1,dns,single node,+10s,on the victim,T,yes
+run-F1-dns-161652,F1,dns,single node,+10s,on the victim,U,yes
+run-F1-dns-161652,F1,dns,single node,+10s,unaffected node,U,yes
+run-F1-dns-161652,F1,dns,single node,+120s,on the victim,U,yes
+run-F1-dns-161652,F1,dns,single node,+120s,on the victim,U,yes
+run-F1-dns-161652,F1,dns,single node,+120s,on the victim,U,yes
+run-F1-dns-161652,F1,dns,single node,+120s,unaffected node,U,yes
+run-F1-dns-161652,F1,dns,single node,+120s,"other node, had been on the victim",U,yes
+run-F1-dns-161652,F1,dns,single node,+120s,"other node, had been on the victim",U,yes
+run-F1-dns-162334,F1,dns,single node,+10s,on the victim,T,yes
+run-F1-dns-162334,F1,dns,single node,+10s,on the victim,T,yes
+run-F1-dns-162334,F1,dns,single node,+10s,on the victim,U,yes
+run-F1-dns-162334,F1,dns,single node,+10s,unaffected node,U,yes
+run-F1-dns-162334,F1,dns,single node,+120s,on the victim,U,yes
+run-F1-dns-162334,F1,dns,single node,+120s,on the victim,U,yes
+run-F1-dns-162334,F1,dns,single node,+120s,on the victim,U,yes
+run-F1-dns-162334,F1,dns,single node,+120s,unaffected node,U,yes
+run-F1-dns-162334,F1,dns,single node,+120s,"other node, had been on the victim",U,yes
+run-F1-dns-162334,F1,dns,single node,+120s,"other node, had been on the victim",U,yes
+run-F1-dns-163051,F1,dns,VIP,+10s,on the victim,Y,yes
+run-F1-dns-163051,F1,dns,VIP,+10s,on the victim,Y,yes
+run-F1-dns-163051,F1,dns,VIP,+10s,on the victim,Y,yes
+run-F1-dns-163051,F1,dns,VIP,+10s,"other node, had been on the victim",Y,yes
+run-F1-dns-163051,F1,dns,VIP,+120s,on the victim,Y,yes
+run-F1-dns-163051,F1,dns,VIP,+120s,on the victim,Y,yes
+run-F1-dns-163051,F1,dns,VIP,+120s,on the victim,Y,yes
+run-F1-dns-163051,F1,dns,VIP,+120s,unaffected node,Y,yes
+run-F1-dns-163051,F1,dns,VIP,+120s,"other node, had been on the victim",Y,yes
+run-F1-dns-163051,F1,dns,VIP,+120s,"other node, had been on the victim",Y,yes
+run-F1-dns-163824,F1,dns,VIP,+10s,on the victim,Y,yes
+run-F1-dns-163824,F1,dns,VIP,+10s,on the victim,Y,yes
+run-F1-dns-163824,F1,dns,VIP,+10s,on the victim,Y,yes
+run-F1-dns-163824,F1,dns,VIP,+10s,unaffected node,Y,yes
+run-F1-dns-163824,F1,dns,VIP,+120s,on the victim,Y,yes
+run-F1-dns-163824,F1,dns,VIP,+120s,on the victim,Y,yes
+run-F1-dns-163824,F1,dns,VIP,+120s,on the victim,Y,yes
+run-F1-dns-163824,F1,dns,VIP,+120s,unaffected node,Y,yes
+run-F1-dns-163824,F1,dns,VIP,+120s,"other node, had been on the victim",Y,yes
+run-F1-dns-163824,F1,dns,VIP,+120s,"other node, had been on the victim",Y,yes
+run-F1-vip-141112,F1,vip,VIP,+10s,on the victim,F,
+run-F1-vip-141112,F1,vip,VIP,+10s,on the victim,F,
+run-F1-vip-141112,F1,vip,VIP,+10s,on the victim,Y,
+run-F1-vip-141112,F1,vip,VIP,+10s,"other node, had been on the victim",Y,
+run-F1-vip-141112,F1,vip,VIP,+120s,on the victim,Y,
+run-F1-vip-141112,F1,vip,VIP,+120s,on the victim,Y,
+run-F1-vip-141112,F1,vip,VIP,+120s,on the victim,Y,
+run-F1-vip-141112,F1,vip,VIP,+120s,"other node, had been on the victim",Y,
+run-F1-vip-141112,F1,vip,VIP,+120s,"other node, had been on the victim",Y,
+run-F1-vip-141112,F1,vip,VIP,+120s,"other node, had been on the victim",Y,
+run-F1-vip-142024,F1,vip,VIP,+10s,on the victim,F,
+run-F1-vip-142024,F1,vip,VIP,+10s,on the victim,F,
+run-F1-vip-142024,F1,vip,VIP,+10s,on the victim,Y,
+run-F1-vip-142024,F1,vip,VIP,+10s,unaffected node,Y,
+run-F1-vip-142024,F1,vip,VIP,+120s,on the victim,Y,
+run-F1-vip-142024,F1,vip,VIP,+120s,on the victim,Y,
+run-F1-vip-142024,F1,vip,VIP,+120s,on the victim,Y,
+run-F1-vip-142024,F1,vip,VIP,+120s,unaffected node,Y,
+run-F1-vip-142024,F1,vip,VIP,+120s,"other node, had been on the victim",Y,
+run-F1-vip-142024,F1,vip,VIP,+120s,"other node, had been on the victim",Y,
+run-F1-vip-143008,F1,vip,VIP,+10s,on the victim,F,
+run-F1-vip-143008,F1,vip,VIP,+10s,on the victim,Y,
+run-F1-vip-143008,F1,vip,VIP,+10s,on the victim,Y,
+run-F1-vip-143008,F1,vip,VIP,+10s,unaffected node,Y,
+run-F1-vip-143008,F1,vip,VIP,+120s,on the victim,Y,
+run-F1-vip-143008,F1,vip,VIP,+120s,on the victim,Y,
+run-F1-vip-143008,F1,vip,VIP,+120s,on the victim,Y,
+run-F1-vip-143008,F1,vip,VIP,+120s,unaffected node,Y,
+run-F1-vip-143008,F1,vip,VIP,+120s,"other node, had been on the victim",Y,
+run-F1-vip-143008,F1,vip,VIP,+120s,"other node, had been on the victim",Y,
+run-F1-vip-151207,F1,vip,VIP,+10s,on the victim,F,
+run-F1-vip-151207,F1,vip,VIP,+10s,on the victim,Y,
+run-F1-vip-151207,F1,vip,VIP,+10s,on the victim,Y,
+run-F1-vip-151207,F1,vip,VIP,+10s,"other node, had been on the victim",Y,
+run-F1-vip-151207,F1,vip,VIP,+120s,on the victim,Y,
+run-F1-vip-151207,F1,vip,VIP,+120s,on the victim,Y,
+run-F1-vip-151207,F1,vip,VIP,+120s,on the victim,Y,
+run-F1-vip-151207,F1,vip,VIP,+120s,"other node, had been on the victim",Y,
+run-F1-vip-151207,F1,vip,VIP,+120s,"other node, had been on the victim",Y,
+run-F1-vip-151207,F1,vip,VIP,+120s,"other node, had been on the victim",Y,
+run-F1-vip-152110,F1,vip,VIP,+10s,on the victim,F,
+run-F1-vip-152110,F1,vip,VIP,+10s,on the victim,Y,
+run-F1-vip-152110,F1,vip,VIP,+10s,on the victim,Y,
+run-F1-vip-152110,F1,vip,VIP,+10s,unaffected node,Y,
+run-F1-vip-152110,F1,vip,VIP,+120s,on the victim,Y,
+run-F1-vip-152110,F1,vip,VIP,+120s,on the victim,Y,
+run-F1-vip-152110,F1,vip,VIP,+120s,on the victim,Y,
+run-F1-vip-152110,F1,vip,VIP,+120s,unaffected node,Y,
+run-F1-vip-152110,F1,vip,VIP,+120s,"other node, had been on the victim",Y,
+run-F1-vip-152110,F1,vip,VIP,+120s,"other node, had been on the victim",Y,
+run-F1-vip-153006,F1,vip,VIP,+10s,on the victim,F,yes
+run-F1-vip-153006,F1,vip,VIP,+10s,on the victim,Y,yes
+run-F1-vip-153006,F1,vip,VIP,+10s,on the victim,Y,yes
+run-F1-vip-153006,F1,vip,VIP,+10s,"other node, had been on the victim",Y,yes
+run-F1-vip-153006,F1,vip,VIP,+120s,on the victim,Y,yes
+run-F1-vip-153006,F1,vip,VIP,+120s,on the victim,Y,yes
+run-F1-vip-153006,F1,vip,VIP,+120s,on the victim,Y,yes
+run-F1-vip-153006,F1,vip,VIP,+120s,"other node, had been on the victim",Y,yes
+run-F1-vip-153006,F1,vip,VIP,+120s,"other node, had been on the victim",Y,yes
+run-F1-vip-153006,F1,vip,VIP,+120s,"other node, had been on the victim",Y,yes
+run-F1-vip-164723,F1,vip,VIP,+10s,on the victim,F,yes
+run-F1-vip-164723,F1,vip,VIP,+10s,on the victim,F,yes
+run-F1-vip-164723,F1,vip,VIP,+10s,on the victim,F,yes
+run-F1-vip-164723,F1,vip,VIP,+10s,"other node, had been on the victim",Y,yes
+run-F1-vip-164723,F1,vip,VIP,+120s,on the victim,Y,yes
+run-F1-vip-164723,F1,vip,VIP,+120s,on the victim,Y,yes
+run-F1-vip-164723,F1,vip,VIP,+120s,on the victim,Y,yes
+run-F1-vip-164723,F1,vip,VIP,+120s,unaffected node,Y,yes
+run-F1-vip-164723,F1,vip,VIP,+120s,"other node, had been on the victim",Y,yes
+run-F1-vip-164723,F1,vip,VIP,+120s,"other node, had been on the victim",Y,yes
+run-F1-vip-170111,F1,vip,VIP,+10s,on the victim,F,
+run-F1-vip-170111,F1,vip,VIP,+10s,on the victim,Y,
+run-F1-vip-170111,F1,vip,VIP,+10s,on the victim,Y,
+run-F1-vip-170111,F1,vip,VIP,+10s,unaffected node,Y,
+run-F1-vip-170111,F1,vip,VIP,+120s,on the victim,Y,
+run-F1-vip-170111,F1,vip,VIP,+120s,on the victim,Y,
+run-F1-vip-170111,F1,vip,VIP,+120s,on the victim,Y,
+run-F1-vip-170111,F1,vip,VIP,+120s,unaffected node,Y,
+run-F1-vip-170111,F1,vip,VIP,+120s,"other node, had been on the victim",Y,
+run-F1-vip-170111,F1,vip,VIP,+120s,"other node, had been on the victim",Y,
+run-F1g-dns-134534,F1g,dns,VIP,+10s,on the victim,Y,
+run-F1g-dns-134534,F1g,dns,VIP,+10s,on the victim,Y,
+run-F1g-dns-134534,F1g,dns,VIP,+10s,on the victim,Y,
+run-F1g-dns-134534,F1g,dns,VIP,+10s,"other node, had been on the victim",Y,
+run-F1g-dns-134534,F1g,dns,VIP,+120s,on the victim,Y,
+run-F1g-dns-134534,F1g,dns,VIP,+120s,on the victim,Y,
+run-F1g-dns-134534,F1g,dns,VIP,+120s,on the victim,Y,
+run-F1g-dns-134534,F1g,dns,VIP,+120s,"other node, had been on the victim",Y,
+run-F1g-dns-134534,F1g,dns,VIP,+120s,"other node, had been on the victim",Y,
+run-F1g-dns-134534,F1g,dns,VIP,+120s,"other node, had been on the victim",Y,
+run-F2p-dns-140112,F2p,dns,VIP,+10s,on the victim,T,
+run-F2p-dns-140112,F2p,dns,VIP,+10s,on the victim,T,
+run-F2p-dns-140112,F2p,dns,VIP,+10s,on the victim,T,
+run-F2p-dns-140112,F2p,dns,VIP,+10s,unaffected node,Y,
+run-F2p-dns-140112,F2p,dns,VIP,+120s,on the victim,Y,
+run-F2p-dns-140112,F2p,dns,VIP,+120s,on the victim,Y,
+run-F2p-dns-140112,F2p,dns,VIP,+120s,on the victim,Y,
+run-F2p-dns-140112,F2p,dns,VIP,+120s,unaffected node,Y,
+run-F2p-dns-140112,F2p,dns,VIP,+120s,"other node, had been on the victim",Y,
+run-F2p-dns-140112,F2p,dns,VIP,+120s,"other node, had been on the victim",Y,
+run-F2p-vip-143930,F2p,vip,VIP,+10s,on the victim,T,
+run-F2p-vip-143930,F2p,vip,VIP,+10s,on the victim,T,
+run-F2p-vip-143930,F2p,vip,VIP,+10s,on the victim,T,
+run-F2p-vip-143930,F2p,vip,VIP,+10s,unaffected node,Y,
+run-F2p-vip-143930,F2p,vip,VIP,+120s,on the victim,Y,
+run-F2p-vip-143930,F2p,vip,VIP,+120s,on the victim,Y,
+run-F2p-vip-143930,F2p,vip,VIP,+120s,on the victim,Y,
+run-F2p-vip-143930,F2p,vip,VIP,+120s,unaffected node,Y,
+run-F2p-vip-143930,F2p,vip,VIP,+120s,"other node, had been on the victim",Y,
+run-F2p-vip-143930,F2p,vip,VIP,+120s,"other node, had been on the victim",Y,
+run-F2p-vip-144843,F2p,vip,VIP,+10s,on the victim,T,
+run-F2p-vip-144843,F2p,vip,VIP,+10s,on the victim,T,
+run-F2p-vip-144843,F2p,vip,VIP,+10s,on the victim,T,
+run-F2p-vip-144843,F2p,vip,VIP,+10s,"other node, had been on the victim",Y,
+run-F2p-vip-144843,F2p,vip,VIP,+120s,on the victim,Y,
+run-F2p-vip-144843,F2p,vip,VIP,+120s,on the victim,Y,
+run-F2p-vip-144843,F2p,vip,VIP,+120s,on the victim,Y,
+run-F2p-vip-144843,F2p,vip,VIP,+120s,"other node, had been on the victim",Y,
+run-F2p-vip-144843,F2p,vip,VIP,+120s,"other node, had been on the victim",Y,
+run-F2p-vip-144843,F2p,vip,VIP,+120s,"other node, had been on the victim",Y,
+run-F2p-vip-150234,F2p,vip,VIP,+10s,on the victim,T,yes
+run-F2p-vip-150234,F2p,vip,VIP,+10s,on the victim,T,yes
+run-F2p-vip-150234,F2p,vip,VIP,+10s,on the victim,T,yes
+run-F2p-vip-150234,F2p,vip,VIP,+10s,"other node, had been on the victim",Y,yes
+run-F2p-vip-150234,F2p,vip,VIP,+120s,on the victim,Y,yes
+run-F2p-vip-150234,F2p,vip,VIP,+120s,on the victim,Y,yes
+run-F2p-vip-150234,F2p,vip,VIP,+120s,on the victim,Y,yes
+run-F2p-vip-150234,F2p,vip,VIP,+120s,"other node, had been on the victim",Y,yes
+run-F2p-vip-150234,F2p,vip,VIP,+120s,"other node, had been on the victim",Y,yes
+run-F2p-vip-150234,F2p,vip,VIP,+120s,"other node, had been on the victim",Y,yes
+run-F2p-vip-153906,F2p,vip,VIP,+10s,on the victim,T,
+run-F2p-vip-153906,F2p,vip,VIP,+10s,on the victim,T,
+run-F2p-vip-153906,F2p,vip,VIP,+10s,on the victim,T,
+run-F2p-vip-153906,F2p,vip,VIP,+10s,"other node, had been on the victim",Y,
+run-F2p-vip-153906,F2p,vip,VIP,+120s,on the victim,Y,
+run-F2p-vip-153906,F2p,vip,VIP,+120s,on the victim,Y,
+run-F2p-vip-153906,F2p,vip,VIP,+120s,on the victim,Y,
+run-F2p-vip-153906,F2p,vip,VIP,+120s,"other node, had been on the victim",Y,
+run-F2p-vip-153906,F2p,vip,VIP,+120s,"other node, had been on the victim",Y,
+run-F2p-vip-153906,F2p,vip,VIP,+120s,"other node, had been on the victim",Y,
+run-F2p-vip-154948,F2p,vip,VIP,+10s,on the victim,T,
+run-F2p-vip-154948,F2p,vip,VIP,+10s,on the victim,T,
+run-F2p-vip-154948,F2p,vip,VIP,+10s,on the victim,T,
+run-F2p-vip-154948,F2p,vip,VIP,+10s,"other node, had been on the victim",Y,
+run-F2p-vip-154948,F2p,vip,VIP,+120s,on the victim,Y,
+run-F2p-vip-154948,F2p,vip,VIP,+120s,on the victim,Y,
+run-F2p-vip-154948,F2p,vip,VIP,+120s,on the victim,Y,
+run-F2p-vip-154948,F2p,vip,VIP,+120s,"other node, had been on the victim",Y,
+run-F2p-vip-154948,F2p,vip,VIP,+120s,"other node, had been on the victim",Y,
+run-F2p-vip-154948,F2p,vip,VIP,+120s,"other node, had been on the victim",Y,
+run-F2p-vip-165243,F2p,vip,VIP,+10s,on the victim,T,
+run-F2p-vip-165243,F2p,vip,VIP,+10s,on the victim,T,
+run-F2p-vip-165243,F2p,vip,VIP,+10s,on the victim,T,
+run-F2p-vip-165243,F2p,vip,VIP,+10s,unaffected node,Y,
+run-F2p-vip-165243,F2p,vip,VIP,+120s,on the victim,Y,
+run-F2p-vip-165243,F2p,vip,VIP,+120s,on the victim,Y,
+run-F2p-vip-165243,F2p,vip,VIP,+120s,on the victim,Y,
+run-F2p-vip-165243,F2p,vip,VIP,+120s,"other node, had been on the victim",Y,
+run-F2p-vip-165243,F2p,vip,VIP,+120s,"other node, had been on the victim",Y,
+run-F2p-vip-165243,F2p,vip,VIP,+120s,"other node, had been on the victim",Y,
+run-NOFAULT-dns-125937,NOFAULT,dns,VIP,+10s,on the victim,Y,yes
+run-NOFAULT-dns-125937,NOFAULT,dns,VIP,+10s,on the victim,Y,yes
+run-NOFAULT-dns-125937,NOFAULT,dns,VIP,+10s,on the victim,Y,yes
+run-NOFAULT-dns-125937,NOFAULT,dns,VIP,+10s,unaffected node,Y,yes
