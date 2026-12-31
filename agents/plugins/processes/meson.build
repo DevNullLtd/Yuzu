@@ -11,7 +11,7 @@ endif
 # this plugin by path (same shape as users_plugin_lib).
 processes_plugin_lib = shared_library(
   'processes',
-  files('src/processes_plugin.cpp', '../../shared/process_image_hash.hpp'),
+  files('src/processes_plugin.cpp', 'src/processes_connection_row.hpp', '../../shared/process_image_hash.hpp'),
   name_prefix: '',
   include_directories: include_directories('../../shared'),  # win_str.hpp (#1681, _WIN32-gated)
   dependencies: processes_deps,

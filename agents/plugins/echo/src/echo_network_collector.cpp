@@ -249,8 +249,14 @@ uint16_t parse_hex_port(std::string_view hex) {
     return static_cast<uint16_t>(port);
 }
 
-std::unordered_map<uint64_t, uint32_t> build_inode_to_pid_map(bool reject_shared = false) {
-    std::unordered_map<uint64_t, uint32_t> map;
+struct SocketOwner {
+    uint32_t pid{0};
+    bool shared{false};
+};
+using SocketOwners = std::unordered_map<uint64_t, SocketOwner>;
+
+SocketOwners build_inode_to_pid_map(bool attribution, uint32_t filter, bool& incomplete) {
+    SocketOwners map;
 
     const std::unique_ptr<DIR, int (*)(DIR*)> proc_dir{opendir("/proc"), &closedir};
     if (!proc_dir)
@@ -289,11 +295,16 @@ std::unordered_map<uint64_t, uint32_t> build_inode_to_pid_map(bool reject_shared
             uint64_t inode = 0;
             std::from_chars(inode_sv.data(), inode_sv.data() + inode_sv.size(), inode);
             if (inode > 0) {
-                if (reject_shared && map.size() >= 65536)
+                if (attribution && map.size() >= 65536) {
+                    incomplete = true;
                     return {}; // An incomplete map cannot exclude shared ownership.
-                auto [it, added] = map.emplace(inode, static_cast<uint32_t>(pid));
-                if (reject_shared && !added && it->second != static_cast<uint32_t>(pid))
-                    it->second = 0;
+                }
+                const auto holder = static_cast<uint32_t>(pid);
+                auto [it, added] = map.emplace(inode, SocketOwner{holder});
+                if (attribution && !added && (it->second.shared || it->second.pid != holder)) {
+                    const bool asked = filter && (it->second.pid == filter || holder == filter);
+                    it->second = {asked ? filter : 0, true};
+                }
             }
         }
     }
@@ -301,8 +312,9 @@ std::unordered_map<uint64_t, uint32_t> build_inode_to_pid_map(bool reject_shared
 }
 
 void parse_proc_net_file(const char* path, std::string_view proto,
-                         const std::unordered_map<uint64_t, uint32_t>& inode_map,
-                         std::vector<NetConnection>& out, bool is_tcp, bool is_ipv6, SocketView view, uint32_t filter) {
+                         const SocketOwners& inode_map,
+                         std::vector<NetConnection>& out, bool is_tcp, bool is_ipv6, SocketView view,
+                         uint32_t filter, bool& incomplete) {
     std::ifstream f(path);
     if (!f)
         return;
@@ -342,11 +354,11 @@ void parse_proc_net_file(const char* path, std::string_view proto,
         uint64_t inode = 0;
         iss >> inode;
 
-        uint32_t pid = 0;
+        SocketOwner owner;
         if (inode > 0) {
             auto it = inode_map.find(inode);
             if (it != inode_map.end())
-                pid = it->second;
+                owner = it->second;
         }
 
         NetConnection nc;
@@ -356,26 +368,33 @@ void parse_proc_net_file(const char* path, std::string_view proto,
         nc.remote_addr = std::move(remote_addr);
         nc.remote_port = remote_port;
         nc.state = std::move(state);
-        nc.pid = pid;
+        nc.pid = owner.pid;
+        nc.shared = owner.shared;
         if (filter && nc.pid != filter)
             continue;
-        if (view == SocketView::attribution && out.size() >= 4096)
+        if (view == SocketView::attribution && out.size() >= 4096) {
+            incomplete = true;
             return;
+        }
         out.push_back(std::move(nc));
     }
 }
 
 } // namespace
 
-std::vector<NetConnection> enumerate_connections([[maybe_unused]] SocketView view, [[maybe_unused]] uint32_t filter) {
+std::vector<NetConnection> enumerate_connections([[maybe_unused]] SocketView view, [[maybe_unused]] uint32_t filter,
+                                                 [[maybe_unused]] bool* incomplete) {
     std::vector<NetConnection> result;
-    auto inode_map = build_inode_to_pid_map(view == SocketView::attribution);
+    bool cut = false;
+    auto inode_map = build_inode_to_pid_map(view == SocketView::attribution, filter, cut);
 
-    parse_proc_net_file("/proc/net/tcp",  "tcp",  inode_map, result, true,  false, view, filter);
-    parse_proc_net_file("/proc/net/tcp6", "tcp6", inode_map, result, true,  true, view, filter);
-    parse_proc_net_file("/proc/net/udp",  "udp",  inode_map, result, false, false, view, filter);
-    parse_proc_net_file("/proc/net/udp6", "udp6", inode_map, result, false, true, view, filter);
+    parse_proc_net_file("/proc/net/tcp",  "tcp",  inode_map, result, true,  false, view, filter, cut);
+    parse_proc_net_file("/proc/net/tcp6", "tcp6", inode_map, result, true,  true, view, filter, cut);
+    parse_proc_net_file("/proc/net/udp",  "udp",  inode_map, result, false, false, view, filter, cut);
+    parse_proc_net_file("/proc/net/udp6", "udp6", inode_map, result, false, true, view, filter, cut);
 
+    if (incomplete)
+        *incomplete = cut;
     if (view == SocketView::echo)
         resolve_hostnames(result);
     return result;
@@ -441,7 +460,7 @@ std::string nq_read_comm(uint32_t pid) {
 }
 
 void nq_collect(int fd, uint8_t family,
-                const std::unordered_map<uint64_t, uint32_t>& inode_pid,
+                const SocketOwners& inode_pid,
                 std::vector<TcpQualitySample>& out) {
     // alignas: the in-place nlmsghdr/inet_diag_msg/rtattr casts require
     // NLMSG_ALIGNTO alignment; tcp_info (8-aligned) is read via memcpy, not cast.
@@ -519,7 +538,7 @@ void nq_collect(int fd, uint8_t family,
             s.remote_addr = std::move(remote);
             uint32_t pid = 0;
             if (auto it = inode_pid.find(diag->idiag_inode); it != inode_pid.end())
-                pid = it->second;
+                pid = it->second.pid;
             s.process_name = nq_read_comm(pid);
             s.rtt_us = ti.tcpi_rtt;
             s.rtt_var_us = ti.tcpi_rttvar;
@@ -542,7 +561,8 @@ std::vector<TcpQualitySample> collect_tcp_quality() {
     NetlinkFd guard(raw);
     struct timeval tv{2, 0}; // 2 s — bound the recvmsg wait
     ::setsockopt(raw, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    auto inode_pid = build_inode_to_pid_map(); // inode → owning pid
+    bool cut = false; // set only for the attribution view
+    auto inode_pid = build_inode_to_pid_map(false, 0, cut); // inode → owning pid
     for (uint8_t fam : {AF_INET, AF_INET6})
         if (nq_send_dump(raw, fam))
             nq_collect(raw, fam, inode_pid, out);
@@ -585,7 +605,8 @@ void netqual_nstat_register_client(NstatClient* client) {
 // whenever nstat is not primary, the ONLY source for udp/udp6 (nstat's TCP
 // provider has no UDP counterpart), and the full live snapshot
 // fleet_snapshot reads directly.
-std::vector<NetConnection> enumerate_connections([[maybe_unused]] SocketView view, [[maybe_unused]] uint32_t filter) {
+std::vector<NetConnection> enumerate_connections([[maybe_unused]] SocketView view, [[maybe_unused]] uint32_t filter,
+                                                 [[maybe_unused]] bool* incomplete) {
     std::vector<NetConnection> result;
     for (auto& s : yuzu::shared::walk_sockets(/*dedup=*/view == SocketView::echo, view == SocketView::attribution ? 4096 : 0, filter)) {
         NetConnection nc;
@@ -1045,7 +1066,8 @@ bool nq_fetch_tcp_table(ULONG family, std::vector<BYTE>& buf) {
 
 } // namespace
 
-std::vector<NetConnection> enumerate_connections([[maybe_unused]] SocketView view, [[maybe_unused]] uint32_t filter) {
+std::vector<NetConnection> enumerate_connections([[maybe_unused]] SocketView view, [[maybe_unused]] uint32_t filter,
+                                                 [[maybe_unused]] bool* incomplete) {
     std::vector<NetConnection> result;
     collect_tcp4(result, view, filter);
     collect_tcp6(result, view, filter);
@@ -1185,7 +1207,8 @@ void netqual_nstat_register_client(NstatClient*) {}
 
 #else
 // Unsupported platform
-std::vector<NetConnection> enumerate_connections([[maybe_unused]] SocketView view, [[maybe_unused]] uint32_t filter) {
+std::vector<NetConnection> enumerate_connections([[maybe_unused]] SocketView view, [[maybe_unused]] uint32_t filter,
+                                                 [[maybe_unused]] bool* incomplete) {
     return {};
 }
 std::vector<TcpQualitySample> collect_tcp_quality() {

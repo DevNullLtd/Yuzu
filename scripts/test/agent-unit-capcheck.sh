@@ -32,7 +32,7 @@
 #       files 0600, byte-identical to the source, no dmi.tmp left)
 #     * snapshot refresh with a partial source removes the pair (all-or-none, never stale)
 #     * the five documented opt-outs (taken verbatim from docs/user-manual/upgrading.md): the
-#       ptrace-only one leaves CapAmb = CapEff = CapBnd = 0x4000000004, the cross-account readlink fails
+#       file-only one leaves CapAmb = CapEff = CapBnd = 0x4, the cross-account readlink fails
 #       and the block stays; the block-removal one gives Seccomp = 0, the three probes answer
 #       ESRCH, 0 and EBADF (ENOSYS before Linux 5.6) and the capabilities are unchanged; the
 #       capability-only one drops all three capabilities and still publishes the snapshot; the
@@ -117,7 +117,7 @@ SNAP_SERVICE_FILE=$REPO_ROOT/deploy/systemd/yuzu-fw-snapshot@.service
 SNAP_SCRIPT=$REPO_ROOT/deploy/systemd/yuzu-fw-snapshot.sh
 REAL_SNAP_SOCKET=yuzu-fw-snapshot.socket
 CAP_AGENT=0000004000080004      # CAP_DAC_READ_SEARCH | CAP_SYS_PTRACE | CAP_PERFMON
-CAP_NO_PTRACE=0000004000000004
+CAP_FILE_ONLY=0000000000000004
 CAP_NO_PERFMON=0000000000080004
 CAP_NONE=0000000000000000
 SVC_USER=yuzu-agent
@@ -459,10 +459,10 @@ absent "partial source: dmi/ removed (all-or-none)" "$ctl_state/dmi"
 absent "partial source: dmi.tmp removed" "$ctl_state/dmi.tmp"
 
 # --- (iv) the five documented opt-outs, taken verbatim from the upgrading guide ----------
-# The ptrace-only block drops CAP_SYS_PTRACE alone; the block-removal block lifts the system call
+# The file-only block drops CAP_SYS_PTRACE and CAP_PERFMON; the block-removal block lifts the system call
 # filter alone. The capability-only block (AmbientCapabilities= alone) keeps the snapshot; the
 # capability-and-snapshot block (the one with the rm -rf line) removes it.
-optout_ptrace=$(ini_block 'CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_PERFMON' '')
+optout_file_only=$(ini_block 'CapabilityBoundingSet=CAP_DAC_READ_SEARCH' 'CAP_SYS_PTRACE|CAP_PERFMON')
 optout_perfmon=$(ini_block 'CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE' '')
 # The recipe block (the allow-list reset, printed before the opt-outs) also contains
 # 'SystemCallFilter=', so the block-removal lookup excludes it by its '~ptrace' line.
@@ -481,10 +481,10 @@ else
     fail "capability-and-snapshot opt-out text found in upgrading guide"
 fi
 
-if [[ $optout_ptrace == *'AmbientCapabilities=CAP_DAC_READ_SEARCH'* ]]; then
-    pass "ptrace-only opt-out text found in upgrading guide"
+if [[ $optout_file_only == *'AmbientCapabilities=CAP_DAC_READ_SEARCH'* ]]; then
+    pass "file-only opt-out text found in upgrading guide"
 else
-    fail "ptrace-only opt-out text found in upgrading guide"
+    fail "file-only opt-out text found in upgrading guide"
 fi
 if [[ $optout_filter == *'SystemCallFilter=' ]]; then   # $() drops the final newline
     pass "block-removal opt-out text found in upgrading guide"
@@ -497,18 +497,18 @@ else
     fail "allow-list recipe text found in upgrading guide"
 fi
 
-apply_optout "$optout_ptrace"
+apply_optout "$optout_file_only"
 start_ctl
-eq "ptrace-only opt-out: CapAmb" "$(ctl_field CapAmb)" "$CAP_NO_PTRACE"
-eq "ptrace-only opt-out: CapEff" "$(ctl_field CapEff)" "$CAP_NO_PTRACE"
-eq "ptrace-only opt-out: CapBnd" "$(ctl_field CapBnd)" "$CAP_NO_PTRACE"
+eq "file-only opt-out: CapAmb" "$(ctl_field CapAmb)" "$CAP_FILE_ONLY"
+eq "file-only opt-out: CapEff" "$(ctl_field CapEff)" "$CAP_FILE_ONLY"
+eq "file-only opt-out: CapBnd" "$(ctl_field CapBnd)" "$CAP_FILE_ONLY"
 rc=$(pid1_exe_rc)
 if [[ $rc =~ ^[0-9]+$ && $rc -ne 0 ]]; then
-    pass "ptrace-only opt-out: readlink of /proc/1/exe fails (exit $rc)"
+    pass "file-only opt-out: readlink of /proc/1/exe fails (exit $rc)"
 else
-    fail "ptrace-only opt-out: readlink of /proc/1/exe did not fail (exit '$rc')"
+    fail "file-only opt-out: readlink of /proc/1/exe did not fail (exit '$rc')"
 fi
-check_blocked "ptrace-only opt-out"
+check_blocked "file-only opt-out"
 remove_optout
 
 apply_optout "$optout_perfmon"

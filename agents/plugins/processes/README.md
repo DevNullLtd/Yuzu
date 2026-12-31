@@ -23,7 +23,9 @@ time records when evidence was collected, with second precision on nstat.
 The action retains up to 4096 rows and uses a 30-second budget for the window, process
 lookups and hashes, subject to the caller’s deadline. Without a PID, image enrichment has a separate
 1.5-second budget. A `+hash_budget` marker means that budget elapsed. Query a
-specific PID for a longer image read. The action never changes service permissions.
+specific PID for a longer image read. Hashing stops a second before the budget
+ends so that slow images cannot cost you the socket rows. One image is hashed
+once however many processes run it. The action never changes service permissions.
 
 A stable PID, start token and name before and after collection allow
 enrichment. Otherwise the original observation survives with blank identity
@@ -32,10 +34,20 @@ an in-place exec. The SHA-256 describes the on-disk file at inspection time.
 An empty hash is missing evidence. A close or attempt alone cannot prove
 establishment. Snapshots and event windows always report partial coverage because OS visibility can omit sockets.
 
-Linux reports Netlink destroy events without inferring a PID. A PID filter
-requests the named task's TCP state tracepoint using perf when tracefs access
-and perf permissions allow it. The packaged Linux unit grants CAP_PERFMON to
-the whole agent, including all in-process plugins (ADR-0080). Other threads can be missed. Windows uses the
+Linux reports Netlink destroy events without inferring a PID. With a PID and a
+positive window it also traces TCP state changes on every CPU using perf, when
+tracefs access and perf permissions allow it (`+perf_all_cpus`). The PID comes
+from the attempt, and its outcome is matched to it by socket, so connections of
+every thread and to remote peers are reported. A connection that began before
+the window, or that the process accepted, gives no event; the snapshot can still
+show it. Other processes' records are dropped in the agent. A lost record marks
+the answer `+incomplete`. The packaged Linux unit grants CAP_PERFMON to the
+whole agent, including all in-process plugins (ADR-0082).
+
+A Linux socket that several processes hold carries `+shared_socket` in its
+coverage. A PID query returns it for each holder you ask about. Without a PID its
+PID is 0, because no one process owns it. A host with more than 65,536 open
+sockets reports sockets without PIDs and `+incomplete`. Windows uses the
 Kernel-Network ETW payload PID when permitted. macOS uses a bounded nstat
 client and reports limited visibility for non-root collection. Missing event
 permissions leave the snapshot available. Check coverage and result status
@@ -133,7 +145,7 @@ Account-name lookups go through the OS resolver (`getpwuid_r`, `LookupAccountSid
 <!-- BEGIN GENERATED: plugin-doc-gen inputs -->
 | Definition | Parameter | Type | Required | Default | Constraints | Description |
 |---|---|---|---|---|---|---|
-| `crossplatform.process.connections` | `pid` | int64 | no | - | minimum 1 · maximum 2147483647 | Limit output to this PID. On Linux a positive event window with a PID also requests perf tracing of that task when permitted. |
+| `crossplatform.process.connections` | `pid` | int64 | no | - | minimum 1 · maximum 2147483647 | Limit output to this PID. On Linux a positive event window with a PID also traces its TCP attempts and their outcomes with perf when permitted. |
 | `crossplatform.process.connections` | `window_ms` | int64 | no | - | minimum 0 · maximum 5000 | Observe TCP events for up to 5000 ms before sampling current sockets. Zero or omitted requests a snapshot only. |
 | `crossplatform.process.detail` | `pid` | int64 | no | - | minimum 0 · maximum 4294967295 | Only the process with this numeric identifier, e.g. 1936. |
 | `crossplatform.process.detail` | `name` | string | no | - | maxLength 256 | Only processes whose name contains this text, compared without regard to ASCII case, e.g. "sshd". On Linux and macOS the kernel cuts a long name (on Linux to 15 bytes), so the agent reads the whole name from the process's image path when it can and matches against that. A process whose name may have been cut and does not contain this text, and whose image path cannot be read or does not name it whole, is left out and counted as unevaluated. A Linux kernel thread has no image: it is left out that way only when its cut name ends with the start of this text, and text that lies wholly after its cut is not matched. On Windows the name is compared without regard to ASCII case by the OS's own ordinal comparison. |
@@ -204,7 +216,7 @@ Pipe-delimited rows via `write_output()`, one line per process (or, for `query`,
 | `owner_id` | string | - | Windows, Linux, macOS | `1000` | Effective UID or Windows account SID when available. |
 | `process_path` | string | - | Windows, Linux, macOS | `/usr/bin/python3` | Observed executable path, empty when unverified or unavailable. |
 | `sha256` | string | - | Windows, Linux, macOS | `a5a9db34e30b01a41e5d25f5672491a8727c05fd027134aaae6dc43a48191bf4` | SHA-256 of the on-disk image, empty when unavailable. |
-| `coverage` | string | - | Windows, Linux, macOS | `snapshot+partial` | Capture method and limitations. All observations have partial coverage. |
+| `coverage` | string | - | Windows, Linux, macOS | `snapshot+partial` | Capture method and limitations. All observations have partial coverage. +incomplete means records were lost or a limit was reached. +shared_socket means several Linux processes hold the socket. |
 
 **`crossplatform.process.detail` — `row_kind|pid|ppid|name|owner_id|owner_name|owner_name_status|real_uid|start_unix_ms|age_seconds|state|cpu_time_100ns|resident_bytes|private_bytes|threads|handles|io_read_bytes|io_write_bytes|session_id|controlling_tty|integrity_rid|elevated|arch|start_token|list_verdict|list_causes|rows_read|rows_matched|rows_written|exited|torn|refused|unidentified|names_unread|filter_unevaluated`**
 
@@ -672,7 +684,7 @@ observed|snapshot|1798560067015|tcp|127.0.0.1|54294|127.0.0.1|55325|ESTABLISHED|
 ## Source and tests
 
 <!-- BEGIN GENERATED: plugin-doc-gen source -->
-- Plugin: `agents/plugins/processes/src/processes_detail_answer.hpp` · `agents/plugins/processes/src/processes_detail_rows.hpp` · `agents/plugins/processes/src/processes_filters.hpp` · `agents/plugins/processes/src/processes_name_equal_win.hpp` · `agents/plugins/processes/src/processes_open_files_answer.hpp` · `agents/plugins/processes/src/processes_open_files_rows.hpp` · `agents/plugins/processes/src/processes_plugin.cpp` · `agents/plugins/processes/src/processes_rows.hpp`
+- Plugin: `agents/plugins/processes/src/processes_connection_row.hpp` · `agents/plugins/processes/src/processes_detail_answer.hpp` · `agents/plugins/processes/src/processes_detail_rows.hpp` · `agents/plugins/processes/src/processes_filters.hpp` · `agents/plugins/processes/src/processes_name_equal_win.hpp` · `agents/plugins/processes/src/processes_open_files_answer.hpp` · `agents/plugins/processes/src/processes_open_files_rows.hpp` · `agents/plugins/processes/src/processes_plugin.cpp` · `agents/plugins/processes/src/processes_rows.hpp`
 - Definitions: `content/definitions/processes.yaml`
 - Capability rows: `server/core/src/capability_decls/plugin_action_catalogue_b.hpp`
 - Tests: `tests/test_processes_definition.py` · `tests/unit/test_processes_detail_answer.cpp` · `tests/unit/test_processes_detail_rows.cpp` · `tests/unit/test_processes_filters.cpp` · `tests/unit/test_processes_local_dispatcher.cpp` · `tests/unit/test_processes_open_files_answer.cpp` · `tests/unit/test_processes_open_files_rows.cpp`

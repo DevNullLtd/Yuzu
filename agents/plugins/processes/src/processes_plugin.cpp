@@ -37,6 +37,7 @@
 #include <yuzu/plugin.hpp>
 #include <proc_access.hpp> // WP13 UP14: /proc refusal tally
 
+#include "processes_connection_row.hpp"
 #include "processes_detail_answer.hpp"
 #include "processes_filters.hpp"
 #include "processes_open_files_answer.hpp"
@@ -645,9 +646,6 @@ int do_connections(yuzu::CommandContext& ctx, yuzu::Params params) {
     const auto text = [](const auto& f) {
         return f ? std::to_string(*f) : std::string{};
     };
-    const auto escape = [](const std::string& s) {
-        return processes::sanitize_field(s);
-    };
     std::size_t count = 0;
     for (const auto& row : capture.rows) {
         if (pid && row.pid != pid)
@@ -655,25 +653,20 @@ int do_connections(yuzu::CommandContext& ctx, yuzu::Params params) {
         ++count;
         const auto* first = connections::find_process(before.list, row.pid);
         const auto* final_process = connections::find_process(after.list, row.pid);
-        std::string identity = "unknown", token, name, parent, owner, path, hash;
+        processes::ConnectionIdentity who;
         if (connections::same_instance(first, final_process)) {
-            identity = "stable";
-            token = text(final_process->start_token);
-            name = final_process->name;
-            parent = text(final_process->ppid);
-            owner = final_process->owner_sid.value_or(text(final_process->effective_uid));
+            who.verdict = "stable";
+            who.start_token = text(final_process->start_token);
+            who.name = final_process->name;
+            who.parent = text(final_process->ppid);
+            who.owner = final_process->owner_sid.value_or(text(final_process->effective_uid));
             if (auto it = capture.images.find(row.pid); it != capture.images.end()) {
-                path = it->second.path;
-                hash = it->second.hash;
+                who.path = it->second.path;
+                who.sha256 = it->second.hash;
             }
         } else if (row.pid)
-            identity = first && final_process ? "changed" : "unverified";
-
-        ctx.write_output(
-            std::format("{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}", row.event,
-                        row.source, row.observed_ms, row.proto, row.local_addr, row.local_port,
-                        row.remote_addr, row.remote_port, row.state, row.pid, identity, token,
-                        escape(name), parent, escape(owner), escape(path), hash, capture.coverage));
+            who.verdict = first && final_process ? "changed" : "unverified";
+        ctx.write_output(processes::connection_row(row, who, capture.coverage));
     }
     if (!count)
         ctx.write_output("coverage|partial|" + capture.coverage);

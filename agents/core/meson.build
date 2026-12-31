@@ -130,7 +130,7 @@ agent_core_mm_sources += files('src/process_image_path_read.cpp')
 agent_core_mm_sources += files('src/luks_scan_read.cpp')
 
 # All worker code and callbacks must remain mapped after a plugin unload.
-agent_core_mm_sources += files('src/connection_evidence.cpp', 'include/yuzu/agent/connection_evidence.hpp',
+agent_core_mm_sources += files('src/connection_evidence.cpp', 'src/connection_decode.hpp', 'include/yuzu/agent/connection_evidence.hpp',
                               '../shared/process_image_hash.hpp', '../plugins/echo/src/echo_network_collector.cpp')
 if host_machine.system() == 'darwin'
   agent_core_mm_sources += files('../plugins/echo/src/echo_netqual_nstat.cpp')

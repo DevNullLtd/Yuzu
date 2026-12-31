@@ -8,6 +8,7 @@
 #endif
 // Short, on-demand collection only. No persistent service or permission changes.
 #include <yuzu/agent/connection_evidence.hpp>
+#include "connection_decode.hpp"
 #include "bounded_run.hpp"
 #include "../../plugins/echo/src/echo_collectors.hpp"
 #include <algorithm>
@@ -32,6 +33,7 @@
 #include <linux/netlink.h>
 #include <linux/perf_event.h>
 #include <linux/sock_diag.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
@@ -39,11 +41,11 @@
 #include <unistd.h>
 #include <yuzu/agent/scoped_fd.hpp>
 #include <cerrno>
+#include <ctime>
 #include <fstream>
 #include <map>
-#include <optional>
+#include <memory>
 #include <poll.h>
-#include <sstream>
 #endif
 
 #include <process_image_hash.hpp>
@@ -52,21 +54,6 @@
 #include <libproc.h>
 #endif
 namespace yuzu::connections {
-void Capture::add(Observation row) {
-    if (filter && row.source != "netlink" && row.pid != filter)
-        return;
-    // Reserve space for live evidence even during a burst of closes.
-    const auto limit = row.source == "snapshot" ? kMaxRows : kMaxRows * 3 / 4;
-    if (rows.size() >= limit) {
-        truncated = true;
-        return;
-    }
-    if (!row.observed_ms)
-        row.observed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                              std::chrono::system_clock::now().time_since_epoch())
-                              .count();
-    rows.push_back(std::move(row));
-}
 namespace {
 #if defined(__APPLE__)
 void events(Capture& out, std::chrono::milliseconds window, std::uint32_t pid) {
@@ -118,37 +105,17 @@ class Session {
             const auto& h = r->EventHeader;
             if (!IsEqualGUID(h.ProviderId, provider))
                 return;
-            int id = h.EventDescriptor.Id;
-            const bool v6 = id >= 28;
-            if (v6)
-                id -= 16;
-            if (id != 12 && id != 13 && id != 15)
+            Observation row;
+            const auto decoded = decode::etw_tcp(
+                h.EventDescriptor.Id, h.EventDescriptor.Version,
+                static_cast<const unsigned char*>(r->UserData), r->UserDataLength, row);
+            if (decoded == decode::Result::ignored)
                 return;
-            const auto* d = static_cast<const unsigned char*>(r->UserData);
-            const int n = v6 ? 16 : 4, off = 8 + 2 * n;
-            if (h.EventDescriptor.Version || !d || r->UserDataLength < off + 4) {
+            if (decoded == decode::Result::malformed || dst.rows.size() >= kMaxRows) {
                 dst.truncated = true;
                 return;
             }
-            if (dst.rows.size() >= kMaxRows) {
-                dst.truncated = true;
-                return;
-            }
-            std::uint32_t pid{};
-            std::memcpy(&pid, d, sizeof(pid));
-            char local[INET6_ADDRSTRLEN]{}, remote[INET6_ADDRSTRLEN]{};
-            const int af = v6 ? AF_INET6 : AF_INET;
-            if (!inet_ntop(af, d + 8 + n, local, sizeof(local)) ||
-                !inet_ntop(af, d + 8, remote, sizeof(remote))) {
-                dst.truncated = true;
-                return;
-            }
-            dst.add({"etw",
-                     id == 12   ? "connect"
-                     : id == 15 ? "accept"
-                                : "close",
-                     v6 ? "tcp6" : "tcp", local, d[off + 2] * 256 + d[off + 3], remote,
-                     d[off] * 256 + d[off + 1], "", pid});
+            dst.add(std::move(row));
         } catch (...) {
             dst.truncated = true;
         }
@@ -213,187 +180,146 @@ void events(Capture& out, std::chrono::milliseconds window, std::uint32_t) {
 }
 #elif defined(__linux__)
 using agent::ScopedFd;
-std::string address(int family, const void* bytes) {
-    char text[INET6_ADDRSTRLEN]{};
-    return inet_ntop(family, bytes, text, sizeof(text)) ? text : "";
-}
-// Per-task only. Read the running kernel's tracefs layout. Never grant
-// capabilities, alter tracefs or export skaddr (a transient kernel address).
-class Perf {
+static_assert(sizeof(nlmsghdr) == decode::kNetlinkHeader && offsetof(nlmsghdr, nlmsg_type) == 4);
+static_assert(sizeof(inet_diag_msg) == decode::kDiagMessage);
+static_assert(offsetof(inet_diag_msg, id.idiag_sport) == decode::kDiagSourcePort &&
+              offsetof(inet_diag_msg, id.idiag_dport) == decode::kDiagDestPort &&
+              offsetof(inet_diag_msg, id.idiag_src) == decode::kDiagSource &&
+              offsetof(inet_diag_msg, id.idiag_dst) == decode::kDiagDest);
+static_assert(SOCK_DIAG_BY_FAMILY == decode::kSockDiagByFamily && AF_INET == decode::kLinuxInet &&
+              AF_INET6 == decode::kLinuxInet6);
+struct Unmap {
+    std::size_t bytes{};
+    void operator()(void* p) const noexcept { munmap(p, bytes); }
+};
+struct PerfRing {
     ScopedFd fd;
-    void* memory{MAP_FAILED};
+    std::unique_ptr<void, Unmap> memory; // unmapped before fd closes
+};
+// One tracepoint, sock:inet_sock_set_state, on every CPU for the length of the window. A single-task
+// event misses worker threads and any connection a remote peer completes, because the kernel reports
+// that from the receive path in another task (see SockStateTracker). Other processes' records are
+// read and dropped here. Never grant capabilities, alter tracefs or export skaddr.
+class Perf {
+    static constexpr std::size_t kRingBytes = 32768; // rounded up to one page when pages are larger
     std::size_t page{}, size{};
-    struct Field {
-        unsigned offset{}, width{};
-    };
-    std::map<std::string, Field> fields;
-    std::map<std::uint64_t, Observation> pending;
-    bool valid_layout() {
-        std::ifstream input("/sys/kernel/tracing/events/sock/inet_sock_set_state/format");
-        for (std::string line; std::getline(input, line);) {
-            auto end = line.find(';'), off = line.find("offset:"), len = line.find("size:");
-            if (end == line.npos || off == line.npos || len == line.npos)
-                continue;
-            auto name = line.substr(line.rfind(' ', end) + 1);
-            name.resize(name.find_first_of("[;"));
-            Field f;
-            if (std::istringstream(line.substr(off + 7)) >> f.offset &&
-                std::istringstream(line.substr(len + 5)) >> f.width && f.offset < 512 &&
-                f.width <= 16)
-                fields[name] = f;
-        }
+    decode::SockStateLayout layout;
+    decode::SockStateTracker tracker;
+    std::vector<PerfRing> rings;
+
+    static std::uint64_t now_ns() {
+        timespec t{};
+        clock_gettime(CLOCK_MONOTONIC, &t);
+        return static_cast<std::uint64_t>(t.tv_sec) * 1000000000U +
+               static_cast<std::uint64_t>(t.tv_nsec);
+    }
+    bool read_layout() {
         // The kernel version sets the protocol width. The running kernel's own
         // layout must agree, so a vendor backport is refused, never misread.
         utsname kernel{};
         if (uname(&kernel) != 0)
             return false;
-        const auto protocol_width = tracepoint_protocol_width(kernel.release);
-        if (!protocol_width || fields["protocol"].width != protocol_width)
-            return false;
-        for (auto key : {"sport", "dport", "family"})
-            if (fields[key].width != 2)
-                return false;
-        return fields["newstate"].width == 4 && fields["skaddr"].width == 8 &&
-               fields["saddr"].width == 4 && fields["daddr"].width == 4 &&
-               fields["saddr_v6"].width == 16 && fields["daddr_v6"].width == 16;
+        std::ifstream input("/sys/kernel/tracing/events/sock/inet_sock_set_state/format");
+        const auto found =
+            decode::sock_state_layout(input, tracepoint_protocol_width(kernel.release));
+        if (found)
+            layout = *found;
+        return found.has_value();
     }
-    void sample(Capture& out, const unsigned char* data, std::size_t len) {
-        if (len < 12) {
-            out.truncated = true;
-            return;
-        }
-        std::uint32_t pid{}, n{};
-        std::memcpy(&pid, data, 4);
-        std::memcpy(&n, data + 8, 4);
-        if (n > len - 12) {
-            out.truncated = true;
-            return;
-        }
-        const auto* raw = data + 12;
-        for (const auto& [key, f] : fields)
-            if (f.offset + f.width > n) {
-                out.truncated = true;
-                return;
-            }
-        auto read = [&]<typename T>(const char* key, T v) {
-            std::memcpy(&v, raw + fields.at(key).offset, sizeof(v));
-            return v;
-        };
-        int family = read("family", std::uint16_t{});
-        const int protocol = fields.at("protocol").width == 1
-                                 ? int{read("protocol", std::uint8_t{})}
-                                 : int{read("protocol", std::uint16_t{})};
-        if ((family != AF_INET && family != AF_INET6) || protocol != IPPROTO_TCP)
-            return;
-        auto token = read("skaddr", std::uint64_t{});
-        auto state = read("newstate", std::uint32_t{});
-        auto sport = read("sport", std::uint16_t{});
-        auto dport = read("dport", std::uint16_t{});
-        bool v6 = family == AF_INET6;
-        auto remote = address(family, raw + fields.at(v6 ? "daddr_v6" : "daddr").offset);
-        if (state == 2) {
-            Observation e{"perf",
-                          "attempt",
-                          v6 ? "tcp6" : "tcp",
-                          address(family, raw + fields.at(v6 ? "saddr_v6" : "saddr").offset),
-                          sport,
-                          remote,
-                          dport,
-                          "SYN_SENT",
-                          pid};
-            out.add(e);
-            if (token && pending.size() < kMaxRows && !pending.contains(token))
-                pending[token] = std::move(e);
-            else
-                out.truncated = true;
-        } else if (state == 1 || state == 7) {
-            auto it = pending.find(token);
-            if (it == pending.end())
-                return;
-            auto e = std::move(it->second);
-            pending.erase(it);
-            if (e.local_addr !=
-                    address(family, raw + fields.at(v6 ? "saddr_v6" : "saddr").offset) ||
-                e.pid != pid || !sport || e.remote_addr != remote || e.remote_port != dport ||
-                (e.local_port && e.local_port != sport)) {
-                out.truncated = true;
-                return;
-            }
-            e.local_port = sport;
-            e.event = state == 1 ? "established" : "close";
-            e.state = state == 1 ? "ESTABLISHED" : "CLOSE";
-            out.add(std::move(e));
-        }
-    }
-
-public:
-    Perf() = default;
-    Perf(const Perf&) = delete;
-    Perf& operator=(const Perf&) = delete;
-    ~Perf() {
-        if (memory != MAP_FAILED)
-            munmap(memory, page + size);
-    }
-    bool start(std::uint32_t pid) {
-        if (!pid || pid > 2147483647U)
-            return false;
-        perf_event_attr a{};
-        std::ifstream id("/sys/kernel/tracing/events/sock/inet_sock_set_state/id");
-        if (!(id >> a.config) || !valid_layout())
-            return false;
-        a.type = PERF_TYPE_TRACEPOINT;
-        a.size = sizeof(a);
-        a.sample_period = 1;
-        a.sample_type = PERF_SAMPLE_TID | PERF_SAMPLE_RAW;
-        a.wakeup_events = 1;
-        fd.reset(static_cast<int>(
-            syscall(SYS_perf_event_open, &a, static_cast<int>(pid), -1, -1, PERF_FLAG_FD_CLOEXEC)));
-        if (fd.get() < 0)
-            return false;
-        page = static_cast<std::size_t>(getpagesize());
-        size = 8 * page;
-        memory = mmap(nullptr, page + size, PROT_READ | PROT_WRITE, MAP_SHARED, fd.get(), 0);
-        return memory != MAP_FAILED;
-    }
-    void drain(Capture& out) {
-        if (memory == MAP_FAILED)
-            return;
-        auto* meta = static_cast<perf_event_mmap_page*>(memory);
-        const auto* data = static_cast<unsigned char*>(memory) + page;
-        auto head = __atomic_load_n(&meta->data_head, __ATOMIC_ACQUIRE);
+    void read(Capture& out, const PerfRing& ring) {
+        auto* meta = static_cast<perf_event_mmap_page*>(ring.memory.get());
+        const auto* data = static_cast<const unsigned char*>(ring.memory.get()) + page;
+        const auto head = __atomic_load_n(&meta->data_head, __ATOMIC_ACQUIRE);
         auto tail = meta->data_tail;
-        auto copy = [&](void* dst, std::size_t n) {
-            std::size_t pos = tail % size, first = std::min(n, size - pos);
+        const auto copy = [&](void* dst, std::size_t n) {
+            const std::size_t pos = tail % size, first = std::min(n, size - pos);
             std::memcpy(dst, data + pos, first);
             std::memcpy(static_cast<unsigned char*>(dst) + first, data, n - first);
             tail += n;
         };
         if (head - tail > size) {
-            out.truncated = true;
+            tracker.lost(out);
             tail = head;
         }
-        while (tail < head && !out.truncated) {
+        while (tail < head) {
             perf_event_header h{};
             std::array<unsigned char, 1024> buf{};
             if (head - tail < sizeof(h)) {
-                out.truncated = true;
+                tracker.lost(out);
                 break;
             }
             copy(&h, sizeof(h));
-            if (h.size < sizeof(h) || h.size - sizeof(h) > buf.size() ||
-                h.size - sizeof(h) > head - tail) {
-                out.truncated = true;
+            const std::size_t body = h.size - sizeof(h);
+            if (h.size < sizeof(h) || body > buf.size() || body > head - tail) {
+                tracker.lost(out);
                 break;
             }
-            copy(buf.data(), h.size - sizeof(h));
-            if (h.type == PERF_RECORD_SAMPLE)
-                sample(out, buf.data(), h.size - sizeof(h));
-            else {
-                out.truncated = true;
-                pending.clear();
-            }
+            copy(buf.data(), body);
+            decode::SockState state;
+            const auto decoded = h.type == PERF_RECORD_SAMPLE
+                                     ? decode::sock_state(layout, buf.data(), body, state)
+                                     : decode::Result::malformed;
+            if (decoded == decode::Result::row)
+                tracker.hold(out, std::move(state));
+            else if (decoded == decode::Result::malformed)
+                tracker.lost(out); // includes PERF_RECORD_LOST and throttling
         }
         __atomic_store_n(&meta->data_tail, head, __ATOMIC_RELEASE);
+    }
+
+public:
+    explicit Perf(std::uint32_t pid) : tracker(pid) {}
+    bool start() {
+        perf_event_attr a{};
+        std::ifstream id("/sys/kernel/tracing/events/sock/inet_sock_set_state/id");
+        if (!(id >> a.config) || !read_layout())
+            return false;
+        a.type = PERF_TYPE_TRACEPOINT;
+        a.size = sizeof(a);
+        a.sample_period = 1;
+        a.sample_type = PERF_SAMPLE_TID | PERF_SAMPLE_TIME | PERF_SAMPLE_RAW;
+        a.disabled = 1;
+        a.use_clockid = 1;
+        a.clockid = CLOCK_MONOTONIC;
+        page = static_cast<std::size_t>(getpagesize());
+        size = std::max(page, kRingBytes);
+        // The kernel drops what the tracker does not use before it reaches a buffer.
+        const char* wanted = "protocol == 6 && (newstate == 1 || newstate == 2 || newstate == 7)";
+        const long cpus = sysconf(_SC_NPROCESSORS_CONF);
+        for (int cpu = 0; cpu < cpus; ++cpu) {
+            PerfRing ring;
+            ring.fd.reset(static_cast<int>(
+                syscall(SYS_perf_event_open, &a, -1, cpu, -1, PERF_FLAG_FD_CLOEXEC)));
+            if (ring.fd.get() < 0 && errno == ENODEV)
+                continue; // offline CPU
+            if (ring.fd.get() < 0 || ioctl(ring.fd.get(), PERF_EVENT_IOC_SET_FILTER, wanted) != 0)
+                return false;
+            void* p =
+                mmap(nullptr, page + size, PROT_READ | PROT_WRITE, MAP_SHARED, ring.fd.get(), 0);
+            if (p == MAP_FAILED)
+                return false;
+            ring.memory = {p, Unmap{page + size}};
+            rings.push_back(std::move(ring));
+        }
+        for (const auto& ring : rings)
+            if (ioctl(ring.fd.get(), PERF_EVENT_IOC_ENABLE, 0) != 0)
+                return false;
+        return !rings.empty();
+    }
+    void drain(Capture& out) {
+        constexpr std::uint64_t kSettle = 1000000; // 1 ms: far longer than one record takes to land
+        const auto before = now_ns() - kSettle;
+        for (const auto& ring : rings)
+            read(out, ring);
+        tracker.release(out, before);
+    }
+    void finish(Capture& out) {
+        for (const auto& ring : rings)
+            if (ioctl(ring.fd.get(), PERF_EVENT_IOC_DISABLE, 0) != 0)
+                out.truncated = true;
+        for (const auto& ring : rings)
+            read(out, ring);
+        tracker.release(out, UINT64_MAX);
     }
 };
 void events(Capture& out, std::chrono::milliseconds window, std::uint32_t pid) {
@@ -404,11 +330,11 @@ void events(Capture& out, std::chrono::milliseconds window, std::uint32_t pid) {
         (1u << (SKNLGRP_INET_TCP_DESTROY - 1)) | (1u << (SKNLGRP_INET6_TCP_DESTROY - 1));
     bool net =
         sock.get() >= 0 && bind(sock.get(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0;
-    Perf perf;
-    bool traced = perf.start(pid);
+    Perf perf(pid);
+    const bool traced = pid && pid <= 2147483647U && perf.start();
     out.coverage = net ? "netlink" : "netlink_unavailable";
     if (pid)
-        out.coverage += traced ? "+perf_task" : "+perf_unavailable";
+        out.coverage += traced ? "+perf_all_cpus" : "+perf_unavailable";
     // Destroy messages have no reliable PID. A PID filter must never leak unrelated rows.
     if (pid && !traced) {
         out.coverage = "perf_unavailable";
@@ -416,10 +342,12 @@ void events(Capture& out, std::chrono::milliseconds window, std::uint32_t pid) {
     }
     std::vector<Observation> destroys;
     bool overflow = false;
-    auto until = Clock::now() + window;
+    const auto until = Clock::now() + window;
     pollfd pfd{net ? sock.get() : -1, POLLIN, 0};
-    while ((net || traced) && Clock::now() < until && !out.truncated) {
-        perf.drain(out);
+    // A loss marks the capture incomplete but does not end the window. Only a full table does.
+    while ((net || traced) && Clock::now() < until && out.rows.size() < kMaxRows * 3 / 4) {
+        if (traced)
+            perf.drain(out);
         const int ready = poll(&pfd, 1, 5);
         if (ready < 0 && errno != EINTR) {
             out.truncated = true;
@@ -427,48 +355,23 @@ void events(Capture& out, std::chrono::milliseconds window, std::uint32_t pid) {
         }
         if (ready <= 0)
             continue;
-        for (int i = 0; i < 64; ++i) {
+        for (int i = 0; net && i < 64; ++i) {
             alignas(nlmsghdr) std::array<unsigned char, 16384> buf{};
             sockaddr_nl from{};
             socklen_t len = sizeof(from);
-            auto n = recvfrom(sock.get(), buf.data(), buf.size(), MSG_TRUNC,
-                              reinterpret_cast<sockaddr*>(&from), &len);
+            const auto n = recvfrom(sock.get(), buf.data(), buf.size(), MSG_TRUNC,
+                                    reinterpret_cast<sockaddr*>(&from), &len);
             if (n < 0 && (errno == EAGAIN || errno == EINTR))
                 break;
-            if (n < static_cast<ssize_t>(sizeof(nlmsghdr)) ||
-                static_cast<std::size_t>(n) > buf.size() || len != sizeof(from) || from.nl_pid) {
+            std::vector<Observation> batch;
+            if (n < 0 || static_cast<std::size_t>(n) > buf.size() || len != sizeof(from) ||
+                from.nl_pid ||
+                !decode::netlink_destroys(buf.data(), static_cast<std::size_t>(n), batch)) {
                 out.truncated = true;
-                break;
+                net = false; // The stream can no longer be trusted. Perf continues.
+                pfd.fd = -1;
             }
-            std::size_t pos = 0;
-            while (pos < static_cast<std::size_t>(n)) {
-                nlmsghdr h{};
-                auto left = static_cast<std::size_t>(n) - pos;
-                if (left < sizeof(h)) {
-                    out.truncated = true;
-                    break;
-                }
-                std::memcpy(&h, buf.data() + pos, sizeof(h));
-                inet_diag_msg m{};
-                if (h.nlmsg_len > left || h.nlmsg_len < NLMSG_LENGTH(sizeof(m)) ||
-                    h.nlmsg_type != SOCK_DIAG_BY_FAMILY) {
-                    out.truncated = true;
-                    break;
-                }
-                std::memcpy(&m, buf.data() + pos + NLMSG_HDRLEN, sizeof(m));
-                pos += NLMSG_ALIGN(h.nlmsg_len);
-                int af = m.idiag_family;
-                if (af != AF_INET && af != AF_INET6)
-                    continue;
-                Observation destroy{"netlink",
-                                    "destroy",
-                                    af == AF_INET ? "tcp" : "tcp6",
-                                    address(af, m.id.idiag_src),
-                                    ntohs(m.id.idiag_sport),
-                                    address(af, m.id.idiag_dst),
-                                    ntohs(m.id.idiag_dport),
-                                    "",
-                                    0};
+            for (auto& destroy : batch) {
                 if (!pid)
                     out.add(std::move(destroy));
                 else if (destroys.size() < kMaxRows / 4)
@@ -478,8 +381,8 @@ void events(Capture& out, std::chrono::milliseconds window, std::uint32_t pid) {
             }
         }
     }
-    if (!out.truncated)
-        perf.drain(out);
+    if (traced)
+        perf.finish(out);
     out.truncated |= overflow;
     if (pid && !out.truncated) {
         for (auto& row : destroys)
@@ -528,7 +431,8 @@ Capture read_window(std::chrono::milliseconds window, std::uint32_t pid,
         events(out, window, pid);
     if (pid)
         std::erase_if(out.rows, [pid](const auto& e) { return e.pid != pid; });
-    for (auto& s : echo::enumerate_connections(echo::SocketView::attribution, pid)) {
+    bool incomplete = false;
+    for (auto& s : echo::enumerate_connections(echo::SocketView::attribution, pid, &incomplete)) {
         if (pid && pid != s.pid)
             continue;
         if (s.state == "LISTEN") {
@@ -536,26 +440,34 @@ Capture read_window(std::chrono::milliseconds window, std::uint32_t pid,
             s.remote_port = 0;
         }
         out.add({"snapshot", "observed", std::move(s.proto), std::move(s.local_addr), s.local_port,
-                 std::move(s.remote_addr), s.remote_port, std::move(s.state), s.pid});
+                 std::move(s.remote_addr), s.remote_port, std::move(s.state), s.pid, 0,
+                 s.shared});
         if (out.rows.size() >= kMaxRows) {
             out.truncated = true;
             break;
         }
     }
-    // A host-wide scan can contain hundreds of distinct, large images.
-    // Preserve socket rows and leave time for the final process identity check.
+    out.truncated |= incomplete;
+    // A host-wide scan can contain hundreds of distinct, large images. A PID query may hash for
+    // longer, but the caller stops waiting at `deadline` and then gets no socket rows at all, so
+    // hashing and path lookups end with time to spare.
     constexpr auto kScanHashBudget = std::chrono::milliseconds{1500};
-    const auto hash_deadline = pid ? deadline : std::min(deadline, Clock::now() + kScanHashBudget);
+    constexpr auto kReturnMargin = std::chrono::milliseconds{1000};
+    const auto path_deadline = deadline - kReturnMargin;
+    const auto hash_deadline =
+        pid ? path_deadline : std::min(path_deadline, Clock::now() + kScanHashBudget);
     shared::ProcAccessTally tally;
 #ifdef __linux__
     auto cache = std::make_shared<shared::ImageHashCache>();
 #else
     const shared::process_image::ImageGuard guard;
+    // By path, as `list_hashed` does, so many processes of one program cost one read.
+    std::map<std::string, std::string> hashed;
 #endif
     for (const auto& row : out.rows) {
         if (!row.pid || out.images.contains(row.pid))
             continue;
-        if (Clock::now() >= hash_deadline) {
+        if (Clock::now() >= path_deadline) {
             out.truncated = true;
             break;
         }
@@ -563,11 +475,18 @@ Capture read_window(std::chrono::milliseconds window, std::uint32_t pid,
         auto path = path_of(row.pid, tally);
         if (path.empty())
             continue;
+        // Past the hash deadline only a cached hash is used. The path is still reported.
+        std::string digest;
 #ifdef __linux__
-        auto digest = shared::process_image::hash_linux_image(row.pid, hash_deadline, cache).hash;
+        digest = shared::process_image::hash_linux_image(row.pid, hash_deadline, cache).hash;
 #else
-        // Distinct processes can name different images at the same path.
-        auto digest = shared::process_image::hash_judged_image(path, guard, hash_deadline);
+        if (const auto hit = hashed.find(path); hit != hashed.end())
+            digest = hit->second;
+        else if (Clock::now() < hash_deadline) {
+            digest = shared::process_image::hash_judged_image(path, guard, hash_deadline);
+            if (digest.size() == 64)
+                hashed.emplace(path, digest);
+        }
 #endif
         if (path != path_of(row.pid, tally))
             continue;

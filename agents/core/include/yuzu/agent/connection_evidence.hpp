@@ -37,6 +37,7 @@ struct Observation {
     std::string state;
     std::uint32_t pid{};
     std::int64_t observed_ms{};
+    bool shared{}; // more than one process holds this socket
 };
 // Bytes in the protocol field of sock:inet_sock_set_state for a uname release.
 // Linux 5.6 widened it from __u8 to __u16 (EL8's 4.18 has one byte, EL9's 5.14
@@ -78,6 +79,7 @@ inline void mark_peer_matches(std::vector<Observation>& rows) {
             e.source = "perf+netlink";
     }
 }
+inline constexpr std::size_t kMaxRows = 4096;
 struct Image {
     std::string path, hash;
 };
@@ -88,10 +90,23 @@ struct Capture {
     std::vector<Observation> rows;
     std::string coverage{"snapshot"};
     bool truncated{};
-    void add(Observation row);
+    void add(Observation row) {
+        if (filter && row.source != "netlink" && row.pid != filter)
+            return;
+        // Reserve space for live evidence even during a burst of closes.
+        const auto limit = row.source == "snapshot" ? kMaxRows : kMaxRows * 3 / 4;
+        if (rows.size() >= limit) {
+            truncated = true;
+            return;
+        }
+        if (!row.observed_ms)
+            row.observed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::system_clock::now().time_since_epoch())
+                                  .count();
+        rows.push_back(std::move(row));
+    }
 };
 inline constexpr std::chrono::milliseconds kConnectionDeadline{30000};
-inline constexpr std::size_t kMaxRows = 4096;
 YUZU_EXPORT Capture collect(std::chrono::milliseconds window, std::uint32_t pid,
                             std::chrono::milliseconds budget);
 } // namespace yuzu::connections
