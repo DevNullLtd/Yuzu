@@ -136,9 +136,12 @@ column is 0 in all nine.
 
 ## Rerun with the harness fixed (2026-12-31, #11034)
 
-The sections above report the first runs and are kept as they were measured. This section reports a rerun of all
+The sections above report the first runs and are kept as they were measured, and so do "Confounds",
+"What this does and does not show" and "Evidence kept" below. This section reports a rerun of all
 three scenarios after the harness faults that #11034 tracks were fixed. Same images (`s6-57f31114f8`), same
-topology on a recreated rig, 100 agents, `max_connections=300` for every run. **It does not lift the gate.**
+topology on a recreated rig, 100 agents, `max_connections=300` for every run [observed, not kept in the run
+directories]. The citable rerun runs are `chaos-cooldown-010117`, `chaos-degraded-read-013044` and
+`chaos-back-to-back-023435`. **It does not lift the gate.**
 
 **What changed in the harness [code].** The cooldown watches the counter for 35 s after the rows are back before
 it records a hold. Degraded-read and back-to-back count from the end of one window to the end of the next, so a
@@ -148,7 +151,7 @@ fails a round in which the replicas never accept a login again. The faults injec
 **Scripts [measured].** The cooldown and degraded-read runs are commit `fa8e99d8f6` (script hash
 `cb287fe3f452`, `dirty_paths=0`). Under that commit an uncounted replay was printed but did not fail the cooldown
 run; the line read 0. Later commits change pass/fail and reporting only. One further cooldown trial at
-`b214929859` (`chaos-cooldown-023143`) held, with 0 harness failures.
+`b214929859` (`chaos-cooldown-023143`, script hash `72f8481ad25d`, nominal gap 5 s) held, with 0 harness failures.
 
 ### Cooldown (`chaos-cooldown-010117`)
 
@@ -159,6 +162,9 @@ run; the line read 0. Later commits change pass/fail and reporting only. One fur
 | Second drop at a measured gap of 60 or 61 s: a second full replay | **8 of 8** fired |
 | Full replays not counted by any trial | 0 |
 | Harness failures | 0 |
+
+[measured] As in the first run, the gap is timed to when the outcome was seen and falls in clusters, so the
+nominal gaps are not four test points, and binning the fires this way is partly circular [inferred].
 
 The `server_lost_state` total across the three gateways went from 0 to 24: 16 first replays and 8 second ones. The
 `notify_loss`, `manual` and `breaker` labels stayed 0.
@@ -183,7 +189,7 @@ proportion as a property of the fault: it depends on something neither run contr
 
 ### Back-to-back
 
-The first rerun (`chaos-back-to-back-020059`) is **not** nine good rounds. In round 45 s, 1, one replica logged
+The first rerun (`chaos-back-to-back-020059`, commit `fa8e99d8f6`) is **not** nine good rounds. In round 45 s, 1, one replica logged
 `Failed to start gRPC server` on restart, shut itself down and stayed down (the rig sets no restart policy) until
 the next round restarted it about six minutes later [measured from its log; that the process exited is inferred].
 The same message is tracked in #5181, there on a first boot. The harness gave up on the login after 240 s, recorded
@@ -204,13 +210,13 @@ latency, not agent re-registration.
 
 ### Evidence
 
-Run directories as above, under the rig's state directory, each with a SHA-256 manifest. The replica and gateway
-logs are in `~/.local/share/yuzu/evidence/11034-b2b-hang/` with a `SHA256SUMS`. All of it is on the measuring host
+Run directories as above, under the rig's state directory, each with a SHA-256 manifest. One replica's log (server-1, 02:08 to 02:16) and the three
+gateway logs (01:01 to 01:59, so not covering the back-to-back runs) are in `~/.local/share/yuzu/evidence/11034-b2b-hang/` with a `SHA256SUMS`. All of it is on the measuring host
 only, with no retention period set.
 
 ## Harness limits, stated
 
-Found in review and not fixed here; this is a lab harness run by hand, one run at a time.
+Found in review; not fixed unless a bullet says so; this is a lab harness run by hand, one run at a time.
 
 - **No run lock.** Nothing locks the rig state directory; `chaos_begin` undoes any leftover fault, so a second
   run started during the first run's fault window would void it. The output directory is named by time of day
@@ -229,7 +235,8 @@ Found in review and not fixed here; this is a lab harness run by hand, one run a
   snapshot was taken when the row was back, before a later full replay. Neither raised a harness failure; the
   corrections above come from reading those runs' own counter snapshots. Both are fixed (#11034, see the rerun
   section). Two limits remain [code]: a replay first seen during the cooldown's 35 s watch is binned by when it
-  was seen, and `chaos ch3` was not changed.
+  was seen. `chaos ch3` was not changed: its inside-cooldown trials read the counter once, 40 s after the second
+  drop, and it does not check the whole run for uncounted full replays.
 - **Order of the end-of-run markers.** The `INVALID` marker is removed before `COMPLETE` is written, so a kill
   in between leaves neither.
 
