@@ -500,6 +500,23 @@ constexpr const char* kMigrationV8Sql =
     " target TEXT NOT NULL DEFAULT '', portal TEXT NOT NULL DEFAULT '',"
     " source TEXT NOT NULL DEFAULT '', PRIMARY KEY (agent_id, ord));";
 
+// v9: the OS and posture scalars on device_ci (wire positions 33-42). Constant defaults, so the
+// ALTER is metadata-only; idempotent (IF NOT EXISTS).
+// FROZEN once written: its SHA-256 is pinned in test_device_inventory_store.cpp.
+constexpr const char* kMigrationV9Sql =
+    "SET LOCAL lock_timeout = '30s'; "
+    "ALTER TABLE device_ci"
+    " ADD COLUMN IF NOT EXISTS os_display_version TEXT NOT NULL DEFAULT '',"
+    " ADD COLUMN IF NOT EXISTS timezone TEXT NOT NULL DEFAULT '',"
+    " ADD COLUMN IF NOT EXISTS last_boot TEXT NOT NULL DEFAULT '',"
+    " ADD COLUMN IF NOT EXISTS os_install_date TEXT NOT NULL DEFAULT '',"
+    " ADD COLUMN IF NOT EXISTS directory_site TEXT NOT NULL DEFAULT '',"
+    " ADD COLUMN IF NOT EXISTS encryption_summary TEXT NOT NULL DEFAULT '',"
+    " ADD COLUMN IF NOT EXISTS mdm_enrolled TEXT NOT NULL DEFAULT '',"
+    " ADD COLUMN IF NOT EXISTS mdm_provider TEXT NOT NULL DEFAULT '',"
+    " ADD COLUMN IF NOT EXISTS vm_flag TEXT NOT NULL DEFAULT '',"
+    " ADD COLUMN IF NOT EXISTS hypervisor TEXT NOT NULL DEFAULT '';";
+
 const std::vector<pg::PgMigration>& migrations() {
     // Unqualified DDL: the runner sets `search_path` to the store schema for the
     // migration transaction, so `device_ci` lands in `device_inventory_store`.
@@ -547,6 +564,7 @@ const std::vector<pg::PgMigration>& migrations() {
         {6, kMigrationV6Sql},
         {7, kMigrationV7Sql},
         {8, kMigrationV8Sql},
+        {9, kMigrationV9Sql},
     };
     return kMigrations;
 }
@@ -558,7 +576,9 @@ constexpr const char* kSelectCols =
     "disks_summary, primary_mac, macs_summary, nic_count, os_name, os_version, os_build, "
     "arch, first_seen, last_seen, blob_version, chassis_type, chassis_serial, "
     "chassis_asset_tag, chassis_source, board_vendor, board_product, board_serial, "
-    "board_source, machine_id_hash, machine_id_algorithm, machine_id_source, changed_at";
+    "board_source, machine_id_hash, machine_id_algorithm, machine_id_source, "
+    "os_display_version, timezone, last_boot, os_install_date, directory_site, "
+    "encryption_summary, mdm_enrolled, mdm_provider, vm_flag, hypervisor, changed_at";
 
 /// Returns the index of the first column after the ones it read, so a query that appends columns
 /// to `kSelectCols` can continue from there.
@@ -602,6 +622,16 @@ int fill_record(PGresult* res, int row, DeviceCiRecord& out) {
     out.machine_id_hash = col();
     out.machine_id_algorithm = col();
     out.machine_id_source = col();
+    out.os_display_version = col();
+    out.timezone = col();
+    out.last_boot = col();
+    out.os_install_date = col();
+    out.directory_site = col();
+    out.encryption_summary = col();
+    out.mdm_enrolled = col();
+    out.mdm_provider = col();
+    out.vm_flag = col();
+    out.hypervisor = col();
     out.changed_at = to_i64(col());
     return c;
 }
@@ -944,8 +974,7 @@ InventoryIngestOutcome DeviceInventoryStore::apply_device_ci(std::string_view ag
             return fail("lock");
 
         // Parent upsert. first_seen is preserved on conflict; last_seen is the server
-        // receipt time. blob_version + the 11 appended scalars are replaced wholesale, so a
-        // v2 -> v1 downgrade blanks them.
+        // receipt time. blob_version + the appended scalars are replaced wholesale.
         pg::PgResult up = pg::exec_params(
             c,
             (// The statement is text-built (the DB-clock expression is spliced in, never a bound
@@ -957,10 +986,13 @@ InventoryIngestOutcome DeviceInventoryStore::apply_device_ci(std::string_view ag
             "ram_bytes, disks_summary, primary_mac, macs_summary, nic_count, os_name, os_version, "
             "os_build, arch, first_seen, last_seen, blob_version, chassis_type, chassis_serial, "
             "chassis_asset_tag, chassis_source, board_vendor, board_product, board_serial, "
-            "board_source, machine_id_hash, machine_id_algorithm, machine_id_source, changed_at) VALUES ("
+            "board_source, machine_id_hash, machine_id_algorithm, machine_id_source, "
+            "os_display_version, timezone, last_boot, os_install_date, directory_site, "
+            "encryption_summary, mdm_enrolled, mdm_provider, vm_flag, hypervisor, changed_at) VALUES ("
             "$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::bigint, $15::bigint, "
             "$16::bigint, $17, $18, $19, $20::bigint, $21, $22, $23, $24, $25::bigint, "
-            "$26::bigint, $27::smallint, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, " +
+            "$26::bigint, $27::smallint, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, "
+            "$39, $40, $41, $42, $43, $44, $45, $46, $47, $48, " +
                 std::string(kDbClockSecsExpr) +
                 ") "
             "ON CONFLICT (agent_id) DO UPDATE SET "
@@ -982,6 +1014,12 @@ InventoryIngestOutcome DeviceInventoryStore::apply_device_ci(std::string_view ag
             "board_source = EXCLUDED.board_source, machine_id_hash = EXCLUDED.machine_id_hash, "
             "machine_id_algorithm = EXCLUDED.machine_id_algorithm, "
             "machine_id_source = EXCLUDED.machine_id_source, "
+            "os_display_version = EXCLUDED.os_display_version, timezone = EXCLUDED.timezone, "
+            "last_boot = EXCLUDED.last_boot, os_install_date = EXCLUDED.os_install_date, "
+            "directory_site = EXCLUDED.directory_site, "
+            "encryption_summary = EXCLUDED.encryption_summary, "
+            "mdm_enrolled = EXCLUDED.mdm_enrolled, mdm_provider = EXCLUDED.mdm_provider, "
+            "vm_flag = EXCLUDED.vm_flag, hypervisor = EXCLUDED.hypervisor, "
             // changed_at moves only when the stored content hash differs from the incoming one. The
             // right-hand sides of a DO UPDATE read the OLD row, so `device_ci.content_hash` is the
             // stored hash even though `content_hash = EXCLUDED.content_hash` sits earlier in the
@@ -998,7 +1036,9 @@ InventoryIngestOutcome DeviceInventoryStore::apply_device_ci(std::string_view ag
                 std::to_string(r.blob_version), r.chassis_type, r.chassis_serial,
                 r.chassis_asset_tag, r.chassis_source, r.board_vendor, r.board_product,
                 r.board_serial, r.board_source, r.machine_id_hash, r.machine_id_algorithm,
-                r.machine_id_source});
+                r.machine_id_source, r.os_display_version, r.timezone, r.last_boot,
+                r.os_install_date, r.directory_site, r.encryption_summary, r.mdm_enrolled,
+                r.mdm_provider, r.vm_flag, r.hypervisor});
         if (up.status() != PGRES_TUPLES_OK)
             return fail("upsert");
 

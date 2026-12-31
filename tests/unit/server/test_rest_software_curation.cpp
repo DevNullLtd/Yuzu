@@ -12,6 +12,7 @@
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
 #include "product_registry_store.hpp"
+#include "software_curation_api.hpp"
 #include "software_curation_routes.hpp"
 #include "software_normalization_pack.hpp"
 #include "test_route_sink.hpp"
@@ -216,12 +217,19 @@ TEST_CASE("every curation route refuses an unauthenticated caller, a service-sco
     const std::vector<std::pair<std::string, std::string>> routes = {
         {"GET", kBase + "/status"},
         {"GET", kBase + "/queue"},
+        {"GET", kBase + "/products"},
         {"POST", kBase + "/aliases"},
         {"POST", kBase + "/queue/" + key + "/reject"},
-        {"POST", kBase + "/pack"}};
+        {"POST", kBase + "/pack"},
+        {"PUT", kBase + "/products/governance-status"}};
     auto call = [&](const std::pair<std::string, std::string>& r) {
-        return r.first == "GET" ? h.sink.Get(r.second)
-                                : h.sink.Post(r.second, alias_body(), "text/csv");
+        if (r.first == "GET")
+            return h.sink.Get(r.second);
+        if (r.first == "PUT")
+            return h.sink.Put(
+                r.second,
+                R"({"norm_key":"acme:widget","governance_status":"approved","managed":true})");
+        return h.sink.Post(r.second, alias_body(), "text/csv");
     };
     SECTION("401") {
         h.authed = false;
@@ -244,8 +252,9 @@ TEST_CASE("every curation route refuses an unauthenticated caller, a service-sco
         // only here), on the fleet target, and never a `requested` row.
         const std::vector<std::string> verbs = {
             "inventory.software.curation.status", "inventory.software.curation.queue",
-            "inventory.software.curation.alias", "inventory.software.curation.reject",
-            "inventory.software.curation.pack"};
+            "inventory.software.curation.products", "inventory.software.curation.alias",
+            "inventory.software.curation.reject", "inventory.software.curation.pack",
+            "inventory.software.curation.governance"};
         REQUIRE(h.audits.size() == verbs.size());
         for (std::size_t i = 0; i < verbs.size(); ++i) {
             INFO(verbs[i]);
@@ -272,9 +281,13 @@ TEST_CASE("reads ask Inventory:Read and writes ask Inventory:Write, globally",
     Harness h{&cs.store};
     (void)h.sink.Get(kBase + "/status");
     (void)h.sink.Post(kBase + "/aliases", alias_body());
-    REQUIRE(h.perms.size() == 2);
+    (void)h.sink.Get(kBase + "/products");
+    (void)h.sink.Put(kBase + "/products/governance-status", "{}");
+    REQUIRE(h.perms.size() == 4);
+    CHECK(h.perms[3] == "Inventory:Write");
     CHECK(h.perms[0] == "Inventory:Read");
     CHECK(h.perms[1] == "Inventory:Write");
+    CHECK(h.perms[2] == "Inventory:Read");
 }
 
 TEST_CASE("a null registry is a 503 with the A4 envelope", "[software_curation][rest]") {
@@ -293,7 +306,7 @@ TEST_CASE("a store that cannot answer is a 503 with retry_after_ms, never an emp
           "[software_curation][rest]") {
     ClosedStore cs;
     Harness h{&cs.store};
-    for (const auto& path : {kBase + "/status", kBase + "/queue"}) {
+    for (const auto& path : {kBase + "/status", kBase + "/queue", kBase + "/products"}) {
         INFO(path);
         const auto res = h.sink.Get(path);
         REQUIRE(res->status == 503);
@@ -318,6 +331,107 @@ TEST_CASE("queue query parameters: bad status, limit, cursor and repeats are 400
     }
     const auto tok = *curation_keys::encode_cursor({true, 3, "n", "", "rpm"});
     CHECK(h.sink.Get(kBase + "/queue?cursor=" + tok)->status == 503);
+}
+
+TEST_CASE("product list limit: a value outside 1..10000 or a repeat is a 400",
+          "[software_curation][rest][governance]") {
+    ClosedStore cs;
+    Harness h{&cs.store};
+    for (const auto& q : {"?limit=0", "?limit=10001", "?limit=abc", "?limit=", "?limit=1&limit=2"}) {
+        INFO(q);
+        REQUIRE(h.sink.Get(kBase + "/products" + q)->status == 400);
+    }
+    CHECK(h.sink.Get(kBase + "/products?limit=10000")->status == 503); // past validation
+}
+
+// ── governance tags (API) ─────────────────────────────────────────────────────────────────
+
+TEST_CASE("set_governance refuses each bad input with a denied row and no requested row",
+          "[software_curation][rest][governance]") {
+    ClosedStore cs;
+    std::vector<AuditRow> audits;
+    const software_curation_api::AuditSink sink =
+        [&](const char* verb, const char* result, const std::string& target,
+            const std::string& detail, bool) {
+            audits.push_back({verb, result, target, detail});
+            return true;
+        };
+    const json good = {
+        {"norm_key", "acme:widget"}, {"governance_status", "approved"}, {"managed", true}};
+    const auto with = [&](const char* name, json value) {
+        json b = good;
+        b[name] = std::move(value);
+        return b;
+    };
+    const auto without = [&](const char* name) {
+        json b = good;
+        b.erase(name);
+        return b;
+    };
+    // One defect per fixture.
+    const std::vector<json> bad = {
+        json::parse("not json", nullptr, false),
+        json::array(),
+        with("governance_status", "banned"),
+        with("governance_status", "Approved"),
+        with("governance_status", "approved "),
+        with("governance_status", 1),
+        without("governance_status"),
+        without("managed"),
+        with("managed", "true"),
+        with("managed", 1),
+        with("managed", nullptr),
+        with("note", "x"),
+        without("norm_key"),
+        with("norm_key", 1),
+        with("norm_key", ""),
+        with("norm_key", std::string("acme\0widget", 11)),
+        with("norm_key", "acme:wid\nget"),
+        with("norm_key", "acme:\xC3\x28"),
+        with("norm_key", std::string(software_curation_api::kMaxNormKeyBytes + 1, 'k')),
+    };
+    for (const auto& b : bad) {
+        INFO(b.dump(-1, ' ', false, json::error_handler_t::replace));
+        audits.clear();
+        const auto r = software_curation_api::set_governance(&cs.store, b, sink);
+        CHECK(r.kind == software_curation_api::Reply::Kind::BadRequest);
+        REQUIRE(audits.size() == 1);
+        CHECK(audits[0].action == "inventory.software.curation.governance");
+        CHECK(audits[0].result == "denied");
+        CHECK(audits[0].target_id.empty());
+    }
+    // The longest key passes validation and reaches the (closed) store.
+    CHECK(software_curation_api::set_governance(
+              &cs.store,
+              with("norm_key", std::string(software_curation_api::kMaxNormKeyBytes, 'k')), sink)
+              .message == "governance write failed");
+}
+
+TEST_CASE("set_governance audits BEFORE the store, and a lost audit row stops the write",
+          "[software_curation][rest][governance]") {
+    ClosedStore cs;
+    std::vector<AuditRow> audits;
+    bool audit_ok = true;
+    const software_curation_api::AuditSink sink =
+        [&](const char* verb, const char* result, const std::string& target,
+            const std::string& detail, bool) {
+            audits.push_back({verb, result, target, detail});
+            return audit_ok;
+        };
+    const json body = {
+        {"norm_key", "acme:widget"}, {"governance_status", "prohibited"}, {"managed", false}};
+
+    const auto stored = software_curation_api::set_governance(&cs.store, body, sink);
+    REQUIRE(audits.size() == 1);
+    CHECK(audits[0].result == "requested");
+    CHECK(audits[0].target_id == "acme:widget");
+    CHECK(audits[0].detail == "governance_status=prohibited managed=false");
+    CHECK(stored.message == "governance write failed"); // the closed store was reached
+
+    audit_ok = false;
+    const auto refused = software_curation_api::set_governance(&cs.store, body, sink);
+    CHECK(refused.kind == software_curation_api::Reply::Kind::Unavailable);
+    CHECK(refused.message == "audit subsystem unavailable - request not served");
 }
 
 // ── aliases ───────────────────────────────────────────────────────────────────────────────
@@ -634,4 +748,89 @@ TEST_CASE("an audit failure leaves a live store untouched, and an omitted catego
     REQUIRE(h.sink.Post(kBase + "/aliases", second.dump())->status == 201);
     CHECK(count("SELECT category FROM product_registry_store.products WHERE "
                 "norm_key = 'contoso:studio:standard'") == "database");
+}
+
+TEST_CASE("GET products lists both governance tags and says when the list is cut",
+          "[pg][software_curation][rest][governance]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, curation_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    ProductRegistryStore store{pool};
+    REQUIRE(store.is_open());
+    Harness h{&store};
+    REQUIRE(store.upsert_product("acme:alpha", "acme", "alpha", "", "").has_value());
+    REQUIRE(store.upsert_product("acme:beta", "acme", "beta", "", "").has_value());
+    REQUIRE(store.set_governance("acme:beta", "evaluation", true).has_value());
+
+    const auto all = json::parse(h.sink.Get(kBase + "/products")->body)["data"];
+    REQUIRE(all["items"].size() == 2);
+    CHECK(all["count"] == 2);
+    CHECK(all["truncated"] == false);
+    CHECK(all["items"][0]["norm_key"] == "acme:alpha");
+    CHECK(all["items"][0]["governance_status"] == "none");
+    CHECK(all["items"][0]["managed"] == false);
+    CHECK(all["items"][1]["norm_key"] == "acme:beta");
+    CHECK(all["items"][1]["governance_status"] == "evaluation");
+    CHECK(all["items"][1]["managed"] == true);
+
+    const auto one = json::parse(h.sink.Get(kBase + "/products?limit=1")->body)["data"];
+    REQUIRE(one["items"].size() == 1);
+    CHECK(one["truncated"] == true);
+    CHECK(h.audits.empty()); // admitted reads are never audited
+}
+
+TEST_CASE("PUT governance: 200 updates the product, 400, 404, 403 and a lost audit row write "
+          "nothing",
+          "[pg][software_curation][rest][governance]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, curation_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    ProductRegistryStore store{pool};
+    REQUIRE(store.is_open());
+    Harness h{&store};
+    // A key holding a space and a '/', as the normaliser can mint.
+    const std::string key = "acme:tcp/ip monitor";
+    REQUIRE(store.upsert_product(key, "acme", "tcp/ip monitor", "", "").has_value());
+    const std::string path = kBase + "/products/governance-status";
+    const std::string body =
+        json{{"norm_key", key}, {"governance_status", "approved"}, {"managed", true}}.dump();
+    const auto stored = [&] {
+        const auto row = store.get_product(key);
+        REQUIRE(row.has_value());
+        REQUIRE(row->has_value());
+        return (*row)->governance_status + ((*row)->managed ? "/managed" : "/unmanaged");
+    };
+
+    auto banned = json::parse(body);
+    banned["governance_status"] = "banned";
+    CHECK(h.sink.Put(path, banned.dump())->status == 400);
+    h.perm_ok = false;
+    const auto refused = h.sink.Put(path, body);
+    CHECK(refused->status == 403);
+    CHECK(refused->body == R"({"error":"forbidden"})");
+    CHECK(h.perms.back() == "Inventory:Write");
+    h.perm_ok = true;
+    h.audit_ok = false;
+    const auto lost = h.sink.Put(path, body);
+    CHECK(lost->status == 503);
+    CHECK(lost->get_header_value("Sec-Audit-Failed") == "true");
+    CHECK(stored() == "none/unmanaged");
+
+    h.audit_ok = true;
+    h.audits.clear();
+    const auto ok = h.sink.Put(path, body);
+    REQUIRE(ok->status == 200);
+    const auto data = json::parse(ok->body)["data"];
+    CHECK(data["norm_key"] == key);
+    CHECK(data["governance_status"] == "approved");
+    CHECK(data["managed"] == true);
+    CHECK(stored() == "approved/managed");
+    REQUIRE(h.audits.size() == 1);
+    CHECK(h.audits[0].action == "inventory.software.curation.governance");
+    CHECK(h.audits[0].result == "requested");
+    CHECK(h.audits[0].target_id == key);
+
+    auto unknown = json::parse(body);
+    unknown["norm_key"] = "acme:nothing";
+    CHECK(h.sink.Put(path, unknown.dump())->status == 404);
 }

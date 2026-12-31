@@ -19,14 +19,12 @@ on:
     branches: [dev, main]
     # Only fuzz PRs that can change fuzzed behavior. The harnesses compile
     # first-party C++ directly (no meson/vcpkg), and their entire compile
-    # closure is the parser families below (under server/core/src/, agents/shared/ and the
-    # components ZIP reader) plus tests/fuzz/ itself, three SDK
-    # headers: sdk/include/yuzu/plugin.h (the session wire header includes it),
-    # sdk/include/yuzu/string_utils.hpp (the certificate row header reaches
-    # it through row_field.hpp) and sdk/include/yuzu/secure_zero.hpp, and
-    # common/include/yuzu/log_token.hpp (the outbound family includes both) -
-    # nothing else in sdk/, proto/, the rest of agents/ or the rest of server/
-    # reaches them. Family globs (not exact files) so a sibling header/impl added
+    # closure is the families listed below (under server/core/src/, agents/shared/,
+    # the certificates plugin, the components ZIP reader, a few agent-core and SDK
+    # headers, and common/include/yuzu/log_token.hpp for the outbound family) plus
+    # tests/fuzz/ itself. The third-party sources the full-parser targets link are
+    # pinned in .clusterfuzzlite/Dockerfile, which is listed too.
+    # Family globs (not exact files) so a sibling header/impl added
     # to a family stays covered. KEEP IN SYNC with BOTH
     # .clusterfuzzlite/build.sh's inputs AND cflite-batch.yml's identical
     # paths list - the batch leg uses the SAME filter, so a PR this list
@@ -53,20 +51,19 @@ on:
       - 'agents/shared/sha256*'
       - 'agents/shared/hmac_sha256*'
       - 'agents/shared/sealed_token*'
-      - 'agents/shared/cert_der*'
-      - 'agents/shared/cert_object*'
-      - 'agents/shared/cert_rows*'
+      - 'agents/shared/cert_*'
       - 'agents/shared/row_field*'
-      - 'agents/shared/cert_revocation*'
-      - 'agents/shared/cert_request*'
-      - 'agents/shared/cert_cvc*'
-      - 'agents/shared/cert_cms*'
-      - 'agents/shared/cert_signed_relatives*'
-      - 'agents/shared/cert_efi_siglist*'
-      - 'agents/plugins/certificates/src/certificates_keystore_*'
-      - 'agents/plugins/certificates/src/certificates_cursor*'
-      - 'agents/shared/cert_jwk*'
-      - 'agents/shared/cert_budget*'
+      - 'agents/plugins/certificates/src/**'
+      - 'agents/shared/secret_bytes*'
+      - 'agents/shared/bounded_wait*'
+      - 'agents/shared/row_byte_budget*'
+      - 'agents/core/include/yuzu/agent/bounded_status*'
+      - 'agents/core/include/yuzu/agent/cert_page_budget*'
+      - 'agents/core/include/yuzu/agent/keychain_read*'
+      - 'sdk/include/yuzu/plugin.hpp'
+      - 'agents/shared/ini_parse*'
+      - 'agents/shared/sshd_config_lex*'
+      - 'agents/core/include/yuzu/agent/win_registry_read*'
       - 'agents/shared/network_fstype*'
       - 'agents/shared/mount_table_read*'
       - 'agents/shared/posix_secure_read*'

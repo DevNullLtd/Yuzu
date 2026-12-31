@@ -115,6 +115,27 @@ jobs:
       - name: Personal-data guard self-test
         run: python3 -I tests/test_check_personal_data_selftest.py
 
+      # The shipped outbound packs' digest list (tests/outbound_pack_digests.json): an entry the base
+      # lists must still be listed here with the same digest. This shard feeds the aggregate `CHANGELOG
+      # order` check. The base is the first parent of the merge commit the job checked out
+      # (the target-branch tip it was built on), never the event's base.sha, which can lag that tip;
+      # on a push it is the first parent of the pushed commit. A base without the list passes, and
+      # the log says that nothing was compared. The plain check of the list against content/packs
+      # also runs in the meson `docs` suite.
+      - name: Outbound pack digest list keeps the base entries
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_SHA: ${{ github.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = pull_request ]; then
+            BASE="$(bash scripts/ci/pr-merge-parent.sh "$HEAD_SHA" "$PR_HEAD_SHA")"
+          else
+            BASE="$(git rev-parse --verify HEAD^1)"
+          fi
+          python3 -I tests/test_outbound_pack_digests.py --base "$BASE"
+
       # Governance-ledger linter self-test. NOTE: the linter itself
       # (scripts/ci/check-governance-ledger.py) is DELIBERATELY NOT run as a CI
       # gate over governance.d/ — calibration showed most historical
@@ -410,6 +431,11 @@ jobs:
       - name: No conn-less libpq escape references (#1611)
         run: python3 tests/test_no_connless_pq_escape.py
 
+      # #11194: shipped code never calls OpenSSL's classic CONF API, whose first use
+      # sets an unsynchronised static. Also registered in tests/meson.build.
+      - name: No OpenSSL classic CONF calls (#11194)
+        run: python3 tests/test_no_openssl_classic_conf_lexical.py
+
       # PR #4985 / ADR-0012 s3: the RBAC last-Administrator guard's cross-schema SQL
       # lives only in RbacAdminAuthorityOwner (never rbac_store.cpp), and its shared SQL
       # fragment kAuthenticatableAdminGrantsFrom has exactly one definition. Also
@@ -422,6 +448,14 @@ jobs:
       # tests/meson.build for local `meson test --suite docs` parity.
       - name: OIDC administrator-group fact write seam (#5182)
         run: python3 -I tests/test_idp_admin_fact_write_seam.py
+
+      # #5182: one call site for each read that gives an SSO administrator's API token its
+      # authority, one eligibility predicate, one setting wired and boot-asserted. Best-effort
+      # lexical, with a mutation self-test. Also registered in tests/meson.build.
+      - name: SSO administrator token authority tripwire (#5182)
+        run: |
+          python3 -I tests/test_token_admin_authority_tripwire.py
+          python3 -I tests/test_token_admin_authority_tripwire.py --selftest
 
       # #7223: the durable-session account gate keeps its wiring shape (one soft-delete literal,
       # the owner's session generation bump, the mode ternary, the gate position, the cache

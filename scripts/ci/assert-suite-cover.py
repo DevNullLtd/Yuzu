@@ -4,7 +4,7 @@ invocation that has no by-name fallback (#3443, Windows CI test-phase
 restructuring). `meson test --suite <bad>` matches zero entries and exits
 0 SILENTLY on a bare run — the opposite polarity of a by-name selection,
 which fails loud on a typo. Windows' non-pg Test step selects entirely by
-`--suite` (no by-name list, unlike Linux's second non-pg invocation), so a
+`--suite` (unlike Linux's non-pg half, which selects by exclusion), so a
 dropped/misspelled `--suite` flag would silently stop running a whole
 category of tests with a green step. This script is the loud-fail net:
 run it as the FIRST line of that step, before the actual test invocation.

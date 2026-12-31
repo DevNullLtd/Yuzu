@@ -1209,6 +1209,9 @@ private:
                                             snapshot.destination_policy());
             if (!made)
                 return refuse(SendRefusal::PrepareFailed);
+            // The connection's TLS trust settings travel with every request made here: a send, a
+            // check and a duplicate look all go out through this one request.
+            made->request.tls = snapshot.spec.tls;
             prepared.emplace(std::move(*made));
         }
         prepared_ = std::move(prepared);

@@ -2646,7 +2646,7 @@ TEST_CASE("openapi documents: every operation has a unique, well-formed and pinn
     // docs/user-manual/upgrading.md and in the change's changelog fragment. The count is
     // derived from the document (it is the number of operations); the one hand-kept number
     // for it lives in the typed-response test's exclusion list, not here.
-    static const std::string kOperationIdChecksum = "\"9c269953b3beaf49\"";
+    static const std::string kOperationIdChecksum = "\"b9346730c4395eeb\"";
     static const std::regex kShape("^[a-z][A-Za-z0-9]*$");
     for (const bool with_guides : {false, true}) {
         INFO("form: " << form_name(with_guides));
@@ -2686,9 +2686,11 @@ TEST_CASE("openapi documents: no text cites an issue, an ADR, a build wave or th
     // /swagger and in generated clients. It states behaviour; it does not cite the issue, ADR
     // decision, design section, build wave, SOC 2 control, review gate or C++ symbol that shaped
     // it. Every string value in the document is checked, in both forms (keys are not text).
+    // "governance status" (and the governance_status field and its operationId) is the product
+    // field, not the review process.
     static const std::regex kInternal(
         R"((^|[^A-Za-z0-9])#[0-9]+\b|\bADR-?[0-9]{4}|\bSOC ?2\b|\b[Ii]ssues? [0-9]|\b[Pp]ull request [0-9]|github\.com|\bmanifest_by_name\b|\bCC-?[0-9]|\bPhase [0-9]|\bWave [0-9]|)"
-        R"(\bPRs? ?[0-9]|\bWS-[A-Z][0-9]|\bA2-R[0-9]|\bINV-[0-9]|\bUP-[0-9]+|\bCDX-|[Gg]overnance|)"
+        R"(\bPRs? ?[0-9]|\bWS-[A-Z][0-9]|\bA2-R[0-9]|\bINV-[0-9]|\bUP-[0-9]+|\bCDX-|[Gg]overnance(?!_status| status|Status)|)"
         R"(\bGate [0-9]|fix round|re-review|[Aa]pi-parity|API-parity|\bBatch [A-Z]\b|\bsprint\b|§|)"
         R"(decision log|docs/adr/|\badr/[0-9]{4}|[A-Za-z_]+::[A-Za-z_]|\.(hpp|cpp)\b|\b[a-z]+_fn\b|)"
         R"(\bk[A-Z][a-z]+[A-Z]\w*|\(new\)|\([A-B][0-9]\)|\bA4 (error )?envelope|\bB[12]\b|)"
@@ -4467,6 +4469,69 @@ TEST_CASE("openapi_spec_json(): the outbound credential routes name their 409 an
         CHECK(audit.find(verb) != std::string::npos);
     const std::string notes = (*guide)["access"]["notes"].dump();
     CHECK(notes.find("outbound.connection.credential.*") != std::string::npos);
+}
+
+// The TLS trust settings of an outbound connection: the read view, the body of a create and of a
+// replace, and the answers that name them.
+TEST_CASE("openapi_spec_json(): the outbound connection routes document the tls settings",
+          "[openapi][outbound][outbound_tls]") {
+    const json spec = json::parse(openapi_spec_json(), nullptr, /*allow_exceptions=*/false);
+    REQUIRE_FALSE(spec.is_discarded());
+    const auto has = [](const json& text, std::string_view needle) {
+        return text.get<std::string>().find(needle) != std::string::npos;
+    };
+
+    // The read view: null or the four members, none required for a reply that holds only an id.
+    const json& schemas = spec.at("components").at("schemas");
+    const json& view = schemas.at("OutboundConnection").at("properties").at("tls");
+    CHECK(view.at("type") == "object");
+    CHECK(view.at("nullable") == true);
+    CHECK(view.at("properties").size() == 4);
+    CHECK(view.at("required") == json({"ca_pem", "ca_certificates", "spki_pins", "min_version"}));
+    CHECK(view.at("properties").at("min_version").at("enum") == json({"1.2", "1.3"}));
+    const json& certificate = view.at("properties").at("ca_certificates").at("items");
+    CHECK(certificate.at("required") == json({"sha256", "not_after"}));
+
+    // The body: one named schema, nullable, closed, with the limits of the code.
+    const json& input = schemas.at("OutboundTlsInput");
+    CHECK(input.at("nullable") == true);
+    CHECK(input.at("additionalProperties") == false);
+    CHECK(input.at("properties").size() == 3);
+    CHECK(input.at("properties").at("ca_pem").at("maxLength") == 24576);
+    CHECK(input.at("properties").at("spki_pins").at("maxItems") == 8);
+    CHECK(input.at("properties").at("spki_pins").at("items").at("minLength") == 44);
+    CHECK(input.at("properties").at("spki_pins").at("items").at("maxLength") == 44);
+    CHECK(input.at("properties").at("min_version").at("enum") == json({"1.2", "1.3"}));
+    CHECK(has(input.at("description"), "tls_required"));
+    CHECK(has(input.at("description"), "credential_required"));
+    CHECK(has(input.at("description"), "not a secret"));
+
+    const auto body_schema = [&](const char* path, const char* method) -> const json& {
+        REQUIRE(spec.at("paths").contains(path));
+        const json& body = spec.at("paths").at(path).at(method).at("requestBody");
+        return body.at("content").at("application/json").at("schema");
+    };
+    for (const json* schema : {&body_schema("/outbound/connections", "post"),
+                               &body_schema("/outbound/connections/{id}", "put")}) {
+        CHECK(schema->at("properties").at("tls").at("$ref") ==
+              "#/components/schemas/OutboundTlsInput");
+        CHECK(schema->at("additionalProperties") == false);
+    }
+
+    // The replace names its two rules and the answers that carry them.
+    const json& put = spec.at("paths").at("/outbound/connections/{id}").at("put");
+    CHECK(has(put.at("description"), "409 tls_required"));
+    CHECK(has(put.at("description"), "version floor may change"));
+    CHECK(has(put.at("responses").at("409").at("description"), "tls_required"));
+    CHECK(has(put.at("responses").at("409").at("description"), "changed"));
+    CHECK(has(put.at("responses").at("400").at("description"), "credential_required"));
+    CHECK(has(put.at("responses").at("400").at("description"), "bad_tls"));
+    const json& post = spec.at("paths").at("/outbound/connections").at("post");
+    CHECK(has(post.at("responses").at("400").at("description"), "bad_tls"));
+    const json& list = spec.at("paths").at("/outbound/connections").at("get");
+    CHECK(has(list.at("description"), "TLS settings"));
+    const json& get = spec.at("paths").at("/outbound/connections/{id}").at("get");
+    CHECK(has(get.at("description"), "TLS settings"));
 }
 
 // The get of one outbound request declares the answer for a stored row that cannot be parsed.

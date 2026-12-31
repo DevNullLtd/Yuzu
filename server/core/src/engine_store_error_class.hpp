@@ -112,7 +112,8 @@ enum class EngineStoreErrorClass {
     if (has("rotation secret mismatch"))
         return EngineStoreErrorClass::SecretMismatch;
 
-    // 1d. Token issuance refused (`kIssuanceRefusedMsg`, token_issuance_caller.hpp). No
+    // 1d. Token issuance refused (`kIssuanceRefusedMsg` and `kIssuanceBearerIneligibleMsg`,
+    //     token_issuance_caller.hpp). No
     //     substring overlap with any key below ("token issuance refused" contains neither
     //     "unavailable" nor "rotation lock"); the retryable counterparts
     //     ("token issuance check unavailable, try again", "token issuance lock unavailable,

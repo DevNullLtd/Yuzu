@@ -1,0 +1,3 @@
+conn a
+  leftcert=a.pem
+  ike=aes256-sha256-modp2048

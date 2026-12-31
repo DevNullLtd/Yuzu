@@ -33,9 +33,9 @@ constexpr const char* kSourceDeviceCi = "device_ci";
 
 // Caps. The field cap is kDeviceCiMaxFieldLen (device_ci_kinds.hpp); the agent source
 // (sync_source_device_ci.cpp) holds an equal constant, pinned by the dirty-input cross-pin test.
-// The blob ceiling is kDeviceCiMaxBlobBytes (device_ci_kinds.hpp): 96 KiB,
+// The blob ceiling is kDeviceCiMaxBlobBytes (device_ci_kinds.hpp): 100 KiB,
 // derived from the section registry (a p99 large host is about 25 KiB; every kind at its row
-// cap with a p99.9-wide row is about 75 KiB) and proved against it by a static_assert there. It
+// cap with a p99.9-wide row is about 78 KiB) and proved against it by a static_assert there. It
 // must stay >= the agent's (sync_source_device_ci.hpp), equal by contract. A conforming sender
 // trims its own rows to fit (ADR-0016 update "device_ci blob v2"), so a blob over the ceiling is
 // a non-conforming sender: dropped and nacked below, never parsed.
@@ -131,6 +131,43 @@ bool machine_id_hash_shape_ok(std::string_view h) {
 }
 
 constexpr const char* kMachineIdShapeNote = "server:machine_id_shape";
+constexpr const char* kValueShapeNote = "server:value_shape";
+
+bool any_text(std::string_view) {
+    return true;
+}
+bool epoch_text(std::string_view v) {
+    // At most 19 digits, the width of a 64-bit second count.
+    return v.size() <= 19 && std::ranges::all_of(v, [](char c) { return c >= '0' && c <= '9'; });
+}
+bool summary_word(std::string_view v) {
+    return v == "full" || v == "partial" || v == "none";
+}
+bool bool_word(std::string_view v) {
+    return v == "true" || v == "false";
+}
+bool yes_no_word(std::string_view v) {
+    return v == "yes" || v == "no";
+}
+
+// The OS and posture scalars (positions 33-42): the section each belongs to and its vocabulary.
+struct PostureScalar {
+    std::string DeviceCiRecord::* field;
+    const char* section;
+    bool (*valid)(std::string_view);
+};
+constexpr PostureScalar kPostureScalars[] = {
+    {&DeviceCiRecord::os_display_version, "os_display_version", any_text},
+    {&DeviceCiRecord::timezone, "timezone", any_text},
+    {&DeviceCiRecord::last_boot, "last_boot", epoch_text},
+    {&DeviceCiRecord::os_install_date, "install_date", epoch_text},
+    {&DeviceCiRecord::directory_site, "site", any_text},
+    {&DeviceCiRecord::encryption_summary, "encryption", summary_word},
+    {&DeviceCiRecord::mdm_enrolled, "mgmt", bool_word},
+    {&DeviceCiRecord::mdm_provider, "mgmt", any_text},
+    {&DeviceCiRecord::vm_flag, "virt", yes_no_word},
+    {&DeviceCiRecord::hypervisor, "virt", any_text},
+};
 // At most this many distinct unregistered tokens appear in the once-per-blob debug line.
 constexpr std::size_t kMaxLoggedDropped = 8;
 
@@ -159,7 +196,7 @@ DeviceCiRecord parse_v2(const std::string& blob) {
         return r;
     };
 
-    // Record 0: the 33 scalar positions (missing trailing stay blank, extras ignored).
+    // Record 0: the 43 scalar positions (missing trailing stay blank, extras ignored).
     // A blob that is only the version byte, or whose first record is empty, still yields
     // an (all-blank) v2 record.
     {
@@ -182,6 +219,16 @@ DeviceCiRecord parse_v2(const std::string& blob) {
         rec.machine_id_hash = std::move(f[30]);
         rec.machine_id_algorithm = std::move(f[31]);
         rec.machine_id_source = std::move(f[32]);
+        rec.os_display_version = std::move(f[33]);
+        rec.timezone = std::move(f[34]);
+        rec.last_boot = std::move(f[35]);
+        rec.os_install_date = std::move(f[36]);
+        rec.directory_site = std::move(f[37]);
+        rec.encryption_summary = std::move(f[38]);
+        rec.mdm_enrolled = std::move(f[39]);
+        rec.mdm_provider = std::move(f[40]);
+        rec.vm_flag = std::move(f[41]);
+        rec.hypervisor = std::move(f[42]);
     }
 
     struct Acc {
@@ -258,6 +305,22 @@ DeviceCiRecord parse_v2(const std::string& blob) {
         for (std::size_t c = 0; c < row.size() && c + 1 < f.size(); ++c)
             row[c] = std::move(f[c + 1]);
         a.sec.rows.push_back(std::move(row));
+    }
+
+    // Trust boundary: a value is kept only under its section reading `ok` or `constrained`, and
+    // only inside its vocabulary. One outside it is blanked and disclosed on the section.
+    for (const auto& p : kPostureScalars) {
+        const auto i = device_ci_section_index(p.section);
+        std::string& value = rec.*p.field;
+        if (!i || value.empty())
+            continue;
+        auto& a = acc[*i];
+        if (a.sec.level != "ok" && a.sec.level != "constrained") {
+            value.clear();
+        } else if (!p.valid(value)) {
+            value.clear();
+            a.note = kValueShapeNote;
+        }
     }
 
     for (std::size_t i = 0; i < kDeviceCiSectionCount; ++i) {

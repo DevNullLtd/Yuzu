@@ -1,7 +1,7 @@
 #pragma once
 
 // Stand-in for the one OpenSSL digest call server/core/src/outbound_sha256.hpp makes, for the fuzz
-// build only: the ClusterFuzzLite container has no OpenSSL. It gives a digest of zeros. No parser
+// build only: that target links no OpenSSL. It gives a digest of zeros. No parser
 // or evaluator under fuzz reads the digest. Never on the include path of any other target.
 
 #include <cstddef>

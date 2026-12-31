@@ -771,3 +771,11 @@ This is not a template: a store that wants a request-wide cross-replica turn nee
 The held-nothing alternative (a claim row under a database-clock lease, or one `pg_advisory_xact_lock`
 transaction through a cross-store query owner, rule 3) removes the exception. It is tracked in
 #11041.
+
+## Update (2026-12-28) -- `RbacAdminAuthorityOwner` reads the SSO sign-in record per request (#5182)
+
+`sso_principal_admin_authority` joins the `Administrator` grant with the two administrator-group columns
+on `auth.users`, in one autocommit statement on one lease, with no lock and no cache, so it is outside the
+owner's lock order. It runs when the API token of an OpenID Connect principal is resolved to a session.
+The columns are written by the sign-in upsert and cleared by `clear_sso_admin_fact` and by the
+account soft delete, all in the auth store's own code. See `docs/auth-architecture.md` "SSO administrator token authority".

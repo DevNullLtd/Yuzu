@@ -2000,6 +2000,30 @@ TEST_CASE("T-PACK every shipped pack parses", "[outbound_pack]") {
     CHECK(r->size() == yuzu::server::kBundledOutboundPacks.size());
 }
 
+TEST_CASE("pack: registry_version is the number the document declares", "[outbound_pack]") {
+    // The accessor returns the number in the document, which is not the pack's version or its
+    // definition count, and not a constant: the parser accepts 6 and 7, and each reads back as
+    // itself.
+    for (const char* text : {kExample, kFull, kMinimal, kProbe}) {
+        const auto r = parse_pack(text);
+        REQUIRE(r.has_value());
+        CHECK(r->registry_version() == 6);
+        CHECK(r->registry_version() == json::parse(text)["registry_version"].get<std::uint32_t>());
+
+        auto newer = json::parse(text);
+        newer["registry_version"] = 7;
+        const auto r7 = parse_pack(newer.dump());
+        REQUIRE(r7.has_value());
+        CHECK(r7->registry_version() == 7);
+    }
+    for (const auto& [file, bytes] : yuzu::server::kBundledOutboundPacks) {
+        INFO(file);
+        const auto r = parse_pack(bytes);
+        REQUIRE(r.has_value());
+        CHECK(r->registry_version() == json::parse(bytes)["registry_version"].get<std::uint32_t>());
+    }
+}
+
 TEST_CASE("catalogue: a definition is found by pack name and id", "[outbound_pack]") {
     const auto make = [](json j, const char* pack_name) {
         j["name"] = pack_name;

@@ -4361,3 +4361,125 @@ TEST_CASE("sender: a check whose leadership is lost before the settle records on
     REQUIRE(rig.backend.late.size() == 1);
     CHECK(rig.backend.late[0].second == "probe_found_none");
 }
+
+// --- the TLS trust settings of the connection ---------------------------------------------------
+
+namespace {
+
+/// A throwaway root certificate authority, used only to give the settings a bundle that parses.
+constexpr const char* kTlsTestRoot =
+    "-----BEGIN CERTIFICATE-----\n"
+    "MIIBlDCCATmgAwIBAgIUf4uFJee9dWPuhk8bZVQWq5OZ+howCgYIKoZIzj0EAwIw\n"
+    "FjEUMBIGA1UEAwwLVGVzdCBSb290IEQwIBcNMjYxMjMwMTYzMDA3WhgPMjEyNjEy\n"
+    "MDYxNjMwMDdaMBYxFDASBgNVBAMMC1Rlc3QgUm9vdCBEMFkwEwYHKoZIzj0CAQYI\n"
+    "KoZIzj0DAQcDQgAEAYA0EHODmoLP5CGaOTlWFyq3j62+FINABFsiBWYws2FDzcI9\n"
+    "DRW0W4ZwRnvtDNRsFff0XpQKNySGzSesafvYoqNjMGEwHQYDVR0OBBYEFJ2dnjho\n"
+    "3VoB7ChHBPXEp9ZaFQByMB8GA1UdIwQYMBaAFJ2dnjho3VoB7ChHBPXEp9ZaFQBy\n"
+    "MA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEGMAoGCCqGSM49BAMCA0kA\n"
+    "MEYCIQCY0cuVTsD3BRlWs4sAQmmcRiKpetCBWwsWQy7rhg3C5QIhANnTkbXsVXmZ\n"
+    "aQ+CptxgnIBFP4A/Rabq57BqVcRAZmMq\n"
+    "-----END CERTIFICATE-----\n";
+
+/// Settings with a CA bundle, two pins and a floor of 1.3.
+TlsSettings trust_settings() {
+    const auto ca = canonical_ca_bundle(kTlsTestRoot);
+    REQUIRE(ca.has_value());
+    TlsSettings settings;
+    settings.ca_pem = *ca;
+    settings.spki_pins = {std::string(43, 'A') + "=",
+                          "jEi7U4li8aavfAlW4ksvcCxZ7lywns1Vmmm6oKtjtHo="};
+    settings.min_version = TlsFloor::Tls13;
+    return settings;
+}
+
+} // namespace
+
+TEST_CASE("sender: the connection's TLS settings are on the mutation it sends",
+          "[outbound_sender][outbound_tls]") {
+    Rig rig;
+    rig.backend.conn->spec.tls = trust_settings();
+    CHECK(rig.tick() == 1);
+    REQUIRE(rig.transport.sends == 1);
+    REQUIRE(rig.transport.seen.has_value());
+    CHECK(rig.transport.seen->method == "POST");
+    CHECK(rig.transport.seen->tls == std::optional<TlsSettings>{trust_settings()});
+}
+
+TEST_CASE(
+    "sender: a connection with no TLS settings sends none, for a mutation, a read and a check",
+    "[outbound_sender][outbound_tls]") {
+    SECTION("a mutation") {
+        Rig rig;
+        CHECK(rig.tick() == 1);
+        REQUIRE(rig.transport.seen.has_value());
+        CHECK_FALSE(rig.transport.seen->tls.has_value());
+    }
+    SECTION("a read") {
+        Rig rig;
+        RequestRecord read = rig.record();
+        read.definition_id = "ping";
+        read.variables = *canonical_variable_bytes(*rig.catalogue.find("example_api", "ping"), {});
+        rig.backend.queue = {read};
+        CHECK(rig.tick() == 1);
+        REQUIRE(rig.transport.seen.has_value());
+        CHECK(rig.transport.seen->method == "GET");
+        CHECK_FALSE(rig.transport.seen->tls.has_value());
+    }
+    SECTION("a check") {
+        Rig rig;
+        rig.backend.queue = {check_of(rig)};
+        rig.transport.result = definite(200, rows_of({element(key_of())}));
+        CHECK(rig.tick() == 1);
+        REQUIRE(rig.transport.seen.has_value());
+        CHECK_FALSE(rig.transport.seen->tls.has_value());
+    }
+}
+
+TEST_CASE("sender: the connection's TLS settings are on a read and on a check",
+          "[outbound_sender][outbound_tls]") {
+    SECTION("a read") {
+        Rig rig;
+        rig.backend.conn->spec.tls = trust_settings();
+        RequestRecord read = rig.record();
+        read.definition_id = "ping";
+        read.variables = *canonical_variable_bytes(*rig.catalogue.find("example_api", "ping"), {});
+        rig.backend.queue = {read};
+        CHECK(rig.tick() == 1);
+        REQUIRE(rig.transport.seen.has_value());
+        CHECK(rig.transport.seen->method == "GET");
+        CHECK(rig.transport.seen->tls == std::optional<TlsSettings>{trust_settings()});
+    }
+    SECTION("a check of a class C mutation") {
+        Rig rig;
+        rig.backend.conn->spec.tls = trust_settings();
+        rig.backend.queue = {check_of(rig)};
+        rig.transport.result = definite(200, rows_of({element(key_of())}));
+        CHECK(rig.tick() == 1);
+        REQUIRE(rig.transport.sends == 1);
+        REQUIRE(rig.transport.seen.has_value());
+        CHECK(rig.transport.seen->method == "GET");
+        CHECK(rig.transport.seen->tls == std::optional<TlsSettings>{trust_settings()});
+    }
+}
+
+TEST_CASE("sender: a settings change between two sends reaches the second send",
+          "[outbound_sender][outbound_tls]") {
+    Rig rig;
+    rig.backend.conn->spec.tls = trust_settings();
+    CHECK(rig.tick() == 1);
+    REQUIRE(rig.transport.seen.has_value());
+    CHECK(rig.transport.seen->tls == std::optional<TlsSettings>{trust_settings()});
+    rig.backend.conn->spec.tls->spki_pins.pop_back();
+    rig.clock += 1h; // past any spacing
+    rig.backend.queue = {rig.record()};
+    CHECK(rig.tick() == 1);
+    REQUIRE(rig.transport.sends == 2);
+    REQUIRE(rig.transport.seen->tls.has_value());
+    CHECK(rig.transport.seen->tls->spki_pins.size() == 1);
+    rig.backend.conn->spec.tls.reset();
+    rig.clock += 1h;
+    rig.backend.queue = {rig.record()};
+    CHECK(rig.tick() == 1);
+    REQUIRE(rig.transport.sends == 3);
+    CHECK_FALSE(rig.transport.seen->tls.has_value());
+}
