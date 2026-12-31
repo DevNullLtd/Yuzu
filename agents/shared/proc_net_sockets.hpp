@@ -11,17 +11,36 @@
  * nothing for a line that is not a line of the table.
  */
 
+#include <charconv>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <string_view>
+
+namespace yuzu::shared::proc_net::detail {
+
+// Outside the POSIX guard: the maps-line parser and its test build on every OS.
+/// `text` is hex digits and nothing else, exactly `width` of them when a width is given.
+inline std::optional<std::uint64_t> whole_number(std::string_view text, int base,
+                                                 std::size_t width = 0) {
+    if (text.empty() || (width != 0 && text.size() != width))
+        return std::nullopt;
+    std::uint64_t value = 0;
+    const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), value, base);
+    if (ec != std::errc{} || end != text.data() + text.size())
+        return std::nullopt;
+    return value;
+}
+
+} // namespace yuzu::shared::proc_net::detail
+
 #if !defined(_WIN32)
 
 #include <arpa/inet.h>
 
 #include <array>
-#include <charconv>
-#include <cstdint>
 #include <cstring>
-#include <optional>
 #include <string>
-#include <string_view>
 
 namespace yuzu::shared::proc_net {
 
@@ -95,18 +114,6 @@ struct ProcNetLine {
 };
 
 namespace detail {
-
-/// `text` is hex digits and nothing else, exactly `width` of them when a width is given.
-inline std::optional<std::uint64_t> whole_number(std::string_view text, int base,
-                                                 std::size_t width = 0) {
-    if (text.empty() || (width != 0 && text.size() != width))
-        return std::nullopt;
-    std::uint64_t value = 0;
-    const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), value, base);
-    if (ec != std::errc{} || end != text.data() + text.size())
-        return std::nullopt;
-    return value;
-}
 
 /// `text` is exactly `width` hex digits. Checked by character: an IPv6 address is 32 digits, four
 /// words, and is not one number that fits a 64-bit integer.
