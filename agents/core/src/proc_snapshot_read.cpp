@@ -1,6 +1,6 @@
 // proc_snapshot_read.cpp -- bounded read of one process (macOS libproc, Windows process handle).
 // See proc_snapshot_read.hpp for why this lives in agent-core rather than in the
-// process_introspect plugin.
+// processes plugin, whose inspect action calls it.
 
 #include <yuzu/agent/proc_snapshot_read.hpp>
 
@@ -23,6 +23,8 @@
 
 #include "guard_win_handle.hpp"
 #endif
+
+#include "bounded_run.hpp" // after the platform headers: its logging headers see the macros above
 
 namespace yuzu::agent {
 
@@ -121,18 +123,31 @@ ProcSnapshot read_snapshot(int) {
 
 #endif
 
+// Both exports: one bounded read through the one slot. The shared shell logs an abandoned read
+// and its late return; a busy slot answers at once. The driver is instantiated here, so every byte
+// the detached thread runs is agent-core text.
+template <typename Reader>
+ProcSnapshotResult snapshot_through_shell(int pid, std::chrono::milliseconds deadline,
+                                          Reader reader) {
+    return bounded_run::run_bounded_read<ProcSnapshotResult>(
+        g_snapshot_slot, deadline, SlotWait::none, "process snapshot read",
+        [pid, reader = std::move(reader)]() mutable {
+            ProcSnapshotResult out;
+            out.snap = reader(pid);
+            return out;
+        });
+}
+
 } // namespace
 
-// The driver is instantiated here so every byte the detached thread runs is agent-core text.
-
 ProcSnapshotResult read_proc_snapshot_bounded(int pid, std::chrono::milliseconds deadline) {
-    return detail::bounded_proc_snapshot(g_snapshot_slot, pid, deadline, read_snapshot);
+    return snapshot_through_shell(pid, deadline, read_snapshot);
 }
 
 ProcSnapshotResult
 read_proc_snapshot_bounded_for_test(int pid, std::chrono::milliseconds deadline,
                                     const std::function<ProcSnapshot(int)>& reader) {
-    return detail::bounded_proc_snapshot(g_snapshot_slot, pid, deadline, reader);
+    return snapshot_through_shell(pid, deadline, reader);
 }
 
 } // namespace yuzu::agent

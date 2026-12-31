@@ -109,7 +109,7 @@ MACOS_INCLUDES = {'"processes_inspect_legs.hpp"', "<sys/sysctl.h>",
 WINDOWS_INCLUDES = {'"processes_inspect_legs.hpp"', "<yuzu/agent/proc_snapshot_read.hpp>"}
 LIBPROC_INCLUDES = {"<yuzu/agent/proc_snapshot_read.hpp>", "<cerrno>", "<libproc.h>",
                     "<sys/proc_info.h>", "<sys/resource.h>", "<cstring>", "<windows.h>",
-                    '"guard_win_handle.hpp"'}
+                    '"guard_win_handle.hpp"', '"bounded_run.hpp"'}
 TU_INCLUDES = {MACOS_TU: MACOS_INCLUDES, WINDOWS_TU: WINDOWS_INCLUDES,
                LIBPROC_TU: LIBPROC_INCLUDES}
 WIN_BANS = re.compile(
@@ -271,7 +271,7 @@ def self_check() -> list[str]:
     libproc_good = ('#include <yuzu/agent/proc_snapshot_read.hpp>\n#include <cerrno>\n'
                     '#include <libproc.h>\n#include <sys/proc_info.h>\n'
                     '#include <sys/resource.h>\n#include <cstring>\n#include <windows.h>\n'
-                    '#include "guard_win_handle.hpp"\n' + macos_call + rusage_call + win_calls)
+                    '#include "guard_win_handle.hpp"\n#include "bounded_run.hpp"\n' + macos_call + rusage_call + win_calls)
     core_bad = [
         '#include <unistd.h>\n' + libproc_good,
         '#include "macos_socket_walk.hpp"\n' + libproc_good,

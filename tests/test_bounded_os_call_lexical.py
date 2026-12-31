@@ -425,8 +425,9 @@ ACTION_SLOT_SIGNATURE = re.compile(r"\b(?:try_hold|acquire|release)_action_slot\
 DIRECTORY_READ_UNIT = ("include/yuzu/agent/win_directory_read.hpp", "src/win_directory_read.cpp")
 DIRECTORY_READ_SIGNATURE = re.compile(r"\b(?:read_computer_dn|read_directory_site)\s*\([^)]*(std::function|=)")
 KEYCHAIN_UNIT = ("src/keychain_read.cpp",)
-# (w): the package-changes read, relative to agents/core: one call of the shared shell, never the driver itself.
-CHANGES_READ_UNIT = ("src/pkgdb_changes_read.cpp",)
+# (w): the package-changes and process snapshot reads, relative to agents/core: a call of the shared shell, never the
+# driver itself.
+CHANGES_READ_UNIT = ("src/pkgdb_changes_read.cpp", "src/proc_snapshot_read.cpp")
 CHANGES_SHELL_CALL = re.compile(r"\bbounded_run::run_bounded_read\s*<")
 CHANGES_DRIVER_CALL = re.compile(r"\bbounded_single_flight\s*[<(]")
 # (x): agent-core's update history read and package-changes read, relative to agents/core. The _for_test seams take a
@@ -1558,8 +1559,12 @@ class BoundedOsCall(unittest.TestCase):
         # a missing file is flagged
         self.assertEqual(len(core_problems({rel: t for rel, t in self.core.items() if rel != source})), 1)
 
-    def test_selftest_the_package_changes_read_uses_the_shared_shell(self):
-        (source,) = CHANGES_READ_UNIT
+    def test_selftest_the_shared_shell_reads_never_instantiate_the_driver(self):
+        for source in CHANGES_READ_UNIT:
+            with self.subTest(source):
+                self.assert_shared_shell(source)
+
+    def assert_shared_shell(self, source):
         real = self.core[source]
         self.assertTrue(CHANGES_SHELL_CALL.search(blank_core(real)))
         for what, mutated, needle in (
