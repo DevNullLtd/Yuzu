@@ -192,8 +192,7 @@ residual of ADR-0079), and two submitters' requests for one record are not order
    start time and can invert against commit order. That holds only while the sequence is created with `CACHE 1`
    (migration 5 does so): with a larger cache, sessions take blocks of numbers ahead and hand them out of commit
    order. The store checks the cache size when it opens and refuses to start if it has been changed. An
-   unkeyed request has neither a key nor a number (a check constraint ties the two columns together), so a
-   request submitted without a key behaves as before.
+   unkeyed request has neither a key nor a number (a check constraint ties the two columns together).
    The sequence is owned by the column `request.ordering_seq`, so a dump of the table can carry it. A
    restore of the request table alone, or a manual change of the sequence, can still leave the sequence behind
    the stored numbers: the next keyed submit would then collide with a stored number, or take a place before
@@ -284,10 +283,11 @@ Alternatives rejected:
 - **Showing the key value in the view.** The caller key is never shown, and the ordering key is held to the
   same rule.
 
-Accepted limits: a key blocked by `dead` or `needs_resolution` stays blocked until an operator acts, and its
-later requests expire at their lifetime; an unreleased keyed `dead` request keeps its row and its variable
-values at any age and holds its submitter's share of the queue cap; no metric or alert names a blocked key; ordering is within one
-connection and one submitter only.
+Accepted limits: a key blocked by `dead` or `needs_resolution` stays blocked until an operator acts or the
+check of a class C request finds the record and marks it `delivered`, and its later requests expire at
+their lifetime; an unreleased keyed `dead` request keeps its row and its variable values
+at any age and holds its submitter's share of the queue cap; no metric or alert names a blocked key; ordering is
+within one connection and one submitter only.
 
 ## Update (2026-12-26): replay and preview of a `dead` request
 
@@ -309,9 +309,12 @@ decisions below hold for the replay and the preview.
    request stored and the connection's id and revision, never a rendered value. It is a staleness check, not
    a secret. `send_again` accepts the token optionally. A pack that changed since the request was submitted
    is refused by the preview itself, not by the token.
-4. **No second confirmation.** A `dead` request had no effect in its current generation: every send whose
-   outcome is unknown goes to `needs_resolution`, which keeps its own action and its duplicate-risk
-   confirmation. The token is the confirmation of a replay. The one extra guard, `effect_unknown`, reads
+4. **No second confirmation.** Yuzu treats a `dead` request as having had no effect in its current
+   generation: every send whose outcome it reads as unknown goes to `needs_resolution`, which keeps its own
+   action and its duplicate-risk confirmation. A vendor's answer that ends a request `dead` is a reading,
+   not a proof, so the operator is told to search the vendor for the record before such a replay. The token is the confirmation of a replay. A
+   replay is also refused as `duplicate_found` when a check found more than one row for the request
+   (ADR-0079). The other guard, `effect_unknown`, reads
    the attempt of the request's latest claim only. It does not read the attempts of earlier claims: when an
    operator sent the request again earlier, that decision already carried the duplicate-risk confirmation,
    and refusing every older ambiguous attempt would send the operator to a new submit with the same risk
@@ -320,10 +323,64 @@ decisions below hold for the replay and the preview.
    by a stand-in and the credential header named without a value; it opens no credential and sends nothing.
    A preview served over REST writes no audit row by design, because personal values are masked and the
    credential is never opened; other values are shown in clear to a holder of `OutboundRequest:Write`, the
-   permission the preview needs. The MCP twin writes the generic row every MCP call writes.
+   permission the preview needs, for a request the caller submitted, or any request with
+   `OutboundRequestAll:Read`; another submitter's id answers as an unknown id. The MCP twin writes the generic row every MCP call writes.
 6. **Retention and ordering follow the replay.** A replayed request is not ended while it is sent again,
    so its retention windows restart at its last end, and no count limit is set on replays. A keyed
    `dead` request holds its key until it is cancelled, or replayed and it then ends.
 
 ADR-0079 decision 4 says that a `dead` request can be sent again, and its decision 13 names the replay
 among the operator changes that write a request's owed row first.
+
+## Update: the check of an unclear class C send
+
+The store holds the state of a class C request's check (ADR-0079 decisions 19 to 23).
+
+1. **Schema.** The `request` table holds `probe_deadline` and `probe_next_at` (the
+   database's time; set together, and only in `needs_resolution` or `sending`), `probe_checks` (the
+   checks sent for this unclear send), `probe_delay_s` (the settle delay, stored with the intent so a
+   reclaim after a lost claim can open the check), `duplicate_found` and `claim_is_probe` (a claim
+   that is a check; only in `sending`, and only with a deadline), with a partial index on
+   `probe_next_at` where a deadline is set.
+2. **One new transition.** `needs_resolution` to `sending` is the claim of a check. The claim picks
+   a send or a check in one order by due time, ignores the request's own expiry for a check and does
+   not apply the ordering-key rule to it (a check is a read by the head itself).
+3. **Settles never leave the check.** A settle of a check goes to `delivered` or back to
+   `needs_resolution`; a release of a check goes back to `needs_resolution`; a reclaim of a lost
+   check goes back to `needs_resolution`. The database's checks refuse a check claim in any other
+   state, so no statement can move such a row to `retry_wait`: the database refuses it.
+4. **The sweep.** `end_overdue_probes` closes the checks past their deadline, fenced, whatever the
+   connection's state. A row that owes its audit row keeps its reason unless that reason is the
+   check's own (`probe_retry`, `probe_lost`), which become `probe_timed_out`. `resolve_send_again` matches only a request with no open check and no
+   `duplicate_found`, and `replay_dead` matches only a `dead` request with no `duplicate_found`; `resolve_delivered` and `resolve_abandon` match while a check waits and close
+   it. Cancel, `expire_due`, replay and retention do not match a request in `needs_resolution`.
+   While a check is being sent the request is `sending`, and `resolve_delivered` and
+   `resolve_abandon` do not match it.
+5. **Reads.** The queue depth read counts `checking`, the part of `needs_resolution` whose check is
+   open, which is not added again to the total; the needs-resolution stats read leaves out checks that are
+   open and before their deadline and counts them as `open_checks`. A check past its deadline that the
+   sweep has not ended counts as held, with its age taken from the deadline. The due-age read also counts a
+   check that is due and before its deadline.
+
+## Update: the state of the duplicate look of a delivered class C request
+
+The store holds the state of the look that ADR-0079 decisions 24 to 27 describe.
+
+1. **Schema (migration 7).** The `request` table holds `effect_sends` (the class C mutation sends,
+   less the ones that ended as not sent: `record_send_intent` adds 1 for a send claim that stores a
+   settle delay, and `settle` takes it back when the settled result is `not_sent` (a late result
+   does not), judged on the row as it was before the same statement cleared the settle delay),
+   `dup_next_at` (the next try; empty means one hour after `updated_at`), `dup_generation` (the next
+   generation to read), `dup_rows` (the rows seen so far) and `dup_result` (`clear`, `duplicate` or
+   `not_checked`), with four named checks and a partial index on `updated_at` for delivered requests
+   with two sends or more, no result and no duplicate. `duplicate_found` is reused.
+2. **Two calls, both fenced and on the database's clock.** `next_duplicate_look` gives the due look
+   (earliest first) or none, leaving out the excluded connections and a connection with a request
+   `sending`, except for a look that is past its end, which is always given. It claims nothing.
+   `record_duplicate_step` is one guarded statement that matches only a `delivered` request with no
+   result and no duplicate whose `dup_generation` is the step's: a defer waits the longest of the
+   sender's delay, 15 minutes and a quarter of the time since `updated_at`, never past the end; an
+   advance moves to the next generation, due at once; a finish stores the result.
+3. **A look changes nothing the retention or the reconciler reads.** No statement of a look changes
+   `updated_at`, the state, the reason, the reference or `audit_owed`, so the retention windows do not
+   move and no owed row is rebuilt for a look.

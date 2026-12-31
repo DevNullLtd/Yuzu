@@ -33,7 +33,7 @@ instead.) On a red invocation `bash -e` stops before this runs; the uploaded
 meson-logs artifact carries testlog.json, so run this script against it locally.
 
 Linux runs its test invocations concurrently in one build dir, each under its
-own meson `--logbase` (testlog-nonpg-cheap / testlog-nonpg-server / testlog-pg),
+own meson `--logbase` (testlog-nonpg / testlog-pg),
 and passes the same name here via `--logbase` so each summary reads its own
 invocation's file; ci.yml removes `<logbase>.json` before each invocation.
 """

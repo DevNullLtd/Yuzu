@@ -174,10 +174,11 @@ nlohmann::json host_row_json(const SoftwareHostRow& r, const software_list::Devi
     nlohmann::json facets = nlohmann::json::array();
     for (const auto& f : r.facets) {
         // The component facet's row status reads its token (a partial walk is never `current`).
-        const auto row_status = f.facet == kComponentsFacet
-                                    ? software_list::derive_component_status(f.status, f.enabled,
-                                                                             f.token)
-                                    : software_list::derive_status(f.status, f.enabled);
+        const auto row_status =
+            f.facet == kComponentsFacet
+                ? software_list::derive_component_status(f.status, f.enabled, f.token,
+                                                         f.device_stale)
+                : software_list::derive_status(f.status, f.enabled, f.device_stale);
         facets.push_back({{"facet", f.facet},
                           {"status", f.status},
                           {"row_status", row_status},

@@ -285,7 +285,8 @@ TEST_CASE("host_row_json: row_status equals derive_status for every combination"
             auto r = host_row("a");
             r.facets.push_back({.facet = "x", .status = status, .enabled = enabled});
             const auto j = host_row_json(r, {});
-            CHECK(j["facets"][0]["row_status"] == software_list::derive_status(status, enabled));
+            CHECK(j["facets"][0]["row_status"] ==
+                  software_list::derive_status(status, enabled, false));
             CHECK(j["facets"][0]["enabled"] == enabled);
         }
 }
@@ -307,6 +308,17 @@ TEST_CASE("host_row_json: only the component facet's row_status follows its toke
         CHECK(j["facets"][0]["row_status"] == (current ? "current" : "unconfirmed"));
         CHECK(j["facets"][1]["row_status"] == "current");
     }
+}
+
+TEST_CASE("host_row_json: a silent device's facets read unconfirmed",
+          "[server][software_hosts_model]") {
+    auto r = host_row("a");
+    r.facets.push_back({.facet = "components", .status = "full", .device_stale = true});
+    r.facets.push_back(
+        {.facet = "installed_software.dpkg", .status = "full", .device_stale = true});
+    const auto j = host_row_json(r, {});
+    CHECK(j["facets"][0]["row_status"] == "unconfirmed");
+    CHECK(j["facets"][1]["row_status"] == "unconfirmed");
 }
 
 TEST_CASE("hosts_response_json and host_detail_json shapes", "[server][software_hosts_model]") {

@@ -96,6 +96,8 @@ enum class SourceEnd { read_pending, read_failed, volume_changed };
 struct NtfsEnumResult {
     fsw::OrderedResult walk; // stop is complete only when the enumeration reached its end
     std::optional<SourceEnd> end;
+    /// The slice ran out of room while its last read's slot was still busy or abandoned.
+    bool read_given_up{false};
 };
 
 /// What making one name came to. row: its rows are made. none: it adds no row (a gap, or a cap). no_room: the
@@ -264,10 +266,12 @@ private:
         while (!capped()) {
             const auto left = room();
             if (left < kNtfsMinPageRoom) {
-                if (waiting)
+                if (waiting) {
+                    out_.read_given_up = true;
                     no_answer();
-                else
+                } else {
                     out_.walk.stop = fsw::Stop::budget_time;
+                }
                 return;
             }
             const win::UsnEnumPage page = ops_.page(page_start_, left - kNtfsPageMargin);
@@ -388,8 +392,10 @@ private:
             if (capped())
                 return Short::budget;
             const auto left = room();
-            if (left < kNtfsMinNamesRoom)
+            if (left < kNtfsMinNamesRoom) {
+                out_.read_given_up = out_.read_given_up || waiting;
                 return waiting ? Short::no_answer : Short::budget;
+            }
             const std::vector<win::NtfsFileId> batch(ids.begin() + static_cast<std::ptrdiff_t>(names.size()),
                                                      ids.end());
             win::FileNames got = ops_.names(batch, (std::min)(win::kFileNamesDeadline, left));

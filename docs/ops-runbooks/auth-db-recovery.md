@@ -313,7 +313,17 @@ password back to what it was when the dump was taken — including a password
 changed since because it was exposed — and brings back the session rows and
 lockout state of that moment, so sessions revoked since the dump (a password
 change, **Sign out everywhere**, an admin force-logout) become valid again
-until they expire. A failover to a standby that was behind loses the same recent changes. After any restore of the auth schema, or such a failover:
+until they expire. A failover to a standby that was behind loses the same recent changes.
+
+The RBAC setting, roles and grants can come back older too (a whole-database restore, or such a
+failover). Do step 1 of
+"RBAC after a restore or promotion" in
+[Server administration](../user-manual/server-admin.md#backing-up-postgresql-state) before the
+restarts below, and its steps 3 and 4 after them: a restarted server takes the stored RBAC setting,
+and a stored setting that is off leaves enforcement off. If that step has you start or restart a
+server, check the two binding triggers first, as for the restarts below.
+
+After any restore of the auth schema, or such a failover:
 
 1. **Restart every server replica.** A running replica polls the session
    write-generation about once a second and drops its whole session cache when
@@ -461,13 +471,16 @@ psql "$YUZU_POSTGRES_DSN" -c "SELECT tgrelid::regclass AS tbl, tgname, tgenabled
 grep yuzu_auth_mfa_binding_enforcement_ok /tmp/yuzu-metrics.txt
 
 # 6. A real MFA login works end-to-end (not just "the page loads").
+
+# 7. The stored RBAC setting is the one you expect: one row, true or false.
+psql "$YUZU_POSTGRES_DSN" -c "SELECT value FROM rbac_store.rbac_meta WHERE key = 'rbac_enabled';"
 ```
 
 Step 3 is the one people skip. It is the only cheap check that distinguishes
 "restored correctly" from "restored, and every MFA user will be locked out the
 moment they try to log in".
 
-**Enrolled accounts at generation 0 (#6079).** An enrolled account whose factor generation is not positive (`SELECT username FROM auth.users WHERE mfa_enrolled_at IS NOT NULL AND mfa_factor_gen <= 0;`) is refused `503` (audit `reason=mfa_proof_unavailable`) on the 59 step-up routes and on the 3 JIT-elevation routes (they probe the same factor state) until `yuzu-server --mfa-reset <user>` clears its factor (under `--mfa-enforcement=required`, or `admin-only` for an administrator, the user enrols again at next sign-in). The 59 are the 57 ordinary rows, approve and reject among them, and the 2 factor-credential routes (Settings recovery-code regeneration, `POST /api/settings/mfa/recovery-codes`, and MFA disable, `POST /api/settings/mfa/disable`). The 57 ordinary routes refuse only while `--mfa-step-up-window-secs` is above 0 (at 0 they pass without reading the store); approve and reject, the 2 factor-credential routes and the elevation routes refuse regardless. The command needs a host shell, the Postgres DSN and the keys directory, so an affected user cannot recover on their own. An administrator API token is no substitute for the reset: such a token is refused `403` on the two factor-credential routes, cannot approve or reject, and a generation-0 administrator cannot mint one while the window is above 0 (creating a token is itself an ordinary step-up row).
+**Enrolled accounts at generation 0 (#6079).** An enrolled account whose factor generation is not positive (`SELECT username FROM auth.users WHERE mfa_enrolled_at IS NOT NULL AND mfa_factor_gen <= 0;`) is refused `503` (audit `reason=mfa_proof_unavailable`) on the 60 step-up routes and on the 3 JIT-elevation routes (they probe the same factor state) until `yuzu-server --mfa-reset <user>` clears its factor (under `--mfa-enforcement=required`, or `admin-only` for an administrator, the user enrols again at next sign-in). The 60 are the 58 ordinary rows, approve and reject among them, and the 2 factor-credential routes (Settings recovery-code regeneration, `POST /api/settings/mfa/recovery-codes`, and MFA disable, `POST /api/settings/mfa/disable`). The 58 ordinary routes refuse only while `--mfa-step-up-window-secs` is above 0 (at 0 they pass without reading the store); approve and reject, the 2 factor-credential routes and the elevation routes refuse regardless. The command needs a host shell, the Postgres DSN and the keys directory, so an affected user cannot recover on their own. An administrator API token is no substitute for the reset: such a token is refused `403` on the two factor-credential routes, cannot approve or reject, and a generation-0 administrator cannot mint one while the window is above 0 (creating a token is itself an ordinary step-up row).
 
 ## Sessions are durable
 
@@ -1861,7 +1874,7 @@ one of the two paths above.
 
 ## Step-up returns 503 while the authentication store is unavailable
 
-The 59 routes that need a fresh MFA step-up (token, session, engine-principal,
+The 60 routes that need a fresh MFA step-up (token, session, engine-principal,
 RBAC and Guardian writes, password reset and the others listed in the
 [REST API reference](../user-manual/rest-api.md#step-up-envelope-on-high-risk-endpoints))
 check the caller's MFA state before the route runs. Other mutating routes and all
@@ -2100,8 +2113,8 @@ keeps the [direct SQL fallback](#fallback-direct-sql) for a corrupt blob header.
 ### Last resort: disable the proof requirement fleet-wide
 
 `--mfa-step-up-window-secs 0` (or less) makes the check pass without reading the
-enrollment, so one of the 57 ordinary gated routes runs again for a local session. It is a deliberate
-security reduction for those 57 routes and every account (see
+enrollment, so one of the 58 ordinary gated routes runs again for a local session. It is a deliberate
+security reduction for those 58 routes and every account (see
 [Locked out by MFA enforcement misconfiguration](#locked-out-by-mfa-enforcement-misconfiguration)
 for the other recovery lever), so use it only when you cannot restore the
 authentication store or reset the affected account. Know its limits:
@@ -2121,13 +2134,13 @@ authentication store or reset the affected account. Know its limits:
   read. The two factor-credential routes (`POST /api/settings/mfa/recovery-codes` and
   `/disable`) ignore it too, with a window of at most 300 s.
 - **It also switches the binding check off, and does not fix a binding fault.** At a window of `0` or
-  less the 57 ordinary routes do not read the stored proof, so the factor-generation binding is not
+  less the 58 ordinary routes do not read the stored proof, so the factor-generation binding is not
   applied to them either; that stops them answering `503` for a failing binding only by turning the
   control off for them. Approvals, the two factor-credential routes and JIT elevation still answer
   `503` in that state, so the lever is not a remedy for
   [MFA binding enforcement failed](#mfa-binding-enforcement-failed): repair the trigger instead.
 - **SAML sessions pass too.** The window check precedes the SAML denial, so while
-  the window is `0` or less a SAML session reaches the 57 ordinary central routes instead of
+  the window is `0` or less a SAML session reaches the 58 ordinary central routes instead of
   getting its `403` (the two factor-credential routes, recovery-code regeneration and MFA disable,
   ignore the lever and refuse every non-local session), except approve and reject (`POST /api/approvals/{id}/approve` and
   `/reject`), which keep their own gate whatever this value is (next bullet).
@@ -2395,6 +2408,11 @@ could not be written`.
 write fails, the sign-in is refused: the session just minted is ended by its own token (the user's other sessions are
 left alone) and no cookie is set.
 
+**A removal that failed without a refusal.** A sign-in that resolved `user` first removes an earlier administrator
+record. If that removal fails, it is counted as `failed` and audited as `auth.oidc_admin_fact`, `result=failure`,
+`transition=clear_failed`; the identity write tries again. If the identity write also fails or is never reached, the
+earlier record stays: for a demoted administrator, unassign the grant or revoke the tokens.
+
 **Where to look.**
 
 - Audit: `auth.oidc_login_failed` rows with `detail=reason=identity_fact_write_failed` (`;db_persisted=false` is
@@ -2413,18 +2431,42 @@ left alone) and no cookie is set.
    sections above. One principal refused every time while others sign in points to that principal's own row
    rather than an outage; keep the audit rows for that principal and its
    `auth.users` row as they are and escalate with them. A refusal can also be a lock wait: the write waits at
-   most 2 seconds for the principal's `auth.users` row, so a long transaction holding that row (a deactivation or
-   role change in progress) refuses that principal's sign-in until it ends. To tell the two apart, read the server
+   most 2 seconds for each of two locks, one that serialises the principal's sign-ins and then the principal's
+   `auth.users` row, so a long transaction holding that row (a deactivation or role change in progress) refuses that
+   principal's sign-in until it ends. To tell the two apart, read the server
    log line `upsert_sso_identity failed for '<principal>' (sqlstate <code|none>)`. `55P03` means the 2 second row
    wait expired (the Postgres server log then says `canceling statement due to lock timeout`): another transaction
    holds that principal's `auth.users` row, so find the holder in `pg_stat_activity` and `pg_locks`; the refusal
    clears once it ends, with no repair. Any other code, or `none`, points to the row or the store.
 3. Do not edit `auth.users` by hand to clear the alert. Nothing needs repairing afterwards.
 
-**Recovery.** There is no `auth.users` state to repair. When group provisioning applied, the refused sign-in has already synced this user's identity-provider group memberships (additions and removals), which is correct and needs no repair. Sign-ins succeed again as soon as the write can land, and each refused user
-only needs to sign in again. The alert clears once no refusal has occurred for 10 minutes.
+**Recovery.** A refused sign-in leaves nothing to repair in `auth.users`, apart from an administrator record a demoting sign-in could not remove (above). When group provisioning applied, the refused sign-in has already synced this user's identity-provider group memberships (additions and removals), which is correct and needs no repair. Sign-ins succeed again as soon as the write can land, and each refused user
+only needs to sign in again. The alert clears once no write has failed for 10 minutes.
 
 **SAML sign-ins.** A SAML sign-in writes the principal's `auth.users` row before the session is minted, and the same failure refuses it: no session is created, and the browser lands on `/login?error=saml`. The server log carries `SAML callback refused before a session was minted: the identity row for '<principal>' could not be written`. The audit row is `auth.saml_login_failed` with `detail=reason=identity_fact_write_failed`, and the metric is `yuzu_auth_saml_login_total{result="error"}`. `YuzuOidcSignInAuthStoreWriteFailed` watches only the OIDC counter `yuzu_auth_sso_admin_fact_write_total` and does not fire for SAML, so watch the SAML counter or the audit row. Triage and recovery are as above. A principal id the account store cannot hold (a NameID with a space, `=`, `;`, a backslash, a quote or a backtick, or a principal over 255 bytes) is not refused: it gets no row and signs in.
+
+## SSO administrator API tokens answered 403
+
+**Symptom.** Automation using an API token owned by a single sign-on administrator gets `403` on admin-only calls,
+while the same person's dashboard session works. The alert `YuzuTokenAdminAuthorityUnavailable` may be firing.
+
+**What it is.** Such a token acts as administrator only when the server can read the owner's `Administrator` grant
+and recorded administrator group, and then the token's own row, at the time of the request. A read that cannot be
+answered serves the request with role `user`, which admin-only routes refuse with `403` rather than `503`. Nothing
+is cached, so the next request after the database recovers is decided normally.
+
+**Where to look.** `yuzu_auth_token_admin_authority_total` in `/metrics`, by `result`:
+
+- `unavailable` or `token_unavailable` rising: a database fault. The server log carries `SSO administrator token
+  authority: the grant read could not be answered` or `... the token row read ...` or `... the account role read ...` (at most one line a minute for
+  each). A failed account role read also logs `get_user_role: AuthDB lookup` and counts
+  `yuzu_auth_get_user_role_store_error_total`. Check that the database is reachable and the connection pool is not exhausted (see
+  [Postgres substrate unreachable](#postgres-substrate-unreachable)).
+- Any other value rising: a definitive answer, not a fault. The meaning of each is in
+  [the metrics reference](../user-manual/metrics.md). `no_group_fact` clears when the owner signs in again through
+  OIDC with the configured administrator group.
+
+**Recovery.** There is no data to repair. Do not edit `auth.users` to restore a token's authority.
 
 ## The last-Administrator guard counts a departed SSO administrator
 
@@ -2467,7 +2509,8 @@ psql "$YUZU_POSTGRES_DSN" -c \
 
    ```bash
    psql "$YUZU_POSTGRES_DSN" -c \
-     "UPDATE auth.users SET is_active = FALSE, updated_at = now()
+     "UPDATE auth.users SET is_active = FALSE, idp_admin_group = NULL, idp_admin_asserted_at = NULL,
+            updated_at = now()
        WHERE username = '<the oidc: principal id>';"
    ```
 

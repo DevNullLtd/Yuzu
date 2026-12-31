@@ -158,6 +158,7 @@ inline constexpr McpStepUpPolicyEntry kMcpStepUpPolicy[] = {
     step_up_mcp_detail::exempt ("curate_software_alias",                step_up_detail::kReferenceDataReplace, "POST", R"(/api/v1/inventory/software/normalization/aliases)"),
     step_up_mcp_detail::exempt ("reject_software_curation",             step_up_detail::kOperationalData,   "POST",   R"(/api/v1/inventory/software/normalization/queue/([A-Za-z0-9_-]+)/reject)"),
     step_up_mcp_detail::exempt ("replace_software_normalization_pack",  step_up_detail::kReferenceDataReplace, "POST", R"(/api/v1/inventory/software/normalization/pack)"),
+    step_up_mcp_detail::exempt ("set_software_product_governance",      step_up_detail::kReferenceDataReplace, "PUT", R"(/api/v1/inventory/software/normalization/products/governance-status)"),
     // License:Write
     step_up_mcp_detail::pending("activate_platform_license",            "POST",   R"(/api/v1/license)"),
     // ManagementGroup:Write

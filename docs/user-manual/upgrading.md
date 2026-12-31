@@ -190,8 +190,7 @@ This build is supported in a fresh deployment only, where every writer runs it (
   `OutboundConnection:Write` (no new securable, role or setting) and MFA step-up on a browser session. **An API
   token is not asked for MFA**, so an administrator's API token can stage and promote a credential with no
   second factor. There is no MCP tool and no second approver.
-- **Three step-up rows.** The step-up table classifies the three routes `kRequired`, so the central check gates 57
-  routes (55 ordinary rows and the 2 factor-credential rows).
+- **Three step-up rows.** The step-up table classifies the three routes `kRequired`.
 - **The connection view has three fields for it.** `has_next_credential`, `next_staged_at` (`null` when nothing is
   staged) and `next_revision`. A client that checks these fields should tolerate fields it does not know. The MCP
   reads do not change.
@@ -225,6 +224,53 @@ This build is supported in a fresh deployment only, where every writer runs it (
   `postOutboundConnectionsByIdCredentialPromote` and `postOutboundConnectionsByIdCredentialDiscard`, all typed. No other
   `operationId` differs, so a generated client has three more methods.
 
+## Behaviour change: an administrator can test a staged OAuth credential (REST)
+
+An administrator can ask an `oauth2_client_credentials` connection's token endpoint for one token with the staged
+client id and secret, before a promote (`POST /api/v1/outbound/connections/{id}/credential/test`). See
+[testing the staged credential](outbound-connections.md#testing-the-staged-credential) and
+[the connection reference](../outbound-connections.md#credential-rotation).
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics
+section of this page): every writer runs this build. What it does:
+
+- **Nothing stored changes.** A test changes no row, no `revision` and no `next_revision`, and a promote does not
+  need a pass or look at one. It works on a paused connection: the token endpoint is called, no request is sent
+  and the connection stays paused.
+- **It asks the vendor for a real token.** Yuzu discards the token and does not ask the vendor to revoke it, so
+  it stays valid there until it expires. A wrong secret is a failed login at the vendor. A vendor that cancels
+  earlier tokens when it issues a new one can disturb a live send.
+- **The answer is one of four fixed results.** A test that ran answers `200` with `result` (`ok`, `refused`,
+  `unavailable` or `invalid_response`) and `status_class` (`2xx`, `3xx`, `4xx`, `5xx` or `none`). A pass shows
+  that the endpoint accepted the client and issued a token the sender would accept; it does not show that the
+  resource accepts the token or what the client may do.
+- **Limits.** One test per connection in 60 seconds and two at once in a server process, held in memory (a
+  restart clears them). Refusals: `429` `test_too_soon` and `503` `test_busy`, both with `Retry-After`; an unexpected error answers `503` `test_failed`, also with `Retry-After`. Any other
+  scheme answers `409` `test_not_supported`.
+- **Step-up.** The step-up table classifies the route `kRequired`, so the central check gates 60
+  routes (58 ordinary rows and the 2 factor-credential rows). `OutboundConnection:Write` and MFA step-up on a
+  browser session are needed; an API token is not asked for MFA. There is no MCP tool and no second approver.
+- **A new audit action** `outbound.connection.credential.test`: an `attempted` row, then `success` for `ok` and
+  `failure` for the other results, with ` test_result=` and ` status_class=` in the detail. A delete of a
+  connection that held a credential writes `credential=removed` in its `attempted` and `success` rows.
+- **One new OpenAPI operation.** The document has `postOutboundConnectionsByIdCredentialTest`, typed.
+
+## ⚠️ Breaking: outbound connections refuse a client secret in a clear field and a host label over 63 bytes (REST)
+
+**In short.** Affected: automation that creates, replaces or stages outbound connections. To do: keep the client secret out of the scope, the token path and the extra fields, use host names whose labels are at most 63 bytes, and expect `400` `bad_oauth` and `400` `bad_host` for the rest.
+
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics
+section of this page): every writer runs this build. Two checks refuse a connection that holds the client secret
+in a clear field or a name that DNS cannot serve. They apply to the connection routes in [outbound connections](outbound-connections.md#fields):
+
+- **A secret in a field that is stored in the clear.** A create, a replace that carries a credential and a
+  stage refuse a scope, a token path or the value of an extra field that equals or contains the client secret,
+  when the secret is 8 bytes or longer: `400` `bad_oauth`. The client id is not compared, so a token path with a
+  tenant or client id is accepted. A replace that keeps the stored credential makes no such check.
+- **A DNS label of more than 63 bytes.** A create or a replace whose host or token host has such a label is
+  refused: `400` `bad_host`.
+
+
+
 ## Behaviour change: outbound requests can be submitted and read (REST and MCP)
 
 Administrators can now submit and read outbound requests: `POST`, `GET` list and `GET` one on
@@ -239,7 +285,7 @@ and `get_outbound_request`. See [outbound requests](outbound-requests.md). What 
   the pending submit-audit repair). The migration is additive.
 - **The sender's submitter check changes.** It no longer asks for the Administrator role: a queued
   request is sent only while its submitter still holds `OutboundRequest:Execute` (with RBAC
-  enforcement off, while the account's role is still admin, the role submit admission reads) and,
+  enforcement off, while the account's stored role, not an `Administrator` grant, is still admin) and,
   for a local user, an active account. With enforcement on, removing the account's grant or
   deactivating it stops its queued requests, and changing the role alone does not; with
   enforcement off, demoting or deactivating it does. A request whose submitter is a federated
@@ -290,8 +336,9 @@ This build is supported in a fresh deployment only, where every writer runs it (
 - **Nothing is sent unless an operator calls them.** The routes and tools act only when called, and they use
   the existing `OutboundRequest:Write` grant: no new securable, role or setting.
 - **A replay needs MFA step-up on a browser session** and a supervised MCP token needs an approval ticket
-  (for the preview as well). It needs no duplicate-risk confirmation, because a `dead` request had no effect
-  in its current generation; it sends with a new idempotency key. Its `effect_unknown` check covers only
+  (for the preview as well). It needs no duplicate-risk confirmation, because Yuzu treats a `dead` request as
+  having had no effect in its current generation (search the vendor for the record before you
+  replay, unless [the request shows that nothing was sent](../outbound-runbook.md#when-to-search-the-vendor-first)); it sends with a new idempotency key. Its `effect_unknown` check covers only
   the attempt of the request's latest claim: if an operator sent the request again earlier, read the
   earlier attempts in the audit rows and search the vendor before you replay.
 - **A replay on a paused connection waits at most its 24 hour lifetime**, then the request ends
@@ -515,7 +562,9 @@ A request can now be submitted with an optional `ordering_key` (REST and MCP `su
 Requests that share a key, on the same connection and from the same submitter, are sent in the order they
 were queued: Yuzu does not start sending a keyed request until every earlier request of its key has ended
 (`delivered`, `cancelled`, `expired` or `abandoned`). A request that ended `dead` and one in
-`needs_resolution` hold the key until an operator acts. A request submitted without an ordering key behaves as before.
+`needs_resolution` hold the key until an operator acts, or until the sender's check of a class C request finds
+the record and marks it `delivered`. A request submitted without an ordering key is not ordered against any
+other.
 There is nothing to configure and no switch. See [outbound requests](../outbound-requests.md#ordering-key)
 and the [operator runbook](../outbound-runbook.md#a-key-is-blocked). What this build does:
 
@@ -530,8 +579,8 @@ and the [operator runbook](../outbound-runbook.md#a-key-is-blocked). What this b
   rules (`request_prune_idx`, `request_payload_drop_idx` and the per-submitter queue index). The indexes are
   plain (not concurrent) builds, so writes to `request` wait until the migration commits; this release
   supports fresh databases only (see "Deployment contract (hard cutover)" in the Forensics section of this
-  page), where the table is small. A request submitted without a key has no key and no sequence number and
-  behaves as before. The server checks at start that the two columns, the sequence (and that it hands out one number at a time,
+  page), where the table is small. A request submitted without a key has no key and no sequence
+  number. The server checks at start that the two columns, the sequence (and that it hands out one number at a time,
   with a cache of 1), the check that either both or neither are set, and the indexes exist and refuses to
   start without them. The sequence is owned by the column `request.ordering_seq`. After that check the server
   also makes sure that the sequence's next number is greater than the highest stored `ordering_seq`, and moves
@@ -587,9 +636,9 @@ and the [operator runbook](../outbound-runbook.md#a-key-is-blocked). What this b
 The outbound sender keeps one circuit breaker per connection, in the memory of the leader. After
 five consecutive failed sends to one connection, each within five minutes of the one before, the
 sender stops claiming that connection's queued requests for 30 seconds (growing to at most 240
-seconds), then sends one request to test the vendor. A request left waiting is not marked as
-attempted and gets no `attempt` row. There is nothing to configure and no manual reset. See
-[outbound circuit breaker](../outbound-circuit-breaker.md).
+seconds), then sends one request (or makes the read of one duplicate look) to test the vendor. A
+request left waiting is not marked as attempted and gets no `attempt` row. There is nothing to
+configure and no manual reset. See [outbound circuit breaker](../outbound-circuit-breaker.md).
 
 - **Metrics:** four metrics (nine series) are created at 0 on every replica:
   `yuzu_server_outbound_circuit_transitions_total{to}`,
@@ -607,15 +656,147 @@ attempted and gets no `attempt` row. There is nothing to configure and no manual
   every change of leader, so up to five more sends can go to a vendor that was already failing.
 - **Schema, flags and configuration:** none.
 
+## Behaviour change: the outbound sender checks an unclear class C send
+
+When the send of a class C mutation (a pack that declares guarantee class `probe_reconcile`) is unclear, the
+request waits in `needs_resolution` with an open check. After the pack's settle delay the sender sends the
+pack's check request, a `GET` that looks for the record, and one row found marks the request `delivered`.
+The sender never sends the mutation again. No shipped pack declares the class (the ServiceNow pack is class
+D), so with only that pack no check opens, none of the `409` reasons, `check` values or gauge changes
+below occurs. There is nothing to configure and no switch. See [outbound
+sender](../outbound-sender.md#the-automatic-check-of-a-class-c-request) and the [operator
+runbook](../outbound-runbook.md#a-request-waits-for-its-check). What this build does:
+
+- **Schema:** the `outbound_request_store` schema gets the check's columns from migration 6, in one
+  transaction at the first start. It adds six columns to `request` (`probe_deadline`,
+  `probe_next_at`, `probe_checks`, `probe_delay_s`, `duplicate_found` and `claim_is_probe`), four named
+  checks (`request_probe_times_together`, `request_probe_open_state`, `request_probe_claim_state` and
+  `request_probe_delay_state`) and one partial index (`request_probe_idx`). The migration holds a lock on
+  `request` and the index is a plain build, so reads and writes to `request` wait until the migration
+  commits; this release supports fresh databases only (see "Deployment contract (hard cutover)" in the
+  Forensics section of this page), where the table is small. A request with no check has empty check times
+  and delay, 0 checks and both flags false. The server checks at start that the columns, the four checks
+  (validated) and the index exist and refuses to start without them.
+- **Deployment:** migration 6 has no down-migration. This describes the build in a fresh deployment (see
+  "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build.
+- **Metrics and alerts:** this build exports `yuzu_server_outbound_probes_total{finding}`, the gauge
+  `yuzu_server_outbound_probes_open` and `check` on `yuzu_server_outbound_reclaimed_total{kind}`.
+  `yuzu_server_outbound_needs_resolution`, its oldest-age gauge and the three `YuzuOutboundNeedsResolution*`
+  alerts leave out a request whose check is open and before its deadline. The due-age gauge behind
+  `YuzuOutboundSenderStalled` also counts a check that is due. See [metrics](metrics.md).
+- **API:** `send_again` and its preview are refused `409` `check_open` while a check is open and `409`
+  `duplicate_found` after a check found more than one row, on REST and MCP; a `replay` of a `dead` request and
+  its preview are refused `409` `duplicate_found` for the same finding. A preview of a request that the caller's
+  read scope does not admit is told it is not found, as for an unknown id, whatever its check. The
+  single get carries a `check` object while a check is open or after it found more than one row (the
+  duplicate look below also sets it). A request's `outcome_reason` can be `probe_found`,
+  `probe_found_reference_unknown`, `probe_found_none`, `probe_found_many`, `probe_retry`,
+  `probe_timed_out`, `probe_lost`, `probe_credential_problem` or `probe_` and the name of a refusal.
+  No route or tool is added, and a field a client does not read is ignored.
+- **Panel and audit:** the Outbound connections panel shows "N held" and "N checking" apart. The audit rows
+  of a check carry ` probe=true`, and an outcome row ` finding=<none|one|many>`.
+
+## The outbound sender looks again for a duplicate of a delivered class C request
+
+A class C request (a pack that declares guarantee class `probe_reconcile`) that was sent more than
+once (an operator's `send_again` or `replay` after an unclear send gives each send its own key) and
+ends `delivered` is read once more at the vendor, an hour after the delivery, once for each
+generation. Two records or more set `duplicate_found`. It only reads: it never sends, merges or
+deletes, and the request's state, reason and reference do not change. No shipped pack declares the
+class (the ServiceNow pack is class D), so with only that pack no look is made and nothing below
+occurs. There is nothing to configure and no switch. See [outbound
+sender](../outbound-sender.md#the-duplicate-look-of-a-delivered-class-c-request) and the [operator
+runbook](../outbound-runbook.md#a-delivered-request-is-flagged-as-a-possible-duplicate). What this
+build does:
+
+- **Schema:** the `outbound_request_store` schema is created at version 7 at the first start
+  (migration 7, in one transaction). It adds five columns to `request` (`effect_sends`,
+  `dup_next_at`, `dup_generation`, `dup_rows` and `dup_result`), four named checks
+  (`request_effect_sends_nonneg`, `request_dup_generation_positive`, `request_dup_rows_nonneg` and
+  `request_dup_result_known`) and one partial index (`request_duplicate_look_idx`, on `updated_at`,
+  for delivered requests sent at least twice with no look finished). Each `ALTER TABLE` takes a lock
+  on `request` and the index is a plain build, so reads and writes to `request` wait until the
+  migration commits; this release supports fresh databases only (see "Deployment contract (hard
+  cutover)" in the Forensics section of this page), where the table is small. A new request has a
+  send count of 0, generation 1 to read, no rows and no result. The server checks at start that the
+  columns, the four checks (validated) and the index exist and refuses to start without them.
+- **Metrics and alerts:** this build exports `yuzu_server_outbound_duplicate_checks_total{result}`
+  (`clear`, `duplicate`, `undecided` and `not_checked`). No alert rule is added. See
+  [metrics](metrics.md).
+- **API:** the single get of a `delivered` request carries the `check` object `{"open": false,
+  "duplicate_found": true}` after a look found more than one record, on REST and MCP, and a
+  delivered request with no such finding carries no `check`. The state, reason and reference of the
+  request are unchanged. No route, tool, field, state or reason is added, and the descriptions of
+  `check` and `duplicate_found` say that a look can set the flag.
+- **Audit:** `outbound.request.duplicate_check` rows, `attempted` before each read and `success` or
+  `recorded` at the end of the look (see [audit log](audit-log.md)).
+- **Limits:** one look for each request, only while it is `delivered`, and only on a sender pass
+  that found nothing to send or check. `clear` and `not_checked` are not proof that no duplicate
+  exists.
+
 ## Additive: the Integrations page shows outbound connections, and a health read answers the same figures
 
 The Integrations page gains an **Outbound connections** section, and `GET /api/v1/outbound/connections/health`
 and the MCP tool `list_outbound_connection_health` answer the same figures. The route, the tool and
-the section need both `OutboundConnection:Read` and `OutboundRequest:Read`; a custom role that holds
-one of them does not gain the new surface. There is no schema change, flag or configuration. See
+the section need both `OutboundConnection:Read` and `OutboundRequestAll:Read`; a custom role needs
+both. There is no schema change, flag or configuration. See
 [outbound connections](outbound-connections.md#panel).
 
 - **One new OpenAPI operation.** The document gains `getOutboundConnectionsHealth`, typed. No existing `operationId` changed, so a generated client only gains one method.
+
+## Behaviour change: outbound request reads cover the caller's own requests, and `OutboundRequestAll:Read` covers every submitter's
+
+`OutboundRequestAll` is a securable type (42 in all). Only its `Read` operation is used, and the
+Administrator role holds it, so the default is administrator-only. See
+[outbound requests](outbound-requests.md#who-can-read) and [RBAC](rbac.md).
+
+- **`OutboundRequest:Read`** reads the outbound requests the caller submitted: `GET /api/v1/outbound/requests`,
+  `GET /api/v1/outbound/requests/{id}` and the MCP tools `list_outbound_requests` and
+  `get_outbound_request`. Ownership is the account name stored when the request was submitted. A request
+  id that belongs to another submitter answers exactly as an unknown id does (`404`; not found on MCP).
+- **`OutboundRequest:Read` with `OutboundRequestAll:Read`** reads every submitter's requests on the same
+  routes and tools.
+- **`OutboundRequestAll:Read` with `OutboundConnection:Read`** is what the connection health read
+  (`GET /api/v1/outbound/connections/health`, the MCP tool `list_outbound_connection_health`) and the
+  Integrations page's **Outbound connections** section need, because their counts and held requests
+  cover every submitter's requests.
+- **A role that acts on other submitters' requests** holds `OutboundRequest:Write`, the only permission
+  that cancel, resolve and replay check. To resolve or replay it also needs
+  `OutboundRequest:Read` and `OutboundRequestAll:Read`: both calls take the attempt number that the get
+  shows, and the get shows another submitter's request only with `OutboundRequestAll:Read`.
+- **A preview** needs `OutboundRequest:Write` and shows the requests the caller submitted; with
+  `OutboundRequestAll:Read` it shows every submitter's. Another submitter's id answers as an unknown id.
+- From the answers of cancel, resolve and replay, a holder of `OutboundRequest:Write` can learn whether another submitter's request exists, the state it is in, its attempt number, its generation and why an action was refused. They show no variable, URL, header or body.
+- With RBAC enforcement off, only administrators read these, and they read all.
+- A list or get writes no `outbound.request.*` audit row, and the check that decides whose requests a
+  list, a get or a preview shows writes no audit row for any caller. A caller refused
+  `OutboundRequest:Read` gets the standard `auth.permission_required` denied row.
+- A federated account or an engine principal cannot submit, so with the own read alone it lists
+  nothing. To read other submitters' requests it needs `OutboundRequestAll:Read`.
+
+**Giving a role the wider read.** Only the Administrator role holds `OutboundRequestAll:Read` as shipped.
+No REST route, MCP tool or dashboard page edits the permissions of a custom role. Adding
+`OutboundRequestAll:Read` to one is a direct database write, followed by a restart of every server, and
+the write leaves no audit row. An added grant row shows at once for a list, a get or a preview; the health read, the
+panel and engine principals need the restart. The statement, its prerequisite and the check are under
+"Custom Roles" in [RBAC](rbac.md#custom-roles-planned).
+
+**The Administrator grant.** The first start of this build adds it. If that start could not write it,
+restart that server, then restart every other server: the seed adds the row and does not bump the
+permission generation, so a server that has already answered "no grant" keeps that answer for the health
+read, the panel and engine principals until it restarts. A grant recorded as revoked (in `revoked_seed_defaults`) is not added again; write the same
+`role_permissions` row for `Administrator` with the statement under "Custom Roles".
+
+**Limits.**
+- The scope check of a list, a get or a preview, the other three reads that answer a retryable `503` (the Forensics
+  tier, the approval reads and the software collection settings of one group) and the sender's check of
+  the submitter read the grant and the stored RBAC setting in one database query and do not use the
+  permission cache (an engine principal's check does use it). That is one query per check while RBAC is on; during a short database fault a busy pool
+  answers `503` (or holds the request) after 250 ms per attempt, and the failure counts toward the shared breaker.
+- Ownership is the account name, so an account that is deleted and created again under the
+  same name reads the earlier account's requests.
+- The RBAC seed runs at every server start. It adds the securable and the Administrator grant when
+  they are missing (a grant recorded as revoked stays revoked) and leaves existing rows alone.
 
 ## ⚠️ Breaking: the files on the local disks are one plugin, `files`, and what it stores is read with `Response:Read` alone
 
@@ -771,7 +952,7 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 - Every approval ticket is now returned at one of two read tiers. A **full** row goes to a caller whose credential passes `Approval:Approve`, and to the submitter of the ticket. Every other reader who passes `Approval:Read` gets a **reduced** row: `review_comment`, `scope_expression`, `request` and `excluded_roots` are absent and `redacted` is `true`; a bound ticket carries `request_digest` and `target_count` instead. Id, definition, status, submitter, reviewer and timestamps are unchanged, and the tier never removes a row from a list. This applies to `GET /api/approvals`, `GET /api/v1/approvals`, `GET /api/v1/approvals/{id}`, MCP `list_pending_approvals`, the Approvals page and the Instructions tab.
 - The tier follows the credential in use, not the account behind it: a readonly or operator-tier MCP token is reduced on other people's tickets even when its owner is an approver.
 - The Approvals page and the tab show `(redacted - confined view)` where a reduced row's scope would be, and offer no Approve or Reject on a reduced row.
-- If the permission store cannot be read, or the permission check cannot confirm the caller's session (it expired, or the session store is degraded, between authentication and the check), these routes answer `503` `approval read tier unavailable` (MCP: an internal error, `retry_after_ms` 5000) and return no rows, instead of picking a tier or admitting an owner view. The REST routes and the MCP tools each write an `approval.read` (MCP: `mcp.<tool>`) audit row with result `failure` for that refusal. The navigation badge polls `GET /api/approvals/pending/count` every 30 seconds in each open, visible browser tab, so during a long permission-store outage each tab adds about 120 such rows per hour.
+- If the permission store cannot be read, the permission check cannot confirm the caller's session (it expired, or the session store is degraded, between authentication and the check), this server cannot confirm whether RBAC enforcement is on (the stored setting, read with the grant, is not on), or, with RBAC off, the role of the token's owner cannot be read, these routes answer `503` `approval read tier unavailable` (MCP: an internal error, `retry_after_ms` 5000) and return no rows, instead of picking a tier or admitting an owner view. The REST routes and the MCP tools each write an `approval.read` (MCP: `mcp.<tool>`) audit row with result `failure` for that refusal. The navigation badge polls `GET /api/approvals/pending/count` every 30 seconds in each open, visible browser tab, so during a long permission-store outage each tab adds about 120 such rows per hour.
 - A caller who does not hold `Approval:Read` is no longer refused `403` on the list and count routes. They are served as the owner of their own tickets: `GET /api/v1/approvals/{id}` answers `200` for their own id, the legacy and v1 lists and MCP `list_pending_approvals` list only their own tickets, and the three pending-count routes answer their own pending count. A caller who has submitted nothing receives `200` with an empty list or a count of `0`. Every owner-admitted answer carries a top-level `"admission": "owner"` field (`structuredContent` only for `list_pending_approvals`, whose text stays the bare array; both channels for `get_pending_approval_count`), and an `Approval:Read` holder's answer never does, so a caller can tell their own tickets from the queue. Another caller's ticket id, and an id that does not exist, answer `403`. The Approvals page and the tab do not do this. An ordinary user API or MCP token is admitted this way; service-scoped tokens and engine principals are refused as before.
 - Audit: `approval.read` now records `full=` and `reduced=` counts on the lists, `tier=full` or `tier=reduced` on the single read, and ` admission=owner` for an owner-admitted read. The tier check writes no `auth.permission_required` row for any credential, so a token that reads reduced rows no longer leaves a denial row for it, and a caller without `Approval:Read` who is served as the owner is recorded as a successful read with `admission=owner`, not as a denial. The legacy `GET /api/approvals/pending/count` writes no row on a successful read.
 
@@ -954,6 +1135,19 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 **Finding affected callers.** On REST, search the audit log for `auth.approval_required` rows with `result=denied`. The gate writes them only for a supervised token that reaches a REST route, and a render of the compliance summary, the Guardian guard page or the workflow page writes none. A `readonly` or `operator` token refused on `from-inventory-query` writes `auth.permission_required` instead. An MCP caller gets no such row: it gets `-32006` and a pending approval. A supervised call of a newly ticketed tool writes an `mcp.<tool>` row with `result=pending` and `approval_id=<id>` in its detail, and the ticket waits in the approvals queue (`GET /api/v1/approvals` or the MCP tool `list_pending_approvals`) until an administrator decides it, so the pending tickets name the callers that need to change. `GET /api/v1/tokens` shows each token's `mcp_tier` and `last_used_at` for the tokens the caller may list.
 
 **Rollback.** There is no schema change and no migration. A return to an earlier build is outside the "Deployment contract (hard cutover)" in the Forensics section of this page. If it is attempted, the earlier build asks for a ticket only for its fixed list of operations, so the newly ticketed tools run without one again, and approval rows this build wrote stay in the approvals store.
+
+## ⚠️ Breaking: an SSO administrator's API token can act as administrator, and some token creates are refused (#5182)
+
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version deployment.
+
+**What this build does.**
+
+- **Authority.** A personal API token of an OpenID Connect principal resolves to `admin` when the owner holds the `Administrator` grant, their last administrator sign-in matches the configured group and issuer within the age limit, the token's lifetime is within `--sso-admin-token-max-lifetime-days` (default 90) and its row is live. A grant alone is not enough, and an account with no administrator record gains nothing until it next signs in. SAML, MCP-tiered and service-scoped tokens are unchanged. The reach is that of an administrator: see [Tokens minted by an SSO administrator](authentication.md#tokens-minted-by-an-sso-administrator).
+- **Token creation by a token.** A calling token that is not eligible (tiered, scoped, or longer-lived than the limit, including never-expiring) cannot create a personal `oidc:` token that would be eligible, and an eligible calling token cannot create one that expires later than itself, so a script cannot renew its own administrator token. The answer is `403` with audit `detail=bearer_not_admin_eligible`. This applies to every `oidc:` principal, administrator or not, and to a supervised MCP token even with an approval ticket. The same expiry rule applies to rotation by a token: an `oidc:` token cannot rotate a later-expiring token into one that could carry that authority (`400` `no such token to rotate`, audit `refused=bearer_lifetime`).
+- **Option.** `--sso-admin-token-max-lifetime-days` (env `YUZU_SSO_ADMIN_TOKEN_MAX_LIFETIME_DAYS`), range -1 to 36500. `-1` switches the authority off: no API token acts as administrator through it, and the create and rotate limits stay as at 90. An out-of-range or non-numeric value stops the server starting. `0` removes the lifetime limit and logs a warning; already-issued tokens then become eligible after the restart.
+- **Records and signals.** A sign-in that changes the recorded administrator group writes `auth.oidc_admin_fact`; a sign-in refused for a failed record write carries `;fact=asserted` or `;fact=cleared`. Metrics `yuzu_auth_token_admin_authority_total{result}` and `yuzu_server_token_issuance_bearer_admin_ineligible_total`, and alert `YuzuTokenAdminAuthorityUnavailable`.
+
+**What to do.** Review the `Administrator` grants held by `oidc:` principals and their tokens: `GET /api/v1/rbac/roles/assignments` lists fleet-wide grants; the Settings token page lists tokens (`GET /api/v1/tokens` shows only the caller's own). Tokens within the lifetime limit carry administrator authority once their owner has signed in with the admin group. To switch this off for every token, set the option to `-1` on every replica and restart; to withdraw it from one owner, revoke their tokens or unassign the grant. Where automation creates tokens with a token, request an expiry no later than the calling token's, or create from a signed-in session. After changing the admin group or issuer in Settings, restart every replica.
 
 ## ⚠️ Breaking: every MCP tool refuses `arguments` that is not a JSON object (#8952)
 
@@ -1644,7 +1838,7 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 
 ## Additive: Guardian Baselines can be deployed and deleted over REST and MCP
 
-**What changed.** `POST /api/v1/guaranteed-state/baselines/{baseline_id}/deploy` (`postGuaranteedStateBaselinesByBaselineIdDeploy`) and `DELETE /api/v1/guaranteed-state/baselines/{baseline_id}` (`deleteGuaranteedStateBaselinesByBaselineId`), and the MCP tools `deploy_guardian_baseline` and `delete_guardian_baseline`, run the operation the dashboard Deploy, Re-deploy and Delete buttons run. A deploy stores the Baseline's members as the set agents enforce, raises the policy generation and pushes to every connected agent; the delete of a deployed Baseline does the same withdrawal, so the Guards only that Baseline delivers stop being enforced once the fleet converges. Both carry these controls. `acknowledge_empty_rule_set` must be `true` for a deploy of a Baseline with no enabled member an agent can arm, and for the delete of a deployed Baseline (a body field on the REST deploy, a query parameter on the REST `DELETE`, an argument on the tools); without it the request is refused (`400`, MCP `-32602`) and nothing is changed. `If-Match` (MCP `if_match`) is optional: with it the call applies only to that version of the Baseline (`412` or `-32602` otherwise), and without it the operation still compares the version of the Baseline it read itself. That version token (`updated_at`) covers the Baseline row and does not move when a Guard is edited, enabled, disabled or deleted. On MCP, `delete_guardian_baseline` needs an approval ticket at the supervised tier, and `deploy_guardian_baseline` needs one unless every member Guard, enabled or not, is in `audit` mode and, for a redeploy, so is every previously deployed member the deploy drops (a Baseline with no member counts as observe-only when it drops no such member). A deploy ticket is bound to the call's arguments and to the member state digest the approver sees as `member_state_sha256`: each member's rule id, enabled flag, enforcement mode and Guard version, a hash of its definition, and the dropped previous members. It is not bound to the Baseline's version token, so a rename or a description edit after the approval does not void it, and a member or Guard content change does. A delete ticket is bound to the Baseline's id, lifecycle, version token, a digest of its deployed snapshot and its name. The approver needs `GuaranteedState:Push` (deploy) or `GuaranteedState:Delete` (delete). The REST routes take no ticket and refuse a credential that carries an MCP tier (`403`; the MCP tools are that credential's path); both are MFA step-up gated (`kRequired`), so the step-up list in [REST API](rest-api.md#step-up-envelope-on-high-risk-endpoints) has 56 routes (54 ordinary rows plus the 2 factor-credential rows). The answer carries `fan_out` (`dispatched`, `not_dispatched`, `deferred`, or `not_applicable` for the delete of a draft) and `agents`; for `not_dispatched` and `deferred` the agents converge only once the policy generation was raised. A lost connection after the write statement was sent is reported as an unconfirmed outcome (`503`, MCP `-32603`, no retry hint), and a ticketed MCP call has then spent its approval. The OpenAPI document has two more operations (340, 338 of them typed) and the MCP server has 277 tools.
+**What changed.** `POST /api/v1/guaranteed-state/baselines/{baseline_id}/deploy` (`postGuaranteedStateBaselinesByBaselineIdDeploy`) and `DELETE /api/v1/guaranteed-state/baselines/{baseline_id}` (`deleteGuaranteedStateBaselinesByBaselineId`), and the MCP tools `deploy_guardian_baseline` and `delete_guardian_baseline`, run the operation the dashboard Deploy, Re-deploy and Delete buttons run. A deploy stores the Baseline's members as the set agents enforce, raises the policy generation and pushes to every connected agent; the delete of a deployed Baseline does the same withdrawal, so the Guards only that Baseline delivers stop being enforced once the fleet converges. Both carry these controls. `acknowledge_empty_rule_set` must be `true` for a deploy of a Baseline with no enabled member an agent can arm, and for the delete of a deployed Baseline (a body field on the REST deploy, a query parameter on the REST `DELETE`, an argument on the tools); without it the request is refused (`400`, MCP `-32602`) and nothing is changed. `If-Match` (MCP `if_match`) is optional: with it the call applies only to that version of the Baseline (`412` or `-32602` otherwise), and without it the operation still compares the version of the Baseline it read itself. That version token (`updated_at`) covers the Baseline row and does not move when a Guard is edited, enabled, disabled or deleted. On MCP, `delete_guardian_baseline` needs an approval ticket at the supervised tier, and `deploy_guardian_baseline` needs one unless every member Guard, enabled or not, is in `audit` mode and, for a redeploy, so is every previously deployed member the deploy drops (a Baseline with no member counts as observe-only when it drops no such member). A deploy ticket is bound to the call's arguments and to the member state digest the approver sees as `member_state_sha256`: each member's rule id, enabled flag, enforcement mode and Guard version, a hash of its definition, and the dropped previous members. It is not bound to the Baseline's version token, so a rename or a description edit after the approval does not void it, and a member or Guard content change does. A delete ticket is bound to the Baseline's id, lifecycle, version token, a digest of its deployed snapshot and its name. The approver needs `GuaranteedState:Push` (deploy) or `GuaranteedState:Delete` (delete). The REST routes take no ticket and refuse a credential that carries an MCP tier (`403`; the MCP tools are that credential's path); both are MFA step-up gated (`kRequired`), so the step-up list in [REST API](rest-api.md#step-up-envelope-on-high-risk-endpoints) has 60 routes (58 ordinary rows plus the 2 factor-credential rows). The answer carries `fan_out` (`dispatched`, `not_dispatched`, `deferred`, or `not_applicable` for the delete of a draft) and `agents`; for `not_dispatched` and `deferred` the agents converge only once the policy generation was raised. A lost connection after the write statement was sent is reported as an unconfirmed outcome (`503`, MCP `-32603`, no retry hint), and a ticketed MCP call has then spent its approval. The OpenAPI document has two more operations (340, 338 of them typed) and the MCP server has 277 tools.
 
 **Who is affected.** Callers of the new routes and tools: a deploy needs a global `GuaranteedState:Push` grant and a delete a global `GuaranteedState:Delete` grant (a grant held only through a management group, and a service-scoped API token, are refused with `403`), the MCP tools need the supervised tier, and a cookie session needs a fresh MFA proof on the REST routes. An MCP caller of `deploy_guardian_baseline` or `delete_guardian_baseline` receives `-32006` and an `approval_id` where a ticket is needed. A SIEM rule or works-council report that selects Guardian audit rows sees `guaranteed_state.baseline.deploy` and `guaranteed_state.baseline.delete` rows with `result=attempted` from the REST routes and the MCP tools (the dashboard writes none), and `denied` rows for refusals. A generated client has the two new operations and their `operationId` values.
 
@@ -1944,10 +2138,10 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 **What this build does.**
 
 - **Auth schema v5.** Migration v5 adds `idp_admin_group` (text) and `idp_admin_asserted_at` (timestamp) to `auth.users`. Both are NULL on every existing row, so nothing becomes an administrator at upgrade and no account's role, activation or elevation eligibility changes. A v5 that cannot apply (the `ALTER TABLE` has a 3 s `lock_timeout`) stops the auth store opening, so the server does not start; see the [recovery runbook](../ops-runbooks/auth-db-recovery.md#migration-lock-timeout).
-- **Every OIDC sign-in writes the record.** A sign-in that resolved `admin` by the configured group stores that group ID and the database time; a sign-in that resolved `user` for any reason stores NULL in both. Nothing reads the columns in this build: no session or API token gains or loses any authority from them.
+- **Every OIDC sign-in writes the record.** A sign-in that resolved `admin` by the configured group stores that group ID and the database time; a sign-in that resolved `user` for any reason stores NULL in both. No session gains or loses authority from the columns; API tokens read them (see "an SSO administrator's API token can act as administrator" on this page).
 - **A failed write refuses the sign-in.** Before this build a failed identity write was logged and the sign-in went on. Now the user lands on `/login?error=sso_failed`, no cookie is set, the session just minted is ended, and the audit row is `auth.oidc_login_failed` with `reason=identity_fact_write_failed` (`;db_persisted=false` is appended when the delete of the minted session also failed). The refusal is not a no-op: when group provisioning applies, the identity-provider group memberships are reconciled earlier in the callback, so memberships synced at that sign-in may already have been applied although no session was issued. The usual cause is a stalled or unreachable auth store; the new `yuzu_auth_sso_admin_fact_write_total{result="failed"}` counter shows how often it fired. A principal id the store does not accept as a user name (an `engine:`-prefixed value, or one that fails the principal-id format check) still signs in, as before.
 
-**What to do.** Nothing at upgrade. Watch `yuzu_auth_sso_admin_fact_write_total{result="failed"}` and `auth.oidc_login_failed` rows with `reason=identity_fact_write_failed` after the rollout; a non-zero rate means OIDC sign-ins are failing on the auth store, not at the IdP. The shipped alert `YuzuOidcSignInAuthStoreWriteFailed` (warning) fires on it.
+**What to do.** Watch `yuzu_auth_sso_admin_fact_write_total{result="failed"}` and `auth.oidc_login_failed` rows with `reason=identity_fact_write_failed`; a non-zero rate means writes of this record are failing on the auth store, not at the IdP, and failed identity writes refuse sign-ins. The shipped alert `YuzuOidcSignInAuthStoreWriteFailed` (warning) fires on it.
 
 ## ⚠️ Breaking: second-factor failure budget (auth schema v4), first-run password prompt needs a terminal on Linux and macOS
 
@@ -4365,7 +4559,7 @@ the session store it uses to end the account's sessions the same way.
 
 ## ⚠️ Breaking: the OpenAPI document is larger and typed, every operation has an `operationId`, and there is a `/swagger` page
 
-**What changed.** `GET /api/v1/openapi.json` now gives 341 of its 343 operations a success response with a content block (the previous release's document listed 241 operations and did so for 14), and every operation carries an `operationId` (the earlier document had none; the stored-definition execute route is `postInstructionsByIdExecute`). The document also lists 83 operations that the previous release's document did not, among them `GET /config`, `PUT /config/{key}`, `POST /workflows/{id}/execute` (`postWorkflowsByIdExecute`) and `GET`, `PUT` and `DELETE /dex/score-policy`; all 83 are typed. Five operations the previous release's document listed (`GET /tar/capture-sources`, `GET /tar/process-tree`, `GET /tar/retention-paused`, `POST /tar/retention-paused/purge` and `POST /result-sets/from-tar-query`) are no longer listed. The default form of the document, which is also what the MCP resource `yuzu://openapi` serves, grew from about 314 KB (the previous release, v0.14.1) to about 670 KB as served. A second form, `GET /api/v1/openapi.json?guides=true` (the value must be exactly `true` or `1`), adds a prose guide to each of the 50 tag groups. The MCP resource and the discover tools never serve the guide form, short of a build defect. A new dashboard page, `/swagger`, renders the guide form in the browser. Both the route and the page need `Infrastructure:Read`, and the page has no navigation entry. The default form is re-serialised by the server, so its key order and whitespace differ from the guide form. Making the document typed changes the description of the API, not a route, request or response (the routes this release adds and the behaviour it changes are described in their own sections of this document), so the version rule in `docs/api-versioning-policy.md`, which governs routes and fields, does not call for a new version on account of the typing. It is marked Breaking because a generated client, a byte-for-byte pin of the document or a size-limited context stops working as before. <!-- cutover-ok: the note of a released build; the edit moves the operation counts only -->
+**What changed.** `GET /api/v1/openapi.json` now gives 344 of its 346 operations a success response with a content block (the previous release's document listed 241 operations and did so for 14), and every operation carries an `operationId` (the earlier document had none; the stored-definition execute route is `postInstructionsByIdExecute`). The document also lists 110 operations that the previous release's document did not, among them `GET /config`, `PUT /config/{key}`, `POST /workflows/{id}/execute` (`postWorkflowsByIdExecute`) and `GET`, `PUT` and `DELETE /dex/score-policy`; all 110 are typed. Five operations the previous release's document listed (`GET /tar/capture-sources`, `GET /tar/process-tree`, `GET /tar/retention-paused`, `POST /tar/retention-paused/purge` and `POST /result-sets/from-tar-query`) are no longer listed. The default form of the document, which is also what the MCP resource `yuzu://openapi` serves, grew from about 314 KB (the previous release, v0.14.1) to about 670 KB as served. A second form, `GET /api/v1/openapi.json?guides=true` (the value must be exactly `true` or `1`), adds a prose guide to each of the 50 tag groups. The MCP resource and the discover tools never serve the guide form, short of a build defect. A new dashboard page, `/swagger`, renders the guide form in the browser. Both the route and the page need `Infrastructure:Read`, and the page has no navigation entry. The default form is re-serialised by the server, so its key order and whitespace differ from the guide form. Making the document typed changes the description of the API, not a route, request or response (the routes this release adds and the behaviour it changes are described in their own sections of this document), so the version rule in `docs/api-versioning-policy.md`, which governs routes and fields, does not call for a new version on account of the typing. It is marked Breaking because a generated client, a byte-for-byte pin of the document or a size-limited context stops working as before. <!-- cutover-ok: the note of a released build; the edit moves the operation counts only -->
 
 **Who is affected.** Anyone who generates a client from the document (typed return types, renamed methods and a changed security-scheme model can break generated code), anyone who compares or hash-pins the document byte for byte, and any agentic worker that reads `yuzu://openapi` into its context.
 

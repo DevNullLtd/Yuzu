@@ -52,6 +52,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace yuzu {
@@ -77,10 +78,12 @@ class ManagementGroupStore; // forward declaration
 inline constexpr std::string_view kRbacErrStoreNotOpen = "rbac store not open";
 inline constexpr std::string_view kRbacErrPoolAcquireTimeout = "pool acquire timeout";
 inline constexpr std::string_view kRbacErrCircuitBreakerOpen = "circuit breaker open";
-/// The enforcement state itself could not be confirmed (a stale cached-disabled view). Two
-/// producers: `engine_grant_checked`, which then attempts no grant read, and
-/// `schedule_arming_permitted` (schedule_arming_check.hpp), which reads the grant and returns this
-/// when the principal holds none.
+/// The enforcement state itself could not be confirmed (a stale cached-disabled view, or a missing
+/// grant while the stored setting is not on). Three producers: `engine_grant_checked`, which then
+/// attempts no grant read, `schedule_arming_permitted` (schedule_arming_check.hpp), which reads
+/// the grant and returns this when the principal holds none, and
+/// `RbacStore::check_permission_confirmed`, which returns it for a missing grant when the stored
+/// RBAC setting, read in the same statement as the grant, is not on.
 inline constexpr std::string_view kRbacErrEnforcementUnconfirmed =
     "rbac enforcement state unconfirmed";
 /// `check_scoped_permission_checked` (#3739): the scoped decision needed the management-group
@@ -91,6 +94,16 @@ inline constexpr std::string_view kRbacErrEnforcementUnconfirmed =
 /// `authz::ceiling_degrade_reason` (the ceiling path never reaches the scoped check); its only
 /// consumer is the audit-source label in `AuthRoutes::require_scoped_permission`.
 inline constexpr std::string_view kRbacErrMgmtGroupReadDegraded = "management group read degraded";
+
+/// Answer of `RbacStore::sso_principal_admin_authority` (#5182): may an `oidc:` principal's
+/// token be treated as an administrator's. Only `kHeld` is a yes; a caller maps every other
+/// value to "not an administrator".
+enum class SsoAdminAuthority {
+    kHeld,        ///< grant, active OIDC account and a fresh matching group fact
+    kNoGroupFact, ///< grant and account hold, but no fresh matching fact (or OIDC not configured)
+    kNoGrant,     ///< no user-type Administrator grant on an active OIDC-sourced account
+    kUnavailable, ///< the store could not answer
+};
 
 struct RbacRole {
     std::string name;
@@ -311,7 +324,7 @@ public:
     /// once per `kRbacGenerationRefreshMs`. Raw and NOT fail-closed on its
     /// own: a failed refresh leaves this returning whatever was last
     /// observed, which can be a stale `false` while the durable flag has
-    /// since flipped `true` elsewhere (adversarial-review round, #2703).
+    /// since flipped `true` elsewhere (#2703).
     /// Confinement-critical callers MUST use `rbac_enforcement_in_effect()`
     /// instead, which additionally fails closed on a degraded view — this
     /// raw accessor is for callers that only display or log the toggle.
@@ -393,6 +406,28 @@ public:
     /// chokepoint `check_permission()` uses for its own perm-cache trust
     /// decision — do not reintroduce a second, divergent copy of this check.
     [[nodiscard]] bool rbac_enabled_view_degraded() const;
+
+    /// The cached enforcement flag and the staleness of the view it comes from, read together.
+    struct EnforcementView {
+        bool enabled = false; ///< the cached `rbac_enabled` flag.
+        bool stale = true;    ///< `generation_view_stale_locked()` at the same moment.
+    };
+
+    /// One snapshot of the cached flag and its staleness, taken under a single hold of
+    /// `cache_mtx_`. It does NOT refresh: it reports the view as it is now, so a caller that
+    /// wants a refreshed view calls `is_rbac_enabled()` (or any permission read, which refreshes
+    /// when due) first. It serves `rbac_enforcement_label`; a missing grant is not settled
+    /// by it (see `check_permission_confirmed`).
+    ///
+    /// What the snapshot states: the flag and the staleness are read in one hold of `cache_mtx_`.
+    /// The freshness clock behind `stale` advances when a refresh read the flag from the
+    /// database (or the constructor's load did) and when a toggle published its own flag
+    /// (`publish_local_toggle`). A local write to roles, grants or groups changes the cached
+    /// generation and clears the permission cache, and does not advance the clock. Both writers
+    /// of `rbac_enabled_` that run while readers do (the refresh's adoption of the durable flag
+    /// and `publish_local_toggle`) hold `cache_mtx_`; the only other write is the constructor's
+    /// load, before any reader exists.
+    [[nodiscard]] EnforcementView enforcement_view() const;
 
     // ── Roles CRUD ───────────────────────────────────────────────────────
     /// LEGACY fail-soft: `list_roles_checked().value_or({})`. A degrade reads as
@@ -699,6 +734,15 @@ public:
     /// (see `WouldStrandResult`): the guard inside `deactivate_account` stays the authority.
     [[nodiscard]] WouldStrandResult would_strand_last_administrator(const std::string& username) const;
 
+    /// #5182: read-only check of the durable administrator authority of an SSO principal. Thin
+    /// delegation to `RbacAdminAuthorityOwner::sso_principal_admin_authority`, which owns the
+    /// contract. No cache. A closed store or any thrown error is `kUnavailable`.
+    [[nodiscard]] SsoAdminAuthority
+    sso_principal_admin_authority(const std::string& principal_id,
+                                  const std::string& configured_admin_group,
+                                  const std::string& configured_issuer,
+                                  std::chrono::seconds max_fact_age) const;
+
     // ── Groups CRUD (minimal — for future AD/Entra) ──────────────────────
     std::vector<RbacGroup> list_groups() const;
 
@@ -772,13 +816,39 @@ public:
     /// under `yuzu_server_rbac_read_degrade_total{reason="query_error"}` and booked as a breaker
     /// FAILURE; a healthy empty role set is neither. Only a caller that can act on "unavailable"
     /// differently from "denied" (the Forensics-tier resolver and the software collection settings
-    /// per-group routes, both through `AuthRoutes::probe_permission_unavailable_aware`) should use
-    /// this; every other caller uses
-    /// the Boolean wrapper. The list-read gates (`authorize_list_read`, via
+    /// per-group routes, through `AuthRoutes::probe_permission_unavailable_aware`, and the
+    /// approval read tier and the outbound request read scope, through
+    /// `AuthRoutes::probe_permission_for_read_tier`) should use this; every other caller uses the
+    /// Boolean wrapper. Those two probes use `check_permission_confirmed` instead in the ordinary
+    /// RBAC branch of `require_permission_impl`. The list-read gates (`authorize_list_read`, via
     /// `ListReadAuthorization::read_failed`) and `engine_grant_checked` also use it.
     [[nodiscard]] std::expected<bool, std::string>
     check_permission_checked(const std::string& username, const std::string& securable_type,
                              const std::string& operation) const;
+
+    /// The permission decision for a caller that must tell a missing grant from an unconfirmed
+    /// one (extend, never fork): `AuthRoutes::require_permission_impl` under its opt-in 503
+    /// mapping, and the outbound sender's submitter check. The grant AND the RBAC setting come
+    /// from ONE statement (`read_permission_statement`): the stored `rbac_enabled` value, the
+    /// principal's roles and their effects for the pair. A grant with no deny is `true`,
+    /// whatever the stored setting says (a found grant admits). Otherwise a "no" is `false` only
+    /// when the stored setting is exactly the canonical "true"; off, missing or non-canonical is
+    /// `kRbacErrEnforcementUnconfirmed`. A failed read is its own error (`kRbacErrStoreNotOpen`,
+    /// `kRbacErrCircuitBreakerOpen`, `kRbacErrPoolAcquireTimeout`, `"query failed: ..."`). It
+    /// reads and writes no permission cache, consults no cached view and starts no refresh of its
+    /// own (both callers have just read `rbac_enforcement_label()`, whose first read refreshes
+    /// the view when it is due). The cost is one query per call by those callers. The callers
+    /// that are not on it keep their own reads.
+    [[nodiscard]] std::expected<bool, std::string>
+    check_permission_confirmed(const std::string& username, const std::string& securable_type,
+                               const std::string& operation) const;
+
+    /// Test hook for `check_permission_confirmed`: run `before_statement` right before the one
+    /// statement, with no lock held, so a test can change the database or the cached view in
+    /// that span. Empty in production; no caller in `server/core/src/**` references it.
+    void set_confirmed_check_hook_for_test(std::function<void()> before_statement) {
+        before_statement_for_test_ = std::move(before_statement);
+    }
 
     /// Scoped permission check: first tries global, then checks group-scoped
     /// roles. FAIL-CLOSED: false on any store error. Boolean compatibility wrapper over
@@ -927,6 +997,24 @@ private:
     // branch — the two places that ever change `rbac_enabled_`.
     mutable std::atomic<std::uint64_t> flag_generation_{0};
 
+    // The test hook of `check_permission_confirmed`; empty in production.
+    std::function<void()> before_statement_for_test_;
+
+    /// What the one permission statement returns.
+    struct PermissionStatement {
+        std::optional<bool> stored_enabled; ///< the stored flag; nullopt: missing or non-canonical.
+        bool deny = false;                  ///< a role of the principal denies the pair.
+        bool allow = false;                 ///< a role of the principal allows the pair.
+    };
+
+    /// ONE SQL statement: the stored `rbac_enabled` value and the effects, for one (securable,
+    /// operation), of the principal's roles (`kPrincipalRolesUnion`, the text `collect_roles`
+    /// uses). Breaker admission, pool timeout, degrade counting and error texts are those of
+    /// `check_permission_checked`. Reads no cache and starts no refresh.
+    [[nodiscard]] std::expected<PermissionStatement, std::string>
+    read_permission_statement(const std::string& username, const std::string& securable_type,
+                              const std::string& operation) const;
+
     void seed_defaults();     // idempotent (ON CONFLICT DO NOTHING)
     // Loads rbac_enabled_ + the generation anchor from the durable rbac_meta
     // rows. Returns false (→ ctor refuses boot, fail-closed) if the flag cannot
@@ -969,8 +1057,10 @@ private:
     // fjarvis F3 (#2703): split from a single timestamp. `refresh_started_ms_`
     // gates whether a NEW refresh attempt may begin (stampede/retry-storm
     // prevention) and is bumped BEFORE the query runs. `last_successful_refresh_ms_`
-    // is bumped ONLY when a refresh actually lands (or on a local write via
-    // `apply_local_generation`) and is the honest measure of cache freshness —
+    // is bumped ONLY where the enforcement flag was read from the database (the constructor's
+    // load, a refresh that confirmed it) or published by its own toggle
+    // (`publish_local_toggle`), never by a local role, grant or group write, and is the honest
+    // measure of cache freshness —
     // a single shared timestamp bumped pre-query let a concurrent reader
     // during an in-flight refresh believe the cache was fresh-as-of-now when
     // it was really fresh-as-of-the-PREVIOUS successful refresh, silently
@@ -1013,14 +1103,17 @@ private:
     /// all do.
     [[nodiscard]] bool generation_view_stale_locked() const;
 
-    /// Apply a locally-committed durable generation: clear `perm_cache_`, set
-    /// `cached_generation_`, mark valid, and re-anchor the refresh clock (the
-    /// writing replica is immediately coherent with itself).
+    /// Apply a locally-committed durable generation: clear `perm_cache_`, adopt `new_gen` as
+    /// `cached_generation_` (plain assignment: when the stored generation is lower than the cached
+    /// one, adopting it is what lets the next role and grant writes be seen) and mark
+    /// valid. It touches neither timestamp: a local role, grant or group write says nothing about
+    /// whether the cached enforcement flag is current, so the freshness clock and the refresh gate
+    /// stay as they were and the next read refreshes when it is due.
     void apply_local_generation(uint64_t new_gen) const;
 
     /// Publish a locally-committed `(generation, enabled)` pair from
     /// `set_rbac_enabled`/`set_rbac_enforcement`. Generation-gated (A1,
-    /// #2703-adjacent): does the same cache-clear/re-anchor work as
+    /// #2703-adjacent): does the same cache-clear work as
     /// `apply_local_generation`, in the SAME critical section, ALWAYS (the
     /// perm-cache half is unconditional except for the pre-existing
     /// not-behind-`cached_generation_` check, untouched by Gate 7 Fix 2)
@@ -1052,8 +1145,9 @@ private:
     /// generation order equals commit order — the same soundness argument
     /// that justified the original `cached_generation_` gate for `perm_cache_`
     /// applies identically to `flag_generation_` for `rbac_enabled_`, just
-    /// evaluated against its own counter. `apply_local_generation` itself and
-    /// its other callers are unchanged — they never touch `flag_generation_`.
+    /// evaluated against its own counter. The refresh clock advances here only when the flag
+    /// itself is published; `apply_local_generation` and its callers never touch
+    /// `flag_generation_` or the clock.
     void publish_local_toggle(std::uint64_t new_gen, bool enabled) const;
 
     /// Publish `yuzu_server_rbac_enforcement_enabled` (gauge, no labels, per
@@ -1110,12 +1204,11 @@ private:
 /// enrolled fleet when RBAC enforcement is OFF. Returns true when RBAC
 /// enforcement is IN EFFECT (caller must use its role-scoped, fail-closed
 /// path); false only for a store that is loaded, explicitly disabled, AND
-/// whose disabled view is currently FRESH (`is_open() && !is_rbac_enabled()
-/// && !rbac_enabled_view_degraded()`). A null / load-failed store returns
-/// true and so fails CLOSED (#1498); a DEGRADED view (the last durable-
-/// generation refresh failed) also returns true — a failed refresh must not
-/// extend trust in a cached "disabled" any more than a cached permission
-/// verdict (adversarial-review round, #2703).
+/// whose disabled view is currently FRESH (`is_open()`, `!is_rbac_enabled()`
+/// and a snapshot taken after that read that is neither enabled nor stale). A null / load-failed
+/// store returns true and so fails CLOSED (#1498); a DEGRADED view (the last durable-generation
+/// refresh failed) also returns true — a failed refresh must not extend trust in a cached
+/// "disabled" any more than a cached permission verdict (#2703).
 [[nodiscard]] bool rbac_enforcement_in_effect(const RbacStore* store) noexcept;
 
 /// Three-way classification of RBAC enforcement state — strictly more
@@ -1130,15 +1223,16 @@ private:
 /// must always equal what that boolean alone gives (see the documented
 /// equivalence below). If no — the use only stamps an audit label, or picks
 /// between two outcomes that are BOTH already non-admitting — it is
-/// permitted, subject to two further conditions: (1) a SINGLE snapshot read
-/// per logical decision (call `rbac_enforcement_label()` exactly once and
+/// permitted, subject to two further conditions: (1) ONE label per logical
+/// decision (call `rbac_enforcement_label()` exactly once and
 /// branch on that one result — never decompose into this call plus a
 /// separate `rbac_enforcement_in_effect()` call, or two calls to this
 /// function, "to satisfy the letter" of a narrower use: the underlying view
 /// can self-heal between calls — a healthy pool's next refresh clears a
 /// stale cache — so two calls can observe two different states across one
-/// logical decision); (2) a `security-guardian` review, via this file's
-/// routed-concerns row (`.claude/routed-concerns-access-control.md`, the A2
+/// logical decision). `RbacStore::check_permission_confirmed` reads the stored setting in its
+/// own statement and is not a second label; (2) a `security-guardian`
+/// review, via this file's routed-concerns row (`.claude/routed-concerns-access-control.md`, the A2
 /// row's trigger list names this enum/function explicitly) — adding a new
 /// consumer is a security decision, not a routine edit, and that row is
 /// where consumers satisfying this test are tracked, not a hardcoded count
@@ -1179,26 +1273,51 @@ private:
 /// hiccup, exactly the failure mode this enum exists to let a caller avoid.
 /// Neither read ever returns `kAdmin` by itself — an actual grant/role match
 /// is still required on every path.
+///
+/// Other sanctioned non-export uses: `engine_grant_checked`, which refuses on a degraded label
+/// without reading a grant; `schedule_arming_permitted` (`schedule_arming_check.hpp`), where one
+/// label chooses the rule and only `kDisabled` chooses the legacy one; the outbound sender's
+/// submitter check in `server.cpp`, where the label only chooses which send-time check applies
+/// (the grant, or the local admin role with RBAC off) and a degraded label holds the request,
+/// its grant read being `check_permission_confirmed`; and
+/// `AuthRoutes::require_permission_impl`, ordinary RBAC branch, under its opt-in
+/// `RbacDegradeMapping::UnavailableAs503`. That opt-in mapping is reached through
+/// `probe_permission_unavailable_aware` and `probe_permission_for_read_tier`. It reads the label
+/// ONCE, and the label only chooses the branch (`!= kDisabled`, the routing decision
+/// `rbac_enforcement_in_effect()` makes, so no input that admits changes). The permission check
+/// itself is `RbacStore::check_permission_confirmed`: a missing grant is definitive only when the
+/// stored RBAC setting, read in the same statement as the grant, is on; otherwise the retryable
+/// 503 `respond_rbac_unavailable` writes is the answer. While that setting is on, a stale cached
+/// view alone causes no 503 when the database answers. Both outcomes are refusals, so the choice is
+/// between two non-admitting answers; a grant that is found still admits and a failed check keeps
+/// its own 503. Under the default `DenyAs403` mapping the label only routes the branch, the check
+/// is `check_permission_checked`, and every status, body and audit text is the one
+/// `require_permission` gives.
 enum class RbacEnforcementLabel {
-    kEnabled,  ///< store open, `is_rbac_enabled() == true`.
-    kDisabled, ///< store open, `is_rbac_enabled() == false`, view FRESH — the
-               ///< one case `rbac_enforcement_in_effect()` returns `false` for.
+    kEnabled,  ///< store open, `is_rbac_enabled() == true` (or, for a first read of false, the
+               ///< one snapshot taken after it is enabled and not stale).
+    kDisabled, ///< store open, `is_rbac_enabled() == false` and the snapshot taken after it
+               ///< disabled and FRESH — the one case `rbac_enforcement_in_effect()` returns
+               ///< `false` for.
     kDegraded, ///< everything else `rbac_enforcement_in_effect()` returns
                ///< `true` for WITHOUT a confirmed enable: a null/not-open
-               ///< store, or an open-and-disabled store whose view is STALE
-               ///< (`rbac_enabled_view_degraded() == true`).
+               ///< store, or an open store whose first read was `false` and whose snapshot is
+               ///< STALE (the snapshot's `stale`, as `rbac_enabled_view_degraded()` reads it),
+               ///< whatever flag that snapshot holds.
 };
 
 /// Maps `store` to one of the three `RbacEnforcementLabel` states above.
-/// Deliberately mirrors `rbac_enforcement_in_effect`'s own branch order and
-/// short-circuiting EXACTLY (same three accessors, same precedence) so the
-/// two can never silently drift apart: `rbac_enforcement_in_effect(store) ==
-/// (rbac_enforcement_label(store) != RbacEnforcementLabel::kDisabled)` holds
-/// for every input. One asymmetry worth stating explicitly because a
-/// reviewer will ask: a store that is cached-ENABLED but whose generation
-/// view also happens to be stale classifies as `kEnabled`, not `kDegraded` —
-/// `is_rbac_enabled()` short-circuits before `rbac_enabled_view_degraded()`
-/// is ever consulted, exactly like `rbac_enforcement_in_effect()` itself;
+/// `rbac_enforcement_in_effect` is defined as this label `!= kDisabled`, so
+/// `rbac_enforcement_in_effect(store) == (rbac_enforcement_label(store) !=
+/// RbacEnforcementLabel::kDisabled)` holds for every input. When the first
+/// read (`is_rbac_enabled()`) answers `false`, the label is derived from ONE
+/// `RbacStore::enforcement_view()` snapshot, so a refresh that lands between
+/// the two reads cannot pair the flag of one moment with the freshness of
+/// another (`rbac_enforcement_label_of`). One asymmetry worth stating
+/// explicitly because a reviewer will ask: a store that is cached-ENABLED but
+/// whose generation view also happens to be stale classifies as `kEnabled`,
+/// not `kDegraded` — a first read of `true` returns before the view's
+/// staleness is consulted;
 /// gates still deny either way, so this is the same fail-closed answer, just
 /// a less granular label for that one case. `is_rbac_administrator` inherits
 /// this asymmetry unchanged (a cached-enabled+stale RBAC-off admin still
@@ -1207,6 +1326,17 @@ enum class RbacEnforcementLabel {
 /// (#2703 addressed the cached-*disabled* direction only), not a new gap
 /// this reconciliation introduces.
 [[nodiscard]] RbacEnforcementLabel rbac_enforcement_label(const RbacStore* store) noexcept;
+
+/// The pure derivation of the label of an open store, from the answer of the first read
+/// (`is_rbac_enabled()`) and, for a first read of `false`, one `RbacStore::enforcement_view()`
+/// snapshot: `kEnabled` when the first read was `true`; otherwise `kDegraded` when the snapshot's
+/// view is stale, whatever flag it holds; otherwise `kEnabled` when the snapshot is enabled and
+/// fresh (a refresh landed between the two reads) and `kDisabled` when it is disabled and fresh.
+/// So the snapshot only ever moves an answer from `kDisabled` to an enforcing one.
+/// `snapshot` is not read when `first_read_enabled` is true.
+[[nodiscard]] RbacEnforcementLabel
+rbac_enforcement_label_of(bool first_read_enabled,
+                          const RbacStore::EnforcementView& snapshot) noexcept;
 
 /// The ONE grant decision of the checked-read engine arms: `AuthRoutes::require_list_read`,
 /// the fleet-read gate and (#4990) `AuthRoutes::require_permission`. An engine principal's only
@@ -1219,8 +1349,11 @@ enum class RbacEnforcementLabel {
 /// keep `rbac_enforcement_in_effect()` (#6204): they only narrow or decide dispatch
 /// permission, and they are not changed here. The arming check (`schedule_arming_permitted`,
 /// schedule_arming_check.hpp) takes one `rbac_enforcement_label()` snapshot: on `kDegraded` it
-/// reads the grant, a `true` permits and a `false` is `kRbacErrEnforcementUnconfirmed`, so a
-/// missing grant is never recorded as a denial while RBAC may be off.
+/// reads the grant, a `true` permits and a `false` is `kRbacErrEnforcementUnconfirmed`.
+/// The callers of `RbacStore::check_permission_confirmed` (the opt-in gate in
+/// `AuthRoutes::require_permission_impl` and the outbound sender's submitter check) treat a
+/// missing grant as a refusal only while the stored RBAC setting, read in the same statement as
+/// the grant, is on.
 ///
 /// One `rbac_enforcement_label()` snapshot decides: `kEnabled` returns
 /// `check_permission_checked()` (a failed read is the error); `kDisabled` returns `false`

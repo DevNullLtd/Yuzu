@@ -115,16 +115,16 @@ MUTANTS = [
     ("28-service-clears-the-flag-of-an-existing-request", "outbound_enqueue_service.cpp", [
         ("} else if (!outcome->existing) {", "} else {")]),
     ("29-due-age-drops-retry-wait", "outbound_request_store.cpp", [
-        ("\"FROM outbound_request_store.request WHERE state IN ('pending','retry_wait') \"\n        \"AND next_attempt_at <= now() AND expires_at > now()\"",
-         "\"FROM outbound_request_store.request WHERE state IN ('pending') \"\n        \"AND next_attempt_at <= now() AND expires_at > now()\"")]),
+        ("\"FROM outbound_request_store.request WHERE (state IN ('pending','retry_wait') \"",
+         "\"FROM outbound_request_store.request WHERE (state IN ('pending') \"")]),
     ("30-due-age-counts-work-dated-ahead", "outbound_request_store.cpp", [
-        ("\"AND next_attempt_at <= now() AND expires_at > now()\",",
-         "\"AND next_attempt_at >= now() AND expires_at > now()\",")]),
+        ("\"AND next_attempt_at <= now() AND expires_at > now()) OR (state = 'needs_resolution' \"",
+         "\"AND next_attempt_at >= now() AND expires_at > now()) OR (state = 'needs_resolution' \"")]),
     ("31-due-age-counts-expired-work", "outbound_request_store.cpp", [
-        ("\"AND next_attempt_at <= now() AND expires_at > now()\",",
-         "\"AND next_attempt_at <= now()\",")]),
+        ("\"AND next_attempt_at <= now() AND expires_at > now()) OR (state = 'needs_resolution' \"",
+         "\"AND next_attempt_at <= now()) OR (state = 'needs_resolution' \"")]),
     ("32-due-age-reads-the-newest-due-row", "outbound_request_store.cpp", [
-        ("now() - min(next_attempt_at))))::bigint", "now() - max(next_attempt_at))))::bigint")]),
+        ("now() - min(CASE WHEN state = ", "now() - max(CASE WHEN state = ")]),
 ]
 WIRING_MUTANTS = [
     ("21-request-store-not-reset-before-connection-store",
