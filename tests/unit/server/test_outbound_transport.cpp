@@ -2412,7 +2412,8 @@ TEST_CASE("outbound_transport: a vendor that asks for a certificate but takes on
                                 {TLS1_3_VERSION, TLS1_3_VERSION, "TLSv1.3"}};
     for (const auto& v : versions) {
         INFO(v.name);
-        auto options = asking_listener(fv::ClientAuth::Optional, ed.root.pem + ec.root.pem, v.min, v.max);
+        // Only the control's root: the two roots share one name, and the vendor would pick the first.
+        auto options = asking_listener(fv::ClientAuth::Optional, ec.root.pem, v.min, v.max);
         options.client_sigalgs = "ECDSA+SHA256:RSA+SHA256";
         fv::Listener l{options};
         REQUIRE(l.ok());

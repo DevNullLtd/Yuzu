@@ -642,7 +642,7 @@ stored. A chain in which a certificate that is not self-signed carries a SHA-1 o
 library will not use, such as an intermediate with an RSA key under 2048 bits, is `400` `bad_client_key`. Read the connection and compare
 `tls.client_certificate.sha256` with `openssl x509 -in client.pem -outform DER | openssl dgst -sha256 -hex`,
 look at `not_after`, and send one request. A saved connection whose chain the write rules refuse is listed
-and described as usual, its requests hold, and no other connection is affected.
+and described, its requests hold, and no other connection is affected.
 
 **Who can read the key.** The key is a plain PEM file, protected by its owner and mode only: disk encryption is
 yours to provide. Yuzu supports no hardware module and no secret store for this key. The key is never sent
