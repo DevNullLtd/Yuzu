@@ -594,26 +594,28 @@ owner and the modes, streamed to `docker cp`. This needs GNU tar and `vendor_a.k
 nothing is written to disk but the key file you already have:
 
 ```
+KEY=vendor_a
 SERVER_CONTAINER=$(docker compose ps -q server)
-# the numeric owner of the server's own CA file is the server's account (uid/gid)
-OWNER=$(docker cp "$SERVER_CONTAINER":/etc/yuzu/certs/default-ca.pem - | tar --numeric-owner -tvf - | awk '{print $2}')
-SERVER_UID=${OWNER%/*}; SERVER_GID=${OWNER#*/}
+# the uid and gid of the server's account, `yuzu`, from the image's own account list
+OWNER=$(docker cp "$SERVER_CONTAINER":/etc/passwd - | tar -xOf - | awk -F: '$1 == "yuzu" {print $3 ":" $4}')
 # one tar on a pipe: the folder (0700) and the key file (0600), both with that owner
-tar -cf - --no-recursion --numeric-owner --owner="$SERVER_UID" --group="$SERVER_GID" --mode='u=rwX,go=' \
-  --transform='s,^\.$,outbound-client-keys,;s,^vendor_a\.key$,outbound-client-keys/vendor_a.key,' . vendor_a.key \
+[ -n "$OWNER" ] && tar -cf - --no-recursion --numeric-owner --owner="${OWNER%:*}" --group="${OWNER#*:}" --mode='u=rwX,go=' \
+  --transform="s,^\.\$,outbound-client-keys,;s,^$KEY\.key\$,outbound-client-keys/$KEY.key," . "$KEY.key" \
   | docker cp - "$SERVER_CONTAINER":/etc/yuzu/certs
 # read the owner and the mode back
-docker cp "$SERVER_CONTAINER":/etc/yuzu/certs/outbound-client-keys/vendor_a.key - | tar --numeric-owner -tvf -
+docker cp "$SERVER_CONTAINER":/etc/yuzu/certs/outbound-client-keys/"$KEY".key - | tar --numeric-owner -tvf -
 ```
 
 The key goes through the pipe only: no copy of it, and no tar of it, is written to a file. Do not add `-a` to
 `docker cp`: it replaces the owner in the tar with the account the container starts as. The last command prints one
 line such as `-rw------- 1000/1000 1704 ... vendor_a.key`: a regular file (`-`), mode `0600` and the server's
 owner. A file extracted from a tar is a new regular file with one hard link, and `docker cp` does not show the
-link count. If the owner printed is `0/0`, the CA file belongs to root and so would the key: use the server's
-real uid and gid in `SERVER_UID` and `SERVER_GID`. Where the image has `id`, `docker exec "$SERVER_CONTAINER" id -u`
-gives the uid. Then delete the key file you started from, `rm vendor_a.key`, and keep the key in the place where
-you keep your secrets. A server with its own volume needs its own copy; servers that share one volume need it
+link count. If your deployment runs the container as another account (`user:` in the compose file), or the image has no
+account `yuzu`, set `OWNER` to that uid and gid yourself, for example `OWNER=1000:1000`. Then delete the key file
+you started from, `rm vendor_a.key`, and keep the key in the place where
+you keep your secrets. `/etc/yuzu/certs` must be a volume or a bind mount, or the key is gone when the container is
+created again. A server with its own volume needs its own copy (in a compose file with a second server, use that
+service's name in the second line); servers that share one volume need it
 once. A replace that names the key, answered without `bad_client_key`, is the check that this server can use it.
 
 **Get both files from a `.pfx`.** A `.pfx` (PKCS#12) file holds the certificate, its intermediates and the key.
@@ -635,7 +637,8 @@ unset PFX_PASS
 that `grep -c 'Bag Attributes' client.pem vendor_a.key` prints `0` for both files, and that
 `client.pem` holds at most 4 certificates with ours first and each later one signing the one before (a bundle
 in another order is refused as such; reorder the blocks). With OpenSSL 3, add `-legacy` to each `openssl pkcs12` command for a file that uses an old
-cipher. Send the body with `jq -n --rawfile c client.pem '{tls: {client_cert_pem: $c, client_key: "vendor_a"}}'`.
+cipher. `jq -n --rawfile c client.pem '{tls: {client_cert_pem: $c, client_key: "vendor_a"}}'` prints the `tls`
+member of the body: add it to the other members that the create or replace needs.
 
 **Check before you save, and after.** Make sure the certificate and the key go together:
 `openssl x509 -in client.pem -noout -pubkey | openssl sha256` and `openssl pkey -in vendor_a.key -pubout |
@@ -655,11 +658,11 @@ write connections can point a connection at any key file in this folder by its n
 signature made in a handshake is good for that one connection only, so naming a wrong host does not give the key
 away. Even so, a writer can make a connection use any key in the folder, so treat the right to write
 connections as the right to use every key there, and give each vendor its own key. Any container that mounts the
-same volume and runs with the same numeric user id can read the key too, so give the volume to no other
+same volume and runs with the same numeric user id, or as root, can read the key too, so give the volume to no other
 container than those that need it. Under TLS 1.2 our
 certificate (not the key) can be read on the network path, and a server that is not the vendor can see it
 before it is refused. `min_version` `"1.3"` hides it from the network path, not from a server that is
-connected to. Nobody sees the key, and nobody but the vendor sees any request byte.
+connected to. Nobody on the network sees the key, and nobody but the vendor sees any request byte.
 
 **Rotate a certificate or a key.** Never overwrite a key file in place: the certificate would stop matching
 and every request would hold as `client_key_unavailable`. Use a new name.
@@ -667,7 +670,7 @@ and every request would hold as `client_key_unavailable`. Use a new name.
 1. Get the new certificate and the new private key. Ask the vendor to accept both the old and the new
    certificate for the time of the change.
 2. Put the new key in the folder under a new name (for example `vendor_a_2`), with the owner and mode above, on
-   **every** server that can send. Check it with `stat`.
+   **every** server that can send. Check it with `stat` (in a container, with the last command above).
 3. Send one replace (`PUT`) that states the whole `tls` object with the new `client_cert_pem` and the new
    `client_key`. It needs no credential and keeps a staged one. A refusal `400` `bad_client_key` means this
    server cannot use the pair; nothing was stored.

@@ -881,7 +881,8 @@ TEST_CASE("outbound_client_identity: a read that does not return is refused at i
     // Declared after what it releases; it runs first, also when an assertion below fails.
     const yuzu::test::ScopeExit release_at_end{[gate] { gate->open(); }};
     // A backstop: if a load ever waits for the read itself, the read is let go after twenty
-    // bounds, so that the case ends in failed checks and not in a hang.
+    // bounds, so that the case ends in failed checks and not in a hang. (Under a sanitizer the
+    // watchdog below is shorter than that and ends the process instead.)
     std::jthread backstop([gate, bound](std::stop_token stop) {
         std::mutex mu;
         std::condition_variable_any cv;

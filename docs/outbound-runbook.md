@@ -650,8 +650,8 @@ to the destination**, the request is not ambiguous, and it has no `attempt` row:
 (with the claim given back) until the token call works or the request expires. You do not need to
 `resolve` it. Nothing was sent, so there is no duplicate risk.
 
-**A request that was already unclear is different.** When the token call that the automatic check of an
-unclear class C send needs does not succeed, the check is held instead of the request: it stays `needs_resolution`, its
+**A request that was already unclear is different.** When the automatic check of an unclear
+class C send cannot get the token it needs, the check is held instead of the request: it stays `needs_resolution`, its
 earlier send may have taken effect, and when the check's deadline passes it ends `probe_timed_out` and waits
 for you ([a request waits for its check](#a-request-waits-for-its-check)). The duplicate look of a delivered
 request is put off by at least 15 minutes and the request stays `delivered`.
@@ -927,12 +927,14 @@ each such load: `outbound_client_identity: key <name> unavailable: timeout` (sea
 timeout`). To recover:
 
 1. Find out whether the disk or share answers. `stat` or `ls` on the folder can hang too, so run them with a
-   time limit, for example `timeout 10 stat <folder>`; a command that is killed at the limit shows that the
-   folder is not answering.
+   time limit, for example `timeout -s KILL 10 stat <folder>`; a command that is killed at the limit, or that does
+   not come back at all, shows that the folder is not answering.
 2. Bring the disk or share back (remount it, repair the network path or move the folder to local disk).
-3. Nothing else is needed on the server: when the stalled read returns, the slot is free, the next load reads
+3. When the stalled read returns, nothing else is needed on the server: the slot is free, the next load reads
    the file again, and the held requests are tried again within a minute. A result that arrives late is
-   dropped. Send one request through each connection that names a client certificate and see it delivered.
+   dropped. Send one request through each connection that names a client certificate and see it delivered. If the old
+   disk or share never answers (you moved the folder away from it, for one), the stalled read does not return and
+   every load stays refused as `timeout`: restart the server.
 4. A restart of the server does not wait for the stalled read, because nothing joins it. A thread blocked in
    the kernel on a hard-mounted share cannot be interrupted, so the operating system, not Yuzu, may keep the
    process from ending until the share answers; a restart can therefore also hang while the share is stuck.
