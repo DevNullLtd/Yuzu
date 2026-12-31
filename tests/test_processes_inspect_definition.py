@@ -18,7 +18,7 @@ from pathlib import Path
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DEFINITION = REPO_ROOT / "content" / "definitions" / "process_introspect.yaml"
+DEFINITION = REPO_ROOT / "content/definitions/process_introspect.yaml"
 LISTING = REPO_ROOT / "content" / "definitions" / "processes.yaml"
 MATCHER_TEST = REPO_ROOT / "tests" / "unit" / "server" / "test_result_set_matcher.cpp"
 PARSERS = (REPO_ROOT / "agents" / "plugins" / "processes" / "src"
@@ -41,7 +41,7 @@ def _facets_from_header() -> list:
 
 def _definition() -> dict:
     docs = [d for d in yaml.safe_load_all(DEFINITION.read_text(encoding="utf-8")) if d]
-    assert len(docs) == 1, "process_introspect.yaml defines exactly one action (inspect)"
+    assert len(docs) == 1, "the definition file defines exactly one action (inspect)"
     return docs[0]
 
 
