@@ -612,6 +612,18 @@ request has not moved on. A supervised MCP token needs a new approval for the re
 call used its ticket. Read the request again just before you repeat a cancel: if the first one was not made
 and another operator replayed the request since, the second one ends the replayed request.
 
+## A batch stopped, or its answer was lost
+
+A batch is not one transaction, so a part of it can be queued when the call ends badly. Three signs say to
+look: an `unknown` item in the answer (its commit was lost), an `outbound.request.submit_batch` `attempted` row with
+no closing row (the batch still runs, the server process ended during it, or the closing row could not be stored, so the
+audit trail does not show the outcome), and a closing `failure` row
+while some items are queued. When a batch stopped, its closing row ends with ` stopped=<reason> at=<i>/<total>`, and the
+server log has one warning that starts with `outbound_submit_batch: a batch ended early` and holds the correlation id.
+The correlation id joins the rows; for a lost answer, find the `attempted` row by the submitter and the time. Send the same batch again with the same
+caller keys. The steps are in
+[After a stopped batch or a lost answer](user-manual/outbound-requests.md#after-a-stopped-batch-or-a-lost-answer).
+
 ## Walk-through: ServiceNow (guarantee class D)
 
 The ServiceNow pack in this release is class D: the vendor offers no way to look up a record by the
@@ -1098,7 +1110,8 @@ when it began.
   ordering key counts toward its submitter's 2,500 only, not toward the 10,000 or the byte cap),
   holding at most 64 MiB of rendered
   body bytes. The near-cap alert fires above 8,000 requests on one replica's reading of the table.
-  The refused alert fires when any submit was refused as `queue_full` (the global request cap, one
+  The refused alert does not see a refusal by the MCP approval gate, which is not counted.
+  It fires when any other submit was refused as `queue_full` (the global request cap, one
   submitter's cap, or the 64 MiB body-byte cap, which can be reached with fewer requests); the
   submitter cap shows only in this counter, because no metric carries a submitter.
 - **Read.** `yuzu_server_outbound_queue_depth{state}`; `GET /api/v1/outbound/requests?state=...`
