@@ -512,7 +512,7 @@ svc|com.apple.dprivacyd|55981|-9|unknown
 svc|com.apple.usernoted|710|0|unknown
 svc|com.apple.geodMachServiceBridge|54507|-9|unknown
 svc|com.apple.cksharingmanagementd|-|-9|unknown
-svc|com.example.service21|-|556|-
+svc|__truncated__|-|556|-
 [result_status] CONSTRAINED / PARTIAL / services:row_cap
 
 == action=running
