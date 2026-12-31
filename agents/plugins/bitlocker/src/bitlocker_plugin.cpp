@@ -150,7 +150,6 @@ void report_bitlocker_status(yuzu::CommandContext& ctx) {
                 deadline_hit);
         },
         constraint);
-    // Added last, so the reason ends in the cause the daily sync skips on.
     if (deadline_hit)
         constraint.add_failure("bitlocker:deadline_exceeded");
     emit_state(ctx, rows, constraint);
