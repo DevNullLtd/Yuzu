@@ -60,6 +60,7 @@
 #include <proc_stat.hpp>
 
 #ifdef __linux__
+#include <poll.h>
 #include <sys/prctl.h>
 #endif
 
@@ -1520,6 +1521,12 @@ namespace {
 // The 512 MiB image-hash cap of procfetch and processes (kMaxImageHashBytes in each plugin).
 constexpr std::uintmax_t kImageHashCapForTest = 512ull * 1024 * 1024;
 
+// The least time a processes dispatch on a slow host takes before it can leave a row unhashed for want
+// of budget: two helpers given up on at 30 s each (kMaxStuckHelpers x kPerImageBudget in the plugin).
+// The other way is the 120 s action budget. A helper that throws or cannot be started also counts
+// against the cap, at once: the marker it gives in less than this time fails the case.
+constexpr auto kLeastTimeToSpendTheBudget = std::chrono::seconds(60);
+
 // A child that runs `exe` (argv[0] "sleep", one argument "3600"), killed and reaped on every exit
 // path. The child is the hashed image's owner, so the test asserts on a small, known image instead
 // of this test binary (whose size depends on the build: an ASan+UBSan one exceeds the cap). The
@@ -1528,7 +1535,16 @@ constexpr std::uintmax_t kImageHashCapForTest = 512ull * 1024 * 1024;
 // exits early is a zombie with no exe link (an empty hash). The destructor kills it regardless.
 class SleepChild {
 public:
+    /// How the child's exec ended. `no_permission` is EACCES from execv: a noexec mount.
+    enum class Exec { done, no_permission, failed };
+
     explicit SleepChild(const std::string& exe) {
+        int fds[2] = {-1, -1};
+        if (::pipe2(fds, O_CLOEXEC) != 0)
+            return; // pid() stays -1, which every case requires to be positive
+        exec_pipe_ = yuzu::shared::ScopedFile{fds[0]};
+        // The parent's copy of the write end closes with this owner, so only the child holds it.
+        const yuzu::shared::ScopedFile write_end{fds[1]};
         const pid_t parent = ::getpid();
         pid_ = ::fork();
         if (pid_ == 0) {
@@ -1536,10 +1552,14 @@ public:
             // timeout, SIGKILL), so a 3600 s child never lingers on a shared runner. The getppid()
             // check closes the window where the parent died before prctl took effect.
             ::prctl(PR_SET_PDEATHSIG, SIGKILL);
-            if (::getppid() != parent)
-                ::_exit(127);
-            char* argv[] = {const_cast<char*>("sleep"), const_cast<char*>("3600"), nullptr};
-            ::execv(exe.c_str(), argv);
+            char why = 0;
+            if (::getppid() == parent) {
+                char* argv[] = {const_cast<char*>("sleep"), const_cast<char*>("3600"), nullptr};
+                ::execv(exe.c_str(), argv);
+                why = static_cast<char>(errno);
+            }
+            // Reached only without an exec: the byte says so before the pipe closes.
+            [[maybe_unused]] const auto told = ::write(fds[1], &why, 1);
             ::_exit(127);
         }
     }
@@ -1564,17 +1584,36 @@ public:
             return false;
         return want.st_dev == got.st_dev && want.st_ino == got.st_ino;
     }
-    [[nodiscard]] bool wait_for_exec(const std::string& exe) const {
-        for (int i = 0; i < 500; ++i) {
-            if (exec_done(exe))
-                return true;
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    // Waits for the exec itself: the write end is close-on-exec, so a completed exec ends the pipe,
+    // and a child that could not exec writes its errno first. The bound is a failure limit for a
+    // child that does neither, not a window the exec has to fit.
+    [[nodiscard]] Exec wait_for_exec(const std::string& exe) const {
+        using clock = std::chrono::steady_clock;
+        const auto until = clock::now() + std::chrono::seconds(30);
+        for (;;) {
+            const auto left =
+                std::chrono::duration_cast<std::chrono::milliseconds>(until - clock::now()).count();
+            if (left <= 0)
+                return Exec::failed;
+            pollfd ready{exec_pipe_.fd(), POLLIN, 0};
+            const int n = ::poll(&ready, 1, static_cast<int>(left));
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n <= 0)
+                return Exec::failed;
+            char why = 0;
+            const auto got = ::read(exec_pipe_.fd(), &why, 1);
+            if (got < 0 && errno == EINTR)
+                continue;
+            if (got == 1 && why == EACCES)
+                return Exec::no_permission;
+            return got == 0 && exec_done(exe) ? Exec::done : Exec::failed;
         }
-        return false;
     }
 
 private:
     pid_t pid_{-1};
+    yuzu::shared::ScopedFile exec_pipe_;
 };
 
 std::vector<std::string> split_bar(const std::string& row) {
@@ -1646,7 +1685,7 @@ TEST_CASE("procfetch plugin: a child's image is hashed through its exe link, and
     const std::string exe = fs::canonical("/bin/sleep").string();
     SleepChild child{exe};
     REQUIRE(child.pid() > 0);
-    REQUIRE(child.wait_for_exec(exe));
+    REQUIRE(child.wait_for_exec(exe) == SleepChild::Exec::done);
     yuzu::test::TempDir tmp{"yuzu_test_bigimg_"};
     REQUIRE(fs::create_directory(tmp.path));
     const auto big = tmp.path / "bigsleep";
@@ -1655,7 +1694,9 @@ TEST_CASE("procfetch plugin: a child's image is hashed through its exe link, and
     if (make_oversize_sleep(big)) {
         big_child.emplace(big.string());
         REQUIRE(big_child->pid() > 0);
-        big_running = big_child->wait_for_exec(big.string());
+        const auto big_exec = big_child->wait_for_exec(big.string());
+        REQUIRE(big_exec != SleepChild::Exec::failed);
+        big_running = big_exec == SleepChild::Exec::done;
     }
     yuzu::agent::LocalDispatcher dispatcher;
     const auto r = dispatcher.run(plugin.descriptor, "procfetch_fetch");
@@ -1677,7 +1718,7 @@ TEST_CASE("processes plugin: list_hashed and list_tree hash a child's image thro
     const std::string exe = fs::canonical("/bin/sleep").string();
     SleepChild child{exe};
     REQUIRE(child.pid() > 0);
-    REQUIRE(child.wait_for_exec(exe));
+    REQUIRE(child.wait_for_exec(exe) == SleepChild::Exec::done);
     yuzu::test::TempDir tmp{"yuzu_test_bigimg_"};
     REQUIRE(fs::create_directory(tmp.path));
     const auto big = tmp.path / "bigsleep";
@@ -1686,30 +1727,68 @@ TEST_CASE("processes plugin: list_hashed and list_tree hash a child's image thro
     if (make_oversize_sleep(big)) {
         big_child.emplace(big.string());
         REQUIRE(big_child->pid() > 0);
-        big_running = big_child->wait_for_exec(big.string());
+        const auto big_exec = big_child->wait_for_exec(big.string());
+        REQUIRE(big_exec != SleepChild::Exec::failed);
+        big_running = big_exec == SleepChild::Exec::done;
     }
     const std::string want = file_sha256(exe.c_str());
     yuzu::agent::LocalDispatcher dispatcher;
-    const auto hashed = dispatcher.run(plugin.descriptor, "list_hashed");
-    CHECK(hashed.rc == 0);
+    // Both actions hash every image on the host inside one action budget. A row the budget did not
+    // reach carries a marker instead of a hash, and on a busy host under a sanitizer that can be the
+    // child's row. Such a row is not judged, but only when the dispatch really ran that long and
+    // hashed some image: the same marker from a quick dispatch, or from one whose helpers never
+    // return, fails the checks below.
+    struct Dispatched {
+        std::string action;
+        std::string rows;
+        std::chrono::steady_clock::duration took;
+        [[nodiscard]] bool cut(const std::string& hash) const {
+            return took >= kLeastTimeToSpendTheBudget && hashed_some_image() &&
+                   (hash == yuzu::shared::kHashUnavailableSkipped ||
+                    hash == yuzu::shared::kHashUnavailableTimeout);
+        }
+        [[nodiscard]] bool hashed_some_image() const {
+            const auto fields = split_bar(rows); // a digest is never a row's first or last field
+            return std::any_of(fields.begin(), fields.end(),
+                               [](const std::string& f) { return is_lower_hex(f, 64); });
+        }
+    };
+    const auto dispatch = [&](const char* action) {
+        const auto t0 = std::chrono::steady_clock::now();
+        auto r = dispatcher.run(plugin.descriptor, action);
+        CHECK(r.rc == 0);
+        return Dispatched{action, std::move(r.captured), std::chrono::steady_clock::now() - t0};
+    };
+    const auto hashed = dispatch("list_hashed");
     // proc|pid|ppid|name|sha256|path
-    const auto tree = dispatcher.run(plugin.descriptor, "list_tree");
-    CHECK(tree.rc == 0);
+    const auto tree = dispatch("list_tree");
+    const auto tree_sha256_of = [&](pid_t pid) {
+        const auto f = split_bar(row_starting(tree.rows, "proc|" + std::to_string(pid) + "|"));
+        REQUIRE(f.size() >= 6);
+        return f[4];
+    };
+    bool any_cut = false;
+    const auto check_hash = [&](const Dispatched& from, const std::string& got, const std::string& expected) {
+        INFO("action " << from.action);
+        if (from.cut(got))
+            any_cut = true;
+        else
+            CHECK(got == expected);
+    };
     REQUIRE(child.exec_done(exe)); // still running after both dispatches: no row is a zombie's
-    const std::string sha256 = processes_sha256_of(hashed.captured, child.pid());
-    CHECK(is_lower_hex(sha256, 64));
+    REQUIRE(is_lower_hex(want, 64));
     // The VALUE, not the shape: the SHA-256 of that very executable, read independently.
-    CHECK(sha256 == want);
-    const auto t = split_bar(row_starting(tree.captured, "proc|" + std::to_string(child.pid()) + "|"));
-    REQUIRE(t.size() >= 6);
-    CHECK(t[4] == want);
+    check_hash(hashed, processes_sha256_of(hashed.rows, child.pid()), want);
+    check_hash(tree, tree_sha256_of(child.pid()), want);
+    if (big_running) {
+        REQUIRE(big_child->exec_done(big.string()));
+        check_hash(hashed, processes_sha256_of(hashed.rows, big_child->pid()), "hash_unavailable:too_large");
+        check_hash(tree, tree_sha256_of(big_child->pid()), "hash_unavailable:too_large");
+    }
+    if (any_cut)
+        SKIP("the host has more images than one action budget could hash: a row under test was not reached");
     if (!big_running)
         SKIP("cannot create a sparse oversize executable, or exec it from the temp directory (noexec mount?)");
-    REQUIRE(big_child->exec_done(big.string()));
-    CHECK(processes_sha256_of(hashed.captured, big_child->pid()) == "hash_unavailable:too_large");
-    const auto bt = split_bar(row_starting(tree.captured, "proc|" + std::to_string(big_child->pid()) + "|"));
-    REQUIRE(bt.size() >= 6);
-    CHECK(bt[4] == "hash_unavailable:too_large");
 }
 
 #endif // __linux__

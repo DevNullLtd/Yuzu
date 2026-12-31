@@ -3587,8 +3587,9 @@ test('macOS Endpoint Security app packaging',
   _python3_test,
   args: [files('test_macos_app_packaging.py')],
   suite: 'agent',
-  # ~25 s on the macOS CI runner with 81 cases; more since (governance bci-2).
-  timeout: 90,
+  # The cases run real installer shells, which are slow on a loaded Mac, and about 15 s is harness
+  # self-tests that wait out deliberate timeouts. The bound leaves room for a loaded CI runner.
+  timeout: 240,
 )
 test('macOS development foundation checks',
   _python3_test,
@@ -3832,42 +3833,44 @@ test('server feature option lint',
 # costliest first, each into the cheapest shard so far), not every third case by name, which put the
 # costly Common Test cases in one shard (#8371). Six, not three: three balanced shards still timed out
 # on a loaded Windows runner (at least 9 times the idle measurements); six took 7 to 13 s each there.
+# 60 s, not 30: with four CI jobs on the Windows runner at once, three of the six ran past 30 s
+# (2026-12-06, about 18 times the idle cost; owner waiver of #8371's keep-30 s acceptance).
 # A new case needs a SHARD_COST entry or every shard fails.
 test('local test runner platform selftest 1 of 6',
   _python3_test,
   args: [files('test_run_tests_platform.py'), '0/6'],
   suite: 'platform',
-  timeout: 30,
+  timeout: 60,
 )
 test('local test runner platform selftest 2 of 6',
   _python3_test,
   args: [files('test_run_tests_platform.py'), '1/6'],
   suite: 'platform',
-  timeout: 30,
+  timeout: 60,
 )
 test('local test runner platform selftest 3 of 6',
   _python3_test,
   args: [files('test_run_tests_platform.py'), '2/6'],
   suite: 'platform',
-  timeout: 30,
+  timeout: 60,
 )
 test('local test runner platform selftest 4 of 6',
   _python3_test,
   args: [files('test_run_tests_platform.py'), '3/6'],
   suite: 'platform',
-  timeout: 30,
+  timeout: 60,
 )
 test('local test runner platform selftest 5 of 6',
   _python3_test,
   args: [files('test_run_tests_platform.py'), '4/6'],
   suite: 'platform',
-  timeout: 30,
+  timeout: 60,
 )
 test('local test runner platform selftest 6 of 6',
   _python3_test,
   args: [files('test_run_tests_platform.py'), '5/6'],
   suite: 'platform',
-  timeout: 30,
+  timeout: 60,
 )
 
 # scripts/deploy_build_dlls.py (the Windows build's DLL deploy step) fails on
@@ -6072,6 +6075,15 @@ test('personal data guard selftest',
 test('no conn-less libpq escape references',
   _python3_test,
   args: [files('test_no_connless_pq_escape.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
+# #11194: shipped code never calls OpenSSL's classic CONF API, which sets an unsynchronised
+# static on first use. Also runs in .github/workflows/docs-lint.yml on every PR.
+test('no OpenSSL classic CONF calls',
+  _python3_test,
+  args: [files('test_no_openssl_classic_conf_lexical.py')],
   suite: 'docs',
   timeout: 30,
 )
