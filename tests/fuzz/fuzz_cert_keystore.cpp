@@ -5,10 +5,8 @@
 // range, never throw and never size an allocation from a number the file states. What it hands back must stay
 // inside its input (the harness aborts otherwise).
 //
-// Those two headers include no OpenSSL and no SQLite: the container build (.clusterfuzzlite/build.sh) compiles
-// harnesses directly with no dependency manager and has none. What does need libcrypto (the PKCS#12 and BKS
-// integrity checks, certificates_keystore_pkcs.hpp), SQLite (the cert9 reader) or the work budget lives where the
-// unit suites reach it (tests/unit/test_certificates_keystore_*.cpp), not here.
+// Those two headers include no OpenSSL and no SQLite, so this harness links neither. The PKCS#12 and BKS integrity
+// checks (certificates_keystore_pkcs.hpp), the cert9 reader (SQLite) and the work budget are not reached here.
 //
 // The first input byte modulo 2 picks the reader (0 JKS and JCEKS, 1 BKS), the rest is its input. The read budget's
 // cap on certificates is deliberately small (64) so the over-cap path is reached by a short input.

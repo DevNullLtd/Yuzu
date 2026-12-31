@@ -238,10 +238,15 @@ is the watchdog's.
 
 - **No redirects.** The client never follows a redirect (`set_follow_location(false)`). A 3xx is a
   complete response like any other, so it is `definite`, and the caller decides what to do with it.
-- **TLS.** The server certificate and host name are verified, against the
-  PEM bundle in `TransportConfig::ca_cert_path` when it is set, and otherwise against the
-  operating system trust store (httplib's default). Nothing in the server sets `ca_cert_path`
-  yet. TLS 1.2 is the lowest version accepted (httplib 0.59.0's default; the transport sets none).
+- **TLS.** The server certificate and host name are verified, against the CA bundle of the
+  request's TLS settings (`PreparedRequest::tls`) when it holds one, else against the PEM bundle in
+  `TransportConfig::ca_cert_path` when that is set, and otherwise against the operating system trust
+  store (httplib's default). Nothing in the server sets `ca_cert_path`. A request's settings can also
+  hold key pins, checked in addition to the chain and the host name, and a version floor of TLS 1.2
+  (the default) or 1.3. A refusal by the bundle, the host name, a pin or the floor is `not_sent`, and
+  settings that cannot be applied are `not_sent` with the reason `local_resource_unavailable`: they are
+  never dropped. The connection rules and what an operator sees are in
+  [outbound connections](outbound-connections.md#tls-trust-settings).
 - **Hardened client.** Each client is passed to `harden_outbound_client` right after it is built
   (R1), so the response is never decompressed and its body is bounded by a named `OutboundBodyCap`.
 

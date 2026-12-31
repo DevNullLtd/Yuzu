@@ -193,7 +193,8 @@ std::optional<PreparedRequest> build_token_request(const OAuthSettings& oauth,
                             .headers = {},
                             .body = {},
                             .content_type = "application/x-www-form-urlencoded",
-                            .policy = policy};
+                            .policy = policy,
+                            .tls = std::nullopt};
     const RequestWipe wipe{request};
     request.headers.emplace_back("Accept", "application/json");
     if (basic) {
@@ -283,6 +284,7 @@ std::expected<ParsedToken, TokenParseFault> parse_token_response(std::string_vie
 
 TokenCall call_token_endpoint(OutboundTransport& transport, const OAuthSettings& oauth,
                               std::string_view url_scheme, const DestinationPolicy& policy,
+                              const std::optional<TlsSettings>& tls,
                               const OpenedCredential& credential,
                               std::chrono::milliseconds deadline) {
     TokenCall out;
@@ -295,6 +297,7 @@ TokenCall call_token_endpoint(OutboundTransport& transport, const OAuthSettings&
         return out;
     }
     const RequestWipe wipe_request{*request};
+    request->tls = tls;
     SendResult sent = transport.send(*request, Deadline{SteadyClock::now() + deadline});
     const StringWipe wipe_body{sent.core.response_body};
 
@@ -511,8 +514,9 @@ OAuthTokenSource::Fetched OAuthTokenSource::fetch(const Connection& snapshot) {
     const DestinationPolicy policy =
         cfg_.policy.has_value() ? *cfg_.policy : snapshot.destination_policy();
     out.fetched_at = now_();
-    TokenCall call = call_token_endpoint(cfg_.transport, snapshot.spec.oauth, cfg_.url_scheme,
-                                         policy, *opened, cfg_.fetch_deadline);
+    TokenCall call =
+        call_token_endpoint(cfg_.transport, snapshot.spec.oauth, cfg_.url_scheme, policy,
+                            token_endpoint_tls(snapshot.spec), *opened, cfg_.fetch_deadline);
     out.token = std::move(call.token);
     out.kind = call.kind;
     out.retry_after = call.retry_after;

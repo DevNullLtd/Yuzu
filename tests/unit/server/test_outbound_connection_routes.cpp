@@ -3659,3 +3659,426 @@ TEST_CASE("outbound connection routes[pg]: a delete says the credential was remo
     for (const auto& row : h.audit)
         CHECK(word_of(row) == "kept");
 }
+
+// ---- TLS trust settings ----
+namespace {
+
+constexpr const char* kTlsPinA = "1wIqvuIJSf7rsW1LTfLX8jbTLE4WASkBMsehAfuGBT4=";
+constexpr const char* kTlsPinB = "5mw8kLRA7ehzkxJDEeJV/byMn6iHelQagW8vPOv4BRU=";
+constexpr const char* kTlsPinC = "VWAycU+jea+q4DO/u7nA7CwXT14PBJ3P2d/47euGAYk=";
+
+/// The `tls` object of a body: the test authority, two pins and the floor `min_version`.
+json tls_object(const char* min_version = "1.3") {
+    json tls = json::object();
+    tls["ca_pem"] = fv::shared_test_pki().ca_pem;
+    tls["spki_pins"] = json::array({kTlsPinB, kTlsPinA});
+    tls["min_version"] = min_version;
+    return tls;
+}
+
+/// The `tls` object that repeats the settings of the stored connection `c`.
+json tls_of(const Connection& c) {
+    REQUIRE(c.spec.tls.has_value());
+    json tls = json::object();
+    tls["ca_pem"] = c.spec.tls->ca_pem;
+    tls["spki_pins"] = c.spec.tls->spki_pins;
+    tls["min_version"] = std::string{name(c.spec.tls->min_version)};
+    return tls;
+}
+
+/// A create body with TLS settings.
+json tls_create_body(std::string slug = "pinned") {
+    auto body = create_body(std::move(slug));
+    body["tls"] = tls_object();
+    return body;
+}
+
+/// The replace body that repeats `c` with its TLS settings, without a credential.
+json tls_replace_body(const Connection& c) {
+    auto body = replace_body(c);
+    body["tls"] = tls_of(c);
+    return body;
+}
+
+/// The words of an audit detail after `key`, up to the next space.
+std::string words_after(const std::string& detail, std::string_view key) {
+    const auto at = detail.find(key);
+    REQUIRE(at != std::string::npos);
+    const auto start = at + key.size();
+    return detail.substr(start, detail.find(' ', start) - start);
+}
+
+} // namespace
+
+TEST_CASE("outbound connection routes[pg]: tls settings are written, read and audited",
+          "[pg][outbound_connection_routes][outbound_tls]") {
+    Harness h;
+    h.start();
+
+    // A connection without settings reads as null and audits `tls=none`.
+    const auto plain = h.create(create_body("plain"));
+    CHECK(json::parse(h.get("/" + std::to_string(plain))->body)["data"]["tls"].is_null());
+    CHECK_FALSE(h.stored(plain).spec.tls.has_value());
+    REQUIRE(h.audit.size() == 2);
+    for (const auto& row : h.audit)
+        CHECK(row.detail.find(" tls=none ") != std::string::npos);
+
+    h.audit.clear();
+    const auto made = h.call("POST", kBase, tls_create_body().dump());
+    INFO(made->body);
+    REQUIRE(made->status == 201);
+    const auto data = json::parse(made->body)["data"];
+    const auto id = data.at("id").get<std::int64_t>();
+
+    // What is stored and returned is the canonical form: the pins sorted, the bundle re-encoded.
+    const auto canonical = canonical_ca_bundle(fv::shared_test_pki().ca_pem);
+    REQUIRE(canonical.has_value());
+    const auto stored = h.stored(id).spec.tls;
+    REQUIRE(stored.has_value());
+    CHECK(stored->ca_pem == *canonical);
+    CHECK(stored->spki_pins == std::vector<std::string>{kTlsPinA, kTlsPinB});
+    CHECK(stored->min_version == TlsFloor::Tls13);
+    const auto& view = data.at("tls");
+    REQUIRE(view.is_object());
+    CHECK(view.at("ca_pem") == *canonical);
+    CHECK(view.at("spki_pins") == json::array({kTlsPinA, kTlsPinB}));
+    CHECK(view.at("min_version") == "1.3");
+    const auto certificates = describe_ca_bundle(*canonical);
+    REQUIRE(certificates.size() == 1);
+    REQUIRE(view.at("ca_certificates").size() == 1);
+    CHECK(view.at("ca_certificates")[0].at("sha256") == certificates[0].sha256);
+    CHECK(view.at("ca_certificates")[0].at("not_after") == certificates[0].not_after);
+
+    // A read and the list show the same.
+    CHECK(json::parse(h.get("/" + std::to_string(id))->body)["data"] == data);
+    bool listed = false;
+    for (const auto& connection : json::parse(h.get()->body)["data"]["connections"])
+        listed = listed || connection == data;
+    CHECK(listed);
+
+    // Both rows name counts, the floor and the start of the digest; neither holds a certificate
+    // or a pin.
+    REQUIRE(h.audit.size() == 2);
+    const auto digest = tls_trust_digest(*stored);
+    REQUIRE(digest.has_value());
+    for (const auto& row : h.audit) {
+        CHECK(row.detail.find(" tls=ca:1,pins:2,min:1.3,trust:" + digest->substr(0, 16) + " ") !=
+              std::string::npos);
+        CHECK(row.detail.find("tls_before") == std::string::npos);
+        CHECK(row.detail.find("BEGIN") == std::string::npos);
+        for (const auto* pin : {kTlsPinA, kTlsPinB, kTlsPinC})
+            CHECK(row.detail.find(pin) == std::string::npos);
+    }
+
+    // `tls: null` on a create is the same as leaving it out.
+    auto null_body = create_body("nulled");
+    null_body["tls"] = nullptr;
+    const auto nulled = h.create(null_body);
+    CHECK_FALSE(h.stored(nulled).spec.tls.has_value());
+}
+
+TEST_CASE("outbound connection routes[pg]: a replace must say what becomes of the tls settings",
+          "[pg][outbound_connection_routes][outbound_tls]") {
+    Harness h;
+    h.start();
+    const auto id = h.create(tls_create_body());
+    const auto before = h.stored(id);
+    h.audit.clear();
+
+    // Left out: 409 tls_required, one denied row, no attempted row, nothing changed.
+    const auto left_out = h.call("PUT", path_of(id), replace_body(before).dump());
+    INFO(left_out->body);
+    CHECK(left_out->status == 409);
+    CHECK(reason_of(*left_out) == "tls_required");
+    CHECK(message_of(*left_out).find("TLS settings") != std::string::npos);
+    CHECK(json::parse(left_out->body)["error"]["remediation"].get<std::string>().find("null") !=
+          std::string::npos);
+    REQUIRE(h.audit.size() == 1);
+    CHECK(h.audit[0].action == "outbound.connection.update");
+    CHECK(h.audit[0].result == "denied");
+    CHECK(h.audit[0].detail.find("reason=tls_required") != std::string::npos);
+    CHECK(h.stored(id).spec == before.spec);
+    CHECK(h.stored(id).revision == before.revision);
+
+    // It is decided before the attempted row: a store that cannot write that row still answers 409.
+    h.audit.clear();
+    h.audit_fails = {"attempted"};
+    const auto no_row = h.call("PUT", path_of(id), replace_body(before).dump());
+    CHECK(no_row->status == 409);
+    CHECK(reason_of(*no_row) == "tls_required");
+    h.audit_fails.clear();
+
+    // A replace that leaves out the settings and names a revision other than the one just read is
+    // `changed`, whether it is far off or one ahead. The route answers it: one denied row, no
+    // attempted row, nothing written.
+    for (const auto ahead : {std::int64_t{5}, std::int64_t{1}}) {
+        INFO("revision ahead by " << ahead);
+        auto stale = replace_body(before);
+        stale["revision"] = before.revision + ahead;
+        h.audit.clear();
+        h.audit_fails = {"attempted"};
+        const auto stale_res = h.call("PUT", path_of(id), stale.dump());
+        CHECK(stale_res->status == 409);
+        CHECK(reason_of(*stale_res) == "changed");
+        h.audit_fails.clear();
+        REQUIRE(h.audit.size() == 1);
+        CHECK(h.audit[0].result == "denied");
+        CHECK(h.audit[0].detail.find("reason=changed") != std::string::npos);
+        CHECK(h.stored(id).spec == before.spec);
+        CHECK(h.stored(id).revision == before.revision);
+    }
+    {
+        // A connection with no settings gets the same answer, so a racing replace that adds
+        // settings cannot make the stated number come true.
+        const auto bare = h.create(create_body("bare_stale"));
+        auto stale = replace_body(h.stored(bare));
+        stale["revision"] = h.stored(bare).revision + 1;
+        h.audit.clear();
+        h.audit_fails = {"attempted"};
+        const auto res = h.call("PUT", path_of(bare), stale.dump());
+        CHECK(res->status == 409);
+        CHECK(reason_of(*res) == "changed");
+        h.audit_fails.clear();
+        CHECK(h.stored(bare).revision == 1);
+    }
+    {
+        // Stating the settings, or null, is not touched: the store judges the revision, after the
+        // attempted row.
+        for (const bool null_tls : {false, true}) {
+            auto stale = tls_replace_body(before);
+            if (null_tls)
+                stale["tls"] = nullptr;
+            stale["revision"] = before.revision + 5;
+            stale["credential"] = {{"secret", "tok-new-654321"}};
+            h.audit.clear();
+            const auto stated = h.call("PUT", path_of(id), stale.dump());
+            CHECK(stated->status == 409);
+            CHECK(reason_of(*stated) == "changed");
+            CHECK(h.results("outbound.connection.update") ==
+                  std::vector<std::string>{"attempted", "denied"});
+        }
+    }
+
+    // Stated, the same settings are kept and the revision moves.
+    h.audit.clear();
+    const auto kept = h.call("PUT", path_of(id), tls_replace_body(before).dump());
+    INFO(kept->body);
+    REQUIRE(kept->status == 200);
+    CHECK(h.stored(id).spec.tls == before.spec.tls);
+    CHECK(json::parse(kept->body)["data"]["revision"] == before.revision + 1);
+    for (const auto& row : h.audit)
+        CHECK(row.detail.find("tls_before") == std::string::npos);
+
+    // A connection that has none needs nothing said.
+    const auto bare = h.create(create_body("bare"));
+    const auto bare_put = h.call("PUT", path_of(bare), replace_body(h.stored(bare)).dump());
+    CHECK(bare_put->status == 200);
+}
+
+TEST_CASE("outbound connection routes[pg]: the tls object as read is refused until ca_certificates "
+          "is left out",
+          "[pg][outbound_connection_routes][outbound_tls]") {
+    Harness h;
+    h.start();
+    const auto id = h.create(tls_create_body());
+    const auto before = h.stored(id);
+    const auto read = json::parse(h.get("/" + std::to_string(id))->body)["data"]["tls"];
+    REQUIRE(read.is_object());
+    REQUIRE(read.contains("ca_certificates"));
+
+    // Sent back exactly as read: the read-only member is refused as an unknown key, one denied row,
+    // nothing written.
+    auto echoed = replace_body(before);
+    echoed["tls"] = read;
+    h.audit.clear();
+    const auto refused = h.call("PUT", path_of(id), echoed.dump());
+    INFO(refused->body);
+    CHECK(refused->status == 400);
+    CHECK(reason_of(*refused) == "bad_body");
+    CHECK(message_of(*refused).find("optional ca_pem, spki_pins and min_version") !=
+          std::string::npos);
+    REQUIRE(h.audit.size() == 1);
+    CHECK(h.audit[0].result == "denied");
+    CHECK(h.stored(id).revision == before.revision);
+
+    // The same object without it is accepted and keeps the settings.
+    auto accepted = echoed;
+    accepted["tls"].erase("ca_certificates");
+    const auto done = h.call("PUT", path_of(id), accepted.dump());
+    INFO(done->body);
+    REQUIRE(done->status == 200);
+    CHECK(h.stored(id).spec.tls == before.spec.tls);
+}
+
+TEST_CASE("outbound connection routes[pg]: tls null removes the settings and shows the before",
+          "[pg][outbound_connection_routes][outbound_tls]") {
+    Harness h;
+    h.start();
+    auto none_scheme = tls_create_body();
+    none_scheme["auth_scheme"] = "none";
+    none_scheme.erase("credential");
+    const auto id = h.create(none_scheme);
+    const auto before = h.stored(id);
+    REQUIRE(before.spec.tls.has_value());
+    const auto digest = tls_trust_digest(*before.spec.tls);
+    REQUIRE(digest.has_value());
+
+    // Scheme none has no credential, so nothing has to be sent with the change.
+    auto remove = replace_body(before);
+    remove["tls"] = nullptr;
+    h.audit.clear();
+    const auto put = h.call("PUT", path_of(id), remove.dump());
+    INFO(put->body);
+    REQUIRE(put->status == 200);
+    CHECK_FALSE(h.stored(id).spec.tls.has_value());
+    CHECK(json::parse(put->body)["data"]["tls"].is_null());
+    REQUIRE(h.audit.size() == 2);
+    for (const auto& row : h.audit) {
+        CHECK(words_after(row.detail, " tls=") == "none");
+        CHECK(words_after(row.detail, " tls_before=") ==
+              "ca:1,pins:2,min:1.3,trust:" + digest->substr(0, 16));
+    }
+}
+
+TEST_CASE("outbound connection routes[pg]: a change of the bundle or the pins needs the credential",
+          "[pg][outbound_connection_routes][outbound_tls]") {
+    Harness h;
+    h.start();
+    const auto id = h.create(tls_create_body());
+
+    const auto refuses = [&](json body) {
+        const auto before = h.stored(id);
+        h.audit.clear();
+        const auto res = h.call("PUT", path_of(id), body.dump());
+        INFO(res->body);
+        CHECK(res->status == 400);
+        CHECK(reason_of(*res) == "credential_required");
+        REQUIRE_FALSE(h.audit.empty());
+        CHECK(h.audit.back().result == "denied");
+        CHECK(h.stored(id).spec == before.spec);
+        CHECK(h.stored(id).revision == before.revision);
+    };
+
+    // One pin more, a pin fewer, and the settings removed.
+    auto more = tls_replace_body(h.stored(id));
+    more["tls"]["spki_pins"].push_back(kTlsPinC);
+    refuses(more);
+    auto fewer = tls_replace_body(h.stored(id));
+    fewer["tls"]["spki_pins"] = json::array({kTlsPinA});
+    refuses(fewer);
+    auto removed = replace_body(h.stored(id));
+    removed["tls"] = nullptr;
+    refuses(removed);
+
+    // The same change with the credential in the replace is made.
+    more["credential"] = {{"secret", "tok-new-654321"}};
+    const auto done = h.call("PUT", path_of(id), more.dump());
+    INFO(done->body);
+    REQUIRE(done->status == 200);
+    const auto widened = h.stored(id);
+    REQUIRE(widened.spec.tls.has_value());
+    CHECK(widened.spec.tls->spki_pins.size() == 3);
+    CHECK(h.audit.back().detail.find("credential=set") != std::string::npos);
+    CHECK(h.audit.back().detail.find(" tls=ca:1,pins:3,") != std::string::npos);
+    CHECK(h.audit.back().detail.find(" tls_before=ca:1,pins:2,") != std::string::npos);
+
+    // The floor alone is not part of what the credential is bound to: no credential is needed.
+    auto floor = tls_replace_body(h.stored(id));
+    floor["tls"]["min_version"] = "1.2";
+    h.audit.clear();
+    const auto lowered = h.call("PUT", path_of(id), floor.dump());
+    INFO(lowered->body);
+    REQUIRE(lowered->status == 200);
+    const auto relaxed = h.stored(id);
+    REQUIRE(relaxed.spec.tls.has_value());
+    CHECK(relaxed.spec.tls->min_version == TlsFloor::Tls12);
+    REQUIRE_FALSE(h.audit.empty());
+    CHECK(h.audit.back().detail.find("credential=kept") != std::string::npos);
+}
+
+TEST_CASE("outbound connection routes[pg]: a bad tls body is refused without echo",
+          "[pg][outbound_connection_routes][outbound_tls]") {
+    Harness h;
+    h.start();
+    const auto id = h.create(create_body());
+    const std::string marker = "zzz-key-marker";
+    const std::string key_block =
+        "-----BEGIN PRIVATE KEY-----\n" + marker + "\n-----END PRIVATE KEY-----\n";
+
+    struct Case {
+        json tls;
+        const char* reason;
+        const char* message;
+    };
+    const std::vector<Case> cases{
+        {json{{"ca_pem", key_block}}, "bad_body", "tls.ca_pem must hold only PEM certificates"},
+        {json{{"ca_pem", fv::shared_test_pki().ca_pem + key_block}}, "bad_body",
+         "tls.ca_pem must hold only PEM certificates"},
+        {json{{"ca_pem", fv::shared_test_pki().leaf_cert_pem}}, "bad_body",
+         "tls.ca_pem holds a certificate that is not a certificate authority"},
+        {json{{"spki_pins", json::array({marker})}}, "bad_body",
+         "tls.spki_pins entries must each be the Base64 text of a SHA-256 value (44 characters)"},
+        {json{{"min_version", "1.1"}}, "bad_body", "tls.min_version must be 1.2 or 1.3"},
+        {json{{marker, 1}}, "bad_body",
+         "tls must be null or an object with optional ca_pem, spki_pins and min_version"},
+        // Every member at its default: well formed, but no settings at all.
+        {json::object(), "bad_tls",
+         "tls settings are not valid: set a CA bundle, a pin or min_version 1.3, or send null"},
+        {json{{"min_version", "1.2"}}, "bad_tls",
+         "tls settings are not valid: set a CA bundle, a pin or min_version 1.3, or send null"},
+    };
+    for (std::size_t i = 0; i < cases.size(); ++i) {
+        INFO("case " << i);
+        auto create = create_body("refused");
+        create["tls"] = cases[i].tls;
+        auto replace = replace_body(h.stored(id));
+        replace["tls"] = cases[i].tls;
+        struct Request {
+            std::string method;
+            std::string path;
+            json body;
+        };
+        const std::vector<Request> requests{{"POST", kBase, create}, {"PUT", path_of(id), replace}};
+        for (const auto& request : requests) {
+            h.audit.clear();
+            const auto res = h.call(request.method, request.path, request.body.dump());
+            CHECK(res->status == 400);
+            CHECK(reason_of(*res) == cases[i].reason);
+            CHECK(message_of(*res) == cases[i].message);
+            CHECK(res->body.find(marker) == std::string::npos);
+            CHECK(res->body.find("BEGIN") == std::string::npos);
+            REQUIRE(h.audit.size() == 1);
+            CHECK(h.audit[0].result == "denied");
+            CHECK(h.audit[0].detail.find(marker) == std::string::npos);
+            CHECK(h.audit[0].detail.find("BEGIN") == std::string::npos);
+        }
+    }
+    CHECK(h.count() == 1);
+    CHECK_FALSE(h.stored(id).spec.tls.has_value());
+}
+
+TEST_CASE("outbound connection routes[pg]: an oauth connection takes tls settings",
+          "[pg][outbound_connection_routes][outbound_tls][outbound_oauth]") {
+    Harness h;
+    h.start();
+    auto body = oauth_create_body();
+    body["tls"] = tls_object("1.2");
+    const auto made = h.call("POST", kBase, body.dump());
+    INFO(made->body);
+    REQUIRE(made->status == 201);
+    const auto data = json::parse(made->body)["data"];
+    const auto id = data.at("id").get<std::int64_t>();
+    CHECK(data.at("oauth").at("token_host") == "auth.example.com");
+    CHECK(data.at("tls").at("min_version") == "1.2");
+    CHECK(h.stored(id).spec.tls.has_value());
+
+    // A replace that leaves tls out is refused here too; with tls null and the credential it works.
+    CHECK(h.call("PUT", path_of(id), oauth_replace_body(h.stored(id)).dump())->status == 409);
+    auto remove = oauth_replace_body(h.stored(id));
+    remove["tls"] = nullptr;
+    remove["credential"] = {{"user", "client-id-1"}, {"secret", "client-secret-value"}};
+    const auto put = h.call("PUT", path_of(id), remove.dump());
+    INFO(put->body);
+    REQUIRE(put->status == 200);
+    CHECK_FALSE(h.stored(id).spec.tls.has_value());
+}

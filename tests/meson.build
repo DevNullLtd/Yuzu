@@ -1392,6 +1392,24 @@ if host_machine.system() != 'windows' and get_option('b_sanitize') == 'none'
   )
 endif
 
+# ── Certificate walks under allocation failure (separate binary, deliberately) ──
+# test_cert_alloc.cpp replaces the global operator new/delete, as the SMBIOS budget binary above does.
+if host_machine.system() != 'windows' and get_option('b_sanitize') == 'none'
+  cert_alloc_exe = executable(
+    'yuzu_cert_alloc_tests',
+    files('unit/test_cert_alloc.cpp'),
+    include_directories: [include_directories('../agents/shared', '../agents/core/include', '../agents/plugins/certificates/src')],
+    dependencies: [yuzu_sdk_dep, catch2_dep, nlohmann_dep, agent_test_openssl_dep, libxml2_dep, spdlog_dep],
+  )
+  test(
+    'certificate allocation failure',
+    cert_alloc_exe,
+    args: ['--allow-running-no-tests', '--durations=yes'],
+    suite: 'agent',
+    timeout: 30,
+  )
+endif
+
 # ── Plugin ABI containment under allocation failure (separate binary, deliberately) ──
 # test_plugin_abi_oom_containment.cpp replaces the global operator new/delete and defines the
 # yuzu_ctx_* host entry points itself (the real ones allocate), so it is not a source of
@@ -2219,6 +2237,7 @@ if build_server
       'unit/server/fake_vendor/fake_vendor.cpp', # #9380: loopback fake vendor fixture (raw sockets + OpenSSL server) for the outbound transport tests
       'unit/server/fake_vendor/test_fake_vendor.cpp', # #9380: [fake_vendor] fixture self-tests (no PG)
       'unit/server/test_outbound_transport.cpp', # #9380: outbound transport over the fake vendor, [outbound_transport] (no PG)
+      'unit/server/test_outbound_tls.cpp', # outbound REST engine: TLS trust settings, [outbound_tls] (pure, no PG)
       'unit/server/test_outbound_transport_partb.cpp', # #9380: outbound transport Part B (N-run timing and fault runs), hidden tag [outbound_transport_partb][.] (no PG)
       'unit/server/test_outbound_token.cpp', # outbound REST engine (PR 3.1): OAuth2 client credentials token source over the fake vendor (no PG)
       'unit/server/test_outbound_credential_trial.cpp', # outbound REST engine: the test of a staged OAuth credential over the fake vendor (no PG)

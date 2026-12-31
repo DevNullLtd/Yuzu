@@ -312,6 +312,25 @@ struct Rig {
     return std::chrono::duration_cast<std::chrono::milliseconds>(s);
 }
 
+/// Settings with a real CA bundle, two pins and the given floor.
+[[nodiscard]] TlsSettings trust_for_test(TlsFloor floor = TlsFloor::Tls13) {
+    const auto ca = canonical_ca_bundle(fv::shared_test_pki().ca_pem);
+    REQUIRE(ca.has_value());
+    TlsSettings settings;
+    settings.ca_pem = *ca;
+    settings.spki_pins = {std::string(43, 'A') + "=",
+                          "jEi7U4li8aavfAlW4ksvcCxZ7lywns1Vmmm6oKtjtHo="};
+    settings.min_version = floor;
+    return settings;
+}
+
+/// Only a floor of 1.3.
+[[nodiscard]] TlsSettings floor_only_for_test() {
+    TlsSettings settings;
+    settings.min_version = TlsFloor::Tls13;
+    return settings;
+}
+
 // -- leak scan ---------------------------------------------------------------------------------
 
 [[nodiscard]] std::string base64_of(std::string_view in) {
@@ -576,6 +595,51 @@ TEST_CASE("T-TRIAL request: the seams give the scheme and the address tier of th
     REQUIRE(rig.transport->requests.size() == 1);
     CHECK(rig.transport->requests[0].url == "http://login.example.test:443/oauth/token/7");
     CHECK(rig.transport->requests[0].policy.tier() == DestinationPolicy::legacy_delivery().tier());
+}
+
+TEST_CASE("T-TRIAL request: the TLS settings follow the token address table, as a send does",
+          "[outbound_credential_trial][outbound_tls]") {
+    struct Row {
+        const char* name;
+        std::function<void(Connection&)> arrange;
+        std::optional<TlsSettings> expected;
+    };
+    const std::vector<Row> rows{
+        {"the token endpoint is the connection's own: every setting",
+         [](Connection& c) {
+             c.spec.tls = trust_for_test();
+             c.spec.host = c.spec.oauth.token_host;
+             c.spec.port = c.spec.oauth.token_port;
+         },
+         trust_for_test()},
+        {"another host: the floor only", [](Connection& c) { c.spec.tls = trust_for_test(); },
+         floor_only_for_test()},
+        {"the same host and another port: the floor only",
+         [](Connection& c) {
+             c.spec.tls = trust_for_test();
+             c.spec.host = c.spec.oauth.token_host;
+             c.spec.port = 8443;
+         },
+         floor_only_for_test()},
+        {"another host and a floor that is the default: nothing",
+         [](Connection& c) { c.spec.tls = trust_for_test(TlsFloor::Tls12); }, std::nullopt},
+        {"a connection with no settings: nothing", [](Connection&) {}, std::nullopt},
+    };
+    for (const auto& row : rows) {
+        INFO(row.name);
+        for (const auto style : {OAuthClientAuth::Basic, OAuthClientAuth::Form}) {
+            Rig rig;
+            rig.style = style;
+            rig.tweak = row.arrange;
+            REQUIRE(rig.test(7).has_value());
+            REQUIRE(rig.transport->requests.size() == 1);
+            CHECK(rig.transport->requests[0].tls == row.expected);
+            // The same settings as the token source of a send would put on its request.
+            Connection c = make_connection(7, style);
+            row.arrange(c);
+            CHECK(rig.transport->requests[0].tls == token_endpoint_tls(c.spec));
+        }
+    }
 }
 
 // ==================================================================================================

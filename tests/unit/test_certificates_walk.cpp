@@ -26,6 +26,7 @@
 #include <base64.hpp>
 
 #include "cert_corpus_fixtures.hpp"
+#include "certificates_counting_fakes.hpp"
 #include "cert_request_fixtures.hpp"
 #include "cert_revocation_fixtures.hpp"
 #include "cert_ssh_openpgp_fixtures.hpp"
@@ -53,6 +54,9 @@ namespace fixture = yuzu::shared::fs_walk::fixture;
 namespace corpus = yuzu::test::certcorpus;
 namespace rv = yuzu::test::revocation_fixtures;
 namespace rq = yuzu::test::certrequest;
+
+using yuzu::test::certcorpus::raw_of;
+using yuzu::test::certcorpus::pem_of;
 
 namespace {
 
@@ -187,21 +191,6 @@ struct Rig {
         return l;
     }
 };
-
-std::string pem_of(const std::string& der) {
-    const std::string b64 = yuzu::shared::base64_encode(der);
-    std::string out = "-----BEGIN CERTIFICATE-----\n";
-    for (std::size_t i = 0; i < b64.size(); i += 64)
-        out += b64.substr(i, 64) + "\n";
-    return out + "-----END CERTIFICATE-----\n";
-}
-
-std::string raw_of(const std::string& hex) {
-    std::string out;
-    for (std::size_t i = 0; i + 1 < hex.size(); i += 2)
-        out += static_cast<char>(std::stoi(hex.substr(i, 2), nullptr, 16));
-    return out;
-}
 
 std::string leaf_pem() {
     return pem_of(raw_of(corpus::kRsaLeafHex));
@@ -3423,4 +3412,19 @@ TEST_CASE("walk pace: a paced source keeps the read it wraps and paces each call
     REQUIRE(paced.size() == 2);
     (void)paced[1].read("", 1, 1);
     CHECK(paces == 1); // the wrapper still paces
+}
+
+TEST_CASE("walk disk unit: the certificates of a provisioning profile and the key of a JWK file are objects",
+          "[certificates_walk]") {
+    std::string der;
+    for (std::size_t i = 0; i + 1 < std::string_view(corpus::kEd25519Hex).size(); i += 2)
+        der += static_cast<char>(std::stoi(std::string(corpus::kEd25519Hex).substr(i, 2), nullptr, 16));
+    yuzu::test::certcount::CountingFs tree;
+    tree.add("/r/a.mobileprovision", "<plist version=\"1.0\"><dict><key>DeveloperCertificates</key><array><data>" +
+                                         yuzu::shared::base64_encode(der) + "</data></array></dict></plist>");
+    tree.add("/r/b.jwk", "{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\"}");
+    const cd::Source source = cw::disk_source({"/r", "/r", {}}, tree.leg(), false);
+    const auto walked = yuzu::test::certcount::walk_source(source.read);
+    CHECK(walked.gaps.empty());
+    CHECK(walked.items.size() == 2);
 }

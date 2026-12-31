@@ -72,6 +72,7 @@ one). Pause and resume have no body and must still send `Content-Length: 0`.
 | `auth_scheme` (`none`, `basic`, `bearer_static`, `api_key_header`, `oauth2_client_credentials`) | required | required |
 | `api_key_header` | required for `api_key_header`, otherwise absent | same |
 | `oauth` (object, see below) | required for `oauth2_client_credentials`, otherwise absent | same |
+| `tls` (object or `null`, see [TLS trust settings](#tls-trust-settings)) | optional; left out means none | required when the connection has TLS settings: the object, or `null` to remove them |
 | `allowed_definitions` (list of `{pack, definition_id}`) | default `[]` | required |
 | `quota_group` | default `""` | optional; leaving it out sets it to `""` |
 | `revision` | not accepted | required |
@@ -94,7 +95,7 @@ Unknown fields and duplicate keys are refused. The rules for each value are in
 The credential is write-only. A replace that omits it keeps the stored one, which is allowed only
 when host, port, path prefix, scheme and key header (and, for `oauth2_client_credentials`, the token
 host, token port and token path) are unchanged and, for `oauth2_client_credentials`, `client_auth`
-does not move to `basic`; `none` drops it.
+does not move to `basic`; `none` drops it. It is also allowed only when the CA bundle and the pins of `tls` equal the stored ones.
 
 ### OAuth 2.0 client credentials
 
@@ -164,7 +165,7 @@ credential and moves the revision like any other replace. Limits to know when yo
 
 A read and a write reply return `id`, `slug`, `host`, `port`, `path_prefix`, `auth_scheme`,
 `api_key_header`, `quota_group` (`""` when none), `oauth` (for `oauth2_client_credentials` only),
-`has_credential`, `has_next_credential`, `next_staged_at` (seconds since the epoch, `null` when nothing is
+`tls` (`null` when none), `has_credential`, `has_next_credential`, `next_staged_at` (seconds since the epoch, `null` when nothing is
 staged), `next_revision` (an integer from 0), `paused`, `revision`,
 `allowed_definitions` (each with
 `available`, false once this build no longer ships it), `created_at` and `updated_at` (seconds since
@@ -253,12 +254,12 @@ above ([runbook](../outbound-runbook.md#a-vendor-secret-is-to-be-changed)).
 |---|---|
 | `409` `changed` | the `revision` or `next_revision` stated is not the row's: another call moved it. Read the connection again |
 | `409` `next_missing` | nothing is staged ("no staged credential") |
-| `409` `next_unusable` | promote and test: the staged credential cannot be used ("the staged credential cannot be used; stage it again"): it is damaged, sealed for another destination, or fails the rules. One answer for every cause. If the encryption key was rotated on another server, first make sure this server's keys directory holds the new `secrets-kek-v<N>.key`, restart this server, then try again: a discard would drop a healthy staged credential. Otherwise check the connection's host and token endpoint, then stage the credential again or discard it |
+| `409` `next_unusable` | promote and test: the staged credential cannot be used ("the staged credential cannot be used; stage it again"): it is damaged, sealed for another destination, CA bundle or set of pins, or fails the rules. One answer for every cause. If the encryption key was rotated on another server, first make sure this server's keys directory holds the new `secrets-kek-v<N>.key`, restart this server, then try again: a discard would drop a healthy staged credential. Otherwise check the connection's host, token endpoint, CA bundle and key pins, the last two against a trusted source before you send the credential again ([how](../outbound-runbook.md#before-you-send-the-credential-again)), then stage the credential again or discard it |
 | `409` `test_not_supported` | test only: the connection's scheme is not `oauth2_client_credentials`, so there is no token endpoint to ask |
 | `429` `test_too_soon` | test only: this connection was tested in the last 60 seconds or is being tested; wait for the time in `Retry-After` |
 | `503` `test_busy` | test only: two tests are running; try again after the time in `Retry-After` (10 seconds) |
 | `503` `test_failed` | test only: an unexpected error ended the test; nothing stored changed. The call may have been made and the minute may be used, so wait 60 seconds (`Retry-After: 60`). No detail is given; the audit log has a `failure` row and the server log one warning line with the connection id |
-| `409` `current_unusable` | stage only: the current credential is missing, does not open, or was sealed for another destination than the connection names, so nothing was staged. One answer for the three causes. If the encryption key was rotated on another server, first make sure this server's keys directory holds the new `secrets-kek-v<N>.key`, restart this server and stage again: a replace would drop a healthy staged credential. Otherwise check the host and token endpoint, then replace the connection with its credential (`PUT`). A stage does not repair a damaged current credential; a promote of a credential staged earlier does when the current one is missing or does not open |
+| `409` `current_unusable` | stage only: the current credential is missing, does not open, or was sealed for another destination, CA bundle or set of pins than the connection names, so nothing was staged. One answer for the three causes. If the encryption key was rotated on another server, first make sure this server's keys directory holds the new `secrets-kek-v<N>.key`, restart this server and stage again: a replace would drop a healthy staged credential. Otherwise check the host, the token endpoint, the CA bundle and the key pins, the last two against a trusted source before you send the credential again ([how](../outbound-runbook.md#before-you-send-the-credential-again)), then replace the connection with its credential (`PUT`). A stage does not repair a damaged current credential; a promote of a credential staged earlier does when the current one is missing or does not open |
 | `400` | a body that does not parse, an unknown key, a `next_revision` that is not an integer from 0, a credential the scheme does not take or fails its rules |
 | `503` | a KEK rotation or re-wrap is running (stage and promote only: a discard and a test seal nothing), the store is unavailable or the audit log is unavailable: retry |
 
@@ -385,7 +386,7 @@ metrics, and it does not touch the sender's cached tokens, failure memory, holds
 the connection stays paused. This is the one exception to "a paused connection sends nothing".
 
 **Answers before the call.** `409` `changed` (a number is not the row's), `409` `next_missing` (nothing is staged),
-`409` `next_unusable` (the staged credential does not open, is sealed for another destination, fails the write
+`409` `next_unusable` (the staged credential does not open, is sealed for another destination, CA bundle or set of pins, fails the write
 rules or cannot be sent under the connection's client authentication; one answer for every cause, as for a
 promote, and no call is made), `503` (the store or the audit log is unavailable, or the server is stopping).
 
@@ -431,6 +432,123 @@ address behind it is judged as the plain IPv6 address it is. The own-address che
 translated public address, a load balancer in front of this server, the container host, another
 Yuzu server in a highly available deployment, the database or the gateway.
 
+### TLS trust settings
+
+A connection can name the certificate authorities it trusts, the server keys it accepts and the lowest TLS
+version it speaks, with any authentication scheme, `none` included. The rules, the limits and how a send
+uses them are in [outbound-connections.md](../outbound-connections.md#tls-trust-settings). Only publicly
+addressed destinations are admitted, whatever the settings say, so a bundle is for a vendor at a public address
+whose chain ends in a root that is not in the server's trust store. A vendor on an internal address stays
+unreachable: there is no private-network approval and no proxy. In short:
+
+| `tls` key | Rule |
+|---|---|
+| `ca_pem` | optional; PEM text of up to 12 certificate authority certificates, 24 KiB at most. For this connection it is the only trust: the operating system's trust store is not used, so it must hold the root the vendor's chain ends in |
+| `spki_pins` | optional; up to 8 pins. A pin is the Base64 SHA-256 of the server certificate's public key (44 characters, ending in `=`). The server's own certificate must match one of them, in addition to passing the chain and host name checks. A pin of an intermediate or of the root never matches |
+| `min_version` | optional; `"1.2"` (the default) or `"1.3"` |
+
+Each key is optional and at least one must differ from its default: an object that sets nothing is `400`
+`bad_tls`. Unknown keys, a wrong type and a bundle or pin that fails its rules are `400` `bad_body` with
+fixed text that names the key and the rule. The settings are public: they are returned in full and are not a
+secret.
+
+```json
+{
+  "slug": "ticketing",
+  "host": "api.example.com",
+  "auth_scheme": "bearer_static",
+  "tls": {
+    "ca_pem": "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n",
+    "spki_pins": ["iiKoMHlGHi/SU24O9zKWqKdGbESgB6Sybz6iBJS5sqA="],
+    "min_version": "1.3"
+  },
+  "allowed_definitions": [],
+  "credential": { "secret": "..." }
+}
+```
+
+**Make a pin.**
+
+```
+openssl s_client -connect api.example.com:443 -servername api.example.com </dev/null 2>/dev/null \
+  | openssl x509 -pubkey -noout \
+  | openssl pkey -pubin -outform DER \
+  | openssl dgst -sha256 -binary \
+  | openssl base64
+```
+
+Check the value against a second source before you use it: the command reads whatever answers when you run
+it, so run it from the Yuzu server's network position. A pin is exactly this Base64 text, 44 characters ending
+in `=`: not the `sha256//` form that curl takes and not hex. Put a body with the certificate text on one line
+with `jq -n --rawfile ca ca.pem '{ca_pem: $ca}'`.
+
+**Check a bundle before you save it, and after.** The chain a server sends normally leaves its root out, so
+take the root from the vendor's published trust page and check its fingerprint against a second source. Then,
+from the server's network position, `openssl s_client -connect api.example.com:443 -servername api.example.com
+-CAfile ca.pem -verify_return_error -verify_hostname api.example.com </dev/null` must end with `Verify return
+code: 0 (ok)`. Yuzu accepts a bundle that holds only certificate authority certificates and does not test it
+against the vendor, so these are saved and then refuse every send: an intermediate certificate alone (the
+chain must end in a self-signed root), an expired root, and a root whose key OpenSSL finds too weak. A certificate that
+OpenSSL does not treat as a certificate authority, such as a server's own self-signed certificate marked
+`CA:FALSE`, is refused when you save it. After saving, read the connection and compare each `ca_certificates[].sha256` with `openssl
+x509 -in ca.pem -outform DER | openssl dgst -sha256 -hex` (it reads the first certificate of a file, so use one file for each root), then send one request through it. The steps, and what
+to do when it is refused, are in the [runbook](../outbound-runbook.md#a-vendors-certificate-is-refused).
+
+**Keep a spare pin.** A pin is the key, not the certificate. A vendor that renews with the same key keeps
+the pin. A vendor that renews with a new key presents a key that matches no pin you hold, and every send is
+refused until you change the pins. Get the new certificate before the renewal, add its pin beside the current
+one, and remove the old pin once the vendor has switched. A CA is changed the same way: the old and the new root in
+one bundle, then the new root alone once the vendor has switched.
+
+**To change the bundle or the pins,** send one replace with the whole `tls` object and the credential:
+
+- A change to the bundle or the pins, added, removed or altered, needs the credential in the same replace:
+  without it the answer is `400` `credential_required`. With it, a staged next credential is dropped
+  (`staged_credential=dropped` in the audit row), exactly as for a change of host. Why: the sealed
+  credential is bound to the bundle and the pins, so that nobody who may edit a connection but does not know
+  the credential can send it to a server of their own choosing. So add the vendor's next key to the pins
+  before the vendor uses it, while you hold the credential, and stage the next credential again afterwards.
+  The same certificates in another order, or one of them twice, are a change of the bundle (the pins are
+  sorted, so their order is not). Leave `ca_certificates` out of the `tls` you send: it is only in the read.
+- An edit of the bundle or the pins made outside the API (directly in the database) is refused
+  `credential_mismatch` on the next send, and each request the sender claims then ends `dead` and needs a
+  `replay`. Pause the connection first, and read [what to check before the credential is sent
+  again](../outbound-runbook.md#before-you-send-the-credential-again).
+- A change of `min_version` alone keeps the stored credential and a staged one.
+- A replace that leaves out `tls` on a connection that has settings is refused `409` `tls_required`:
+  send the object, or `"tls": null` to remove the settings. Sending `null` for a connection that has a
+  bundle or pins is a change to them, so it needs the credential too (not for scheme `none`).
+- With scheme `none` there is no credential, so nothing needs sending and nothing is sealed: an edit made
+  directly in the database to the settings of such a connection is not detected. The floor is not sealed on
+  any scheme.
+
+**For an `oauth2_client_credentials` connection** the token call uses all the settings when the token host
+and port are the connection's, and only the floor otherwise (public trust store, no pin). A change to any
+TLS setting drops the cached token, and the test of a staged credential follows the same rule.
+
+**What a refusal looks like.** A vendor certificate that fails the bundle, the host name or a pin, a server
+below the floor, or settings that cannot be applied ends the attempt before any request byte is written. The
+request is `retry_wait` with the reason `not_sent`, tried again after a backoff of up to 15 minutes, without
+a limit on the number of attempts, until it is delivered or expires; it never reaches `needs_resolution`
+for this cause, except that the automatic check of an unclear class C request is a read refused the same way and
+leaves the request in `needs_resolution` (`probe_retry`, then `probe_timed_out` and an operator). A pin that matches none logs a fixed warning with the connection's host for each address tried, and settings that cannot be applied log one. Nothing from the certificate is logged. See
+[the runbook](../outbound-runbook.md#a-vendors-certificate-is-refused).
+
+**What the refusals say.**
+
+| Answer | `error.reason` | Text |
+|---|---|---|
+| `409` | `tls_required` | the connection has TLS settings and the body does not state them (hint: send tls with the settings to keep, or null to remove them) |
+| `400` | `bad_tls` | tls settings are not valid: set a CA bundle, a pin or min_version 1.3, or send null |
+| `400` | `bad_body` | fixed text that starts `tls.ca_pem`, `tls.spki_pins` or `tls.min_version` (for a wrong shape of the whole object, `tls must be null or an object ...`) and never holds a value |
+
+**What a read shows.** `tls` is `null`, or `{ca_pem, ca_certificates, spki_pins, min_version}`, where
+`ca_certificates` holds each certificate's `sha256` (lower-case hex of the DER) and `not_after` (seconds
+since the epoch). `ca_pem` and the pins are returned as stored: canonical, one block per certificate, pins
+sorted. `ca_certificates` is read-only: send back the `tls` you read without it (a body that carries it is
+`400` `bad_body`). The MCP read shows `tls` as `null` or `{custom_ca, spki_pins, min_version}`: a boolean, a
+count and the floor, no certificate and no pin, so the certificates and the pins are read over REST.
+
 ### Errors
 
 `error.reason` holds a closed token for the cause (for example `bad_body`, `slug_taken`, `not_found`,
@@ -441,11 +559,11 @@ not configured.
 
 | Status | When |
 |---|---|
-| `400` | a bad body or value, an unknown definition, a changed slug, a missing credential, a refused destination, `oauth` settings that do not fit the scheme or fail their rules |
+| `400` | a bad body or value, an unknown definition, a changed slug, a missing credential, a refused destination, `oauth` settings that do not fit the scheme or fail their rules, `tls` settings that fail theirs, or a change to the CA bundle or the pins with no credential (`credential_required`) |
 | `401` | not authenticated, or MFA step-up required |
 | `403` | missing permission, service-scoped or MCP-tier token, cross-site cookie write |
 | `404` | no such connection |
-| `409` | slug taken, connection limit reached, a stale `revision` or `next_revision` (`changed`), no staged credential to promote, discard or test (`next_missing`), a staged credential that cannot be used (`next_unusable`), on a stage, a current credential that cannot be used (`current_unusable`), or, on a test, a scheme with no token endpoint (`test_not_supported`) |
+| `409` | slug taken, connection limit reached, a stale `revision` or `next_revision` (`changed`), no staged credential to promote, discard or test (`next_missing`), a staged credential that cannot be used (`next_unusable`), on a stage, a current credential that cannot be used (`current_unusable`), or, on a test, a scheme with no token endpoint (`test_not_supported`), or, on a replace, a body that leaves out `tls` for a connection that has TLS settings (`tls_required`) |
 | `411` / `413` | no declared body length / body over 96 KiB |
 | `429` | a test of this connection ran in the last 60 seconds or is running (`test_too_soon`) |
 | `503` | store unavailable or failed, a KEK operation running during a credential write (create, replace with a credential, stage or promote), the audit log unavailable, too many host lookups in progress, this server's own addresses could not be determined (`own_addresses_unavailable`; a create, or a replace that changes the host or token host), two tests already running (`test_busy`), a test that ended in an unexpected error (`test_failed`), or a server that is stopping; retry after the time in `Retry-After` when the answer carries one. After a failed store write, read the connection to see whether it was applied |
@@ -552,8 +670,9 @@ write route and writes no audit row of its own.
 
 `list_outbound_connections`, `get_outbound_connection` and `list_outbound_connection_health` only.
 The first two return `id`, `slug`, `paused`, `auth_scheme` (which may be `oauth2_client_credentials`),
-`origin` (scheme, host and port), `quota_group` and `allowed_definitions`. No path prefix, header
-name, `has_credential`, token endpoint or credential. `list_outbound_connection_health` takes no
+`origin` (scheme, host and port), `quota_group`, `tls` (`null`, or `{custom_ca, spki_pins, min_version}`:
+whether a custom CA bundle is set, the number of pins and the floor, never a certificate or a pin) and
+`allowed_definitions`. No path prefix, header name, `has_credential`, token endpoint or credential. `list_outbound_connection_health` takes no
 arguments and answers the same body as the health route: per connection the queue depth, the
 circuit and one health word (see [Health](#health)); it needs `OutboundConnection:Read` and
 `OutboundRequestAll:Read`, and the circuit is the leader's and reads `unavailable` on another replica.
@@ -566,14 +685,19 @@ projection does not show the staged credential.
 Writes are audited as `outbound.connection.create`, `.update`, `.delete`, `.pause`, `.resume` and
 `outbound.connection.credential.stage`, `.promote`, `.discard` and `.test` (`target_type` `OutboundConnection`): an `attempted` row first (if it cannot be stored, `503` and no
 change), then `success`, `denied` or `failure`. A request refused for its body, values,
-destination or id before that writes one `denied` or `failure` row; the permission, same-site and
+destination or id before that writes one `denied` or `failure` row, and so does a replace without
+`tls` when the revision it states is not the current one (`changed`) or the connection has TLS settings (`tls_required`); the permission, same-site and
 step-up gates write their own rows, and a `413` or a store that is not open writes none. The detail
 of an attempted or success row holds the correlation id, slug, destination origin with a
 fingerprint of the full URL, scheme name, whether the credential was set, kept, removed (a delete of a connection that held one) or absent (`credential=set`, `kept`, `removed` or `none`), the number
-of definitions, the quota group (`quota_group=<name>`, empty when there is none) and, on a replace, up to eight added and eight removed. For an
+of definitions, the quota group (`quota_group=<name>`, empty when there is none), the TLS settings (`tls=none`, or
+`tls=ca:<certificates>,pins:<pins>,min:<version>,trust:<first 16 hex digits of the trust digest>`, or
+`tls=...,trust:unknown` when the digest cannot be computed; a
+replace that changes them adds the value before the replace as `tls_before=...`; the words come after the
+authentication fields and before `credential=`, separated by one space) and, on a replace, up to eight added and eight removed. The delete, pause and resume rows carry the same `tls=` for the connection as it was. For an
 `oauth2_client_credentials` connection it also holds the token endpoint's origin with a fingerprint
 of its full URL and the client authentication style. It never holds a secret, a user name, the path
-prefix in clear, a scope or an extra field. The detail of a stage, promote or discard row holds the correlation id, slug,
+prefix in clear, a scope, an extra field, a certificate or a pin. The detail of a stage, promote or discard row holds the correlation id, slug,
 authentication scheme, `revision` (not on a discard) and `next_revision`, which are the numbers the caller
 stated, and never the credential's user name or a secret. The success row adds `new_revision` and
 `new_next_revision`, the numbers that call committed. A promote is linked to its stage by the stage's
@@ -612,6 +736,17 @@ means that the result is not recorded and the call may have been made: treat the
 ## Known limits
 
 - Public HTTPS destinations only; no private-network approval and no proxy.
+- TLS settings are a CA bundle, pins and a version floor for one connection. Pins and the floor narrow what is
+  accepted; a bundle replaces the server's trust store for the connection, so a server the store would refuse
+  is accepted when the bundle trusts it. There is no client certificate, and revocation (CRL, OCSP) is not
+  checked: a pin is the server's own key and is no substitute. An edit made directly in the database to the
+  settings of a `none` connection is not detected.
+- Nothing warns before a certificate in a bundle expires: no metric, alert or log line. An expired bundle
+  refuses every send, and the queued requests end `expired` after their lifetime (24 hours by default). Read
+  each connection that has a bundle on a schedule and look at `tls.ca_certificates[].not_after` (the
+  [runbook](../outbound-runbook.md#a-vendors-certificate-is-refused) says how).
+- A token endpoint at another host or port than the connection's gets the version floor only, so the bundle
+  and the pins do not protect the client secret there.
 - The host check at write time is advisory, as above.
 - A NAT64 prefix that was not declared is not recognised, and the own-address check does not
   know a translated public address, a load balancer, the container host, another replica, the

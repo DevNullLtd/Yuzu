@@ -51,9 +51,10 @@ FileLeg win_file_leg(const std::shared_ptr<fsw::WinVolumeLegs>& legs, std::funct
     // One set of volume legs for the listing and the root check: a root is judged by the same open a listing makes.
     leg.fs = fsw::make_fs_ops(legs, fsw::live_drive_class);
     leg.root_state = [legs](const std::string& path) { return legs->root_state(path); };
-    leg.read_chunk = [](const std::string& path, std::uint64_t offset, std::size_t max_bytes) {
-        return yuzu::agent::chunk_of(
-            yuzu::agent::read_file_content_chunk(path, {}, offset, max_bytes, yuzu::agent::kFileContentDeadline));
+    leg.read_chunk = [refused = yuzu::agent::prepare_refused_mounts({})](const std::string& path, std::uint64_t offset,
+                                                                         std::size_t max_bytes) {
+        return yuzu::agent::chunk_of(yuzu::agent::read_file_content_chunk(refused, path, offset, max_bytes,
+                                                                          yuzu::agent::kFileContentDeadline));
     };
     leg.stop = std::move(stop);
     return leg;
