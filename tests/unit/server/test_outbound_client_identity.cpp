@@ -308,7 +308,7 @@ TEST_CASE("outbound_client_identity: the certificate, its chain and its key go o
         REQUIRE(held.leaf != nullptr);
         CHECK(X509_cmp(held.leaf, pki.leaf.cert.get()) == 0);
         CHECK(X509_cmp(held.leaf, pki.inter.cert.get()) != 0);
-        CHECK(held.chain == 1);
+        REQUIRE(held.chain == 1); // the next check reads the first entry
         STACK_OF(X509)* chain = nullptr;
         REQUIRE(SSL_CTX_get0_chain_certs(ctx.get(), &chain) == 1);
         CHECK(X509_cmp(sk_X509_value(chain, 0), pki.inter.cert.get()) == 0);
@@ -522,7 +522,12 @@ TEST_CASE("outbound_client_identity: a key that is not usable with the certifica
     SECTION("a key of another type") {
         const auto rsa = oc::make_key(oc::KeyKind::Rsa2048);
         rig.put("vendor-a", oc::key_pem(rsa.get()));
+        LogCapture capture;
         CHECK(fault_of(source.load(s)) == Fault::KeyUnavailable);
+        // The comparison of the keys refuses it, not the TLS library after it.
+        const std::string log = capture.text();
+        CAPTURE(log);
+        CHECK(log.find("vendor-a unavailable: mismatch") != std::string::npos);
     }
     SECTION("text that is not a key") {
         for (const std::string& text :
@@ -851,6 +856,19 @@ private:
     bool open_ = false;
 };
 
+/// Opens `gate` after `delay`, unless the returned thread is stopped first (its destructor does
+/// that; it then opens the gate at once). A backstop: if a load ever waits for the read itself, the
+/// read is let go, so that the case ends in failed checks and not in a hang.
+std::jthread open_after(std::shared_ptr<Latch> gate, std::chrono::milliseconds delay) {
+    return std::jthread([gate = std::move(gate), delay](std::stop_token stop) {
+        std::mutex mu;
+        std::condition_variable_any cv;
+        std::unique_lock lk(mu);
+        cv.wait_for(lk, stop, delay, [] { return false; });
+        gate->open();
+    });
+}
+
 /// The lines of a log that carry `word`.
 std::size_t lines_with(const std::string& log, std::string_view word) {
     std::size_t n = 0;
@@ -880,16 +898,9 @@ TEST_CASE("outbound_client_identity: a read that does not return is refused at i
     const auto entered = std::make_shared<std::atomic<int>>(0);
     // Declared after what it releases; it runs first, also when an assertion below fails.
     const yuzu::test::ScopeExit release_at_end{[gate] { gate->open(); }};
-    // A backstop: if a load ever waits for the read itself, the read is let go after twenty
-    // bounds, so that the case ends in failed checks and not in a hang. (Under a sanitizer the
-    // watchdog below is shorter than that and ends the process instead.)
-    std::jthread backstop([gate, bound](std::stop_token stop) {
-        std::mutex mu;
-        std::condition_variable_any cv;
-        std::unique_lock lk(mu);
-        cv.wait_for(lk, stop, bound * 20, [] { return false; });
-        gate->open();
-    });
+    // The backstop fires after twenty bounds. (Under a sanitizer the watchdog below is shorter than
+    // that and ends the process instead.)
+    const std::jthread backstop = open_after(gate, bound * 20);
     const ob::FileClientIdentitySource source(
         rig.folder, [at = rig.now] { return at; },
         [gate, entered, good](std::string_view) -> KeyRead {
@@ -943,6 +954,7 @@ TEST_CASE("outbound_client_identity: a source destroyed while its read is blocke
 
     const auto gate = std::make_shared<Latch>();
     const yuzu::test::ScopeExit release_at_end{[gate] { gate->open(); }};
+    const std::jthread backstop = open_after(gate, 60s);
     // Only the reader keeps this alive: it goes when the worker lets go of the reader.
     auto canary = std::make_shared<int>(0);
     const std::weak_ptr<int> alive = canary;
@@ -991,6 +1003,10 @@ TEST_CASE("outbound_client_identity: loads that overlap and are healthy all succ
                 // The first read is held until every load has begun, so that they did overlap it.
                 all_began_during_a_read->store(
                     yuzu::test::spin_until([&] { return begun->load() == kLoads; }));
+                // Then it is held a little longer, so that a second read that is let in while it
+                // runs has the time to arrive and is seen in `peak`. With one read at a time
+                // nothing arrives and the wait runs out.
+                (void)yuzu::test::spin_until([&] { return running->load() > 1; }, 500ms);
             }
             running->fetch_sub(1);
             reads->fetch_add(1);
