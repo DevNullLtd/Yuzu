@@ -102,6 +102,10 @@ TEST_CASE("OIDC egress: IPv4 range boundaries", "[oidc][oidc_egress]") {
         // documentation, benchmarking and IETF protocol blocks (refused unless private allowed)
         {"192.0.0.0", AddressClass::OtherNonGlobal},
         {"192.0.0.255", AddressClass::OtherNonGlobal},
+        // the one metadata address inside 192.0.0.0/24, and both neighbours
+        {"192.0.0.191", AddressClass::OtherNonGlobal},
+        {"192.0.0.192", AddressClass::CloudMetadata},
+        {"192.0.0.193", AddressClass::OtherNonGlobal},
         {"192.0.1.0", AddressClass::Public},
         {"192.0.2.0", AddressClass::OtherNonGlobal},
         {"192.0.2.255", AddressClass::OtherNonGlobal},
@@ -135,13 +139,14 @@ TEST_CASE("OIDC egress: IPv6 ranges and the embedded IPv4 forms", "[oidc][oidc_e
         {"::1", AddressClass::Loopback},
         // IPv4-compatible ::/96 (deprecated): classified by the embedded IPv4 address, never wider
         // than non-global
-        {"::2", AddressClass::Unspecified},                // 0.0.0.2
+        {"::2", AddressClass::Unspecified}, // 0.0.0.2
         {"::127.0.0.1", AddressClass::Loopback},
         {"::7f00:1", AddressClass::Loopback},
-        {"::a9fe:a9fe", AddressClass::LinkLocal},          // 169.254.169.254
-        {"::a64:6464", AddressClass::Private},             // 10.100.100.100
-        {"::6464:64c8", AddressClass::CloudMetadata}, // 100.100.100.200 personal-data-ok: cloud metadata test vector
-        {"::808:808", AddressClass::OtherNonGlobal},       // public 8.8.8.8 stays non-global
+        {"::a9fe:a9fe", AddressClass::LinkLocal},     // 169.254.169.254
+        {"::a64:6464", AddressClass::Private},        // 10.100.100.100
+        {"::6464:64c8", AddressClass::CloudMetadata}, // 100.100.100.200 personal-data-ok: cloud
+                                                      // metadata test vector
+        {"::808:808", AddressClass::OtherNonGlobal},  // public 8.8.8.8 stays non-global
         {"::1:0:0:808:808", AddressClass::OtherNonGlobal}, // outside ::/96
         // SIIT ::ffff:0:0:0/96: the same rule
         {"::ffff:0:a9fe:a9fe", AddressClass::LinkLocal},
@@ -150,7 +155,7 @@ TEST_CASE("OIDC egress: IPv6 ranges and the embedded IPv4 forms", "[oidc][oidc_e
         {"::ffff:0:a00:1", AddressClass::Private},
         {"::ffff:0:0:0", AddressClass::Unspecified},
         {"::ffff:0:808:808", AddressClass::OtherNonGlobal},
-        {"::fffe:0:a9fe:a9fe", AddressClass::OtherNonGlobal}, // one bit off the SIIT prefix
+        {"::fffe:0:a9fe:a9fe", AddressClass::OtherNonGlobal},   // one bit off the SIIT prefix
         {"::1:ffff:0:a9fe:a9fe", AddressClass::OtherNonGlobal}, // outside ::ffff:0:0:0/96
         // IPv4-mapped: classified by the embedded IPv4 address
         {"::ffff:127.0.0.1", AddressClass::Loopback},
@@ -182,11 +187,54 @@ TEST_CASE("OIDC egress: IPv6 ranges and the embedded IPv4 forms", "[oidc][oidc_e
         {"fd12:3456::1", AddressClass::UniqueLocal},
         {"fdff:ffff::", AddressClass::UniqueLocal},
         {"fe00::", AddressClass::OtherNonGlobal},
-        // AWS IPv6 metadata address, exact
+        // AWS IPv6 metadata block fd00:ec2::/32: first, last and one past each edge
+        {"fd00:ec1:ffff:ffff:ffff:ffff:ffff:ffff", AddressClass::UniqueLocal},
+        {"fd00:ec2::", AddressClass::CloudMetadata},
+        {"fd00:ec2::253", AddressClass::CloudMetadata},
         {"fd00:ec2::254", AddressClass::CloudMetadata},
-        {"fd00:ec2::253", AddressClass::UniqueLocal},
-        {"fd00:ec2::255", AddressClass::UniqueLocal},
+        {"fd00:ec2::255", AddressClass::CloudMetadata},
+        {"fd00:ec2:1:2:3:4:5:6", AddressClass::CloudMetadata},
+        {"fd00:ec2:ffff:ffff:ffff:ffff:ffff:ffff", AddressClass::CloudMetadata},
+        {"fd00:ec3::", AddressClass::UniqueLocal},
         {"fd00:ec3::254", AddressClass::UniqueLocal},
+        {"fd01:ec2::254", AddressClass::UniqueLocal}, // one bit off the first group
+        {"fc00:ec2::254", AddressClass::UniqueLocal},
+        // Google IPv6 metadata address, exact, and its neighbours on both sides
+        {"fd20:ce::253", AddressClass::UniqueLocal},
+        {"fd20:ce::254", AddressClass::CloudMetadata},
+        {"fd20:ce::255", AddressClass::UniqueLocal},
+        {"fd20:ce::1:254", AddressClass::UniqueLocal},
+        {"fd20:cd::254", AddressClass::UniqueLocal},
+        {"fd20:cf::254", AddressClass::UniqueLocal},
+        {"fd1f:ce::254", AddressClass::UniqueLocal},
+        {"fd21:ce::254", AddressClass::UniqueLocal},
+        // Oracle IPv6 metadata address, exact, and its neighbours on both sides
+        {"fd00:c1::a9fe:a9fd", AddressClass::UniqueLocal},
+        {"fd00:c1::a9fe:a9fe", AddressClass::CloudMetadata},
+        {"fd00:c1::a9fe:a9ff", AddressClass::UniqueLocal},
+        {"fd00:c1::a9ff:a9fe", AddressClass::UniqueLocal},
+        {"fd00:c1::a9fd:a9fe", AddressClass::UniqueLocal},
+        {"fd00:c0::a9fe:a9fe", AddressClass::UniqueLocal},
+        {"fd00:c2::a9fe:a9fe", AddressClass::UniqueLocal},
+        {"fd01:c1::a9fe:a9fe", AddressClass::UniqueLocal},
+        {"fd00:c1:0:0:1::a9fe:a9fe", AddressClass::UniqueLocal},
+        // the metadata IPv4 address 192.0.0.192 in every IPv6 form that embeds an IPv4 address
+        {"::ffff:192.0.0.192", AddressClass::CloudMetadata},
+        {"::ffff:c000:c0", AddressClass::CloudMetadata},
+        {"::ffff:0:c000:c0", AddressClass::CloudMetadata}, // SIIT
+        {"::c000:c0", AddressClass::CloudMetadata},        // IPv4-compatible
+        {"64:ff9b::c000:c0", AddressClass::CloudMetadata}, // well-known NAT64
+        {"2002:c000:c0::1", AddressClass::CloudMetadata},  // 6to4
+        {"::ffff:192.0.0.191", AddressClass::OtherNonGlobal},
+        {"::ffff:192.0.0.193", AddressClass::OtherNonGlobal},
+        {"::ffff:0:c000:bf", AddressClass::OtherNonGlobal},
+        {"::ffff:0:c000:c1", AddressClass::OtherNonGlobal},
+        {"::c000:bf", AddressClass::OtherNonGlobal},
+        {"::c000:c1", AddressClass::OtherNonGlobal},
+        {"64:ff9b::c000:bf", AddressClass::OtherNonGlobal},
+        {"64:ff9b::c000:c1", AddressClass::OtherNonGlobal},
+        {"2002:c000:bf::1", AddressClass::OtherNonGlobal},
+        {"2002:c000:c1::1", AddressClass::OtherNonGlobal},
         // multicast
         {"ff00::", AddressClass::Multicast},
         {"ff02::1", AddressClass::Multicast},
@@ -690,6 +738,59 @@ TEST_CASE("OIDC egress NAT64: a configured prefix is trusted to describe a trans
     // The cloud-metadata ULA stays refused: a prefix never relaxes the never-allowed tier.
     const std::array<Nat64Prefix, 1> aws{prefix("fd00:ec2::/96")};
     CHECK(classify_ipv6(v6("fd00:ec2::254"), aws) == AddressClass::CloudMetadata);
+    // The same holds for the whole AWS block, the Google and Oracle addresses and 192.0.0.192
+    // reached through a prefix that covers them.
+    const std::array<Nat64Prefix, 1> aws_block{prefix("fd00:ec2::/32")};
+    CHECK(classify_ipv6(v6("fd00:ec2::808:808"), aws_block) == AddressClass::CloudMetadata);
+    CHECK(classify_ipv6(v6("fd00:ec2:ffff:ffff:ffff:ffff:ffff:ffff"), aws_block) ==
+          AddressClass::CloudMetadata);
+    const std::array<Nat64Prefix, 1> google{prefix("fd20:ce::/96")};
+    CHECK(classify_ipv6(v6("fd20:ce::254"), google) == AddressClass::CloudMetadata);
+    const std::array<Nat64Prefix, 1> oracle{prefix("fd00:c1::/96")};
+    CHECK(classify_ipv6(v6("fd00:c1::a9fe:a9fe"), oracle) == AddressClass::CloudMetadata);
+    // A declared prefix embeds the IPv4 metadata address too.
+    CHECK(classify_ipv6(v6("fd00::c000:c0"), ula) == AddressClass::CloudMetadata);
+}
+
+TEST_CASE("OIDC egress: the added cloud metadata addresses are in the tier no switch opens",
+          "[oidc][oidc_egress][security]") {
+    const char* metadata[] = {"192.0.0.192",
+                              "fd00:ec2::",
+                              "fd00:ec2::253",
+                              "fd00:ec2::254",
+                              "fd00:ec2:ffff:ffff:ffff:ffff:ffff:ffff",
+                              "fd20:ce::254",
+                              "fd00:c1::a9fe:a9fe",
+                              "::ffff:192.0.0.192",
+                              "::ffff:0:c000:c0",
+                              "::c000:c0",
+                              "64:ff9b::c000:c0",
+                              "2002:c000:c0::1"};
+    for (const char* t : metadata) {
+        CAPTURE(t);
+        const auto c = classify_text(t);
+        CHECK(c == AddressClass::CloudMetadata);
+        CHECK(decision(c, false) == Verdict::Refuse);
+        CHECK(decision(c, true) == Verdict::Refuse);
+        CHECK(decision(c, true, true) == Verdict::Refuse);
+    }
+    // Next to each one, the neighbour keeps its own class: the switch still opens it.
+    const Row neighbours[] = {{"192.0.0.191", AddressClass::OtherNonGlobal},
+                              {"192.0.0.193", AddressClass::OtherNonGlobal},
+                              {"fd00:ec3::", AddressClass::UniqueLocal},
+                              {"fd20:ce::253", AddressClass::UniqueLocal},
+                              {"fd00:c1::a9fe:a9ff", AddressClass::UniqueLocal}};
+    for (const auto& r : neighbours) {
+        CAPTURE(r.text);
+        const auto c = classify_text(r.text);
+        CHECK(c == r.cls);
+        CHECK(decision(c, false) == Verdict::Refuse);
+        CHECK(decision(c, true) == Verdict::Allow);
+    }
+    // The rest of the IETF protocol block keeps its class, including the RFC 7050 probe
+    // addresses that prefix discovery relies on.
+    CHECK(classify_text("192.0.0.170") == AddressClass::OtherNonGlobal);
+    CHECK(classify_text("192.0.0.171") == AddressClass::OtherNonGlobal);
 }
 
 TEST_CASE("OIDC egress NAT64: what the prefix list does not touch stays as it was",

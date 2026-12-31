@@ -15,8 +15,11 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <expected>
 #include <iterator>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <vector>
 
@@ -469,4 +472,384 @@ TEST_CASE("destination policy: public_only refuses a name with any private answe
     CHECK(verdict({"93.184.216.34", "10.0.0.7"}) == kRefused);
     CHECK(verdict({"127.0.0.1", "93.184.216.34"}) == kRefused);
     CHECK(vet_delivery_destination("https://10.0.0.7/x", policy).verdict == kRefused);
+}
+
+// ---------------------------------------------------------------------------------------------
+// AddressRules: declared NAT64 prefixes that only refuse, and this server's own addresses.
+// Documentation-free public addresses are used where a case must pass the public_only class check;
+// the own-address cases that need a non-public class use the legacy tier.
+// ---------------------------------------------------------------------------------------------
+namespace {
+namespace eg = yuzu::server::oidc::egress;
+
+const DestinationPolicy kPublicOnly = DestinationPolicy::public_only();
+using OwnReply = std::expected<std::vector<std::string>, net::OwnAddressesError>;
+
+// The first `length` bits of 2a0e:b107:122:344:5566:7788:99aa:bbcc, the rest zero: a prefix in
+// public space, so an address under it is public by its own class.
+eg::Nat64Prefix declared(int length) {
+    eg::Nat64Prefix p;
+    p.bytes = {0x2a, 0x0e, 0xb1, 0x07, 0x01, 0x22, 0x03, 0x44,
+               0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc};
+    p.length = length;
+    for (std::size_t i = static_cast<std::size_t>(length) / 8; i < p.bytes.size(); ++i)
+        p.bytes[i] = 0;
+    return p;
+}
+
+// `v4` under `p`, with the octet positions of RFC 6052 section 2.2 written out here: the address's
+// byte index of each of the four octets. Byte 8 is the reserved octet and stays zero.
+std::string under(const eg::Nat64Prefix& p, const eg::Ipv4& v4) {
+    std::array<std::size_t, 4> at{};
+    switch (p.length) {
+    case 32:
+        at = {4, 5, 6, 7};
+        break;
+    case 40:
+        at = {5, 6, 7, 9};
+        break;
+    case 48:
+        at = {6, 7, 9, 10};
+        break;
+    case 56:
+        at = {7, 9, 10, 11};
+        break;
+    case 64:
+        at = {9, 10, 11, 12};
+        break;
+    default:
+        at = {12, 13, 14, 15};
+        break;
+    }
+    auto a = p.bytes;
+    for (std::size_t i = 0; i < 4; ++i)
+        a[at[i]] = v4[i];
+    std::string out;
+    for (std::size_t g = 0; g < 8; ++g) {
+        char buf[8];
+        std::snprintf(buf, sizeof(buf), "%x", (a[2 * g] << 8) | a[2 * g + 1]);
+        out += (g ? ":" : "") + std::string(buf);
+    }
+    return out;
+}
+
+constexpr eg::Ipv4 kPublicV4{93, 184, 216, 34};
+const std::string kPublicText = "93.184.216.34";
+
+// A rules object whose own-address reader counts its calls and the budget it was given.
+struct Probe {
+    AddressRules rules;
+    int calls{0};
+    std::chrono::milliseconds seen_budget{-1};
+    Probe(std::vector<eg::Nat64Prefix> prefixes, OwnReply reply) {
+        rules.nat64_prefixes = std::move(prefixes);
+        rules.own_addresses = [this, reply = std::move(reply)](std::chrono::milliseconds b) {
+            ++calls;
+            seen_budget = b;
+            return reply;
+        };
+    }
+    Probe(const Probe&) = delete;
+};
+
+OwnReply own_is(std::vector<std::string> a) {
+    return OwnReply{std::move(a)};
+}
+OwnReply own_fails(net::OwnAddressesError e) {
+    return std::unexpected(e);
+}
+
+VettedDestination by_literal(const DestinationPolicy& policy, const std::string& addr,
+                             const AddressRules* rules) {
+    const std::string url =
+        addr.find(':') == std::string::npos ? "http://" + addr + "/h" : "http://[" + addr + "]/h";
+    auto never = [](const std::string&) {
+        return answer({});
+    };
+    return vet_delivery_destination(url, policy, std::chrono::seconds(1), never, {}, rules);
+}
+
+VettedDestination by_name(const DestinationPolicy& policy, const std::vector<std::string>& addrs,
+                          const AddressRules* rules) {
+    auto lookup = [addrs](const std::string&) {
+        return answer(addrs);
+    };
+    return vet_delivery_destination("https://h.example/x", policy, std::chrono::seconds(1), lookup,
+                                    {}, rules);
+}
+
+VettedDestination by_answer(const DestinationPolicy& policy, const std::vector<std::string>& addrs,
+                            const AddressRules* rules) {
+    return vet_resolved_addresses("h.example", policy, addrs, rules);
+}
+
+// One single-address case through the literal host, a resolved name and a bare resolver answer: the
+// three must agree. `reads` is how often the own-address set was read on each path.
+void check_all(Probe& probe, const DestinationPolicy& policy, const std::string& addr,
+               DestinationVerdict want, const char* refused_class, int reads) {
+    INFO(addr);
+    const std::array<VettedDestination (*)(const DestinationPolicy&,
+                                           const std::vector<std::string>&, const AddressRules*),
+                     2>
+        multi{by_name, by_answer};
+    probe.calls = 0;
+    const auto lit = by_literal(policy, addr, &probe.rules);
+    CHECK(lit.verdict == want);
+    CHECK(probe.calls == reads);
+    CHECK(lit.pinned_ips.empty());
+    if (want == DestinationVerdict::Refused)
+        CHECK(std::string{lit.refused_class} == refused_class);
+    for (const auto path : multi) {
+        probe.calls = 0;
+        const auto v = path(policy, {addr}, &probe.rules);
+        CHECK(v.verdict == want);
+        CHECK(probe.calls == reads);
+        CHECK(v.pinned_ips.size() == (want == kAllow ? 1U : 0U));
+        if (want == DestinationVerdict::Refused)
+            CHECK(std::string{v.refused_class} == refused_class);
+    }
+}
+
+constexpr int kLengths[] = {32, 40, 48, 56, 64, 96};
+} // namespace
+
+TEST_CASE("address rules: a declared prefix of every length refuses the class of what it embeds",
+          "[outbound_destination_guard][security]") {
+    struct Row {
+        eg::Ipv4 v4;
+        const char* label; // empty = allowed
+    };
+    const Row rows[] = {
+        {{10, 0, 0, 5}, "private"},           {{127, 0, 0, 1}, "loopback"},
+        {{169, 254, 169, 254}, "link-local"}, {{168, 63, 129, 16}, "cloud-metadata"},
+        {{192, 168, 1, 1}, "private"},        {kPublicV4, ""}};
+    for (const int length : kLengths) {
+        const auto p = declared(length);
+        for (const auto& r : rows) {
+            const auto addr = under(p, r.v4);
+            INFO("length " << length << " address " << addr);
+            Probe probe({p}, own_is({}));
+            const bool refused = std::string(r.label) != "";
+            check_all(probe, kPublicOnly, addr, refused ? kRefused : kAllow, r.label,
+                      refused ? 0 : 1);
+            // The same address with no prefix declared, or with a prefix elsewhere, is judged by
+            // its own public class: a prefix nobody declared is not recognised.
+            Probe none({}, own_is({}));
+            check_all(none, kPublicOnly, addr, kAllow, "", 1);
+            eg::Nat64Prefix elsewhere = declared(48);
+            elsewhere.bytes[5] = 0xff;
+            Probe other({elsewhere}, own_is({}));
+            check_all(other, kPublicOnly, addr, kAllow, "", 1);
+            // The legacy tier allows private and loopback, still refuses the never-allowed tier.
+            Probe legacy({p}, own_is({}));
+            const bool never =
+                std::string(r.label) == "link-local" || std::string(r.label) == "cloud-metadata";
+            check_all(legacy, kLegacy, addr, never ? kRefused : kAllow, r.label, never ? 0 : 1);
+        }
+    }
+}
+
+TEST_CASE("address rules: a declared prefix can only refuse, never permit",
+          "[outbound_destination_guard][security]") {
+    // Each block is refused by its own class; a prefix over it that embeds a public address changes
+    // nothing. The answer with the prefix equals the answer without rules.
+    struct Row {
+        const char* prefix;
+        const char* addr;
+        const char* label;
+        bool legacy_allowed;
+    };
+    const Row rows[] = {{"fd00:1234::/32", "fd00:1234:5db8:d822::", "unique-local", true},
+                        {"2001:db8::/32", "2001:db8:5db8:d822::", "non-global", true},
+                        {"fe80::/32", "fe80:0:5db8:d822::", "link-local", false},
+                        {"ff00::/32", "ff00:0:5db8:d822::", "multicast", false}};
+    for (const auto& r : rows) {
+        INFO(r.addr);
+        const auto p = eg::parse_nat64_prefix(r.prefix);
+        REQUIRE(p.has_value());
+        Probe probe({*p}, own_is({}));
+        check_all(probe, kPublicOnly, r.addr, kRefused, r.label, 0);
+        Probe legacy({*p}, own_is({}));
+        check_all(legacy, kLegacy, r.addr, r.legacy_allowed ? kAllow : kRefused, r.label,
+                  r.legacy_allowed ? 1 : 0);
+        CHECK(by_answer(kPublicOnly, {r.addr}, nullptr).verdict == kRefused);
+        CHECK((by_answer(kLegacy, {r.addr}, nullptr).verdict == kAllow) == r.legacy_allowed);
+    }
+}
+
+TEST_CASE(
+    "address rules: an IPv4 address ignores the declared prefixes and a refused member refuses all",
+    "[outbound_destination_guard][security]") {
+    const auto p = declared(96);
+    Probe probe({p}, own_is({}));
+    check_all(probe, kPublicOnly, kPublicText, kAllow, "", 1);
+    // One answer that embeds a private address refuses the name, in either position.
+    const auto bad = under(p, {10, 0, 0, 5});
+    const auto good = under(p, kPublicV4);
+    probe.calls = 0;
+    CHECK(by_name(kPublicOnly, {kPublicText, bad}, &probe.rules).verdict == kRefused);
+    CHECK(by_name(kPublicOnly, {bad, kPublicText}, &probe.rules).verdict == kRefused);
+    CHECK(probe.calls == 0);
+    // Connect order is kept: IPv4 first.
+    const auto v = by_name(kPublicOnly, {good, kPublicText}, &probe.rules);
+    REQUIRE(v.verdict == kAllow);
+    CHECK(v.pinned_ips == std::vector<std::string>{kPublicText, good});
+}
+
+TEST_CASE("address rules: the server's own addresses are refused, by the address and by every form "
+          "it embeds",
+          "[outbound_destination_guard][security]") {
+    const std::string own6 = "2a0e:b107::7";
+    const auto p96 = declared(96);
+    const auto p64 = declared(64);
+    Probe probe({p96, p64}, own_is({kPublicText, own6}));
+    // Public by class, so the public_only tier reaches the own-address comparison.
+    for (const auto& addr : std::vector<std::string>{kPublicText, own6, "::ffff:93.184.216.34",
+                                                     "2002:5db8:d822::1", "64:ff9b::5db8:d822",
+                                                     under(p96, kPublicV4), under(p64, kPublicV4)})
+        check_all(probe, kPublicOnly, addr, kRefused, "own-address", 1);
+    // Forms the classifier puts in the non-global class pass the legacy tier, then are caught here.
+    for (const auto& addr : std::vector<std::string>{"::ffff:0:5db8:d822", "::5db8:d822"})
+        check_all(probe, kLegacy, addr, kRefused, "own-address", 1);
+    for (const auto& addr : std::vector<std::string>{"::ffff:0:5db8:d822", "::5db8:d822"})
+        check_all(probe, kPublicOnly, addr, kRefused, "non-global", 0);
+    // Not own: another address, and the prefix forms when their prefix is not declared.
+    for (const auto& addr :
+         std::vector<std::string>{"93.184.216.35", "2a0e:b107::8", "2002:5db8:d823::1",
+                                  "64:ff9b::5db8:d823", under(p96, {93, 184, 216, 35})})
+        check_all(probe, kPublicOnly, addr, kAllow, "", 1);
+    Probe undeclared({}, own_is({kPublicText}));
+    check_all(undeclared, kPublicOnly, under(p96, kPublicV4), kAllow, "", 1);
+    check_all(undeclared, kPublicOnly, under(p64, kPublicV4), kAllow, "", 1);
+}
+
+TEST_CASE("address rules: an own address is found in any position of an answer, with one read",
+          "[outbound_destination_guard][security]") {
+    const std::string other1 = "93.184.216.35";
+    const std::string other2 = "2a0e:b107::8";
+    Probe probe({}, own_is({kPublicText}));
+    const std::vector<std::vector<std::string>> answers{{kPublicText, other1, other2},
+                                                        {other1, kPublicText, other2},
+                                                        {other1, other2, kPublicText},
+                                                        {other2, kPublicText}};
+    for (const auto& a : answers) {
+        probe.calls = 0;
+        const auto v = by_name(kPublicOnly, a, &probe.rules);
+        CHECK(v.verdict == kRefused);
+        CHECK(std::string{v.refused_class} == "own-address");
+        CHECK(v.pinned_ips.empty());
+        CHECK(probe.calls == 1);
+    }
+    probe.calls = 0;
+    const auto ok = by_name(kPublicOnly, {other2, other1}, &probe.rules);
+    CHECK(ok.verdict == kAllow);
+    CHECK(ok.pinned_ips == std::vector<std::string>{other1, other2});
+    CHECK(probe.calls == 1);
+    // An own address in the set that the answer does not hold changes nothing.
+    Probe elsewhere({}, own_is({"93.184.216.99", "2a0e:b107::99"}));
+    CHECK(by_name(kPublicOnly, {other1, other2}, &elsewhere.rules).verdict == kAllow);
+    CHECK(elsewhere.calls == 1);
+}
+
+TEST_CASE("address rules: the class judgement comes first, for a literal host too, and the set is "
+          "not read",
+          "[outbound_destination_guard][security]") {
+    // The address is both refused by class and own: the class is the answer.
+    Probe probe({}, own_is({"169.254.169.254", "10.0.0.5"}));
+    check_all(probe, kPublicOnly, "169.254.169.254", kRefused, "link-local", 0);
+    check_all(probe, kPublicOnly, "10.0.0.5", kRefused, "private", 0);
+    // A refused member after an own member: the whole answer is refused by class, nothing read.
+    probe.calls = 0;
+    const auto v = by_name(kPublicOnly, {kPublicText, "169.254.169.254"}, &probe.rules);
+    CHECK(v.verdict == kRefused);
+    CHECK(std::string{v.refused_class} == "link-local");
+    CHECK(probe.calls == 0);
+    // Nothing is read for an answer that is empty, not an address, unresolved or busy.
+    Probe failing({}, own_fails(net::OwnAddressesError::kUnavailable));
+    CHECK(by_answer(kPublicOnly, {}, &failing.rules).verdict == DestinationVerdict::Unresolved);
+    CHECK(by_answer(kPublicOnly, {"not-an-address"}, &failing.rules).verdict ==
+          DestinationVerdict::Unresolved);
+    CHECK(by_name(kPublicOnly, {}, &failing.rules).verdict == DestinationVerdict::Unresolved);
+    auto lookup = [](const std::string&) {
+        return answer({kPublicText});
+    };
+    const auto tiny = std::make_shared<net::ResolverPool>(0);
+    CHECK(vet_delivery_destination("http://busy.example/x", kPublicOnly, std::chrono::seconds(1),
+                                   lookup, tiny, &failing.rules)
+              .verdict == DestinationVerdict::ResolverBusy);
+    CHECK(failing.calls == 0);
+}
+
+TEST_CASE("address rules: an own-address set that cannot be read is unknown, never empty",
+          "[outbound_destination_guard][security]") {
+    const auto unknown = DestinationVerdict::OwnAddressesUnknown;
+    for (const auto e : {net::OwnAddressesError::kUnavailable, net::OwnAddressesError::kBusy}) {
+        Probe probe({}, own_fails(e));
+        check_all(probe, kPublicOnly, kPublicText, unknown, "", 1);
+        check_all(probe, kPublicOnly, "2a0e:b107::8", unknown, "", 1);
+        check_all(probe, kLegacy, "10.0.0.5", unknown, "", 1);
+    }
+    // No reader at all.
+    AddressRules unset;
+    CHECK(by_literal(kPublicOnly, kPublicText, &unset).verdict == unknown);
+    CHECK(by_name(kPublicOnly, {kPublicText}, &unset).verdict == unknown);
+    CHECK(by_answer(kPublicOnly, {kPublicText}, &unset).verdict == unknown);
+    // An entry that is not an address makes the whole set untrusted, wherever it stands.
+    for (const auto& set :
+         {std::vector<std::string>{"garbage"}, std::vector<std::string>{"garbage", "93.184.216.99"},
+          std::vector<std::string>{"93.184.216.99", "garbage"}}) {
+        Probe probe({}, own_is(set));
+        check_all(probe, kPublicOnly, kPublicText, unknown, "", 1);
+    }
+    // A set that was read and holds nothing is an answer, not an error.
+    Probe empty({}, own_is({}));
+    check_all(empty, kPublicOnly, kPublicText, kAllow, "", 1);
+    // The verdict has its own label and no address.
+    const auto v = by_literal(kPublicOnly, kPublicText, &unset);
+    CHECK(std::string{destination_cause(v.verdict)} == "destination_own_addresses_unknown");
+    CHECK(std::string{v.refused_class}.empty());
+    CHECK(v.pinned_ips.empty());
+}
+
+TEST_CASE("address rules: the lookup and the own-address read share one timeout",
+          "[outbound_destination_guard][security]") {
+    // The lookup takes at least 100 ms of a 300 ms budget, so the read gets at most 200 ms.
+    Probe probe({}, own_is({}));
+    auto slow = [](const std::string&) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        return answer({kPublicText});
+    };
+    const auto v = vet_delivery_destination("https://h.example/x", kPublicOnly,
+                                            std::chrono::milliseconds(300), slow, {}, &probe.rules);
+    CHECK(v.verdict == kAllow);
+    CHECK(probe.calls == 1);
+    CHECK(probe.seen_budget <= std::chrono::milliseconds(200));
+    CHECK(probe.seen_budget > std::chrono::milliseconds(0));
+    // A literal needs no lookup: the read gets the whole timeout. A bare answer has 3 seconds.
+    probe.calls = 0;
+    (void)by_literal(kPublicOnly, kPublicText, &probe.rules);
+    CHECK(probe.seen_budget == std::chrono::seconds(1));
+    (void)vet_resolved_addresses("h.example", kPublicOnly, {kPublicText}, &probe.rules);
+    CHECK(probe.seen_budget == std::chrono::seconds(3));
+}
+
+TEST_CASE("address rules: null rules leave the answers of the legacy tier alone",
+          "[outbound_destination_guard][security]") {
+    const auto p = declared(96);
+    for (const auto& addr :
+         std::vector<std::string>{"10.0.0.5", "127.0.0.1", kPublicText, "::ffff:10.0.0.5",
+                                  under(p, {10, 0, 0, 5}), under(p, {127, 0, 0, 1})}) {
+        INFO(addr);
+        CHECK(by_literal(kLegacy, addr, nullptr).verdict == kAllow);
+        CHECK(by_name(kLegacy, {addr}, nullptr).verdict == kAllow);
+        CHECK(by_answer(kLegacy, {addr}, nullptr).verdict == kAllow);
+    }
+    for (const char* addr : {"169.254.169.254", "168.63.129.16", "0.0.0.0", "224.0.0.1"}) {
+        INFO(addr);
+        CHECK(by_literal(kLegacy, addr, nullptr).verdict == kRefused);
+        CHECK(by_answer(kLegacy, {addr}, nullptr).verdict == kRefused);
+    }
+    // The tier of an outbound connection, without rules, is the class rule alone.
+    CHECK(by_answer(kPublicOnly, {under(p, {10, 0, 0, 5})}, nullptr).verdict == kAllow);
+    CHECK(by_answer(kPublicOnly, {"10.0.0.5"}, nullptr).verdict == kRefused);
 }

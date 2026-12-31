@@ -59,6 +59,13 @@ Live from PR 3.5:
  16c. `outbound_credential_trial.{hpp,cpp}`: never names `OAuthTokenSource`, starts no thread and
      sleeps never, calls `call_token_endpoint(` once, and logs through one spdlog call whose
      arguments are the format literal, the connection id and the fixed result.
+Live from the stricter address check:
+ 18. the address rules of an outbound connection in `server.cpp`: ONE `AddressRules` object, made
+     before the connection store from the `--oidc-nat64-prefix` parse (a failed parse sets
+     `startup_failed_` in the else branch), held in `outbound_address_rules_`, and handed to the
+     sender's transport, the credential test's transport and the connection routes, and nowhere
+     else: every `.address_rules` assignment is that member, none is null. A source scan; it does
+     not prove behaviour.
 Check 3 has no target yet (no file includes an outbound store): it is a function with a synthetic
 mutant (a self-test input that must fail) so a target-less check cannot rot. A later PR makes it
 live and extends ONE_ONE_FILES.
@@ -824,6 +831,84 @@ def check17(sender_text):
     if not re.search(r"void\s+OutboundSender::run\s*\(\s*\)\s*\{[^}]*\bWorkerGroup\s+\w+\s*;"
                      r"[^}]*\.\s*start\s*\(", code, re.S):
         problems.append("run() does not start its workers through a WorkerGroup")
+    return problems
+
+
+# --- the address rules of an outbound connection (check 18) -----------------------------------
+_RULES_MAKE_RE = re.compile(r"\bmake_(?:shared|unique)\s*<\s*(?:const\s+)?(?:\w+\s*::\s*)*AddressRules\s*>")
+_RULES_NEW_RE = re.compile(r"\bnew\s+(?:\w+\s*::\s*)*AddressRules\b")
+_RULES_ASSIGN_RE = re.compile(r"\.\s*address_rules\s*=\s*([^,}\n]*)")
+_RULES_MEMBER = "outbound_address_rules_"
+_RULES_IF_RE = re.compile(
+    r"\bif\s*\(\s*auto\s+(\w+)\s*=\s*(?:\w+\s*::\s*)*parse_nat64_prefix_list\s*\(\s*"
+    r"cfg_\s*\.\s*oidc_nat64_prefixes\s*\)\s*\)\s*\{")
+_TRANSPORT_MAKE_RE = re.compile(r"\bmake_unique\s*<\s*outbound::HttplibOutboundTransport\s*>\s*\(")
+
+
+def check18(server_text):
+    """Problems with the address rules of an outbound connection in server.cpp: not one object made
+    once, not made before the connection store, not built from the `--oidc-nat64-prefix` parse
+    with a failed parse refusing the start, not held in `outbound_address_rules_`, not handed to
+    each of the two transports and to the connection routes, a third transport, or an
+    `.address_rules` set to anything but that member (null included). A source scan: it says
+    nothing about what runs."""
+    code = _strip_comments(server_text)
+    problems = []
+
+    def first(pattern):
+        found = re.search(pattern, code)
+        return None if found is None else found.start()
+
+    makes = list(_RULES_MAKE_RE.finditer(code))
+    if len(makes) != 1 or _RULES_NEW_RE.search(code):
+        problems.append("the address rules are not made exactly once, with make_shared")
+    made = makes[0] if makes else None
+    store = first(r"make_unique\s*<\s*outbound::OutboundConnectionStore\s*>")
+    if made is None or store is None or made.start() > store:
+        problems.append("the address rules are not made before the connection store")
+    parsed = False
+    if made is not None:
+        ifs = list(_RULES_IF_RE.finditer(code, 0, made.start()))
+        if ifs:
+            found = ifs[-1]
+            close = _closing(code, found.end() - 1)
+            body = code[found.end():close] if close >= 0 else ""
+            tail = code[close + 1:] if close >= 0 else ""
+            other = re.match(r"\s*else\s*\{", tail)
+            refused = False
+            if other:
+                end = _closing(tail, other.end() - 1)
+                refused = bool(re.search(r"\bstartup_failed_\s*=\s*true\s*;",
+                                         tail[other.end():end if end >= 0 else len(tail)]))
+            uses = re.search(r"\bnat64_prefixes\s*=\s*std::move\s*\(\s*\*\s*" + found.group(1)
+                             + r"\s*\)", body)
+            parsed = close > made.start() and refused and bool(uses)
+    if not parsed:
+        problems.append("the address rules are not built from the --oidc-nat64-prefix parse, or a "
+                        "failed parse does not refuse the start")
+    if first(r"\bshared_ptr\s*<\s*const\s+(?:\w+\s*::\s*)*AddressRules\s*>\s*" + _RULES_MEMBER
+             + r"\s*;") is None:
+        problems.append("outbound_address_rules_ is not declared as a shared_ptr<const AddressRules>")
+    assigns = [m.group(1).strip() for m in _RULES_ASSIGN_RE.finditer(code)]
+    if assigns != [_RULES_MEMBER] * 3:
+        problems.append("the address rules are not given three times, each as outbound_address_rules_")
+    transports = list(_TRANSPORT_MAKE_RE.finditer(code))
+    if len(transports) != 2:
+        problems.append("server.cpp does not make exactly two outbound transports")
+    for m in transports:
+        close = _closing(code, m.end() - 1)
+        args = code[m.end():close if close >= 0 else len(code)]
+        if not re.search(r"TransportConfig\s*\{\s*\.\s*address_rules\s*=\s*" + _RULES_MEMBER
+                         + r"\s*\}", args):
+            problems.append("an outbound transport is not made with the address rules")
+    routes = re.search(r"\bOutboundConnectionRoutes::Deps\s*\{", code)
+    if routes is None:
+        problems.append("the connection routes are not wired")
+    else:
+        end = _closing(code, routes.end() - 1)
+        if not re.search(r"\.\s*address_rules\s*=\s*" + _RULES_MEMBER + r"\s*,",
+                         code[routes.end():end if end >= 0 else len(code)]):
+            problems.append("the connection routes do not get the address rules")
     return problems
 
 
@@ -1607,6 +1692,95 @@ inline constexpr std::array<std::string_view, 4> kReservedHeaders{"Host", "Expec
         # a name only in a comment of the registry is not reserved
         self.assertTrue(check6(self.TRANSPORT, self.REGISTRY.replace(
             '"Host", ', '/* "Host" */ ')))
+
+
+class Check18(unittest.TestCase):
+    GOOD = """
+struct Impl {
+    std::shared_ptr<const AddressRules> outbound_address_rules_;
+    void start() {
+        if (!startup_failed_) {
+            if (auto prefixes = oidc::egress::parse_nat64_prefix_list(cfg_.oidc_nat64_prefixes)) {
+                outbound_address_rules_ = std::make_shared<const AddressRules>(AddressRules{
+                    .nat64_prefixes = std::move(*prefixes),
+                    .own_addresses = net::make_own_addresses_fn({cfg_.listen_address})});
+            } else {
+                spdlog::error("no");
+                startup_failed_ = true;
+            }
+        }
+        a = std::make_unique<outbound::OutboundConnectionStore>(*p, *c, *d);
+        b = std::make_unique<outbound::CredentialTrial>(outbound::CredentialTrial::Config{
+            .transport = std::make_unique<outbound::HttplibOutboundTransport>(
+                outbound::TransportConfig{.address_rules = outbound_address_rules_},
+                net::LookupFn{}, {}, nullptr)});
+        t = std::make_unique<outbound::HttplibOutboundTransport>(
+            outbound::TransportConfig{.address_rules = outbound_address_rules_}, net::LookupFn{},
+            {}, &metrics_);
+        r->register_routes(*w, OutboundConnectionRoutes::Deps{
+                                   .store = s,
+                                   .address_rules = outbound_address_rules_,
+                                   .health_fn = h});
+    }
+};
+"""
+
+    def test_the_real_tree(self):
+        text = (ROOT / SERVER_CPP).read_text(encoding="utf-8", errors="replace")
+        self.assertEqual([], check18(text))
+
+    def test_good_input_passes(self):
+        self.assertEqual([], check18(self.GOOD))
+
+    def test_mutants(self):
+        rules_if = "if (auto prefixes = oidc::egress::parse_nat64_prefix_list(cfg_.oidc_nat64_prefixes)) {"
+        transport = "outbound::TransportConfig{.address_rules = outbound_address_rules_}"
+        for old, new in (
+                # a second object, or none
+                ("        a = std::make_unique<outbound::OutboundConnectionStore>",
+                 "        o = std::make_shared<const AddressRules>(AddressRules{});\n"
+                 "        a = std::make_unique<outbound::OutboundConnectionStore>"),
+                ("std::make_shared<const AddressRules>(AddressRules{", "AddressRules{"),
+                # made after the connection store
+                ("        a = std::make_unique<outbound::OutboundConnectionStore>(*p, *c, *d);\n",
+                 ""),
+                # a failed parse does not refuse the start
+                ("                startup_failed_ = true;\n", "                (void)0;\n"),
+                ("            } else {\n                spdlog::error(\"no\");\n"
+                 "                startup_failed_ = true;\n            }\n", "            }\n"),
+                # not built from the declared prefixes
+                (".nat64_prefixes = std::move(*prefixes)", ".nat64_prefixes = {}"),
+                (rules_if, "if (auto prefixes = parse_other(cfg_.oidc_nat64_prefixes)) {"),
+                # a place that does not receive it, or gets null
+                (transport, "outbound::TransportConfig{}"),
+                ("outbound::TransportConfig{.address_rules = outbound_address_rules_},\n"
+                 "                net::LookupFn{}", "outbound::TransportConfig{.address_rules = nullptr},\n"
+                 "                net::LookupFn{}"),
+                (".address_rules = outbound_address_rules_,\n                                   .health_fn",
+                 ".health_fn"),
+                (".address_rules = outbound_address_rules_,\n                                   .health_fn",
+                 ".address_rules = nullptr,\n                                   .health_fn"),
+                (".address_rules = outbound_address_rules_,\n                                   .health_fn",
+                 ".address_rules = {},\n                                   .health_fn"),
+                # a third transport
+                ("        r->register_routes",
+                 "        u = std::make_unique<outbound::HttplibOutboundTransport>(\n"
+                 "            outbound::TransportConfig{.address_rules = outbound_address_rules_});\n"
+                 "        r->register_routes"),
+                # not held in the member
+                ("    std::shared_ptr<const AddressRules> outbound_address_rules_;\n", ""),
+        ):
+            self.assertIn(old, self.GOOD, old)
+            self.assertTrue(check18(self.GOOD.replace(old, new, 1)), old)
+        store = "        a = std::make_unique<outbound::OutboundConnectionStore>(*p, *c, *d);\n"
+        early = self.GOOD.replace(store, "").replace("        if (!startup_failed_) {",
+                                                      store + "        if (!startup_failed_) {")
+        self.assertIn("not made before the connection store", "\n".join(check18(early)))
+        self.assertTrue(check18(""))
+
+    def test_a_comment_is_not_wiring(self):
+        text = self.GOOD.replace("startup_failed_ = true;", "// startup_failed_ = true;")
+        self.assertTrue(check18(text))
 
 
 class TargetlessMutants(unittest.TestCase):

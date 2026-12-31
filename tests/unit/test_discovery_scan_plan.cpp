@@ -579,6 +579,15 @@ TEST_CASE("discovery: every swept host is judged, not the CIDR base",
     CHECK(az.refused == 1);
     CHECK(az.allowed == std::vector<std::string>{"168.63.129.15", "168.63.129.17"});
 
+    // 192.0.0.192 is one metadata address inside an otherwise-allowed IETF block, with and without
+    // the loopback opt-in; its neighbours are swept.
+    for (const auto* policy : {&strict, &loop}) {
+        auto oracle =
+            filter_hosts_by_policy({"192.0.0.191", "192.0.0.192", "192.0.0.193"}, *policy);
+        CHECK(oracle.refused == 1);
+        CHECK(oracle.allowed == std::vector<std::string>{"192.0.0.191", "192.0.0.193"});
+    }
+
     // Loopback follows the opt-in; link-local never does.
     CHECK(filter_hosts_by_policy({"127.0.0.1", "127.0.0.2"}, strict).refused == 2);
     CHECK(filter_hosts_by_policy({"127.0.0.1", "127.0.0.2"}, loop).refused == 0);

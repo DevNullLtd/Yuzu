@@ -1207,7 +1207,8 @@ struct WireRig {
     std::unique_ptr<Trial> trial;
 
     explicit WireRig(fv::ListenerOptions options, std::chrono::milliseconds deadline = 3s,
-                     bool loopback_allowed = true) {
+                     bool loopback_allowed = true,
+                     std::shared_ptr<const yuzu::server::AddressRules> rules = {}) {
         listener = std::make_unique<fv::Listener>(std::move(options));
         REQUIRE(listener->ok());
         Trial::Config cfg;
@@ -1219,8 +1220,10 @@ struct WireRig {
             c.spec.oauth.token_path = "/oauth/token";
             return OpenedNext{std::move(c), opened(client_id, client_secret)};
         };
+        auto transport_config = tst::test_config();
+        transport_config.address_rules = std::move(rules);
         cfg.transport = std::make_unique<HttplibOutboundTransport>(
-            tst::test_config(), tst::fixed_lookup({"127.0.0.1"}),
+            transport_config, tst::fixed_lookup({"127.0.0.1"}),
             std::make_shared<tst::net::ResolverPool>());
         cfg.url_scheme = "http";
         if (loopback_allowed)
@@ -1373,6 +1376,63 @@ TEST_CASE("T-TRIAL wire: a private address is refused, and nothing is sent",
     CHECK(out->status_class == "none");
     std::this_thread::sleep_for(tst::kQuiet);
     CHECK(rig.listener->accepted() == 0);
+}
+
+namespace {
+
+/// This server's own addresses as a test sets them; `rules()` borrows this object.
+struct OwnSet {
+    std::vector<std::string> addresses;
+    std::optional<yuzu::server::net::OwnAddressesError> error;
+    std::atomic<int> reads{0};
+    [[nodiscard]] std::shared_ptr<const yuzu::server::AddressRules> rules() {
+        yuzu::server::AddressRules r;
+        r.own_addresses = [this](std::chrono::milliseconds)
+            -> std::expected<std::vector<std::string>, yuzu::server::net::OwnAddressesError> {
+            ++reads;
+            if (error)
+                return std::unexpected(*error);
+            return addresses;
+        };
+        return std::make_shared<const yuzu::server::AddressRules>(std::move(r));
+    }
+};
+
+} // namespace
+
+TEST_CASE("T-TRIAL wire: this server's own address is not called, and the set is read for each "
+          "test",
+          "[outbound_credential_trial][outbound_contract][outbound_address_rules]") {
+    OwnSet own;
+    WireRig rig{answering(fv::Script::token_response("wire-token-4", 600)), 3s, true, own.rules()};
+    const auto unavailable = [](const std::expected<TrialResult, ConnectionError>& out) {
+        REQUIRE(out.has_value());
+        CHECK(out->result == "unavailable");
+        CHECK(out->status_class == "none");
+    };
+    // The token endpoint is on an address the server holds.
+    own.addresses = {"127.0.0.1"};
+    unavailable(rig.test());
+    CHECK(own.reads == 1);
+    // The set cannot be read.
+    own.addresses = {};
+    own.error = yuzu::server::net::OwnAddressesError::kUnavailable;
+    unavailable(rig.test(8)); // another connection: one test of a connection per minute
+    CHECK(own.reads == 2);
+    std::this_thread::sleep_for(tst::kQuiet);
+    CHECK(rig.listener->accepted() == 0);
+}
+
+TEST_CASE("T-TRIAL wire: a token endpoint that is not an own address is called",
+          "[outbound_credential_trial][outbound_contract][outbound_address_rules]") {
+    OwnSet own;
+    own.addresses = {"192.0.2.1"};
+    WireRig rig{answering(fv::Script::token_response("wire-token-5", 600)), 3s, true, own.rules()};
+    const auto out = rig.test();
+    REQUIRE(out.has_value());
+    CHECK(out->result == "ok");
+    CHECK(own.reads == 1);
+    CHECK(rig.records(1).size() == 1);
 }
 
 TEST_CASE("T-TRIAL wire: two tests against a held vendor run at once and a repeat is refused",

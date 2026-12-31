@@ -12,7 +12,9 @@
 #include <nlohmann/json.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
+#include <expected>
 #include <memory>
 #include <optional>
 #include <string>
@@ -1024,4 +1026,151 @@ TEST_CASE("audit detail: an oauth connection names the token origin and style, n
         connection_audit_detail("c", spec_for(AuthScheme::Basic), CredentialChange::Set);
     CHECK(other.find("token_url") == std::string::npos);
     CHECK(other.find("client_auth") == std::string::npos);
+}
+
+namespace {
+
+using yuzu::server::AddressRules;
+using yuzu::server::net::OwnAddressesError;
+
+/// Rules whose own-address reader answers `own` (or `error`) and counts its reads.
+std::shared_ptr<const AddressRules>
+own_rules(std::vector<std::string> own, std::shared_ptr<std::atomic<int>> reads,
+          std::optional<OwnAddressesError> error = std::nullopt,
+          std::vector<yuzu::server::oidc::egress::Nat64Prefix> prefixes = {}) {
+    AddressRules r;
+    r.nat64_prefixes = std::move(prefixes);
+    r.own_addresses = [own = std::move(own), reads, error](std::chrono::milliseconds)
+        -> std::expected<std::vector<std::string>, OwnAddressesError> {
+        reads->fetch_add(1);
+        if (error)
+            return std::unexpected(*error);
+        return own;
+    };
+    return std::make_shared<const AddressRules>(std::move(r));
+}
+
+} // namespace
+
+TEST_CASE("judge_host: this server's own address is refused, however it is spelled",
+          "[outbound_connection_admin][outbound_address_rules]") {
+    const auto lookups = std::make_shared<std::atomic<int>>(0);
+    const auto reads = std::make_shared<std::atomic<int>>(0);
+    const auto pool = std::make_shared<net::ResolverPool>(kHostLookupPoolSize);
+    const auto rules = own_rules({"93.184.216.34"}, reads);
+    const auto lookup = fake_lookup(net::ResolveStatus::kOk, {"93.184.216.35"}, lookups);
+    auto spec = spec_for(AuthScheme::None);
+
+    // A literal: the IPv4 address, its IPv4-mapped and 6to4 spellings.
+    for (const char* host : {"93.184.216.34", "::ffff:5db8:d822", "2002:5db8:d822::1"}) {
+        CAPTURE(host);
+        spec.host = host;
+        reads->store(0);
+        CHECK(judge_host(spec, lookup, pool, rules.get()) == HostVerdict::Refused);
+        CHECK(reads->load() == 1);
+    }
+    CHECK(lookups->load() == 0);
+
+    // Another public address passes, and so does no rules at all.
+    spec.host = "93.184.216.99";
+    CHECK(judge_host(spec, lookup, pool, rules.get()) == HostVerdict::Allowed);
+    spec.host = "93.184.216.34";
+    CHECK(judge_host(spec, lookup, pool, nullptr) == HostVerdict::Allowed);
+
+    // A name: refused when ANY answer is the server's own, with one lookup and one read.
+    spec = spec_for(AuthScheme::None);
+    reads->store(0);
+    const auto answers = [&](std::vector<std::string> a) {
+        return judge_host(spec, fake_lookup(net::ResolveStatus::kOk, std::move(a), lookups), pool,
+                          rules.get());
+    };
+    CHECK(answers({"93.184.216.35", "93.184.216.34"}) == HostVerdict::Refused);
+    CHECK(answers({"2606:4700::1111", "93.184.216.34"}) == HostVerdict::Refused);
+    CHECK(answers({"93.184.216.35", "2606:4700::1111"}) == HostVerdict::Allowed);
+    CHECK(reads->load() == 3);
+    CHECK(lookups->load() == 3);
+
+    // An address refused by its class is refused before the set is read.
+    reads->store(0);
+    CHECK(answers({"93.184.216.34", "10.0.0.1"}) == HostVerdict::Refused);
+    CHECK(reads->load() == 0);
+}
+
+TEST_CASE("judge_host: a declared prefix only adds refusals",
+          "[outbound_connection_admin][outbound_address_rules]") {
+    const auto prefix = yuzu::server::oidc::egress::parse_nat64_prefix("2606:4700::/96");
+    REQUIRE(prefix.has_value());
+    const auto reads = std::make_shared<std::atomic<int>>(0);
+    const auto pool = std::make_shared<net::ResolverPool>(kHostLookupPoolSize);
+    const auto none =
+        fake_lookup(net::ResolveStatus::kOk, {}, std::make_shared<std::atomic<int>>(0));
+    const auto declared = own_rules({"93.184.216.34"}, reads, std::nullopt, {*prefix});
+    const auto undeclared = own_rules({"93.184.216.34"}, reads);
+    auto spec = spec_for(AuthScheme::None);
+
+    // 10.0.0.1, 169.254.169.254, 127.0.0.1 and the server's own 93.184.216.34 under the prefix.
+    for (const char* host : {"2606:4700::a00:1", "2606:4700::a9fe:a9fe", "2606:4700::7f00:1",
+                             "2606:4700::5db8:d822"}) {
+        CAPTURE(host);
+        spec.host = host;
+        CHECK(judge_host(spec, none, pool, declared.get()) == HostVerdict::Refused);
+        // The prefix is not recognised when nobody declared it.
+        CHECK(judge_host(spec, none, pool, undeclared.get()) == HostVerdict::Allowed);
+    }
+    // A public IPv4 address under the prefix, and an address outside it, still pass.
+    spec.host = "2606:4700::5db8:d899";
+    CHECK(judge_host(spec, none, pool, declared.get()) == HostVerdict::Allowed);
+    spec.host = "2606:4700:1::1111";
+    CHECK(judge_host(spec, none, pool, declared.get()) == HostVerdict::Allowed);
+}
+
+TEST_CASE("judge_host: an own-address set that cannot be read is OwnAddressesUnknown",
+          "[outbound_connection_admin][outbound_address_rules]") {
+    const auto reads = std::make_shared<std::atomic<int>>(0);
+    const auto pool = std::make_shared<net::ResolverPool>(kHostLookupPoolSize);
+    const auto lookup = fake_lookup(net::ResolveStatus::kOk, {"93.184.216.35"},
+                                    std::make_shared<std::atomic<int>>(0));
+    const auto spec = spec_for(AuthScheme::None);
+
+    CHECK(judge_host(spec, lookup, pool,
+                     own_rules({}, reads, OwnAddressesError::kUnavailable).get()) ==
+          HostVerdict::OwnAddressesUnknown);
+    CHECK(judge_host(spec, lookup, pool, own_rules({}, reads, OwnAddressesError::kBusy).get()) ==
+          HostVerdict::OwnAddressesUnknown);
+    CHECK(judge_host(spec, lookup, pool, own_rules({"not-an-address"}, reads).get()) ==
+          HostVerdict::OwnAddressesUnknown);
+    const AddressRules no_reader;
+    CHECK(judge_host(spec, lookup, pool, &no_reader) == HostVerdict::OwnAddressesUnknown);
+
+    // The same for the token host; a refused class is still Refused, with the set unread.
+    auto oauth = oauth_spec();
+    oauth.host = "93.184.216.99";
+    oauth.oauth.token_host = "93.184.216.98";
+    const auto broken = own_rules({}, reads, OwnAddressesError::kUnavailable);
+    CHECK(judge_token_host(oauth, lookup, pool, broken.get()) == HostVerdict::OwnAddressesUnknown);
+    reads->store(0);
+    oauth.oauth.token_host = "10.1.2.3";
+    CHECK(judge_token_host(oauth, lookup, pool, broken.get()) == HostVerdict::Refused);
+    CHECK(reads->load() == 0);
+}
+
+TEST_CASE("judge_token_host: this server's own address is refused",
+          "[outbound_connection_admin][outbound_address_rules]") {
+    const auto reads = std::make_shared<std::atomic<int>>(0);
+    const auto pool = std::make_shared<net::ResolverPool>(kHostLookupPoolSize);
+    const auto lookups = std::make_shared<std::atomic<int>>(0);
+    const auto rules = own_rules({"93.184.216.34"}, reads);
+    auto oauth = oauth_spec();
+    // The connection host is the server's own address; the token host is not.
+    oauth.host = "93.184.216.34";
+    oauth.oauth.token_host = "93.184.216.99";
+    const auto lookup = fake_lookup(net::ResolveStatus::kOk, {"93.184.216.35"}, lookups);
+    CHECK(judge_token_host(oauth, lookup, pool, rules.get()) == HostVerdict::Allowed);
+    CHECK(judge_host(oauth, lookup, pool, rules.get()) == HostVerdict::Refused);
+    // The token host as a name that resolves to an own address.
+    oauth.host = "93.184.216.99";
+    oauth.oauth.token_host = "auth.example.com";
+    CHECK(judge_token_host(oauth, fake_lookup(net::ResolveStatus::kOk, {"93.184.216.34"}, lookups),
+                           pool, rules.get()) == HostVerdict::Refused);
+    CHECK(lookups->load() == 1);
 }
