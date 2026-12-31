@@ -11238,7 +11238,8 @@ groups:
             Outbound requests were held in the last 10 minutes because a connection's client key
             file could not be used on {{ $labels.instance }} (client_key_unavailable) or its client
             certificate is expired or not yet valid (client_certificate_expired). Nothing was sent
-            for them. They are tried again every minute and end expired at their own expiry. Read
+            by these attempts. They are tried again every minute; a held send ends expired at its own expiry and a held
+            check of an unclear send ends probe_timed_out and waits for an operator. Read
             the connections that name a client certificate and repair the key file or replace the
             certificate.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#a-client-key-or-certificate-is-held-or-refused"

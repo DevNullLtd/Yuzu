@@ -160,7 +160,8 @@ administrator, so it must not let the server be pointed at internal addresses.
     server's account or root with no write for group or others; the file is a regular file owned by the
     server's account with no permission for group or others, one hard link and a size of 1 byte to 1 MiB, and the
     folder can be listed and entered by that account. The read runs on a worker thread that the caller waits for
-    at most 5 seconds, one read at a time; a read that does not answer is a hold with the cause `timeout`, and
+    at most 5 seconds, one read at a time on a server, so a stalled read holds every connection with a client
+    certificate and none without one; a read that does not answer is a hold with the cause `timeout`, and
     nothing joins the worker. The bytes go straight into a wiping buffer and are parsed into one
     key for one attempt: nothing is cached, and a key that needs a passphrase is refused, because the loader
     answers every request for one with a refusal. Supported keys are RSA of at least 2048 bits, EC on P-256,
@@ -175,9 +176,11 @@ administrator, so it must not let the server be pointed at internal addresses.
     A create or a replace that names a client certificate loads the identity once, before the store is written
     and before the host is looked up, and refuses `400` `bad_client_key` when the certificate is out of date or
     the key cannot be used. Once the pair matches, it is put on a scratch client context, so a pair that the TLS
-    library will not use (a 1024-bit intermediate, a SHA-1 or MD5 signature) is refused at the write with the
-    same answer. A stored row is read by its form and not by the write policy, so a stored chain that a later
-    build refuses is listed and described, and only its own connection is held. The sender loads the pair
+    library will not use (an intermediate with an RSA key under 2048 bits, for one) is refused at the write with
+    the same answer. A chain in which a certificate that is not self-signed carries a SHA-1 or MD5 signature is
+    refused earlier by the write rules, as `400` `bad_body` naming `tls.client_cert_pem`. A stored row is read
+    by its form and not by the write policy, so a stored chain that the write rules refuse is listed and
+    described, and only its own connection is held. The sender loads the pair
     for every attempt, after the credential step and before the audit row that announces a send. A key that
     cannot be used or a certificate that is out of date is a hold (`client_key_unavailable`,
     `client_certificate_expired`): a first send goes nowhere, so the cause is the server's and the request is not

@@ -948,6 +948,8 @@ TEST_CASE("key_provider: read_key_bytes fills the buffer, and tells the end of t
                 r = read_key_bytes(p.in, buf);
             });
             CHECK(yuzu::test::spin_until([&] { return started.load(); })); // as above: no REQUIRE
+            // The flag is set before the read begins: give the reader time to reach it.
+            std::this_thread::sleep_for(std::chrono::milliseconds{20});
             // Signals to the blocked reader until the handler has run a few times; each one that
             // lands in the read makes it return EINTR.
             const auto sent = yuzu::test::spin_until(

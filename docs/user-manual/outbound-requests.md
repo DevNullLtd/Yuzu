@@ -299,7 +299,7 @@ leader and are dropped by a restart or a change of leader. The
 
 A connection can present a client certificate ([TLS trust
 settings](outbound-connections.md#client-certificate-and-key-file)). Only the server that leads sends. When
-the key file cannot be used on the leader, or reading it takes longer than 5 seconds, or our certificate is out
+the key file cannot be used on the leader, or reading it takes longer than 5 seconds (the leader reads one key at a time, so while a read is stalled every connection with a client certificate is held), or our certificate is out
 of date, the request is held with the reason `client_key_unavailable` or `client_certificate_expired`. If the
 leader lacks the file, everything of that connection holds; a server that lacks it shows that when it takes over.
 

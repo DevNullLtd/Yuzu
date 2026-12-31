@@ -4217,6 +4217,74 @@ TEST_CASE("outbound connection routes[pg]: a replace says what becomes of a clie
     }
 }
 
+namespace {
+
+/// An EC P-256 certificate issued by another name and signed with SHA-1: its chain, written as it
+/// is, holds a certificate that is not self-signed and has a weak signature.
+std::string sha1_issued_certificate() {
+    using namespace yuzu::test::client_fixture_detail;
+    const Owned<EVP_PKEY> key{EVP_PKEY_Q_keygen(nullptr, nullptr, "EC", "P-256")};
+    const Owned<EVP_PKEY> signer{EVP_PKEY_Q_keygen(nullptr, nullptr, "EC", "P-256")};
+    const Owned<X509> x{X509_new()};
+    REQUIRE((key && signer && x));
+    constexpr long kDay = 86400;
+    X509_set_version(x.get(), 2);
+    ASN1_INTEGER_set(X509_get_serialNumber(x.get()), 3);
+    X509_gmtime_adj(X509_getm_notBefore(x.get()), -kDay);
+    X509_gmtime_adj(X509_getm_notAfter(x.get()), 365 * kDay);
+    X509_set_pubkey(x.get(), key.get());
+    const auto name_of = [](X509_NAME* name, const char* cn) {
+        X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
+                                   reinterpret_cast<const unsigned char*>(cn), -1, -1, 0);
+    };
+    name_of(X509_get_subject_name(x.get()), "yuzu-test-client");
+    name_of(X509_get_issuer_name(x.get()), "yuzu-test-authority");
+    const auto add = [&x](int nid, const char* value) {
+        const Owned<X509_EXTENSION> ext{X509V3_EXT_conf_nid(nullptr, nullptr, nid, value)};
+        REQUIRE(ext);
+        REQUIRE(X509_add_ext(x.get(), ext.get(), -1) == 1);
+    };
+    add(NID_basic_constraints, "critical,CA:FALSE");
+    add(NID_key_usage, "critical,digitalSignature");
+    add(NID_ext_key_usage, "clientAuth");
+    REQUIRE(X509_sign(x.get(), signer.get(), EVP_sha1()) > 0);
+    const Owned<BIO> bio{BIO_new(BIO_s_mem())};
+    REQUIRE((bio && PEM_write_bio_X509(bio.get(), x.get()) == 1));
+    return bio_text(bio.get());
+}
+
+} // namespace
+
+TEST_CASE("outbound connection routes[pg]: a client certificate signed with SHA-1 is 400 bad_body at "
+          "create and at replace, and stores nothing",
+          "[pg][outbound_connection_routes][outbound_tls][outbound_client_cert]") {
+    Harness h;
+    h.start();
+    const auto id = h.create(create_body("plain"));
+    const auto before = h.stored(id);
+    const json tls{{"client_cert_pem", sha1_issued_certificate()}, {"client_key", "vendor-a"}};
+    auto create = create_body("mtls");
+    create["tls"] = tls;
+    auto replace = replace_body(before);
+    replace["tls"] = tls;
+    for (const auto& [method, path, request] :
+         {std::tuple{std::string{"POST"}, std::string{kBase}, create},
+          std::tuple{std::string{"PUT"}, path_of(id), replace}}) {
+        INFO(method);
+        h.audit.clear();
+        const auto res = h.call(method, path, request.dump());
+        CHECK(res->status == 400);
+        CHECK(reason_of(*res) == "bad_body");
+        CHECK(message_of(*res) ==
+              "tls.client_cert_pem: the first certificate must be allowed for client use and hold an "
+              "RSA key of 2048 bits or more, an EC key on P-256, P-384 or P-521, or an Ed25519 key; "
+              "no certificate that is not self-signed may be signed with SHA-1 or MD5");
+        CHECK(res->body.find("BEGIN") == std::string::npos);
+    }
+    CHECK(h.count() == 1);
+    CHECK(h.stored(id).spec == before.spec);
+}
+
 TEST_CASE("outbound connection routes[pg]: a pair that load refuses is 400 bad_client_key at create "
           "and at replace, and stores nothing",
           "[pg][outbound_connection_routes][outbound_tls][outbound_client_cert]") {

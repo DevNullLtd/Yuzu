@@ -710,7 +710,8 @@ restart is needed. The key is read into a wiping buffer, parsed, used for that o
 Copies that the TLS library makes while it works are not wiped by Yuzu.
 
 The read is bounded. It runs on a worker thread that the caller waits for, for at most 5 seconds, and only one
-read of the key folder is outstanding at a time. A read that does not answer in time ends that load with the
+read of the key folder is outstanding at a time on a server. While a read is stalled, every connection with a
+client certificate is held until it returns; connections without one are not affected. A read that does not answer in time ends that load with the
 cause `timeout`, and while it has not returned every other load is refused at once with the same cause, so a
 queue of requests for one key does not hold the sender's workers. A result that arrives late is wiped and
 dropped, and the next load works as soon as the read returns. Nothing waits for the worker when the server
@@ -722,16 +723,17 @@ up. The certificate's dates are judged first, before the file is opened, then th
 on a scratch TLS context to see that the TLS library will use it. A failure is `400`
 `bad_client_key` with fixed text that says either that the certificate is out of date (expired, or not yet
 valid) or that the key cannot be used (missing, unsafe, protected by a passphrase, not a supported key, not
-the key of the certificate, or a pair that the TLS library will not use, such as a chain with a 1024-bit
-intermediate or a certificate signed with SHA-1 or MD5). A key that is too large, cannot be read or is not read
+the key of the certificate, or a pair that the TLS library will not use, such as a chain with an intermediate
+whose RSA key is under 2048 bits). A key that is too large, cannot be read or is not read
 within 5 seconds is reported with the same key text. A
 certificate that is not allowed for client use, or whose key type is not supported, is refused earlier, by the
-rules for the text, as `400` `bad_body`. A missing folder is `bad_client_key` like a missing file. Nothing is
+rules for the text, as `400` `bad_body`; so is a chain in which a certificate that is not self-signed carries a
+SHA-1 or MD5 signature, and the refusal names `tls.client_cert_pem`. A missing folder is `bad_client_key` like a missing file. Nothing is
 stored. The check is made on the server that answered the call only.
 
 Every replace whose settings name a client certificate makes this check, so an expired certificate blocks an
 unrelated edit of the connection until the pair is replaced. Pause, resume and delete do not check it and work.
-A stored certificate chain that breaks a rule of the build that reads it does not
+A stored certificate chain that the write rules refuse does not
 make the connection unreadable: it is listed and described as usual, and its requests are held as
 `client_key_unavailable` while every other connection goes on.
 
@@ -749,7 +751,7 @@ delivered request is put off by at least 15 minutes, not 60 seconds, and the req
 
 | Hold | Cause | Clears when |
 |---|---|---|
-| `client_key_unavailable` | the key file is missing, unsafe, too large, unreadable, protected by a passphrase, not a supported key, or does not match the certificate; or the file was not read within 5 seconds (`timeout`); or the TLS library will not use the pair (`unusable`); or a stored certificate chain breaks a rule of the build that reads it (`unsupported`) | the file is put right on this server, or the connection is given a pair that loads: the next attempt reads it again |
+| `client_key_unavailable` | the key file is missing, unsafe, too large, unreadable, protected by a passphrase, not a supported key, or does not match the certificate; or the file was not read within 5 seconds (`timeout`); or the TLS library will not use the pair (`unusable`); or a stored certificate chain is one that the write rules refuse (`unsupported`) | the file is put right on this server, or the connection is given a pair that loads: the next attempt reads it again |
 | `client_certificate_expired` | the time of the attempt is outside the validity of our own certificate: it has expired, or it is not yet valid. Judged before the file is opened | a replace gives the connection a certificate that is valid |
 
 Only the server that leads sends, so these holds are made on the leader. The server log has one warning for

@@ -345,14 +345,16 @@ this build. What it does:
 - **Checked when it is written.** A create or a replace that names a client certificate loads the pair once on
   the server that takes it, before anything is stored and before the host is looked up: `400`
   `bad_client_key` when the certificate is out of date, the key cannot be used on this server, or the TLS library
-  will not use the pair (a SHA-1 signature, an RSA key under 2048 bits anywhere in the chain), and `400`
-  `bad_body` when the certificate is not allowed for client use. The check covers only the server that answered.
+  will not use the pair (an intermediate with an RSA key under 2048 bits, for one), and `400`
+  `bad_body` naming `tls.client_cert_pem` when the certificate is not allowed for client use, has a weak or
+  unsupported key, or a certificate of the chain that is not self-signed carries a SHA-1 or MD5 signature. The check covers only the server that answered.
   Every replace that names a certificate needs a pair that loads, so an expired certificate blocks an unrelated
   edit; pause, resume and delete work. Keys of RSA (2048 bits or more), EC (P-256, P-384, P-521) and Ed25519 are
-  accepted. A stored certificate that a rule refuses later is listed and described as usual, and only its own
+  accepted. A saved connection whose chain the write rules refuse is listed and described as usual, and only its own
   connection holds.
 - **Held when it fails at send time.** The key is read for each attempt and never cached, and a read that takes
-  longer than 5 seconds is given up, so keep the folder on local disk. A key that cannot be used holds the
+  longer than 5 seconds is given up, so keep the folder on local disk. A server reads one key at a time: while a
+  read is stalled, every connection with a client certificate is held, and connections without one are not affected. A key that cannot be used holds the
   request as `client_key_unavailable`, and a certificate that is expired or not yet valid as
   `client_certificate_expired`; a first send that is held sent nothing, and it is tried again every 60 seconds
   until it is delivered or expires. A request whose earlier send was already unclear is different: its
@@ -364,7 +366,8 @@ this build. What it does:
 - **What the vendor receives.** The certificate and key are put on every connection to the vendor, and the
   vendor receives the certificate only when it asks for one and accepts the key and signature type; otherwise
   the request goes out without it and nothing in Yuzu reports that. Under TLS 1.2 our certificate (not the key)
-  is readable on the network path; `min_version` `"1.3"` hides it.
+  is readable on the network path; `min_version` `"1.3"` hides it from the network path, not from a server that is
+  connected to.
 - **A vendor's refusal.** Under TLS 1.2 a vendor that asks for the certificate during the first handshake refuses
   before any request byte, and a mutation is "not sent"; a vendor that asks later (renegotiation) can refuse
   after the request was sent, and that send is unclear. Under TLS 1.3 the refusal arrives after our side of the
@@ -377,7 +380,7 @@ this build. What it does:
   certificate; any other host or port gets the version floor only.
 - **Reads and audit.** The REST view returns `client_cert_pem`, `client_certificate` (`null` or `{sha256,
   not_before, not_after}`, read-only) and `client_key` inside `tls`. The MCP reads return
-  `client_certificate` (a boolean) and `client_certificate_not_after` (an integer or `null`). The `tls=` word of
+  `client_certificate` (a boolean) and `client_certificate_not_after` (an integer or `null`), both required members of the output schemas of `list_outbound_connections` and `get_outbound_connection`. The `tls=` word of
   the connection audit rows carries `client_cert:<16 hex digits>,client_key:<name>,client_cert_not_after:<epoch>`.
   A client that checks the fields of `tls` must accept `client_cert_pem`, `client_certificate` and `client_key`,
   and must leave `client_certificate` out of a replace.

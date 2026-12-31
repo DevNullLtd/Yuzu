@@ -60,8 +60,9 @@ that announces a send (step 8). It covers a send, the automatic check of a class
 look. The validity of our own certificate is judged first, before the file is opened. Nothing is cached: each
 attempt reads the file again, uses the key for that attempt and frees it. The read of the file has a bound of 5
 seconds, as the token call has 10 and the send 30: it runs on a worker that the sender waits for, only one read
-is outstanding, and while one has not returned every other load is refused at once, so a stalled disk holds the
-requests that need the key and does not park the sender's workers. A failure is a hold
+is outstanding on a server, and while one has not returned every other load is refused at once, so a stalled
+disk holds every connection with a client certificate (connections without one are not affected) and does not
+park the sender's workers. A failure is a hold
 (`client_key_unavailable` or `client_certificate_expired`, in the table below), so no `send_intent` or
 `attempt` row is written and nothing reaches the vendor for a first send. The certificate and the key are
 always put on the connection; the vendor receives the certificate only when it asks for one and accepts its key

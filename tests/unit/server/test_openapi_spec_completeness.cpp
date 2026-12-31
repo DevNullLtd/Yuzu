@@ -4536,6 +4536,14 @@ TEST_CASE("openapi_spec_json(): the outbound connection routes document the tls 
     CHECK(has(input.at("description"), "only when it asks for one"));
     CHECK(has(input.at("description"), "Only the server that leads sends"));
     CHECK(has(input.at("description"), "pause, resume and delete work"));
+    // What each refusal is: a weak leaf or a weak signature is the write rules' (bad_body), an
+    // intermediate under 2048 bits is the TLS library's (bad_client_key).
+    CHECK(has(input.at("description"), "is signed with SHA-1 or MD5."));
+    CHECK(has(input.at("description"), "refused as 400 bad_body when its first certificate"));
+    CHECK(has(input.at("description"),
+              "an intermediate with an RSA key under 2048 bits, for one), is 400 bad_client_key"));
+    CHECK(has(input.at("description"), "its requests are held"));
+    CHECK_FALSE(has(input.at("description"), "still"));
     CHECK(has(input.at("description"), "400 bad_body"));
 
     const auto body_schema = [&](const char* path, const char* method) -> const json& {
@@ -4560,6 +4568,7 @@ TEST_CASE("openapi_spec_json(): the outbound connection routes document the tls 
     CHECK(has(put.at("responses").at("400").at("description"), "bad_tls"));
     CHECK(has(put.at("responses").at("400").at("description"), "bad_client_key"));
     const json& post = spec.at("paths").at("/outbound/connections").at("post");
+    CHECK(has(post.at("description"), "a client certificate with the name of its key file"));
     CHECK(has(post.at("responses").at("400").at("description"), "bad_tls"));
     CHECK(has(post.at("responses").at("400").at("description"), "bad_client_key"));
     const json& list = spec.at("paths").at("/outbound/connections").at("get");

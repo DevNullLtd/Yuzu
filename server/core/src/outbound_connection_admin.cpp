@@ -346,7 +346,7 @@ static_assert(kLargestLegalBodyBytes <= kConnectionBodyMaxBytes,
     case TlsFault::ClientCertificateUnusable:
         return "tls.client_cert_pem: the first certificate must be allowed for client use and hold "
                "an RSA key of 2048 bits or more, an EC key on P-256, P-384 or P-521, or an Ed25519 "
-               "key";
+               "key; no certificate that is not self-signed may be signed with SHA-1 or MD5";
     case TlsFault::ClientChainOrder:
         return "tls.client_cert_pem must hold the certificate first, then each certificate "
                "authority that issued the one before it";

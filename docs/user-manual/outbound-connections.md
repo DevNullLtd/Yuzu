@@ -524,7 +524,7 @@ leaves the request in `needs_resolution` (`probe_retry`, then `probe_timed_out` 
 | `409` | `tls_required` | the connection has TLS settings and the body does not state them (hint: send tls with the settings to keep, or null to remove them) |
 | `400` | `bad_tls` | tls settings are not valid: set a CA bundle, a pin, a client certificate or min_version 1.3, or send null |
 | `400` | `bad_body` | fixed text that starts `tls.ca_pem`, `tls.spki_pins`, `tls.min_version`, `tls.client_cert_pem` or `tls.client_key` (for a wrong shape of the whole object, `tls must be null or an object ...`) and never holds a value |
-| `400` | `bad_client_key` | a create or replace names a client certificate and this server cannot use it: fixed text that says either that the certificate is out of date (expired or not yet valid) or that the key cannot be used (missing, unsafe, protected by a passphrase, not a supported key, not the key of the certificate, or a pair the TLS library will not use, such as a certificate signed with SHA-1 or a chain with an RSA key under 2048 bits); a key that is too large, cannot be read or is not read within 5 seconds gets the same text. A certificate that is not allowed for client use is `400` `bad_body` instead |
+| `400` | `bad_client_key` | a create or replace names a client certificate and this server cannot use it: fixed text that says either that the certificate is out of date (expired or not yet valid) or that the key cannot be used (missing, unsafe, protected by a passphrase, not a supported key, not the key of the certificate, or a pair the TLS library will not use, such as a chain with an RSA key under 2048 bits in an intermediate); a key that is too large, cannot be read or is not read within 5 seconds gets the same text. A certificate that is not allowed for client use, one with a weak or unsupported key, and a chain in which a certificate that is not self-signed carries a SHA-1 or MD5 signature are `400` `bad_body` naming `tls.client_cert_pem` instead |
 | `409` | `client_key_unavailable`, `client_certificate_expired` | the test of a staged credential, for a connection that names a client certificate and whose token endpoint is at its own host and port: the key cannot be used, or the certificate is out of date. Nobody is contacted |
 
 **What a read shows.** `tls` is `null`, or `{ca_pem, ca_certificates, spki_pins, min_version, client_cert_pem,
@@ -563,7 +563,7 @@ Only the server that leads sends. If the leader lacks the key file, everything o
 another server lacks it, that shows when it takes over the lead. A successful create or replace checks only
 the server that answered it, so it says nothing about the others. The gauge `yuzu_server_leader_is_leader`
 is `1` on the leader (see [metrics](metrics.md)). Keep the key folder on local disk: a read of the key file
-that takes longer than 5 seconds is given up, and the requests that need the key hold until it is read in time.
+that takes longer than 5 seconds is given up, and the requests that need the key hold until it is read in time. A server reads one key at a time: while a read is stalled, every connection with a client certificate is held until it returns, and connections without one are not affected.
 
 **Owner and mode.** The file must be a regular file owned by the account the server runs as, with no
 permission for group or others, one hard link, and a size from 1 byte to 1 MiB. The folder must be owned by
@@ -637,11 +637,12 @@ cipher. Send the body with `jq -n --rawfile c client.pem '{tls: {client_cert_pem
 **Check before you save, and after.** Make sure the certificate and the key go together:
 `openssl x509 -in client.pem -noout -pubkey | openssl sha256` and `openssl pkey -in vendor_a.key -pubout |
 openssl sha256` print the same value. Save the connection: a refusal is `400` `bad_client_key` and nothing is
-stored. The refusal includes a pair the TLS library will not use, such as a certificate signed with SHA-1 or a
-chain that holds an RSA key under 2048 bits (an intermediate included). Read the connection and compare
+stored. A chain in which a certificate that is not self-signed carries a SHA-1 or MD5 signature is refused as
+`400` `bad_body` naming `tls.client_cert_pem`, like a weak or unsupported key in our certificate. A pair the TLS
+library will not use, such as an intermediate with an RSA key under 2048 bits, is `400` `bad_client_key`. Read the connection and compare
 `tls.client_certificate.sha256` with `openssl x509 -in client.pem -outform DER | openssl dgst -sha256 -hex`,
-look at `not_after`, and send one request. If a rule is tightened after a connection is saved, the read lists and
-describes that connection as usual, its requests hold, and no other connection is affected.
+look at `not_after`, and send one request. A saved connection whose chain the write rules refuse is listed
+and described as usual, its requests hold, and no other connection is affected.
 
 **Who can read the key.** The key is a plain PEM file, protected by its owner and mode only: disk encryption is
 yours to provide. Yuzu supports no hardware module and no secret store for this key. The key is never sent
@@ -652,7 +653,8 @@ signature made in a handshake is good for that one connection only, so naming a 
 away. Even so, a writer can make a connection use any key in the folder, so treat the right to write
 connections as the right to use every key there, and give each vendor its own key. Under TLS 1.2 our
 certificate (not the key) is readable on the network path, and a server that is not the vendor can see it
-before it is refused; `min_version` `"1.3"` hides it. Nobody but the vendor sees the key or any request byte.
+before it is refused. `min_version` `"1.3"` hides it from the network path, not from a server that is
+connected to. Nobody but the vendor sees the key or any request byte.
 
 **Rotate a certificate or a key.** Never overwrite a key file in place: the certificate would stop matching
 and every request would hold as `client_key_unavailable`. Use a new name.
@@ -704,7 +706,7 @@ holds the key's name and one cause word, never a path:
 | `unsupported` | the stored settings do not name a usable certificate and key name |
 | `unusable` | the TLS library will not use the pair |
 | `expired` | our certificate is expired or not yet valid |
-| `timeout` | reading the key took longer than 5 seconds, or an earlier read is not finished |
+| `timeout` | reading the key took longer than 5 seconds, or an earlier read is not finished (a server reads one key at a time, so every connection with a client certificate is refused at once while one read is stalled) |
 
 See [the runbook](../outbound-runbook.md#a-client-key-or-certificate-is-held-or-refused) for the steps.
 

@@ -240,11 +240,11 @@ MUTANTS = [
          "        X509_check_purpose(leaf, X509_PURPOSE_SSL_CLIENT, 0) != 1)\n"
          "        return TlsFault::ClientCertificateUnusable;\n",
          "    X509* leaf = chain.front().cert.get();\n    const EVP_PKEY* key = X509_get0_pubkey(leaf);\n"),
-        ("            return TlsFault::ClientChainOrder;\n    }\n    return std::nullopt;",
+        ("            return TlsFault::ClientChainOrder;\n    }\n    int bits = 0;",
          "            return TlsFault::ClientChainOrder;\n    }\n"
          "    if (key == nullptr || !is_supported_key(key) ||\n"
          "        X509_check_purpose(leaf, X509_PURPOSE_SSL_CLIENT, 0) != 1)\n"
-         "        return TlsFault::ClientCertificateUnusable;\n    return std::nullopt;")]),
+         "        return TlsFault::ClientCertificateUnusable;\n    int bits = 0;")]),
     # "outbound_tls: a client key name"
     ("54-key-name-accepts-a-slash", "outbound_tls.cpp", [
         ("c == '_' || c == '-';\n    });", "c == '_' || c == '-' || c == '/';\n    });")]),
@@ -296,6 +296,20 @@ MUTANTS = [
          "        const auto chain = client_chain_text(settings.client_cert_pem, judge_policy);\n"
          "        if (!judge_policy) {\n        } else if (!chain)\n            return chain.error();\n"
          "        else if (*chain != settings.client_cert_pem)\n            return TlsFault::NotCanonical;\n")]),
+    # "outbound_tls: a certificate that is not self-signed needs a signature of 112 security bits or
+    # more", sections "our certificate signed with SHA-1..." and "an intermediate signed with SHA-1"
+    ("146-signature-strength-not-judged", "outbound_tls.cpp", [
+        ("            (X509_get_signature_info(x.get(), nullptr, nullptr, &bits, nullptr) != 1 || bits < 112))",
+         "            false)")]),
+    # same case, the threshold (a SHA-1 signature has 63 bits)
+    ("147-signature-threshold-lowered", "outbound_tls.cpp", [
+        ("&bits, nullptr) != 1 || bits < 112))", "&bits, nullptr) != 1 || bits < 60))")]),
+    # same case, section "a self-signed root at the end is not judged by its own signature"
+    ("148-self-signed-exemption-removed", "outbound_tls.cpp", [
+        ("        if (X509_self_signed(x.get(), 1) != 1 &&\n", "        if (true &&\n")]),
+    # same case, the forged self-signed certificate (the issuer name alone is no proof)
+    ("149-self-signed-by-name-only", "outbound_tls.cpp", [
+        ("X509_self_signed(x.get(), 1) != 1", "X509_self_signed(x.get(), 0) != 1")]),
     # "outbound_tls: describe_client_certificate", section "the first certificate"
     ("65-describe-reads-the-last-certificate", "outbound_tls.cpp", [
         ("    const auto& leaf = entries->front();", "    const auto& leaf = entries->back();")]),

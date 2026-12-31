@@ -110,7 +110,8 @@ enum class TlsFault : std::uint8_t {
     ClientChainTooLarge,        ///< over kMaxClientChainBytes
     ClientChainNotCertificates, ///< empty, not PEM, or text or a block that is not a certificate
     ClientChainTooMany,         ///< over kMaxClientChainCertificates
-    ClientCertificateUnusable,  ///< ours is not for client use, or its key is weak or unsupported
+    ClientCertificateUnusable,  ///< ours is not for client use, its key is weak or unsupported, or a
+                                ///< certificate that is not self-signed has a signature under 112 bits
     ClientChainOrder,           ///< a later one is not an authority, or did not sign the one before
     ClientKeyName,              ///< not a key name
     ClientPairIncomplete,       ///< the certificate or the key name is set without the other
@@ -128,8 +129,9 @@ enum class TlsFault : std::uint8_t {
 /// kMaxClientChainCertificates. The first certificate is ours: it must be allowed for client use
 /// (no key usage or extended key usage that excludes it) and carry an RSA key of 2048 bits or more,
 /// an EC key on P-256, P-384 or P-521, or an Ed25519 key. Each later certificate must be an
-/// authority that signed the one before it. Expiry is not judged: the loader of the identity has
-/// the clock. A refusal never repeats the input.
+/// authority that signed the one before it. Every certificate that is not self-signed must carry a
+/// signature of at least 112 security bits (SHA-1 and MD5 have fewer). Expiry is not judged: the
+/// loader of the identity has the clock. A refusal never repeats the input.
 [[nodiscard]] std::expected<std::string, TlsFault> canonical_client_chain(std::string_view pem);
 
 /// Is `name` a key name: 1 to kMaxClientKeyNameChars characters of [a-z0-9_-], the first not `_`
@@ -146,8 +148,8 @@ canonical_pins(std::vector<std::string> pins);
 
 /// validate_tls for settings read back from storage: the same rules, except that the certificates
 /// of the client chain are not judged for key type and size, client use, order or signature. Those
-/// are the policy of a write, which can change; a stored chain that the policy now refuses is still
-/// a chain in canonical form, and the loader of the identity refuses it when the connection sends.
+/// are the policy of a write. A stored chain that the write rules refuse is a chain in canonical
+/// form, and the loader of the identity refuses it when the connection sends.
 [[nodiscard]] std::optional<TlsFault> validate_stored_tls(const TlsSettings& settings);
 
 /// Lower-case hex SHA-256 over the CA bundle and the pins of `settings`, each written with its

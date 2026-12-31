@@ -1387,6 +1387,115 @@ TEST_CASE("outbound_tls: our certificate must be allowed for client use and carr
     }
 }
 
+TEST_CASE("outbound_tls: a certificate that is not self-signed needs a signature of 112 security "
+          "bits or more",
+          "[outbound_tls]") {
+    using F = ob::TlsFault;
+    oc::CertSpec sha1_leaf = oc::client_leaf_spec();
+    sha1_leaf.sha1_signature = true;
+
+    SECTION("our certificate signed with SHA-1 is refused, and the SHA-256 control is accepted") {
+        const auto weak = oc::make_pki(oc::KeyKind::Ec256, sha1_leaf);
+        CHECK(chain_fault_of(weak.chain()) == F::ClientCertificateUnusable);
+        // Alone, its issuer is not in the text: it is not self-signed.
+        CHECK(chain_fault_of(weak.leaf.pem) == F::ClientCertificateUnusable);
+        const auto weak_rsa = oc::make_pki(oc::KeyKind::Rsa2048, sha1_leaf);
+        CHECK(chain_fault_of(weak_rsa.chain()) == F::ClientCertificateUnusable);
+        const auto strong = oc::make_pki();
+        CHECK(ob::canonical_client_chain(strong.chain()));
+        CHECK(ob::canonical_client_chain(oc::make_pki(oc::KeyKind::Rsa2048).chain()));
+    }
+    SECTION("an intermediate signed with SHA-1 is refused") {
+        const auto root_key = oc::make_key(oc::KeyKind::Ec256);
+        const auto inter_key = oc::make_key(oc::KeyKind::Ec256);
+        const auto leaf_key = oc::make_key(oc::KeyKind::Ec256);
+        oc::CertSpec root;
+        root.cn = "Yuzu Test Root";
+        root.authority = true;
+        const auto root_cert = oc::make_cert(root_key.get(), root);
+        oc::CertSpec inter;
+        inter.cn = "Yuzu Test Intermediate";
+        inter.authority = true;
+        inter.serial = 2;
+        auto leaf = oc::client_leaf_spec();
+        leaf.serial = 3;
+        const auto leaf_cert = [&](const oc::Issued& issuer) {
+            return oc::make_cert(leaf_key.get(), leaf, issuer.cert.get(), inter_key.get());
+        };
+
+        inter.sha1_signature = true;
+        const auto weak_inter =
+            oc::make_cert(inter_key.get(), inter, root_cert.cert.get(), root_key.get());
+        CHECK(chain_fault_of(leaf_cert(weak_inter).pem + weak_inter.pem) ==
+              F::ClientCertificateUnusable);
+        CHECK(chain_fault_of(leaf_cert(weak_inter).pem + weak_inter.pem + root_cert.pem) ==
+              F::ClientCertificateUnusable);
+
+        inter.sha1_signature = false;
+        const auto strong_inter =
+            oc::make_cert(inter_key.get(), inter, root_cert.cert.get(), root_key.get());
+        CHECK(ob::canonical_client_chain(leaf_cert(strong_inter).pem + strong_inter.pem));
+    }
+    SECTION("a self-signed root at the end is not judged by its own signature") {
+        const auto root_key = oc::make_key(oc::KeyKind::Ec256);
+        const auto inter_key = oc::make_key(oc::KeyKind::Ec256);
+        const auto leaf_key = oc::make_key(oc::KeyKind::Ec256);
+        oc::CertSpec root;
+        root.cn = "Yuzu Test Root";
+        root.authority = true;
+        root.sha1_signature = true;
+        const auto root_cert = oc::make_cert(root_key.get(), root);
+        oc::CertSpec inter;
+        inter.cn = "Yuzu Test Intermediate";
+        inter.authority = true;
+        inter.serial = 2;
+        const auto inter_cert =
+            oc::make_cert(inter_key.get(), inter, root_cert.cert.get(), root_key.get());
+        auto leaf = oc::client_leaf_spec();
+        leaf.serial = 3;
+        const auto leaf_cert =
+            oc::make_cert(leaf_key.get(), leaf, inter_cert.cert.get(), inter_key.get());
+        const std::string chain = leaf_cert.pem + inter_cert.pem + root_cert.pem;
+        const auto got = ob::canonical_client_chain(chain);
+        REQUIRE(got);
+        CHECK(*got == chain);
+        // The same root signed by another authority is not self-signed, and is refused.
+        const auto other = oc::make_key(oc::KeyKind::Ec256);
+        oc::CertSpec other_root;
+        other_root.cn = "Yuzu Test Other Root";
+        other_root.authority = true;
+        const auto other_cert = oc::make_cert(other.get(), other_root);
+        const auto cross = oc::make_cert(root_key.get(), root, other_cert.cert.get(), other.get());
+        CHECK(chain_fault_of(leaf_cert.pem + inter_cert.pem + cross.pem) ==
+              F::ClientCertificateUnusable);
+        // A certificate that names itself as its issuer but was signed by another key is not
+        // self-signed either.
+        const auto forged = oc::make_cert(leaf_key.get(), sha1_leaf, nullptr, other.get());
+        CHECK(chain_fault_of(forged.pem) == F::ClientCertificateUnusable);
+        // Truly self-signed with SHA-1 alone: not judged by its own signature.
+        CHECK(ob::canonical_client_chain(oc::make_cert(leaf_key.get(), sha1_leaf).pem));
+    }
+    SECTION("every kind of signature the rules accept reports at least 112 bits") {
+        for (const auto kind : {oc::KeyKind::Rsa2048, oc::KeyKind::Ec256, oc::KeyKind::Ec384,
+                                oc::KeyKind::Ec521, oc::KeyKind::Ed25519}) {
+            // The intermediate's key is the signer of the leaf: RSA, ECDSA and Ed25519 signatures.
+            const auto pki = oc::make_pki(oc::KeyKind::Ec256, oc::client_leaf_spec(), kind);
+            CHECK(ob::canonical_client_chain(pki.chain()));
+        }
+    }
+    SECTION("a stored chain is read by its form, so one with a SHA-1 signature is accepted") {
+        const auto weak = oc::make_pki(oc::KeyKind::Ec256, sha1_leaf);
+        CHECK(ob::validate_tls(client_settings(weak.chain(), "k")) == F::ClientCertificateUnusable);
+        CHECK(ob::validate_stored_tls(client_settings(weak.chain(), "k")) == std::nullopt);
+    }
+    SECTION("the error queue is clear") {
+        const auto weak = oc::make_pki(oc::KeyKind::Ec256, sha1_leaf);
+        seed_error();
+        (void)ob::canonical_client_chain(weak.chain());
+        CHECK(queue_is_empty());
+    }
+}
+
 TEST_CASE("outbound_tls: a client key name", "[outbound_tls]") {
     for (const std::string_view good : {"a", "0", "vendor-a", "vendor_a", "a-", "a_", "9z", "k1-2_3"})
         CHECK(ob::is_client_key_name(good));

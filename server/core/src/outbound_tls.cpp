@@ -306,7 +306,9 @@ canonical_bundle(std::string_view pem, const BundleRules& rules, std::vector<Ent
 }
 
 /// The first fault of a client chain read in order: our certificate must be allowed for client use
-/// with a supported key, and each later one must be an authority that signed the one before.
+/// with a supported key, each later one must be an authority that signed the one before, and every
+/// certificate that is not self-signed must carry a signature of at least 112 security bits (a
+/// SHA-1 or MD5 signature has fewer; a failed read of the signature refuses).
 [[nodiscard]] std::optional<TlsFault> judge_client_chain(const std::vector<Entry>& chain) {
     X509* leaf = chain.front().cert.get();
     const EVP_PKEY* key = X509_get0_pubkey(leaf);
@@ -321,6 +323,11 @@ canonical_bundle(std::string_view pem, const BundleRules& rules, std::vector<Ent
             issuer_key == nullptr || X509_verify(subject, issuer_key) != 1)
             return TlsFault::ClientChainOrder;
     }
+    int bits = 0;
+    for (const auto& [pem, sha256, not_before, not_after, x] : chain)
+        if (X509_self_signed(x.get(), 1) != 1 &&
+            (X509_get_signature_info(x.get(), nullptr, nullptr, &bits, nullptr) != 1 || bits < 112))
+            return TlsFault::ClientCertificateUnusable;
     return std::nullopt;
 }
 

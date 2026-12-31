@@ -317,9 +317,8 @@ validate_connection(const ConnectionSpec& spec, const DefinitionCatalogue& catal
 
 /// validate_connection for a spec read from the store: the same rules, except that the certificates
 /// of a client chain are not judged for key type and size, client use, order or signature
-/// (validate_stored_tls). A stored chain that the policy of a write refuses is still a connection:
-/// its requests are held when the client identity cannot be loaded, never ended. Writes use
-/// validate_connection.
+/// (validate_stored_tls). A stored chain that the write rules refuse is a connection: its requests
+/// are held when the client identity cannot be loaded, never ended. Writes use validate_connection.
 [[nodiscard]] std::optional<ConnectionError>
 validate_stored_connection(const ConnectionSpec& spec, const DefinitionCatalogue& catalogue);
 
