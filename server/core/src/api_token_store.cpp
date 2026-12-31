@@ -1069,7 +1069,7 @@ ApiTokenStore::create_token_impl(const IssuanceCaller& caller, const std::string
             (token_admin_eligibility(caller_row->principal_kind, caller_row->principal_id,
                                      caller_row->scope_service, caller_row->mcp_tier,
                                      caller_row->lifetime_origin(), caller_row->expires_at,
-                                     bearer_class_policy(sso_admin_token_policy_)) !=
+                                     sso_admin_token_policy_) !=
                  TokenAdminEligibility::kEligible ||
              expires_after(expires_at, caller_row->expires_at))) {
             issuance_bearer_admin_ineligible_.fetch_add(1, std::memory_order_relaxed);
