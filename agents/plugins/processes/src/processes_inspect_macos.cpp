@@ -4,7 +4,7 @@
  * The libproc call itself lives in agent-core (agents/core/src/proc_snapshot_read.cpp), behind a
  * deadline; this shell turns its answer into a MacBsdInfo and reads one sysctlbyname of
  * kern.bootsessionuuid per dispatch. No task port (task_for_pid and every mach_vm_* call are
- * banned and pinned by tests/test_process_introspect_no_task_port_lexical.py, which scans the
+ * banned and pinned by tests/test_processes_inspect_no_task_port_lexical.py, which scans the
  * agent-core unit too), no file descriptor, no handle, no thread of its own, no subprocess, no
  * write. Every decision, including every errno comparison and every deadline answer, is in
  * process_introspect_legs.hpp (inspect_macos), unit-tested on every OS.

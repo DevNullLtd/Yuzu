@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""test_process_introspect_definition.py -- pins the definition YAML's result columns (the
+"""test_processes_inspect_definition.py -- pins the definition YAML's result columns (the
 row_kind-first, field_1..field_4 name sequence and the row_kind enum) to the row layout
 process_introspect_parsers.hpp emits, the parameter contract (required pid and facet, the
 closed facet enum, the pid and start_time patterns) and the never-disclosed wording, so a
@@ -8,7 +8,7 @@ It compares the YAML with the literals below, except the facet enum, which it co
 `kFacetNames` initializer in process_introspect_parsers.hpp (the one list the plugin parses
 against), so a facet added to the C++ alone fails here; it reads nothing else from the C++.
 
-Runnable standalone: `python3 tests/test_process_introspect_definition.py` (how meson runs it;
+Runnable standalone: `python3 tests/test_processes_inspect_definition.py` (how meson runs it;
 a bare pytest-style file with no runner would execute zero assertions and always exit 0).
 """
 import re

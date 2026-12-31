@@ -8,7 +8,7 @@
  * plugin text starts a thread (ADR-3008). The handle carries
  * PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE only; numbers and flags are all that leave
  * agent-core. The access mask, the single open and the banned calls are pinned best-effort by
- * tests/test_process_introspect_no_task_port_lexical.py. Every decision, including every Win32
+ * tests/test_processes_inspect_no_task_port_lexical.py. Every decision, including every Win32
  * error comparison and every deadline answer, is in process_introspect_legs.hpp
  * (inspect_windows), unit-tested on every OS.
  */

@@ -901,9 +901,9 @@ agent_test_exe = executable(
     'unit/test_certificates_protocols_legs.cpp',                      # certificates protocols: OS-free source plans + collect_source over fake file/dir/registry/clock boundaries; portable, and one Windows-only case lists a real drive root
     'unit/test_certificates_protocols_action.cpp',                    # certificates protocols action: the binding resolver and the paged driver over fake boundaries, injected clock, sealed cursor; pure, portable
     'unit/test_certificates_protocols_local_dispatcher.cpp',          # certificates protocols: real plugin via LocalDispatcher + execute seam (family=ssh: file sources only), unguarded on every OS
-    'unit/test_process_introspect_parsers.cpp',          # process_introspect: pure /proc parsers, hidepid mount-table check, macOS pure core (facet answer table, boot-session prefix, start number, nice, sched row), Windows pure core (facet answers, priority token, CPU list, start-time token, sched row) and row formatters over REAL CAPTURE + labelled fixtures; portable
-    'unit/test_process_introspect_legs.cpp',             # process_introspect: errno and Win32 classifiers + OS-free inspect_linux, inspect_macos and inspect_windows decision seams over an in-memory fake /proc, a fake libproc and a fake agent-core snapshot; portable
-    'unit/test_process_introspect_local_dispatcher.cpp', # process_introspect: real plugin via LocalDispatcher, unguarded on every OS
+    'unit/test_processes_inspect_parsers.cpp',          # processes inspect: pure /proc parsers, hidepid mount-table check, macOS pure core (facet answer table, boot-session prefix, start number, nice, sched row), Windows pure core (facet answers, priority token, CPU list, start-time token, sched row) and row formatters over REAL CAPTURE + labelled fixtures; portable
+    'unit/test_processes_inspect_legs.cpp',             # processes inspect: errno and Win32 classifiers + OS-free inspect_linux, inspect_macos and inspect_windows decision seams over an in-memory fake /proc, a fake libproc and a fake agent-core snapshot; portable
+    'unit/test_processes_inspect_local_dispatcher.cpp', # processes inspect: real plugin via LocalDispatcher, unguarded on every OS
     'unit/test_processes_local_dispatcher.cpp',        # processes: real plugin via LocalDispatcher, filters and detail on the test's own pid, unguarded on every OS
     'unit/test_firmware_posture_parsers.cpp',           # Wave 8 PR8.4: pure SMBIOS/DMI/fwupd/IODeviceTree decoders over REAL CAPTURE fixtures
     'unit/test_firmware_posture_local_dispatcher.cpp',  # Wave 8 PR8.4: real firmware_posture plugin via LocalDispatcher, unguarded on every OS
@@ -5296,23 +5296,23 @@ test('remote_access_audit definition columns',
   timeout: 30,
 )
 
-# process_introspect's definition contract (content/definitions/process_introspect.yaml): the
-# row_kind-first field_1..field_4 columns pinned to the wire rows process_introspect_parsers.hpp
+# processes inspect's definition contract (content/definitions/process_introspect.yaml): the
+# row_kind-first field_1..field_4 columns pinned to the wire rows processes_inspect_parsers.hpp
 # emits, the pid/facet/start_time parameter grammar and the never-disclosed wording.
-test('process_introspect definition columns',
+test('processes inspect definition columns',
   _python3_test,
-  args: [files('test_process_introspect_definition.py')],
+  args: [files('test_processes_inspect_definition.py')],
   suite: 'docs',
   timeout: 30,
 )
 
-# process_introspect never requests a task port (a write-capable handle on the target): no
+# processes inspect never requests a task port (a write-capable handle on the target): no
 # task_for_pid or Mach VM call, no <mach/...> include, no ptrace, a libproc flavour allow-list
 # and a single sysctlbyname name. The macOS leg reads through libproc only. The Windows leg opens
 # one process handle with the limited rights, at one pinned site in agent-core.
-test('process_introspect no-task-port lexical gate',
+test('processes inspect no-task-port lexical gate',
   _python3_test,
-  args: [files('test_process_introspect_no_task_port_lexical.py')],
+  args: [files('test_processes_inspect_no_task_port_lexical.py')],
   suite: 'docs',
   timeout: 30,
 )

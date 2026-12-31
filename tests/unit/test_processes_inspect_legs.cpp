@@ -1,5 +1,5 @@
 /**
- * test_process_introspect_legs.cpp -- the OS-free decision seam of the process_introspect plugin:
+ * test_processes_inspect_legs.cpp -- the OS-free decision seam of the process_introspect plugin:
  * the pure errno classifiers, inspect_linux over an in-memory fake /proc that returns RAW errnos
  * (so the real classification arms run), inspect_macos over an in-memory fake libproc and sysctl
  * (the MacFake cases), inspect_windows over a fake agent-core snapshot (the WinFake cases at the

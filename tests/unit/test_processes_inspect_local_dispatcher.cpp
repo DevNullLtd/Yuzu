@@ -1,5 +1,5 @@
 /**
- * test_process_introspect_local_dispatcher.cpp -- loads the ACTUAL built process_introspect plugin
+ * test_processes_inspect_local_dispatcher.cpp -- loads the ACTUAL built process_introspect plugin
  * via PluginHandle::load and drives `inspect` through yuzu::agent::LocalDispatcher, so the real
  * per-OS leg executes on the build host. Modelled on test_remote_access_audit_local_dispatcher.cpp.
  *
