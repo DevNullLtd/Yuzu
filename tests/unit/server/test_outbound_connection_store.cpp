@@ -5257,13 +5257,18 @@ TEST_CASE("connection store[pg]: a database with the first four migrations gains
         REQUIRE(read.has_value());
         CHECK_FALSE(read->spec.tls.has_value());
     }
+    const auto row_of = [&](std::int64_t id) {
+        auto row = reopened.get(id);
+        REQUIRE(row.has_value());
+        return std::move(*row);
+    };
     // The sealed values keep their layout (versions 1 and 2) and open.
     CHECK(f.sealed(bearer)[6] == "old-secret");
     CHECK(f.sealed(oauth, 2, 10)[9] == "old-oauth");
-    const auto opened = reopened.open_credential(*reopened.get(bearer));
+    const auto opened = reopened.open_credential(row_of(bearer));
     REQUIRE(opened.has_value());
     CHECK(str(opened->secret()) == "old-secret");
-    const auto opened_oauth = reopened.open_credential(*reopened.get(oauth));
+    const auto opened_oauth = reopened.open_credential(row_of(oauth));
     REQUIRE(opened_oauth.has_value());
     CHECK(str(opened_oauth->secret()) == "old-oauth");
     const auto staged = reopened.get(bearer);
@@ -5288,7 +5293,7 @@ TEST_CASE("connection store[pg]: a database with the first four migrations gains
             .has_value());
     CHECK(f.sealed(bearer, 3, 8)[5] == digest_of(tls_full()));
     CHECK(f.sealed(bearer, 3, 8)[7] == "new-secret");
-    CHECK(reopened.open_credential(*reopened.get(bearer)).has_value());
+    CHECK(reopened.open_credential(row_of(bearer)).has_value());
 }
 
 TEST_CASE("connection store[pg]: an update that waits for its row compares the trust settings of "
