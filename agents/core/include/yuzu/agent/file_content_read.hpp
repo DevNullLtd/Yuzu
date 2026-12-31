@@ -88,6 +88,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -113,6 +114,18 @@ struct FileContentRead {
                                                                   std::uint64_t offset, std::size_t max_bytes,
                                                                   std::chrono::milliseconds deadline);
 
+/// A refused-mount list prepared once, for a caller that reads many chunks over one list: opaque, immutable, and shared
+/// with every worker that reads with it.
+class RefusedMounts;
+[[nodiscard]] YUZU_EXPORT std::shared_ptr<const RefusedMounts> prepare_refused_mounts(std::vector<std::string> mounts);
+
+/// The same call over a prepared list: no list is copied or spelled per chunk. The set comes first so that a braced
+/// empty list still names the vector form. A null set is `invalid`: it is not an empty list.
+[[nodiscard]] YUZU_EXPORT FileContentRead read_file_content_chunk(std::shared_ptr<const RefusedMounts> refused,
+                                                                  const std::string& path, std::uint64_t offset,
+                                                                  std::size_t max_bytes,
+                                                                  std::chrono::milliseconds deadline);
+
 /// The chunk a caller hands fs_read::read_bounded: the answer when the call completed, else an `unanswered` chunk
 /// whose cause is the call's (bounded_cause). The chunk moves out of `read`: its bytes have one owner at a time.
 [[nodiscard]] inline yuzu::shared::fs_read::Chunk chunk_of(FileContentRead&& read) {
@@ -135,6 +148,9 @@ using FileContentFn = yuzu::shared::fs_read::Chunk (*)(const std::string& path, 
 /// installed function must not throw and must touch only state that outlives the worker; a test that blocks one
 /// must release it and wait for the slot to recover before it ends.
 YUZU_EXPORT void set_file_content_for_test(FileContentFn fn, bool enable) noexcept;
+
+/// TEST SEAM: how many refused-mount lists this process has prepared.
+[[nodiscard]] YUZU_EXPORT std::size_t refused_mounts_prepared_for_test() noexcept;
 
 /// TEST SEAM: makes the macOS worker behave as if switching dataless materialisation off had failed, which
 /// `setiopolicy_np` cannot be made to do on a healthy host. A no-op on every other OS. It can only make the

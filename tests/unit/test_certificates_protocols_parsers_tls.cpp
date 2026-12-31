@@ -231,12 +231,41 @@ TEST_CASE("protocols model: a value that names only pin-source is withheld, each
         INFO(value);
         const auto s = make_setting(f, Role::server, Origin::explicit_, 1, "http", "ssl_conf_command", value);
         CHECK(s.value == "-");
+        CHECK(s.scope == "http;value_withheld=pin_name");
     }
-    CHECK(make_setting(f, Role::server, Origin::explicit_, 1, "http", "ssl_conf_command", "PrivateKey pkcs11:token=x;pin-value=1")
-              .value == "-");
+    const auto v = make_setting(f, Role::server, Origin::explicit_, 1, "http", "ssl_conf_command",
+                                "PrivateKey pkcs11:token=x;pin-value=1");
+    CHECK(v.value == "-");
+    CHECK(v.scope == "http;value_withheld=pin_name");
     // control: the same key with a plain value is shown as written
     CHECK(make_setting(f, Role::server, Origin::explicit_, 1, "http", "ssl_conf_command", "PrivateKey /etc/ssl/k.pem").value ==
           "PrivateKey /etc/ssl/k.pem");
+    CHECK(make_setting(f, Role::server, Origin::explicit_, 1, "http", "ssl_conf_command", "PrivateKey /etc/ssl/k.pem").scope ==
+          "http");
+}
+
+TEST_CASE("protocols model: a value withheld for naming a PIN is marked and never reads as empty", "[protocols][model]") {
+    const FileCtx f{"linux.nginx", "nginx", Family::tls, "/etc/nginx/nginx.conf"};
+    for (const std::string value : {"pkcs11:token=x;pin-value=S3CRET-pin", "pin-source.example.com"}) {
+        const auto s = make_setting(f, Role::server, Origin::explicit_, 1, "server:1", "server_name", value);
+        CHECK(s.value == "-");
+        CHECK(s.scope == "server:1;value_withheld=pin_name");
+        CHECK(format_row(Row{s}).find("S3CRET-pin") == std::string::npos);
+    }
+    // control: an empty value and a plain one carry no note
+    for (const std::string value : {"", "shop.example.com"}) {
+        const auto s = make_setting(f, Role::server, Origin::explicit_, 1, "server:1", "server_name", value);
+        CHECK(s.value == value);
+        CHECK(s.scope == "server:1");
+    }
+}
+
+TEST_CASE("protocols model: a scope cut keeps the withheld-value note", "[protocols][model]") {
+    const FileCtx f{"linux.nginx", "nginx", Family::tls, "/etc/nginx/nginx.conf"};
+    auto s = make_setting(f, Role::server, Origin::explicit_, 1, std::string(kMaxProtoMetaBytes, 's'), "server_name",
+                          "pin-value=1");
+    CHECK(bound_row(s));
+    CHECK(s.scope == "-;scope_bytes=4096;value_withheld=pin_name");
 }
 
 TEST_CASE("protocols model: a sink that answers false stops the emitter at once", "[protocols][model]") {

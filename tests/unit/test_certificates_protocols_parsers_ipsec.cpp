@@ -448,9 +448,8 @@ TEST_CASE("protocols ipsec: a PKCS#11 PIN reaches no row, whichever parser or sp
                                        ctx("linux.strongswan", "strongswan", Family::ipsec, "/etc/swanctl/swanctl.conf"), st, out, nullptr));
         });
         check(r, std::string("swanctl ") + key + " with a comma in the PIN");
-        // The comma may have split a list the cut hides: the source says so.
-        CHECK(r.end.state() == CoverageState::partial);
-        CHECK(r.end.reason() == reason::unsupported_layout);
+        // one URI that holds a comma is read whole
+        CHECK(r.end.state() == CoverageState::complete);
     }
 
     // A URI behind other text has no scheme to cut at: the reference that names a PIN, folded to ASCII lower
@@ -509,6 +508,18 @@ TEST_CASE("protocols ipsec: a cut certificate value that holds a comma ends the 
         CHECK(B(single.rows[0]).ref == "pkcs11:");
         CHECK(single.end.state() == CoverageState::complete);
     }
+    // A list written without blanks is a list too: a later piece that reads as another reference is named as the gap.
+    for (const auto* tail : {"/etc/swanctl/x509/b.pem", "pkcs11:b", "b.pem", "%smartcard"}) {
+        const std::string value = std::string("pkcs11:object=a,") + tail;
+        for (const char* key : {"certs", "cacerts"})
+            cut(swanctl(key, value), "pkcs11:", std::string("swanctl ") + key + " " + value);
+        cut(leftcert(value), "pkcs11:", "leftcert " + value);
+        const auto right = run([&](Emitter& out) {
+            REQUIRE(parse_ipsec_conf("conn a\n  rightcert=" + value + "\n",
+                                     ctx("linux.strongswan", "strongswan", Family::ipsec, "/etc/ipsec.conf"), out, nullptr));
+        });
+        cut(right, "pkcs11:", "rightcert " + value);
+    }
     // ipsec.conf leftcert is never split, but the same cut holding a comma is the same gap, on both its branches:
     // a `.pem` or `/` makes it a file reference, anything else a nickname.
     cut(leftcert("pkcs11:token=x, b.pem"), "pkcs11:", "leftcert file branch, URI first");
@@ -539,9 +550,18 @@ TEST_CASE("protocols ipsec: a reference that names no secret is shown as written
     REQUIRE(nick.rows.size() == 1);
     CHECK(B(nick.rows[0]).ref == "Server-Cert");
     CHECK(B(nick.rows[0]).resolve == Resolve::unsupported_ref); // a nickname is not a file, as before
-    // A `token:nickname` whose token is one word reads as a scheme and is cut to `token:` (fail-safe: it can
-    // never show a PIN; the nickname is lost).
-    CHECK(make_binding(f, Role::server, 1, "x", "-", RefKind::none, "NSS:Server-Cert").ref == "NSS:");
+    // a `token:nickname`, or a file name with a colon, is a name: only a listed scheme, or one before `//`, is cut
+    for (const std::string ref : {"NSS:Server-Cert", "host:443.pem"}) {
+        const auto b = make_binding(f, Role::server, 1, "x", "-", RefKind::none, ref);
+        CHECK(b.ref == ref);
+        CHECK(b.resolve == Resolve::not_attempted);
+    }
+    for (const auto& [ref, cut] : {std::pair<std::string, std::string>{"pkcs11:token=corp;object=host", "pkcs11:"},
+                                   {"PKCS11:token=corp", "PKCS11:"},
+                                   {"file:/etc/x.pem", "file:"},
+                                   {"data:MIIB", "data:"},
+                                   {"sftp://user:hunter2@host/x.pem", "sftp:"}})
+        CHECK(make_binding(f, Role::server, 1, "x", "-", RefKind::path, ref).ref == cut);
 }
 
 TEST_CASE("protocols ipsec: every CA directive is a trust anchor and every certificate a presented binding",
@@ -912,4 +932,88 @@ TEST_CASE("protocols ipsec: a WLAN or wired profile with a DOCTYPE or an entity 
     });
     CHECK(ok.rows.size() == 1);
     CHECK(ok.end.state() == CoverageState::complete);
+}
+
+TEST_CASE("protocols openvpn: a remote inside a connection block gives the client role, a key block reaches no row",
+          "[protocols][openvpn]") {
+    const std::string text = "<connection>\nremote vpn.example.com 1194\n<key>\nS3CRET-nested\n</key>\n</connection>\n"
+                             "<key>\nS3CRET-inline\n</key>\ntls-version-min 1.2\n";
+    const auto r = run([&](Emitter& out) {
+        REQUIRE(parse_openvpn_conf(text, ctx("linux.openvpn", "openvpn", Family::tls, "/etc/openvpn/a.conf"), out));
+    });
+    REQUIRE(r.rows.size() == 1);
+    CHECK(S(r.rows[0]).role == Role::client);
+    CHECK(r.end.state() == CoverageState::complete);
+    CHECK(format_row(r.rows[0]).find("S3CRET") == std::string::npos);
+}
+
+TEST_CASE("protocols ipsec: a certificate list is split at commas first, one row per piece", "[protocols][ipsec]") {
+    const auto swanctl = [](const std::string& value) {
+        SwanctlState st;
+        st.root = "/etc/swanctl";
+        return run([&](Emitter& out) {
+            REQUIRE(parse_swanctl_conf("connections {\n c {\n local {\n certs = " + value + "\n }\n }\n}\n",
+                                       ctx("linux.strongswan", "strongswan", Family::ipsec, "/etc/swanctl/swanctl.conf"), st, out, nullptr));
+        });
+    };
+    const auto ipsec = [](const std::string& key, const std::string& value) {
+        return run([&](Emitter& out) {
+            REQUIRE(parse_ipsec_conf("conn a\n  " + key + "=" + value + "\n",
+                                     ctx("linux.strongswan", "strongswan", Family::ipsec, "/etc/ipsec.conf"), out, nullptr));
+        });
+    };
+    const auto refs = [](const Run& r) {
+        std::vector<std::string> out;
+        for (const auto& row : r.rows)
+            out.push_back(B(row).ref);
+        return out;
+    };
+    using Refs = std::vector<std::string>;
+    for (const bool sw : {true, false}) {
+        INFO(sw);
+        const auto read = [&](const std::string& v) { return sw ? swanctl(v) : ipsec("leftcert", v); };
+        const std::string dir = sw ? "/etc/swanctl/x509/" : "/etc/ipsec.d/certs/";
+        // three pieces, an empty element dropped, a selector that names no file
+        const auto three = read("a.pem, ,b.pem,%smartcard1");
+        CHECK(refs(three) == Refs{dir + "a.pem", dir + "b.pem", "%smartcard1"});
+        CHECK(B(three.rows.back()).resolve == Resolve::unsupported_ref);
+        CHECK(three.end.state() == CoverageState::complete);
+        // one URI that holds a comma is one row, read whole
+        const auto uri = read("pkcs11:object=a,b");
+        CHECK(refs(uri) == Refs{"pkcs11:"});
+        CHECK(uri.end.state() == CoverageState::complete);
+        // a later piece holding a slash is a reference of its own: one row, and the gap is named
+        const auto slashed = read("pkcs11:object=a,sub/b");
+        CHECK(refs(slashed) == Refs{"pkcs11:"});
+        CHECK(slashed.end.reason() == reason::unsupported_layout);
+        // a path leads a cut reference: one row that shows nothing, and the gap is named
+        const auto led = read("a.pem, data:MIIBsecret");
+        CHECK(refs(led) == Refs{"-"});
+        CHECK(B(led.rows[0]).resolve == Resolve::unsupported_ref);
+        CHECK(led.end.reason() == reason::unsupported_layout);
+        CHECK(everything(led).find("MIIB") == std::string::npos);
+        // the bound of one list
+        std::string list = "c0.pem";
+        for (std::size_t i = 1; i < kMaxPendingRefs; ++i)
+            list += ",c" + std::to_string(i) + ".pem";
+        const auto at = read(list);
+        CHECK(at.rows.size() == kMaxPendingRefs);
+        CHECK(at.end.state() == CoverageState::complete);
+        const auto past = read(list + ",over.pem");
+        CHECK(past.rows.size() == kMaxPendingRefs);
+        CHECK(past.end.reason() == reason::block_ref_cap);
+    }
+    CHECK(refs(ipsec("leftcert2", "a.pem,b.pem")) == Refs{"/etc/ipsec.d/certs/a.pem", "/etc/ipsec.d/certs/b.pem"});
+}
+
+TEST_CASE("protocols ipsec: rightcert is read as a trust anchor beside the presented leftcert", "[protocols][ipsec]") {
+    const auto r = run([&](Emitter& out) {
+        REQUIRE(parse_ipsec_conf("conn a\n  leftcert=a.pem\n  rightcert=b.pem\n  rightcert2=c.pem\n",
+                                 ctx("linux.strongswan", "strongswan", Family::ipsec, "/etc/ipsec.conf"), out, nullptr));
+    });
+    REQUIRE(r.rows.size() == 3);
+    CHECK(B(r.rows[0]).use == Use::presented);
+    CHECK(B(r.rows[1]).use == Use::trust_anchor);
+    CHECK(B(r.rows[1]).ref == "/etc/ipsec.d/certs/b.pem");
+    CHECK(B(r.rows[2]).use == Use::trust_anchor);
 }

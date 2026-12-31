@@ -11,12 +11,38 @@
  * that name the vector (a changed key changes the key, modulus and fingerprint rows).
  */
 
+#include <base64.hpp>
+#include <cert_object.hpp> // object_id
+
 #include <cstddef>
 #include <initializer_list>
 #include <string>
 #include <vector>
 
 namespace yuzu::test::certcorpus {
+
+/// The octets a lowercase hex vector below spells.
+inline std::string raw_of(const std::string& hex) {
+    std::string out;
+    for (std::size_t i = 0; i + 1 < hex.size(); i += 2)
+        out += static_cast<char>(std::stoi(hex.substr(i, 2), nullptr, 16));
+    return out;
+}
+
+/// `der` as one CERTIFICATE block, 64 characters to a line.
+inline std::string pem_of(const std::string& der) {
+    const std::string b64 = yuzu::shared::base64_encode(der);
+    std::string out = "-----BEGIN CERTIFICATE-----\n";
+    for (std::size_t i = 0; i < b64.size(); i += 64)
+        out += b64.substr(i, 64) + "\n";
+    return out + "-----END CERTIFICATE-----\n";
+}
+
+/// The object id of a read object's DER (anything with a `der` of octets).
+template <class Object>
+[[nodiscard]] std::string sha_of(const Object& o) {
+    return yuzu::shared::cert::object_id({o.der.data(), o.der.size()});
+}
 
 // rsa_leaf: RSA-2048 leaf, SHA-256 with RSA, issued by an RSA CA; every common typed extension: basic constraints, key usage, EKU, SAN with every GeneralName type, IAN, SKI, AKI, CDP, freshest CRL, AIA, SIA, policies with CPS and user notice, Netscape type and comment.
 //   Generated with: openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 (CA and leaf); openssl

@@ -20,6 +20,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 using namespace yuzu::certificates_profiles;
@@ -676,4 +677,48 @@ TEST_CASE("profiles: a refused decode leaves the gathered text and the partial d
     CHECK(out.certs.empty());
     CHECK(yuzu::test::WipeProbe::count() >= 2); // the control: the text block and the decode's block were both held
     CHECK(yuzu::test::WipeProbe::every_record_zero());
+}
+
+TEST_CASE("cert profiles: every text, CDATA and attribute value of a document is overwritten before it is freed",
+          "[certificates_profiles]") {
+    namespace cpd = yuzu::certificates_protocols::detail;
+    const std::string xml = "<a password=\"seeded-iis-password\" pin=\"q7\">"
+                            "<keyMaterial>seeded-wifi-key</keyMaterial>"
+                            "<b><![CDATA[seeded-cdata-secret]]></b>"
+                            "<dict><key>Password</key><string>seeded-profile-password</string></dict>"
+                            "</a>";
+    yuzu::certificates_protocols::ParseEnd end;
+    const cpd::XmlDocGuard g = cpd::parse_xml(xml, end);
+    REQUIRE(g.d != nullptr);
+
+    // every text and CDATA buffer of the document, with its length, taken while it holds its value
+    std::vector<std::pair<const xmlChar*, std::size_t>> buffers;
+    std::string seen;
+    const auto take = [&](xmlNodePtr n) {
+        if (n->type != XML_TEXT_NODE && n->type != XML_CDATA_SECTION_NODE)
+            return;
+        buffers.emplace_back(n->content, static_cast<std::size_t>(xmlStrlen(n->content)));
+        seen += reinterpret_cast<const char*>(n->content);
+        seen += '|';
+    };
+    const auto visit = [&](auto&& self, xmlNodePtr n) -> void {
+        for (; n != nullptr; n = n->next) {
+            take(n);
+            if (n->type != XML_ELEMENT_NODE)
+                continue;
+            for (auto* a = n->properties; a != nullptr; a = a->next)
+                self(self, a->children);
+            self(self, n->children);
+        }
+    };
+    visit(visit, g.d->children);
+    REQUIRE(seen == "seeded-iis-password|q7|seeded-wifi-key|seeded-cdata-secret|Password|seeded-profile-password|");
+
+    cpd::overwrite_xml_text(g.d);
+    for (const auto& [at, size] : buffers) {
+        INFO("buffer of " << size);
+        CHECK(std::all_of(at, at + size, [](xmlChar c) { return c == 0; }));
+    }
+
+    cpd::overwrite_xml_text(nullptr); // no document: nothing to do
 }
