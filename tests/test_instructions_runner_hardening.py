@@ -84,9 +84,7 @@ class FakeYuzu:
             def log_message(self, *a):
                 pass
 
-            def _send(self, code, body, delay=0.0, headers=None):
-                if delay:
-                    time.sleep(delay)
+            def _send(self, code, body, headers=None):
                 try:
                     self.send_response(code)
                     for k, v in (headers or {}).items():
@@ -142,20 +140,25 @@ class FakeYuzu:
                     fake.first_post.set()
                     fake.inflight += 1
                     fake.max_inflight = max(fake.max_inflight, fake.inflight)
+                mode = fake.execute_mode
                 try:
-                    if fake.execute_mode:
-                        if fake.execute_mode == "rst":   # a TCP reset instead of an answer
-                            self.request.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
-                                                    struct.pack("ii", 1, 0))
-                        self.request.close()
-                        self.close_connection = True
-                        return
-                    code, body, delay = fake.execute(post) if fake.execute else \
-                        (200, json.dumps({"command_id": "c-" + post["id"], "agents_reached": 1}).encode(), 0.0)
-                    self._send(code, body, delay, fake.execute_headers)
+                    if not mode:
+                        code, body, delay = fake.execute(post) if fake.execute else \
+                            (200, json.dumps({"command_id": "c-" + post["id"], "agents_reached": 1}).encode(), 0.0)
+                        time.sleep(delay)
                 finally:
+                    # Before the client can see an answer: its next POST may arrive at once, and a
+                    # count lowered after the answer would show two requests in flight (#11207).
                     with fake._lock:
                         fake.inflight -= 1
+                if mode:
+                    if mode == "rst":   # a TCP reset instead of an answer
+                        self.request.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                                                struct.pack("ii", 1, 0))
+                    self.request.close()
+                    self.close_connection = True
+                    return
+                self._send(code, body, headers=fake.execute_headers)
 
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.server.daemon_threads = True
@@ -279,7 +282,9 @@ class RunnerCase(unittest.TestCase):
 
     def settle(self):
         """Wait until nothing more can reach the fake: join the runner's pool workers (a worker
-        that has exited can start no POST), then let the requests the fake is serving finish.
+        that has exited can start no POST), then wait until the fake counts no request in progress.
+        A handler may still be writing its answer then, which is harmless: _send ignores a closed
+        socket and the handler threads are daemons.
         Event-driven: no grace sleep for a wrongly started POST to show up in."""
         deadline = time.monotonic() + 10
         for t in threading.enumerate():
@@ -921,7 +926,7 @@ class ErrorsAndAbort(RunnerCase):
         self.assertEqual(r.summary["dispatched"], 1)
         self.assertEqual([a[3] for a in self.metrics if a[2] == "instructions_targeted_dispatched"], [1])
         self.assertEqual(len(self.fake.posts), 1)
-        self.settle()  # let the stalled handler finish before the fake closes
+        self.settle()  # let the stalled handler finish its delay before the fake closes
 
     @unittest.skipIf(sys.platform == "win32", "os.kill(SIGTERM) terminates a Windows process")
     @unittest.skipUnless(threading.current_thread() is threading.main_thread(), "signals need the main thread")
