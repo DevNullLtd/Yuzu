@@ -1022,6 +1022,30 @@ TEST_CASE("mcp hardware twins: get_hardware_ci is the REST data object byte for 
     }
 }
 
+TEST_CASE("mcp hardware twins: get_hardware_ci reads back the OS and posture values",
+          "[mcp][hardware]") {
+    Twin t;
+    HardwareCiDetail d = full_detail("vm");
+    auto rec = **d.ci;
+    rec.model = "Cloud PC Enterprise 2vCPU/8GB/128GB";
+    rec.last_boot = "1700000040";
+    rec.encryption_summary = "full";
+    rec.mdm_enrolled = "true";
+    rec.vm_flag = "yes";
+    rec.hypervisor = "hyperv";
+    d.ci = std::optional<DeviceCiRecord>{rec};
+    t.ci_by_id["vm"] = d;
+    const json got = t.call("get_hardware_ci", {{"agent_id", "vm"}});
+    const json ci = got["result"]["structuredContent"]["ci"];
+    CHECK(ci["last_boot"] == "1700000040");
+    CHECK(ci["encryption_summary"] == "full");
+    CHECK(ci["mdm_enrolled"] == "true");
+    CHECK(ci["vm_flag"] == "yes");
+    CHECK(ci["hypervisor"] == "hyperv");
+    CHECK(ci["vm_role"] == "cloud_pc");
+    CHECK(ci["timezone"].is_null()); // not sent
+}
+
 TEST_CASE("mcp hardware twins: get_hardware_ci carries the device status", "[mcp][hardware]") {
     Twin t;
     HardwareCiDetail heard = full_detail("now");

@@ -35,6 +35,7 @@
 #include <string_view>
 #include <vector>
 
+#include "../../../src/secure_buffer.hpp" // DeviceCookieKey::secret
 #include "yuzu/server/auth.hpp"  // For Role, UserEntry, PendingAgent, etc.
 #include "yuzu/server/enrollment_cfg_import.hpp" // legacy-import row/result types (pure)
 #include "yuzu/server/mfa_binding_check.hpp"     // MfaBindingCheck (recovery one-shots only)
@@ -400,30 +401,44 @@ public:
     /// On first login this INSERTs a row with `password_hash`/`salt_hex` = ''
     /// (never resolvable on the local login path — see file header note),
     /// `role='user'`, `elevation_eligible=false`. On every subsequent login the `ON CONFLICT`
-    /// arm refreshes ONLY `display_name`/`last_seen_at` (plus the two administrator-group
-    /// columns below). It deliberately does NOT touch `role` or `elevation_eligible`, so an
-    /// admin's standing role grant and JIT-elevation eligibility for this principal survive
-    /// re-login. Call from the OIDC callback AFTER minting the session (independent DB I/O,
-    /// not under AuthManager's `mu_`); a failed write is returned to the caller, and the OIDC
-    /// callback refuses the sign-in on it (see `AuthManager::provision_sso_identity`). An
-    /// embedded NUL in `iss`, `sub`, `principal` or `idp_admin_group` is refused
+    /// arm refreshes ONLY `display_name`/`last_seen_at` (which never moves back), plus the two
+    /// administrator-group columns below. It deliberately does NOT touch `role` or
+    /// `elevation_eligible`, so an admin's standing role grant and JIT-elevation eligibility for
+    /// this principal survive re-login. Call from the OIDC callback AFTER minting the session
+    /// (independent DB I/O, not under AuthManager's `mu_`); a failed write is returned to the
+    /// caller, and the OIDC callback refuses the sign-in on it (see
+    /// `AuthManager::provision_sso_identity`). An embedded NUL in `iss`, `sub`, `principal` or
+    /// `idp_admin_group` is refused
     /// (`WriteFailed`); one in `display_name` (an IdP-controlled label) is dropped before the
-    /// write. The write is one short transaction that waits at most `kWriteTimeout` (2 s) for a
-    /// contended `auth.users` row; a lock-wait expiry is `WriteFailed` like any other failure.
+    /// write. The write is one short transaction, serialised per principal, whose every lock
+    /// wait (the per-principal advisory lock, then the `auth.users` row) is at most
+    /// `kWriteTimeout` (2 s); a lock-wait expiry is `WriteFailed` like any other failure.
     ///
     /// `idp_admin_group` is the administrator-group fact of THIS sign-in, written in both arms
     /// with the same statement: the group id the sign-in resolved admin through, or empty when
     /// it resolved `user` for any reason. Non-empty stores `idp_admin_group` and
     /// `idp_admin_asserted_at = now()` (the database clock); empty stores NULL in both columns,
-    /// so a later non-admin sign-in clears an earlier assertion. Nothing else writes these two
-    /// columns. The default is empty ("not attested"), the safe direction for a caller that has
-    /// no admin decision to record.
-    std::expected<void, AuthDBError> upsert_sso_identity(const std::string& principal,
-                                                          const std::string& iss,
-                                                          const std::string& sub,
-                                                          const std::string& display_name,
-                                                          const std::string& source,
-                                                          const std::string& idp_admin_group = {});
+    /// so a later non-admin sign-in clears an earlier assertion. Two exceptions in the
+    /// `ON CONFLICT` arm: an inactive row holds no fact (both columns NULL), and an asserting
+    /// sign-in whose transaction began before the one that last wrote the row keeps the newer
+    /// fact. A clearing sign-in always clears.
+    /// The other writers are `clear_sso_admin_fact` and the soft delete, which clears both columns
+    /// (`auth_sql::soft_delete_user_in_txn`). The default is empty ("not attested"), the safe
+    /// direction for a caller that has no admin decision to record.
+    ///
+    /// Returns the recorded group before and after this write.
+    std::expected<auth::SsoAdminFactChange, AuthDBError>
+    upsert_sso_identity(const std::string& principal, const std::string& iss,
+                        const std::string& sub, const std::string& display_name,
+                        const std::string& source, const std::string& idp_admin_group = {});
+
+    /// Remove the administrator-group record of an existing `oidc` row (#5182), for a sign-in
+    /// that resolved `user` and may be refused before `upsert_sso_identity` runs. Creates no
+    /// row and writes nothing when none is recorded. Takes the same per-principal lock as the
+    /// upsert and moves `last_seen_at` on, so an earlier-started assertion cannot restore the
+    /// record. Returns the recorded group before and after.
+    std::expected<auth::SsoAdminFactChange, AuthDBError>
+    clear_sso_admin_fact(const std::string& principal);
 
     /// Get a user by username. Returns UserEntry on success.
     std::expected<auth::UserEntry, AuthDBError> get_user(const std::string& username);
@@ -736,6 +751,26 @@ public:
     };
 
     enum class LockScope : std::uint8_t { kNone, kSource, kAccount };
+
+    /// #8307: the known-device cookie key shared by every replica (stored only as an ADR-0010
+    /// envelope in `auth.device_cookie_keys`).
+    struct DeviceCookieKey {
+        std::int64_t id{0};
+        SecureBuffer secret; ///< move-only, wiped on destruction
+    };
+    /// Read the newest key, creating the first one if there is none (concurrent creators all
+    /// read back the one row that won).
+    std::expected<DeviceCookieKey, AuthDBError> load_or_create_device_cookie_key();
+
+    /// #8307: what a known-device cookie is checked against.
+    struct DeviceAccount {
+        std::int64_t id{0};
+        std::string password_hash;
+    };
+    /// The ACTIVE account with a local password named `username`; an engaged `nullopt` when
+    /// there is none.
+    std::expected<std::optional<DeviceAccount>, AuthDBError>
+    device_account(const std::string& username);
 
     /// `reserved == false`: nothing was spent and the caller MUST NOT verify. A zero-row answer
     /// (unknown or inactive name) is `reserved == true`, `failed_count == 0`: no budget to spend.

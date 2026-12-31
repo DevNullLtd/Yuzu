@@ -1012,7 +1012,10 @@ TEST_CASE("protection collect: a plugin read that did not complete skips the cyc
     // The provenance strings the bitlocker legs write: the Linux scan's three and a Windows reason.
     for (const char* provenance :
          {"luks:deadline_exceeded", "luks:call_in_progress", "luks:abandoned_call_pending",
-          "bitlocker:volume_method_failed,bitlocker:deadline_exceeded"}) {
+          "bitlocker:volume_method_failed,bitlocker:deadline_exceeded",
+          // The cut-short read need not be the last token of the list.
+          "bitlocker:deadline_exceeded,bitlocker:volume_method_failed",
+          "subprocess_runner:signaled,bitlocker:volume_method_failed"}) {
         CAPTURE(provenance);
         reset_protection_fakes();
         g_pa[1]["state"].provenance = provenance;

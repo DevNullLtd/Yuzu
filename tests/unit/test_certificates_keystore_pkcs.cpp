@@ -72,18 +72,10 @@ namespace corpus = yuzu::test::certcorpus;
 static_assert(!std::is_default_constructible_v<ks::detail::PlainDeleter>);
 static_assert(!std::is_constructible_v<std::unique_ptr<unsigned char, ks::detail::PlainDeleter>, unsigned char*>);
 
+using yuzu::test::certcorpus::raw_of;
+using yuzu::test::certcorpus::sha_of;
+
 namespace {
-
-std::string raw_of(const std::string& hex) {
-    std::string out;
-    for (std::size_t i = 0; i + 1 < hex.size(); i += 2)
-        out += static_cast<char>(std::stoi(hex.substr(i, 2), nullptr, 16));
-    return out;
-}
-
-std::string sha_of(const cd::FileObject& o) {
-    return sc::object_id({o.der.data(), o.der.size()});
-}
 
 const sc::Prop* prop_of(const cd::FileObject& o, std::string_view key) {
     const auto it = std::ranges::find_if(o.props, [&](const sc::Prop& p) { return p.key == key; });
@@ -372,31 +364,42 @@ TEST_CASE("pkcs12 budget: a key function whose cost cannot be read (scrypt) is f
     const std::string aes256 = oid(std::string("\x60\x86\x48\x01\x65\x03\x04\x01\x2A", 9));
     const std::string data_oid = oid(std::string("\x2A\x86\x48\x86\xF7\x0D\x01\x07\x01", 9));
     const std::string enc_oid = oid(std::string("\x2A\x86\x48\x86\xF7\x0D\x01\x07\x06", 9));
-    const auto pfx_with = [&](const std::string& key_function) {
+    const std::string rc2_cbc = oid(std::string("\x2A\x86\x48\x86\xF7\x0D\x03\x02", 8));
+    const auto pfx_with = [&](const std::string& key_function, const std::string& scheme) {
         const std::string alg = seq(pbes2 + seq(seq(key_function + seq(tlv(0x04, "saltsalt") + tlv(0x02, "\x10") +
                                                                        tlv(0x02, "\x08") + tlv(0x02, "\x01"))) +
-                                                seq(aes256 + tlv(0x04, std::string(16, 'i')))));
+                                                seq(scheme + tlv(0x04, std::string(16, 'i')))));
         const std::string enc_content = seq(tlv(0x02, std::string(1, '\0')) +
                                             seq(data_oid + alg + tlv(0x80, std::string(32, 'c'))));
         const std::string auth_safe = seq(seq(enc_oid + tlv(0xA0, enc_content)));
         return seq(tlv(0x02, "\x03") + seq(data_oid + tlv(0xA0, tlv(0x04, auth_safe))));
     };
-    const Read r = read_p12(pfx_with(scrypt));
+    const Read r = read_p12(pfx_with(scrypt, aes256));
     CHECK(r.file.objects.empty());
     CHECK(has_gap(r.file, "partial", "format_unsupported"));
     CHECK(r.derivations == 0);
     // the control: the same bytes with PBKDF2 named are a supported scheme, so the reader gets as far as a derivation
     const std::string pbkdf2 = oid(std::string("\x2A\x86\x48\x86\xF7\x0D\x01\x05\x0C", 9));
-    const Read supported = read_p12(pfx_with(pbkdf2));
+    const Read supported = read_p12(pfx_with(pbkdf2, aes256));
     CHECK_FALSE(has_gap(supported.file, "partial", "format_unsupported"));
     CHECK(supported.derivations >= 1);
+    // a legacy cipher decides the answer whatever key function it is paired with, and nothing is derived
+    for (const std::string& key_function : {scrypt, pbkdf2}) {
+        const Read legacy = read_p12(pfx_with(key_function, rc2_cbc));
+        CHECK(has_gap(legacy.file, "partial", "legacy_cipher_unavailable"));
+        CHECK_FALSE(has_gap(legacy.file, "partial", "format_unsupported"));
+        CHECK(legacy.derivations == 0);
+    }
     // the same rule on a PBMAC1 MAC: its key function is judged before the check, so scrypt is never run
     const std::string pbmac1 = oid(std::string("\x2A\x86\x48\x86\xF7\x0D\x01\x05\x0E", 9));
     const std::string hmac_sha256 = oid(std::string("\x2A\x86\x48\x86\xF7\x0D\x02\x09", 8));
-    const auto pfx_pbmac1 = [&](const std::string& key_function) {
-        const std::string mac_alg = seq(pbmac1 + seq(seq(key_function + seq(tlv(0x04, "saltsalt") + tlv(0x02, "\x10") +
-                                                                           tlv(0x02, "\x20"))) +
-                                                    seq(hmac_sha256 + tlv(0x05, std::string()))));
+    const std::string other_oid = oid(std::string("\x2A\x03\x04\x05", 4));
+    const auto pfx_pbmac1 = [&](const std::string& key_function, const std::string& scheme_oid = {},
+                                const std::string& salt = {}) {
+        const std::string mac_alg = seq(pbmac1 + seq(seq(key_function + seq((salt.empty() ? tlv(0x04, "saltsalt") : salt) +
+                                                                           tlv(0x02, "\x10") + tlv(0x02, "\x20"))) +
+                                                    seq((scheme_oid.empty() ? hmac_sha256 : scheme_oid) +
+                                                        tlv(0x05, std::string()))));
         const std::string mac_data = seq(seq(mac_alg + tlv(0x04, std::string(32, 'm'))) + tlv(0x04, "saltsalt") +
                                          tlv(0x02, "\x01"));
         return seq(tlv(0x02, "\x03") + seq(data_oid + tlv(0xA0, tlv(0x04, seq(std::string())))) + mac_data);
@@ -407,6 +410,19 @@ TEST_CASE("pkcs12 budget: a key function whose cost cannot be read (scrypt) is f
     const Read mac_pbkdf2 = read_p12(pfx_pbmac1(pbkdf2)); // the control: PBKDF2 named, the three candidates are tried
     CHECK_FALSE(has_gap(mac_pbkdf2.file, "partial", "format_unsupported"));
     CHECK(mac_pbkdf2.derivations == 3);
+    // a message scheme outside the five (HMAC with SHA-1, SHA-224, SHA-256, SHA-384, SHA-512), or a salt that is not
+    // an OCTET STRING, is read and refused first
+    const std::string hmac_md5 = oid(std::string("\x2A\x86\x48\x86\xF7\x0D\x02\x06", 8));
+    const std::string hmac_sha512_224 = oid(std::string("\x2A\x86\x48\x86\xF7\x0D\x02\x0C", 8));
+    const std::string hmac_sha512_256 = oid(std::string("\x2A\x86\x48\x86\xF7\x0D\x02\x0D", 8));
+    for (const Read& refused : {read_p12(pfx_pbmac1(pbkdf2, hmac_md5)), read_p12(pfx_pbmac1(pbkdf2, other_oid)),
+                                read_p12(pfx_pbmac1(pbkdf2, hmac_sha512_224)),
+                                read_p12(pfx_pbmac1(pbkdf2, hmac_sha512_256)),
+                                read_p12(pfx_pbmac1(pbkdf2, {}, tlv(0x0C, "saltsalt"))),
+                                read_p12(pfx_pbmac1(pbkdf2, {}, seq(hmac_sha256)))}) {
+        CHECK(has_gap(refused.file, "partial", "format_unsupported"));
+        CHECK(refused.derivations == 0);
+    }
 }
 
 TEST_CASE("pkcs12 budget: three MAC candidates at the per-call limit spend the file's total, so the first safe is refused",
@@ -1187,4 +1203,32 @@ TEST_CASE("pkcs7: a signedData identifier of a non-minimal length is framed and 
     REQUIRE(parsed.has_value());
     CHECK(parsed->objects.size() == sc::kMaxCertsPerSource);
     CHECK(has_gap(*parsed, "partial", "resource_exhausted"));
+}
+
+TEST_CASE("pkcs7: a certificate is listed by the bytes the SignedData holds, not by a re-encoding",
+          "[certificates_keystore][pkcs7][framing]") {
+    const auto reencoded = [](const std::string& der) {
+        const auto* p = reinterpret_cast<const unsigned char*>(der.data());
+        const std::unique_ptr<X509, decltype(&X509_free)> x(d2i_X509(nullptr, &p, static_cast<long>(der.size())), &X509_free);
+        REQUIRE(x);
+        std::string out(static_cast<std::size_t>(i2d_X509(x.get(), nullptr)), '\0');
+        auto* at = reinterpret_cast<unsigned char*>(out.data());
+        REQUIRE(i2d_X509(x.get(), &at) == static_cast<int>(out.size()));
+        return out;
+    };
+    const auto bytes_of = [](const cd::FileObject& o) { return std::string(o.der.begin(), o.der.end()); };
+    // the CA with its outer length in three octets instead of two: the same certificate, not its canonical bytes
+    REQUIRE(kCa.compare(0, 2, "\x30\x82") == 0);
+    const std::string loose = std::string("\x30\x83\x00", 3) + kCa.substr(2);
+    REQUIRE(reencoded(loose) == kCa); // OpenSSL reads it, and would write the canonical form
+    auto budget = sc::production_budget({});
+    const auto parsed = ks::parse_pkcs7_der(signed_data({loose, kLeaf}), 0, budget);
+    REQUIRE(parsed.has_value());
+    REQUIRE(parsed->objects.size() == 2);
+    CHECK(bytes_of(parsed->objects[0]) == loose);
+    CHECK(sha_of(parsed->objects[0]) == sc::object_id({reinterpret_cast<const unsigned char*>(loose.data()), loose.size()}));
+    // the differential on canonical fixtures: the framed bytes are what libcrypto itself writes for them
+    CHECK(bytes_of(parsed->objects[1]) == kLeaf);
+    CHECK(reencoded(kLeaf) == kLeaf);
+    CHECK(reencoded(kCa) == kCa);
 }
