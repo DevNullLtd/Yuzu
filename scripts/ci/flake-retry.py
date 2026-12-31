@@ -396,20 +396,15 @@ def _clear_stale_enum_junit(builddir, logbase=DEFAULT_LOGBASE):
     artifact upload happens. Never raises: diagnostic bookkeeping only, must
     not affect retry semantics.
 
-    KNOWN LIMITATION (build-ci review, 2026-09-18): ci.yml's "Test (non-pg
-    suites)" step invokes flake-retry.py TWICE against the same --builddir.
-    If the first invocation preserves evidence for a case that then recovers
-    via known-flaky retry (rc 0, bash -e does not abort), the second
-    invocation's own sweep deletes that same-run, still-legitimate file too —
-    this function cannot distinguish "written earlier this run" from
-    "leftover from three runs ago" by filename alone. Fail-SAFE, not
-    fail-misleading (evidence silently absent, never wrong-run evidence
-    silently present as current), so left as a documented follow-up rather
-    than blocking this fix: stamping the preserved filename with
-    GITHUB_RUN_ID would close it. (ci.yml's Linux leg now gives each of
-    those invocations its own --logbase, which scopes this sweep to that
-    invocation's own prefix and so closes the limitation THERE; the Windows
-    leg's two invocations still share the default logbase and keep it.)
+    KNOWN LIMITATION (build-ci review, 2026-09-18): two invocations against
+    the same --builddir AND the same logbase share this sweep's prefix, so the
+    second one's sweep deletes evidence the first preserved for a case that
+    then recovered via known-flaky retry; filenames alone cannot tell "written
+    earlier this run" from "left over from an old run". Fail-SAFE (evidence
+    absent, never wrong-run evidence shown as current); stamping the preserved
+    filename with GITHUB_RUN_ID would close it. No ci.yml leg does this today:
+    Linux's two invocations use distinct --logbase values and the Windows leg
+    has one invocation.
 
     Scope: only files carrying THIS invocation's logbase prefix
     (`enum_junit_name`) are swept, so a concurrent invocation in the same build

@@ -399,14 +399,17 @@ if [[ -n "$ADMIN_PASS" ]]; then
         -X POST "${SERVER_URL}/login" \
         -d "username=${ADMIN_USER}&password=${ADMIN_PASS}" 2>/dev/null)
 
+    # A sign-in also sets the known-device cookie (#8307): judge the session cookie's own line.
+    SESSION_SET_COOKIE=$(grep -i '^set-cookie:[[:space:]]*yuzu_session=' <<<"$LOGIN_HEADERS" || true)
+
     # Test: Set-Cookie contains HttpOnly
-    assert_contains "Session cookie has HttpOnly flag" "HttpOnly" "$LOGIN_HEADERS"
+    assert_contains "Session cookie has HttpOnly flag" "HttpOnly" "$SESSION_SET_COOKIE"
 
     # Test: Set-Cookie contains SameSite
-    assert_contains "Session cookie has SameSite attribute" "SameSite" "$LOGIN_HEADERS"
+    assert_contains "Session cookie has SameSite attribute" "SameSite" "$SESSION_SET_COOKIE"
 
     # Test: Set-Cookie contains Path=/
-    assert_contains "Session cookie has Path=/" "Path=/" "$LOGIN_HEADERS"
+    assert_contains "Session cookie has Path=/" "Path=/" "$SESSION_SET_COOKIE"
 
     # Test: Login, logout, then reuse cookie → 401
     # First, login and save cookie

@@ -146,7 +146,8 @@ Every row is pipe-delimited; field 0 is the row kind and the first row is always
 ### Where the data goes
 
 - **Instruction result.** Rows travel over the agent's mTLS gRPC channel as the command response and land in the ResponseStore, queryable at `/api/responses/{id}`. `posture` is also a gathered definition (`crossplatform.security.mgmt_posture`, 3600s TTL).
-- **Not consumed by** daily-sync, Echo, DEX, or metrics.
+- **Daily sync.** The `device_ci` source (ADR-0016) reads `posture` once a day for `mdm_enrolled` and `mdm_provider`, on a bounded worker. With the plugin switched off in the fleet settings it is not dispatched and the `mgmt` section reads `disabled`.
+- **Not consumed by** Echo, DEX, or metrics.
 - **Sensitivity.** The MDM server host, the Entra tenant id and the management plane are organisation-level facts; no person is named, and the user name and e-mail values under the same registry keys are never requested. The SSSD domain name that decides the plane is used internally and is never emitted. Only the host of the MDM server URL is kept (no path or query, which can carry a token). Key material is never read: the keytab is a presence check only.
 - **Siblings:** `device_identity` (owns the domain, OU and joined rows), `sccm` (the Configuration Manager client) and `local_security_policy` (local policy, not management plane).
 

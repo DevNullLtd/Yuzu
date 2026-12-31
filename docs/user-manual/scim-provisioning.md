@@ -1186,6 +1186,11 @@ response (e.g. a hostile termination) with that window in mind, and
 consider pairing it with a device-level action (Guardian/EDR) for anything
 requiring sub-minute containment.
 
+A token that resolves as an OpenID Connect administrator is the exception: its
+row is read on every use, so a committed revoke is seen at once. Deprovisioning
+does not remove the person's `Administrator` grant, or deactivate their `oidc:`
+account row (see [Tokens minted by an SSO administrator](authentication.md#tokens-minted-by-an-sso-administrator)).
+
 **Issuing a new token inside the window is refused.** `POST /api/v1/tokens`,
 the dashboard create form, MCP `create_api_token` and the rotate routes and
 tools re-check the issuing token under the principal's lock, so a token revoked

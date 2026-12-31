@@ -726,12 +726,13 @@ const std::vector<std::string> kDefaultReserved = Config{}.auth_reserved_source_
 /// The four limiters the server holds, with a tiny ordinary key ceiling and a frozen clock.
 struct Limiters {
     FakeClock clk;
-    RateLimiter login, api, login_reserved, api_reserved;
+    RateLimiter login, api, login_reserved, api_reserved, login_device;
     explicit Limiters(int rate = 3, std::size_t cap = 4)
         : login(rate, cap, clk.fn()), api(rate, cap, clk.fn()),
           login_reserved(rate, kReservedMaxBuckets, clk.fn()),
-          api_reserved(rate, kReservedMaxBuckets, clk.fn()) {}
-    LimiterSet set() { return {login, api, login_reserved, api_reserved}; }
+          api_reserved(rate, kReservedMaxBuckets, clk.fn()),
+          login_device(rate, kReservedMaxBuckets, clk.fn()) {}
+    LimiterSet set() { return {login, api, login_reserved, api_reserved, login_device}; }
 };
 
 bool admit(Limiters& l, const TrustedProxyConfig& cfg, const char* peer, const char* xff = "",
