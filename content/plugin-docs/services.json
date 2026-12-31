@@ -8,7 +8,7 @@
       "legs": {
         "linux": {
           "fallback": "",
-          "mechanism": "runner argv 'systemctl list-units'",
+          "mechanism": "runner argv 'systemctl list-units', plus 'systemctl show --property=Id,Names' with resolve",
           "rung": "2",
           "support": "supported"
         },
@@ -83,7 +83,7 @@
     "**Linux rows have three fields, not four.** The Linux leg emits `svc|name|status|description`; Windows and macOS emit four. A consumer that indexes by the schema's column names misreads Linux `status` and `description` as `display_name` and `status`, and has no startup type to read at all.",
     "**macOS `status` is an exit code, and some labels never appear.** `status` is launchctl's last-exit code (`0` for nearly every row), so use the PID in the second field to tell whether a job is running. The list is capped at 512 rows with the `__truncated__` sentinel, and a launchd label containing a character outside letters, digits, `.`, `_`, `@` and `-` is dropped silently, without a status and without counting toward the sentinel's total.",
     "**The macOS startup type is rarely known.** The join uses the `system` domain's override list only, so any label with no recorded override reads `unknown`; every row in the captured sample is `unknown`. That capture ran as an unprivileged user against the user's job list, so it does not show what the root daemon sees.",
-    "**`set_start_mode` has never been captured past validation.** Every OS sample stops at `error|missing required parameter: name`, so the `sudo`-wrapped and Win32 changes are verified from source and unit tests only. The Linux `list` and `running` captures also failed with `spawn_error`, so the three-field Linux row shape is likewise verified from source, not from a captured row."
+    "**`set_start_mode` has never been captured past validation.** Every OS sample stops at `error|missing required parameter: name`, so the `sudo`-wrapped and Win32 changes are verified from source and unit tests only."
   ],
   "definitions": [
     {
@@ -184,7 +184,7 @@
     "gathered": true,
     "mutating": true
   },
-  "leg_hash": "d88afd69bd6a",
+  "leg_hash": "a36abb459696",
   "manifest_version": 1,
   "name": "services",
   "outputs": [
@@ -362,21 +362,21 @@
     {
       "grant": "`list`/`running`: none beyond the default account. `set_start_mode`: the plugin asks the Service Control Manager for `SC_MANAGER_CONNECT` and the target service for `SERVICE_CHANGE_CONFIG`, so the right is decided by that service's access-control list. The plugin enables or checks no privilege itself; the `SeAssignPrimaryTokenPrivilege` entry in `docs/agent-privilege-model.md` is not exercised by this code.",
       "if_refused": "`list`/`running`: a failed `OpenSCManagerW` or `EnumServicesStatusExW` writes no row, sets `UNAVAILABLE` (`services:enumeration_failed`) and returns 1. A single service whose configuration cannot be opened reports `startup_type` `unknown`. `set_start_mode`: failures are explicit `error|...` rows (`access denied changing service '<name>'`, `service '<name>' not found`, or the Win32 error code).",
-      "measured": "2026-09-07, bare-metal, captured as `SYSTEM`; `list` and `running` only, `set_start_mode` stopped at parameter validation",
+      "measured": "2026-12-31, bare-metal, captured as an elevated interactive user, not the `LocalSystem` identity the service runs under; `list` and `running` only, `set_start_mode` stopped at parameter validation",
       "os": "Windows",
       "runs_as": "agent service account, LocalSystem today (#1442)"
     },
     {
       "grant": "None as root: the `sudo -n --` prefix is skipped when the agent's effective uid is 0. A non-root agent needs the sudoers grant for the root-owned helper `/Library/PrivilegedHelperTools/yuzu-svc-helper` (written by `scripts/install-agent-user.sh`, named in sudoers with no argument and no wildcard), which takes `launchctl enable|disable <label>` and runs `/bin/launchctl enable|disable system/<label>` for a label of 1 to 256 letters, digits and `- _ . @`; it runs nothing else. On a host provisioned without this build's installer, `set_start_mode` fails on a non-root agent with sudo's own message.",
       "if_refused": "`list`/`running`: a failed `launchctl list` or `launchctl print-disabled`, a non-zero exit included, sets a typed `UNAVAILABLE` or `CONSTRAINED` status and returns 1. `set_start_mode`: a `sudo -n` denial is captured (stderr merged into the output) and appended to the `error|launchctl command failed for '<name>' (exit=<n>)` line.",
-      "measured": "2026-09-07, bare-metal, captured as an unprivileged interactive user, not the root identity the daemon runs under",
+      "measured": "2026-12-31, bare-metal, captured as an unprivileged interactive user, not the root identity the daemon runs under",
       "os": "macOS",
       "runs_as": "agent daemon, root (the shipped LaunchDaemon has no `UserName` key)"
     },
     {
       "grant": "`list`/`running`: none. `set_start_mode`: the sudoers grant for the root-owned helper `/usr/local/sbin/yuzu-svc-helper` (written by `scripts/install-agent-user.sh`, named in sudoers with no argument and no wildcard), which takes `systemctl enable|disable|mask|unmask <unit>` and runs `systemctl <verb> -- <unit>` for a unit name of 1 to 256 letters, digits and `- _ . @`; it runs nothing else. On a host provisioned without this build's installer, `set_start_mode` fails on a non-root agent with sudo's own message. The `sudo -n --` prefix is skipped when the agent is root. Under the packaged unit's `NoNewPrivileges=true`, `sudo` cannot escalate, so this grant takes effect only on a unit without that setting.",
-      "if_refused": "`list`/`running`: a typed `UNAVAILABLE` or `CONSTRAINED` status; the captured sample shows `subprocess_runner:spawn_error` on both because `systemctl` could not be resolved in the capture container, not because of a permission denial. `set_start_mode`: a missing grant surfaces as `error|systemctl command failed for '<name>' (exit=1): sudo: a password is required`.",
-      "measured": "2026-09-06, container, captured as root (`euid 0`), not the deployed unprivileged identity",
+      "if_refused": "`list`/`running`: a typed `UNAVAILABLE` or `CONSTRAINED` status. `set_start_mode`: a missing grant surfaces as `error|systemctl command failed for '<name>' (exit=1): sudo: a password is required`.",
+      "measured": "2026-12-31, VM, captured as root (`euid 0`), not the deployed unprivileged identity; `list` and `running` only, `set_start_mode` stopped at parameter validation",
       "os": "Linux",
       "runs_as": "agent daemon, dedicated unprivileged account by design (`docs/agent-privilege-model.md`)"
     }
@@ -423,7 +423,7 @@
       "completeness": "PARTIAL",
       "provenance": "`subprocess_runner:spawn_error`",
       "status": "`UNAVAILABLE`",
-      "when": "Linux/macOS `list`/`running`/`set_start_mode`: `systemctl`/`launchctl` (or `sudo`) could not be started or was not found; shown in `docs/samples/linux.txt`"
+      "when": "Linux/macOS `list`/`running`/`set_start_mode`: `systemctl`/`launchctl` (or `sudo`) could not be started or was not found"
     },
     {
       "completeness": "PARTIAL",
@@ -487,28 +487,40 @@
           "action": "list",
           "not_captured": null,
           "params": "",
-          "rc": 1,
+          "rc": 0,
           "result_status": {
-            "completeness": "PARTIAL",
-            "provenance": "subprocess_runner:spawn_error",
-            "status": "UNAVAILABLE"
+            "completeness": "FULL",
+            "provenance": "",
+            "status": "OK"
           },
-          "row_count": 0,
-          "rows": [],
+          "row_count": 124,
+          "rows": [
+            "svc|apparmor.service|dead|Load AppArmor profiles",
+            "svc|apport-autoreport.service|dead|Process error reports when automatic reporting is enabled",
+            "svc|apport.service|dead|automatic crash report generation",
+            "svc|apt-daily-upgrade.service|dead|Daily apt upgrade and clean activities",
+            "svc|apt-daily.service|dead|Daily apt download activities"
+          ],
           "truncated": false
         },
         {
           "action": "running",
           "not_captured": null,
           "params": "",
-          "rc": 1,
+          "rc": 0,
           "result_status": {
-            "completeness": "PARTIAL",
-            "provenance": "subprocess_runner:spawn_error",
-            "status": "UNAVAILABLE"
+            "completeness": "FULL",
+            "provenance": "",
+            "status": "OK"
           },
-          "row_count": 0,
-          "rows": [],
+          "row_count": 17,
+          "rows": [
+            "svc|chrony.service|running|chrony, an NTP client/server",
+            "svc|example-service1.service|running|Example third-party service 1",
+            "svc|cron.service|running|Regular background program processing daemon",
+            "svc|dbus.service|running|D-Bus System Message Bus",
+            "svc|example-service2.service|running|Example third-party service 2"
+          ],
           "truncated": false
         },
         {
@@ -529,12 +541,12 @@
         }
       ],
       "stamp": {
-        "date": "2026-09-06",
-        "host_class": "container",
-        "leg_hash": "pending",
+        "date": "2026-12-31",
+        "host_class": "vm",
+        "leg_hash": "a36abb459696",
         "os": "linux",
-        "os_version": "Debian GNU/Linux 13 (trixie) aarch64",
-        "privilege": "euid 0"
+        "os_version": "Ubuntu 26.04.1 LTS x86_64",
+        "privilege": "euid 0; third-party service names redacted"
       }
     },
     "macos": {
@@ -545,17 +557,17 @@
           "params": "",
           "rc": 0,
           "result_status": {
-            "completeness": "UNKNOWN",
-            "provenance": "",
-            "status": "UNDECLARED"
+            "completeness": "PARTIAL",
+            "provenance": "services:row_cap",
+            "status": "CONSTRAINED"
           },
           "row_count": 513,
           "rows": [
-            "svc|io.tailscale.ipn.macsys.login-item-helper|-|0|unknown",
+            "svc|com.example.service1|-|0|unknown",
             "svc|com.apple.SafariHistoryServiceAgent|-|0|unknown",
-            "svc|com.apple.progressd|1111|0|unknown",
+            "svc|com.apple.progressd|-|-9|unknown",
             "svc|com.apple.enhancedloggingd|-|0|unknown",
-            "svc|com.apple.cloudphotod|1012|0|unknown"
+            "svc|com.apple.cloudphotod|64774|-9|unknown"
           ],
           "truncated": false
         },
@@ -565,17 +577,17 @@
           "params": "",
           "rc": 0,
           "result_status": {
-            "completeness": "UNKNOWN",
+            "completeness": "FULL",
             "provenance": "",
-            "status": "UNDECLARED"
+            "status": "OK"
           },
-          "row_count": 279,
+          "row_count": 263,
           "rows": [
-            "svc|com.apple.progressd|1111|0|unknown",
-            "svc|com.apple.cloudphotod|1012|0|unknown",
-            "svc|com.apple.MENotificationService|1099|0|unknown",
-            "svc|com.apple.Finder|1186|0|unknown",
-            "svc|com.apple.homed|889|0|unknown"
+            "svc|com.apple.cloudphotod|64774|-9|unknown",
+            "svc|com.apple.MENotificationService|57085|-9|unknown",
+            "svc|com.apple.Finder|725|0|unknown",
+            "svc|com.apple.homed|19412|-9|unknown",
+            "svc|com.apple.dataaccess.dataaccessd|74495|-9|unknown"
           ],
           "truncated": false
         },
@@ -597,12 +609,12 @@
         }
       ],
       "stamp": {
-        "date": "2026-09-07",
+        "date": "2026-12-31",
         "host_class": "bare-metal",
-        "leg_hash": "d88afd69bd6a",
+        "leg_hash": "a36abb459696",
         "os": "macos",
-        "os_version": "macOS 26.6.2 arm64",
-        "privilege": "euid 501 (jsmith)"
+        "os_version": "macOS 27.3.1 arm64",
+        "privilege": "euid 501; third-party service labels redacted"
       }
     },
     "windows": {
@@ -613,17 +625,17 @@
           "params": "",
           "rc": 0,
           "result_status": {
-            "completeness": "UNKNOWN",
+            "completeness": "FULL",
             "provenance": "",
-            "status": "UNDECLARED"
+            "status": "OK"
           },
-          "row_count": 289,
+          "row_count": 285,
           "rows": [
             "svc|ADPSvc|Aggregated Data Platform Service|stopped|manual",
             "svc|ALG|Application Layer Gateway Service|stopped|manual",
-            "svc|AppIDSvc|Application Identity|stopped|manual",
-            "svc|Appinfo|Application Information|stopped|manual",
-            "svc|AppMgmt|Application Management|stopped|manual"
+            "svc|ExampleService1|Example third-party service 1|running|automatic",
+            "svc|ExampleService2|Example third-party service 2|running|automatic",
+            "svc|AppIDSvc|Application Identity|stopped|manual"
           ],
           "truncated": false
         },
@@ -633,17 +645,17 @@
           "params": "",
           "rc": 0,
           "result_status": {
-            "completeness": "UNKNOWN",
+            "completeness": "FULL",
             "provenance": "",
-            "status": "UNDECLARED"
+            "status": "OK"
           },
-          "row_count": 115,
+          "row_count": 117,
           "rows": [
-            "svc|AppXSvc|AppX Deployment Service (AppXSVC)|running|automatic",
+            "svc|ExampleService1|Example third-party service 1|running|automatic",
+            "svc|ExampleService2|Example third-party service 2|running|automatic",
+            "svc|Appinfo|Application Information|running|manual",
             "svc|AudioEndpointBuilder|Windows Audio Endpoint Builder|running|automatic",
-            "svc|Audiosrv|Windows Audio|running|automatic",
-            "svc|BFE|Base Filtering Engine|running|automatic",
-            "svc|BrokerInfrastructure|Background Tasks Infrastructure Service|running|automatic"
+            "svc|Audiosrv|Windows Audio|running|automatic"
           ],
           "truncated": false
         },
@@ -665,12 +677,12 @@
         }
       ],
       "stamp": {
-        "date": "2026-09-07",
+        "date": "2026-12-31",
         "host_class": "bare-metal",
-        "leg_hash": "d88afd69bd6a",
+        "leg_hash": "a36abb459696",
         "os": "windows",
-        "os_version": "Microsoft Windows NT 10.0.26200.0 x64",
-        "privilege": "SYSTEM"
+        "os_version": "Windows 10.0.26300 x86_64",
+        "privilege": "interactive user (elevated); third-party service names redacted"
       }
     }
   },

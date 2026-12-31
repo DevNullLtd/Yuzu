@@ -1,11 +1,150 @@
-captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-09-06 · euid 0 · leg-hash pending
+captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-31 · euid 0; third-party service names redacted · leg-hash a36abb459696
 == action=list
-[result_status] UNAVAILABLE / PARTIAL / subprocess_runner:spawn_error
-[rc] 1
+svc|apparmor.service|dead|Load AppArmor profiles
+svc|apport-autoreport.service|dead|Process error reports when automatic reporting is enabled
+svc|apport.service|dead|automatic crash report generation
+svc|apt-daily-upgrade.service|dead|Daily apt upgrade and clean activities
+svc|apt-daily.service|dead|Daily apt download activities
+svc|chrony.service|running|chrony, an NTP client/server
+svc|console-getty.service|dead|console-getty.service
+svc|console-setup.service|exited|Set console font and keymap
+svc|example-service1.service|running|Example third-party service 1
+svc|cron.service|running|Regular background program processing daemon
+svc|dbus.service|running|D-Bus System Message Bus
+svc|example-service2.service|running|Example third-party service 2
+svc|example-service3.service|failed|Example third-party service 3
+svc|dmesg.service|dead|Save initial kernel messages after boot
+svc|example-service4.service|running|Example third-party service 4
+svc|dpkg-db-backup.service|dead|Daily dpkg database backup service
+svc|e2scrub_all.service|dead|Online ext4 Metadata Check for All Filesystems
+svc|e2scrub_reap.service|dead|Remove Stale Online ext4 Metadata Check Snapshots
+svc|emergency.service|dead|Emergency Shell
+svc|fstrim.service|dead|Discard unused blocks on filesystems from /etc/fstab
+svc|getty-static.service|dead|getty on tty2-tty6 if dbus and logind are not available
+svc|getty@tty1.service|running|Getty on tty1
+svc|initrd-cleanup.service|dead|Cleaning Up and Shutting Down Daemons
+svc|initrd-parse-etc.service|dead|Mountpoints Configured in the Real Root
+svc|initrd-switch-root.service|dead|Switch Root
+svc|initrd-udevadm-cleanup-db.service|dead|Cleanup udev Database
+svc|keyboard-setup.service|exited|Set the console keyboard layout
+svc|kmod-static-nodes.service|exited|Create List of Static Device Nodes
+svc|landscape-client.service|dead|Landscape client daemons
+svc|ldconfig.service|dead|Rebuild Dynamic Linker Cache
+svc|logrotate.service|dead|Rotate log files
+svc|man-db.service|dead|Daily man-db regeneration
+svc|modprobe@configfs.service|dead|Load Kernel Module configfs
+svc|modprobe@dm_mod.service|dead|Load Kernel Module dm_mod
+svc|modprobe@drm.service|dead|Load Kernel Module drm
+svc|modprobe@efi_pstore.service|dead|Load Kernel Module efi_pstore
+svc|modprobe@fuse.service|dead|Load Kernel Module fuse
+svc|modprobe@loop.service|dead|Load Kernel Module loop
+svc|motd-news.service|dead|Message of the Day
+svc|netplan-configure.service|exited|Netplan Backend Configuration
+svc|netplan-ovs-cleanup.service|dead|OpenVSwitch configuration for cleanup
+svc|networkd-dispatcher.service|running|Dispatcher daemon for systemd-networkd
+svc|polkit.service|running|Authorization Manager
+svc|example-service5.service|exited|Example third-party service 5
+svc|example-service6.service|running|Example third-party service 6
+svc|example-service7.service|exited|Example third-party service 7
+svc|rc-local.service|dead|/etc/rc.local Compatibility
+svc|rescue.service|dead|Rescue Shell
+svc|rsyslog.service|running|System Logging Service
+svc|setvtrgb.service|exited|Set console scheme
+svc|snapd.apparmor.service|dead|Load AppArmor profiles managed internally by snapd
+svc|snapd.autoimport.service|dead|Auto import assertions from block devices
+svc|snapd.core-fixup.service|dead|Automatically repair incorrect owner/permissions on core devices
+svc|snapd.failure.service|dead|Failure handling of the snapd snap
+svc|snapd.recovery-chooser-trigger.service|dead|Wait for the Ubuntu Core chooser trigger
+svc|snapd.seeded.service|exited|Wait until snapd is fully seeded
+svc|snapd.service|dead|Snap Daemon
+svc|snapd.snap-repair.service|dead|Automatically fetch and run repair assertions
+svc|snapd.system-shutdown.service|dead|Ubuntu core (all-snaps) system shutdown helper setup service
+svc|example-service8.service|failed|Example third-party service 8
+svc|ssl-cert.service|dead|Generate snakeoil SSL keypair
+svc|example-service9.service|dead|Example third-party service 9
+svc|example-service10.service|dead|Example third-party service 10
+svc|example-service11.service|dead|Example third-party service 11
+svc|example-service12.service|exited|Example third-party service 12
+svc|systemd-ask-password-console.service|dead|Dispatch Password Requests to Console
+svc|systemd-ask-password-wall.service|dead|Forward Password Requests to Wall
+svc|systemd-battery-check.service|dead|Early Battery Level Check
+svc|systemd-binfmt.service|exited|Set Up Additional Binary Formats
+svc|systemd-bsod.service|dead|Display Boot-Time Emergency Messages In Full Screen
+svc|systemd-confext-initrd.service|dead|Merge System Configuration Images into /etc/
+svc|systemd-confext.service|dead|Merge System Configuration Images into /etc/
+svc|systemd-firstboot.service|dead|Initial Setup
+svc|systemd-fsck-root.service|dead|File System Check on Root Device
+svc|systemd-hibernate-clear.service|dead|Clear Stale Hibernate Storage Info
+svc|systemd-hibernate-resume.service|dead|Resume from hibernation
+svc|systemd-hostnamed.service|dead|Hostname Service
+svc|systemd-hwdb-update.service|dead|Rebuild Hardware Database
+svc|systemd-journal-catalog-update.service|dead|Rebuild Journal Catalog
+svc|systemd-journal-flush.service|exited|Flush Journal to Persistent Storage
+svc|systemd-journald.service|running|Journal Service
+svc|systemd-logind.service|running|User Login Management
+svc|systemd-machine-id-commit.service|dead|Save Transient machine-id to Disk
+svc|systemd-modules-load.service|exited|Load Kernel Modules
+svc|systemd-networkd-persistent-storage.service|dead|Enable Persistent Storage in systemd-networkd
+svc|systemd-networkd.service|dead|Network Management
+svc|systemd-pcrmachine.service|dead|TPM PCR Machine ID Measurement
+svc|systemd-pcrnvdone.service|dead|TPM PCR NvPCR Initialization Separator
+svc|systemd-pcrphase-initrd.service|dead|TPM PCR Barrier (initrd)
+svc|systemd-pcrphase-sysinit.service|dead|TPM PCR Barrier (Initialization)
+svc|systemd-pcrphase.service|dead|TPM PCR Barrier (User)
+svc|systemd-pcrproduct.service|dead|TPM NvPCR Product ID Measurement
+svc|systemd-pstore.service|dead|Platform Persistent Storage Archival
+svc|systemd-quotacheck-root.service|dead|Root File System Quota Check
+svc|systemd-random-seed.service|dead|Load/Save OS Random Seed
+svc|systemd-remount-fs.service|exited|Remount Root and Kernel File Systems
+svc|systemd-resolved.service|running|Network Name Resolution
+svc|systemd-soft-reboot.service|dead|Reboot System Userspace
+svc|systemd-sysctl.service|exited|Apply Kernel Variables
+svc|systemd-sysext-initrd.service|dead|Merge System Extension Images into /usr/ and /opt/
+svc|systemd-sysext.service|dead|Merge System Extension Images into /usr/ and /opt/
+svc|systemd-sysusers.service|dead|Create System Users
+svc|systemd-tmpfiles-clean.service|dead|Cleanup of Temporary Directories
+svc|systemd-tmpfiles-setup-dev-early.service|exited|Create Static Device Nodes in /dev gracefully
+svc|systemd-tmpfiles-setup-dev.service|exited|Create Static Device Nodes in /dev
+svc|systemd-tmpfiles-setup.service|exited|Create System Files and Directories
+svc|systemd-tpm2-setup-early.service|dead|Early TPM SRK Setup
+svc|systemd-tpm2-setup.service|dead|TPM SRK Setup
+svc|systemd-udev-load-credentials.service|exited|Load udev Rules from Credentials
+svc|systemd-udev-settle.service|dead|Wait for udev To Complete Device Initialization
+svc|systemd-udev-trigger.service|exited|Coldplug All udev Devices
+svc|systemd-udevd.service|running|Rule-based Manager for Device Events and Files
+svc|systemd-update-done.service|dead|Update is Completed
+svc|systemd-user-sessions.service|exited|Permit User Sessions
+svc|ua-reboot-cmds.service|dead|Ubuntu Pro reboot cmds
+svc|ua-timer.service|dead|Ubuntu Pro Timer for running repeated jobs
+svc|ubuntu-advantage.service|dead|Ubuntu Pro Background Auto Attach
+svc|ubuntu-fan.service|exited|Ubuntu FAN network setup
+svc|unattended-upgrades.service|running|Unattended Upgrades Shutdown
+svc|user-runtime-dir@0.service|exited|User Runtime Directory /run/user/0
+svc|user@0.service|running|User Manager for UID 0
+svc|wsl-mnt-guard.service|exited|WSL Cross-Distribution Mount Guard
+svc|wsl-pro.service|auto-restart|Bridge to Ubuntu Pro agent on Windows
+svc|wslg.service|dead|WSLg Remount Service
+[result_status] OK / FULL / 
 
 == action=running
-[result_status] UNAVAILABLE / PARTIAL / subprocess_runner:spawn_error
-[rc] 1
+svc|chrony.service|running|chrony, an NTP client/server
+svc|example-service1.service|running|Example third-party service 1
+svc|cron.service|running|Regular background program processing daemon
+svc|dbus.service|running|D-Bus System Message Bus
+svc|example-service2.service|running|Example third-party service 2
+svc|example-service4.service|running|Example third-party service 4
+svc|getty@tty1.service|running|Getty on tty1
+svc|networkd-dispatcher.service|running|Dispatcher daemon for systemd-networkd
+svc|polkit.service|running|Authorization Manager
+svc|example-service6.service|running|Example third-party service 6
+svc|rsyslog.service|running|System Logging Service
+svc|systemd-journald.service|running|Journal Service
+svc|systemd-logind.service|running|User Login Management
+svc|systemd-resolved.service|running|Network Name Resolution
+svc|systemd-udevd.service|running|Rule-based Manager for Device Events and Files
+svc|unattended-upgrades.service|running|Unattended Upgrades Shutdown
+svc|user@0.service|running|User Manager for UID 0
+[result_status] OK / FULL / 
 
 == action=set_start_mode
 error|missing required parameter: name

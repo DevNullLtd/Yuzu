@@ -96,7 +96,7 @@ Every leg types a read that is not the whole answer, so a status other than `OK`
 <!-- BEGIN GENERATED: plugin-doc-gen capability -->
 | Action | Windows | macOS | Linux |
 |---|---|---|---|
-| `list` | ✅ supported · rung 1 · win32_service_api | ✅ supported · rung 2 · runner argv 'launchctl list' | ✅ supported · rung 2 · runner argv 'systemctl list-units' |
+| `list` | ✅ supported · rung 1 · win32_service_api | ✅ supported · rung 2 · runner argv 'launchctl list' | ✅ supported · rung 2 · runner argv 'systemctl list-units', plus 'systemctl show --property=Id,Names' with resolve |
 | `running` | ✅ supported · rung 1 · win32_service_api | ✅ supported · rung 2 · runner argv 'launchctl list' | ✅ supported · rung 2 · runner argv 'systemctl list-units' |
 | `set_start_mode` | ✅ supported · rung 1 · win32_service_api | ✅ supported · rung 3 · sh: the root-owned yuzu-svc-helper, runner argv 'sudo -n -- yuzu-svc-helper launchctl enable\|disable' (a root agent runs launchctl directly) | ✅ supported · rung 3 · sh: the root-owned yuzu-svc-helper, runner argv 'sudo -n -- yuzu-svc-helper systemctl enable\|disable\|mask\|unmask' (a root agent runs systemctl directly) |
 
@@ -109,9 +109,9 @@ Every leg types a read that is not the whole answer, so a status other than `OK`
 
 | OS | Runs as | Extra grant needed | Measured | If the read is refused |
 |---|---|---|---|---|
-| Windows | agent service account, LocalSystem today (#1442) | `list`/`running`: none beyond the default account. `set_start_mode`: the plugin asks the Service Control Manager for `SC_MANAGER_CONNECT` and the target service for `SERVICE_CHANGE_CONFIG`, so the right is decided by that service's access-control list. The plugin enables or checks no privilege itself; the `SeAssignPrimaryTokenPrivilege` entry in `docs/agent-privilege-model.md` is not exercised by this code. | 2026-09-07, bare-metal, captured as `SYSTEM`; `list` and `running` only, `set_start_mode` stopped at parameter validation | `list`/`running`: a failed `OpenSCManagerW` or `EnumServicesStatusExW` writes no row, sets `UNAVAILABLE` (`services:enumeration_failed`) and returns 1. A single service whose configuration cannot be opened reports `startup_type` `unknown`. `set_start_mode`: failures are explicit `error\|...` rows (`access denied changing service '<name>'`, `service '<name>' not found`, or the Win32 error code). |
-| macOS | agent daemon, root (the shipped LaunchDaemon has no `UserName` key) | None as root: the `sudo -n --` prefix is skipped when the agent's effective uid is 0. A non-root agent needs the sudoers grant for the root-owned helper `/Library/PrivilegedHelperTools/yuzu-svc-helper` (written by `scripts/install-agent-user.sh`, named in sudoers with no argument and no wildcard), which takes `launchctl enable\|disable <label>` and runs `/bin/launchctl enable\|disable system/<label>` for a label of 1 to 256 letters, digits and `- _ . @`; it runs nothing else. On a host provisioned without this build's installer, `set_start_mode` fails on a non-root agent with sudo's own message. | 2026-09-07, bare-metal, captured as an unprivileged interactive user, not the root identity the daemon runs under | `list`/`running`: a failed `launchctl list` or `launchctl print-disabled`, a non-zero exit included, sets a typed `UNAVAILABLE` or `CONSTRAINED` status and returns 1. `set_start_mode`: a `sudo -n` denial is captured (stderr merged into the output) and appended to the `error\|launchctl command failed for '<name>' (exit=<n>)` line. |
-| Linux | agent daemon, dedicated unprivileged account by design (`docs/agent-privilege-model.md`) | `list`/`running`: none. `set_start_mode`: the sudoers grant for the root-owned helper `/usr/local/sbin/yuzu-svc-helper` (written by `scripts/install-agent-user.sh`, named in sudoers with no argument and no wildcard), which takes `systemctl enable\|disable\|mask\|unmask <unit>` and runs `systemctl <verb> -- <unit>` for a unit name of 1 to 256 letters, digits and `- _ . @`; it runs nothing else. On a host provisioned without this build's installer, `set_start_mode` fails on a non-root agent with sudo's own message. The `sudo -n --` prefix is skipped when the agent is root. Under the packaged unit's `NoNewPrivileges=true`, `sudo` cannot escalate, so this grant takes effect only on a unit without that setting. | 2026-09-06, container, captured as root (`euid 0`), not the deployed unprivileged identity | `list`/`running`: a typed `UNAVAILABLE` or `CONSTRAINED` status; the captured sample shows `subprocess_runner:spawn_error` on both because `systemctl` could not be resolved in the capture container, not because of a permission denial. `set_start_mode`: a missing grant surfaces as `error\|systemctl command failed for '<name>' (exit=1): sudo: a password is required`. |
+| Windows | agent service account, LocalSystem today (#1442) | `list`/`running`: none beyond the default account. `set_start_mode`: the plugin asks the Service Control Manager for `SC_MANAGER_CONNECT` and the target service for `SERVICE_CHANGE_CONFIG`, so the right is decided by that service's access-control list. The plugin enables or checks no privilege itself; the `SeAssignPrimaryTokenPrivilege` entry in `docs/agent-privilege-model.md` is not exercised by this code. | 2026-12-31, bare-metal, captured as an elevated interactive user, not the `LocalSystem` identity the service runs under; `list` and `running` only, `set_start_mode` stopped at parameter validation | `list`/`running`: a failed `OpenSCManagerW` or `EnumServicesStatusExW` writes no row, sets `UNAVAILABLE` (`services:enumeration_failed`) and returns 1. A single service whose configuration cannot be opened reports `startup_type` `unknown`. `set_start_mode`: failures are explicit `error\|...` rows (`access denied changing service '<name>'`, `service '<name>' not found`, or the Win32 error code). |
+| macOS | agent daemon, root (the shipped LaunchDaemon has no `UserName` key) | None as root: the `sudo -n --` prefix is skipped when the agent's effective uid is 0. A non-root agent needs the sudoers grant for the root-owned helper `/Library/PrivilegedHelperTools/yuzu-svc-helper` (written by `scripts/install-agent-user.sh`, named in sudoers with no argument and no wildcard), which takes `launchctl enable\|disable <label>` and runs `/bin/launchctl enable\|disable system/<label>` for a label of 1 to 256 letters, digits and `- _ . @`; it runs nothing else. On a host provisioned without this build's installer, `set_start_mode` fails on a non-root agent with sudo's own message. | 2026-12-31, bare-metal, captured as an unprivileged interactive user, not the root identity the daemon runs under | `list`/`running`: a failed `launchctl list` or `launchctl print-disabled`, a non-zero exit included, sets a typed `UNAVAILABLE` or `CONSTRAINED` status and returns 1. `set_start_mode`: a `sudo -n` denial is captured (stderr merged into the output) and appended to the `error\|launchctl command failed for '<name>' (exit=<n>)` line. |
+| Linux | agent daemon, dedicated unprivileged account by design (`docs/agent-privilege-model.md`) | `list`/`running`: none. `set_start_mode`: the sudoers grant for the root-owned helper `/usr/local/sbin/yuzu-svc-helper` (written by `scripts/install-agent-user.sh`, named in sudoers with no argument and no wildcard), which takes `systemctl enable\|disable\|mask\|unmask <unit>` and runs `systemctl <verb> -- <unit>` for a unit name of 1 to 256 letters, digits and `- _ . @`; it runs nothing else. On a host provisioned without this build's installer, `set_start_mode` fails on a non-root agent with sudo's own message. The `sudo -n --` prefix is skipped when the agent is root. Under the packaged unit's `NoNewPrivileges=true`, `sudo` cannot escalate, so this grant takes effect only on a unit without that setting. | 2026-12-31, VM, captured as root (`euid 0`), not the deployed unprivileged identity; `list` and `running` only, `set_start_mode` stopped at parameter validation | `list`/`running`: a typed `UNAVAILABLE` or `CONSTRAINED` status. `set_start_mode`: a missing grant surfaces as `error\|systemctl command failed for '<name>' (exit=1): sudo: a password is required`. |
 
 Binaries and network: Linux runs `systemctl` (`list-units` for reads, and `show` for a `list` given `resolve`; `enable`, `disable`, `mask`, `unmask` through `sudo -n -- /usr/local/sbin/yuzu-svc-helper systemctl` for the mutation, or directly as root). macOS runs `launchctl` (`list` and `print-disabled` for reads; `enable`, `disable` through `sudo -n -- /Library/PrivilegedHelperTools/yuzu-svc-helper launchctl` for the mutation, or directly as root). Both go through the bounded, shell-free runner with a 20 second deadline. Windows uses the Service Control Manager API only, with no subprocess. No network access on any OS.
 
@@ -169,7 +169,7 @@ Rows are pipe-delimited, prefixed `svc|`, one per service. The row **shape** dif
 | `UNAVAILABLE` | PARTIAL | `services:tool_failed` | Linux/macOS `list`/`running`: `systemctl` or `launchctl` exited non-zero; rc 1 |
 | `CONSTRAINED` | PARTIAL | `services:alias_read_incomplete` | Linux `list` with `resolve`: the `systemctl show` answer lacks a unit asked about, or a block lacks `Id` or `Names`; no `alias\|` row, rc 1. A `show` run that does not complete, is cut or exits non-zero is typed as such a `list-units` run is |
 | `CONSTRAINED` | PARTIAL | `services:row_cap` | macOS `list`/`running`: more than 512 jobs; the first 512 and the sentinel row are written, rc 0 |
-| `UNAVAILABLE` | PARTIAL | `subprocess_runner:spawn_error` | Linux/macOS `list`/`running`/`set_start_mode`: `systemctl`/`launchctl` (or `sudo`) could not be started or was not found; shown in `docs/samples/linux.txt` |
+| `UNAVAILABLE` | PARTIAL | `subprocess_runner:spawn_error` | Linux/macOS `list`/`running`/`set_start_mode`: `systemctl`/`launchctl` (or `sudo`) could not be started or was not found |
 | `CONSTRAINED` | PARTIAL | `services:start_mode_unchangeable` | Linux `set_start_mode` succeeded (exit 0, `status\|ok`) but the unit's `systemctl is-enabled` state is `static`, `indirect`, `alias` or `generated`: `systemctl` cannot enable or disable such a unit, so the requested mode does not change whether it starts at boot. `state\|` and `note\|` lines say which. The typed status is stored with the result and carried on the event payload; it is not yet shown on the REST, MCP or dashboard surfaces. |
 | `CONSTRAINED` | PARTIAL | `services:start_mode_prior_unreadable` | Linux `set_start_mode` `automatic` or `manual`: the first `systemctl is-enabled` read (taken before the unmask) did not run, was cut by the 20 second deadline, or answered with a state this plugin does not know, so whether the unit is masked is unknown. Refused with rc 1 before any change, so a masked unit is never unmasked on a guess. |
 | `CONSTRAINED` | PARTIAL | `services:start_mode_runtime_mask` | Linux `set_start_mode` `automatic` or `manual` on a unit whose `systemctl is-enabled` state is `masked-runtime` (masked for this boot only): refused up front with rc 1 and nothing changed, because the helper's `unmask` removes a persistent mask only. Remove the runtime mask on the host (`systemctl unmask --runtime` as root) or reboot. |
@@ -191,40 +191,40 @@ Rows are pipe-delimited, prefixed `svc|`, one per service. The row **shape** dif
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Microsoft Windows NT 10.0.26200.0 x64 · bare-metal · 2026-09-07 · SYSTEM · leg-hash d88afd69bd6a
+**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-31 · interactive user (elevated); third-party service names redacted · leg-hash a36abb459696
 
 ```
 == action=list
 svc|ADPSvc|Aggregated Data Platform Service|stopped|manual
 svc|ALG|Application Layer Gateway Service|stopped|manual
+svc|ExampleService1|Example third-party service 1|running|automatic
+svc|ExampleService2|Example third-party service 2|running|automatic
 svc|AppIDSvc|Application Identity|stopped|manual
-svc|Appinfo|Application Information|stopped|manual
+svc|Appinfo|Application Information|running|manual
 svc|AppMgmt|Application Management|stopped|manual
 svc|AppReadiness|App Readiness|stopped|manual
 svc|AppVClient|Microsoft App-V Client|stopped|disabled
-svc|AppXSvc|AppX Deployment Service (AppXSVC)|running|automatic
+svc|AppXSvc|AppX Deployment Service (AppXSVC)|stopped|automatic
 svc|ApxSvc|Windows Virtual Audio Device Proxy Service|stopped|manual
 svc|AssignedAccessManagerSvc|AssignedAccessManager Service|stopped|manual
-svc|AsusUpdateCheck|AsusUpdateCheck|stopped|automatic
-svc|AudioEndpointBuilder|Windows Audio Endpoint Builder|running|automatic
-… 12 of 289 rows shown
-[result_status] UNDECLARED / UNKNOWN
+… 12 of 285 rows shown
+[result_status] OK / FULL
 
 == action=running
-svc|AppXSvc|AppX Deployment Service (AppXSVC)|running|automatic
+svc|ExampleService1|Example third-party service 1|running|automatic
+svc|ExampleService2|Example third-party service 2|running|automatic
+svc|Appinfo|Application Information|running|manual
 svc|AudioEndpointBuilder|Windows Audio Endpoint Builder|running|automatic
 svc|Audiosrv|Windows Audio|running|automatic
+svc|BDESVC|BitLocker Drive Encryption Service|running|manual
 svc|BFE|Base Filtering Engine|running|automatic
 svc|BrokerInfrastructure|Background Tasks Infrastructure Service|running|automatic
 svc|BTAGService|Bluetooth Audio Gateway Service|running|manual
 svc|BthAvctpSvc|AVCTP service|running|manual
 svc|bthserv|Bluetooth Support Service|running|manual
 svc|camsvc|Capability Access Manager Service|running|automatic
-svc|CCleaner7|CCleaner 7|running|automatic
-svc|CDPSvc|Connected Devices Platform Service|running|automatic
-svc|CertPropSvc|Certificate Propagation|running|manual
-… 12 of 115 rows shown
-[result_status] UNDECLARED / UNKNOWN
+… 12 of 117 rows shown
+[result_status] OK / FULL
 
 == action=set_start_mode
 error|missing required parameter: name
@@ -232,40 +232,40 @@ error|missing required parameter: name
 [rc] 1
 ```
 
-**macOS** — captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-09-07 · euid 501 (jsmith) · leg-hash d88afd69bd6a
+**macOS** — captured: macos macOS 27.3.1 arm64 · bare-metal · 2026-12-31 · euid 501; third-party service labels redacted · leg-hash a36abb459696
 
 ```
 == action=list
-svc|io.tailscale.ipn.macsys.login-item-helper|-|0|unknown
+svc|com.example.service1|-|0|unknown
 svc|com.apple.SafariHistoryServiceAgent|-|0|unknown
-svc|com.apple.progressd|1111|0|unknown
+svc|com.apple.progressd|-|-9|unknown
 svc|com.apple.enhancedloggingd|-|0|unknown
-svc|com.apple.cloudphotod|1012|0|unknown
-svc|com.apple.MENotificationService|1099|0|unknown
-svc|com.apple.Finder|1186|0|unknown
-svc|com.apple.homed|889|0|unknown
-svc|com.apple.dataaccess.dataaccessd|1223|0|unknown
+svc|com.apple.cloudphotod|64774|-9|unknown
+svc|com.apple.MENotificationService|57085|-9|unknown
+svc|com.apple.Finder|725|0|unknown
+svc|com.apple.homed|19412|-9|unknown
+svc|com.apple.dataaccess.dataaccessd|74495|-9|unknown
 svc|com.apple.quicklook|-|0|unknown
 svc|com.apple.parentalcontrols.check|-|0|unknown
-svc|com.apple.mediaremoteagent|1057|0|unknown
+svc|com.apple.mediaremoteagent|926|0|unknown
 … 12 of 513 rows shown
-[result_status] UNDECLARED / UNKNOWN
+[result_status] CONSTRAINED / PARTIAL / services:row_cap
 
 == action=running
-svc|com.apple.progressd|1111|0|unknown
-svc|com.apple.cloudphotod|1012|0|unknown
-svc|com.apple.MENotificationService|1099|0|unknown
-svc|com.apple.Finder|1186|0|unknown
-svc|com.apple.homed|889|0|unknown
-svc|com.apple.dataaccess.dataaccessd|1223|0|unknown
-svc|com.apple.mediaremoteagent|1057|0|unknown
-svc|com.apple.FontWorker|1042|0|unknown
-svc|com.apple.bird|941|0|unknown
-svc|com.apple.knowledgeconstructiond|2105|0|unknown
-svc|com.apple.inputanalyticsd|1559|0|unknown
-svc|com.apple.GameController.gamecontrolleragentd|974|0|unknown
-… 12 of 279 rows shown
-[result_status] UNDECLARED / UNKNOWN
+svc|com.apple.cloudphotod|64774|-9|unknown
+svc|com.apple.MENotificationService|57085|-9|unknown
+svc|com.apple.Finder|725|0|unknown
+svc|com.apple.homed|19412|-9|unknown
+svc|com.apple.dataaccess.dataaccessd|74495|-9|unknown
+svc|com.apple.mediaremoteagent|926|0|unknown
+svc|com.apple.FontWorker|691|0|unknown
+svc|com.example.service2|1049|0|unknown
+svc|com.apple.bird|51527|-9|unknown
+svc|com.apple.inputanalyticsd|14744|-9|unknown
+svc|com.apple.GameController.gamecontrolleragentd|86396|0|unknown
+svc|com.apple.universalaccessAuthWarn|1328|0|unknown
+… 12 of 263 rows shown
+[result_status] OK / FULL
 
 == action=set_start_mode
 error|missing required parameter: name
@@ -273,16 +273,40 @@ error|missing required parameter: name
 [rc] 1
 ```
 
-**Linux** — captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-09-06 · euid 0 · leg-hash pending
+**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-31 · euid 0; third-party service names redacted · leg-hash a36abb459696
 
 ```
 == action=list
-[result_status] UNAVAILABLE / PARTIAL / subprocess_runner:spawn_error
-[rc] 1
+svc|apparmor.service|dead|Load AppArmor profiles
+svc|apport-autoreport.service|dead|Process error reports when automatic reporting is enabled
+svc|apport.service|dead|automatic crash report generation
+svc|apt-daily-upgrade.service|dead|Daily apt upgrade and clean activities
+svc|apt-daily.service|dead|Daily apt download activities
+svc|chrony.service|running|chrony, an NTP client/server
+svc|console-getty.service|dead|console-getty.service
+svc|console-setup.service|exited|Set console font and keymap
+svc|example-service1.service|running|Example third-party service 1
+svc|cron.service|running|Regular background program processing daemon
+svc|dbus.service|running|D-Bus System Message Bus
+svc|example-service2.service|running|Example third-party service 2
+… 12 of 124 rows shown
+[result_status] OK / FULL
 
 == action=running
-[result_status] UNAVAILABLE / PARTIAL / subprocess_runner:spawn_error
-[rc] 1
+svc|chrony.service|running|chrony, an NTP client/server
+svc|example-service1.service|running|Example third-party service 1
+svc|cron.service|running|Regular background program processing daemon
+svc|dbus.service|running|D-Bus System Message Bus
+svc|example-service2.service|running|Example third-party service 2
+svc|example-service4.service|running|Example third-party service 4
+svc|getty@tty1.service|running|Getty on tty1
+svc|networkd-dispatcher.service|running|Dispatcher daemon for systemd-networkd
+svc|polkit.service|running|Authorization Manager
+svc|example-service6.service|running|Example third-party service 6
+svc|rsyslog.service|running|System Logging Service
+svc|systemd-journald.service|running|Journal Service
+… 12 of 17 rows shown
+[result_status] OK / FULL
 
 == action=set_start_mode
 error|missing required parameter: name
@@ -296,7 +320,7 @@ error|missing required parameter: name
 1. **Linux rows have three fields, not four.** The Linux leg emits `svc|name|status|description`; Windows and macOS emit four. A consumer that indexes by the schema's column names misreads Linux `status` and `description` as `display_name` and `status`, and has no startup type to read at all.
 2. **macOS `status` is an exit code, and some labels never appear.** `status` is launchctl's last-exit code (`0` for nearly every row), so use the PID in the second field to tell whether a job is running. The list is capped at 512 rows with the `__truncated__` sentinel, and a launchd label containing a character outside letters, digits, `.`, `_`, `@` and `-` is dropped silently, without a status and without counting toward the sentinel's total.
 3. **The macOS startup type is rarely known.** The join uses the `system` domain's override list only, so any label with no recorded override reads `unknown`; every row in the captured sample is `unknown`. That capture ran as an unprivileged user against the user's job list, so it does not show what the root daemon sees.
-4. **`set_start_mode` has never been captured past validation.** Every OS sample stops at `error|missing required parameter: name`, so the `sudo`-wrapped and Win32 changes are verified from source and unit tests only. The Linux `list` and `running` captures also failed with `spawn_error`, so the three-field Linux row shape is likewise verified from source, not from a captured row.
+4. **`set_start_mode` has never been captured past validation.** Every OS sample stops at `error|missing required parameter: name`, so the `sudo`-wrapped and Win32 changes are verified from source and unit tests only.
 
 ## Source and tests
 
