@@ -167,7 +167,7 @@
 
 -export([settle/0, settle_marked/0, note_peerless/1, peerless_count/0, peerless_causes/0, peer_key/1, peer_limits/0, peer_count/1, peer_bytes/1, ensure_table/0, ensure_table/1, ensure_table/2, delete_table/0, admit/2, admit/3, admit/4, admit_with/5, origin/1, take/1, release/2, delete/1,
          mark_owed/2, mark_owed/3, mark/4, stamp_hold/3, ack_hold/2, ask/3, done/4, release_ask/3,
-         ask_timeout/3, no_custody/1, no_custody/3, delete_owed/1, replace_row/4, adopt_row/3, owed/1,
+         ask_timeout/3, no_custody/1, no_custody/3, delete_owed/1, replace_row/4, adopt_row/3, rebind/4, owed/1,
          owed_count/0, owed_oldest_ms/0, owed_ready/2, owed_rows/0, no_custody_rows/0, asked_rows/0, asked_count/0,
          unanswered_count/0, no_custody_count/0,
          last_seq/0, sweep_owed/1, backoff_ms/1, note_upstream_ok/1, upstream_ok_ms/0,
@@ -714,6 +714,41 @@ adopt_row(#{} = Stale, NowMs, HoldId) when is_binary(HoldId) ->
             end
     end.
 
+%% @doc Give the row as it was read to the session Session (at Peer), which now holds the agent
+%% (#11101): an agent with no acknowledgement since it started resends nothing by itself after a
+%% reconnect, so a row that still owes a replay (`owed' or `asked') is kept, is the new session's,
+%% and is asked again. Its hold acknowledgement was the old session's and is cleared (the new session
+%% is sent a hold), and a round that was out goes back to `owed': AskFloor `true' when its replay
+%% may have been written, so it is not asked again before the agent's replay floor has passed since
+%% that ask, `false' when it was not. A `settled' or `no_custody' row owes nothing (a `no_custody'
+%% proof is the old session's build) and is `deleted'. `stale' when the row changed or went since
+%% the read.
+-spec rebind(owed_row(), term(), term(), boolean()) -> {ok, owed_row()} | deleted | stale.
+rebind(#{state := State} = Row, Session, Peer, AskFloor) when State =:= owed; State =:= asked ->
+    Back = case Row of
+               #{state := asked, ask_ms := AskMs, not_before_ms := Was} ->
+                   NotBefore = case AskFloor of
+                                   true  -> max(Was, AskMs + yuzu_gw_guardian_constants:replay_floor_ms());
+                                   false -> Was
+                               end,
+                   Row#{state := owed, ask_id := undefined, ask_ms := undefined,
+                        ask_gen := undefined, not_before_ms := NotBefore};
+               _Owed ->
+                   Row
+           end,
+    New = Back#{session := Session, peer := Peer, hold_acked := false},
+    try cas_owed(map_row(Row), map_row(New)) of
+        true  -> {ok, New};
+        false -> stale
+    catch
+        error:badarg -> stale
+    end;
+rebind(Row, _Session, _Peer, _AskFloor) ->
+    case delete_owed(Row) of
+        true  -> deleted;
+        false -> stale
+    end.
+
 %% A new row, `owed' and ready now, for the session and peer of Origin; a hold sent now by its
 %% writer is on it (HoldId `undefined': none was sent).
 fresh(AgentId, Origin, NowMs, HoldId) ->
@@ -779,7 +814,7 @@ backoff_ms(Rounds) when is_integer(Rounds), Rounds >= 0 ->
 
 %% @doc The agent is asked to replay, with id AskId, as of NowMs: an `owed' row becomes
 %% `asked' (its tail is now counted), takes the id, AskMs NowMs and AskGen = Gen, and its
-%% hold is no longer acknowledged (an agent that sent its copy again may unfreeze). The time
+%% hold is no longer acknowledged (the agent's replay round ends its hold). The time
 %% is also the round's (LastRoundMs, the start of the 20 minute episode). `gone' when there
 %% is no row, `skip' for a row that is not `owed' (someone else moved it first). The row as it
 %% stands after the swap comes back, so a caller that must undo its decision deletes exactly

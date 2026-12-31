@@ -79,8 +79,9 @@
 %%% delivered report whose frame is marked; the refs wait here, per agent, for the next tick
 %%% (or for the 256th), then go to the agent's CURRENT session on this node with no pending
 %%% entry and no reply. They are memory only: a ref with no session, past the node-wide cap,
-%%% or lost with the process or a dropped command is simply not said, the agent keeps its
-%%% copy and resends it, and the server answers again. Nothing else is ever acknowledged: a
+%%% or lost with the process or a dropped command is simply not said. No report is lost by it
+%%% (the server has settled it): the agent keeps its copy, and only if it sends it again (design
+%%% doc 7.3 says when; it may never) is it answered again. Nothing else is ever acknowledged: a
 %%% give-up, `rejected', `too_large', `acknowledged = false' and an unmarked frame say
 %%% nothing.
 %%%
@@ -359,7 +360,7 @@ send_acks(AgentId, Newest) ->
 
 %% The replays in the air (the `asked' rows): one with no reply 60 s after its ask and no
 %% frame of the agent admitted in the last 60 s, or 180 s after it whatever came, goes back
-%% to `owed' (Unanswered + 1, backoff) and its agent is sent a hold: it may have unfrozen.
+%% to `owed' (Unanswered + 1, backoff) and its agent is sent a hold: the replay may have ended its earlier one.
 %% The row is changed only if it is still the row read. The frame memory is cut to the
 %% agents that still have a row asked.
 timeouts(Now, #sig{frames = Frames} = Sig) ->

@@ -128,6 +128,6 @@ ack_ref_bytes() -> 16.
 ack_max_refs() -> 256.
 
 %% @doc The most refs waiting for a flush on this node; past it a new ref is dropped and
-%% counted (the agent keeps its copy and resends it later).
+%% counted (the agent keeps its copy; no report is lost, the server has settled it).
 -spec ack_pending_max() -> pos_integer().
 ack_pending_max() -> 16384.

@@ -2155,8 +2155,8 @@ no_custody_ttl_end_balances() ->
 
 %% Rows 1 and 1a of the plan: a give-up of an entry of the row's own session raises the row; an
 %% entry of ANOTHER session, given up by the upstream process while the registry names a live
-%% session that is not the entry's, leaves the row (it is counted returned all the same: the newer
-%% session's reconnect resent it); the same holds for the refusal at admission of a session the
+%% session that is not the entry's, leaves the row (it is counted returned all the same: the live
+%% session's replay covers it); the same holds for the refusal at admission of a session the
 %% registry does not name (COD-04: it may be one a newer session superseded), while the refusal of the
 %% session the registry names replaces the row of an older session by one of its own
 %% (yuzu_gw_agent_tests). Where the registry names NO session (an owner mid-restart, UP-15) the row is kept

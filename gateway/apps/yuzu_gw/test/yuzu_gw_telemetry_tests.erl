@@ -348,7 +348,7 @@ guardian_hold_series_test_() ->
                                   #{reason => binary_to_existing_atom(R, utf8)}),
                 ?assertEqual(V0 + 1, C(R)),
                 ?assertEqual(U0, case C(<<"unknown">>) of undefined -> 0; V2 -> V2 end)
-            end || R <- [<<"absent">>, <<"stale_session">>, <<"session_ended">>]]
+            end || R <- [<<"absent">>]]
        end},
       {"the replay gate reason gauge exists at 0 for each of its six reasons, an event sets exactly one to 1, and a reason outside the closed set sets none",
        fun() ->

@@ -495,11 +495,8 @@ handle_event([yuzu, gw, guardian, signal_reply_dropped], #{count := N}, _Meta, _
 handle_event([yuzu, gw, guardian, signal_unanswered], #{count := N}, _Meta, _Config) ->
     prometheus_counter:inc(yuzu_gw_guardian_signal_unanswered_total, [], N);
 
-%% An owed row the gateway deleted because it no longer belongs to a session: the agent had
-%% no session for 120 s (`absent'), or a signal or a session entering `streaming' found the
-%% row naming an older session (`stale_session'), or the session that owned an `owed' or `asked'
-%% row ended (`session_ended'). An agent build that keeps its own copy resends it on a new
-%% session (the agent half of this work), so nothing is owed any more.
+%% An owed row the gateway deleted: the agent had no session on this node for 120 s (`absent'),
+%% so nothing is left to ask. A new session of the agent keeps the row and is asked (#11101).
 handle_event([yuzu, gw, guardian, owed_dropped], #{count := N}, Meta, _Config) ->
     prometheus_counter:inc(yuzu_gw_guardian_owed_dropped_total,
                            [closed(maps:get(reason, Meta, unknown), guardian_owed_dropped_reasons())],
@@ -922,7 +919,7 @@ guardian_returned_reasons() -> yuzu_gw_guardian:returned_reasons().
 guardian_lost_reasons() -> yuzu_gw_guardian:lost_reasons().
 guardian_signals() -> yuzu_gw_guardian_signal:signals().
 guardian_signal_not_sent_reasons() -> [no_session, not_streaming, stale].
-guardian_owed_dropped_reasons() -> [absent, stale_session, session_ended].
+guardian_owed_dropped_reasons() -> [absent].
 guardian_ack_dropped_reasons() -> [node_cap, no_session, not_streaming].
 guardian_replay_answers() -> [done, unclean, busy].
 
@@ -1281,7 +1278,8 @@ metric_specs() ->
             {labels, []},
             {help, "Report refs of acknowledgements handed to an agent's stream (an "
                    "agent that marks its Guardian frames ack1). The stream relay can still "
-                   "drop a command under backpressure; the agent then resends its report"}]},
+                   "drop a command under backpressure; no report is lost by it, the "
+                   "server has settled the report"}]},
         {counter, [
             {name, yuzu_gw_guardian_acks_dropped_total},
             {labels, [reason]},
@@ -1297,14 +1295,10 @@ metric_specs() ->
         {counter, [
             {name, yuzu_gw_guardian_owed_dropped_total},
             {labels, [reason]},
-            {help, "Owed rows the gateway deleted because they no longer belong to a session, "
-                   "by reason: absent (no live session for the agent for 120 seconds, "
-                   "unbroken; an owed row, acknowledged or not, or a no_custody row) and "
-                   "stale_session (a signal, or a session entering streaming, found the row "
-                   "naming an older session of the agent) and session_ended (the session that "
-                   "owned an owed or asked row ended; a row with no session is left to the "
-                   "absent reaper). An agent build that keeps its own copy resends it on a "
-                   "new session"}]},
+            {help, "Owed rows the gateway deleted without the agent confirming its replay, "
+                   "by reason: absent (no live session for the agent on this node for 120 "
+                   "seconds, unbroken; an owed row, acknowledged or not, or a no_custody row). "
+                   "A new session of the agent keeps the row and is asked"}]},
         {counter, [
             {name, yuzu_gw_guardian_signal_unanswered_total},
             {labels, []},

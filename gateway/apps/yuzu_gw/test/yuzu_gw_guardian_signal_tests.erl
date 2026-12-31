@@ -81,7 +81,7 @@ guardian_signal_test_() ->
        fun a_signal_carries_the_rows_session/0},
       {"FLIPPED CH-18 (UP-23): a restarted tick adopts nothing and forgets nothing: asked rows time out from their own AskMs, settled rows are asked by nobody",
        fun restart_adopts_replayed_rows/0},
-      {"the owed gauge counts owed and asked rows; a settled row, session end and no_custody take a row out of it",
+      {"the owed gauge counts owed and asked rows; a settled row, a deleted row and no_custody take a row out of it",
        fun the_owed_count_falls/0},
       {"a failed agent (no_custody) is sent no hold and no replay for the rest of the session",
        fun no_custody_is_sent_nothing/0},
@@ -555,7 +555,7 @@ a_frame_after_the_replay_answers_it() ->
 
 %% FLIPPED CH-17 (UP-16): silence used to delete the row after the third replay; "no answer" is
 %% not "keeps no copy". A replay with no reply in 60 s goes back to owed, the agent is held
-%% (it may have unfrozen), it is asked again after a backoff of at most five minutes, and the
+%% (the replay may have ended its earlier hold), it is asked again after a backoff of at most five minutes, and the
 %% row is never deleted for silence, however many times.
 silence_retries_then_ends_the_row() ->
     _ = session(agent(1)),
@@ -897,7 +897,7 @@ the_owed_count_falls() ->
     ?assertEqual(2, length([x || {_, replay, _} <- signals()])),
     ?assertEqual(4, yuzu_gw_guardian_store:owed_count()),
     ?assertEqual(2, yuzu_gw_guardian_store:asked_count()),
-    %% the end of a session takes one (what yuzu_gw_agent does)
+    %% a row that goes (the absence reaper) takes one
     true = yuzu_gw_guardian_store:delete_owed(owed(lists:last(Agents))),
     ?assertEqual(3, yuzu_gw_guardian_store:owed_count()),
     %% a round that ends clean (done) takes its agent out
@@ -1376,7 +1376,7 @@ receive_n_details(N) ->
 
 %% CH-19 variant B (UP-19), fix-agnostic: the channel loses the first five signals, whatever
 %% their times. A cap of five sends, as the first build had, never sends a sixth, the agent
-%% stays unfrozen and trims the report. Now the hold goes on every 60 s, the sixth is
+%% is not holding its copy. Now the hold goes on every 60 s, the sixth is
 %% delivered, the agent answers it, and the sending stops.
 ch19_b_the_hold_goes_on_until_the_agent_answers() ->
     Spy = session(agent(1), 5),
