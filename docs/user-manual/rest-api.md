@@ -14911,8 +14911,9 @@ another host or port gets the version floor alone. `client_cert_pem` (our certif
 intermediates: at most 4 certificates and 12 KiB) and `client_key` (the name of a key file in the server's
 `outbound-client-keys` folder, never a path or the key) are set together or not at all; a pair that names a
 client certificate is loaded once on the server that takes the call, before anything is stored, and a
-certificate that is out of date or a key that cannot be used on this server is `400` `bad_client_key`; a server
-with no key source answers `503`. The token endpoint gets the client certificate only when it is at the
+certificate that is not allowed for client use is `400` `bad_body`, one that is out of date or a key that cannot
+be used is `400` `bad_client_key`, and a server with no client key source answers `503`
+`client_key_source_unavailable`. The token endpoint gets the client certificate only when it is at the
 connection's own host and port. Fields and rules:
 [TLS trust settings](outbound-connections.md#tls-trust-settings) and [the client certificate and key
 file](outbound-connections.md#client-certificate-and-key-file).
@@ -15027,7 +15028,7 @@ or the server is stopping; `test_failed` for an unexpected error, with no detail
 time left of the minute once the earlier call has started and 10 seconds before that, 10 seconds for `test_busy`,
 and 60 seconds (`Retry-After: 60`, 60000) for `test_failed`. `error.reason` holds the token. Audited as `outbound.connection.credential.test`: an `attempted` row, then `success` for
 `ok` and `failure` for the other three results, with ` test_result=` and ` status_class=` added to the detail. The
-outcome is also `failure`, with a `reason=`, for `next_unusable`, `test_failed`, a store error or a stopping server
+outcome is also `failure`, with a `reason=`, for `next_unusable`, `client_key_unavailable`, `client_certificate_expired`, `test_failed`, a store error or a stopping server
 ([audit log](audit-log.md)). If the outcome
 row cannot be stored, the reply stays `200`, with `audit_persisted: false` in `data` and `Sec-Audit-Failed: true`.
 From an MCP client, call this route with an ordinary API token that holds `OutboundConnection:Write`, not with the

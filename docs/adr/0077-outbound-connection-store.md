@@ -177,9 +177,10 @@ administrator, so it must not let the server be pointed at internal addresses.
     (`client_key_unavailable`, `client_certificate_expired`): nothing is sent, so the cause is the server's and
     the request is not at fault. A connection that names a client certificate is never sent without it.
 
-    A vendor's refusal of our certificate is "not sent" under TLS 1.2, where it comes before any request byte,
-    and unclear under TLS 1.3, where it arrives after our side of the handshake has finished and the request
-    may have been written.
+    A vendor's refusal of our certificate is "not sent" for a mutation under TLS 1.2, where it comes before any
+    request byte, and unclear under TLS 1.3, where it arrives after our side of the handshake has finished and
+    the request may have been written. A request that only reads is a failed read under both versions and is
+    tried again.
 
 ## Consequences
 

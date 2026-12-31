@@ -522,9 +522,9 @@ leaves the request in `needs_resolution` (`probe_retry`, then `probe_timed_out` 
 | Answer | `error.reason` | Text |
 |---|---|---|
 | `409` | `tls_required` | the connection has TLS settings and the body does not state them (hint: send tls with the settings to keep, or null to remove them) |
-| `400` | `bad_tls` | tls settings are not valid: set a CA bundle, a pin or min_version 1.3, or send null |
+| `400` | `bad_tls` | tls settings are not valid: set a CA bundle, a pin, a client certificate or min_version 1.3, or send null |
 | `400` | `bad_body` | fixed text that starts `tls.ca_pem`, `tls.spki_pins`, `tls.min_version`, `tls.client_cert_pem` or `tls.client_key` (for a wrong shape of the whole object, `tls must be null or an object ...`) and never holds a value |
-| `400` | `bad_client_key` | a create or replace names a client certificate and this server cannot use it: fixed text that says either that the certificate is out of date (expired or not yet valid) or that the key cannot be used on this server (missing, unsafe, too large, unreadable, protected by a passphrase, not a supported key, or not matching the certificate) |
+| `400` | `bad_client_key` | a create or replace names a client certificate and this server cannot use it: fixed text that says either that the certificate is out of date (expired or not yet valid) or that the key cannot be used (missing, unsafe, protected by a passphrase, not a supported key, or not the key of the certificate); a key that is too large or cannot be read gets the same text. A certificate that is not allowed for client use is `400` `bad_body` instead |
 | `409` | `client_key_unavailable`, `client_certificate_expired` | the test of a staged credential, for a connection that names a client certificate and whose token endpoint is at its own host and port: the key cannot be used, or the certificate is out of date. Nobody is contacted |
 
 **What a read shows.** `tls` is `null`, or `{ca_pem, ca_certificates, spki_pins, min_version, client_cert_pem,
@@ -546,7 +546,7 @@ does and what the holds mean are in [outbound-connections.md](../outbound-connec
 this section is what you do.
 
 **Where the key goes.** One file per key, named `<name>.key`, in the folder `outbound-client-keys` inside the
-server's CA folder (`--ca-dir`). Yuzu never creates that folder and never writes, copies or deletes anything in
+server's CA folder (`--ca-dir`; the default CA folder when the flag is not given). Yuzu never creates that folder and never writes, copies or deletes anything in
 it: you put the files there, on **every server that can send**, under the same name. A server without the file
 holds the requests it claims, and a create or a replace is judged on the server that takes it. The key must be
 an unencrypted PEM private key (RSA of at least 2048 bits, EC on P-256, P-384 or P-521, or Ed25519) that
@@ -555,8 +555,8 @@ for one.
 
 **Owner and mode.** The file must be a regular file owned by the account the server runs as, with no
 permission for group or others, one hard link, and a size from 1 byte to 1 MiB. The folder must be owned by
-that account or by root and not writable by group or others. A link, a hard link or a group-readable file is
-refused, so a container secret mount that presents a link or a group-readable file does not work: copy the
+that account or by root and not writable by group or others. A link as the folder or as the file, a hard link
+or a group-readable file is refused (a link higher in the `--ca-dir` path is not checked), so a container secret mount that presents a link or a group-readable file does not work: copy the
 file instead. With `SERVER_USER` the account the server runs as (the group may be any group you choose), and
 the folder and the file as `CA_DIR/outbound-client-keys/<name>.key`:
 
@@ -567,7 +567,7 @@ stat -c '%U %a %h' "$CA_DIR/outbound-client-keys/vendor_a.key"
 ```
 
 `install` writes a new regular file, so it also turns a mounted secret into a file that passes. `stat` must
-print the account, `600` (or `400`) and `1`. To take the passphrase off a key, write the plain key to a
+print the account, a mode with no permission for group or others (`600` or `400` is usual) and `1`. To take the passphrase off a key, write the plain key to a
 temporary file that only you can read, install it as above and delete the temporary file:
 `(umask 077; openssl pkey -in protected.key -out plain.key)` asks for the passphrase once. A Windows server
 refuses every client key, so a connection with a client certificate cannot be written on it and cannot send
@@ -610,10 +610,11 @@ delivered or expires. Put the file right and the next attempt works with no rest
 certificate, replace the connection with a valid one. See [the runbook](../outbound-runbook.md#a-client-key-or-certificate-is-held-or-refused).
 
 **A vendor that refuses our certificate.** Under TLS 1.2 the refusal comes before any request byte is
-written and the request is "not sent": it waits in `retry_wait` and is tried again. Under TLS 1.3 the refusal
+written and a mutation is "not sent": it waits in `retry_wait` and is tried again. Under TLS 1.3 the refusal
 arrives after our side of the handshake has finished, when the request may have been written, so Yuzu cannot
-say it was not sent: the request goes to `needs_resolution` as `ambiguous_send`. A class C request has its
-check, any other waits for you, and nothing is sent again automatically. Both sides use the highest version
+say a mutation was not sent: it goes to `needs_resolution` as `ambiguous_send`. A class C request has its
+check, any other waits for you, and nothing is sent again automatically. A request that only reads goes to
+`retry_wait` as `read_failed` under both versions and is tried again. Both sides use the highest version
 they share. The checks made before a send remove the common causes (an expired certificate, a missing
 or non-matching key).
 

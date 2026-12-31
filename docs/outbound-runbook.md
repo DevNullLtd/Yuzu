@@ -896,7 +896,7 @@ are the audit rows that go with it.
 
 This applies to a connection whose [TLS settings](outbound-connections.md#tls-trust-settings) name a client
 certificate (`tls.client_cert_pem` and `tls.client_key`). The key is a file that you put in the folder
-`outbound-client-keys` inside the server's CA folder, on every server that can send: Yuzu never creates,
+`outbound-client-keys` inside the server's CA folder (`--ca-dir`; the default CA folder when the flag is not given), on every server that can send: Yuzu never creates,
 writes or deletes anything there. Read the rules in [the client certificate and key
 file](outbound-connections.md#client-certificate-and-key-file) first.
 
@@ -908,7 +908,7 @@ attempt, so a repair needs no restart.
 
 | Hold | What it means | What to do |
 |---|---|---|
-| `client_key_unavailable` | this server could not use the key file `<client_key>.key`: it is missing, the folder or the file is unsafe, it is too large (over 1 MiB), unreadable, protected by a passphrase, not a supported key, or does not match the first certificate of `client_cert_pem`; or this server has no key source; or this is a Windows server, which refuses every client key | Read the connection and note `tls.client_key`. On **this** server check: the file is there under that exact name; `stat -c '%U %a %h'` on it prints the account the server runs as, `600` or `400`, and `1`; it is a regular file and not a link; the folder is owned by that account or by root and no one else can write to it; the key has no passphrase; and its public key is that of the certificate (`openssl pkey -in <file> -pubout | openssl sha256` equals `openssl x509 -in cert.pem -noout -pubkey | openssl sha256`). A container secret mount that is a link, or is group-readable, or has another owner is refused: copy the file with `install -m 0600 -o <account>`. Never overwrite a key file in place under a certificate that still names the old key. The server log has one warning for each failed load, with the key's name and one fixed cause word (`missing`, `unsafe`, `too_large`, `unreadable`, `not_a_key`, `mismatch` or `unsupported`); no path and no library text |
+| `client_key_unavailable` | this server could not use the key file `<client_key>.key`: it is missing, the folder or the file is unsafe, it is too large (over 1 MiB), unreadable, protected by a passphrase, not a supported key, or does not match the first certificate of `client_cert_pem`; or this server has no key source; or this is a Windows server, which refuses every client key | Read the connection and note `tls.client_key`. On **this** server check: the file is there under that exact name; `stat -c '%U %a %h'` on it prints the account the server runs as, a mode with no permission for group or others (`600` or `400` is usual), and `1`; it is a regular file and not a link; the folder is owned by that account or by root and no one else can write to it; the key has no passphrase; and its public key is that of the certificate (`openssl pkey -in <file> -pubout | openssl sha256` equals `openssl x509 -in cert.pem -noout -pubkey | openssl sha256`). A container secret mount that is a link, or is group-readable, or has another owner is refused: copy the file with `install -m 0600 -o <account>`. Never overwrite a key file in place under a certificate that names the old key. The server log has one warning for each failed load, with the key's name and one fixed cause word (`missing`, `unsafe`, `too_large`, `unreadable`, `not_a_key`, `mismatch` or `unsupported`); no path and no library text |
 | `client_certificate_expired` | the time of the attempt is outside the validity of our own certificate: it has expired, or it is not yet valid. This is judged before the key file is opened | Read the connection: `tls.client_certificate.not_after` (and `not_before`). Replace the connection with a valid certificate, with its key named as in the rotation steps below; the replace needs no credential. A certificate that is not yet valid holds until its start time. The server log has one warning for each such hold, with the key's name and the cause word `expired` |
 
 A server that did not get a new key file holds only the requests it claims: another server sends. Compare the
@@ -928,16 +928,19 @@ either that the certificate is out of date or that the key cannot be used on thi
 Check the same things as above on the server that took the call, and note that every server that can send needs
 the file too. A `503` means this server has no key source.
 
-**The vendor refuses our certificate.** What happens depends on the TLS version.
+**The vendor refuses our certificate.** What happens depends on the TLS version and on whether the request
+only reads.
 
-- Under **TLS 1.2** the refusal comes before any request byte is written: the request is `retry_wait` with
+- Under **TLS 1.2** the refusal comes before any request byte is written: a mutation is `retry_wait` with
   `not_sent` and is tried again at the backoff, with no cap on attempts, until it is delivered or expires. No
   `resolve` is needed.
 - Under **TLS 1.3** the refusal arrives after our side of the handshake has finished, when the request may
-  have been written. The sender cannot say it was not sent: the request is `needs_resolution` with
+  have been written. The sender cannot say a mutation was not sent: it is `needs_resolution` with
   `ambiguous_send`. A class C request has its check; any other waits for you, so decide it as in [How to
   decide](#how-to-decide-delivered-or-not-delivered), and nothing is sent again automatically. Repair the cause
   first, or every request will end the same way.
+- A request that only reads is `retry_wait` with `read_failed` under both versions and is tried again at the
+  backoff. No `resolve` is needed.
 
 The checks before a send remove the common causes of a refusal (an expired certificate, a missing key, a key
 that does not match). What remains is on the vendor's side: it does not know our certificate or the CA that

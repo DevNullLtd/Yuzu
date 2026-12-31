@@ -152,10 +152,12 @@ settings](outbound-connections.md#tls-trust-settings)). A certificate that fails
 the host name or a pin, a server below the connection's version floor, and settings that cannot be applied,
 each end the attempt as not sent: no request byte reaches the vendor. A send goes to `retry_wait` with
 the reason `not_sent` and the backoff below, with no cap on attempts. A vendor's refusal of our client
-certificate depends on the TLS version. Under TLS 1.2 the refusal comes before any request byte is written, so it is not
-sent. Under TLS 1.3 it arrives after our side of the handshake has finished, when the request may have been
-written, so the result is ambiguous: `needs_resolution` with `ambiguous_send`, a check for a class C request
-and an operator for any other, and no send again by the sender. The automatic check of an unclear class C
+certificate depends on the TLS version and on whether the request only reads. Under TLS 1.2 the refusal comes
+before any request byte is written, so a mutation is not sent: `retry_wait` with `not_sent`. Under TLS 1.3 it
+arrives after our side of the handshake has finished, when the request may have been written, so a mutation is
+ambiguous: `needs_resolution` with `ambiguous_send`, a check for a class C request and an operator for any
+other, and no send again by the sender. A request that only reads goes to `retry_wait` with `read_failed` under
+both versions and is tried again. The automatic check of an unclear class C
 request is a read refused the same way: it is a failed read, so the request stays in `needs_resolution`, the
 check asks again (`probe_retry`) and, when its deadline passes, the request shows `probe_timed_out` and waits for an
 operator, as for any check that never gets an answer. The refusal sends nothing, but it settles nothing about

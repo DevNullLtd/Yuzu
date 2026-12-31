@@ -309,31 +309,32 @@ deployment (see "Deployment contract (hard cutover)" in the Forensics section of
 this build. What it does:
 
 - **A folder you fill.** The key files are one file per key, `<name>.key`, in the folder
-  `outbound-client-keys` inside the server's CA folder (`--ca-dir`). Yuzu never creates the folder and never
+  `outbound-client-keys` inside the server's CA folder (`--ca-dir`; the default CA folder when the flag is not given). Yuzu never creates the folder and never
   writes, copies or deletes a file in it. Put each file on **every server that can send**, owned by the
-  account the server runs as, with no permission for group or others (`0600` or `0400`), one hard link and at
-  most 1 MiB; the folder must be owned by that account or by root and not writable by group or others. A link,
-  a hard link, a group-readable file and a key with a passphrase are refused, so a container secret mount
+  account the server runs as, with no permission for group or others (`0600` or `0400` is usual), one hard link and at
+  most 1 MiB; the folder must be owned by that account or by root and not writable by group or others. A link as
+  the folder or as the file, a hard link, a group-readable file and a key with a passphrase are refused, so a container secret mount
   that presents one of those must be copied to a regular file. A Windows server refuses every client key.
   The commands are in the [user manual](outbound-connections.md#client-certificate-and-key-file).
-- **Schema version 6 of `outbound_connection_store`.** The table `connection_tls` holds two more columns,
-  `client_cert_pem` and `client_key` (both `TEXT NOT NULL DEFAULT ''`, both empty or both set), and a row that
+- **Schema version 6 of `outbound_connection_store`.** The table `connection_tls` holds the columns `client_cert_pem`
+  and `client_key` (both `TEXT NOT NULL DEFAULT ''`, both empty or both set), and a row that
   holds only a client certificate counts as settings. A row that cannot be read back in its canonical form is a
   failed read, never an empty answer. The key itself is never in the database.
 - **Checked when it is written.** A create or a replace that names a client certificate loads the pair once on
   the server that takes it, before anything is stored and before the host is looked up: `400`
-  `bad_client_key` when the certificate is out of date or the key cannot be used on this server, `503` when the
-  server has no key source. Keys of RSA (2048 bits or more), EC (P-256, P-384, P-521) and Ed25519 are accepted.
+  `bad_client_key` when the certificate is out of date or the key cannot be used on this server, `400`
+  `bad_body` when the certificate is not allowed for client use, and `503` `client_key_source_unavailable` when
+  the server has no client key source. Keys of RSA (2048 bits or more), EC (P-256, P-384, P-521) and Ed25519 are accepted.
 - **Held when it fails at send time.** The key is read for each attempt and never cached. A key that cannot be
   used holds the request as `client_key_unavailable`, and a certificate that is expired or not yet valid as
   `client_certificate_expired`; nothing is sent and the request is tried again every 60 seconds until it is
   delivered or expires. Both reasons are values of `yuzu_server_outbound_authorization_refused_total{reason}`
   and are audited as the other holds are. Nothing warns before the certificate expires: read
   `tls.client_certificate.not_after`.
-- **A vendor's refusal.** Under TLS 1.2 the refusal comes before any request byte and the request is "not
-  sent". Under TLS 1.3 it arrives after our side of the handshake has finished, so the request is
+- **A vendor's refusal.** Under TLS 1.2 the refusal comes before any request byte and a mutation is "not
+  sent". Under TLS 1.3 it arrives after our side of the handshake has finished, so a mutation is
   `needs_resolution` as `ambiguous_send`, with its check for a class C request, and is never sent again by the
-  sender.
+  sender. A request that only reads is `retry_wait` as `read_failed` under both versions and is tried again.
 - **The credential is not bound to it.** A change of the client certificate or its key name keeps the stored and
   the staged credential and drops a cached OAuth token. A direct database edit of them is not detected.
 - **The token endpoint.** A token endpoint at the connection's own host and port is called with the client
@@ -341,9 +342,9 @@ this build. What it does:
 - **Reads and audit.** The REST view returns `client_cert_pem`, `client_certificate` (`null` or `{sha256,
   not_before, not_after}`, read-only) and `client_key` inside `tls`. The MCP reads return
   `client_certificate` (a boolean) and `client_certificate_not_after` (an integer or `null`). The `tls=` word of
-  the connection audit rows adds `client_cert:<16 hex digits>,client_key:<name>,client_cert_not_after:<epoch>`.
-  A client that checks the fields of `tls` should tolerate the new members, and must leave `client_certificate`
-  out of a replace.
+  the connection audit rows carries `client_cert:<16 hex digits>,client_key:<name>,client_cert_not_after:<epoch>`.
+  A client that checks the fields of `tls` must accept `client_cert_pem`, `client_certificate` and `client_key`,
+  and must leave `client_certificate` out of a replace.
 - **To do.** Put the key file on every server that can send before you write the connection. Rotate with a new
   name, never by overwriting a file. Read the certificate's `not_after` on a schedule.
 

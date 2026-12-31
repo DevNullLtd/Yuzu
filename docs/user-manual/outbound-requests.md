@@ -302,14 +302,16 @@ settings](outbound-connections.md#client-certificate-and-key-file)). When the ke
 server that claims a request, or our certificate is out of date, the request is held with the reason
 `client_key_unavailable` or `client_certificate_expired`. It stays in `retry_wait` and is tried again every
 60 seconds until it is delivered or expires. Nothing is sent, so there is nothing to resolve and no duplicate
-risk, and `cancel` still works. An operator puts the key file right on the server, or replaces the connection
+risk, and `cancel` works. An operator puts the key file right on the server, or replaces the connection
 with a valid certificate; the [runbook](../outbound-runbook.md#a-client-key-or-certificate-is-held-or-refused)
 has the steps.
 
-If the vendor refuses our certificate, the result depends on the TLS version. Under TLS 1.2 the refusal comes
-before any request byte is written and the request is tried again as "not sent". Under TLS 1.3 the refusal
-arrives after our side of the handshake has finished, when the request may have been written: the request is
-`needs_resolution` with `ambiguous_send`, a class C request has its check, and any other waits for you.
+If the vendor refuses our certificate, the result depends on the TLS version and on whether the request only
+reads. Under TLS 1.2 the refusal comes before any request byte is written and a mutation is tried again as "not
+sent". Under TLS 1.3 the refusal arrives after our side of the handshake has finished, when the request may
+have been written: a mutation is `needs_resolution` with `ambiguous_send`, a class C request has its check, and
+any other waits for you. A request that only reads is `retry_wait` with `read_failed` under both versions and is
+tried again.
 
 ## Limits
 

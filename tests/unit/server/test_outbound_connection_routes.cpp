@@ -259,6 +259,7 @@ struct Harness {
             config.url_scheme = "http";
             config.policy = DestinationPolicy::legacy_delivery();
             config.deadline = trial_deadline;
+            config.client_identities = identities;
             trial = std::make_unique<CredentialTrial>(std::move(config));
             deps.trial = trial.get();
         }
@@ -3846,9 +3847,11 @@ TEST_CASE("outbound connection routes[pg]: a bad tls body is refused without ech
          "tls.client_cert_pem and tls.client_key must be sent together"},
         // Every member at its default: well formed, but no settings at all.
         {json::object(), "bad_tls",
-         "tls settings are not valid: set a CA bundle, a pin or min_version 1.3, or send null"},
+         "tls settings are not valid: set a CA bundle, a pin, a client certificate or "
+         "min_version 1.3, or send null"},
         {json{{"min_version", "1.2"}}, "bad_tls",
-         "tls settings are not valid: set a CA bundle, a pin or min_version 1.3, or send null"},
+         "tls settings are not valid: set a CA bundle, a pin, a client certificate or "
+         "min_version 1.3, or send null"},
     };
     for (std::size_t i = 0; i < cases.size(); ++i) {
         INFO("case " << i);
@@ -4085,6 +4088,76 @@ TEST_CASE("outbound connection routes[pg]: a client certificate with no key sour
     auto pins_only = create_body("pinned");
     pins_only["tls"] = json{{"spki_pins", json::array({kTlsPinA})}};
     CHECK(h.call("POST", kBase, pins_only.dump())->status == 201);
+}
+
+TEST_CASE("outbound connection routes[pg]: a credential test whose client key or certificate "
+          "cannot be used answers 409 and calls nobody",
+          "[pg][outbound_connection_routes][outbound_trial][outbound_client_cert]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    LogCapture logs;
+    yuzu::test::ClientIdentityFixture fixture;
+    yuzu::test::CountingIdentitySource source{fixture.source()};
+    Harness h;
+    h.identities = &source;
+    auto& transport = h.use_scripted();
+    h.start();
+
+    // The token endpoint is at the connection's own host and port, so the test carries the client
+    // certificate and reads its key.
+    auto body = oauth_create_body("mtls_trial");
+    body["port"] = 443;
+    body["oauth"]["token_host"] = "records.example.com";
+    body["oauth"]["token_port"] = 443;
+    body["tls"] = client_tls_object(fixture);
+    const auto id = h.create(body);
+    REQUIRE(h.call("POST", credential_path_of(id, "stage"),
+                   stage_body(h.stored(id), kStagedSecret, kStagedUser).dump())
+                ->status == 200);
+    const auto before = h.stored(id);
+
+    struct Case {
+        const char* what;
+        std::function<void()> break_it;
+        std::function<void()> mend_it;
+        const char* reason;
+    };
+    const std::vector<Case> cases{
+        {"the key file is missing", [&] { fixture.remove_key(); }, [&] { fixture.write_key(); },
+         "client_key_unavailable"},
+        {"the key file is open to its group", [&] { fixture.loosen_key(); },
+         [&] { fixture.write_key(); }, "client_key_unavailable"},
+        {"the certificate has expired", [&] { fixture.expire(); }, [&] { fixture.unexpire(); },
+         "client_certificate_expired"},
+    };
+    for (const auto& c : cases) {
+        INFO(c.what);
+        c.break_it();
+        h.audit.clear();
+        const int loads = source.loads();
+        const auto res = run_test(h, id);
+        INFO(res->body);
+        CHECK(res->status == 409);
+        CHECK(reason_of(*res) == c.reason);
+        CHECK(source.loads() == loads + 1);
+        CHECK(transport.calls == 0);
+        // The attempted row, then an outcome row that is a failure and not a caller's denial.
+        CHECK(h.results(kTestOp) == std::vector<std::string>{"attempted", "failure"});
+        REQUIRE(h.audit.size() == 2);
+        CHECK(h.audit[1].detail.find("reason=" + std::string{c.reason}) != std::string::npos);
+        CHECK_FALSE(shows_secret(
+            fixture, {res->body, h.audit[0].line(), h.audit[1].line(), logs.text()}));
+        const auto now = h.stored(id);
+        CHECK(now.revision == before.revision);
+        CHECK(now.next_revision == before.next_revision);
+        CHECK(now.next_staged_at == before.next_staged_at);
+        c.mend_it();
+    }
+    // No call was made, so the minute is not used: mended, the same test runs at once.
+    h.audit.clear();
+    const auto mended = run_test(h, id);
+    INFO(mended->body);
+    CHECK(mended->status == 200);
+    CHECK(transport.calls == 1);
 }
 
 TEST_CASE("outbound connection routes[pg]: a replace says what becomes of a client certificate, "

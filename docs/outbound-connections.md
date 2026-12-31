@@ -667,7 +667,7 @@ metric or error carries the key, its path or the TLS library's error text. A log
 key's name and the certificate's SHA-256 and dates.
 
 **The key folder.** The key files are in the folder `outbound-client-keys` inside the server's CA folder
-(`--ca-dir`), one file per key, named `<client_key>.key`. This folder is not the CA folder itself, which holds
+(`--ca-dir`; the default CA folder when the flag is not given), one file per key, named `<client_key>.key`. This folder is not the CA folder itself, which holds
 the CA root key and the keys that encrypt the stored secrets: a connection can name only a file in this one.
 
 - **You put the files there.** Yuzu never creates the folder, and never writes, copies or deletes a file in
@@ -682,11 +682,11 @@ a path that could change between a check and the read:
 
 | Checked | Rule |
 |---|---|
-| The folder | opened without following a link; owned by the account the server runs as or by root; no write permission for group or others |
-| The file | opened without following a link; a regular file; owned by the account the server runs as; no permission bits at all for group or others (mode `0600` or `0400`); exactly one hard link; from 1 byte to 1 MiB |
+| The folder | opened without following a link (links higher in the `--ca-dir` path are not checked); owned by the account the server runs as or by root; no write permission for group or others |
+| The file | opened without following a link; a regular file; owned by the account the server runs as; no permission for group or others (mode `0600` or `0400` is usual); exactly one hard link; from 1 byte to 1 MiB |
 | The content | one PEM private key with no passphrase, of a type listed above, whose public key is the one in the first certificate of `client_cert_pem` |
 
-A link, a hard link, a file that is group-readable, owned by another account or in a folder others can write
+A link as the folder or as the file, a hard link, a file that is group-readable, owned by another account or in a folder others can write
 to is refused, and nothing is read from it. A key with a passphrase is refused, and Yuzu never asks for the
 passphrase. Some container secret mounts present a file that fails these rules (a link, a group-readable
 mode, another owner): copy the file to a regular file with the right owner and mode in the folder. A Windows
@@ -705,9 +705,12 @@ Copies that the TLS library makes while it works are not wiped by Yuzu.
 certificate once, on the server that takes the call, before anything is stored and before the host is looked
 up. The certificate's dates are judged first, before the file is opened, then the file. A failure is `400`
 `bad_client_key` with fixed text that says either that the certificate is out of date (expired, or not yet
-valid) or that the key cannot be used on this server (missing, unsafe, too large, unreadable, protected by a
-passphrase, not a supported key, or not matching the certificate). A server that has no key source answers
-`503`. Nothing is stored.
+valid) or that the key cannot be used (missing, unsafe, protected by a passphrase, not a supported key, or not
+the key of the certificate). A key that is too large or cannot be read is reported with the same key text. A
+certificate that is not allowed for client use, or whose key type is not supported, is refused earlier, by the
+rules for the text, as `400` `bad_body`. A server that has no client key source answers `503`
+`client_key_source_unavailable`; a missing folder is not that case, it is `bad_client_key` like a missing file.
+Nothing is stored.
 
 **What a send does with an unusable key or certificate.** After the credential step and before the audit row
 that announces a send, the sender loads the key and the certificate for the attempt, and the same holds for the
@@ -728,15 +731,18 @@ once per connection and reason every 5 minutes. A token call that cannot load th
 `oauth2_client_credentials` and its token endpoint is at the connection's host and port) gives the same two
 holds, and writes no `outbound.request.token_fetch` row and sets no wait for the connection.
 
-**When the vendor refuses our certificate.** The result depends on the TLS version of the connection.
+**When the vendor refuses our certificate.** The result depends on the TLS version of the connection and on
+whether the request only reads.
 
-- **TLS 1.2.** The vendor's refusal arrives before any request byte is written. The result is "not sent":
+- **TLS 1.2.** The vendor's refusal arrives before any request byte is written. A mutation is "not sent":
   `retry_wait` with the reason `not_sent`, as for any refusal in this section.
 - **TLS 1.3.** The vendor's refusal arrives after our side of the handshake has finished, by which time the
-  request may have been written. Yuzu cannot say that it was not sent, so the result is unclear: the request
+  request may have been written. Yuzu cannot say that a mutation was not sent, so the result is unclear: it
   goes to `needs_resolution` with the reason `ambiguous_send`. A class C request has its check, as for any
   unclear send; any other request waits for an operator ([what a result
   does](outbound-sender.md#what-a-result-does)). Nothing is sent again by Yuzu.
+- **A request that only reads** goes to `retry_wait` with the reason `read_failed` under both versions and is
+  tried again.
 
 Both sides use the highest version they share, so a vendor that speaks TLS 1.3 is spoken to in TLS 1.3, and a
 connection whose `min_version` is `"1.3"` always is. The checks before a send (the dates, the key file, the

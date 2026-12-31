@@ -760,8 +760,8 @@ Refusal refusal_of(ConnectionError error) noexcept {
         return caller(400, "quota_group must be empty or a lower-case identifier of at most 64 "
                            "characters");
     case E::BadTls:
-        return caller(400, "tls settings are not valid: set a CA bundle, a pin or min_version 1.3, "
-                           "or send null");
+        return caller(400, "tls settings are not valid: set a CA bundle, a pin, a client "
+                           "certificate or min_version 1.3, or send null");
     case E::TlsRequired:
         return caller(409, "the connection has TLS settings and the body does not state them",
                       "send tls with the settings to keep, or null to remove them");

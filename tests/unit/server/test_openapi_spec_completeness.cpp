@@ -4514,6 +4514,7 @@ TEST_CASE("openapi_spec_json(): the outbound connection routes document the tls 
     CHECK(has(input.at("description"), "not a secret"));
     CHECK(has(input.at("description"), "bad_client_key"));
     CHECK(has(input.at("description"), "client_key_source_unavailable"));
+    CHECK(has(input.at("description"), "400 bad_body"));
 
     const auto body_schema = [&](const char* path, const char* method) -> const json& {
         REQUIRE(spec.at("paths").contains(path));
@@ -4543,6 +4544,11 @@ TEST_CASE("openapi_spec_json(): the outbound connection routes document the tls 
     CHECK(has(list.at("description"), "TLS settings"));
     const json& get = spec.at("paths").at("/outbound/connections/{id}").at("get");
     CHECK(has(get.at("description"), "TLS settings"));
+    // The test of a staged credential names the two holds a client certificate can end it in.
+    const json& trial =
+        spec.at("paths").at("/outbound/connections/{id}/credential/test").at("post");
+    CHECK(has(trial.at("responses").at("409").at("description"), "client_key_unavailable"));
+    CHECK(has(trial.at("responses").at("409").at("description"), "client_certificate_expired"));
 }
 
 // The get of one outbound request declares the answer for a stored row that cannot be parsed.

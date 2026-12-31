@@ -379,8 +379,8 @@ MUTANTS = [
          '        return {409, "the connection has TLS settings and the body does not state them",\n'
          '                "send tls with the settings to keep, or null to remove them", false, false};')]),
     ("91-bad-tls-is-a-409", "outbound_connection_admin.cpp", [
-        ('return caller(400, "tls settings are not valid: set a CA bundle, a pin or min_version 1.3, "',
-         'return caller(409, "tls settings are not valid: set a CA bundle, a pin or min_version 1.3, "')]),
+        ('return caller(400, "tls settings are not valid: set a CA bundle, a pin, a client "',
+         'return caller(409, "tls settings are not valid: set a CA bundle, a pin, a client "')]),
     ("92-view-without-tls", "outbound_connection_admin.cpp", [
         ('    view["tls"] = tls_json(c.spec.tls);\n', "")]),
     ("93-view-without-certificate-entries", "outbound_connection_admin.cpp", [
