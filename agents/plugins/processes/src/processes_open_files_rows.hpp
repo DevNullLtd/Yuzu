@@ -18,6 +18,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -78,6 +79,8 @@ descriptor_kind_token(yuzu::shared::DescriptorKind kind) noexcept {
         return "device";
     case other:
         return "other";
+    case mapped:
+        return "mapped";
     }
     return "other";
 }
@@ -150,7 +153,10 @@ format_descriptor_row(std::uint32_t pid, const yuzu::shared::OpenDescriptor& des
     using namespace open_files_detail;
     std::string out{"descriptor"};
     cell(out, std::to_string(pid));
-    cell(out, std::to_string(descriptor.number));
+    // A mapped file has no descriptor number.
+    cell(out, descriptor.kind == yuzu::shared::DescriptorKind::mapped
+                  ? std::string{}
+                  : std::to_string(descriptor.number));
     cell(out, descriptor_kind_token(descriptor.kind));
     cell(out, name ? std::string_view{*name} : field_cause_token(name.error()));
     cell(out, link_state_token(descriptor.link_state));
@@ -194,6 +200,20 @@ struct DosPath {
         if (lower(text[i]) != lower(prefix[i]))
             return false;
     return true;
+}
+
+/// The network redirector's device: a file on a share is named under it.
+inline constexpr std::string_view kMupPrefix = "\\Device\\Mup\\";
+
+/// The `\\server\share` spelling of a name under the redirector, or nothing: for another name, and
+/// where the next component starts with `;` (a redirector's own form, which names no server).
+[[nodiscard]] inline std::optional<std::string> unc_spelling(std::string_view shown) {
+    if (!starts_with_ascii_nocase(shown, kMupPrefix))
+        return std::nullopt;
+    const std::string_view rest = shown.substr(kMupPrefix.size());
+    if (rest.empty() || rest.front() == ';' || rest.front() == '\\')
+        return std::nullopt;
+    return "\\\\" + std::string{rest};
 }
 
 /// `nt_path` (`\Device\HarddiskVolume3\Windows\x.dll`) under the mount point of the volume whose
@@ -317,6 +337,9 @@ list_outcome_cause(yuzu::shared::ListOutcome outcome) noexcept {
 struct OpenFilesSummary {
     std::string_view verdict{"complete"}; ///< complete, partial or not_listed
     std::string causes;                   ///< comma-joined closed tokens; empty when complete
+    /// descriptors_unread: descriptors that vanished or whose read failed; under kind `mapped`, the
+    /// mappings that could not be read or named. Those never reached because a cap or the time budget
+    /// stopped the walk are named by causes, not counted.
     std::size_t processes{0}, processes_unread{0}, descriptors{0}, descriptors_unread{0},
         hash_unavailable{0}, filter_unevaluated{0};
 };

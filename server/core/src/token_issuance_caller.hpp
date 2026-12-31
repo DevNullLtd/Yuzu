@@ -80,6 +80,15 @@ using IssuanceGateFn = std::function<IssuanceVerdict(const std::string& principa
 inline constexpr const char* kIssuanceRefusedMsg =
     "token issuance refused; if this persists, ask your administrator to confirm your account "
     "and the calling token are active";
+/// Refusal of a bearer that asked for a token that may carry administrator authority while its
+/// own may not, or for one expiring later than its own (`token_admin_eligibility.hpp`). A
+/// permission outcome: it shares the "token issuance refused" key, so it classifies as
+/// `IssuanceRefused`.
+inline constexpr const char* kIssuanceBearerIneligibleMsg =
+    "token issuance refused: this API token cannot create that token; a token that can carry "
+    "administrator authority needs a calling token that can carry it too and may not expire "
+    "later than it. Create it from a signed-in dashboard session, or, if only the expiry is "
+    "later, request an earlier one";
 inline constexpr const char* kIssuanceGateUnavailableMsg =
     "token issuance check unavailable, try again";
 inline constexpr const char* kIssuanceLockUnavailableMsg =
@@ -96,5 +105,9 @@ inline constexpr const char* kIssuanceStoreRejectedMsg = "token store rejected t
 /// client sees the folded `no such token to rotate`; the audit row carries this instead, so
 /// an auditor can count the refusals apart from every other rotate 400.
 inline constexpr const char* kAuditDetailBearerLifetime = "refused=bearer_lifetime";
+
+/// The closed audit `detail` token of a create refused with `kIssuanceBearerIneligibleMsg`, in
+/// place of the `issuance_refused` every other issuance refusal audits.
+inline constexpr const char* kAuditDetailBearerNotAdminEligible = "bearer_not_admin_eligible";
 
 } // namespace yuzu::server

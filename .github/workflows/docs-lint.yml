@@ -431,6 +431,11 @@ jobs:
       - name: No conn-less libpq escape references (#1611)
         run: python3 tests/test_no_connless_pq_escape.py
 
+      # #11194: shipped code never calls OpenSSL's classic CONF API, whose first use
+      # sets an unsynchronised static. Also registered in tests/meson.build.
+      - name: No OpenSSL classic CONF calls (#11194)
+        run: python3 tests/test_no_openssl_classic_conf_lexical.py
+
       # PR #4985 / ADR-0012 s3: the RBAC last-Administrator guard's cross-schema SQL
       # lives only in RbacAdminAuthorityOwner (never rbac_store.cpp), and its shared SQL
       # fragment kAuthenticatableAdminGrantsFrom has exactly one definition. Also
@@ -443,6 +448,14 @@ jobs:
       # tests/meson.build for local `meson test --suite docs` parity.
       - name: OIDC administrator-group fact write seam (#5182)
         run: python3 -I tests/test_idp_admin_fact_write_seam.py
+
+      # #5182: one call site for each read that gives an SSO administrator's API token its
+      # authority, one eligibility predicate, one setting wired and boot-asserted. Best-effort
+      # lexical, with a mutation self-test. Also registered in tests/meson.build.
+      - name: SSO administrator token authority tripwire (#5182)
+        run: |
+          python3 -I tests/test_token_admin_authority_tripwire.py
+          python3 -I tests/test_token_admin_authority_tripwire.py --selftest
 
       # #7223: the durable-session account gate keeps its wiring shape (one soft-delete literal,
       # the owner's session generation bump, the mode ternary, the gate position, the cache

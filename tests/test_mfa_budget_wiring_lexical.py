@@ -29,6 +29,7 @@ The script also runs a SELFTEST that deletes each of those anchors from an in-me
 requires the check to fail, so a tripwire that stops tripping is itself a failure. Not proof: the
 unit tests drive the behaviour.
 """
+import itertools
 import pathlib
 import re
 import sys
@@ -104,7 +105,8 @@ def check_gate_order(t, hpp="", server=""):
     fn = body if fn_end < 0 else body[:fn_end]
     gate = fn.find("opts.pre_verify_gate()")
     bg_slot = fn.find("acquire_pbkdf2(Pbkdf2Class::kBreakGlass")
-    slot = fn.find("acquire_pbkdf2(!login_route")
+    m = re.search(r"acquire_pbkdf2\(\s*!login_route", fn)
+    slot = m.start() if m else -1
     reserve = fn.find("db->reserve_password_attempt(")
     verify = fn.find("auth_mgr_.verify_password(")
     refund_def = fn.find("db->refund_password_attempt(")
@@ -126,7 +128,7 @@ def check_gate_order(t, hpp="", server=""):
     if not re.search(r"if \(break_glass_attempt\) \{\s*pbkdf2_slot\.emplace\(acquire_pbkdf2\(Pbkdf2Class::kBreakGlass", fn):
         bad.append("the break-glass slot must be taken for EVERY break-glass attempt "
                    "(`if (break_glass_attempt) {`, no over-length shortcut)")
-    if not re.search(r"\} else \{\s*pbkdf2_slot\.emplace\(acquire_pbkdf2\(!login_route", fn):
+    if not re.search(r"\} else \{\s*pbkdf2_slot\.emplace\(acquire_pbkdf2\(\s*!login_route", fn):
         bad.append("the ordinary slot must be taken for EVERY other attempt "
                    "(`} else {`, no over-length shortcut)")
     if re.search(r"password_exceeds_max\(password\)\)?\s*\{\s*(?:const bool login_route|pbkdf2_slot)", fn):
@@ -550,7 +552,16 @@ def load():
     return out
 
 
-def selftest(files):
+def selftest(files, shard=1, shards=1):
+    """Mutation N runs in shard N % shards only: one meson entry running them all took ~22 s of
+    its 30 s timeout. Every shard still builds every mutation, so a lost anchor fails each one."""
+    mutations = itertools.count()
+
+    def caught(m):
+        if next(mutations) % shards != shard - 1:
+            return True  # another shard's
+        return bool(check(m))
+
     base = files["auth_routes.cpp"]
     failures = []
     for name in ("/login/mfa", "/login/mfa/stepup"):
@@ -569,7 +580,7 @@ def selftest(files):
             mutated = base[:a] + body.replace(tok, "removed_by_selftest(") + base[b:]
             m = dict(files)
             m["auth_routes.cpp"] = mutated
-            if not check(m):
+            if not caught(m):
                 failures.append(f"MUTATION NOT DETECTED: {tok} removed from {name}")
     # Moving the gate after the slot must be caught.
     gate_stmt = re.search(
@@ -579,7 +590,7 @@ def selftest(files):
             "int reserved_count = 0;", gate_stmt.group(0) + " int reserved_count = 0;", 1)
         m = dict(files)
         m["auth_routes.cpp"] = mutated
-        if not check(m):
+        if not caught(m):
             failures.append("MUTATION NOT DETECTED: gate moved after the slot")
     else:
         failures.append("selftest cannot find the gate statement")
@@ -592,7 +603,7 @@ def selftest(files):
             return
         if not changed:
             failures.append(f"selftest cannot find the text for: {label}")
-        elif not check(m):
+        elif not caught(m):
             failures.append(f"MUTATION NOT DETECTED: {label}")
 
     def sub_cpp(old, new, key="auth_routes.cpp", count=1):
@@ -642,7 +653,7 @@ def selftest(files):
     mut("the old pre-check comes back", sub_cpp("    int reserved_count = 0;", "    (void)auth_mgr_.auth_db_ptr()->lockout_status(username);\n    int reserved_count = 0;"))
     mut("stripe waiter state back in the header", sub_cpp("    void count_budget_refusal(", "    std::atomic<int> stripe_waiters_{0};\n    void count_budget_refusal(", key="auth_routes.hpp"))
     mut("server.cpp: a stripe series comes back", sub_cpp('"global_full"})', '"global_full", "stripe_busy"})', key="server.cpp"))
-    mut("over-length shortcut back on the ordinary slot", sub_cpp("} else {\n        pbkdf2_slot.emplace(acquire_pbkdf2(!login_route", "} else if (!auth::password_exceeds_max(password)) {\n        pbkdf2_slot.emplace(acquire_pbkdf2(!login_route"))
+    mut("over-length shortcut back on the ordinary slot", sub_cpp("} else {\n        pbkdf2_slot.emplace(acquire_pbkdf2(", "} else if (!auth::password_exceeds_max(password)) {\n        pbkdf2_slot.emplace(acquire_pbkdf2("))
     mut("over-length shortcut back on the break-glass slot", sub_cpp("if (break_glass_attempt) {\n        pbkdf2_slot.emplace", "if (break_glass_attempt && !auth::password_exceeds_max(password)) {\n        pbkdf2_slot.emplace"))
     mut("a full lane no longer refuses", sub_cpp("if (!pbkdf2_slot->ok())\n        return {PasswordCheckOutcome::kBusy", "if (false)\n        return {PasswordCheckOutcome::kBusy"))
     # WP03 arm re-check and tri-state gate: each pin has a mutant.
@@ -781,13 +792,13 @@ def selftest(files):
     m["__production__"] = dict(prod)
     m["__production__"]["server/core/src/rogue_seam_caller.cpp"] = \
         "void f(yuzu::server::AuthRoutes& r) { r.set_arm_clock_for_test(0); }"
-    if not check(m):
+    if not caught(m):
         failures.append("MUTATION NOT DETECTED: a production file calls an AuthRoutes test seam")
     m = dict(files)
     m["__production__"] = dict(prod)
     m["__production__"]["server/core/src/auth_routes.cpp"] = \
         prod.get("server/core/src/auth_routes.cpp", "") + "\nvoid g(AuthRoutes& r) { r.reset_break_glass_arm_cache_for_test(); }"
-    if not check(m):
+    if not caught(m):
         failures.append("MUTATION NOT DETECTED: auth_routes.cpp itself calls a test seam")
     mut("password-change gate back to != kRefused",
         sub_cpp("return sso_only_local_password_gate(username).admits_password_evaluation();",
@@ -837,14 +848,32 @@ def selftest(files):
     # A new caller elsewhere must be caught too.
     m = dict(files)
     m["rogue.cpp"] = "void f(){ db->mfa_verify_login_code(u, c); }"
-    if not check(m):
+    if not caught(m):
         failures.append("MUTATION NOT DETECTED: rogue verifier caller")
     return failures
 
 
-def main():
+def check_shards_registered(meson, shards):
+    """A shard missing from tests/meson.build would leave its mutations unrun with every test green."""
+    live = re.sub(r"#.*", "", meson)  # a commented-out entry does not run
+    got = sorted(re.findall(r"'--selftest-shard',\s*'(\d+/\d+)'", live))
+    want = sorted(f"{k}/{shards}" for k in range(1, shards + 1))
+    return [] if got == want else [f"tests/meson.build must register selftest shards {want}, found {got}"]
+
+
+def main(argv):
+    """No arguments: every mutation. `--selftest-shard K/N`: the real check plus shard K."""
+    shard, shards, bad = 1, 1, []
+    if argv:
+        m = re.fullmatch(r"([1-9]\d*)/([1-9]\d*)", argv[1]) if len(argv) == 2 else None
+        if argv[0] != "--selftest-shard" or not m or int(m[1]) > int(m[2]):
+            print("usage: [--selftest-shard K/N]")
+            return 2
+        shard, shards = int(m[1]), int(m[2])
+        meson = pathlib.Path(__file__).with_name("meson.build").read_text(encoding="utf-8")
+        bad = check_shards_registered(meson, shards)
     files = load()
-    bad = check(files) + selftest(files)
+    bad += check(files) + selftest(files, shard, shards)
     if bad:
         print("\n".join(bad))
         return 1
@@ -853,4 +882,4 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

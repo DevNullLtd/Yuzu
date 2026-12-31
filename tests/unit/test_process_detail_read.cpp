@@ -300,6 +300,17 @@ TEST_CASE("a pid that cannot exist is a completed read with no row of a live pro
     }
 }
 
+#ifdef __APPLE__
+TEST_CASE("a pid above INT_MAX is one exited process with no row",
+          "[process_detail][process_detail_real][bounded_os_call][agent]") {
+    const auto read = read_process_details(0xffffffffu, kProcessDetailDeadline);
+    REQUIRE(read.status == BoundedStatus::Completed);
+    REQUIRE(read.list.listed);
+    CHECK(read.list.rows.empty());
+    CHECK(read.list.exited == 1);
+}
+#endif
+
 #ifndef _WIN32
 // An allocated table size, in place of a count of open descriptors, fails both comparisons. The case
 // is hidden from every shard (its tag starts with [.]) and runs alone through its own meson entry:
@@ -345,4 +356,3 @@ TEST_CASE("read_process_image_path answers this process's own executable",
     CHECK(read.path.empty());
 #endif
 }
-
