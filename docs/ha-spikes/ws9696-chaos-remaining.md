@@ -165,7 +165,9 @@ run; the line read 0. Later commits change pass/fail and reporting only. One fur
 | Harness failures | 0 |
 
 [measured] As in the first run, the gap is timed to when the outcome was seen and falls in clusters, so the
-nominal gaps are not four test points, and binning the fires this way is partly circular [inferred].
+nominal gaps are not four test points, and binning the fires this way is partly circular [inferred]. The 60 s edge
+is also resolved only to about 2 s (1 s polling, and up to 1 s of jitter before a replay starts [code]). In the
+gateway-1 log of this run the eight second replays start 60.1 to 61.7 s after the first ones [measured].
 
 The `server_lost_state` total across the three gateways went from 0 to 24: 16 first replays and 8 second ones. The
 `notify_loss`, `manual` and `breaker` labels stayed 0.
