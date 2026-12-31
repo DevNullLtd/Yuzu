@@ -193,8 +193,9 @@ holds. The queue limits also bound the submitter.
 A client that lost the answer, or a batch that stopped, leaves some items stored. To find out which:
 
 1. Send the same payload with the same caller keys, never new keys. Read `state` of each `existing` entry.
-2. `key_conflict` after the pack changed means the request is stored: read it, and leave the item
-   out of the repeat. Give it a new key only when the request ended without being delivered.
+2. `key_conflict` after the pack changed means the request is stored: find it by the `request_id` of an earlier
+   answer, or in the list by its connection, pack, definition and creation time. Read it, and leave the item out of
+   the repeat. Give it a new key only when the request ended without being delivered.
 3. A paused connection refuses a repeat: resume it first, or leave out the items of a deleted connection. Over MCP a repeat needs a new approval.
 4. A closed client connection or a proxy time-out does not stop a batch. Read the answer of the repeat before sending
    newer work on the same ordering key, and set a proxy time-out of at least 60 seconds.

@@ -16,9 +16,9 @@
 ///
 /// CHECKS. Every item is dry-run, and the queue is asked for room for all the new items together.
 /// One certain refusal refuses the whole call and mints or spends no approval; it names the first
-/// item at fault, or no item when the queue has room for each alone but not for all of them together. So does a stopping
-/// server, which is asked before each item and before the subject is built. The subject does not
-/// say which items are already stored. When all of them are, the call is answered with those
+/// item at fault, or no item when the queue has room for each alone but not for all of them
+/// together. So does a stopping server, which is asked before each item and before the subject is
+/// built. The subject does not say which items are already stored. When all of them are, the call is answered with those
 /// requests and needs no ticket. The answer is advisory: the runner decides again, item by item.
 
 #include <cstddef>

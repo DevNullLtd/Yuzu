@@ -140,7 +140,7 @@ earlier attempts may be missing. It is advisory and is not a delivery state.
 | `413` | the body is over 1 MiB | |
 | `403` | the caller lacks `OutboundRequest:Execute`, is a federated principal (`federated_principal`), or is a lower-tier token | |
 | `404` | no such request (get); a request that was deleted by retention also answers `404` | |
-| `409` | the caller key was used with a different payload (an ordering key that differs counts as a different payload), the connection is paused, the definition is not on the connection's list, or it is a check request, which no connection setting makes submittable | change the key, or fix the connection; a check request cannot be submitted |
+| `409` | the caller key was used with a different payload (an ordering key that differs counts as a different payload), the connection is paused, the definition is not on the connection's list, or it is a check request, which no connection setting makes submittable | for a used key, read the stored request first (it can be this one, stored under another version of its pack) and use a new key only for a different request or when it ended without being delivered; otherwise fix the connection; a check request cannot be submitted |
 | `429` | the queue is full | `Retry-After: 30` and `retry_after_ms: 30000`, a fixed value |
 | `503` | the audit store or the request store is unavailable, or the store is busy | `Retry-After: 5`, `retry_after_ms: 5000`, a fixed value |
 | `503` `outcome_unknown` | the commit was lost: the request may or may not be queued; the audit row is `failure` although the request may exist | no hint: repeat with the same caller key only |
@@ -417,7 +417,8 @@ Limits that carry over from a single submit:
 - A caller key is held for the dedup horizon after its request ended ([Retention](#retention)).
 - The payload digest covers the pack version, the pack digest and the registry version. An item stored under
   another version of the pack answers `refused` with `key_conflict` in a repeat, and over MCP that refuses the whole
-  repeat. The request is stored: read it, and do not give the item a new key unless the request ended without
+  repeat. The request is stored: find it by the `request_id` of an earlier answer, or in the list by its connection,
+  pack, definition and creation time. Read it, and do not give the item a new key unless the request ended without
   being delivered. Leave the item out of the repeat.
 
 More points for a repeat:

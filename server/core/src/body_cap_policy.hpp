@@ -804,8 +804,9 @@ inline constexpr BodyCapEntry kBodyCapTable[] = {
     // of one request definition each. The body is capped at the same 1 MiB as a single submit
     // (outbound::kBatchBodyMaxBytes). The value budget is 5,000 (outbound::kBatchBodyMaxJsonValues):
     // the server counts `[`, `{` and `,` outside strings, a full item of 32 variables and six
-    // fields counts 39 with the comma after it, and 100 of them count 3,902 with the envelope. The longer prefix outranks the
-    // row above for this path only; a static_assert in the routes TU pins both figures.
+    // fields counts 39 with the comma after it, and 100 of them count 3,902 with the envelope.
+    // The longer prefix outranks the row above for this path only; a static_assert in the routes TU
+    // pins both figures.
     {kBodyCapAnyMethod, "/api/v1/outbound/requests/batch", 1024u * 1024, true,
      "outbound_requests_batch", 5'000},
 
