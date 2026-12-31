@@ -1617,6 +1617,47 @@ TEST_CASE("matcher: processes.list and query columns bind on the rows the plugin
     CHECK_FALSE(hashed_matches(kQuerySchema, "row_kind", "found", "found|false"));
 }
 
+// The shipped disk-encryption definition, bound as admission binds it, over the rows the plugin writes.
+#include "bundled_content.hpp" // kBundledDefinitions
+
+namespace {
+std::string encryption_matcher(const std::string& column, const std::string& value) {
+    nlohmann::json m{{"column", column}, {"op", "eq"}, {"value", value}};
+    for (const auto& raw : yuzu::server::kBundledDefinitions) {
+        const auto envelope = nlohmann::json::parse(raw);
+        if (envelope.at("id") == "security.encryption.state")
+            bind_declared_columns(m, envelope.at("result_schema").get<std::string>(), "bitlocker");
+    }
+    return m.dump();
+}
+} // namespace
+
+TEST_CASE("matcher: encryption columns bind on the rows the plugin writes",
+          "[result_set_matcher][declared_columns][bitlocker]") {
+    const std::string rows = "status|state|supported|-\n"
+                             "encryption|C:|encrypted|xts_aes_128\n"
+                             "encryption|D:|not_encrypted|-";
+
+    CHECK(response_matches(encryption_matcher("state", "not_encrypted"), kOk, rows));
+    CHECK(response_matches(encryption_matcher("method", "xts_aes_128"), kOk, rows));
+    CHECK_FALSE(response_matches(encryption_matcher("state", "suspended"), kOk, rows));
+    // the status row is as wide as a volume row: only the discriminator column reads it
+    CHECK(response_matches(encryption_matcher("row_kind", "status"), kOk, rows));
+    CHECK_FALSE(response_matches(encryption_matcher("state", "supported"), kOk, rows));
+    CHECK_FALSE(response_matches(encryption_matcher("volume", "state"), kOk, rows));
+    CHECK_FALSE(response_matches(encryption_matcher("method", "-"), kOk,
+                                 "status|state|supported|-\nencryption|C:|encrypted|xts_aes_128"));
+    for (const char* level : {"constrained", "unsupported"}) {
+        CAPTURE(level);
+        CHECK_FALSE(response_matches(encryption_matcher("state", level), kOk,
+                                     "status|state|" + std::string(level) + "|bitlocker:access_denied"));
+    }
+    // a `status` row of another shape is data
+    CHECK(response_matches(encryption_matcher("volume", "E:"), kOk, "status|E:|other|-"));
+    CHECK(constrained_answer_is_unresolved(encryption_matcher("state", "not_encrypted"),
+                                           kPluginResultConstrained));
+}
+
 // The shipped antivirus definitions, bound as admission binds them, over the rows the plugin writes.
 namespace {
 std::string antivirus_matcher(std::string_view definition, const std::string& column,

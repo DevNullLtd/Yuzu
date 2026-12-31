@@ -3316,16 +3316,18 @@ TEST_CASE("readouts: list KPIs describe the scoped roster only and hide when not
 
     HardwareListPage page;
     page.kpis = admitted;
-    const auto shown = render_hardware_list_fragment(page, false, false);
+    const auto shown =
+        render_hardware_list_fragment(page, false, false, false, false, /*now_ms=*/0);
     CHECK(contains(shown, "Median memory, 2 devices with hardware synced"));
     CHECK(contains(shown, "By manufacturer: Dell 2"));
     // CI columns degraded: no readout (a blank would read as "none").
-    const auto degraded = render_hardware_list_fragment(page, true, false);
+    const auto degraded =
+        render_hardware_list_fragment(page, true, false, false, false, /*now_ms=*/0);
     CHECK_FALSE(contains(degraded, "Median memory"));
     // Nothing synced: hidden.
     HardwareListPage bare;
     bare.kpis = hardware_kpis({ci_row("x", "", "")});
-    const auto none = render_hardware_list_fragment(bare, false, false);
+    const auto none = render_hardware_list_fragment(bare, false, false, false, false, /*now_ms=*/0);
     CHECK_FALSE(contains(none, "Median memory"));
     CHECK_FALSE(contains(none, "By manufacturer"));
 }

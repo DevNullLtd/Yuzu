@@ -1357,16 +1357,14 @@ yuzu_drogon_canary_exe = executable(
 # catch) that a pure link step would miss. Suite 'server-checks' because this is
 # a build/link/load structural assertion, not a functional server test — the
 # same suite as the sibling structural checks in tests/meson.build (the pg
-# shard-partition invariant, the mcp-bridge alloc-budget probe). CI executes it
-# on the Windows leg via `--suite server-checks` (ci.yml, where dynamic DLL
-# resolution actually matters) and on the unfiltered nightly ASan/TSan legs;
-# the self-hosted Linux PR/push leg selects server-checks members by name, so
-# there it still builds+links (its primary Linux value) but is not run.
+# shard-partition invariant, the mcp-bridge alloc-budget probe). The Windows leg
+# no longer builds the server (ADR-0035). CI executes it in ci.yml's Linux
+# non-pg half (selected by suite exclusion, and named in that step's
+# `meson test --list` preflight) and on the unfiltered nightly legs.
 # Gated on build_tests for consistency with every other registered test
 # (tests/meson.build is only walked under build_tests); the executable itself
 # still builds whenever build_server is set (its Linux link-check value, like
-# the sibling yuzu_pg_canary). CI legs that RUN this (Windows server-checks,
-# nightly ASan/TSan) enable build_tests to invoke `meson test`.
+# the sibling yuzu_pg_canary).
 if build_tests
   test(
     'drogon build canary',
