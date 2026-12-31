@@ -505,15 +505,16 @@ peer_key_of(Agent) ->
     end.
 
 %% Whether the peer's held frames and the tails its asked rows count, plus one more tail, fit
-%% in its share. Held entries are read live: an agent of the peer still draining lowers the room.
+%% in HALF of its share: a replay's frames are marked and admitted under that half (as the node's
+%% gate above). Held entries are read live: an agent of the peer still draining lowers the room.
 peer_has_room(_Key, off) ->
     true;
 peer_has_room(none, _Ctx) ->
     true;
 peer_has_room(Key, {#{entries := Entries, bytes := Bytes}, Counts}) ->
     Tails = maps:get(Key, Counts, 0) + 1,
-    yuzu_gw_guardian_store:peer_count(Key) + Tails * ?RESERVE_ENTRIES =< Entries
-        andalso yuzu_gw_guardian_store:peer_bytes(Key) + Tails * ?RESERVE_BYTES =< Bytes.
+    yuzu_gw_guardian_store:peer_count(Key) + Tails * ?RESERVE_ENTRIES =< Entries div 2
+        andalso yuzu_gw_guardian_store:peer_bytes(Key) + Tails * ?RESERVE_BYTES =< Bytes div 2.
 
 peer_asked(_Key, off)  -> off;
 peer_asked(none, Ctx)  -> Ctx;

@@ -1192,7 +1192,8 @@ metric_specs() ->
             {name, yuzu_gw_guardian_forward_returned_total},
             {labels, [reason]},
             {help, "Guardian forwards the gateway gave up on and handed back to the agent, "
-                   "by reason: ttl (held too long), attempts (8 counted failures: "
+                   "by reason (a report marked ack1 gets queue_full, bytes_full and peer_full "
+                   "already at half of the cap): ttl (held too long), attempts (8 counted failures: "
                    "an answered error other than INVALID_ARGUMENT, UNAVAILABLE and RESOURCE_EXHAUSTED, a timeout or an unacknowledged answer, counted "
                    "while some upstream call was succeeding and either another agent's "
                    "forward was delivered after the entry's first failed try or no other "

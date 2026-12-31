@@ -1809,7 +1809,7 @@ a_takeover_that_loses_its_swap_reads_again() ->
                            (A) ->
                                 meck:passthrough([A])
                         end),
-            B = start_session(AgentId, <<"sess-B">>, self()),
+            B = start_session(AgentId, <<"sess-B">>, undefined),
             ?assert(atomics:get(Calls, 1) >= 2),
             ?assertMatch(#{session := <<"sess-B">>, state := owed, gen := 2},
                          yuzu_gw_guardian_store:owed(AgentId)),

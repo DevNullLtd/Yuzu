@@ -1236,8 +1236,8 @@ id keeps them out of the Guardian event path.
 `no_custody` for the session (a row that named no session is bound to the session that answered, so its end
 deletes the row); what the gateway gives up on for it afterwards is counted lost
 (`no_custody`, `no_custody_refused`), because there is no copy to ask for. Those two reasons are kept
-out of the paging alerts only while no released agent keeps a copy (every released agent answers this
-way today); the exemption ends when an agent build that keeps one is released, see
+out of the paging alerts until the fleet's own agents have been upgraded to a build that keeps a copy,
+not when that build is released (every released agent answers this way today), see
 `docs/user-manual/gateway.md` "Returned and lost".
 (Owner decision, 2026-12-17: these two reasons are lost, not returned.)
 

@@ -3255,12 +3255,12 @@ read "What can still be lost" below before you rely on it.
   agents that keep a copy cannot use the other half, which stays open to reports that cannot be sent
   again. The per-agent bounds are not halved. A marked frame over a half is refused like any other
   (`queue_full`, `bytes_full` or `peer_full`): counted returned, the agent is owed and asked to
-  send it again. A replay is admitted under the same halves, so at the smallest caps, where an
-  address's share is two tails, one address has room for **one** marked tail at a time, not two;
-  a second agent behind it is refused, owed and replayed later.
+  send it again. A replay is admitted under the same halves and is asked only while its tail fits
+  them: at every size an address has room for half as many marked tails as its share holds (**one** at
+  the smallest caps), and an agent behind it that does not fit stays owed and is asked later.
 - **Per-address share.** One source address may hold at most `guardian_hold_peer_divisor` (default
   4) parts of the hold: 1/4 of the byte budget and of the entry cap, and never less than two replay
-  tails (768 entries, 1.5 MiB), so one address can always have two replays at once. The address is
+  tails (768 entries, 1.5 MiB); replays, being marked, have half of it, so at that floor one address has one replay at a time. The address is
   the one the gateway already attributes to the agent's session (see "Client addresses behind a
   proxy"), never a value in a frame. IPv4 is used as it is, IPv6 is cut to its /64 and an IPv4-mapped
   IPv6 address counts as the IPv4 host. So every agent in one IPv6 /64 (one subnet) shares one
@@ -3272,7 +3272,7 @@ read "What can still be lost" below before you rely on it.
   evicted. A report from an agent that keeps a copy (its frame is marked `ack1`, #11101) has half
   this share and half the node's caps (see "Reports from agents that keep a copy"). The order of the
   bounds is agent, address, node. A replay also needs room for its tail in
-  the address's share, counting the tails of the replays already out for that address. The cost:
+  half of the address's share, counting the held frames and the tails of the replays already out for that address. The cost:
   an office of agents behind one NAT address shares one quarter of the hold, so in an outage it
   reaches `peer_full` sooner and recovers about half as fast as a fleet with its own addresses; the
   same holds for every agent when a layer 4 balancer hides the real addresses (a listener in
@@ -3485,7 +3485,7 @@ and give-ups after acceptance, and an alert should name the reasons it means (th
 lists which is which). The old
 `yuzu_gw_guardian_forward_dropped_total` is retired: it stays at 0, so an alert on it never fires.
 `yuzu_gw_guardian_owed_agents` and `yuzu_gw_guardian_owed_oldest_age_seconds` fall as agents are
-asked and answer, so a rule on the oldest age is meaningful, but a short rise at every server outage is
+asked and answer (or after 10 minutes without a session), so a rule on the oldest age is meaningful, but a short rise at every server outage is
 normal, and no alert ships for any of these series yet.
 
 #### Sizing and recovery time
@@ -3529,7 +3529,7 @@ agent answers with no delay):
 | 384-frame tails, either, 20 ms | the review bench | 6.2 a second (the model gives 6.5) |
 
 From those measured rates, 20,000 agents at the 256 MiB default take about 2 minutes with 20-frame
-tails (4 minutes on one address), and with full tails about 16 minutes at 5 ms and about 54 minutes
+tails (4 minutes on one address, a figure measured before an address's share for replays was halved), and with full tails about 16 minutes at 5 ms and about 54 minutes
 at 20 ms (the review's arithmetic on its own rates, not a further measurement). A full-tail drain of 20,000
 agents (16 to 54 minutes) is longer than both the hold's TTL (600 s) and the agent's 900 s resend
 age. Neither discards anything from the agent's copy: it drops a report on an `ack`, at its size cap,

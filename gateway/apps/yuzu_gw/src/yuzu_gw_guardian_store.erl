@@ -1409,8 +1409,8 @@ peerless_count() ->
 
 %% @doc One peer's share of the hold: `#{entries, bytes}', or `off' when the bound is off
 %% (divisor 1, or no table). Entries are max(768, cap div Divisor) and bytes are the byte budget
-%% div Divisor, never below two replay tails (768 entries, 1.5 MiB), so a peer can always have two
-%% replays at once.
+%% div Divisor, never below two replay tails (768 entries, 1.5 MiB). Replays are marked frames
+%% and are admitted under half of it, so at that floor a peer has room for one replay tail.
 -spec peer_limits() -> off | #{entries := pos_integer(), bytes := pos_integer()}.
 peer_limits() ->
     try {ets:lookup(?TABLE, meta), ets:lookup(?TABLE, peer_cfg)} of
