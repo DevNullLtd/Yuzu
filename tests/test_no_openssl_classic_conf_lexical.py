@@ -88,7 +88,7 @@ def main() -> int:
     _selfcheck()
     tracked = subprocess.run(
         ["git", "ls-files", "-z", "--", *ROOTS],
-        cwd=REPO_ROOT, check=True, capture_output=True, text=True, timeout=60,
+        cwd=REPO_ROOT, check=True, stdout=subprocess.PIPE, text=True, timeout=20,
     ).stdout.split("\0")
     read = set()
     hits = []
