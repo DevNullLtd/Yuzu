@@ -1515,8 +1515,8 @@ a_reindexed_frame_extends_the_replay_deadline() ->
         AgedAsk = now_ms() - 59900,
         {ok, _} = yuzu_gw_guardian_store:release_ask(A, AskId, undefined),
         {ok, _} = yuzu_gw_guardian_store:ask(A, AskId, AgedAsk),
-        {sig, _Frames, Absent, ProbeMs} = up_get(gsig),
-        up_set(gsig, {sig, #{A => AgedAsk}, Absent, ProbeMs}),
+        {sig, _Frames, Absent, ProbeMs, _Acks, _AckCount} = up_get(gsig),
+        up_set(gsig, {sig, #{A => AgedAsk}, Absent, ProbeMs, #{}, 0}),
         _ = drain_signals(),
         {_, Ref} = spawn_monitor(
                      fun() ->
@@ -2987,7 +2987,7 @@ a_wake_after_the_replay_answers_it() ->
         up_set(glast_ok_ms, now_ms()),
         ?assertEqual([{agent(1), replay, false}], tick_signals()),
         FrameAt = fun() ->
-                      {sig, Frames, _Absent, _ProbeMs} = up_get(gsig),
+                      {sig, Frames, _Absent, _ProbeMs, _Acks, _AckCount} = up_get(gsig),
                       maps:get(agent(1), Frames, none)
                   end,
         Asked = FrameAt(),

@@ -1,19 +1,25 @@
 %%%-------------------------------------------------------------------
-%%% @doc The two commands the gateway sends its own agents about the Guardian reports
-%%% it gave up on (#10803): `hold' and `replay'.
+%%% @doc The three commands the gateway sends its own agents about their Guardian reports:
+%%% `hold' and `replay' for the reports it gave up on (#10803), and `ack' for the reports
+%%% the server settled.
 %%%
 %%% `hold' says "the gateway could not pass your reports on and returned them: keep your
 %%% own copy". `replay' says "the server is reachable again: send your copy". They are
 %%% sent through the agent's session process (yuzu_gw_agent:guardian_signal/4), which
 %%% writes them to the agent's stream like any command.
 %%%
-%%% SECURITY (#10803). These are the ONLY two commands the gateway originates. Both
-%%% are built here from the closed atom, with no parameter, no payload and no argument
-%%% that any request, upstream answer or agent can influence: `command/2' has two
-%%% clauses and no other, so a third command is a new function clause that a reviewer
-%%% sees, not a value that arrives. They go only to an agent the gateway itself holds a
-%%% live session for (the registry's local table), by the agent id the gateway
-%%% asserted at registration. The command id is non-empty and gateway-minted, and that
+%%% SECURITY (#10803). These are the ONLY three commands the gateway originates. `hold'
+%%% and `replay' are built here from the closed atom, with no parameter, no payload and no
+%%% argument that any request, upstream answer or agent can influence: `command/2' has two
+%%% clauses and no other. `ack' (ack_command/1) is the one command with a payload, and it
+%%% is built ONLY from hashes of the frames of the agent it is sent to: 1 to 256 refs of
+%%% 16 bytes each, every one the start of the SHA-256 of the payload of a frame that agent
+%%% sent, marked `ack1', and that the server answered `acknowledged = true'. The refs are
+%%% kept by the gateway-asserted agent id of the held entry, so an agent is never sent a
+%%% ref of another's frame; no text of any request or answer reaches the command. A new
+%%% command is a new function that a reviewer sees, not a value that arrives.
+%%% All three go only to an agent the gateway itself holds a live session for (the
+%%% registry's local table), by the agent id the gateway asserted at registration. The command id is non-empty and gateway-minted, and that
 %%% is load-bearing: a reply to a command with an empty id is read as a Guardian event
 %%% and forwarded to the server (yuzu_gw_guardian:is_guardian_frame/1), so an agent
 %%% that answers "unknown __guard__ action" would send that answer upstream as an
@@ -65,6 +71,19 @@
 %%%   is NEVER deleted for silence. A restarted process loses nothing: the rows are in the
 %%%   table, and the timeout runs from the row's own AskMs.
 %%%
+%%% == The acknowledgement ==
+%%%
+%%% `ack' means SETTLED, never "stored" or "applied": the server answered
+%%% `acknowledged = true', which covers a report it stored and one it refuses for good, so
+%%% the agent need not send these bytes again. The upstream process calls add_ack/3 for a
+%%% delivered report whose frame is marked; the refs wait here, per agent, for the next tick
+%%% (or for the 256th), then go to the agent's CURRENT session on this node with no pending
+%%% entry and no reply. They are memory only: a ref with no session, past the node-wide cap,
+%%% or lost with the process or a dropped command is simply not said, the agent keeps its
+%%% copy and resends it, and the server answers again. Nothing else is ever acknowledged: a
+%%% give-up, `rejected', `too_large', `acknowledged = false' and an unmarked frame say
+%%% nothing.
+%%%
 %%% @end
 %%%-------------------------------------------------------------------
 -module(yuzu_gw_guardian_signal).
@@ -73,6 +92,7 @@
 -export([first_hold/1, hold_on_entry/2]).
 -export([new/0, tick/3, note_frame/3, note_frame/4, reserved/1]).
 -export([gate_reasons/0]).
+-export([ack_ref/1, ack_command/1, add_ack/3, flush_acks/1, pending_acks/1]).
 -export([absent_ms/0, hold_interval_ms/0, ask_timeout_ms/0, ask_max_ms/0,
          replays_per_tick/0, reserve_entries/0, reserve_bytes/0]).
 
@@ -100,7 +120,11 @@
     absent = #{} :: #{term() => integer()},
     %% The monotonic ms of the last probe replay (a replay sent on a `probe' gate), or `undefined'.
     %% Memory only: a restart may send one probe a little early, which costs one tail.
-    probe_ms = undefined :: undefined | integer()
+    probe_ms = undefined :: undefined | integer(),
+    %% The refs waiting to be acknowledged: AgentId => {Count, refs newest first}; and
+    %% their number across the node (at most ack_pending_max/0).
+    acks = #{} :: #{binary() => {pos_integer(), [binary()]}},
+    ack_count = 0 :: non_neg_integer()
 }).
 -opaque state() :: #sig{}.
 
@@ -144,6 +168,38 @@ command(hold, <<"gwg-", _/binary>> = Id) ->
     #{command_id => Id, plugin => <<"__guard__">>, action => <<"hold">>};
 command(replay, <<"gwg-", _/binary>> = Id) ->
     #{command_id => Id, plugin => <<"__guard__">>, action => <<"replay">>}.
+
+%% @doc The ref of the report in Frame if its agent asked to have it acknowledged (`output'
+%% is exactly `ack1'), else `none'. The ref is the first 16 bytes of the SHA-256 of the
+%% payload, which the agent computes over the same bytes.
+-spec ack_ref(term()) -> {ok, binary()} | none.
+ack_ref(Frame) when is_map(Frame) ->
+    case field(output, Frame) =:= yuzu_gw_guardian_constants:ack_marker() of
+        true ->
+            Payload = case field(payload, Frame) of
+                          undefined -> <<>>;
+                          Bytes     -> Bytes
+                      end,
+            {ok, binary:part(crypto:hash(sha256, Payload), 0,
+                             yuzu_gw_guardian_constants:ack_ref_bytes())};
+        false ->
+            none
+    end;
+ack_ref(_) ->
+    none.
+
+%% @doc The CommandRequest that acknowledges Refs (1 to 256, each 16 bytes): `__guard__' /
+%% `ack' with a fresh gateway id and the refs concatenated as its payload. The id is a
+%% gateway id so that an answer to it is read in the session and never forwarded upstream.
+-spec ack_command([binary(), ...]) ->
+    #{command_id := binary(), plugin := binary(), action := binary(), payload := binary()}.
+ack_command([_ | _] = Refs) ->
+    true = length(Refs) =< yuzu_gw_guardian_constants:ack_max_refs(),
+    Size = yuzu_gw_guardian_constants:ack_ref_bytes(),
+    #{command_id => new_id(),
+      plugin => <<"__guard__">>,
+      action => yuzu_gw_guardian_constants:ack_action(),
+      payload => << <<Ref:Size/binary>> || Ref <- Refs >>}.
 
 %% @doc The reply of an agent to a signal, read from the CommandResponse the session got
 %% (#10803): `{held | done | busy, Id}' for exactly a SUCCESS whose output is that word and
@@ -249,9 +305,48 @@ note_frame(AgentId, _Seq, Now, #sig{frames = Frames} = Sig) ->
 tick(Now, Gate, Sig0) ->
     Sig1 = timeouts(Now, Sig0),
     %% Whatever a count says, the rows decide: no shortcut for "nothing owed".
-    Sig2 = hold(Now, replay(Now, Gate, Sig1)),
+    Sig2 = hold(Now, replay(Now, Gate, flush_acks(Sig1))),
     telemetry:execute([yuzu, gw, guardian, replay_reserved], #{agents => reserved(Sig2)}, #{}),
     Sig2.
+
+%% @doc Keep Ref to be acknowledged to AgentId. Sent with the next flush, or at once when
+%% the agent reaches a full command (256). Past the node-wide cap the ref is dropped and
+%% counted.
+-spec add_ack(binary(), binary(), state()) -> state().
+add_ack(AgentId, Ref, #sig{acks = Acks, ack_count = Total} = Sig) ->
+    case Total >= yuzu_gw_guardian_constants:ack_pending_max() of
+        true ->
+            telemetry:execute([yuzu, gw, guardian, acks_dropped], #{count => 1},
+                              #{reason => node_cap}),
+            Sig;
+        false ->
+            {N, Refs} = maps:get(AgentId, Acks, {0, []}),
+            case N + 1 >= yuzu_gw_guardian_constants:ack_max_refs() of
+                true ->
+                    send_acks(AgentId, [Ref | Refs]),
+                    Sig#sig{acks = maps:remove(AgentId, Acks), ack_count = Total - N};
+                false ->
+                    Sig#sig{acks = Acks#{AgentId => {N + 1, [Ref | Refs]}},
+                            ack_count = Total + 1}
+            end
+    end.
+
+%% @doc Send every waiting ref to its agent's current session; an agent with none has its
+%% refs dropped. Nothing is kept.
+-spec flush_acks(state()) -> state().
+flush_acks(#sig{acks = Acks} = Sig) ->
+    maps:foreach(fun(AgentId, {_N, Refs}) -> send_acks(AgentId, Refs) end, Acks),
+    Sig#sig{acks = #{}, ack_count = 0}.
+
+%% @doc The number of refs waiting, for the tests.
+-spec pending_acks(state()) -> non_neg_integer().
+pending_acks(#sig{ack_count = N}) -> N.
+
+%% Refs are newest first; the command carries them in delivery order. A session that is
+%% not there is counted by the send itself.
+send_acks(AgentId, Newest) ->
+    _ = yuzu_gw_agent:guardian_ack(AgentId, lists:reverse(Newest)),
+    ok.
 
 %% The replays in the air (the `asked' rows): one with no reply 60 s after its ask and no
 %% frame of the agent admitted in the last 60 s, or 180 s after it whatever came, goes back

@@ -73,6 +73,8 @@
     [yuzu, gw, guardian, replay_reserved],
     [yuzu, gw, guardian, replay_gate],
     [yuzu, gw, guardian, peerless],
+    [yuzu, gw, guardian, acks_sent],
+    [yuzu, gw, guardian, acks_dropped],
 
     %% Heartbeat admission (connection-bound sessions)
     [yuzu, gw, heartbeat, rejected],
@@ -471,6 +473,17 @@ handle_event([yuzu, gw, guardian, signal_sent], #{count := N}, Meta, _Config) ->
 handle_event([yuzu, gw, guardian, signal_not_sent], #{count := N}, Meta, _Config) ->
     prometheus_counter:inc(yuzu_gw_guardian_signal_not_sent_total,
                            [closed(maps:get(reason, Meta, unknown), guardian_signal_not_sent_reasons())],
+                           N);
+
+%% The acknowledgements of the Guardian reports (yuzu_gw_guardian_signal), counted in
+%% refs: `acks_sent' are handed to the agent's stream relay (which may still drop a command
+%% under backpressure); `acks_dropped' were never said.
+handle_event([yuzu, gw, guardian, acks_sent], #{count := N}, _Meta, _Config) ->
+    prometheus_counter:inc(yuzu_gw_guardian_acks_sent_total, [], N);
+
+handle_event([yuzu, gw, guardian, acks_dropped], #{count := N}, Meta, _Config) ->
+    prometheus_counter:inc(yuzu_gw_guardian_acks_dropped_total,
+                           [closed(maps:get(reason, Meta, unknown), guardian_ack_dropped_reasons())],
                            N);
 
 handle_event([yuzu, gw, guardian, signal_reply_dropped], #{count := N}, _Meta, _Config) ->
@@ -910,6 +923,7 @@ guardian_lost_reasons() -> yuzu_gw_guardian:lost_reasons().
 guardian_signals() -> yuzu_gw_guardian_signal:signals().
 guardian_signal_not_sent_reasons() -> [no_session, not_streaming, stale].
 guardian_owed_dropped_reasons() -> [absent, stale_session, session_ended].
+guardian_ack_dropped_reasons() -> [node_cap, no_session, not_streaming].
 guardian_replay_answers() -> [done, unclean, busy].
 
 %% NOTIFY-ACK workstream (#5695): how a notice awaiting a resend ended.
@@ -1262,6 +1276,18 @@ metric_specs() ->
                    "success with another word, and a failure that does not say the agent keeps "
                    "no copy (a failure for the row's current signal that does, an unknown action "
                    "or no guardian engine, is counted in no_custody_total instead)"}]},
+        {counter, [
+            {name, yuzu_gw_guardian_acks_sent_total},
+            {labels, []},
+            {help, "Report refs of acknowledgements handed to an agent's stream (an "
+                   "agent that marks its Guardian frames ack1). The stream relay can still "
+                   "drop a command under backpressure; the agent then resends its report"}]},
+        {counter, [
+            {name, yuzu_gw_guardian_acks_dropped_total},
+            {labels, [reason]},
+            {help, "Report refs never acknowledged, by reason: node_cap (too many "
+                   "waiting on this node), no_session (no session for the agent here) and "
+                   "not_streaming (its session had no stream). No report is lost by it"}]},
         {counter, [
             {name, yuzu_gw_guardian_holds_acked_total},
             {labels, []},
@@ -2168,6 +2194,9 @@ seed_metrics() ->
     [prometheus_counter:inc(yuzu_gw_guardian_owed_dropped_total, [atom_to_binary(R, utf8)], 0)
      || R <- guardian_owed_dropped_reasons()],
     prometheus_counter:inc(yuzu_gw_guardian_holds_acked_total, [], 0),
+    prometheus_counter:inc(yuzu_gw_guardian_acks_sent_total, [], 0),
+    [prometheus_counter:inc(yuzu_gw_guardian_acks_dropped_total, [atom_to_binary(R, utf8)], 0)
+     || R <- guardian_ack_dropped_reasons()],
     prometheus_counter:inc(yuzu_gw_guardian_no_custody_total, [], 0),
     [prometheus_counter:inc(yuzu_gw_guardian_replay_answered_total, [atom_to_binary(A, utf8)], 0)
      || A <- guardian_replay_answers()],

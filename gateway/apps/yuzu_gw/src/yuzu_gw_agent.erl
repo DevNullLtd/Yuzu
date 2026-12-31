@@ -102,7 +102,8 @@
          get_info/1,
          disconnect/1,
          reannounce/2,
-         guardian_signal/5]).
+         guardian_signal/5,
+         guardian_ack/2]).
 
 %% gen_statem callbacks
 -export([callback_mode/0, init/1, terminate/3, code_change/4, format_status/1]).
@@ -371,6 +372,25 @@ guardian_signal(AgentId, Signal, Id, Resent, RowSession)
             {error, no_session}
     end.
 
+%% @doc Tell the agent AgentId, if this node holds a live session for it, that the reports
+%% with these refs are settled (yuzu_gw_guardian_signal). Fire and forget, like a signal:
+%% a session that is not streaming drops it, and the stream relay may drop a command under
+%% backpressure; the agent then keeps its copy and resends it. A ref with no session is
+%% counted dropped here.
+-spec guardian_ack(binary(), [binary(), ...]) -> ok | {error, no_session}.
+guardian_ack(AgentId, Refs) ->
+    case yuzu_gw_registry:lookup_local_session(AgentId) of
+        {ok, {Pid, _SessionId}} ->
+            gen_statem:cast(Pid, {guardian_ack, Refs});
+        _NoSession ->
+            acks_dropped(Refs, no_session),
+            {error, no_session}
+    end.
+
+acks_dropped(Refs, Reason) ->
+    telemetry:execute([yuzu, gw, guardian, acks_dropped], #{count => length(Refs)},
+                      #{reason => Reason}).
+
 %%%===================================================================
 %%% gen_statem callbacks
 %%%===================================================================
@@ -499,6 +519,10 @@ registering(internal, {register, ConnKey, Ack}, #data{stream_pid = StreamPid} = 
             register_first(ConnKey, Ack, Data)
     end;
 
+registering(cast, {guardian_ack, Refs}, _Data) ->
+    acks_dropped(Refs, not_streaming),
+    keep_state_and_data;
+
 registering(cast, {guardian_signal, Signal, Id, _Resent, _RowSession}, Data) ->
     %% Not streaming yet: a signal is dropped, never postponed (the caller sends again).
     signal_not_sent(Data, Signal, Id),
@@ -590,6 +614,10 @@ recovering(internal, recover, {recover, Key, Predecessor}) ->
         {ok, Row} -> recover(Key, Predecessor, Row);
         none      -> {stop, normal}
     end;
+
+recovering(cast, {guardian_ack, Refs}, _Data) ->
+    acks_dropped(Refs, not_streaming),
+    keep_state_and_data;
 
 recovering(cast, {guardian_signal, _Signal, _Id, _Resent, _RowSession}, _Data) ->
     %% (No agent id is known here, so a replay's ask is not released: its timeout does that.)
@@ -845,6 +873,10 @@ connecting(info, {'DOWN', MonRef, process, _Pid, _Reason},
 connecting(cast, disconnect, Data) ->
     {next_state, disconnected, Data};
 
+connecting(cast, {guardian_ack, Refs}, _Data) ->
+    acks_dropped(Refs, not_streaming),
+    keep_state_and_data;
+
 connecting(cast, {guardian_signal, Signal, Id, _Resent, _RowSession}, Data) ->
     signal_not_sent(Data, Signal, Id),
     keep_state_and_data;
@@ -986,6 +1018,17 @@ streaming(cast, {guardian_signal, Signal, Id, Resent, _RowSession},
 
 streaming(cast, {guardian_signal, Signal, Id, _Resent, _RowSession}, Data) ->
     signal_not_sent(Data, Signal, Id),
+    keep_state_and_data;
+
+streaming(cast, {guardian_ack, Refs}, #data{stream_pid = StreamPid})
+  when is_pid(StreamPid) ->
+    %% No pending entry: the agent sends no reply.
+    StreamPid ! {send_command, yuzu_gw_guardian_signal:ack_command(Refs)},
+    telemetry:execute([yuzu, gw, guardian, acks_sent], #{count => length(Refs)}, #{}),
+    keep_state_and_data;
+
+streaming(cast, {guardian_ack, Refs}, _Data) ->
+    acks_dropped(Refs, not_streaming),
     keep_state_and_data;
 
 streaming(info, {stream_data, ResponseFrame}, #data{agent_id = AgentId} = Data) ->
