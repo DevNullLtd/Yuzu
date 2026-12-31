@@ -67,8 +67,10 @@ Live from the stricter address check:
      source environment take the SAME own-address reader: one `make_own_addresses_fn` call, made
      before the rules, with exactly the four listen options (`listen_address`,
      `management_address`, `web_address`, `gateway_upstream_address`); `.own_addresses` is that
-     reader and `make_system_egress_env` takes it as its first argument. A source scan; it does
-     not prove behaviour.
+     reader and `make_system_egress_env` takes it as its first argument. Neither
+     `server_own_addresses.hpp` nor `server_own_addresses.cpp` holds a name lookup in code
+     (`bounded_resolve`, `bounded_resolver.hpp`, `getaddrinfo`, `gethostbyname`). A source scan;
+     it does not prove behaviour.
 Live from PR 1.10:
  15 (extended), 16 (extended). the retention instance (`outbound_request_retention_`) is declared
      and made after the request store, and reset after the preflight thread is joined and before
@@ -460,6 +462,25 @@ def _own_reader_problems(code, rules_at):
         args = _top_level_args(code[envs[0].end():close if close >= 0 else len(code)])
         if close < 0 or not args or args[0] != _OWN_READER:
             problems.append("make_system_egress_env does not take the one own-address reader first")
+    return problems
+
+
+OWN_ADDRESSES_HPP = "server/core/src/server_own_addresses.hpp"
+OWN_ADDRESSES_CPP = "server/core/src/server_own_addresses.cpp"
+_NAME_LOOKUP_RE = re.compile(
+    r"\bbounded_resolve\b|\bbounded_resolver\.hpp\b|\bgetaddrinfo\b|\bgethostbyname2?\b")
+
+
+def check22_no_lookup(hpp_text, cpp_text):
+    """Problems with the own-address files: either one holds a name lookup in code (comments
+    stripped): `bounded_resolve`, `bounded_resolver.hpp`, `getaddrinfo`, `gethostbyname`. The rule
+    is that no name is looked up. A source scan, best effort: a lookup reached through another
+    name or an alias is not seen, and it says nothing about what runs."""
+    problems = []
+    for name, text in ((OWN_ADDRESSES_HPP, hpp_text), (OWN_ADDRESSES_CPP, cpp_text)):
+        found = _NAME_LOOKUP_RE.search(_strip_comments(text))
+        if found:
+            problems.append(name + ": names a name lookup, " + found.group(0))
     return problems
 
 
@@ -2329,6 +2350,39 @@ struct Impl {
                                  " /* make_system_egress_env(own_addresses) */")
         self.assertTrue(any("does not take the one own-address reader first" in f
                             for f in check22(text)))
+
+
+class Check22NoLookup(unittest.TestCase):
+    TOKENS = ("bounded_resolve", "bounded_resolver.hpp", "getaddrinfo", "gethostbyname")
+
+    def setUp(self):
+        self.hpp = (ROOT / OWN_ADDRESSES_HPP).read_text(encoding="utf-8", errors="replace")
+        self.cpp = (ROOT / OWN_ADDRESSES_CPP).read_text(encoding="utf-8", errors="replace")
+
+    def test_the_real_tree(self):
+        self.assertEqual([], check22_no_lookup(self.hpp, self.cpp))
+
+    def test_each_token_in_code_is_caught_in_either_file(self):
+        for token in self.TOKENS:
+            planted = "void f() { " + token + "(); }\n"
+            got = check22_no_lookup(self.hpp + planted, self.cpp)
+            self.assertEqual(1, len(got), (token, got))
+            self.assertIn(OWN_ADDRESSES_HPP, got[0])
+            self.assertIn(token, got[0])
+            got = check22_no_lookup(self.hpp, self.cpp + planted)
+            self.assertEqual(1, len(got), (token, got))
+            self.assertIn(OWN_ADDRESSES_CPP, got[0])
+
+    def test_an_include_of_the_resolver_header_is_caught(self):
+        got = check22_no_lookup('#include "bounded_resolver.hpp"\n' + self.hpp, self.cpp)
+        self.assertEqual(1, len(got), got)
+
+    def test_a_token_in_a_comment_is_not_caught(self):
+        for token in self.TOKENS:
+            line = "// " + token + " is never called here\n"
+            block = "/* " + token + " */\n"
+            self.assertEqual([], check22_no_lookup(self.hpp + line + block, self.cpp + line + block),
+                             token)
 
 
 class TargetlessMutants(unittest.TestCase):

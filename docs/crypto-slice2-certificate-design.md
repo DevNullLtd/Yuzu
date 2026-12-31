@@ -1362,11 +1362,11 @@ every later 2b PR.
    surface never touches `ca_store` or any PKI decision path (ADR-0070 D6).
 3. **Every host is classified through `oidc_egress_policy.hpp`** at registration, and the 2b-1b
    fetcher must classify it again on every fetch. The never-allowed tier, loopback and every
-   address the server is bound to are refused with no override; an embedded-IPv4 form is judged
-   by the address it embeds (an SIIT or IPv4-compatible form never as more open than
-   `non-global`); an undeclared local-use NAT64 address is refused; every other class must be in
-   `confirmed_address_classes`. Only registered URLs are fetched, never one a
-   certificate names.
+   address of this machine (each local network interface address and each numeric listen address)
+   are refused with no override; an embedded-IPv4 form is judged by the address it embeds (an SIIT
+   or IPv4-compatible form never as more open than `non-global`); an undeclared local-use NAT64
+   address is refused; every other class must be in `confirmed_address_classes`. Only registered
+   URLs are fetched, never one a certificate names.
 4. **Anti-rollback marks survive a remove.** `rollback_high_water` is keyed by the CA, not the
    source; only the audited high-water reset clears it.
 5. **Audit first.** Every mutation writes its `attempted` audit row before the store call and
@@ -1421,9 +1421,10 @@ Owed before the fetcher: the CRL store's migration v2 for the three #6590 ruling
   it. When the interfaces cannot be read, or give no address, registration answers a retryable
   `503`. The outbound connection guard uses the same reader (`server_own_addresses.*`). An address
   the kernel accepts only through a local route, and that is on no interface, is known only if it
-  is a numeric listen address. **Disclosed limit:** in an HA deployment the refusal covers only
-  the fetching replica's own addresses, not the other replicas'; reaching another replica's
-  listener needs a registered URL naming it, which only an administrator can register.
+  is a numeric listen address, and a listen name whose address is on no interface is not known
+  (the numeric address makes it known). **Disclosed limit:** in an HA deployment the refusal
+  covers only the fetching replica's own addresses, not the other replicas'; reaching another
+  replica's listener needs a registered URL naming it, which only an administrator can register.
   That classifier is hoisted to a shared pure header rather than copied.
 - **IPv6 at registration: declared prefixes only** (owner ruling on #6583, 2026-11-04). An IPv6
   address that embeds an IPv4 address is judged by that IPv4 address for the well-known

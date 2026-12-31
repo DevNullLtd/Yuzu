@@ -825,7 +825,7 @@ TEST_CASE(
     Probe probe({}, own_is({}));
     auto slow = [](const std::string&) {
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
-        return answer({kPublicText});
+        return answer({"93.184.216.34"});
     };
     const auto late =
         vet_delivery_destination("https://h.example/x", kPublicOnly, std::chrono::milliseconds(20),
@@ -845,14 +845,16 @@ TEST_CASE(
 TEST_CASE("address rules: several threads share one const rules object",
           "[outbound_destination_guard][security]") {
     // One `const AddressRules` judged from several threads at once, as the sender, the credential
-    // test and the routes do. The reader's own state is atomic; the judgement keeps none. The
-    // results are read on this thread, so no assertion runs on a worker.
+    // test and the routes do. The reader's own state is atomic; the judgement keeps none. The set
+    // is built once on this thread and the reader returns a copy of it, and the results are read
+    // on this thread after the workers join, so no Catch2 macro runs on a worker.
     const auto reads = std::make_shared<std::atomic<int>>(0);
+    const OwnReply own_set = own_is({kPublicText});
     AddressRules mutable_rules;
     mutable_rules.nat64_prefixes = {declared(96)};
-    mutable_rules.own_addresses = [reads]() {
+    mutable_rules.own_addresses = [reads, own_set]() {
         ++*reads;
-        return own_is({kPublicText});
+        return own_set;
     };
     const AddressRules rules = std::move(mutable_rules);
     constexpr int kThreads = 8;

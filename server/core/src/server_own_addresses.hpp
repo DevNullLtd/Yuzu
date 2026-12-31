@@ -22,8 +22,9 @@
 /// OWN ADDRESSES. `make_own_addresses_fn` answers every unicast address of every local network
 /// interface, read on every call, plus each listen option whose host is a numeric address other
 /// than the all-zero address. No name is looked up: a listen host that is a name, a gRPC URI
-/// (`dns:`, `unix:`) or anything else that is not a numeric address adds nothing, because the
-/// interfaces cover what it can bind. When the interfaces cannot be read, or the read gives no
+/// (`dns:`, `unix:`) or anything else that is not a numeric address adds nothing. A listen name
+/// whose address is on no interface is therefore not known; giving the numeric address in the
+/// listen option makes it known. When the interfaces cannot be read, or the read gives no
 /// address, the answer is nullopt, never a partial set: a caller fails closed. An address the
 /// kernel accepts only through a local route, not on an interface, is known only when it is a
 /// numeric listen address.
@@ -32,6 +33,7 @@
 
 #include <algorithm>
 #include <array>
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <functional>

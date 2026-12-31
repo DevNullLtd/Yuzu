@@ -94,10 +94,9 @@ The destination must be a public address. The same rules apply to the token endp
 - This server's own addresses are refused. They are every unicast address of every local network
   interface, read each time, and each listen option whose host is a numeric address that is not
   the all-zero address (`--listen`, `--management`, `--web-address`, `--gateway-upstream`). No
-  name is looked up: a listen host that is a name or a gRPC URI (`dns:`, `unix:`) adds nothing,
-  because the interfaces cover what it can bind. An IPv6 address that holds an own address
-  (IPv4-mapped, SIIT, IPv4-compatible, 6to4, the well-known NAT64 prefix or a declared prefix) is
-  refused too.
+  name is looked up: a listen host that is a name or a gRPC URI (`dns:`, `unix:`) adds nothing. An
+  IPv6 address that holds an own address (IPv4-mapped, SIIT, IPv4-compatible, 6to4, the well-known
+  NAT64 prefix or a declared prefix) is refused too.
 - If the interfaces cannot be read, or the read gives no address, this server's own addresses are
   unknown. Unknown is never read as empty.
 - The store does not look a DNS name up. The REST surface does when it creates a connection or
@@ -121,10 +120,12 @@ Known limits:
   prefix inside `2000::/3` that is not declared, an address that translates to a private IPv4
   destination classifies as public.
 - An address the kernel accepts only through a local route, and that is on no interface, is known
-  only if it is itself a numeric listen address.
-- The own-address check knows the addresses this server holds. It does not know a translated
-  public address, a load balancer in front of the server, the container host, another replica, the
-  database or the gateway. A destination on one of those is judged only by its class.
+  only if it is itself a numeric listen address. A listen name whose address is on no interface is
+  not known; give the numeric address instead.
+- The own-address check knows every unicast address of every local network interface and each
+  numeric listen address. It does not know a translated public address, a load balancer in front
+  of the server, the container host, another replica, the database or the gateway. A destination
+  on one of those is judged only by its class.
 
 ## Credentials
 

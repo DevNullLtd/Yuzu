@@ -419,14 +419,14 @@ The cloud metadata addresses are refused with no switch: `169.254.169.254`, `100
 `168.63.129.16`, `192.0.0.192`, all of `fd00:ec2::/32`, `fd20:ce::254` and `fd00:c1::a9fe:a9fe`.
 
 This server's own addresses are every unicast address of every local network interface, read for
-each check, and each listen option whose host is a numeric address that is not the all-zero address.
-No name is looked up for them: a listen host that is a name or a gRPC URI adds nothing, because the
-interfaces cover what it can bind. If the interfaces cannot be read, or give no address, the host
-check answers `503` with `reason` `own_addresses_unavailable` and the text "this server's own
-addresses could not be determined". It stores nothing and writes one `failure` audit row. The
-answer is retryable: `error.retry_after_ms` is 5000 and there is no `Retry-After` header. It
-applies to the host and to the token host. The three-second limit above covers the name lookup
-only; the interface read is a local call outside it.
+each check, and each listen option whose host is a numeric address that is not the all-zero
+address. No name is looked up for them: a listen host that is a name or a gRPC URI adds nothing.
+If the interfaces cannot be read, or give no address, the host check answers `503` with `reason`
+`own_addresses_unavailable` and the text "this server's own addresses could not be determined". It
+stores nothing and writes one `failure` audit row. The answer is retryable: `error.retry_after_ms`
+is 5000 and there is no `Retry-After` header. It applies to the host and to the token host. The
+three-second limit above covers the name lookup only; the interface read is a local call outside
+it.
 
 A server with no working name resolution cannot create a connection to a named host. A replace that
 keeps the host (and the token host), and pause, resume and delete, look nothing up. **The check is advisory**: it catches
@@ -437,6 +437,7 @@ including this server's own addresses.
 **What the checks do not know.** A NAT64 prefix that was not declared is not recognised, so an
 address behind it is judged as the plain IPv6 address it is. An address the kernel accepts only
 through a local route, and that is on no interface, is known only if it is a numeric listen address.
+A listen name whose address is on no interface is not known; give the numeric address instead.
 The own-address check does not know a translated public address, a load balancer in front of this
 server, the container host, another Yuzu server in a highly available deployment, the database or
 the gateway.

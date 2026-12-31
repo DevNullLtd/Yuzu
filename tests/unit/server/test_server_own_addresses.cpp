@@ -2,8 +2,11 @@
  * test_server_own_addresses.cpp -- server_own_addresses.hpp: the comparison of an address with this
  * server's own addresses (pure, inline), the set built from an interface list and the listen specs
  * (`own_address_set`, pure), and the live reader (`make_own_addresses_fn`). Documentation addresses
- * throughout. The live cases compare the reader with the interface list this file reads for itself,
- * so they hold on any host that has a loopback interface.
+ * throughout. The live cases compare the reader with the interface list this file reads for itself.
+ * They need a loopback interface that is up and has an address. Each one reads the list before and
+ * after the reader and compares only when the two lists agree, so an address that appears or goes
+ * away during the test is never mistaken for a fault of the reader; after a few tries without
+ * agreement the case fails.
  */
 #include "server_own_addresses.hpp"
 
@@ -20,9 +23,11 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <memory>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -111,6 +116,35 @@ std::optional<std::set<IpAddr>> interfaces_read_by_the_test() {
     }
     return out;
 #endif
+}
+
+// Two answers of one reader, with the interface list the test read before and after them. The
+// list is `interfaces` only when the two reads of it agreed.
+struct LiveRead {
+    std::set<IpAddr> interfaces;
+    std::optional<std::set<IpAddr>> first;
+    std::optional<std::set<IpAddr>> second;
+};
+
+constexpr int kLiveTries = 5;
+
+// Reads the interface list, asks the reader twice, reads the list again, and returns when the two
+// lists are equal. A few tries are made; if the list never holds still, or the test cannot read it,
+// the case fails here with a message.
+LiveRead read_while_interfaces_hold(const OwnAddressesFn& reader) {
+    for (int attempt = 0; attempt < kLiveTries; ++attempt) {
+        const auto before = interfaces_read_by_the_test();
+        auto first = reader();
+        auto second = reader();
+        const auto after = interfaces_read_by_the_test();
+        if (!before || !after)
+            FAIL("the test could not read the interface list with getifaddrs");
+        if (*before == *after)
+            return LiveRead{*before, std::move(first), std::move(second)};
+    }
+    FAIL("the interface list changed during every one of " << kLiveTries
+                                                           << " tries, so no comparison was made");
+    return {};
 }
 
 constexpr std::span<const eg::Nat64Prefix> kNoPrefixes{};
@@ -217,7 +251,7 @@ TEST_CASE("own addresses: a listen option that is not a numeric address adds not
           "[server_own_addresses]") {
     const auto ifaces = texts({"127.0.0.1", "198.51.100.9"});
     const auto base = *own_address_set(ifaces, {});
-    // A name, a gRPC URI and text that is not an address: the interfaces cover what each can bind.
+    // A name, a gRPC URI and text that is not an address: each adds nothing.
     for (const char* spec :
          {"listener.test:1", "listener.test", "dns:///192.0.2.44:1", "dns:///[::1]:1", "unix:/x",
           "unix:///run/yuzu.sock", "0:1", "192.0.2.256:1", "[2001:db8::zz]:1", "garbage"}) {
@@ -272,10 +306,8 @@ TEST_CASE("own addresses: an interface list that cannot be read or holds no addr
 
 TEST_CASE("own addresses: the reader answers the interface list, whatever the listen options are",
           "[server_own_addresses]") {
-    const auto want = interfaces_read_by_the_test();
-    if (!want)
+    if (!interfaces_read_by_the_test())
         SKIP("this file reads the interface list only where getifaddrs exists");
-    REQUIRE_FALSE(want->empty());
     const std::vector<std::vector<std::string>> options{
         {},
         {"0.0.0.0:1"},
@@ -293,29 +325,28 @@ TEST_CASE("own addresses: the reader answers the interface list, whatever the li
         {"0.0.0.0:1", "[::]:2", "", "unix:/x", "listener.test:3"}};
     for (const auto& specs : options) {
         INFO((specs.empty() ? std::string("(none)") : specs.front()));
-        const auto reader = make_own_addresses_fn(specs);
-        const auto got = reader();
-        REQUIRE(got.has_value());
-        CHECK(*got == *want);
-        CHECK(std::ranges::any_of(*got, is_loopback));
-        CHECK(std::ranges::none_of(*got, all_zero));
+        const auto live = read_while_interfaces_hold(make_own_addresses_fn(specs));
+        REQUIRE_FALSE(live.interfaces.empty());
+        REQUIRE(live.first.has_value());
+        CHECK(*live.first == live.interfaces);
+        CHECK(std::ranges::any_of(*live.first, is_loopback));
+        CHECK(std::ranges::none_of(*live.first, all_zero));
         // The reader reads every time it is asked, and its answer does not depend on the call.
-        CHECK(reader() == got);
+        CHECK(live.second == live.first);
     }
 }
 
 TEST_CASE("own addresses: the reader adds each numeric listen address to the interface list",
           "[server_own_addresses]") {
-    const auto ifaces = interfaces_read_by_the_test();
-    if (!ifaces)
+    if (!interfaces_read_by_the_test())
         SKIP("this file reads the interface list only where getifaddrs exists");
-    const auto got = make_own_addresses_fn({"192.0.2.44:50051", "[2001:db8::7]:8080", "2001:db8::8",
-                                            "listener.test:1", "0.0.0.0:2"})();
-    REQUIRE(got.has_value());
-    auto want = *ifaces;
+    const auto live = read_while_interfaces_hold(make_own_addresses_fn(
+        {"192.0.2.44:50051", "[2001:db8::7]:8080", "2001:db8::8", "listener.test:1", "0.0.0.0:2"}));
+    REQUIRE(live.first.has_value());
+    auto want = live.interfaces;
     for (const char* t : {"192.0.2.44", "2001:db8::7", "2001:db8::8"})
         want.insert(ip(t));
-    CHECK(*got == want);
+    CHECK(*live.first == want);
 }
 
 TEST_CASE("own addresses: no listen option reaches a resolver", "[server_own_addresses]") {

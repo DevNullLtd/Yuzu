@@ -652,7 +652,7 @@ to the destination**, the request is not ambiguous, and it has no `attempt` row:
 
 | Hold | What it means | What to do |
 |---|---|---|
-| `token_unavailable` | the token endpoint was unreachable, timed out, answered `5xx`, `408`, `425` or `429`, or answered `200` with something that is not a usable token (not JSON, no `access_token`, a `token_type` other than bearer, a bad `expires_in`), a `2xx` other than `200`, or a redirect | Check that the endpoint is up and the token host, port and path are right. Yuzu retries after a random backoff wait whose ceiling starts at 5 seconds and doubles up to 15 minutes; when the endpoint answered `5xx`, `408`, `425` or `429` with a `Retry-After`, the wait is at least that long. Nothing to resolve |
+| `token_unavailable` | the token endpoint was unreachable, timed out, answered `5xx`, `408`, `425` or `429`, or answered `200` with something that is not a usable token (not JSON, no `access_token`, a `token_type` other than bearer, a bad `expires_in`), a `2xx` other than `200`, or a redirect; or the token host was refused as a destination (see [a destination is refused](#a-destination-is-refused)) | Check that the endpoint is up and the token host, port and path are right. Yuzu retries after a random backoff wait whose ceiling starts at 5 seconds and doubles up to 15 minutes; when the endpoint answered `5xx`, `408`, `425` or `429` with a `Retry-After`, the wait is at least that long. Nothing to resolve |
 | `token_refused` | the token endpoint answered `401`, `403` or another `4xx` (except `408`, `425` and `429`) to the client, and the answer was complete | The client id, the client secret, the client authentication style (`basic` or `form`), the scope or an extra field is wrong, or the vendor's policy refuses this client. Fix the connection (replace it with the right credential or settings). Replacing the connection does not clear the hold the sender placed on it for this fault, so the fixed connection is used once that hold ends, up to 15 minutes later. A hold that a `Retry-After` set on `token_unavailable` is not cleared by a replace either. Yuzu waits 15 minutes between calls while the endpoint keeps refusing. A stored credential that the connection's `client_auth` cannot send (for example a client id or secret with a character `basic` does not allow) gives `token_refused` and the same 15-minute hold with no token call, so it adds nothing to `token_fetches_total` |
 
 **A `401` can be a policy and not a wrong password.** Some vendors answer `401` with the same body
@@ -891,11 +891,22 @@ are the audit rows that go with it.
 
 ## A destination is refused
 
-Every call to a connection's destination (a send, a token request and the test of a staged credential)
-judges every address the host name resolves to. A destination that is not a public address, or that is one
-of this server's own addresses, is refused. Nothing is sent, so there is no duplicate risk and nothing to
-`resolve`. A send returns to `retry_wait` with the reason `not_sent`, is tried again after a backoff, and
-ends `expired` at its own expiry (24 hours by default) if the cause stays.
+Every call to a connection's destination (a send, a token request, the test of a staged credential and the
+check of a class C request) judges every address the host name resolves to. A destination that is not a
+public address, or that is one of this server's own addresses, is refused. Nothing is sent, so there is no
+duplicate risk. What each call shows:
+
+- A send: the request returns to `retry_wait` with the reason `not_sent`, is tried again after a backoff, and
+  ends `expired` at its own expiry (24 hours by default) if the cause stays. There is nothing to `resolve`.
+- A token request, when the token host is refused: the token call counts as `unavailable` in
+  `yuzu_server_outbound_token_fetches_total`, and the request waits with the hold `token_unavailable` (see
+  [the token endpoint section](#the-token-endpoint-refuses-or-is-down)). There is nothing to `resolve`.
+- A credential test, when the token host is refused: the result is `unavailable`. It is not tried again:
+  repeat the test once the cause is fixed.
+- A check of a class C request: the check is sent through the same transport, so it is not sent. It ends at
+  its deadline (the pack's settle delay plus one hour after the unclear send), and the request then waits
+  for an operator: see [a request waits for its check](#a-request-waits-for-its-check). This is the one
+  case here where a request waits for you.
 
 The server log has one warning for each host in five minutes, in the form `destination refused (<class>);
 nothing was sent`. It names the host as the log shows it, never an address. The class tells the cause:
@@ -919,11 +930,10 @@ a private address or a proxy cannot be used.
 
 Every call to a connection's destination first checks that the destination is not this server itself. The
 server's own addresses are every unicast address of every local network interface, which it reads for each
-call, and each listen option (`--listen`, `--management`, `--web-address`, `--gateway-upstream`) whose host
-is a numeric address that is not the all-zero address. No name is looked up: a listen name adds nothing,
-because the interfaces cover what it can bind. The server reads them once for each call, after the
-destination has passed its class checks. If the interfaces cannot be read, or the read gives no address, it
-sends nothing. The cause is always the interface read.
+call, and each listen option (`--listen`, `--management`, `--web-address`, `--gateway-upstream`) whose host is
+a numeric address that is not the all-zero address. No name is looked up: a listen name adds nothing. The
+server reads them once for each call, after the destination has passed its class checks. If the interfaces
+cannot be read, or the read gives no address, it sends nothing. The cause is always the interface read.
 
 What you see:
 
@@ -957,11 +967,12 @@ What to do:
    its network interfaces is the usual one, as is a host whose interfaces hold no address.
 2. Fix it. Nothing needs resetting. The next call reads the addresses again.
 
-Limits. The check knows the addresses the server holds: those of its interfaces, and a numeric listen address
-that is on no interface. An address the kernel accepts only through a local route is known only if it is a
-numeric listen address. The check does not know a translated public address, a load balancer in front of the
-server, the container host, another Yuzu server in a highly available deployment, the database or the
-gateway. A NAT64 prefix that was not declared with `--oidc-nat64-prefix` is not recognised either.
+Limits. The check knows every unicast address of every local network interface and each numeric listen
+address. An address the kernel accepts only through a local route is known only if it is a numeric listen
+address. A listen name whose address is on no interface is not known; give the numeric address instead. The
+check does not know a translated public address, a load balancer in front of the server, the container host,
+another Yuzu server in a highly available deployment, the database or the gateway. A NAT64 prefix that was not
+declared with `--oidc-nat64-prefix` is not recognised either.
 
 ## A vendor secret is to be changed
 

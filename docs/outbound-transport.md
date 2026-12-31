@@ -228,10 +228,11 @@ is the watchdog's.
   or an address does not parse) ends the call `not_sent` with reason `destination_resolver_busy`:
   nothing is sent, the request is tried again, and the circuit breaker does not count it. One
   warning for each such host in five minutes says that this server's network interfaces could not
-  be read, with the connection's host as the log shows it and no address. A destination refused by
-  the guard (this server's own address included) ends `not_sent` with reason `destination_refused`
-  and logs one warning for each host in five minutes with the closed class label and no address. The guard's `resolve_timeout` bounds the name lookup only; the interface read is a
-  local call outside that bound.
+  be read, with the destination host as the log shows it (for a token request, the token host) and
+  no address. A destination refused by the guard (this server's own address included) ends
+  `not_sent` with reason `destination_refused` and logs one warning for each host in five minutes
+  with the closed class label and no address. The guard's `resolve_timeout` bounds the name lookup
+  only; the interface read is a local call outside that bound.
 - The transport tries at most `kMaxDeliveryConnectAddresses` (4) vetted addresses.
 - It moves to the next address **only** when the outcome is `not_sent` with reason
   `pre_write_error` and the error is not a local failure (`InvalidHeaders`, `SSLLoadingCerts` or

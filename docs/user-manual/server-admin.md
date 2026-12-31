@@ -316,9 +316,8 @@ that:
   local network interface, read each time, and each listen option (`--listen`, `--management`,
   `--web-address` and `--gateway-upstream`) whose host is a numeric address that is not the
   all-zero address. No name is looked up: a listen host that is a name or a gRPC URI (`dns:`,
-  `unix:`) adds nothing, because the interfaces cover what it can bind. An address that holds one
-  of them is refused, also when it is written as an IPv4-mapped, SIIT, IPv4-compatible, 6to4,
-  well-known NAT64 or declared-prefix address.
+  `unix:`) adds nothing. An address that holds one of them is refused, also when it is written as
+  an IPv4-mapped, SIIT, IPv4-compatible, 6to4, well-known NAT64 or declared-prefix address.
 
 Outbound connections learn no NAT64 prefix by themselves: without `--oidc-nat64-prefix` none is
 applied, and a declared prefix can only refuse.
@@ -327,8 +326,9 @@ If the server cannot read its own addresses (the interfaces cannot be read, or g
 nothing is sent: a send or a token request is held and tried again, a credential test answers
 `unavailable`, and a write of a connection answers `503` (`own_addresses_unavailable`). CRL source
 registration uses the same reader and answers `503` too. See the [operator
-runbook](../outbound-runbook.md#this-servers-own-addresses-cannot-be-read). The check does not know
-an address the kernel accepts only through a local route (unless it is a numeric listen address), a
+runbook](../outbound-runbook.md#this-servers-own-addresses-cannot-be-read). The check does not
+know an address the kernel accepts only through a local route (unless it is a numeric listen
+address), a listen name whose address is on no interface (give the numeric address instead), a
 translated public address, a load balancer, the container host, another replica, the database or
 the gateway.
 
