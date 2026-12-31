@@ -405,7 +405,7 @@ Derived directly from `server/core/src/body_cap_policy.hpp`'s `kBodyCapTable` (l
 | any | `/api/v1/inventory/software/lifecycle/rules` | 4 MiB | `software_lifecycle_rules` | The lifecycle rule import. `POST` carries the raw `csv` or `cle` file, which the parser refuses over 4 MiB, so the cap mirrors that bound exactly (a `static_assert` pins the pair). Its own row because a csv body is not JSON: the JSON value budget is off here, and the `cle` parser applies its own depth and value budgets. `GET` and `DELETE` share the path and carry no body. |
 | any | `/api/v1/inventory/removals/epoch-bump` | 1 KiB | `removals_epoch_bump` | The removals feed epoch bump. The body is `{"acknowledge_consumers_rebaseline": true}`, under 64 bytes; 1 KiB mirrors the handler's own `device_removals_epoch_bump::kBodyMaxBytes` exactly (a `static_assert` pins the pair). The eighth `requires_measurable=true` class: a chunked or length-less POST is refused here with `411` before the handler's own gates run. A specific prefix on purpose: the bodyless `GET /api/v1/inventory/removals` feed read stays on the catch-all. |
 | any | `/api/v1/file-search/jobs` | 4 MiB | `file_search_jobs` | The ninth `requires_measurable=true` class: the file search job routes (see [File Search Jobs](#file-search-jobs)). The create body names at most 10,000 device ids of at most 256 bytes, which is under 2.6 MiB with the other fields (a `static_assert` in `file_search_job_api.hpp` pins the worst case under this cap); the value budget is 12,000. Any method, so `GET /api/v1/file-search/jobs/{id}`, `GET .../{id}/results` and `POST .../{id}/cancel` share the class: a chunked or length-less `POST` is refused `411` before the handler's own gates run. |
-| any | `/api/v1/outbound/connections` | 96 KiB | `outbound_connections` | The tenth `requires_measurable=true` class: the outbound connection routes (see [Outbound Connections](#outbound-connections)). A create, replace or stage body holds a secret and at most 256 definition references; 96 KiB mirrors the handler's own `kConnectionBodyMaxBytes` (a `static_assert` pins the pair), with a value budget of 2,000. Any method, so the bodiless `pause` and `resume` `POST`s must send `Content-Length: 0`; the `credential/*` routes fall under it too. |
+| any | `/api/v1/outbound/connections` | 96 KiB | `outbound_connections` | The tenth `requires_measurable=true` class: the outbound connection routes (see [Outbound Connections](#outbound-connections)). A create, replace or stage body holds a secret, at most 256 definition references and, on a create or replace, TLS settings (a CA bundle of up to 24 KiB and 8 pins); 96 KiB mirrors the handler's own `kConnectionBodyMaxBytes` (a `static_assert` pins the pair), with a value budget of 2,000. Any method, so the bodiless `pause` and `resume` `POST`s must send `Content-Length: 0`; the `credential/*` routes fall under it too. |
 | any | `/api/v1/outbound/requests` | 1 MiB | `outbound_requests` | The eleventh `requires_measurable=true` class: the outbound request routes (see [Outbound Requests](#outbound-requests)). A submit body holds the variables of one request definition (at most 32, each at most 4,096 bytes, up to six bytes of JSON text per byte), so 1 MiB mirrors the handler's `kSubmitBodyMaxBytes`, derived there by a `static_assert` from those limits; the value budget of 1,000 mirrors `kSubmitBodyMaxJsonValues` (a legal body holds about 40). Any method: the list and get `GET`s carry no body. |
 | any (catch-all) | *(empty prefix: matches everything not listed above)* | 4 MiB | `default` | Applies to ordinary JSON/form mutation routes not called out individually. Reviewed defaults (no table row of their own): the instruction authoring twins under `/api/v1/instructions` and `/api/v1/instruction-sets`, including `POST /api/v1/instructions/import`, which is therefore 4 MiB where the legacy `POST /api/instructions/import` is 16 MiB (`instruction_import`). |
 
@@ -14909,7 +14909,9 @@ prefix or vendor text is returned. How the figures are built:
 
 One connection. **Permission:** `OutboundConnection:Read`. Not audited. An
 `oauth2_client_credentials` connection also returns its `oauth` object; no view returns the client
-id, the client secret or an access token.
+id, the client secret or an access token. `tls` is `null`, or `{ca_pem, ca_certificates, spki_pins,
+min_version}` (the settings are public, and `ca_certificates` lists each certificate's `sha256` and
+`not_after`). `ca_certificates` is read-only: leave it out of the `tls` of a replace.
 
 #### `POST /api/v1/outbound/connections`
 
@@ -14928,13 +14930,25 @@ client id is not compared, so a token path that holds a tenant or client id is a
 secret is held there is `next_unusable` for a promote and a test. Fields and rules:
 [OAuth 2.0 client credentials](outbound-connections.md#oauth-20-client-credentials).
 
+An optional `tls` object holds the TLS trust settings of the connection: `ca_pem` (PEM text of up to 12
+certificate authority certificates, 24 KiB at most, the only trust for this connection), `spki_pins` (up to
+8 Base64 SHA-256 pins of the server certificate's public key, checked in addition to the chain and host name)
+and `min_version` (`"1.2"` or `"1.3"`). Each key is optional and at least one must differ from its default
+(`400` `bad_tls` otherwise); a fault in a key is `400` `bad_body` with fixed text that never repeats the
+value. `null`, or leaving `tls` out, means no settings. For an `oauth2_client_credentials` connection the
+bundle and the pins apply to a token endpoint at the connection's own host and port only; a token endpoint at
+another host or port gets the version floor alone. Fields and rules:
+[TLS trust settings](outbound-connections.md#tls-trust-settings).
+
 #### `PUT /api/v1/outbound/connections/{id}`
 
 Replace everything but the slug and the pause flag; the body states the `revision` read.
 **Permission:** `OutboundConnection:Write`, MFA step-up. A replace that omits `credential` keeps the
 stored one, unless the host, port, path prefix, scheme or key header changed, the token host, port
 or path of an `oauth2_client_credentials` connection changed, or its client authentication moved
-to `basic`: `400`, send the credential again. A replace that keeps the stored credential keeps a staged
+to `basic`, or its CA bundle or pins changed: `400`, send the credential again. A replace must state `tls`
+for a connection that has TLS settings: the object, or `null` to remove them; leaving it out is `409`
+`tls_required`. Leave `ca_certificates` out of it (it is only in the read; sending it is `400` `bad_body`). A replace that keeps the stored credential keeps a staged
 one; a replace that carries a credential, or moves the connection to `none`, drops the staged credential and moves
 `next_revision` (the success audit row says `staged_credential=dropped`).
 
@@ -14967,9 +14981,9 @@ committed) when that read failed or does not show them. Errors: `400` (a body th
 credential the scheme does not take or that fails its rules; this is judged before the numbers are
 compared), `404`, `409` (`changed`: a number is not the row's, even when the row is otherwise fine;
 `current_unusable`: "the current credential cannot be used for the destination this connection names; nothing
-was staged", the current credential is missing, does not open or was sealed for another destination, so
+was staged", the current credential is missing, does not open or was sealed for another destination, CA bundle or key pins, so
 after a KEK rotation on another server restart this one with the new key file in its keys directory, and
-otherwise check the host and token endpoint and replace the connection with its credential), `411` and `413` from the
+otherwise check the host, the token endpoint, the CA bundle and the key pins, the last two against a trusted source before the credential is sent again, and replace the connection with its credential: [how](../outbound-runbook.md#before-you-send-the-credential-again)), `411` and `413` from the
 pre-routing body cap, `503` (a KEK operation is running, the store or the audit log is unavailable; retry,
 after reading the connection if a store write failed). `error.reason` holds the token (`changed`,
 `current_unusable`, `bad_body`, `store_unavailable` and the others of the audit rows). Audited as
@@ -14999,7 +15013,7 @@ write rules, sealed again as the current credential and the staged one is cleare
 `next_revision`. `data` is the connection as read after the call, or `{id, revision, next_revision}` with the
 numbers this call committed. Errors: `400`, `404`, `409` (`changed`; `next_missing`, "no staged credential";
 `next_unusable`, "the staged credential cannot be used; stage it again", one answer for every cause: rule
-out a key rotation this server did not see, then check the host and token endpoint and stage it again or discard it), `503` (as for stage). `error.reason` holds the
+out a key rotation this server did not see, then check the host, the token endpoint, the CA bundle and the key pins before the credential is sent again, and stage it again or discard it), `503` (as for stage). `error.reason` holds the
 token. Audited as `outbound.connection.credential.promote`; the success row adds `new_revision` and
 `new_next_revision`, and the `next_revision` of a promote equals the `new_next_revision` of the stage it
 promotes.
@@ -15071,6 +15085,7 @@ number you sent, the call was not applied and sending it again is safe. A commit
     "auth_scheme": "bearer_static",
     "api_key_header": "",
     "quota_group": "",
+    "tls": null,
     "has_credential": true,
     "has_next_credential": false,
     "next_staged_at": null,

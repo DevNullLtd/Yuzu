@@ -1895,9 +1895,10 @@ TEST_CASE("duplicate look: only a duplicate is an error line",
     CHECK(capture.text().find("found more than one record") == std::string::npos);
 }
 
-TEST_CASE("duplicate look: a wait longer than the whole limit is cut to it, and the looks behind go "
-          "on",
-          "[outbound_sender][outbound_duplicate]") {
+TEST_CASE(
+    "duplicate look: a wait longer than the whole limit is cut to it, and the looks behind go "
+    "on",
+    "[outbound_sender][outbound_duplicate]") {
     // The token endpoint asks for eight days. The first look plants that hold on connection 7, the
     // second meets it in the pacer, and the third is on another connection.
     Rig rig(true);
@@ -1917,4 +1918,31 @@ TEST_CASE("duplicate look: a wait longer than the whole limit is cut to it, and 
     CHECK(finished(rig, 2) == DuplicateResult::Clear);
     CHECK(rig.transport.sends == 1);
     CHECK(rig.backend.writes.empty());
+}
+
+TEST_CASE("duplicate look: the connection's TLS settings are on the read of a look",
+          "[outbound_sender][outbound_duplicate][outbound_tls]") {
+    TlsSettings settings;
+    settings.spki_pins = {std::string(43, 'A') + "=",
+                          "jEi7U4li8aavfAlW4ksvcCxZ7lywns1Vmmm6oKtjtHo="};
+    settings.min_version = TlsFloor::Tls13;
+    SECTION("with settings") {
+        Rig rig;
+        rig.backend.conn->spec.tls = settings;
+        rig.vendor[key_of(kId, 1)] = 1;
+        rig.set_looks({rig.look_of(1)});
+        rig.tick();
+        REQUIRE(rig.transport.sends == 1);
+        REQUIRE(rig.transport.seen.size() == 1);
+        CHECK(rig.transport.seen[0].method == "GET");
+        CHECK(rig.transport.seen[0].tls == std::optional<TlsSettings>{settings});
+    }
+    SECTION("with none") {
+        Rig rig;
+        rig.vendor[key_of(kId, 1)] = 1;
+        rig.set_looks({rig.look_of(1)});
+        rig.tick();
+        REQUIRE(rig.transport.seen.size() == 1);
+        CHECK_FALSE(rig.transport.seen[0].tls.has_value());
+    }
 }

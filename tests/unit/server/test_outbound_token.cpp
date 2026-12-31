@@ -1000,10 +1000,11 @@ namespace {
                                 OAuthClientAuth style = OAuthClientAuth::Basic,
                                 std::chrono::milliseconds deadline = 10s,
                                 std::string_view id = kClientId,
-                                std::string_view secret = kClientSecret) {
+                                std::string_view secret = kClientSecret,
+                                const std::optional<TlsSettings>& tls = std::nullopt) {
     const OpenedCredential credential = opened(id, secret);
     return call_token_endpoint(transport, oauth_with(style), "https",
-                               DestinationPolicy::public_only(), credential, deadline);
+                               DestinationPolicy::public_only(), tls, credential, deadline);
 }
 
 } // namespace
@@ -1115,8 +1116,9 @@ TEST_CASE(
             return answer(200, token_json(kToken));
         };
         const OpenedCredential credential = opened(kClientId, kClientSecret);
-        const TokenCall call = call_token_endpoint(
-            transport, oauth, "https", DestinationPolicy::public_only(), credential, 10s);
+        const TokenCall call =
+            call_token_endpoint(transport, oauth, "https", DestinationPolicy::public_only(),
+                                std::nullopt, credential, 10s);
         REQUIRE(call.token.has_value());
         REQUIRE(transport.requests.size() == 1);
         const auto& sent = transport.requests[0];
@@ -1146,7 +1148,7 @@ TEST_CASE("T-TOK call: the policy and the scheme are the caller's, the deadline 
     const auto before = Clk::now();
     const TokenCall call =
         call_token_endpoint(transport, oauth_with(OAuthClientAuth::Basic), "http",
-                            DestinationPolicy::legacy_delivery(), credential, 250ms);
+                            DestinationPolicy::legacy_delivery(), std::nullopt, credential, 250ms);
     const auto after = Clk::now();
     REQUIRE(call.token.has_value());
     REQUIRE(transport.requests.size() == 1);
@@ -1925,7 +1927,8 @@ struct CallWire {
     [[nodiscard]] TokenCall call(OAuthClientAuth style, const DestinationPolicy& policy,
                                  std::chrono::milliseconds deadline = 3s) const {
         const OpenedCredential credential = opened("wire-client", "Wire-Secret_9");
-        return call_token_endpoint(*transport, oauth(style), "http", policy, credential, deadline);
+        return call_token_endpoint(*transport, oauth(style), "http", policy, std::nullopt,
+                                   credential, deadline);
     }
 };
 
@@ -2003,4 +2006,183 @@ TEST_CASE("T-TOK call wire: a slow endpoint ends at the deadline the caller gave
     CHECK_FALSE(call.token.has_value());
     CHECK(call.kind == TokenFaultKind::Unavailable);
     CHECK(took < 2500ms);
+}
+
+// ==================================================================================================
+// The TLS trust settings of the connection reach the token request
+// ==================================================================================================
+
+namespace {
+
+constexpr std::string_view kPinZero = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+constexpr std::string_view kPinOther = "jEi7U4li8aavfAlW4ksvcCxZ7lywns1Vmmm6oKtjtHo=";
+
+/// Settings with a real CA bundle, two pins and the given floor.
+[[nodiscard]] TlsSettings trust_for_test(TlsFloor floor = TlsFloor::Tls13) {
+    const auto ca = canonical_ca_bundle(fv::shared_test_pki().ca_pem);
+    REQUIRE(ca.has_value());
+    TlsSettings settings;
+    settings.ca_pem = *ca;
+    settings.spki_pins = {std::string{kPinZero}, std::string{kPinOther}};
+    settings.min_version = floor;
+    return settings;
+}
+
+/// Only a floor of 1.3.
+[[nodiscard]] TlsSettings floor_only_for_test() {
+    TlsSettings settings;
+    settings.min_version = TlsFloor::Tls13;
+    return settings;
+}
+
+/// The connection's own address is the token endpoint's.
+void same_endpoint(Connection& c) {
+    c.spec.host = c.spec.oauth.token_host;
+    c.spec.port = c.spec.oauth.token_port;
+}
+
+} // namespace
+
+TEST_CASE(
+    "T-TOK tls call: the settings the caller gives are on the one request, and none means none",
+    "[outbound_token][outbound_tls]") {
+    ScriptedTransport transport;
+    transport.handler = [](const PreparedRequest&) {
+        return answer(200, token_json(kToken));
+    };
+    const TlsSettings given = trust_for_test();
+    REQUIRE(call_on(transport, OAuthClientAuth::Basic, 10s, kClientId, kClientSecret, given)
+                .token.has_value());
+    REQUIRE(call_on(transport).token.has_value());
+    REQUIRE(call_on(transport, OAuthClientAuth::Form, 10s, kClientId, kClientSecret,
+                    floor_only_for_test())
+                .token.has_value());
+    REQUIRE(transport.requests.size() == 3);
+    CHECK(transport.requests[0].tls == std::optional<TlsSettings>{given});
+    CHECK_FALSE(transport.requests[1].tls.has_value());
+    CHECK(transport.requests[2].tls == std::optional<TlsSettings>{floor_only_for_test()});
+}
+
+TEST_CASE("T-TOK tls call: a credential the style cannot send makes no call, whatever the settings",
+          "[outbound_token][outbound_tls]") {
+    ScriptedTransport transport;
+    transport.handler = [](const PreparedRequest&) {
+        return answer(200, token_json(kToken));
+    };
+    const auto call = call_on(transport, OAuthClientAuth::Basic, 10s, "client:id", kClientSecret,
+                              trust_for_test());
+    CHECK(call.kind == TokenFaultKind::Refused);
+    CHECK(transport.calls == 0);
+}
+
+TEST_CASE("T-TOK tls source: the token request carries the connection's settings by its address",
+          "[outbound_token][outbound_tls]") {
+    struct Row {
+        const char* name;
+        std::function<void(Connection&)> arrange;
+        std::optional<TlsSettings> expected;
+    };
+    const std::vector<Row> rows{
+        {"the token endpoint is the connection's own: every setting",
+         [](Connection& c) {
+             c.spec.tls = trust_for_test();
+             same_endpoint(c);
+         },
+         trust_for_test()},
+        {"another host: the floor only", [](Connection& c) { c.spec.tls = trust_for_test(); },
+         floor_only_for_test()},
+        {"the same host and another port: the floor only",
+         [](Connection& c) {
+             c.spec.tls = trust_for_test();
+             same_endpoint(c);
+             c.spec.oauth.token_port = 8443;
+         },
+         floor_only_for_test()},
+        {"another host and a floor that is the default: nothing",
+         [](Connection& c) { c.spec.tls = trust_for_test(TlsFloor::Tls12); }, std::nullopt},
+        {"the same host and port and a floor that is the default: the whole settings",
+         [](Connection& c) {
+             c.spec.tls = trust_for_test(TlsFloor::Tls12);
+             same_endpoint(c);
+         },
+         trust_for_test(TlsFloor::Tls12)},
+        {"a connection with no settings: nothing", [](Connection& c) { same_endpoint(c); },
+         std::nullopt},
+    };
+    for (const auto& row : rows) {
+        INFO(row.name);
+        Rig rig;
+        Connection c = make_connection();
+        row.arrange(c);
+        REQUIRE(rig.source->acquire(c).has_value());
+        REQUIRE(rig.transport.requests.size() == 1);
+        CHECK(rig.transport.requests[0].tls == row.expected);
+    }
+}
+
+TEST_CASE("T-TOK tls source: a change to any TLS setting drops the cached token",
+          "[outbound_token][outbound_tls]") {
+    struct Row {
+        const char* name;
+        std::function<void(TlsSettings&)> change;
+    };
+    const std::vector<Row> rows{
+        {"the CA bundle removed",
+         [](TlsSettings& s) {
+             s.ca_pem.clear();
+         }},
+        {"a pin added",
+         [](TlsSettings& s) {
+             s.spki_pins.emplace_back("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzw=");
+         }},
+        {"a pin replaced",
+         [](TlsSettings& s) {
+             s.spki_pins[1] = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzw=";
+         }},
+        {"a pin removed",
+         [](TlsSettings& s) {
+             s.spki_pins.pop_back();
+         }},
+        {"the floor raised",
+         [](TlsSettings& s) {
+             s.min_version = TlsFloor::Tls13;
+         }},
+    };
+    for (const auto& row : rows) {
+        INFO(row.name);
+        Rig rig;
+        Connection base = make_connection();
+        base.spec.tls = trust_for_test(TlsFloor::Tls12);
+        REQUIRE(rig.source->acquire(base).has_value());
+        REQUIRE(rig.source->acquire(base).has_value());
+        CHECK(rig.transport.calls == 1);
+
+        Connection changed = base;
+        row.change(*changed.spec.tls);
+        auto lease = rig.source->acquire(changed);
+        REQUIRE(lease.has_value());
+        CHECK(lease->fetch().has_value());
+        CHECK(rig.transport.calls == 2);
+        REQUIRE(rig.source->acquire(changed).has_value());
+        CHECK(rig.transport.calls == 2);
+    }
+    SECTION("settings added to a connection that had none") {
+        Rig rig;
+        const Connection base = make_connection();
+        REQUIRE(rig.source->acquire(base).has_value());
+        Connection changed = base;
+        changed.spec.tls = trust_for_test(TlsFloor::Tls12);
+        REQUIRE(rig.source->acquire(changed).has_value());
+        CHECK(rig.transport.calls == 2);
+    }
+    SECTION("settings removed from a connection that had them") {
+        Rig rig;
+        Connection base = make_connection();
+        base.spec.tls = trust_for_test(TlsFloor::Tls12);
+        REQUIRE(rig.source->acquire(base).has_value());
+        Connection changed = base;
+        changed.spec.tls.reset();
+        REQUIRE(rig.source->acquire(changed).has_value());
+        CHECK(rig.transport.calls == 2);
+    }
 }
