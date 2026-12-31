@@ -602,6 +602,7 @@ TEST_CASE("file_search ntfs source: a read that times out ends the slice where i
         NtfsEnumResult r = f.slice();
         CHECK(r.walk.stop == fsw::Stop::budget_time);
         CHECK_FALSE(r.end);
+        CHECK_FALSE(r.read_given_up); // a timed-out or refused read is not a busy or abandoned slot
         CHECK(r.walk.advanced);
         CHECK(r.walk.position == at_position(100, 0));
         CHECK(f.page_calls.size() == 2);
@@ -643,6 +644,7 @@ TEST_CASE("file_search ntfs source: a busy or abandoned read is asked again afte
     };
     NtfsEnumResult r = f.slice();
     CHECK(r.end == SourceEnd::read_pending);
+    CHECK(r.read_given_up);
     CHECK(r.walk.stop == fsw::Stop::budget_time);
     CHECK(r.walk.position == fsr::Position{});
     CHECK(f.sleeps == std::vector<ms>(9, kNtfsRetrySleep)); // asked at 10 s of room down to 2 s
@@ -659,6 +661,7 @@ TEST_CASE("file_search ntfs source: a busy or abandoned read is asked again afte
     };
     r = f.slice();
     CHECK(r.walk.stop == fsw::Stop::complete);
+    CHECK_FALSE(r.read_given_up); // the slot came free
     CHECK(f.sleeps.size() == 2);
     CHECK(f.emitted == kAllHits);
 
@@ -671,7 +674,15 @@ TEST_CASE("file_search ntfs source: a busy or abandoned read is asked again afte
     };
     r = f.slice();
     CHECK_FALSE(r.end);
+    CHECK(r.read_given_up); // said whether or not the slice advanced
     CHECK(r.walk.position == at_position(100, 0));
+
+    // a busy slot that never comes free is given up on like an abandoned one
+    f.page_hook = [](win::UsnEnumPage& p) {
+        p = {};
+        p.status = BoundedStatus::Busy;
+    };
+    CHECK(f.slice().read_given_up);
 
     // the names read is asked again the same way, and pends the same way
     f.page_hook = nullptr;
@@ -679,9 +690,21 @@ TEST_CASE("file_search ntfs source: a busy or abandoned read is asked again afte
         n = {};
         n.status = BoundedStatus::Abandoned;
     };
+    f.sleeps.resize(2);
     r = f.slice();
     CHECK(r.end == SourceEnd::read_pending);
+    CHECK(r.read_given_up);
     CHECK(f.sleeps == std::vector<ms>(10, kNtfsRetrySleep));
+}
+
+TEST_CASE("file_search ntfs source: a slice that ends on its time budget with no busy read gave up on none",
+          "[file_search][file_search_ntfs]") {
+    Fake f;
+    three_pages(f);
+    f.page_takes = 9950ms; // no time left for the names read, and no read was busy
+    const NtfsEnumResult r = f.slice();
+    CHECK(r.walk.stop == fsw::Stop::budget_time);
+    CHECK_FALSE(r.read_given_up);
 }
 
 TEST_CASE("file_search ntfs source: no page starts with under two seconds left and no deadline passes the room",

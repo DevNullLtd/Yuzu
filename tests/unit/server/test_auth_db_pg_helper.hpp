@@ -223,6 +223,8 @@ public:
     /// Direct access to the codec/pool for tests that need to reach in
     /// (e.g. corrupting a secret blob on a second connection, or building a
     /// sibling ScimStore on the same pool).
+    /// The fixture's KEK provider, so a second AuthDB (a second "replica") can build its own codec.
+    yuzu::server::FileKeyProvider& key_provider() { return *provider_; }
     [[nodiscard]] yuzu::server::pg::SecretCodec& codec() noexcept { return *codec_; }
     [[nodiscard]] yuzu::server::pg::PgPool& pool() noexcept { return *pool_; }
 

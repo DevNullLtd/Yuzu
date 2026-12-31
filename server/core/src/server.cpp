@@ -372,10 +372,12 @@
 #include "offload_target_store.hpp"
 #include "outbound_connection_routes.hpp" // /api/v1/outbound/connections (PR 1.4)
 #include "outbound_connection_store.hpp"
+#include "outbound_credential_trial.hpp" // the test of a staged OAuth credential
 #include "outbound_enqueue_service.hpp"
 #include "outbound_request_retention.hpp" // PR 1.10: row and tombstone retention
 #include "outbound_request_routes.hpp" // /api/v1/outbound/requests (PR 1.8)
 #include "outbound_request_store.hpp"
+#include "outbound_request_visibility.hpp" // the one read-scope resolver (REST and MCP)
 #include "outbound_resolution_routes.hpp" // /api/v1/outbound/requests/{id}/cancel, /resolve (PR 1.9)
 #include "outbound_resolution_service.hpp" // operator cancel, resolve, replay and preview
 #include "outbound_submitter_authority.hpp" // PR 1.8: the sender's OutboundRequest:Execute check
@@ -756,9 +758,10 @@ public:
           api_rate_limiter_(cfg_.rate_limit), login_rate_limiter_(cfg_.login_rate_limit),
           reserved_api_rate_limiter_(cfg_.rate_limit, client_key::kReservedMaxBuckets),
           reserved_login_rate_limiter_(cfg_.login_rate_limit, client_key::kReservedMaxBuckets),
+          device_login_rate_limiter_(cfg_.login_rate_limit, client_key::kReservedMaxBuckets),
           principal_quota_(PrincipalQuotaConfig{.max_concurrency = cfg_.principal_max_concurrency,
-                                                 .rate_per_second = cfg_.principal_rate_limit,
-                                                 .burst = 2.0 * cfg_.principal_rate_limit}) {
+                                                .rate_per_second = cfg_.principal_rate_limit,
+                                                .burst = 2.0 * cfg_.principal_rate_limit}) {
         // Register metric descriptions
         metrics_.describe("yuzu_agents_connected", "Number of currently connected agents", "gauge");
         metrics_.describe("yuzu_server_software_lifecycle_store_read_degrade_total",
@@ -1186,6 +1189,15 @@ public:
                           "clamped to the worker pool). Utilisation = responses / capacity",
                           "gauge");
         metrics_.describe("yuzu_http_worker_pool_size", "Shared HTTP worker pool size", "gauge");
+        // SSO administrator API tokens (#5182). AuthRoutes pre-seeds the closed label set and
+        // counts; only the HELP/TYPE live here.
+        metrics_.describe("yuzu_auth_token_admin_authority_total",
+                          "Decisions on whether the API token of a single sign-on user acts with "
+                          "administrator authority (label result: admin, no_grant, no_group_fact, "
+                          "unavailable, token_unavailable, token_not_live, token_changed, "
+                          "lifetime_ineligible). Counted per session resolution, so one request "
+                          "can count more than once.",
+                          "counter");
         metrics_.describe("yuzu_auth_lockout_applied_total",
                           "Password lockouts armed (label scope: source = one source of one "
                           "account; account = the account refuses unrecognised sources)",
@@ -1223,6 +1235,22 @@ public:
                                            "global_full"})
                     metrics_.counter("yuzu_auth_pbkdf2_budget_rejected_total",
                                      {{"route", route}, {"class", cls}, {"reason", reason}});
+        metrics_.describe("yuzu_auth_device_lane_total",
+                          "Known-device outcomes (label result): counted when the ordinary lane "
+                          "refused a login carrying a valid known-device cookie; store_error also "
+                          "counts an account read failure for a cookie-bucket admission",
+                          "counter");
+        for (const char* result :
+             {"admitted", "lane_full", "account_busy", "rate_limited", "mismatch", "store_error"})
+            metrics_.counter("yuzu_auth_device_lane_total", {{"result", result}});
+        metrics_.describe("yuzu_auth_device_lane_size",
+                          "Slots of the known-device password-hash lane, outside the cap: "
+                          "min(4, max(1, cap/8))",
+                          "gauge");
+        metrics_.describe("yuzu_auth_device_key_ready",
+                          "1 when the known-device cookie key is loaded on this replica; 0 when "
+                          "it could not be loaded; absent under --auth-mode=sso-only",
+                          "gauge");
         metrics_.describe("yuzu_auth_client_key_degraded_total",
                           "Login-bucket requests whose client key is not a plain resolved client "
                           "address (label reason: untrusted_source = a proxy is configured and "
@@ -1236,14 +1264,17 @@ public:
         for (const char* reason : {"untrusted_source", "no_claim", "bad_claim", "bad_peer",
                                    "no_claim_reserved_peer"})
             metrics_.counter("yuzu_auth_client_key_degraded_total", {{"reason", reason}});
-        metrics_.describe("yuzu_rate_limiter_overflow_total",
-                          "Requests from a NEW key that arrived while a per-address rate limiter "
-                          "held its maximum number of keys, so they shared ONE overflow bucket "
-                          "(label limiter: login or api, and login_reserved or api_reserved "
-                          "for the reserved-source instances). A sustained rate means a many-address "
-                          "flood on this replica. Never labelled by the key",
-                          "counter");
-        for (const char* limiter : {"login", "api", "login_reserved", "api_reserved"})
+        metrics_.describe(
+            "yuzu_rate_limiter_overflow_total",
+            "Requests from a NEW key that arrived while a per-address rate limiter "
+            "held its maximum number of keys, so they shared ONE overflow bucket "
+            "(label limiter: login or api, and login_reserved or api_reserved "
+            "for the reserved-source instances, login_device for known-device logins). "
+            "A sustained rate means a many-address "
+            "flood on this replica. Never labelled by the key",
+            "counter");
+        for (const char* limiter :
+             {"login", "api", "login_reserved", "api_reserved", "login_device"})
             metrics_.counter("yuzu_rate_limiter_overflow_total", {{"limiter", limiter}});
         metrics_.describe("yuzu_auth_pbkdf2_budget_in_flight_peak",
                           "Peak password-hash (PBKDF2) slots in use since the previous periodic sweep; "
@@ -3821,7 +3852,12 @@ public:
                           "counter");
         metrics_.describe("yuzu_server_token_issuance_bearer_lifetime_refused_total",
                           "Bearer-token rotations refused by the lifetime rule (a longer-lived "
-                          "bearer rotating a shorter-lived plain sibling).",
+                          "bearer rotating a shorter-lived plain sibling, or an SSO administrator-capable "
+                          "successor outliving the bearer).",
+                          "counter");
+        metrics_.describe("yuzu_server_token_issuance_bearer_admin_ineligible_total",
+                          "Bearer-token creates refused because the calling token may not carry "
+                          "SSO administrator authority and the requested token could.",
                           "counter");
         metrics_.describe("yuzu_server_token_cache_size",
                           "Distinct API tokens currently held in the validate_token cache",
@@ -6932,6 +6968,11 @@ public:
             api_token_store_->set_issuance_gate([this](const std::string& principal_id) {
                 return decide_issuance(scim_store_if_enabled(), principal_id);
             });
+            // The lifetime limit for tokens that may carry SSO administrator authority (#5182).
+            // AuthRoutes reads the same Config field, so the refusal at create and the decision
+            // at use cannot disagree. Asserted beside the issuance gate in run().
+            api_token_store_->set_sso_admin_token_policy(
+                make_token_admin_policy(cfg_.sso_admin_token_max_lifetime_days));
         }
 
         // PR1.5c/1.6c (p14) — PluginConfigStore + UploadGrantStore (ADR-0031
@@ -9775,6 +9816,23 @@ public:
                                      .detail = detail_json,
                                      .result = failure ? "failure" : "success"});
                             });
+                        // The test of a staged credential. It has a transport of its own: stop()
+                        // resets the sender's while a request handler may still be running.
+                        outbound_credential_trial_ = std::make_unique<outbound::CredentialTrial>(
+                            outbound::CredentialTrial::Config{
+                                .open =
+                                    [store = outbound_connection_store_.get()](
+                                        std::int64_t id, std::int64_t revision,
+                                        std::int64_t next_revision) {
+                                        return store->open_next(id, revision, next_revision);
+                                    },
+                                .transport = std::make_unique<outbound::HttplibOutboundTransport>(
+                                    outbound::TransportConfig{}, net::LookupFn{},
+                                    std::shared_ptr<net::ResolverPool>{}, nullptr),
+                                .stopping =
+                                    [this] {
+                                        return stop_requested_.load(std::memory_order_acquire);
+                                    }});
                     }
                 }
             }
@@ -11708,6 +11766,16 @@ public:
             stop();
             return;
         }
+        // Same shape for the administrator-token policy: unset, the store would silently apply
+        // the default limit instead of the operator's.
+        if (api_token_store_ && api_token_store_->is_open() &&
+            !api_token_store_->sso_admin_token_policy_wired()) {
+            spdlog::error("run(): refusing to serve - the SSO administrator token policy is not "
+                          "wired; stopping the already-started agent/management gRPC listeners.");
+            startup_failed_ = true;
+            stop();
+            return;
+        }
 
         // The route sink fails closed with `std::logic_error` on: (a) a registration on a server
         // with no post-read stage installed, (b) `PostReadStageRegistry::install` misuse (an empty
@@ -12059,7 +12127,9 @@ public:
                       std::pair<const char*, RateLimiter*>{"login_reserved",
                                                            &reserved_login_rate_limiter_},
                       std::pair<const char*, RateLimiter*>{"api_reserved",
-                                                           &reserved_api_rate_limiter_}}) {
+                                                           &reserved_api_rate_limiter_},
+                      std::pair<const char*, RateLimiter*>{"login_device",
+                                                           &device_login_rate_limiter_}}) {
                     try {
                         lim->purge_stale();
                         const auto over = lim->take_overflow_count();
@@ -12559,6 +12629,9 @@ public:
                     metrics_.gauge("yuzu_server_token_issuance_bearer_lifetime_refused_total")
                         .set(static_cast<double>(
                             api_token_store_->issuance_bearer_lifetime_refused()));
+                    metrics_.gauge("yuzu_server_token_issuance_bearer_admin_ineligible_total")
+                        .set(static_cast<double>(
+                            api_token_store_->issuance_bearer_admin_ineligible()));
                 }
                 // #2367: the same observability for the engine-principal
                 // revalidation cache. Without these the cache is invisible —
@@ -14663,6 +14736,9 @@ public:
         outbound_enqueue_service_.reset();
         outbound_submit_backend_.reset();
         outbound_request_store_.reset();
+        // The credential test borrows the connection store. Its callers are request handlers, and
+        // the web listener is joined above.
+        outbound_credential_trial_.reset();
         // The mismatch sink captures this and the audit throttle: cleared with the store still
         // alive, as the codec hook is below.
         if (outbound_connection_store_)
@@ -18485,10 +18561,15 @@ private:
             metrics_.gauge("yuzu_auth_pbkdf2_budget_break_glass_lane")
                 .set(static_cast<double>(sz.break_glass_lane));
             metrics_.gauge("yuzu_auth_pbkdf2_budget_in_flight_peak").set(0.0);
-            spdlog::info("login concurrency limits: worker pool {}, hashing cap {} (unauthenticated "
-                         "lane {}, authenticated lane {}), break-glass lane {}, per-address cap {}",
-                         pool_max, sz.cap, sz.unauthenticated_lane, sz.authenticated_lane,
-                         sz.break_glass_lane, cfg_.auth_pbkdf2_per_source_cap);
+            metrics_.gauge("yuzu_auth_device_lane_size").set(static_cast<double>(sz.device_lane));
+            spdlog::info(
+                "login concurrency limits: worker pool {}, hashing cap {} (unauthenticated "
+                "lane {}, authenticated lane {}), break-glass lane {}, per-address cap {}, "
+                "known-device lane {}",
+                pool_max, sz.cap, sz.unauthenticated_lane, sz.authenticated_lane,
+                sz.break_glass_lane, cfg_.auth_pbkdf2_per_source_cap, sz.device_lane);
+            // #8307: before any listener binds, so the key never changes under a request.
+            auth_routes_->load_device_cookie_key();
             if (sz.small_pool || sz.pool_crowded) {
                 spdlog::warn("login concurrency limits are reduced by the small HTTP worker pool "
                              "({} workers): hashing cap {}, break-glass lane {} "
@@ -18532,10 +18613,11 @@ private:
         web_server_->set_pre_routing_handler([this](const httplib::Request& req,
                                                     httplib::Response& res)
                                                  -> httplib::Server::HandlerResponse {
-            // #10879: the two ordinary limiters and the two only reserved sources use.
-            const client_key::LimiterSet rate_limiters{login_rate_limiter_, api_rate_limiter_,
-                                                       reserved_login_rate_limiter_,
-                                                       reserved_api_rate_limiter_};
+            // The two ordinary limiters, the two only reserved sources use (#10879), and the
+            // known-device cookie's (#8307).
+            const client_key::LimiterSet rate_limiters{
+                login_rate_limiter_, api_rate_limiter_, reserved_login_rate_limiter_,
+                reserved_api_rate_limiter_, device_login_rate_limiter_};
             // Per-principal quota (PR 4.4) — defensive reset at the TOP of
             // pre-routing. httplib's worker-thread affinity means a QuotaSlot
             // stashed in tls_quota_slot() on this thread by a PRIOR request is
@@ -19093,13 +19175,19 @@ private:
             // on who a client is); the API bucket is the TCP peer.
             // ONE function (client_key_http.hpp) decides the key and, for a reserved source
             // (#10879), the reserved limiter instance, so the unit tests exercise exactly this.
-            const auto admission =
-                client_key::admit_rate_limit(rate_limiters, req, is_login, client_key_cfg_);
+            // #8307: a verified known-device cookie (HMAC only, no database) gives a password
+            // login the account's own bucket when the source's bucket refuses.
+            const auto device_key =
+                auth_routes_ ? auth_routes_->device_cookie_limiter_key(req) : std::string{};
+            const auto admission = client_key::admit_rate_limit(rate_limiters, req, is_login,
+                                                                client_key_cfg_, device_key);
             client_key::count_degraded(metrics_, admission.key.note);
             if (!admission.admitted) {
                 write_rate_limited_response(res);
                 return httplib::Server::HandlerResponse::Handled;
             }
+            // Set for every request that reaches a route, so no earlier one's answer survives.
+            AuthRoutes::note_device_only_admission(admission.device_only);
 
             // Pre-auth request-body cap (R3, call site 2 of
             // `enforce_pre_auth_body_cap` — see that lambda's header
@@ -20632,6 +20720,16 @@ private:
                 }
             }
             return outbound::build_health(*connections, *counts, circuit_known, snapshot);
+        };
+
+        // Whose outbound requests a read returns: one closure for the REST reads and the MCP
+        // reads, so the two cannot disagree. It reads the account's own grant of
+        // `OutboundRequestAll:Read` through the auth routes (read at call time) and answers every
+        // submitter's requests, the caller's own, or Unavailable when that grant cannot be read.
+        const outbound::ReadScopeFn outbound_read_scope_fn = [this](const httplib::Request& req,
+                                                                    const std::string& username)
+            -> std::expected<outbound::RequestReadScope, outbound::RequestError> {
+            return outbound::resolve_request_read_scope(auth_routes_.get(), req, username);
         };
 
         // System pages (SYS-5): the six Integrations read fragments (webhooks,
@@ -24389,14 +24487,16 @@ private:
                 .step_up_fn = step_up_fn,
                 .store = outbound_connection_store_.get(),
                 .catalogue = outbound_catalogue_.get(),
-                .health_fn = outbound_health_fn});
+                .health_fn = outbound_health_fn,
+                .trial = outbound_credential_trial_.get()});
 
         // OutboundRequestRoutes - /api/v1/outbound/requests (PR 1.8): submit, list and read one.
-        // perm_fn gates the OutboundRequest securable (Execute to submit, Read to read; seeded to
-        // Administrator only, Read floored under RBAC off). A federated principal is refused in
-        // the route. The service, the request store and the connection store are read at call
-        // time, so a store that did not open answers 503. The MCP twins are wired in
-        // ToolDeps below.
+        // perm_fn gates the OutboundRequest securable (Execute to submit, Read to read the
+        // caller's own requests; OutboundRequestAll:Read, through read_scope_fn, to read every
+        // submitter's; seeded to Administrator only, Read floored under RBAC off). A federated
+        // principal is refused in the route. The service, the request store and the connection
+        // store are read at call time, so a store that did not open answers 503. The MCP twins
+        // are wired in ToolDeps below.
         outbound_request_routes_ = std::make_unique<OutboundRequestRoutes>();
         outbound_request_routes_->register_routes(
             *web_server_,
@@ -24414,20 +24514,22 @@ private:
                         return std::unexpected(outbound::RequestError::Unavailable);
                     return outbound_enqueue_service_->submit(request);
                 },
-                .get_fn = [this](std::string_view id)
+                .get_fn = [this](std::string_view id, const outbound::RequestReadScope& scope)
                     -> std::expected<outbound::RequestRecord, outbound::RequestError> {
                     if (!outbound_request_store_)
                         return std::unexpected(outbound::RequestError::Unavailable);
-                    return outbound_request_store_->get(id);
+                    return outbound_request_store_->get(id, scope);
                 },
-                .list_fn = [this](const outbound::ListFilter& filter,
+                .list_fn = [this](const outbound::RequestReadScope& scope,
+                                  const outbound::ListFilter& filter,
                                   const std::optional<outbound::ListCursor>& after,
                                   std::size_t limit)
                     -> std::expected<outbound::ListPage, outbound::RequestError> {
                     if (!outbound_request_store_)
                         return std::unexpected(outbound::RequestError::Unavailable);
-                    return outbound_request_store_->list(filter, after, limit);
+                    return outbound_request_store_->list(scope, filter, after, limit);
                 },
+                .read_scope_fn = outbound_read_scope_fn,
                 .slug_fn = [this](std::int64_t id) -> std::optional<std::string> {
                     if (!outbound_connection_store_)
                         return std::nullopt;
@@ -24442,26 +24544,27 @@ private:
                                outbound_request_store_->is_open();
                     },
                 .attempts_fn =
-                    [this](std::string_view id)
+                    [this](std::string_view id, const outbound::RequestReadScope& scope)
                     -> std::expected<std::vector<outbound::AttemptEvidence>,
                                      outbound::RequestError> {
                     if (!outbound_request_store_)
                         return std::unexpected(outbound::RequestError::Unavailable);
-                    return outbound_request_store_->attempts_for(id);
+                    return outbound_request_store_->attempts_for(id, scope);
                 },
-                .head_fn =
-                    [this](std::string_view id)
+                .head_fn = [this](std::string_view id, const outbound::RequestReadScope& scope)
                     -> std::expected<outbound::RequestHead, outbound::RequestError> {
                     if (!outbound_request_store_)
                         return std::unexpected(outbound::RequestError::Unavailable);
-                    return outbound_request_store_->head_of(id);
+                    return outbound_request_store_->head_of(id, scope);
                 },
                 .metrics = &metrics_});
 
         // OutboundResolutionRoutes - POST /api/v1/outbound/requests/{id}/cancel and /resolve
         // (PR 1.9). perm_fn gates OutboundRequest:Write (Administrator only by default); both
         // routes are step-up kRequired. The service writes the audit rows and makes the change;
-        // it is read at call time, so a store that did not open answers 503.
+        // it is read at call time, so a store that did not open answers 503. The preview also
+        // takes the caller's read scope (read_scope_fn), so it shows another submitter's request
+        // only to a caller who holds OutboundRequestAll:Read.
         outbound_resolution_routes_ = std::make_unique<OutboundResolutionRoutes>();
         outbound_resolution_routes_->register_routes(
             *web_server_,
@@ -24498,13 +24601,15 @@ private:
                             outbound::ResolutionError::Unavailable, std::nullopt});
                     return outbound_resolution_service_->replay(actor, command);
                 },
-                .preview_fn = [this](const outbound::Actor& actor, std::string_view id)
+                .preview_fn = [this](const outbound::Actor& actor, std::string_view id,
+                                     const outbound::RequestReadScope& scope)
                     -> outbound::ResolutionService::Result<outbound::ReplayPreview> {
                     if (!outbound_resolution_service_)
                         return std::unexpected(outbound::ResolutionFailure{
                             outbound::ResolutionError::Unavailable, std::nullopt});
-                    return outbound_resolution_service_->preview(actor, id);
+                    return outbound_resolution_service_->preview(actor, id, scope);
                 },
+                .read_scope_fn = outbound_read_scope_fn,
                 .ready_fn =
                     [this] {
                         return outbound_resolution_service_ && outbound_request_store_ &&
@@ -27949,19 +28054,21 @@ private:
                 return outbound_enqueue_service_->submit(request);
             };
             tool_deps.outbound_request_ports.list =
-                [this](const outbound::ListFilter& filter,
+                [this](const outbound::RequestReadScope& scope, const outbound::ListFilter& filter,
                        const std::optional<outbound::ListCursor>& after, std::size_t limit)
                 -> std::expected<outbound::ListPage, outbound::RequestError> {
                 if (!outbound_request_store_)
                     return std::unexpected(outbound::RequestError::Unavailable);
-                return outbound_request_store_->list(filter, after, limit);
+                return outbound_request_store_->list(scope, filter, after, limit);
             };
-            tool_deps.outbound_request_ports.get = [this](std::string_view id)
+            tool_deps.outbound_request_ports.get = [this](std::string_view id,
+                                                          const outbound::RequestReadScope& scope)
                 -> std::expected<outbound::RequestRecord, outbound::RequestError> {
                 if (!outbound_request_store_)
                     return std::unexpected(outbound::RequestError::Unavailable);
-                return outbound_request_store_->get(id, false);
+                return outbound_request_store_->get(id, scope, false);
             };
+            tool_deps.outbound_request_ports.read_scope = outbound_read_scope_fn;
             tool_deps.outbound_request_ports.connection_slug =
                 [this](std::int64_t id) -> std::optional<std::string> {
                 if (!outbound_connection_store_)
@@ -28000,12 +28107,13 @@ private:
                 return outbound_resolution_service_->replay(actor, command);
             };
             tool_deps.outbound_preview_fn = [this](const outbound::Actor& actor,
-                                                   std::string_view id)
+                                                   std::string_view id,
+                                                   const outbound::RequestReadScope& scope)
                 -> outbound::ResolutionService::Result<outbound::ReplayPreview> {
                 if (!outbound_resolution_service_)
                     return std::unexpected(outbound::ResolutionFailure{
                         outbound::ResolutionError::Unavailable, std::nullopt});
-                return outbound_resolution_service_->preview(actor, id);
+                return outbound_resolution_service_->preview(actor, id, scope);
             };
             // /crypto widgets: list_crypto_widgets' availability, get_crypto_ca_stats' R2
             // withhold and list_issued_certs' filtered form use the SAME callback as the REST
@@ -29788,6 +29896,8 @@ private:
     std::unique_ptr<const outbound::DefinitionCatalogue> outbound_catalogue_;
     std::unique_ptr<pg::SecretCodec> outbound_secret_codec_;
     std::unique_ptr<outbound::OutboundConnectionStore> outbound_connection_store_;
+    // The test of a staged credential: borrows the connection store, owns its transport.
+    std::unique_ptr<outbound::CredentialTrial> outbound_credential_trial_;
     // Outbound requests (ADR-0078). Declared after the connection store they read, so they are
     // destroyed before it: the service, then the backend, then the request store.
     std::unique_ptr<outbound::OutboundRequestStore> outbound_request_store_;
@@ -30002,9 +30112,11 @@ private:
     // Rate limiting
     RateLimiter api_rate_limiter_;
     RateLimiter login_rate_limiter_;
-    // #10879: used only by reserved sources (client_key_cfg_.reserved_sources()).
+    // #10879: the two below are used only by reserved sources
+    // (client_key_cfg_.reserved_sources()).
     RateLimiter reserved_api_rate_limiter_;
     RateLimiter reserved_login_rate_limiter_;
+    RateLimiter device_login_rate_limiter_; ///< #8307: keyed on a verified cookie's account
     // #8307: boot-validated trusted-proxy config for the login client key (default: none).
     client_key::TrustedProxyConfig client_key_cfg_;
 

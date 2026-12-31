@@ -38,18 +38,34 @@ enum class BoundedStatus {
     return "deadline_exceeded"; // an unlisted status fails closed
 }
 
-/// True when `provenance` ends in ':' and one of the cause tokens above: what
-/// forward_bounded_failure writes. A bare cause, a cause that is not the last segment and a token
-/// that merely ends in a cause (`wmi_deadline_exceeded`) are not.
-[[nodiscard]] constexpr bool carries_bounded_cause(std::string_view provenance) noexcept {
-    for (const BoundedStatus s :
-         {BoundedStatus::TimedOut, BoundedStatus::Busy, BoundedStatus::Abandoned}) {
-        const std::string_view cause = bounded_cause(s);
-        if (provenance.size() > cause.size() && provenance.ends_with(cause) &&
-            provenance[provenance.size() - cause.size() - 1] == ':')
+/// True when `test` holds for any token of `provenance`, a comma-separated list (the form
+/// ConstraintAccumulator::reason() writes; one token is a list of one).
+template <typename Test>
+[[nodiscard]] constexpr bool any_provenance_token(std::string_view provenance, Test test) noexcept {
+    for (;;) {
+        const auto comma = provenance.find(',');
+        if (test(provenance.substr(0, comma)))
             return true;
+        if (comma == std::string_view::npos)
+            return false;
+        provenance.remove_prefix(comma + 1);
     }
-    return false;
+}
+
+/// True when any token of `provenance` ends in ':' and one of the cause tokens above: what
+/// forward_bounded_failure writes. A bare cause, a cause that is not a token's last segment and a
+/// token that merely ends in a cause (`wmi_deadline_exceeded`) are not.
+[[nodiscard]] constexpr bool carries_bounded_cause(std::string_view provenance) noexcept {
+    return any_provenance_token(provenance, [](std::string_view token) {
+        for (const BoundedStatus s :
+             {BoundedStatus::TimedOut, BoundedStatus::Busy, BoundedStatus::Abandoned}) {
+            const std::string_view cause = bounded_cause(s);
+            if (token.size() > cause.size() && token.ends_with(cause) &&
+                token[token.size() - cause.size() - 1] == ':')
+                return true;
+        }
+        return false;
+    });
 }
 
 /// Reports a call that did not complete as CONSTRAINED + PARTIAL, provenance

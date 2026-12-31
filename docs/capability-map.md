@@ -27,7 +27,7 @@ Each capability is rated on two axes:
 | Default | As shipped | Row | Issue |
 |---|---|---|---|
 | RBAC | RBAC ships disabled (`rbac_store.cpp` seeds `rbac_enabled='false'`), so the legacy admin/user model is in force until an administrator enables it. | §18.2 | — |
-| MFA step-up | Step-up is enforced on 59 REST/dashboard routes only (57 `kRequired` and 2 `kFactorCredential`); 73 `kPendingRuling` routes and every MCP tool are not step-up gated. | §18.10 | — |
+| MFA step-up | Step-up is enforced on 60 REST/dashboard routes only (58 `kRequired` and 2 `kFactorCredential`); 73 `kPendingRuling` routes and every MCP tool are not step-up gated. | §18.10 | — |
 | Gateway agent listener | Every gateway release artefact (tarball, .deb/.rpm, both GHCR images) serves `:50051` in plaintext on `0.0.0.0` with no boot guard; TLS is only in `sys.config.prod` and the docker reference config. | §37.5 | #6598 |
 | Plugin signatures | An unsigned plugin loads on a default agent install, because the trust bundle and `--plugin-require-signature` both default off. | §24.1 | #4915 |
 | Gateway management-plane CRL | The CRL check is opt-in: `gateway/config/sys.config.prod` sets no `mgmt_crl_source`, so withdrawal is the serial deny-list plus a restart. | §37.7 | — |
@@ -44,8 +44,8 @@ Each capability is rated on two axes:
 > outside its own domain, and each entry counts once against its `T1`/`T2`/`T3` tier label.
 > Reproduce with:
 > `awk '/^### [0-9]+\.[0-9]+/ { if ($0 ~ /:white_check_mark:/) d++; else if ($0 ~ /:large_orange_diamond:/) p++; else if ($0 ~ /:x:/) n++ } END { print d, p, n, d+p+n }' docs/capability-map.md`
-> → `223 50 51 324`. Tier tallies (`Foundation`=T1, `Advanced`=T2, `Future`=T3) add the same
-> awk pattern filtered on `` `T1` ``/`` `T2` ``/`` `T3` `` → T1 `55 2 2 59`, T2 `156 35 28 219`,
+> → `223 51 50 324`. Tier tallies (`Foundation`=T1, `Advanced`=T2, `Future`=T3) add the same
+> awk pattern filtered on `` `T1` ``/`` `T2` ``/`` `T3` `` → T1 `55 2 2 59`, T2 `156 36 27 219`,
 > T3 `12 13 21 46`.
 > **v4.1 re-verification (2026-11-14).** A row-by-row audit of this file against the code (taken
 > at dev @ 54c5c2b37, 2026-11-13) was applied here and its claims re-checked against the code at
@@ -67,10 +67,10 @@ Each capability is rated on two axes:
 
 ```
 Foundation   [==============================--]  55/59 done  (93%) (2 partial)
-Advanced     [=======================---------]  156/219 done  (71%) (35 partial)
+Advanced     [=======================---------]  156/219 done  (71%) (36 partial)
 Future       [========------------------------]  12/46 done  (26%) (13 partial)
 ─────────────────────────────────────────────────────────────────
-Overall      [======================----------]  223/324 done  (69%) (50 partial)
+Overall      [======================----------]  223/324 done  (69%) (51 partial)
 ```
 
 | Domain | Total | Done | Partial | Not Started |
@@ -101,7 +101,7 @@ Overall      [======================----------]  223/324 done  (69%) (50 partial
 | 24. Integration and Extensibility | 11 | 9 | 0 | 2 |
 | 25. Connector Framework | 5 | 0 | 0 | 5 |
 | 26. Inventory Repositories | 4 | 0 | 1 | 3 |
-| 27. Software Licensing & Entitlements (SLE) | 6 | 1 | 2 | 3 |
+| 27. Software Licensing & Entitlements (SLE) | 6 | 1 | 3 | 2 |
 | 28. Response Visualization | 9 | 5 | 2 | 2 |
 | 29. Consumer Applications | 4 | 0 | 1 | 3 |
 | 30. Scope Walking & Result Sets | 4 | 3 | 1 | 0 |
@@ -114,11 +114,11 @@ Overall      [======================----------]  223/324 done  (69%) (50 partial
 | 37. Internal PKI / Certificate Authority | 9 | 8 | 1 | 0 |
 | 38. Server Storage Substrate — PostgreSQL | 4 | 4 | 0 | 0 |
 | 39. Headless Platform — Engine Principals & On-Behalf-Of (ADR-1005) | 5 | 4 | 0 | 1 |
-| **Subtotal (domains 1–39)** | **300** | **217** | **40** | **43** |
+| **Subtotal (domains 1–39)** | **300** | **217** | **41** | **42** |
 | 40. Reflex — Agent-Local Automated Response | 4 | 0 | 0 | 4 |
 | 41. Cryptographic Asset Inventory | 8 | 2 | 2 | 4 |
 | 42. Endpoint Security Posture | 12 | 4 | 8 | 0 |
-| **TOTAL** | **324** | **223** | **50** | **51** |
+| **TOTAL** | **324** | **223** | **51** | **50** |
 
 > **Scaffolded vs production-quality.** The percentages above measure feature presence, not enterprise hardening. "Done" means "implemented and functional" — not "hardened, observable, and proven at large-fleet scale" on every domain. Known gaps at the §-level (e.g. configurable heartbeat in §1.2, unified diagnostics bundle in §1.3, runtime plugin install in §1.5) remain even where a domain is marked Done. The `docs/capability-agentic-audit-2026-05.md` audit (figures as of 2026-05 — its counts predate this v4.1 tally) is the source for the production-quality dimension; subsequent reviews should keep it current.
 
@@ -551,16 +551,21 @@ Not implemented. Event emission for SIEM/compliance integration.
 
 ### 9.1 Antivirus Status and Product Detection :white_check_mark: `T1` *(verified 2026-09-10)*
 
-`antivirus` plugin (cross-platform). macOS `products` probes the XProtect
-definition bundle (version row; `unknown` when unreadable, never assumed
-active) and enumerates endpoint-security system extensions for third-party
-EDR/AV; macOS `status` reports XProtect definition version/freshness plus
-Remediator/MRT engine versions (`security.antivirus.xprotect_status`). `av_exclusions` reports configured antivirus exclusions on Windows only (registry; macOS and Linux unsupported). *(Spot-checked
+`antivirus` plugin (cross-platform). `products` and `status` answer in the
+protection row schema on every OS, each beginning with a status row, then
+`av_product|<name>|<state>` rows or one `av_status|<realtime>|<date or ->` row.
+macOS `products` probes the XProtect definition bundle (`unknown` when
+unreadable, never assumed active) and enumerates endpoint-security system
+extensions for third-party EDR/AV; macOS `status` reports the XProtect bundle
+date plus definition, Remediator and MRT versions
+(`security.antivirus.xprotect_status`); Linux `status` reports the ClamAV
+database date. Real-time protection is read on Windows only and reads
+`unknown` elsewhere. `av_exclusions` reports configured antivirus exclusions on Windows only (registry; macOS and Linux unsupported). *(Spot-checked
 2026-09-10, Gate-of-record pass 3 sweep item 5: `antivirus_parsers.hpp:238` defaults
 an unreadable field to `"unknown"` rather than guessing — the honest-empty pattern
 this claim describes is real in the source. Claim holds.)*
 
-The `protection` daily-sync source reads the `products` and `status` actions once a day and stores the answer per device on the server (`protection_store`), with a status per section; it is switched off with the plugin's kill switch. Rows are stored only from an answer in the protection row schema, which neither plugin gives in this build, so the store holds section status only.
+The `protection` daily-sync source reads the `products` and `status` actions once a day and stores the answer per device on the server (`protection_store`), with a status per section; it is switched off with the plugin's kill switch. Rows are stored only from an answer in the protection row schema, which the `antivirus` plugin gives on every OS.
 
 ### 9.2 Firewall Status and Rule Enumeration :white_check_mark: `T1`
 
@@ -589,14 +594,15 @@ reports `unknown`, never a false-safe guess, and each backend emits its own `rul
 ### 9.3 Disk Encryption Status :white_check_mark: `T1`
 
 `bitlocker` plugin (cross-platform): Windows BitLocker via an in-process
-Win32_EncryptableVolume WMI query + per-volume `GetConversionStatus()`
-method call (rung 1, no subprocess), Linux LUKS via in-process libblkid
-enumeration + plain `/sys/class/block/dm-*/dm/uuid` reads (`list_luks_volumes`,
-rung 1, no subprocess), and macOS FileVault (`fdesetup` + per-APFS-volume
+Win32_EncryptableVolume WMI query + per-volume `GetConversionStatus()` and
+`GetEncryptionMethod()` method calls (rung 1, no subprocess), Linux LUKS via
+agent-core's bounded in-process LUKS header read of each block device
+(`read_luks_devices_bounded`, rung 1, no subprocess),
+and macOS FileVault (`fdesetup` + per-APFS-volume
 `diskutil apfs list`, direct argv through the bounded subprocess runner,
 rung 2) — all three dispatched from the plugin's `state` action.
 
-The `protection` daily-sync source reads the `state` action once a day and stores the per-volume state and method per device on the server (`protection_store`); it is switched off with the plugin's kill switch. Rows are stored only from an answer in the protection row schema, which neither plugin gives in this build, so the store holds section status only.
+The `protection` daily-sync source reads the `state` action once a day and stores the per-volume state and method per device on the server (`protection_store`); it is switched off with the plugin's kill switch. The plugin answers in the protection row schema: a `status|state|...` row first, then one `encryption|<volume>|<state>|<method>` row per volume it reports, which is each encryptable volume on Windows, each LUKS device on Linux, and each APFS volume except Preboot, Recovery, VM, xART, Hardware and Update on macOS.
 
 ### 9.4 Vulnerability Scanning :large_orange_diamond: `T1`
 
@@ -968,7 +974,7 @@ Session-cookie auth with PBKDF2-hashed passwords.
 
 ### 18.3 Granular RBAC :white_check_mark: `T2`
 
-`RbacStore` (`server/core/src/rbac_store.cpp`, 3356 LOC, PostgreSQL ADR-0041): principals, custom roles, **40 securable types** (the `kRbacSecurables` catalogue in `mcp_server.cpp`, mirrored by `rbac_store.cpp` — from Infrastructure, UserManagement, InstructionDefinition, InstructionSet, Execution, Schedule, Approval, Tag, AuditLog and Response through Forensics, Decommission, RevocationSource and OutboundConnection) and **8 operations** (Read, Write, Execute, Delete, Approve, Push, Attest, Rotate). RBAC administration (fleet-wide role assignment, the enforcement toggle) is gated by a single administrator predicate with a last-Administrator guard (`rbac_admin_predicate.hpp`). Deny-override, system roles, group-based assignments. Global enable/disable toggle. The dashboard's **Access → Users and roles** page (`/access/users`) lists the server's accounts and lets an administrator add, remove, change the role of and revoke the sessions of an account. The same page shows the role catalogue with each role's permissions, the fleet-wide role assignments (with Assign and Remove), the RBAC enforcement switch, and gives every signed-in user a Your account panel (change password, sign out everywhere), a temporary Your elevation panel and a Check your own permission panel.
+`RbacStore` (`server/core/src/rbac_store.cpp`, PostgreSQL ADR-0041): principals, custom roles, **42 securable types** (the `kRbacSecurables` catalogue in `mcp_server.cpp`, mirrored by `rbac_store.cpp` — from Infrastructure, UserManagement, InstructionDefinition, InstructionSet, Execution, Schedule, Approval, Tag, AuditLog and Response through Forensics, Decommission, RevocationSource and OutboundConnection) and **8 operations** (Read, Write, Execute, Delete, Approve, Push, Attest, Rotate). RBAC administration (fleet-wide role assignment, the enforcement toggle) is gated by a single administrator predicate with a last-Administrator guard (`rbac_admin_predicate.hpp`). Deny-override, system roles, group-based assignments. Global enable/disable toggle. The dashboard's **Access → Users and roles** page (`/access/users`) lists the server's accounts and lets an administrator add, remove, change the role of and revoke the sessions of an account. The same page shows the role catalogue with each role's permissions, the fleet-wide role assignments (with Assign and Remove), the RBAC enforcement switch, and gives every signed-in user a Your account panel (change password, sign out everywhere), a temporary Your elevation panel and a Check your own permission panel.
 
 ### 18.4 Management-Group-Scoped Roles :white_check_mark: `T2`
 
@@ -996,7 +1002,7 @@ Session-cookie auth with PBKDF2-hashed passwords.
 
 ### 18.10 Two-Factor Authentication :white_check_mark: `T2` *(verified 2026-09-07)*
 
-Shipped (SOC 2 CC6.6 privileged-access MFA ladder). RFC 6238 TOTP + RFC 4648 base32 + `otpauth://` URI builder (`totp.cpp`), per-user enrolment with QR code (`mfa_qr.cpp`), and a step-up gate (`mfa_step_up.cpp`) that blocks high-risk REST/Settings handlers unless `Session::mfa_verified_at` is fresh within `mfa_step_up_window_secs` - API-token/MCP-token principals pass step-up on the 57 ordinary rows by design (the bearer credential is the step-up moment; the two factor-credential rows refuse them). Retitled from "...for Approvals" - the shipped scope is login-time TOTP + step-up on privileged handlers generally. The instruction-approval workflow (#285) is now covered as well: approve/reject require an interactive session and an enrolled MFA factor with a fresh proof (#6061, #6079), under their own stricter rule on top of the generic gate. Email-based OTP fallback not found; scope narrower than the original row's aspiration in that respect. The step-up check is now one central chokepoint (`step_up_gate.cpp`, table `step_up_policy.hpp`) enforcing 59 named REST/dashboard routes; it is REST/dashboard only, so MCP tools and the 73 routes still classified `kPendingRuling` are not step-up gated (`docs/auth-architecture.md` "MFA step-up chokepoint"). An MCP step-up table exists (`step_up_mcp_policy.hpp`) but is data only: no production code consults it. **A SAML session cannot satisfy step-up** — it is refused `403` at every step-up-gated route, approvals included (`saml_mfa_unsupported`, #4935), unless the window is disabled, which lets SAML through the 57 ordinary rows only (the two factor-credential rows and approve and reject still refuse it); SAML deployments rely on IdP MFA. *(Evidence: `server/core/src/totp.{hpp,cpp}`, `mfa_qr.{hpp,cpp}`, `mfa_step_up.{hpp,cpp}`; verified 2026-09-07 - previously mis-graded Not Started.)*
+Shipped (SOC 2 CC6.6 privileged-access MFA ladder). RFC 6238 TOTP + RFC 4648 base32 + `otpauth://` URI builder (`totp.cpp`), per-user enrolment with QR code (`mfa_qr.cpp`), and a step-up gate (`mfa_step_up.cpp`) that blocks high-risk REST/Settings handlers unless `Session::mfa_verified_at` is fresh within `mfa_step_up_window_secs` - API-token/MCP-token principals pass step-up on the 58 ordinary rows by design (the bearer credential is the step-up moment; the two factor-credential rows refuse them). Retitled from "...for Approvals" - the shipped scope is login-time TOTP + step-up on privileged handlers generally. The instruction-approval workflow (#285) is now covered as well: approve/reject require an interactive session and an enrolled MFA factor with a fresh proof (#6061, #6079), under their own stricter rule on top of the generic gate. Email-based OTP fallback not found; scope narrower than the original row's aspiration in that respect. The step-up check is now one central chokepoint (`step_up_gate.cpp`, table `step_up_policy.hpp`) enforcing 60 named REST/dashboard routes; it is REST/dashboard only, so MCP tools and the 73 routes still classified `kPendingRuling` are not step-up gated (`docs/auth-architecture.md` "MFA step-up chokepoint"). An MCP step-up table exists (`step_up_mcp_policy.hpp`) but is data only: no production code consults it. **A SAML session cannot satisfy step-up** — it is refused `403` at every step-up-gated route, approvals included (`saml_mfa_unsupported`, #4935), unless the window is disabled, which lets SAML through the 58 ordinary rows only (the two factor-credential rows and approve and reject still refuse it); SAML deployments rely on IdP MFA. *(Evidence: `server/core/src/totp.{hpp,cpp}`, `mfa_qr.{hpp,cpp}`, `mfa_step_up.{hpp,cpp}`; verified 2026-09-07 - previously mis-graded Not Started.)*
 
 ### 18.11 SAML 2.0 SSO :white_check_mark: `T2` *(new row, v4.1)*
 
@@ -1328,9 +1334,9 @@ Partial. `ProductRegistryStore` (`server/core/src/product_registry_store.{hpp,cp
 
 Not implemented (the `software_licensing` sync parser explicitly skips entitlement records). Entitlement records (product, metric-typed quantity — seats in v1 — license_type, term/renewal, cost) from five sources. Compliance calculation: installed vs. entitled with over/under-licensed reporting (ADR-3018 Decision 12; non-seat metrics stored faithfully, evaluated per the ADR's Direction ladder).
 
-### 27.4 Software Tags :x: `T2`
+### 27.4 Software Tags :large_orange_diamond: `T2`
 
-Not implemented. Server-side tags on product registry entries for categorization (approved, prohibited, eval). Usable in Management Group rules.
+Partial. Each catalogue product carries a governance status (`approved`, `prohibited`, `evaluation` or `none`) and a managed-application flag, set and listed over REST (`GET /api/v1/inventory/software/normalization/products`, `PUT .../products/governance-status`) and MCP (`list_software_products`, `set_software_product_governance`). No rule acts on either value. **Missing:** free-form tags and use in Management Group rules.
 
 ### 27.5 License Compliance Dashboard :x: `T2`
 
@@ -1587,7 +1593,7 @@ Source #1 (`agents/core/src/sync_source_installed_software.{hpp,cpp}`) → born-
 
 ### 35.3 Device CI (Hardware/OS Identity) :white_check_mark: `T2` *(verified 2026-11-14)*
 
-**Regraded 2026-11-14: Partial → Done (ingest + read surface shipped).** Source #3 (`agents/core/src/sync_source_device_ci.{hpp,cpp}`) → born-on-Postgres `DeviceInventoryStore` (`server/core/src/device_inventory_store.{hpp,cpp}`) — serial/UUID/MAC, GDPR-personal-data / works-council-relevant per CLAUDE.md's routed-concerns table — with versioned record sections. Read surface: the `/hardware` and `/hardware/ci` dashboard pages, `GET /api/v1/hardware` and `GET /api/v1/hardware/{id}`, the repair routes `POST /api/v1/hardware/{id}/sync` and `POST /api/v1/hardware/sync`, and MCP `list_hardware_ci` / `get_hardware_ci` (registry records in `mcp_tools_hardware.cpp`) plus `sync_hardware_software`; the store is in `/readyz`. Caveat: "CMDB-style" means serial/UUID correlation keys only — there is no external CMDB connector (§25.5). *(Evidence: `server/core/src/hardware_routes.cpp`; `docs/user-manual/inventory.md`.)*
+**Regraded 2026-11-14: Partial → Done (ingest + read surface shipped).** Source #3 (`agents/core/src/sync_source_device_ci.{hpp,cpp}`) → born-on-Postgres `DeviceInventoryStore` (`server/core/src/device_inventory_store.{hpp,cpp}`) — serial/UUID/MAC, GDPR-personal-data / works-council-relevant per CLAUDE.md's routed-concerns table — with versioned record sections and the OS and posture values (release name, time zone, last boot, install date, directory site, encryption summary, MDM enrolment and provider, virtual-machine flag and hypervisor, with a server-derived `vm_role`; REST and MCP, not the Hardware pages). Read surface: the `/hardware` and `/hardware/ci` dashboard pages, `GET /api/v1/hardware` and `GET /api/v1/hardware/{id}`, the repair routes `POST /api/v1/hardware/{id}/sync` and `POST /api/v1/hardware/sync`, and MCP `list_hardware_ci` / `get_hardware_ci` (registry records in `mcp_tools_hardware.cpp`) plus `sync_hardware_software`; the store is in `/readyz`. Caveat: "CMDB-style" means serial/UUID correlation keys only — there is no external CMDB connector (§25.5). *(Evidence: `server/core/src/hardware_routes.cpp`; `docs/user-manual/inventory.md`.)*
 
 ### 35.4 Software Catalogue and `/inventory` Dashboard :white_check_mark: `T2` *(verified 2026-09-07)*
 

@@ -30,12 +30,12 @@ test_outbound_panel_routes.cpp, and a real browser is not part of this gate.
      `.request('POST', ...)`; every string with a slash is one of the two route prefixes or the
      three route tails.
   e. The fragment route runs `admin_fn`, then `perm_fn` for OutboundConnection:Read, then
-     `perm_fn` for OutboundRequest:Read, each as `if (!gate) return;`, and nothing is read or
+     `perm_fn` for OutboundRequestAll:Read, each as `if (!gate) return;`, and nothing is read or
      written before the third. It answers `no-store`. The script route is `no-store`. The
      registration refuses when any of the closures is missing.
   f. `PanelDeps` holds exactly the five read closures: no write closure.
   g. The panel fragment, the REST health route and the MCP health tool each name the same two
-     securables, OutboundConnection:Read then OutboundRequest:Read, before they read.
+     securables, OutboundConnection:Read then OutboundRequestAll:Read, before they read.
   h. The docs name the leader limit and the step-up behaviour.
 
 The self-test mutates synthetic in-memory inputs only (it needs no real tree); the real-tree test
@@ -68,7 +68,7 @@ REST_HEALTH_PATH = "/api/v1/outbound/connections/health"
 MCP_HEALTH_TOOL = "list_outbound_connection_health"
 MCP_HEALTH_HANDLER = "handle_list_outbound_connection_health"
 # The two securables every health read names, in the order they are checked.
-SECURABLES = [("OutboundConnection", "Read"), ("OutboundRequest", "Read")]
+SECURABLES = [("OutboundConnection", "Read"), ("OutboundRequestAll", "Read")]
 
 # The closures of PanelDeps: exactly these, all reads (f).
 PANEL_CLOSURES = ("admin_fn", "perm_fn", "health_fn", "held_fn", "now_fn")
@@ -1076,7 +1076,7 @@ void register_outbound_panel_routes(HttpRouteSink& sink, PanelDeps deps) {
                      return;
                  if (!d->perm_fn(req, res, "OutboundConnection", "Read"))
                      return;
-                 if (!d->perm_fn(req, res, "OutboundRequest", "Read"))
+                 if (!d->perm_fn(req, res, "OutboundRequestAll", "Read"))
                      return;
                  const HealthResult health = d->health_fn();
                  const HeldResult held = d->held_fn(kHeldShown + 1);
@@ -1117,7 +1117,7 @@ GOOD_JS = """/* The panel script. It mentions innerHTML and eval( and #fff only 
 
 GOOD_REST_CPP = '''#include "outbound_connection_routes.hpp"
 const std::string kTargetType{ob::kConnectionTargetType};
-constexpr const char* kRequestTargetType = "OutboundRequest";
+constexpr const char* kAllRequestsTargetType = "OutboundRequestAll";
 void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
     sink.Get("/api/v1/outbound/connections/health",
              [this](const httplib::Request& req, httplib::Response& res) {
@@ -1125,7 +1125,7 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                      return;
                  if (!deps_.perm_fn(req, res, kTargetType, "Read"))
                      return;
-                 if (!deps_.perm_fn(req, res, kRequestTargetType, "Read"))
+                 if (!deps_.perm_fn(req, res, kAllRequestsTargetType, "Read"))
                      return;
                  const auto report = deps_.health_fn();
              });
@@ -1144,8 +1144,8 @@ bool admitted(const ToolCallContext& ctx, const char* securable = kSecurable,
     return ctx.perm_fn(ctx.req, ctx.res, securable, operation);
 }
 void handle_list_outbound_connection_health(const ToolCallContext& ctx) {
-    if (!admitted(ctx) || !tier_admitted(ctx, "OutboundRequest", "Read") ||
-        !ctx.perm_fn(ctx.req, ctx.res, "OutboundRequest", "Read"))
+    if (!admitted(ctx) || !tier_admitted(ctx, "OutboundRequestAll", "Read") ||
+        !ctx.perm_fn(ctx.req, ctx.res, "OutboundRequestAll", "Read"))
         return;
     const auto report = deps->outbound_health_fn();
 }
@@ -1419,7 +1419,7 @@ class SelfTest(unittest.TestCase):
         admin = ("                 if (!d->admin_fn(req, res))\n                     return;\n")
         conn = ("                 if (!d->perm_fn(req, res, \"OutboundConnection\", \"Read\"))\n"
                 "                     return;\n")
-        reqp = ("                 if (!d->perm_fn(req, res, \"OutboundRequest\", \"Read\"))\n"
+        reqp = ("                 if (!d->perm_fn(req, res, \"OutboundRequestAll\", \"Read\"))\n"
                 "                     return;\n")
         read = "                 const HealthResult health = d->health_fn();\n"
         self.check(c, admin, "")
@@ -1432,17 +1432,19 @@ class SelfTest(unittest.TestCase):
         self.check(c, reqp + read, read + reqp)
         self.check(c, admin, read.replace("HealthResult health", "HealthResult early") + admin)
         # the gates run twice or on other securables
-        self.check(c, '"OutboundRequest", "Read"', '"OutboundRequest", "Write"')
+        self.check(c, '"OutboundRequestAll", "Read"', '"OutboundRequest", "Write"')
         self.check(c, '"OutboundConnection", "Read"', '"OutboundConnection", "Write"')
-        self.check(c, '"OutboundRequest", "Read"', '"OutboundConnection", "Read"')
+        self.check(c, '"OutboundRequestAll", "Read"', '"OutboundConnection", "Read"')
+        # the all-submitters read swapped back for the caller's-own read
+        self.check(c, '"OutboundRequestAll", "Read"', '"OutboundRequest", "Read"')
 
     def test_a_gate_whose_answer_is_ignored_is_caught(self):
         self.check(ROUTES_CPP, "if (!d->admin_fn(req, res))\n                     return;",
                    "d->admin_fn(req, res);")
         self.check(ROUTES_CPP, "if (!d->admin_fn(req, res))\n                     return;",
                    "if (d->admin_fn(req, res))\n                     return;")
-        self.check(ROUTES_CPP, "if (!d->perm_fn(req, res, \"OutboundRequest\", \"Read\"))\n"
-                   "                     return;", "d->perm_fn(req, res, \"OutboundRequest\", \"Read\");")
+        self.check(ROUTES_CPP, "if (!d->perm_fn(req, res, \"OutboundRequestAll\", \"Read\"))\n"
+                   "                     return;", "d->perm_fn(req, res, \"OutboundRequestAll\", \"Read\");")
         # the braced form is accepted
         self.quiet(ROUTES_CPP, "if (!d->admin_fn(req, res))\n                     return;",
                    "if (!d->admin_fn(req, res)) {\n                     return;\n                 }")
@@ -1475,11 +1477,13 @@ class SelfTest(unittest.TestCase):
     # g
     def test_rest_health_securables(self):
         c = REST_CPP
-        self.check(c, 'kRequestTargetType, "Read"', 'kRequestTargetType, "Write"')
+        self.check(c, 'kAllRequestsTargetType, "Read"', 'kAllRequestsTargetType, "Write"')
         self.check(c, 'kTargetType, "Read"', 'kTargetType, "Delete"')
-        self.check(c, 'constexpr const char* kRequestTargetType = "OutboundRequest";',
-                   'constexpr const char* kRequestTargetType = "OutboundConnection";')
-        self.check(c, '                 if (!deps_.perm_fn(req, res, kRequestTargetType, "Read"))\n'
+        self.check(c, 'constexpr const char* kAllRequestsTargetType = "OutboundRequestAll";',
+                   'constexpr const char* kAllRequestsTargetType = "OutboundConnection";')
+        self.check(c, 'constexpr const char* kAllRequestsTargetType = "OutboundRequestAll";',
+                   'constexpr const char* kAllRequestsTargetType = "OutboundRequest";')
+        self.check(c, '                 if (!deps_.perm_fn(req, res, kAllRequestsTargetType, "Read"))\n'
                    '                     return;\n', "")
         m = dict(self.good)
         m[c] = self.good[c].replace(
@@ -1494,12 +1498,14 @@ class SelfTest(unittest.TestCase):
 
     def test_mcp_health_securables(self):
         c = MCP_CPP
-        two = ('    if (!admitted(ctx) || !tier_admitted(ctx, "OutboundRequest", "Read") ||\n'
-               '        !ctx.perm_fn(ctx.req, ctx.res, "OutboundRequest", "Read"))\n'
+        two = ('    if (!admitted(ctx) || !tier_admitted(ctx, "OutboundRequestAll", "Read") ||\n'
+               '        !ctx.perm_fn(ctx.req, ctx.res, "OutboundRequestAll", "Read"))\n'
                '        return;\n')
-        self.check(c, '!ctx.perm_fn(ctx.req, ctx.res, "OutboundRequest", "Read"))',
+        self.check(c, '!ctx.perm_fn(ctx.req, ctx.res, "OutboundRequestAll", "Read"))',
                    '!ctx.perm_fn(ctx.req, ctx.res, "OutboundRequest", "Write"))')
-        self.check(c, ' ||\n        !ctx.perm_fn(ctx.req, ctx.res, "OutboundRequest", "Read")', "")
+        self.check(c, '!ctx.perm_fn(ctx.req, ctx.res, "OutboundRequestAll", "Read"))',
+                   '!ctx.perm_fn(ctx.req, ctx.res, "OutboundRequest", "Read"))')
+        self.check(c, ' ||\n        !ctx.perm_fn(ctx.req, ctx.res, "OutboundRequestAll", "Read")', "")
         self.check(c, two, "")
         self.check(c, "!admitted(ctx) || ", "")
         self.check(c, 'constexpr const char* kSecurable = "OutboundConnection";',
@@ -1509,12 +1515,12 @@ class SelfTest(unittest.TestCase):
                    '"OutboundConnection", "Write", ServiceScopeClass::denied')
         self.check(c, "void handle_list_outbound_connection_health", "void handle_other")
         # swapped order, and a read before the gates
-        self.check(c, two, '    if (!ctx.perm_fn(ctx.req, ctx.res, "OutboundRequest", "Read") ||\n'
+        self.check(c, two, '    if (!ctx.perm_fn(ctx.req, ctx.res, "OutboundRequestAll", "Read") ||\n'
                    '        !admitted(ctx))\n        return;\n')
         self.check(c, two + "    const auto report = deps->outbound_health_fn();\n",
                    "    const auto report = deps->outbound_health_fn();\n" + two)
         # the admitted(ctx, securable, operation) spelling is also accepted
-        self.quiet(c, two, '    if (!admitted(ctx) || !admitted(ctx, "OutboundRequest", "Read"))\n'
+        self.quiet(c, two, '    if (!admitted(ctx) || !admitted(ctx, "OutboundRequestAll", "Read"))\n'
                    '        return;\n')
 
     # h
