@@ -493,7 +493,8 @@ meets a server fault the closing `failure` row is also written. A `failure` on t
 nothing was queued: read the entries of the answer, or the requests. The correlation id joins the rows of one call;
 no batch id is stored on a request. An `attempted` row of the call without a closing
 row has three causes: the batch still runs, the server process died during it, or the closing row could not be stored
-(the answer then says so). For the last two the row stays alone and the outcome is unknown. A lost
+(the answer then says so). For the last two the row stays alone and the audit
+trail does not show the outcome. A lost
 `success` row of an item is repaired later as for a single submit; the repaired row carries no item place and no
 approval id, and the correlation id is the system's own (the `attempted` row of the item has them).
 

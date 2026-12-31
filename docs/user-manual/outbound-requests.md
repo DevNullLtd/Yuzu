@@ -175,7 +175,7 @@ submit, marked with its place (`item=3/40`). The call writes two `outbound.reque
 else) after the last, with the counts and, when the batch stopped, ` stopped=<reason> at=<i>/<total>`. **A `failure`
 on the call's row does not mean that nothing was queued**: read the entries. An `attempted` row without a
 closing row means that the batch still runs, that the server process ended during it, or that the closing row could not be
-stored: the outcome is unknown. Over MCP the call also writes
+stored: the audit trail does not show the outcome. Over MCP the call also writes
 `mcp.submit_outbound_request_batch`, which says `success` whenever the call was answered with results. A repeat whose
 items are all stored writes only that row over MCP, and both batch rows over REST. See the [audit log](audit-log.md)
 for the rows of an item.

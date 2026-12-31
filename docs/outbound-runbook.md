@@ -616,7 +616,7 @@ and another operator replayed the request since, the second one ends the replaye
 A batch is not one transaction, so a part of it can be queued when the call ends badly. Three signs say to
 look: an `unknown` item in the answer (its commit was lost), an `outbound.request.submit_batch` `attempted` row with
 no closing row (the batch still runs, the server process ended during it, or the closing row could not be stored, so the
-outcome is unknown), and a closing `failure` row
+audit trail does not show the outcome), and a closing `failure` row
 while some items are queued. When a batch stopped, its closing row ends with ` stopped=<reason> at=<i>/<total>`, and the
 server log has one warning that starts with `outbound_submit_batch: a batch ended early` and holds the correlation id.
 The correlation id joins the rows; for a lost answer, find the `attempted` row by the submitter and the time. Send the same batch again with the same
