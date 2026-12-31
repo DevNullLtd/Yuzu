@@ -79,6 +79,14 @@ bool sql_refused(const std::string& dsn, const std::string& sql) {
     return !res.ok();
 }
 
+/// The server's text when the statement fails, and empty when it succeeds.
+std::string sql_error(const std::string& dsn, const std::string& sql) {
+    PgConn conn{PQconnectdb(dsn.c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    PgResult res{PQexec(conn.get(), sql.c_str())};
+    return res.ok() ? std::string{} : std::string{PQerrorMessage(conn.get())};
+}
+
 /// Every row's first column, newline separated.
 std::string query(const std::string& dsn, const std::string& sql) {
     PgConn conn{PQconnectdb(dsn.c_str())};
@@ -1516,6 +1524,22 @@ TEST_CASE("pack store[pg]: the log names a trigger that is added, switched off o
             log_of_closed_after("ALTER TABLE " + pack + " ENABLE REPLICA TRIGGER pack_no_truncate"),
             found + "pack:pack_no_truncate:34:R:true"));
     }
+    SECTION("a trigger limited to some columns is named as found and as missing") {
+        // The same events and level as the migration's trigger, so only the column list differs.
+        const std::string def = std::string{kS} + ".definition";
+        const auto limited = [&](const std::string& table, const std::string& base,
+                                 const std::string& column) {
+            return "DROP TRIGGER " + base + "_no_change ON " + table + "; CREATE TRIGGER " + base +
+                   "_no_change BEFORE UPDATE OF " + column + " OR DELETE ON " + table +
+                   " FOR EACH ROW EXECUTE FUNCTION " + kGuard + "()";
+        };
+        const auto on_pack = log_of_closed_after(limited(pack, "pack", "name"));
+        CHECK(has(on_pack, found + "pack:pack_no_change:27:O:false"));
+        CHECK(has(on_pack, missing + "pack:pack_no_change:27:O:true"));
+        const auto on_definition = log_of_closed_after(limited(def, "definition", "effect"));
+        CHECK(has(on_definition, found + "definition:definition_no_change:27:O:false"));
+        CHECK(has(on_definition, missing + "definition:definition_no_change:27:O:true"));
+    }
     SECTION("a trigger switched off and on again passes") {
         // ENABLE TRIGGER puts the ordinary state back, as a restore that switches triggers off
         // while it loads rows does.
@@ -1527,6 +1551,159 @@ TEST_CASE("pack store[pg]: the log names a trigger that is added, switched off o
         OutboundPackStore reopened{*f.pool};
         CHECK(reopened.is_open());
     }
+}
+
+namespace {
+
+/// An internal trigger of the foreign key, as the probe names it: by table and function.
+struct ForeignKeyTrigger {
+    std::string table;
+    std::string name;
+    std::string function;
+    std::string state;
+};
+
+std::vector<ForeignKeyTrigger> foreign_key_triggers(const Fixture& f) {
+    std::vector<ForeignKeyTrigger> out;
+    for (auto row : lines_of(f.value(
+             std::string{"SELECT t.relname || '|' || g.tgname || '|' || p.proname || '|' || "
+                         "g.tgenabled::text FROM pg_trigger g JOIN pg_class t ON t.oid = "
+                         "g.tgrelid JOIN pg_proc p ON p.oid = g.tgfoid WHERE g.tgconstraint = "
+                         "(SELECT c.oid FROM pg_constraint c WHERE c.conname = "
+                         "'definition_pack_id_fkey' AND c.conrelid = '"} +
+             kS + ".definition'::regclass) ORDER BY 1, 3"))) {
+        std::ranges::replace(row, '|', '\n');
+        const auto parts = lines_of(row);
+        REQUIRE(parts.size() == 4);
+        out.push_back({parts[0], parts[1], parts[2], parts[3]});
+    }
+    return out;
+}
+
+std::string quote_ident(std::string_view name) {
+    return "\"" + std::string{name} + "\"";
+}
+
+} // namespace
+
+TEST_CASE("pack store[pg]: the foreign key has the four internal triggers the probe expects",
+          "[pg][outbound_pack_store]") {
+    // Catches: a probe whose expected table and function names are not what the database makes,
+    // which would close every store; the case below that switches them off is skipped for a role
+    // that is not a superuser, and this one is not.
+    Fixture f;
+    std::vector<std::string> seen;
+    for (const auto& trigger : foreign_key_triggers(f))
+        seen.push_back(trigger.table + ":" + trigger.function + ":" + trigger.state);
+    CHECK(seen == std::vector<std::string>{
+                      "definition:RI_FKey_check_ins:O", "definition:RI_FKey_check_upd:O",
+                      "pack:RI_FKey_noaction_del:O", "pack:RI_FKey_noaction_upd:O"});
+}
+
+TEST_CASE("pack store[pg]: an internal trigger of the foreign key that is off or not ordinary "
+          "leaves the store closed",
+          "[pg][outbound_pack_store]") {
+    // Catches: a schema check that does not look at the triggers that enforce the foreign key.
+    // Changing an internal trigger needs a superuser. A role that is not one reports the case as
+    // skipped, with the reason, and never as passed.
+    Fixture f;
+    const auto triggers = foreign_key_triggers(f);
+    REQUIRE(triggers.size() == 4);
+    struct Mode {
+        std::string statement;
+        std::string letter;
+    };
+    const std::vector<Mode> modes{
+        {"DISABLE TRIGGER", "D"}, {"ENABLE REPLICA TRIGGER", "R"}, {"ENABLE ALWAYS TRIGGER", "A"}};
+    for (const auto& trigger : triggers) {
+        const auto on = std::string{kS} + "." + trigger.table;
+        const auto label = trigger.table + ":" + trigger.function + ":";
+        for (const auto& mode : modes) {
+            INFO(label << " " << mode.statement);
+            const auto error = sql_error(f.dsn(), "ALTER TABLE " + on + " " + mode.statement + " " +
+                                                      quote_ident(trigger.name));
+            if (has(error, "permission denied"))
+                SKIP("the test role is not a superuser, so it cannot change an internal trigger: "
+                     << error);
+            REQUIRE(error.empty());
+            {
+                LogCapture log;
+                OutboundPackStore reopened{*f.pool};
+                CHECK_FALSE(reopened.is_open());
+                CHECK(has(log.text(),
+                          "OutboundPackStore: missing or altered (foreign key triggers): " + label +
+                              "O"));
+                CHECK(has(log.text(),
+                          "OutboundPackStore: found but not expected (foreign key triggers): " +
+                              label + mode.letter));
+                CHECK(has(log.text(),
+                          "the schema is not as the migration made it (foreign key triggers)"));
+            }
+            f.sql("ALTER TABLE " + on + " ENABLE TRIGGER " + quote_ident(trigger.name));
+            OutboundPackStore restored{*f.pool};
+            CHECK(restored.is_open());
+        }
+    }
+    // A trigger that runs another function of pg_catalog is not the foreign key's.
+    const auto& first = triggers.front();
+    const auto swap = [&](const std::string& function) {
+        return "UPDATE pg_trigger SET tgfoid = '" + quote_ident(function) +
+               "'::regproc WHERE tgname = " + quote(first.name) + " AND tgrelid = '" + kS + "." +
+               first.table + "'::regclass";
+    };
+    REQUIRE(sql_error(f.dsn(), swap("RI_FKey_cascade_del")).empty());
+    {
+        LogCapture log;
+        OutboundPackStore reopened{*f.pool};
+        CHECK_FALSE(reopened.is_open());
+        CHECK(has(log.text(), "(foreign key triggers): " + first.table + ":RI_FKey_cascade_del:O"));
+        CHECK(has(log.text(), "missing or altered (foreign key triggers): " + first.table + ":" +
+                                  first.function + ":O"));
+    }
+    REQUIRE(sql_error(f.dsn(), swap(first.function)).empty());
+    OutboundPackStore restored{*f.pool};
+    CHECK(restored.is_open());
+}
+
+TEST_CASE("pack store[pg]: an identity or a default that is not the migration's leaves the store "
+          "closed",
+          "[pg][outbound_pack_store]") {
+    // Catches: a schema check that reads only the name, type and not-null of a column.
+    const std::string pack = std::string{kS} + ".pack";
+    const std::string def = std::string{kS} + ".definition";
+    const std::string missing = "OutboundPackStore: missing or altered (columns): ";
+    const auto altered = [&](const std::string& sql, const std::string& column) {
+        INFO(sql);
+        const auto text = log_of_closed_after(sql);
+        CHECK(has(text, missing + column));
+        CHECK(has(text, "the schema is not as the migration made it (columns)"));
+    };
+    const std::string id = "pack.id bigint not null identity always";
+    const std::string at = "pack.recorded_at timestamp with time zone not null default now()";
+    altered("ALTER TABLE " + pack + " ALTER COLUMN id DROP IDENTITY", id);
+    altered("ALTER TABLE " + pack + " ALTER COLUMN id SET GENERATED BY DEFAULT", id);
+    altered("ALTER TABLE " + pack + " ALTER COLUMN recorded_at DROP DEFAULT", at);
+    altered("ALTER TABLE " + pack + " ALTER COLUMN recorded_at SET DEFAULT clock_timestamp()", at);
+    altered("ALTER TABLE " + pack +
+                " ALTER COLUMN recorded_at SET DEFAULT '2020-01-01 00:00:00+00'",
+            at);
+    // No other column has either.
+    altered("ALTER TABLE " + pack + " ALTER COLUMN source SET DEFAULT 'shipped'",
+            "pack.source text not null");
+    altered("ALTER TABLE " + pack + " ALTER COLUMN recorded_by SET DEFAULT ''",
+            "pack.recorded_by text not null");
+    altered("ALTER TABLE " + def + " ALTER COLUMN guarantee_class SET DEFAULT ''",
+            "definition.guarantee_class text not null");
+    altered("ALTER TABLE " + pack + " ALTER COLUMN version ADD GENERATED ALWAYS AS IDENTITY",
+            "pack.version bigint not null");
+    altered("ALTER TABLE " + def + " ALTER COLUMN position ADD GENERATED BY DEFAULT AS IDENTITY",
+            "definition.position integer not null");
+    // The migration's own default, put back, leaves it open.
+    Fixture f;
+    f.sql("ALTER TABLE " + pack + " ALTER COLUMN recorded_at DROP DEFAULT; ALTER TABLE " + pack +
+          " ALTER COLUMN recorded_at SET DEFAULT now()");
+    OutboundPackStore same{*f.pool};
+    CHECK(same.is_open());
 }
 
 TEST_CASE("pack store[pg]: a guard function that is not the migration's leaves the store closed",

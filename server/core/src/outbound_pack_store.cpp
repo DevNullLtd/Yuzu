@@ -110,12 +110,13 @@ const std::vector<pg::PgMigration>& migrations() {
 // --- the schema check ------------------------------------------------------------------------
 // The migration runner skips a version the store already records, so a store that lost an object
 // would open. Each probe returns one text per object found. Every expected object must be there;
-// for the trigger probe, which is exact, nothing else may be. tgtype 27 is BEFORE UPDATE OR DELETE
-// FOR EACH ROW, 34 is BEFORE TRUNCATE FOR EACH STATEMENT; 'O' fires in the normal session mode,
-// 'D' is switched off, 'A' always and 'R' on a replica.
+// for the two trigger probes, which are exact, nothing else may be. tgtype 27 is BEFORE UPDATE OR
+// DELETE FOR EACH ROW, 34 is BEFORE TRUNCATE FOR EACH STATEMENT; 'O' fires in the normal session
+// mode, 'D' is switched off, 'A' always and 'R' on a replica. A column also states an identity
+// ('always') or a default expression when it has one, and every other column has neither.
 
 constexpr auto kExpectedColumns = std::to_array<std::string_view>({
-    "pack.id bigint not null",
+    "pack.id bigint not null identity always",
     "pack.source text not null",
     "pack.name text not null",
     "pack.version bigint not null",
@@ -126,7 +127,7 @@ constexpr auto kExpectedColumns = std::to_array<std::string_view>({
     "pack.source_ref text not null",
     "pack.recorded_by text not null",
     "pack.recorded_build text not null",
-    "pack.recorded_at timestamp with time zone not null",
+    "pack.recorded_at timestamp with time zone not null default now()",
     "definition.pack_id bigint not null",
     "definition.definition_id text not null",
     "definition.position integer not null",
@@ -159,6 +160,15 @@ constexpr auto kExpectedTriggers = std::to_array<std::string_view>({
     "definition:definition_no_truncate:34:O:true",
 });
 
+// The four internal triggers of definition_pack_id_fkey, by table and function: the check on the
+// definition table and the no-action check on the pack table. Only 'O' fires in the normal mode.
+constexpr auto kExpectedForeignKeyTriggers = std::to_array<std::string_view>({
+    "definition:RI_FKey_check_ins:O",
+    "definition:RI_FKey_check_upd:O",
+    "pack:RI_FKey_noaction_del:O",
+    "pack:RI_FKey_noaction_upd:O",
+});
+
 constexpr const char* kTables =
     "n.nspname = 'outbound_pack_store' AND t.relname IN ('pack','definition')";
 
@@ -170,12 +180,18 @@ struct Probe {
     bool with_guard; ///< the statement takes the guard body as $1
 };
 
-const std::array<Probe, 3>& probes() {
+const std::array<Probe, 4>& probes() {
     static const std::string columns =
         std::string{"SELECT t.relname || '.' || a.attname || ' ' || format_type(a.atttypid, "
                     "a.atttypmod) || CASE WHEN a.attnotnull THEN ' not null' ELSE '' END "
+                    "|| CASE a.attidentity WHEN 'a' THEN ' identity always' "
+                    "WHEN 'd' THEN ' identity by default' ELSE '' END "
+                    "|| CASE WHEN d.adbin IS NOT NULL THEN ' default ' || pg_get_expr(d.adbin, "
+                    "d.adrelid) ELSE '' END "
                     "FROM pg_attribute a JOIN pg_class t ON t.oid = a.attrelid "
-                    "JOIN pg_namespace n ON n.oid = t.relnamespace WHERE "} +
+                    "JOIN pg_namespace n ON n.oid = t.relnamespace "
+                    "LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum "
+                    "WHERE "} +
         kTables + " AND a.attnum > 0 AND NOT a.attisdropped";
     // Primary and unique keys also need a valid index; checks and the foreign key must be
     // validated. A key's text is its definition without schema name or quotes.
@@ -188,11 +204,12 @@ const std::array<Probe, 3>& probes() {
         kTables +
         " AND c.contype IN ('p','u','f','c') AND c.convalidated AND (c.contype NOT IN ('p','u') "
         "OR EXISTS (SELECT 1 FROM pg_index i WHERE i.indexrelid = c.conindid AND i.indisvalid))";
-    // The last field is true when the trigger has no WHEN clause and its function is the
-    // migration's: same name, schema, language, body and pinned search_path, not SECURITY DEFINER.
+    // The last field is true when the trigger has no WHEN clause and no column list, and its
+    // function is the migration's: same name, schema, language, body and pinned search_path, not
+    // SECURITY DEFINER.
     static const std::string triggers =
         std::string{"SELECT t.relname || ':' || g.tgname || ':' || (g.tgtype & 127)::text || ':' "
-                    "|| g.tgenabled::text || ':' || (g.tgqual IS NULL AND "
+                    "|| g.tgenabled::text || ':' || (g.tgqual IS NULL AND g.tgattr::text = '' AND "
                     "p.proname = 'pack_store_refuse_change' AND p.pronamespace = t.relnamespace "
                     "AND p.prosrc = $1 AND p.proconfig = ARRAY['search_path=pg_catalog, pg_temp'] "
                     "AND NOT p.prosecdef AND l.lanname = 'plpgsql')::text "
@@ -201,10 +218,26 @@ const std::array<Probe, 3>& probes() {
                     "JOIN pg_proc p ON p.oid = g.tgfoid JOIN pg_language l ON l.oid = p.prolang "
                     "WHERE "} +
         kTables + " AND NOT g.tgisinternal";
-    static const std::array<Probe, 3> kProbes{{
+    // The triggers the database made for the foreign key, found through the constraint they
+    // belong to. Only the migration's own functions of pg_catalog count.
+    static const std::string foreign_key_triggers =
+        std::string{
+            "SELECT t.relname || ':' || p.proname || ':' || g.tgenabled::text "
+            "FROM pg_trigger g JOIN pg_class t ON t.oid = g.tgrelid "
+            "JOIN pg_namespace n ON n.oid = t.relnamespace "
+            "JOIN pg_proc p ON p.oid = g.tgfoid AND p.pronamespace = 'pg_catalog'::regnamespace "
+            "WHERE "} +
+        kTables +
+        " AND g.tgconstraint IN (SELECT c.oid FROM pg_constraint c JOIN pg_class ct ON ct.oid = "
+        "c.conrelid JOIN pg_namespace cn ON cn.oid = ct.relnamespace WHERE cn.nspname = "
+        "'outbound_pack_store' AND ct.relname = 'definition' AND c.conname = "
+        "'definition_pack_id_fkey')";
+    static const std::array<Probe, 4> kProbes{{
         {"columns", columns.c_str(), kExpectedColumns, false, false},
         {"keys and checks", constraints.c_str(), kExpectedConstraints, false, false},
         {"triggers", triggers.c_str(), kExpectedTriggers, true, true},
+        {"foreign key triggers", foreign_key_triggers.c_str(), kExpectedForeignKeyTriggers, true,
+         false},
     }};
     return kProbes;
 }

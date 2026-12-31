@@ -16,9 +16,11 @@
 ///
 /// Posture: authoritative. The constructor fails closed (is_open() false) when the schema cannot be
 /// migrated, or when a table, column, key, check or trigger is missing, or a trigger is switched
-/// off or is not the migration's, and every database error is reported as an error, never as "not
-/// stored". A stored version whose contents differ from the server's is reported, not refused: see
-/// record_shipped_packs.
+/// off, limited to some columns or is not the migration's, or one of the four internal triggers of
+/// the foreign key is missing, switched off or another function, or `pack.id` is not an identity
+/// column, or `recorded_at` lacks its default, or another column has an identity or a default; and
+/// every database error is reported as an error, never as "not stored". A stored version whose
+/// contents differ from the server's is reported, not refused: see record_shipped_packs.
 
 #include <cstdint>
 #include <expected>

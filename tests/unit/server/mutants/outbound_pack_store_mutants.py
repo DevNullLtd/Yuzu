@@ -39,10 +39,15 @@ Left out, and why:
     other columns than the statements name: no database state does it (the suite header says so).
   * A check replaced by another expression under the same name: the keys-and-checks probe reads only
     that a validated check of the name exists, so no test closes the store on it.
+  * The foreign-key trigger probe being exact, and its test of the function's schema: the database
+    makes exactly the four internal triggers of that constraint and a superuser cannot add a fifth
+    or move one to another schema's function of the same name, so no test reaches either.
 
 The cases need Postgres: YUZU_TEST_POSTGRES_DSN must be set whenever a selected mutant (or the
 baseline) runs, as the cases skip without it and a mutant would survive by skipping
-(docs/postgres-store-playbook.md step 7).
+(docs/postgres-store-playbook.md step 7). The cases that switch an internal trigger of the foreign
+key off need a superuser role; for any other role they report as skipped, and a baseline with a
+skipped case does not pass.
 
 Not a meson test: it is run by hand, one C++ build at a time:
   YUZU_TEST_POSTGRES_DSN=... nice -n 19 python3 -I <this file> --build DIR --report FILE
@@ -159,6 +164,11 @@ T_WRONG = ("pack store[pg]: a write that goes wrong part way is a database fault
            "nothing")
 T_TRIGGERLOG = ("pack store[pg]: the log names a trigger that is added, switched off or changed in "
                 "mode")
+T_FKGOOD = "pack store[pg]: the foreign key has the four internal triggers the probe expects"
+T_FKOFF = ("pack store[pg]: an internal trigger of the foreign key that is off or not ordinary "
+           "leaves the store closed")
+T_IDENT = ("pack store[pg]: an identity or a default that is not the migration's leaves the store "
+           "closed")
 T_OTHERKEY = ("pack store[pg]: a key on other columns, or a foreign key that cascades, leaves the "
               "store closed")
 
@@ -193,9 +203,18 @@ def in_region(anchor, end, old, new):
 
 def drop_not_null_from_expected_columns(text):
     """Every expected column text loses its ' not null'."""
-    new, n = re.subn(r'("(?:pack|definition)\.[a-z_]+ [a-z ]+?) not null",', r'\1",', text)
+    new, n = re.subn(r'("(?:pack|definition)\.[a-z_]+ [a-z ]+?) not null((?: identity always|'
+                     r' default now\(\))?)",', r'\1\2",', text)
     if n != 17:
         raise ValueError(f"expected 17 column texts, found {n}")
+    return new
+
+
+def foreign_key_functions_become_one_name(text):
+    """The four expected foreign-key trigger texts name one function, as the mutated probe prints."""
+    new, n = re.subn(r'"((?:definition|pack):)RI_FKey_[a-z_]+(:O)",', r'"\1f\2",', text)
+    if n != 4:
+        raise ValueError(f"expected 4 foreign key trigger texts, found {n}")
     return new
 
 
@@ -375,7 +394,7 @@ MUTANTS = [
         (STORE_CPP, replace_once("kExpectedTriggers, true, true}", "kExpectedTriggers, false, true}"))]),
     # 23 a trigger that is switched off or fires only for a replica is accepted
     ("23-trigger-probe-ignores-whether-it-is-enabled", ("store",), T_TRIGGER, [
-        (STORE_CPP, replace_once("g.tgenabled::text", "'O'::text"))]),
+        (STORE_CPP, replace_once("|| g.tgenabled::text || ':'", "|| 'O'::text || ':'"))]),
     # 24 a trigger with another event or level is accepted
     ("24-trigger-probe-ignores-the-trigger-kind", ("store",), T_OTHERTRIGGER, [
         (STORE_CPP, replace_once("(g.tgtype & 127)::text",
@@ -635,6 +654,56 @@ MUTANTS = [
     # 81 an added trigger is logged and the store still opens
     ("81-found-trigger-does-not-close-the-store", ("store",), T_OTHERTRIGGER + "; " + T_TRIGGERLOG, [
         (STORE_CPP, replace_once(FOUND_LOG, FOUND_LOG.replace("\n                    intact = false;", "")))]),
+
+    # --- the schema check: a trigger's column list, identity and defaults, the foreign key's own
+    # triggers ---
+    # 82 a trigger that fires for an update of some columns only is accepted
+    ("82-trigger-probe-ignores-a-column-list", ("store",), T_TRIGGERLOG, [
+        (STORE_CPP, replace_once("g.tgqual IS NULL AND g.tgattr::text = '' AND ",
+                                 "g.tgqual IS NULL AND "))]),
+    # 83 pack.id may be a plain column (the probe states no identity)
+    ("83-columns-probe-ignores-an-always-identity", ("store",), T_IDENT, [
+        (STORE_CPP, replace_once("CASE a.attidentity WHEN 'a' THEN ' identity always' ",
+                                 "CASE a.attidentity WHEN 'a' THEN '' ")),
+        (STORE_CPP, replace_once('"pack.id bigint not null identity always",',
+                                 '"pack.id bigint not null",'))]),
+    # 84 an identity that the user may override is not stated
+    ("84-columns-probe-ignores-a-by-default-identity", ("store",), T_IDENT, [
+        (STORE_CPP, replace_once("WHEN 'd' THEN ' identity by default' ", "WHEN 'd' THEN '' "))]),
+    # 85 only the identity of pack.id is stated: another column may be an identity
+    ("85-columns-probe-states-the-identity-of-id-only", ("store",), T_IDENT, [
+        (STORE_CPP, replace_once("CASE a.attidentity WHEN 'a' THEN",
+                                 "CASE CASE WHEN a.attname = 'id' THEN a.attidentity END "
+                                 "WHEN 'a' THEN"))]),
+    # 86 recorded_at may lose its default (the probe states no default)
+    ("86-columns-probe-ignores-defaults", ("store",), T_IDENT, [
+        (STORE_CPP, replace_once("CASE WHEN d.adbin IS NOT NULL THEN", "CASE WHEN false THEN")),
+        (STORE_CPP, replace_once('"pack.recorded_at timestamp with time zone not null default '
+                                 'now()",',
+                                 '"pack.recorded_at timestamp with time zone not null",'))]),
+    # 87 only the default of recorded_at is stated: another column may have one
+    ("87-columns-probe-states-the-default-of-recorded-at-only", ("store",), T_IDENT, [
+        (STORE_CPP, replace_once("CASE WHEN d.adbin IS NOT NULL THEN",
+                                 "CASE WHEN d.adbin IS NOT NULL AND a.attname = 'recorded_at' THEN"))]),
+    # 88 the default's expression is not read: any default reads as now()
+    ("88-columns-probe-does-not-compare-the-default-expression", ("store",), T_IDENT, [
+        (STORE_CPP, replace_once("' default ' || pg_get_expr(d.adbin, ",
+                                 "' default now()' || left(pg_get_expr(d.adbin, ")),
+        (STORE_CPP, replace_once('"d.adrelid) ELSE \'\' END "', '"d.adrelid), 0) ELSE \'\' END "'))]),
+    # 89 a foreign key trigger that is switched off, or fires only in another mode, is accepted
+    ("89-foreign-key-probe-ignores-whether-a-trigger-is-enabled", ("store",), T_FKOFF, [
+        (STORE_CPP, replace_once("p.proname || ':' || g.tgenabled::text",
+                                 "p.proname || ':' || 'O'::text"))]),
+    # 90 a foreign key trigger that runs another function is accepted
+    ("90-foreign-key-probe-ignores-the-function", ("store",), T_FKOFF, [
+        (STORE_CPP, replace_once("t.relname || ':' || p.proname || ':'", "t.relname || ':' || 'f' || ':'")),
+        (STORE_CPP, foreign_key_functions_become_one_name)]),
+    # 91 the triggers on the pack table are not read
+    ("91-foreign-key-probe-reads-the-definition-table-only", ("store",), T_FKOFF, [
+        (STORE_CPP, replace_once('" AND g.tgconstraint IN (SELECT',
+                                 '" AND t.relname = \'definition\' AND g.tgconstraint IN (SELECT')),
+        (STORE_CPP, replace_once('    "pack:RI_FKey_noaction_del:O",\n', '')),
+        (STORE_CPP, replace_once('    "pack:RI_FKey_noaction_upd:O",\n', ''))]),
 ]
 assert len({m[0] for m in MUTANTS}) == len(MUTANTS)
 
