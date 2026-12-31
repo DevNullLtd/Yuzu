@@ -279,7 +279,9 @@ std::string approval_gated_remediation(std::string_view securable_type, std::str
                "call with that approval_id. A person can also run it from the dashboard";
     if (securable_type == "OutboundRequest" && operation == "Execute")
         return "this operation is approval-gated for the supervised MCP tier; call the MCP "
-               "submit_outbound_request tool (POST /mcp/v1/) with a caller_key: the first call "
+               "submit_outbound_request tool (POST /mcp/v1/) with a caller_key, or "
+               "submit_outbound_request_batch for up to 25 requests in one call, with a "
+               "caller_key for every item: the first call "
                "returns an approval_id, and once a second administrator with MFA approves it, "
                "repeat the same call with that approval_id and the same caller_key. The approval "
                "covers the submit, not the send; a call without the approval_id returns the "

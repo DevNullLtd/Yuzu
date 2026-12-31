@@ -1,6 +1,6 @@
 # Outbound requests
 
-An administrator can submit an outbound request over REST or MCP, read the queue back, cancel a
+An administrator can submit an outbound request, or many in one call, over REST or MCP, read the queue back, cancel a
 request, resolve one whose outcome is unknown, and send a `dead` one again. A request
 is a call to a configured [outbound connection](outbound-connections.md) that the server's sender
 sends. The Integrations page lists the requests held in `needs_resolution` and resolves them (see
@@ -17,7 +17,7 @@ the queue are described for developers in [`docs/outbound-requests.md`](../outbo
   separate local administrator account for outbound requests.
 - **An API token can submit without MFA and without an approval.** Protect an API token that holds
   `OutboundRequest:Execute` like an administrator credential.
-- Over MCP, `submit_outbound_request` needs an approval ticket (supervised tier): a second
+- Over MCP, `submit_outbound_request` and `submit_outbound_request_batch` need an approval ticket (supervised tier): a second
   administrator with MFA approves it. The approval covers the submit, not the send. Operator-tier
   tokens cannot submit. A refusal known before the approval is used does not use it up; one the
   submit makes afterwards (for example the queue filled meanwhile) does, and a retry with the same
@@ -77,6 +77,7 @@ the queue are described for developers in [`docs/outbound-requests.md`](../outbo
 | Call | MCP twin | Permission |
 |---|---|---|
 | `POST /api/v1/outbound/requests` | `submit_outbound_request` | `OutboundRequest:Execute` |
+| `POST /api/v1/outbound/requests/batch` | `submit_outbound_request_batch` | `OutboundRequest:Execute` |
 | `GET /api/v1/outbound/requests` | `list_outbound_requests` | `OutboundRequest:Read` (own requests; every submitter's with `OutboundRequestAll:Read`) |
 | `GET /api/v1/outbound/requests/{id}` | `get_outbound_request` | `OutboundRequest:Read` (own requests; every submitter's with `OutboundRequestAll:Read`) |
 | `POST /api/v1/outbound/requests/{id}/cancel` | `cancel_outbound_request` | `OutboundRequest:Write` |
@@ -90,6 +91,120 @@ body is `connection_id`, `pack`, `definition_id`, `variables` (string values) an
 complete duplicate guard (a fresh key queues a second request). A `429` (queue full) and a `503`
 carry `Retry-After`; a queue held by stuck requests needs an operator, not a retry. A `503` with
 `outcome_unknown` means the request may be queued: repeat it with the same caller key only.
+
+## Submitting many requests at once
+
+`POST /api/v1/outbound/requests/batch` (MCP: `submit_outbound_request_batch`) queues up to 100 requests over
+REST, or 25 over MCP, in one call. Each one becomes an ordinary request, sent, retried, cancelled and read
+as any other, and each gets its own answer. It is **not one transaction**: the items are queued one at
+a time, in order, and a request that was queued stays queued whatever happens to a later one.
+
+The body is `items`, a list of the same objects a single submit takes (`connection_id`, `pack`,
+`definition_id`, `variables`, and optionally `ordering_key`), and optionally `ttl_seconds`, one lifetime for
+every item (up to 7 days over REST, up to 24 hours over MCP, 24 hours by default). Every item is queued with the
+lifetime left when the batch starts, so an item queued late ends later than the first by the time the batch had run
+(15 seconds at most, plus that item's own waits). Every item needs a
+`caller_key`, because a lost or part-finished call is safe to send again only when every item has one.
+An item holds no `ttl_seconds`. The limits:
+
+- 1 to 100 items over REST, 1 to 25 over MCP.
+- A REST body of at most 1 MiB (`413` above it). The names and values of all the variables of all the items
+  together are at most 1 MiB on both surfaces (`batch_too_large`, which only MCP can meet).
+- No two items with the same connection id, definition id and caller key, even when their payloads are
+  equal. The same key on another connection or another definition is allowed.
+- The queue limits are those of single submits (10,000 requests, 64 MiB, 2,500 for one submitter), checked
+  for each item. A batch gets no extra room.
+
+A call that breaks one of these shape rules is refused whole with `400` and a message that names the item
+(`item 7: ...`), and nothing is queued. The same holds for a name or value over a length limit in one item,
+where a single submit refuses only itself.
+
+**The answer** is `200` with the counts `queued`, `existing`, `refused`, `not_attempted` and `unknown`, and
+one entry for each item, in order. Read the entry of each item, not the status alone.
+
+| `result` | Meaning |
+|---|---|
+| `queued` | a new request; the entry holds its `request_id` and `state` |
+| `existing` | the same caller key and payload was stored already; the entry holds that request in whatever state it is in now (it can be `expired`, `cancelled` or `dead`) |
+| `refused` | the item was refused for its own fault (bad variables, a paused connection, a key used for another payload and so on); the entry holds the `reason`, `message` and `remediation` a single submit gives. The next item is tried |
+| `not_attempted` | this call did not queue the item; the entry holds the `reason` and, when waiting helps, `retry_after_ms`. An earlier call may have stored it |
+| `unknown` | the commit of the item was lost, so it may or may not be queued; send the batch again |
+
+**What stops a batch.** A fault of the item itself only refuses that item. A fault of the server (the queue is full,
+the store or the audit store is busy or down, a stored connection row that cannot be decoded) stops the batch: the
+item that met it and every item after it
+are `not_attempted` with the error's name as the reason, so a hundred items do not each wait out a store
+timeout. A lost commit makes its item `unknown` and stops the batch. So does the time limit: no item is
+started once the batch has run 15 seconds (`batch_time_limit`), but the first item is always started. So does a
+stopping server (`server_stopping`, no retry hint). After a stop every later item carries the reason of the stop,
+keyed items too. If
+the very first item meets a server fault, or the call's first audit row cannot be stored, nothing has a
+result and the call is answered as a single submit would answer that error (over REST `429` or `503`, over MCP an
+internal error, with the same retry hint).
+
+**Ordering keys.** Items are queued in list order. While the batch goes on, if an item with an `ordering_key` was
+refused or held, every later item with the same connection and ordering key is `not_attempted`
+(`earlier_item_not_queued`), and no other item. `existing` counts as queued, in whatever state it is now. Without
+this a later update could be sent without the request before it.
+
+**Sending it again.** Send the same batch again after a stop, a lost answer or a fault, with the same payloads and
+the same caller keys, never new keys. Stored items answer `existing`, and the rest are tried. A paused or deleted
+connection refuses even an item that is stored, as for a single submit, so resume the connection first. Over MCP that
+refuses the whole repeat, because every item is checked before an approval is made or used. An item stored under
+another version of its pack answers `refused` `key_conflict` (over MCP that refuses the whole repeat). The
+request is stored, so read it, and do not give it a new key unless it ended without being delivered.
+
+**Over MCP** one approval covers all the items. The approver reads the number of items and the lifetime,
+and for each item the connection id, the pack, the definition id, whether an ordering key was given, the name
+and length in bytes of each variable, and the payload digest: never a value or a key. The approval is bound
+to the payload digest, the caller key and the ordering key of every item, to their order and to the lifetime,
+so a call that differs in any of them needs a new approval. A batch whose text would be over 16 KiB is
+refused before an approval is made (`batch_too_large_to_approve`): 25 usual items fit, and six of the largest
+legal items (32 variables each, with long names). Every item is checked before an approval is made and again before it is used.
+If an item would be refused, the call is refused naming the first such item (`item 3: ...`); `queue_full` names
+no item when each has room alone but all of them together do not. A store fault or a full queue met at an item names
+that item, but is not its fault. No approval is made or spent. A stopping server refuses the call the same way (an internal error,
+`server_stopping`, retry after 5 seconds). If every item is stored already, the call answers
+with those requests and needs no approval. **An approval is spent when the batch starts, even when it then stops
+part way** (the queue filled, the store failed, the 15 second limit, a stopping server): send the batch again with a new
+approval.
+
+**Audit.** Each item that passes the service's checks writes the `outbound.request.submit` rows of a single
+submit, marked with its place (`item=3/40`). The call writes two `outbound.request.submit_batch` rows:
+`attempted` before the first item, and `success` (every item `queued` or `existing`) or `failure` (anything
+else) after the last, with the counts and, when the batch stopped, ` stopped=<reason> at=<i>/<total>`. **A `failure`
+on the call's row does not mean that nothing was queued**: read the entries. An `attempted` row without a
+closing row means that the batch still runs, that the server process ended during it, or that the closing row could not be
+stored: the audit trail does not show the outcome. Over MCP the call also writes
+`mcp.submit_outbound_request_batch`, which says `success` whenever the call was answered with results. A repeat whose
+items are all stored writes only that row over MCP, and both batch rows over REST. See the [audit log](audit-log.md)
+for the rows of an item.
+
+`audit_persisted: false` (over REST also `Sec-Audit-Failed: true`) says that a row owed for the call was not
+stored: the opening row, the closing row or the `success` row of an item. A lost `failure` row of an item does not set
+it. It is also reported when the call is answered with an error (over REST on the `429` or `503`, over MCP in the
+error). Rows are joined by the correlation id; no batch id is kept on a request.
+
+**Rate limit.** The server's per-address API rate limit counts a batch call once, however many items it
+holds. The queue limits also bound the submitter.
+
+### After a stopped batch or a lost answer
+
+A client that lost the answer, or a batch that stopped, leaves some items stored. To find out which:
+
+1. Send the same payload with the same caller keys, never new keys. Read `state` of each `existing` entry.
+2. `key_conflict` after the pack changed means the request is stored: find it by the `request_id` of an earlier
+   answer, or in the list by its connection, pack, definition and creation time. Read it, and leave the item out of
+   the repeat. Give it a new key only when the request ended without being delivered.
+3. A paused connection refuses a repeat: resume it first, or leave out the items of a deleted connection. Over MCP a repeat needs a new approval.
+4. A closed client connection or a proxy time-out does not stop a batch. Read the answer of the repeat before sending
+   newer work on the same ordering key, and set a proxy time-out of at least 60 seconds.
+5. When repeats stop at the same place (the stored items use up the 15 seconds), or at an item whose connection row
+   is damaged, leave out the items that the last answer showed as `queued` or `existing`, and
+   those of the damaged connection, and repair that connection.
+6. For the record of what happened, read the audit rows: the `attempted` row of the call, the item rows (`item=N/M`)
+   and the closing row, joined by the correlation id. If the answer was lost, find the `attempted` row by the submitter
+   and the time.
 
 ## Ordering requests with an ordering key
 
@@ -272,7 +387,7 @@ The steps are in the [operator runbook](../outbound-runbook.md#a-dead-request-is
   `yuzu_server_outbound_retention_declines_total{target,reason}`, `yuzu_server_outbound_tombstones`
   and the gauge `yuzu_server_outbound_retention_payloads_overdue` (ended requests that still hold
   their variable values more than 31 days after they ended; 0 when retention keeps up).
-- The audit actions `outbound.request.submit`, `outbound.request.cancel`, `outbound.request.resolve` and `outbound.request.replay` are written for each submit, cancel, resolve and replay (see [audit log](audit-log.md)).
+- The audit actions `outbound.request.submit`, `outbound.request.submit_batch`, `outbound.request.cancel`, `outbound.request.resolve` and `outbound.request.replay` are written for each submit, batch, cancel, resolve and replay (see [audit log](audit-log.md)).
 - Reads write no `outbound.request.*` row.
 - A read shows `audit_pending`: the audit row for the latest finished attempt is not yet confirmed.
   It is advisory, not a delivery state.
@@ -325,6 +440,8 @@ handshake has finished, when the request may have been written: a mutation is `n
 
 - Requests waiting for an operator hold queue slots until an operator cancels, resolves or abandons them (a class C request whose check marks it `delivered` is released without one).
 - Revoking a token does not recall requests it already queued.
+- A batch is not one transaction, and an approval of a batch over MCP is spent even when the batch stops part
+  way (see [Submitting many requests at once](#submitting-many-requests-at-once)).
 - A pack change after a request is queued ends the request `dead`; resubmitting with the same
   caller key then conflicts: read the first request's state before using a new key, or the vendor can get
   a second record. If the list does not hold it (an ended request is kept for 180 days), search the vendor
