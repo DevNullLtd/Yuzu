@@ -103,8 +103,9 @@ def problems(src):
         out.append("make_installed_software_source no longer receives "
                    "(sync_plugins, kv_get, kv_set, collector_workers_)")
 
-    if not re.search(r"make_device_ci_source\([^;]*,\s*collector_workers_\s*\)", t):
-        out.append("make_device_ci_source is not handed collector_workers_ as its last argument")
+    if not re.search(r"make_device_ci_source\([^;]*,\s*collector_workers_,\s*collector_enabled_\s*\)", t):
+        out.append("make_device_ci_source is not handed collector_workers_, collector_enabled_ "
+                   "as its last arguments")
 
     if not re.search(
             r"scheduler\.add_source\(\s*make_os_support_source\(\s*osinfo_descriptor,\s*collector_workers_\s*\)",
@@ -188,7 +189,8 @@ MUTATIONS = [
      r"\s*)yuzu::agent::kOrphanDrainGrace", r"\g<1>std::chrono::seconds{0}", re.S, 1,
      "`kOrphanDrainGrace` as the grace"),
     # 12. the device_ci factory handed no shared workers
-    (r"(make_device_ci_source\([^;]*,\s*)collector_workers_(\s*\))", r"\g<1>nullptr\g<2>", 0, 1,
+    (r"(make_device_ci_source\([^;]*,\s*)collector_workers_(,\s*collector_enabled_)", r"\g<1>nullptr\g<2>",
+     0, 1,
      "make_device_ci_source is not handed"),
     # 13. the os_support factory handed no shared workers
     (r"(make_os_support_source\(osinfo_descriptor,\s*)collector_workers_", r"\g<1>nullptr", 0, 1,

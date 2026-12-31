@@ -150,9 +150,10 @@ call together.
   `forward_bounded_failure()` writes `<prefix>:<cause>`; `shares` and `filesystem_posture` carry the
   same cause token through their own status writers.
 - Echo skips the tick on a user or mapped-drive read that did not complete, and keeps its baseline.
-- The `device_ci` daily-sync source skips the cycle on a section action whose answer's provenance ends
-  in one of these causes (`carries_bounded_cause()`), and on the required `memory` action whose answer's
-  provenance ends in one, and the stored record stands (ADR-0016).
+- The `device_ci` daily-sync source skips the cycle on a section action whose answer's provenance, a
+  comma-separated list, has a token ending in one of these causes (`carries_bounded_cause()`) or a
+  token `subprocess_runner:deadline`, and on the required `memory` action whose answer's provenance
+  has a token ending in one, and the stored record stands (ADR-0016).
 - The `CONSTRAINED` rule above covers reporting actions. A dispatched Echo collect reports the
   events it recorded and sets no status; the skip shows in `echo.status` health and in `snapshot`.
 - The return code follows each plugin's existing convention: an unanswered read returns 1 in
@@ -723,6 +724,20 @@ for the duty percent of the time (Imprint passes 50), which is why the deadline 
 deadline stretched by 100/duty. The deadline and the stretch come from one pace limit, so a change to the duty
 changes both. Owner ruling 2026-12-18: the walk and hash deadlines on a real rotating disk, and on a Windows
 cold cache, stay unmeasured and are recorded as such; the D6 four-times rule is not shown for them.
+
+**`device_ci` OS and posture reads (2026-12-29).** The `device_ci` daily-sync source reads `os_info`
+`os_display_version`, `timezone`, `last_boot` and `install_date`, `device_identity` `site`,
+`bitlocker` `state`, `mgmt_posture` `posture` and `virtualization` `host` as section actions under
+`kDeviceCiSectionLimit` (60 s, `agents/core/src/sync_source_device_ci.hpp`), with no new constant and
+no new slot; the bounds inside each plugin are as they are for a dispatch. Measurement (2026-12-30, debug
+builds, each read five times through `tools/plugin-capture`, so process start and plugin load are
+included and each time is an upper bound): the worst healthy call was 1.9 s on a macOS arm64 host
+(the first call of one process; the others at most 0.33 s), 134 ms in an elevated Windows session and
+133 ms in a Linux virtual machine as root. `kDeviceCiSectionLimit` holds only if the worst healthy
+time is 15 s or less (4x, D6): it is, and the limit is at least 30 times the worst time. `device_identity` `site` answers
+`unsupported_os` on macOS and Linux, and the Linux virtual machine has little for `bitlocker`,
+`mgmt_posture` and `virtualization` to read. Not covered: a slow or network-backed disk, a cold boot,
+a release build, a run as LocalSystem, a domain-joined or MDM-managed Windows host under load.
 
 ### D7. Not covered; stays in #3925
 
