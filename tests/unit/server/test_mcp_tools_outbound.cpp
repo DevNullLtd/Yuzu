@@ -3928,7 +3928,7 @@ TEST_CASE("outbound tools: a client certificate is a flag and an end time, never
     CHECK(yuzu::test::schema_violation(h.served_tool(kList)["outputSchema"], listed) == "");
     CHECK(yuzu::test::schema_violation(h.served_tool(kGet)["outputSchema"], got) == "");
     const auto text = listed.dump() + got.dump();
-    for (const std::string needle :
+    for (const std::string& needle :
          {std::string{"BEGIN"}, std::string{"key-name-marker"}, info->sha256})
         CHECK(text.find(needle) == std::string::npos);
     for (const auto& row : h.audit_log)

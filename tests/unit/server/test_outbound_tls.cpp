@@ -1201,7 +1201,7 @@ TEST_CASE("outbound_tls: what a client chain must be", "[outbound_tls]") {
         CHECK(chain_fault_of(wide) == F::ClientChainTooLarge);
     }
     SECTION("only certificates") {
-        for (const std::string bad :
+        for (const std::string& bad :
              {std::string(), std::string("x"), std::string(" \n"), "text\n" + pki.leaf.pem,
               pki.leaf.pem + "text\n", pki.leaf.pem + "-----BEGIN CERTIFICATE-----\n",
               replace_all(pki.leaf.pem, "BEGIN CERTIFICATE", "BEGIN X509 CERTIFICATE"),

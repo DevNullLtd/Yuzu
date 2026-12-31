@@ -512,7 +512,7 @@ TEST_CASE("outbound_client_identity: a key that is not usable with the certifica
         CHECK(fault_of(source.load(s)) == Fault::KeyUnavailable);
     }
     SECTION("text that is not a key") {
-        for (const std::string text :
+        for (const std::string& text :
              {std::string("not a key"), pki.leaf.pem, oc::public_key_pem(pki.leaf_key.get()),
               std::string("-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n"),
               std::string(4096, '\n')}) {

@@ -1125,7 +1125,7 @@ TEST_CASE("sender token client key: a token call to another host or port reads n
     YUZU_NEEDS_CLIENT_KEY_FILES();
     yuzu::test::ClientIdentityFixture ids;
     for (const bool other_port : {false, true}) {
-        INFO(other_port ? "the same host, another port" : "another host");
+        INFO((other_port ? "the same host, another port" : "another host"));
         CountingIdentitySource source{ids.source()};
         Rig rig{true, &source};
         own_token_host(rig, ids, TlsFloor::Tls13);

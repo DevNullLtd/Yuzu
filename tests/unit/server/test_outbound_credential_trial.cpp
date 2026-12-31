@@ -1569,7 +1569,7 @@ TEST_CASE("T-TRIAL client key: the call to the connection's own endpoint carries
     YUZU_NEEDS_CLIENT_KEY_FILES();
     yuzu::test::ClientIdentityFixture ids;
     for (const bool own : {true, false}) {
-        INFO(own ? "the token endpoint is the connection's own" : "another host");
+        INFO((own ? "the token endpoint is the connection's own" : "another host"));
         yuzu::test::CountingIdentitySource source{ids.source()};
         Rig rig{std::nullopt, std::nullopt, "https", &source};
         rig.tweak = [&](Connection& c) {
