@@ -241,9 +241,9 @@ custody_reason(false) -> no_custody_refused.
 %% neither is preferred: the row, whichever it is, is taken for no session
 %% (yuzu_gw_guardian_store:adopt_row/3, or for a `no_custody' row, which keeps its proof for the older
 %% session only, replaced by a fresh sessionless `owed' one: silent_adopt/5) and kept owed for whichever
-%% session comes back, so the
-%% returning owner's stale-session clause deletes it neither when the entry is the live session's
-%% and the row an older one's, nor when the row is the live session's and the entry an older one's;
+%% session comes back, so it is
+%% still owed to that session both when the entry is the live session's and the row an older one's,
+%% and when the row is the live session's and the entry an older one's;
 %% if no session ever answers it is deleted after 120 s of absence like any row, and a new session
 %% that registers takes it over and is asked (#11101). A mark never waits for the registry beyond one
 %% local ETS read.

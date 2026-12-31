@@ -615,7 +615,7 @@ mark_owed(AgentId, NowMs) when is_integer(NowMs) ->
 %% @doc mark_owed/2 for a give-up that comes from Origin (see origin()). A row of ANOTHER
 %% session than Origin's (both known and different) is not the give-up's to raise, whichever side
 %% makes it: this call leaves the row as it is. From the upstream process the entry belonged to an
-%% older session and the newer one resent it by reconnecting; from the agent's own session (an
+%% older session, and the newer session's row is what asks for the agent's copy; from the agent's own session (an
 %% admission refusal) the session may be one a newer session has superseded and that still
 %% streams, so it is not necessarily the live one (COD-04). The marker, yuzu_gw_guardian, reads
 %% the registry for both and may then replace the row or keep it, replace_row/4 and adopt_row/3. A
@@ -692,10 +692,9 @@ replace_row(#{agent := AgentId} = Stale, Origin, NowMs, HoldId) when is_binary(H
 %% report is another session's, COD-R3-01). The row's hold
 %% is no longer acknowledged (an `owed' or `asked' row's `hold_acked' goes back to false): the
 %% acknowledgement was the old session's, so the session that takes the row is sent a hold on entry
-%% (yuzu_gw_guardian_signal:hold_on_entry/2). Without it the
-%% returning owner's stale-session clause would delete a live session's row that an older session's
-%% late give-up had renamed, or an older session's row that the live session's give-up had left,
-%% with nothing owed.
+%% (yuzu_gw_guardian_signal:hold_on_entry/2). Naming no
+%% session, the row is nobody's stale one: whichever session comes back holds it on entry, where a
+%% row still naming a session would first be taken over (rebind/4).
 -spec adopt_row(owed_row(), integer(), binary()) ->
     {ok, raised | returned, owed_row()} | no_custody | stale.
 adopt_row(#{} = Stale, NowMs, HoldId) when is_binary(HoldId) ->
@@ -717,8 +716,8 @@ adopt_row(#{} = Stale, NowMs, HoldId) when is_binary(HoldId) ->
 %% @doc Give the row as it was read to the session Session (at Peer), which now holds the agent
 %% (#11101): an agent with no acknowledgement since it started resends nothing by itself after a
 %% reconnect, so a row that still owes a replay (`owed' or `asked') is kept, is the new session's,
-%% and is asked again. Its hold acknowledgement was the old session's and is cleared (the new session
-%% is sent a hold), and a round that was out goes back to `owed': AskFloor `true' when its replay
+%% and is asked again. Its hold id and acknowledgement were the old session's and are cleared (a late
+%% `held' from that session matches no row; the new session is sent a hold of its own), and a round that was out goes back to `owed': AskFloor `true' when its replay
 %% may have been written, so it is not asked again before the agent's replay floor has passed since
 %% that ask, `false' when it was not. A `settled' or `no_custody' row owes nothing (a `no_custody'
 %% proof is the old session's build) and is `deleted'. `stale' when the row changed or went since
@@ -736,7 +735,7 @@ rebind(#{state := State} = Row, Session, Peer, AskFloor) when State =:= owed; St
                _Owed ->
                    Row
            end,
-    New = Back#{session := Session, peer := Peer, hold_acked := false},
+    New = Back#{session := Session, peer := Peer, hold_id := undefined, hold_acked := false},
     try cas_owed(map_row(Row), map_row(New)) of
         true  -> {ok, New};
         false -> stale
@@ -922,8 +921,8 @@ no_custody(AgentId, SignalId, Session) when is_binary(SignalId) ->
 %% The row that keeps no custody is the proving session's (COD-R01). A row that named no session
 %% (adopt_row/3 made it) is taken for Session in the same swap, when Session is known: left
 %% sessionless it matches every session's give-up (same_session/2), so a later session that never
-%% answered would be told its reports are lost, and no session's end would delete it (only a row
-%% that names the ending session goes). Bound, it ends with Session (drop_row_of_session) or by
+%% answered would be told its reports are lost, until a session registers and drops it (rebind/4).
+%% Bound, it also ends with Session (yuzu_gw_agent:release_owed_row/2), or by
 %% the absence reaper, and another session's give-up is decided by the registry like any other
 %% row's. A row that names a session keeps it; a proof from a session with no id binds nothing.
 to_no_custody(#{state := no_custody}, _Session) ->

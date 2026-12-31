@@ -2920,8 +2920,9 @@ read "What can still be lost" below before you rely on it.
   every agent of the fleet that gives up a report. They are lost in the sense that nothing can bring
   the report back, and they stay out of the paging alerts only for that reason (owner decision, 2026-12-17: they are
   lost, not returned; commit `c26b58bd3d` made them so; the gateway reads no agent build's capability, only the answer).
-  The exemption ends when that later agent release ships: from then a `no_custody` increase
-  means an agent that should keep a copy answered that it does not, and it is to be paged on. The agent
+  The exemption ends when your fleet's agents have been upgraded to a build with the copy (#11101), not
+  when that release ships, because an agent not yet upgraded still answers with a failure: from then a
+  `no_custody` increase means an agent that should keep a copy answered that it does not, and it is to be paged on. The agent
   half is in the development tree (#11101) and in no released build; its contract, including the `ack`
   command that releases its copy, is design document section 7.3.
 - **Owed agents.** When the gateway gives up on a report with a `returned` reason it records that
@@ -3077,7 +3078,7 @@ read "What can still be lost" below before you rely on it.
     and it is asked again after `min(5 minutes, 30 s * 2^unanswered)`. This is counted in
     `yuzu_gw_guardian_signal_unanswered_total`. A row of a live session is never deleted for silence:
     no answer says nothing about whether the agent keeps a copy. (An agent that never answers is
-    therefore asked again, at intervals that grow to 5 minutes, for as long as its session lasts; an agent that keeps
+    therefore asked again, at intervals that grow to 5 minutes, until the row is removed; an agent that keeps
     no copy does not do this, because it answers, with a failure.)
   - **Agents that keep no copy.** An agent that does not know the actions (every agent today)
     answers with a failure ("unknown __guard__ action"). A reply to a signal is recognised by its command id (it starts `gwg-`, which
@@ -3101,8 +3102,9 @@ read "What can still be lost" below before you rely on it.
     session here, nothing is sent (`..._signal_not_sent_total`, reason `no_session`) and its row is
     kept: the session may be restarting, and the row is deleted only after 120 seconds without one
     (above). A signal names the session its row belongs to; a session that is a different one
-    writes nothing, and deletes that row only if it still names the signal's session and the registry
-    names the session that handled the signal (otherwise the row stays: it may be the live session's). If the session exists but is not streaming yet, the session process drops the signal
+    writes nothing of that signal; if the row still names the signal's session and the registry
+    names the session that handled the signal, that session takes the row over and is sent a `hold`
+    (otherwise the row stays as it is: it may be the live session's). If the session exists but is not streaming yet, the session process drops the signal
     (reason `not_streaming`): a `hold` is then sent again after 60 s, and a `replay` returns its row to
     owed, not to be asked for 5 s. (A session whose owner process is restarting counts the signal as
     `not_streaming` too, and the held reports and the row survive the restart; a replay it never
@@ -5154,7 +5156,7 @@ do not.
 | gateway | WARN | `Server did not record the <event> stream status notice for <agent> (acknowledged=false; refused <n> time(s) over <ms> ms); sending it again in <ms> ms` (also `...; giving up after <ms> ms (<why>)` and `... during the planned-stop flush; not sent again`) | The server answered a `NotifyStreamStatus` with `acknowledged=false`: it did not record the notification, so the gateway holds it and sends it again (see "When the server does not record a notification"). At most one line a second; the next line says how many were suppressed. A line now and then is a session the server no longer knows or that a newer registration replaced; a steady stream, with `yuzu_gw_upstream_notify_unacked_keys` above 0, means the server is refusing to record sessions (`YuzuGatewayNotifyUnacknowledged`). `giving up` names a `DISCONNECTED` past `notify_unacked_disconnected_window_ms` or a full retry set. Covered by unit tests with a mocked client and the scale suite's `unacknowledged` case; not run against a real server. |
 | gateway | WARN | `Register refused: the agent id is empty or longer than 256 bytes (size <N> bytes)` | A `Register` carried an agent id that the server would refuse (empty, missing, not a binary, or over 256 bytes) and was answered `INVALID_ARGUMENT` at the gateway edge with no upstream call; the circuit breaker is untouched. The line carries the byte size (0 for a value that is not a binary) and no agent id, so it cannot name the sender. At most one line per second, with a ` (N similar line(s) suppressed since the last)` suffix, so the number of lines is not the number of refusals: the counter `yuzu_gw_register_refused_total{reason="agent_id_length"}` counts every one, and it and the suffix are the two edge-refusal signals. A few refusals point at one broken or misconfigured client; a steady rate means clients are sending agent ids outside the bound. No gateway action is needed, because these cannot move the breaker (INFERRED from the code and unit tests, not run on a rig). |
 | gateway | WARN | `Upstream Register failed: <reason>` (also `Upstream ReportInventory failed: <reason>` and `Upstream RPC <Method> failed: <Status> <message>`) | An upstream `ProxyRegister` or inventory call failed and the agent's request failed with it; the agent retries with its own backoff. The reason is `circuit_open` (the breaker is open), a server status, a transport reason, or `rpc exception <Class>:<Why>`. These lines are rate limited to one per second per kind, and the next line ends with ` (N similar line(s) suppressed since the last)`, so the number of lines is not the number of failed requests: during a genuine outage the per-event signal is the unlimited `Circuit breaker:` lines and the suppressed-count suffix, not a line per `Register` (a `circuit_open` rejection never reaches the call, so `yuzu_gw_upstream_rpc_errors_total` does not count it). `Upstream RPC <Method> failed: <Status> <message>` is limited only for the five request-fault statuses (3, 5, 6, 9, 11); the same line for any other status is not limited (INFERRED from the code and unit tests, not run on a rig). |
-| gateway | WARN | `Agent <agent> answered a guardian signal with a failure: it keeps no copy of its guardian reports for the gateway to ask for; not asking again this session` | The gateway recorded that agent as keeping no copy (`no_custody`). Rate limited, so it names one agent an interval, not every agent: use `yuzu_gw_guardian_no_custody_agents` for the count. Expected for every agent until a later agent release that keeps a copy ships. |
+| gateway | WARN | `Agent <agent> answered a guardian signal with a failure: it keeps no copy of its guardian reports for the gateway to ask for; not asking again this session` | The gateway recorded that agent as keeping no copy (`no_custody`). Rate limited, so it names one agent an interval, not every agent: use `yuzu_gw_guardian_no_custody_agents` for the count. Expected from every agent that does not run a build that keeps a copy (#11101, in no released build). |
 | gateway | WARN | `Agent <agent> answered a guardian signal with a failure that does not say it keeps no copy; its row is unchanged` | A failure that proves nothing about a copy (counted on `yuzu_gw_guardian_signal_replies_dropped_total`). The agent is asked again as usual. |
 | gateway | WARN | `Agent <agent> gave no answer to a replay of its guardian reports within <s> s; it will be asked again` | A replay timed out (`yuzu_gw_guardian_signal_unanswered_total`). |
 | gateway | WARN | `The guardian signal tick failed: <Class>:<Reason>` | The once-a-second signal tick raised. No signal went in that tick; the next tick runs. Not counted on any series. |
