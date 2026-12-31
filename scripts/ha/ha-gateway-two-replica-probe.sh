@@ -1298,9 +1298,14 @@ chaos_back_to_back() {
             # NOTE: the route rows persist in Postgres across a server restart, so live_routes is full as soon as the servers
             # answer; conv below therefore times "REST answers and login works again", not agents re-registering.
             load_state; need_rest
-            conv=na; local s=$SECONDS
-            until [ "$(live_routes)" = "$CH_TOTAL" ] && relogin; do [ $((SECONDS - s)) -lt 240 ] || break; sleep 3; done
-            [ "$(live_routes)" = "$CH_TOTAL" ] && conv=$((SECONDS - t0))
+            local s=$SECONDS up=0
+            until [ "$(live_routes)" = "$CH_TOTAL" ] && relogin && up=1; do [ $((SECONDS - s)) -lt 240 ] || break; sleep 3; done
+            # a replica that never answers again means this round did not run the stated fault (both replicas back)
+            if [ "$up" != 1 ]; then
+                fail "gap $gp round $r: both replicas did not accept a login with the fleet's routes live within 240 s of the second restart"
+                echo "$gp,$r,na,na,na" >> "$out/rounds.csv"; break 2
+            fi
+            conv=$((SECONDS - t0))
             sleep 40
             if ! wait_for "the fleet to be registered again" 240 fleet_registered; then echo "$gp,$r,na,na,$conv" >> "$out/rounds.csv"; break 2; fi
             sleep 70
