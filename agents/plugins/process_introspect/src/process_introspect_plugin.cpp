@@ -80,13 +80,13 @@ const YuzuActionDescriptor kActionDescriptors[] = {
 
 // This build's leg and its exception token, defined together.
 #if defined(__linux__)
-constexpr yuzu::process_introspect::LegFn kLeg = &yuzu::process_introspect::run_linux;
+constexpr yuzu::processes::inspect::LegFn kLeg = &yuzu::processes::inspect::run_linux;
 constexpr const char* kLegExceptionToken = "linux:leg:exception";
 #elif defined(__APPLE__)
-constexpr yuzu::process_introspect::LegFn kLeg = &yuzu::process_introspect::run_macos;
+constexpr yuzu::processes::inspect::LegFn kLeg = &yuzu::processes::inspect::run_macos;
 constexpr const char* kLegExceptionToken = "macos:leg:exception";
 #elif defined(_WIN32)
-constexpr yuzu::process_introspect::LegFn kLeg = &yuzu::process_introspect::run_windows;
+constexpr yuzu::processes::inspect::LegFn kLeg = &yuzu::processes::inspect::run_windows;
 constexpr const char* kLegExceptionToken = "windows:leg:exception";
 #else
 #error "process_introspect: unsupported platform"
@@ -120,7 +120,7 @@ public:
     void shutdown(yuzu::PluginContext& /*ctx*/) noexcept override {}
 
     int execute(yuzu::CommandContext& ctx, std::string_view action, yuzu::Params params) override {
-        return yuzu::process_introspect::execute_inspect(ctx, action, params.get("pid"),
+        return yuzu::processes::inspect::execute_inspect(ctx, action, params.get("pid"),
                                                          params.get("facet"),
                                                          params.get("start_time"), kLeg,
                                                          kLegExceptionToken);

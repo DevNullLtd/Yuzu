@@ -1,12 +1,12 @@
 /**
- * process_introspect_legs.hpp -- the seam between the plugin TU and the per-OS shell TUs
- * (process_introspect_linux.cpp, process_introspect_macos.cpp, process_introspect_windows.cpp).
+ * processes_inspect_legs.hpp -- the seam between the plugin TU and the per-OS shell TUs
+ * (processes_inspect_linux.cpp, processes_inspect_macos.cpp, processes_inspect_windows.cpp).
  *
  * Holds the request grammar check (parse_request), the pure errno classification (the ONLY place
  * an errno is interpreted; classify_win_open_error is its Win32 counterpart), the injected /proc,
  * libproc and agent-core boundaries (ProcSource, MacSource, WinSource), the OS-free decisions
  * (inspect_linux, inspect_macos, inspect_windows), report (the SINGLE writer of the
- * `status|inspect|...` row) and execute_inspect (the plugin's whole execute() body and its ONE
+ * `status|inspect|...` row) and execute_inspect (the inspect action's whole body and its ONE
  * try/catch). Everything here compiles on every OS so the decisions are unit-tested on every OS
  * over an in-memory fake source; the shells only bind syscalls.
  *
@@ -54,7 +54,7 @@
 #include <utility>
 #include <vector>
 
-namespace yuzu::process_introspect {
+namespace yuzu::processes::inspect {
 
 // ---------------------------------------------------------------------------
 // Request
@@ -641,18 +641,18 @@ struct WinSource {
 }
 
 // ---------------------------------------------------------------------------
-// The plugin's execute() body
+// The inspect action's body
 // ---------------------------------------------------------------------------
 
 using LegFn = int (*)(yuzu::CommandContext&, const Request&);
 
-/// Linux shell (process_introspect_linux.cpp).
+/// Linux shell (processes_inspect_linux.cpp).
 int run_linux(yuzu::CommandContext& ctx, const Request& req);
 
-/// macOS shell (process_introspect_macos.cpp).
+/// macOS shell (processes_inspect_macos.cpp).
 int run_macos(yuzu::CommandContext& ctx, const Request& req);
 
-/// Windows shell (process_introspect_windows.cpp).
+/// Windows shell (processes_inspect_windows.cpp).
 int run_windows(yuzu::CommandContext& ctx, const Request& req);
 
 /// Dispatch, validation and the single ABI containment. An unknown action writes one non-status
@@ -686,4 +686,4 @@ inline int execute_inspect(yuzu::CommandContext& ctx, std::string_view action, s
     }
 }
 
-} // namespace yuzu::process_introspect
+} // namespace yuzu::processes::inspect

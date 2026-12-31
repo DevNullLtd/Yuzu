@@ -35,7 +35,7 @@
 #include <utility>
 #include <vector>
 
-using namespace yuzu::process_introspect;
+using namespace yuzu::processes::inspect;
 using yuzu::test::pkg_inventory_support::captured_rows;
 
 namespace {

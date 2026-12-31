@@ -9,7 +9,7 @@
  *   D. yuzu::shares::execute_list
  *   E. yuzu::remote_access_audit::execute_list
  *   F. yuzu::virtualization::execute_action
- *   G. yuzu::process_introspect::execute_inspect
+ *   G. yuzu::processes::inspect::execute_inspect
  *   H. yuzu::file_search::execute_search
  *   I. yuzu::san_inventory::execute_action
  *   J. yuzu::imprint::execute_contained
@@ -99,7 +99,7 @@ int oom_leg(yuzu::CommandContext&) {
 }
 
 // process_introspect's leg takes the parsed request as well.
-int oom_inspect_leg(yuzu::CommandContext&, const yuzu::process_introspect::Request&) {
+int oom_inspect_leg(yuzu::CommandContext&, const yuzu::processes::inspect::Request&) {
     g_fail_alloc = true;
     throw std::bad_alloc{};
 }
@@ -356,7 +356,7 @@ TEST_CASE("process_introspect execute_inspect contains a leg that throws under s
     bool escaped = false;
     int rc = -1;
     try {
-        rc = yuzu::process_introspect::execute_inspect(ctx, "inspect", "4242", "oom", "",
+        rc = yuzu::processes::inspect::execute_inspect(ctx, "inspect", "4242", "oom", "",
                                                        &oom_inspect_leg, "linux:leg:exception");
     } catch (...) {
         escaped = true;

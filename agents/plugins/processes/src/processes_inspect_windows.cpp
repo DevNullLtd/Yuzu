@@ -1,5 +1,5 @@
 /**
- * process_introspect_windows.cpp -- the Windows shell: binds the bounded agent-core read, decides
+ * processes_inspect_windows.cpp -- the Windows shell: binds the bounded agent-core read, decides
  * nothing and makes no OS call of its own.
  *
  * The one process handle and every query on it live in agent-core
@@ -9,7 +9,7 @@
  * PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE only; numbers and flags are all that leave
  * agent-core. The access mask, the single open and the banned calls are pinned best-effort by
  * tests/test_processes_inspect_no_task_port_lexical.py. Every decision, including every Win32
- * error comparison and every deadline answer, is in process_introspect_legs.hpp
+ * error comparison and every deadline answer, is in processes_inspect_legs.hpp
  * (inspect_windows), unit-tested on every OS.
  */
 #if defined(_WIN32)
@@ -18,7 +18,7 @@
 
 #include <yuzu/agent/proc_snapshot_read.hpp>
 
-namespace yuzu::process_introspect {
+namespace yuzu::processes::inspect {
 
 int run_windows(yuzu::CommandContext& ctx, const Request& req) {
     WinSource src;
@@ -30,6 +30,6 @@ int run_windows(yuzu::CommandContext& ctx, const Request& req) {
     return 0;
 }
 
-} // namespace yuzu::process_introspect
+} // namespace yuzu::processes::inspect
 
 #endif // _WIN32
