@@ -651,7 +651,7 @@ to the destination**, the request is not ambiguous, and it has no `attempt` row:
 `resolve` it. Nothing was sent, so there is no duplicate risk.
 
 **A request that was already unclear is different.** When the token call that the automatic check of an
-unclear class C send needs fails, the check is held instead of the request: it stays `needs_resolution`, its
+unclear class C send needs does not succeed, the check is held instead of the request: it stays `needs_resolution`, its
 earlier send may have taken effect, and when the check's deadline passes it ends `probe_timed_out` and waits
 for you ([a request waits for its check](#a-request-waits-for-its-check)). The duplicate look of a delivered
 request is put off by at least 15 minutes and the request stays `delivered`.
@@ -838,7 +838,10 @@ the pins, as well as the host and the token endpoint, before you send the creden
 
 A row of `connection_tls` that is not in the form the server writes (a bundle that does not equal its canonical
 text, a pin list that is not canonical, or settings that fail the write rules) is a failed read, never an
-empty answer. It comes from a direct database edit (line ends changed in a bundle, for one) or, rarely, from a
+empty answer. A client certificate chain is the exception to the last part: a chain that is in canonical form
+but that the write rules refuse (key type or size, client use, order or signature) is read by its form, the
+connection is listed and described, and only that connection's loads are held, with the log cause
+`unsupported`. A chain that is not in canonical form is a failed read. It comes from a direct database edit (line ends changed in a bundle, for one) or, rarely, from a
 TLS library whose view of a stored certificate changed.
 
 What you see:
@@ -917,9 +920,22 @@ only on the server that answered it, so it says nothing about the leader or the 
 every server before you decide that the fault is the connection's.
 
 **The key folder belongs on local disk.** A read that a stalled disk or share does not answer is given up after 5
-seconds (log cause `timeout`), the requests that need the key are held, and every other load is refused at once
-until the read returns. One read is outstanding at a time on a server, so while a read is stalled every
-connection with a client certificate is held and connections without one are not affected.
+seconds, the requests that need the key are held, and every other load is refused at once until the read
+returns. One read is outstanding at a time on a server, so while a read is stalled every connection with a
+client certificate is held and connections without one are not affected. The server log has one warning for
+each such load: `outbound_client_identity: key <name> unavailable: timeout` (search the log for `unavailable:
+timeout`). To recover:
+
+1. Find out whether the disk or share answers. `stat` or `ls` on the folder can hang too, so run them with a
+   time limit, for example `timeout 10 stat <folder>`; a command that is killed at the limit shows that the
+   folder is not answering.
+2. Bring the disk or share back (remount it, repair the network path or move the folder to local disk).
+3. Nothing else is needed on the server: when the stalled read returns, the slot is free, the next load reads
+   the file again, and the held requests are tried again within a minute. A result that arrives late is
+   dropped. Send one request through each connection that names a client certificate and see it delivered.
+4. A restart of the server does not wait for the stalled read, because nothing joins it. A thread blocked in
+   the kernel on a hard-mounted share cannot be interrupted, so the operating system, not Yuzu, may keep the
+   process from ending until the share answers; a restart can therefore also hang while the share is stuck.
 
 **A hold is not a send.** The two holds below stop a request before the audit row that announces a send. A
 request that is sent for the first time, or tried again after a result that was not sent, goes nowhere: no
@@ -937,14 +953,17 @@ minutes, not 60 seconds, and the request stays `delivered`.
 
 | Hold | What it means | What to do |
 |---|---|---|
-| `client_key_unavailable` | the leader could not use the key file `<client_key>.key`: it is missing, the folder or the file is unsafe, it is too large (over 1 MiB), unreadable, not read within 5 seconds, protected by a passphrase, not a supported key, or does not match the first certificate of `client_cert_pem`; or the TLS library will not use the pair; or a stored certificate chain is one that the write rules refuse | Read the connection and note `tls.client_key`. On **the server that leads** check: the file is there under that exact name; `stat -c '%U %a %h'` on it prints the account the server runs as, a mode with no permission for group or others (`600` or `400` is usual), and `1` (a backup made with `cp -al` gives a second link, and the file is then `unsafe`: remove the extra link); it is a regular file and not a link; the folder is owned by that account or by root, no one else can write to it, and that account can list and enter it (for example mode `755` when root owns it); the key has no passphrase; its public key is that of the certificate (`openssl pkey -in <file> -pubout \| openssl sha256` equals `openssl x509 -in cert.pem -noout -pubkey \| openssl sha256`); and the key itself is sound: `openssl pkey -in <file> -check -noout` prints `Key is valid`. A key whose public part is intact but whose private part is damaged passes the comparison and fails this check (it prints `Key is invalid` and exits with a nonzero status). A container secret mount that is a link, or is group-readable, or has another owner is refused: copy the file with `install -m 0600 -o <account>`. Never overwrite a key file in place under a certificate that names the old key. The server log has one warning for each failed load, with the key's name and one fixed cause word (`missing`, `unsafe`, `too_large`, `unreadable`, `not_a_key`, `mismatch`, `unsupported`, `expired`, `timeout` or `unusable`); no path and no library text. A chain with an intermediate whose RSA key is under 2048 bits reads `unusable`: ask the vendor or the issuer for a chain that the TLS library accepts. A chain in which a certificate that is not self-signed carries a SHA-1 or MD5 signature is refused at the write as `400` `bad_body` naming `tls.client_cert_pem`; a stored one reads `unsupported` |
+| `client_key_unavailable` | the leader could not use the key file `<client_key>.key`: it is missing, the folder or the file is unsafe, it is too large (over 1 MiB), unreadable, not read within 5 seconds (`timeout`: see "The key folder belongs on local disk" above), protected by a passphrase, not a supported key, or does not match the first certificate of `client_cert_pem`; or the TLS library will not use the pair; or a stored certificate chain is one that the write rules refuse | Read the connection and note `tls.client_key`. On **the server that leads** check: the file is there under that exact name; `stat -c '%U %a %h'` on it prints the account the server runs as, a mode with no permission for group or others (`600` or `400` is usual), and `1` (a backup made with `cp -al` gives a second link, and the file is then `unsafe`: remove the extra link); it is a regular file and not a link; the folder is owned by that account or by root, no one else can write to it, and that account can list and enter it (for example mode `755` when root owns it); the key has no passphrase; its public key is that of the certificate (`openssl pkey -in <file> -pubout \| openssl sha256` equals `openssl x509 -in cert.pem -noout -pubkey \| openssl sha256`); and the key itself is sound: `openssl pkey -in <file> -check -noout` prints `Key is valid`. A key whose public part is intact but whose private part is damaged passes the comparison and fails this check (it prints `Key is invalid` and exits with a nonzero status). A container secret mount that is a link, or is group-readable, or has another owner is refused: copy the file with `install -m 0600 -o <account>`. Never overwrite a key file in place under a certificate that names the old key. The server log has one warning for each failed load, with the key's name and one fixed cause word (`missing`, `unsafe`, `too_large`, `unreadable`, `not_a_key`, `mismatch`, `unsupported`, `expired`, `timeout` or `unusable`); no path and no library text. A chain with an intermediate whose RSA key is under 2048 bits reads `unusable`: ask the vendor or the issuer for a chain that the TLS library accepts. A chain in which a certificate that is not self-signed carries a SHA-1 or MD5 signature is refused at the write as `400` `bad_body` naming `tls.client_cert_pem`; a stored one reads `unsupported` |
 | `client_certificate_expired` | the time of the attempt is outside the validity of our own certificate: it has expired, or it is not yet valid. This is judged before the key file is opened | Read the connection: `tls.client_certificate.not_after` (and `not_before`). Replace the connection with a valid certificate, with its key named as in the rotation steps below; the replace needs no credential. A certificate that is not yet valid holds until its start time. The server log has one warning for each such hold, with the key's name and the cause word `expired` |
 
 Where to look: `yuzu_server_outbound_authorization_refused_total{reason="client_key_unavailable"}` and
 `{reason="client_certificate_expired"}` count the holds, and the audit log has the held row of
 `outbound.request.authorization_revoked`, at most one per connection and reason every 5 minutes. The alert
-`YuzuOutboundClientKeyHeld` fires when either counter rose in the last 10 minutes, and keeps firing while the
-fault lasts, because a held request is tried again every minute. For an `oauth2_client_credentials`
+`YuzuOutboundClientKeyHeld` fires when either counter rose in the last 10 minutes. A held send or a held check
+of an unclear send is counted and is tried again every minute, so the counter keeps rising while requests of
+the connection are queued and the fault lasts. A duplicate look, a test of a staged credential and a create or
+replace are not counted, and a paused or idle connection produces nothing, so a quiet alert does not show
+that the fault is repaired: send one request through the connection and see it delivered. For an `oauth2_client_credentials`
 connection whose token endpoint is at the connection's own host and port, a token call that cannot load the key gives
 the same two holds, and writes no `outbound.request.token_fetch` row and sets no wait for the connection. A
 token endpoint at another host or port is called without the client certificate. If the vendor's token
@@ -953,9 +972,13 @@ as `token_unavailable` (see [the token endpoint refuses or is down](#the-token-e
 not as one of these holds: check what the vendor registered for our certificate.
 
 **A create or a replace is refused `400` `bad_client_key`.** The server that took the call could not use the
-pair: the text says either that the certificate is out of date or that the key cannot be used on this server
-(including a pair that the TLS library will not use). Nothing was stored. Check the same things as above on
-that server, and note that every server that can send needs the file too.
+pair. The text says either that the client certificate is out of date (it has expired or is not yet valid) or
+that "the client key cannot be used: it is missing, unsafe, protected by a passphrase, not a supported key, not
+the key of the certificate, not usable by the TLS library with this certificate, or not read in time". Nothing
+was stored. The server that answered logs the cause word as a warning: `outbound_client_identity: key <name>
+unavailable: <cause>` (search the log for `outbound_client_identity: key`), with `<cause>` one of the words
+listed above. Check the same things as above on that server, and note that every server that can send needs
+the file too.
 
 **Every replace that names a certificate needs a pair that loads.** A connection whose certificate has expired
 cannot be edited by a replace until the replace carries a valid pair, whatever else you meant to change. Pause,

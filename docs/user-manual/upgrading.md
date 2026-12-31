@@ -344,8 +344,8 @@ this build. What it does:
   failed read, never an empty answer. The key itself is never in the database.
 - **Checked when it is written.** A create or a replace that names a client certificate loads the pair once on
   the server that takes it, before anything is stored and before the host is looked up: `400`
-  `bad_client_key` when the certificate is out of date, the key cannot be used on this server, or the TLS library
-  will not use the pair (an intermediate with an RSA key under 2048 bits, for one), and `400`
+  `bad_client_key` when the certificate is out of date, the key cannot be used on this server, the pair is not usable by the TLS library with this certificate (an
+  intermediate with an RSA key under 2048 bits, for one), or the key is not read in time, and `400`
   `bad_body` naming `tls.client_cert_pem` when the certificate is not allowed for client use, has a weak or
   unsupported key, or a certificate of the chain that is not self-signed carries a SHA-1 or MD5 signature. The check covers only the server that answered.
   Every replace that names a certificate needs a pair that loads, so an expired certificate blocks an unrelated
@@ -365,8 +365,8 @@ this build. What it does:
   rises. Nothing warns before the certificate expires: read `tls.client_certificate.not_after`.
 - **What the vendor receives.** The certificate and key are put on every connection to the vendor, and the
   vendor receives the certificate only when it asks for one and accepts the key and signature type; otherwise
-  the request goes out without it and nothing in Yuzu reports that. Under TLS 1.2 our certificate (not the key)
-  is readable on the network path; `min_version` `"1.3"` hides it from the network path, not from a server that is
+  the request goes out without it and nothing in Yuzu reports that. A request is never sent when the identity could not be put on the connection. Under TLS 1.2 our certificate (not the key)
+  can be read on the network path; `min_version` `"1.3"` hides it from the network path, not from a server that is
   connected to.
 - **A vendor's refusal.** Under TLS 1.2 a vendor that asks for the certificate during the first handshake refuses
   before any request byte, and a mutation is "not sent"; a vendor that asks later (renegotiation) can refuse

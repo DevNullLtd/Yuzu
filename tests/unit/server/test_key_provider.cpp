@@ -35,6 +35,7 @@
 #include <csignal>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sys/syscall.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -840,6 +841,30 @@ std::string text_of_prefix(const SecureBuffer& b, std::size_t n) {
     return std::string(reinterpret_cast<const char*>(b.data()), n);
 }
 
+/// A descriptor closed with the object.
+struct OwnedFd {
+    int fd;
+    explicit OwnedFd(int f) noexcept : fd(f) {}
+    ~OwnedFd() {
+        if (fd >= 0)
+            (void)::close(fd);
+    }
+    OwnedFd(const OwnedFd&) = delete;
+    OwnedFd& operator=(const OwnedFd&) = delete;
+};
+
+/// Is the thread `tid` of this process asleep, as the kernel reports it in its stat file? A thread
+/// that waits in a read is. The state follows the last closing bracket of the line, which ends the
+/// thread's name.
+bool thread_is_asleep(long tid) {
+    std::ifstream in("/proc/self/task/" + std::to_string(tid) + "/stat");
+    std::string line;
+    if (!std::getline(in, line))
+        return false;
+    const auto close = line.rfind(')');
+    return close != std::string::npos && close + 2 < line.size() && line[close + 2] == 'S';
+}
+
 std::atomic<int> g_signals_seen{0};
 void note_signal(int) {
     g_signals_seen.fetch_add(1);
@@ -928,11 +953,10 @@ TEST_CASE("key_provider: read_key_bytes fills the buffer, and tells the end of t
     }
     SECTION("a read error is a failure, not an end of the file") {
         // A directory can be opened and read, and every read of it fails.
-        const int dir = ::open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        REQUIRE(dir >= 0);
+        const OwnedFd dir{::open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
+        REQUIRE(dir.fd >= 0);
         SecureBuffer buf{8};
-        const auto r = read_key_bytes(dir, buf);
-        (void)::close(dir);
+        const auto r = read_key_bytes(dir.fd, buf);
         CHECK(r.failed);
         CHECK(r.count == 0);
     }
@@ -940,25 +964,30 @@ TEST_CASE("key_provider: read_key_bytes fills the buffer, and tells the end of t
         const SignalWithoutRestart handler;
         Pipe p;
         SecureBuffer buf{8};
-        std::atomic<bool> started{false};
+        std::atomic<long> tid{0};
         std::optional<KeyReadOutcome> r;
         {
             std::jthread reader([&] {
-                started.store(true);
+                tid.store(::syscall(SYS_gettid));
                 r = read_key_bytes(p.in, buf);
             });
-            CHECK(yuzu::test::spin_until([&] { return started.load(); })); // as above: no REQUIRE
-            // The flag is set before the read begins: give the reader time to reach it.
-            std::this_thread::sleep_for(std::chrono::milliseconds{20});
-            // Signals to the blocked reader until the handler has run a few times; each one that
-            // lands in the read makes it return EINTR.
-            const auto sent = yuzu::test::spin_until(
-                [&] {
+            // The pipe is empty, so the reader sleeps in its read once it gets there. Wait for
+            // that, and only then signal: every signal below then lands in a blocked read. CHECK,
+            // not REQUIRE: the reader is joined on every way out, so it must get its bytes.
+            const bool blocked = yuzu::test::spin_until([&] {
+                const long t = tid.load();
+                return t != 0 && thread_is_asleep(t);
+            });
+            CHECK(blocked);
+            if (blocked) {
+                // Each signal that lands in the read makes it return EINTR; the thread sleeps again
+                // in its next read, so the same wait is repeated before each one.
+                for (int i = 1; i <= 3; ++i) {
                     (void)::pthread_kill(reader.native_handle(), SIGUSR1);
-                    return g_signals_seen.load() >= 3;
-                },
-                std::chrono::seconds{10});
-            CHECK(sent);
+                    CHECK(yuzu::test::spin_until([&] { return g_signals_seen.load() >= i; }));
+                    CHECK(yuzu::test::spin_until([&] { return thread_is_asleep(tid.load()); }));
+                }
+            }
             p.write_all("01234567");
         }
         REQUIRE(r.has_value());

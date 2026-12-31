@@ -14945,8 +14945,8 @@ intermediates: certificate blocks only, with no text between them and no key; at
 characters of `a-z`, `0-9`, `_` and `-`, the first a letter or a digit; never a path or the key) are set
 together or not at all, and both empty means no certificate. A pair that names a client certificate is loaded
 once on the server that takes the call, before anything is stored: a certificate that is not allowed for client
-use is `400` `bad_body`, and one that is out of date, a key that cannot be used, or a pair the TLS library will
-not use (an intermediate with an RSA key under 2048 bits, for one) is `400` `bad_client_key`. A weak or unsupported key in our certificate, or a certificate of the chain that is not self-signed and carries a SHA-1 or MD5 signature, is `400` `bad_body` naming `tls.client_cert_pem`. The
+use is `400` `bad_body`, and one that is out of date, a key that cannot be used, a pair not usable by the TLS library with this
+certificate (an intermediate with an RSA key under 2048 bits, for one), or a key not read in time is `400` `bad_client_key`. A weak or unsupported key in our certificate, or a certificate of the chain that is not self-signed and carries a SHA-1 or MD5 signature, is `400` `bad_body` naming `tls.client_cert_pem`. The
 check covers only the server that answered. The token endpoint gets the client certificate only when it is at
 the connection's own host and port. Fields and rules:
 [TLS trust settings](outbound-connections.md#tls-trust-settings) and [the client certificate and key

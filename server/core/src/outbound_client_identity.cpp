@@ -184,7 +184,9 @@ FileClientIdentitySource::read_key(std::string_view name) const {
         state = std::make_shared<ReadState>();
         {
             std::unique_lock lk(slot_->mu);
-            // A stuck slot ends the wait at once: the answer does not depend on the deadline.
+            // A stuck slot ends the wait at once: the answer does not depend on the deadline. A
+            // caller that waited here reads with only what is left of its bound, so a slow but
+            // healthy share can be reported as timed out.
             const bool free_or_stuck = slot_->cv.wait_until(
                 lk, deadline, [this] { return slot_->stuck || !slot_->busy; });
             if (!free_or_stuck || slot_->stuck)

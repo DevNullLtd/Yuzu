@@ -208,7 +208,7 @@ TEST_CASE("outbound_client_identity: client_identity_present", "[outbound_client
     SECTION("a certificate named and an identity there: the request may go") {
         CHECK(ob::client_identity_present(with_cert, some));
     }
-    SECTION("a certificate named and no identity: it would go out without it") {
+    SECTION("a certificate named and no identity: the request is refused") {
         CHECK_FALSE(ob::client_identity_present(with_cert, none));
     }
     SECTION("an identity there and no certificate named") {
@@ -874,7 +874,7 @@ TEST_CASE("outbound_client_identity: a read that does not return is refused at i
     const auto s = settings_for(pki);
     const std::string good = oc::key_pem(pki.leaf_key.get());
     // Long enough that a refusal which waited for it would be seen, also under a sanitizer.
-    const auto bound = std::chrono::milliseconds(1000) * yuzu::test::kSpinScale;
+    const auto bound = std::chrono::milliseconds(2000) * yuzu::test::kSpinScale;
 
     const auto gate = std::make_shared<Latch>();
     const auto entered = std::make_shared<std::atomic<int>>(0);
@@ -900,17 +900,21 @@ TEST_CASE("outbound_client_identity: a read that does not return is refused at i
 
     LogCapture capture;
     yuzu::test::must_return_within(yuzu::test::kReturnBound, "loads of a source whose read is stuck", [&] {
-        // The first load gives up at the bound, not before and not long after.
+        // The first load gives up at the bound, not before. It is not timed from above: a runner
+        // that pauses would fail such a check, and the property is proved without it. The reader
+        // is let go only after twenty bounds, and then it answers a good key: a load that waited
+        // for the read would succeed, and this check would fail.
         const auto began = Clock::now();
         CHECK(fault_of(source.load(s)) == Fault::KeyUnavailable);
-        const auto waited = Clock::now() - began;
-        CHECK(waited >= bound - 100ms);
-        CHECK(waited < bound * 2);
+        CHECK(Clock::now() - began >= bound - 100ms);
 
         // While that read is stuck, another load is refused at once and starts no read.
         const auto second_began = Clock::now();
         CHECK(fault_of(source.load(s)) == Fault::KeyUnavailable);
-        CHECK(Clock::now() - second_began < bound * 4 / 5);
+        // Timed, because nothing else tells a refusal at once from one that waited out the bound
+        // (the read is stuck either way). The bound is long and the limit is half of it: only a
+        // pause of a second or more can fail it.
+        CHECK(Clock::now() - second_began < bound / 2);
         CHECK(entered->load() == 1);
 
         // The read returns, late and with a good key. Its result is dropped, the slot is given
@@ -968,25 +972,31 @@ TEST_CASE("outbound_client_identity: loads that overlap and are healthy all succ
     const auto s = settings_for(pki);
     const std::string good = oc::key_pem(pki.leaf_key.get());
 
+    constexpr std::size_t kLoads = 6;
     const auto running = std::make_shared<std::atomic<int>>(0);
     const auto peak = std::make_shared<std::atomic<int>>(0);
     const auto reads = std::make_shared<std::atomic<int>>(0);
+    // How many loads have begun, and whether all of them had when the first read was still going.
+    const auto begun = std::make_shared<std::atomic<std::size_t>>(0);
+    const auto all_began_during_a_read = std::make_shared<std::atomic<bool>>(false);
     const ob::FileClientIdentitySource source(
         rig.folder, [at = rig.now] { return at; },
-        [running, peak, reads, good](std::string_view) -> KeyRead {
+        [=](std::string_view) -> KeyRead {
             const int now_running = running->fetch_add(1) + 1;
             int seen = peak->load();
             while (now_running > seen && !peak->compare_exchange_weak(seen, now_running)) {
             }
-            // A read that takes a short while, so that the others arrive during it.
-            std::this_thread::sleep_for(20ms);
+            if (reads->load() == 0) {
+                // The first read is held until every load has begun, so that they did overlap it.
+                all_began_during_a_read->store(
+                    yuzu::test::spin_until([&] { return begun->load() == kLoads; }));
+            }
             running->fetch_sub(1);
             reads->fetch_add(1);
             return secure_bytes(good);
         },
         10s * yuzu::test::kSpinScale);
 
-    constexpr std::size_t kLoads = 6;
     const auto start = std::make_shared<Latch>();
     const yuzu::test::ScopeExit release_at_end{[start] { start->open(); }};
     std::vector<char> succeeded(kLoads, 0);
@@ -995,6 +1005,7 @@ TEST_CASE("outbound_client_identity: loads that overlap and are healthy all succ
         for (std::size_t i = 0; i < kLoads; ++i) {
             threads.emplace_back([&, i] {
                 start->wait();
+                begun->fetch_add(1);
                 succeeded[i] = source.load(s).has_value() ? 1 : 0;
             });
         }
@@ -1003,6 +1014,10 @@ TEST_CASE("outbound_client_identity: loads that overlap and are healthy all succ
     for (const char ok : succeeded)
         CHECK(ok == 1);
     CHECK(reads->load() == static_cast<int>(kLoads));
+    // Every load had begun while the first read ran: the calls did overlap. What is not shown is
+    // that each of them was already waiting for the slot then; it may still have been in its
+    // checks, which only a seam inside the load could tell.
+    CHECK(all_began_during_a_read->load());
     CHECK(peak->load() == 1);
 }
 

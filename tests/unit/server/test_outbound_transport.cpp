@@ -2345,8 +2345,8 @@ TEST_CASE("outbound_transport: a connection with no certificate shows none to a 
     CHECK(cs[2].client_chain_sha256[0] == fx.pki.leaf_sha256);
 }
 
-TEST_CASE("outbound_transport: an identity that cannot be put on the connection is never sent "
-          "without it (client certificate)",
+TEST_CASE("outbound_transport: a request whose identity cannot be put on the connection is not "
+          "sent (client certificate)",
           "[outbound_transport][outbound_client_certificate]") {
     const ClientFixture fx;
     // An identity that holds nothing cannot be applied. A load never returns one (it tries the pair

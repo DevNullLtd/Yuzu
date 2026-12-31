@@ -211,9 +211,9 @@ MUTANTS = [
         ("        {\n            auto identity = load_client_identity(deps_.client_identities, snapshot.spec.tls);\n            if (!identity)\n                return refuse(identity.error() == ClientIdentityFault::CertificateExpired\n                                  ? SendRefusal::ClientCertificateExpired\n                                  : SendRefusal::ClientKeyUnavailable);\n            prepared_->request.client_identity = std::move(*identity);\n        }\n", ""),
         ("            return refuse(SendRefusal::AuditUnavailable);\n        const auto f = fence();",
          "            return refuse(SendRefusal::AuditUnavailable);\n        {\n            auto identity = load_client_identity(deps_.client_identities, snapshot.spec.tls);\n            if (!identity)\n                return refuse(identity.error() == ClientIdentityFault::CertificateExpired\n                                  ? SendRefusal::ClientCertificateExpired\n                                  : SendRefusal::ClientKeyUnavailable);\n            prepared_->request.client_identity = std::move(*identity);\n        }\n        const auto f = fence();")]),
-    # A connection that names a certificate is sent when there is no source to read it from.
-    # Killed by "with no source a connection that names a certificate is held, never sent without
-    # it".
+    # A connection that names a certificate is sent with no identity on it when there is no source
+    # to read it from. Killed by "with no source a connection that names a certificate is held and
+    # nothing is sent".
     ("46-client-key-no-source-sends-without-the-certificate", "outbound_sender.cpp", [
         ("            auto identity = load_client_identity(deps_.client_identities, snapshot.spec.tls);\n",
          "            auto identity = deps_.client_identities == nullptr\n"

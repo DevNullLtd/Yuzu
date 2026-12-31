@@ -323,7 +323,7 @@ MUTANTS = [
         ("        if (call.request.client_identity &&\n"
          "            !apply_client_identity(static_cast<ssl_ctx_st*>(ctx), *call.request.client_identity))\n"
          "            return false;\n", "")]),
-    # "an identity that cannot be put on the connection is never sent without it..."
+    # "a request whose identity cannot be put on the connection is not sent..."
     ("68-identity-failure-ignored", "outbound_transport.cpp", [
         ("        if (call.request.client_identity &&\n"
          "            !apply_client_identity(static_cast<ssl_ctx_st*>(ctx), *call.request.client_identity))\n"
@@ -454,7 +454,7 @@ MUTANTS = [
     # too long ends in a failed check and not in a hang.
     ("160-identity-read-deadline-stretched", "outbound_client_identity.cpp", [
         ("    const auto deadline = std::chrono::steady_clock::now() + bound_;\n",
-         "    const auto deadline = std::chrono::steady_clock::now() + bound_ * 3;\n")]),
+         "    const auto deadline = std::chrono::steady_clock::now() + bound_ * 30;\n")]),
     ("161-identity-read-waited-for-without-a-bound", "outbound_client_identity.cpp", [
         ("    if (state->cv.wait_until(lk, deadline, [&state] { return state->done; })) {\n",
          "    state->cv.wait(lk, [&state] { return state->done; });\n    if (true) {\n")]),

@@ -419,8 +419,8 @@ struct SenderDeps {
     std::shared_ptr<OutboundCircuitBreaker> circuit = std::make_shared<OutboundCircuitBreaker>();
     /// Where the client key of a connection that names a client certificate is read, once for each
     /// send, check and duplicate look (and for a token call to the connection's own host). May be
-    /// null: such a connection is then held with `client_key_unavailable`, never sent without its
-    /// certificate. Must outlive the sender.
+    /// null: such a connection is then held with `client_key_unavailable`, and nothing is
+    /// sent. Must outlive the sender.
     const ClientIdentitySource* client_identities = nullptr;
 };
 

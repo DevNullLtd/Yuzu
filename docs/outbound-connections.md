@@ -555,7 +555,8 @@ that names the member and the rule and never repeats a value.
 - **The client certificate is offered, not trusted.** The certificate, its intermediates and the key are
   always put on the connection. The vendor receives the certificate only when it asks for one and accepts its
   key type and signature type; then the connection proves it holds the key. A vendor that does not ask, or
-  that accepts neither, gets the request without a client certificate, and nothing in Yuzu reports that. The
+  that accepts neither, gets the request without a client certificate, and nothing in Yuzu reports that. A
+  request is never sent when the identity could not be put on the connection. The
   vendor's own certificate is judged by the bundle, the host name and the pins: our certificate changes
   nothing about who is trusted.
 - **A refusal is "not sent".** A certificate that fails the bundle, the host name or a pin, and a
@@ -721,11 +722,11 @@ stops.
 certificate once, on the server that takes the call, before anything is stored and before the host is looked
 up. The certificate's dates are judged first, before the file is opened, then the file, then the pair is put
 on a scratch TLS context to see that the TLS library will use it. A failure is `400`
-`bad_client_key` with fixed text that says either that the certificate is out of date (expired, or not yet
-valid) or that the key cannot be used (missing, unsafe, protected by a passphrase, not a supported key, not
-the key of the certificate, or a pair that the TLS library will not use, such as a chain with an intermediate
-whose RSA key is under 2048 bits). A key that is too large, cannot be read or is not read
-within 5 seconds is reported with the same key text. A
+`bad_client_key` with fixed text that says either that the certificate is out of date (it has expired or is not
+yet valid) or that "the client key cannot be used: it is missing, unsafe, protected by a passphrase, not a
+supported key, not the key of the certificate, not usable by the TLS library with this certificate, or not read
+in time". A pair the TLS library will not use is, for one, a chain with an intermediate whose RSA key is under
+2048 bits. A key that is too large or cannot be read is reported with the same key text. A
 certificate that is not allowed for client use, or whose key type is not supported, is refused earlier, by the
 rules for the text, as `400` `bad_body`; so is a chain in which a certificate that is not self-signed carries a
 SHA-1 or MD5 signature, and the refusal names `tls.client_cert_pem`. A missing folder is `bad_client_key` like a missing file. Nothing is

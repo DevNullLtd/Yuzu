@@ -524,7 +524,7 @@ leaves the request in `needs_resolution` (`probe_retry`, then `probe_timed_out` 
 | `409` | `tls_required` | the connection has TLS settings and the body does not state them (hint: send tls with the settings to keep, or null to remove them) |
 | `400` | `bad_tls` | tls settings are not valid: set a CA bundle, a pin, a client certificate or min_version 1.3, or send null |
 | `400` | `bad_body` | fixed text that starts `tls.ca_pem`, `tls.spki_pins`, `tls.min_version`, `tls.client_cert_pem` or `tls.client_key` (for a wrong shape of the whole object, `tls must be null or an object ...`) and never holds a value |
-| `400` | `bad_client_key` | a create or replace names a client certificate and this server cannot use it: fixed text that says either that the certificate is out of date (expired or not yet valid) or that the key cannot be used (missing, unsafe, protected by a passphrase, not a supported key, not the key of the certificate, or a pair the TLS library will not use, such as a chain with an RSA key under 2048 bits in an intermediate); a key that is too large, cannot be read or is not read within 5 seconds gets the same text. A certificate that is not allowed for client use, one with a weak or unsupported key, and a chain in which a certificate that is not self-signed carries a SHA-1 or MD5 signature are `400` `bad_body` naming `tls.client_cert_pem` instead |
+| `400` | `bad_client_key` | a create or replace names a client certificate and this server cannot use it: fixed text that says either that the certificate is out of date (expired or not yet valid) or that the key cannot be used (missing, unsafe, protected by a passphrase, not a supported key, not the key of the certificate, not usable by the TLS library with this certificate, such as a chain with an RSA key under 2048 bits in an intermediate, or not read in time); a key that is too large or cannot be read gets the same text. The server that answered writes the cause word of the refusal (see the table under "When it holds") to its log. A certificate that is not allowed for client use, one with a weak or unsupported key, and a chain in which a certificate that is not self-signed carries a SHA-1 or MD5 signature are `400` `bad_body` naming `tls.client_cert_pem` instead |
 | `409` | `client_key_unavailable`, `client_certificate_expired` | the test of a staged credential, for a connection that names a client certificate and whose token endpoint is at its own host and port: the key cannot be used, or the certificate is out of date. Nobody is contacted |
 
 **What a read shows.** `tls` is `null`, or `{ca_pem, ca_certificates, spki_pins, min_version, client_cert_pem,
@@ -548,7 +548,7 @@ this section is what you do.
 **What the vendor receives.** Yuzu puts the certificate and the key on every connection to the vendor. The
 vendor receives the certificate only when it asks for one and accepts the key type and signature type. A
 vendor that does not ask, or asks for types that exclude our key, gets the request without the certificate,
-and nothing in Yuzu reports that. Ask the vendor to confirm that it requires a certificate and which key
+and nothing in Yuzu reports that. A request is never sent when the identity could not be put on the connection. Ask the vendor to confirm that it requires a certificate and which key
 types it accepts.
 
 **Where the key goes.** One file per key, named `<name>.key`, in the folder `outbound-client-keys` inside the
@@ -587,31 +587,34 @@ delete the temporary file: `(umask 077; openssl pkey -in protected.key -out plai
 passphrase once.
 
 **In a container.** The shipped Docker Compose files keep `/etc/yuzu/certs` on a named volume (`server-certs`
-in `docker-compose.yml`, `certs` in the reference files), the service is called `server`, the server runs as an
-unprivileged account and the chiselled server image has no shell. Put the file in the volume with a one-shot helper container that runs as root and
-gives the file the server account's numeric owner. Run it on the host that has `vendor_a.key` in the current
-folder, from the folder of the compose file you use:
+in `docker-compose.yml`, `certs` in the reference files) and the service is called `server`. The server runs as
+an unprivileged account and the chiselled server image has no shell. Do not mount that volume into another
+container to place the file: put the file in through the server container, with a tar that carries the numeric
+owner and the modes, streamed to `docker cp`. This needs GNU tar and `vendor_a.key` in the current folder, and
+nothing is written to disk but the key file you already have:
 
 ```
-# the volume that holds /etc/yuzu/certs, found from the running server container
-CERT_VOLUME=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/etc/yuzu/certs"}}{{.Name}}{{end}}{{end}}' "$(docker compose ps -q server)")
-# the numeric owner of the volume's top folder: the image gives it to the server's account (uid:gid)
-SERVER_OWNER=$(docker run --rm -v "$CERT_VOLUME":/certs:ro busybox:1.37 stat -c '%u:%g' /certs)
-# a throwaway container: it makes the folder and installs the file, then goes away
-docker run --rm --user 0 -e OWNER="$SERVER_OWNER" \
-  -v "$CERT_VOLUME":/certs -v "$PWD/vendor_a.key":/in/vendor_a.key:ro busybox:1.37 sh -ceu '
-    uid=${OWNER%:*}; gid=${OWNER#*:}
-    install -d -m 0700 -o "$uid" -g "$gid" /certs/outbound-client-keys
-    install -m 0600 -o "$uid" -g "$gid" /in/vendor_a.key /certs/outbound-client-keys/vendor_a.key
-    stat -c "%u:%g %a %h" /certs/outbound-client-keys/vendor_a.key'
+SERVER_CONTAINER=$(docker compose ps -q server)
+# the numeric owner of the server's own CA file is the server's account (uid/gid)
+OWNER=$(docker cp "$SERVER_CONTAINER":/etc/yuzu/certs/default-ca.pem - | tar --numeric-owner -tvf - | awk '{print $2}')
+SERVER_UID=${OWNER%/*}; SERVER_GID=${OWNER#*/}
+# one tar on a pipe: the folder (0700) and the key file (0600), both with that owner
+tar -cf - --no-recursion --numeric-owner --owner="$SERVER_UID" --group="$SERVER_GID" --mode='u=rwX,go=' \
+  --transform='s,^\.$,outbound-client-keys,;s,^vendor_a\.key$,outbound-client-keys/vendor_a.key,' . vendor_a.key \
+  | docker cp - "$SERVER_CONTAINER":/etc/yuzu/certs
+# read the owner and the mode back
+docker cp "$SERVER_CONTAINER":/etc/yuzu/certs/outbound-client-keys/vendor_a.key - | tar --numeric-owner -tvf -
 ```
 
-The last line prints the owner, the mode and the link count: for example `1000:1000 600 1`, where the owner
-equals `$SERVER_OWNER`. `busybox:1.37` is any small image that has `sh`, `install` and `stat`; use one you
-already trust. If `$SERVER_OWNER` is `0:0` the volume belongs to root, not to the server's account, and a file installed
-for root is refused: set `SERVER_OWNER` to the server's own `uid:gid` instead (the chiselled image runs as
-`1000:1000`). A compose in which several servers share one volume needs the file once; a server with its own
-volume needs its own copy.
+The key goes through the pipe only: no copy of it, and no tar of it, is written to a file. Do not add `-a` to
+`docker cp`: it replaces the owner in the tar with the account the container starts as. The last command prints one
+line such as `-rw------- 1000/1000 1704 ... vendor_a.key`: a regular file (`-`), mode `0600` and the server's
+owner. A file extracted from a tar is a new regular file with one hard link, and `docker cp` does not show the
+link count. If the owner printed is `0/0`, the CA file belongs to root and so would the key: use the server's
+real uid and gid in `SERVER_UID` and `SERVER_GID`. Where the image has `id`, `docker exec "$SERVER_CONTAINER" id -u`
+gives the uid. Then delete the key file you started from, `rm vendor_a.key`, and keep the key in the place where
+you keep your secrets. A server with its own volume needs its own copy; servers that share one volume need it
+once. A replace that names the key, answered without `bad_client_key`, is the check that this server can use it.
 
 **Get both files from a `.pfx`.** A `.pfx` (PKCS#12) file holds the certificate, its intermediates and the key.
 `openssl pkcs12` prints `Bag Attributes` and `subject=` lines between the blocks, and Yuzu refuses a
@@ -638,8 +641,8 @@ cipher. Send the body with `jq -n --rawfile c client.pem '{tls: {client_cert_pem
 `openssl x509 -in client.pem -noout -pubkey | openssl sha256` and `openssl pkey -in vendor_a.key -pubout |
 openssl sha256` print the same value. Save the connection: a refusal is `400` `bad_client_key` and nothing is
 stored. A chain in which a certificate that is not self-signed carries a SHA-1 or MD5 signature is refused as
-`400` `bad_body` naming `tls.client_cert_pem`, like a weak or unsupported key in our certificate. A pair the TLS
-library will not use, such as an intermediate with an RSA key under 2048 bits, is `400` `bad_client_key`. Read the connection and compare
+`400` `bad_body` naming `tls.client_cert_pem`, like a weak or unsupported key in our certificate. A pair not usable by the TLS
+library with this certificate, such as an intermediate with an RSA key under 2048 bits, is `400` `bad_client_key`. Read the connection and compare
 `tls.client_certificate.sha256` with `openssl x509 -in client.pem -outform DER | openssl dgst -sha256 -hex`,
 look at `not_after`, and send one request. A saved connection whose chain the write rules refuse is listed
 and described, its requests hold, and no other connection is affected.
@@ -651,10 +654,12 @@ name. Anyone who is root on the server, or the account the server runs as, can r
 write connections can point a connection at any key file in this folder by its name, but cannot read it, and a
 signature made in a handshake is good for that one connection only, so naming a wrong host does not give the key
 away. Even so, a writer can make a connection use any key in the folder, so treat the right to write
-connections as the right to use every key there, and give each vendor its own key. Under TLS 1.2 our
-certificate (not the key) is readable on the network path, and a server that is not the vendor can see it
+connections as the right to use every key there, and give each vendor its own key. Any container that mounts the
+same volume and runs with the same numeric user id can read the key too, so give the volume to no other
+container than those that need it. Under TLS 1.2 our
+certificate (not the key) can be read on the network path, and a server that is not the vendor can see it
 before it is refused. `min_version` `"1.3"` hides it from the network path, not from a server that is
-connected to. Nobody but the vendor sees the key or any request byte.
+connected to. Nobody sees the key, and nobody but the vendor sees any request byte.
 
 **Rotate a certificate or a key.** Never overwrite a key file in place: the certificate would stop matching
 and every request would hold as `client_key_unavailable`. Use a new name.
@@ -704,7 +709,7 @@ holds the key's name and one cause word, never a path:
 | `not_a_key` | the file is not an unencrypted PEM private key (a passphrase counts) |
 | `mismatch` | the key is not the key of the first certificate |
 | `unsupported` | the stored settings do not name a usable certificate and key name |
-| `unusable` | the TLS library will not use the pair |
+| `unusable` | the pair is not usable by the TLS library with this certificate |
 | `expired` | our certificate is expired or not yet valid |
 | `timeout` | reading the key took longer than 5 seconds, or an earlier read is not finished (a server reads one key at a time, so every connection with a client certificate is refused at once while one read is stalled) |
 

@@ -11222,9 +11222,12 @@ groups:
         # Requests of a connection with a client certificate are held because the leader could
         # not use the key file (client_key_unavailable) or our certificate is out of date
         # (client_certificate_expired). A held request is tried again every 60 seconds, so the
-        # counter keeps rising for as long as the fault lasts and this alert stays firing until
-        # it is repaired. Only the server that leads sends, so the series of the leader is the
-        # one that rises; a server that lacks the key file shows it when it takes over.
+        # counter keeps rising while requests of such a connection are queued and the fault lasts.
+        # Only a held send or a held check of an unclear send is counted: a duplicate look, a test
+        # of a staged credential and a create or replace are not, and a paused or idle connection
+        # produces nothing. A quiet alert therefore does not show that the fault is repaired.
+        # Only the server that leads sends, so the series of the leader is the one that rises; a
+        # server that lacks the key file shows it when it takes over.
         expr: |
           sum by (job, instance, reason) (
             increase(yuzu_server_outbound_authorization_refused_total{reason=~"client_key_unavailable|client_certificate_expired"}[10m])

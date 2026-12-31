@@ -62,7 +62,7 @@ holds the `#include` directive, so a commented-out include neither satisfies nor
      neither outbound_client_identity.hpp nor outbound_tls.hpp includes an OpenSSL header.
  19. Client identity, use. outbound_transport.cpp calls `apply_client_identity(` exactly once, inside
      `apply_tls`, with its result checked (`!apply_client_identity(...)` then `return false;`: a
-     request whose settings name a certificate is never sent without it). It calls
+     request whose identity cannot be put on the connection is never sent). It calls
      `client_identity_present(` exactly once, negated, as part of the condition that ends the call
      NotSent InvalidRequest and before the first `vet_delivery_destination(` (no lookup for a
      request whose identity and settings disagree). It puts no certificate or key on a context

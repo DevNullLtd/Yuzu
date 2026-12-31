@@ -227,8 +227,9 @@ MUTANTS = [
     ("53-trial-expired-certificate-read-as-an-unavailable-key", [
         ("        if (identity.error() == ClientIdentityFault::CertificateExpired) {",
          "        if (false) {")]),
-    # With no key source the call is made without the certificate. Killed by "with no source a test
-    # whose call names a certificate is not made".
+    # With no key source the call is made with no identity on it, though the settings name a
+    # certificate. Killed by "with no source a test whose
+    # call names a certificate is not made".
     ("54-trial-no-source-calls-without-the-certificate", [
         ("    const auto identity = load_token_identity(cfg_.client_identities, next->connection.spec);\n",
          "    const auto identity = cfg_.client_identities == nullptr\n"

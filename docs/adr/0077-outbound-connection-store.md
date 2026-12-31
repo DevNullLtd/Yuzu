@@ -175,7 +175,8 @@ administrator, so it must not let the server be pointed at internal addresses.
 
     A create or a replace that names a client certificate loads the identity once, before the store is written
     and before the host is looked up, and refuses `400` `bad_client_key` when the certificate is out of date or
-    the key cannot be used. Once the pair matches, it is put on a scratch client context, so a pair that the TLS
+    the key cannot be used: it is missing, unsafe, protected by a passphrase, not a supported key, not the key
+    of the certificate, not usable by the TLS library with this certificate, or not read in time. Once the pair matches, it is put on a scratch client context, so a pair that the TLS
     library will not use (an intermediate with an RSA key under 2048 bits, for one) is refused at the write with
     the same answer. A chain in which a certificate that is not self-signed carries a SHA-1 or MD5 signature is
     refused earlier by the write rules, as `400` `bad_body` naming `tls.client_cert_pem`. A stored row is read
@@ -195,7 +196,7 @@ administrator, so it must not let the server be pointed at internal addresses.
     the certificate during the first handshake, because it comes before any request byte. A vendor that asks
     later, by renegotiating, and every refusal under TLS 1.3, can arrive after the request was written and are
     unclear. A request that only reads is a failed read under both versions and is tried again. Under TLS 1.2
-    our certificate (not the key) is readable on the network path; `min_version` `"1.3"` hides it.
+    our certificate (not the key) can be read on the network path; `min_version` `"1.3"` hides it.
 
     *Accepted risks (2026-12-31, accepted by the product owner).* The vendor credential is not asked for again
     when the certificate or the key name changes, because they decide what the connection shows to the vendor

@@ -729,7 +729,8 @@ std::string_view client_identity_fault_text(ClientIdentityFault fault) noexcept 
     return fault == ClientIdentityFault::CertificateExpired
                ? "the client certificate is out of date: it has expired or is not yet valid"
                : "the client key cannot be used: it is missing, unsafe, protected by a "
-                 "passphrase, not a supported key or not the key of the certificate";
+                 "passphrase, not a supported key, not the key of the certificate, not usable by "
+                 "the TLS library with this certificate, or not read in time";
 }
 
 Refusal refusal_of(ConnectionError error) noexcept {
@@ -781,10 +782,9 @@ Refusal refusal_of(ConnectionError error) noexcept {
     case E::BadClientKey:
         return caller(400, "the client certificate or key cannot be used on this server");
     case E::ClientKeyUnavailable:
-        return {409,
-                "the client key of this connection cannot be used",
+        return {409, "the client key of this connection cannot be used",
                 "put the key file the connection names on this server, readable by the server's "
-                "account only and matching the certificate, then test again",
+                "account only and matching the certificate, or replace the pair, then test again",
                 false, false};
     case E::ClientCertificateExpired:
         return {409,

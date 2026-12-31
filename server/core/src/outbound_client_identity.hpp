@@ -13,7 +13,7 @@
 /// path, not OpenSSL's error text, not the certificate.
 ///
 /// A pair that loads can be put on a TLS client context: the load tries it on a scratch context and
-/// refuses it when the library will not use it (a weak intermediate, a weak signature).
+/// refuses it when the library will not use it (for example an intermediate with a weak key).
 ///
 /// The read of the key file is bounded (kKeyReadBound). A read that does not return in time is
 /// refused as a timeout and its source takes no other read until that one returns.
@@ -157,8 +157,9 @@ private:
 [[nodiscard]] bool apply_client_identity(ssl_ctx_st* ctx, const ClientIdentity& identity) noexcept;
 
 /// May this request go out? The settings name a client certificate exactly when an identity is
-/// there: a certificate with no identity would go out without it, and an identity with no
-/// certificate named would present one the connection does not have.
+/// there: a request whose settings name a certificate but has no identity is not sent, and neither
+/// is one with an identity and no certificate named. (Whether a vendor is shown the certificate
+/// is its own choice: it must ask for one.)
 [[nodiscard]] bool client_identity_present(const std::optional<TlsSettings>& tls,
                                            const ClientIdentityPtr& identity) noexcept;
 

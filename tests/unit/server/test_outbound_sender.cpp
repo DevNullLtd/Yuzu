@@ -4639,8 +4639,8 @@ TEST_CASE("sender client key: a fault the source reports maps to its own refusal
           "client_certificate_expired");
 }
 
-TEST_CASE("sender client key: with no source a connection that names a certificate is held, never "
-          "sent without it",
+TEST_CASE("sender client key: with no source a connection that names a certificate is held and "
+          "nothing is sent",
           "[outbound_sender][outbound_client_key]") {
     YUZU_NEEDS_CLIENT_KEY_FILES();
     ClientIdentityFixture ids;

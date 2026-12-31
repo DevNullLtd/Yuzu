@@ -315,7 +315,7 @@ struct TokenCall {
 
 /// The identity one call carries: a fresh load from `source` when `tls` names a client
 /// certificate, an empty pointer when it names none. A certificate named with no source is
-/// `KeyUnavailable`: a call never goes out without the certificate its settings name.
+/// `KeyUnavailable`: a call is never made when the identity its settings name could not be loaded.
 [[nodiscard]] std::expected<ClientIdentityPtr, ClientIdentityFault>
 load_client_identity(const ClientIdentitySource* source, const std::optional<TlsSettings>& tls);
 

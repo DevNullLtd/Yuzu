@@ -360,7 +360,8 @@ std::vector<std::string> split_pins(std::string_view text) {
 
 /// The trust settings of a connection from the columns of its connection_tls row, which start at
 /// `first`: the row's key, then the CA bundle, the pins, the floor, the client certificate and the
-/// key name, the CA bundle and the certificate present on the first row of a connection only.
+/// key name; the CA bundle, the pins and the client certificate are present on the first row of a
+/// connection only.
 /// False when the row is not one the store wrote: a column that is NULL, a floor that is not a
 /// name, a CA bundle, a list of pins or a client chain that is not in its canonical form, or
 /// settings that validate_stored_tls refuses. A client chain is read by its form: one that the
