@@ -3016,9 +3016,10 @@ struct DefaultLoggerCapture {
         spdlog::set_default_logger(std::make_shared<spdlog::logger>("fix-order", sink));
     }
     ~DefaultLoggerCapture() {
-        // set_default_logger registered it by name: take it out before restoring.
-        spdlog::drop("fix-order");
+        // Restore first: dropping the current default would leave it null for a moment.
+        // set_default_logger registered the capture logger by name, so drop it after.
         spdlog::set_default_logger(saved);
+        spdlog::drop("fix-order");
     }
 };
 
