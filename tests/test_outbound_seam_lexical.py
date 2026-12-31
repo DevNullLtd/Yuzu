@@ -30,6 +30,18 @@ Live from PR 1.2:
  12. `outbound_pack.{hpp,cpp}` construct no `json_pointer`; `parse_pack_pointer` builds them all.
  13. `server.cpp` calls `load_packs(kBundledOutboundPacks)` and the failure branch sets
      `startup_failed_`. A source scan only; it does not prove behaviour.
+Live from the pack store PR:
+ 20. the pack store's wiring in `server.cpp`: made once, after the packs are loaded and before the
+     connection store; the start refused (`startup_failed_ = true`) both when it is not open and
+     when `record_shipped_packs(*outbound_pack_store_, kBundledOutboundPacks,
+     yuzu::kFullVersionString, metrics_)` returns false; that call made once; the member declared;
+     reset in `stop()` after the web listener's join and before the pool. A source scan; it does
+     not prove behaviour.
+ 21. among production sources only `server.cpp`, `health_routes.cpp` / `health_routes.hpp` and the
+     store's own two files include `outbound_pack_store.hpp`: the store is a record, nothing sends
+     from it.
+21b. the pack store's `look_up` makes one database call: the key and the digest are read in one
+     snapshot, so another server's commit is seen by both or by neither.
 Live from PR 1.1c-2:
   6. every header name in the brace list of `forbidden_header` in `outbound_transport.cpp` (the
      names the transport owns) is also reserved by the registry (`kReservedHeaders` or the
@@ -46,6 +58,13 @@ Live from PR 1.7:
  17. `outbound_sender.cpp` starts a thread only inside `WorkerGroup`, whose destructor and
      `join_all` join every thread; it never detaches one. So the one join of the sender thread in
      `server.cpp` covers every worker `run()` started. A source scan; it does not prove behaviour.
+Live from the stricter address check:
+ 22. the address rules of an outbound connection in `server.cpp`: ONE `AddressRules` object, made
+     before the connection store from the `--oidc-nat64-prefix` parse (a failed parse sets
+     `startup_failed_` in the else branch), held in `outbound_address_rules_`, and handed to the
+     sender's transport, the credential test's transport and the connection routes, and nowhere
+     else: every `.address_rules` assignment is that member, none is null. A source scan; it does
+     not prove behaviour.
 Live from PR 1.10:
  15 (extended), 16 (extended). the retention instance (`outbound_request_retention_`) is declared
      and made after the request store, and reset after the preflight thread is joined and before
@@ -68,13 +87,6 @@ Live from the TLS trust settings (3.3a):
      `PreparedRequest` and that call `to_prepared_request(` are the known ones, so a new send path
      fails here until it is classified; the replay preview prepares a request for display only and
      has no transport.
-Live from the stricter address check:
- 22. the address rules of an outbound connection in `server.cpp`: ONE `AddressRules` object, made
-     before the connection store from the `--oidc-nat64-prefix` parse (a failed parse sets
-     `startup_failed_` in the else branch), held in `outbound_address_rules_`, and handed to the
-     sender's transport, the credential test's transport and the connection routes, and nowhere
-     else: every `.address_rules` assignment is that member, none is null. A source scan; it does
-     not prove behaviour.
 Check 3 has no target yet (no file includes an outbound store): it is a function with a synthetic
 mutant (a self-test input that must fail) so a target-less check cannot rot. A later PR makes it
 live and extends ONE_ONE_FILES.
@@ -325,6 +337,84 @@ def check6(transport_text, registry_text):
     ]
 
 
+# --- the address rules of an outbound connection (check 22) -----------------------------------
+_RULES_MAKE_RE = re.compile(r"\bmake_(?:shared|unique)\s*<\s*(?:const\s+)?(?:\w+\s*::\s*)*AddressRules\s*>")
+_RULES_NEW_RE = re.compile(r"\bnew\s+(?:\w+\s*::\s*)*AddressRules\b")
+_RULES_ASSIGN_RE = re.compile(r"\.\s*address_rules\s*=\s*([^,}\n]*)")
+_RULES_MEMBER = "outbound_address_rules_"
+_RULES_IF_RE = re.compile(
+    r"\bif\s*\(\s*auto\s+(\w+)\s*=\s*(?:\w+\s*::\s*)*parse_nat64_prefix_list\s*\(\s*"
+    r"cfg_\s*\.\s*oidc_nat64_prefixes\s*\)\s*\)\s*\{")
+_TRANSPORT_MAKE_RE = re.compile(r"\bmake_unique\s*<\s*outbound::HttplibOutboundTransport\s*>\s*\(")
+
+
+def check22(server_text):
+    """Problems with the address rules of an outbound connection in server.cpp: not one object made
+    once, not made before the connection store, not built from the `--oidc-nat64-prefix` parse
+    with a failed parse refusing the start, not held in `outbound_address_rules_`, not handed to
+    each of the two transports and to the connection routes, a third transport, or an
+    `.address_rules` set to anything but that member (null included). A source scan: it says
+    nothing about what runs."""
+    code = _strip_comments(server_text)
+    problems = []
+
+    def first(pattern):
+        found = re.search(pattern, code)
+        return None if found is None else found.start()
+
+    makes = list(_RULES_MAKE_RE.finditer(code))
+    if len(makes) != 1 or _RULES_NEW_RE.search(code):
+        problems.append("the address rules are not made exactly once, with make_shared")
+    made = makes[0] if makes else None
+    store = first(r"make_unique\s*<\s*outbound::OutboundConnectionStore\s*>")
+    if made is None or store is None or made.start() > store:
+        problems.append("the address rules are not made before the connection store")
+    parsed = False
+    if made is not None:
+        ifs = list(_RULES_IF_RE.finditer(code, 0, made.start()))
+        if ifs:
+            found = ifs[-1]
+            close = _closing(code, found.end() - 1)
+            body = code[found.end():close] if close >= 0 else ""
+            tail = code[close + 1:] if close >= 0 else ""
+            other = re.match(r"\s*else\s*\{", tail)
+            refused = False
+            if other:
+                end = _closing(tail, other.end() - 1)
+                refused = bool(re.search(r"\bstartup_failed_\s*=\s*true\s*;",
+                                         tail[other.end():end if end >= 0 else len(tail)]))
+            uses = re.search(r"\bnat64_prefixes\s*=\s*std::move\s*\(\s*\*\s*" + found.group(1)
+                             + r"\s*\)", body)
+            parsed = close > made.start() and refused and bool(uses)
+    if not parsed:
+        problems.append("the address rules are not built from the --oidc-nat64-prefix parse, or a "
+                        "failed parse does not refuse the start")
+    if first(r"\bshared_ptr\s*<\s*const\s+(?:\w+\s*::\s*)*AddressRules\s*>\s*" + _RULES_MEMBER
+             + r"\s*;") is None:
+        problems.append("outbound_address_rules_ is not declared as a shared_ptr<const AddressRules>")
+    assigns = [m.group(1).strip() for m in _RULES_ASSIGN_RE.finditer(code)]
+    if assigns != [_RULES_MEMBER] * 3:
+        problems.append("the address rules are not given three times, each as outbound_address_rules_")
+    transports = list(_TRANSPORT_MAKE_RE.finditer(code))
+    if len(transports) != 2:
+        problems.append("server.cpp does not make exactly two outbound transports")
+    for m in transports:
+        close = _closing(code, m.end() - 1)
+        args = code[m.end():close if close >= 0 else len(code)]
+        if not re.search(r"TransportConfig\s*\{\s*\.\s*address_rules\s*=\s*" + _RULES_MEMBER
+                         + r"\s*\}", args):
+            problems.append("an outbound transport is not made with the address rules")
+    routes = re.search(r"\bOutboundConnectionRoutes::Deps\s*\{", code)
+    if routes is None:
+        problems.append("the connection routes are not wired")
+    else:
+        end = _closing(code, routes.end() - 1)
+        if not re.search(r"\.\s*address_rules\s*=\s*" + _RULES_MEMBER + r"\s*,",
+                         code[routes.end():end if end >= 0 else len(code)]):
+            problems.append("the connection routes do not get the address rules")
+    return problems
+
+
 # --- contract rows (check 9) -----------------------------------------------------------------
 _ROWS_RE = re.compile(r"\bkRows\w*\s*\[\s*\]\s*=\s*\{(.*?)\n\s*\};", re.DOTALL)
 _STR_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
@@ -503,6 +593,105 @@ def check15(server_text):
     if retention_reset is None or resets[2] is None or retention_reset > resets[2]:
         problems.append("the retention is not reset before the request store")
     return problems
+
+
+# --- the pack store's wiring (check 20) -------------------------------------------------------
+_PACK_STORE_MAKE_RE = re.compile(r"\bmake_unique\s*<\s*outbound::OutboundPackStore\s*>")
+_PACK_STORE_DECL_RE = re.compile(
+    r"std::unique_ptr\s*<\s*outbound::OutboundPackStore\s*>\s*outbound_pack_store_\s*;")
+_PACK_STORE_RESET_RE = re.compile(r"\boutbound_pack_store_\s*\.\s*reset\s*\(\s*\)")
+_PACK_STORE_OPEN_RE = re.compile(
+    r"if\s*\(\s*!\s*outbound_pack_store_\s*->\s*is_open\s*\(\s*\)\s*\)\s*\{(.*?)\n\s*\}",
+    re.DOTALL)
+_RECORD_CALL_RE = re.compile(r"\brecord_shipped_packs\s*\(")
+_RECORD_BRANCH_RE = re.compile(
+    r"if\s*\(\s*!\s*(?:outbound\s*::\s*)?record_shipped_packs\s*\(\s*\*\s*outbound_pack_store_"
+    r"\s*,\s*kBundledOutboundPacks\s*,\s*yuzu\s*::\s*kFullVersionString\s*,\s*metrics_\s*\)"
+    r"\s*\)\s*\{(.*?)\n\s*\}", re.DOTALL)
+_STARTUP_FAILED_RE = re.compile(r"\bstartup_failed_\s*=\s*true\s*;")
+
+
+def check20(server_text):
+    """Problems with the pack store's wiring in server.cpp: not made exactly once, not made after
+    the packs are loaded and before the connection store, the start not refused when the store is
+    not open or when `record_shipped_packs(*outbound_pack_store_, kBundledOutboundPacks,
+    yuzu::kFullVersionString, metrics_)` returns false, that call not made exactly once, the member
+    not declared, or the store not reset exactly once, in the function that resets it, after the
+    web listener's join and before the pool. A source scan: it says nothing about what runs."""
+    code = _strip_comments(server_text)
+    problems = []
+    makes = list(_PACK_STORE_MAKE_RE.finditer(code))
+    loaded = _BOOT_CALL_RE.search(code)
+    connection = re.search(r"\bmake_unique\s*<\s*outbound::OutboundConnectionStore\s*>", code)
+    if len(makes) != 1:
+        problems.append("the pack store is not made exactly once, with make_unique")
+    elif loaded is None or connection is None or not (
+            loaded.start() < makes[0].start() < connection.start()):
+        problems.append("the pack store is not made after the packs are loaded and before the "
+                        "connection store")
+    opened = list(_PACK_STORE_OPEN_RE.finditer(code))
+    if len(opened) != 1 or not _STARTUP_FAILED_RE.search(opened[0].group(1)):
+        problems.append("the start is not refused when the pack store is not open")
+    calls = list(_RECORD_CALL_RE.finditer(code))
+    branches = list(_RECORD_BRANCH_RE.finditer(code))
+    if len(calls) != 1:
+        problems.append("record_shipped_packs is not called exactly once")
+    if len(branches) != 1 or not _STARTUP_FAILED_RE.search(branches[0].group(1)):
+        problems.append("the start is not refused when record_shipped_packs returns false, with "
+                        "the shipped packs, the build version and the metrics registry")
+    if len(_PACK_STORE_DECL_RE.findall(code)) != 1:
+        problems.append("the member outbound_pack_store_ is not declared")
+    resets = [m.start() for m in _PACK_STORE_RESET_RE.finditer(code)]
+    fn = _enclosing_function(code, resets[0]) if len(resets) == 1 else None
+    order = []
+    if fn is not None:
+        region = code[fn[0]:fn[1]]
+        for pattern in (r"\bweb_thread_\s*\.\s*join\s*\(\s*\)",
+                        _PACK_STORE_RESET_RE.pattern,
+                        r"\bpg_pool_\s*\.\s*reset\s*\(\s*\)"):
+            found = re.search(pattern, region)
+            order.append(None if found is None else found.start())
+    if fn is None or None in order or order != sorted(order):
+        problems.append("the pack store is not reset exactly once, after the web listener's join "
+                        "and before the pool")
+    return problems
+
+
+# --- who includes the pack store (check 21) ---------------------------------------------------
+PACK_STORE_HEADER = "outbound_pack_store.hpp"
+PACK_STORE_INCLUDERS = frozenset({
+    "server/core/src/server.cpp",
+    "server/core/src/health_routes.cpp",
+    "server/core/src/health_routes.hpp",
+    "server/core/src/outbound_pack_store.hpp",
+    "server/core/src/outbound_pack_store.cpp",
+})
+
+
+def check21(files):
+    """Production files that include outbound_pack_store.hpp and are not one of
+    PACK_STORE_INCLUDERS. `files` maps relative paths to text (production sources only)."""
+    return sorted(
+        rel
+        for rel, text in files.items()
+        if rel not in PACK_STORE_INCLUDERS
+        and any(i.rpartition("/")[2] == PACK_STORE_HEADER for i in _INCLUDE_RE.findall(text))
+    )
+
+
+_LOOK_UP_RE = re.compile(r"\blook_up\s*\(\s*PGconn\b[^;{}]*\)\s*\{(.*?)\n\}", re.DOTALL)
+_DB_CALL_RE = re.compile(r"\b(?:exec_params|exec|PQexec\w*|PQsend\w*)\s*\(")
+
+
+def check21b(store_text):
+    """Problems with the pack store's look-up: not defined exactly once, or its body does not make
+    exactly one database call. A source scan: it does not read the SQL, and
+    it does not see a read moved to another function or a call that a loop makes twice."""
+    bodies = _LOOK_UP_RE.findall(_strip_comments(store_text))
+    if len(bodies) != 1:
+        return ["look_up is not defined exactly once"]
+    calls = len(_DB_CALL_RE.findall(bodies[0]))
+    return [] if calls == 1 else [f"look_up makes {calls} database calls, not one"]
 
 
 # --- the credential test's wiring and teardown order (check 16b) -------------------------------
@@ -1032,84 +1221,6 @@ class Check18(unittest.TestCase):
         self.assertTrue(check18({}))
 
 
-# --- the address rules of an outbound connection (check 22) -----------------------------------
-_RULES_MAKE_RE = re.compile(r"\bmake_(?:shared|unique)\s*<\s*(?:const\s+)?(?:\w+\s*::\s*)*AddressRules\s*>")
-_RULES_NEW_RE = re.compile(r"\bnew\s+(?:\w+\s*::\s*)*AddressRules\b")
-_RULES_ASSIGN_RE = re.compile(r"\.\s*address_rules\s*=\s*([^,}\n]*)")
-_RULES_MEMBER = "outbound_address_rules_"
-_RULES_IF_RE = re.compile(
-    r"\bif\s*\(\s*auto\s+(\w+)\s*=\s*(?:\w+\s*::\s*)*parse_nat64_prefix_list\s*\(\s*"
-    r"cfg_\s*\.\s*oidc_nat64_prefixes\s*\)\s*\)\s*\{")
-_TRANSPORT_MAKE_RE = re.compile(r"\bmake_unique\s*<\s*outbound::HttplibOutboundTransport\s*>\s*\(")
-
-
-def check22(server_text):
-    """Problems with the address rules of an outbound connection in server.cpp: not one object made
-    once, not made before the connection store, not built from the `--oidc-nat64-prefix` parse
-    with a failed parse refusing the start, not held in `outbound_address_rules_`, not handed to
-    each of the two transports and to the connection routes, a third transport, or an
-    `.address_rules` set to anything but that member (null included). A source scan: it says
-    nothing about what runs."""
-    code = _strip_comments(server_text)
-    problems = []
-
-    def first(pattern):
-        found = re.search(pattern, code)
-        return None if found is None else found.start()
-
-    makes = list(_RULES_MAKE_RE.finditer(code))
-    if len(makes) != 1 or _RULES_NEW_RE.search(code):
-        problems.append("the address rules are not made exactly once, with make_shared")
-    made = makes[0] if makes else None
-    store = first(r"make_unique\s*<\s*outbound::OutboundConnectionStore\s*>")
-    if made is None or store is None or made.start() > store:
-        problems.append("the address rules are not made before the connection store")
-    parsed = False
-    if made is not None:
-        ifs = list(_RULES_IF_RE.finditer(code, 0, made.start()))
-        if ifs:
-            found = ifs[-1]
-            close = _closing(code, found.end() - 1)
-            body = code[found.end():close] if close >= 0 else ""
-            tail = code[close + 1:] if close >= 0 else ""
-            other = re.match(r"\s*else\s*\{", tail)
-            refused = False
-            if other:
-                end = _closing(tail, other.end() - 1)
-                refused = bool(re.search(r"\bstartup_failed_\s*=\s*true\s*;",
-                                         tail[other.end():end if end >= 0 else len(tail)]))
-            uses = re.search(r"\bnat64_prefixes\s*=\s*std::move\s*\(\s*\*\s*" + found.group(1)
-                             + r"\s*\)", body)
-            parsed = close > made.start() and refused and bool(uses)
-    if not parsed:
-        problems.append("the address rules are not built from the --oidc-nat64-prefix parse, or a "
-                        "failed parse does not refuse the start")
-    if first(r"\bshared_ptr\s*<\s*const\s+(?:\w+\s*::\s*)*AddressRules\s*>\s*" + _RULES_MEMBER
-             + r"\s*;") is None:
-        problems.append("outbound_address_rules_ is not declared as a shared_ptr<const AddressRules>")
-    assigns = [m.group(1).strip() for m in _RULES_ASSIGN_RE.finditer(code)]
-    if assigns != [_RULES_MEMBER] * 3:
-        problems.append("the address rules are not given three times, each as outbound_address_rules_")
-    transports = list(_TRANSPORT_MAKE_RE.finditer(code))
-    if len(transports) != 2:
-        problems.append("server.cpp does not make exactly two outbound transports")
-    for m in transports:
-        close = _closing(code, m.end() - 1)
-        args = code[m.end():close if close >= 0 else len(code)]
-        if not re.search(r"TransportConfig\s*\{\s*\.\s*address_rules\s*=\s*" + _RULES_MEMBER
-                         + r"\s*\}", args):
-            problems.append("an outbound transport is not made with the address rules")
-    routes = re.search(r"\bOutboundConnectionRoutes::Deps\s*\{", code)
-    if routes is None:
-        problems.append("the connection routes are not wired")
-    else:
-        end = _closing(code, routes.end() - 1)
-        if not re.search(r"\.\s*address_rules\s*=\s*" + _RULES_MEMBER + r"\s*,",
-                         code[routes.end():end if end >= 0 else len(code)]):
-            problems.append("the connection routes do not get the address rules")
-    return problems
-
-
 # --- the live run ----------------------------------------------------------------------------
 def real_check7_hits(root=ROOT):
     return check7(read_scope(root, CHECK7_SCOPE))
@@ -1357,6 +1468,130 @@ class Check16(unittest.TestCase):
                                      "preflight_runner_thread_.join();")))
         self.assertTrue(check16(self.GOOD.replace("    preflight_runner_thread_.join();\n", "")))
         self.assertTrue(check16(""))
+
+
+class Check20(unittest.TestCase):
+    GOOD = """
+    std::unique_ptr<outbound::OutboundPackStore> outbound_pack_store_;
+    auto packs = outbound::load_packs(kBundledOutboundPacks);
+    if (pg_pool_ && !startup_failed_) {
+        outbound_pack_store_ = std::make_unique<outbound::OutboundPackStore>(*pg_pool_);
+        if (!outbound_pack_store_->is_open()) {
+            spdlog::error("x");
+            startup_failed_ = true;
+        } else if (!outbound::record_shipped_packs(*outbound_pack_store_, kBundledOutboundPacks,
+                                                   yuzu::kFullVersionString, metrics_)) {
+            spdlog::error("y");
+            startup_failed_ = true;
+        }
+    }
+    c = std::make_unique<outbound::OutboundConnectionStore>(*p);
+    void ServerImpl::stop() {
+        web_thread_.join();
+        outbound_connection_store_.reset();
+        outbound_pack_store_.reset();
+        pg_pool_.reset();
+    }
+"""
+
+    def test_the_pack_store_wiring_in_the_real_tree(self):
+        text = (ROOT / SERVER_CPP).read_text(encoding="utf-8", errors="replace")
+        self.assertEqual([], check20(text))
+
+    def test_check20_mutants(self):
+        self.assertEqual([], check20(self.GOOD))
+        g = self.GOOD
+        swap = lambda a, b: g.replace(a, "@@").replace(b, a).replace("@@", b)
+        for old, new in (
+                # not made, made twice, made before the packs load, made after the connection store
+                ("outbound_pack_store_ = std::make_unique<outbound::OutboundPackStore>(*pg_pool_);",
+                 ""),
+                ("outbound_pack_store_ = std::make_unique<outbound::OutboundPackStore>(*pg_pool_);",
+                 "outbound_pack_store_ = std::make_unique<outbound::OutboundPackStore>(*pg_pool_);"
+                 "\n        outbound_pack_store_ = std::make_unique<outbound::OutboundPackStore>"
+                 "(*pg_pool_);"),
+                # an open failure that does not refuse
+                ("            spdlog::error(\"x\");\n            startup_failed_ = true;\n",
+                 "            spdlog::error(\"x\");\n"),
+                # a record failure that does not refuse
+                ("            spdlog::error(\"y\");\n            startup_failed_ = true;\n",
+                 "            spdlog::error(\"y\");\n"),
+                # the open test gone
+                ("if (!outbound_pack_store_->is_open())", "if (false)"),
+                # the record call with other arguments, negation dropped, or made twice
+                ("kBundledOutboundPacks,\n                                                   "
+                 "yuzu::kFullVersionString", "kBundledOutboundPacks,\n"
+                 "                                                   \"\""),
+                ("else if (!outbound::record_shipped_packs", "else if (outbound::record_shipped_packs"),
+                ("yuzu::kFullVersionString, metrics_)", "yuzu::kFullVersionString, other_)"),
+                ("    c = std::make_unique", "    record_shipped_packs(a);\n    c = std::make_unique"),
+                # no member, no reset, reset twice
+                ("    std::unique_ptr<outbound::OutboundPackStore> outbound_pack_store_;\n", ""),
+                ("        outbound_pack_store_.reset();\n", ""),
+                ("        outbound_pack_store_.reset();\n",
+                 "        outbound_pack_store_.reset();\n        outbound_pack_store_.reset();\n"),
+                # no join, no pool reset
+                ("        web_thread_.join();\n", ""),
+                ("        pg_pool_.reset();\n", "")):
+            self.assertIn(old, g)
+            self.assertTrue(check20(g.replace(old, new)), old)
+        # order: before the join, after the pool, made before the packs load, after the connection
+        self.assertTrue(check20(swap("web_thread_.join();", "outbound_pack_store_.reset();")))
+        self.assertTrue(check20(swap("outbound_pack_store_.reset();", "pg_pool_.reset();")))
+        load = "    auto packs = outbound::load_packs(kBundledOutboundPacks);\n"
+        self.assertIn(load, g)
+        self.assertTrue(check20(g.replace(load, "").replace(
+            "    void ServerImpl::stop()", load + "    void ServerImpl::stop()")))
+        self.assertTrue(check20(g.replace(load, "")))
+        made = "outbound_pack_store_ = std::make_unique<outbound::OutboundPackStore>(*pg_pool_);"
+        late = g.replace(made, "").replace(
+            "    void ServerImpl::stop()",
+            "    " + made + "\n    void ServerImpl::stop()")
+        self.assertTrue(check20(late))
+        # a comment is not code
+        self.assertTrue(check20(g.replace("        outbound_pack_store_.reset();\n",
+                                          "        // outbound_pack_store_.reset();\n")))
+        self.assertTrue(check20(""))
+
+
+class Check21(unittest.TestCase):
+    INC = '#include "outbound_pack_store.hpp"\n'
+
+    def test_the_real_includers(self):
+        files = {}
+        for p in sorted((ROOT / "server/core/src").rglob("*")):
+            if p.suffix in (".cpp", ".hpp"):
+                files[p.relative_to(ROOT).as_posix()] = p.read_text(
+                    encoding="utf-8", errors="replace")
+        self.assertEqual([], check21(files))
+        # not vacuous: the server's own wiring file includes it
+        self.assertIn(self.INC.strip(), files[SERVER_CPP])
+
+    def test_check21_mutants(self):
+        self.assertEqual([], check21({"server/core/src/server.cpp": self.INC,
+                                      "server/core/src/health_routes.cpp": self.INC}))
+        for rel in ("server/core/src/outbound_sender.cpp",
+                    "server/core/src/outbound_request_store.cpp",
+                    "server/core/src/webhook_store.cpp",
+                    "server/core/src/mcp_server.cpp",
+                    "server/core/src/outbound_pack_store_extra.cpp",
+                    "agents/core/src/agent.cpp"):
+            self.assertEqual([rel], check21({rel: self.INC}), rel)
+        # a path prefix does not hide it; a commented include is not one
+        self.assertEqual(["server/core/src/rest_api_v1.cpp"], check21(
+            {"server/core/src/rest_api_v1.cpp": '#include "server/core/src/outbound_pack_store.hpp"\n'}))
+        self.assertEqual([], check21({"server/core/src/rest_api_v1.cpp": "// " + self.INC}))
+
+    def test_the_look_up_is_one_statement(self):
+        text = (ROOT / "server/core/src/outbound_pack_store.cpp").read_text(encoding="utf-8")
+        self.assertEqual([], check21b(text))
+        call = "    const pg::PgResult res = pg::exec_params("
+        head = "std::optional<Look> look_up("
+        at = text.index(call, text.index(head))
+        self.assertTrue(check21b(text[:at] + "    pg::exec_params(conn, a, b);\n" + text[at:]))
+        self.assertTrue(check21b(text[:at] + "    PQexec(conn, a);\n" + text[at:]))
+        self.assertTrue(check21b(text[:at] + text[at:].replace("exec_params(", "other(", 1)))
+        self.assertTrue(check21b(""))
 
 
 class Check16b(unittest.TestCase):

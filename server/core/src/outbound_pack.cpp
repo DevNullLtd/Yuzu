@@ -750,6 +750,10 @@ std::expected<Pack, PackFault> parse_pack(std::string_view bytes) {
             return std::unexpected(std::move(*f));
 
         Pack pack;
+        // check_versions accepts only kOutboundRegistryVersion, a 32-bit value, so the cast cannot
+        // truncate.
+        pack.registry_version_ =
+            static_cast<std::uint32_t>(root.at("registry_version").get<std::uint64_t>());
         if (auto f = read_into(pack.name_, root, "name", std::string{}, read_string))
             return std::unexpected(std::move(*f));
         if (!is_identifier(pack.name_))
