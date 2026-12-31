@@ -9,7 +9,7 @@
  * notify_all()) when the test that loaded the plugin finishes. ~PluginHandle then dlcloses the DSO;
  * glibc keeps only the FIRST object that adds a unique symbol mapped, so the rest unmap at their
  * last dlclose (seen in the #7872 diagnosis: ioc, disk_space, procfetch, processes,
- * windows_updates, power_health, process_introspect) and a straggler faults in unmapped text, an
+ * windows_updates, power_health) and a straggler faults in unmapped text, an
  * intermittent SIGSEGV that only shows under load. dyld unmaps at the last dlclose too.
  *
  * Call pin_loaded_plugin(handle) once, right after a successful PluginHandle::load, in any test that

@@ -326,7 +326,7 @@ TEST_CASE("the Forensics plugin set is derived from the catalogue, not a hand-ke
     // Infrastructure, and Security, not Forensics).
     CHECK(set->names() == std::vector<std::string>{"app_usage", "browser_inventory", "certificates",
                                                    "execution_artifacts", "imprint", "interaction",
-                                                   "privacy_permissions", "process_introspect",
+                                                   "privacy_permissions",
                                                    "remote_access_audit", "~unverified"});
 }
 

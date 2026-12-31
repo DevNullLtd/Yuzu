@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lexical tripwire: the process_introspect plugin must never request a task port, and on Windows
+"""Lexical tripwire: the processes inspect sources must never request a task port, and on Windows
 never more than one limited-rights process handle.
 
 A Mach task port is a write-capable handle on the target process. The macOS leg reads another
@@ -9,7 +9,7 @@ the monotonic start stamp) and the boot identity through one sysctlbyname name. 
 opens ONE process handle, in the same agent-core unit, with
 PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE and never inheritable. Nothing in the plugin may
 widen either without a new design note
-(.claude/routed-concerns-software-estate.md, process_introspect row, clause 6).
+(.claude/routed-concerns-software-estate.md, `processes` `inspect` row, clause 6).
 
 Best-effort text pins over the plugin's C/C++ sources and agent-core's proc_snapshot_read.cpp
 (the libproc TU), read through cpp_lex_helper.lex (comments
@@ -66,7 +66,6 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import cpp_lex_helper as lexh  # noqa: E402
 
 PLUGIN = ROOT / "agents/plugins/processes/src"
-PLUGIN_TU_PATH = ROOT / "agents/plugins/process_introspect/src/process_introspect_plugin.cpp"
 MACOS_TU = "processes_inspect_macos.cpp"
 WINDOWS_TU = "processes_inspect_windows.cpp"
 LIBPROC_TU_PATH = ROOT / "agents/core/src/proc_snapshot_read.cpp"
@@ -79,7 +78,7 @@ SOURCES = tuple(PLUGIN / n for n in (
     "processes_inspect_linux.cpp",
     MACOS_TU,
     WINDOWS_TU,
-)) + (PLUGIN_TU_PATH, LIBPROC_TU_PATH)
+)) + (LIBPROC_TU_PATH,)
 
 TASK_CALLS = re.compile(
     r"\b(task_for_pid|task_read_for_pid|task_inspect_for_pid|task_name_for_pid|"

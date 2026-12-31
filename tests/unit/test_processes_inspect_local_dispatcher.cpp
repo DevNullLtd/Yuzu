@@ -91,7 +91,7 @@ fs::path find_plugin() {
     if (build_root)
         candidates.emplace_back(fs::path{build_root} / "agents" / "plugins" / "processes" /
                                 lib_name);
-    candidates.emplace_back(fs::path{"agents"} / "plugins" / "process_introspect" / lib_name);
+    candidates.emplace_back(fs::path{"agents"} / "plugins" / "processes" / lib_name);
     candidates.emplace_back(fs::path{".."} / "agents" / "plugins" / "processes" / lib_name);
     for (const char* b : {"build-macos", "build-linux", "build-windows"})
         candidates.emplace_back(fs::path{b} / "agents" / "plugins" / "processes" / lib_name);

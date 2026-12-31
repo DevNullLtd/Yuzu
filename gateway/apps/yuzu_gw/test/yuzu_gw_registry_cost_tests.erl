@@ -42,7 +42,7 @@
          <<"netprobe">>, <<"netstat">>, <<"network_actions">>, <<"network_config">>,
          <<"network_diag">>, <<"os_info">>, <<"peripherals">>, <<"pkg_inventory">>,
          <<"platform_security">>, <<"power_health">>, <<"printing">>,
-         <<"privacy_permissions">>, <<"process_introspect">>, <<"processes">>, <<"procfetch">>,
+         <<"privacy_permissions">>, <<"processes">>, <<"procfetch">>,
          <<"rdp_control">>, <<"registry">>, <<"remote_access_audit">>, <<"runtimes">>,
          <<"san_inventory">>, <<"sccm">>, <<"script_exec">>, <<"services">>, <<"shares">>, <<"software_actions">>, <<"status">>, <<"storage">>,
          <<"system_hardening">>, <<"tags">>, <<"echo">>, <<"update_source_trust">>,

@@ -15,8 +15,8 @@
  *   LABELLED FIXTURE -- written to the documented kernel layout (proc(5), kernel 6.x) for the
  *                       cases a healthy host never prints (every hidepid value, short, malformed,
  *                       hostile or oversized input); none of these was captured.
- * The plugin's own end-to-end capture is the plugin-capture sample
- * (agents/plugins/process_introspect/docs/samples/linux.txt). No host is read and nothing is
+ * The end-to-end capture is the inspect block of the plugin-capture sample
+ * (agents/plugins/processes/docs/samples/linux.txt). No host is read and nothing is
  * spawned here.
  *
  * Tagged [processes_inspect] ONLY: a carved tag would move a case to another shard.

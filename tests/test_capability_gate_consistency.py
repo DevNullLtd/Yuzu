@@ -164,7 +164,6 @@ FRAGMENT_FILES = [
     "server/core/src/capability_decls/plugin_action_catalogue_mgmt_posture.hpp",
     "server/core/src/capability_decls/plugin_action_catalogue_shares.hpp",
     "server/core/src/capability_decls/plugin_action_catalogue_remote_access_audit.hpp",
-    "server/core/src/capability_decls/plugin_action_catalogue_process_introspect.hpp",
     "server/core/src/capability_decls/plugin_action_catalogue_files.hpp",
     "server/core/src/capability_decls/plugin_action_catalogue_middleware.hpp",
     "server/core/src/capability_decls/plugin_action_catalogue_virtualization.hpp",
@@ -262,8 +261,8 @@ FRAGMENT_FILES = [
 # = 253, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES), not by adding to a
 # baseline. It ships off through an action-level kill-switch seed, not through its gate (until the
 # on-by-default change removed the seed).
-# process_introspect (inspect, +1, ReadOnly, Forensics:Read, gate AdminOrApproval) on top of SAM-39's 252 = 253 on dev, then SAM-22 native = 254; re-derived by running parse_fragment_gate_rows over FRAGMENT_FILES
-# file_search (search, +1, ReadOnly, FileRetrieval:Read, gate AdminOrApproval) on top of dev's 254 (process_introspect + SAM-22 native) = 255, re-derived by running parse_fragment_gate_rows over FRAGMENT_FILES
+# A one-action plugin fragment (+1, ReadOnly, Forensics:Read, gate AdminOrApproval) on top of SAM-39's 252 = 253 on dev, then SAM-22 native = 254; re-derived by running parse_fragment_gate_rows over FRAGMENT_FILES
+# file_search (search, +1, ReadOnly, FileRetrieval:Read, gate AdminOrApproval) on top of dev's 254 (that fragment + SAM-22 native) = 255, re-derived by running parse_fragment_gate_rows over FRAGMENT_FILES
 # SAM-49 components python and node: +2 (ReadOnly/None, Inventory:Read, Low, gate None) on top of 255
 # = 257, re-derived by running this test. Both ship enabled: no kill-switch seed.
 # SAM-46 msi_packages.installer_records: +1 (ReadOnly/None, Inventory:Read, Low, gate None) on top of 257 = 258, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES).
@@ -290,8 +289,8 @@ FRAGMENT_FILES = [
 # device_identity.site (ReadOnly/None, Inventory:Read, Low, gate None): +1 on top of 281 = 282, re-derived on the merged tree before a push.
 # app_usage.foreground_switch (+1 on top of 282 = 283) and processes.open_files (+1 = 284), then the certificates
 # plugin loses its list and details rows (-2) = 282, re-derived by running this test (parse_fragment_gate_rows over FRAGMENT_FILES).
-# processes.inspect (+1 on top of 282 = 283) while the fragment it replaces is still declared.
-EXPECTED_TOTAL_ROWS = 283
+# processes.inspect (+1) took the place of that fragment's one row (-1) = 282, re-derived by running this test.
+EXPECTED_TOTAL_ROWS = 282
 
 # Decision 1 (#1398 design doc): the ONLY prefixes a content-declared pair
 # with no catalogue row may carry — server-side handlers with no
