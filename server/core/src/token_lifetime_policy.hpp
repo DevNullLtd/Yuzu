@@ -54,4 +54,11 @@ struct Lineage {
     return a.secs <= b.secs;
 }
 
+/// True iff `a` is bounded and no longer than `max_secs`. An unbounded or
+/// kInvalid lineage is never within a limit; a caller that has no limit decides
+/// that itself and must still refuse kInvalid.
+[[nodiscard]] constexpr bool lifetime_within(const Lineage& a, std::int64_t max_secs) noexcept {
+    return a.kind == Lineage::Kind::kBounded && a.secs <= max_secs;
+}
+
 } // namespace yuzu::server::token_lifetime

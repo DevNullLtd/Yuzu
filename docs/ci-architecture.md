@@ -968,8 +968,8 @@ header names only "CHANGELOG order" as its required check. It installs PyYAML fr
 `requirements-ci.txt` with `--require-hashes` (a `--user` install, skipped when PyYAML is already
 importable), so it reaches PyPI and is its own job so that an outage reds only this check. The
 same test is registered as the `definition descriptions` test in `tests/meson.build` (suite
-`docs`), and the `linux` job of `ci.yml` lists `--suite docs` (the Linux leg is the only one that
-runs that suite, "Test suites by leg" below), so the ratchet is enforced on the required
+`docs`), and the `linux` job of `ci.yml` runs it (its non-pg half excludes only the pg suites; the Linux leg is the only one that
+runs the `docs` suite, "Test suites by leg" below), so the ratchet is enforced on the required
 `Linux gcc-15 debug` leg without depending on the advisory job. A PR that changes only `docs/**` or root `*.md` builds nothing (see "Docs-only changes"),
 but it cannot touch `content/` or the baseline, which are classified as code.
 
@@ -985,7 +985,7 @@ a hosted runner, so it is its own job, `execution-owner-key-selftest` (check nam
 key tripwire self-test"), which keeps it out of the required check's shard budgets. That job
 is **advisory**: the workflow's own header names only "CHANGELOG order" as required, and the
 repository owner may add the job to branch protection. Both tests are also registered in
-`tests/meson.build` (suite `docs`), and the `linux` job of `ci.yml` lists `--suite docs`, so the
+`tests/meson.build` (suite `docs`), and the `linux` job of `ci.yml` runs that suite, so the
 self-test still gates on the required `Linux gcc-15 debug` leg without depending on the advisory
 job. A red self-test job means a frozen set no longer matches or a mutation went undetected; it is
 fixed by reviewing the edit, not by re-running the job.
@@ -3222,7 +3222,7 @@ overwrites meson's single `testlog.junit.xml`, so only the pg-gated call's
 clean invocation, so a clean pg-shard pass can silently overwrite recovered-
 flake evidence the cheap-suite calls found earlier. (Both telemetry losses are
 closed on Linux since 2026-11-10: each invocation has its own `--logbase` and
-all three are imported; see "Linux test step: concurrent non-pg and pg
+every one is imported; see "Linux test step: concurrent non-pg and pg
 halves". Windows still has them.) And groups 1/2 now run
 entirely outside `with-test-slot.sh` — before this split, one gated invocation
 covered all 32 tests; up to 4 concurrent Linux jobs' cheap-suite phases can now
@@ -3479,7 +3479,7 @@ sleeping, which the 2026-10-11 pairings could not foresee, so it became the
 natural receiver for M's heaviest clause, a pairing that rule does not name.
 No shard count changes (14 pg, 4 non-pg), the `[pg]` and non-pg populations
 are exact partitions before and after (5792 and 6732 cases on the binary measured
-before dev was merged; 5832 and 6867 after), and pg B's priority is now 186. Windows MSVC measurements of this
+before dev was merged; 5832 and 6867 after), and pg B's priority was then 186. Windows MSVC measurements of this
 change (kingsley, one process per shard, one sample, not a like-for-like
 comparison with the CI shard times): non-pg A 67.0 s, B 142.2 s, C 91.1 s,
 D 0.55 s (D was 124-131 s on the Windows build host before the scan change, per #4882); `[oidc]` alone is 61.5 s
@@ -3505,7 +3505,7 @@ group with `--suite server-pg` instead of enumerating names, and a new
 (`'server pg shard partition invariant'`, `suite: ['server', 'server-checks']`
 — the second label let the Windows non-pg step's
 `assert-suite-cover.py` select it until ADR-0035 step 1 made that leg
-agent-only; Linux selects it by name) that discovers
+agent-only; Linux runs it in its non-pg half, selected by suite exclusion) that discovers
 every `server-pg`-suite entry via `meson introspect --tests` and proves, via
 `--list-tests --reporter xml` against the real compiled binary, that every
 `[pg]`-tagged Catch2 case lands in exactly one shard — none lost, none
@@ -3594,9 +3594,9 @@ match (`fnmatch` against a literal with no glob characters, `mtest.py`'s
 (`MesonException`), not a silent near-miss. A `--suite` typo, by contrast,
 exits 0 silently **on a plain `meson test` run** — the invocation shape
 ci.yml actually uses — (`mtest.py`'s `get_tests`/`doit` print "No suitable
-tests defined." and return success); this is exactly why the smoke and
-non-pg invocations select by explicit name/suite list rather than a broader
-subtractive filter. Caveat found during adversarial review (both reviewers
+tests defined." and return success); this is why the smoke invocation selects
+by explicit name, and why the non-pg half, which selects by exclusion, first
+lists its expected server entries by name with `meson test --list`. Caveat found during adversarial review (both reviewers
 independently probed this, one initially over-read it as a documentation
 error): `meson test --list --suite <bad>` is a different code path and
 exits 1 — the silent-0 behavior is specific to the real run, not `--list`.
@@ -3803,11 +3803,19 @@ background halves and waits on both:
 
 | Half | What it runs | Slot gate |
 |---|---|---|
-| non-pg | `--num-processes 4` over `agent docs proto echo gateway platform`, then `--num-processes 2` over server shards A to D plus the four named checks (cheap first; the second does not start if the first fails) | none, as before |
+| non-pg | `--num-processes 6 --no-suite server-pg --no-suite server-pg-smoke` (everything else, one run, start order from meson `priority:`; see below) | none, as before |
 | pg, `pg_mode=full` | `--num-processes 4 --suite server-pg` | `with-test-slot.sh 3`, as before |
 | pg, `pg_mode=smoke` | `"server pg smoke"` by name | none, as before |
 
-Selections, widths, the slot gate and the `Resolve pg_mode + assert Postgres DSN`
+Since 2026-12-29 the non-pg half is one 6-wide run. Before that it was two runs
+back to back (cheap suites 4 wide, then server shards 2 wide, cheap first), and
+it was the longer half: about 1,150 s against 730 s for the pg half on
+`gcc-15`/`debug` jobs from 2026-12-22. The sections below on Push 2a, 2b and 2d
+describe that earlier shape. The one run also includes `drogon build canary` and
+`reregistration audit budget allocation failure`, which the old name lists
+omitted. A failure in a quick entry no longer stops the half early.
+
+The slot gate and the `Resolve pg_mode + assert Postgres DSN`
 step are unchanged; the step also rejects a `pg_mode` other than `full` or
 `smoke`. Both halves always run to the end. Each half's output is printed, in
 one collapsed group, as soon as that half ends; a failing half gets an
@@ -3820,7 +3828,7 @@ Running two `meson test` processes in one build directory needs four kinds of
 isolation, all in the step:
 
 1. **Log names.** Every invocation passes its own meson `--logbase`
-   (`testlog-nonpg-cheap`, `testlog-nonpg-server`, `testlog-pg`), so none
+   (`testlog-nonpg`, `testlog-pg`), so none
    overwrites another's `testlog.{txt,json,junit.xml}`. `flake-retry.py` reads
    the `--logbase` back from its passthrough arguments and uses it for the junit
    it classifies, its retry report (`<logbase>-flake-retry.json`) and its
@@ -3829,7 +3837,8 @@ isolation, all in the step:
    path keeps its old name. `test-durations-summary.py` and the telemetry
    finalizer (`ci-telemetry.py finish`, one `--logbase` per base) take the same
    names. First thing in the step, before the `pg_mode` check and the
-   `meson-test-prereq` build, it deletes all three bases' files left by an
+   `meson-test-prereq` build, it deletes both bases' files (and the retired `testlog-nonpg-cheap` and
+   `testlog-nonpg-server` names) left by an
    earlier run in the persistent build directory, and the legacy default
    `testlog.{txt,json,junit.xml}` from before the per-invocation names, so an
    invocation that never ran this time (or a step that failed before either half
@@ -3882,17 +3891,43 @@ stay concurrent. It is read when a job starts, so it applies to runs that start
 after it is set, not to runs already in progress. It needs no code change, so
 use it first; a revert of the change is the fallback.
 
-**Revert triggers.** Set `YUZU_CI_SEQUENTIAL_HALVES=1` on any of these on the
-`gcc-15`/`debug` leg after the change: a spark or guardian `spin_until` (or
+**Width (since 2026-12-29).** The non-pg half is one run at
+`--num-processes 6`; the full pg half is unchanged at 4. The switch above does
+not change the width. It was first tried 8 wide (PR #11236, job 163598272756):
+the non-pg half passed in 553 s but pg shards F and C timed out at 700 s. The
+6-wide run has not been measured on the CI runners yet. The measurement plan below was written for the 4 + 4 shape; apply its
+per-entry checks, with the last 12 or more dev-push runs before this change as
+the baseline.
+
+**Revert triggers.** These apply to every Linux leg that runs this step, not
+only `gcc-15`/`debug`: a spark or guardian `spin_until` (or
 `ArmOutcomeKind`/`ReceiptStatus`) failure; a `blocked log sink SIGTERM
 harness` failure; a pg-shard TIMEOUT or repeated 560 s watchdog warnings; a
-non-pg entry passing 80% of its meson timeout. Each of these is a load
-symptom the non-pg width history and Push 2c already treat as revert-grade. A
-red that also occurs at a comparable rate with the switch set is recorded,
-not a reason to keep the switch on.
+non-pg entry passing 80% of its meson timeout. Each of these is a load symptom
+the non-pg width history and Push 2c already treat as revert-grade.
+
+1. Set `YUZU_CI_SEQUENTIAL_HALVES=1`. A red that also occurs at a comparable
+   rate with the switch set is recorded, not a reason to keep the switch on.
+2. If a trigger persists with the switch set, lower the non-pg width in
+   `ci.yml` and change its pins in the same edit
+   (`tests/shell/test_linux_concurrent_step.sh` and
+   `scripts/ci/test_runner_health_check.py`). Judge this against runs from
+   before this change, not only against the rate with the switch set, because
+   the switch keeps the 6-wide run and the new start order.
+
+This change also moved meson `priority:` values, which set start order in the
+nightly ASan, TSan and coverage runs, `sanitizer-tests.yml` and
+`fork-dynamic-review.yml` too. Those run plain `meson test`, not
+this step, so neither the switch nor the width affects them. Watch the same
+triggers on those runs; one there that comes from start order is a reason to
+revert the change.
+
+Also revert the change if the Linux test step on `gcc-15`/`debug` is not at
+least 10% shorter in median than in the 12 or more dev-push runs before it.
+"The change" in this block means the 2026-12-29 one-run change.
 
 **Slot-gate sizing.** `with-test-slot.sh 3` was sized for a slot holder that
-runs only pg shards. A job holding a slot now also runs up to 4 non-pg
+runs only pg shards. A job holding a slot now also runs up to 6 non-pg
 workers at the same time, so each slot carries more load than when the count
 was chosen. Nothing changes the count here; watch the triggers above, which
 are where the extra load would show.
@@ -3900,9 +3935,11 @@ are where the extra load would show.
 **Expected effect and measurement plan.** The saving applies to the
 `pg_mode=full` leg (`gcc-15`/`debug`) only: on the smoke legs the pg half takes
 seconds, so the step lasts about as long as the non-pg half, as before. On the
-full leg the step should last about as long as the longer half, the pg half.
-Both halves share the job's 16 CPUs (up to 4 non-pg workers: 4 for the cheap
-suites, 2 for the server-shard invocation; beside up to 4 pg shards), so the
+full leg the step should last about as long as the longer half. Before
+2026-12-29 that was the non-pg half (about 1,150 s against 730 s); which half
+is longer with the non-pg half 6 wide has not been measured.
+Both halves share the job's 16 CPUs (at introduction, up to 4 non-pg workers
+beside up to 4 pg shards; 6 non-pg since 2026-12-29), so the
 saving is an estimate until measured:
 
 - Baseline: the `gcc-15`/`debug` job wall time (`started_at` to
@@ -3999,7 +4036,8 @@ before bundling it with a width push.
 
 Until Push 2a (below), and for the pg-shards step until Push 2c, Linux ran
 `--num-processes 2` on every test invocation since #3443; the server-shard
-invocation stays at 2. The
+invocation stayed at 2 until 2026-12-29, when both non-pg invocations became
+one 6-wide run. The
 2026-10-20 baseline at that width: the 14 pg shards were 1,778 serial-s over
 907 s wall (sum/wall 1.96, so both workers were busy throughout); the non-pg
 step was 678 serial-s over 5.4 min; the worst shard, M, took 244 s, 35% of its
@@ -4089,8 +4127,8 @@ triggers. A `priority:` on `gateway eunit` is a separate, later axis (Push 2b be
   240 s and a 192 s mark, and shards D (#8852), E (#7877 F2), F (#7877 R3 A-9) and G (the Imprint cases) have the same 240 s and 192 s mark.)
 - Not usable: the step summaries are not exposed by the jobs API, the meson-logs
   artifact uploads only on failure, and the runner telemetry database does not
-  carry these entries (the junit import runs once at job end and reads the last
-  invocation's file).
+  carry these entries (at the time, the junit import ran once at job end and read
+  the last invocation's file).
 - Comparator: the two PR runs above. Push runs (6.7 min median) agree with them at
   np=2, so the comparison is not distorted for this step; the PR runs are still
   the better match for how the new samples run. Take two same-SHA samples: the
@@ -4112,10 +4150,11 @@ guardian case failing (a `spin_until` that never resolves, an
 (`tests/known-flaky.json` is empty, so flake-retry retries nothing); the
 `blocked log sink SIGTERM harness` failing (it asserts a fixed 8 s exit after
 SIGTERM and is not scaled for load); a `gateway eunit` or `gateway ct` failure;
-any red cheap-suites invocation. To revert, set `--num-processes` on the first
-`flake-retry.py` call of the Linux job's `Test (non-pg suites)` step back to 2
-(since 2026-11-10: the first call in `nonpg_half` of `Test (non-pg + pg halves,
-concurrent)`).
+any red cheap-suites invocation. To revert, the instruction then was to set
+`--num-processes` on the first `flake-retry.py` call of the Linux job's
+`Test (non-pg suites)` step back to 2. That call no longer exists: since
+2026-12-29 the non-pg half is one call that also runs the server shards, and its
+width is covered under "Linux test step: concurrent non-pg and pg halves".
 Before the next rung, add a flake-rate check: two green samples cannot tell a 10%
 flake rate from none, so require 10 or more push runs on the leg with no
 non-timing red.
@@ -4178,8 +4217,8 @@ written and are brought forward by the width commit, not before.
 
 **Push 2b (`gateway eunit` starts first, `priority: 120`).** A meson `priority:`
 on the `gateway eunit` test in the root `meson.build` (about the entry's measured
-seconds; the non-pg server shards use 10 to 50 and the pg shards a sparse rank
-scale of 160 to 260). It only orders starts: the entry that ran last at np=4 now
+seconds; when added, the non-pg server shards used 10 to 50 and the pg shards a
+sparse rank scale of 160 to 260; see `tests/meson.build` for current values). It only orders starts: the entry that ran last at np=4 now
 starts first, so its 120 s overlaps the other entries instead of trailing them.
 The 105 entries, the suites and the width are unchanged, and at
 `--num-processes 1` the order changes but the wall time cannot. Meson sorts the
@@ -4712,8 +4751,8 @@ itself evidence of runner/job termination rather than a fabricated result.
 
 **Multi-invocation telemetry gap (Linux closed 2026-11-10; Windows closed by
 ADR-0035 ladder step 1), since the "Suite isolation" split above:** on Linux
-each invocation now has its own meson `--logbase` and the finalizer imports all
-three (`ci-telemetry.py finish --logbase ...`); the Windows leg is now
+each invocation now has its own meson `--logbase` and the finalizer imports
+every one (`ci-telemetry.py finish --logbase ...`); the Windows leg is now
 agent-only with ONE test invocation, so its single `testlog.junit.xml` is the
 whole record. The rest of this paragraph is history for both. Before
 that, the finalizer imported one `meson-logs/testlog.junit.xml`, and both platforms'
@@ -4876,7 +4915,8 @@ agent-only (the `server` option is off for a non-Linux target), so a `build_serv
 | `capability matrix gate shell tests (#2204 F10)` | picks `.so`/`.dylib`/`.dll` and loads the real fixture plugins through `capmatrix-gen` on each leg |
 | `healthcheck CLI contract (#5906)` | a bash test that drives the real native `yuzu-server` binary (`.exe` probe, `MSYS2_ARG_CONV_EXCL`, `cygpath`); labelled `['server', 'platform']` (Linux only since ADR-0035 step 1; not registered when `build_server=false`) |
 
-Linux selects `--suite docs … --suite platform`; Windows selects `--suite agent
+Linux excludes only `server-pg` and `server-pg-smoke` in its non-pg half (so it
+runs `docs` and `platform`); Windows selects `--suite agent
 --suite platform --suite proto --suite echo --suite gateway` (not `docs`) with `--exclude-suite docs` on its coverage guard; macOS runs
 everything but `--no-suite docs`. The seven dual-labelled node tests
 (`shell bell script behaviour`, `tokens page rotate behaviour`,
@@ -5381,7 +5421,7 @@ reversible test tooling — no ADR (rationale in the wrapper header).
 **Per-case duration summary (#4884).** The suite-budget table above is
 per meson entry. Next to it, `scripts/ci/test-durations-summary.py` appends a
 "Test durations — <label>" block to the job summary after each
-`flake-retry.py` invocation in the Linux (three), Windows (one, since ADR-0035
+`flake-retry.py` invocation in the Linux (two on the full-pg leg), Windows (one, since ADR-0035
 step 1) and macOS (one) Test steps: every entry's wall seconds, meson timeout and
 share of it, then the 25 slowest Catch2 cases (entry, case, seconds, runs). The
 non-PR pg smoke run (the Linux step's smoke branch; the Windows `Test (pg smoke)`

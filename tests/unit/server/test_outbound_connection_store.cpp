@@ -330,6 +330,7 @@ TEST_CASE("connection store: a store that did not open refuses everything",
     const CredentialInput next{as_bytes(""), as_bytes("next-token")};
     CHECK(error_of(store.stage(1, 1, 0, next)) == Err::StoreUnavailable);
     CHECK(error_of(store.promote(1, 1, 1)) == Err::StoreUnavailable);
+    CHECK(error_of(store.open_next(1, 1, 0)) == Err::StoreUnavailable);
     CHECK(error_of(store.discard(1, 1)) == Err::StoreUnavailable);
     CHECK(count("store_not_open") == 0); // writes are not reads
     CHECK(error_of(store.get(1)) == Err::StoreUnavailable);
@@ -3493,4 +3494,697 @@ TEST_CASE("connection store[pg]: T-LEAK no byte of a staged or promoted credenti
         CHECK(answers.find(needle) == std::string::npos);
     }
     f.codec->set_audit_hook({});
+}
+
+// ── open_next: the staged credential opened for a test ────────────────────
+
+namespace {
+
+/// A second store on the database of `f`, with its own keys, codec and pool: for a pool with
+/// other settings than the fixture's.
+struct OwnStore {
+    FileKeyProvider provider;
+    SecretCodec codec;
+    PgPool pool;
+    OutboundConnectionStore store;
+
+    OwnStore(const Fixture& f, PgPool::Options options)
+        : provider(f.keys.path), codec(provider), pool(std::move(options)),
+          store(pool, codec, catalogue()) {
+        REQUIRE(store.is_open());
+        PgConn conn{PQconnectdb(f.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        REQUIRE(codec.init(conn.get()).has_value());
+    }
+};
+
+/// A session that holds a transaction open: whatever it ran stays held until release().
+struct Holder {
+    PgConn conn;
+    explicit Holder(const Fixture& f) : conn{PQconnectdb(f.dsn().c_str())} {
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        exec("BEGIN");
+    }
+    Holder(const Holder&) = delete;
+    Holder& operator=(const Holder&) = delete;
+    ~Holder() {
+        // A failing check ends the case here: roll back, so that a thread waiting on this session
+        // can finish.
+        PQclear(PQexec(conn.get(), "ROLLBACK"));
+    }
+    void exec(const std::string& sql) const {
+        INFO(sql);
+        REQUIRE(PgResult{PQexec(conn.get(), sql.c_str())}.ok());
+    }
+    void lock_row(std::int64_t id) const {
+        exec("SELECT 1 FROM " + std::string{kConnection} + where_id(id) + " FOR UPDATE");
+    }
+    void commit() const { exec("COMMIT"); }
+};
+
+} // namespace
+
+TEST_CASE("connection store[pg]: open_next returns the staged credential and the connection it "
+          "was checked against, and changes nothing",
+          "[pg][outbound_connection][security]") {
+    Fixture f;
+    const auto id = f.create(oauth_form_spec("oauth_next"), "id%40x", "p@ss/w+rd=&?");
+    stage_now(f, id, "n+e=w/sec&?", "id%40y");
+    const auto before = f.get(id);
+    const auto current_hex = credential_hex(f, id);
+    const auto staged_hex = next_hex(f, id);
+    REQUIRE(before.next_staged_at.has_value());
+
+    const auto check = [&] {
+        const auto opened = f.store->open_next(id, before.revision, before.next_revision);
+        INFO(connection_error_name(error_of(opened)));
+        REQUIRE(opened.has_value());
+        CHECK(str(opened->credential.user()) == "id%40y");
+        CHECK(str(opened->credential.secret()) == "n+e=w/sec&?");
+        CHECK(opened->connection.id == id);
+        CHECK(opened->connection.spec == before.spec);
+        CHECK(opened->connection.revision == before.revision);
+        CHECK(opened->connection.next_revision == before.next_revision);
+        CHECK(opened->connection.next_staged_at == before.next_staged_at);
+        CHECK(opened->connection.paused == before.paused);
+        // Nothing was written: the row, both blobs and both numbers are as they were.
+        const auto after = f.get(id);
+        CHECK(after.revision == before.revision);
+        CHECK(after.next_revision == before.next_revision);
+        CHECK(after.next_staged_at == before.next_staged_at);
+        CHECK(after.updated_at == before.updated_at);
+        CHECK(credential_hex(f, id) == current_hex);
+        CHECK(next_hex(f, id) == staged_hex);
+    };
+    SECTION("a connection that is not paused") {
+        check();
+        check(); // nothing is consumed: a second ask opens it again
+    }
+    SECTION("a paused connection") {
+        REQUIRE(f.store->set_paused(id, true).has_value());
+        const auto paused = f.get(id);
+        const auto opened = f.store->open_next(id, paused.revision, paused.next_revision);
+        REQUIRE(opened.has_value());
+        CHECK(opened->connection.paused);
+        CHECK(str(opened->credential.secret()) == "n+e=w/sec&?");
+        CHECK(f.get(id).paused);
+    }
+    SECTION("a current credential that is damaged does not stop it") {
+        f.sql(std::string{"UPDATE "} + kConnection +
+              " SET credential = set_byte(credential, length(credential) - 1, "
+              "get_byte(credential, length(credential) - 1) # 1)" +
+              where_id(id));
+        const auto opened = f.store->open_next(id, before.revision, before.next_revision);
+        REQUIRE(opened.has_value());
+        CHECK(str(opened->credential.secret()) == "n+e=w/sec&?");
+    }
+    SECTION("the schemes with a user name and without one") {
+        const auto basic = f.create(spec_for(AuthScheme::Basic, "basic_next"), "alice", "pw-one");
+        stage_now(f, basic, "pw-two", "bob");
+        const auto bn = numbers_of(f, basic);
+        const auto opened_basic = f.store->open_next(basic, bn.revision, bn.next_revision);
+        REQUIRE(opened_basic.has_value());
+        CHECK(str(opened_basic->credential.user()) == "bob");
+        CHECK(str(opened_basic->credential.secret()) == "pw-two");
+        const auto bearer =
+            f.create(spec_for(AuthScheme::BearerStatic, "bearer_next"), "", "t-one");
+        stage_now(f, bearer, "t-two");
+        const auto tn = numbers_of(f, bearer);
+        const auto opened_bearer = f.store->open_next(bearer, tn.revision, tn.next_revision);
+        REQUIRE(opened_bearer.has_value());
+        CHECK(opened_bearer->credential.user().empty());
+        CHECK(str(opened_bearer->credential.secret()) == "t-two");
+    }
+    SECTION("a promote still works afterwards, with the same numbers") {
+        check();
+        REQUIRE(f.store->promote(id, before.revision, before.next_revision).has_value());
+        const auto opened = f.store->open_credential(f.get(id));
+        REQUIRE(opened.has_value());
+        CHECK(str(opened->secret()) == "n+e=w/sec&?");
+    }
+}
+
+TEST_CASE("connection store[pg]: open_next acts only on the numbers the caller read",
+          "[pg][outbound_connection][security]") {
+    Fixture f;
+    const auto id = f.create(spec_for(AuthScheme::BearerStatic), "", "current");
+    const auto n0 = numbers_of(f, id);
+    const auto open = [&](std::int64_t revision, std::int64_t next_revision) {
+        return error_of(f.store->open_next(id, revision, next_revision));
+    };
+
+    // Nothing staged: NextMissing, but only for the numbers the row has. A stale number of either
+    // kind is Changed first.
+    CHECK(open(n0.revision, n0.next_revision) == Err::NextMissing);
+    CHECK(open(n0.revision, n0.next_revision + 1) == Err::Changed);
+    CHECK(open(n0.revision + 1, n0.next_revision) == Err::Changed);
+    CHECK(open(n0.revision - 1, n0.next_revision) == Err::Changed);
+    CHECK(error_of(f.store->open_next(999, 1, 0)) == Err::NotFound);
+    const auto open_one = f.create(spec_for(AuthScheme::None, "open_one"));
+    const auto on = numbers_of(f, open_one);
+    CHECK(error_of(f.store->open_next(open_one, on.revision, on.next_revision)) ==
+          Err::NextMissing);
+
+    stage_now(f, id, "first-next");
+    const auto n1 = numbers_of(f, id);
+    REQUIRE(f.store->open_next(id, n1.revision, n1.next_revision).has_value());
+    CHECK(open(n1.revision, n0.next_revision) == Err::Changed);
+    CHECK(open(n1.revision, n1.next_revision + 1) == Err::Changed);
+    CHECK(open(n1.revision + 1, n1.next_revision) == Err::Changed);
+    CHECK(open(n1.revision - 1, n1.next_revision) == Err::Changed);
+
+    // A second stage moves the number: the numbers of the first do not open the second.
+    stage_now(f, id, "second-next");
+    const auto n2 = numbers_of(f, id);
+    CHECK(open(n1.revision, n1.next_revision) == Err::Changed);
+    const auto second = f.store->open_next(id, n2.revision, n2.next_revision);
+    REQUIRE(second.has_value());
+    CHECK(str(second->credential.secret()) == "second-next");
+
+    // A discard moves it again, and nothing staged is NextMissing once more.
+    REQUIRE(f.store->discard(id, n2.next_revision).has_value());
+    CHECK(open(n2.revision, n2.next_revision) == Err::Changed);
+    const auto n3 = numbers_of(f, id);
+    CHECK(open(n3.revision, n3.next_revision) == Err::NextMissing);
+
+    // An update that drops the staged credential moves it too.
+    stage_now(f, id, "third-next");
+    const auto n4 = numbers_of(f, id);
+    REQUIRE(f.update(id, f.get(id).spec, cred_of("", "replacement")).has_value());
+    CHECK(open(n4.revision, n4.next_revision) == Err::Changed);
+
+    // The update moved the number once more, and every open_next before it moved none.
+    CHECK(f.get(id).next_revision == n4.next_revision + 1);
+}
+
+TEST_CASE("connection store[pg]: open_next answers NextUnusable for a staged credential that "
+          "cannot be used, as promote does, and changes nothing",
+          "[pg][outbound_connection][security]") {
+    LogCapture logs;
+    Fixture f;
+    std::vector<std::string> verbs;
+    f.codec->set_audit_hook(
+        [&](std::string_view verb, const std::string&) { verbs.emplace_back(verb); });
+    std::vector<std::pair<std::int64_t, std::string>> reported;
+    f.store->set_binding_mismatch_sink([&](std::int64_t id, std::string_view column) {
+        reported.emplace_back(id, std::string{column});
+    });
+    const auto id = f.create(spec_for(AuthScheme::BearerStatic), "", "current-secret");
+    stage_now(f, id, "staged-secret");
+    const auto before = f.get(id);
+    const auto current_hex = credential_hex(f, id);
+    const std::string table = std::string{"UPDATE "} + kConnection + " SET ";
+    const std::string where = where_id(id);
+    bool decrypt_failure = false;
+    bool mismatch = false;
+
+    SECTION("a tampered blob") {
+        tamper_next(f, id);
+        decrypt_failure = true;
+    }
+    SECTION("a truncated blob") {
+        f.sql(table + "next_credential = substring(next_credential from 1 for 20)" + where);
+        decrypt_failure = true;
+    }
+    SECTION("the blob of the current credential moved into the next column") {
+        f.sql(table + "next_credential = credential" + where);
+        decrypt_failure = true;
+    }
+    SECTION("an edited host") {
+        f.sql(table + "host = 'other.example.com'" + where);
+        mismatch = true;
+    }
+    SECTION("an edited port") {
+        f.sql(table + "port = 444" + where);
+        mismatch = true;
+    }
+    SECTION("an edited path prefix") {
+        f.sql(table + "path_prefix = '/a'" + where);
+        mismatch = true;
+    }
+    SECTION("an edited scheme") {
+        f.sql(table + "auth_scheme = 'basic'" + where);
+        mismatch = true;
+    }
+
+    const auto n = numbers_of(f, id);
+    verbs.clear();
+    reported.clear();
+    // Asked twice: a refusal consumes nothing and answers the same.
+    for (int round = 0; round < 2; ++round) {
+        INFO(round);
+        CHECK(error_of(f.store->open_next(id, n.revision, n.next_revision)) == Err::NextUnusable);
+    }
+    CHECK(std::ranges::count(verbs, "secret.decrypt_failure") == (decrypt_failure ? 2 : 0));
+    CHECK(reported ==
+          (mismatch ? std::vector<std::pair<std::int64_t, std::string>>{{id, "next_credential"},
+                                                                        {id, "next_credential"}}
+                    : std::vector<std::pair<std::int64_t, std::string>>{}));
+    CHECK(f.metrics.counter("yuzu_server_outbound_credential_binding_mismatch_total").value() ==
+          (mismatch ? 2.0 : 0.0));
+    // A test is not a send: the sender's counter is not its.
+    CHECK(f.metrics.counter("yuzu_server_outbound_credential_unavailable_total").value() == 0.0);
+    const auto after = f.get(id);
+    CHECK(after.revision == before.revision);
+    CHECK(after.next_revision == before.next_revision);
+    CHECK(after.next_staged_at == before.next_staged_at);
+    CHECK(credential_hex(f, id) == current_hex);
+    for (const char* secret : {"current-secret", "staged-secret"})
+        CHECK(logs.text().find(secret) == std::string::npos);
+    f.codec->set_audit_hook({});
+}
+
+TEST_CASE("connection store[pg]: open_next judges a staged credential by its flag, whatever the "
+          "next_credential column holds",
+          "[pg][outbound_connection][security]") {
+    Fixture f;
+    std::vector<std::string> failures;
+    f.codec->set_audit_hook([&](std::string_view verb, const std::string& detail) {
+        if (verb == "secret.decrypt_failure")
+            failures.push_back(detail);
+    });
+    const auto id = f.create(spec_for(AuthScheme::BearerStatic), "", "current");
+    stage_now(f, id, "staged-token");
+    f.sql("DO $$ DECLARE c text; BEGIN FOR c IN SELECT conname FROM pg_constraint WHERE "
+          "conrelid = 'outbound_connection_store.connection'::regclass AND contype = 'c' LOOP "
+          "EXECUTE 'ALTER TABLE outbound_connection_store.connection DROP CONSTRAINT ' || "
+          "quote_ident(c); END LOOP; END $$");
+    f.sql(std::string{"UPDATE "} + kConnection + " SET next_credential = NULL" + where_id(id));
+    const auto before = f.get(id);
+    REQUIRE(before.next_staged_at.has_value());
+    failures.clear();
+    CHECK(error_of(f.store->open_next(id, before.revision, before.next_revision)) ==
+          Err::NextUnusable);
+    REQUIRE(failures.size() == 1);
+    CHECK(failures.front().find("\"column\":\"next_credential\"") != std::string::npos);
+    // With the flag cleared nothing is staged, whatever the column holds.
+    f.sql(std::string{"UPDATE "} + kConnection + " SET next_staged_at = NULL" + where_id(id));
+    failures.clear();
+    CHECK(error_of(f.store->open_next(id, before.revision, before.next_revision)) ==
+          Err::NextMissing);
+    CHECK(failures.empty());
+    f.codec->set_audit_hook({});
+}
+
+TEST_CASE("connection store[pg]: open_next refuses a staged credential the row would refuse",
+          "[pg][outbound_connection][security]") {
+    Fixture f;
+    std::vector<std::pair<std::int64_t, std::string>> reported;
+    f.store->set_binding_mismatch_sink([&](std::int64_t id, std::string_view column) {
+        reported.emplace_back(id, std::string{column});
+    });
+    const auto id = f.create(oauth_form_spec("oauth_edit"), "client-1", "form-secret");
+    // Client authentication `form` takes characters that `basic` does not.
+    stage_now(f, id, "a+b=c", "client-2");
+    f.sql(std::string{"UPDATE "} + kOAuthTable + " SET client_auth = 'basic'" + oauth_where(id));
+    const auto n = numbers_of(f, id);
+    CHECK(error_of(f.store->open_next(id, n.revision, n.next_revision)) == Err::NextUnusable);
+    CHECK(reported.empty()); // the destination is the one it was sealed for
+    CHECK(f.get(id).next_staged_at.has_value());
+}
+
+TEST_CASE("connection store[pg]: open_next opens the staged credential with no connection of the "
+          "pool held",
+          "[pg][outbound_connection][security]") {
+    // One connection in the pool: a hook that needs one while the call still held its own would
+    // wait for it for the whole bound and fail.
+    Fixture f{true, 1};
+    bool ran = false;
+    bool leased = false;
+    f.codec->set_audit_hook([&](std::string_view verb, const std::string&) {
+        if (verb != "secret.decrypt_failure")
+            return;
+        auto lease = f.pool->try_acquire_for(std::chrono::seconds(2));
+        ran = true;
+        leased = static_cast<bool>(lease);
+    });
+    const auto id = f.create(spec_for(AuthScheme::BearerStatic), "", "current");
+    stage_now(f, id, "staged");
+    tamper_next(f, id);
+    const auto n = numbers_of(f, id);
+    CHECK(error_of(f.store->open_next(id, n.revision, n.next_revision)) == Err::NextUnusable);
+    CHECK(ran);
+    CHECK(leased);
+    f.codec->set_audit_hook({});
+}
+
+TEST_CASE("connection store[pg]: open_next takes no part in a KEK operation",
+          "[pg][outbound_connection][security]") {
+    Fixture f;
+    const auto id = f.create(spec_for(AuthScheme::BearerStatic), "", "current");
+    stage_now(f, id, "staged");
+    const auto n = numbers_of(f, id);
+    KekOp operation{f};
+    REQUIRE(operation.attempt() == kTaken);
+    // A promote seals and is refused; opening only decrypts.
+    CHECK(error_of(f.store->promote(id, n.revision, n.next_revision)) == Err::StoreUnavailable);
+    const auto opened = f.store->open_next(id, n.revision, n.next_revision);
+    REQUIRE(opened.has_value());
+    CHECK(str(opened->credential.secret()) == "staged");
+}
+
+// ── the scope is compared with the secret ────────────────────────────────
+
+TEST_CASE(
+    "connection store[pg]: a scope or a token path that holds the client secret is refused on "
+    "every write that reads the secret",
+    "[pg][outbound_connection][security]") {
+    Fixture f;
+    // Whole and as a part of a longer scope, at 8 bytes (refused) and 7 bytes (kept).
+    auto scoped = [](std::string slug, std::string scope) {
+        auto spec = spec_for(AuthScheme::OAuth2ClientCredentials, std::move(slug));
+        spec.oauth.scope = std::move(scope);
+        return spec;
+    };
+    SECTION("create") {
+        CHECK(error_of(f.store->create(scoped("sc_a", "abcdefgh"), client("c", "abcdefgh"))) ==
+              Err::BadOAuth);
+        CHECK(error_of(f.store->create(scoped("sc_b", "read pre-abcdefgh-post"),
+                                       client("c", "abcdefgh"))) == Err::BadOAuth);
+        CHECK(f.value("SELECT count(*) FROM outbound_connection_store.connection") == "0");
+        REQUIRE(f.store->create(scoped("sc_c", "abcdefg"), client("c", "abcdefg")).has_value());
+        REQUIRE(f.store->create(scoped("sc_d", "read write"), client("c", "abcdefgh")).has_value());
+    }
+    SECTION("replace with a credential, and a replace that keeps the credential") {
+        const auto id = f.create(scoped("sc_e", "read"), "c", "abcdefgh");
+        const auto spec_with = [&](std::string scope) {
+            return scoped("sc_e", std::move(scope));
+        };
+        CHECK(error_of(f.update(id, spec_with("abcdefgh"), client("c", "abcdefgh"))) ==
+              Err::BadOAuth);
+        CHECK(f.get(id).spec.oauth.scope == "read");
+        REQUIRE(f.update(id, spec_with("abcdefg"), client("c", "abcdefg")).has_value());
+        // A replace that keeps the credential does not read it, so it compares nothing.
+        REQUIRE(f.update(id, spec_with("abcdefg"), std::nullopt).has_value());
+        CHECK(f.get(id).spec.oauth.scope == "abcdefg");
+    }
+    SECTION("stage") {
+        const auto id = f.create(scoped("sc_f", "tok-abcdefgh"), "c", "other-secret");
+        CHECK(stage_as_read(f, id, "abcdefgh", "c") == Err::BadOAuth);
+        CHECK(stage_as_read(f, id, "abcdefg", "c") == Err::kCount);
+        CHECK(f.get(id).next_staged_at.has_value());
+    }
+    SECTION("promote and open_next, for a scope edited after the stage") {
+        const auto id = f.create(scoped("sc_g", "read"), "c", "current-secret");
+        stage_now(f, id, "abcdefgh", "c");
+        // Edited without the credential: the stored and the staged credential are both kept.
+        REQUIRE(f.update(id, scoped("sc_g", "abcdefgh write"), std::nullopt).has_value());
+        const auto n = numbers_of(f, id);
+        REQUIRE(f.get(id).next_staged_at.has_value());
+        const auto current_hex = credential_hex(f, id);
+        CHECK(error_of(f.store->open_next(id, n.revision, n.next_revision)) == Err::NextUnusable);
+        CHECK(error_of(f.store->promote(id, n.revision, n.next_revision)) == Err::NextUnusable);
+        CHECK(credential_hex(f, id) == current_hex);
+        CHECK(f.get(id).next_staged_at.has_value());
+        // The scope without the secret opens again.
+        REQUIRE(f.update(id, scoped("sc_g", "read"), std::nullopt).has_value());
+        const auto m = numbers_of(f, id);
+        const auto opened = f.store->open_next(id, m.revision, m.next_revision);
+        REQUIRE(opened.has_value());
+        CHECK(str(opened->credential.secret()) == "abcdefgh");
+    }
+    // The token path is compared the same way, and only the secret: a client id in it is fine.
+    auto pathed = [](std::string slug, std::string path) {
+        auto spec = spec_for(AuthScheme::OAuth2ClientCredentials, std::move(slug));
+        spec.oauth.token_path = std::move(path);
+        return spec;
+    };
+    SECTION("the token path: create") {
+        CHECK(error_of(f.store->create(pathed("tp_a", "/oauth/abcdefgh/token"),
+                                       client("c", "abcdefgh"))) == Err::BadOAuth);
+        CHECK(f.value("SELECT count(*) FROM outbound_connection_store.connection") == "0");
+        REQUIRE(f.store->create(pathed("tp_b", "/oauth/abcdefg/token"), client("c", "abcdefg"))
+                    .has_value());
+        REQUIRE(
+            f.store
+                ->create(pathed("tp_c", "/tenant-1/oauth2/token"), client("tenant-1", "s3cret-v"))
+                .has_value());
+    }
+    SECTION("the token path: replace with a credential, and a replace that keeps it") {
+        const auto id = f.create(pathed("tp_d", "/oauth/token"), "c", "abcdefgh");
+        CHECK(error_of(f.update(id, pathed("tp_d", "/abcdefgh/token"), client("c", "abcdefgh"))) ==
+              Err::BadOAuth);
+        CHECK(f.get(id).spec.oauth.token_path == "/oauth/token");
+        // The path is part of the destination: a replace that keeps the credential and moves it
+        // needs the credential again, so the compare is never skipped for a moved path.
+        CHECK(error_of(f.update(id, pathed("tp_d", "/abcdefg/token"), std::nullopt)) ==
+              Err::CredentialRequired);
+    }
+    SECTION("the token path: stage") {
+        const auto id = f.create(pathed("tp_e", "/oauth/abcdefgh/token"), "c", "other-secret");
+        CHECK(stage_as_read(f, id, "abcdefgh", "c") == Err::BadOAuth);
+        CHECK(stage_as_read(f, id, "abcdefg", "c") == Err::kCount);
+    }
+}
+
+// ── the isolation level of a write ────────────────────────────────────────
+
+TEST_CASE("connection store[pg]: the connection cap holds when the database starts transactions at "
+          "REPEATABLE READ",
+          "[pg][outbound_connection][security]") {
+    Fixture f;
+    f.sql("INSERT INTO outbound_connection_store.connection (slug, host, port, auth_scheme) "
+          "SELECT 's' || g, 'h.example', 443, 'none' FROM generate_series(1, " +
+          std::to_string(kMaxConnections - 1) + ") g");
+    // Every session that connects to this database after this starts its transactions at the
+    // higher level. The store's own pool is built after it, so its connections have it.
+    f.sql("ALTER DATABASE \"" + f.value("SELECT current_database()") +
+          "\" SET default_transaction_isolation = 'repeatable read'");
+    OwnStore own{f, PgPool::Options{.conninfo = f.dsn(), .size = 2}};
+
+    // The create waits for the create lock, which another session holds. That session adds the
+    // last connection that fits and lets go. At READ COMMITTED the count the create makes after
+    // the wait sees it. At a higher level it would count with a snapshot taken before the wait
+    // and add one over the cap.
+    std::optional<Err> answer;
+    Joiner creator;
+    Holder holder{f};
+    holder.exec(
+        "SELECT pg_advisory_xact_lock(hashtextextended('outbound_connection_store:create', 0))");
+    creator.thread = std::thread([&] {
+        answer = error_of(own.store.create(spec_for(AuthScheme::None, "over"), std::nullopt));
+    });
+    wait_for_lock_waiters(f, 1);
+    holder.exec("INSERT INTO outbound_connection_store.connection (slug, host, port, auth_scheme) "
+                "VALUES ('last', 'h.example', 443, 'none')");
+    holder.commit();
+    creator.join();
+    CHECK(answer == Err::TooManyConnections);
+    CHECK(f.value("SELECT count(*) FROM outbound_connection_store.connection") ==
+          std::to_string(kMaxConnections));
+}
+
+TEST_CASE("connection store[pg]: an update that waits for its row sees what committed during the "
+          "wait, whatever the database default isolation",
+          "[pg][outbound_connection][security]") {
+    Fixture f;
+    const auto spec = spec_for(AuthScheme::BearerStatic);
+    const auto id = f.create(spec, "", "old");
+    f.sql("ALTER DATABASE \"" + f.value("SELECT current_database()") +
+          "\" SET default_transaction_isolation = 'repeatable read'");
+    OwnStore own{f, PgPool::Options{.conninfo = f.dsn(), .size = 2}};
+    // The write has sealed and waits for the row, which another session holds. That session edits
+    // the row without moving its revision and lets go. At READ COMMITTED the write takes the row as
+    // it is then and commits; at a higher level it would meet a concurrent update and fail.
+    std::optional<Err> answer;
+    Joiner writer;
+    Holder holder{f};
+    holder.lock_row(id);
+    writer.thread = std::thread([&] {
+        answer =
+            error_of(own.store.update(id, 1, spec, CredentialInput{as_bytes(""), as_bytes("new")}));
+    });
+    wait_for_lock_waiters(f, 1);
+    holder.exec(std::string{"UPDATE "} + kConnection + " SET updated_at = updated_at + 1" +
+                where_id(id));
+    holder.commit();
+    writer.join();
+    CHECK(answer == Err::kCount);
+    CHECK(f.get(id).revision == 2);
+    CHECK(f.sealed(id)[6] == "new");
+}
+
+// ── update: the row is read before anything is sealed ─────────────────────
+
+TEST_CASE("connection store[pg]: an update with a credential answers a missing row, a moved "
+          "revision and a changed slug before it seals",
+          "[pg][outbound_connection][security]") {
+    Fixture f;
+    const auto spec = spec_for(AuthScheme::BearerStatic);
+    const auto id = f.create(spec, "", "old");
+    const CredentialInput cred{as_bytes(""), as_bytes("new")};
+    // A KEK operation refuses every write that seals. Whatever is answered other than that came
+    // from a check made before the seal.
+    KekOp operation{f};
+    REQUIRE(operation.attempt() == kTaken);
+    const auto started = std::chrono::steady_clock::now();
+    CHECK(error_of(f.store->update(999, 1, spec, cred)) == Err::NotFound);
+    CHECK(error_of(f.store->update(id, 2, spec, cred)) == Err::Changed);
+    CHECK(error_of(f.store->update(id, 0, spec, cred)) == Err::Changed);
+    auto renamed = spec;
+    renamed.slug = "renamed";
+    CHECK(error_of(f.store->update(id, 1, renamed, cred)) == Err::SlugImmutable);
+    // The order of the checks is the one of the checks under the row lock: a missing row first,
+    // then the revision, then the slug.
+    CHECK(error_of(f.store->update(id, 2, renamed, cred)) == Err::Changed);
+    // A write that passes them reaches the seal and is refused by the operation.
+    CHECK(error_of(f.store->update(id, 1, spec, cred)) == Err::StoreUnavailable);
+    CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds(9));
+    CHECK(f.get(id).revision == 1);
+    CHECK(f.sealed(id)[6] == "old");
+}
+
+TEST_CASE("connection store[pg]: an update with a credential gives back the connection of its "
+          "early read before the write takes one",
+          "[pg][outbound_connection]") {
+    // One connection: the read of the row must have given its connection back before the write
+    // takes the one it seals on.
+    Fixture f{true, 1};
+    const auto spec = spec_for(AuthScheme::BearerStatic);
+    const auto id = f.create(spec, "", "old");
+    REQUIRE(
+        f.store->update(id, 1, spec, CredentialInput{as_bytes(""), as_bytes("new")}).has_value());
+    CHECK(f.get(id).revision == 2);
+    CHECK(f.sealed(id)[6] == "new");
+}
+
+TEST_CASE("connection store[pg]: a connection whose token endpoint row is damaged is repaired by "
+          "an update with a credential",
+          "[pg][outbound_connection]") {
+    Fixture f;
+    const auto spec = spec_for(AuthScheme::OAuth2ClientCredentials, "oauth_repair");
+    const auto id = f.create(spec, "client-1", "old-secret");
+    SECTION("the endpoint row is missing") {
+        f.sql(std::string{"DELETE FROM "} + kOAuthTable);
+    }
+    SECTION("the extra field text is not one the store wrote") {
+        f.sql(std::string{"UPDATE "} + kOAuthTable + " SET extra = 'a=%zz'");
+    }
+    // The row does not read back, so a read of it fails.
+    REQUIRE(error_of(f.store->get(id)) == Err::DbError);
+    // The early check of the update reads the slug and the revision only.
+    const auto replaced = f.store->update(id, 1, spec, client("client-1", "new-secret"));
+    INFO(connection_error_name(error_of(replaced)));
+    REQUIRE(replaced.has_value());
+    const auto repaired = f.get(id);
+    CHECK(repaired.spec == spec);
+    CHECK(repaired.revision == 2);
+    CHECK(f.sealed(id, 2, 10)[9] == "new-secret");
+    // A stale revision and a missing row are still answered early on a row that does not read back.
+    f.sql(std::string{"DELETE FROM "} + kOAuthTable);
+    CHECK(error_of(f.store->update(id, 1, spec, client("client-1", "x-secret-1"))) == Err::Changed);
+    CHECK(error_of(f.store->update(999, 1, spec, client("client-1", "x-secret-1"))) ==
+          Err::NotFound);
+}
+
+TEST_CASE("connection store[pg]: an update that read the row and waits for it is judged on the "
+          "row it finds",
+          "[pg][outbound_connection][security]") {
+    Fixture f;
+    const auto spec = spec_for(AuthScheme::BearerStatic);
+    const auto id = f.create(spec, "", "old");
+    const CredentialInput cred{as_bytes(""), as_bytes("new")};
+    // The update has read the row as the caller expects, and waits for the row lock, which another
+    // session holds and changes before it lets go.
+    const auto loses = [&](const std::string& change) {
+        std::optional<Err> answer;
+        Joiner updater;
+        Holder holder{f};
+        holder.lock_row(id);
+        updater.thread =
+            std::thread([&] { answer = error_of(f.store->update(id, 1, spec, cred)); });
+        wait_for_lock_waiters(f, 1);
+        holder.exec(change);
+        holder.commit();
+        updater.join();
+        return answer;
+    };
+    SECTION("the revision moved") {
+        CHECK(loses(std::string{"UPDATE "} + kConnection + " SET revision = revision + 1" +
+                    where_id(id)) == Err::Changed);
+        CHECK(f.sealed(id)[6] == "old");
+    }
+    SECTION("the row is gone") {
+        CHECK(loses(std::string{"DELETE FROM "} + kConnection + where_id(id)) == Err::NotFound);
+        CHECK(f.value("SELECT count(*) FROM outbound_connection_store.connection") == "0");
+    }
+    SECTION("the slug differs") {
+        CHECK(loses(std::string{"UPDATE "} + kConnection + " SET slug = 'renamed'" +
+                    where_id(id)) == Err::SlugImmutable);
+        CHECK(f.sealed(id)[6] == "old");
+    }
+}
+
+// ── a lock wait that runs out on a statement of its own ───────────────────
+
+TEST_CASE("connection store[pg]: a lock wait that runs out on the id sequence, a pause, a resume "
+          "or a delete is StoreUnavailable",
+          "[pg][outbound_connection][security]") {
+    Fixture f;
+    const auto id = f.create(spec_for(AuthScheme::None, "one"));
+    // The pool's lock_timeout is 10 s; this one gives up after 300 ms.
+    OwnStore own{f, PgPool::Options{.conninfo = f.dsn(), .size = 2, .lock_timeout_ms = 300}};
+    const auto under_9_s = [](auto call) {
+        const auto started = std::chrono::steady_clock::now();
+        const auto answer = call();
+        CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds(9));
+        return answer;
+    };
+    SECTION("the id sequence") {
+        const std::string sequence =
+            f.value("SELECT pg_get_serial_sequence('outbound_connection_store.connection', 'id')");
+        REQUIRE_FALSE(sequence.empty());
+        {
+            Holder holder{f};
+            holder.exec("ALTER SEQUENCE " + sequence + " INCREMENT BY 1");
+            CHECK(under_9_s([&] {
+                      return error_of(
+                          own.store.create(spec_for(AuthScheme::None, "two"), std::nullopt));
+                  }) == Err::StoreUnavailable);
+        }
+        CHECK(f.value("SELECT count(*) FROM outbound_connection_store.connection") == "1");
+        // With the sequence free again the same create succeeds.
+        REQUIRE(own.store.create(spec_for(AuthScheme::None, "two"), std::nullopt).has_value());
+    }
+    SECTION("a pause") {
+        {
+            Holder holder{f};
+            holder.lock_row(id);
+            CHECK(under_9_s([&] { return error_of(own.store.set_paused(id, true)); }) ==
+                  Err::StoreUnavailable);
+        }
+        CHECK_FALSE(f.get(id).paused);
+        REQUIRE(own.store.set_paused(id, true).has_value());
+        CHECK(f.get(id).paused);
+    }
+    SECTION("a resume") {
+        REQUIRE(f.store->set_paused(id, true).has_value());
+        {
+            Holder holder{f};
+            holder.lock_row(id);
+            CHECK(under_9_s([&] { return error_of(own.store.set_paused(id, false)); }) ==
+                  Err::StoreUnavailable);
+        }
+        CHECK(f.get(id).paused);
+        REQUIRE(own.store.set_paused(id, false).has_value());
+    }
+    SECTION("a delete") {
+        {
+            Holder holder{f};
+            holder.lock_row(id);
+            CHECK(under_9_s([&] { return error_of(own.store.remove(id)); }) ==
+                  Err::StoreUnavailable);
+        }
+        CHECK(f.value("SELECT count(*) FROM outbound_connection_store.connection") == "1");
+        REQUIRE(own.store.remove(id).has_value());
+    }
+    SECTION("any other failure of these statements is still a database error") {
+        f.sql("DROP TABLE outbound_connection_store.connection_oauth;"
+              "DROP TABLE outbound_connection_store.connection_definition;"
+              "DROP TABLE outbound_connection_store.connection");
+        CHECK(error_of(own.store.set_paused(id, true)) == Err::DbError);
+        CHECK(error_of(own.store.remove(id)) == Err::DbError);
+        CHECK(error_of(own.store.create(spec_for(AuthScheme::None, "two"), std::nullopt)) ==
+              Err::DbError);
+    }
 }

@@ -19,7 +19,12 @@ namespace {
 
 using Error = ConnectionError;
 
-/// Labels of `a-z 0-9 - _`, none empty (so no leading, trailing or double dot).
+/// Longest label of a host name, in bytes (RFC 1035 2.3.4). A longer label names nothing a resolver
+/// serves.
+constexpr std::size_t kMaxDnsLabelBytes = 63;
+
+/// Labels of `a-z 0-9 - _`, none empty (so no leading, trailing or double dot) and none longer
+/// than kMaxDnsLabelBytes.
 bool is_dns_name(std::string_view host) noexcept {
     std::size_t label = 0;
     for (const char c : host) {
@@ -28,7 +33,8 @@ bool is_dns_name(std::string_view host) noexcept {
                 return false;
             label = 0;
         } else if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
-            ++label;
+            if (++label > kMaxDnsLabelBytes)
+                return false;
         } else {
             return false;
         }
@@ -301,6 +307,11 @@ validate_credential(const ConnectionSpec& spec, const std::optional<CredentialIn
     if (secret.size() >= kOAuthSecretEchoMinBytes) {
         const std::string_view secret_text{reinterpret_cast<const char*>(secret.data()),
                                            secret.size()};
+        // The scope and the token path are stored and returned in the clear, like an extra field
+        // value. Only the secret is compared, never the client id.
+        if (spec.oauth.scope.find(secret_text) != std::string::npos ||
+            spec.oauth.token_path.find(secret_text) != std::string::npos)
+            return Error::BadOAuth;
         for (const auto& field : spec.oauth.extra) {
             if (field.value.find(secret_text) != std::string::npos)
                 return Error::BadOAuth;

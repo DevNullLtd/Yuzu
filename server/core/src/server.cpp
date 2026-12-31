@@ -372,6 +372,7 @@
 #include "offload_target_store.hpp"
 #include "outbound_connection_routes.hpp" // /api/v1/outbound/connections (PR 1.4)
 #include "outbound_connection_store.hpp"
+#include "outbound_credential_trial.hpp" // the test of a staged OAuth credential
 #include "outbound_enqueue_service.hpp"
 #include "outbound_request_retention.hpp" // PR 1.10: row and tombstone retention
 #include "outbound_request_routes.hpp" // /api/v1/outbound/requests (PR 1.8)
@@ -1187,6 +1188,15 @@ public:
                           "clamped to the worker pool). Utilisation = responses / capacity",
                           "gauge");
         metrics_.describe("yuzu_http_worker_pool_size", "Shared HTTP worker pool size", "gauge");
+        // SSO administrator API tokens (#5182). AuthRoutes pre-seeds the closed label set and
+        // counts; only the HELP/TYPE live here.
+        metrics_.describe("yuzu_auth_token_admin_authority_total",
+                          "Decisions on whether the API token of a single sign-on user acts with "
+                          "administrator authority (label result: admin, no_grant, no_group_fact, "
+                          "unavailable, token_unavailable, token_not_live, token_changed, "
+                          "lifetime_ineligible). Counted per session resolution, so one request "
+                          "can count more than once.",
+                          "counter");
         metrics_.describe("yuzu_auth_lockout_applied_total",
                           "Password lockouts armed (label scope: source = one source of one "
                           "account; account = the account refuses unrecognised sources)",
@@ -3822,7 +3832,12 @@ public:
                           "counter");
         metrics_.describe("yuzu_server_token_issuance_bearer_lifetime_refused_total",
                           "Bearer-token rotations refused by the lifetime rule (a longer-lived "
-                          "bearer rotating a shorter-lived plain sibling).",
+                          "bearer rotating a shorter-lived plain sibling, or an SSO administrator-capable "
+                          "successor outliving the bearer).",
+                          "counter");
+        metrics_.describe("yuzu_server_token_issuance_bearer_admin_ineligible_total",
+                          "Bearer-token creates refused because the calling token may not carry "
+                          "SSO administrator authority and the requested token could.",
                           "counter");
         metrics_.describe("yuzu_server_token_cache_size",
                           "Distinct API tokens currently held in the validate_token cache",
@@ -6933,6 +6948,11 @@ public:
             api_token_store_->set_issuance_gate([this](const std::string& principal_id) {
                 return decide_issuance(scim_store_if_enabled(), principal_id);
             });
+            // The lifetime limit for tokens that may carry SSO administrator authority (#5182).
+            // AuthRoutes reads the same Config field, so the refusal at create and the decision
+            // at use cannot disagree. Asserted beside the issuance gate in run().
+            api_token_store_->set_sso_admin_token_policy(
+                make_token_admin_policy(cfg_.sso_admin_token_max_lifetime_days));
         }
 
         // PR1.5c/1.6c (p14) — PluginConfigStore + UploadGrantStore (ADR-0031
@@ -9776,6 +9796,23 @@ public:
                                      .detail = detail_json,
                                      .result = failure ? "failure" : "success"});
                             });
+                        // The test of a staged credential. It has a transport of its own: stop()
+                        // resets the sender's while a request handler may still be running.
+                        outbound_credential_trial_ = std::make_unique<outbound::CredentialTrial>(
+                            outbound::CredentialTrial::Config{
+                                .open =
+                                    [store = outbound_connection_store_.get()](
+                                        std::int64_t id, std::int64_t revision,
+                                        std::int64_t next_revision) {
+                                        return store->open_next(id, revision, next_revision);
+                                    },
+                                .transport = std::make_unique<outbound::HttplibOutboundTransport>(
+                                    outbound::TransportConfig{}, net::LookupFn{},
+                                    std::shared_ptr<net::ResolverPool>{}, nullptr),
+                                .stopping =
+                                    [this] {
+                                        return stop_requested_.load(std::memory_order_acquire);
+                                    }});
                     }
                 }
             }
@@ -11709,6 +11746,16 @@ public:
             stop();
             return;
         }
+        // Same shape for the administrator-token policy: unset, the store would silently apply
+        // the default limit instead of the operator's.
+        if (api_token_store_ && api_token_store_->is_open() &&
+            !api_token_store_->sso_admin_token_policy_wired()) {
+            spdlog::error("run(): refusing to serve - the SSO administrator token policy is not "
+                          "wired; stopping the already-started agent/management gRPC listeners.");
+            startup_failed_ = true;
+            stop();
+            return;
+        }
 
         // The route sink fails closed with `std::logic_error` on: (a) a registration on a server
         // with no post-read stage installed, (b) `PostReadStageRegistry::install` misuse (an empty
@@ -12560,6 +12607,9 @@ public:
                     metrics_.gauge("yuzu_server_token_issuance_bearer_lifetime_refused_total")
                         .set(static_cast<double>(
                             api_token_store_->issuance_bearer_lifetime_refused()));
+                    metrics_.gauge("yuzu_server_token_issuance_bearer_admin_ineligible_total")
+                        .set(static_cast<double>(
+                            api_token_store_->issuance_bearer_admin_ineligible()));
                 }
                 // #2367: the same observability for the engine-principal
                 // revalidation cache. Without these the cache is invisible —
@@ -14664,6 +14714,9 @@ public:
         outbound_enqueue_service_.reset();
         outbound_submit_backend_.reset();
         outbound_request_store_.reset();
+        // The credential test borrows the connection store. Its callers are request handlers, and
+        // the web listener is joined above.
+        outbound_credential_trial_.reset();
         // The mismatch sink captures this and the audit throttle: cleared with the store still
         // alive, as the codec hook is below.
         if (outbound_connection_store_)
@@ -24400,7 +24453,8 @@ private:
                 .step_up_fn = step_up_fn,
                 .store = outbound_connection_store_.get(),
                 .catalogue = outbound_catalogue_.get(),
-                .health_fn = outbound_health_fn});
+                .health_fn = outbound_health_fn,
+                .trial = outbound_credential_trial_.get()});
 
         // OutboundRequestRoutes - /api/v1/outbound/requests (PR 1.8): submit, list and read one.
         // perm_fn gates the OutboundRequest securable (Execute to submit, Read to read the
@@ -29808,6 +29862,8 @@ private:
     std::unique_ptr<const outbound::DefinitionCatalogue> outbound_catalogue_;
     std::unique_ptr<pg::SecretCodec> outbound_secret_codec_;
     std::unique_ptr<outbound::OutboundConnectionStore> outbound_connection_store_;
+    // The test of a staged credential: borrows the connection store, owns its transport.
+    std::unique_ptr<outbound::CredentialTrial> outbound_credential_trial_;
     // Outbound requests (ADR-0078). Declared after the connection store they read, so they are
     // destroyed before it: the service, then the backend, then the request store.
     std::unique_ptr<outbound::OutboundRequestStore> outbound_request_store_;

@@ -1,5 +1,6 @@
-captured: linux Debian GNU/Linux 13 (trixie) aarch64 · container · 2026-09-06 · euid 0 · leg-hash ba3cbe6a5b56
+captured: linux Ubuntu 26.04.1 LTS aarch64 · container · 2026-12-29 · packaged account (uid 12345, CAP_DAC_READ_SEARCH and CAP_SYS_PTRACE) · leg-hash cad6c59bcfec
 == action=state
-volume|none|no_encrypted_volumes
-[result_status] UNDECLARED / UNKNOWN / 
+status|state|supported|-
+encryption|loop0|encrypted|-
+[result_status] OK / FULL / 
 

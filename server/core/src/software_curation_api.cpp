@@ -26,6 +26,19 @@ Reply bad_request(std::string message) {
     return Reply{.kind = Kind::BadRequest, .message = std::move(message)};
 }
 
+json product_json(const ProductRow& p) {
+    return {{"product_id", p.product_id},
+            {"norm_key", p.norm_key},
+            {"vendor", p.vendor},
+            {"title", p.title},
+            {"edition", p.edition},
+            {"platform", p.platform},
+            {"category", p.category},
+            {"origin", p.origin},
+            {"governance_status", p.governance_status},
+            {"managed", p.managed}};
+}
+
 Reply unavailable(std::string message) {
     return Reply{.kind = Kind::Unavailable,
                  .message = std::move(message),
@@ -115,6 +128,74 @@ Reply queue(ProductRegistryStore* registry, const std::optional<std::string_view
                  .body = {{"items", std::move(items)},
                           {"count", page->rows.size()},
                           {"next_cursor", std::move(next)}}};
+}
+
+Reply list_products(ProductRegistryStore* registry,
+                    const std::optional<std::string_view>& limit_text) {
+    std::int64_t limit = kProductListMaxLimit;
+    if (limit_text) {
+        const auto v = keyset::parse_int(*limit_text, 1, kProductListMaxLimit);
+        if (!v)
+            return bad_request("limit must be an integer from 1 to " +
+                               std::to_string(kProductListMaxLimit));
+        limit = *v;
+    }
+    auto rows = registry->list_products(static_cast<int>(limit) + 1);
+    if (!rows)
+        return unavailable("product list read degraded");
+    const bool truncated = rows->size() > static_cast<std::size_t>(limit);
+    if (truncated)
+        rows->pop_back();
+    json items = json::array();
+    for (const auto& r : *rows)
+        items.push_back(product_json(r));
+    return Reply{.kind = Kind::Ok,
+                 .body = {{"items", std::move(items)},
+                          {"count", rows->size()},
+                          {"truncated", truncated}}};
+}
+
+Reply set_governance(ProductRegistryStore* registry, const json& body, const AuditSink& audit) {
+    static constexpr const char* kVerb = kVerbGovernance;
+    if (body.is_discarded() || !body.is_object())
+        return deny(audit, kVerb, "body must be a JSON object");
+    for (const auto& [name, value] : body.items()) {
+        if (name != "norm_key" && name != "governance_status" && name != "managed")
+            return deny(audit, kVerb,
+                        "unknown field: only norm_key, governance_status and managed");
+    }
+    // The key is stored verbatim as the audit target, so it is bounded; a NUL would truncate the
+    // bound parameter onto a different product and Postgres refuses invalid UTF-8.
+    const auto key_it = body.find("norm_key");
+    const std::string norm_key = key_it != body.end() && key_it->is_string()
+                                     ? key_it->get<std::string>()
+                                     : std::string{};
+    if (norm_key.empty() || norm_key.size() > kMaxNormKeyBytes || !valid_utf8(norm_key) ||
+        std::any_of(norm_key.begin(), norm_key.end(),
+                    [](unsigned char c) { return c < 0x20 || c == 0x7F; }))
+        return deny(audit, kVerb, "invalid product key");
+    const auto status_it = body.find("governance_status");
+    const std::string status = status_it != body.end() && status_it->is_string()
+                                   ? status_it->get<std::string>()
+                                   : std::string{};
+    if (status != "approved" && status != "prohibited" && status != "evaluation" &&
+        status != "none")
+        return deny(audit, kVerb,
+                    "governance_status must be approved, prohibited, evaluation or none");
+    const auto managed_it = body.find("managed");
+    if (managed_it == body.end() || !managed_it->is_boolean())
+        return deny(audit, kVerb, "managed must be true or false");
+    const bool managed = managed_it->get<bool>();
+    if (auto refused =
+            audit_first(audit, kVerb, norm_key,
+                        "governance_status=" + status + " managed=" + (managed ? "true" : "false")))
+        return std::move(*refused);
+    const auto row = registry->set_governance(norm_key, status, managed);
+    if (!row)
+        return unavailable("governance write failed");
+    if (!*row)
+        return Reply{.kind = Kind::NotFound, .message = "no product with that norm_key"};
+    return Reply{.kind = Kind::Ok, .body = product_json(**row)};
 }
 
 Reply curate_alias(ProductRegistryStore* registry, const json& body, const AuditSink& audit) {

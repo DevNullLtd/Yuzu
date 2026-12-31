@@ -1417,6 +1417,22 @@ TEST_CASE("SettingsRoutes POST api-tokens: an issuance refusal or a store fault 
         CHECK(rows[0].detail == "issuance_refused");
         CHECK(minted() == 0);
     }
+    SECTION("a bearer that may not carry administrator authority: 200, its own refusal text, "
+            "denied/bearer_not_admin_eligible") {
+        h.session_user = "oidc:alice";
+        h.session_source = "api_token";
+        REQUIRE(h.token_store->create_token("bearer", "oidc:alice", 0).has_value());
+        h.session_api_token_id = h.token_store->list_tokens("oidc:alice")->front().token_id;
+        auto res = post();
+        REQUIRE(res);
+        CHECK(res->status == 200);
+        CHECK(res->body.find(kIssuanceBearerIneligibleMsg) != std::string::npos);
+        const auto rows = create_rows();
+        REQUIRE(rows.size() == 1);
+        CHECK(rows[0].result == "denied");
+        CHECK(rows[0].detail == "bearer_not_admin_eligible");
+        CHECK(minted() == 1); // only the bearer
+    }
     SECTION("a gate that cannot decide: 200, a retry hint, Retry-After: 2, failure/store_unavailable") {
         h.token_store->set_issuance_gate(
             [](const std::string&) { return IssuanceVerdict::kUnavailable; });

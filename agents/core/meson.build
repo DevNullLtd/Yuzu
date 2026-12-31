@@ -127,6 +127,7 @@ endif
 # read_process_image_path, compiled on every platform (the proc_pidpath call is macOS only). On its
 # own line, not in the files() list below, so an entry added to that list does not conflict with it.
 agent_core_mm_sources += files('src/process_image_path_read.cpp')
+agent_core_mm_sources += files('src/luks_scan_read.cpp')
 
 yuzu_agent_core_lib = shared_library(
   'yuzu_agent_core',
