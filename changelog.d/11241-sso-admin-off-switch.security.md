@@ -1,0 +1,1 @@
+- **SSO administrator token authority: the off value also restricts token creation by tokens.** With `--sso-admin-token-max-lifetime-days=-1`, a token creates an `oidc:` token with no scope or MCP tier only if it is itself within 90 days, and neither create nor rotate gives such a token a later expiry than the calling token's (#5182).
