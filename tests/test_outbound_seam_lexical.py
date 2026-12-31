@@ -60,7 +60,7 @@ Live from PR 3.5:
      sleeps never, calls `call_token_endpoint(` once, and logs through one spdlog call whose
      arguments are the format literal, the connection id and the fixed result.
 Live from the stricter address check:
- 18. the address rules of an outbound connection in `server.cpp`: ONE `AddressRules` object, made
+ 22. the address rules of an outbound connection in `server.cpp`: ONE `AddressRules` object, made
      before the connection store from the `--oidc-nat64-prefix` parse (a failed parse sets
      `startup_failed_` in the else branch), held in `outbound_address_rules_`, and handed to the
      sender's transport, the credential test's transport and the connection routes, and nowhere
@@ -834,7 +834,7 @@ def check17(sender_text):
     return problems
 
 
-# --- the address rules of an outbound connection (check 18) -----------------------------------
+# --- the address rules of an outbound connection (check 22) -----------------------------------
 _RULES_MAKE_RE = re.compile(r"\bmake_(?:shared|unique)\s*<\s*(?:const\s+)?(?:\w+\s*::\s*)*AddressRules\s*>")
 _RULES_NEW_RE = re.compile(r"\bnew\s+(?:\w+\s*::\s*)*AddressRules\b")
 _RULES_ASSIGN_RE = re.compile(r"\.\s*address_rules\s*=\s*([^,}\n]*)")
@@ -845,7 +845,7 @@ _RULES_IF_RE = re.compile(
 _TRANSPORT_MAKE_RE = re.compile(r"\bmake_unique\s*<\s*outbound::HttplibOutboundTransport\s*>\s*\(")
 
 
-def check18(server_text):
+def check22(server_text):
     """Problems with the address rules of an outbound connection in server.cpp: not one object made
     once, not made before the connection store, not built from the `--oidc-nat64-prefix` parse
     with a failed parse refusing the start, not held in `outbound_address_rules_`, not handed to
@@ -1694,7 +1694,7 @@ inline constexpr std::array<std::string_view, 4> kReservedHeaders{"Host", "Expec
             '"Host", ', '/* "Host" */ ')))
 
 
-class Check18(unittest.TestCase):
+class Check22(unittest.TestCase):
     GOOD = """
 struct Impl {
     std::shared_ptr<const AddressRules> outbound_address_rules_;
@@ -1727,10 +1727,10 @@ struct Impl {
 
     def test_the_real_tree(self):
         text = (ROOT / SERVER_CPP).read_text(encoding="utf-8", errors="replace")
-        self.assertEqual([], check18(text))
+        self.assertEqual([], check22(text))
 
     def test_good_input_passes(self):
-        self.assertEqual([], check18(self.GOOD))
+        self.assertEqual([], check22(self.GOOD))
 
     def test_mutants(self):
         rules_if = "if (auto prefixes = oidc::egress::parse_nat64_prefix_list(cfg_.oidc_nat64_prefixes)) {"
@@ -1771,16 +1771,16 @@ struct Impl {
                 ("    std::shared_ptr<const AddressRules> outbound_address_rules_;\n", ""),
         ):
             self.assertIn(old, self.GOOD, old)
-            self.assertTrue(check18(self.GOOD.replace(old, new, 1)), old)
+            self.assertTrue(check22(self.GOOD.replace(old, new, 1)), old)
         store = "        a = std::make_unique<outbound::OutboundConnectionStore>(*p, *c, *d);\n"
         early = self.GOOD.replace(store, "").replace("        if (!startup_failed_) {",
                                                       store + "        if (!startup_failed_) {")
-        self.assertIn("not made before the connection store", "\n".join(check18(early)))
-        self.assertTrue(check18(""))
+        self.assertIn("not made before the connection store", "\n".join(check22(early)))
+        self.assertTrue(check22(""))
 
     def test_a_comment_is_not_wiring(self):
         text = self.GOOD.replace("startup_failed_ = true;", "// startup_failed_ = true;")
-        self.assertTrue(check18(text))
+        self.assertTrue(check22(text))
 
 
 class TargetlessMutants(unittest.TestCase):
