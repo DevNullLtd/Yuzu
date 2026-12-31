@@ -1022,6 +1022,7 @@ yuzu_server_core_lib = static_library(
     'src/notification_store.cpp',
     'src/webhook_store.cpp',
     'src/outbound_transport.cpp',   # #9380: outbound HTTP transport (no caller yet; the sender lands later)
+    'src/outbound_tls.cpp', # outbound REST engine: TLS trust settings of a connection (OpenSSL; callers: the connection rules, the connection administration, the store, the transport)
     'src/offload_target_store.cpp',
     'src/outbound_request_store.cpp', # outbound REST engine (PR 1.5): request store (Postgres)
     'src/outbound_request_retention.cpp', # outbound REST engine (PR 1.10): clock-guarded prune of ended requests and dedup tombstones
@@ -1032,6 +1033,7 @@ yuzu_server_core_lib = static_library(
     'src/outbound_replay_preview.cpp', # outbound REST engine (PR 2.4): the next send of a request, rendered without a credential or a send (pure; callers: the resolution service)
     'src/outbound_resolution_service.cpp', # outbound REST engine (PR 1.9): operator cancel and resolve (service over the request store)
     'src/outbound_enqueue_service.cpp', # outbound REST engine (PR 1.5): enqueue service (no production caller until PR 1.8)
+    'src/outbound_pack_store.cpp', # outbound REST engine: record of every shipped pack version (Postgres; callers: server.cpp at boot, the health routes)
     'src/outbound_connection_store.cpp', # outbound REST engine (PR 1.3): connection store (Postgres, SecretCodec)
     'src/outbound_credential_trial.cpp', # outbound REST engine: the test of a staged OAuth credential (one token call, limits; caller: the connection routes)
     'src/outbound_token.cpp', # outbound REST engine (PR 3.1): OAuth2 client credentials token source (fetch, cache, single flight; caller: the sender)
@@ -1356,16 +1358,14 @@ yuzu_drogon_canary_exe = executable(
 # catch) that a pure link step would miss. Suite 'server-checks' because this is
 # a build/link/load structural assertion, not a functional server test — the
 # same suite as the sibling structural checks in tests/meson.build (the pg
-# shard-partition invariant, the mcp-bridge alloc-budget probe). CI executes it
-# on the Windows leg via `--suite server-checks` (ci.yml, where dynamic DLL
-# resolution actually matters) and on the unfiltered nightly ASan/TSan legs;
-# the self-hosted Linux PR/push leg selects server-checks members by name, so
-# there it still builds+links (its primary Linux value) but is not run.
+# shard-partition invariant, the mcp-bridge alloc-budget probe). The Windows leg
+# no longer builds the server (ADR-0035). CI executes it in ci.yml's Linux
+# non-pg half (selected by suite exclusion, and named in that step's
+# `meson test --list` preflight) and on the unfiltered nightly legs.
 # Gated on build_tests for consistency with every other registered test
 # (tests/meson.build is only walked under build_tests); the executable itself
 # still builds whenever build_server is set (its Linux link-check value, like
-# the sibling yuzu_pg_canary). CI legs that RUN this (Windows server-checks,
-# nightly ASan/TSan) enable build_tests to invoke `meson test`.
+# the sibling yuzu_pg_canary).
 if build_tests
   test(
     'drogon build canary',

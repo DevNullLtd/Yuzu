@@ -42,7 +42,7 @@ void register_section_integrity_metrics(yuzu::MetricsRegistry& metrics);
 /// failure between the two could make the counted label differ from the served token, and the body
 /// then carry rows (`unverifiable`) where the counter says `content_digest_mismatch`, or the
 /// reverse (accepted; carrying a precomputed verdict would create a second serving path). Re-verifying costs two
-/// SHA-256 passes over at most 96 KiB of section rows (the `device_ci_kinds.hpp` static_assert),
+/// SHA-256 passes over at most 100 KiB of section rows (the `device_ci_kinds.hpp` static_assert),
 /// sub-millisecond against a Postgres round-trip. The provider is a PARAMETER (no process-global
 /// state); nullptr means `sha256_hex`. `metrics` may be null (nothing counted, still logged).
 /// Called for `CiRead::WithSections` only - so the REST record, the MCP tool and the dashboard's

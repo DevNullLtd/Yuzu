@@ -101,8 +101,8 @@ What that looks like:
 
 ## When a connection's breaker is open
 
-After five consecutive failed sends to one connection (the vendor is unreachable, times out, resets
-or answers 5xx), the sender stops sending that connection's queued requests for 30 seconds, then
+After five consecutive failed sends to one connection (the vendor is unreachable, times out, resets,
+answers 5xx, or fails the connection's TLS settings), the sender stops sending that connection's queued requests for 30 seconds, then
 sends one request (or makes the read of one duplicate look) to test the vendor. A failed test
 doubles the wait, up to 240 seconds. The queued requests stay `pending` or `retry_wait`, with their
 attempt number and reason as they were, and no audit or `attempt` row is written for them. A
@@ -124,7 +124,8 @@ circuit opened. What to do:
    leader it reads **Not available on this replica**, so use the leader's panel or the leader's gauge
    `yuzu_server_outbound_circuit_connections{state}` (0 on any other replica). The leader is the
    replica where `yuzu_server_leader_is_leader` reads 1.
-2. Fix the cause (the vendor's outage, the network path, the connection's host). Nothing needs
+2. Fix the cause (the vendor's outage, the network path, the connection's host, or its TLS settings: see
+   [A vendor's certificate is refused](#a-vendors-certificate-is-refused)). Nothing needs
    resetting: the next test that gets an answer closes the breaker (`outbound.request.circuit_closed`)
    and the queue is sent at the connection's usual pace. There is no manual reset, and pausing,
    resuming or editing the connection does not reset the breaker.
@@ -239,7 +240,7 @@ What the check decides, as the reason `outcome_reason` shows:
 
 | Reason | What it means | What to do |
 |---|---|---|
-| `probe_retry` | the last answer decided nothing (the vendor failed, refused the credential, throttled, or answered something that is not a complete list); the check asks again until its deadline | wait, and fix the cause (see the credential, circuit and throttle sections). Nothing needs resolving yet. A refused credential (`401`) on the check holds the connection for 15 minutes, as it does for a send, and the check is asked again as the hold ends, so a vendor that accepts the send but refuses the check slows that connection's other sends until the deadline |
+| `probe_retry` | the last answer decided nothing (the vendor failed, refused the credential, throttled, or answered something that is not a complete list); the check asks again until its deadline | wait, and fix the cause (see the credential, circuit, throttle and [TLS settings](#a-vendors-certificate-is-refused) sections: a refused certificate, pin or version floor gives this reason too). Nothing needs resolving yet. A refused credential (`401`) on the check holds the connection for 15 minutes, as it does for a send, and the check is asked again as the hold ends, so a vendor that accepts the send but refuses the check slows that connection's other sends until the deadline |
 | `probe_found` | the check found one row: the request is `delivered`, with its reference when the pack reads one. A pack whose check asks the vendor for only one row would read two records as one, which is why the pack format asks for a limit of at least two (documented, not enforced) | none |
 | `probe_found_reference_unknown` | the check found one row, but its reference could not be read: `delivered`, and the audit row is `recorded`, not `success` | none; look the record up if you need its reference |
 | `probe_found_none` | the check **did not find a record this account can see**; the request waits for you | judge it (below) |
@@ -511,7 +512,7 @@ one, its ordering key and its place in the key's order.
    request again before: see the check below.
 2. Fix the cause first. The reason says what it was: a pack or definition that is no longer allowed or
    shipped, a pack that changed, a removed or invalid connection, a submitter who is no longer permitted, a credential
-   that is missing or was sealed for another destination, a vendor that rejected the payload (a
+   that is missing or was sealed for another destination, CA bundle or key pins, a vendor that rejected the payload (a
    replay sends the same variables: it cannot correct them, so submit a new request for that, after you
    have searched the vendor for the record).
 3. Search the vendor for the record, unless [the request shows that nothing was sent](#when-to-search-the-vendor-first). If the record is there, do not replay the request and do not submit the work
@@ -678,6 +679,216 @@ early) is dropped, and a request whose pack rule declares that `401` as `auth_fa
 after about a second with a new token. If the new token is refused too, the request waits 15 minutes
 as for any refused credential ([outbound sender](outbound-sender.md#a-rejected-token)).
 
+## A vendor's certificate is refused
+
+This applies to a connection that holds [TLS trust settings](outbound-connections.md#tls-trust-settings): a
+CA bundle, key pins or a version floor. A CA bundle helps only for a vendor at a public address whose chain
+ends in a root that is not in the server's trust store: the destination rules (public addresses only, no
+private-network approval, no proxy) hold whatever the settings say, so a vendor on an internal address stays
+unreachable. When the vendor's TLS server fails the settings, **no byte of the request is sent**, the result
+is "not sent", and the refusal adds no duplicate risk. A request that is sent for the first time or
+tried again stays `retry_wait` with the reason `not_sent` and you do not need to `resolve` it. It is tried
+again after a backoff (1 second up to 15 minutes, with jitter), and ends `expired` at its own expiry (24 hours
+by default) if the cause persists. There is no cap on the number of attempts, and each attempt writes an
+`attempt` row with the result `not_sent`.
+
+**A request that was already unclear is different.** The automatic check of an unclear class C send is a read
+that the same settings refuse. The request stays in `needs_resolution` with the reason `probe_retry`; the
+check asks again until its deadline, then the request shows `probe_timed_out` and waits for you (see [a request
+waits for its check](#a-request-waits-for-its-check)). The earlier send may have taken effect, so
+the refusal does not settle it: repair the cause first, then judge it as usual. The duplicate look of a
+delivered request is deferred and the request stays `delivered`.
+
+**First step: read the connection** with `GET /api/v1/outbound/connections/{id}`. `tls.ca_certificates` shows
+each certificate's `sha256` and `not_after`, and `tls.spki_pins` the pins. The MCP reads show only whether a
+custom CA is set, the number of pins and the floor, so they cannot do this step.
+
+What fails, and what to check:
+
+| Cause | What to check |
+|---|---|
+| The vendor's chain does not end in the connection's CA bundle (`ca_pem`) | The bundle is the only trust for this connection, so it must hold the root that the vendor's chain ends in. The vendor may have moved to another authority. Compare `tls.ca_certificates` with the vendor's published root; an expired root (`not_after` in the past) refuses every send |
+| The vendor's certificate has no matching pin | The vendor renewed with a new key. A pin is the key, not the certificate. Make the new pin ([how](outbound-connections.md#tls-trust-settings)) and check it against the vendor |
+| The host name does not match, or the certificate is expired | These checks run whatever the bundle and the pins say. Fix them at the vendor |
+| The vendor offers less than the connection's floor | `min_version` is `"1.3"` and the vendor speaks TLS 1.2. Lower the floor to `"1.2"` or ask the vendor |
+| The settings cannot be applied | The TLS library could not load the stored bundle or set the floor. The request is not sent, and the settings are never dropped to reach the vendor on weaker terms. If the connection reads, replace its `tls` with a bundle that loads, with the credential. If the read itself fails, see [A connection's TLS settings cannot be read](#a-connections-tls-settings-cannot-be-read) |
+
+**To change the bundle or the pins**, send one replace (`PUT`) that carries the whole `tls` object and the
+credential. Leave out `tls.ca_certificates`: it is only in the read. A change to either the bundle or the
+pins needs the credential in the same call (`400` `credential_required` otherwise), and drops a staged next
+credential: stage it again afterwards. So add the vendor's next key to the pins before the vendor uses it,
+while you hold the credential, not during the outage. A change of the floor alone needs neither. The same
+certificates in another order, or one of them twice, count as a change of the bundle (the pins are sorted, so
+their order does not). Requests that were waiting are tried again at
+their next due time with the new settings, so a repair needs no other action. A request that ended `expired`
+meanwhile is submitted again with a new caller key. A send that is on the wire when the replace commits
+finishes on the settings it started with.
+
+**A rotation without refusals.** Ask the vendor for the new certificate before it goes live. Add its pin
+beside the current one in one replace, wait for the vendor to switch, then remove the old pin in another.
+With one pin and no spare, a renewal that changes the key refuses every send until you replace the pin.
+The same holds for a CA: put the old and the new root in one bundle and replace it, wait for the vendor to
+switch, then replace the bundle with the new root alone. Each of the two steps needs the credential.
+
+**Set up and check a bundle.** Run these from the Yuzu server's network position: another network can reach
+a different server. They were tried with OpenSSL 3 on certificates made for the purpose; the output words
+differ between versions.
+
+1. Get the root. The chain a server sends normally leaves its root out: `openssl s_client -connect HOST:443
+   -servername HOST -showcerts </dev/null` lists the server's certificate and its intermediates. Take the
+   root from the vendor's published trust page, and check its fingerprint
+   (`openssl x509 -in ca.pem -noout -subject -enddate -fingerprint -sha256`) against a second source.
+   Look at the end date and at the key size (`openssl x509 -in ca.pem -noout -text | grep Public-Key`).
+2. Verify before you save: `openssl s_client -connect HOST:443 -servername HOST -CAfile ca.pem
+   -verify_return_error -verify_hostname HOST </dev/null 2>&1 | grep -E 'Verification|Verify return'`
+   must say `Verification: OK` and `Verify return code: 0 (ok)`. For a bundle of several roots, put them all
+   in `ca.pem`. Yuzu accepts some bundles that this test refuses (below), so a bundle that is saved is not
+   a bundle that works.
+3. Create or replace the connection with `tls.ca_pem` (the pin steps are in the
+   [user manual](user-manual/outbound-connections.md#tls-trust-settings)).
+4. Confirm after saving. Read the connection and compare each `ca_certificates[].sha256` with the hex digits of
+   `openssl x509 -in ca.pem -outform DER | openssl dgst -sha256 -hex`, and look at `not_after`. That command
+   reads only the first certificate of a file, so give it each root of a bundle in a file of its own. Then send one
+   request through the connection: it must be delivered, and `retry_wait` with `not_sent` and a growing attempts count
+   means the settings refuse the vendor.
+
+A bundle is accepted when it holds only certificate authority certificates, whatever else is true of them, so
+these are saved and then refuse every send: an intermediate certificate alone (the chain must end in a
+self-signed root), an expired root (expiry is not judged when a bundle is saved), and a root whose key
+OpenSSL finds too weak (a 1024-bit RSA key, for one). A certificate that
+OpenSSL does not treat as a certificate authority is refused when you save it, a server's own self-signed
+certificate included: one marked `CA:FALSE`, or a version 3 certificate with neither `CA:TRUE` nor the
+`keyCertSign` key usage. A pin is exactly the Base64 text of the key's SHA-256, 44 characters
+ending in `=`: not the `sha256//` form of curl and not hex.
+
+**What you see.**
+
+- The request list shows `retry_wait` with `not_sent`, and the attempts count grows.
+- With a pin that matches none, the server log carries a fixed warning with the connection's host for each
+  address tried; with settings that cannot be applied it carries one. No certificate text, pin or error text is logged. A refusal by the
+  chain, the host name or the floor logs only the ordinary line for a send that was not sent, so read the
+  connection and test the vendor (above) to tell the causes apart.
+- The refusals count toward the connection's circuit breaker, as for any TLS failure: five in a row open
+  it for 30 seconds (see [When a connection's breaker is open](#when-a-connections-breaker-is-open)). Settings
+  that cannot be applied count for nothing.
+- For `oauth2_client_credentials`, a refusal at the token endpoint is a `token_unavailable` hold (see
+  [the token endpoint](#the-token-endpoint-refuses-or-is-down)). The token endpoint at the connection's own
+  host and port uses the same settings; at another host or port it uses the version floor only, so a bundle
+  or a pin does not protect the client secret there, and a token endpoint whose chain ends only in the
+  connection's bundle stays `token_unavailable` at another host or port.
+- A direct database edit of the bundle or the pins of a connection that has a credential is refused
+  `credential_mismatch` on the next send. That is a denial: each request the sender claims ends `dead` and
+  needs a `replay`. Pause the connection first to hold them, then see [Before you send the credential
+  again](#before-you-send-the-credential-again). With scheme `none` the edit is not detected.
+
+**Limits, and what to check on a schedule.**
+
+- Nothing warns before a certificate in a bundle expires: no metric, alert, log line or audit row. Once the
+  root has expired every send is refused, the queue fills with `retry_wait` requests, and the alert
+  for it is `YuzuOutboundRequestExpiredUnsent` when they reach their expiry, 24 hours later by default
+  (`YuzuOutboundQueueNearCap` fires sooner if they fill the queue). Read each
+  connection that has a bundle on a schedule (monthly, and well before a renewal) and look at the earliest
+  `tls.ca_certificates[].not_after`.
+- A pin is the key of the server's own certificate. It does not replace a revocation check, and none is
+  made: a revoked certificate with the pinned key is accepted.
+- The settings narrow what the connection accepts, except that a bundle replaces the system trust store, so
+  a server that the system store would refuse is accepted if the bundle trusts it. Keep the bundle to the
+  root the vendor needs.
+
+### Before you send the credential again
+
+A sealed credential is bound to the connection's host, port, path prefix, key header, token endpoint and, when
+it has either, its CA bundle and pins. When one of them was changed outside the API, the credential is refused
+(`credential_mismatch` on a send, `current_unusable` on a stage, `next_unusable` on a promote or a test), and
+the way out is a replace with the credential. **That replace seals the credential to the `tls` you send. A
+bundle or a pin that someone else set sends it to a server of their choosing.** So check the CA bundle and
+the pins, as well as the host and the token endpoint, before you send the credential again, and never copy
+`tls` from the row in doubt. In this order:
+
+1. **Pause the connection.** A paused connection holds its requests; an unpaused one ends each request it
+   claims `dead`, and each needs a `replay` afterwards. The pause writes an `outbound.connection.pause` audit row
+   whose detail carries the stored settings as `tls=ca:<n>,pins:<n>,min:<v>,trust:<16 hex digits>`. A pause
+   answered `503` may not have happened. Read the connection and see `paused` true before step 2 and again before
+   step 4: a colleague's resume does not move the `revision`, so nothing else tells you.
+2. **Compare** that `trust:` value with the one in the `tls=` of the last `success` row of
+   `outbound.connection.create` or `outbound.connection.update` for the same `target_id`. `trust:` is a digest
+   of the bundle and the pins. If they differ, the settings in the row are not the ones that were written, and `ca:` and
+   `pins:` can show how (after a [repair](#a-connections-tls-settings-cannot-be-read) it means that the settings you
+   put back are not the ones the credential was sealed with). If they
+   agree, the bundle and the pins are as they were written, and the cause is another field. The floor
+   (`min:`) is not in `trust:`, so compare it by eye. The comparison is only as good as the audit rows: whoever
+   can edit the database can edit them, and a row that was not stored (`Sec-Audit-Failed`) or has
+   passed audit retention cannot be compared.
+3. **Take `tls` from a trusted source:** the vendor's published root, your own record of the pins, or the
+   change record that set them. Not from the connection's current row and not from its read.
+4. **Replace** the connection with that `tls` and the credential. The success row of the replace carries the
+   new `tls=` and, as `tls_before=`, the value that was in the row.
+5. **Resume** the connection. Replay what ended `dead`.
+
+### A connection's TLS settings cannot be read
+
+A row of `connection_tls` that is not in the form the server writes (a bundle that does not equal its canonical
+text, a pin list that is not canonical, or settings that fail the write rules) is a failed read, never an
+empty answer. It comes from a direct database edit (line ends changed in a bundle, for one) or, rarely, from a
+TLS library whose view of a stored certificate changed.
+
+What you see:
+
+- The server log has one ERROR line per read, `outbound_connection_store: connection <id> has an unreadable
+  TLS row`, and `yuzu_server_outbound_connection_read_degrade_total{reason="query_error"}` rises.
+- `GET /api/v1/outbound/connections` and `.../health` fail with `503` (the MCP list and health tools fail
+  too) for **every** connection, because they read all of them in one statement.
+- Requests of this connection are held as `store_unavailable`; other connections send as usual.
+- `GET`, `PUT`, `DELETE` and pause of this connection fail too, and so does a replace, because each reads the
+  connection first. A replace with a corrected bundle cannot repair it.
+- No alert watches for this. The first one is `YuzuOutboundRequestExpiredUnsent`, when the held requests
+  expire.
+
+**Repair: put known-good settings back, in canonical form.** Never only delete the row from `connection_tls`:
+the connection would then read as having no settings. Its sealed credential is bound to the old digest, so
+every send is refused `credential_mismatch`, and a replace with the credential, which is then allowed to leave
+out `tls`, would seal the credential to the system trust store with no pins.
+
+1. Create a temporary connection with `POST /api/v1/outbound/connections`: scheme `none`, no allowed
+   definitions (so nothing can be sent through it), a new slug, the same host as the broken connection, and
+   `tls` set to the settings you know to be right (from a trusted source, as above).
+2. Read it and check that its `tls` is what you meant. The server has put it in canonical form. Its
+   `outbound.connection.create` audit row carries the `trust:` value of these settings: compare it, and
+   `min:` by eye, with the last `success` create or update row of the broken connection. If they agree, these are
+   the settings the credential was sealed with.
+3. As the database administrator, in one transaction, keep a copy of the broken row, pause the connection and
+   copy the three settings columns onto it. The pause comes first because the held requests are tried again as
+   soon as the row can be read. Run the statements one at a time: the `SELECT` must show the settings that cannot
+   be read (note its `paused`), and each `UPDATE` must report one row. If not, run `ROLLBACK;` in place of
+   `COMMIT;`:
+
+   ```sql
+   BEGIN;
+   SELECT c.paused, t.* FROM outbound_connection_store.connection_tls AS t
+     JOIN outbound_connection_store.connection AS c ON c.id = t.connection_id
+    WHERE c.slug = '<broken slug>';
+   UPDATE outbound_connection_store.connection SET paused = true WHERE slug = '<broken slug>';
+   UPDATE outbound_connection_store.connection_tls AS broken
+      SET ca_pem = good.ca_pem, spki_pins = good.spki_pins, min_version = good.min_version
+     FROM outbound_connection_store.connection_tls AS good,
+          outbound_connection_store.connection AS b,
+          outbound_connection_store.connection AS g
+    WHERE broken.connection_id = b.id AND b.slug = '<broken slug>'
+      AND good.connection_id = g.id AND g.slug = '<temporary slug>';
+   COMMIT;
+   ```
+
+4. Read the broken connection: it is paused, and its `tls` is that of the temporary one. If the values of
+   step 2 agreed, go on. If they did not, or could not be compared, replace the connection with this `tls` and
+   the credential, as in [Before you send the credential again](#before-you-send-the-credential-again).
+5. Resume the connection, unless it was paused before the repair for a reason that still holds. Then send
+   one request through it and see it delivered. Replay what ended `dead`.
+6. Delete the temporary connection (`DELETE`); its settings row goes with it.
+
+A direct database change leaves no audit row. Put in the change record who did it and when, the ids of both
+connections, the row you kept and the `trust:` values; the create and delete rows of the temporary connection
+are the audit rows that go with it.
+
 ## A vendor secret is to be changed
 
 Change a connection's secret with a staged credential, not a replace. When the vendor accepts both secrets,
@@ -721,8 +932,8 @@ What to expect and what to do when it goes wrong:
 | The reply of a test did not arrive | the call may have been made | find the `outbound.connection.credential.test` rows of this test in the audit log: match the time and the `next_revision` you sent in the `attempted` row, because the last rows can belong to an earlier test. With auditing on, no such `attempted` row means that no call was made. The outcome row with the same `cid` holds the answer in `test_result` and `status_class`, or a `reason=` when the test gave no result. An `attempted` row alone means that the result is not recorded: treat the minute as used, wait for it to pass and test again |
 | `409 test_not_supported` on a test | the connection's scheme is not `oauth2_client_credentials` | there is no token endpoint to ask; promote a staged credential of such a connection without a test |
 | The vendor cancels earlier tokens when it issues one, and you tested | the next live send meets a `401`: it is tried again after about a second with a new token if a pack rule declares that `401` as `auth_failed` and the sender's token had been accepted before; otherwise the connection is held for up to 15 minutes | pause the connection, wait until its `sending` count is 0, test, then promote before you resume. Pausing alone does not avoid the `401`: the sender keeps a cached token, until it expires, while paused, and a resume without a promote still meets the `401` while that token is cached. Or accept that one send may be refused |
-| `409 next_unusable` on a promote or a test | the staged credential is damaged, sealed for another destination, or fails the write rules (a scope, a token path or the value of an extra field that holds the staged secret, for example) | first rule out a KEK rotation this server did not see (two rows down): a discard drops a healthy staged credential. Then check the connection's host and token endpoint, and stage it again or discard it; the current credential is untouched |
-| `409 current_unusable` on a stage | the current credential is missing, does not open, or was sealed for another destination than the connection names; nothing was staged | first rule out a KEK rotation this server did not see (next row): a replace drops a healthy staged credential. Then check the host and token endpoint, and replace the connection with its credential (`PUT`). A stage does not repair a damaged current credential; a promote of a credential staged earlier does when the current one is missing or does not open |
+| `409 next_unusable` on a promote or a test | the staged credential is damaged, sealed for another destination, CA bundle or set of key pins, or fails the write rules (a scope, a token path or the value of an extra field that holds the staged secret, for example) | first rule out a KEK rotation this server did not see (two rows down): a discard drops a healthy staged credential. Then check the connection's host, token endpoint, CA bundle and key pins (the last two against a trusted source, before the credential is sent again: [how](#before-you-send-the-credential-again)), and stage it again or discard it; the current credential is untouched |
+| `409 current_unusable` on a stage | the current credential is missing, does not open, or was sealed for another destination, CA bundle or set of key pins than the connection names; nothing was staged | first rule out a KEK rotation this server did not see (next row): a replace drops a healthy staged credential. Then check the host, the token endpoint, the CA bundle and the key pins (the last two against a trusted source, before the credential is sent again: [how](#before-you-send-the-credential-again)), and replace the connection with its credential (`PUT`). A stage does not repair a damaged current credential; a promote of a credential staged earlier does when the current one is missing or does not open |
 | `409 next_unusable` or `current_unusable` for a healthy credential | another server did not see a KEK rotation (see below) | make sure that server's keys directory holds the new `secrets-kek-v<N>.key`, restart that server, then try again |
 | `409 changed` | another call moved `revision` or `next_revision`, or a replace dropped the staged credential | read the connection and decide again. If your own promote's reply was lost and nothing else changed the connection, `has_next_credential` is `false` and `revision` is one higher than the one you sent: the promote was applied, do not repeat it |
 | `503` | a KEK rotation or re-wrap is running (a test is not refused for this), or the store or the audit log is unavailable. A lost commit reply is also a `503` and an audit `failure` row for a change that may have been applied | read the connection first. The call was not applied if the number it moves (`next_revision`, and `revision` for a promote) is still the one you sent; then retry. A test moves no number and changes nothing stored: retry it |
@@ -794,17 +1005,20 @@ requests, and an empty list does not mean nothing happened.
 | `YuzuOutboundRetentionDeclined` | info | a retention pass was declined by the clock guard or for want of a clock reading in the last 24 hours | [Retention is not deleting](#retention-is-not-deleting) |
 | `YuzuOutboundRetentionPayloadsOverdue` | warning | ended requests still hold their variable values more than 31 days after they ended, for 6 hours | [Variable values are overdue](#variable-values-are-overdue) |
 | `YuzuOutboundRetentionLockHeld` | warning | passes of one target ended `lock_held` at least five times in 6 hours, summed over replicas (with one blocked replica, nearly every hourly pass of that target on it) | [Retention is waiting on a locked row](#retention-is-waiting-on-a-locked-row) |
+| `YuzuOutboundStoredPackMismatch` | warning | on one server, at least one shipped pack has no stored version equal to the server's copy, as found when that server started, for 5 minutes | [A stored pack differs from the server's copy](#a-stored-pack-differs-from-the-servers-copy) |
 
 The counters behind the alerts that count events are created at 0 at start-up. An event in the
 first scrape interval after a restart is therefore not seen by them; the alerts that read a gauge
-(the `needs_resolution` ones, the queue depth, the audit debt and the due age) do not have that gap.
+(the `needs_resolution` ones, the queue depth, the audit debt, the due age, the overdue variable values and the stored pack mismatch) do not have that gap.
 
 ### A request ended dead
 
 `YuzuOutboundRequestDead` and `YuzuOutboundRequestExpiredUnsent`.
 
 - **Meaning.** A request ended `dead` (the vendor refused it, a throttle outlasted its life, its
-  pack or definition changed, or its submitter lost the right to send) or `expired` (it ran
+  pack or definition changed, its submitter lost the right to send, or its credential was refused as sealed
+  for other settings than the connection holds: [A credential was refused](#a-credential-was-refused)) or
+  `expired` (it ran
   out of life before it was delivered: it was never sent, or it was tried without effect and was
   waiting for another try). Neither state is sent again by itself (an operator can replay a `dead` request) and no other alert reports the request
   itself: the action its submitter asked for did not happen through this request (if an operator used
@@ -821,7 +1035,8 @@ first scrape interval after a restart is therefore not seen by them; the alerts 
   new caller key (for a `dead` request that has an ordering key, `cancel` it first: the new request
   would queue behind it). A request that expired usually means the sender could not
   send for its whole life: check [The sender is not claiming](#the-sender-is-not-claiming) and the
-  connection (paused, or held after a refused credential). Before you submit again, look at the
+  connection (paused, held after a refused credential, or refused by its TLS settings: see [A vendor's
+  certificate is refused](#a-vendors-certificate-is-refused), whose first step reads the connection). Before you submit again, look at the
   request's `generation` and `attempt_no`. If `generation` is above 1, an operator sent it again
   earlier. If that was a `send_again` after an unknown outcome (the audit rows show
   `outbound.request.resolve`), an earlier attempt may have reached the vendor, so search the vendor for the record first
@@ -1031,15 +1246,16 @@ when it began.
   refused credential holds that connection for 15 minutes, and its requests wait in `retry_wait`),
   a sealed credential could not be opened (its requests are tried again every minute until they
   expire), no sealed value was stored for a scheme that needs one (its requests end `dead`), or a
-  sealed credential was sealed for a different destination than the connection now names. The
-  last is the one that can mean a tampered or mis-restored connection. For a send its requests end `dead`. The automatic check of an
+  sealed credential was sealed for a different destination, CA bundle or set of key pins than the
+  connection names. The last is the one that can mean a tampered or mis-restored connection. For a send its requests end `dead`. The automatic check of an
   unclear send that meets one of the last two ends instead, and its request waits in `needs_resolution` with
   `probe_credential_problem`. A duplicate look that meets one of the last two ends as `not_checked`, and its
   request stays `delivered`.
   The same mismatch is counted when a **stage** opens the current credential or a **promote** or a **test** opens the
   staged one: no request is involved, the stage, promote or test answers `409` and nothing is changed. The
-  `credential_unavailable` counter counts both the unopened and the missing case, for a send, the automatic check of an unclear send and the
-  duplicate look of a delivered request only; a stage,
+  `credential_unavailable` counter counts the unopened and the missing case, and a connection whose trust
+  settings could not be checked (a digest that cannot be computed), for a send, the automatic check of an
+  unclear send and the duplicate look of a delivered request only; a stage,
   a promote and a test do not move it.
 - **Read.** `yuzu_server_outbound_retries_total{reason="auth_failed"}`,
   `yuzu_server_outbound_credential_unavailable_total` and
@@ -1060,8 +1276,11 @@ when it began.
   hold on the connection. After a test at a vendor that cancels earlier tokens the credential itself may be
   fine: the `401` is the cancelled token (see [A vendor secret is to be changed](#a-vendor-secret-is-to-be-changed)).
 - **Do.** Correct the credential on the connection, or the destination it is bound to: replace the
-  connection with its credential. For a staged credential that is bound elsewhere, stage it again or
-  discard it. To change a working secret, stage and promote it
+  connection with its credential. **Before you do, check the CA bundle and the key pins as well as the host
+  and the token endpoint** against a trusted source, and never copy `tls` from the row in doubt: the replace
+  seals the credential to whatever `tls` it carries (see [Before you send the credential
+  again](#before-you-send-the-credential-again)). For a staged credential that is bound elsewhere, make the
+  same check, then stage it again or discard it. To change a working secret, stage and promote it
   ([A vendor secret is to be changed](#a-vendor-secret-is-to-be-changed)).
   Held requests are sent again when the hold ends or the credential opens, unless they expire first.
 
@@ -1210,6 +1429,144 @@ when it began.
 - **Do.** End or fix the session that holds the lock (an operator's open transaction, a long
   report or a stuck migration job). The next hourly pass then runs. Until it does, the pass that
   was blocked changes nothing, and values and requests stay in the table.
+
+### A stored pack differs from the server's copy
+
+`YuzuOutboundStoredPackMismatch`.
+
+- **Meaning.** At start the server records each shipped pack in its database. For this server the
+  database has no stored version equal to the server's copy of at least one pack: the row of that
+  name and version holds other bytes, or the server's bytes are stored under another entry. The
+  gauge `yuzu_server_outbound_stored_pack_mismatch` counts such packs as found when the server
+  started; it is set once, so it falls to 0 only on a start that finds none, and a replica that
+  has not been restarted keeps its value. The alert reads each replica separately. The causes are a
+  pack file whose bytes were changed without raising its `version`, and a row that was changed in
+  the database outside the server. **Sends do not change because of the stored row**: the sender,
+  the connection checks and the replay preview use the server's copy. A changed pack does change
+  them: a request records the pack's digest when it is queued, and if the pack in the server has
+  another digest when it is about to be sent, the request ends `dead` with `pack_changed` and is
+  not sent. A check of an earlier send ends in the same case with `probe_pack_changed`, and the
+  request stays in `needs_resolution` (see [A request ended dead](#a-request-ended-dead)).
+- **Read.** The server log at start has one error line for each such pack, naming the pack, its
+  version, the server's digest and the stored digest. Two different digests mean the stored bytes
+  differ from the server's. Two equal digests mean the bytes under that digest differ, which only
+  a change made in the database outside the server can produce. A stored digest of `none` means no
+  shipped row has that name and version and the same bytes are stored under another entry. To see
+  the stored row and the build that recorded it, run as a database role that can read the schema:
+
+  ```sql
+  SELECT version, encode(digest, 'hex') AS digest, recorded_build, recorded_at, source_ref
+    FROM outbound_pack_store.pack WHERE source = 'shipped' AND name = '<pack name>';
+  ```
+
+  For a stored digest of `none`, find the entry that holds the bytes:
+  `SELECT source, name, version FROM outbound_pack_store.pack WHERE digest = decode('<server digest>', 'hex');`
+- **Do.** No send needs stopping. A stored version cannot be edited or removed through the server,
+  and the database refuses it; do not switch the protections off. A restore of the whole database is
+  not a remedy: it returns every store in that database (requests and their dedup records, audit
+  rows, accounts, certificates) to the state of the backup, and a request that was already sent can
+  then be sent again.
+  1. The mismatch can wait. Until the cause is gone the alert stays on. If you accept that, silence
+     the alert for a fixed period (for example 30 days) and set a date to look again. Report the log
+     line, with both digests, to the project.
+  2. A build whose pack file has a higher `version` stores the new version beside the old one, and
+     its start reports 0. Install it on this database only if the notes of that release support
+     that. Installing it also changes the pack the sender uses, so every request
+     still to be sent for that pack ends `dead` (`pack_changed`). Let the requests of
+     that pack finish first:
+     - Stop the callers that submit requests for that pack. Do not pause the connection: a paused
+       connection holds its requests until they end `expired`, unsent.
+     - List `GET /api/v1/outbound/requests?state=<state>` (or `list_outbound_requests`) for `pending`,
+       `sending` and `retry_wait`, and wait until none names the pack. Use a role with
+       `OutboundRequestAll:Read`, or the list shows only your own requests, and read every page.
+     - List `needs_resolution` too. Those wait for a check or for you: let an open check end, and
+       resolve the others. A request resolved with `send_again` waits to be sent again, so read all
+       four lists once more before you install.
+
+     A `dead` request keeps its caller key: to send the same payload again, use a new one.
+  3. In an evaluation or test database that holds nothing you need, create a new database and
+     start the server on it.
+  Each replica clears its own value when it restarts and finds no mismatch.
+
+## The server refuses to start on the pack store
+
+The server checks the pack store at every start and records each shipped pack in it. When that
+fails, the log has a line that begins `OutboundPackStore:` or `PgMigrationRunner:`, and then
+`[PG] Refusing to start: outbound pack store migration/open failed` or `[PG] Refusing to start: a
+shipped outbound pack could not be recorded`. Read the first line of the failure, not the last. Stop
+every replica before you repair a database object. A stored pack that differs from the server's copy
+does not refuse the start (see [A stored pack
+differs](#a-stored-pack-differs-from-the-servers-copy)).
+
+**Triggers.** The store has four triggers that refuse changes: `pack_no_change` and `pack_no_truncate`
+on `pack`, `definition_no_change` and `definition_no_truncate` on `definition`. The log lines are
+`OutboundPackStore: missing or altered (triggers): <text>` for one it expects and does not find, and
+`OutboundPackStore: found but not expected (triggers): <text>` for one it finds and does not expect.
+The text is `<table>:<name>:<type>:<state>:<guard>`: the type is 27 (UPDATE and DELETE) or 34
+(TRUNCATE) for the store's own, the state is `O` on, `D` switched off, `A` always or `R` replica
+sessions only, and the guard is `true` when the trigger calls the store's own, unaltered function and has no `WHEN`
+condition. Repair as the
+role that owns the tables, with every replica stopped, and put a name with capital letters in double
+quotes:
+
+- **One of the four names is found with state `D`, `A` or `R`:**
+  `ALTER TABLE outbound_pack_store.<table> ENABLE TRIGGER <name>;`. Find out who switched it off:
+  rows could be changed while it was off, and the comparison at start covers only the bytes and
+  digest of the versions this server ships.
+- **Another name is found with the guard `true`, and one of the four is missing:** it was renamed.
+  `ALTER TRIGGER <name> ON outbound_pack_store.<table> RENAME TO <the missing name>;`.
+- **Another name is found with the guard `false`, or while none of the four is missing:** someone added it. Find out who uses it first (it can
+  belong to a database audit tool), then `DROP TRIGGER <name> ON outbound_pack_store.<table>;`. The
+  server does not start while it is there. Never drop one of the four.
+- **One of the four is missing and was not renamed, or is found with state `O`:** it is missing or
+  changed. Read "a missing or changed part" in the table.
+
+| Log line | Cause | Action |
+|---|---|---|
+| `OutboundPackStore: missing or altered (columns)` or `(keys and checks)`, or a trigger that the list above sends here | A missing or changed part. The check reads the columns, then the keys and checks, then the triggers, and stops at the first kind that fails | The server repairs nothing. This needs a restore of the database from a backup made before the damage: read [restoring the database for the pack store](#restoring-the-database-for-the-pack-store) first |
+| A `PgMigrationRunner:` line that names `outbound_pack_store` and says `is at version 0 in schema_meta but its schema already contains tables` | The migration record does not fit the tables | As the row above |
+| A `PgMigrationRunner:` line that names `outbound_pack_store` and says it `recorded migration v1` with another SHA-256, or that a recorded hash `is not a lowercase SHA-256` | The recorded migration is not the one this build has, or the record is damaged | Change nothing in the database until you have read, and then follow, [the section on a recorded migration that differs](user-manual/upgrading.md#behaviour-change-a-postgres-store-refuses-to-open-when-its-recorded-migration-differs-from-this-build-the-server-stops-except-for-three-stores) |
+| Any other `PgMigrationRunner:` line that names `outbound_pack_store` (most end in the PostgreSQL message), or `OutboundPackStore: schema migration failed` with no such line before it | The schema could not be created, or its record could not be read: a lock wait, a timeout, a lost connection, or a role that lacks a privilege (it needs `CREATE` on the database at every start) | Clear the cause the message gives. With no message, treat it as a lost connection. Then start the server |
+| An `OutboundPackStore:` line with `no database connection`, `the schema cannot be read`, `begin failed`, `isolation level failed`, `look-up failed`, `pack insert failed`, `definition insert failed` or `commit failed`; most end in the PostgreSQL message | No connection, a statement timeout (30 seconds by default), a lock wait (10 seconds by default), or another error the message names. `definition insert failed` with no message means that something in the database dropped a definition row, for example a rule | Find the session that holds the lock (`pg_stat_activity`, `pg_locks`) or end the outage, then start the server. A lock held by DDL, a restore or `VACUUM FULL` is released when that work ends. For any other error, clear the cause the message gives; remove a rule that someone added |
+| `OutboundPackStore: <pack> <version>: the insert stored no row, and no row holds this version or these bytes; check that the sequence of pack.id is not behind the stored ids` | The sequence of `pack.id` is behind the stored ids, as after a restore of the table's rows without its sequence | `SELECT setval('outbound_pack_store.pack_id_seq', (SELECT COALESCE(MAX(id), 0) + 1 FROM outbound_pack_store.pack), false);` as the role that owns the sequence, then start the server. Each refused start uses one id, so a small gap also closes by itself after some starts |
+| `OutboundPackStore: <pack> <version>: the insert returned a bad id`, or `the stored row differs from the one just written` | The sequence of `pack.id` gives a value below 1, or something in the database changes a row as it is written | For the id, the `setval` of the row above. For the row, find what changes the row (a trigger added while the server was starting) and remove it |
+| `OutboundPackStore: <pack> <version>: <any other text>` | An unexpected error inside the server | Start the server again. If the line returns, report it to the project |
+
+If the unit stops after the failures (`start-limit-hit`: three starts in 60 seconds), fix the cause
+first, then clear the state with `systemctl reset-failed yuzu-server` and start it again. The
+trigger and `setval` statements above change no stored pack; run them with every replica stopped.
+
+### Restoring the database for the pack store
+
+A restore ([server administration](user-manual/server-admin.md#backing-up-postgresql-state)) returns
+every store in the database to the state of the backup. For outbound requests that is a danger: a
+request that was sent after the backup is waiting again, and until its lifetime ends (24 hours by
+default, at most 7 days) the sender sends it a second time. A request that was cancelled after the
+backup is waiting again too. A request that was accepted after the backup is gone, and its caller key
+with it, so a caller that submits it again can send it twice. Accounts, roles and certificates that
+were removed or revoked after the backup return, and the audit rows since then are lost. So:
+
+1. Stop every replica and keep them all stopped until step 3 is done. Do not start one to look.
+2. Restore a backup that was made before the damage, with its `--ca-dir`.
+3. Before you start a server, note which connections are paused, then pause them all in the
+   restored database, as a role that can write to it (the restore put each pause flag back to its
+   value in the backup):
+
+   ```sql
+   SELECT id, paused FROM outbound_connection_store.connection ORDER BY id;
+   UPDATE outbound_connection_store.connection SET paused = TRUE;
+   ```
+
+   This direct change writes no audit row, so record it yourself.
+4. Start the server. It sends no request on a paused connection. First remove or revoke again every
+   account, role, token, certificate and connection that was removed or revoked after the backup.
+5. List the requests in `pending`, `sending`, `retry_wait` and `needs_resolution`, with a role that
+   has `OutboundRequestAll:Read` and reading every page, and search the vendor for each one. Cancel or resolve those the vendor already has, those that were cancelled
+   after the backup, and those you cannot account for. Read the lists again until no request is
+   `sending` and every request left is one you want sent.
+6. Resume only the connections that should send. Keep paused those that were paused in the backup
+   and those that were paused after it. The audit rows since the backup are lost with the restore, so
+   ask the operators, or use a copy of the audit trail kept elsewhere.
 
 ## What the audit trail records
 
@@ -1377,4 +1734,10 @@ and the rows of any attempt that was made).
   nothing resolves one except the check of a class C request, which marks a request `delivered` when
   it finds one row and otherwise leaves the decision to you. Its finding of none is not proof that no record
   exists, and nothing is sent again by it.
+- TLS trust settings (see [A vendor's certificate is refused](#a-vendors-certificate-is-refused)): nothing
+  warns before a certificate in a bundle expires, and an expired bundle refuses every send until its requests
+  expire; a pin is the server's own key and is no substitute for a revocation check, and none is made; a
+  bundle replaces the system trust store for its connection; a token endpoint at another host or port gets
+  the version floor only; a connection whose settings row cannot be read makes the list and health reads fail
+  for every connection until it is repaired in the database.
 - The MCP step-up table is data only; the approval ticket is the control for the MCP tools.

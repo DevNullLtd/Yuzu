@@ -41,6 +41,7 @@
 
 #include "certificates_container_layers.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -600,6 +601,46 @@ TEST_CASE("the stop is asked in the join, once per image and per chain step, and
     }
 }
 
+TEST_CASE("the stop is asked inside one large image once in every 1,024 names or diff ids [stop]",
+          "[certificates][container_layers]") {
+    const auto id_of = [](unsigned i) { return hex64(0x4000 + i); };
+    const auto names = [](unsigned) {
+        std::string n = ",\"names\":[";
+        for (unsigned i = 0; i < 3'000; ++i)
+            n += std::string{i == 0 ? "" : ","} + "\"a/b:" + std::to_string(i) + "\"";
+        return n + "]";
+    };
+    FakeFs control = storage_chain(1, 1, id_of, names);
+    REQUIRE(cl::resolve_layers(control.fs(), kStorage, cl::StoreKind::containers_storage).state == "complete");
+    // four asks before the listings and documents, the image, two while its names are read, its one chain step, two
+    // while they are inserted into the root, and the containers document
+    CHECK(control.stops == 4 + 1 + 2 + 1 + 2 + 1);
+    for (const int ask : {4 + 1 + 2, 4 + 1 + 2 + 1 + 1}) { // inside the names, and inside the inserts
+        INFO("ask " << ask);
+        FakeFs f = storage_chain(1, 1, id_of, names);
+        f.stop_at_ask = ask;
+        const auto out = cl::resolve_layers(f.fs(), kStorage, cl::StoreKind::containers_storage);
+        CHECK(out.interrupted);
+        CHECK(out.state == "partial");
+        CHECK(out.reason == "walk_budget");
+        CHECK(out.roots.empty());
+        CHECK(f.stops == ask);
+        CHECK(f.calls() == 4); // nothing is asked of the store after the stop
+    }
+
+    // the chain's diff id and 2,999 others, so the join is the small store's and only the inserts add asks
+    std::string config = "{\"rootfs\":{\"diff_ids\":[\"sha256:" + kDiffBase + "\"";
+    for (unsigned i = 1; i < 3'000; ++i)
+        config += ",\"sha256:" + hex64(0x90000 + i) + "\"";
+    const std::string at = std::string{kDocker} + "/image/overlay2/imagedb/content/sha256/" + hex64(0x70000);
+    FakeFs whole = docker_shared(1);
+    whole.file(at, config + "]}}");
+    REQUIRE(cl::resolve_layers(whole.fs(), kDocker, cl::StoreKind::docker_overlay2).state == "complete");
+    FakeFs one = docker_shared(1);
+    CHECK(cl::resolve_layers(one.fs(), kDocker, cl::StoreKind::docker_overlay2).state == "complete");
+    CHECK(whole.stops == one.stops + 2); // two asks while the 3,000 ids are inserted
+}
+
 TEST_CASE("a join of more than 1,048,576 steps ends as partial|walk_budget and keeps the roots met [join]",
           "[certificates][container_layers][cert_bounds]") {
     static_assert(cl::kMaxStoreJoinSteps == 1'048'576);
@@ -626,7 +667,27 @@ TEST_CASE("a join of more than 1,048,576 steps ends as partial|walk_budget and k
     REQUIRE(cut.roots.size() == 1'024); // the roots met so far are kept
     for (const auto& root : cut.roots)
         CHECK(root.image_id == shared);
-    CHECK(over.calls() == 4); // and no document after the join is read
+    CHECK(over.calls() == 5); // the containers document is read all the same
+}
+
+TEST_CASE("a container's writable layer is read at the join bound and one step past it [join]",
+          "[certificates][container_layers][cert_bounds]") {
+    // 1,024 layers in one chain and images with no tag: 1,024 images are exactly the bound, one more passes it
+    const std::string shared = hex64(0x4040);
+    const std::string writer = hex64(0x4050);
+    const std::string top = hex64(0x1000 + 1'023);
+    for (const unsigned images : {1'024u, 1'025u}) {
+        INFO("images " << images);
+        FakeFs f = storage_chain(1'024, images, [&](unsigned) { return shared; });
+        f.file(std::string{kStorage} + "/overlay-containers/containers.json",
+               "[{\"id\":\"" + writer + "\",\"layer\":\"" + top + "\"}]");
+        const auto out = cl::resolve_layers(f.fs(), kStorage, cl::StoreKind::containers_storage);
+        CHECK(out.state == (images == 1'024u ? "complete" : "partial"));
+        CHECK(out.reason == (images == 1'024u ? "" : "walk_budget"));
+        CHECK(std::ranges::count_if(out.roots, [&](const auto& r) {
+                  return r.key == top && r.container == writer;
+              }) == 1);
+    }
 }
 
 TEST_CASE("each tag a join inserts counts a step, so tags reach the bound sooner [join]", "[certificates][container_layers][cert_bounds]") {

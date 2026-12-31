@@ -9493,6 +9493,26 @@ groups:
             their own windows. This is a recovery lever, not a
             steady state: restore the window (default 300) and restart once
             the reason it was set is resolved.
+      # #8307. The gauge is per replica and is not published under
+      # --auth-mode=sso-only, where the known-device lane is off by design.
+      - alert: YuzuAuthDeviceKeyNotReady
+        expr: |
+          yuzu_auth_device_key_ready == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Known-device sign-in lane is off on {{ $labels.instance }}"
+          description: >-
+            This replica could not load the known-device cookie key at start, so
+            it sets and honours no known-device cookie, and a login flood can
+            refuse returning browsers as well as new ones. The server log line
+            "known-device cookie key could not be loaded" names the reason. The
+            key is loaded only at process start. A store outage at start clears
+            once the process is started again with the store healthy; an
+            unreadable key row does not, and has to be deleted first
+            (docs/ops-runbooks/auth-db-recovery.md).
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/ops-runbooks/auth-db-recovery.md#the-known-device-cookie-key"
 
   - name: yuzu-ota
     # Agent OTA pull bounds (#913 per-peer admission, #911 deadlines, #416
@@ -11283,3 +11303,28 @@ groups:
             nothing. A single blocked pass is routine and is not reported. Find the session that
             holds the lock (the server log names the stage that was blocked) and end it.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
+
+      - alert: YuzuOutboundStoredPackMismatch
+        # On one server, the database has no stored version equal to the server's copy of at least
+        # one shipped pack: the row of that name and version holds other bytes, or the server's
+        # bytes are stored under another entry. The gauge is set once, when that server starts, so
+        # it clears only on a restart that finds none. Each replica is read on its own, so the
+        # alert names the replica that still holds the value. The stored row changes no send: the
+        # sender, the connection checks and the replay preview use the server's copy. A pack whose
+        # bytes changed does end the requests to be sent for it (`pack_changed`). The server log names
+        # each pack, its version and both digests.
+        expr: |
+          max by (job, instance) (yuzu_server_outbound_stored_pack_mismatch) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "A stored outbound pack differs from the server's copy ({{ $labels.job }}, {{ $labels.instance }})"
+          description: >-
+            On {{ $labels.instance }}, shipped outbound packs with no stored version equal to the
+            server's copy, as found when it started: {{ $value | printf "%.0f" }}. The stored row
+            changes no send. A pack with changed bytes ends the requests still to be sent for it
+            (`pack_changed`), so let those requests finish before installing a build that changes a pack.
+            The server log names each pack, its version and both digests; the runbook says what to
+            do. The value clears when that server restarts and finds none.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#a-stored-pack-differs-from-the-servers-copy"

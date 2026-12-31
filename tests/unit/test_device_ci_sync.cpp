@@ -15,6 +15,7 @@
 #include "test_bounded_return.hpp"                 // must_return_within
 #include "test_helpers.hpp"                        // spin_until, ScopeExit
 
+#include "bitlocker_macos_leg.hpp"      // the real macOS leg behind the encryption summary
 #include "disk_actions_volumes_win.hpp" // the portable volumes emitter the composed case runs
 #include "planned_leg.hpp"              // the planned reply the san_inventory legs write
 
@@ -30,6 +31,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -37,22 +39,24 @@
 #include <vector>
 
 using yuzu::agent::CiActionResult;
-using yuzu::agent::CollectorCallResult;
-using yuzu::agent::CollectorRunner;
-using yuzu::agent::CollectorWorkers;
-using yuzu::agent::drain_collector_workers;
-using yuzu::agent::required_action_skips_cycle;
-using yuzu::agent::SyncScheduler;
-using yuzu::agent::SyncSource;
 using yuzu::agent::CiRecord;
 using yuzu::agent::CiSectionInputs;
-using yuzu::agent::device_ci_canonical_blob_v2;
-using yuzu::agent::kCiV2Sections;
-using yuzu::agent::kCiV2TrimOrder;
+using yuzu::agent::CollectorCallResult;
+using yuzu::agent::CollectorEnabledSet;
+using yuzu::agent::CollectorRunner;
+using yuzu::agent::CollectorWorkers;
 using yuzu::agent::core_identity_unavailable;
 using yuzu::agent::device_ci_canonical_blob;
+using yuzu::agent::device_ci_canonical_blob_v2;
+using yuzu::agent::DeviceCiPosturePlugins;
+using yuzu::agent::drain_collector_workers;
+using yuzu::agent::kCiV2Sections;
+using yuzu::agent::kCiV2TrimOrder;
 using yuzu::agent::make_device_ci_source;
+using yuzu::agent::required_action_skips_cycle;
 using yuzu::agent::sha256_hex;
+using yuzu::agent::SyncScheduler;
+using yuzu::agent::SyncSource;
 
 namespace {
 // THE cross-side pins (ADR-0016 §4): the server computes the SAME hash for the SAME
@@ -114,14 +118,15 @@ CiRecord dirty() {
 }
 
 // v2 forward pin (server twin: kCrossPinHashV2 in test_device_inventory_store.cpp). The v2
-// agent's canonical bytes ARE the blob: 0x02, a 33-position scalar record (the 22 frozen
-// v1 fields + 11 appended chassis/board/machine-id scalars), then a status record per
-// registered section and one row per list kind, each 0x1F-joined and 0x1E-terminated. The
+// agent's canonical bytes ARE the blob: 0x02, a 43-position scalar record (the 22 frozen
+// v1 fields + 21 appended chassis/board/machine-id, OS and posture scalars), then a status record
+// per registered section and one row per list kind, each 0x1F-joined and 0x1E-terminated. The
 // section id is the row-kind token ('partition', never the action name 'partitions').
 // Placeholder serials only; the DIMM serial is '-'. The literals here MUST be
 // byte-identical to the server twin; this is the layout the agent-side
 // device_ci_canonical_blob_v2 must reproduce.
-constexpr const char* kCrossPinHashV2 = "603edbf62e2da09e5c5fa15a00a869a39e3e779dcaed3059ddfd3e6639e0f3ee";
+constexpr const char* kCrossPinHashV2 =
+    "af2ca9feac8d50cf653f279f51acffa3f56acf894232a2a9a500a8852513b913";
 
 std::string rec_bytes(const std::vector<std::string>& f) {
     std::string b;
@@ -145,7 +150,10 @@ std::string v2_blob_by_hand() {
         // appended positions 22-32
         "laptop", "CHS-0001", "AT-0001", "dmi", "Dell Inc.", "0K3CM7", "BRD-0001", "dmi",
         "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899", "sha256-hmac",
-        "etc_machine_id"};
+        "etc_machine_id",
+        // appended positions 33-42
+        "23H2", "GMT Standard Time", "1700000040", "1650000000", "HQ", "full", "true",
+        "MS DM Server", "yes", "hyperv"};
     const std::vector<std::vector<std::string>> recs = {
         {"status", "chassis", "ok", ""},
         {"status", "baseboard", "ok", ""},
@@ -170,6 +178,14 @@ std::string v2_blob_by_hand() {
         {"status", "iscsi", "ok", ""},
         {"iscsi", "iqn.2001-04.com.example:host1", "iqn.2001-04.com.example:storage.disk1",
          "192.0.2.10:3260", "sysfs"},
+        {"status", "os_display_version", "ok", ""},
+        {"status", "timezone", "ok", ""},
+        {"status", "last_boot", "ok", ""},
+        {"status", "install_date", "ok", ""},
+        {"status", "site", "ok", ""},
+        {"status", "encryption", "ok", ""},
+        {"status", "mgmt", "ok", ""},
+        {"status", "virt", "ok", ""},
     };
     std::string b(1, '\x02');
     b += rec_bytes(scalars);
@@ -217,8 +233,20 @@ CiSectionInputs all_ok_inputs() {
                     "16000|online");
     in.iscsi = cap("iscsi|iqn.2001-04.com.example:host1|iqn.2001-04.com.example:storage.disk1|"
                    "192.0.2.10:3260|sysfs|logged_in");
+    in.os_display_version = cap("os_display_version|23H2");
+    in.timezone = cap("timezone|GMT Standard Time");
+    in.last_boot = cap("last_boot_epoch|1700000041");
+    in.install_date = cap("install_date_epoch|1650000000");
+    in.site = cap("site|HQ");
+    in.encryption = cap("status|state|supported|-\nencryption|C:|encrypted|xts_aes_128");
+    in.mgmt = cap("status|posture|supported|-\nplane|intune\nmdm_enrolled|true\n"
+                  "mdm_provider|MS DM Server\ntenant_id|-");
+    in.virt = cap("host|yes|guest|hyperv|Virtual Machine|cpuid|high");
     in.disk_actions_loaded = true;
     in.san_inventory_loaded = true;
+    in.bitlocker_loaded = true;
+    in.mgmt_posture_loaded = true;
+    in.virtualization_loaded = true;
     return in;
 }
 
@@ -329,10 +357,26 @@ TEST_CASE("device_ci v2 section registry equals the independent literal table",
     };
     // The same numbers as the server's registry (device_ci_kinds.hpp), typed again here so a
     // one-sided edit of either table fails a test rather than silently drifting.
-    constexpr Lit lit[] = {{"chassis", 0, 0},  {"baseboard", 0, 0},   {"machine_id", 0, 0},
-                           {"cpu", 7, 32},     {"dimm", 7, 64},        {"disk", 5, 128},
-                           {"swap", 3, 16},    {"volume", 6, 128},     {"partition", 6, 192},
-                           {"topology", 5, 96}, {"fc_hba", 5, 8},      {"iscsi", 4, 6}};
+    constexpr Lit lit[] = {{"chassis", 0, 0},
+                           {"baseboard", 0, 0},
+                           {"machine_id", 0, 0},
+                           {"cpu", 7, 32},
+                           {"dimm", 7, 64},
+                           {"disk", 5, 128},
+                           {"swap", 3, 16},
+                           {"volume", 6, 128},
+                           {"partition", 6, 192},
+                           {"topology", 5, 96},
+                           {"fc_hba", 5, 8},
+                           {"iscsi", 4, 6},
+                           {"os_display_version", 0, 0},
+                           {"timezone", 0, 0},
+                           {"last_boot", 0, 0},
+                           {"install_date", 0, 0},
+                           {"site", 0, 0},
+                           {"encryption", 0, 0},
+                           {"mgmt", 0, 0},
+                           {"virt", 0, 0}};
     REQUIRE(std::size(kCiV2Sections) == std::size(lit));
     for (std::size_t i = 0; i < std::size(lit); ++i) {
         CHECK(std::string(kCiV2Sections[i].token) == lit[i].token);
@@ -373,7 +417,21 @@ TEST_CASE("device_ci v2: a failing section action leaves every other section int
         CHECK(p.status.at(k) == base.status.at(k));
     for (const char* k : {"cpu", "dimm", "disk", "volume"})
         CHECK(p.rows.at(k) == base.rows.at(k));
-    CHECK(p.scalar == base.scalar); // the 22 base fields and the 11 appended are unchanged
+    CHECK(p.scalar == base.scalar); // the 22 base fields and the appended are unchanged
+}
+
+// The server twin (test_device_inventory_store.cpp) pins the same output bytes for the parse.
+TEST_CASE("device_ci v2: an OS value is unescaped, scrubbed and clamped like every other field",
+          "[sync][device_ci][v2]") {
+    auto in = all_ok_inputs();
+    in.timezone = cap("timezone|a\\|b\\c\xFF"
+                      "d");
+    in.site = cap("site|" + std::string(1100, 'Z'));
+    const auto p = parse_blob(device_ci_canonical_blob_v2(sample(), in));
+    REQUIRE(p.scalar.size() == 43);
+    CHECK(p.scalar[34] == "a|b\\c\xEF\xBF\xBD"
+                          "d");
+    CHECK(p.scalar[37] == std::string(1024, 'Z'));
 }
 
 TEST_CASE("device_ci v2: nothing from a failed capture is projected", "[sync][device_ci][v2]") {
@@ -606,7 +664,7 @@ TEST_CASE("device_ci v2: an escaped pipe stays inside its field and shifts no co
     SECTION("scalar rows: a pipe in the chassis serial leaves the later fields in place") {
         in.chassis = cap("chassis|laptop|CHS\\|0001|AT-0001|dmi");
         const auto p = parse_blob(device_ci_canonical_blob_v2(sample(), in));
-        REQUIRE(p.scalar.size() == 33);
+        REQUIRE(p.scalar.size() == 43);
         CHECK(p.scalar[22] == "laptop");
         CHECK(p.scalar[23] == "CHS|0001");
         CHECK(p.scalar[24] == "AT-0001");
@@ -822,7 +880,7 @@ TEST_CASE("device_ci v2: the cap token always fits the reason field", "[sync][de
 
 TEST_CASE("device_ci v2: the ceiling trim removes whole kinds in order and discloses it",
           "[sync][device_ci][v2]") {
-    // Every kind at (or just over) its cap with wide rows -> far over 96 KiB untrimmed.
+    // Every kind at (or just over) its cap with wide rows -> far over 100 KiB untrimmed.
     const auto fill = [](int width) {
         auto in = all_ok_inputs();
         in.processors = cap(wide_rows("cpu", 7, 32, width));
@@ -940,13 +998,15 @@ TEST_CASE("device_ci v2 is deterministic in the plugin's row order", "[sync][dev
 
 namespace {
 // Scripted output / rc / typed result per action, one slot per plugin:
-// 0 hardware, 1 device_identity, 2 os_info, 3 network_config, 4 disk_actions, 5 san_inventory.
+// 0 hardware, 1 device_identity, 2 os_info, 3 network_config, 4 disk_actions, 5 san_inventory,
+// 6 mgmt_posture, 7 virtualization, 8 bitlocker.
 struct CiFake {
     std::map<std::string, std::string> out;
     std::map<std::string, int> rc;
     std::map<std::string, std::pair<YuzuResultStatus, std::string>> typed;
+    std::set<std::string> partial; // typed actions that declare PARTIAL completeness
 };
-CiFake g_ci[6];
+CiFake g_ci[9];
 std::vector<std::string> g_dispatched;
 
 template <int I>
@@ -956,7 +1016,10 @@ int ci_fake_execute(YuzuCommandContext* ctx, const char* action, const YuzuParam
     if (auto it = g_ci[I].out.find(action); it != g_ci[I].out.end())
         yuzu_ctx_write_output(ctx, it->second.c_str());
     if (auto t = g_ci[I].typed.find(action); t != g_ci[I].typed.end())
-        yuzu_ctx_set_result_status(ctx, t->second.first, YUZU_RESULT_COMPLETENESS_UNKNOWN,
+        yuzu_ctx_set_result_status(ctx, t->second.first,
+                                   g_ci[I].partial.contains(action)
+                                       ? YUZU_RESULT_COMPLETENESS_PARTIAL
+                                       : YUZU_RESULT_COMPLETENESS_UNKNOWN,
                                    t->second.second.c_str());
     auto rc = g_ci[I].rc.find(action);
     return rc == g_ci[I].rc.end() ? 0 : rc->second;
@@ -965,8 +1028,13 @@ int ci_fake_execute(YuzuCommandContext* ctx, const char* action, const YuzuParam
 const char* const kCiHwActions[] = {"manufacturer", "model",     "system",    "bios",
                                     "processors",   "memory",    "disks",     "chassis",
                                     "baseboard",    "swap",      "machine_id", nullptr};
-const char* const kCiIdActions[] = {"device_name", "domain", "ou", nullptr};
-const char* const kCiOsActions[] = {"os_name", "os_version", "os_build", "os_arch", nullptr};
+const char* const kCiIdActions[] = {"device_name", "domain", "ou", "site", nullptr};
+const char* const kCiOsActions[] = {"os_name",   "os_version",         "os_build",
+                                    "os_arch",   "os_display_version", "timezone",
+                                    "last_boot", "install_date",       nullptr};
+const char* const kCiMgmtActions[] = {"posture", nullptr};
+const char* const kCiVirtActions[] = {"host", nullptr};
+const char* const kCiCryptActions[] = {"state", nullptr};
 const char* const kCiNetActions[] = {"adapters", nullptr};
 const char* const kCiDiskActions[] = {"volumes", "partitions", "topology", nullptr};
 const char* const kCiSanActions[] = {"fc_hba", "iscsi", nullptr};
@@ -981,6 +1049,9 @@ YUZU_CI_FAKE_DESC(kCiOs, "os_info", kCiOsActions, 2);
 YUZU_CI_FAKE_DESC(kCiNet, "network_config", kCiNetActions, 3);
 YUZU_CI_FAKE_DESC(kCiDisk, "disk_actions", kCiDiskActions, 4);
 YUZU_CI_FAKE_DESC(kCiSan, "san_inventory", kCiSanActions, 5);
+YUZU_CI_FAKE_DESC(kCiMgmt, "mgmt_posture", kCiMgmtActions, 6);
+YUZU_CI_FAKE_DESC(kCiVirt, "virtualization", kCiVirtActions, 7);
+YUZU_CI_FAKE_DESC(kCiCrypt, "bitlocker", kCiCryptActions, 8);
 #undef YUZU_CI_FAKE_DESC
 
 void reset_ci_fakes() {
@@ -988,6 +1059,7 @@ void reset_ci_fakes() {
         f.out.clear();
         f.rc.clear();
         f.typed.clear();
+        f.partial.clear();
     }
     g_dispatched.clear();
     const auto in = all_ok_inputs();
@@ -1004,24 +1076,35 @@ void reset_ci_fakes() {
                    {"machine_id", in.machine_id.captured}};
     g_ci[1].out = {{"device_name", "device_name|WS-001"},
                    {"domain", "domain|corp.example"},
-                   {"ou", "ou|OU=Laptops"}};
+                   {"ou", "ou|OU=Laptops"},
+                   {"site", in.site.captured}};
     g_ci[2].out = {{"os_name", "os_name|Windows 11 Pro"},
                    {"os_version", "os_version|10.0.22631"},
                    {"os_build", "os_build|22631"},
-                   {"os_arch", "os_arch|x86_64"}};
+                   {"os_arch", "os_arch|x86_64"},
+                   {"os_display_version", in.os_display_version.captured},
+                   {"timezone", in.timezone.captured},
+                   {"last_boot", in.last_boot.captured},
+                   {"install_date", in.install_date.captured}};
     g_ci[3].out = {{"adapters", "adapter|eth0|aa:bb:cc:dd:ee:ff|1000|up"}};
     g_ci[4].out = {{"volumes", in.volumes.captured},
                    {"partitions", in.partitions.captured},
                    {"topology", in.topology.captured}};
     g_ci[5].out = {{"fc_hba", in.fc_hba.captured}, {"iscsi", in.iscsi.captured}};
+    g_ci[6].out = {{"posture", in.mgmt.captured}};
+    g_ci[7].out = {{"host", in.virt.captured}};
+    g_ci[8].out = {{"state", in.encryption.captured}};
 }
 
-SyncSource make_ci(const YuzuPluginDescriptor* hw, bool with_disk_actions,
-                   std::shared_ptr<CollectorWorkers> workers, CollectorRunner runner = {},
-                   const YuzuPluginDescriptor* disk = &kCiDisk,
-                   const YuzuPluginDescriptor* san = &kCiSan) {
+SyncSource
+make_ci(const YuzuPluginDescriptor* hw, bool with_disk_actions,
+        std::shared_ptr<CollectorWorkers> workers, CollectorRunner runner = {},
+        const YuzuPluginDescriptor* disk = &kCiDisk, const YuzuPluginDescriptor* san = &kCiSan,
+        std::shared_ptr<CollectorEnabledSet> enabled = std::make_shared<CollectorEnabledSet>(),
+        DeviceCiPosturePlugins posture = {&kCiMgmt, &kCiVirt, &kCiCrypt}) {
     return make_device_ci_source(hw, &kCiId, &kCiOs, &kCiNet, with_disk_actions ? disk : nullptr,
-                                 san, std::move(workers), std::move(runner));
+                                 san, posture, std::move(workers), std::move(enabled),
+                                 std::move(runner));
 }
 
 std::optional<std::pair<std::string, std::string>>
@@ -1047,6 +1130,12 @@ TEST_CASE("device_ci collect(): all actions ok yields a v2 blob and its hash",
     REQUIRE(p.status.size() == std::size(kCiV2Sections));
     for (const auto& [sec, st] : p.status) {
         CAPTURE(sec);
+#if defined(__linux__) // the Linux listing names encrypted containers only
+        if (sec == "encryption") {
+            CHECK(st == Rec{"unavailable", "agent:encryption_summary_not_derivable"});
+            continue;
+        }
+#endif
         CHECK(st == Rec{"ok", ""});
     }
     CHECK(p.scalar[0] == "Dell Inc.");
@@ -1273,12 +1362,128 @@ TEST_CASE("device_ci collect(): an unanswered san_inventory section skips the cy
     }
 }
 
-TEST_CASE("device_ci blob ceiling is the literal 96 KiB, equal to the server's",
+TEST_CASE("device_ci collect(): a posture plugin the fleet settings switch off is not dispatched",
+          "[sync][device_ci][v2][collect]") {
+    for (const auto& [plugin, action] :
+         {std::pair{"mgmt_posture", "posture"}, std::pair{"virtualization", "host"},
+          std::pair{"bitlocker", "state"}}) {
+        CAPTURE(plugin);
+        reset_ci_fakes();
+        auto enabled = std::make_shared<CollectorEnabledSet>();
+        enabled->set({{plugin, false}});
+        const auto r = make_ci(&kCiHw, true, std::make_shared<CollectorWorkers>(), {}, &kCiDisk,
+                               &kCiSan, enabled)
+                           .collect();
+        REQUIRE(r.has_value());
+        CHECK_FALSE(dispatched(action));
+        const auto p = parse_blob(r->first);
+        const char* section = std::string_view(action) == "state"     ? "encryption"
+                              : std::string_view(action) == "posture" ? "mgmt"
+                                                                      : "virt";
+        CHECK(p.status.at(section) == Rec{"disabled", "switched_off"});
+    }
+}
+
+TEST_CASE("device_ci collect(): a plugin's own tool deadline skips the cycle",
+          "[sync][device_ci][v2][collect]") {
+    reset_ci_fakes();
+    g_ci[2].rc["timezone"] = 1; // an earlier failure does not hide a later deadline
+    g_ci[8].typed["state"] = {YUZU_RESULT_STATUS_CONSTRAINED, "subprocess_runner:deadline"};
+    CHECK_FALSE(collect_ci().has_value());
+    CHECK(dispatched("state"));
+    CHECK_FALSE(dispatched("posture")); // the cycle ended there
+
+    reset_ci_fakes(); // the Windows bitlocker query at its WMI deadline: a bounded cause
+    g_ci[8].typed["state"] = {YUZU_RESULT_STATUS_UNAVAILABLE, "bitlocker:deadline_exceeded"};
+    CHECK_FALSE(collect_ci().has_value());
+    CHECK(dispatched("state"));
+    CHECK_FALSE(dispatched("posture"));
+}
+
+TEST_CASE("device_ci collect(): a truncated volume listing gives no encryption summary",
+          "[sync][device_ci][v2][collect]") {
+    reset_ci_fakes();
+    g_ci[8].out["state"] = "status|state|constrained|bitlocker:volume_enumeration_truncated\n"
+                           "encryption|C:|encrypted|xts_aes_128";
+    g_ci[8].typed["state"] = {YUZU_RESULT_STATUS_CONSTRAINED,
+                              "bitlocker:volume_enumeration_truncated"};
+    g_ci[8].partial.insert("state");
+    const auto r = collect_ci();
+    REQUIRE(r.has_value());
+    const auto p = parse_blob(r->first);
+    CHECK(p.scalar.at(38).empty());
+#if defined(__linux__)
+    CHECK(p.status.at("encryption") == Rec{"unavailable",
+                                           "agent:encryption_summary_not_derivable;"
+                                           "bitlocker:volume_enumeration_truncated"});
+#else
+    CHECK(p.status.at("encryption") ==
+          Rec{"constrained", "agent:encryption_unknown;bitlocker:volume_enumeration_truncated"});
+#endif
+}
+
+TEST_CASE("device_ci collect(): a failed OS or posture read blanks its values and sends the record",
+          "[sync][device_ci][v2][collect]") {
+    struct Read {
+        int slot; // g_ci slot of the plugin
+        const char* action;
+        const char* section;
+        std::size_t first, n; // its scalar positions
+    };
+    const Read reads[] = {
+        {2, "os_display_version", "os_display_version", 33, 1},
+        {2, "timezone", "timezone", 34, 1},
+        {2, "last_boot", "last_boot", 35, 1},
+        {2, "install_date", "install_date", 36, 1},
+        {1, "site", "site", 37, 1},
+        {8, "state", "encryption", 38, 1},
+        {6, "posture", "mgmt", 39, 2},
+        {7, "host", "virt", 41, 2},
+    };
+    for (const auto& r : reads) {
+        for (const bool failed_rc : {true, false}) {
+            CAPTURE(r.action, failed_rc);
+            reset_ci_fakes();
+            if (failed_rc)
+                g_ci[r.slot].rc[r.action] = 1;
+            else
+                g_ci[r.slot].typed[r.action] = {YUZU_RESULT_STATUS_UNAVAILABLE, "linux:planned"};
+            const auto got = collect_ci();
+            REQUIRE(got.has_value());
+            const auto p = parse_blob(got->first);
+            CHECK(p.status.at(r.section) ==
+                  Rec{"unavailable", failed_rc ? "agent:rc=1" : "linux:planned"});
+            REQUIRE(p.scalar.size() == 43);
+            for (std::size_t i = r.first; i < r.first + r.n; ++i)
+                CHECK(p.scalar[i].empty());
+            CHECK(p.scalar[0] == "Dell Inc."); // the rest of the record is there
+        }
+    }
+}
+
+TEST_CASE("device_ci collect(): a posture plugin that is not loaded sends the record",
+          "[sync][device_ci][v2][collect]") {
+    reset_ci_fakes();
+    const auto got = make_ci(&kCiHw, true, std::make_shared<CollectorWorkers>(), {}, &kCiDisk,
+                             &kCiSan, std::make_shared<CollectorEnabledSet>(), {})
+                         .collect();
+    REQUIRE(got.has_value());
+    const auto p = parse_blob(got->first);
+    for (const char* k : {"encryption", "mgmt", "virt"}) {
+        CAPTURE(k);
+        CHECK(p.status.at(k) == Rec{"unavailable", "agent:plugin_not_loaded"});
+    }
+    REQUIRE(p.scalar.size() == 43);
+    for (std::size_t i = 38; i < 43; ++i)
+        CHECK(p.scalar[i].empty());
+}
+
+TEST_CASE("device_ci blob ceiling is the literal 100 KiB, equal to the server's",
           "[sync][device_ci][v2]") {
     // The agent and the server share no header, so each side pins its own constant to the SAME
     // literal (the server twin is in tests/unit/server/test_device_inventory_store.cpp). A
     // one-sided change fails one of the two; the server accepts everything the agent can send.
-    CHECK(yuzu::agent::kDeviceCiMaxBlobBytes == 98304u);
+    CHECK(yuzu::agent::kDeviceCiMaxBlobBytes == 102400u);
 }
 
 TEST_CASE("device_ci canonical hash matches the cross-pin", "[sync][device_ci][hash]") {
@@ -1288,6 +1493,160 @@ TEST_CASE("device_ci canonical hash matches the cross-pin", "[sync][device_ci][h
 TEST_CASE("device_ci dirty-input canonical hash matches the cross-pin",
           "[sync][device_ci][hash]") {
     CHECK(sha256_hex(device_ci_canonical_blob(dirty())) == kDirtyCrossPinHash);
+}
+
+// Fixtures are the plugin formatters' row shapes (fact_row, site_answer, posture_row,
+// format_host_row, the bitlocker rows) plus malformed rows, such as `mdm_enrolled|yes` and
+// `status|site|constrained|x`, that are negative cases.
+TEST_CASE("device_ci value rules: fact rows", "[sync][device_ci][values]") {
+    using yuzu::agent::ci_epoch_value;
+    using yuzu::agent::ci_fact_value;
+    CHECK(ci_fact_value("os_display_version|23H2", "os_display_version") == "23H2");
+    CHECK(ci_fact_value("timezone|GMT Standard Time", "timezone") == "GMT Standard Time");
+    CHECK(ci_fact_value("timezone|-", "timezone").empty());
+    CHECK(ci_fact_value("site|N/A", "site").empty());
+    CHECK(ci_fact_value("site|-", "site").empty());
+    CHECK(ci_fact_value("site|HQ\\|North", "site") == "HQ|North");
+    CHECK(ci_fact_value("status|site|constrained|x", "site").empty());
+    CHECK(ci_fact_value("", "site").empty());
+    CHECK(ci_epoch_value("install_date_epoch|1650000001", "install_date_epoch", 1) == "1650000001");
+    // One second apart, inside one minute: the same text.
+    CHECK(ci_epoch_value("last_boot_epoch|1700000041", "last_boot_epoch", 60) == "1700000040");
+    CHECK(ci_epoch_value("last_boot_epoch|1700000042", "last_boot_epoch", 60) == "1700000040");
+    for (const char* bad :
+         {"last_boot_epoch|-", "last_boot_epoch|-60", "last_boot_epoch|17e8",
+          "last_boot_epoch|1700000040s", "last_boot_epoch|99999999999999999999"}) {
+        CAPTURE(bad);
+        CHECK(ci_epoch_value(bad, "last_boot_epoch", 60).empty());
+    }
+}
+
+TEST_CASE("device_ci value rules: MDM and virtualization rows", "[sync][device_ci][values]") {
+    using yuzu::agent::ci_mdm_enrolled;
+    using yuzu::agent::ci_vm_facts;
+    const std::string mdm = "status|posture|supported|-\nplane|-\nmdm_enrolled|true\n"
+                            "mdm_provider|mdm.example.com\ntenant_id|-";
+    CHECK(ci_mdm_enrolled(mdm) == "true");
+    CHECK(yuzu::agent::ci_fact_value(mdm, "mdm_provider") == "mdm.example.com");
+    CHECK(ci_mdm_enrolled("mdm_enrolled|false") == "false");
+    CHECK(ci_mdm_enrolled("mdm_enrolled|-").empty());
+    CHECK(ci_mdm_enrolled("mdm_enrolled|yes").empty());
+
+    const auto guest = ci_vm_facts("host|yes|guest|vmware|VMware7,1|smbios|high");
+    CHECK(guest.vm_flag == "yes");
+    CHECK(guest.hypervisor == "vmware");
+    const auto root = ci_vm_facts("host|no|host_with_hypervisor|hyperv|Latitude|cpuid|high");
+    CHECK(root.vm_flag == "no");
+    CHECK(root.hypervisor == "hyperv");
+    const auto metal = ci_vm_facts("host|no|bare_metal|Dell Inc.|Latitude|cpuid|high");
+    CHECK(metal.vm_flag == "no");
+    CHECK(metal.hypervisor.empty()); // that cell is the manufacturer here
+    const auto unknown = ci_vm_facts("host|unknown|unknown|Dell Inc.|-|x|low");
+    CHECK(unknown.vm_flag.empty());
+    CHECK(unknown.hypervisor.empty());
+    CHECK(ci_vm_facts("").vm_flag.empty());
+}
+
+TEST_CASE("device_ci value rules: encryption summary", "[sync][device_ci][values]") {
+    const auto row = [](const char* state) {
+        return std::string("encryption|C:|") + state + "|-\n";
+    };
+    const std::string head = "status|state|supported|-\n";
+    const std::string on = row("encrypted");
+    const std::string off = row("not_encrypted");
+    const std::string unknown = "agent:encryption_unknown";
+    const std::string underivable = "agent:encryption_summary_not_derivable";
+    struct Case {
+        std::string captured;
+        bool partial;
+        bool containers_only;
+        std::string summary;
+        std::string reason;
+    };
+    const Case cases[] = {
+        {head + on + on, false, false, "full", ""},
+        {head + off + off, false, false, "none", ""},
+        {head + row("suspended"), false, false, "none", ""},
+        {head + on + off, false, false, "partial", ""},
+        {head + on + row("unknown"), false, false, "", unknown},
+        {head + on + row("encrypting"), false, false, "", unknown},
+        {head + off + row("decrypting"), false, false, "", unknown},
+        {head + on, true, false, "", unknown}, // a partial answer is not the whole machine
+        {head, false, false, "", unknown},     // a supported answer with no volume
+        {head + on, false, true, "", underivable},
+        {head, false, true, "", underivable},
+        {"error|permission_denied: administrator privilege required", false, false, "", unknown},
+        {"", false, false, "", unknown},
+    };
+    for (const auto& c : cases) {
+        CAPTURE(c.captured, c.partial, c.containers_only);
+        const auto got =
+            yuzu::agent::ci_encryption_summary(c.captured, c.partial, c.containers_only);
+        CHECK(got.summary == c.summary);
+        CHECK(got.reason == c.reason);
+    }
+}
+
+TEST_CASE("device_ci value rules: a failed FileVault read gives no encryption summary",
+          "[sync][device_ci][values]") {
+    using yuzu::agent::SubprocessResult;
+    using yuzu::agent::TerminationReason;
+    const std::string apfs = "+-- Container disk3 00000000-0000-0000-0000-000000000003\n"
+                             "    +-> Volume disk3s1 00000000-0000-0000-0000-000000000000\n"
+                             "    |   APFS Volume Disk (Role):   disk3s1 (Data)\n"
+                             "    |   FileVault:                 Yes (Unlocked)\n";
+    const auto ran = [](std::string output, TerminationReason reason, int rc, bool truncated) {
+        SubprocessResult r;
+        r.tool_ran = true;
+        r.output = std::move(output);
+        r.termination_reason = reason;
+        r.exit_code = rc;
+        r.output_truncated = truncated;
+        return r;
+    };
+    const auto summary = [](const SubprocessResult& fdesetup, const SubprocessResult& diskutil) {
+        int calls = 0;
+        const auto leg = yuzu::bitlocker::macos::run_state_leg(
+            [&](const std::vector<std::string>&) { return calls++ == 0 ? fdesetup : diskutil; });
+        std::string answer;
+        for (const auto& row : leg.rows)
+            answer += row + "\n";
+        // The plugin marks an answer with any constraint PARTIAL.
+        return yuzu::agent::ci_encryption_summary(answer, leg.constraint.any_failure(), false);
+    };
+    const auto exited = TerminationReason::exited;
+    const auto on = ran("FileVault is On.\n", exited, 0, false);
+    const auto volumes = ran(apfs, exited, 0, false);
+    CHECK(summary(on, volumes).summary == "full");
+    CHECK(summary(on, volumes).reason.empty());
+
+    for (const auto& bad : {ran(on.output, TerminationReason::signaled, 0, false),
+                            ran(on.output, exited, 1, false), ran(on.output, exited, 0, true)}) {
+        CAPTURE(bad.exit_code, bad.output_truncated);
+        CHECK(summary(bad, volumes).summary.empty());
+        CHECK(summary(bad, volumes).reason == "agent:encryption_unknown");
+    }
+    for (const auto& bad : {ran(apfs, TerminationReason::signaled, 0, false),
+                            ran(apfs, exited, 1, false), ran(apfs, exited, 0, true)}) {
+        CAPTURE(bad.exit_code, bad.output_truncated);
+        CHECK(summary(on, bad).summary.empty());
+        CHECK(summary(on, bad).reason == "agent:encryption_unknown");
+    }
+}
+
+TEST_CASE("device_ci v2: an encryption answer with no summary says so on its section",
+          "[sync][device_ci][v2][values]") {
+    auto in = all_ok_inputs();
+    in.encryption = cap("status|state|supported|-\nencryption|C:|unknown|-");
+    auto p = parse_blob(device_ci_canonical_blob_v2(sample(), in));
+    CHECK(p.status.at("encryption") == Rec{"constrained", "agent:encryption_unknown"});
+    CHECK(p.scalar.at(38).empty());
+
+    in.encryption = cap("status|state|supported|-\nencryption|sda3|encrypted|-");
+    in.encryption_containers_only = true;
+    p = parse_blob(device_ci_canonical_blob_v2(sample(), in));
+    CHECK(p.status.at("encryption") ==
+          Rec{"unavailable", "agent:encryption_summary_not_derivable"});
 }
 
 TEST_CASE("core_identity_unavailable: AND of manufacturer+model unknown", "[sync][device_ci]") {
@@ -1476,8 +1835,9 @@ TEST_CASE("build_device_ci_record parses + aggregates plugin outputs", "[sync][d
 
 TEST_CASE("device_ci source idles when a required plugin is missing", "[sync][device_ci]") {
     SECTION("all descriptors null → collect returns nullopt (no partial CI record)") {
-        auto src = make_device_ci_source(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                                         std::make_shared<CollectorWorkers>());
+        auto src = make_device_ci_source(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, {},
+                                         std::make_shared<CollectorWorkers>(),
+                                         std::make_shared<CollectorEnabledSet>());
         CHECK(src.name == "device_ci");
         CHECK(src.interval == std::chrono::hours{24});
         CHECK(!src.collect().has_value());
@@ -1594,9 +1954,11 @@ struct CiRunner {
 };
 
 // The section actions in dispatch order.
-constexpr const char* kSectionActions[] = {"chassis", "baseboard",  "swap",
-                                           "machine_id", "volumes", "partitions",
-                                           "topology",   "fc_hba",  "iscsi"};
+constexpr const char* kSectionActions[] = {
+    "chassis",    "baseboard", "swap",         "machine_id", "volumes",
+    "partitions", "topology",  "fc_hba",       "iscsi",      "os_display_version",
+    "timezone",   "last_boot", "install_date", "site",       "state",
+    "posture",    "host"};
 } // namespace
 
 TEST_CASE("device_ci collect(): the section actions go through the shared bounded call at 60 s",
@@ -1609,7 +1971,7 @@ TEST_CASE("device_ci collect(): the section actions go through the shared bounde
     CiRunner run;
     const auto r = collect_ci(true, std::make_shared<CollectorWorkers>(), run.runner());
     REQUIRE(r.has_value());
-    CHECK(run.limits.size() == 9); // the 15 required actions never reach the runner
+    CHECK(run.limits.size() == 17); // the 15 required actions never reach the runner
     for (const auto& l : run.limits)
         CHECK(l == std::chrono::milliseconds{60000});
     CHECK(*r == *base);
@@ -1755,6 +2117,21 @@ TEST_CASE("device_ci collect(): a diskutil deadline skips the cycle, another fai
     CHECK(parse_blob(r->first).status.at("partition") ==
           Rec{"constrained", "macos:diskutil_list:spawn_error"});
     CHECK(dispatched("topology")); // the cycle went on
+}
+
+TEST_CASE("device_ci collect(): a cut-short read anywhere in the provenance list skips the cycle",
+          "[sync][device_ci][v2][collect]") {
+    for (const char* list :
+         {"windows:mgmt_posture:join_info:deadline_exceeded,windows:mgmt_posture:enrollments:win32_"
+          "13",
+          "subprocess_runner:deadline,macos:mgmt_posture:profiles:unrecognised"}) {
+        CAPTURE(list);
+        reset_ci_fakes();
+        g_ci[6].typed["posture"] = {YUZU_RESULT_STATUS_CONSTRAINED, list};
+        CHECK_FALSE(collect_ci().has_value());
+        CHECK(dispatched("posture"));
+        CHECK_FALSE(dispatched("host")); // the cycle ended at the posture read
+    }
 }
 
 TEST_CASE("device_ci collect(): a hardware answer carrying wmi_deadline_exceeded keeps its status",
@@ -2041,6 +2418,14 @@ TEST_CASE("device_ci collect(): the section flags are shared with installed soft
             CAPTURE(k);
             CHECK_FALSE(dispatched(k));
         }
+    }
+
+    SECTION("a held bitlocker flag, the protection source's key, skips the cycle at encryption") {
+        auto held = CollectorWorkers::admit(workers, "bitlocker");
+        REQUIRE(static_cast<bool>(held));
+        CHECK_FALSE(collect_ci(true, workers).has_value());
+        CHECK(dispatched("site"));
+        CHECK_FALSE(dispatched("state"));
     }
 
     SECTION("a parked device_ci hardware worker holds the key installed software admits on") {

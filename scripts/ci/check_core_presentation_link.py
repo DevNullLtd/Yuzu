@@ -38,11 +38,13 @@ presentation symbols'` (tests/meson.build, `suite: ['server',
 toolchain (`if cxx.get_id() != 'msvc'` in tests/meson.build) - it gates
 every build-and-test CI job where the toolchain is GCC/Clang (Linux, macOS)
 rather than the build-free docs-lint job check-seam-closure.py runs in.
+(macOS has since stopped building the server, ADR-0035.)
 CI-2 (2026-09-28): the Linux leg's non-pg Test step selected its
 `server-checks`-suite tests by an explicit NAME list, which had never named
 this test, so it silently never ran there despite existing in the build -
-fixed by adding it to that list (ci.yml); the macOS leg already ran it
-(no by-name filter, full `meson test`).
+fixed by adding it to that list (ci.yml); the macOS leg of that time already
+ran it (no by-name filter, full `meson test`). The step now selects by suite
+exclusion and lists this name in its preflight.
 
 SOUNDNESS, matching check-seam-closure.py's own stated posture: this is a
 sound-for-its-stated-claim link-symbol check, not a full static analysis.

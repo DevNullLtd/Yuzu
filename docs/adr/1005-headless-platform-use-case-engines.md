@@ -2999,7 +2999,9 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
      `exception:#9381 revisit:2027-03-31` rows in `scripts/ci/api-parity/other.json`. The same
      connections surface has no definitions catalogue on REST or MCP yet: an operator names
      definitions by pack and id (tracked in #10490). Approved by the owner of the outbound REST
-     engine work on 2026-12-18, recorded on #6700.
+     engine work on 2026-12-18, recorded on #6700. The TLS trust settings (`tls`) are read on both
+     surfaces, and the MCP read gives less: it returns only whether a custom CA is set, the number of pins and
+     the version floor, so the certificates and the pins are read over REST.
 
    - **Outbound connection credential rotation, REST only (#9381, #11110).** `POST
      /api/v1/outbound/connections/{id}/credential/stage`, `.../credential/promote`,

@@ -964,8 +964,8 @@ by each handler.
   class (`kPendingRuling`) for routes whose classification is still being
   decided, which the chokepoint treats as exempt: 73 REST rows today, a count
   pinned in a `static_assert` (`kPendingRulingMax`) that can only shrink. The
-  table has 286 mutating REST rows: 58 `kRequired`, 2 `kFactorCredential`, 3 `kOwnGate`,
-  150 `kExempt` and 73 `kPendingRuling`. Policy fragment create and re-approve, the two routes
+  table has 287 mutating REST rows: 58 `kRequired`, 2 `kFactorCredential`, 3 `kOwnGate`,
+  151 `kExempt` and 73 `kPendingRuling`. Policy fragment create and re-approve, the two routes
   that store a fragment's authorised-pair record, are exempt under their own class
   (`kPolicySnapshotApproval`, owner ruling 2026-12-02); the rest of the policy routes are
   `kPolicyLifecycle`.
@@ -1236,11 +1236,11 @@ by each handler.
   73 REST rows are still `kPendingRuling` (among them CA revoke and
   issue-code-signing, and `PUT /api/config/*`), and MCP is governed by the MCP tier
   and approval ladder (`docs/mcp-server.md`). The MCP tools are classified in
-  a second table, `step_up_mcp_policy.hpp` (100 rows: 41 `kExempt`, 59
+  a second table, `step_up_mcp_policy.hpp` (101 rows: 42 `kExempt`, 59
   `kPendingRuling`, none `kRequired`), which is data only and changes no MCP
   behaviour. The exempt rows draw on a closed list of 11 reasons; the two newest
   (`kLifecycleRules`, `kReferenceDataReplace`) are the REST twins' own reasons,
-  carried by the five software lifecycle-rule and curation writes (SAM-29), whose
+  carried by six software lifecycle-rule, curation and product-governance writes, whose
   REST rows are exempt pending an owner ruling on MFA step-up: when it comes, the
   REST and MCP rows move together. The pending rows are a frozen baseline of 44 whose count only goes down,
   plus a separate list of tools added after it (today fifteen), legal only for a tool
@@ -2250,13 +2250,32 @@ account policy)"* — this ships **both** halves.
   limiter and the PBKDF2 budget disagree about who a client is. The key for the limiter is
   built by ONE function (`limiter_key_for`, `client_key_http.hpp`) that the unit tests call and
   the lexical gate pins; the API and probe buckets use its pure `canonical_peer_key` (the /64
-  collapse, no trust logic, no header read). NOT closed: a flood from
-  many distinct keys fills the unauthenticated lane (#8307 remainder, and #8215).
+  collapse, no trust logic, no header read). A flood from many distinct keys still fills the
+  unauthenticated lane; a returning browser gets past it with the known-device cookie, below.
   The limiters' key space is client-influenced, so `RateLimiter::purge_stale()` runs from the
   15 s sweep in short batches (the mutex is released between them), and each limiter is capped
   at `kMaxBuckets` keys: an at-cap miss runs at most one batch per second, and a still-full
   map serves a NEW key from one shared overflow bucket (never an unconditional refusal of every new key, never
   a scan per miss). Counted in `yuzu_rate_limiter_overflow_total{limiter}`.
+- **Known-device cookie and lane (#8307).** `server/core/src/device_cookie.hpp` mints and
+  verifies `v1.<key_id>.<user_id>.<issued>.<pw_tag>.<mac>` (HMAC-SHA256; the username is not
+  signed, the body is unread before routing). Standing invariants: (1) it is never a credential:
+  `resolve_session` and the request credential pin do not read it; (2) it is set only where a
+  completed local sign-in sets the session cookie, never under sso-only or for the break-glass
+  account; (3) a cookie only ADDS admission: the source's limiter bucket is charged first and
+  the cookie's bucket only when it refuses, and the hash lanes go reserved, ordinary, device
+  (`Pbkdf2Budget::try_acquire_device`, outside the cap, one in flight and one admission per
+  second per key); both keys are `user_id` plus the MAC-verified `pw_tag`, so a cookie for an
+  older password spends nothing of the current one; (4) extra allowance is for the cookie's
+  account only: a request the cookie's bucket alone admitted (`Admission::device_only`, handed
+  to the route per worker thread) is judged on the submitted or pending account before anything
+  else, and in the lane the database is read only after the slot is held; a mismatch or read
+  error answers exactly the ordinary `429`, so there is no name oracle; (5) the limiter fallback
+  is only for `POST /login` and `/login/mfa` with a verified MAC and expiry, no database; (6)
+  lockout is unchanged; (7) the key is stored only as a `SecretCodec` envelope (`auth.device_cookie_keys`, in the KEK scan), loaded once at
+  boot; a load failure turns the lane off and never fails boot. `pw_tag` is what makes a
+  password change or reset end the cookie. Operator text: `docs/user-manual/authentication.md`
+  "Known-device sign-ins during a login flood".
 - **Reserved sources: the break-glass path (#10879).** The pre-routing limiter cannot know the
   submitted name, and a path open to every address can be flooded, so admission that survives a
   flood has to depend on where the request comes from. `--auth-reserved-source-cidr` (default
