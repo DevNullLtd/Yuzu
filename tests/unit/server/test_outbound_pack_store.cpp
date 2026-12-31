@@ -1579,7 +1579,7 @@ std::vector<ForeignKeyTrigger> foreign_key_triggers(const Fixture& f) {
                          "g.tgrelid JOIN pg_proc p ON p.oid = g.tgfoid WHERE g.tgconstraint = "
                          "(SELECT c.oid FROM pg_constraint c WHERE c.conname = "
                          "'definition_pack_id_fkey' AND c.conrelid = '"} +
-             kS + ".definition'::regclass) ORDER BY 1, 3"))) {
+             kS + ".definition'::regclass) ORDER BY t.relname, p.proname"))) {
         std::ranges::replace(row, '|', '\n');
         const auto parts = lines_of(row);
         REQUIRE(parts.size() == 4);

@@ -528,7 +528,8 @@ TEST_CASE("outbound pack tools and routes: REST and MCP agree on every shared fi
     const auto shared_equal = [](const json& rest, const json& mcp) {
         for (const auto& [key, value] : mcp.items()) {
             INFO(key);
-            if (key == "omitted_fields" || key == "definitions")
+            // The entries of these two arrays are compared one by one below.
+            if (key == "omitted_fields" || key == "packs" || key == "definitions")
                 continue;
             REQUIRE(rest.contains(key));
             CHECK(rest.at(key) == value);
