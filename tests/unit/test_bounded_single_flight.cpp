@@ -562,6 +562,8 @@ TEST_CASE("run_bounded_read answers Rejected when the outstanding-call ceiling r
 
     static SingleFlightSlot slot;
     auto calls = std::make_shared<std::atomic<int>>(0);
+    auto sink = std::make_shared<LineSink>();
+    const SinkAsDefaultLogger as_default{sink};
     {
         Gate gate;
         yuzu::test::ScopeExit opener{[&gate] { gate.open(); }};
@@ -577,6 +579,9 @@ TEST_CASE("run_bounded_read answers Rejected when the outstanding-call ceiling r
             return ReadAnswer{BoundedStatus::Completed, 7};
         });
         CHECK(r.status == BoundedStatus::Rejected);
+        CHECK(sink->lines() == std::vector<std::string>{
+                                   "test read: read not started (refused by the outstanding-call "
+                                   "ceiling or thread setup)"});
         CHECK(r.value == 0); // the default Result, never what the read would have answered
         CHECK(calls->load() == 0);
         CHECK(slot.try_acquire().result == SingleFlightSlot::Acquire::acquired); // the caller gave the slot back
@@ -738,6 +743,61 @@ TEST_CASE("run_bounded_read writes a line at the caller's timeout and one when t
     CHECK(std::ranges::all_of(digits.substr(0, digits.size() - 3), [](char c) { return c >= '0' && c <= '9'; }));
     CHECK(recovers(slot));
     CHECK(sink->count("returned after") == 1); // written once
+}
+
+TEST_CASE("run_bounded_read with SlotWait::none answers Busy and Abandoned at once, and logs an "
+          "abandoned read's return",
+          "[bounded_os_call][agent]") {
+    static SingleFlightSlot slot;
+    auto sink = std::make_shared<LineSink>();
+    const SinkAsDefaultLogger as_default{sink};
+    spdlog::default_logger()->set_level(spdlog::level::debug); // the Busy and Abandoned lines
+    const auto read = [](std::chrono::milliseconds deadline, std::string_view what, auto fn) {
+        return run_bounded_read<ReadAnswer>(slot, deadline, SlotWait::none, what, std::move(fn));
+    };
+    const auto answer = [] { return ReadAnswer{BoundedStatus::Completed, 1}; };
+    const auto no_answer = [](std::string_view what, BoundedStatus status) {
+        return std::string(what) + ": no answer (" + std::string(bounded_cause(status)) + ")";
+    };
+
+    { // a healthy read in flight: Busy at once, a debug line and no warning
+        Gate gate;
+        auto entered = std::make_shared<std::promise<void>>();
+        auto entered_f = entered->get_future();
+        std::future<ReadAnswer> first; // declared before the opener, so the gate opens first
+        yuzu::test::ScopeExit opener{[&gate] { gate.open(); }};
+        first = std::async(std::launch::async, [&read, opened = gate.opened, entered] {
+            return read(5000ms, "healthy read", [opened, entered] {
+                entered->set_value();
+                opened.wait();
+                return ReadAnswer{BoundedStatus::Completed, 2};
+            });
+        });
+        REQUIRE(entered_f.wait_for(5s) == std::future_status::ready);
+        CHECK(read(5000ms, "second read", answer).status == BoundedStatus::Busy);
+        CHECK(sink->lines() ==
+              std::vector<std::string>{no_answer("second read", BoundedStatus::Busy)});
+        gate.open();
+        CHECK(first.get().value == 2);
+        CHECK(sink->lines().size() == 1);
+    }
+
+    Gate gate;
+    yuzu::test::ScopeExit opener{[&gate] { gate.open(); }};
+    const ReadAnswer held = read(200ms, "held read", [opened = gate.opened] {
+        opened.wait();
+        return ReadAnswer{BoundedStatus::Completed, 3};
+    });
+    CHECK(held.status == BoundedStatus::TimedOut);
+    CHECK(read(5000ms, "next read", answer).status == BoundedStatus::Abandoned);
+    REQUIRE(sink->lines().size() == 3);
+    CHECK(sink->lines()[1] == "held read: no answer (deadline 200 ms)");
+    CHECK(sink->lines()[2] == no_answer("next read", BoundedStatus::Abandoned));
+
+    gate.open();
+    REQUIRE(sink->wait_for_line("held read: the abandoned read returned after", 5s));
+    CHECK(sink->count("returned after") == 1);
+    CHECK(recovers(slot));
 }
 
 TEST_CASE("a stalled slot does not wedge the thread pool", "[bounded_os_call][agent]") {
