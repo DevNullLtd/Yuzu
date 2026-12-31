@@ -1268,6 +1268,7 @@ TEST_CASE("pack store[pg]: a pack that matches is logged with its digest, and a 
 TEST_CASE("pack store[pg]: a write that goes wrong part way is a database fault and leaves nothing",
           "[pg][outbound_pack_store]") {
     const auto bytes = pack_text("example_api", 1);
+    const auto last_id_sql = std::string{"SELECT last_value FROM "} + kS + ".pack_id_seq";
     SECTION("the insert returns an id that is not positive") {
         for (const char* first : {"-3", "0"}) {
             INFO(first);
@@ -1320,21 +1321,27 @@ TEST_CASE("pack store[pg]: a write that goes wrong part way is a database fault 
               ".pack DROP CONSTRAINT pack_source_name_version_key");
         f.sql(insert_pack_sql("example_api", 1, "shipped", "", text_bytes("first row")));
         f.sql(insert_pack_sql("example_api", 1, "shipped", "", text_bytes("second row")));
+        const auto last_id = f.value(last_id_sql);
         LogCapture log;
         CHECK(fault_of(f.store->record_shipped("a.json", bytes, "build-one")) == Fault::Database);
         CHECK(has(log.text(), "look-up failed"));
         CHECK_FALSE(has(log.text(), "the stored copy of pack"));
         CHECK(f.packs() == "2");
+        // The first look-up is the fault: an insert would have used an id, rolled back or not.
+        CHECK(f.value(last_id_sql) == last_id);
     }
     SECTION("two rows hold the digest") {
         Fixture f;
         f.sql(std::string{"ALTER TABLE "} + kS + ".pack DROP CONSTRAINT pack_digest_key");
         f.sql(insert_pack_sql("other_one", 1, "shipped", "", text_bytes(bytes)));
         f.sql(insert_pack_sql("other_two", 1, "shipped", "", text_bytes(bytes)));
+        const auto last_id = f.value(last_id_sql);
         LogCapture log;
         CHECK(fault_of(f.store->record_shipped("a.json", bytes, "build-one")) == Fault::Database);
         CHECK(has(log.text(), "look-up failed"));
         CHECK(f.packs() == "2");
+        // The first look-up is the fault: an insert would have used an id, rolled back or not.
+        CHECK(f.value(last_id_sql) == last_id);
     }
 }
 
