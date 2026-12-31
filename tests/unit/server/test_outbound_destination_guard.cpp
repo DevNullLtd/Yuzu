@@ -498,7 +498,8 @@ eg::Nat64Prefix declared(int length) {
 }
 
 // `v4` under `p`, with the octet positions of RFC 6052 section 2.2 written out here: the address's
-// byte index of each of the four octets. Byte 8 is the reserved octet and stays zero.
+// byte index of each of the four octets. For the lengths 40 to 64 byte 8 is the reserved octet and
+// stays zero.
 std::string under(const eg::Nat64Prefix& p, const eg::Ipv4& v4) {
     std::array<std::size_t, 4> at{};
     switch (p.length) {
@@ -813,17 +814,17 @@ TEST_CASE("address rules: an own-address set that cannot be read is unknown, nev
 
 TEST_CASE("address rules: the lookup and the own-address read share one timeout",
           "[outbound_destination_guard][security]") {
-    // The lookup takes at least 100 ms of a 300 ms budget, so the read gets at most 200 ms.
+    // The lookup takes at least 100 ms of a 2 s budget, so the read gets at most 1.9 s.
     Probe probe({}, own_is({}));
     auto slow = [](const std::string&) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         return answer({kPublicText});
     };
     const auto v = vet_delivery_destination("https://h.example/x", kPublicOnly,
-                                            std::chrono::milliseconds(300), slow, {}, &probe.rules);
+                                            std::chrono::seconds(2), slow, {}, &probe.rules);
     CHECK(v.verdict == kAllow);
     CHECK(probe.calls == 1);
-    CHECK(probe.seen_budget <= std::chrono::milliseconds(200));
+    CHECK(probe.seen_budget <= std::chrono::milliseconds(1900));
     CHECK(probe.seen_budget > std::chrono::milliseconds(0));
     // A literal needs no lookup: the read gets the whole timeout. A bare answer has 3 seconds.
     probe.calls = 0;

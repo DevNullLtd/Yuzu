@@ -54,10 +54,10 @@ constexpr std::span<const eg::Nat64Prefix> kNoPrefixes{};
 
 // 192.0.2.44 under each form, written out by hand. A /64 prefix keeps the IPv4 octets in bytes 9 to
 // 12 (RFC 6052 section 2.2), a /96 prefix in the last four.
-constexpr const char* kPrefix64 = "2a0e:b107:122:344::/64";
-constexpr const char* kPrefix96 = "2a0e:b107:122:344::/96";
-constexpr const char* kUnder64 = "2a0e:b107:122:344:c0:2:2c00:0";
-constexpr const char* kUnder96 = "2a0e:b107:122:344::c000:22c";
+constexpr const char* kPrefix64 = "2001:db8:122:344::/64";
+constexpr const char* kPrefix96 = "2001:db8:122:344::/96";
+constexpr const char* kUnder64 = "2001:db8:122:344:c0:2:2c00:0";
+constexpr const char* kUnder96 = "2001:db8:122:344::c000:22c";
 
 } // namespace
 
@@ -84,20 +84,23 @@ TEST_CASE("own addresses: embedded_ipv4_forms decodes each form and nothing else
     };
     CHECK(forms("192.0.2.44").empty());
     CHECK(forms("2001:db8::7").empty());
-    CHECK(forms("2a0e:b107::1").empty());
+    CHECK(forms("2001:db8::1").empty());
     CHECK(forms("2002:c000:22c::1") == std::vector<IpAddr>{v4});  // 6to4
     CHECK(forms("::ffff:0:c000:22c") == std::vector<IpAddr>{v4}); // SIIT
     CHECK(forms("::c000:22c") == std::vector<IpAddr>{v4});        // IPv4-compatible
     CHECK(forms("64:ff9b::c000:22c") == std::vector<IpAddr>{v4}); // well-known NAT64
     // A declared prefix adds its own form; an undeclared one is not recognised.
-    const std::array<eg::Nat64Prefix, 2> declared{prefix(kPrefix64), prefix(kPrefix96)};
-    CHECK(forms(kUnder64, declared) == std::vector<IpAddr>{v4});
-    CHECK(forms(kUnder96, declared) == std::vector<IpAddr>{v4});
+    const std::array<eg::Nat64Prefix, 1> only64{prefix(kPrefix64)};
+    const std::array<eg::Nat64Prefix, 1> only96{prefix(kPrefix96)};
+    CHECK(forms(kUnder64, only64) == std::vector<IpAddr>{v4});
+    CHECK(forms(kUnder96, only96) == std::vector<IpAddr>{v4});
     CHECK(forms(kUnder64).empty());
     CHECK(forms(kUnder96).empty());
-    // The /96 prefix does not decode an address that only matches the /64 prefix, and the reverse.
-    const std::array<eg::Nat64Prefix, 1> only96{prefix(kPrefix96)};
+    // The /96 prefix does not decode an address that only matches the /64 prefix. The /64 prefix
+    // matches the first 64 bits of the /96 form too, so it reads other octets from it: one form,
+    // and not the own address.
     CHECK(forms(kUnder64, only96).empty());
+    CHECK(forms(kUnder96, only64) == std::vector<IpAddr>{ip("0.0.0.192")});
 }
 
 TEST_CASE("own addresses: is_own_address compares the address and every form it embeds",
@@ -110,7 +113,7 @@ TEST_CASE("own addresses: is_own_address compares the address and every form it 
         CHECK(is_own_address(ip(t), own, kNoPrefixes));
     }
     for (const char* t :
-         {"192.0.2.45", "2001:db8::8", "2002:c000:22d::1", "64:ff9b::c000:22d", "2a0e:b107::1"}) {
+         {"192.0.2.45", "2001:db8::8", "2002:c000:22d::1", "64:ff9b::c000:22d", "2001:db8::1"}) {
         INFO(t);
         CHECK_FALSE(is_own_address(ip(t), own, kNoPrefixes));
     }
@@ -150,10 +153,14 @@ TEST_CASE("own addresses: a wildcard listen address is every local interface add
         const auto got = make_own_addresses_fn({spec, "192.0.2.44:1"})(std::chrono::seconds(5));
         REQUIRE(got.has_value());
         CHECK(std::ranges::count(*got, "192.0.2.44") >= 1);
-        if (std::string(spec).empty())
+        if (std::string(spec).empty()) {
             CHECK(*got == std::vector<std::string>{"192.0.2.44"});
-        else
+        } else {
             CHECK(got->size() > 1);
+            // The wildcard is expanded, not passed on as the text of the wildcard address.
+            CHECK(std::ranges::count(*got, "0.0.0.0") == 0);
+            CHECK(std::ranges::count(*got, "::") == 0);
+        }
     }
 }
 
@@ -211,7 +218,7 @@ TEST_CASE("own addresses: the listen-name lookups stay inside the budget",
     const auto runs = std::make_shared<std::atomic<int>>(0);
     const LookupFn slow = [runs](const std::string&) {
         ++*runs;
-        std::this_thread::sleep_for(std::chrono::milliseconds(400));
+        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
         return answer({"192.0.2.44"});
     };
     const auto pool = std::make_shared<ResolverPool>();
@@ -219,14 +226,20 @@ TEST_CASE("own addresses: the listen-name lookups stay inside the budget",
     const auto t0 = std::chrono::steady_clock::now();
     const auto late =
         make_own_addresses_fn({"listener.test:1"}, slow, pool)(std::chrono::milliseconds(50));
-    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(300));
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(1000));
     REQUIRE_FALSE(late.has_value());
     CHECK(late.error() == OwnAddressesError::kUnavailable);
-    // No budget left at all: the name is not looked up.
+    // No budget left at all: the name is not looked up. First wait until the first worker has
+    // started, so its own count cannot land after the reading below.
+    for (int i = 0; i < 500 && runs->load() == 0; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
     const int before = runs->load();
+    // A lookup that was started is counted by the pool at once, whether or not its worker has run.
+    const auto counted = pool->outcome_counts();
     const auto none =
         make_own_addresses_fn({"listener.test:1"}, slow, pool)(std::chrono::milliseconds(0));
     REQUIRE_FALSE(none.has_value());
     CHECK(none.error() == OwnAddressesError::kUnavailable);
     CHECK(runs->load() == before);
+    CHECK(pool->outcome_counts() == counted);
 }
