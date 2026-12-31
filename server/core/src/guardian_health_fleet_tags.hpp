@@ -370,9 +370,11 @@ inline constexpr GuardianHealthMetric kGuardianHealthMetrics[] = {
     // here: they are a count of agents, in kGuardianSparkFaultMetrics below.
     {"yuzu.guardian_evicted_current", "yuzu_fleet_guardian_evicted_current",
      "Fleet sum of Guardian reports agents lost from their resend copy before the gateway said "
-     "they were settled (#11101): pushed out by the copy's size cap (384 reports, 768 KiB), or "
-     "larger than 128 KiB and never copied. Counted only once an ack has been received on the "
-     "connection. A lost copy is not proof the report never reached the server. MONITOR-ONLY, "
+     "they were settled (#11101): pushed out by the copy's size cap (384 reports, 768 KiB), "
+     "larger than 128 KiB and never copied, or dropped at 7 days of age. Size losses are counted "
+     "only once an ack has been received on the connection, age drops once one has been received "
+     "since the agent started. A lost copy is not proof the report never reached the server. "
+     "MONITOR-ONLY, "
      "same posture as the rest of this family"},
     {"yuzu.guardian_replay_stuck", "yuzu_fleet_guardian_replay_stuck",
      "Fleet sum of Guardian reports agents stopped resending and dropped after eight resends "
@@ -380,8 +382,9 @@ inline constexpr GuardianHealthMetric kGuardianHealthMetrics[] = {
      "family"},
     {"yuzu.guardian_unacked", "yuzu_fleet_guardian_unacked",
      "Fleet sum of the Guardian reports agents hold now because nothing has said they are settled "
-     "(#11101). A CURRENT count, not cumulative. Behind a gateway that sends no acks it stays at "
-     "the copy's cap. MONITOR-ONLY, same posture as the rest of this family"},
+     "(#11101). A CURRENT count, not cumulative, and nonzero on healthy agents. Behind a gateway "
+     "that sends no acks it can climb to the copy's cap (384 per agent) and stay there. "
+     "MONITOR-ONLY, same posture as the rest of this family"},
     {"yuzu.guardian_rules_skipped", "yuzu_fleet_guardian_rules_skipped",
      "Fleet sum of rules a push (full or delta) or the boot re-arm left alone because the agent "
      "confirmed their arm healthy and "
@@ -542,7 +545,9 @@ inline constexpr std::size_t kNGuardianHealthAgeMetrics = std::size(kGuardianHea
 /// yuzu.guardian_unhealthy_*/guardian_priority_demoted/guardian_outbox_backpressure_drops/
 /// guardian_legacy_sink_events_lost/guardian_legacy_sink_gap_rules/
 /// guardian_legacy_sink_dropped_unwired/guardian_disarm_deadline_elapsed/
-/// guardian_compensation_deadline_elapsed tag, or any of the #5404 Spark claim-lifecycle tags (the
+/// guardian_compensation_deadline_elapsed tag, guardian_fix_writes_stalled, one of the #11101
+/// report-copy tags guardian_evicted_current/guardian_replay_stuck/guardian_unacked (the last is
+/// nonzero on healthy agents), or any of the #5404 Spark claim-lifecycle tags (the
 /// #5403 and #4472 pending-age tags and the three volume tags guardian_rules_skipped /
 /// guardian_rules_rebuilt_unhealthy / guardian_valve_forced_reapplies do not count here: see
 /// kGuardianHealthAgeMetrics and
@@ -557,7 +562,9 @@ inline constexpr const char* kGuardianHealthReportingHelp =
     "(#4783), yuzu.guardian_disarm_deadline_elapsed (#5403), "
     "yuzu.guardian_compensation_deadline_elapsed (#4472), or any #5404 Spark "
     "claim-lifecycle tag in this table (yuzu.guardian_orphan_disarms_started through "
-    "yuzu.guardian_ack_maint_exceptions), or yuzu.guardian_fix_writes_stalled; the "
+    "yuzu.guardian_ack_maint_exceptions), yuzu.guardian_fix_writes_stalled, or the #11101 "
+    "yuzu.guardian_evicted_current, yuzu.guardian_replay_stuck and yuzu.guardian_unacked (the "
+    "last is nonzero on healthy agents); the "
     "routine #7658 yuzu.guardian_rules_skipped / "
     "yuzu.guardian_rules_rebuilt_unhealthy and #10475 "
     "yuzu.guardian_valve_forced_reapplies volume tags and the "

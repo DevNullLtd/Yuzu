@@ -1152,7 +1152,7 @@ output with either of the two texts.
 | Replay tail | 384 entries and 768 KiB (786,432 B) | the most the agent sends for one replay; the gateway counts a full tail for every replay out (admission does not set it aside) |
 | Report cap | 128 KiB payload, 4 KiB more for the frame | a larger report is refused at the gateway as `too_large` (lost) |
 | Hold TTL | 600 s | the gateway gives a held report up after this (`returned{ttl}`) |
-| Retry age (`agent_trim_age_ms`) | 900 s | the agent discards nothing for its age; a report with no ack for this long is sent again. The gateway pins it at least 300 s over the hold TTL |
+| Retry age (`agent_trim_age_ms`) | 900 s | a report with no ack for this long is sent again; it is not the age at which a copy is dropped (7 days, below). The gateway pins it at least 300 s over the hold TTL |
 | Replay floor | 30 s | `busy` inside it; the gateway's wait after a `busy` reads the same constant |
 | Command id | `gwg-` and 16 lower-case hex digits | reserved: the session looks its pending commands up FIRST, so a server command id that starts `gwg-` still completes |
 | Words | `held`, `done`, `busy`; actions `hold`, `replay` | |
@@ -1181,25 +1181,26 @@ length of the run, not a limit). A `done` whose round began before a later give-
 | Item | Behaviour |
 |---|---|
 | What it keeps | the payload bytes of every Guardian report it is about to write, added before the Write. Lifecycle reports are not kept (the lifecycle journal replays them). At most 384 entries and 768 KiB, counting 172 B per entry for the frame; a report over 128 KiB is not kept |
-| Release | an ack, the size cap, or the resend cap. Never its age, never a `done`. The copy is memory only: a restart or a clean stop loses it |
+| Release | an ack, the size cap, the resend cap, or age: a copy first kept more than 7 days ago is never sent again by any path (reconnect, 15 minute resend, replay) and is dropped. Keeping the same bytes again does not reset that age. A `done` releases nothing. The copy is memory only: a restart or a clean stop loses it |
 | Eviction order | DEX observations, then a verdict a later one of the same rule supersedes, then any other verdict, fix results last (the oldest of the rule that has most) |
 | Reply to `hold` | `held`; the 15 minute resend pauses until a replay round or a reconnect |
-| Reply to `replay` | under 30 s since the last honoured one: `busy`, nothing resent. Otherwise a start delay drawn from 0 to 10 s, every kept report in the order first sent, 100 a second, then `done`. A failed write ends the round with no reply. A replay is honoured whether or not an ack has ever been seen |
-| Reconnect | the reports kept at the reconnect are sent again, whether or not any ack has ever been seen (owner ruling, 2026-12-31: old gateways are not in scope), after a delay drawn from 0 to 30 s, 100 a second. A directly connected agent, which gets no acks, therefore resends its whole copy on every reconnect |
+| Reply to `replay` | under 30 s since the last honoured one, or with no resender thread running: `busy`, nothing resent. Otherwise a start delay drawn from 0 to 10 s, every kept report in the order first sent, 100 a second, then `done`. A failed write ends the round with no reply. A replay is honoured whether or not an ack has ever been seen |
+| Reconnect | once at least one ack has been received since the agent process started (it stays set across reconnects), the reports kept at the reconnect are sent again, after a delay drawn from 0 to 30 s, 100 a second. An agent that has had no ack at all (a directly connected one) resends nothing on a reconnect (owner ruling, 2026-12-31) |
 | 15 minute resend | a report with no ack for 900 s (plus 0 to 90 s, drawn per report) is sent again, only once an ack has been seen on the stream and no `hold` is outstanding |
 | Resend cap | a report already sent again 8 times while acks kept arriving is dropped instead of sent a ninth time, and counted |
 | Threads | one joined resender thread; its mutex is never held across a write and it takes no engine lock |
-| Heartbeat tags | `evicted_current` (lost to the size cap, or too large to keep), `replay_stuck` (dropped at the resend cap), `unacked` (held now). The two loss counts move only once an ack has been seen on the stream |
+| Heartbeat tags | `evicted_current` (lost to the size cap or the 7 day age, or too large to keep), `replay_stuck` (dropped at the resend cap), `unacked` (held now). The size cap and resend cap counts move only once an ack has been seen on the stream; an age drop counts once an ack has been seen since the process started, because it usually follows a long outage, before the new stream's first ack |
 
-**Where this leaves a gap.** A reconnect resends the copy, but the 15 minute resend needs an ack on
-the current stream. A report lost after the reconnect (or whose resend or ack was lost) on a stream
-that sees no ack at all is therefore not sent again until the next reconnect, or the gateway asks for
-a replay.
+**Where this leaves a gap.** An agent whose first report is lost before it has received any ack does
+not send it again until the gateway asks for a replay: a reconnect alone resends nothing for it. Once
+an ack has been seen, a reconnect resends the copy, but the 15 minute resend needs an ack on the
+current stream, so a report lost on a stream that sees no ack is not sent again until the next
+reconnect or replay.
 
 **What `held` covers (owner ruling, 2026-12-19).** After it answered `held`, a device keeps every
 report until it answers the replay round with `done`, including reports the gateway gives up after the
-`held` answer: nothing is discarded for its age, so only the size cap and the resend cap remove one,
-and each is counted.
+`held` answer. An ack releases one; otherwise only the size cap, the resend cap and the 7 day age
+remove it, counted as the heartbeat tags row says.
 
 The replies are safe from any sender: a fixed word, the caller's id, no parameter read. A non-empty
 id keeps them out of the Guardian event path.
@@ -3374,14 +3375,16 @@ Guardian ladder must check these.
   agent it is sent to (section 7.3). A fourth command, or any other parameter or payload, is a
   security decision, not an edit. All three are sent only to an agent with a live session on that gateway node, addressed by
   the gateway-asserted agent id. They are not the server's command fan-out: the management-plane gate
-  (`yuzu_gw_authz:check_mgmt_peer/1`) neither covers them nor is bypassed by them. Their content is never derived from an upstream answer or a request
-  value (WHEN a replay goes does depend on the upstream's health: the replay gate reads it). The `gwg-`
+  (`yuzu_gw_authz:check_mgmt_peer/1`) neither covers them nor is bypassed by them. The content of `hold` and `replay` is never derived from an upstream answer or a request
+  value (WHEN a replay goes does depend on the upstream's health: the replay gate reads it). For `ack`
+  the upstream answer decides only WHICH of the agent's own refs are named: a ref is included when the
+  server answers `acknowledged=true` for that report, and no text of the answer reaches the command. The `gwg-`
   command-id prefix is minted only by `yuzu_gw_guardian_signal:new_id/0`; a reply carrying it that
   matches no pending command is read in the gateway's session (`is_signal_reply/1`), applied to the
   gateway's own row only as section 7.3 allows, and never forwarded and never an orphan. The agent
   half, which no released agent build has yet, is a copy of its recent reports: at most 384 entries and
-  768 KiB (`yuzu_gw_guardian_constants:tail_entries/0` and `tail_bytes/0`), not discarded for age:
-  an `ack`, the size cap or the resend cap releases a report, and an unacknowledged one is sent
+  768 KiB (`yuzu_gw_guardian_constants:tail_entries/0` and `tail_bytes/0`), never resent once 7 days
+  old: an `ack`, the size cap, the resend cap or that age releases a report, and an unacknowledged one is sent
   again after 15 minutes, against the gateway's 10 minute hold TTL (section 7.3). Two rules of the gateway side are standing invariants: an owed row of a live session is
   never deleted because of time or silence (only an answer, the session's end, or 120 s without any
   session end a row), and a FAILURE reply proves "no copy" only as section 7.3 states (the current id,

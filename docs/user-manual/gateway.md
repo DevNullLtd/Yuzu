@@ -3013,8 +3013,9 @@ read "What can still be lost" below before you rely on it.
   yet; it is a later agent release) sends them again when the gateway asks. The gateway asks with two
   fixed commands sent to its own connected agent, as the `__guard__` plugin's `hold` and `replay`
   actions, with no parameters. The only other command the gateway sends of its own is the `ack` (previous
-  item), and nothing an upstream server or a request parameter says can choose what any of the three
-  commands says or whom it goes to.
+  item). Nothing an upstream server or a request parameter says can choose what `hold` and `replay` say
+  or whom they go to. For `ack` the server's answer decides only which of that agent's own report refs
+  are named: a ref is sent when the server answers `acknowledged = true` for that report.
   - `hold` goes to an agent at once when its row is made or comes back to owed: the call that
     marks the row sends it. It is sent again every 60 s while the agent has not answered `held`, with no
     limit on how often, and again when a session of the agent starts streaming with its row unanswered.
@@ -3033,7 +3034,7 @@ read "What can still be lost" below before you rely on it.
     replay gate is shut (the server cannot be reached, which is when reports are given up) none is sent
     for as long as it stays shut. In a test with the gate shut, no signal was sent in 300 s; that is the
     length of the test, not a limit. What keeps the later reports in the agent's copy is that the
-    agent discards nothing for its age: only an ack, its size cap or its resend cap removes a report
+    agent keeps one until an ack, its size cap, its resend cap or an age of 7 days removes it
     (design document section 7.3, "What `held` covers"). No released agent keeps a copy yet: until one
     does, treat a long outage as a risk of losing the reports given up late in it, not as covered.
   - `replay` goes to an owed agent only while the gateway is able to take what comes back: the
@@ -3050,7 +3051,10 @@ read "What can still be lost" below before you rely on it.
     with the round. The count decides only whether another replay may go: admission does not set
     that room aside, so reports that arrive meanwhile, the agent's own or other agents', can use it,
     and a replayed report then refused (`agent_full`, `peer_full`, `queue_full` or `bytes_full`) is returned and the agent
-    is owed again. A replay goes only while the held reports plus the counted tails (and
+    is owed again. An agent build that keeps a copy also resends it unasked after a reconnect; those
+    reports bypass this replay admission, so the hold's refusal counters (`agent_full`, `peer_full`,
+    `queue_full`, `bytes_full`) can rise without a report being lost: the refused one may already be
+    stored, and the agent keeps its copy until it is acknowledged. A replay goes only while the held reports plus the counted tails (and
     one more tail) stay under half of the entry cap and half of the byte budget
     (`yuzu_gw_guardian_replay_reserved` counts the agents whose replay is out), and while the agent's own held
     reports and bytes plus a tail fit in its own per-agent bounds: an agent whose own frames are still
@@ -3511,8 +3515,8 @@ From those measured rates, 20,000 agents at the 256 MiB default take about 2 min
 tails (4 minutes on one address), and with full tails about 16 minutes at 5 ms and about 54 minutes
 at 20 ms (the review's arithmetic on its own rates, not a further measurement). A full-tail drain of 20,000
 agents (16 to 54 minutes) is longer than both the hold's TTL (600 s) and the agent's 900 s resend
-age. That does not discard anything from the agent's copy: the agent drops nothing for its age, only
-on an `ack`, at its size cap or at its resend cap. The 900 s resend is paused from a `hold` until the
+age. Neither discards anything from the agent's copy: it drops a report on an `ack`, at its size cap,
+at its resend cap, or when it is 7 days old. The 900 s resend is paused from a `hold` until the
 replay round ends with `done` or the agent reconnects, and none of this has been exercised against a
 released agent yet.
 
