@@ -33,7 +33,7 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 
 **What a refused destination shows.**
 
-- An outbound connection whose host is refused: a send to it is refused. The request ends `not_sent` with the reason `destination_refused` and stays that way until it expires (24 hours by default). The connection itself reads as any other, and a `PUT` that keeps its host is not checked. Move the host to a public address, or remove the connection.
+- An outbound connection whose host is refused: a send to it is refused. The request returns to `retry_wait` with the reason `not_sent`, is tried again after a backoff, and ends `expired` at its own expiry (24 hours by default). The server log shows `destination refused` with a class label. The connection itself reads as any other, and a `PUT` that keeps its host is not checked. Move the host to a public address, or remove the connection.
 - A CRL source on a host of this machine is refused at registration, and so is a `PUT` that names one. Register the CA's published address instead.
 - A webhook or offload target at a metadata address: the delivery is not attempted and is recorded as `destination_refused`. A ClickHouse URL whose host is a literal metadata address stops the server from starting, with a message that names the reason and never the value.
 

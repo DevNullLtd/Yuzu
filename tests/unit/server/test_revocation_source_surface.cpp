@@ -546,8 +546,8 @@ TEST_CASE(
     "[revocation_source][pg]") {
     // The production environment builder hands the reader it is given to the service as is. The
     // interface list is fixed here (the pure `own_address_set`), and no listen option is a
-    // wildcard: the listener is one numeric address that is on no interface, so the interface
-    // addresses are own because they are read, not because a wildcard names them.
+    // wildcard: they are one numeric address on no interface, a name and an empty option. The
+    // interface addresses are own because they are read, not because a wildcard names them.
     const auto reader = [] {
         return net::own_address_set(
             std::vector<std::string>{"10.9.9.9", "2001:db8::7", "127.0.0.1"},

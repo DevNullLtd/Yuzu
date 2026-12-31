@@ -452,7 +452,8 @@ std::expected<void, ServiceError> load_own(Ctx& ctx) {
     auto addrs = ctx.env.local_addresses ? ctx.env.local_addresses() : std::nullopt;
     if (!addrs) {
         spdlog::error("revocation source: this server's own addresses could not be determined "
-                      "(interface enumeration failed); refusing registrations until it can");
+                      "(the network interfaces could not be read or gave no address); "
+                      "refusing registrations until it can");
         ctx.degrade("own_addresses_unavailable");
         return unavailable("this server's own addresses could not be determined; retry");
     }
