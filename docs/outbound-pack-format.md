@@ -279,8 +279,10 @@ More limits to plan for:
 - A list that grows past 1,000 elements is in doubt, however its elements read.
 - When the vendor changes the type of a value a condition reads, every mutation whose answer that
   condition judges waits for an operator, or for its check, and the queue can fill. Pause the
-  connection while you correct the pack. The server must be rebuilt with the corrected pack, and the
-  requests queued under the old one then end `dead`, reason `pack_changed`.
+  connection while you correct the pack, and do not wait for its queue to finish: each further send
+  adds a waiting request. The corrected pack needs a higher `version` and a new entry in
+  [the digest list](#the-digest-list), and the server must be rebuilt with it. The requests queued
+  under the old one then end `dead`, reason `pack_changed`.
 - An answer with no body, such as a 204, cannot be read. Leave conditions off such a status, or every
   such answer to a mutation waits, unless a rule with neither `pointer` nor `when` comes first.
 - A `literal` beside a rule's `pointer` works another way: a value of another type does not match, and
