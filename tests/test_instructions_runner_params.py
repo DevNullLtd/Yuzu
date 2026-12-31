@@ -188,6 +188,19 @@ class ContractShapedParameters(unittest.TestCase):
         self.assertEqual(got["from"], "x")
 
 
+class InspectRunsInTheDefaultGate(unittest.TestCase):
+    def test_it_is_safe_selected_by_default_and_its_synthesised_values_validate(self):
+        risks = ir.load_risk_table(ROOT / "scripts" / "test" / "instructions-risk-classification.json")
+        d = next(d for d in ir.load_definitions(ROOT / "content" / "definitions", risks)
+                 if d.id == "crossplatform.process_introspect.inspect")
+        self.assertEqual(d.risk, "safe")
+        self.assertIn(d.risk, ir.DEFAULT_RISKS)
+        params = ir.synthesise_params(d.parameters)
+        props = d.parameters["properties"]
+        self.assertRegex(params["pid"], props["pid"]["validation"]["pattern"])
+        self.assertIn(params["facet"], props["facet"]["validation"]["enum"])
+
+
 class NamedSkips(unittest.TestCase):
     def test_http_client_rows_are_always_skipped_with_the_ssrf_reason(self):
         for def_id in ("agent.http_client.get", "agent.http_client.head"):

@@ -19,6 +19,7 @@ import yaml
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFINITION = REPO_ROOT / "content" / "definitions" / "process_introspect.yaml"
+LISTING = REPO_ROOT / "content" / "definitions" / "processes.yaml"
 MATCHER_TEST = REPO_ROOT / "tests" / "unit" / "server" / "test_result_set_matcher.cpp"
 PARSERS = (REPO_ROOT / "agents" / "plugins" / "processes" / "src"
            / "processes_inspect_parsers.hpp")
@@ -117,26 +118,34 @@ class ProcessesInspectDefinitionContract(unittest.TestCase):
         doc = _definition()
         spec = doc["spec"]
         self.assertEqual(doc["metadata"]["id"], "crossplatform.process_introspect.inspect")
-        self.assertEqual(spec["execution"]["plugin"], "process_introspect")
+        self.assertEqual(spec["execution"]["plugin"], "processes")
         self.assertEqual(spec["execution"]["action"], "inspect")
         self.assertEqual(spec["platforms"], ["windows", "linux", "darwin"])
         self.assertEqual(spec["execution"]["concurrency"], "per-device")
         self.assertEqual(spec["gather"]["ttlSeconds"], 300)
-        # role-gated <-> ExecuteGate::AdminOrApproval (test_capability_gate_consistency.py maps it)
-        self.assertEqual(spec["approval"]["mode"], "role-gated")
-        self.assertEqual(spec["permissions"]["executeRoles"], ["admin"])
-        self.assertEqual(spec["compatibility"]["requiredPlugins"], ["process_introspect"])
+        # auto <-> ExecuteGate::None, and the roles of the process listing
+        listing = next(d for d in yaml.safe_load_all(LISTING.read_text(encoding="utf-8"))
+                       if d and d["metadata"]["id"] == "crossplatform.process.list")["spec"]
+        self.assertEqual(spec["approval"]["mode"], listing["approval"]["mode"])
+        self.assertEqual(spec["permissions"]["executeRoles"],
+                         listing["permissions"]["executeRoles"])
+        self.assertEqual(spec["compatibility"]["requiredPlugins"], ["processes"])
         self.assertEqual(spec["type"], "question")  # read-only: the catalogue gate relies on it
         self.assertEqual(doc["status"]["phase"], "active")
 
-    def test_description_states_one_process_off_until_enabled_and_never_disclosed(self):
-        text = " ".join(_definition()["metadata"]["description"].lower().split())
+    def test_description_states_one_process_and_never_disclosed_and_no_gate(self):
+        metadata = _definition()["metadata"]
+        text = " ".join(metadata["description"].lower().split())
         for phrase in (
-            "one process on one device", "off until enabled", "file or memory contents",
-            "environment values", "socket payloads", "command-line arguments",
+            "one process on one device", "file or memory contents", "environment values",
+            "socket payloads", "command-line arguments",
         ):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, text)
+        for phrase in ("forensics", "approval", "off until enabled", "default-off", "tier"):
+            with self.subTest(absent=phrase):
+                self.assertNotIn(phrase, text)
+        self.assertNotIn("forensics", metadata["tags"])
 
 
 if __name__ == "__main__":
