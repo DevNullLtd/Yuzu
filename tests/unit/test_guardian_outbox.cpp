@@ -696,3 +696,49 @@ TEST_CASE("guardian outbox: a full buffer refuses another fix result, and a pair
     CHECK_FALSE(ob.enqueue_all(std::move(pair)));
     CHECK(drain_ids(ob) == std::vector<std::string>{"v2"});
 }
+
+TEST_CASE("guardian outbox: enqueue_all counts two new entries of one latest-wins key as one slot",
+          "[spark][outbox][fix]") {
+    GuardianOutbox ob{2};
+    REQUIRE(ob.enqueue(comp("b", 1, "v", 100, "x")));
+    CHECK(ob.enqueue_all({comp("a", 1, "a1", 100, "x"), comp("a", 1, "a2", 101, "y")}));
+    CHECK(ob.backpressure_drops() == 0);
+    CHECK(drain_ids(ob) == std::vector<std::string>{"v", "a2"});
+}
+
+TEST_CASE("guardian outbox: a fix pair over 15 held is one new slot and one fold",
+          "[spark][outbox][fix]") {
+    GuardianOutbox ob{16};
+    enqueue_fixes(ob, "a", "r", 15);
+    CHECK(ob.enqueue_all({fixr("a", "p1"), fixr("a", "p2")}));
+    CHECK(ob.size() == 16);
+    CHECK(ob.fix_results_folded() == 1);
+    CHECK(ob.backpressure_drops() == 0);
+    const auto got = drain_entries(ob);
+    REQUIRE(got.size() == 16);
+    CHECK(got[15].event_id == "p2");
+    CHECK(got[15].drift.collapsed_count == 1);
+}
+
+TEST_CASE("guardian outbox: a full buffer still folds a result of a rule at the cap",
+          "[spark][outbox][fix]") {
+    GuardianOutbox ob{16};
+    enqueue_fixes(ob, "a", "r", 16);
+    CHECK(ob.enqueue(fixr("a", "s1")));
+    CHECK(ob.enqueue_all({fixr("a", "s2")}));
+    CHECK(ob.size() == 16);
+    CHECK(ob.fix_results_folded() == 2);
+    CHECK(ob.backpressure_drops() == 0);
+    const auto got = drain_entries(ob);
+    REQUIRE(got.size() == 16);
+    CHECK(got[15].event_id == "s2");
+    CHECK(got[15].drift.collapsed_count == 2);
+}
+
+TEST_CASE("guardian outbox: a fix pair that exactly fits is buffered", "[spark][outbox][fix]") {
+    GuardianOutbox ob{3};
+    REQUIRE(ob.enqueue(comp("b", 1, "v", 100, "x")));
+    CHECK(ob.enqueue_all({fixr("a", "p1"), fixr("a", "p2")}));
+    CHECK(ob.backpressure_drops() == 0);
+    CHECK(drain_ids(ob) == std::vector<std::string>{"v", "p1", "p2"});
+}

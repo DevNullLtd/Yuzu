@@ -3015,7 +3015,11 @@ struct DefaultLoggerCapture {
     DefaultLoggerCapture() {
         spdlog::set_default_logger(std::make_shared<spdlog::logger>("fix-order", sink));
     }
-    ~DefaultLoggerCapture() { spdlog::set_default_logger(saved); }
+    ~DefaultLoggerCapture() {
+        // set_default_logger registered it by name: take it out before restoring.
+        spdlog::drop("fix-order");
+        spdlog::set_default_logger(saved);
+    }
 };
 
 } // namespace
@@ -3033,6 +3037,12 @@ TEST_CASE("fix coordinator: the line recording a write is followed by a flush re
         r.rest();
     }
     const auto events = capture.sink->snapshot();
+#ifdef __APPLE__
+    // spdlog is linked statically into both libyuzu_agent_core and this binary there, so the
+    // swap above may not reach the library's default logger (see test_log_capture.hpp, #3355).
+    if (events.empty())
+        SKIP("the library's default logger is not reachable from the test binary");
+#endif
     const std::string wanted =
         success ? "registry-write for rule 'r1' succeeded" : "registry-write for rule 'r1' failed";
     const auto line = std::find_if(events.begin(), events.end(), [&](const std::string& e) {

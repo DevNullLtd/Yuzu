@@ -55,8 +55,10 @@
 
 namespace yuzu::agent {
 
-/// Independent coalescing channels. Two entries coalesce (latest wins) only when
-/// BOTH domain and rule_id match, so a rule can have one pending entry per domain.
+/// Independent coalescing channels. Two entries coalesce only when BOTH domain and
+/// rule_id match, and only within one kind of entry: a verdict or health report is
+/// latest-wins, while fix results and the stalled-write report have slots of their own
+/// (see GuardianOutbox), so a rule can have several pending entries in one domain.
 /// Lifecycle is the odd one out: GuardianOutbox::enqueue()/enqueue_all() REJECT
 /// it (see there for why - coalescing is the wrong semantics for an audit trail).
 /// It exists on this shared enum/struct only because GuardianLifecycleLog reuses

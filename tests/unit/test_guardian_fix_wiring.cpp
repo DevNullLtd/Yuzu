@@ -164,13 +164,14 @@ std::vector<OutboxEntry> drain_all(GuardianSparkRuntime& rt) {
 /// The wiring GuardianEngine builds, without the engine.
 struct Joined {
     std::shared_ptr<World> world{std::make_shared<World>()};
-    std::shared_ptr<GuardianSparkRuntime> rt{std::make_shared<GuardianSparkRuntime>(
-        std::make_shared<Reader>(world), std::make_shared<Backend>())};
+    std::shared_ptr<GuardianSparkRuntime> rt;
     GuardianFixCoordinator co{std::make_shared<Actions>(world),
                               std::make_shared<RuntimeFixPort>(rt)};
     std::string key{spark_key(reg_spec())};
 
-    Joined() {
+    explicit Joined(GuardianSparkRuntime::Config cfg = {})
+        : rt(std::make_shared<GuardianSparkRuntime>(std::make_shared<Reader>(world),
+                                                    std::make_shared<Backend>(), cfg)) {
         rt->set_fix_observer(co.observer());
         REQUIRE(rt->attach_rule("r1", reg_spec(), reg_rule(), true).has_value());
     }
@@ -566,6 +567,54 @@ TEST_CASE("fix wiring: a stale drift is dropped, a write already made is still r
     j.rt->begin_stop();
     CHECK(j.rt->report_fix("r1", held[0].generation, d, 1));
     CHECK(drain_all(*j.rt).empty());
+    j.rt->set_fix_observer({});
+}
+
+TEST_CASE("fix wiring: a result a full outbox refuses changes nothing and is stored once on retry",
+          "[guardian][fix]") {
+    GuardianSparkRuntime::Config cfg;
+    cfg.outbox_capacity = 2; // the floor
+    Joined j{cfg};
+    std::vector<FixSignal> held;
+    j.rt->set_fix_observer([&held](const std::vector<FixSignal>& batch) {
+        held.insert(held.end(), batch.begin(), batch.end());
+    });
+    j.rt->evaluate_key(j.key, EvalReason::Initial); // drifted, left to the observer
+    REQUIRE(held.size() == 1);
+    GuardDrift other; // results of a rule that is gone: they fill both slots
+    other.rule_id = "gone";
+    other.remediation_attempted = true;
+    REQUIRE(j.rt->report_fix("gone", 1, other, 1));
+    REQUIRE(j.rt->report_fix("gone", 1, other, 2));
+    REQUIRE(j.rt->outbox_size() == 2);
+
+    GuardDrift done = held[0].drift;
+    done.remediation_attempted = true;
+    done.remediation_success = true;
+    CHECK_FALSE(j.rt->report_fix("r1", held[0].generation, done, 3));
+    CHECK(j.rt->outbox_size() == 2);
+    CHECK(j.rt->outbox_backpressure_drops() == 1);
+    REQUIRE(drain_all(*j.rt).size() == 2);
+
+    SECTION("the retry stores the record once") {
+        REQUIRE(j.rt->report_fix("r1", held[0].generation, done, 3));
+        const auto sent = drain_all(*j.rt);
+        REQUIRE(sent.size() == 1);
+        CHECK(sent[0].rule_id == "r1");
+        CHECK(sent[0].drift.remediation_success);
+        CHECK(drain_all(*j.rt).empty());
+    }
+    SECTION("the rule was not told compliant") {
+        {
+            std::lock_guard<std::mutex> lk{j.world->mu};
+            j.world->value = "good";
+        }
+        j.rt->evaluate_key(j.key, EvalReason::Event);
+        const auto sent = drain_all(*j.rt);
+        REQUIRE(sent.size() == 1); // the compliant edge is still owed
+        CHECK(sent[0].drift.compliant);
+        CHECK_FALSE(sent[0].drift.remediation_attempted);
+    }
     j.rt->set_fix_observer({});
 }
 
