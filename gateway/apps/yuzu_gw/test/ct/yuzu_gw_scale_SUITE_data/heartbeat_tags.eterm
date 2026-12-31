@@ -17,6 +17,7 @@
 %% Eight Guardian keys were added for #10874 (yuzu.guardian_disarms_retained,
 %% yuzu.guardian_arms_expired_behind_retained_disarm and the six
 %% yuzu.guardian_io_*_rejected_capacity counters), in sorted position.
+%% yuzu.guardian_arm_retries is the ninth #10874 key, in sorted position.
 {tags, [
     {<<"yuzu.agent_version">>, <<"0.14.0">>},
     {<<"yuzu.arch">>, <<"x86_64">>},
@@ -32,6 +33,7 @@
     {<<"yuzu.guardian_ack_maint_exceptions">>, <<"0">>},
     {<<"yuzu.guardian_arm_failed">>, <<"0">>},
     {<<"yuzu.guardian_arm_pending">>, <<"0">>},
+    {<<"yuzu.guardian_arm_retries">>, <<"0">>},
     {<<"yuzu.guardian_arms_expired_behind_retained_disarm">>, <<"0">>},
     {<<"yuzu.guardian_backend">>, <<"legacy">>},
     {<<"yuzu.guardian_baseline_persist_failures">>, <<"0">>},
