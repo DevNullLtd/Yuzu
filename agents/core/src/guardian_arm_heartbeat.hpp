@@ -59,8 +59,9 @@ struct GuardianArmStats {
     /// push (begin_delta_application()) no longer resets it for a rule the delta does not
     /// name. Those rules' unresolved outcomes are carried into the new application: a retained
     /// wedge and a drained failure keep counting in this field across omitting deltas until a
-    /// full sync (or a push naming the rule) ends the entry, while a carried pending receipt
-    /// counts in `pending` instead, not here.
+    /// full sync (or a push naming the rule) ends the entry, or, for a CongestionExpired
+    /// failure, the agent's own retry commits (#10874). A carried pending receipt counts in
+    /// `pending` instead, not here.
     /// That includes an entry that no longer reflects the rule's true state, for example a
     /// wedge that was adopted or settled before the agent had retained it (the flip gate's
     /// AC-15 shape): it is counted as a failure and carried until a full sync or a push

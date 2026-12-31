@@ -965,7 +965,7 @@ now pins the skip, not the old cascade.
 **Agent-side retry of a congestion expiry (#10874).** `journal_maintenance_tick()`, after the
 drain and before the `can_advance()` check, re-arms through `reconcile_rule_locked()` the rules
 whose arm ended `CongestionExpired` (`retry_scope_admits()`, the one statement of the scope).
-The ledger holds the per-rule retry state in the application: five attempts per application at
+The ledger holds the per-rule retry state in the application: five attempts per rule, counted afresh once a push replaces the rule's state, at
 +1, +2, +4, +8 and +16 ticks from the observing tick, with a 10 s floor after the previous
 attempt. A tick takes one due rule at a time, at most 32, and ends the batch once about 1 s has
 passed on the ack clock, after a stored rule or baseline that cannot be read, or once `stop()`
