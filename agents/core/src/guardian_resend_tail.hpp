@@ -47,8 +47,9 @@ namespace guardian_resend {
 inline constexpr std::size_t kTailEntries = 384;
 inline constexpr std::size_t kTailBytes = 786'432;
 inline constexpr std::size_t kMaxPayloadBytes = 131'072;
-/// Counted per entry on top of the payload, for the frame around it.
-inline constexpr std::size_t kFrameOverheadBytes = 168;
+/// Counted per entry on top of the payload, for the frame around it (with `output` = "ack1", as the
+/// gateway measures it).
+inline constexpr std::size_t kFrameOverheadBytes = 172;
 inline constexpr std::size_t kRefBytes = 16;
 inline constexpr std::size_t kMaxAckRefs = 256;
 

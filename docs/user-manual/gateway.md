@@ -3012,7 +3012,7 @@ read "What can still be lost" below before you rely on it.
   agent's own copy: an agent build that keeps its recent Guardian reports (no released build does
   yet; it is a later agent release) sends them again when the gateway asks. The gateway asks with two
   fixed commands sent to its own connected agent, as the `__guard__` plugin's `hold` and `replay`
-  actions, with no parameters. The only other command the gateway sends of its own is the `ack` (next
+  actions, with no parameters. The only other command the gateway sends of its own is the `ack` (previous
   item), and nothing an upstream server or a request parameter says can choose what any of the three
   commands says or whom it goes to.
   - `hold` goes to an agent at once when its row is made or comes back to owed: the call that
@@ -3268,8 +3268,9 @@ read "What can still be lost" below before you rely on it.
   refused again), when its `payload` (the serialized Guardian event) is over 128 KiB (131,072 bytes) or
   when the encoded frame as a whole, every field included (`output` and `error` too), is over 128 KiB
   plus 4 KiB (135,168 bytes). The 4 KiB is room for the wrapper around the payload: the agent sets only
-  `plugin`, `action`, `status` and `payload`, and that wrapper measured 168 bytes around an empty
-  payload (`erlang:external_size` of the decoded frame), so a frame at the payload cap is never refused
+  `plugin`, `action`, `status`, `payload` and, on a report it keeps a copy of, `output` = `ack1`, and
+  that wrapper measured 168 bytes around an empty payload without `ack1` and 172 with it
+  (`erlang:external_size` of the decoded frame), so a frame at the payload cap is never refused
   for its wrapper. A typical event is well under 1 KiB; the largest one the agent builds from fields it bounds is about
   66.5 KB, and the registry value and the detail text it does not bound make up the rest of the
   allowance. A `too_large` refusal logs a warning (at most one a second, with the number held back),
@@ -3508,13 +3509,12 @@ agent answers with no delay):
 
 From those measured rates, 20,000 agents at the 256 MiB default take about 2 minutes with 20-frame
 tails (4 minutes on one address), and with full tails about 16 minutes at 5 ms and about 54 minutes
-at 20 ms (the review's arithmetic on its own rates, not a further measurement). **Against the 300 s
-margin by which the agent's trim age outlives the hold's TTL (900 s against 600 s), a full-tail drain
-of 20,000 agents (16 to 54 minutes) is far longer: only about 6,400 agents finish inside 300 s at the
-measured full-tail rates (21.4 a second at best), so a full-tail fleet above that is not drained
-inside that margin** (it is the design's own figure of what the agent's trim age leaves over the
-hold's TTL; the `hold` freeze is the other protection, and neither is exercised against a released
-agent yet).
+at 20 ms (the review's arithmetic on its own rates, not a further measurement). A full-tail drain of 20,000
+agents (16 to 54 minutes) is longer than both the hold's TTL (600 s) and the agent's 900 s resend
+age. That does not discard anything from the agent's copy: the agent drops nothing for its age, only
+on an `ack`, at its size cap or at its resend cap. The 900 s resend is paused from a `hold` until the
+replay round ends with `done` or the agent reconnects, and none of this has been exercised against a
+released agent yet.
 
 **So the rate is
 slots or window over the tail, not slots over a fixed slot life**: small tails go much faster than a

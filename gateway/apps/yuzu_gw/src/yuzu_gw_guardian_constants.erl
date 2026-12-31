@@ -12,7 +12,7 @@
 %%%
 %%% | name                        | value   | the agent's twin / the rule                      |
 %%% | report_cap_bytes            | 128 KiB | the largest report payload the gateway accepts  |
-%%% | frame_allowance_bytes       | 4 KiB   | the wrapper around a payload (measured 168 B)   |
+%%% | frame_allowance_bytes       | 4 KiB   | the wrapper around a payload (measured 168 B, 172 with ack1)   |
 %%% | tail_entries / tail_bytes   | 384 / 768 KiB | the agent's replay tail (256 rule reports and 128 DEX observations) |
 %%% | min_per_agent_entries       | 384     | the tail: a cap below it cannot admit a replay  |
 %%% | hold_ttl_ms                 | 10 min  | the hold's default life; the agent's resend age (15 min) is longer, so a report is not resent while the hold still has it |

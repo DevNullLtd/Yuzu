@@ -1087,7 +1087,7 @@ Server → Agent:  CommandRequest  { plugin: "__guard__", action: "get_status" }
 Agent → Server:  CommandResponse { plugin: "__guard__", action: "status", output: "<GuaranteedStateStatus>" }
 ```
 
-The gateway also ORIGINATES two commands to its own connected agents; the server never sees them
+The gateway also ORIGINATES three commands to its own connected agents; the server never sees them
 (the operator view is `docs/user-manual/gateway.md` "The hold and replay signals"; the contract
 with the agent is section 7.3, and the server's side of the same hold is section 7.4):
 
@@ -1095,10 +1095,12 @@ with the agent is section 7.3, and the server's side of the same hold is section
 Gateway -> Agent: CommandRequest  { plugin: "__guard__", action: "hold" }     command_id "gwg-<16 hex>", no params
 Gateway -> Agent: CommandRequest  { plugin: "__guard__", action: "replay" }   command_id "gwg-<16 hex>", no params
 Agent -> Gateway: CommandResponse { command_id: "gwg-...", status: SUCCESS, output: "held" | "done" | "busy" }
+Gateway -> Agent: CommandRequest  { plugin: "__guard__", action: "ack" }      command_id "gwg-<16 hex>", payload = 1 to 256 refs; no reply
 ```
 
 `hold` asks the agent to keep its copy of its recent reports; `replay` asks it to send that copy
-again (a tail of at most 384 entries and 768 KiB). The gateway's session reads each answer by its
+again (a tail of at most 384 entries and 768 KiB); `ack` names reports the server has settled, so the
+agent may drop its copy of them (section 7.3). The gateway's session reads each answer by its
 command id and applies it to the gateway's own row for the agent; an answer is never forwarded to
 the server. **No released agent build knows these actions or sends these answers yet** (the agent half,
 #11101, is in the development tree). An agent build that does not know the actions answers FAILURE with the text "unknown
@@ -1178,7 +1180,7 @@ length of the run, not a limit). A `done` whose round began before a later give-
 
 | Item | Behaviour |
 |---|---|
-| What it keeps | the payload bytes of every Guardian report it is about to write, added before the Write. Lifecycle reports are not kept (the lifecycle journal replays them). At most 384 entries and 768 KiB, counting 168 B per entry for the frame; a report over 128 KiB is not kept |
+| What it keeps | the payload bytes of every Guardian report it is about to write, added before the Write. Lifecycle reports are not kept (the lifecycle journal replays them). At most 384 entries and 768 KiB, counting 172 B per entry for the frame; a report over 128 KiB is not kept |
 | Release | an ack, the size cap, or the resend cap. Never its age, never a `done`. The copy is memory only: a restart or a clean stop loses it |
 | Eviction order | DEX observations, then a verdict a later one of the same rule supersedes, then any other verdict, fix results last (the oldest of the rule that has most) |
 | Reply to `hold` | `held`; the 15 minute resend pauses until a replay round or a reconnect |
@@ -3364,10 +3366,12 @@ Guardian ladder must check these.
   parallel "also emit compliant" event alongside a health report, which
   reopens the exact false-green window this PR closed.
 
-- **The gateway originates exactly two agent commands, and keeps a copy contract with the agent.**
-  `hold` and `replay` of the `__guard__` plugin, parameterless, built only by
-  `yuzu_gw_guardian_signal:command/2` (two clauses; a third command or any parameter is a security
-  decision, not an edit), sent only to an agent with a live session on that gateway node, addressed by
+- **The gateway originates exactly three agent commands, and keeps a copy contract with the agent.**
+  `hold`, `replay` and `ack` of the `__guard__` plugin. `hold` and `replay` are parameterless, built
+  only by `yuzu_gw_guardian_signal:command/2` (two clauses); `ack` is built only by
+  `yuzu_gw_guardian_signal:ack_command/1`, and its payload is only hashes of report frames of the
+  agent it is sent to (section 7.3). A fourth command, or any other parameter or payload, is a
+  security decision, not an edit. All three are sent only to an agent with a live session on that gateway node, addressed by
   the gateway-asserted agent id. They are not the server's command fan-out: the management-plane gate
   (`yuzu_gw_authz:check_mgmt_peer/1`) neither covers them nor is bypassed by them. Their content is never derived from an upstream answer or a request
   value (WHEN a replay goes does depend on the upstream's health: the replay gate reads it). The `gwg-`
@@ -3375,9 +3379,9 @@ Guardian ladder must check these.
   matches no pending command is read in the gateway's session (`is_signal_reply/1`), applied to the
   gateway's own row only as section 7.3 allows, and never forwarded and never an orphan. The agent
   half, which no released agent build has yet, is a copy of its recent reports: at most 384 entries and
-  768 KiB (`yuzu_gw_guardian_constants:tail_entries/0` and `tail_bytes/0`), kept to a trim age specified
-  as 15 minutes against the gateway's 10 minute hold TTL, now the age at which the agent sends an
-  unacknowledged report again (section 7.3). Two rules of the gateway side are standing invariants: an owed row of a live session is
+  768 KiB (`yuzu_gw_guardian_constants:tail_entries/0` and `tail_bytes/0`), not discarded for age:
+  an `ack`, the size cap or the resend cap releases a report, and an unacknowledged one is sent
+  again after 15 minutes, against the gateway's 10 minute hold TTL (section 7.3). Two rules of the gateway side are standing invariants: an owed row of a live session is
   never deleted because of time or silence (only an answer, the session's end, or 120 s without any
   session end a row), and a FAILURE reply proves "no copy" only as section 7.3 states (the current id,
   the row's session, and an output that starts with one of the two texts). The two sides are two code bases, so each writes the same numbers out as

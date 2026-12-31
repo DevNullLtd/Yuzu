@@ -111,6 +111,7 @@ TEST_CASE("resend tail: the report ref is the pinned vector", "[guardian][resend
 TEST_CASE("resend tail: the constants match the gateway's", "[guardian][resend]") {
     CHECK(gr::kTailEntries == 384);
     CHECK(gr::kTailBytes == 786432);
+    CHECK(gr::kFrameOverheadBytes == 172);
     CHECK(gr::kMaxPayloadBytes == 131072);
     CHECK(gr::kReplayFloor == 30'000ms);
     CHECK(gr::kResendCap == 8);

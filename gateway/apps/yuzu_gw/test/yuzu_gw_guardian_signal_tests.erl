@@ -1138,7 +1138,7 @@ await_replays(N) ->
     end.
 
 %%%===================================================================
-%%% The gateway sends nothing but these two commands (#10803)
+%%% command/1 builds only these two; the third, ack, is ack_command/1 (#10803, #11101)
 %%%===================================================================
 
 command_has_two_clauses_and_no_third_test() ->
@@ -1406,7 +1406,7 @@ ch19_b_the_hold_goes_on_until_the_agent_answers() ->
     ?assertEqual(300, Answered),
     ?assertMatch(#{hold_acked := true}, owed(agent(1))),
     %% the margin the owner asked to see: the sixth hold reaches the agent 300 s after the
-    %% mark, against the 300 s between the hold TTL and the agent's trim age
+    %% mark, against the 300 s between the hold TTL and the agent's resend age
     ?debugFmt("CH-19 B: first delivered hold at ~b s after the mark", [Answered]).
 
 %% The row names the current hold, so a reply names a row and not a guess: each send has a
