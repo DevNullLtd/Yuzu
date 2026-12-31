@@ -266,7 +266,9 @@ static_assert(kMaxClientChainBytes == 12u * 1024 && kMaxClientChainCertificates 
 // The largest legal body, written compactly: the newline escapes of a PEM text add at most one byte
 // per 27 (the shortest line), a definition entry is 159 bytes (two 64-character names), the
 // credential and the OAuth values are counted at two bytes a character, and 2 KiB is left for keys
-// and punctuation. It must stay under the cap the pre-routing check applies.
+// and punctuation. The figure leaves out blank lines and narrow line wrapping inside the PEM texts,
+// which the readers accept; for those the body cap is the limit. It must stay under the cap the
+// pre-routing check applies.
 constexpr std::size_t kLargestLegalBodyBytes =
     kMaxCaBundleBytes + kMaxCaBundleBytes / 27 + kMaxClientChainBytes + kMaxClientChainBytes / 27 +
     kMaxSpkiPins * (kSpkiPinChars + 3) + kMaxClientKeyNameChars + 4 +
@@ -274,7 +276,8 @@ constexpr std::size_t kLargestLegalBodyBytes =
     2 * kMaxHostBytes + kMaxPathPrefixBytes + kMaxTokenPathBytes + kMaxOAuthScopeBytes +
     kMaxOAuthExtraFields * (kMaxOAuthFieldNameBytes + 2 * kMaxOAuthFieldValueBytes) + 384 + 2048;
 static_assert(kLargestLegalBodyBytes <= kConnectionBodyMaxBytes,
-              "the largest legal connection body must fit the body cap");
+              "the largest legal connection body, without blank lines or narrow line wrapping in "
+              "the PEM texts, must fit the body cap; the cap is the limit for those");
 
 /// The fixed text of a CA bundle that canonical_ca_bundle refused. It names the field and the rule,
 /// never the value.
@@ -352,7 +355,17 @@ static_assert(kLargestLegalBodyBytes <= kConnectionBodyMaxBytes,
                "starting with a letter or a digit";
     case TlsFault::ClientPairIncomplete:
         return "tls.client_cert_pem and tls.client_key must be sent together";
-    default:
+    case TlsFault::CaTooLarge:
+    case TlsFault::CaNotCertificates:
+    case TlsFault::CaTooMany:
+    case TlsFault::CaNotAuthority:
+    case TlsFault::PinMalformed:
+    case TlsFault::PinDuplicate:
+    case TlsFault::PinsTooMany:
+    case TlsFault::NotCanonical:
+    case TlsFault::Empty:
+    case TlsFault::ClientChainNotCertificates:
+    case TlsFault::kCount:
         break;
     }
     return "tls.client_cert_pem must hold only PEM certificates";

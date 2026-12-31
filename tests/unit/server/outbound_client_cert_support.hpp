@@ -125,6 +125,7 @@ struct CertSpec {
     std::string ext_key_usage;       ///< "" for none, else an extension value
     long serial = 1;
     std::size_t pad_bytes = 0;       ///< a description entry of this many bytes, to make the text longer
+    bool sha1_signature = false;     ///< sign with SHA-1 instead of SHA-256 (not for an Ed25519 signer)
 };
 
 struct Issued {
@@ -169,7 +170,9 @@ inline Issued make_cert(EVP_PKEY* subject_key, const CertSpec& spec, const X509*
         add_extension(x.get(), NID_ext_key_usage, spec.ext_key_usage);
     EVP_PKEY* signing = signer != nullptr ? signer : subject_key;
     // Ed25519 signs without a digest.
-    const EVP_MD* digest = EVP_PKEY_get_base_id(signing) == EVP_PKEY_ED25519 ? nullptr : EVP_sha256();
+    const EVP_MD* digest = EVP_PKEY_get_base_id(signing) == EVP_PKEY_ED25519 ? nullptr
+                           : spec.sha1_signature                              ? EVP_sha1()
+                                                                              : EVP_sha256();
     REQUIRE(X509_sign(x.get(), signing, digest) > 0);
     const BioPtr out{BIO_new(BIO_s_mem())};
     REQUIRE(out);
@@ -194,10 +197,12 @@ inline CertSpec client_leaf_spec() {
     return spec;
 }
 
-inline Pki make_pki(KeyKind leaf_kind = KeyKind::Ec256, const CertSpec& leaf_spec = client_leaf_spec()) {
+/// `inter_kind` is the key of the intermediate; the root is always P-256.
+inline Pki make_pki(KeyKind leaf_kind = KeyKind::Ec256, const CertSpec& leaf_spec = client_leaf_spec(),
+                    KeyKind inter_kind = KeyKind::Ec256) {
     Pki pki;
     pki.root_key = make_key(KeyKind::Ec256);
-    pki.inter_key = make_key(KeyKind::Ec256);
+    pki.inter_key = make_key(inter_kind);
     pki.leaf_key = make_key(leaf_kind);
     CertSpec root;
     root.cn = "Yuzu Test Root";

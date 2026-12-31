@@ -4,12 +4,24 @@
 /// ORDER. The pure checks of the settings come first, then the validity of our certificate against
 /// the clock, and only then the key file is opened: an out-of-date certificate never touches the
 /// disk. The file is read by FileKeyProvider::load_key_strict, which judges the descriptor it
-/// opened. There is no fallback to FileKeyProvider::load_key.
+/// opened. There is no fallback to FileKeyProvider::load_key. The last step puts the pair on a
+/// scratch client context: a pair the TLS library will not use is refused here, as `unusable`.
 ///
 /// THE KEY. Its bytes sit in a SecureBuffer, are read by OpenSSL straight from it and are wiped as
-/// soon as the key is parsed. A key that asks for a passphrase is refused: the password callback
-/// answers -1, because 0 would be read as an empty password. The parsed key must be the key of our
-/// certificate.
+/// soon as the key is parsed. OpenSSL's own working copies are freed without being wiped. A key
+/// that asks for a passphrase is refused: the password callback answers -1, because 0 would be
+/// read as an empty password. The parsed key must be the key of our certificate.
+///
+/// THE READ IS BOUNDED. A stalled disk or share must not hold a sender worker, so the read runs
+/// on a detached worker thread and the caller waits for it at most `bound_` (one deadline for the
+/// wait for the slot and the wait for the read). The worker owns everything it touches: a shared
+/// pointer to the reader, its own copy of the key's name and the shared state of the read; it never
+/// touches the source, the caller's stack or the settings, and no exception leaves it. Nothing
+/// joins it, so the source may be destroyed while a worker is blocked in the file system. Only one
+/// read may run per source. A read whose caller gave up marks the slot stuck until the worker
+/// returns; every other load is then refused at once, as `timeout`, without waiting. A late result
+/// is dropped and wiped with the shared state. RESOURCE LEDGER: at most one detached thread per
+/// source, alive until the read returns. This is the shape of bounded_resolver.hpp.
 ///
 /// ERRORS. OpenSSL's error queue is cleared on every way out, and no error text, path or key byte
 /// reaches a log line or a return value: a refusal is a fault code, and the one log line holds the
@@ -29,7 +41,10 @@
 #include <spdlog/spdlog.h>
 
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -54,9 +69,28 @@ struct X509Free {
 struct PkeyFree {
     void operator()(EVP_PKEY* k) const noexcept { EVP_PKEY_free(k); }
 };
+struct CtxFree {
+    void operator()(SSL_CTX* c) const noexcept { SSL_CTX_free(c); }
+};
 using BioPtr = std::unique_ptr<BIO, BioFree>;
 using X509Ptr = std::unique_ptr<X509, X509Free>;
 using PkeyPtr = std::unique_ptr<EVP_PKEY, PkeyFree>;
+using CtxPtr = std::unique_ptr<SSL_CTX, CtxFree>;
+
+/// The result of one read of a key file, shared by the caller and the worker that makes it.
+struct ReadState {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    std::optional<std::expected<SecureBuffer, StrictKeyFault>> result;
+};
+
+/// The reader of a source that is given none: the strict read of one folder. The reader owns the
+/// provider, so a worker that holds the reader keeps the provider alive.
+FileClientIdentitySource::KeyReadFn default_reader(std::filesystem::path folder) {
+    auto keys = std::make_shared<const FileKeyProvider>(std::move(folder));
+    return [keys = std::move(keys)](std::string_view name) { return keys->load_key_strict(name); };
+}
 
 /// The password callback of every PEM read. A negative return refuses the read.
 int refuse_password(char* /*buf*/, int /*size*/, int /*rwflag*/, void* /*userdata*/) {
@@ -109,11 +143,110 @@ struct ClientIdentityState {
 
 ClientIdentity::ClientIdentity(std::unique_ptr<ClientIdentityState> state) noexcept
     : state_(std::move(state)) {}
+ClientIdentity::ClientIdentity() noexcept = default;
 ClientIdentity::~ClientIdentity() = default;
 
-FileClientIdentitySource::FileClientIdentitySource(std::filesystem::path folder, ClockFn clock)
-    : keys_(std::make_unique<FileKeyProvider>(std::move(folder))), clock_(std::move(clock)) {}
+/// The slot of the one read that may run. `generation` names the read that holds it, so a caller
+/// that gives up marks its own read stuck and never a later one.
+struct FileClientIdentitySource::ReadSlot {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool busy = false;
+    bool stuck = false;
+    std::uint64_t generation = 0;
+
+    /// The worker has returned (or never started): the slot is free.
+    void release() {
+        {
+            const std::lock_guard lk(mu);
+            busy = false;
+            stuck = false;
+        }
+        cv.notify_all();
+    }
+};
+
+FileClientIdentitySource::FileClientIdentitySource(std::filesystem::path folder, ClockFn clock,
+                                                   KeyReadFn reader,
+                                                   std::chrono::milliseconds bound)
+    : reader_(std::make_shared<const KeyReadFn>(
+          reader ? std::move(reader) : default_reader(std::move(folder)))),
+      slot_(std::make_shared<ReadSlot>()), bound_(bound), clock_(std::move(clock)) {}
 FileClientIdentitySource::~FileClientIdentitySource() = default;
+
+std::expected<SecureBuffer, std::string_view>
+FileClientIdentitySource::read_key(std::string_view name) const {
+    const auto deadline = std::chrono::steady_clock::now() + bound_;
+    std::shared_ptr<ReadState> state;
+    std::uint64_t generation = 0;
+    bool took_slot = false;
+    try {
+        state = std::make_shared<ReadState>();
+        {
+            std::unique_lock lk(slot_->mu);
+            // A stuck slot ends the wait at once: the answer does not depend on the deadline.
+            const bool free_or_stuck = slot_->cv.wait_until(
+                lk, deadline, [this] { return slot_->stuck || !slot_->busy; });
+            if (!free_or_stuck || slot_->stuck)
+                return std::unexpected<std::string_view>("timeout");
+            slot_->busy = true;
+            generation = ++slot_->generation;
+            took_slot = true;
+        }
+        // The one thread of this file. It is detached because a read blocked in the file system
+        // cannot be cancelled and nothing may wait for it: the caller gives up at the deadline and
+        // the source may be gone by the time the read returns. It holds copies and shared owners
+        // only, so nothing it touches can be destroyed under it.
+        std::thread([reader = reader_, slot = slot_, state, key = std::string(name)] {
+            try {
+                std::expected<SecureBuffer, StrictKeyFault> got =
+                    std::unexpected(StrictKeyFault::ReadFailed);
+                try {
+                    got = (*reader)(key);
+                } catch (...) {
+                    got = std::unexpected(StrictKeyFault::ReadFailed);
+                }
+                {
+                    const std::lock_guard lk(state->mu);
+                    state->result.emplace(std::move(got));
+                    state->done = true;
+                }
+                state->cv.notify_all();
+            } catch (...) { // the caller then waits for its deadline
+            }
+            try {
+                slot->release();
+            } catch (...) { // the slot then stays taken: every load is refused as a timeout
+            }
+        }).detach();
+    } catch (...) {
+        // Nothing was started: a worker that could not be made has no slot to keep.
+        if (took_slot) {
+            try {
+                slot_->release();
+            } catch (...) {
+            }
+        }
+        return std::unexpected<std::string_view>("unreadable");
+    }
+
+    std::unique_lock lk(state->mu);
+    if (state->cv.wait_until(lk, deadline, [&state] { return state->done; })) {
+        auto got = std::move(*state->result);
+        lk.unlock();
+        if (!got)
+            return std::unexpected<std::string_view>(cause_word(got.error()));
+        return std::move(*got);
+    }
+    lk.unlock();
+    {
+        const std::lock_guard slot_lock(slot_->mu);
+        if (slot_->busy && slot_->generation == generation)
+            slot_->stuck = true;
+    }
+    slot_->cv.notify_all();
+    return std::unexpected<std::string_view>("timeout");
+}
 
 std::expected<ClientIdentityPtr, ClientIdentityFault>
 FileClientIdentitySource::load(const TlsSettings& settings) const {
@@ -135,9 +268,9 @@ FileClientIdentitySource::load(const TlsSettings& settings) const {
     if (now < info->not_before || now > info->not_after)
         return refuse(key_name, "expired", ClientIdentityFault::CertificateExpired);
 
-    auto bytes = keys_->load_key_strict(settings.client_key);
+    auto bytes = read_key(settings.client_key);
     if (!bytes)
-        return refuse(key_name, cause_word(bytes.error()));
+        return refuse(key_name, bytes.error());
 
     auto state = std::make_unique<ClientIdentityState>();
     {
@@ -158,7 +291,13 @@ FileClientIdentitySource::load(const TlsSettings& settings) const {
     if (EVP_PKEY_eq(X509_get0_pubkey(state->leaf.get()), state->key.get()) != 1)
         return refuse(key_name, "mismatch");
 
-    return ClientIdentityPtr{new ClientIdentity(std::move(state))};
+    // The pair must be one the TLS library will use. A scratch context answers at the write what a
+    // send would otherwise find on every attempt.
+    ClientIdentityPtr identity{new ClientIdentity(std::move(state))};
+    const CtxPtr scratch{SSL_CTX_new(TLS_client_method())};
+    if (!scratch || !apply_client_identity(scratch.get(), *identity))
+        return refuse(key_name, "unusable");
+    return identity;
 }
 
 bool apply_client_identity(ssl_ctx_st* ctx, const ClientIdentity& identity) noexcept {

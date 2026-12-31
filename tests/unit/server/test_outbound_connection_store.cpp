@@ -4750,6 +4750,48 @@ TEST_CASE("connection store[pg]: a TLS row the store did not write is a database
     CHECK(f.get(id).spec.tls == tls_full());
 }
 
+TEST_CASE("connection store[pg]: a stored client chain that the write policy refuses is read, listed "
+          "and described",
+          "[pg][outbound_connection][security]") {
+    Fixture f;
+    const auto good = create_with(f, AuthScheme::BearerStatic, tls_client(), "tls_good");
+    const auto held = create_with(f, AuthScheme::BearerStatic, tls_full_client(), "tls_policy");
+
+    // Chains in canonical form that break only the policy of a write: a certificate followed by
+    // one that is no authority.
+    const std::vector<std::string> chains{canonical_client(kPemLeaf) + canonical_client(kPemLeaf),
+                                          canonical_client(kPemClient) + canonical_client(kPemClient)};
+    for (const auto& chain : chains) {
+        REQUIRE_FALSE(canonical_client_chain(chain).has_value());
+        auto tls = tls_full_client();
+        tls.client_cert_pem = chain;
+        REQUIRE(validate_tls(tls).has_value());
+        REQUIRE_FALSE(validate_stored_tls(tls).has_value());
+
+        set_tls(f, held, tls);
+        const auto read = f.get(held);
+        CHECK(read.spec.tls == tls);
+        const auto listed = f.store->list();
+        REQUIRE(listed.has_value());
+        REQUIRE(listed->size() == 2);
+        CHECK((*listed)[0].spec.tls == tls_client());
+        CHECK((*listed)[0].spec.slug == "tls_good");
+        CHECK((*listed)[1].spec.tls == tls);
+        const auto info = describe_client_certificate(read.spec.tls->client_cert_pem);
+        REQUIRE(info.has_value());
+        CHECK(info->sha256.size() == 64);
+        CHECK(f.get(good).spec.tls == tls_client());
+    }
+
+    SECTION("a chain that is not canonical is still a database error") {
+        auto tls = tls_full_client();
+        tls.client_cert_pem = chains.front() + "x";
+        set_tls(f, held, tls);
+        CHECK(error_of(f.store->get(held)) == Err::DbError);
+        CHECK(error_of(f.store->list()) == Err::DbError);
+    }
+}
+
 TEST_CASE("connection store[pg]: a pause or a delete does not read the TLS row, so an unreadable "
           "one does not stop them",
           "[pg][outbound_connection][security]") {

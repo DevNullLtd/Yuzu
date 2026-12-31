@@ -35,7 +35,8 @@
 ///
 /// CLIENT CERTIFICATE. A create or replace whose `tls` names one loads its key through
 /// `client_identities` before the host is looked up and before the attempted row, then drops it: a
-/// null source answers 503 `client_key_source_unavailable`; a certificate out of date or a key that
+/// null source answers 503 `client_key_source_unavailable`, which does not occur in a running server
+/// (the server always wires a source); a certificate out of date or a key that
 /// cannot be used answers 400 `bad_client_key` with fixed text that says which. The refusal row
 /// carries that reason. No path, key byte or library text is in the reply, the row or the log.
 ///

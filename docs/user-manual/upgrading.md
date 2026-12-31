@@ -316,8 +316,9 @@ section of this page): every writer runs this build. What it does:
 ## Behaviour change: an outbound connection can present a client certificate (REST and MCP read)
 
 An outbound connection can present a client certificate to its vendor: `tls.client_cert_pem` (our certificate,
-then its intermediates) and `tls.client_key` (the **name** of a private key file on the server), set together
-or not at all. See [the client certificate and key
+then its intermediates: certificate blocks only, with no text between them and no key) and `tls.client_key` (the
+**name** of a private key file on the server: 1 to 64 characters of `a-z`, `0-9`, `_` and `-`, the first a letter
+or a digit), set together or not at all. See [the client certificate and key
 file](outbound-connections.md#client-certificate-and-key-file) and [the connection
 reference](../outbound-connections.md#client-certificate-and-key-file). This describes the build in a fresh
 deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs
@@ -327,27 +328,47 @@ this build. What it does:
   `outbound-client-keys` inside the server's CA folder (`--ca-dir`; the default CA folder when the flag is not given). Yuzu never creates the folder and never
   writes, copies or deletes a file in it. Put each file on **every server that can send**, owned by the
   account the server runs as, with no permission for group or others (`0600` or `0400` is usual), one hard link and at
-  most 1 MiB; the folder must be owned by that account or by root and not writable by group or others. A link as
-  the folder or as the file, a hard link, a group-readable file and a key with a passphrase are refused, so a container secret mount
-  that presents one of those must be copied to a regular file. A Windows server refuses every client key.
-  The commands are in the [user manual](outbound-connections.md#client-certificate-and-key-file).
+  most 1 MiB; the folder must be owned by that account or by root, not writable by group or others, and open to
+  the server's account for listing and entering. A link as the folder or as the file, a hard link, a group-readable
+  file, a file of another owner and a key with a passphrase are refused, so a container secret mount
+  that presents one of those must be copied to a regular file. Only the server that leads sends: if the leader
+  lacks the file, everything of that connection holds, and another server that lacks it shows that when it takes
+  over. The commands, a recipe for the shipped Docker Compose files and the steps to get both files from a `.pfx`
+  are in the [user manual](outbound-connections.md#client-certificate-and-key-file). The key is a plain file
+  protected by its owner and mode; Yuzu supports no hardware key or secret store for it and never sends or reads
+  it over the API. Back the folder up with the rest of `--ca-dir`, and restore its owner and mode (a restore
+  that does not keep them holds every request of the connection).
 - **Schema version 6 of `outbound_connection_store`.** The table `connection_tls` holds the columns `client_cert_pem`
   and `client_key` (both `TEXT NOT NULL DEFAULT ''`, both empty or both set), and a row that
   holds only a client certificate counts as settings. A row that cannot be read back in its canonical form is a
   failed read, never an empty answer. The key itself is never in the database.
 - **Checked when it is written.** A create or a replace that names a client certificate loads the pair once on
   the server that takes it, before anything is stored and before the host is looked up: `400`
-  `bad_client_key` when the certificate is out of date or the key cannot be used on this server, `400`
-  `bad_body` when the certificate is not allowed for client use, and `503` `client_key_source_unavailable` when
-  the server has no client key source. Keys of RSA (2048 bits or more), EC (P-256, P-384, P-521) and Ed25519 are accepted.
-- **Held when it fails at send time.** The key is read for each attempt and never cached. A key that cannot be
-  used holds the request as `client_key_unavailable`, and a certificate that is expired or not yet valid as
-  `client_certificate_expired`; nothing is sent and the request is tried again every 60 seconds until it is
-  delivered or expires. Both reasons are values of `yuzu_server_outbound_authorization_refused_total{reason}`
-  and are audited as the other holds are. Nothing warns before the certificate expires: read
-  `tls.client_certificate.not_after`.
-- **A vendor's refusal.** Under TLS 1.2 the refusal comes before any request byte and a mutation is "not
-  sent". Under TLS 1.3 it arrives after our side of the handshake has finished, so a mutation is
+  `bad_client_key` when the certificate is out of date, the key cannot be used on this server, or the TLS library
+  will not use the pair (a SHA-1 signature, an RSA key under 2048 bits anywhere in the chain), and `400`
+  `bad_body` when the certificate is not allowed for client use. The check covers only the server that answered.
+  Every replace that names a certificate needs a pair that loads, so an expired certificate blocks an unrelated
+  edit; pause, resume and delete work. Keys of RSA (2048 bits or more), EC (P-256, P-384, P-521) and Ed25519 are
+  accepted. A stored certificate that a rule refuses later is listed and described as usual, and only its own
+  connection holds.
+- **Held when it fails at send time.** The key is read for each attempt and never cached, and a read that takes
+  longer than 5 seconds is given up, so keep the folder on local disk. A key that cannot be used holds the
+  request as `client_key_unavailable`, and a certificate that is expired or not yet valid as
+  `client_certificate_expired`; a first send that is held sent nothing, and it is tried again every 60 seconds
+  until it is delivered or expires. A request whose earlier send was already unclear is different: its
+  read-only check is held instead, it stays `needs_resolution`, its earlier send may have taken effect, and if
+  the hold lasts until the check's deadline it ends `probe_timed_out` and an operator decides. Both reasons
+  are values of `yuzu_server_outbound_authorization_refused_total{reason}` and are audited as the other holds are,
+  and the sample alert `YuzuOutboundClientKeyHeld` (in `docs/prometheus/yuzu-alerts.yml`) fires while either
+  rises. Nothing warns before the certificate expires: read `tls.client_certificate.not_after`.
+- **What the vendor receives.** The certificate and key are put on every connection to the vendor, and the
+  vendor receives the certificate only when it asks for one and accepts the key and signature type; otherwise
+  the request goes out without it and nothing in Yuzu reports that. Under TLS 1.2 our certificate (not the key)
+  is readable on the network path; `min_version` `"1.3"` hides it.
+- **A vendor's refusal.** Under TLS 1.2 a vendor that asks for the certificate during the first handshake refuses
+  before any request byte, and a mutation is "not sent"; a vendor that asks later (renegotiation) can refuse
+  after the request was sent, and that send is unclear. Under TLS 1.3 the refusal arrives after our side of the
+  handshake has finished, so a mutation is
   `needs_resolution` as `ambiguous_send`, with its check for a class C request, and is never sent again by the
   sender. A request that only reads is `retry_wait` as `read_failed` under both versions and is tried again.
 - **The credential is not bound to it.** A change of the client certificate or its key name keeps the stored and

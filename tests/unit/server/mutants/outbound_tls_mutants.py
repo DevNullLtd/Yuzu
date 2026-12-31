@@ -199,8 +199,19 @@ MUTANTS = [
     ("46-client-chain-needs-an-authority-first", "outbound_tls.cpp", [
         ("    false,\n    TlsFault::ClientChainTooLarge,", "    true,\n    TlsFault::ClientChainTooLarge,")]),
     # "what a client chain must be", section "four certificates are allowed and a fifth is not"
+    ("140-client-chain-certificate-limit-is-five", "outbound_tls.cpp", [
+        ("    kMaxClientChainBytes,\n    kMaxClientChainCertificates,\n    false,",
+         "    kMaxClientChainBytes,\n    kMaxClientChainCertificates + 1,\n    false,")]),
+    # same case, section "the text is bounded before it is read, and so is its canonical form" (the
+    # byte limit of the client rules)
+    ("141-client-chain-byte-limit-is-doubled", "outbound_tls.cpp", [
+        ("    kMaxClientChainBytes,\n    kMaxClientChainCertificates,\n    false,",
+         "    kMaxClientChainBytes * 2,\n    kMaxClientChainCertificates,\n    false,")]),
     # "what a client chain must be", section "only certificates" (a block that is not a certificate
     # is read under the client code, not the bundle's)
+    ("142-client-chain-not-certificates-reads-as-a-bundle-fault", "outbound_tls.cpp", [
+        ("    TlsFault::ClientChainTooLarge,\n    TlsFault::ClientChainNotCertificates,",
+         "    TlsFault::ClientChainTooLarge,\n    TlsFault::CaNotCertificates,")]),
     # "what a client chain must be", section "a later certificate must be an authority that signed
     # the one before" (an issuer that is not an authority)
     ("47-chain-order-ignores-the-authority-rule", "outbound_tls.cpp", [
@@ -271,6 +282,20 @@ MUTANTS = [
     ("64-client-certificate-needs-both-members", "outbound_tls.hpp", [
         ("        return !client_cert_pem.empty() || !client_key.empty();",
          "        return !client_cert_pem.empty() && !client_key.empty();")]),
+    # "outbound_tls: validate_stored_tls reads a client chain by its form": a stored chain that the
+    # write policy refuses is read, and a write is judged by the policy
+    ("143-stored-check-judges-the-chain-policy", "outbound_tls.cpp", [
+        ("    return check_tls(settings, false);", "    return check_tls(settings, true);")]),
+    ("144-write-check-skips-the-chain-policy", "outbound_tls.cpp", [
+        ("    return check_tls(settings, true);", "    return check_tls(settings, false);")]),
+    # same case, section "every other rule refuses in both"
+    ("145-stored-check-skips-the-chain-form", "outbound_tls.cpp", [
+        ("        const auto chain = client_chain_text(settings.client_cert_pem, judge_policy);\n"
+         "        if (!chain)\n            return chain.error();\n"
+         "        if (*chain != settings.client_cert_pem)\n            return TlsFault::NotCanonical;\n",
+         "        const auto chain = client_chain_text(settings.client_cert_pem, judge_policy);\n"
+         "        if (!judge_policy) {\n        } else if (!chain)\n            return chain.error();\n"
+         "        else if (*chain != settings.client_cert_pem)\n            return TlsFault::NotCanonical;\n")]),
     # "outbound_tls: describe_client_certificate", section "the first certificate"
     ("65-describe-reads-the-last-certificate", "outbound_tls.cpp", [
         ("    const auto& leaf = entries->front();", "    const auto& leaf = entries->back();")]),
@@ -305,29 +330,51 @@ MUTANTS = [
     ("72-strict-folder-write-bits-not-checked", "key_provider.cpp", [
         ("(folder.st_uid != self && folder.st_uid != 0) || (folder.st_mode & (S_IWGRP | S_IWOTH)) != 0)",
          "(folder.st_uid != self && folder.st_uid != 0))")]),
-    # Not mutated, because no unprivileged test can kill them: the folder owner and file owner
-    # checks of the strict read (a file or folder of another user cannot be made without root; the
-    # case "asks about the owner of the folder and of the file" runs only as root), the check that
-    # the signature, not the issuer name, decides a chain's order (the name check refuses nothing the
-    # signature check does not), and the grown-file check after the read (no deterministic way to
-    # change a file between the judgement and the read).
+    # "judge_key_folder: owner and the write bits of group and others"
+    ("150-strict-folder-owner-not-checked", "key_provider.cpp", [
+        ("(folder.st_uid != self && folder.st_uid != 0) || (folder.st_mode & (S_IWGRP | S_IWOTH)) != 0)",
+         "(folder.st_mode & (S_IWGRP | S_IWOTH)) != 0)")]),
+    ("151-strict-folder-of-root-refused", "key_provider.cpp", [
+        ("(folder.st_uid != self && folder.st_uid != 0) ||", "(folder.st_uid != self) ||")]),
+    # Not mutated, because no test can kill them: the check that the signature, not the issuer
+    # name, decides a chain's order (the name check refuses nothing the signature check does not),
+    # and the use of the read outcomes inside load_key_strict (a file that grows, shrinks or fails
+    # to read between the judgement and the read cannot be made deterministically; read_key_bytes
+    # and the judgements are tested alone, and mutants 150 to 156 cover them).
     # "refuses a file that others can reach"
     ("75-strict-file-group-other-bits-not-checked", "key_provider.cpp", [
-        (" || (seen.st_mode & (S_IRWXG | S_IRWXO)) != 0 ||\n        seen.st_nlink != 1)",
-         " ||\n        seen.st_nlink != 1)")]),
+        (" || (file.st_mode & (S_IRWXG | S_IRWXO)) != 0)", ")")]),
     # "refuses a link, however it points", section "a second hard link to the file"
     ("76-strict-hard-link-count-not-checked", "key_provider.cpp", [
-        ("        seen.st_nlink != 1)\n", "        false)\n")]),
+        ("    if (file.st_nlink != 1)\n        return StrictKeyFault::Unsafe;\n", "")]),
+    # "judge_key_file: type, owner, mode, links and size", section "one hard link: none is a read
+    # failure, more is unsafe"
+    ("152-strict-unlinked-file-read-as-unsafe", "key_provider.cpp", [
+        ("    if (file.st_nlink == 0)\n        return StrictKeyFault::ReadFailed;\n", "")]),
+    # same case, sections "a file of another user is refused, root's included"
+    ("153-strict-file-owner-not-checked", "key_provider.cpp", [
+        (" || file.st_uid != self ||", " ||")]),
+    ("154-strict-file-of-root-accepted", "key_provider.cpp", [
+        (" || file.st_uid != self ||", " || (file.st_uid != self && file.st_uid != 0) ||")]),
     # "refuses what is not a regular file, and does not wait"
     ("77-strict-regular-file-not-checked", "key_provider.cpp", [
-        ("    if (!S_ISREG(seen.st_mode) || seen.st_uid != self ||", "    if (seen.st_uid != self ||")]),
+        ("    if (!S_ISREG(file.st_mode) || file.st_uid != self ||", "    if (file.st_uid != self ||")]),
     # "refuses a size outside 1 byte to 1 MiB" and "reads a private file...", section "one byte
     # and exactly 1 MiB"
     ("78-strict-size-limit-not-checked", "key_provider.cpp", [
-        ("    if (seen.st_size > static_cast<off_t>(kMaxKeyPemSize))\n        return std::unexpected(StrictKeyFault::TooLarge);\n",
+        ("    if (file.st_size > static_cast<off_t>(kMaxKeyPemSize))\n        return StrictKeyFault::TooLarge;\n",
          "")]),
     ("79-strict-empty-file-read", "key_provider.cpp", [
-        ("    if (seen.st_size <= 0)\n        return std::unexpected(StrictKeyFault::ReadFailed);\n", "")]),
+        ("    if (file.st_size <= 0)\n        return StrictKeyFault::ReadFailed;\n", "")]),
+    # "read_key_bytes fills the buffer, and tells the end of the file from an error", section "a read
+    # error is a failure, not an end of the file"
+    ("155-strict-read-error-read-as-the-end-of-the-file", "key_provider.cpp", [
+        ("        if (r < 0) {\n            out.failed = true;\n            break;\n        }\n        if (r == 0)\n            break;\n",
+         "        if (r <= 0)\n            break;\n")]),
+    # same case, section "a read that a signal interrupts is tried again"
+    ("156-strict-interrupted-read-given-up", "key_provider.cpp", [
+        ("        if (r < 0 && errno == EINTR)\n            continue;\n        if (r < 0) {\n            out.failed = true;",
+         "        if (r < 0) {\n            out.failed = true;")]),
     # ── outbound_client_identity.cpp. Killers in test_outbound_client_identity.cpp ---
     # "a key that is not usable with the certificate", section "encrypted under an EMPTY password"
     ("81-identity-password-callback-answers-empty", "outbound_client_identity.cpp", [
@@ -345,8 +392,8 @@ MUTANTS = [
     # reported even when the key file is missing or unsafe"
     ("84-identity-expiry-judged-after-the-file-is-opened", "outbound_client_identity.cpp", [
         ('    if (now < info->not_before || now > info->not_after)\n        return refuse(key_name, "expired", ClientIdentityFault::CertificateExpired);\n\n', "\n"),
-        ("    if (!bytes)\n        return refuse(key_name, cause_word(bytes.error()));\n",
-         "    if (!bytes)\n        return refuse(key_name, cause_word(bytes.error()));\n"
+        ("    if (!bytes)\n        return refuse(key_name, bytes.error());\n",
+         "    if (!bytes)\n        return refuse(key_name, bytes.error());\n"
          '    if (now < info->not_before || now > info->not_after)\n        return refuse(key_name, "expired", ClientIdentityFault::CertificateExpired);\n')]),
     # same case, section "a second outside it, either side"
     ("85-identity-expiry-not-checked", "outbound_client_identity.cpp", [
@@ -388,6 +435,42 @@ MUTANTS = [
     # "the error queue is clear after every way out"
     ("94-identity-error-queue-left-alone", "outbound_client_identity.cpp", [
         ("    ~ErrorQueueGuard() { ERR_clear_error(); }", "    ~ErrorQueueGuard() {}")]),
+    # "a read that does not return is refused at its bound, and takes the slot until it does". A
+    # reader that is let go after twenty bounds stands behind each of these, so a mutant that waits
+    # too long ends in a failed check and not in a hang.
+    ("160-identity-read-deadline-stretched", "outbound_client_identity.cpp", [
+        ("    const auto deadline = std::chrono::steady_clock::now() + bound_;\n",
+         "    const auto deadline = std::chrono::steady_clock::now() + bound_ * 3;\n")]),
+    ("161-identity-read-waited-for-without-a-bound", "outbound_client_identity.cpp", [
+        ("    if (state->cv.wait_until(lk, deadline, [&state] { return state->done; })) {\n",
+         "    state->cv.wait(lk, [&state] { return state->done; });\n    if (true) {\n")]),
+    # same case: the second load, while the first read is stuck. Not mutated: the worker's own
+    # copy of the reader (the ownership test needs an address sanitizer to see a use after free
+    # without crashing) and the generation of a stuck mark (it needs a read that returns in the
+    # instant its caller gives up).
+    ("162-identity-stuck-slot-waits-for-the-deadline", "outbound_client_identity.cpp", [
+        ("[this] { return slot_->stuck || !slot_->busy; }", "[this] { return !slot_->busy; }")]),
+    ("163-identity-slot-never-marked-stuck", "outbound_client_identity.cpp", [
+        ("            slot_->stuck = true;\n", "            (void)generation;\n")]),
+    ("164-identity-stuck-slot-not-refused", "outbound_client_identity.cpp", [
+        ("            if (!free_or_stuck || slot_->stuck)\n", "            if (!free_or_stuck)\n")]),
+    # same case: after the reader returns, the next load succeeds
+    ("165-identity-slot-not-given-back-by-the-worker", "outbound_client_identity.cpp", [
+        ("            try {\n                slot->release();\n", "            try {\n                (void)slot;\n")]),
+    # "loads that overlap and are healthy all succeed, one read at a time"
+    ("166-identity-two-reads-at-once", "outbound_client_identity.cpp", [
+        ("[this] { return slot_->stuck || !slot_->busy; }", "[this] { return true; }")]),
+    # "a reader that throws or answers a fault is a refused load"
+    ("168-identity-reader-exception-read-as-an-empty-key", "outbound_client_identity.cpp", [
+        ("                } catch (...) {\n                    got = std::unexpected(StrictKeyFault::ReadFailed);\n                }\n",
+         "                } catch (...) {\n                    got = SecureBuffer{};\n                }\n")]),
+    # "a pair the TLS library will not use is refused as unusable"
+    ("169-identity-unusable-pair-accepted", "outbound_client_identity.cpp", [
+        ('    if (!scratch || !apply_client_identity(scratch.get(), *identity))\n        return refuse(key_name, "unusable");\n',
+         "")]),
+    ("170-identity-unusable-judged-without-a-scratch-context", "outbound_client_identity.cpp", [
+        ("    if (!scratch || !apply_client_identity(scratch.get(), *identity))\n",
+         "    if (!scratch)\n")]),
 ]
 
 

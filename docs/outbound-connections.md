@@ -552,10 +552,12 @@ that names the member and the rule and never repeats a value.
   new key needs the new pin.
 - **The floor.** A server that cannot speak the floor's version is refused. `"1.3"` refuses a TLS 1.2
   server.
-- **The client certificate is offered, not trusted.** When the vendor asks for a client certificate, the
-  connection presents ours with its intermediates and proves it holds the key. The vendor's own certificate
-  is judged by the bundle, the host name and the pins: our certificate changes nothing about who is
-  trusted. A connection that names a client certificate never sends without it.
+- **The client certificate is offered, not trusted.** The certificate, its intermediates and the key are
+  always put on the connection. The vendor receives the certificate only when it asks for one and accepts its
+  key type and signature type; then the connection proves it holds the key. A vendor that does not ask, or
+  that accepts neither, gets the request without a client certificate, and nothing in Yuzu reports that. The
+  vendor's own certificate is judged by the bundle, the host name and the pins: our certificate changes
+  nothing about who is trusted.
 - **A refusal is "not sent".** A certificate that fails the bundle, the host name or a pin, and a
   server below the floor, end the attempt before any byte of the request is written (the vendor sees the
   start of the handshake, never the request or its credential). Settings that cannot be applied, for
@@ -671,27 +673,33 @@ key's name and the certificate's SHA-256 and dates.
 the CA root key and the keys that encrypt the stored secrets: a connection can name only a file in this one.
 
 - **You put the files there.** Yuzu never creates the folder, and never writes, copies or deletes a file in
-  it.
-- **Every server that can send needs the file,** under the same name. A server that cannot load it holds the
-  requests it claims. A server that takes a create or a replace needs it too, because the write is checked
-  there (below).
-- **The folder is in the CA folder's backup,** not in a database dump.
+  it. Deleting a connection leaves its key file where it is.
+- **Put the folder on local disk.** A read that a stalled disk or network share does not answer is given up
+  after 5 seconds, and the requests that need the key are held until the folder answers.
+- **Every server that can send needs the file,** under the same name. Only the server that leads sends (the
+  gauge `yuzu_server_leader_is_leader` is 1 on it). If the leader lacks the file, every request of that
+  connection is held. If another server lacks it, that shows when that server takes over. A create or a
+  replace is checked only on the server that answered it, so it says nothing about the other servers or about
+  the leader.
+- **The folder is in the CA folder's backup,** not in a database dump. A key file that you removed may
+  be in a backup of the CA folder.
 
 **What is checked each time a key is read.** The checks are made on the folder and on the opened file, not on
 a path that could change between a check and the read:
 
 | Checked | Rule |
 |---|---|
-| The folder | opened without following a link (links higher in the `--ca-dir` path are not checked); owned by the account the server runs as or by root; no write permission for group or others |
+| The folder | opened without following a link (links higher in the `--ca-dir` path are not checked); owned by the account the server runs as or by root; no write permission for group or others; the server's account can list it and enter it (for example mode `0755` when root owns it) |
 | The file | opened without following a link; a regular file; owned by the account the server runs as; no permission for group or others (mode `0600` or `0400` is usual); exactly one hard link; from 1 byte to 1 MiB |
 | The content | one PEM private key with no passphrase, of a type listed above, whose public key is the one in the first certificate of `client_cert_pem` |
 
 A link as the folder or as the file, a hard link, a file that is group-readable, owned by another account or in a folder others can write
-to is refused, and nothing is read from it. A key with a passphrase is refused, and Yuzu never asks for the
+to is refused, and nothing is read from it. A folder that the server's account cannot list and enter is refused as
+unreadable, though it passes the other checks. A key with a passphrase is refused, and Yuzu never asks for the
 passphrase. Some container secret mounts present a file that fails these rules (a link, a group-readable
-mode, another owner): copy the file to a regular file with the right owner and mode in the folder. A Windows
-server refuses every client key: a create or a replace that names a client certificate fails there, and so
-does every send. The commands to set the owner and mode are in the [user
+mode, another owner): copy the file to a regular file with the right owner and mode in the folder. A backup
+made with hard links (`cp -al`) gives the key file a second link, and the file is then refused as unsafe
+until the extra link is removed. The commands to set the owner and mode are in the [user
 manual](user-manual/outbound-connections.md#client-certificate-and-key-file).
 
 **When a key is read.** A write that names a client certificate reads the key once. After that the key is read
@@ -701,41 +709,69 @@ credential for such an endpoint. Nothing is cached, so a corrected file is used 
 restart is needed. The key is read into a wiping buffer, parsed, used for that one attempt and freed after it.
 Copies that the TLS library makes while it works are not wiped by Yuzu.
 
+The read is bounded. It runs on a worker thread that the caller waits for, for at most 5 seconds, and only one
+read of the key folder is outstanding at a time. A read that does not answer in time ends that load with the
+cause `timeout`, and while it has not returned every other load is refused at once with the same cause, so a
+queue of requests for one key does not hold the sender's workers. A result that arrives late is wiped and
+dropped, and the next load works as soon as the read returns. Nothing waits for the worker when the server
+stops.
+
 **What a write checks.** A create or a replace whose settings name a client certificate loads the key and the
 certificate once, on the server that takes the call, before anything is stored and before the host is looked
-up. The certificate's dates are judged first, before the file is opened, then the file. A failure is `400`
+up. The certificate's dates are judged first, before the file is opened, then the file, then the pair is put
+on a scratch TLS context to see that the TLS library will use it. A failure is `400`
 `bad_client_key` with fixed text that says either that the certificate is out of date (expired, or not yet
-valid) or that the key cannot be used (missing, unsafe, protected by a passphrase, not a supported key, or not
-the key of the certificate). A key that is too large or cannot be read is reported with the same key text. A
+valid) or that the key cannot be used (missing, unsafe, protected by a passphrase, not a supported key, not
+the key of the certificate, or a pair that the TLS library will not use, such as a chain with a 1024-bit
+intermediate or a certificate signed with SHA-1 or MD5). A key that is too large, cannot be read or is not read
+within 5 seconds is reported with the same key text. A
 certificate that is not allowed for client use, or whose key type is not supported, is refused earlier, by the
-rules for the text, as `400` `bad_body`. A server that has no client key source answers `503`
-`client_key_source_unavailable`; a missing folder is not that case, it is `bad_client_key` like a missing file.
-Nothing is stored.
+rules for the text, as `400` `bad_body`. A missing folder is `bad_client_key` like a missing file. Nothing is
+stored. The check is made on the server that answered the call only.
+
+Every replace whose settings name a client certificate makes this check, so an expired certificate blocks an
+unrelated edit of the connection until the pair is replaced. Pause, resume and delete do not check it and work.
+A stored certificate chain that breaks a rule of the build that reads it does not
+make the connection unreadable: it is listed and described as usual, and its requests are held as
+`client_key_unavailable` while every other connection goes on.
 
 **What a send does with an unusable key or certificate.** After the credential step and before the audit row
 that announces a send, the sender loads the key and the certificate for the attempt, and the same holds for the
-check and the look. If it cannot, the request is held for 60 seconds, as for any other hold, and tried again
-until it is delivered or expires. Nothing is sent, no `attempt` row is written and nothing is duplicated, so
-there is nothing to resolve.
+check and the look. If it cannot, a request that is sent for the first time or tried again is held for 60
+seconds, as for any other hold, and tried again until it is delivered or expires. Nothing went out and no
+`attempt` row is written, so there is nothing to resolve.
+
+A request that was already unclear is different. Its automatic check of a class C send is held instead: the
+request stays `needs_resolution`, its earlier send may have taken effect, and the check is tried again every
+60 seconds. When the check's deadline passes the request ends `probe_timed_out` and an operator decides, as in
+[a request waits for its check](outbound-runbook.md#a-request-waits-for-its-check). The duplicate look of a
+delivered request is put off by at least 15 minutes, not 60 seconds, and the request stays `delivered`.
 
 | Hold | Cause | Clears when |
 |---|---|---|
-| `client_key_unavailable` | the key file is missing, unsafe, too large, unreadable, protected by a passphrase, not a supported key, or does not match the certificate; or this server has no key source (a Windows server never has a usable one) | the file is put right on this server: the next attempt reads it again |
+| `client_key_unavailable` | the key file is missing, unsafe, too large, unreadable, protected by a passphrase, not a supported key, or does not match the certificate; or the file was not read within 5 seconds (`timeout`); or the TLS library will not use the pair (`unusable`); or a stored certificate chain breaks a rule of the build that reads it (`unsupported`) | the file is put right on this server, or the connection is given a pair that loads: the next attempt reads it again |
 | `client_certificate_expired` | the time of the attempt is outside the validity of our own certificate: it has expired, or it is not yet valid. Judged before the file is opened | a replace gives the connection a certificate that is valid |
+
+Only the server that leads sends, so these holds are made on the leader. The server log has one warning for
+each failed load, with the key's name and one cause word: `missing`, `unsafe`, `too_large`, `unreadable`,
+`not_a_key`, `mismatch`, `unsupported`, `expired`, `timeout` or `unusable`.
 
 The two holds are counted and audited as the other holds are
 ([metrics](user-manual/metrics.md), [audit](user-manual/audit-log.md)): the counter
 `yuzu_server_outbound_authorization_refused_total` has the reasons `client_key_unavailable` and
 `client_certificate_expired`, and the held row of `outbound.request.authorization_revoked` is written at most
-once per connection and reason every 5 minutes. A token call that cannot load the key (the connection is
+once per connection and reason every 5 minutes. The alert `YuzuOutboundClientKeyHeld` fires while either
+counter rises ([runbook](outbound-runbook.md#a-client-key-or-certificate-is-held-or-refused)). A token call that cannot load the key (the connection is
 `oauth2_client_credentials` and its token endpoint is at the connection's host and port) gives the same two
 holds, and writes no `outbound.request.token_fetch` row and sets no wait for the connection.
 
 **When the vendor refuses our certificate.** The result depends on the TLS version of the connection and on
 whether the request only reads.
 
-- **TLS 1.2.** The vendor's refusal arrives before any request byte is written. A mutation is "not sent":
-  `retry_wait` with the reason `not_sent`, as for any refusal in this section.
+- **TLS 1.2.** A vendor that asks for the certificate during the first handshake refuses before any request
+  byte is written, and a mutation is "not sent": `retry_wait` with the reason `not_sent`, as for any refusal
+  in this section. A vendor that asks later, by renegotiating, can refuse after the request was written, and
+  that send is unclear: the result is the same as under TLS 1.3 below.
 - **TLS 1.3.** The vendor's refusal arrives after our side of the handshake has finished, by which time the
   request may have been written. Yuzu cannot say that a mutation was not sent, so the result is unclear: it
   goes to `needs_resolution` with the reason `ambiguous_send`. A class C request has its check, as for any
@@ -746,12 +782,14 @@ whether the request only reads.
 
 Both sides use the highest version they share, so a vendor that speaks TLS 1.3 is spoken to in TLS 1.3, and a
 connection whose `min_version` is `"1.3"` always is. The checks before a send (the dates, the key file, the
-match with the certificate) remove the common causes of a refusal; a certificate that the vendor does not
-know, or has withdrawn, remains one.
+match with the certificate, the use of the pair by the TLS library) remove the common causes of a refusal; a
+certificate that the vendor does not know, or has withdrawn, remains one.
 
 **What a wrong server can learn.** The TLS library checks the vendor's certificate after the handshake, so a
 server that is not the vendor, and is refused for that, can see our client certificate first. It never sees
-the key or any byte of the request. A signature made in a handshake is good for that one connection only, so
+the key or any byte of the request. Under TLS 1.2 our certificate also crosses the network unencrypted, so a
+party on the path can read it; under TLS 1.3 it is encrypted, and `min_version` `"1.3"` keeps a connection
+off TLS 1.2. A signature made in a handshake is good for that one connection only, so
 naming a wrong host on a connection does not give the key away.
 
 **Who can read the key.** Anyone who is root on the server, or who is the account the server runs as, can read
@@ -779,7 +817,8 @@ Known limits of the TLS settings:
   bundle that holds the vendor's root.
 - Nothing warns before our client certificate expires (no metric, alert or log line): the read shows the dates
   of our own certificate (`client_certificate.not_after`), and once it is past, every send is held as
-  `client_certificate_expired` until the connection is replaced. Read it on a schedule. Only our own
+  `client_certificate_expired` until the connection is replaced, and the alert `YuzuOutboundClientKeyHeld`
+  fires. Read it on a schedule. Only our own
   certificate's dates are judged: an intermediate that expires is not noticed by Yuzu, and the vendor may refuse it.
 - Hardware keys are not supported: the key is a file. Keys cannot be sent over the API, and Yuzu makes no
   certificate signing request.

@@ -223,6 +223,13 @@ MUTANTS = [
     # credential and before the intent, and the send carries it".
     ("47-client-identity-not-put-on-the-request", "outbound_sender.cpp", [
         ("            prepared_->request.client_identity = std::move(*identity);\n", "")]),
+    # The sender re-validates a stored connection by the policy of a write: a stored client chain
+    # that the policy refuses ends the request as connection_invalid and is no hold. Killed by
+    # "sender client key: a stored chain that the write policy refuses holds the request, and a
+    # request of another connection is delivered".
+    ("49-stored-chain-judged-by-the-write-policy", "outbound_sender.cpp", [
+        ("        if (validate_stored_connection(checked, deps_.catalogue))\n",
+         "        if (validate_connection(checked, deps_.catalogue))\n")]),
     # An expired certificate is held under the key's reason. Killed by "an expired certificate holds
     # under its own reason, and sends again once the clock is right".
     ("48-expired-certificate-held-as-an-unavailable-key", "outbound_sender.cpp", [

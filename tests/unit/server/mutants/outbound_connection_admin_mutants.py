@@ -526,6 +526,19 @@ MUTANTS = [
          "    if (false) {\n        const auto client = client_info(*tls);\n")]),
     ("128-audit-shows-the-whole-client-digest", "outbound_connection_admin.cpp", [
         ("client->sha256.substr(0, 16)", "client->sha256")]),
+    # "connection body: a bad client certificate or key name is refused with fixed text", the rows
+    # for a certificate not allowed for client use and for a chain out of order
+    ("150-client-unusable-certificate-has-the-generic-text", "outbound_connection_admin.cpp", [
+        ('    case TlsFault::ClientCertificateUnusable:\n'
+         '        return "tls.client_cert_pem: the first certificate must be allowed for client use and hold "\n'
+         '               "an RSA key of 2048 bits or more, an EC key on P-256, P-384 or P-521, or an Ed25519 "\n'
+         '               "key";\n',
+         '    case TlsFault::ClientCertificateUnusable:\n        break;\n')]),
+    ("151-client-chain-order-has-the-generic-text", "outbound_connection_admin.cpp", [
+        ('    case TlsFault::ClientChainOrder:\n'
+         '        return "tls.client_cert_pem must hold the certificate first, then each certificate "\n'
+         '               "authority that issued the one before it";\n',
+         '    case TlsFault::ClientChainOrder:\n        break;\n')]),
     # No mutant for the wipe of the parsed client text: no test can see the parsed document.
     # "a client certificate whose key cannot be used is refused before anything is looked up or
     # stored" (create and replace)

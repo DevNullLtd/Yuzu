@@ -1119,12 +1119,14 @@ private:
 
         // 4. Row re-validation: rows are not re-validated on read. Only this request's definition
         // (for a check, its mutation and its read) is kept in the list checked, so one other
-        // definition a pack update dropped does not end every request of the connection.
+        // definition a pack update dropped does not end every request of the connection. A client
+        // chain is read by its form: one that the policy of a write refuses is held at the identity
+        // load, not ended here.
         ConnectionSpec checked = snapshot.spec;
         checked.allowed = {DefinitionRef{rec_.pack, rec_.definition_id}};
         if (check_ref)
             checked.allowed.push_back(*check_ref);
-        if (validate_connection(checked, deps_.catalogue))
+        if (validate_stored_connection(checked, deps_.catalogue))
             return refuse(SendRefusal::ConnectionInvalid);
 
         // 4a. Quota admission: the connection's quota group may be held after a throttle, or out of
@@ -1385,6 +1387,7 @@ private:
         pacer_.note_send_end(rec_.connection_id, now());
         // 12. Wipe, before anything else runs.
         wipe_.wipe();
+        prepared_->request.client_identity.reset();
         // 11. Classify; an exception here is ambiguous too. A check is read by evaluate_probe and
         // its expiry is the check's deadline.
         SettleSpec spec;

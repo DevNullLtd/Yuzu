@@ -1063,6 +1063,50 @@ TEST_CASE("connection: a bad client certificate or key name is BadTls", "[outbou
     CHECK_FALSE(with_tls(longest).has_value());
 }
 
+TEST_CASE("connection: validate_stored_connection reads a client chain by its form and keeps every "
+          "other rule",
+          "[outbound_connection]") {
+    const auto stored = [](const ConnectionSpec& s) {
+        return validate_stored_connection(s, catalogue());
+    };
+    auto broken_chain = tls_client();
+    broken_chain.client_cert_pem += canonical_ca(kPemB); // a second certificate that did not sign the first
+    auto s = base();
+    s.tls = broken_chain;
+    // A write refuses the chain; a stored row with it is a connection.
+    CHECK(check(s) == Err::BadTls);
+    CHECK_FALSE(stored(s).has_value());
+
+    // A good connection passes both.
+    s.tls = tls_client();
+    CHECK_FALSE(check(s).has_value());
+    CHECK_FALSE(stored(s).has_value());
+
+    // Every other rule of the connection and of its TLS settings refuses in both.
+    s.tls = broken_chain;
+    s.host = "Bad.example.com";
+    CHECK(check(s) == Err::BadHost);
+    CHECK(stored(s) == Err::BadHost);
+    s.host = base().host;
+    s.quota_group = "Bad";
+    CHECK(stored(s) == Err::BadQuotaGroup);
+    s.quota_group = "";
+    s.allowed = {{"example_api", "no_such_definition"}};
+    CHECK(stored(s) == Err::UnknownDefinition);
+    s.allowed = base().allowed;
+    for (auto edit : {+[](TlsSettings& t) { t.client_cert_pem += "\n"; },
+                      +[](TlsSettings& t) { t.client_key = "Vendor-Key"; },
+                      +[](TlsSettings& t) { t.client_key.clear(); },
+                      +[](TlsSettings& t) { t.client_cert_pem = "not a certificate"; }}) {
+        auto tls = broken_chain;
+        edit(tls);
+        s.tls = tls;
+        CHECK(stored(s) == Err::BadTls);
+    }
+    s.tls = TlsSettings{};
+    CHECK(stored(s) == Err::BadTls);
+}
+
 TEST_CASE("connection: a bad TLS setting is judged after the quota group and before the allowed "
           "list",
           "[outbound_connection]") {

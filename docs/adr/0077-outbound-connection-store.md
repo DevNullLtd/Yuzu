@@ -158,8 +158,10 @@ administrator, so it must not let the server be pointed at internal addresses.
     server never creates the folder and never writes, copies or deletes a file in it. A read is strict and is
     made on the opened file, not on its path: the folder is opened without following a link and is owned by the
     server's account or root with no write for group or others; the file is a regular file owned by the
-    server's account with no permission for group or others, one hard link and a size of 1 byte to 1 MiB. A
-    Windows server refuses every client key. The bytes go straight into a wiping buffer and are parsed into one
+    server's account with no permission for group or others, one hard link and a size of 1 byte to 1 MiB, and the
+    folder can be listed and entered by that account. The read runs on a worker thread that the caller waits for
+    at most 5 seconds, one read at a time; a read that does not answer is a hold with the cause `timeout`, and
+    nothing joins the worker. The bytes go straight into a wiping buffer and are parsed into one
     key for one attempt: nothing is cached, and a key that needs a passphrase is refused, because the loader
     answers every request for one with a refusal. Supported keys are RSA of at least 2048 bits, EC on P-256,
     P-384 or P-521, and Ed25519.
@@ -172,15 +174,32 @@ administrator, so it must not let the server be pointed at internal addresses.
 
     A create or a replace that names a client certificate loads the identity once, before the store is written
     and before the host is looked up, and refuses `400` `bad_client_key` when the certificate is out of date or
-    the key cannot be used. The sender loads it for every attempt, after the credential step and before the
-    audit row that announces a send. A key that cannot be used or a certificate that is out of date is a hold
-    (`client_key_unavailable`, `client_certificate_expired`): nothing is sent, so the cause is the server's and
-    the request is not at fault. A connection that names a client certificate is never sent without it.
+    the key cannot be used. Once the pair matches, it is put on a scratch client context, so a pair that the TLS
+    library will not use (a 1024-bit intermediate, a SHA-1 or MD5 signature) is refused at the write with the
+    same answer. A stored row is read by its form and not by the write policy, so a stored chain that a later
+    build refuses is listed and described, and only its own connection is held. The sender loads the pair
+    for every attempt, after the credential step and before the audit row that announces a send. A key that
+    cannot be used or a certificate that is out of date is a hold (`client_key_unavailable`,
+    `client_certificate_expired`): a first send goes nowhere, so the cause is the server's and the request is not
+    at fault. A request that was already unclear has its read-only check held instead, stays `needs_resolution`
+    and ends `probe_timed_out` for an operator when its deadline passes. Only the server that leads sends.
 
-    A vendor's refusal of our certificate is "not sent" for a mutation under TLS 1.2, where it comes before any
-    request byte, and unclear under TLS 1.3, where it arrives after our side of the handshake has finished and
-    the request may have been written. A request that only reads is a failed read under both versions and is
-    tried again.
+    The certificate and the key are always put on the connection. The vendor receives the certificate only when
+    it asks for one and accepts the key type and signature type; otherwise the request goes without it, and
+    nothing in Yuzu reports that.
+
+    A vendor's refusal of our certificate is "not sent" for a mutation under TLS 1.2 when the vendor asks for
+    the certificate during the first handshake, because it comes before any request byte. A vendor that asks
+    later, by renegotiating, and every refusal under TLS 1.3, can arrive after the request was written and are
+    unclear. A request that only reads is a failed read under both versions and is tried again. Under TLS 1.2
+    our certificate (not the key) is readable on the network path; `min_version` `"1.3"` hides it.
+
+    *Accepted risks (2026-12-31, accepted by the product owner).* The vendor credential is not asked for again
+    when the certificate or the key name changes, because they decide what the connection shows to the vendor
+    and not who receives the credential. The key file is a plain PEM file protected by its owner and mode; it is
+    not a Postgres column and carries no envelope, because ADR-0010 covers a secret that the database stores and
+    this key never enters the database. Deleting a connection leaves the key file on disk, and a removed key may
+    remain in a backup of the CA folder.
 
 ## Consequences
 

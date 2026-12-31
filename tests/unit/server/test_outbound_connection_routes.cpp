@@ -4217,6 +4217,100 @@ TEST_CASE("outbound connection routes[pg]: a replace says what becomes of a clie
     }
 }
 
+TEST_CASE("outbound connection routes[pg]: a pair that load refuses is 400 bad_client_key at create "
+          "and at replace, and stores nothing",
+          "[pg][outbound_connection_routes][outbound_tls][outbound_client_cert]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    yuzu::test::ClientIdentityFixture fixture;
+    yuzu::test::CountingIdentitySource source{fixture.source()};
+    Harness h;
+    h.identities = &source;
+    h.start();
+    const auto id = h.create(create_body("plain"));
+    const auto before = h.stored(id);
+    // The key file is sound; the source refuses the pair, as it does one the TLS library will not use.
+    source.fail_with(ClientIdentityFault::KeyUnavailable);
+
+    auto create = create_body("mtls");
+    create["tls"] = client_tls_object(fixture);
+    auto replace = replace_body(before);
+    replace["tls"] = client_tls_object(fixture);
+    for (const auto& [method, path, request] :
+         {std::tuple{std::string{"POST"}, std::string{kBase}, create},
+          std::tuple{std::string{"PUT"}, path_of(id), replace}}) {
+        INFO(method);
+        h.audit.clear();
+        const auto res = h.call(method, path, request.dump());
+        CHECK(res->status == 400);
+        CHECK(reason_of(*res) == "bad_client_key");
+        CHECK(message_of(*res) == client_identity_fault_text(ClientIdentityFault::KeyUnavailable));
+        REQUIRE(h.audit.size() == 1);
+        CHECK(h.audit[0].result == "denied");
+    }
+    CHECK(h.count() == 1);
+    CHECK(h.stored(id).spec == before.spec);
+    CHECK(h.stored(id).revision == before.revision);
+}
+
+TEST_CASE("outbound connection routes[pg]: a stored client chain that the write policy refuses is "
+          "listed and shown, and a replace that sends it back is a bad certificate",
+          "[pg][outbound_connection_routes][outbound_tls][outbound_client_cert]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    yuzu::test::ClientIdentityFixture fixture;
+    yuzu::test::CountingIdentitySource source{fixture.source()};
+    Harness h;
+    h.identities = &source;
+    h.start();
+    const auto plain = h.create(create_body("plain"));
+    auto body = create_body("mtls");
+    body["tls"] = client_tls_object(fixture);
+    const auto id = h.create(body);
+
+    // Our certificate twice: in canonical form, but the second is no authority that signed the first.
+    {
+        pg::PgConn conn{PQconnectdb(h.pg.db->dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        pg::PgResult changed{PQexec(
+            conn.get(), ("UPDATE outbound_connection_store.connection_tls SET client_cert_pem = "
+                         "client_cert_pem || client_cert_pem WHERE connection_id = " +
+                         std::to_string(id))
+                            .c_str())};
+        REQUIRE(changed.ok());
+    }
+    const auto stored = h.stored(id);
+    REQUIRE(stored.spec.tls.has_value());
+    REQUIRE(validate_tls(*stored.spec.tls) == TlsFault::ClientChainOrder);
+    const auto info = describe_client_certificate(stored.spec.tls->client_cert_pem);
+    REQUIRE(info.has_value());
+
+    h.audit.clear();
+    const auto got = h.get("/" + std::to_string(id));
+    INFO(got->body);
+    REQUIRE(got->status == 200);
+    const auto view = json::parse(got->body)["data"]["tls"];
+    CHECK(view.at("client_cert_pem") == stored.spec.tls->client_cert_pem);
+    CHECK(view.at("client_certificate").at("sha256") == info->sha256);
+    CHECK(view.at("client_certificate").at("not_after") == info->not_after);
+
+    const auto listed = h.get();
+    INFO(listed->body);
+    REQUIRE(listed->status == 200);
+    const auto rows = json::parse(listed->body)["data"];
+    CHECK(rows.at("total") == 2);
+    CHECK(h.get("/" + std::to_string(plain))->status == 200);
+
+    // Sending the chain back is a write: the policy applies and the text names the certificate.
+    const int loads = source.loads();
+    const auto put = h.call("PUT", path_of(id), tls_replace_body(stored).dump());
+    CHECK(put->status == 400);
+    CHECK(reason_of(*put) == "bad_body");
+    CHECK(message_of(*put) ==
+          "tls.client_cert_pem must hold the certificate first, then each certificate authority "
+          "that issued the one before it");
+    CHECK(source.loads() == loads);
+    CHECK(h.stored(id).spec == stored.spec);
+}
+
 TEST_CASE("outbound connection routes[pg]: a private key pasted into the client fields is refused "
           "and never repeated",
           "[pg][outbound_connection_routes][outbound_tls][outbound_client_cert][security]") {

@@ -13,6 +13,10 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include <nlohmann/json.hpp>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
 
 #include <atomic>
 #include <cstddef>
@@ -1197,6 +1201,32 @@ std::string canonical_client() {
     return *chain;
 }
 
+/// A self-signed EC P-256 certificate that is allowed for server use only: the text checks refuse it
+/// as a client certificate.
+std::string server_only_certificate() {
+    using namespace yuzu::test::client_fixture_detail;
+    const Owned<EVP_PKEY> key{EVP_PKEY_Q_keygen(nullptr, nullptr, "EC", "P-256")};
+    const Owned<X509> x{X509_new()};
+    REQUIRE((key && x));
+    constexpr long kDay = 86400;
+    X509_set_version(x.get(), 2);
+    ASN1_INTEGER_set(X509_get_serialNumber(x.get()), 2);
+    X509_gmtime_adj(X509_getm_notBefore(x.get()), -kDay);
+    X509_gmtime_adj(X509_getm_notAfter(x.get()), 365 * kDay);
+    X509_set_pubkey(x.get(), key.get());
+    X509_NAME* name = X509_get_subject_name(x.get());
+    X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
+                               reinterpret_cast<const unsigned char*>("yuzu-test-server"), -1, -1, 0);
+    X509_set_issuer_name(x.get(), name);
+    const Owned<X509_EXTENSION> eku{X509V3_EXT_conf_nid(nullptr, nullptr, NID_ext_key_usage, "serverAuth")};
+    REQUIRE(eku);
+    REQUIRE(X509_add_ext(x.get(), eku.get(), -1) == 1);
+    REQUIRE(X509_sign(x.get(), key.get(), EVP_sha256()) > 0);
+    const Owned<BIO> bio{BIO_new(BIO_s_mem())};
+    REQUIRE((bio && PEM_write_bio_X509(bio.get(), x.get()) == 1));
+    return bio_text(bio.get());
+}
+
 /// TLS settings that name a client certificate and the key `vendor-a`, nothing else.
 TlsSettings client_settings(const std::string& key = "vendor-a") {
     TlsSettings s;
@@ -1285,6 +1315,14 @@ TEST_CASE("connection body: a bad client certificate or key name is refused with
     add(pair(std::string(kMaxClientChainBytes + 1, 'a'), "vendor-a"),
         "tls.client_cert_pem is limited to 12288 bytes");
     add(pair(five, "vendor-a"), "tls.client_cert_pem is limited to 4 certificates");
+    // A certificate not allowed for client use, and a chain whose second certificate did not issue
+    // the first.
+    add(pair(server_only_certificate(), "vendor-a"),
+        "tls.client_cert_pem: the first certificate must be allowed for client use and hold an RSA "
+        "key of 2048 bits or more, an EC key on P-256, P-384 or P-521, or an Ed25519 key");
+    add(pair(material.cert_pem + material.cert_pem, "vendor-a"),
+        "tls.client_cert_pem must hold the certificate first, then each certificate authority that "
+        "issued the one before it");
     // A private key, a path or a bad name where the key name goes.
     add(pair(material.cert_pem, key_block), kName);
     add(pair(material.cert_pem, "../" + key_marker), kName);

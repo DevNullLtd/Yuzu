@@ -363,7 +363,9 @@ std::vector<std::string> split_pins(std::string_view text) {
 /// key name, the CA bundle and the certificate present on the first row of a connection only.
 /// False when the row is not one the store wrote: a column that is NULL, a floor that is not a
 /// name, a CA bundle, a list of pins or a client chain that is not in its canonical form, or
-/// settings that validate_tls refuses. `settings` stays empty when the connection has no row.
+/// settings that validate_stored_tls refuses. A client chain is read by its form: one that the
+/// write policy refuses is returned, and the loader of the identity holds that connection.
+/// `settings` stays empty when the connection has no row.
 bool tls_at(const pg::PgResult& res, int row, int first, std::optional<TlsSettings>& settings) {
     settings.reset();
     if (PQgetisnull(res.get(), row, first) != 0)
@@ -381,9 +383,9 @@ bool tls_at(const pg::PgResult& res, int row, int first, std::optional<TlsSettin
     read.spki_pins = split_pins(text_at(res, row, first + 2));
     read.client_cert_pem = text_at(res, row, first + 4);
     read.client_key = text_at(res, row, first + 5);
-    // validate_tls refuses a bundle, a pin list or a client chain that is not in its canonical
-    // form, and half a pair.
-    if (validate_tls(read))
+    // validate_stored_tls refuses a bundle, a pin list or a client chain that is not in its
+    // canonical form, and half a pair.
+    if (validate_stored_tls(read))
         return false;
     settings = std::move(read);
     return true;

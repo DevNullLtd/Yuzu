@@ -14940,13 +14940,15 @@ and `min_version` (`"1.2"` or `"1.3"`). Each key is optional and at least one mu
 value. `null`, or leaving `tls` out, means no settings. For an `oauth2_client_credentials` connection the
 bundle and the pins apply to a token endpoint at the connection's own host and port only; a token endpoint at
 another host or port gets the version floor alone. `client_cert_pem` (our certificate, then its
-intermediates: at most 4 certificates and 12 KiB) and `client_key` (the name of a key file in the server's
-`outbound-client-keys` folder, never a path or the key) are set together or not at all; a pair that names a
-client certificate is loaded once on the server that takes the call, before anything is stored, and a
-certificate that is not allowed for client use is `400` `bad_body`, one that is out of date or a key that cannot
-be used is `400` `bad_client_key`, and a server with no client key source answers `503`
-`client_key_source_unavailable`. The token endpoint gets the client certificate only when it is at the
-connection's own host and port. Fields and rules:
+intermediates: certificate blocks only, with no text between them and no key; at most 4 certificates and
+12 KiB) and `client_key` (the name of a key file in the server's `outbound-client-keys` folder: 1 to 64
+characters of `a-z`, `0-9`, `_` and `-`, the first a letter or a digit; never a path or the key) are set
+together or not at all, and both empty means no certificate. A pair that names a client certificate is loaded
+once on the server that takes the call, before anything is stored: a certificate that is not allowed for client
+use is `400` `bad_body`, and one that is out of date, a key that cannot be used, or a pair the TLS library will
+not use (a SHA-1 signature, an RSA key under 2048 bits anywhere in the chain) is `400` `bad_client_key`. The
+check covers only the server that answered. The token endpoint gets the client certificate only when it is at
+the connection's own host and port. Fields and rules:
 [TLS trust settings](outbound-connections.md#tls-trust-settings) and [the client certificate and key
 file](outbound-connections.md#client-certificate-and-key-file).
 
@@ -14958,7 +14960,7 @@ stored one, unless the host, port, path prefix, scheme or key header changed, th
 or path of an `oauth2_client_credentials` connection changed, or its client authentication moved
 to `basic`, or its CA bundle or pins changed: `400`, send the credential again (a change of the client certificate or its key name does not need it). A replace must state `tls`
 for a connection that has TLS settings: the object, or `null` to remove them; leaving it out is `409`
-`tls_required`. Leave `ca_certificates` and `client_certificate` out of it (they are only in the read; sending either is `400` `bad_body`). A replace that keeps the stored credential keeps a staged
+`tls_required`. A replace that names a client certificate needs a pair that loads, so an expired certificate or a missing key file refuses it (`400` `bad_client_key`) even when the edit is to something else; pause, resume and delete are not affected. Both members empty removes the certificate, and `"tls": null` does when nothing else is set. Leave `ca_certificates` and `client_certificate` out of it (they are only in the read; sending either is `400` `bad_body`). A replace that keeps the stored credential keeps a staged
 one; a replace that carries a credential, or moves the connection to `none`, drops the staged credential and moves
 `next_revision` (the success audit row says `staged_credential=dropped`).
 

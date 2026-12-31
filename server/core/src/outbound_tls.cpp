@@ -377,6 +377,22 @@ void append_field(std::string& out, std::string_view field) {
     out.append(field);
 }
 
+/// The canonical text of a client chain. `judge_policy` also applies judge_client_chain: key type
+/// and size, client purpose, chain order and signatures. Off, the chain is read by its form only.
+[[nodiscard]] std::expected<std::string, TlsFault> client_chain_text(std::string_view pem,
+                                                                     bool judge_policy) {
+    const ErrorQueueGuard errors;
+    std::vector<Entry> chain;
+    auto text = canonical_bundle(pem, kClientRules, &chain);
+    if (!text)
+        return text;
+    if (judge_policy) {
+        if (const auto fault = judge_client_chain(chain))
+            return std::unexpected(*fault);
+    }
+    return text;
+}
+
 } // namespace
 
 std::expected<std::string, TlsFault> canonical_ca_bundle(std::string_view pem) {
@@ -385,14 +401,7 @@ std::expected<std::string, TlsFault> canonical_ca_bundle(std::string_view pem) {
 }
 
 std::expected<std::string, TlsFault> canonical_client_chain(std::string_view pem) {
-    const ErrorQueueGuard errors;
-    std::vector<Entry> chain;
-    auto text = canonical_bundle(pem, kClientRules, &chain);
-    if (!text)
-        return text;
-    if (const auto fault = judge_client_chain(chain))
-        return std::unexpected(*fault);
-    return text;
+    return client_chain_text(pem, true);
 }
 
 bool is_client_key_name(std::string_view name) noexcept {
@@ -417,7 +426,11 @@ std::expected<std::vector<std::string>, TlsFault> canonical_pins(std::vector<std
     return pins;
 }
 
-std::optional<TlsFault> validate_tls(const TlsSettings& settings) {
+namespace {
+
+/// The one set of rules behind validate_tls and validate_stored_tls. `judge_policy` is the policy of
+/// the client chain's certificates, the only rule that differs.
+[[nodiscard]] std::optional<TlsFault> check_tls(const TlsSettings& settings, bool judge_policy) {
     if (settings.min_version != TlsFloor::Tls12 && settings.min_version != TlsFloor::Tls13)
         return TlsFault::NotCanonical;
     if (!settings.narrows_trust() && !settings.has_client_certificate() &&
@@ -440,7 +453,7 @@ std::optional<TlsFault> validate_tls(const TlsSettings& settings) {
     if (settings.has_client_certificate()) {
         if (settings.client_cert_pem.empty() || settings.client_key.empty())
             return TlsFault::ClientPairIncomplete;
-        const auto chain = canonical_client_chain(settings.client_cert_pem);
+        const auto chain = client_chain_text(settings.client_cert_pem, judge_policy);
         if (!chain)
             return chain.error();
         if (*chain != settings.client_cert_pem)
@@ -449,6 +462,16 @@ std::optional<TlsFault> validate_tls(const TlsSettings& settings) {
             return TlsFault::ClientKeyName;
     }
     return std::nullopt;
+}
+
+} // namespace
+
+std::optional<TlsFault> validate_tls(const TlsSettings& settings) {
+    return check_tls(settings, true);
+}
+
+std::optional<TlsFault> validate_stored_tls(const TlsSettings& settings) {
+    return check_tls(settings, false);
 }
 
 std::optional<std::string> tls_trust_digest(const TlsSettings& settings) {

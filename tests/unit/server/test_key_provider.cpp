@@ -10,6 +10,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "../test_bounded_return.hpp"
 #include "../test_helpers.hpp"
 
 #include <algorithm>
@@ -31,7 +32,10 @@
 #include <vector>
 
 #ifndef _WIN32
+#include <csignal>
 #include <fcntl.h>
+#include <pthread.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -625,10 +629,10 @@ TEST_CASE("FileKeyProvider: load_key_strict refuses what is not a regular file, 
 
     SECTION("a named pipe nobody writes to") {
         REQUIRE(::mkfifo(d.file("k").c_str(), 0600) == 0);
-        // A read that blocked would never return: the alarm ends the process instead.
-        ::alarm(20);
-        const auto fault = strict_fault(provider, "k");
-        ::alarm(0);
+        // A read that blocked would never return: the watchdog ends the process, naming the call.
+        std::optional<StrictKeyFault> fault;
+        yuzu::test::must_return_within(yuzu::test::kReturnBound, "the strict read of a named pipe",
+                                       [&] { fault = strict_fault(provider, "k"); });
         CHECK(fault == StrictKeyFault::Unsafe);
     }
     SECTION("a directory") {
@@ -636,8 +640,8 @@ TEST_CASE("FileKeyProvider: load_key_strict refuses what is not a regular file, 
         fs::permissions(d.file("k"), fs::perms::owner_all, fs::perm_options::replace);
         CHECK(strict_fault(provider, "k") == StrictKeyFault::Unsafe);
     }
-    SECTION("a device") {
-        // A device can be named in the folder only through a link.
+    SECTION("a link to a device") {
+        // A device can be named in the folder only through a link, and a link is refused.
         fs::create_symlink("/dev/null", d.file("k"));
         CHECK(strict_fault(provider, "k") == StrictKeyFault::Unsafe);
     }
@@ -684,5 +688,281 @@ TEST_CASE("FileKeyProvider: load_key_strict keeps nothing between two reads",
 
     fs::remove(d.file("k"));
     CHECK(strict_fault(provider, "k") == StrictKeyFault::Missing);
+}
+// ── The judgements of the strict read, over what fstat answers ──────────────
+
+namespace {
+
+constexpr uid_t kSelf = 1000;
+constexpr uid_t kOther = 1234;
+
+struct stat folder_stat(uid_t owner, mode_t perms) {
+    struct stat st{};
+    st.st_mode = S_IFDIR | perms;
+    st.st_uid = owner;
+    return st;
+}
+
+struct stat file_stat(mode_t type_and_perms = S_IFREG | 0600, uid_t owner = kSelf,
+                      nlink_t links = 1, off_t size = 100) {
+    struct stat st{};
+    st.st_mode = type_and_perms;
+    st.st_uid = owner;
+    st.st_nlink = links;
+    st.st_size = size;
+    return st;
+}
+
+} // namespace
+
+TEST_CASE("key_provider: judge_key_folder: owner and the write bits of group and others",
+          "[key_provider][strict][judge]") {
+    SECTION("the process's own folder, and root's, are accepted") {
+        CHECK_FALSE(judge_key_folder(folder_stat(kSelf, 0700), kSelf));
+        CHECK_FALSE(judge_key_folder(folder_stat(0, 0755), kSelf));
+        CHECK_FALSE(judge_key_folder(folder_stat(0, 0700), 0));
+    }
+    SECTION("a folder of another user is refused") {
+        CHECK(judge_key_folder(folder_stat(kOther, 0700), kSelf) == StrictKeyFault::Unsafe);
+        CHECK(judge_key_folder(folder_stat(kOther, 0755), kSelf) == StrictKeyFault::Unsafe);
+        CHECK(judge_key_folder(folder_stat(kSelf, 0700), kOther) == StrictKeyFault::Unsafe);
+    }
+    SECTION("a write bit for the group or others refuses, whoever owns it") {
+        for (const mode_t mode : {0720, 0702, 0770, 0707, 0777, 0722}) {
+            CAPTURE(mode);
+            CHECK(judge_key_folder(folder_stat(kSelf, mode), kSelf) == StrictKeyFault::Unsafe);
+            CHECK(judge_key_folder(folder_stat(0, mode), kSelf) == StrictKeyFault::Unsafe);
+        }
+    }
+    SECTION("others may look and enter, not change") {
+        for (const mode_t mode : {0750, 0755, 0705, 0500, 0555}) {
+            CAPTURE(mode);
+            CHECK_FALSE(judge_key_folder(folder_stat(kSelf, mode), kSelf));
+        }
+    }
+}
+
+TEST_CASE("key_provider: judge_key_file: type, owner, mode, links and size",
+          "[key_provider][strict][judge]") {
+    SECTION("a private regular file of the process's user is accepted") {
+        CHECK_FALSE(judge_key_file(file_stat(), kSelf));
+        CHECK_FALSE(judge_key_file(file_stat(S_IFREG | 0400), kSelf));
+        CHECK_FALSE(judge_key_file(file_stat(S_IFREG | 0700), kSelf));
+        CHECK_FALSE(judge_key_file(file_stat(S_IFREG | 0600, 0), 0));
+    }
+    SECTION("what is not a regular file is refused") {
+        for (const mode_t type : {S_IFDIR, S_IFIFO, S_IFCHR, S_IFBLK, S_IFLNK, S_IFSOCK}) {
+            CAPTURE(type);
+            CHECK(judge_key_file(file_stat(type | 0600), kSelf) == StrictKeyFault::Unsafe);
+        }
+    }
+    SECTION("a file of another user is refused, root's included") {
+        CHECK(judge_key_file(file_stat(S_IFREG | 0600, kOther), kSelf) == StrictKeyFault::Unsafe);
+        CHECK(judge_key_file(file_stat(S_IFREG | 0600, 0), kSelf) == StrictKeyFault::Unsafe);
+        CHECK(judge_key_file(file_stat(S_IFREG | 0600, kSelf), kOther) == StrictKeyFault::Unsafe);
+    }
+    SECTION("any access for the group or others is refused") {
+        for (const mode_t bit : {0040, 0020, 0010, 0004, 0002, 0001}) {
+            CAPTURE(bit);
+            CHECK(judge_key_file(file_stat(S_IFREG | 0600 | bit), kSelf) == StrictKeyFault::Unsafe);
+        }
+    }
+    SECTION("one hard link: none is a read failure, more is unsafe") {
+        CHECK(judge_key_file(file_stat(S_IFREG | 0600, kSelf, 0), kSelf) == StrictKeyFault::ReadFailed);
+        CHECK(judge_key_file(file_stat(S_IFREG | 0600, kSelf, 2), kSelf) == StrictKeyFault::Unsafe);
+        CHECK(judge_key_file(file_stat(S_IFREG | 0600, kSelf, 100), kSelf) == StrictKeyFault::Unsafe);
+    }
+    SECTION("1 byte to 1 MiB") {
+        constexpr off_t kMax = 1024 * 1024;
+        CHECK_FALSE(judge_key_file(file_stat(S_IFREG | 0600, kSelf, 1, 1), kSelf));
+        CHECK_FALSE(judge_key_file(file_stat(S_IFREG | 0600, kSelf, 1, kMax), kSelf));
+        CHECK(judge_key_file(file_stat(S_IFREG | 0600, kSelf, 1, kMax + 1), kSelf) ==
+              StrictKeyFault::TooLarge);
+        CHECK(judge_key_file(file_stat(S_IFREG | 0600, kSelf, 1, 0), kSelf) == StrictKeyFault::ReadFailed);
+        CHECK(judge_key_file(file_stat(S_IFREG | 0600, kSelf, 1, -1), kSelf) ==
+              StrictKeyFault::ReadFailed);
+    }
+    SECTION("what is unsafe is said before what is unreadable or too large") {
+        CHECK(judge_key_file(file_stat(S_IFREG | 0644, kSelf, 0), kSelf) == StrictKeyFault::Unsafe);
+        CHECK(judge_key_file(file_stat(S_IFREG | 0600, kSelf, 2, 0), kSelf) == StrictKeyFault::Unsafe);
+        CHECK(judge_key_file(file_stat(S_IFREG | 0600, kSelf, 2, 2 * 1024 * 1024), kSelf) ==
+              StrictKeyFault::Unsafe);
+        CHECK(judge_key_file(file_stat(S_IFREG | 0600, kSelf, 0, 2 * 1024 * 1024), kSelf) ==
+              StrictKeyFault::ReadFailed);
+    }
+}
+
+// ── The read of the bytes ───────────────────────────────────────────────────
+
+namespace {
+
+/// Both ends of a pipe, closed with the object.
+struct Pipe {
+    int in = -1;  ///< read end
+    int out = -1; ///< write end
+    Pipe() {
+        int fds[2];
+        REQUIRE(::pipe2(fds, O_CLOEXEC) == 0);
+        in = fds[0];
+        out = fds[1];
+    }
+    ~Pipe() {
+        close_in();
+        close_out();
+    }
+    Pipe(const Pipe&) = delete;
+    Pipe& operator=(const Pipe&) = delete;
+    void close_in() {
+        if (in >= 0)
+            (void)::close(in);
+        in = -1;
+    }
+    void close_out() {
+        if (out >= 0)
+            (void)::close(out);
+        out = -1;
+    }
+    void write_all(std::string_view bytes) const {
+        for (std::size_t off = 0; off < bytes.size();) {
+            const auto n = ::write(out, bytes.data() + off, bytes.size() - off);
+            REQUIRE(n > 0);
+            off += static_cast<std::size_t>(n);
+        }
+    }
+    [[nodiscard]] int unread() const {
+        int n = -1;
+        REQUIRE(::ioctl(in, FIONREAD, &n) == 0);
+        return n;
+    }
+};
+
+std::string text_of_prefix(const SecureBuffer& b, std::size_t n) {
+    return std::string(reinterpret_cast<const char*>(b.data()), n);
+}
+
+std::atomic<int> g_signals_seen{0};
+void note_signal(int) {
+    g_signals_seen.fetch_add(1);
+}
+
+/// Installs a SIGUSR1 handler that does not restart a read, and puts the old one back.
+class SignalWithoutRestart {
+public:
+    SignalWithoutRestart() {
+        struct sigaction sa{};
+        sa.sa_handler = &note_signal;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = 0; // no SA_RESTART: a blocked read ends with EINTR
+        REQUIRE(::sigaction(SIGUSR1, &sa, &old_) == 0);
+        g_signals_seen.store(0);
+    }
+    ~SignalWithoutRestart() { (void)::sigaction(SIGUSR1, &old_, nullptr); }
+    SignalWithoutRestart(const SignalWithoutRestart&) = delete;
+    SignalWithoutRestart& operator=(const SignalWithoutRestart&) = delete;
+
+private:
+    struct sigaction old_{};
+};
+
+} // namespace
+
+TEST_CASE("key_provider: read_key_bytes fills the buffer, and tells the end of the file from an error",
+          "[key_provider][strict][read]") {
+    SECTION("a file that is exactly the buffer") {
+        Pipe p;
+        p.write_all("0123456789");
+        SecureBuffer buf{10};
+        const auto r = read_key_bytes(p.in, buf);
+        CHECK(r.count == 10);
+        CHECK_FALSE(r.failed);
+        CHECK(text_of_prefix(buf, 10) == "0123456789");
+    }
+    SECTION("a file shorter than the buffer ends at the end of the file, without an error") {
+        Pipe p;
+        p.write_all("01234");
+        p.close_out();
+        SecureBuffer buf{10};
+        const auto r = read_key_bytes(p.in, buf);
+        CHECK(r.count == 5);
+        CHECK_FALSE(r.failed);
+        CHECK(text_of_prefix(buf, 5) == "01234");
+    }
+    SECTION("a file longer than the buffer: the buffer is full and the next byte is still there") {
+        Pipe p;
+        p.write_all("0123456789ABCDEFGHIJ");
+        p.close_out();
+        SecureBuffer buf{10};
+        const auto r = read_key_bytes(p.in, buf);
+        CHECK(r.count == 10);
+        CHECK_FALSE(r.failed);
+        CHECK(text_of_prefix(buf, 10) == "0123456789");
+        SecureBuffer extra{1};
+        const auto beyond = read_key_bytes(p.in, extra);
+        CHECK(beyond.count == 1);
+        CHECK_FALSE(beyond.failed);
+        // At the end the extra read finds nothing, and that is not an error.
+        SecureBuffer rest{20};
+        (void)read_key_bytes(p.in, rest);
+        SecureBuffer none{1};
+        const auto end = read_key_bytes(p.in, none);
+        CHECK(end.count == 0);
+        CHECK_FALSE(end.failed);
+    }
+    SECTION("a short read: the rest is read on, and the count is the sum") {
+        Pipe p;
+        p.write_all("0123");
+        SecureBuffer buf{12};
+        std::optional<KeyReadOutcome> r;
+        {
+            std::jthread reader([&] { r = read_key_bytes(p.in, buf); });
+            // The first read returns the 4 bytes there are. Once the pipe is empty, the rest comes.
+            // CHECK, not REQUIRE: the reader is joined on every way out, so it must be given the
+            // rest of the file whatever happened.
+            CHECK(yuzu::test::spin_until([&] { return p.unread() == 0; }));
+            p.write_all("456789AB");
+        }
+        REQUIRE(r.has_value());
+        CHECK(r->count == 12);
+        CHECK_FALSE(r->failed);
+        CHECK(text_of_prefix(buf, 12) == "0123456789AB");
+    }
+    SECTION("a read error is a failure, not an end of the file") {
+        // A directory can be opened and read, and every read of it fails.
+        const int dir = ::open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        REQUIRE(dir >= 0);
+        SecureBuffer buf{8};
+        const auto r = read_key_bytes(dir, buf);
+        (void)::close(dir);
+        CHECK(r.failed);
+        CHECK(r.count == 0);
+    }
+    SECTION("a read that a signal interrupts is tried again") {
+        const SignalWithoutRestart handler;
+        Pipe p;
+        SecureBuffer buf{8};
+        std::atomic<bool> started{false};
+        std::optional<KeyReadOutcome> r;
+        {
+            std::jthread reader([&] {
+                started.store(true);
+                r = read_key_bytes(p.in, buf);
+            });
+            CHECK(yuzu::test::spin_until([&] { return started.load(); })); // as above: no REQUIRE
+            // Signals to the blocked reader until the handler has run a few times; each one that
+            // lands in the read makes it return EINTR.
+            const auto sent = yuzu::test::spin_until(
+                [&] {
+                    (void)::pthread_kill(reader.native_handle(), SIGUSR1);
+                    return g_signals_seen.load() >= 3;
+                },
+                std::chrono::seconds{10});
+            CHECK(sent);
+            p.write_all("01234567");
+        }
+        REQUIRE(r.has_value());
+        CHECK(r->count == 8);
+        CHECK_FALSE(r->failed);
+        CHECK(text_of_prefix(buf, 8) == "01234567");
+    }
 }
 #endif

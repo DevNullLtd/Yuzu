@@ -649,7 +649,18 @@ struct Alerts {
     int read_alert = -1;
     int write_alert = -1;
     bool read_close_notify = false;
+    bool cert_requested = false; ///< this server wrote a CertificateRequest
 };
+
+/// SSL message callback: notes that this server wrote a CertificateRequest.
+void request_cb(int write_p, int /*version*/, int content_type, const void* buf, std::size_t len,
+                SSL* ssl, void* /*arg*/) {
+    if (write_p != 1 || content_type != SSL3_RT_HANDSHAKE || len < 1 ||
+        static_cast<const unsigned char*>(buf)[0] != SSL3_MT_CERTIFICATE_REQUEST)
+        return;
+    if (auto* a = static_cast<Alerts*>(SSL_get_app_data(ssl)))
+        a->cert_requested = true;
+}
 
 void alert_cb(const SSL* ssl, int where, int ret) {
     if ((where & SSL_CB_ALERT) == 0)
@@ -714,6 +725,10 @@ bool use_client_authority(SSL_CTX* ctx, const ListenerOptions& o, std::string& e
         mode |= SSL_VERIFY_FAIL_IF_NO_PEER_CERT;
     SSL_CTX_set_verify(ctx, mode, nullptr);
     SSL_CTX_set_verify_depth(ctx, 4);
+    if (!o.client_sigalgs.empty() && SSL_CTX_set1_client_sigalgs_list(ctx, o.client_sigalgs.c_str()) != 1) {
+        err = last_ssl_error("client signature algorithms setup failed");
+        return false;
+    }
     static constexpr unsigned char kSidCtx[] = "yuzu_test_fake_vendor";
     if (SSL_CTX_set_session_id_context(ctx, kSidCtx, sizeof(kSidCtx) - 1) != 1) {
         err = last_ssl_error("session id context setup failed");
@@ -824,6 +839,7 @@ private:
         rec_.client_alert = alerts_.read_alert;
         rec_.server_alert = alerts_.write_alert;
         rec_.client_close_notify = alerts_.read_close_notify;
+        rec_.client_cert_requested = alerts_.cert_requested;
         {
             std::lock_guard lk(core_->mu);
             core_->records[rec_.index - 1] = rec_;
@@ -888,6 +904,7 @@ private:
         rec_.client_alert = alerts_.read_alert;
         rec_.server_alert = alerts_.write_alert;
         rec_.client_close_notify = alerts_.read_close_notify;
+        rec_.client_cert_requested = alerts_.cert_requested;
         {
             std::lock_guard lk(core_->mu);
             core_->records[rec_.index - 1] = rec_;
@@ -1175,6 +1192,7 @@ private:
         SSL_set_fd(ssl_.get(), fd_);
         SSL_set_app_data(ssl_.get(), &alerts_);
         SSL_set_info_callback(ssl_.get(), alert_cb);
+        SSL_set_msg_callback(ssl_.get(), request_cb);
         SSL_set_mode(ssl_.get(),
                      SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
         const auto until = std::min(Clock::now() + core_->opts.handshake_timeout, cap_);

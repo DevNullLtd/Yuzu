@@ -144,6 +144,12 @@ canonical_pins(std::vector<std::string> pins);
 /// The first fault of `settings`, or nullopt. Values must already be canonical.
 [[nodiscard]] std::optional<TlsFault> validate_tls(const TlsSettings& settings);
 
+/// validate_tls for settings read back from storage: the same rules, except that the certificates
+/// of the client chain are not judged for key type and size, client use, order or signature. Those
+/// are the policy of a write, which can change; a stored chain that the policy now refuses is still
+/// a chain in canonical form, and the loader of the identity refuses it when the connection sends.
+[[nodiscard]] std::optional<TlsFault> validate_stored_tls(const TlsSettings& settings);
+
 /// Lower-case hex SHA-256 over the CA bundle and the pins of `settings`, each written with its
 /// length, so two different sets never give the same input. The version floor is not part of it.
 /// nullopt when the digest cannot be computed: a caller must refuse, never go on without it.

@@ -298,20 +298,28 @@ leader and are dropped by a restart or a change of leader. The
 ## When a connection's client key or certificate cannot be used
 
 A connection can present a client certificate ([TLS trust
-settings](outbound-connections.md#client-certificate-and-key-file)). When the key file cannot be used on the
-server that claims a request, or our certificate is out of date, the request is held with the reason
-`client_key_unavailable` or `client_certificate_expired`. It stays in `retry_wait` and is tried again every
-60 seconds until it is delivered or expires. Nothing is sent, so there is nothing to resolve and no duplicate
-risk, and `cancel` works. An operator puts the key file right on the server, or replaces the connection
-with a valid certificate; the [runbook](../outbound-runbook.md#a-client-key-or-certificate-is-held-or-refused)
-has the steps.
+settings](outbound-connections.md#client-certificate-and-key-file)). Only the server that leads sends. When
+the key file cannot be used on the leader, or reading it takes longer than 5 seconds, or our certificate is out
+of date, the request is held with the reason `client_key_unavailable` or `client_certificate_expired`. If the
+leader lacks the file, everything of that connection holds; a server that lacks it shows that when it takes over.
+
+A first send that is held sent nothing, so there is nothing to resolve and no duplicate risk: the request stays
+in `retry_wait` and is tried again every 60 seconds until it is delivered or expires, and `cancel` works. A
+request that was already unclear is different. Its read-only check is held instead: the request stays
+`needs_resolution`, its earlier send may have taken effect, and when the check's deadline passes it ends
+`probe_timed_out` and an operator decides. Read the attempts and search the vendor before you send again. A look
+at a delivered request is put off by at least 15 minutes, not 60 seconds. An operator puts the key file right
+on the leader, or replaces the connection with a valid certificate; the
+[runbook](../outbound-runbook.md#a-client-key-or-certificate-is-held-or-refused) has the steps. The alert
+`YuzuOutboundClientKeyHeld` fires while either hold reason rises.
 
 If the vendor refuses our certificate, the result depends on the TLS version and on whether the request only
-reads. Under TLS 1.2 the refusal comes before any request byte is written and a mutation is tried again as "not
-sent". Under TLS 1.3 the refusal arrives after our side of the handshake has finished, when the request may
-have been written: a mutation is `needs_resolution` with `ambiguous_send`, a class C request has its check, and
-any other waits for you. A request that only reads is `retry_wait` with `read_failed` under both versions and is
-tried again.
+reads. A vendor that asks for the certificate during the first handshake refuses before any request byte
+under TLS 1.2, and a mutation is tried again as "not sent"; a vendor that asks later (renegotiation) can refuse
+after the request was sent, and that send is unclear. Under TLS 1.3 the refusal arrives after our side of the
+handshake has finished, when the request may have been written: a mutation is `needs_resolution` with
+`ambiguous_send`, a class C request has its check, and any other waits for you. A request that only reads is
+`retry_wait` with `read_failed` under both versions and is tried again.
 
 ## Limits
 

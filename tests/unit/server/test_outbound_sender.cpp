@@ -4524,6 +4524,70 @@ TEST_CASE("sender client key: a key that cannot be used holds the request with n
     }
 }
 
+TEST_CASE("sender client key: a stored chain that the write policy refuses holds the request, and a "
+          "request of another connection is delivered",
+          "[outbound_sender][outbound_client_key]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    ClientIdentityFixture ids;
+    // The real file source judges the chain. The key file is sound; the chain is our certificate
+    // twice, in canonical form, and the second is no authority that issued the first.
+    CountingIdentitySource source{ids.source()};
+    Rig rig{0ms, 1, false, &source};
+    auto policy_broken = ids.settings();
+    policy_broken.client_cert_pem += policy_broken.client_cert_pem;
+    REQUIRE_FALSE(canonical_client_chain(policy_broken.client_cert_pem).has_value());
+    REQUIRE_FALSE(validate_stored_tls(policy_broken).has_value());
+    rig.backend.conn->spec.tls = policy_broken;
+    Connection other = *rig.backend.conn;
+    other.id = 8;
+    other.spec.slug = "others";
+    other.spec.tls = ids.settings();
+    rig.backend.by_id[8] = other;
+
+    CHECK(rig.tick() == 1);
+    CHECK(source.loads() == 1);
+    CHECK(rig.transport.sends == 0);
+    CHECK_FALSE(rig.logged("audit:outbound.request.send_intent"));
+    CHECK(rig.backend.settles.empty()); // no attempt row
+    REQUIRE(rig.backend.releases.size() == 1);
+    CHECK(rig.backend.releases[0].to == S::RetryWait);
+    CHECK(rig.backend.releases[0].reason == "client_key_unavailable");
+    CHECK(rig.counter(kRefused, "reason", "client_key_unavailable") == 1.0);
+    CHECK(rig.counter(kRefused, "reason", "connection_invalid") == 0.0);
+    CHECK(held_rows(rig) == 1);
+    check_key_not_shown(rig, ids);
+
+    // A request of the other connection, whose chain the policy accepts, is delivered.
+    auto delivered = rig.record();
+    delivered.connection_id = 8;
+    rig.backend.queue = {delivered};
+    CHECK(rig.tick() == 1);
+    CHECK(rig.transport.sends == 1);
+    REQUIRE(rig.transport.seen.has_value());
+    CHECK(rig.transport.seen->client_identity != nullptr);
+    REQUIRE_FALSE(rig.backend.settles.empty());
+    CHECK(rig.backend.settles.back().to == S::Delivered);
+}
+
+TEST_CASE("sender client key: a stored spec broken in another way still ends the request, whatever "
+          "its chain",
+          "[outbound_sender][outbound_client_key]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    ClientIdentityFixture ids;
+    CountingIdentitySource source{ids.source()};
+    Rig rig{0ms, 1, false, &source};
+    auto policy_broken = ids.settings();
+    policy_broken.client_cert_pem += policy_broken.client_cert_pem;
+    rig.backend.conn->spec.tls = policy_broken;
+    rig.backend.conn->spec.host = "10.0.0.1";
+    CHECK(rig.tick() == 1);
+    CHECK(source.loads() == 0);
+    CHECK(rig.transport.sends == 0);
+    REQUIRE(rig.backend.releases.size() == 1);
+    CHECK(rig.backend.releases[0].to == S::Dead);
+    CHECK(rig.counter(kRefused, "reason", "connection_invalid") == 1.0);
+}
+
 TEST_CASE("sender client key: an expired certificate holds under its own reason, and sends again "
           "once the clock is right",
           "[outbound_sender][outbound_client_key]") {

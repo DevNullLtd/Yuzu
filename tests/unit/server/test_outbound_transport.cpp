@@ -2083,6 +2083,13 @@ TEST_CASE("outbound_transport: settings at their defaults, a plain http address,
 
 // ── Our client certificate (TLS) ─────────────────────────────────────────────
 
+namespace yuzu::server::outbound {
+/// Reaches the private constructor of an identity that holds nothing.
+struct ClientIdentityTestAccess {
+    static ClientIdentityPtr nothing() { return ClientIdentityPtr{new ClientIdentity()}; }
+};
+} // namespace yuzu::server::outbound
+
 namespace {
 
 constexpr const char* kClientKey = "client-a";
@@ -2115,10 +2122,6 @@ ob::PreparedRequest identity_request(const fv::Listener& l, std::optional<ob::Tl
     r.client_identity = std::move(identity);
     return r;
 }
-
-struct SslCtxFree {
-    void operator()(SSL_CTX* c) const noexcept { SSL_CTX_free(c); }
-};
 
 } // namespace
 
@@ -2346,50 +2349,25 @@ TEST_CASE("outbound_transport: an identity that cannot be put on the connection 
           "without it (client certificate)",
           "[outbound_transport][outbound_client_certificate]") {
     const ClientFixture fx;
-    // Our key under an intermediate with a 1024-bit RSA key: the text rules judge the key of the
-    // first certificate only, and a client context at the default security level refuses the
-    // intermediate, so the identity builds and then cannot be applied.
-    const auto root_key = oc::make_key(oc::KeyKind::Ec256);
-    const auto weak_key = oc::make_key(oc::KeyKind::Rsa1024);
-    const auto our_key = gwpeer::detail::load_private_key(fx.pki.leaf.key_pem);
-    oc::CertSpec authority;
-    authority.authority = true;
-    authority.cn = "Yuzu Weak Test Root";
-    const auto root = oc::make_cert(root_key.get(), authority);
-    authority.cn = "Yuzu Weak Test Intermediate";
-    authority.serial = 2;
-    const auto inter = oc::make_cert(weak_key.get(), authority, root.cert.get(), root_key.get());
-    auto leaf_spec = oc::client_leaf_spec();
-    leaf_spec.serial = 3;
-    const auto leaf = oc::make_cert(our_key.get(), leaf_spec, inter.cert.get(), weak_key.get());
-    {
-        const std::unique_ptr<SSL_CTX, SslCtxFree> probe{SSL_CTX_new(TLS_client_method())};
-        REQUIRE(probe);
-        REQUIRE(SSL_CTX_use_certificate(probe.get(), leaf.cert.get()) == 1);
-        REQUIRE(SSL_CTX_add1_chain_cert(probe.get(), inter.cert.get()) != 1);
-        ERR_clear_error();
-    }
-    const auto weak_chain = ob::canonical_client_chain(leaf.pem + inter.pem);
-    REQUIRE(weak_chain.has_value());
-    auto weak = fx.settings();
-    weak.client_cert_pem = *weak_chain;
-    const auto weak_identity = fx.identity(weak);
+    // An identity that holds nothing cannot be applied. A load never returns one (it tries the pair
+    // on a scratch context first), so this is the only way to reach the refusal in the transport.
+    const auto settings = fx.settings();
+    const auto nothing = ob::ClientIdentityTestAccess::nothing();
     // The vendor asks only optionally, so a send with no certificate would be served: it is the
     // transport that must refuse.
     fv::Listener l{asking_listener(fv::ClientAuth::Optional, fx.pki.root.cert_pem)};
     REQUIRE(l.ok());
     auto t = make_transport(test_config());
 
-    const auto good_settings = fx.settings();
-    const auto control = timed_send(
-        t, identity_request(l, good_settings, fx.identity(good_settings)), deadline_in(3s));
+    const auto control =
+        timed_send(t, identity_request(l, settings, fx.identity(settings)), deadline_in(3s));
     YUZU_CHECK_SEND(control.r, O::Definite, R::Complete);
 
     ob::SendResult r;
     std::string log;
     {
         yuzu::test::LogCapture logs;
-        r = t.send(identity_request(l, weak, weak_identity), deadline_in(3s));
+        r = t.send(identity_request(l, settings, nothing), deadline_in(3s));
         logs.stop();
         log = logs.text();
     }
@@ -2403,5 +2381,81 @@ TEST_CASE("outbound_transport: an identity that cannot be put on the connection 
     CHECK(l.accepted() == 1);
 }
 
+TEST_CASE("outbound_transport: a vendor that asks for a certificate but takes only RSA or ECDSA "
+          "signatures is served without ours when our key is Ed25519 (client certificate)",
+          "[outbound_transport][outbound_client_certificate]") {
+    // The certificate and key are on the connection either way; the vendor sees the certificate
+    // only when it asks and accepts the key's signature type. Here it asks and does not accept it:
+    // the TLS library sends an empty certificate, the handshake completes and the request goes.
+    const auto ed = oc::make_pki(oc::KeyKind::Ed25519);
+    const auto ec = oc::make_pki(oc::KeyKind::Ec256);
+    ClientKeyFolder keys;
+    keys.put("client-ed", oc::key_pem(ed.leaf_key.get()));
+    keys.put("client-ec", oc::key_pem(ec.leaf_key.get()));
+    const auto settings_of = [](const oc::Pki& pki, std::string key) {
+        auto chain = ob::canonical_client_chain(pki.chain());
+        REQUIRE(chain.has_value());
+        ob::TlsSettings s;
+        s.client_cert_pem = std::move(*chain);
+        s.client_key = std::move(key);
+        return s;
+    };
+    const auto ed_settings = settings_of(ed, "client-ed");
+    const auto ec_settings = settings_of(ec, "client-ec");
+
+    struct Version {
+        int min;
+        int max;
+        const char* name;
+    };
+    const Version versions[] = {{0, TLS1_2_VERSION, "TLSv1.2"},
+                                {TLS1_3_VERSION, TLS1_3_VERSION, "TLSv1.3"}};
+    for (const auto& v : versions) {
+        INFO(v.name);
+        auto options = asking_listener(fv::ClientAuth::Optional, ed.root.pem + ec.root.pem, v.min, v.max);
+        options.client_sigalgs = "ECDSA+SHA256:RSA+SHA256";
+        fv::Listener l{options};
+        REQUIRE(l.ok());
+        auto t = make_transport(test_config());
+
+        const auto not_shown = timed_send(
+            t, identity_request(l, ed_settings, keys.load(ed_settings)), deadline_in(3s));
+        // Control: a key the vendor does accept is shown, to the same listener.
+        const auto shown = timed_send(
+            t, identity_request(l, ec_settings, keys.load(ec_settings)), deadline_in(3s));
+        YUZU_CHECK_SEND(not_shown.r, O::Definite, R::Complete);
+        YUZU_CHECK_SEND(shown.r, O::Definite, R::Complete);
+        const auto cs = settled(l, 2);
+        INFO(describe(cs));
+        REQUIRE(cs.size() == 2);
+        CHECK(cs[0].tls_version == v.name);
+        CHECK(cs[0].client_cert_requested);
+        CHECK(cs[0].head_complete);
+        CHECK(cs[0].client_chain_sha256.empty());
+        CHECK(cs[1].client_cert_requested);
+        CHECK(cs[1].head_complete);
+        CHECK(cs[1].client_chain_sha256.size() == 2);
+    }
+}
+
+TEST_CASE("outbound_transport: a vendor that does not ask for a certificate is served and sees none "
+          "(client certificate)",
+          "[outbound_transport][outbound_client_certificate]") {
+    const ClientFixture fx;
+    fv::Listener l{tls_listener()};
+    REQUIRE(l.ok());
+    auto t = make_transport(test_config());
+    const auto settings = fx.settings();
+
+    const auto tr = timed_send(t, identity_request(l, settings, fx.identity(settings)), deadline_in(3s));
+    YUZU_CHECK_SEND(tr.r, O::Definite, R::Complete);
+    const auto cs = settled(l, 1);
+    INFO(describe(cs));
+    REQUIRE(cs.size() == 1);
+    CHECK(cs[0].tls_handshake_done);
+    CHECK(cs[0].head_complete);
+    CHECK_FALSE(cs[0].client_cert_requested);
+    CHECK(cs[0].client_chain_sha256.empty());
+}
 
 #endif // !YUZU_TSAN_BUILD

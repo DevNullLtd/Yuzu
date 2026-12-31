@@ -137,6 +137,8 @@ T_PV_MASK = "preview: personal values are masked by their type"
 T_PV_CREDENTIAL = "preview: the credential header is listed by name and never has a value"
 T_PV_TOKEN = "preview token: changes with each input it names"
 T_PV_NEXT = "preview: a dead request previews as the next generation's send"
+T_PV_STORED_CHAIN = ("preview: a stored client chain that the write policy refuses is not a "
+                     "refusal, and another broken field still is")
 
 
 # --- patch helpers: each returns a function text -> text that raises ValueError on a bad anchor ---
@@ -347,6 +349,11 @@ MUTANTS = [
               '        fault = Error::OutcomeUnknown;\n',
               'whether the replay was made: say so, never\n        // "failed".\n'
               '        (void)0;\n')]),
+    # 29 the preview judges the connection by the policy of a write: a stored client chain that the
+    # policy refuses ends the replay as connection_invalid
+    ("29-preview-judges-a-stored-chain-by-the-write-policy", T_PV_STORED_CHAIN, [
+        (PREVIEW_CPP, in_region(BUILD_PREVIEW, FN_END, "validate_stored_connection(",
+                                "validate_connection("))]),
 ]
 
 

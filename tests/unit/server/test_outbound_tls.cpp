@@ -1125,6 +1125,72 @@ TEST_CASE("outbound_tls: validate_tls judges the client members", "[outbound_tls
     }
 }
 
+TEST_CASE("outbound_tls: validate_stored_tls reads a client chain by its form", "[outbound_tls]") {
+    using F = ob::TlsFault;
+    const auto pki = oc::make_pki();
+    const std::string chain = pki.chain();
+
+    // A chain that breaks only the write policy.
+    oc::CertSpec server_only;
+    server_only.ext_key_usage = "serverAuth";
+    const auto not_client = oc::make_pki(oc::KeyKind::Ec256, server_only);
+    const auto weak = oc::make_pki(oc::KeyKind::Rsa1024);
+    const std::string wrong_order = pki.inter.pem + pki.leaf.pem;
+
+    SECTION("a good chain passes both") {
+        CHECK(ob::validate_tls(client_settings(chain, "vendor-a")) == std::nullopt);
+        CHECK(ob::validate_stored_tls(client_settings(chain, "vendor-a")) == std::nullopt);
+    }
+    SECTION("a chain that breaks only the policy: refused on a write, read as stored") {
+        for (const std::string& broken : {not_client.chain(), weak.chain(), wrong_order}) {
+            const auto s = client_settings(broken, "vendor-a");
+            CHECK(ob::validate_tls(s).has_value());
+            CHECK(ob::validate_stored_tls(s) == std::nullopt);
+        }
+        CHECK(ob::validate_tls(client_settings(not_client.chain(), "k")) ==
+              F::ClientCertificateUnusable);
+        CHECK(ob::validate_tls(client_settings(wrong_order, "k")) == F::ClientChainOrder);
+    }
+    SECTION("every other rule refuses in both") {
+        const auto both = [](const ob::TlsSettings& s, F fault) {
+            CHECK(ob::validate_tls(s) == fault);
+            CHECK(ob::validate_stored_tls(s) == fault);
+        };
+        both(client_settings(replace_all(chain, "\n", "\r\n"), "k"), F::NotCanonical);
+        both(client_settings("\n" + chain, "k"), F::NotCanonical);
+        both(client_settings(chain, ""), F::ClientPairIncomplete);
+        both(client_settings("", "vendor-a"), F::ClientPairIncomplete);
+        both(client_settings(chain, "Vendor"), F::ClientKeyName);
+        both(client_settings(chain, "_a"), F::ClientKeyName);
+        both(client_settings("", ""), F::Empty);
+        both(client_settings("x", "k"), F::ClientChainNotCertificates);
+        both(client_settings(std::string(ob::kMaxClientChainBytes + 1, 'x'), "k"),
+             F::ClientChainTooLarge);
+        both(client_settings(repeat(pki.leaf.pem, ob::kMaxClientChainCertificates + 1), "k"),
+             F::ClientChainTooMany);
+        both(client_settings(oc::key_pem(pki.leaf_key.get()), "k"), F::ClientChainNotCertificates);
+
+        auto bad_pins = client_settings(chain, "k");
+        bad_pins.spki_pins = {"x"};
+        both(bad_pins, F::PinMalformed);
+        auto bad_bundle = client_settings(chain, "k");
+        bad_bundle.ca_pem = "x";
+        both(bad_bundle, F::CaNotCertificates);
+    }
+    SECTION("a stored chain that is not canonical is refused even when its policy is not judged") {
+        CHECK(ob::validate_stored_tls(client_settings(not_client.chain() + "\n", "k")) ==
+              F::NotCanonical);
+    }
+    SECTION("the policy of the chain is the only thing switched off") {
+        // A good chain with a policy-breaking later certificate still reads as stored; the trust
+        // members and the floor are judged as for a write.
+        auto s = client_settings(not_client.chain(), "vendor-a");
+        s.ca_pem = "x";
+        CHECK(ob::validate_stored_tls(s) == F::CaNotCertificates);
+        CHECK(ob::validate_stored_tls(settings("", {})) == F::Empty);
+    }
+}
+
 TEST_CASE("outbound_tls: the client members take no part in the trust rules", "[outbound_tls]") {
     const auto pki = oc::make_pki();
     auto with_client = client_settings(pki.chain(), "vendor-a");

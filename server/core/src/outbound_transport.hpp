@@ -98,8 +98,9 @@ struct PreparedRequest {
     /// Our certificate and key for this request, loaded by the caller for this attempt. Held
     /// exactly when `tls` names a client certificate (`client_identity_present`): an https request
     /// where one is there and the other is not ends NotSent `InvalidRequest`, before any lookup.
-    /// An identity that cannot be put on the connection ends the call NotSent: a request never
-    /// goes out without the certificate its settings name.
+    /// An identity that cannot be put on the connection ends the call NotSent. One that is put on
+    /// it is shown to the vendor only when the vendor asks for a certificate and accepts the key's
+    /// signature type; otherwise the request is sent without it, and nothing here reports that.
     std::shared_ptr<const ClientIdentity> client_identity{};
 };
 

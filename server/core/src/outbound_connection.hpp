@@ -315,6 +315,14 @@ struct UpdateResult {
 [[nodiscard]] std::optional<ConnectionError>
 validate_connection(const ConnectionSpec& spec, const DefinitionCatalogue& catalogue);
 
+/// validate_connection for a spec read from the store: the same rules, except that the certificates
+/// of a client chain are not judged for key type and size, client use, order or signature
+/// (validate_stored_tls). A stored chain that the policy of a write refuses is still a connection:
+/// its requests are held when the client identity cannot be loaded, never ended. Writes use
+/// validate_connection.
+[[nodiscard]] std::optional<ConnectionError>
+validate_stored_connection(const ConnectionSpec& spec, const DefinitionCatalogue& catalogue);
+
 /// The fault of `credential` for `scheme`, or nullopt. `None` takes no credential and every other
 /// scheme needs one. A credential whose header value would be over kMaxHeaderValueBytes is refused.
 /// For oauth2_client_credentials `user` is the client id (one or more visible ASCII bytes, no

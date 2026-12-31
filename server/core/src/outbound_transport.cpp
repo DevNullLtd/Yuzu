@@ -37,12 +37,20 @@
 /// skip those checks. Our own certificate and key, when the settings name them, come from the
 /// request's identity and go onto the client's context in the same step; an identity that cannot
 /// be applied is a setting that cannot be applied. A setting that cannot be applied ends the
-/// attempt NotSent `LocalResourceUnavailable`, before `send`: nothing falls back to other trust or
-/// to no certificate. A refusal by the chain, the host name, a pin or the floor ends the
-/// connection during or right after the handshake, before any request byte. A vendor's refusal of
-/// our certificate is a TLS alert and the transport adds no rule for it: under TLS 1.2 it comes
-/// before our side of the handshake ends (NotSent, no request byte); under TLS 1.3 it comes after,
-/// when the request may already be written (Ambiguous).
+/// attempt NotSent `LocalResourceUnavailable`, before `send`: nothing falls back to other trust,
+/// and an identity that cannot be put on the context is never replaced by none. A refusal by the
+/// chain, the host name, a pin or the floor ends the connection during or right after the
+/// handshake, before any request byte.
+///
+/// OUR CERTIFICATE IS SHOWN ONLY WHEN ASKED. The certificate and key are always put on the
+/// connection, but the vendor receives the certificate only when it asks for one and accepts the
+/// key's signature type. A vendor that does not ask, or asks for signature types that exclude our
+/// key's, is sent the request without it, and nothing here reports that. A vendor that asks during
+/// the first handshake and refuses our certificate sends a TLS alert, and the transport adds no
+/// rule for it: under TLS 1.2 it comes before our side of the handshake ends (NotSent, no request
+/// byte); under TLS 1.3 it comes after, when the request may already be written (Ambiguous). A
+/// vendor that asks later, by renegotiation under TLS 1.2, can refuse after the request was
+/// written; that send is unclear.
 
 #include "outbound_transport.hpp"
 
@@ -485,7 +493,7 @@ private:
         const auto version = floor_version(tls.min_version);
         if (!version || !httplib::tls::set_min_version(ctx, *version))
             return false;
-        // Our certificate: a request whose settings name one is never sent without it.
+        // Our certificate and key: an identity that cannot be put on the context ends the attempt.
         if (call.request.client_identity &&
             !apply_client_identity(static_cast<ssl_ctx_st*>(ctx), *call.request.client_identity))
             return false;

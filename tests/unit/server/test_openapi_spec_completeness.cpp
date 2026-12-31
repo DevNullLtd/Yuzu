@@ -4505,7 +4505,22 @@ TEST_CASE("openapi_spec_json(): the outbound connection routes document the tls 
     CHECK(input.at("properties").at("ca_pem").at("maxLength") == 24576);
     CHECK(input.at("properties").at("client_cert_pem").at("maxLength") == 12288);
     CHECK(input.at("properties").at("client_key").at("maxLength") == 64);
-    CHECK(input.at("properties").at("client_key").at("pattern") == "^[a-z0-9][a-z0-9_-]{0,63}$");
+    // The empty text is allowed and means none: a read shows an empty name for a connection without
+    // a client certificate, so a client that checks a body against the schema can send it back.
+    const std::string key_pattern = input.at("properties").at("client_key").at("pattern");
+    CHECK(key_pattern == "^([a-z0-9][a-z0-9_-]{0,63})?$");
+    CHECK(has(input.at("properties").at("client_key").at("description"), "Empty means none"));
+    {
+        const std::regex key_rule(key_pattern);
+        CHECK(std::regex_match(std::string{}, key_rule));
+        CHECK(std::regex_match(std::string{"vendor-a"}, key_rule));
+        CHECK(std::regex_match(std::string(64, 'a'), key_rule));
+        CHECK_FALSE(std::regex_match(std::string(65, 'a'), key_rule));
+        CHECK_FALSE(std::regex_match(std::string{"_a"}, key_rule));
+        CHECK_FALSE(std::regex_match(std::string{"-a"}, key_rule));
+        CHECK_FALSE(std::regex_match(std::string{"A"}, key_rule));
+        CHECK_FALSE(std::regex_match(std::string{"a/b"}, key_rule));
+    }
     CHECK_FALSE(input.at("properties").contains("client_certificate"));
     CHECK(input.at("properties").at("spki_pins").at("maxItems") == 8);
     CHECK(input.at("properties").at("spki_pins").at("items").at("minLength") == 44);
@@ -4516,6 +4531,11 @@ TEST_CASE("openapi_spec_json(): the outbound connection routes document the tls 
     CHECK(has(input.at("description"), "not a secret"));
     CHECK(has(input.at("description"), "bad_client_key"));
     CHECK(has(input.at("description"), "client_key_source_unavailable"));
+    CHECK(has(input.at("description"), "does not occur in a running server"));
+    // What the vendor receives, and who sends.
+    CHECK(has(input.at("description"), "only when it asks for one"));
+    CHECK(has(input.at("description"), "Only the server that leads sends"));
+    CHECK(has(input.at("description"), "pause, resume and delete work"));
     CHECK(has(input.at("description"), "400 bad_body"));
 
     const auto body_schema = [&](const char* path, const char* method) -> const json& {

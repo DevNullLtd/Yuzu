@@ -650,7 +650,17 @@ MUTANTS = [
     # --- the TLS trust settings. Each comment names the test case that kills the mutant. ---
     # "connection: TLS settings that validate_tls refuses are BadTls"
     ("145-tls-settings-not-validated", "outbound_connection.cpp", [
-        ("if (spec.tls && validate_tls(*spec.tls))", "if (false && spec.tls && validate_tls(*spec.tls))")]),
+        ("if (spec.tls && (stored ? validate_stored_tls(*spec.tls) : validate_tls(*spec.tls)))",
+         "if (false && spec.tls && validate_tls(*spec.tls))")]),
+    # "connection: validate_stored_connection reads a client chain by its form and keeps every other
+    # rule" (the stored check judges the policy of a write)
+    ("199-stored-connection-judged-by-the-write-policy", "outbound_connection.cpp", [
+        ("(stored ? validate_stored_tls(*spec.tls) : validate_tls(*spec.tls))",
+         "validate_tls(*spec.tls)")]),
+    # "connection: a bad client certificate or key name is BadTls" (a write skips the policy)
+    ("200-write-connection-skips-the-chain-policy", "outbound_connection.cpp", [
+        ("(stored ? validate_stored_tls(*spec.tls) : validate_tls(*spec.tls))",
+         "validate_stored_tls(*spec.tls)")]),
     ("146-tls-fault-answered-as-another-error", "outbound_connection.cpp", [
         ("        return Error::BadTls;", "        return Error::BadQuotaGroup;")]),
     # "connection: the token endpoint takes the connection's TLS settings only when it is the
@@ -754,7 +764,11 @@ MUTANTS = [
         ("    if (!floor)\n        return false;\n    TlsSettings read;\n    read.min_version = *floor;",
          "    TlsSettings read;\n    read.min_version = floor.value_or(TlsFloor::Tls13);")]),
     ("170-tls-row-not-validated", "outbound_connection_store.cpp", [
-        ("    if (validate_tls(read))\n        return false;\n", "")]),
+        ("    if (validate_stored_tls(read))\n        return false;\n", "")]),
+    # "a stored client chain that the write policy refuses is read, listed and described"
+    ("198-tls-row-judged-by-the-write-policy", "outbound_connection_store.cpp", [
+        ("    if (validate_stored_tls(read))\n        return false;\n",
+         "    if (validate_tls(read))\n        return false;\n")]),
     # "the sealed plaintext binds the digest of a CA bundle and pins, and nothing else of the
     # settings"
     ("171-trust-digest-not-sealed", "outbound_connection_store.cpp", [

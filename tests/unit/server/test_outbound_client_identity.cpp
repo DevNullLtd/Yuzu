@@ -13,8 +13,11 @@
 #error "outbound_client_identity.hpp must not include an OpenSSL header"
 #endif
 
+#include "../../../server/core/src/key_provider.hpp" // after the check above: it includes OpenSSL
+
 #include "outbound_client_cert_support.hpp"
 
+#include "../test_bounded_return.hpp"
 #include "../test_helpers.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -26,6 +29,10 @@
 #include <spdlog/sinks/ostream_sink.h>
 #include <spdlog/spdlog.h>
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <ctime>
 #include <expected>
@@ -33,10 +40,15 @@
 #include <fstream>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <span>
 #include <sstream>
+#include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -176,11 +188,12 @@ TEST_CASE("outbound_client_identity: shape of the interface", "[outbound_client_
 
 TEST_CASE("outbound_client_identity: client_identity_present", "[outbound_client_identity]") {
     const ob::ClientIdentityPtr none;
-    // Only the pointer matters: a null deleter and a stand-in address, never dereferenced.
-    static int stand_in = 0;
+    // Only the pointer matters: a null deleter and a stand-in address, never dereferenced. The
+    // storage is aligned for any object, so the pointer is a valid one for the type.
+    alignas(std::max_align_t) static char stand_in[sizeof(void*) * 8];
     const ob::ClientIdentityPtr some{
         std::shared_ptr<const ob::ClientIdentity>{},
-        reinterpret_cast<const ob::ClientIdentity*>(&stand_in)};
+        reinterpret_cast<const ob::ClientIdentity*>(stand_in)};
 
     ob::TlsSettings plain;
     plain.min_version = ob::TlsFloor::Tls13;
@@ -428,10 +441,10 @@ TEST_CASE("outbound_client_identity: a key file that cannot be used holds the se
         const Rig rig;
         REQUIRE(::mkfifo(rig.file("vendor-a").c_str(), 0600) == 0);
         const auto source = rig.source();
-        // A read that blocked would never return: the alarm ends the process instead.
-        ::alarm(20);
-        const auto fault = fault_of(source.load(settings_for(pki)));
-        ::alarm(0);
+        // A read that blocked would never return: the watchdog ends the process, naming the call.
+        std::optional<Fault> fault;
+        yuzu::test::must_return_within(yuzu::test::kReturnBound, "the load of a named pipe",
+                                       [&] { fault = fault_of(source.load(settings_for(pki))); });
         CHECK(fault == Fault::KeyUnavailable);
     }
     SECTION("a name that is not a key name never reaches the disk") {
@@ -802,6 +815,287 @@ TEST_CASE("outbound_client_identity: a name that is not a key name is not logged
     CHECK(log.find("shadow") == std::string::npos);
     CHECK(log.find("..") == std::string::npos);
     CHECK_FALSE(log.empty());
+}
+
+
+// ── The bounded read of the key file ─────────────────────────────────────────
+
+namespace {
+
+using KeyRead = std::expected<yuzu::server::SecureBuffer, yuzu::server::StrictKeyFault>;
+using Clock = std::chrono::steady_clock;
+
+yuzu::server::SecureBuffer secure_bytes(const std::string& text) {
+    return yuzu::server::SecureBuffer(std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t*>(text.data()), text.size()));
+}
+
+/// A latch that readers wait on. It opens once and stays open.
+class Latch {
+public:
+    void open() {
+        {
+            const std::lock_guard lk(mu_);
+            open_ = true;
+        }
+        cv_.notify_all();
+    }
+    void wait() {
+        std::unique_lock lk(mu_);
+        cv_.wait(lk, [this] { return open_; });
+    }
+
+private:
+    std::mutex mu_;
+    std::condition_variable cv_;
+    bool open_ = false;
+};
+
+/// The lines of a log that carry `word`.
+std::size_t lines_with(const std::string& log, std::string_view word) {
+    std::size_t n = 0;
+    std::istringstream in(log);
+    for (std::string line; std::getline(in, line);) {
+        if (line.find(word) != std::string::npos)
+            ++n;
+    }
+    return n;
+}
+
+} // namespace
+
+TEST_CASE("outbound_client_identity: a read that does not return is refused at its bound, and takes "
+          "the slot until it does",
+          "[outbound_client_identity][bounded_read]") {
+    using Fault = ob::ClientIdentityFault;
+    using namespace std::chrono_literals;
+    const Rig rig;
+    const auto pki = oc::make_pki();
+    const auto s = settings_for(pki);
+    const std::string good = oc::key_pem(pki.leaf_key.get());
+    // Long enough that a refusal which waited for it would be seen, also under a sanitizer.
+    const auto bound = std::chrono::milliseconds(1000) * yuzu::test::kSpinScale;
+
+    const auto gate = std::make_shared<Latch>();
+    const auto entered = std::make_shared<std::atomic<int>>(0);
+    // Declared after what it releases; it runs first, also when an assertion below fails.
+    const yuzu::test::ScopeExit release_at_end{[gate] { gate->open(); }};
+    // A backstop: if a load ever waits for the read itself, the read is let go after twenty
+    // bounds, so that the case ends in failed checks and not in a hang.
+    std::jthread backstop([gate, bound](std::stop_token stop) {
+        std::mutex mu;
+        std::condition_variable_any cv;
+        std::unique_lock lk(mu);
+        cv.wait_for(lk, stop, bound * 20, [] { return false; });
+        gate->open();
+    });
+    const ob::FileClientIdentitySource source(
+        rig.folder, [at = rig.now] { return at; },
+        [gate, entered, good](std::string_view) -> KeyRead {
+            entered->fetch_add(1);
+            gate->wait();
+            return secure_bytes(good);
+        },
+        bound);
+
+    LogCapture capture;
+    yuzu::test::must_return_within(yuzu::test::kReturnBound, "loads of a source whose read is stuck", [&] {
+        // The first load gives up at the bound, not before and not long after.
+        const auto began = Clock::now();
+        CHECK(fault_of(source.load(s)) == Fault::KeyUnavailable);
+        const auto waited = Clock::now() - began;
+        CHECK(waited >= bound - 100ms);
+        CHECK(waited < bound * 2);
+
+        // While that read is stuck, another load is refused at once and starts no read.
+        const auto second_began = Clock::now();
+        CHECK(fault_of(source.load(s)) == Fault::KeyUnavailable);
+        CHECK(Clock::now() - second_began < bound / 3);
+        CHECK(entered->load() == 1);
+
+        // The read returns, late and with a good key. Its result is dropped, the slot is given
+        // back, and a load succeeds.
+        gate->open();
+        CHECK(yuzu::test::spin_until([&] { return source.load(s).has_value(); }, 10s));
+        CHECK(source.load(s));
+    });
+
+    const std::string log = capture.text();
+    CAPTURE(log);
+    CHECK(lines_with(log, "vendor-a") >= 2);
+    CHECK(lines_with(log, "timeout") >= 2);
+    CHECK(log.find(rig.folder.string()) == std::string::npos);
+    CHECK(log.find("BEGIN") == std::string::npos);
+}
+
+TEST_CASE("outbound_client_identity: a source destroyed while its read is blocked is safe",
+          "[outbound_client_identity][bounded_read]") {
+    using namespace std::chrono_literals;
+    const Rig rig;
+    const auto pki = oc::make_pki();
+    const auto s = settings_for(pki);
+    const std::string good = oc::key_pem(pki.leaf_key.get());
+
+    const auto gate = std::make_shared<Latch>();
+    const yuzu::test::ScopeExit release_at_end{[gate] { gate->open(); }};
+    // Only the reader keeps this alive: it goes when the worker lets go of the reader.
+    auto canary = std::make_shared<int>(0);
+    const std::weak_ptr<int> alive = canary;
+    auto source = std::make_unique<ob::FileClientIdentitySource>(
+        rig.folder, [at = rig.now] { return at; },
+        [gate, canary, good](std::string_view) -> KeyRead {
+            gate->wait();
+            return secure_bytes(good + std::to_string(*canary));
+        },
+        100ms);
+    canary.reset();
+
+    yuzu::test::must_return_within(yuzu::test::kReturnBound, "the load and the destruction of a source", [&] {
+        CHECK(fault_of(source->load(s)) == ob::ClientIdentityFault::KeyUnavailable);
+        source.reset(); // the worker is still blocked in the reader
+    });
+    CHECK_FALSE(alive.expired()); // the worker still owns the reader
+    gate->open();
+    // The worker returns after its source is gone, drops its result and lets go of the reader.
+    CHECK(yuzu::test::spin_until([&] { return alive.expired(); }, 10s));
+}
+
+TEST_CASE("outbound_client_identity: loads that overlap and are healthy all succeed, one read at a time",
+          "[outbound_client_identity][bounded_read]") {
+    using namespace std::chrono_literals;
+    const Rig rig;
+    const auto pki = oc::make_pki();
+    const auto s = settings_for(pki);
+    const std::string good = oc::key_pem(pki.leaf_key.get());
+
+    const auto running = std::make_shared<std::atomic<int>>(0);
+    const auto peak = std::make_shared<std::atomic<int>>(0);
+    const auto reads = std::make_shared<std::atomic<int>>(0);
+    const ob::FileClientIdentitySource source(
+        rig.folder, [at = rig.now] { return at; },
+        [running, peak, reads, good](std::string_view) -> KeyRead {
+            const int now_running = running->fetch_add(1) + 1;
+            int seen = peak->load();
+            while (now_running > seen && !peak->compare_exchange_weak(seen, now_running)) {
+            }
+            // A read that takes a short while, so that the others arrive during it.
+            std::this_thread::sleep_for(20ms);
+            running->fetch_sub(1);
+            reads->fetch_add(1);
+            return secure_bytes(good);
+        },
+        10s * yuzu::test::kSpinScale);
+
+    constexpr std::size_t kLoads = 6;
+    const auto start = std::make_shared<Latch>();
+    const yuzu::test::ScopeExit release_at_end{[start] { start->open(); }};
+    std::vector<char> succeeded(kLoads, 0);
+    yuzu::test::must_return_within(yuzu::test::kReturnBound, "overlapping loads", [&] {
+        std::vector<std::jthread> threads;
+        for (std::size_t i = 0; i < kLoads; ++i) {
+            threads.emplace_back([&, i] {
+                start->wait();
+                succeeded[i] = source.load(s).has_value() ? 1 : 0;
+            });
+        }
+        start->open();
+    });
+    for (const char ok : succeeded)
+        CHECK(ok == 1);
+    CHECK(reads->load() == static_cast<int>(kLoads));
+    CHECK(peak->load() == 1);
+}
+
+TEST_CASE("outbound_client_identity: a reader that throws or answers a fault is a refused load",
+          "[outbound_client_identity][bounded_read][log]") {
+    using Fault = ob::ClientIdentityFault;
+    using yuzu::server::StrictKeyFault;
+    const Rig rig;
+    const auto pki = oc::make_pki();
+    const auto s = settings_for(pki);
+    const std::string good = oc::key_pem(pki.leaf_key.get());
+
+    struct Case {
+        const char* what;
+        std::function<KeyRead()> answer;
+        const char* cause;
+    };
+    const std::vector<Case> cases{
+        {"throws", []() -> KeyRead { throw std::runtime_error("reader failed"); }, "unreadable"},
+        {"BadName", [] { return KeyRead(std::unexpected(StrictKeyFault::BadName)); }, "unsafe"},
+        {"Missing", [] { return KeyRead(std::unexpected(StrictKeyFault::Missing)); }, "missing"},
+        {"Unsafe", [] { return KeyRead(std::unexpected(StrictKeyFault::Unsafe)); }, "unsafe"},
+        {"TooLarge", [] { return KeyRead(std::unexpected(StrictKeyFault::TooLarge)); }, "too_large"},
+        {"ReadFailed", [] { return KeyRead(std::unexpected(StrictKeyFault::ReadFailed)); },
+         "unreadable"},
+        {"Unsupported", [] { return KeyRead(std::unexpected(StrictKeyFault::Unsupported)); },
+         "unsupported"},
+    };
+    for (const auto& c : cases) {
+        DYNAMIC_SECTION(c.what) {
+            const ob::FileClientIdentitySource source(
+                rig.folder, [at = rig.now] { return at; },
+                [answer = c.answer](std::string_view) { return answer(); });
+            LogCapture capture;
+            CHECK(fault_of(source.load(s)) == Fault::KeyUnavailable);
+            // The slot is free at once: the next load is not held up by the one that failed.
+            CHECK(fault_of(source.load(s)) == Fault::KeyUnavailable);
+            const std::string log = capture.text();
+            CAPTURE(log);
+            CHECK(lines_with(log, c.cause) == 2);
+            CHECK(lines_with(log, "vendor-a") == 2);
+            CHECK(log.find("reader failed") == std::string::npos);
+        }
+    }
+    SECTION("a reader that answers a key is as good as the file") {
+        const ob::FileClientIdentitySource source(
+            rig.folder, [at = rig.now] { return at; },
+            [good](std::string_view name) -> KeyRead {
+                // The worker passes the key's name, nothing else.
+                if (name != "vendor-a")
+                    return std::unexpected(StrictKeyFault::Missing);
+                return secure_bytes(good);
+            });
+        CHECK(source.load(s));
+    }
+}
+
+TEST_CASE("outbound_client_identity: a pair the TLS library will not use is refused as unusable",
+          "[outbound_client_identity][log]") {
+    using Fault = ob::ClientIdentityFault;
+    const Rig rig;
+    const auto source = rig.source();
+
+    SECTION("an RSA-2048 leaf signed with SHA-1") {
+        oc::CertSpec weak_signature = oc::client_leaf_spec();
+        weak_signature.sha1_signature = true;
+        const auto weak = oc::make_pki(oc::KeyKind::Rsa2048, weak_signature);
+        rig.put("vendor-a", oc::key_pem(weak.leaf_key.get()));
+        LogCapture capture;
+        CHECK(fault_of(source.load(settings_for(weak))) == Fault::KeyUnavailable);
+        const std::string log = capture.text();
+        CAPTURE(log);
+        CHECK(lines_with(log, "unusable") == 1);
+        CHECK(log.find("BEGIN") == std::string::npos);
+
+        // The same key and kind, signed with SHA-256: the control that the rest is as it should be.
+        const auto strong = oc::make_pki(oc::KeyKind::Rsa2048);
+        rig.put("vendor-a", oc::key_pem(strong.leaf_key.get()));
+        CHECK(source.load(settings_for(strong)));
+    }
+    SECTION("a chain with a 1024-bit RSA intermediate") {
+        const auto weak = oc::make_pki(oc::KeyKind::Ec256, oc::client_leaf_spec(), oc::KeyKind::Rsa1024);
+        rig.put("vendor-a", oc::key_pem(weak.leaf_key.get()));
+        LogCapture capture;
+        CHECK(fault_of(source.load(settings_for(weak))) == Fault::KeyUnavailable);
+        const std::string log = capture.text();
+        CAPTURE(log);
+        CHECK(lines_with(log, "unusable") == 1);
+
+        const auto strong = oc::make_pki();
+        rig.put("vendor-a", oc::key_pem(strong.leaf_key.get()));
+        CHECK(source.load(settings_for(strong)));
+    }
 }
 
 #endif

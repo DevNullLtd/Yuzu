@@ -58,10 +58,16 @@ steps with the differences listed in "The automatic check of a class C request".
 key file and builds the identity for the attempt after the credential step (step 5) and before the audit row
 that announces a send (step 8). It covers a send, the automatic check of a class C request and the duplicate
 look. The validity of our own certificate is judged first, before the file is opened. Nothing is cached: each
-attempt reads the file again, uses the key for that attempt and frees it. A failure is a hold
+attempt reads the file again, uses the key for that attempt and frees it. The read of the file has a bound of 5
+seconds, as the token call has 10 and the send 30: it runs on a worker that the sender waits for, only one read
+is outstanding, and while one has not returned every other load is refused at once, so a stalled disk holds the
+requests that need the key and does not park the sender's workers. A failure is a hold
 (`client_key_unavailable` or `client_certificate_expired`, in the table below), so no `send_intent` or
-`attempt` row is written and nothing reaches the vendor. A connection that names a client certificate is never
-sent without it, and a server that has no key source holds the request.
+`attempt` row is written and nothing reaches the vendor for a first send. The certificate and the key are
+always put on the connection; the vendor receives the certificate only when it asks for one and accepts its key
+type and signature type, and a request to a vendor that does not is sent without it, with nothing in Yuzu
+reporting that. Only the server that leads sends, so a key file that is missing on the leader holds every
+request of the connection, and one that is missing on another server shows when that server takes over.
 
 An exception after step 8 is treated as an ambiguous send, never as "not sent".
 
@@ -90,7 +96,7 @@ held and denied by the same rows, with other outcomes: see "What each exit befor
 | The credential cannot be decrypted (the key may recover), or the trust settings it is bound to cannot be checked | hold `credential_unavailable` |
 | OAuth: the token endpoint is down, answered with a transient status, or answered with something that is not a usable token | hold `token_unavailable` |
 | OAuth: the token endpoint refused the client (`401`, `403` or another `4xx`) | hold `token_refused` |
-| The connection names a client certificate, and the key file cannot be used on this server (missing, unsafe, too large, unreadable, protected by a passphrase, not a supported key, not matching the certificate, or no key source) | hold `client_key_unavailable` |
+| The connection names a client certificate, and the key file cannot be used on this server (missing, unsafe, too large, unreadable, protected by a passphrase, not a supported key, not matching the certificate, not read within 5 seconds, or a pair that the TLS library will not use) | hold `client_key_unavailable` |
 | The connection names a client certificate, and the time of the attempt is outside the validity of our own certificate (expired, or not yet valid) | hold `client_certificate_expired` |
 | The render refuses the stored variables | denial `render_fault`; the request's reason is `render_<fault name>`, or `render_bad_variables` when the stored variables cannot be read back |
 | The request cannot be prepared, or the credential does not fit its header | denial `prepare_failed`, `inject_failed` |
@@ -152,8 +158,10 @@ settings](outbound-connections.md#tls-trust-settings)). A certificate that fails
 the host name or a pin, a server below the connection's version floor, and settings that cannot be applied,
 each end the attempt as not sent: no request byte reaches the vendor. A send goes to `retry_wait` with
 the reason `not_sent` and the backoff below, with no cap on attempts. A vendor's refusal of our client
-certificate depends on the TLS version and on whether the request only reads. Under TLS 1.2 the refusal comes
-before any request byte is written, so a mutation is not sent: `retry_wait` with `not_sent`. Under TLS 1.3 it
+certificate depends on the TLS version and on whether the request only reads. Under TLS 1.2 a vendor that
+asks for the certificate during the first handshake refuses before any request byte is written, so a mutation
+is not sent: `retry_wait` with `not_sent`; a vendor that asks later, by renegotiating, can refuse after the
+request was written, and that send is ambiguous. Under TLS 1.3 the refusal
 arrives after our side of the handshake has finished, when the request may have been written, so a mutation is
 ambiguous: `needs_resolution` with `ambiguous_send`, a check for a class C request and an operator for any
 other, and no send again by the sender. A request that only reads goes to `retry_wait` with `read_failed` under
@@ -505,7 +513,9 @@ destination, no `attempt` row is written, and the claim is released unsent after
 as for any hold. The connection is also held in the spacing table for the token's own wait, so the
 requests queued behind it are given back by the spacer without a read, and the token endpoint is not
 called once per request. The cache keeps the failure and its next allowed time: a later request
-inside that time gets the stored answer and makes no call.
+inside that time gets the stored answer and makes no call. This describes a first send or a send tried
+again. The check of an already unclear send is held the same way, but its request stays `needs_resolution`
+and its earlier send may have taken effect; the look of a delivered request is put off by at least 15 minutes.
 
 | Token endpoint answer | Hold | Wait |
 |---|---|---|
@@ -903,7 +913,7 @@ state the settle gave it (an ambiguous send is never repeated; a request that se
 - **Alert rules are samples.** `docs/prometheus/yuzu-alerts.yml` carries a group `yuzu-outbound`
   (dead and expired requests, requests waiting for an operator, a filling queue, a sender that is
   not claiming, an owed audit row, an owed audit row that is holding retries, a refused credential,
-  retention); the three needs-resolution alerts leave out requests whose check is open and before its deadline; it fires only when an operator
+  requests held for a client key or certificate, retention); the three needs-resolution alerts leave out requests whose check is open and before its deadline; it fires only when an operator
   loads that file and routes the alerts, and the [runbook](outbound-runbook.md#alerts-and-what-to-do)
   says what to do for each. Without it the metrics and the audit rows are the signals; an
   operator cancels, resolves or replays a stuck, `needs_resolution` or `dead` request through the REST
