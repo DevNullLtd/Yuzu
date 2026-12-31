@@ -73,9 +73,9 @@
 /// (`POST /api/v1/commands`, a new route whose MCP twin `execute_instruction` already requires a
 /// measurable body, so a REST caller is held to the same contract) and `removals_epoch_bump`
 /// (`POST /api/v1/inventory/removals/epoch-bump`, a tiny destructive-to-consumers admin action whose
-/// gates run in the handler, after httplib has buffered the body) `file_search_jobs` (the file
+/// gates run in the handler, after httplib has buffered the body), `file_search_jobs` (the file
 /// search job routes, whose create body names up to 10000 device ids and whose gates run in the
-/// handler, after httplib has buffered the body) and `outbound_connections` (the body holds a
+/// handler, after httplib has buffered the body), `outbound_connections` (the body holds a
 /// secret and the gates run in the handler, after httplib has buffered the body), and
 /// `outbound_requests` and `outbound_requests_batch` (the bodies hold request variables, and the
 /// gates run in the handler in the same way). Every other

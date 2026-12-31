@@ -161,9 +161,9 @@ to the payload digest, the caller key and the ordering key of every item, to the
 so a call that differs in any of them needs a new approval. A batch whose text would be over 16 KiB is
 refused before an approval is made (`batch_too_large_to_approve`): 25 usual items fit, and six of the largest
 legal items (32 variables each, with long names). Every item is checked before an approval is made and again before it is used.
-If an item would be refused, the call is refused naming the first such item (`item 3: ...`); a refusal for lack of
-room in the queue names no item, and a refusal that is a store fault names the item at which it was met, which is not
-that item's fault. No approval is made or spent. A stopping server refuses the call the same way (an internal error,
+If an item would be refused, the call is refused naming the first such item (`item 3: ...`); `queue_full` names
+no item when each has room alone but all of them together do not. A store fault or a full queue met at an item names
+that item, but is not its fault. No approval is made or spent. A stopping server refuses the call the same way (an internal error,
 `server_stopping`, retry after 5 seconds). If every item is stored already, the call answers
 with those requests and needs no approval. **An approval is spent when the batch starts, even when it then stops
 part way** (the queue filled, the store failed, the 15 second limit, a stopping server): send the batch again with a new
@@ -173,8 +173,9 @@ approval.
 submit, marked with its place (`item=3/40`). The call writes two `outbound.request.submit_batch` rows:
 `attempted` before the first item, and `success` (every item `queued` or `existing`) or `failure` (anything
 else) after the last, with the counts and, when the batch stopped, ` stopped=<reason> at=<i>/<total>`. **A `failure`
-on the call's row does not mean that nothing was queued**: read the entries. After a server crash the `attempted`
-row can have no closing row, for good: the outcome is unknown. Over MCP the call also writes
+on the call's row does not mean that nothing was queued**: read the entries. An `attempted` row without a
+closing row means that the batch still runs, that the server process ended during it, or that the closing row could not be
+stored: the outcome is unknown. Over MCP the call also writes
 `mcp.submit_outbound_request_batch`, which says `success` whenever the call was answered with results. A repeat whose
 items are all stored writes only that row over MCP, and both batch rows over REST. See the [audit log](audit-log.md)
 for the rows of an item.
@@ -191,15 +192,18 @@ holds. The queue limits also bound the submitter.
 
 A client that lost the answer, or a batch that stopped, leaves some items stored. To find out which:
 
-1. Find the audit rows by the correlation id: the `attempted` row of the call, the item rows (`item=N/M`) and the
-   closing row. The closing row can be missing after a crash.
-2. Send the same payload with the same caller keys, never new keys. Read `state` of each `existing` entry.
-3. `key_conflict` after the pack changed means the request is stored: read it, do not give it a new key.
-4. A paused connection refuses a repeat: resume it first. Over MCP a repeat needs a new approval.
-5. A closed client connection or a proxy time-out does not stop a batch. Read the answer of the repeat before sending
-   newer work on the same ordering key, and set a proxy time-out of at least 30 seconds.
-6. When repeats stop at the same place (the stored items use up the 15 seconds), or at an item whose connection row
-   is damaged, send only the items not stored yet, or smaller batches, and repair the connection.
+1. Send the same payload with the same caller keys, never new keys. Read `state` of each `existing` entry.
+2. `key_conflict` after the pack changed means the request is stored: read it, do not give it a new key. Over MCP it
+   refuses the whole repeat, so leave that item out.
+3. A paused connection refuses a repeat: resume it first. Over MCP a repeat needs a new approval.
+4. A closed client connection or a proxy time-out does not stop a batch. Read the answer of the repeat before sending
+   newer work on the same ordering key, and set a proxy time-out of at least 60 seconds.
+5. When repeats stop at the same place (the stored items use up the 15 seconds), or at an item whose connection row
+   is damaged, leave out the items that the last answer showed as `queued` or `existing`, and
+   those of the damaged connection, and repair that connection.
+6. For the record of what happened, read the audit rows: the `attempted` row of the call, the item rows (`item=N/M`)
+   and the closing row, joined by the correlation id. If the answer was lost, find the `attempted` row by the submitter
+   and the time.
 
 ## Ordering requests with an ordering key
 

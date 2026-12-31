@@ -2464,12 +2464,13 @@ TEST_CASE("outbound batch tool: the description answers what an agentic worker a
           "twice",
           "An existing item may have ended unsent, so read its state.",
           "not_attempted means only that this call did not queue the item.",
-          "queue_full names no item and carries retry_after_ms 30000",
+          "queue_full names an item only when there is no room for that item alone, and carries "
+          "retry_after_ms 30000",
           "a store fault or a stopping server 5000",
           "the limit of 15 seconds stopped the batch, the server was stopping, or an earlier item "
           "of the same connection and ordering_key was not queued"})
         CHECK(d.find(phrase) != std::string::npos);
-    // The promise this text replaced is gone.
+    // The text makes no promise that a repeat is safe.
     CHECK(d.find("is safe") == std::string::npos);
     // The limits the text states are the code's.
     static_assert(ob::kMcpBatchMaxItems == 25);

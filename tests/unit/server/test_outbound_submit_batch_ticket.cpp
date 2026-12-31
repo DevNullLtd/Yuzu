@@ -662,7 +662,7 @@ TEST_CASE("batch gate: a stopping server refuses the call as an internal error a
     }
 }
 
-TEST_CASE("batch gate: not stopping, every item is read and the answer is as before",
+TEST_CASE("batch gate: not stopping, every item is read and the call proceeds",
           "[outbound_submit_batch_ticket][outbound_stopping]") {
     FakePorts f; // the signal answers no
     const auto r = ob::evaluate_batch_gate(batch_json(4), "alice", f.ports());

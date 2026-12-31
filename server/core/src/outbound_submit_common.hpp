@@ -174,7 +174,9 @@ struct SubmitRefusal {
                           "otherwise add the definition to the connection's allowed "
                           "definitions, then submit again");
     case RequestError::KeyConflict:
-        return fault(409, "use a new caller key for a different request");
+        return fault(409, "read the stored request: when it is this one (its pack may have changed "
+                          "since), do not send it with a new key; use a new caller key only for a "
+                          "different request");
     case RequestError::NotFound:
         return fault(404);
     case RequestError::OutcomeUnknown:

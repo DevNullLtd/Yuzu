@@ -15185,7 +15185,7 @@ body that is not one JSON object with unique keys, or `413` for a body over 1 Mi
 
 with one entry for each item, in order, and `audit_persisted: false` (and `Sec-Audit-Failed: true`) only when a row
 owed for the call was not stored: the opening row, the closing row or the `success` row of an item (a lost `failure` row
-of an item does not set it). The header is also set on the `429` or `503` below. A `refused` entry is the refusal a single submit gives for an item's own fault; a
+of an item does not set it). When one of the rows of the call was not stored, the header is also set on the `429` or `503` below. A `refused` entry is the refusal a single submit gives for an item's own fault; a
 `not_attempted` entry has a closed `reason` and `retry_after_ms` when waiting helps, and means that this call did not
 queue the item (an earlier call may have stored it); an `unknown` entry means the commit of
 that item was lost, so it may or may not be queued: send the batch again. An `existing` entry holds the request in
@@ -15203,7 +15203,7 @@ as the single submit would answer that error: `429` with `Retry-After: 30`, or `
 `outcome_unknown` with no hint. The same batch can be sent again with the same caller keys, never new ones: a stored
 item answers `existing`. A paused or deleted
 connection refuses even an item that is stored, and an item stored under another version of its pack answers `refused`
-`key_conflict`. A closed client connection or a proxy time-out does not stop a batch; set a proxy time-out of at least 30 seconds.
+`key_conflict`. A closed client connection or a proxy time-out does not stop a batch; set a proxy time-out of at least 60 seconds.
 The steps after a stop or a lost answer are in
 [After a stopped batch or a lost answer](outbound-requests.md#after-a-stopped-batch-or-a-lost-answer).
 

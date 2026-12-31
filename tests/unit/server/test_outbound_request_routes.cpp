@@ -437,6 +437,9 @@ TEST_CASE("submit_refusal_of: every error has a fixed answer and the hints are t
     CHECK(lost.retry_after_seconds == 0);
     CHECK(has(std::string{lost.remediation}, "caller key"));
     CHECK(submit_refusal_of(RequestError::KeyConflict).status == 409);
+    // A stored request whose pack changed answers this too: a new key would send it twice.
+    CHECK(submit_refusal_of(RequestError::KeyConflict).remediation.find(
+              "do not send it with a new key") != std::string_view::npos);
     CHECK(submit_refusal_of(RequestError::ConnectionPaused).status == 409);
     CHECK(submit_refusal_of(RequestError::DefinitionNotAllowed).status == 409);
     // Its remediation names the connection's allowed definitions and says a check request cannot be

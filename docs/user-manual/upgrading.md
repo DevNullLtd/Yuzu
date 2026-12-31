@@ -733,12 +733,12 @@ both. There is no schema change, flag or configuration. See
 
 An administrator can queue many outbound requests in one call: `POST /api/v1/outbound/requests/batch` takes up
 to 100 items, and the MCP tool `submit_outbound_request_batch` takes up to 25 behind one approval ticket. Each
-item becomes an ordinary request with its own result. There is no schema change, flag or configuration. See
+item becomes an ordinary request with its own result. The batch has no flag or configuration of its own. See
 [outbound requests](outbound-requests.md#submitting-many-requests-at-once).
 
 - **Not one transaction.** The items are queued one at a time, in order. A fault of the item itself refuses
   that item and the next is tried; a fault of the server, a lost commit, the 15 second limit or a stopping server stops the
-  batch and the later items are `not_attempted`. A queued item stays queued. Read the entry of each item, not
+  batch, and the items not yet queued are `not_attempted` (`unknown` for the item whose commit was lost). A queued item stays queued. Read the entry of each item, not
   the status alone. Over MCP the approval is spent even when the batch stops part way, so sending the batch
   again needs a new approval; a stored item then answers `existing`. Send the same payloads with the same caller keys.
 - **Every item needs a `caller_key`**, which is optional on a single REST submit, and no two items may share
@@ -748,17 +748,17 @@ item becomes an ordinary request with its own result. There is no schema change,
   items together of at most 1 MiB, and one lifetime for every item. The queue limits are those of single
   submits, checked for each item.
 - **Rights and checks.** `OutboundRequest:Execute`, the single submit's checks in the same order, and MFA step-up
-  on a browser session (one more `kRequired` row: 59 ordinary rows and the 2 factor-credential rows, 61 routes).
-  An API token that holds the permission can submit a batch without MFA or an approval: protect it like an
-  administrator credential. Over MCP the approver must hold `OutboundRequest:Execute`. The message of the single
-  submit's `403` `approval_required` names both MCP tools, so a client matches `reason`, not the message.
+  on a browser session (59 ordinary rows and the 2 factor-credential rows, 61 routes).
+  An API token without an MCP tier that holds the permission can submit a batch without MFA or an approval: protect it like an
+  administrator credential. Over MCP the approver must hold `OutboundRequest:Execute`. The `remediation` text of the
+  `403` that a supervised MCP token gets on the REST routes names both MCP tools; a client should not match on that text.
 - **Audit.** A new action, `outbound.request.submit_batch`, writes an `attempted` row before the first item and
   a closing `success` or `failure` row with the counts. A `failure` on that row does not mean that nothing was
   queued. Each item that passes the service's checks writes the `outbound.request.submit` rows of a single submit, with `item=N/M` in the detail.
-  The metric `yuzu_server_outbound_submit_refused_total{reason}` has no new reason.
+  The metric `yuzu_server_outbound_submit_refused_total{reason}` counts each refused item under its reason.
 - **The API rate limit** counts a batch call once.
-- **One new OpenAPI operation.** The document gains `postOutboundRequestsBatch`, typed. No existing `operationId` changed, so a generated client only gains one method.
-- **One new MCP tool.** The tool list gains `submit_outbound_request_batch`. It is held for an approval ticket at the
+- **OpenAPI.** The operation is `postOutboundRequestsBatch`, typed.
+- **MCP.** The tool is `submit_outbound_request_batch`. It is held for an approval ticket at the
   supervised tier, and its step-up row is pending as the single submit's is (the MCP step-up table has 102 rows).
 
 ## Behaviour change: outbound request reads cover the caller's own requests, and `OutboundRequestAll:Read` covers every submitter's

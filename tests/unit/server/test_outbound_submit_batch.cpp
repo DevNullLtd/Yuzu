@@ -1091,7 +1091,8 @@ TEST_CASE("run_batch: a server that starts stopping after item 2 of 5 queues 2 a
     CHECK(rig.order == std::vector<std::string>{"row:attempted", "submit", "submit",
                                                 "row:failure"});
     // No hint appears in the answer of a stopped item.
-    for (const auto& item : batch_view(out).at("items"))
+    const auto view = batch_view(out);
+    for (const auto& item : view.at("items"))
         if (item.at("result") == "not_attempted")
             CHECK_FALSE(item.contains("retry_after_ms"));
 }
@@ -1534,7 +1535,7 @@ TEST_CASE("batch[pg]: a stored batch sent again with a clock that runs out answe
         CHECK(second.entries[i].reason == kBatchTimeLimitReason);
         CHECK(second.entries[i].retry_after_ms < 0);
     }
-    // One request for each item, as before.
+    // One request for each item.
     CHECK(rig.value("SELECT count(*) FROM outbound_request_store.request") == "5");
     CHECK(rig.value("SELECT count(DISTINCT caller_key) FROM outbound_request_store.request") ==
           "5");

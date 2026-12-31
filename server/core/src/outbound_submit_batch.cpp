@@ -107,7 +107,7 @@ std::expected<BatchArguments, BatchFault> parse_batch(const Json& call, const Ba
             variable_bytes += name.size() + value.size();
         if (variable_bytes > kBatchMaxVariableBytes)
             return std::unexpected(BatchFault{
-                "batch_too_large", "the names and values of all variables are over 1 MiB in all",
+                "batch_too_large", "the names and values of all variables together are over 1 MiB",
                 position});
         if (!used.emplace(item->connection_id, item->definition_id, item->caller_key).second)
             return std::unexpected(
@@ -152,7 +152,7 @@ BatchOutcome run_batch(const BatchArguments& batch, std::chrono::seconds ttl,
     const auto note_stop = [&](std::size_t at, std::string_view reason) {
         stopped = " stopped=" + std::string{reason} + " at=" + std::to_string(at + 1) + "/" +
                   std::to_string(total);
-        spdlog::warn("outbound_submit_batch: a batch stopped:{} correlation_id={}", stopped,
+        spdlog::warn("outbound_submit_batch: a batch ended early,{} correlation_id={}", stopped,
                      audit_token(caller.correlation_id));
     };
     // Every item from `from` on is not attempted, for `reason`.

@@ -350,8 +350,8 @@ the refusal of that error.
 entry in `items` for each item in order, and `audit_persisted: false` only when an audit row owed for the call
 was not stored: the opening row, the closing row or the `success` row of an item (over REST `Sec-Audit-Failed: true`
 too). A lost `failure` row of an item does not set it. When the call is answered with an error (the first item met a
-server fault, or the opening row was not stored), REST sets `Sec-Audit-Failed: true` on the `429` or `503`, and MCP
-puts `audit_persisted: false` in the error. Each entry has a `result`:
+server fault, or the opening row was not stored), a row of the call that was not stored is
+reported too: REST sets `Sec-Audit-Failed: true` on the `429` or `503`, and MCP puts `audit_persisted: false` in the error. Each entry has a `result`:
 
 | `result` | The entry also holds |
 |---|---|
@@ -398,8 +398,8 @@ with every entry. A batch whose items were all refused for their own faults is `
 was not stored reached no item and is not counted as a refusal in
 `yuzu_server_outbound_submit_refused_total`; a refusal of the first item is counted by the service.
 
-**Ordering keys.** Items are queued in list order. When an item that has an ordering key was not queued
-(`refused`, `not_attempted` or `unknown`), every later item with the same connection and ordering key is
+**Ordering keys.** Items are queued in list order. While the batch goes on, when an item that has an ordering key
+was refused or held, every later item with the same connection and ordering key is
 `not_attempted` with the reason `earlier_item_not_queued`, and no other item is held back. `queued` and
 `existing` both count as queued for this: an `existing` request is held in whatever state it is now, so it can be
 `expired`, `cancelled` or `dead`, and a later item of its ordering key is queued all the same. Read its `state`. Otherwise a later update could be sent without the request
@@ -424,8 +424,9 @@ More points for a repeat:
 - **Stops at the same place.** When the items already stored use up the 15 seconds, each repeat stops at the same
   place. Send only the items not stored yet, or smaller batches.
 - **A lost answer.** A closed client connection or a proxy time-out does not stop a batch: it goes on queueing.
-  Repeat that batch and read its answer before sending newer work on the same ordering key. A proxy time-out should be
-  at least 30 seconds.
+  Repeat that batch and read its answer before sending newer work on the same ordering key. Set a proxy time-out of
+  at least 60 seconds: the 15 second limit is checked between items, and the item in hand and the audit rows have
+  waits of their own.
 - **A damaged connection row.** A stored connection row that cannot be decoded is a server fault, so it stops the batch
   at that item on every repeat. Send the batch without that connection's items and repair the connection.
 
@@ -439,11 +440,12 @@ own pace.
 **The API rate limit.** The per-source-address limit of the REST API (`--rate-limit`) is charged once for
 each HTTP request, before the route runs, so one batch call is one charge however many items it holds.
 The queue caps above, and the 2,500 requests of one submitter, also bound what a submitter can queue.
+A batch holds one web worker for as long as it runs.
 
 **Over MCP: one approval for the whole batch.** `submit_outbound_request_batch` is held for an approval ticket
 at the supervised tier, as `submit_outbound_request` is, and the approval is spent by the one call that
-uses it. A call that does not come through the approval gate is refused as `approval_required`. The
-approver must hold `OutboundRequest:Execute`, as for a single submit, and cannot be the requester.
+uses it. A call that does not come through the approval gate is refused with a
+permission error (the reason `approval_required` is in the audit row). The approver must hold `OutboundRequest:Execute`, as for a single submit, and cannot be the requester.
 
 - **What the approver reads.** The number of items and the lifetime, then for each item the connection id,
   the pack, the definition id, whether an ordering key was given (never its value), the name and the length
@@ -462,9 +464,9 @@ approver must hold `OutboundRequest:Execute`, as for a single submit, and cannot
   without writing, as a single submit is. A refusal that belongs to an item names the first such item
   ("item N: ") and mints or spends no approval. When every item is already stored, the call is answered
   with those requests (`existing`) and needs no ticket. Otherwise the queue is asked for room for the
-  new items together (a refusal for lack of room, `queue_full`, names no item), then the text is built and its length checked. The checks are advisory: the runner
-  decides again for each item. A refusal that is a store fault names the item at which it was met, which is not
-  that item's fault.
+  new items together (`queue_full` names no item when each has room alone but all of them together do not), then the text is built and its length checked. The checks are advisory: the runner
+  decides again for each item. A store fault or a full queue met at an item names that item, but is not
+  its fault.
 - **A stopping server.** The gate asks whether the server is stopping before each item and again before the approval
   text is built. When it is, the call is refused as an internal error with the reason `server_stopping`, the message
   "the server is stopping" and `retry_after_ms` 5000. No approval is created or spent.
@@ -487,8 +489,9 @@ rows of its own, `outbound.request.submit_batch` with the target id `batch`: `at
 When the first row cannot be stored, no item is submitted. When the first item
 meets a server fault the closing `failure` row is also written. A `failure` on the closing row does not mean that
 nothing was queued: read the entries of the answer, or the requests. The correlation id joins the rows of one call;
-no batch id is stored on a request. If the server process dies during a batch, the `attempted` row of the call has
-no closing row, for good: that means the outcome is unknown, and is not a fault of the audit trail. A lost
+no batch id is stored on a request. An `attempted` row of the call without a closing
+row has three causes: the batch still runs, the server process died during it, or the closing row could not be stored
+(the answer then says so). For the last two the row stays alone and the outcome is unknown. A lost
 `success` row of an item is repaired later as for a single submit; the repaired row carries no item place and no
 approval id, and the correlation id is the system's own (the `attempted` row of the item has them).
 

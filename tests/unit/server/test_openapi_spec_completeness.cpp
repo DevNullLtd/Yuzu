@@ -4580,7 +4580,7 @@ TEST_CASE("openapi_spec_json(): the outbound batch submit states its bounds, res
     CHECK(mentions("An existing item may have ended unsent, so read its state."));
     CHECK(mentions("A closed connection does not stop a batch."));
     CHECK(mentions("with the counts and, when the batch stopped, the reason and the item"));
-    CHECK(mentions("A closing row or an item's success row that was not stored keeps the status, "
+    CHECK(mentions("An opening row, a closing row or an item's success row that was not stored "
                    "sets Sec-Audit-Failed"));
     // A body over 1 MiB is refused with 413 before it is read, so its variables cannot be counted
     // against that bound: the 400 does not name it.
@@ -4591,4 +4591,13 @@ TEST_CASE("openapi_spec_json(): the outbound batch submit states its bounds, res
     const std::string header_text =
         post["responses"]["200"]["headers"]["Sec-Audit-Failed"]["description"].get<std::string>();
     CHECK(header_text.find("a row of the call or an item's success row") != std::string::npos);
+    for (const char* status : {"429", "503"})
+        CHECK(post["responses"][status]["headers"].contains("Sec-Audit-Failed"));
+    // The typed answer names every reason that is not the name of a fault.
+    const json& entry = spec["components"]["schemas"]["OutboundRequestBatchResult"]["properties"]
+                          ["data"]["properties"]["items"]["items"]["properties"];
+    const std::string reason_text = entry["reason"]["description"].get<std::string>();
+    for (const auto reason : {ob::kBatchTimeLimitReason, ob::kBatchServerStoppingReason,
+                              ob::kBatchEarlierItemReason})
+        CHECK(reason_text.find(reason) != std::string::npos);
 }

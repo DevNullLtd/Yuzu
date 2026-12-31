@@ -48,8 +48,8 @@
 /// and `audit_persisted: false`). This route writes one row of its own only for what it refuses
 /// itself before the service runs: a federated principal, an engine principal and a body that does
 /// not parse (result `denied`); the permission and tier gates write their own. A batch writes
-/// those rows under `outbound.request.submit_batch`; the runner writes the rows of the call and of
-/// its items. A read writes no
+/// those rows under `outbound.request.submit_batch`; the runner writes the rows of the call and
+/// the enqueue service the rows of its items. A read writes no
 /// `outbound.request.*` row. The scope check of a list or get (`resolve_request_read_scope`)
 /// writes no row for the permission decision, for every credential class: the scope is a
 /// projection choice, not an access attempt. A refused `OutboundRequest:Read` writes its denied
