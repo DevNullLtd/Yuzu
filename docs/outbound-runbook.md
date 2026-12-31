@@ -927,7 +927,7 @@ nothing was sent`. It names the host as the log shows it, never an address. The 
 | Class in the log | What it means |
 |---|---|
 | `own-address` | the host is, or resolves to, an address of this server: an address of one of its network interfaces, a numeric listen address, or an IPv6 address that holds one |
-| `cloud-metadata` | the host is, or resolves to, a cloud metadata address |
+| `cloud-metadata` | the host is, or resolves to, a cloud metadata address other than `169.254.169.254`, which is logged as `link-local` |
 | `loopback`, `private`, `carrier-grade-nat`, `unique-local`, `link-local`, `non-global`, `unspecified`, `multicast`, `reserved` | the host is, or resolves to, an address that is not public |
 
 What to do:
