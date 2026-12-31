@@ -1199,8 +1199,9 @@ replay floor since that ask); at the next registration, or when a signal or a se
 is asked to replay. A replay that reaches the agent before its own reconnect resend starts takes its
 place, so the copy is not sent twice; a resend already under way can be followed by the replay, which
 repeats what is still unacknowledged. A `settled` or `no_custody` row owes nothing and is deleted at
-the next registration. A row whose agent has had no session on this node for 120 seconds is deleted
-(`absent`).
+the next registration. A row whose agent has had no session on this node for 10 minutes is deleted
+(`absent`; 120 seconds for a `no_custody` row). The 10 minutes (owner ruling, 2026-12-31) outlast the
+agent's longest reconnect wait, 300 seconds.
 
 **Half the hold for agents that keep a copy (owner ruling, 2026-12-31).** A frame marked `ack1` is
 admitted only while the node's totals, and its source address's, stay within half of the entry cap,
@@ -1211,7 +1212,7 @@ keeps none needs, because it cannot be sent again. A marked frame refused this w
 
 **Where this leaves a gap.** Nothing asks for a report the gateway never gave up on (lost before the
 gateway admitted it), or once the owed row is gone: the agent stayed away from that gateway node for
-120 seconds, moved to another node, or the gateway restarted. An agent with no `ack` since it started
+10 minutes, moved to another node, or the gateway restarted. An agent with no `ack` since it started
 does not send such a report by itself and drops it at 7 days. Once an ack has been seen, a reconnect
 resends the copy, but the 15 minute resend needs an ack on the current stream, so a report lost on a
 stream that sees no ack is not sent again until the next reconnect or replay.
@@ -3413,7 +3414,7 @@ Guardian ladder must check these.
   old: an `ack`, the size cap, the resend cap or that age releases a report, and an unacknowledged one is sent
   again after 15 minutes, against the gateway's 10 minute hold TTL (section 7.3). Two rules of the gateway side are standing invariants: an owed row of a live session is
   never deleted because of time or silence, and a row that still owes a replay is not deleted by a
-  session's end either: the agent's next session takes it over (only an answer, or 120 s without any
+  session's end either: the agent's next session takes it over (only an answer, or 10 minutes without any
   session, ends it), and a FAILURE reply proves "no copy" only as section 7.3 states (the current id,
   the row's session, and an output that starts with one of the two texts). The two sides are two code bases, so each writes the same numbers out as
   literals in its own test (`yuzu_gw_guardian_constants_tests` here, `test_guardian_resend_tail.cpp` in the

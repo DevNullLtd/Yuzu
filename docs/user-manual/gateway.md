@@ -2972,9 +2972,10 @@ read "What can still be lost" below before you rely on it.
   before that resend starts (its delay is 0 to 30 s). A `settled` row and a `no_custody` row (the
   proof was that build's) owe nothing and are deleted, uncounted, at the next registration; a
   `no_custody` row is also deleted when the session it names ends (a session with no id cannot be
-  named, and its row is left to the 120 second rule). Another session's give-up over that row while
+  named, and its row is left to the absence rule below). Another session's give-up over that row while
   the registry names nobody replaces it with an `owed` row that names no session (above). A row whose agent
-  has had no session on this node for 120 seconds, unbroken, is deleted by the signal tick and
+  has had no session on this node for 10 minutes, unbroken (2 minutes for a `no_custody` row; the
+  10 minutes outlast the agent's longest reconnect wait of 5 minutes), is deleted by the signal tick and
   counted in `yuzu_gw_guardian_owed_dropped_total{reason="absent"}`, whatever its state: owed,
   with a replay out (after its replay timed out), acknowledged, or `no_custody`. The tick checks
   every owed row and every `no_custody` row each second (not only those due), and the clock starts at the first
@@ -2984,7 +2985,7 @@ read "What can still be lost" below before you rely on it.
   without removing its own row, is covered by the same reaper. So
   `yuzu_gw_guardian_owed_agents` counts the agents that are owed or have a replay out: it rises when
   an agent becomes owed and falls when the agent confirms its replay complete, is
-  absent for two minutes, or answers a signal with a failure that says it keeps no copy; a value that stays high means agents
+  absent for ten minutes, or answers a signal with a failure that says it keeps no copy; a value that stays high means agents
   are owed and the gateway cannot ask them or they do not answer (see "The hold and replay signals"
   below, and `yuzu_gw_guardian_owed_unanswered_agents`).
 - **Acknowledging settled reports (`ack`).** An agent that keeps a copy of a Guardian report and
@@ -3100,7 +3101,7 @@ read "What can still be lost" below before you rely on it.
     given up on stays given up: the row is not owed.
   - **A signal not sent.** A signal goes through the agent's session process. If the agent has no
     session here, nothing is sent (`..._signal_not_sent_total`, reason `no_session`) and its row is
-    kept: the session may be restarting, and the row is deleted only after 120 seconds without one
+    kept: the session may be restarting, and the row is deleted only after 10 minutes without one
     (above). A signal names the session its row belongs to; a session that is a different one
     writes nothing of that signal; if the row still names the signal's session and the registry
     names the session that handled the signal, that session takes the row over and is sent a `hold`
@@ -7275,13 +7276,13 @@ that are actually emitted are listed.
 | `yuzu_gw_guardian_forward_held` | gauge | Guardian forwards held now. A restart of the gateway discards them uncounted: before a planned restart, wait for 0 here and on `yuzu_gw_guardian_owed_agents` |
 | `yuzu_gw_guardian_forward_held_bytes` | gauge | Bytes held now (the encoded size of each held frame, not resident memory) |
 | `yuzu_gw_guardian_forward_oldest_age_seconds` | gauge | Age of the oldest held forward |
-| `yuzu_gw_guardian_owed_agents` | gauge | Agents the gateway owes a replay of their Guardian reports, not yet asked or with a replay out (see "Owed agents" in the hold section); falls when the agent confirms its replay complete, is absent for two minutes or answers a signal with a failure that says it keeps no copy; 0 when none |
+| `yuzu_gw_guardian_owed_agents` | gauge | Agents the gateway owes a replay of their Guardian reports, not yet asked or with a replay out (see "Owed agents" in the hold section); falls when the agent confirms its replay complete, is absent for ten minutes or answers a signal with a failure that says it keeps no copy; 0 when none |
 | `yuzu_gw_guardian_owed_unanswered_agents` | gauge | Owed agents that have gone three replays or more without an answer; each is still asked again, after a backoff of up to five minutes |
 | `yuzu_gw_guardian_no_custody_agents` | gauge | Agents that answered a signal with a failure and are no longer asked or held this session: they keep no copy of their reports |
 | `yuzu_gw_guardian_owed_oldest_age_seconds` | gauge | How long the longest-owed agent has been owed |
 | `yuzu_gw_guardian_signal_sent_total{signal}` | counter | `hold` and `replay` commands written to an agent's session, by `signal` (`hold`, `replay`; created at 0) |
 | `yuzu_gw_guardian_signal_resent_total{signal}` | counter | The signals above that were repeats: a `hold` every 60 s after the first until the agent answers `held`, a `replay` asked again after an earlier one went unanswered or was answered `busy` (created at 0) |
-| `yuzu_gw_guardian_signal_not_sent_total{reason}` | counter | A signal that could not be sent, by `reason` (`no_session`: the row is kept and deleted only after 120 s without a session; `not_streaming`: the gateway sends again; `stale`: the signal reached a streaming session and its row no longer wanted exactly that signal (the row had moved on and no longer names that hold or ask, that session had already written that hold, or the row is in a state that wants no signal); it is dropped and not sent again by this count; created at 0) |
+| `yuzu_gw_guardian_signal_not_sent_total{reason}` | counter | A signal that could not be sent, by `reason` (`no_session`: the row is kept and deleted only after 10 minutes without a session; `not_streaming`: the gateway sends again; `stale`: the signal reached a streaming session and its row no longer wanted exactly that signal (the row had moved on and no longer names that hold or ask, that session had already written that hold, or the row is in a state that wants no signal); it is dropped and not sent again by this count; created at 0) |
 | `yuzu_gw_guardian_acks_sent_total` | counter | Report refs of `ack` commands written to an agent's session (the stream can still drop one under backpressure; created at 0) |
 | `yuzu_gw_guardian_acks_dropped_total{reason}` | counter | Report refs never acknowledged, by `reason` (`node_cap`, `no_session`, `not_streaming`; created at 0). No report is lost by it: the agent keeps its copy |
 | `yuzu_gw_guardian_signal_replies_dropped_total` | counter | Replies to a gateway-sent signal that changed nothing, not forwarded and not counted as orphans: an answer to a signal the row has since replaced, a success with another word, a failure that does not say the agent keeps no copy |

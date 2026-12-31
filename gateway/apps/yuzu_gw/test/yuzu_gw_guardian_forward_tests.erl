@@ -2088,7 +2088,7 @@ give_up_follows_the_table() ->
 %% an agent with none at that instant may be inside an owner restart (the registry has dropped
 %% the session, the stream is alive, the agent will not resend), so it is marked all the same,
 %% with the origin's session and peer. A row of an agent that never gets a session is ended by
-%% the signal tick after 120 s (yuzu_gw_guardian_signal_tests). The name is the old one.
+%% the signal tick after 600 s (yuzu_gw_guardian_signal_tests). The name is the old one.
 no_session_no_owed_row() ->
     with_sessions([agent(1)], fun() ->
         ok = yuzu_gw_guardian:give_up(agent(2), ttl),

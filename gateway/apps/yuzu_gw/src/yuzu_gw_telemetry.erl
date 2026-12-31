@@ -495,7 +495,7 @@ handle_event([yuzu, gw, guardian, signal_reply_dropped], #{count := N}, _Meta, _
 handle_event([yuzu, gw, guardian, signal_unanswered], #{count := N}, _Meta, _Config) ->
     prometheus_counter:inc(yuzu_gw_guardian_signal_unanswered_total, [], N);
 
-%% An owed row the gateway deleted: the agent had no session on this node for 120 s (`absent'),
+%% An owed row the gateway deleted: the agent had no session on this node for 600 s (120 s for a no_custody row) (`absent'),
 %% so nothing is left to ask. A new session of the agent keeps the row and is asked (#11101).
 handle_event([yuzu, gw, guardian, owed_dropped], #{count := N}, Meta, _Config) ->
     prometheus_counter:inc(yuzu_gw_guardian_owed_dropped_total,
@@ -1260,7 +1260,7 @@ metric_specs() ->
                    "not_streaming (the session was not yet or no longer streaming, or its owner "
                    "process is restarting), which the gateway sends again, no_session (this "
                    "node holds no live session for the agent), which it does not: the row is kept "
-                   "and deleted only after 120 seconds without a session, and stale (the signal "
+                   "and deleted only after 600 seconds without a session, and stale (the signal "
                    "reached a streaming session and its row no longer wanted exactly that signal: "
                    "the row had moved on and no longer names that hold or ask, that hold had "
                    "already been written by this session, or the row is in a state that wants no "
@@ -1296,8 +1296,8 @@ metric_specs() ->
             {name, yuzu_gw_guardian_owed_dropped_total},
             {labels, [reason]},
             {help, "Owed rows the gateway deleted without the agent confirming its replay, "
-                   "by reason: absent (no live session for the agent on this node for 120 "
-                   "seconds, unbroken; an owed row, acknowledged or not, or a no_custody row). "
+                   "by reason: absent (no live session for the agent on this node, unbroken: "
+                   "600 seconds for an owed row, acknowledged or not, 120 for a no_custody row). "
                    "A new session of the agent keeps the row and is asked"}]},
         {counter, [
             {name, yuzu_gw_guardian_signal_unanswered_total},

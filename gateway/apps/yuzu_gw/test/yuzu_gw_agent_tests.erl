@@ -159,7 +159,7 @@ agent_test_() ->
        fun reconnect_churn_keeps_one_row_and_respects_the_replay_floor/0},
       {"#11101: an agent that answered it keeps no copy, or a settled row, leaves no row behind after a reconnect",
        fun a_reconnect_drops_a_row_that_owes_nothing/0},
-      {"#11101: a row of an agent that never comes back is deleted after 120 s without a session, counted absent",
+      {"#11101: a row of an agent that never comes back is deleted after 600 s without a session, counted absent",
        fun a_row_of_an_agent_that_never_returns_is_reaped/0},
       {"#10803: a superseded session ending later does not clear the row of the live session",
        fun superseded_session_end_keeps_the_new_rows/0},
@@ -702,7 +702,9 @@ a_row_of_an_agent_that_never_returns_is_reaped() ->
         Now = erlang:monotonic_time(millisecond),
         Sig = yuzu_gw_guardian_signal:tick(Now, open_gate(), yuzu_gw_guardian_signal:new()),
         ?assertEqual(owed, owed_state(AgentId)),
-        _ = yuzu_gw_guardian_signal:tick(Now + yuzu_gw_guardian_signal:absent_ms(), open_gate(), Sig),
+        Sig2 = yuzu_gw_guardian_signal:tick(Now + yuzu_gw_guardian_signal:absent_ms(), open_gate(), Sig),
+        ?assertEqual(owed, owed_state(AgentId)),
+        _ = yuzu_gw_guardian_signal:tick(Now + yuzu_gw_guardian_signal:owed_absent_ms(), open_gate(), Sig2),
         ?assertEqual(none, owed_state(AgentId)),
         ?assertEqual([absent], owed_dropped_reasons())
     end).
@@ -1872,7 +1874,7 @@ superseded_session_end_keeps_the_new_rows() ->
 
 %% UP3-4: a row with NO session (an owner restart or a silent registry made it, adopt_row/3) is any
 %% session's, so no session's end deletes it: only the session that owns a row may drop it. It
-%% waits for the session that comes back, or for the absence reaper (120 s, counted `absent').
+%% waits for the session that comes back, or for the absence reaper (600 s, counted `absent').
 a_session_end_leaves_a_row_that_names_no_session() ->
     with_store(fun() ->
         {Old, AgentId} = start_agent(<<"own-11">>, self()),

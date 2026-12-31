@@ -181,7 +181,7 @@ owed_reasons() -> [R || {R, _, true, _} <- ?GIVE_UPS].
 %% UP-15): between an owner's death and its successor's registration the registry has
 %% none although the stream is alive and the agent will not resend, and a mark skipped then
 %% is a report nobody ever sends again. A row for an agent that has no session, and never
-%% will, costs one small row, which the signal tick deletes after 120 s of absence. The row
+%% will, costs one small row, which the signal tick deletes after 600 s of absence. The row
 %% takes the session and peer of Origin (the held entry's, or the session's own at an
 %% admission refusal), so that a signal and a later session end can tell whose row it is.
 -spec give_up(binary(), reason()) -> ok.
@@ -244,7 +244,7 @@ custody_reason(false) -> no_custody_refused.
 %% session comes back, so it is
 %% still owed to that session both when the entry is the live session's and the row an older one's,
 %% and when the row is the live session's and the entry an older one's;
-%% if no session ever answers it is deleted after 120 s of absence like any row, and a new session
+%% if no session ever answers it is deleted after 600 s of absence like any owed row, and a new session
 %% that registers takes it over and is asked (#11101). A mark never waits for the registry beyond one
 %% local ETS read.
 owe(AgentId, Origin) ->

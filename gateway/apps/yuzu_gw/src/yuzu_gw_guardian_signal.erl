@@ -44,7 +44,7 @@
 %%%   not `owed' and is sent no hold.
 %%%   A row whose agent has no session (any `owed' row, acknowledged or not, and any `no_custody'
 %%%   row) is sent nothing, takes none of the hold or replay places of an agent that has one, and
-%%%   is deleted after 120 s without a session, unbroken (R2); a row of a live session never is.
+%%%   is deleted after 600 s (`owed') or 120 s (`no_custody') without a session, unbroken (R2); a row of a live session never is.
 %%% - `replay': an `owed' agent past its NotBeforeMs is asked to replay (the row becomes
 %%%   `asked', with the ask's own id, which is on the signal) when the gate is open and a
 %%%   full tail fits, oldest first, at most 200 new agents a tick (the candidates are every ready
@@ -94,7 +94,7 @@
 -export([new/0, tick/3, note_frame/3, note_frame/4, reserved/1]).
 -export([gate_reasons/0]).
 -export([ack_ref/1, ack_command/1, add_ack/3, flush_acks/1, pending_acks/1, upgrade/1]).
--export([absent_ms/0, hold_interval_ms/0, ask_timeout_ms/0, ask_max_ms/0,
+-export([absent_ms/0, owed_absent_ms/0, hold_interval_ms/0, ask_timeout_ms/0, ask_max_ms/0,
          replays_per_tick/0, reserve_entries/0, reserve_bytes/0]).
 
 -export_type([signal/0, state/0, gate/0, gate_reason/0]).
@@ -117,7 +117,7 @@
     %% which only makes a timeout come from AskMs).
     frames = #{} :: #{term() => integer()},
     %% AgentId => the monotonic ms of the first tick, in the current unbroken run of ticks, that
-    %% found no session for it (memory only: a restart starts the 120 s again, never ends a row).
+    %% found no session for it (memory only: a restart starts the count again, never ends a row).
     absent = #{} :: #{term() => integer()},
     %% The monotonic ms of the last probe replay (a replay sent on a `probe' gate), or `undefined'.
     %% Memory only: a restart may send one probe a little early, which costs one tail.
@@ -131,8 +131,11 @@
 
 %% Hold: sent again this long after the last one while the agent has not answered `held'.
 -define(HOLD_INTERVAL_MS, 60000).
-%% A row whose agent has had no session for this long, unbroken, is deleted.
+%% A row whose agent has had no session for this long, unbroken, is deleted: a no_custody row
+%% after ABSENT_MS, a row that still owes a replay after OWED_ABSENT_MS, which is longer than
+%% the agent's longest reconnect wait (300 s), so an agent in a backoff does not lose it (#11101).
 -define(ABSENT_MS, 120000).
+-define(OWED_ABSENT_MS, 600000).
 %% At most this many holds go out in one tick (a burst of newly owed agents is spread).
 -define(HOLDS_PER_TICK, 500).
 %% A replay with no reply and no admitted frame of the agent for this long is timed out; one
@@ -262,6 +265,7 @@ gate_reasons() -> [open, stopping, breaker, no_recent_success, shared_failure, n
 
 %% @doc The settings, for the tests and the docs.
 absent_ms()        -> ?ABSENT_MS.
+owed_absent_ms()   -> ?OWED_ABSENT_MS.
 hold_interval_ms() -> ?HOLD_INTERVAL_MS.
 ask_timeout_ms()   -> ?ASK_TIMEOUT_MS.
 ask_max_ms()       -> ?ASK_MAX_MS.
@@ -542,10 +546,10 @@ agent_has_room(Agent, #{max_per_agent := MaxPerAgent, max_bytes := MaxBytes}) ->
 %%  - an agent with NO session (the registry answers `error': none, or the process is gone):
 %%    nothing is sent and the row is kept; the absence clock starts (or goes on), whatever the
 %%    row's state or hold: `owed' acknowledged or not, or `no_custody'. A row whose agent has been
-%%    without a session for 120 s, unbroken, is deleted if it is still the row this tick read.
+%%    without a session for 600 s (`owed') or 120 s (`no_custody'), unbroken, is deleted if it is still the row this tick read.
 %%    The clock is the tick's own (monotonic ms), and a session that returns clears it.
 %%  - a registry that cannot answer (`{error, unavailable}': it is restarting, its table is
-%%    gone) is no evidence either way: the row is left alone and its clock is cleared, so the 120 s
+%%    gone) is no evidence either way: the row is left alone and its clock is cleared, so the wait
 %%    count again from the first tick that is told the session is missing.
 %% An `asked' row is not looked at: its own timeout (60 to 180 s) turns it into an `owed' row,
 %% which this pass then reaps if its agent is gone.
@@ -605,7 +609,7 @@ hold_one(Now, #{agent := Agent, session := RowSession, hold_ms := Last} = Row, #
 
 absent(Now, Agent, Row, #sig{absent = Absent} = Sig) ->
     First = maps:get(Agent, Absent, Now),
-    case Now - First >= ?ABSENT_MS of
+    case Now - First >= absent_limit_ms(Row) of
         true ->
             case yuzu_gw_guardian_store:delete_owed(Row) of
                 true  -> telemetry:execute([yuzu, gw, guardian, owed_dropped], #{count => 1},
@@ -616,6 +620,10 @@ absent(Now, Agent, Row, #sig{absent = Absent} = Sig) ->
         false ->
             Sig#sig{absent = Absent#{Agent => First}}
     end.
+
+%% The pass sees `owed' and `no_custody' rows only (an `asked' one is `owed' again first).
+absent_limit_ms(#{state := owed}) -> ?OWED_ABSENT_MS;
+absent_limit_ms(_NoCustody)       -> ?ABSENT_MS.
 
 %% @doc The first hold of a row the caller has just written (yuzu_gw_guardian, which made it
 %% or returned it to `owed' with a hold id on it): sent now, in the caller's call, so no first

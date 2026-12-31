@@ -1551,7 +1551,7 @@ hold_on_entry(#data{agent_id = AgentId, session_id = SessionId, stream_pid = Str
 
 %% The session ended. The owed row stays (#11101): an agent with no acknowledgement since it
 %% started resends nothing by itself when it reconnects, so the next session is asked instead, and
-%% a row of an agent that never comes back goes after 120 s without a session (the signal tick,
+%% a row of an agent that never comes back goes after 600 s without a session (the signal tick,
 %% counted `absent'). Only this session's row is touched, and not while the registry names a newer
 %% one: a round that was out goes back to `owed' (its counted tail is free, and it is not asked
 %% again before the replay floor since that ask), and a `no_custody' row, whose proof was this

@@ -4971,7 +4971,7 @@ entry_origin(Seq) ->
 %%%   - every 30 s from the tick, sweep_owed/1 deletes a `settled' row whose last round began 30
 %%%     minutes ago (backoff memory; no other state is swept);
 %%%   - every second, the signal tick (yuzu_gw_guardian_signal) deletes an `owed' or `no_custody'
-%%%     row, acknowledged or not, whose agent has had no session on this node for 120 s, unbroken
+%%%     row, acknowledged or not, whose agent has had no session on this node for 600 s (`owed') or 120 s (`no_custody'), unbroken
 %%%     (the clock is the tick's own, the registry's answer `unavailable' is no evidence and clears
 %%%     it); an `asked' row reaches this by its own timeout first, 60 to 180 s after its replay;
 %%%   - the ask timeout (60 s with no reply and no admitted report of the agent, 180 s at most) and
