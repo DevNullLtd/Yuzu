@@ -937,7 +937,8 @@ timeout`). To recover:
    every load stays refused as `timeout`: restart the server.
 4. A restart of the server does not wait for the stalled read, because nothing joins it. A thread blocked in
    the kernel on a hard-mounted share cannot be interrupted, so the operating system, not Yuzu, may keep the
-   process from ending until the share answers; a restart can therefore also hang while the share is stuck.
+   process from ending until the share answers; a restart can therefore also hang while the share is stuck. If the
+   process does not end, the share has to answer or the host has to be restarted.
 
 **A hold is not a send.** The two holds below stop a request before the audit row that announces a send. A
 request that is sent for the first time, or tried again after a result that was not sent, goes nowhere: no
