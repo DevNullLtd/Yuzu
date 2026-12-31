@@ -15,7 +15,7 @@ Running `dev` between releases? Some entries below describe changes on `dev` tha
 
 **Upgrade order: server, then gateway, then agents.** An agent with this change releases its copy of a report only when the gateway sends an acknowledgement, which the gateway sends when the server answers `acknowledged=true`. A server from before #11076 answers `acknowledged=true` even when it failed to store a report, and the agent would then discard a report nobody stored.
 
-- **Behind a gateway with no acknowledgement** an upgraded agent sends nothing again unasked. It answers `hold` and `replay`, holds at most 384 reports (768 KiB), and reports them as `yuzu.guardian_unacked`.
+- **Behind a gateway with no acknowledgement** an upgraded agent sends its copy again after every reconnect, and never on a timer. It answers `hold` and `replay`, holds at most 384 reports (768 KiB), and reports them as `yuzu.guardian_unacked`.
 - **Directly connected agents** get no acknowledgement in this release and behave the same way.
 - **To do.** Nothing beyond the order. No configuration or data migration.
 

@@ -285,7 +285,7 @@ TEST_CASE("resend tail: a replay round clears the hold", "[guardian][resend]") {
     CHECK(tail.next(now + 1000s).kind == Kind::Send);
 }
 
-TEST_CASE("resend tail: a reconnect resends only after an ack on that connection",
+TEST_CASE("resend tail: a quiet agent resends its copy after a reconnect with no ack",
           "[guardian][resend]") {
     Tail tail(draw_max);
     tail.keep("old", verdict("a"), t0);
@@ -293,15 +293,29 @@ TEST_CASE("resend tail: a reconnect resends only after an ack on that connection
     tail.hold();
     tail.connected(t0 + 1s);
     tail.keep("new", verdict("b"), t0 + 2s);
-    CHECK(tail.next(t0 + 100s).kind == Kind::Idle); // the old connection's ack does not count
-    CHECK_FALSE(tail.next_wake().has_value());
-    tail.ack(other_ack());
     CHECK(tail.next_wake() == t0 + 31s); // start delay drawn at the reconnect, at most 30 s
     CHECK(tail.next(t0 + 30s).kind == Kind::Idle);
     auto now = t0 + 100s;
     const auto round = run_round(tail, now);
     CHECK(round.sent == std::vector<std::string>{"old"}); // not what this stream carried
     CHECK_FALSE(round.done.has_value());
+}
+
+TEST_CASE("resend tail: with no ack a reconnect resend arms no timer and drops nothing",
+          "[guardian][resend]") {
+    Tail tail(draw_zero); // a directly connected agent: no ack ever
+    tail.keep("a", verdict(), t0);
+    auto now = t0;
+    for (int i = 0; i < 12; ++i) { // past the resend cap: every reconnect still sends it
+        now += 1000s;
+        tail.connected(now);
+        const auto round = run_round(tail, now);
+        CHECK(round.sent == std::vector<std::string>{"a"});
+        CHECK(tail.next(now + 2000s).kind == Kind::Idle); // no 15 minute retry
+        CHECK_FALSE(tail.next_wake().has_value());
+    }
+    CHECK(tail.stats().capped == 0);
+    CHECK(tail.stats().unacked == 1);
 }
 
 TEST_CASE("resend tail: a disconnect stops the round and the timer", "[guardian][resend]") {

@@ -2906,9 +2906,7 @@ public:
                 }
                 spdlog::info("Subscribe stream opened - waiting for commands");
 
-                // #11101: before the sink is published, so what the copy holds now is exactly what
-                // an earlier stream carried. The two callbacks run on the one resender thread.
-                guardian_resend_.connected();
+                // #11101: the two callbacks run on the one resender thread.
                 try {
                     guardian_resend_.start(
                         [this](const std::string& payload) {
@@ -2955,6 +2953,10 @@ public:
                     {
                         std::lock_guard lock(stream_write_mu_);
                         guardian_sink_stream_ = stream;
+                        // #11101: under the same lock as the publish. keep() is only called under
+                        // it, so what the copy holds now is exactly what an earlier stream carried,
+                        // and the resend (which writes under it) cannot run before the sink is set.
+                        guardian_resend_.connected();
                     }
                     // #4783: this lambda now runs on GuardianLegacySinkExecutor's own detached
                     // worker, never on a guard's own thread — `this` stays valid across that

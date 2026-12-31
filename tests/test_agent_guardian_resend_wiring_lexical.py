@@ -8,7 +8,8 @@ gRPC seam (#1492), so nothing else notices if it is removed. Pinned here:
      refusal and the link-down check, and BEFORE the Write.
   2. The custody signals are handled in the `__guard__` branch BEFORE the `!guardian_` check and
      guardian_->dispatch, and reply SUCCESS only.
-  3. The stream is announced before the Guardian sink is published, the thread is started there,
+  3. The thread is started before the Guardian sink is published, the stream is announced in the
+     same lock scope that publishes it,
      disconnected() runs before the sink is reset, and quiesce_run_workers() joins it.
   4. The resender member is declared after guardian_sink_stream_ (destroyed before it) and before
      the DEX observer and the engine (which both send through it).
@@ -60,10 +61,12 @@ def problems(agent_src, tail_src):
             out.append("a custody signal can fall through to dispatch (2)")
 
     published = t.find("guardian_sink_stream_ = stream;")
-    connected = t.find("guardian_resend_.connected();")
+    announced = re.search(r"\{ std::lock_guard lock\(stream_write_mu_\); guardian_sink_stream_ = stream; "
+                          r"guardian_resend_\.connected\(\); \}", t)
     started = t.find("guardian_resend_.start(")
-    if published < 0 or not 0 <= connected < published or started < 0 or not started < published:
-        out.append("the stream is no longer announced and the thread started before the sink is published (3)")
+    if published < 0 or not announced or started < 0 or not started < published:
+        out.append("the thread is no longer started before the sink is published, or the stream is "
+                   "no longer announced under the publishing lock (3)")
     if not re.search(r"guardian_resend_\.disconnected\(\); \{ std::lock_guard lock\(stream_write_mu_\); "
                      r"guardian_sink_stream_\.reset\(\); \}", t):
         out.append("disconnected() no longer runs before the sink is reset (3)")
@@ -88,6 +91,8 @@ AGENT_MUTATIONS = [
     ("spark keep removed", "if (guardian_resend_.keep(wire_ev, resp.payload()))", "if (false)"),
     ("signals skip when there is no engine", "guardian_ != nullptr)", "true)"),
     ("connected removed", "guardian_resend_.connected();", ""),
+    ("connected outside the publishing lock", "guardian_resend_.connected();\n                    }",
+     "}\n                    guardian_resend_.connected();"),
     ("start removed", "guardian_resend_.start(", "(void)("),
     ("disconnected removed", "guardian_resend_.disconnected();", ""),
     ("join removed", "guardian_resend_.stop();", ""),

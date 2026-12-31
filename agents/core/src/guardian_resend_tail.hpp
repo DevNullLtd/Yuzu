@@ -14,9 +14,10 @@
 /// WHAT RELEASES A COPY: an ack naming it, or the size cap, or the resend cap. Never its age and
 /// never a `done`. The copy is memory only, so a restart or a clean stop loses it.
 ///
-/// UNPROMPTED RESENDS (after a reconnect, and every 15 minutes) and the loss counters work only once
-/// an ack has been received on the current connection, so a gateway that never acks is not sent
-/// duplicates unasked. A `replay` is always honoured.
+/// A RECONNECT resends the copy whether or not anything has been acknowledged, and a `replay` is
+/// always honoured. THE 15 MINUTE RESEND, the resend cap and the loss counters work only once an ack
+/// has been received on the current connection, so an agent that gets no acks (a directly connected
+/// one) does not resend on a timer.
 
 #include <sha256.hpp> // agents/shared
 
@@ -176,7 +177,7 @@ public:
         return true;
     }
 
-    /// A new stream is up. What is held now is resent once an ack arrives on it.
+    /// A new stream is up. What is held now is resent on it, after the reconnect start delay.
     void connected(Clock::time_point now) {
         disconnected();
         held_ = false;
@@ -191,7 +192,7 @@ public:
 
     /// What to do at `now`. After a Send, report the write with sent().
     Step next(Clock::time_point now) {
-        if (!round_ && reconnect_ && acks_seen_) {
+        if (!round_ && reconnect_) {
             Round r;
             r.next_at = reconnect_->at;
             r.boundary = reconnect_->boundary;
@@ -237,11 +238,9 @@ public:
     [[nodiscard]] std::optional<Clock::time_point> next_wake() const {
         if (round_)
             return round_->next_at;
-        if (!acks_seen_)
-            return std::nullopt;
         if (reconnect_)
             return reconnect_->at;
-        if (held_ || entries_.empty())
+        if (!acks_seen_ || held_ || entries_.empty())
             return std::nullopt;
         auto due = Clock::time_point::max();
         for (const auto& e : entries_)

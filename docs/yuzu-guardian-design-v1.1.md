@@ -1185,15 +1185,16 @@ length of the run, not a limit). A `done` whose round began before a later give-
 | Eviction order | DEX observations, then a verdict a later one of the same rule supersedes, then any other verdict, fix results last (the oldest of the rule that has most) |
 | Reply to `hold` | `held`; the 15 minute resend pauses until a replay round or a reconnect |
 | Reply to `replay` | under 30 s since the last honoured one: `busy`, nothing resent. Otherwise a start delay drawn from 0 to 10 s, every kept report in the order first sent, 100 a second, then `done`. A failed write ends the round with no reply. A replay is honoured whether or not an ack has ever been seen |
-| Reconnect | the reports kept at the reconnect are sent again, but only once an ack has arrived on the new stream, and no sooner than a delay drawn from 0 to 30 s at the reconnect |
+| Reconnect | the reports kept at the reconnect are sent again, whether or not any ack has ever been seen (owner ruling, 2026-12-31: old gateways are not in scope), after a delay drawn from 0 to 30 s, 100 a second. A directly connected agent, which gets no acks, therefore resends its whole copy on every reconnect |
 | 15 minute resend | a report with no ack for 900 s (plus 0 to 90 s, drawn per report) is sent again, only once an ack has been seen on the stream and no `hold` is outstanding |
 | Resend cap | a report already sent again 8 times while acks kept arriving is dropped instead of sent a ninth time, and counted |
 | Threads | one joined resender thread; its mutex is never held across a write and it takes no engine lock |
 | Heartbeat tags | `evicted_current` (lost to the size cap, or too large to keep), `replay_stuck` (dropped at the resend cap), `unacked` (held now). The two loss counts move only once an ack has been seen on the stream |
 
-**Where this leaves a gap.** A reconnect resend waits for an ack, and an ack needs a report to be sent
-on the new stream. A quiet agent whose last report was lost with the old stream therefore does not
-send it again until it has another report to send, or the gateway asks for a replay.
+**Where this leaves a gap.** A reconnect resends the copy, but the 15 minute resend needs an ack on
+the current stream. A report lost after the reconnect (or whose resend or ack was lost) on a stream
+that sees no ack at all is therefore not sent again until the next reconnect, or the gateway asks for
+a replay.
 
 **What `held` covers (owner ruling, 2026-12-19).** After it answered `held`, a device keeps every
 report until it answers the replay round with `done`, including reports the gateway gives up after the
