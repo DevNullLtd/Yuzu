@@ -2220,6 +2220,7 @@ if build_server
       'unit/server/test_mfa_disable_owner.cpp', # #6079 PR 2c: MfaDisableOwner one-transaction factor clear + session end + outcome audit row
       'unit/server/test_auto_approve.cpp',
       'unit/server/test_cidr_match.cpp',
+      'unit/server/test_device_cookie.cpp',    # #8307: what a known-device cookie verify refuses (pure, no PG)
       'unit/server/test_client_key.cpp',       # #8307 part A: login client-key resolver + boot validation + real Pbkdf2Budget/RateLimiter occupancy (no PG)
       'unit/server/test_runtime_config_secret_redaction.cpp',
       'unit/server/test_runtime_config_store.cpp',
