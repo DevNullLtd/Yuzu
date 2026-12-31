@@ -35,7 +35,7 @@
  */
 #if defined(__APPLE__)
 
-#include "process_introspect_legs.hpp"
+#include "processes_inspect_legs.hpp"
 
 #include <sys/sysctl.h>
 

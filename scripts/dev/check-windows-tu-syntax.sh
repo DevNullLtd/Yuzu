@@ -73,7 +73,7 @@ tus=(
     agents/plugins/components/src/components_plugin.cpp # the Windows branch of execute and the portable scan headers
     agents/plugins/components/src/component_fs_win.cpp
     agents/plugins/process_introspect/src/process_introspect_plugin.cpp # the Windows descriptor and dispatch; checks the portable parsers and seam headers
-    agents/plugins/process_introspect/src/process_introspect_windows.cpp
+    agents/plugins/processes/src/processes_inspect_windows.cpp
     agents/core/src/proc_snapshot_read.cpp # the Windows reader behind the process_introspect leg
     agents/core/src/process_detail_read.cpp # the Windows process listing: snapshot walk and the limited-handle facts
     agents/core/src/open_descriptor_read.cpp # the bounded read that forwards to the Windows listing, and the portable descriptor model

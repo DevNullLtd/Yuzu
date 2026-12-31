@@ -18,7 +18,7 @@
 #include "local_dispatcher.hpp"
 
 #include "pkg_inventory_test_support.hpp"
-#include "process_introspect_legs.hpp"
+#include "processes_inspect_legs.hpp"
 
 #include <algorithm>
 #include <array>

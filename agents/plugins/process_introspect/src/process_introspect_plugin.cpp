@@ -14,7 +14,7 @@
 
 #include <yuzu/plugin.hpp>
 
-#include "process_introspect_legs.hpp"
+#include "processes_inspect_legs.hpp"
 
 #include <string_view>
 

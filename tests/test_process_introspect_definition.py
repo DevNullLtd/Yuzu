@@ -19,8 +19,8 @@ import yaml
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFINITION = REPO_ROOT / "content" / "definitions" / "process_introspect.yaml"
-PARSERS = (REPO_ROOT / "agents" / "plugins" / "process_introspect" / "src"
-           / "process_introspect_parsers.hpp")
+PARSERS = (REPO_ROOT / "agents" / "plugins" / "processes" / "src"
+           / "processes_inspect_parsers.hpp")
 
 EXPECTED_COLUMNS = ["row_kind"] + [f"field_{i}" for i in range(1, 5)]
 ROW_KINDS = ["status", "target", "limit", "sigmask", "cap", "seccomp", "oom", "sched"]

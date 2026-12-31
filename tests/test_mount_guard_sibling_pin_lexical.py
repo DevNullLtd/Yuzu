@@ -174,7 +174,7 @@ ALLOWED = {
     "agents/plugins/files/src/files_actions.cpp": (Counter({"getmntinfo_r_np": 1}), _SHARED_NEXT),
     "agents/plugins/filesystem_posture/src/filesystem_posture_linux.cpp": (
         Counter({"/proc/self/mountinfo": 1}), _SHARED_NEXT),
-    "agents/plugins/process_introspect/src/process_introspect_linux.cpp": (
+    "agents/plugins/processes/src/processes_inspect_linux.cpp": (
         Counter({"/proc/self/mountinfo": 1}), _SHARED_NEXT),
     "agents/plugins/vuln_scan/src/config_checks.hpp": (Counter({"/proc/mounts": 1}), _SHARED_NEXT),
 }
@@ -382,7 +382,7 @@ class MountGuardSiblingPin(unittest.TestCase):
                 self.assertNotEqual(tree_problems(unlisted, direct_reads(base + extra)), [], f"not caught: {name}")
 
     def test_listed_file_counts_are_exact(self):
-        rel = "agents/plugins/process_introspect/src/process_introspect_linux.cpp"
+        rel = "agents/plugins/processes/src/processes_inspect_linux.cpp"
         src = read(rel)
         self.assertEqual(tree_problems(rel, direct_reads(src)), [])
         for name, extra in {"identifier": "\nint f() { return getfsstat(nullptr, 0, 0); }\n",

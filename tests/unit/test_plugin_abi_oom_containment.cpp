@@ -57,7 +57,7 @@
 #include "file_search_execute.hpp"
 #include "imprint_maintenance.hpp"
 #include "mgmt_posture_legs.hpp"
-#include "process_introspect_legs.hpp"
+#include "processes_inspect_legs.hpp"
 #include "remote_access_audit_legs.hpp"
 #include "san_inventory_legs.hpp"
 #include "shares_legs.hpp"

@@ -33,7 +33,7 @@
  */
 #pragma once
 
-#include "process_introspect_parsers.hpp"
+#include "processes_inspect_parsers.hpp"
 
 #include <constraint_accumulator.hpp>
 #include <wire_utf8.hpp>

@@ -13,7 +13,7 @@
  */
 #if defined(__linux__)
 
-#include "process_introspect_legs.hpp"
+#include "processes_inspect_legs.hpp"
 
 #include <posix_secure_read.hpp>
 

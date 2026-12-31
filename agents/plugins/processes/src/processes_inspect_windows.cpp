@@ -14,7 +14,7 @@
  */
 #if defined(_WIN32)
 
-#include "process_introspect_legs.hpp"
+#include "processes_inspect_legs.hpp"
 
 #include <yuzu/agent/proc_snapshot_read.hpp>
 

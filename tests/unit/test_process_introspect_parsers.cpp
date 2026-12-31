@@ -23,7 +23,7 @@
  */
 #include <catch2/catch_test_macros.hpp>
 
-#include "process_introspect_parsers.hpp"
+#include "processes_inspect_parsers.hpp"
 
 #include <algorithm>
 #include <cstdint>

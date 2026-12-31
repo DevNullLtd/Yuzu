@@ -36,8 +36,8 @@ proc_snapshot_read.cpp; a missing file or an empty list fails, and a new source 
      (uncalled) sysctlbyname, no MIB-form sysctl( call, no sysctlnametomib, no KERN_PROC* /
      KERN_ARGMAX token (the argv and environment read);
   5. non-vacuity: proc_snapshot_read.cpp exists and contains proc_pidinfo, PROC_PIDTBSDINFO,
-     proc_pid_rusage, RUSAGE_INFO_V0 and OpenProcess, and process_introspect_macos.cpp and
-     process_introspect_windows.cpp exist and call read_proc_snapshot_bounded, so a rename cannot
+     proc_pid_rusage, RUSAGE_INFO_V0 and OpenProcess, and processes_inspect_macos.cpp and
+     processes_inspect_windows.cpp exist and call read_proc_snapshot_bounded, so a rename cannot
      make the gate pass on nothing;
   6. in the agent-core TU (proc_snapshot_read.cpp) only: the include set stays within
      LIBPROC_INCLUDES and proc_pidinfo and proc_pid_rusage are each called exactly once; in the
@@ -65,21 +65,21 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import cpp_lex_helper as lexh  # noqa: E402
 
-PLUGIN = ROOT / "agents/plugins/process_introspect/src"
-MACOS_TU = "process_introspect_macos.cpp"
-WINDOWS_TU = "process_introspect_windows.cpp"
+PLUGIN = ROOT / "agents/plugins/processes/src"
+PLUGIN_TU_PATH = ROOT / "agents/plugins/process_introspect/src/process_introspect_plugin.cpp"
+MACOS_TU = "processes_inspect_macos.cpp"
+WINDOWS_TU = "processes_inspect_windows.cpp"
 LIBPROC_TU_PATH = ROOT / "agents/core/src/proc_snapshot_read.cpp"
 LIBPROC_TU = LIBPROC_TU_PATH.name
 # The files scanned. A named list, not a directory walk: the directory may hold sources this
 # gate does not govern.
 SOURCES = tuple(PLUGIN / n for n in (
-    "process_introspect_parsers.hpp",
-    "process_introspect_legs.hpp",
-    "process_introspect_linux.cpp",
+    "processes_inspect_parsers.hpp",
+    "processes_inspect_legs.hpp",
+    "processes_inspect_linux.cpp",
     MACOS_TU,
-    "process_introspect_plugin.cpp",
     WINDOWS_TU,
-)) + (LIBPROC_TU_PATH,)
+)) + (PLUGIN_TU_PATH, LIBPROC_TU_PATH)
 
 TASK_CALLS = re.compile(
     r"\b(task_for_pid|task_read_for_pid|task_inspect_for_pid|task_name_for_pid|"
@@ -105,9 +105,9 @@ SYSCTLBYNAME_BARE = re.compile(r"\bsysctlbyname\b(?!\s*\()")
 SYSCTL_ALLOWED = '"kern.bootsessionuuid"'
 SYSCTL_BANS = re.compile(r"\bsysctl\s*\(|\bsysctlnametomib\b|\bKERN_PROC\w*|\bKERN_ARGMAX\b")
 INCLUDE = re.compile(r"#\s*(?:include|import)\s*([<\"][^>\"\n]+[>\"])")
-MACOS_INCLUDES = {'"process_introspect_legs.hpp"', "<sys/sysctl.h>",
+MACOS_INCLUDES = {'"processes_inspect_legs.hpp"', "<sys/sysctl.h>",
                   "<yuzu/agent/proc_snapshot_read.hpp>", "<cerrno>", "<cstring>"}
-WINDOWS_INCLUDES = {'"process_introspect_legs.hpp"', "<yuzu/agent/proc_snapshot_read.hpp>"}
+WINDOWS_INCLUDES = {'"processes_inspect_legs.hpp"', "<yuzu/agent/proc_snapshot_read.hpp>"}
 LIBPROC_INCLUDES = {"<yuzu/agent/proc_snapshot_read.hpp>", "<cerrno>", "<libproc.h>",
                     "<sys/proc_info.h>", "<sys/resource.h>", "<cstring>", "<windows.h>",
                     '"guard_win_handle.hpp"'}
@@ -363,13 +363,13 @@ def self_check() -> list[str]:
     got = findings(LIBPROC_TU, libproc_good)
     if got:
         errs.append(f"self-check: flagged the agent-core TU's own shape: {got}")
-    macos_good = ('#include "process_introspect_legs.hpp"\n#include <sys/sysctl.h>\n'
+    macos_good = ('#include "processes_inspect_legs.hpp"\n#include <sys/sysctl.h>\n'
                   '#include <yuzu/agent/proc_snapshot_read.hpp>\n#include <cerrno>\n'
                   '#include <cstring>\nread_proc_snapshot_bounded(pid, d);\n')
     got = findings(MACOS_TU, macos_good)
     if got:
         errs.append(f"self-check: flagged the macOS shell's own shape: {got}")
-    windows_good = ('#include "process_introspect_legs.hpp"\n'
+    windows_good = ('#include "processes_inspect_legs.hpp"\n'
                     '#include <yuzu/agent/proc_snapshot_read.hpp>\n'
                     'read_proc_snapshot_bounded(pid, d);\n')
     got = findings(WINDOWS_TU, windows_good)
