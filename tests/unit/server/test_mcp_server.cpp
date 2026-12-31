@@ -46268,6 +46268,11 @@ static std::map<std::string, nlohmann::json> gated_minimal_instances() {
         {"submit_outbound_request",
          nlohmann::json::parse(
              R"({"connection_id":3,"pack":"fixture","definition_id":"create_ticket","variables":{"summary":"s"},"caller_key":"k"})")},
+        // The batch submit has the same pair, so it is gated the same way; the ticket flow is
+        // covered by test_mcp_tools_outbound.cpp ("outbound batch ticket[pg]").
+        {"submit_outbound_request_batch",
+         nlohmann::json::parse(
+             R"({"items":[{"connection_id":3,"pack":"fixture","definition_id":"create_ticket","variables":{"summary":"s"},"caller_key":"k"}]})")},
         // The supervised tier tickets every non-read pair (the single rule in requires_approval()),
         // so each of these is gated too; a minimal instance per tool, accepted by its schema.
         {"rotate_api_token", nlohmann::json::parse(R"({"token_id":"t1"})")},

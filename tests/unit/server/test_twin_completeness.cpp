@@ -49,7 +49,7 @@ using yuzu::server::twin_table::kExpectedTwins;
 namespace {
 
 // Registry tools that no ledger row names as its mcp_twin yet. Shrink-only: ledger a tool rather
-// than adding a name here. The set holds sixteen names, for one reason: each has a REST twin that
+// than adding a name here. The set holds seventeen names, for one reason: each has a REST twin that
 // exists only under /api/v1, and the ledger keys rows on fragment/legacy routes (a v1-keyed row is
 // legal only with an `exception:` status, which would be false for a tool that HAS a twin), so no
 // legal row exists yet. #6700 decides the row shape.
@@ -68,21 +68,23 @@ namespace {
 //  - `submit_outbound_request`, `list_outbound_requests` and `get_outbound_request` (REST twins
 //    POST and GET /api/v1/outbound/requests and GET /api/v1/outbound/requests/{id}): the same
 //    reason, v1-only routes with no legal ledger row yet.
+//  - `submit_outbound_request_batch` (REST twin POST /api/v1/outbound/requests/batch): the same
+//    reason.
 //  - `cancel_outbound_request` and `resolve_outbound_request` (REST twins POST
 //    /api/v1/outbound/requests/{id}/cancel and /resolve): the same reason.
 //  - `preview_outbound_request` and `replay_outbound_request` (REST twins GET
 //    /api/v1/outbound/requests/{id}/preview and POST .../replay): the same reason.
 //  - `list_outbound_packs` and `get_outbound_pack` (REST twins GET /api/v1/outbound/packs[/{id}]):
 //    the same reason.
-// The change that lands #6700's row shape deletes all sixteen names and lowers the cap back to 0.
+// The change that lands #6700's row shape deletes all seventeen names and lowers the cap back to 0.
 const std::set<std::string> kLedgerBackfill{
-    "export_crypto_cbom",       "list_crypto_widgets",     "set_crypto_dashboard_layout",
-    "list_hardware_ci_records", "list_device_removals",    "list_outbound_connections",
-    "get_outbound_connection",  "submit_outbound_request", "list_outbound_requests",
-    "get_outbound_request",     "cancel_outbound_request", "resolve_outbound_request",
-    "preview_outbound_request", "replay_outbound_request", "list_outbound_packs",
-    "get_outbound_pack"};
-constexpr std::size_t kLedgerBackfillCap = 16;
+    "export_crypto_cbom",       "list_crypto_widgets",      "set_crypto_dashboard_layout",
+    "list_hardware_ci_records", "list_device_removals",     "list_outbound_connections",
+    "get_outbound_connection",  "submit_outbound_request",  "submit_outbound_request_batch",
+    "list_outbound_requests",   "get_outbound_request",     "cancel_outbound_request",
+    "resolve_outbound_request", "preview_outbound_request", "replay_outbound_request",
+    "list_outbound_packs",      "get_outbound_pack"};
+constexpr std::size_t kLedgerBackfillCap = 17;
 
 // Registry tools with no kExpectedTwins row yet. discover_routes is ledgered (settings.json) but
 // its gate is not pinned in the twin table. Shrink-only: delete the entry when the row lands.

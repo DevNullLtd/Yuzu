@@ -80,6 +80,12 @@ Live from the TLS trust settings (3.3a):
      `PreparedRequest` and that call `to_prepared_request(` are the known ones, so a new send path
      fails here until it is classified; the replay preview prepares a request for display only and
      has no transport.
+ 19. the batch wiring in `server.cpp`: the runner `outbound_batch_fn` is handed to the REST route
+     (`.batch_fn = outbound_batch_fn`) and to the MCP ports (`submit_batch = outbound_batch_fn`)
+     once each; the MCP ports also get `batch_room`; and the runner's own ports and the MCP ports
+     each get a `stopping` lambda whose whole body is one `return stop_requested_.load(<one plain
+     argument>);`, once each, so a batch and its approval gate both stop when the server does. A
+     source scan; it does not prove behaviour.
 Check 3 has no target yet (no file includes an outbound store): it is a function with a synthetic
 mutant (a self-test input that must fail) so a target-less check cannot rot. A later PR makes it
 live and extends ONE_ONE_FILES.
@@ -1136,6 +1142,58 @@ class Check18(unittest.TestCase):
         self.assertTrue(check18({}))
 
 
+# --- the batch wiring in server.cpp (check 19) ---------------------------------------------------
+_BATCH_FN_DEF_RE = re.compile(r"\bBatchFn\s+outbound_batch_fn\s*=")
+
+
+def _stop_lambda_at(code, at):
+    """True when `code[at:]` starts a lambda `[...] { return stop_requested_.load(<plain>); }`
+    whose whole body is that one statement."""
+    if at >= len(code) or code[at] != "[":
+        return False
+    cap_end = _closing(code, at)
+    brace = code.find("{", cap_end) if cap_end >= 0 else -1
+    if brace < 0 or ";" in code[cap_end + 1:brace] or "{" in code[cap_end + 1:brace]:
+        return False
+    end = _closing(code, brace)
+    return end >= 0 and bool(_STOP_LAMBDA_RE.fullmatch(code[brace + 1:end]))
+
+
+def check19(server_text):
+    """Problems with the batch wiring in server.cpp: the runner not handed once to the REST route
+    and once to the MCP ports, no `batch_room` on the MCP ports, or a `stopping` port (the runner's
+    own `ports.stopping`, inside `outbound_batch_fn`, and the MCP ports' `stopping`) missing, made
+    twice, or reading anything but the stop flag as the whole body of its lambda. A source scan:
+    it says nothing about what runs."""
+    code = _strip_comments(server_text)
+    problems = []
+
+    def count(pattern):
+        return len(re.findall(pattern, code))
+
+    if count(r"\.\s*batch_fn\s*=\s*outbound_batch_fn\s*[,}]") != 1:
+        problems.append("the REST route is not handed outbound_batch_fn exactly once")
+    if count(r"\boutbound_request_ports\s*\.\s*submit_batch\s*=\s*outbound_batch_fn\s*;") != 1:
+        problems.append("the MCP ports are not handed outbound_batch_fn exactly once")
+    if count(r"\boutbound_request_ports\s*\.\s*batch_room\s*=") != 1:
+        problems.append("the MCP ports do not get batch_room exactly once")
+    defs = list(_BATCH_FN_DEF_RE.finditer(code))
+    runs = [m.start() for m in re.finditer(r"\brun_batch\s*\(", code)]
+    ports = list(re.finditer(r"(?<![\w])ports\s*\.\s*stopping\s*=\s*", code))
+    inside = False
+    if len(defs) == 1 and len(ports) == 1:
+        after = [r for r in runs if r > defs[0].end()]
+        inside = bool(after) and defs[0].end() < ports[0].start() < after[0]
+    if not inside or not _stop_lambda_at(code, ports[0].end()):
+        problems.append("the batch runner's ports do not read the stop flag in their own "
+                        "stopping lambda, once, inside outbound_batch_fn")
+    mcp = list(re.finditer(r"\boutbound_request_ports\s*\.\s*stopping\s*=\s*", code))
+    if len(mcp) != 1 or not _stop_lambda_at(code, mcp[0].end()):
+        problems.append("the MCP ports do not read the stop flag in their own stopping lambda, "
+                        "once")
+    return problems
+
+
 # --- the live run ----------------------------------------------------------------------------
 def real_check7_hits(root=ROOT):
     return check7(read_scope(root, CHECK7_SCOPE))
@@ -1762,6 +1820,114 @@ class Check17(unittest.TestCase):
         self.assertTrue(check17(self.GOOD + "\nvoid f() { std::thread t([] {}); }\n"))
         self.assertTrue(check17(self.GOOD.replace("class WorkerGroup", "class Other")))
         self.assertTrue(check17(""))
+
+
+class Check19(unittest.TestCase):
+    GOOD = """
+void start() {
+    const OutboundRequestRoutes::BatchFn outbound_batch_fn =
+        [this](const outbound::BatchArguments& batch, std::chrono::seconds ttl,
+               const outbound::BatchCaller& caller) {
+            outbound::BatchPorts ports;
+            if (auto* service = outbound_enqueue_service_.get()) {
+                ports.submit = [service](const outbound::SubmitRequest& r) { return service->submit(r); };
+                ports.now = [] { return std::chrono::steady_clock::now(); };
+                // stop() waits a bounded time for the web workers.
+                ports.stopping = [this] {
+                    return stop_requested_.load(std::memory_order_acquire);
+                };
+            }
+            return outbound::run_batch(batch, ttl, caller, ports);
+        };
+    routes->register_routes(Deps{
+        .perm_fn = perm_fn,
+        .batch_fn = outbound_batch_fn,
+        .service = s});
+}
+void wire_mcp() {
+    tool_deps.outbound_request_ports.submit_batch = outbound_batch_fn;
+    tool_deps.outbound_request_ports.stopping = [this] {
+        return stop_requested_.load(std::memory_order_acquire);
+    };
+    tool_deps.outbound_request_ports.batch_room =
+        [this](std::string_view s, std::int64_t b, std::int64_t r) { return room(s, b, r); };
+}
+"""
+    FLAG = "return stop_requested_.load(std::memory_order_acquire);"
+
+    def test_the_batch_wiring_in_the_real_tree(self):
+        text = (ROOT / SERVER_CPP).read_text(encoding="utf-8", errors="replace")
+        self.assertEqual([], check19(text))
+
+    def test_the_gate_is_not_vacuous_in_the_real_tree(self):
+        code = _strip_comments((ROOT / SERVER_CPP).read_text(encoding="utf-8", errors="replace"))
+        for needle, times in ((".batch_fn = outbound_batch_fn", 1),
+                              ("submit_batch = outbound_batch_fn", 1),
+                              ("outbound_request_ports.batch_room", 1),
+                              ("outbound_request_ports.stopping = [this]", 1),
+                              # the runner's own ports and the MCP ports both end in it
+                              ("ports.stopping = [this]", 2)):
+            self.assertEqual(times, code.count(needle), needle)
+
+    def test_check19_good_input_has_no_problems(self):
+        self.assertEqual([], check19(self.GOOD))
+
+    def test_check19_mutants(self):
+        for old, new in (
+                (".batch_fn = outbound_batch_fn,", ".batch_fn = nullptr,"),
+                (".batch_fn = outbound_batch_fn,",
+                 ".batch_fn = outbound_batch_fn, .batch_fn = outbound_batch_fn,"),
+                ("submit_batch = outbound_batch_fn;", "submit_batch = nullptr;"),
+                ("tool_deps.outbound_request_ports.batch_room =",
+                 "tool_deps.outbound_request_ports.batch_rooms ="),
+                ("ports.stopping = [this] {", "ports.stopped = [this] {"),
+                ("                ports.stopping = [this] {\n"
+                 "                    " + self.FLAG + "\n                };\n", ""),
+                ("tool_deps.outbound_request_ports.stopping = [this] {",
+                 "tool_deps.outbound_request_ports.stopped = [this] {"),
+                ("    tool_deps.outbound_request_ports.stopping = [this] {\n"
+                 "        " + self.FLAG + "\n    };\n", ""),
+        ):
+            self.assertIn(old, self.GOOD, old)
+            self.assertTrue(check19(self.GOOD.replace(old, new)), old)
+        self.assertTrue(check19(""))
+
+    def test_check19_both_stop_lambdas_are_the_whole_body(self):
+        for body in ("return false;",
+                     "return stop_requested_.load(std::memory_order_acquire) && false;",
+                     "return stop_requested_.load(std::memory_order_acquire) || true;",
+                     "return stop_requested_.load(std::memory_order_acquire); return false;",
+                     "return !stop_requested_.load(std::memory_order_acquire);",
+                     "return other_flag_.load(std::memory_order_acquire);"):
+            bad = self.GOOD.replace(self.FLAG, body)
+            self.assertEqual(2, len(check19(bad)), body)
+            one = self.GOOD.replace(self.FLAG, body, 1)
+            self.assertEqual(1, len(check19(one)), body)
+
+    def test_check19_a_second_stopping_port_of_either_kind_counts(self):
+        self.assertTrue(check19(self.GOOD.replace(
+            "ports.now = [] {",
+            "ports.stopping = [this] { " + self.FLAG + " };\n ports.now = [] {")))
+        self.assertTrue(check19(self.GOOD.replace(
+            "    tool_deps.outbound_request_ports.batch_room =",
+            "    tool_deps.outbound_request_ports.stopping = [this] { " + self.FLAG + " };\n"
+            "    tool_deps.outbound_request_ports.batch_room =")))
+
+    def test_check19_the_runner_ports_must_sit_inside_the_runner(self):
+        outside = self.GOOD.replace(
+            "                ports.stopping = [this] {\n"
+            "                    " + self.FLAG + "\n                };\n", "").replace(
+            "void wire_mcp() {",
+            "void wire_mcp() {\n    ports.stopping = [this] { " + self.FLAG + " };")
+        self.assertTrue(check19(outside))
+
+    def test_check19_comments_satisfy_nothing(self):
+        self.assertTrue(check19(self.GOOD.replace(
+            "submit_batch = outbound_batch_fn;", "// submit_batch = outbound_batch_fn;")))
+        self.assertTrue(check19(self.GOOD.replace(
+            "    tool_deps.outbound_request_ports.stopping = [this] {\n        " + self.FLAG
+            + "\n    };\n",
+            "    // tool_deps.outbound_request_ports.stopping = [this] { " + self.FLAG + " };\n")))
 
 
 class Check6RealTree(unittest.TestCase):

@@ -262,7 +262,7 @@ raw route is tracked by `#5856` (revisit by 2026-11-14).
 | other | 92 | 38 | 54 |
 | **Total** | **366** | **173** | **193** |
 
-Registered `/api/vN/*` routes: 350. OpenAPI `paths` entries: 349. Missing from OpenAPI: 1 (1 carried in `check-api-parity.py`'s `ALLOWLIST_OPENAPI_MISSING` pending F2, 0 unallowlisted). MCP tools: 281.
+Registered `/api/vN/*` routes: 351. OpenAPI `paths` entries: 350. Missing from OpenAPI: 1 (1 carried in `check-api-parity.py`'s `ALLOWLIST_OPENAPI_MISSING` pending F2, 0 unallowlisted). MCP tools: 282.
 
 Ratchet baseline (untwinned rows; shrinks as routes are twinned, or rises only with a reviewed reason stated in the change that raises it): 193. Generic `planned:#2146` placeholder baseline (shrinks only; a new row names a specific issue): 57.
 
