@@ -39,7 +39,8 @@ constexpr char R = '\x1e';
 // test between its status record and the next.
 std::string blob(std::size_t section, const std::vector<std::string>& rows,
                  const std::string& level = "ok", const std::string& reason = "-") {
-    std::string out = std::string("cfg") + U + "schema" + U + "1" + R;
+    std::string out = std::string("cfg") + U + "schema" + U +
+                      std::to_string(shared::kProtectionSchemaVersion) + R;
     for (std::size_t i = 0; i < shared::kProtectionSections.size(); ++i) {
         out += std::string("st") + U + std::string(shared::kProtectionSections[i]) + U +
                (i == section ? level : "ok") + U + (i == section ? reason : "-") + R;
