@@ -23,6 +23,7 @@
 
 #if defined(__linux__)
 
+#include <yuzu/agent/efi_variable_read.hpp> // classify_open_failure: the one rule for a missing efivarfs file
 #include <yuzu/agent/scoped_fd.hpp>
 
 #include <fcntl.h>
@@ -46,6 +47,7 @@ constexpr std::size_t kMaxFileBytes = 4096;
 // need for.
 constexpr decltype(std::declval<struct statfs>().f_type) kEfivarfsMagic = 0xde5e81e4;
 constexpr decltype(std::declval<struct statfs>().f_type) kSecurityfsMagic = 0x73636673;
+constexpr decltype(std::declval<struct statfs>().f_type) kSysfsMagic = 0x62656572;
 
 // True iff `dir` is currently mounted as the pseudo-filesystem carrying
 // `expected_magic`. False on ANY statfs failure -- including the directory
@@ -71,21 +73,22 @@ bool dir_exists(const char* dir) {
 // `stat -f` reports `Type: sysfs`, not `securityfs`, there), which
 // `mount_matches` alone correctly catches.
 //
-// efivarfs needs a SECOND, prior check: `/sys/firmware/efi` not existing at
-// all means genuinely non-UEFI firmware (a real, legitimate absence -- e.g.
-// a BIOS/CSM-booted VM, the documented case this plugin's own fixture
-// captures) and must NOT be reclassified. Only when `/sys/firmware/efi`
-// exists (real UEFI firmware) but `/sys/firmware/efi/efivars` is not itself
-// mounted as efivarfs is the surface unavailable, not absent -- exactly the
+// efivarfs is judged by agent core's classify_open_failure, the rule the
+// certificates read uses: `/sys/firmware/efi` not existing under a sysfs
+// `/sys/firmware` is genuinely non-UEFI firmware (a real absence -- e.g. a
+// BIOS/CSM-booted VM, the documented case this plugin's own fixture captures);
+// not existing under a `/sys/firmware` that is masked or cannot be examined is
+// the surface unavailable. When `/sys/firmware/efi` exists (real UEFI firmware)
+// but `/sys/firmware/efi/efivars` is not itself mounted as efivarfs the surface
+// is unavailable, not absent -- exactly the
 // container scenario PR #4792's own review (fjarvis, 5289352195, HIGH)
 // found: this plugin's real Linux sample capture reported all four rows
 // absent/OK/FULL on a host whose actual posture was never probed.
 //
-// KNOWN RESIDUAL GAP (fjarvis, review re-verification, same PR): a default
-// container's /sys tree omits /sys/firmware/efi ENTIRELY, regardless of
-// whether the underlying host is real UEFI -- so `dir_exists` above returns
-// false there even on a genuine Secure-Boot host, and secure_boot/setup_mode
-// still read absent/OK/FULL uncorrected. This is NOT fixable by more source
+// KNOWN RESIDUAL GAP (fjarvis, review re-verification, same PR): a container
+// whose /sys/firmware is sysfs but omits /sys/firmware/efi, whatever the
+// underlying host is, reads secure_boot/setup_mode absent/OK/FULL even on a
+// genuine Secure-Boot host. This is NOT fixable by more source
 // logic here (there is no way to distinguish the two cases from inside the
 // container's own /sys namespace); it needs deploy/docker/Dockerfile.agent
 // (or the operator's own container config) to bind-mount /sys/firmware/efi
@@ -94,8 +97,9 @@ bool dir_exists(const char* dir) {
 // closed for secure_boot until that deploy-side gap is addressed too.
 bool surface_unavailable(std::string_view path) {
     if (path.starts_with("/sys/firmware/efi/efivars/"))
-        return dir_exists("/sys/firmware/efi") &&
-               !mount_matches("/sys/firmware/efi/efivars", kEfivarfsMagic);
+        return yuzu::agent::detail::classify_open_failure(
+                   ENOENT, dir_exists("/sys/firmware/efi"), mount_matches("/sys/firmware/efi/efivars", kEfivarfsMagic),
+                   mount_matches("/sys/firmware", kSysfsMagic)) != yuzu::agent::EfiVariableStatus::absent;
     return !mount_matches("/sys/kernel/security", kSecurityfsMagic);
 }
 

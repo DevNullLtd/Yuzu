@@ -796,17 +796,22 @@ inline void collect_roles(Bytes der, std::size_t depth, bool timestamp, Walk& w)
 ///
 /// `stop` is Stop::none only when the walk saw everything; in every other case the certificates found up to there
 /// are returned. A `der` whose outer value does not read as a ContentInfo to a SignedData gives no certificates and
-/// Stop::malformed. A walk that threw (an allocation failure) gives no certificates and Stop::failed, and `budget`
-/// carries it as memory. Every certificate read, in every nested level together, is one object of `budget`: the one
+/// Stop::malformed. A walk that threw (an allocation failure) gives the certificates listed before it and
+/// Stop::failed, and `budget` carries it as memory. Every certificate read, in every nested level together, is one object of `budget`: the one
 /// past its cap ends the walk with Stop::budget and the certificates before it kept. A SignedData with more than
 /// detail::kMaxSignerInfos signer infos is Stop::count.
 [[nodiscard]] inline Roles signer_roles(std::span<const unsigned char> der, Budget& budget) try {
-    detail::Walk w{budget};
-    detail::collect_roles(der, 0, false, w);
+    detail::Walk w{budget}; // outside the inner try: what it listed before an allocation failure is returned
+    try {
+        detail::collect_roles(der, 0, false, w);
+    } catch (...) {
+        budget.note_memory();
+        w.stop = Stop::failed; // an allocation failure: the walk is incomplete, and no bound was reached
+    }
     return {std::move(w.certs), w.stop, std::move(w.admitted)};
-} catch (...) {
+} catch (...) { // the walk's own containers could not be built
     budget.note_memory();
-    return {{}, Stop::failed}; // an allocation failure: the walk is incomplete, and no bound was reached
+    return {{}, Stop::failed};
 }
 
 } // namespace yuzu::shared::cert::cms

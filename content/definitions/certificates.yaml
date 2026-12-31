@@ -650,7 +650,7 @@ spec:
         platforms: [windows, linux, darwin]
       - name: field_7
         type: string
-        description: 'proto: the scope, the block the setting sits in (global, a server block, a Match or Host section); a field of the row over its bound is a dash and its length is appended here as ;<field>_bytes=<n> (a locator, scope or key over 4 KiB is bounded the same way). binding: the endpoint the certificate is for. protocols: gaps=<n>, the sources that ended partial or inaccessible, counted once each over the whole call.'
+        description: 'proto: the scope, the block the setting sits in (global, a server block, a Match or Host section); a field of the row over its bound is a dash and its length is appended here as ;<field>_bytes=<n> (a locator, scope or key over 4 KiB is bounded the same way); a value withheld for naming a PIN is a dash and appends ;value_withheld=pin_name. binding: the endpoint the certificate is for. protocols: gaps=<n>, the sources that ended partial or inaccessible, counted once each over the whole call.'
         example: http
         platforms: [windows, linux, darwin]
       - name: field_8

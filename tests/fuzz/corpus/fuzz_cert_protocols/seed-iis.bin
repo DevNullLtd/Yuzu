@@ -1,0 +1,1 @@
+	<configuration><system.applicationHost><sites><site name="a"><bindings><binding protocol="https" bindingInformation="*:443:"/></bindings></site></sites></system.applicationHost></configuration>
