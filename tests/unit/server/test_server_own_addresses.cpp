@@ -5,7 +5,7 @@
  * throughout. The live cases compare the reader with the interface list this file reads for itself.
  * They need a loopback interface that is up and has an address. Each one reads the list before and
  * after the reader and compares only when the two lists agree, so an address that appears or goes
- * away during the test is never mistaken for a fault of the reader; after a few tries without
+ * away during the test is not mistaken for a fault of the reader; after a few tries without
  * agreement the case fails.
  */
 #include "server_own_addresses.hpp"

@@ -760,8 +760,9 @@ means that the result is not recorded and the call may have been made: treat the
 - The host check at write time is advisory, as above.
 - A NAT64 prefix that was not declared is not recognised, and the own-address check does not
   know an address the kernel accepts only through a local route (unless it is a numeric listen
-  address), a translated public address, a load balancer, the container host, another replica, the
-  database or the gateway ([The host check](#the-host-check)).
+  address), a listen name whose address is on no interface (give the numeric address instead), a
+  translated public address, a load balancer, the container host, another replica, the database or
+  the gateway ([The host check](#the-host-check)).
 - No MCP create, replace or credential stage, promote, discard or test, and API tokens skip MFA.
 - The circuit state in the health read and the panel is the leader's, a snapshot of the moment it is
   read; another replica shows it as unavailable. See [Panel](#panel).

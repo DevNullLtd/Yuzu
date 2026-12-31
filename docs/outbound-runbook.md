@@ -903,10 +903,11 @@ duplicate risk. What each call shows:
   [the token endpoint section](#the-token-endpoint-refuses-or-is-down)). There is nothing to `resolve`.
 - A credential test, when the token host is refused: the result is `unavailable`. It is not tried again:
   repeat the test once the cause is fixed.
-- A check of a class C request: the check is sent through the same transport, so it is not sent. It ends at
-  its deadline (the pack's settle delay plus one hour after the unclear send), and the request then waits
-  for an operator: see [a request waits for its check](#a-request-waits-for-its-check). This is the one
-  case here where a request waits for you.
+- A check of a class C request: the check uses the same transport, so it is not sent. It is tried again
+  until its deadline (the pack's settle delay plus one hour after the unclear send). If the cause stays
+  until then, the check ends and the request waits for an operator: see
+  [a request waits for its check](#a-request-waits-for-its-check). This is the one case here where a
+  request waits for you.
 
 The server log has one warning for each host in five minutes, in the form `destination refused (<class>);
 nothing was sent`. It names the host as the log shows it, never an address. The class tells the cause:
