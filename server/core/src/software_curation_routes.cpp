@@ -232,6 +232,33 @@ void SoftwareCurationRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         respond(res, api::queue(deps.registry, status, limit, cursor_text));
     });
 
+    // -- GET products ---------------------------------------------------------------------
+    sink.Get("/api/v1/inventory/software/normalization/products",
+             [deps, admit](const httplib::Request& req, httplib::Response& res) {
+                 if (!admit(req, res, "Read", api::kVerbProducts))
+                     return;
+                 if (req.get_param_value_count("limit") > 1) {
+                     fail(res, 400, "repeated query parameter: limit");
+                     return;
+                 }
+                 const std::string limit_text = req.get_param_value("limit");
+                 std::optional<std::string_view> limit;
+                 if (req.has_param("limit"))
+                     limit = limit_text;
+                 respond(res, api::list_products(deps.registry, limit));
+             });
+
+    // -- PUT products/governance-status ---------------------------------------------------
+    // The norm_key is in the body: httplib applies no regex route to a path over 256 bytes.
+    sink.Put("/api/v1/inventory/software/normalization/products/governance-status",
+             [deps, admit](const httplib::Request& req, httplib::Response& res) {
+                 if (!admit(req, res, "Write", api::kVerbGovernance))
+                     return;
+                 const auto body = nlohmann::json::parse(req.body, nullptr, false);
+                 respond(res,
+                         api::set_governance(deps.registry, body, audit_for(deps, req, res)));
+             });
+
     // -- POST aliases (curate a title) ----------------------------------------------------
     sink.Post("/api/v1/inventory/software/normalization/aliases",
               [deps, admit](const httplib::Request& req, httplib::Response& res) {
