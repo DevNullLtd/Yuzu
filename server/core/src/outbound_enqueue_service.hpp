@@ -98,6 +98,9 @@ struct SubmitRequest {
     std::optional<std::string> approval_id;
     /// Request attribution of the submit audit rows; empty when the caller has none.
     SubmitAttribution attribution;
+    /// The place of this request in a batch, such as `3/40`, shown in its submit audit rows as
+    /// `item=3/40`. Empty for a single submit. Never stored on the request.
+    std::string batch_item;
 };
 
 /// A request already stored under the submit's caller key and the same payload.
@@ -153,9 +156,10 @@ public:
     find_by_key(const Sha256Digest&, std::string_view) const {
         return std::unexpected(RequestError::Unavailable);
     }
-    /// Read-only cap check, for dry_run; QueueFull when full. Same default as find_by_key.
-    [[nodiscard]] virtual std::expected<bool, RequestError> has_room(std::string_view,
-                                                                     std::int32_t) const {
+    /// Read-only cap check for `requests` more requests of `body_bytes` in all; QueueFull when they
+    /// do not fit. Same default as find_by_key.
+    [[nodiscard]] virtual std::expected<bool, RequestError>
+    has_room(std::string_view, std::int64_t /*body_bytes*/, std::int64_t /*requests*/) const {
         return std::unexpected(RequestError::Unavailable);
     }
     /// Clears the submit-row repair flag of a new request once its success row is stored (see
@@ -197,6 +201,15 @@ public:
     [[nodiscard]] std::expected<DryRunResult, RequestError>
     dry_run(const SubmitRequest& request) const;
 
+    /// Whether the queue has room for `requests` more requests of `submitter`, `body_bytes` in all.
+    /// Advisory, like dry_run, which asks for one request only.
+    [[nodiscard]] std::expected<bool, RequestError>
+    room_for(std::string_view submitter, std::int64_t body_bytes, std::int64_t requests) const;
+
+    /// Writes one audit row of a batch call through the service's sink. False when it was not
+    /// stored; a sink that throws did not store.
+    [[nodiscard]] bool write_batch_row(const SubmitAuditRow& row) const;
+
 private:
     std::expected<Accepted, RequestError> refuse(RequestError error);
 
@@ -224,7 +237,8 @@ public:
     [[nodiscard]] std::expected<std::optional<KeyHit>, RequestError>
     find_by_key(const Sha256Digest& namespace_key, std::string_view caller_key) const override;
     [[nodiscard]] std::expected<bool, RequestError>
-    has_room(std::string_view submitter, std::int32_t body_bytes) const override;
+    has_room(std::string_view submitter, std::int64_t body_bytes,
+             std::int64_t requests) const override;
     [[nodiscard]] std::expected<bool, RequestError>
     mark_submit_audit_written(std::string_view id) override;
 

@@ -76,6 +76,12 @@ std::string clip_utf8(std::string text, std::size_t max) {
     return text;
 }
 
+/// The principal as an audit row shows it: made safe, then cut. Shared by the submit rows and the
+/// rows of a batch call.
+std::string audit_principal_text(std::string_view principal) {
+    return clip_utf8(audit_token(principal), kMaxAuditPrincipalBytes);
+}
+
 /// A submitter the store can hold and an audit row can name: 1 to kMaxSubmitterBytes bytes, no
 /// control byte (a NUL would also be refused by the database layer).
 bool submitter_ok(const std::string& submitter) {
@@ -204,10 +210,32 @@ OutboundEnqueueService::dry_run(const SubmitRequest& request) const {
             return result;
         }
     }
-    const auto room = backend_.has_room(request.submitter, prepared->body_bytes);
+    const auto room = backend_.has_room(request.submitter, prepared->body_bytes, 1);
     if (!room)
         return std::unexpected(room.error());
     return result;
+}
+
+std::expected<bool, RequestError> OutboundEnqueueService::room_for(std::string_view submitter,
+                                                                   std::int64_t body_bytes,
+                                                                   std::int64_t requests) const {
+    if (!submitter_ok(std::string{submitter}))
+        return std::unexpected(RequestError::BadSubmitter);
+    return backend_.has_room(submitter, body_bytes, requests);
+}
+
+bool OutboundEnqueueService::write_batch_row(const SubmitAuditRow& row) const {
+    if (!audit_)
+        return false;
+    SubmitAuditRow safe = row;
+    safe.principal = audit_principal_text(row.principal);
+    safe.correlation_id = audit_token(row.correlation_id);
+    try {
+        return audit_(safe);
+    } catch (...) {
+        spdlog::warn("outbound_enqueue_service: the audit sink threw");
+        return false;
+    }
 }
 
 std::expected<Accepted, RequestError> OutboundEnqueueService::submit(const SubmitRequest& request) {
@@ -219,8 +247,7 @@ std::expected<Accepted, RequestError> OutboundEnqueueService::submit(const Submi
     // Audit first: a request that cannot be recorded is not queued. A sink that throws is a sink
     // that could not store: it never lets an exception out of submit (a request already stored
     // must still be answered as queued).
-    const std::string principal =
-        clip_utf8(audit_token(request.audit_principal), kMaxAuditPrincipalBytes);
+    const std::string principal = audit_principal_text(request.audit_principal);
     const std::string correlation = audit_token(request.correlation_id);
     std::string base_detail = "connection=" + std::to_string(request.connection_id) +
                               " pack=" + request.pack + " definition=" + request.definition_id +
@@ -230,6 +257,8 @@ std::expected<Accepted, RequestError> OutboundEnqueueService::submit(const Submi
         base_detail += " token=" + audit_token(*request.token_id);
     if (request.approval_id)
         base_detail += " approval=" + audit_token(*request.approval_id);
+    if (!request.batch_item.empty())
+        base_detail += " item=" + audit_token(request.batch_item);
     const auto write = [&](const char* result, const std::string& target, const std::string& more) {
         if (!audit_)
             return false;
@@ -319,8 +348,9 @@ StoreSubmitBackend::find_by_key(const Sha256Digest& namespace_key,
 }
 
 std::expected<bool, RequestError> StoreSubmitBackend::has_room(std::string_view submitter,
-                                                               std::int32_t body_bytes) const {
-    return requests_.has_room(submitter, body_bytes);
+                                                               std::int64_t body_bytes,
+                                                               std::int64_t requests) const {
+    return requests_.has_room(submitter, body_bytes, requests);
 }
 
 std::expected<bool, RequestError>
