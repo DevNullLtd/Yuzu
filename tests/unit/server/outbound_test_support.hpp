@@ -366,22 +366,6 @@ namespace gwpeer = yuzu::test::gwpeer;
     return out;
 }
 
-/// `cert_pem` with its signature made again, by `issuer_key_pem`, over SHA-1. The key and the names
-/// are the same; a security level of 1 or more refuses the result as a chain member.
-[[nodiscard]] inline std::string resign_with_sha1(const std::string& cert_pem,
-                                                  const std::string& issuer_key_pem) {
-    const auto x = gwpeer::detail::load_x509(cert_pem);
-    const auto k = gwpeer::detail::load_private_key(issuer_key_pem);
-    REQUIRE(X509_sign(x.get(), k.get(), EVP_sha1()) > 0);
-    const gwpeer::detail::BioU out{BIO_new(BIO_s_mem())};
-    REQUIRE(out);
-    REQUIRE(PEM_write_bio_X509(out.get(), x.get()) == 1);
-    char* data = nullptr;
-    const long len = BIO_get_mem_data(out.get(), &data);
-    REQUIRE(len > 0);
-    return std::string(data, static_cast<std::size_t>(len));
-}
-
 /// A client chain: a root, an intermediate under it and a leaf the intermediate issued, for client
 /// use only. `chain` is the canonical text a connection stores: the leaf, then the intermediate.
 struct ClientPki {

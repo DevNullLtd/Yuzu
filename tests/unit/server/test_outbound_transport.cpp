@@ -48,6 +48,7 @@
 #include "../scoped_env.hpp"
 #include "../test_log_capture.hpp"
 #include "../tls_probe.hpp"
+#include "outbound_client_cert_support.hpp"
 #include "outbound_test_support.hpp"
 
 #include <yuzu/metrics.hpp>
@@ -82,6 +83,7 @@
 #include <vector>
 
 using namespace yuzu::test::outbound;
+namespace oc = yuzu::test::outbound;
 using namespace std::chrono_literals;
 using ob::OutcomeReason;
 using ob::SendOutcome;
@@ -2344,19 +2346,30 @@ TEST_CASE("outbound_transport: an identity that cannot be put on the connection 
           "without it (client certificate)",
           "[outbound_transport][outbound_client_certificate]") {
     const ClientFixture fx;
-    // Our certificate, signed again over SHA-1: a client context at the default security level
-    // refuses it as a chain member, so the identity builds and then cannot be applied.
-    const std::string weak_leaf = resign_with_sha1(fx.pki.leaf.cert_pem, fx.pki.inter.key_pem);
+    // Our key under an intermediate with a 1024-bit RSA key: the text rules judge the key of the
+    // first certificate only, and a client context at the default security level refuses the
+    // intermediate, so the identity builds and then cannot be applied.
+    const auto root_key = oc::make_key(oc::KeyKind::Ec256);
+    const auto weak_key = oc::make_key(oc::KeyKind::Rsa1024);
+    const auto our_key = gwpeer::detail::load_private_key(fx.pki.leaf.key_pem);
+    oc::CertSpec authority;
+    authority.authority = true;
+    authority.cn = "Yuzu Weak Test Root";
+    const auto root = oc::make_cert(root_key.get(), authority);
+    authority.cn = "Yuzu Weak Test Intermediate";
+    authority.serial = 2;
+    const auto inter = oc::make_cert(weak_key.get(), authority, root.cert.get(), root_key.get());
+    auto leaf_spec = oc::client_leaf_spec();
+    leaf_spec.serial = 3;
+    const auto leaf = oc::make_cert(our_key.get(), leaf_spec, inter.cert.get(), weak_key.get());
     {
         const std::unique_ptr<SSL_CTX, SslCtxFree> probe{SSL_CTX_new(TLS_client_method())};
         REQUIRE(probe);
-        const auto x = gwpeer::detail::load_x509(weak_leaf);
-        const bool accepted = SSL_CTX_use_certificate(probe.get(), x.get()) == 1;
+        REQUIRE(SSL_CTX_use_certificate(probe.get(), leaf.cert.get()) == 1);
+        REQUIRE(SSL_CTX_add1_chain_cert(probe.get(), inter.cert.get()) != 1);
         ERR_clear_error();
-        if (accepted)
-            SKIP("this OpenSSL accepts a SHA-1 signed certificate on a client context");
     }
-    const auto weak_chain = ob::canonical_client_chain(weak_leaf + fx.pki.inter.cert_pem);
+    const auto weak_chain = ob::canonical_client_chain(leaf.pem + inter.pem);
     REQUIRE(weak_chain.has_value());
     auto weak = fx.settings();
     weak.client_cert_pem = *weak_chain;

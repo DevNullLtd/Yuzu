@@ -1180,22 +1180,26 @@ TEST_CASE("outbound_tls: what a client chain must be", "[outbound_tls]") {
     SECTION("the text is bounded before it is read, and so is its canonical form") {
         CHECK(chain_fault_of(std::string(ob::kMaxClientChainBytes + 1, 'x')) == F::ClientChainTooLarge);
         const FourKeys keys;
+        // The same four certificates on 64-column lines (the canonical form) and on 76-column lines,
+        // at the first padding that puts the first over the limit and leaves the second under it.
         std::string canonical;
-        // The first padding at which the 64-column text is over the limit.
-        for (std::size_t pad = 1000; pad < 4000; ++pad) {
+        std::string wide;
+        for (std::size_t pad = 500; pad < 1500; ++pad) {
             canonical = four_chain(keys, pad);
-            if (canonical.size() > ob::kMaxClientChainBytes)
+            if (canonical.size() <= ob::kMaxClientChainBytes)
+                continue;
+            wide.clear();
+            for (std::size_t at = 0; at < canonical.size();) {
+                const auto end = canonical.find("-----END CERTIFICATE-----\n", at);
+                REQUIRE(end != std::string::npos);
+                wide += rewrap(canonical.substr(at, end + 26 - at), 76);
+                at = end + 26;
+            }
+            if (wide.size() <= ob::kMaxClientChainBytes)
                 break;
         }
         REQUIRE(canonical.size() > ob::kMaxClientChainBytes);
-        // The same four certificates on 76-column lines are under the limit as written.
-        std::string wide;
-        for (std::size_t at = 0; at < canonical.size();) {
-            const auto end = canonical.find("-----END CERTIFICATE-----\n", at);
-            REQUIRE(end != std::string::npos);
-            wide += rewrap(canonical.substr(at, end + 26 - at), 76);
-            at = end + 26;
-        }
+        REQUIRE_FALSE(wide.empty());
         REQUIRE(wide.size() <= ob::kMaxClientChainBytes);
         CHECK(chain_fault_of(canonical) == F::ClientChainTooLarge);
         CHECK(chain_fault_of(wide) == F::ClientChainTooLarge);
