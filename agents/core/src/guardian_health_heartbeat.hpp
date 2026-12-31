@@ -111,6 +111,9 @@ inline constexpr char kGuardianRetainedTombstonesTag[] = "yuzu.guardian_retained
 /// GuardianSparkRuntime::disarm_retained(): a CURRENT count (not cumulative) of Disarm claims
 /// refused or failed and not yet completed, including one being redriven (#10874).
 inline constexpr char kGuardianDisarmsRetainedTag[] = "yuzu.guardian_disarms_retained";
+/// GuardianEngine::arm_retries(): re-arm attempts the agent made for rules whose arm expired
+/// behind congestion, cumulative (#10874).
+inline constexpr char kGuardianArmRetriesTag[] = "yuzu.guardian_arm_retries";
 /// GuardianSparkRuntime::arms_expired_behind_retained_disarm(): cumulative (#10874).
 inline constexpr char kGuardianArmsExpiredBehindRetainedDisarmTag[] =
     "yuzu.guardian_arms_expired_behind_retained_disarm";
@@ -197,6 +200,7 @@ struct GuardianHealthStats {
     std::uint64_t rules_skipped{0};                   ///< #7658: engine-owned, filled by the engine
     std::uint64_t rules_rebuilt_unhealthy{0};         ///< #7658: engine-owned, filled by the engine
     std::uint64_t valve_forced_reapplies{0};          ///< #10475: engine-owned, filled by the engine
+    std::uint64_t arm_retries{0};                     ///< #10874: engine-owned, filled by the engine
 };
 
 /// Populate `tags` with the (sparse) Guardian health telemetry. `TagMap` is any map with a
@@ -262,6 +266,8 @@ void emit_guardian_health_heartbeat_tags(TagMap& tags, const GuardianHealthStats
         tags[kGuardianRulesRebuiltUnhealthyTag] = std::to_string(s.rules_rebuilt_unhealthy);
     if (s.valve_forced_reapplies != 0)
         tags[kGuardianValveForcedReappliesTag] = std::to_string(s.valve_forced_reapplies);
+    if (s.arm_retries != 0)
+        tags[kGuardianArmRetriesTag] = std::to_string(s.arm_retries);
 }
 
 /// #5404 (P1), #4472 and #5403: read the twelve GuardianSparkRuntime claim-lifecycle values into

@@ -962,6 +962,28 @@ failure, and the `resolved_failed != failed_receipts.size()` check below answere
 every later push (one per heartbeat at first, one per 300 s once backed off, #5612) for as long as the hang lasted. `[5459fu10]`
 now pins the skip, not the old cascade.
 
+**Agent-side retry of a congestion expiry (#10874).** `journal_maintenance_tick()`, after the
+drain and before the `can_advance()` check, re-arms through `reconcile_rule_locked()` the rules
+whose arm ended `CongestionExpired` (`retry_scope_admits()`, the one statement of the scope).
+The ledger holds the per-rule retry state in the application: five attempts per rule, counted afresh once a push replaces the rule's state, at
++1, +2, +4, +8 and +16 ticks from the observing tick, with a 10 s floor after the previous
+attempt. A tick takes one due rule at a time, at most 32, and ends the batch once about 1 s has
+passed on the ack clock, after a stored rule or baseline that cannot be read, or once `stop()`
+has been called (`stop_requested_`, set before `stop()` waits for `mtx_`). A rule the batch does
+not reach is not charged an attempt. A commit removes the counted failure; a retried arm that
+wedges moves from `failed_ids` to the retained wedges without being counted again, and retrying
+ends if it later settles as a failure. An unreadable stored rule or baseline consumes an attempt
+and keeps the state, and nothing is armed: a push and the boot walk still arm a file rule whose
+baseline cannot be read, a retry does not. A refusal on a wedged key (seen as a move of
+`wedged_refusals()` across the call) consumes an attempt and keeps the state; any other
+synchronous or drained non-expiry outcome ends retrying and leaves the failure counted, as does a
+stored rule that does not parse (logged). A retried arm that fails again, and a failure that
+runs out of attempts, are logged. A delta carries the state of a carried failure and keeps
+watching its retried arm in flight, a full application starts with none, and nothing is retried
+while the boot application is open. The tick takes no baseline persist pass and holds no
+`ApplyScope`, so a retry of a baseline-on-arm file rule can wait on the persist fence for one
+in-flight write. Scope is `CongestionExpired` only.
+
 **Update 2026-11-24 (#5718): a flagged push (`emit_verdicts`, the census resync) is never
 Suppressed.** The paragraphs above describe `decide_retry()` suppressing an identical re-push
 while a wedge is outstanding. `GuardianEngine::apply_rules` now skips that check for a push
@@ -1079,12 +1101,14 @@ counted in `arm_pending`, and a carried wedge or drained failure in `arm_failed`
 only), whereas a carried synchronous failure and the application-wide latch hold the
 generation without being counted in either (`arm_stats()` reads `pending.size()` and
 `resolved_failed` only), and `prefer_spark_=false` emits no arm
-pair; it does not re-attempt the omitted rule, because a repeat of the delta
+pair; the carry itself does not re-attempt the omitted rule (only a congestion expiry is
+re-attempted, by the agent's own retry, #10874, above), because a repeat of the delta
 processes only the rules it names, and the server's heartbeat reconcile re-pushes a full
 push only while the agent reports a generation behind the server's. The REST and MCP
 pushes do not bump the generation (`server.cpp`, the comments in the push lambda that read,
 never bump, the generation), so a delta applied at the generation the agent already holds
-is not followed by an automatic full push: the hold lasts until a full push or a later
+is not followed by an automatic full push: the hold lasts (a congestion expiry also ends when a
+retry of it commits, #10874) until a full push or a later
 generation (baseline deploy does bump it and sends a full push to the agents connected to the server that handles it, which retries the hold, except that a wedged rule stays held until its hung call returns, or another exit in flip gate AC-1 applies (a full push that drops it, an edit that changes its watch target, or an agent restart, each with AC-1's conditions); deleting a deployed Baseline does too, but withdraws every Guard that no other deployed
 Baseline delivers, so it is not a repair; `guardian_routes.cpp`). The suppress budget restarts on every replacement (flip gate AC-11 (4); as before #5547).
 The unattributed legacy debt (the application-wide latch from a full push's rule-key
@@ -1467,7 +1491,8 @@ design is mentioned it is named as the earlier design.
   not push); an acknowledgment
   persisted by the old waiver is not revoked. A never-returning arm holds the
   generation forever (intended). A push whose unresolved set mixes a wedge with a
-  congestion or ordinary failure forces a Reapply every time. A delta push
+  congestion or ordinary failure forces a Reapply every time (a congestion expiry is also
+  retried by the agent, #10874, above). A delta push
   (`full_sync=false`) during a hold flips identity twice and resets the suppression
   budget (and, since #5547, restarts it on every replacement, delta or full). A delta push that OMITS a
   still-desired unresolved rule no longer drops that rule's retry obligation (#5547):
@@ -1601,7 +1626,8 @@ settled via Astra (codex opine) + Fable (advisor) review, both checked against
    `drain_locked()`'s own recovery scan (`GuardianSparkRuntime::receipt_recovered()`)
    and its contribution is cleared; every OTHER non-Committed status (Failed,
    CongestionExpired, Withdrawn, Stopped) still only ever increments it within one
-   application, exactly as before PR-5d. It also still resets to 0 whenever
+   application, exactly as before PR-5d (since #10874 a CongestionExpired
+   failure also clears when the agent's own retry commits, see R5.3). It also still resets to 0 whenever
    `decide_retry()` returns `Reapply` on a generation that previously failed, which
    begins a FRESH application - that Reapply path is driven by the existing ~25s
    `full_sync` retry cadence and predates PR-5d. Recovery is scoped to THIS
