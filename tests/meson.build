@@ -722,10 +722,16 @@ agent_test_exe = executable(
     'unit/test_processes_open_files_rows.cpp', # processes plugin: open_files row text, one schema for both row kinds (processes_open_files_rows.hpp), portable; [processes][agent]
     'unit/test_processes_open_files_answer.cpp', # processes plugin: the open_files answer, hash budget, verdict and causes (processes_open_files_answer.hpp), portable; [processes][agent]
     'unit/test_open_descriptors_linux.cpp',    # open descriptors: one Linux process over an injected /proc source, the socket endpoint join, the list (agents/shared/open_descriptors_linux.hpp, open_descriptors.hpp), portable; [open_descriptors][agent]
+    'unit/test_mapped_files.cpp',              # mapped files: the distinct-file account and caps (agents/shared/mapped_files.hpp), portable; [mapped_files][agent]
+    'unit/test_mapped_files_linux.cpp',        # mapped files: a /proc maps line and one Linux process over an injected source (agents/shared/mapped_files_linux.hpp), portable; [mapped_files][agent]
     'unit/test_open_descriptors_macos.cpp',    # open descriptors: one macOS process over plain mirrors of the libproc answers, the two rusage samples, socket endpoints (agents/shared/open_descriptors_macos.hpp), portable; [open_descriptors][agent]
+    'unit/test_mapped_files_macos.cpp',        # mapped files: one macOS process over mirrors of the libproc region answers (agents/shared/mapped_files_macos.hpp), portable; [mapped_files][agent]
     'unit/test_open_descriptor_read.cpp',      # open descriptors: the bounded call (agents/core open_descriptor_read.hpp), a stalled reader through the test seam, and one real listing of this process, a held-unreaped child and a pid that cannot exist; [open_descriptors][bounded_os_call][agent]
+    'unit/test_mapped_file_read.cpp',          # mapped files: the bounded call (agents/core mapped_file_read.hpp), a stalled reader through the test seam, and one real listing of this process; [mapped_files][bounded_os_call][agent]
     'unit/test_open_descriptor_hash.cpp',      # open descriptors: the bounded hash call (agents/core open_descriptor_hash.hpp): deadline and byte clamps, a stalled body through the test seam, the field mapping and the deadline function; [open_descriptors][bounded_os_call][agent]
+    'unit/test_mapped_file_hash.cpp',          # mapped files: the digest of the file at a listed path while it is still the listed one, and the stalled body through the seam; [mapped_files][bounded_os_call][agent]
     'unit/test_open_descriptors_win.cpp',      # open descriptors: the Windows handle snapshot, per-handle facts, owner-pid tables and one process's assembly over fixtures (agents/shared/open_descriptors_win.hpp), portable; [open_descriptors][agent]
+    'unit/test_mapped_files_win.cpp',          # mapped files: the Windows image walk, the name bracket around the identity read, the name predicate and decode (agents/shared/mapped_files_win.hpp), portable; [mapped_files][agent]
     'unit/test_open_descriptors_hash.cpp',     # open descriptors: the decisions of hashing the file behind a descriptor over fixtures (agents/shared/open_descriptors_hash.hpp), portable; [open_descriptors][open_descriptors_hash][agent]
     'unit/test_open_descriptor_probe_lane.cpp', # open descriptors: the probe lane (agents/core/src/open_descriptor_probe_lane.hpp) over an injected job: ownership, release order, thread lifetime; portable; [open_descriptors][bounded_os_call][agent]
     'unit/test_bounded_single_flight.cpp',      # the shared single-flight slot, bounded driver and status mapping (portable; the call is injected)
@@ -1829,6 +1835,18 @@ if host_machine.system() != 'windows'
   )
 endif
 
+# Its Windows twin, over the handle count: the same reason to run alone. Windows only.
+if host_machine.system() == 'windows'
+  test(
+    'processes open_files handle count',
+    agent_test_exe,
+    args: ['[open_files_handles]', '--durations=yes'],
+    suite: 'agent',
+    timeout: 60,
+    depends: agent_shard_deps,
+  )
+endif
+
 # The Registry sweeper scale cases (#10013), four hidden cases. They arm 257, 256 and 500 real
 # registry watches and watch the sweeper's pass counter, which costs seconds per case, and agent
 # shards B and D have almost no headroom (see the shard budget notes above), so the cases are hidden
@@ -2221,6 +2239,7 @@ if build_server
       'unit/server/test_mfa_disable_owner.cpp', # #6079 PR 2c: MfaDisableOwner one-transaction factor clear + session end + outcome audit row
       'unit/server/test_auto_approve.cpp',
       'unit/server/test_cidr_match.cpp',
+      'unit/server/test_device_cookie.cpp',    # #8307: what a known-device cookie verify refuses (pure, no PG)
       'unit/server/test_client_key.cpp',       # #8307 part A: login client-key resolver + boot validation + real Pbkdf2Budget/RateLimiter occupancy (no PG)
       'unit/server/test_runtime_config_secret_redaction.cpp',
       'unit/server/test_runtime_config_store.cpp',
@@ -5996,6 +6015,16 @@ test('account name read lexical gate',
 test('open descriptor reader lexical gate',
   _python3_test,
   args: [files('test_open_descriptors_lexical.py')],
+  suite: 'agent',
+  timeout: 120,
+)
+
+# The mapped-file units (agent core) name what a process has mapped and read no memory of it: the one
+# libproc flavour, the one Windows process right, one checked open per hash leg, pure headers with no
+# OS call and no plugin naming a seam are pinned in source text. Carries its own mutation self-test.
+test('mapped files lexical gate',
+  _python3_test,
+  args: [files('test_mapped_files_lexical.py')],
   suite: 'agent',
   timeout: 120,
 )

@@ -110,6 +110,23 @@ sh::OpenDescriptorList listed_with_one_process() {
 
 } // namespace
 
+// libproc takes a signed `int` pid: a number above INT_MAX is never passed to it.
+static_assert(sh::mac_pid_in_range(0));
+static_assert(sh::mac_pid_in_range(0x7fffffffu));
+static_assert(!sh::mac_pid_in_range(0x80000000u));
+static_assert(!sh::mac_pid_in_range(0xffffffffu));
+
+#ifdef __APPLE__
+TEST_CASE("a pid above INT_MAX is one exited entry with no rows",
+          "[open_descriptors][open_descriptors_real][bounded_os_call][agent]") {
+    const auto read = read_open_descriptors(0xffffffffu, yuzu::agent::kOpenDescriptorsDeadline);
+    REQUIRE(read.status == BoundedStatus::Completed);
+    REQUIRE(read.list.processes.size() == 1);
+    CHECK(read.list.processes[0].outcome == sh::ProcessOutcome::exited);
+    CHECK(read.list.processes[0].rows.empty());
+}
+#endif
+
 TEST_CASE("a default OpenDescriptorRead is not a listing", "[open_descriptors][bounded_os_call][agent]") {
     const OpenDescriptorRead read;
     CHECK(read.status != BoundedStatus::Completed);

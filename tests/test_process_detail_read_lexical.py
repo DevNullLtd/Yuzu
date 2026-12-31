@@ -21,7 +21,9 @@ The reader looks at EVERY process on the host, so what it may do is pinned in so
   * one plugin file names the reader: the shell of processes.detail. Another plugin that reads every
     process on the host is a new action with its own review;
   * the macOS image path behind a detail row is agent-core's read_process_image_path, never a
-    proc_pidpath call in plugin text.
+    proc_pidpath call in plugin text;
+  * that read's own TU makes one path call, proc_pidpath on the asked pid into its own buffer, and no
+    other libproc or process call.
 
 Best-effort: a name built by a macro or through a function pointer is not seen. Every check has a
 planted mutant in self_check(), so a check that stops matching fails the gate.
@@ -137,6 +139,9 @@ BUDGET_STARTED_AT_CALL = re.compile(
     r"const\s+auto\s+started\s*=\s*std::chrono::steady_clock::now\s*\(\s*\)\s*;\s*"
     r"return\s+run\s*\(\s*deadline\s*,\s*\[\s*pid\s*,\s*started\s*,\s*deadline\s*\]")
 PLUGINS = "agents/plugins"
+IMAGE_TU = "agents/core/src/process_image_path_read.cpp"
+IMAGE_PATH_CALL = re.compile(r"\bproc_pidpath\s*\(\s*static_cast\s*<\s*int\s*>\s*\(\s*pid\s*\)\s*,\s*path\.data\(\)\s*,")
+IMAGE_OTHER_CALL = re.compile(r"\b(proc_(?!pidpath\b)\w+|OpenProcess\w*|task_for_pid|ReadProcessMemory)\b")
 PLUGIN_SUFFIXES = {".cpp", ".hpp", ".h", ".cc", ".mm", ".m"}
 READER = re.compile(r"\bread_process_(?:details|image_path)\b|\bprocess_detail_read\.hpp\b")
 READER_ALLOWED = "agents/plugins/processes/src/processes_plugin.cpp"
@@ -286,6 +291,15 @@ def findings(tu: str, public: str, shared: dict[str, str]) -> list[str]:
     return out
 
 
+def image_tu_findings(src: str) -> list[str]:
+    """The one TU behind read_process_image_path: one path call of the pinned shape and no other."""
+    ident = lexh.lex(src, keep_strings=False)
+    out = [f"{IMAGE_TU}: names {m.group(1)}" for m in IMAGE_OTHER_CALL.finditer(ident)]
+    if len(re.findall(r"\bproc_pidpath\b", ident)) != 1 or not IMAGE_PATH_CALL.search(ident):
+        out.append(f"{IMAGE_TU}: proc_pidpath is not called exactly once on the asked pid")
+    return out
+
+
 def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
     """Every planted mutant must be flagged by the check it is planted for."""
     shell = {READER_ALLOWED: "#include <yuzu/agent/process_detail_read.hpp>\n"}
@@ -303,6 +317,11 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
             return [f"self-check: did not flag the plugin mutant: {name}"]
     if plugin_findings({**shell, second: "// read_process_details is agent-core's\nint f();\n"}):
         return ["self-check: flagged a comment that names the reader"]
+    image = (ROOT / IMAGE_TU).read_text(encoding="utf-8", errors="replace")
+    for extra, expected in (("int n = proc_pidpath(1, b, 1);", "exactly once"),
+                            ("int n = proc_pidinfo(1, 2, 3, 0, 0);", "names proc_pidinfo")):
+        if not any(expected in f for f in image_tu_findings(image + "\n" + extra + "\n")):
+            return [f"self-check: did not flag the image TU mutant: {extra}"]
     real = (ROOT / READER_ALLOWED).read_text(encoding="utf-8", errors="replace")
     for name, old, new, expected in (
             ("no core read of the macOS image path", "agent::read_process_image_path(",
@@ -495,7 +514,7 @@ def self_check(tu: str, public: str, shared: dict[str, str]) -> list[str]:
 
 
 def main() -> int:
-    missing = [p for p in (TU, PUBLIC, *SHARED) if not (ROOT / p).is_file()]
+    missing = [p for p in (TU, PUBLIC, IMAGE_TU, *SHARED) if not (ROOT / p).is_file()]
     if missing:
         print(f"FAIL: not found, the gate would pass vacuously: {missing}")
         return 1
@@ -507,6 +526,7 @@ def main() -> int:
     shared = {p: read(p) for p in SHARED}
     errs = findings(tu, public, shared) + plugin_findings(plugin_texts())
     errs += image_findings(read(READER_ALLOWED))
+    errs += image_tu_findings(read(IMAGE_TU))
     errs = errs or self_check(tu, public, shared)
     for e in errs:
         print("FAIL:", e)
