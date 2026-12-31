@@ -9736,6 +9736,25 @@ public:
             }
         }
 
+        // The extra destination rules of every outbound connection call: the NAT64 prefixes
+        // declared with --oidc-nat64-prefix and this server's own addresses (the four listen
+        // addresses the CRL source check reads). ONE object, given to the sender's transport,
+        // the credential test's transport and the connection routes. A prefix list that does
+        // not parse refuses the start.
+        if (!startup_failed_) {
+            if (auto prefixes = oidc::egress::parse_nat64_prefix_list(cfg_.oidc_nat64_prefixes)) {
+                outbound_address_rules_ = std::make_shared<const AddressRules>(
+                    AddressRules{.nat64_prefixes = std::move(*prefixes),
+                                 .own_addresses = net::make_own_addresses_fn(
+                                     {cfg_.listen_address, cfg_.management_address,
+                                      cfg_.web_address, cfg_.gateway_upstream_address})});
+            } else {
+                spdlog::error("Refusing to start: --oidc-nat64-prefix does not parse, so the "
+                              "outbound connection address check cannot apply it");
+                startup_failed_ = true;
+            }
+        }
+
         // OutboundConnectionStore (#9381, ADR-0077): born on Postgres, authoritative, fail-closed.
         // Same order as the block above: its own SecretCodec (constructed only), then the store
         // (migrates `outbound_connection_store` and registers connection.credential and
@@ -9827,8 +9846,9 @@ public:
                                         return store->open_next(id, revision, next_revision);
                                     },
                                 .transport = std::make_unique<outbound::HttplibOutboundTransport>(
-                                    outbound::TransportConfig{}, net::LookupFn{},
-                                    std::shared_ptr<net::ResolverPool>{}, nullptr),
+                                    outbound::TransportConfig{.address_rules =
+                                                                  outbound_address_rules_},
+                                    net::LookupFn{}, std::shared_ptr<net::ResolverPool>{}, nullptr),
                                 .stopping =
                                     [this] {
                                         return stop_requested_.load(std::memory_order_acquire);
@@ -9916,8 +9936,8 @@ public:
                 // queued. The lambdas read the elector, the audit store and the stop flag at call
                 // time.
                 outbound_transport_ = std::make_unique<outbound::HttplibOutboundTransport>(
-                    outbound::TransportConfig{}, net::LookupFn{},
-                    std::shared_ptr<net::ResolverPool>{}, &metrics_);
+                    outbound::TransportConfig{.address_rules = outbound_address_rules_},
+                    net::LookupFn{}, std::shared_ptr<net::ResolverPool>{}, &metrics_);
                 outbound_sender_backend_ = std::make_unique<outbound::StoreSenderBackend>(
                     *outbound_request_store_, *outbound_connection_store_);
                 // The sender's check of who submitted a request (PR 1.8): the submitter must still
@@ -24487,6 +24507,7 @@ private:
                 .step_up_fn = step_up_fn,
                 .store = outbound_connection_store_.get(),
                 .catalogue = outbound_catalogue_.get(),
+                .address_rules = outbound_address_rules_,
                 .health_fn = outbound_health_fn,
                 .trial = outbound_credential_trial_.get()});
 
@@ -29896,6 +29917,9 @@ private:
     std::unique_ptr<const outbound::DefinitionCatalogue> outbound_catalogue_;
     std::unique_ptr<pg::SecretCodec> outbound_secret_codec_;
     std::unique_ptr<outbound::OutboundConnectionStore> outbound_connection_store_;
+    // The address rules of the sender's transport, the credential test's transport and the
+    // connection routes (one object, made before the connection store).
+    std::shared_ptr<const AddressRules> outbound_address_rules_;
     // The test of a staged credential: borrows the connection store, owns its transport.
     std::unique_ptr<outbound::CredentialTrial> outbound_credential_trial_;
     // Outbound requests (ADR-0078). Declared after the connection store they read, so they are

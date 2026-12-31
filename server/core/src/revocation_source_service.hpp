@@ -36,6 +36,7 @@
 
 #include "bounded_resolver.hpp"
 #include "oidc_egress_policy.hpp"
+#include "server_own_addresses.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -114,19 +115,15 @@ struct EgressEnv {
     };
     /// Resolve `host` within `budget`.
     std::function<Resolved(const std::string& host, std::chrono::milliseconds budget)> resolve;
-    /// Why the own-address set could not be determined. kBusy = a listen-host name lookup was
-    /// refused because the resolver pool was at its cap (counted `dns_busy`, as a refused URL host
-    /// lookup is); kUnavailable = any other cause (interface enumeration failed, or a listen host
-    /// did not resolve, ran out of time or failed; counted `own_addresses_unavailable`).
-    enum class OwnAddressesError { kUnavailable, kBusy };
+    /// Why the own-address set could not be determined (see server_own_addresses.hpp): kBusy is
+    /// counted `dns_busy`, as a refused URL host lookup is; kUnavailable is counted
+    /// `own_addresses_unavailable`.
+    using OwnAddressesError = net::OwnAddressesError;
     /// Every address the server is bound to or listening on, with a wildcard bind expanded to every
-    /// address on every local interface; `budget` bounds any listen-host name lookups (the total, not
-    /// per host). An error = it could NOT be determined (interface
-    /// enumeration failed, or a listen host did not resolve): registration then FAILS CLOSED with a
+    /// address on every local interface; `budget` bounds any listen-host name lookups (the total,
+    /// not per host). An error = it could NOT be determined: registration then FAILS CLOSED with a
     /// retryable 503, never proceeds on a partial set.
-    std::function<std::expected<std::vector<std::string>, OwnAddressesError>(
-        std::chrono::milliseconds budget)>
-        local_addresses;
+    net::OwnAddressesFn local_addresses;
     /// NAT64 prefixes (RFC 6052) the operator declared (`--oidc-nat64-prefix`): an IPv6 address
     /// inside one is classified, and compared with this server's own addresses, by the IPv4 address
     /// embedded in it. The well-known 64:ff9b::/96, 6to4 2002::/16, SIIT ::ffff:0:0:0/96 and

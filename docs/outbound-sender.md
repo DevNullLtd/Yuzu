@@ -913,7 +913,9 @@ What the sender and its wiring borrow, and what is cleared or joined before the 
 - **Network flows**: one outbound HTTPS connection per send, from the server to the connection's
   host and port; an OAuth connection also calls its token endpoint (its token host and port, which
   may differ) once per token life. Addresses are vetted on every resolve: loopback, private, link-local, metadata and
-  other non-public ranges are refused. Only `https` is used.
+  other non-public ranges are refused, and so is every address of this server itself. When the
+  server cannot read its own addresses, nothing is sent and the request waits for its next try
+  ([operator runbook](outbound-runbook.md#this-servers-own-addresses-cannot-be-read)). Only `https` is used.
 - **Proxy**: the transport does not use an HTTP proxy.
 - **Trust store**: the server's TLS client uses the operating system's trust store (the transport's
   `ca_cert_path` is empty).

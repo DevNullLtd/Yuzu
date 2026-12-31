@@ -270,7 +270,8 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                                 refuse_error](const httplib::Request& req, httplib::Response& res,
                                               const Action& action, const std::string& target,
                                               const ob::ConnectionSpec& spec) {
-        switch (ob::judge_host(spec, deps_.lookup, deps_.resolver_pool)) {
+        switch (
+            ob::judge_host(spec, deps_.lookup, deps_.resolver_pool, deps_.address_rules.get())) {
         case ob::HostVerdict::Allowed:
             return true;
         case ob::HostVerdict::Refused:
@@ -280,6 +281,10 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         case ob::HostVerdict::Unresolved:
             refuse(req, res, action, target, "host_unresolved", spec.slug, 400,
                    "the host did not resolve to a public address", true, false, {});
+            return false;
+        case ob::HostVerdict::OwnAddressesUnknown:
+            refuse(req, res, action, target, "own_addresses_unavailable", spec.slug, 503,
+                   "this server's own addresses could not be determined", false, true, {});
             return false;
         case ob::HostVerdict::Busy:
             break;
@@ -295,7 +300,8 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                                                     httplib::Response& res, const Action& action,
                                                     const std::string& target,
                                                     const ob::ConnectionSpec& spec) {
-        switch (ob::judge_token_host(spec, deps_.lookup, deps_.resolver_pool)) {
+        switch (ob::judge_token_host(spec, deps_.lookup, deps_.resolver_pool,
+                                     deps_.address_rules.get())) {
         case ob::HostVerdict::Allowed:
             return true;
         case ob::HostVerdict::Refused:
@@ -305,6 +311,10 @@ void OutboundConnectionRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         case ob::HostVerdict::Unresolved:
             refuse(req, res, action, target, "token_host_unresolved", spec.slug, 400,
                    "the token host did not resolve to a public address", true, false, {});
+            return false;
+        case ob::HostVerdict::OwnAddressesUnknown:
+            refuse(req, res, action, target, "own_addresses_unavailable", spec.slug, 503,
+                   "this server's own addresses could not be determined", false, true, {});
             return false;
         case ob::HostVerdict::Busy:
             break;

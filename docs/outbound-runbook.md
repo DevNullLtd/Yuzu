@@ -678,6 +678,45 @@ early) is dropped, and a request whose pack rule declares that `401` as `auth_fa
 after about a second with a new token. If the new token is refused too, the request waits 15 minutes
 as for any refused credential ([outbound sender](outbound-sender.md#a-rejected-token)).
 
+## This server's own addresses cannot be read
+
+Every call to a connection's destination (a send, a token request and the test of a staged
+credential) first checks that the destination is not this server itself. The server's own addresses
+are every address it listens on (`--listen`, `--management`, `--web-address`, `--gateway-upstream`),
+a wildcard address as every address of every local interface, and a listen name as the addresses it
+resolves to. The server reads them once for each call, after the destination has passed its class
+checks. If it cannot read them, it sends nothing.
+
+What you see:
+
+- A send: the request returns to `retry_wait` with the reason `not_sent`, and the next try waits the
+  usual backoff. The vendor was not contacted, so there is no duplicate risk and nothing to resolve.
+  The request is sent when the addresses can be read, or ends `expired` at its own expiry.
+- A token request: the request waits as for `token_unavailable` (see above), and the token call
+  counts as `unavailable` in `yuzu_server_outbound_token_fetches_total`.
+- A credential test: the result is `unavailable`.
+- A write of a connection (create, or a replace that changes the host or the token host): `503` with
+  `reason` `own_addresses_unavailable` and the text "this server's own addresses could not be
+  determined", with `retry_after_ms` 5000. Nothing is written. Repeat the call.
+- The circuit breaker does not count any of these, so it does not open for this cause.
+- The server log has one warning for the cause, throttled, naming the connection's host as the log
+  shows it and no address.
+
+What to do:
+
+1. Find the cause on the server host. The usual ones are a listen name that does not resolve (check
+   the name in the four options above and the host's resolver), a resolver that is slow, down or
+   already busy with other lookups, and a host whose network interfaces cannot be listed (a
+   restricted container or a sandbox).
+2. Fix it. Nothing needs resetting. The next call reads the addresses again.
+3. A listen address that is a literal or a wildcard needs no name lookup. Only a listen name does, so
+   a server whose four options hold no name reads its own addresses from the interface list alone.
+
+Limits. The check knows the addresses the server holds. It does not know a translated public
+address, a load balancer in front of the server, the container host, another Yuzu server in a
+highly available deployment, the database or the gateway. A NAT64 prefix that was not declared with
+`--oidc-nat64-prefix` is not recognised either.
+
 ## A vendor secret is to be changed
 
 Change a connection's secret with a staged credential, not a replace. When the vendor accepts both secrets,

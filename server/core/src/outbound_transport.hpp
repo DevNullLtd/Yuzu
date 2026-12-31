@@ -161,6 +161,12 @@ struct TransportConfig {
     bool tcp_nodelay = true;
     /// PEM CA bundle file for server verification; empty = the OS trust store.
     std::string ca_cert_path;
+    /// Extra destination rules (outbound_destination_guard.hpp): the prefixes declared with
+    /// `--oidc-nat64-prefix` and this server's own addresses. Null = none. The own-address check
+    /// refuses a destination the server itself listens on. When the server's own addresses cannot
+    /// be read, the call is NotSent `DestinationResolverBusy`: nothing is sent and the caller may
+    /// retry.
+    std::shared_ptr<const AddressRules> address_rules;
     /// TEST-ONLY SEAM: null in production, where nothing sets it. When set, it is called at each
     /// `TransportHook` point of an attempt and may throw. A throw after a client exists ends the
     /// call as Ambiguous `ExceptionDuringSend`, with no further address tried (S12). A throw from

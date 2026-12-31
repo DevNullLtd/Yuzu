@@ -553,10 +553,11 @@ Refusal refusal_of(ConnectionError error) noexcept {
 namespace {
 
 [[nodiscard]] HostVerdict judge_origin(const std::string& authority, net::LookupFn lookup,
-                                       const std::shared_ptr<net::ResolverPool>& pool) {
+                                       const std::shared_ptr<net::ResolverPool>& pool,
+                                       const AddressRules* rules) {
     const auto vetted =
         vet_delivery_destination("https://" + authority, DestinationPolicy::public_only(),
-                                 kHostLookupTimeout, std::move(lookup), pool);
+                                 kHostLookupTimeout, std::move(lookup), pool, rules);
     switch (vetted.verdict) {
     case DestinationVerdict::Allow:
         return HostVerdict::Allowed;
@@ -564,6 +565,8 @@ namespace {
         return HostVerdict::Refused;
     case DestinationVerdict::ResolverBusy:
         return HostVerdict::Busy;
+    case DestinationVerdict::OwnAddressesUnknown:
+        return HostVerdict::OwnAddressesUnknown;
     case DestinationVerdict::Unresolved:
         break;
     }
@@ -573,14 +576,15 @@ namespace {
 } // namespace
 
 HostVerdict judge_host(const ConnectionSpec& spec, net::LookupFn lookup,
-                       const std::shared_ptr<net::ResolverPool>& pool) {
-    return judge_origin(host_port_of(spec), std::move(lookup), pool);
+                       const std::shared_ptr<net::ResolverPool>& pool, const AddressRules* rules) {
+    return judge_origin(host_port_of(spec), std::move(lookup), pool, rules);
 }
 
 HostVerdict judge_token_host(const ConnectionSpec& spec, net::LookupFn lookup,
-                             const std::shared_ptr<net::ResolverPool>& pool) {
+                             const std::shared_ptr<net::ResolverPool>& pool,
+                             const AddressRules* rules) {
     return judge_origin(host_port(spec.oauth.token_host, spec.oauth.token_port), std::move(lookup),
-                        pool);
+                        pool, rules);
 }
 
 bool oauth_credential_must_be_resent(const ConnectionSpec& stored,

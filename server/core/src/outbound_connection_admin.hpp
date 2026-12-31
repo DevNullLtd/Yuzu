@@ -102,21 +102,26 @@ struct Refusal {
 /// What the destination check found when a connection is written.
 enum class HostVerdict : std::uint8_t {
     Allowed,
-    Refused,    ///< an address that is not public
-    Unresolved, ///< no answer, or one that cannot be judged
-    Busy,       ///< this server's lookup pool is full
+    Refused,             ///< an address that is not public, or one of this server's own
+    Unresolved,          ///< no answer, or one that cannot be judged
+    Busy,                ///< this server's lookup pool is full
+    OwnAddressesUnknown, ///< `rules` was passed and this server's own addresses could not be read
 };
 
 /// Judge `https://host:port` of `spec` under DestinationPolicy::public_only. A literal needs no
 /// lookup. A name is looked up once through `pool` with `lookup` (empty = the system resolver)
-/// and every answer is judged. Advisory: a sender must vet again at send time.
+/// and every answer is judged. With `rules` (null = none) an address that is this server's own is
+/// Refused, and an unreadable set of own addresses is OwnAddressesUnknown. Advisory: a sender
+/// must vet again at send time.
 [[nodiscard]] HostVerdict judge_host(const ConnectionSpec& spec, net::LookupFn lookup,
-                                     const std::shared_ptr<net::ResolverPool>& pool);
+                                     const std::shared_ptr<net::ResolverPool>& pool,
+                                     const AddressRules* rules = nullptr);
 
 /// Judge `https://token_host:token_port` of `spec.oauth` exactly as judge_host judges the
 /// connection's own destination. Only meaningful for oauth2_client_credentials.
 [[nodiscard]] HostVerdict judge_token_host(const ConnectionSpec& spec, net::LookupFn lookup,
-                                           const std::shared_ptr<net::ResolverPool>& pool);
+                                           const std::shared_ptr<net::ResolverPool>& pool,
+                                           const AddressRules* rules = nullptr);
 
 /// Does a replace that omits the credential have to send it again? True when the stored and the
 /// new spec are both oauth2_client_credentials and the client authentication moves to `basic`:

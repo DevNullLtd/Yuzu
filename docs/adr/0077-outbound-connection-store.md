@@ -45,7 +45,9 @@ administrator, so it must not let the server be pointed at internal addresses.
    comparing the bound fields with the row. A change of destination needs the credential again.
 5. **Destinations are public `https` only.** A new address tier, `DestinationPolicy::public_only`,
    allows only the public class. There is no scheme column, no cleartext switch, no private-network
-   approval and no proxy.
+   approval and no proxy. A connection also refuses this server's own addresses, and judges an IPv6
+   address by the IPv4 address it holds under each declared NAT64 prefix, where a prefix can only
+   refuse.
 6. **The API-key header may be `X-Api-Key`.** A definition still cannot set any reserved header,
    this one included.
 7. **A definition no longer shipped stays in the row**, for a sender to refuse; it does not fail
@@ -136,7 +138,7 @@ administrator, so it must not let the server be pointed at internal addresses.
 - A staged credential has no expiry and no metric or alert; its time is shown over REST only
   (`next_staged_at`). Tracked in #10945. Stage, promote, discard and test are open to an API token with
   `OutboundConnection:Write`, which is not asked for MFA; this is accepted.
-- A network-specific NAT64 prefix inside `2000::/3` is not seen by the guard (accepted for now).
+- A NAT64 prefix inside `2000::/3` that was not declared with `--oidc-nat64-prefix` is not recognised by the guard (accepted). A declared one can only add a refusal.
 - Nothing is enforced at send time by this change. The sender, when it arrives, must check the
   allowed list and the pause flag, compare the sealed destination with the row (auditing a
   mismatch, and a missing blob as ADR-0010 asks), vet every resolved address under the connection's

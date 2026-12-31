@@ -952,6 +952,7 @@ yuzu_server_core_lib = static_library(
     'src/crypto_dashboard_layout_store.cpp', # /crypto widgets: per-operator layout (born-on-PG)
     'src/revocation_source_store.cpp',   # R1 (slice 2b-1a): registered CRL sources (born-on-PG)
     'src/revocation_source_service.cpp', # R1: shared REST+MCP validation, egress check, JSON views
+    'src/server_own_addresses.cpp', # this server's own addresses (CRL source check and outbound connection guard)
     'src/preflight_eval.cpp',
     'src/preflight_run_store.cpp',
     'src/preflight_runner.cpp',

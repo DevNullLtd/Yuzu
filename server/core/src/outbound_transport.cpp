@@ -8,7 +8,9 @@
 ///  1. T0. D already reached: NotSent `DeadlineBeforeConnect`. Then the request is validated
 ///     (NotSent `InvalidRequest`); nothing below runs for an invalid request.
 ///  2. The destination is vetted once (`vet_delivery_destination`, bounded by min(3 s, D - now)),
-///     before any client exists (R5.8).
+///     before any client exists (R5.8). With `TransportConfig::address_rules` it is also judged
+///     against this server's own addresses; when those cannot be read the call is NotSent
+///     `DestinationResolverBusy` and logs one throttled warning.
 ///  3. One guarded attempt per vetted address (at most `kMaxDeliveryConnectAddresses`), while
 ///     now < D. Each attempt: close guard (an unready guard, `reserved()` false, builds no client:
 ///     NotSent `LocalResourceUnavailable`), watchdog thread (it calls `CloseGuard::cut()` only),
@@ -32,6 +34,7 @@
 
 #include "outbound_http_client.hpp"
 #include "outbound_send_classify.hpp"
+#include "refusal_throttle.hpp"
 
 #include <httplib.h>
 #include <spdlog/spdlog.h>
@@ -45,6 +48,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -687,6 +691,17 @@ void log_result(const PreparedRequest& request, const SendResult& r) {
                   r.release.drained);
 }
 
+/// One warning per destination host text per window (the refusal throttle of the delivery
+/// callers). It names the host as `url_log_host` shows it and no address.
+void warn_own_addresses_unknown(std::string_view url) {
+    static RefusalThrottle throttle;
+    const std::string host = url_log_host(url);
+    if (throttle.admit(static_cast<std::int64_t>(std::hash<std::string>{}(host))))
+        spdlog::warn("OutboundTransport: send to {}: this server's own addresses could not be "
+                     "determined; nothing was sent and the send may be retried",
+                     host);
+}
+
 void send_call(const TransportConfig& cfg, const net::LookupFn& lookup,
                const std::shared_ptr<net::ResolverPool>& pool, const PreparedRequest& request,
                Deadline deadline, SendResult& out) {
@@ -704,11 +719,16 @@ void send_call(const TransportConfig& cfg, const net::LookupFn& lookup,
     // Step 2: vet once, before any client (R5.8). The bound is rounded up, so a lookup cut by
     // the deadline returns at or after D and reads as DeadlineBeforeConnect (N2).
     const auto left = std::chrono::ceil<milliseconds>(deadline.at - Clock::now());
-    const auto vetted = vet_delivery_destination(request.url, request.policy,
-                                                 std::min(kMaxResolveTimeout, left), lookup, pool);
+    const auto vetted =
+        vet_delivery_destination(request.url, request.policy, std::min(kMaxResolveTimeout, left),
+                                 lookup, pool, cfg.address_rules.get());
     switch (vetted.verdict) {
     case DestinationVerdict::Refused:
         out.core = core_of(OutcomeReason::DestinationRefused);
+        return;
+    case DestinationVerdict::OwnAddressesUnknown:
+        warn_own_addresses_unknown(request.url);
+        out.core = core_of(OutcomeReason::DestinationResolverBusy);
         return;
     case DestinationVerdict::ResolverBusy:
         out.core = core_of(OutcomeReason::DestinationResolverBusy);
