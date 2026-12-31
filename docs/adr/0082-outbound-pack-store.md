@@ -215,8 +215,8 @@ except the three below.
   of the type, and only `Read` is used.
 - **Failures are in the log.** The reads have no degrade counter, unlike the connection and request stores. A
   failed or damaged read writes an error line to the server log (`OutboundPackStore:` or `Outbound packs:`): it
-  holds the pack id where one version is read (a failure of the list has none), the column name for a row with a
-  value this store never writes, and both digests for bytes that do not match their digest, and never the bytes or
+  holds the pack id where one version is concerned (a connection or statement failure can have none), the column
+  name for a row with a value this store never writes, and both digests for bytes that do not match their digest, and never the bytes or
   any text of a row. Those lines are the signal. A REST failure counts in the HTTP 5xx rate; an MCP failure is
   a JSON-RPC error that is not a 5xx, so it is in no 5xx count and writes a `failure` row of the audit log
   (`mcp.<tool>`).

@@ -1521,7 +1521,7 @@ hold the word `damaged`, which is the `reason` of the audit row `mcp.<tool>` (ou
   definitions in count, order, id, effect or guarantee class. The list and one version answer `damaged` when a
   row has a value that this store never writes (an id below 1, a `source` that is neither `shipped` nor `imported`,
   a version, pack format, registry version or size below 1, a digest that is not 64 hexadecimal characters, or a
-  recording time that is not an ordinary date); the list does not show a partial list. The server writes the bytes, the digest and the definition rows in one
+  recording time that is not an ordinary date); one such row makes the whole list answer `damaged`. The server writes the bytes, the digest and the definition rows in one
   transaction from one pack, and the database refuses an UPDATE, a DELETE and a digest that is not the SHA-256 of
   the bytes. It does not refuse an INSERT, so a definition row that someone adds to a version makes it
   `damaged`, with no protection switched off. The answer shows that the rows disagree, not why: a change made in
@@ -1571,9 +1571,9 @@ hold the word `damaged`, which is the `reason` of the audit row `mcp.<tool>` (ou
     any restore of this schema); a pack that was removed together with all of its definitions, which no read shows,
     except sometimes as a gap in the ids that the query above lists (a removed pack does not always leave a gap, and
     other causes leave one); a whole consistent version added by SQL INSERT, which the database does not refuse and
-    which, with `source` `shipped`, reads as sound; row-level security forced on the tables by their owner, which
+    which, with `source` `shipped`, reads as sound; row-level security forced on `pack` by its owner, which
     makes the reads show fewer rows or none (the list answers `200` with fewer packs, or `total` 0, and an id
-    answers `404`); and `content` changed together with its `digest` to another valid pack with the same name,
+    answers `404`; forced on `definition` alone, it makes sound versions read as `damaged`); and `content` changed together with its `digest` to another valid pack with the same name,
     version, registry version and definition rows. For changed `content` and `digest`, a version that this build
     ships is compared at start: watch `yuzu_server_outbound_stored_pack_mismatch` and the alert
     `YuzuOutboundStoredPackMismatch`. For an older version, or an added one that claims to be shipped, there are two ways to compare its
@@ -1596,10 +1596,11 @@ hold the word `damaged`, which is the `reason` of the audit row `mcp.<tool>` (ou
 - **Do.** No send needs stopping: the sender, the connection checks and the replay preview use the packs in the
   server, not the stored copy. Do not edit the row or switch a protection off, except as the foreign-key repair
   below says. Report the `id`, the name, the version, the digest as the list shows it, the build and the time to the project, with no row content. The
-  choices to repair are those of a mismatch (no version stored beside a row with a value this store never writes
-  brings the list back): a build whose pack file has a higher `version` stores the new
+  choices to repair are those of a mismatch: a build whose pack file has a higher `version` stores the new
   version beside the old one, and a new database holds nothing you need in an evaluation or test setup. A
-  restore of the whole database is not a remedy (see the warning in that section).
+  restore of the whole database is not a remedy (see the warning in that section). A row with a value that this
+  store never writes keeps the list at `damaged` for as long as it exists, a higher `version` does not change
+  that, and the other versions can be read by their id.
 
 A `503` from the same routes (`store_unavailable`) means the server has no database connection for the read, a
 read failed, an answer had a shape the server does not accept, or the server's own parser failed while it
@@ -1656,7 +1657,8 @@ quotes:
   outbound_pack_store.<table> FOR EACH STATEMENT EXECUTE FUNCTION outbound_pack_store.pack_store_refuse_change();`),
   start one server, and then open every stored version (`GET /api/v1/outbound/packs/{id}`): rows that were
   changed while the trigger was limited can read as `damaged`. Other changes show in no read check: the
-  columns `source_ref`, `recorded_by` and `recorded_build`, and `content` changed together
+  columns `source_ref`, `recorded_by` and `recorded_build`, a `source` or `recorded_at` changed to another value
+  that the store accepts, and `content` changed together
   with its `digest` to another valid pack of the same name, version and definition rows. [What no read check
   shows](#a-stored-pack-reads-as-damaged) is the one list of them, with the check that works for the last. Decide, with whoever owns the
   database, whether that is acceptable; if it is not, restore.
@@ -1694,8 +1696,9 @@ steps 1 to 4:
    `SET row_security = off;` lasts for the session. With row-level security forced on `pack`, the owner's query
    would see no pack, every definition row would look like an orphan, and the delete in step 3 would take sound
    rows; with this setting PostgreSQL answers an error instead (`query would be affected by row-level security
-   policy`). If you get that error, stop: the tables are not in the state this repair assumes, and [what no read
-   check shows](#a-stored-pack-reads-as-damaged) lists it. If the query returns no row, go to step 4. A row here is
+   policy`). If you get that error, row-level security is forced on a table, which the server never does: find out
+   who set it, take it off as the owner with `ALTER TABLE outbound_pack_store.<table> NO FORCE ROW LEVEL SECURITY;`
+   for the table that the error names, and run this step again. If the query returns no row, go to step 4. A row here is
    a definition that was written while the key was not checked, or whose pack was removed. Note the number of
    rows, `<n>`. Do not start a server first: the next pack that the server stores can take that `pack_id`, and its
    version would then read as `damaged` for good.
@@ -1732,10 +1735,11 @@ steps 1 to 4:
 
    Otherwise enter `ROLLBACK;`: nothing is changed, and the copy of step 2 stays. After the `COMMIT` that copy is
    the only record of the rows; go to step 5.
-4. With no such row, the key repair alone. It is one statement, so a failure undoes all of it and the table is
+4. With no such row, the key repair alone. The `ALTER TABLE` is one statement, so a failure undoes all of it and the table is
    never left without its key:
 
    ```sql
+   SET row_security = off;
    ALTER TABLE outbound_pack_store.definition DROP CONSTRAINT definition_pack_id_fkey,
      ADD CONSTRAINT definition_pack_id_fkey FOREIGN KEY (pack_id) REFERENCES outbound_pack_store.pack (id);
    ```
