@@ -795,7 +795,8 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "not detected"},
         /* .macos_leg   = */
         {YUZU_SUPPORT_CONSTRAINED, 1,
-         "libproc proc_pidinfo(PROC_PIDTBSDINFO) and the kern.bootsessionuuid sysctl; no task port",
+         "libproc proc_pidinfo(PROC_PIDTBSDINFO) and proc_pid_rusage(RUSAGE_INFO_V0), and the "
+         "kern.bootsessionuuid sysctl; no task port",
          "constrained: of the six facets only sched is read, and of it only the nice value "
          "(policy, realtime priority and CPU list read as a dash); resource_limits, sigmasks and "
          "oom are not exposed by libproc and caps and seccomp have no macOS equivalent, so each "
