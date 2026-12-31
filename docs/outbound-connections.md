@@ -734,7 +734,7 @@ stored. The check is made on the server that answered the call only.
 Every replace whose settings name a client certificate makes this check, so an expired certificate blocks an
 unrelated edit of the connection until the pair is replaced. Pause, resume and delete do not check it and work.
 A stored certificate chain that the write rules refuse does not
-make the connection unreadable: it is listed and described as usual, and its requests are held as
+make the connection unreadable: it is listed and described, and its requests are held as
 `client_key_unavailable` while every other connection goes on.
 
 **What a send does with an unusable key or certificate.** After the credential step and before the audit row

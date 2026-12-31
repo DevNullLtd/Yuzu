@@ -350,7 +350,7 @@ this build. What it does:
   unsupported key, or a certificate of the chain that is not self-signed carries a SHA-1 or MD5 signature. The check covers only the server that answered.
   Every replace that names a certificate needs a pair that loads, so an expired certificate blocks an unrelated
   edit; pause, resume and delete work. Keys of RSA (2048 bits or more), EC (P-256, P-384, P-521) and Ed25519 are
-  accepted. A saved connection whose chain the write rules refuse is listed and described as usual, and only its own
+  accepted. A saved connection whose chain the write rules refuse is listed and described, and only its own
   connection holds.
 - **Held when it fails at send time.** The key is read for each attempt and never cached, and a read that takes
   longer than 5 seconds is given up, so keep the folder on local disk. A server reads one key at a time: while a
