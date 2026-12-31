@@ -338,11 +338,11 @@ inline constexpr std::size_t kMaxResolveUnits = 32;
     return units;
 }
 
-/// `systemctl show` of the Id and Names of `units` (from systemd_resolve_units), after `--`.
+/// `systemctl show` of the names and state of `units` (from systemd_resolve_units), after `--`.
 [[nodiscard]] inline std::vector<std::string>
 systemctl_show_names_argv(std::string_view systemctl_path, const std::vector<std::string>& units) {
     std::vector<std::string> argv{std::string{systemctl_path}, "show", "--no-pager",
-                                  "--property=Id,Names", "--"};
+                                  "--property=Id,Names", "--property=LoadState,SubState,Description", "--"};
     argv.insert(argv.end(), units.begin(), units.end());
     return argv;
 }
@@ -353,31 +353,48 @@ struct SystemdAlias {
     std::string unit; // the Id, the name `list-units` prints
 };
 
-/// Parse `systemctl show --property=Id,Names`: one block of `Key=value` lines per unit, an empty
-/// line between blocks, Names separated by spaces. nullopt when the answer is not whole: a block
-/// without Id or Names, or an asked unit that no block's Names holds. A missing answer is never
-/// read as "no alias".
-[[nodiscard]] inline std::optional<std::vector<SystemdAlias>>
-parse_systemctl_show_names(std::string_view output, const std::vector<std::string>& asked) {
+/// What `systemctl show` says about the units asked.
+struct SystemdShow {
     std::vector<SystemdAlias> aliases;
+    /// Each answer whose LoadState is not `not-found`: an installed unit, which `show` loads even
+    /// when `list-units` holds none of it (disabled and stopped, for one).
+    std::vector<SystemdUnitEntry> installed;
+};
+
+/// Parse that `systemctl show` answer: one block of `Key=value` lines per unit, an empty
+/// line between blocks, Names separated by spaces. nullopt when the answer is not whole: a block
+/// without Id, Names, LoadState or SubState, or an asked unit that no block's Names holds. A
+/// missing answer is never read as "no alias" or "not installed".
+[[nodiscard]] inline std::optional<SystemdShow>
+parse_systemctl_show_names(std::string_view output, const std::vector<std::string>& asked) {
+    SystemdShow show;
     std::vector<std::string_view> answered;
     std::string_view id;
     std::string_view names;
+    std::string_view load;
+    std::string_view sub;
+    std::string_view description;
     bool whole = true;
     const auto end_block = [&] {
         if (id.empty() && names.empty())
             return;
-        whole = whole && !id.empty() && !names.empty();
+        whole = whole && !id.empty() && !names.empty() && !load.empty() && !sub.empty();
+        if (load != "not-found")
+            show.installed.push_back(
+                {std::string{id}, std::string{sub}, std::string{description}});
         for (std::size_t from = 0; from < names.size();) {
             const std::size_t space = std::min(names.find(' ', from), names.size());
             const std::string_view name = names.substr(from, space - from);
             from = space + 1;
             answered.push_back(name);
             if (name != id)
-                aliases.push_back({std::string{name}, std::string{id}});
+                show.aliases.push_back({std::string{name}, std::string{id}});
         }
         id = {};
         names = {};
+        load = {};
+        sub = {};
+        description = {};
     };
     for (std::size_t pos = 0; pos < output.size();) {
         const std::size_t eol = std::min(output.find('\n', pos), output.size());
@@ -391,6 +408,12 @@ parse_systemctl_show_names(std::string_view output, const std::vector<std::strin
             id = line.substr(3);
         else if (line.starts_with("Names="))
             names = line.substr(6);
+        else if (line.starts_with("LoadState="))
+            load = line.substr(10);
+        else if (line.starts_with("SubState="))
+            sub = line.substr(9);
+        else if (line.starts_with("Description="))
+            description = line.substr(12);
     }
     end_block();
     for (const auto& unit : asked)
@@ -398,7 +421,20 @@ parse_systemctl_show_names(std::string_view output, const std::vector<std::strin
             return std::nullopt;
     if (!whole)
         return std::nullopt;
-    return aliases;
+    return show;
+}
+
+/// The installed units `list-units` did not print, one each: `list` writes them as further `svc|`
+/// rows, so a watched service that systemd does not hold loaded is not read as absent.
+[[nodiscard]] inline std::vector<SystemdUnitEntry>
+systemd_unlisted_units(const std::vector<SystemdUnitEntry>& installed,
+                       const std::vector<SystemdUnitEntry>& listed) {
+    std::vector<SystemdUnitEntry> units;
+    for (const auto& unit : installed)
+        if (std::ranges::find(listed, unit.name, &SystemdUnitEntry::name) == listed.end() &&
+            std::ranges::find(units, unit.name, &SystemdUnitEntry::name) == units.end())
+            units.push_back(unit);
+    return units;
 }
 
 /// The `alias|` row of `list`, written after the `svc|` rows; watched_service_rows reads it.

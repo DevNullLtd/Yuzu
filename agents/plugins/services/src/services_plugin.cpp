@@ -9,7 +9,8 @@
  * Output is pipe-delimited via write_output():
  *   Windows: svc|name|display_name|status|startup_type
  *   Linux:   svc|name|status|description
- *            `list` with the `resolve` parameter also writes alias|name|unit
+ *            `list` with the `resolve` parameter also writes svc| rows for installed units
+ *            list-units does not print, and alias|name|unit
  *   macOS:   svc|label|pid|status|startup_type
  *   list / running result: OK/FULL on a clean, complete read; anything else is typed
  *   set_start_mode success: status|ok\nservice|<name>\nmode|<mode>
@@ -279,10 +280,12 @@ std::vector<ServiceInfo> enumerate_services_linux(bool running_only,
     return yuzu::services::parse_systemctl_list_units(outcome.output);
 }
 
-// The second read of `list`, for the names its `resolve` parameter carries: one `alias|<name>|<unit>`
-// row for each other name systemd gives a unit asked about. True when nothing was asked or the
+// The second read of `list`, for the names its `resolve` parameter carries: one `svc|` row for each
+// installed unit asked about that `list-units` did not print, then one `alias|<name>|<unit>` row for
+// each other name systemd gives a unit asked about. True when nothing was asked or the
 // answer is whole; false, with the result status set, when it is not.
-bool write_alias_rows(yuzu::CommandContext& ctx, std::string_view resolve) {
+bool write_alias_rows(yuzu::CommandContext& ctx, std::string_view resolve,
+                      const std::vector<ServiceInfo>& listed) {
     const auto units = yuzu::services::systemd_resolve_units(resolve);
     if (units.empty())
         return true;
@@ -291,13 +294,15 @@ bool write_alias_rows(yuzu::CommandContext& ctx, std::string_view resolve) {
     auto outcome = run_tool(yuzu::services::systemctl_show_names_argv(systemctl_path, units));
     if (forward_list_degrade(ctx, outcome.res))
         return false;
-    const auto aliases = yuzu::services::parse_systemctl_show_names(outcome.output, units);
-    if (!aliases) {
+    const auto show = yuzu::services::parse_systemctl_show_names(outcome.output, units);
+    if (!show) {
         ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
                               "services:alias_read_incomplete");
         return false;
     }
-    for (const auto& a : *aliases)
+    for (const auto& s : yuzu::services::systemd_unlisted_units(show->installed, listed))
+        ctx.write_output(yuzu::services::systemd_service_row(s.name, s.status, s.description));
+    for (const auto& a : show->aliases)
         ctx.write_output(yuzu::services::systemd_alias_row(a.name, a.unit));
     return true;
 }
@@ -745,7 +750,7 @@ private:
                 yuzu::services::systemd_service_row(s.name, s.status, s.description));
         }
         if (!degraded)
-            degraded = !write_alias_rows(ctx, resolve);
+            degraded = !write_alias_rows(ctx, resolve, services);
         if (degraded)
             return 1;
 #elif defined(__APPLE__)

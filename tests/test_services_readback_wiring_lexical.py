@@ -294,7 +294,7 @@ _LIST_PINS = {
     "the macOS row cap is typed and returns before the clean declaration":
         r'"services:row_cap"\);\s*return 0;\s*\}',
     "a degraded alias read leaves before the clean declaration":
-        r'if \(!degraded\)\s*degraded = !write_alias_rows\(ctx, resolve\);\s*if \(degraded\)\s*return 1;',
+        r'if \(!degraded\)\s*degraded = !write_alias_rows\(ctx, resolve, services\);\s*if \(degraded\)\s*return 1;',
     "a failed alias read reports failure":
         r'if \(forward_list_degrade\(ctx, outcome\.res\)\)\s*return false;',
     "an alias answer that is not whole is typed and reports failure":
@@ -317,7 +317,7 @@ def main():
     for anchor in ('ctx.set_result_status(YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_FULL, "");',
                    '"services:enumeration_failed");\n            return 1;',
                    '"services:row_cap");\n            return 0;',
-                   "degraded = !write_alias_rows(ctx, resolve);",
+                   "degraded = !write_alias_rows(ctx, resolve, services);",
                    "if (forward_list_degrade(ctx, outcome.res))\n        return false;",
                    '"services:alias_read_incomplete");\n        return false;',
                    "if (degraded)\n            return 1;"):

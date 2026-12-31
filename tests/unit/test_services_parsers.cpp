@@ -1086,7 +1086,7 @@ TEST_CASE("services: a resolve list asks only about names systemd can be asked a
 TEST_CASE("services: systemctl show takes the unit names after --", "[services][linux][resolve]") {
     CHECK(yuzu::services::systemctl_show_names_argv("/usr/bin/systemctl",
                                                     {"-x.service", "sshd.service"}) ==
-          Argv{"/usr/bin/systemctl", "show", "--no-pager", "--property=Id,Names", "--",
+          Argv{"/usr/bin/systemctl", "show", "--no-pager", "--property=Id,Names", "--property=LoadState,SubState,Description", "--",
                "-x.service", "sshd.service"});
 }
 
@@ -1095,38 +1095,71 @@ TEST_CASE("services: systemctl show blocks give the other names of each unit",
           "[services][linux][resolve]") {
     using yuzu::services::parse_systemctl_show_names;
     // An alias, a plain unit and a name that is not installed.
-    const auto aliases = parse_systemctl_show_names("Id=ssh.service\n"
-                                                    "Names=ssh.service sshd.service\n"
-                                                    "\n"
-                                                    "Id=cron.service\n"
-                                                    "Names=cron.service\n"
-                                                    "\n"
-                                                    "Id=nope.service\n"
-                                                    "Names=nope.service\n",
-                                                    {"sshd.service", "cron.service",
-                                                     "nope.service"});
-    REQUIRE(aliases.has_value());
-    REQUIRE(aliases->size() == 1);
-    CHECK(yuzu::services::systemd_alias_row(aliases->front().name, aliases->front().unit) ==
+    const auto show = parse_systemctl_show_names(
+        "Id=ssh.service\nNames=ssh.service sshd.service\nLoadState=loaded\nSubState=dead\n"
+        "Description=OpenSSH server\n"
+        "\n"
+        "Id=cron.service\nNames=cron.service\nLoadState=loaded\nSubState=running\n"
+        "Description=Cron\n"
+        "\n"
+        "Id=nope.service\nNames=nope.service\nLoadState=not-found\nSubState=dead\n"
+        "Description=nope.service\n",
+        {"sshd.service", "cron.service", "nope.service"});
+    REQUIRE(show.has_value());
+    REQUIRE(show->aliases.size() == 1);
+    CHECK(yuzu::services::systemd_alias_row(show->aliases.front().name,
+                                            show->aliases.front().unit) ==
           "alias|sshd.service|ssh.service");
+    REQUIRE(show->installed.size() == 2);
+    CHECK(show->installed[0].name == "ssh.service");
+    CHECK(show->installed[0].status == "dead");
+    CHECK(show->installed[0].description == "OpenSSH server");
+    CHECK(show->installed[1].name == "cron.service");
 
-    const auto crlf = parse_systemctl_show_names(
-        "Names=sshd.service ssh.service\r\nId=ssh.service\r\n", {"sshd.service"});
+    const auto crlf = parse_systemctl_show_names("Names=sshd.service ssh.service\r\n"
+                                                 "Id=ssh.service\r\nLoadState=masked\r\n"
+                                                 "SubState=dead\r\n",
+                                                 {"sshd.service"});
     REQUIRE(crlf.has_value());
-    REQUIRE(crlf->size() == 1);
-    CHECK(crlf->front().name == "sshd.service");
-    CHECK(crlf->front().unit == "ssh.service");
+    REQUIRE(crlf->aliases.size() == 1);
+    CHECK(crlf->aliases.front().name == "sshd.service");
+    CHECK(crlf->aliases.front().unit == "ssh.service");
+    REQUIRE(crlf->installed.size() == 1);
+    CHECK(crlf->installed.front().status == "dead");
+}
+
+TEST_CASE("services: an installed unit list-units does not print gets one row",
+          "[services][linux][resolve]") {
+    using Units = std::vector<yuzu::services::SystemdUnitEntry>;
+    // cron is listed already; ssh was asked under two names.
+    const auto rows = yuzu::services::systemd_unlisted_units(
+        Units{{"ssh.service", "dead", "OpenSSH server"},
+              {"cron.service", "running", "Cron"},
+              {"ssh.service", "dead", "OpenSSH server"}},
+        Units{{"cron.service", "running", "Cron"}});
+    REQUIRE(rows.size() == 1);
+    CHECK(yuzu::services::systemd_service_row(rows[0].name, rows[0].status, rows[0].description) ==
+          "svc|ssh.service|dead|OpenSSH server");
 }
 
 TEST_CASE("services: a systemctl show answer that is not whole is not read as no alias",
           "[services][linux][resolve]") {
     using yuzu::services::parse_systemctl_show_names;
-    CHECK_FALSE(parse_systemctl_show_names("Names=sshd.service\n", {"sshd.service"}));
-    CHECK_FALSE(parse_systemctl_show_names("Id=ssh.service\n", {"ssh.service"}));
     CHECK_FALSE(parse_systemctl_show_names(
-        "Id=a.service\nNames=a.service\n\nNames=b.service\n", {"a.service"}));
+        "Names=sshd.service\nLoadState=loaded\nSubState=dead\n", {"sshd.service"}));
+    CHECK_FALSE(parse_systemctl_show_names(
+        "Id=a.service\nNames=a.service\nSubState=dead\n", {"a.service"}));
+    CHECK_FALSE(parse_systemctl_show_names(
+        "Id=a.service\nNames=a.service\nLoadState=loaded\n", {"a.service"}));
+    CHECK_FALSE(parse_systemctl_show_names(
+        "Id=ssh.service\nLoadState=loaded\nSubState=dead\n", {"ssh.service"}));
+    CHECK_FALSE(parse_systemctl_show_names(
+        "Id=a.service\nNames=a.service\nLoadState=loaded\nSubState=dead\n\n"
+        "Names=b.service\nLoadState=loaded\nSubState=dead\n",
+        {"a.service"}));
     // Asked and not answered.
-    CHECK_FALSE(parse_systemctl_show_names("Id=cron.service\nNames=cron.service\n",
+    CHECK_FALSE(parse_systemctl_show_names("Id=cron.service\nNames=cron.service\n"
+                                           "LoadState=loaded\nSubState=running\n",
                                            {"cron.service", "sshd.service"}));
     CHECK_FALSE(parse_systemctl_show_names("", {"sshd.service"}));
 }
