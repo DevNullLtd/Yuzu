@@ -4483,7 +4483,7 @@ struct SecondReplica {
     yuzu::server::pg::SecretCodec codec;
     yuzu::server::pg::PgPool pool;
     AuthDB db;
-    SecondReplica(yuzu::test::AuthDbPg& first, int pool_size)
+    SecondReplica(yuzu::test::AuthDbPg& first, std::size_t pool_size)
         : codec(first.key_provider()), pool({.conninfo = first.dsn(), .size = pool_size}),
           db(pool, codec, 0) {
         REQUIRE(db.is_open());
