@@ -60,16 +60,16 @@ Live from PR 3.5:
      sleeps never, calls `call_token_endpoint(` once, and logs through one spdlog call whose
      arguments are the format literal, the connection id and the fixed result.
 Live from the pack store PR:
- 18. the pack store's wiring in `server.cpp`: made once, after the packs are loaded and before the
+ 20. the pack store's wiring in `server.cpp`: made once, after the packs are loaded and before the
      connection store; the start refused (`startup_failed_ = true`) both when it is not open and
      when `record_shipped_packs(*outbound_pack_store_, kBundledOutboundPacks,
      yuzu::kFullVersionString, metrics_)` returns false; that call made once; the member declared;
      reset in `stop()` after the web listener's join and before the pool. A source scan; it does
      not prove behaviour.
- 19. among production sources only `server.cpp`, `health_routes.cpp` / `health_routes.hpp` and the
+ 21. among production sources only `server.cpp`, `health_routes.cpp` / `health_routes.hpp` and the
      store's own two files include `outbound_pack_store.hpp`: the store is a record, nothing sends
      from it.
-19b. the pack store's `look_up` makes one database call: the key and the digest are read in one
+21b. the pack store's `look_up` makes one database call: the key and the digest are read in one
      snapshot, so another server's commit is seen by both or by neither.
 Check 3 has no target yet (no file includes an outbound store): it is a function with a synthetic
 mutant (a self-test input that must fail) so a target-less check cannot rot. A later PR makes it
@@ -501,7 +501,7 @@ def check15(server_text):
     return problems
 
 
-# --- the pack store's wiring (check 18) -------------------------------------------------------
+# --- the pack store's wiring (check 20) -------------------------------------------------------
 _PACK_STORE_MAKE_RE = re.compile(r"\bmake_unique\s*<\s*outbound::OutboundPackStore\s*>")
 _PACK_STORE_DECL_RE = re.compile(
     r"std::unique_ptr\s*<\s*outbound::OutboundPackStore\s*>\s*outbound_pack_store_\s*;")
@@ -517,7 +517,7 @@ _RECORD_BRANCH_RE = re.compile(
 _STARTUP_FAILED_RE = re.compile(r"\bstartup_failed_\s*=\s*true\s*;")
 
 
-def check18(server_text):
+def check20(server_text):
     """Problems with the pack store's wiring in server.cpp: not made exactly once, not made after
     the packs are loaded and before the connection store, the start not refused when the store is
     not open or when `record_shipped_packs(*outbound_pack_store_, kBundledOutboundPacks,
@@ -563,7 +563,7 @@ def check18(server_text):
     return problems
 
 
-# --- who includes the pack store (check 19) ---------------------------------------------------
+# --- who includes the pack store (check 21) ---------------------------------------------------
 PACK_STORE_HEADER = "outbound_pack_store.hpp"
 PACK_STORE_INCLUDERS = frozenset({
     "server/core/src/server.cpp",
@@ -574,7 +574,7 @@ PACK_STORE_INCLUDERS = frozenset({
 })
 
 
-def check19(files):
+def check21(files):
     """Production files that include outbound_pack_store.hpp and are not one of
     PACK_STORE_INCLUDERS. `files` maps relative paths to text (production sources only)."""
     return sorted(
@@ -589,7 +589,7 @@ _LOOK_UP_RE = re.compile(r"\blook_up\s*\(\s*PGconn\b[^;{}]*\)\s*\{(.*?)\n\}", re
 _DB_CALL_RE = re.compile(r"\b(?:exec_params|exec|PQexec\w*|PQsend\w*)\s*\(")
 
 
-def check19b(store_text):
+def check21b(store_text):
     """Problems with the pack store's look-up: not defined exactly once, or its body does not make
     exactly one database call. A source scan: it does not read the SQL, and
     it does not see a read moved to another function or a call that a loop makes twice."""
@@ -1187,7 +1187,7 @@ class Check16(unittest.TestCase):
         self.assertTrue(check16(""))
 
 
-class Check18(unittest.TestCase):
+class Check20(unittest.TestCase):
     GOOD = """
     std::unique_ptr<outbound::OutboundPackStore> outbound_pack_store_;
     auto packs = outbound::load_packs(kBundledOutboundPacks);
@@ -1213,10 +1213,10 @@ class Check18(unittest.TestCase):
 
     def test_the_pack_store_wiring_in_the_real_tree(self):
         text = (ROOT / SERVER_CPP).read_text(encoding="utf-8", errors="replace")
-        self.assertEqual([], check18(text))
+        self.assertEqual([], check20(text))
 
-    def test_check18_mutants(self):
-        self.assertEqual([], check18(self.GOOD))
+    def test_check20_mutants(self):
+        self.assertEqual([], check20(self.GOOD))
         g = self.GOOD
         swap = lambda a, b: g.replace(a, "@@").replace(b, a).replace("@@", b)
         for old, new in (
@@ -1251,27 +1251,27 @@ class Check18(unittest.TestCase):
                 ("        web_thread_.join();\n", ""),
                 ("        pg_pool_.reset();\n", "")):
             self.assertIn(old, g)
-            self.assertTrue(check18(g.replace(old, new)), old)
+            self.assertTrue(check20(g.replace(old, new)), old)
         # order: before the join, after the pool, made before the packs load, after the connection
-        self.assertTrue(check18(swap("web_thread_.join();", "outbound_pack_store_.reset();")))
-        self.assertTrue(check18(swap("outbound_pack_store_.reset();", "pg_pool_.reset();")))
+        self.assertTrue(check20(swap("web_thread_.join();", "outbound_pack_store_.reset();")))
+        self.assertTrue(check20(swap("outbound_pack_store_.reset();", "pg_pool_.reset();")))
         load = "    auto packs = outbound::load_packs(kBundledOutboundPacks);\n"
         self.assertIn(load, g)
-        self.assertTrue(check18(g.replace(load, "").replace(
+        self.assertTrue(check20(g.replace(load, "").replace(
             "    void ServerImpl::stop()", load + "    void ServerImpl::stop()")))
-        self.assertTrue(check18(g.replace(load, "")))
+        self.assertTrue(check20(g.replace(load, "")))
         made = "outbound_pack_store_ = std::make_unique<outbound::OutboundPackStore>(*pg_pool_);"
         late = g.replace(made, "").replace(
             "    void ServerImpl::stop()",
             "    " + made + "\n    void ServerImpl::stop()")
-        self.assertTrue(check18(late))
+        self.assertTrue(check20(late))
         # a comment is not code
-        self.assertTrue(check18(g.replace("        outbound_pack_store_.reset();\n",
+        self.assertTrue(check20(g.replace("        outbound_pack_store_.reset();\n",
                                           "        // outbound_pack_store_.reset();\n")))
-        self.assertTrue(check18(""))
+        self.assertTrue(check20(""))
 
 
-class Check19(unittest.TestCase):
+class Check21(unittest.TestCase):
     INC = '#include "outbound_pack_store.hpp"\n'
 
     def test_the_real_includers(self):
@@ -1280,12 +1280,12 @@ class Check19(unittest.TestCase):
             if p.suffix in (".cpp", ".hpp"):
                 files[p.relative_to(ROOT).as_posix()] = p.read_text(
                     encoding="utf-8", errors="replace")
-        self.assertEqual([], check19(files))
+        self.assertEqual([], check21(files))
         # not vacuous: the server's own wiring file includes it
         self.assertIn(self.INC.strip(), files[SERVER_CPP])
 
-    def test_check19_mutants(self):
-        self.assertEqual([], check19({"server/core/src/server.cpp": self.INC,
+    def test_check21_mutants(self):
+        self.assertEqual([], check21({"server/core/src/server.cpp": self.INC,
                                       "server/core/src/health_routes.cpp": self.INC}))
         for rel in ("server/core/src/outbound_sender.cpp",
                     "server/core/src/outbound_request_store.cpp",
@@ -1293,22 +1293,22 @@ class Check19(unittest.TestCase):
                     "server/core/src/mcp_server.cpp",
                     "server/core/src/outbound_pack_store_extra.cpp",
                     "agents/core/src/agent.cpp"):
-            self.assertEqual([rel], check19({rel: self.INC}), rel)
+            self.assertEqual([rel], check21({rel: self.INC}), rel)
         # a path prefix does not hide it; a commented include is not one
-        self.assertEqual(["server/core/src/rest_api_v1.cpp"], check19(
+        self.assertEqual(["server/core/src/rest_api_v1.cpp"], check21(
             {"server/core/src/rest_api_v1.cpp": '#include "server/core/src/outbound_pack_store.hpp"\n'}))
-        self.assertEqual([], check19({"server/core/src/rest_api_v1.cpp": "// " + self.INC}))
+        self.assertEqual([], check21({"server/core/src/rest_api_v1.cpp": "// " + self.INC}))
 
     def test_the_look_up_is_one_statement(self):
         text = (ROOT / "server/core/src/outbound_pack_store.cpp").read_text(encoding="utf-8")
-        self.assertEqual([], check19b(text))
+        self.assertEqual([], check21b(text))
         call = "    const pg::PgResult res = pg::exec_params("
         head = "std::optional<Look> look_up("
         at = text.index(call, text.index(head))
-        self.assertTrue(check19b(text[:at] + "    pg::exec_params(conn, a, b);\n" + text[at:]))
-        self.assertTrue(check19b(text[:at] + "    PQexec(conn, a);\n" + text[at:]))
-        self.assertTrue(check19b(text[:at] + text[at:].replace("exec_params(", "other(", 1)))
-        self.assertTrue(check19b(""))
+        self.assertTrue(check21b(text[:at] + "    pg::exec_params(conn, a, b);\n" + text[at:]))
+        self.assertTrue(check21b(text[:at] + "    PQexec(conn, a);\n" + text[at:]))
+        self.assertTrue(check21b(text[:at] + text[at:].replace("exec_params(", "other(", 1)))
+        self.assertTrue(check21b(""))
 
 
 class Check16b(unittest.TestCase):

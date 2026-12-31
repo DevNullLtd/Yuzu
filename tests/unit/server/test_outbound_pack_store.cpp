@@ -539,7 +539,7 @@ TEST_CASE("pack store[pg]: two stores recording at once leave one row and both a
     // reads as a mismatch with no stored digest). This is a probabilistic net: two stores on
     // separate connections start together on a new pack each round, and the rounds are as many as
     // a few seconds allow. No case forces the commit of one call between two statements of the
-    // other; tests/test_outbound_seam_lexical.py (check 19b) pins the single statement in the source.
+    // other; tests/test_outbound_seam_lexical.py (check 21b) pins the single statement in the source.
     Fixture f;
     PgPool pool2{{.conninfo = f.dsn(), .size = 2}};
     OutboundPackStore other{pool2};
