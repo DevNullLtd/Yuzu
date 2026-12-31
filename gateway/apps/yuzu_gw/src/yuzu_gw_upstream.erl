@@ -4716,7 +4716,9 @@ guardian_outcome(AgentId, Seq, Attempts, Result, Info,
     case classify_guardian_result(Result) of
         delivered ->
             telemetry:execute([yuzu, gw, guardian, forward_delivered], #{count => 1}, #{}),
-            State1 = guardian_leave(AgentId, Seq, delivered, State),
+            %% The ref is read from the entry before guardian_leave/4 deletes it.
+            State1 = guardian_leave(AgentId, Seq, delivered,
+                                    guardian_note_ack(AgentId, Seq, Result, State)),
             State1#state{glast_ok_ms = Now, gwin = min(WinMax, Win + 1),
                          gdeliv = note_delivery(AgentId, Now, State1#state.gdeliv)};
         {retire, rejected} ->
@@ -4733,6 +4735,24 @@ guardian_outcome(AgentId, Seq, Attempts, Result, Info,
             guardian_retry(AgentId, Seq, Attempts, Reason, Kind, Now,
                            guardian_endpoint_local(Reason, Info, State), State)
     end.
+
+%% A delivered report whose agent marked it for acknowledgement (yuzu_gw_guardian_signal).
+%% Only on the server's explicit `acknowledged = true': a `delivered' result with no such
+%% field (a test double) says nothing about the report, so nothing is told the agent.
+guardian_note_ack(AgentId, Seq, {ok, #{acknowledged := true}}, #state{gsig = Sig} = State) ->
+    case yuzu_gw_guardian_store:frame(Seq) of
+        {ok, Frame} ->
+            case yuzu_gw_guardian_signal:ack_ref(Frame) of
+                {ok, Ref} ->
+                    State#state{gsig = yuzu_gw_guardian_signal:add_ack(AgentId, Ref, Sig)};
+                none ->
+                    State
+            end;
+        gone ->
+            State
+    end;
+guardian_note_ack(_AgentId, _Seq, _Result, State) ->
+    State.
 
 %% Whether a failed send is the fault of ONE endpoint, not of the server as a whole:
 %% a timeout that went to a known endpoint while another endpoint's breaker is closed

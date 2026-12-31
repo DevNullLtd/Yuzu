@@ -171,7 +171,7 @@
          owed_count/0, owed_oldest_ms/0, owed_ready/2, owed_rows/0, no_custody_rows/0, asked_rows/0, asked_count/0,
          unanswered_count/0, no_custody_count/0,
          last_seq/0, sweep_owed/1, backoff_ms/1, note_upstream_ok/1, upstream_ok_ms/0,
-         scan/0, scan_index/0, scan_index/1, oldest/0, oldest_idle/0, counts/0, agent_count/1, agent_bytes/1, agent_bytes_limit/1, default_max_bytes/1, max_payload_bytes/0, max_frame_bytes/0, limits/0, ttl_ms/0, expired/2, frame_bytes/1]).
+         frame/1, scan/0, scan_index/0, scan_index/1, oldest/0, oldest_idle/0, counts/0, agent_count/1, agent_bytes/1, agent_bytes_limit/1, default_max_bytes/1, max_payload_bytes/0, max_frame_bytes/0, limits/0, ttl_ms/0, expired/2, frame_bytes/1]).
 
 -export_type([entry/0, refusal/0, limits/0, owed_state/0, owed_row/0, owed_tuple/0, origin/0]).
 
@@ -577,6 +577,14 @@ do_delete(A, Seq) ->
             ok;
         [] ->
             ok
+    end.
+
+%% @doc The frame of the held entry Seq, as it was admitted.
+-spec frame(pos_integer()) -> {ok, term()} | gone.
+frame(Seq) ->
+    try {ok, ets:lookup_element(?TABLE, Seq, 3)}
+    catch
+        error:badarg -> gone
     end.
 
 %% @doc The session and peer stamped on the entry Seq, without its frame: what a give-up

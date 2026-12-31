@@ -2986,13 +2986,35 @@ read "What can still be lost" below before you rely on it.
   absent for two minutes, or answers a signal with a failure that says it keeps no copy; a value that stays high means agents
   are owed and the gateway cannot ask them or they do not answer (see "The hold and replay signals"
   below, and `yuzu_gw_guardian_owed_unanswered_agents`).
+- **Acknowledging settled reports (`ack`).** An agent that keeps a copy of a Guardian report and
+  wants to be told when it may drop it sets `output` to `ack1` on that report's frame. When the
+  server answers `acknowledged = true` for such a report, the gateway sends the agent the
+  `__guard__` command `ack`, whose payload is the refs of the reports concerned: each ref is the
+  first 16 bytes of the SHA-256 of the report's `payload` bytes, concatenated, at most 256 refs
+  (4 KiB) a command. **`ack` means the report is settled, not that it was stored or applied**:
+  `acknowledged = true` also covers a report the server refuses for good. The agent sends no reply
+  to an `ack` and ignores a ref it does not know. Nothing else is acknowledged: a frame without
+  `ack1` (so every agent that does not ask), `acknowledged = false` or no answer, a returned or
+  lost report (`rejected` and `too_large` included). No released agent asks for an `ack` yet, so
+  until one does this is inactive. Refs are sent on the once-a-second Guardian tick, or at once when
+  one agent reaches 256, to the agent's current session on this node. They are held in memory only
+  and never persisted: at most 16384 wait on a node, and a ref past that cap, for an agent with no
+  session or with a session that has no stream, is dropped
+  (`yuzu_gw_guardian_acks_dropped_total{reason}`); the stream can also drop the command under
+  backpressure (`yuzu_gw_commands_dropped_backpressure_total`), and a gateway restart discards the
+  waiting refs. A lost `ack` loses no report: the agent keeps its copy, sends it again later, and
+  the server answers again. **Upgrade order: the server and the gateway before agents that ask for
+  an `ack`.** A server built before the Guardian hold's server contract answered
+  `acknowledged = true` on a store failure, so behind it an `ack` would release a report that was
+  never stored.
 - **The hold and replay signals.** The hold is a short shock absorber: it keeps a report for at most
   10 minutes and refuses new ones when full. What brings back a report it had to give up on is the
   agent's own copy: an agent build that keeps its recent Guardian reports (no released build does
   yet; it is a later agent release) sends them again when the gateway asks. The gateway asks with two
   fixed commands sent to its own connected agent, as the `__guard__` plugin's `hold` and `replay`
-  actions, with no parameters. The gateway sends no other command of its own, and nothing an
-  upstream server or a request parameter says can make it send one.
+  actions, with no parameters. The only other command the gateway sends of its own is the `ack` (next
+  item), and nothing an upstream server or a request parameter says can choose what any of the three
+  commands says or whom it goes to.
   - `hold` goes to an agent at once when its row is made or comes back to owed: the call that
     marks the row sends it. It is sent again every 60 s while the agent has not answered `held`, with no
     limit on how often, and again when a session of the agent starts streaming with its row unanswered.
@@ -3053,7 +3075,7 @@ read "What can still be lost" below before you rely on it.
     no copy does not do this, because it answers, with a failure.)
   - **Agents that keep no copy.** An agent that does not know the actions (every agent today)
     answers with a failure ("unknown __guard__ action"). A reply to a signal is recognised by its command id (it starts `gwg-`, which
-    the gateway mints only for these two commands, and a Guardian event carries no command id); it is
+    the gateway mints only for its own commands, and a Guardian event carries no command id); it is
     never forwarded to the server and never logged as an orphan. A failure means the agent keeps no
     copy for the gateway to ask for only when ALL of these hold: it names the CURRENT hold or replay
     id of the agent's row, it comes from the session the row belongs to, and its text begins with
@@ -7240,6 +7262,8 @@ that are actually emitted are listed.
 | `yuzu_gw_guardian_signal_sent_total{signal}` | counter | `hold` and `replay` commands written to an agent's session, by `signal` (`hold`, `replay`; created at 0) |
 | `yuzu_gw_guardian_signal_resent_total{signal}` | counter | The signals above that were repeats: a `hold` every 60 s after the first until the agent answers `held`, a `replay` asked again after an earlier one went unanswered or was answered `busy` (created at 0) |
 | `yuzu_gw_guardian_signal_not_sent_total{reason}` | counter | A signal that could not be sent, by `reason` (`no_session`: the row is kept and deleted only after 120 s without a session; `not_streaming`: the gateway sends again; `stale`: the signal reached a streaming session and its row no longer wanted exactly that signal (the row had moved on and no longer names that hold or ask, that session had already written that hold, or the row is in a state that wants no signal); it is dropped and not sent again by this count; created at 0) |
+| `yuzu_gw_guardian_acks_sent_total` | counter | Report refs of `ack` commands written to an agent's session (the stream can still drop one under backpressure; created at 0) |
+| `yuzu_gw_guardian_acks_dropped_total{reason}` | counter | Report refs never acknowledged, by `reason` (`node_cap`, `no_session`, `not_streaming`; created at 0). No report is lost by it: the agent keeps its copy |
 | `yuzu_gw_guardian_signal_replies_dropped_total` | counter | Replies to a gateway-sent signal that changed nothing, not forwarded and not counted as orphans: an answer to a signal the row has since replaced, a success with another word, a failure that does not say the agent keeps no copy |
 | `yuzu_gw_guardian_holds_acked_total` | counter | Holds an agent answered with `held`, for the hold its row names (created at 0) |
 | `yuzu_gw_guardian_signal_unanswered_total` | counter | Replays that got no answer within the timeout; the row goes back to owed and the agent is asked again later (a row is never deleted for it) |

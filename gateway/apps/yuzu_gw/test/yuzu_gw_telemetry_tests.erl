@@ -312,6 +312,21 @@ guardian_hold_series_test_() ->
                            prometheus_counter:value(yuzu_gw_guardian_signal_unanswered_total, [])),
            ?assertNotEqual(undefined, prometheus_gauge:value(yuzu_gw_guardian_replay_reserved, [])),
            U0 = prometheus_counter:value(yuzu_gw_guardian_signal_unanswered_total, []),
+           S0 = prometheus_counter:value(yuzu_gw_guardian_acks_sent_total, []),
+           telemetry:execute([yuzu, gw, guardian, acks_sent], #{count => 3}, #{}),
+           ?assertEqual(S0 + 3, prometheus_counter:value(yuzu_gw_guardian_acks_sent_total, [])),
+           [begin
+                %% `unknown' has no series until a value outside the set arrives
+                D0 = case prometheus_counter:value(yuzu_gw_guardian_acks_dropped_total, [L]) of
+                         undefined -> 0;
+                         V -> V
+                     end,
+                telemetry:execute([yuzu, gw, guardian, acks_dropped], #{count => 2},
+                                  #{reason => R}),
+                ?assertEqual(D0 + 2,
+                             prometheus_counter:value(yuzu_gw_guardian_acks_dropped_total, [L]))
+            end || {R, L} <- [{node_cap, <<"node_cap">>}, {no_session, <<"no_session">>},
+                              {not_streaming, <<"not_streaming">>}, {bogus, <<"unknown">>}]],
            telemetry:execute([yuzu, gw, guardian, signal_unanswered], #{count => 1}, #{}),
            ?assertEqual(U0 + 1,
                         prometheus_counter:value(yuzu_gw_guardian_signal_unanswered_total, [])),
