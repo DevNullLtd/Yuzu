@@ -59,10 +59,10 @@ flowchart LR
 | `last_boot` | ✅ supported · rung 1 · NtQuerySystemInformation SystemTimeOfDayInformation | ✅ supported · rung 1 · sysctl(2) KERN_BOOTTIME | ✅ supported · rung 1 · /proc/stat btime |
 | `os_arch` | ✅ supported · rung 1 · GetNativeSystemInfo | ✅ supported · rung 1 · uname(2) | ✅ supported · rung 1 · uname(2) |
 | `os_build` | ✅ supported · rung 1 · bounded registry read: CurrentVersion CurrentBuildNumber + UBR | ✅ supported · rung 1 · SystemVersion.plist + sysctlbyname | ✅ supported · rung 1 · /proc/version |
-| `os_display_version` | ✅ supported · rung 1 · bounded registry read: CurrentVersion DisplayVersion, else ReleaseId | ✅ supported · rung 1 · SystemVersion.plist + sysctlbyname | ✅ supported · rung 1 · /etc/os-release VERSION_ID |
-| `os_name` | ✅ supported · rung 1 · bounded registry read: CurrentVersion ProductName + build-number correction | ✅ supported · rung 1 · SystemVersion.plist + sysctlbyname | ✅ supported · rung 1 · /etc/os-release |
+| `os_display_version` | ✅ supported · rung 1 · bounded registry read: CurrentVersion DisplayVersion, else ReleaseId | ✅ supported · rung 1 · SystemVersion.plist + sysctlbyname | ✅ supported · rung 1 · /etc/os-release VERSION_ID, else /usr/lib/os-release |
+| `os_name` | ✅ supported · rung 1 · bounded registry read: CurrentVersion ProductName + build-number correction | ✅ supported · rung 1 · SystemVersion.plist + sysctlbyname | ✅ supported · rung 1 · /etc/os-release, else /usr/lib/os-release |
 | `os_version` | ✅ supported · rung 1 · RtlGetVersion (ntdll) | ✅ supported · rung 1 · uname(2) + SystemVersion.plist + sysctlbyname | ✅ supported · rung 1 · uname(2) |
-| `support_end` | ⛔ unsupported | ⛔ unsupported | ✅ supported · rung 1 · /etc/os-release SUPPORT_END |
+| `support_end` | ⛔ unsupported | ⛔ unsupported | ✅ supported · rung 1 · /etc/os-release SUPPORT_END, else /usr/lib/os-release |
 | `timezone` | ✅ supported · rung 1 · bounded registry read: TimeZoneInformation TimeZoneKeyName | ✅ supported · rung 1 · readlink /etc/localtime | ✅ supported · rung 1 · readlink /etc/localtime, else /etc/timezone |
 | `uptime` | ✅ supported · rung 1 · GetTickCount64 | ✅ supported · rung 1 · sysctl(2) KERN_BOOTTIME | ✅ supported · rung 1 · /proc/uptime |
 
@@ -193,7 +193,7 @@ Pipe-delimited `key|value` lines via `write_output()` — no row discriminator (
 ## Sample output
 
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-19 · interactive user (elevated) · leg-hash dcc94fce5269
+**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-31 · interactive user (elevated) · leg-hash 3f729fd29101
 
 ```
 == action=os_name
@@ -213,8 +213,8 @@ os_arch|x86_64
 [result_status] UNDECLARED / UNKNOWN
 
 == action=uptime
-uptime_seconds|747487
-uptime_display|8d 15h 38m
+uptime_seconds|1726805
+uptime_display|19d 23h 40m
 [result_status] UNDECLARED / UNKNOWN
 
 == action=os_display_version
@@ -226,15 +226,19 @@ timezone|GMT Standard Time
 [result_status] OK / FULL
 
 == action=last_boot
-last_boot_epoch|1796954448
+last_boot_epoch|1796954443
 [result_status] OK / FULL
 
 == action=install_date
 install_date_epoch|1777276105
 [result_status] OK / FULL
+
+== action=support_end
+status|support_end|unsupported|windows:os_info:support_end:unsupported
+[result_status] UNAVAILABLE / PARTIAL / windows:os_info:support_end:unsupported
 ```
 
-**macOS** — captured: macos macOS 27.3.1 arm64 · bare-metal · 2026-12-30 · euid 501 · leg-hash 8971e6e52c5a
+**macOS** — captured: macos macOS 27.3.1 arm64 · bare-metal · 2026-12-30 · euid 501 · leg-hash 3f729fd29101
 
 ```
 == action=os_name
@@ -255,8 +259,8 @@ os_arch|arm64
 [result_status] UNDECLARED / UNKNOWN
 
 == action=uptime
-uptime_seconds|510259
-uptime_display|5d 21h 44m
+uptime_seconds|521500
+uptime_display|6d 0h 51m
 [result_status] UNDECLARED / UNKNOWN
 
 == action=os_display_version
@@ -280,11 +284,11 @@ status|support_end|unsupported|macos:os_info:support_end:unsupported
 [result_status] UNAVAILABLE / PARTIAL / macos:os_info:support_end:unsupported
 ```
 
-**Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-19 · euid 0 · leg-hash dcc94fce5269
+**Linux** — captured: linux Fedora Linux 44 (Container Image) x86_64 · container · 2026-12-30 · euid 0 · leg-hash 3f729fd29101
 
 ```
 == action=os_name
-os_name|Ubuntu 26.04.1 LTS
+os_name|Fedora Linux 44 (Container Image)
 [result_status] UNDECLARED / UNKNOWN
 
 == action=os_version
@@ -300,16 +304,16 @@ os_arch|x86_64
 [result_status] UNDECLARED / UNKNOWN
 
 == action=uptime
-uptime_seconds|747181
-uptime_display|8d 15h 33m
+uptime_seconds|1707105
+uptime_display|19d 18h 11m
 [result_status] UNDECLARED / UNKNOWN
 
 == action=os_display_version
-os_display_version|26.04
+os_display_version|44
 [result_status] OK / FULL
 
 == action=timezone
-timezone|Europe/London
+timezone|Etc/UTC
 [result_status] OK / FULL
 
 == action=last_boot
@@ -317,7 +321,13 @@ last_boot_epoch|1796954483
 [result_status] OK / FULL
 
 == action=install_date
-install_date_epoch|1795710141
+install_date_epoch|1798661589
+[result_status] OK / FULL
+
+== action=support_end
+os_id|fedora
+os_version_id|44
+support_end|2027-05-19
 [result_status] OK / FULL
 ```
 <!-- END GENERATED -->

@@ -112,7 +112,7 @@
       "legs": {
         "linux": {
           "fallback": "",
-          "mechanism": "/etc/os-release VERSION_ID",
+          "mechanism": "/etc/os-release VERSION_ID, else /usr/lib/os-release",
           "rung": "1",
           "support": "supported"
         },
@@ -138,7 +138,7 @@
       "legs": {
         "linux": {
           "fallback": "",
-          "mechanism": "/etc/os-release",
+          "mechanism": "/etc/os-release, else /usr/lib/os-release",
           "rung": "1",
           "support": "supported"
         },
@@ -190,7 +190,7 @@
       "legs": {
         "linux": {
           "fallback": "a date only where the distribution declares one",
-          "mechanism": "/etc/os-release SUPPORT_END",
+          "mechanism": "/etc/os-release SUPPORT_END, else /usr/lib/os-release",
           "rung": "1",
           "support": "supported"
         },
@@ -486,7 +486,7 @@
     "gathered": true,
     "mutating": false
   },
-  "leg_hash": "8971e6e52c5a",
+  "leg_hash": "3f729fd29101",
   "manifest_version": 1,
   "name": "os_info",
   "outputs": [
@@ -778,7 +778,7 @@
           },
           "row_count": 1,
           "rows": [
-            "os_name|Ubuntu 26.04.1 LTS"
+            "os_name|Fedora Linux 44 (Container Image)"
           ],
           "truncated": false
         },
@@ -842,8 +842,8 @@
           },
           "row_count": 2,
           "rows": [
-            "uptime_seconds|747181",
-            "uptime_display|8d 15h 33m"
+            "uptime_seconds|1707105",
+            "uptime_display|19d 18h 11m"
           ],
           "truncated": false
         },
@@ -859,7 +859,7 @@
           },
           "row_count": 1,
           "rows": [
-            "os_display_version|26.04"
+            "os_display_version|44"
           ],
           "truncated": false
         },
@@ -875,7 +875,7 @@
           },
           "row_count": 1,
           "rows": [
-            "timezone|Europe/London"
+            "timezone|Etc/UTC"
           ],
           "truncated": false
         },
@@ -907,17 +907,35 @@
           },
           "row_count": 1,
           "rows": [
-            "install_date_epoch|1795710141"
+            "install_date_epoch|1798661589"
+          ],
+          "truncated": false
+        },
+        {
+          "action": "support_end",
+          "not_captured": null,
+          "params": "",
+          "rc": 0,
+          "result_status": {
+            "completeness": "FULL",
+            "provenance": "",
+            "status": "OK"
+          },
+          "row_count": 3,
+          "rows": [
+            "os_id|fedora",
+            "os_version_id|44",
+            "support_end|2027-05-19"
           ],
           "truncated": false
         }
       ],
       "stamp": {
-        "date": "2026-12-19",
-        "host_class": "vm",
-        "leg_hash": "dcc94fce5269",
+        "date": "2026-12-30",
+        "host_class": "container",
+        "leg_hash": "3f729fd29101",
         "os": "linux",
-        "os_version": "Ubuntu 26.04.1 LTS x86_64",
+        "os_version": "Fedora Linux 44 (Container Image) x86_64",
         "privilege": "euid 0"
       }
     },
@@ -1000,8 +1018,8 @@
           },
           "row_count": 2,
           "rows": [
-            "uptime_seconds|510259",
-            "uptime_display|5d 21h 44m"
+            "uptime_seconds|521500",
+            "uptime_display|6d 0h 51m"
           ],
           "truncated": false
         },
@@ -1089,7 +1107,7 @@
       "stamp": {
         "date": "2026-12-30",
         "host_class": "bare-metal",
-        "leg_hash": "8971e6e52c5a",
+        "leg_hash": "3f729fd29101",
         "os": "macos",
         "os_version": "macOS 27.3.1 arm64",
         "privilege": "euid 501"
@@ -1173,8 +1191,8 @@
           },
           "row_count": 2,
           "rows": [
-            "uptime_seconds|747487",
-            "uptime_display|8d 15h 38m"
+            "uptime_seconds|1726805",
+            "uptime_display|19d 23h 40m"
           ],
           "truncated": false
         },
@@ -1222,7 +1240,7 @@
           },
           "row_count": 1,
           "rows": [
-            "last_boot_epoch|1796954448"
+            "last_boot_epoch|1796954443"
           ],
           "truncated": false
         },
@@ -1241,12 +1259,28 @@
             "install_date_epoch|1777276105"
           ],
           "truncated": false
+        },
+        {
+          "action": "support_end",
+          "not_captured": null,
+          "params": "",
+          "rc": 0,
+          "result_status": {
+            "completeness": "PARTIAL",
+            "provenance": "windows:os_info:support_end:unsupported",
+            "status": "UNAVAILABLE"
+          },
+          "row_count": 1,
+          "rows": [
+            "status|support_end|unsupported|windows:os_info:support_end:unsupported"
+          ],
+          "truncated": false
         }
       ],
       "stamp": {
-        "date": "2026-12-19",
+        "date": "2026-12-31",
         "host_class": "bare-metal",
-        "leg_hash": "dcc94fce5269",
+        "leg_hash": "3f729fd29101",
         "os": "windows",
         "os_version": "Windows 10.0.26300 x86_64",
         "privilege": "interactive user (elevated)"
