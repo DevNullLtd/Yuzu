@@ -164,8 +164,8 @@ Owner: `server/core/src/outbound_encoders.hpp`.
 
 ## Registry
 
-Owner: `server/core/src/outbound_registry.hpp`. Registry version 7 (`kOutboundRegistryVersion`);
-a pack may state version 6 or 7 (`kMinOutboundRegistryVersion`).
+Owner: `server/core/src/outbound_registry.hpp`. Registry version 8 (`kOutboundRegistryVersion`);
+a pack may state version 6, 7 or 8 (`kMinOutboundRegistryVersion`).
 Each enum is closed: a fixed number of enumerators, one stable snake_case `name()` each, and
 `"unknown"` for anything else. A pack names an enumerator by that text, except for `AuthScheme`,
 which a pack never names. Adding an enumerator raises the version, unless it is an `AuthScheme`
@@ -183,7 +183,7 @@ in the PR that adds it.
 | `KeyCarrier` | `header`, `body_pointer` |
 | `DedupScope` | `credential`, `account`, `endpoint` |
 | `SameKeyDifferentPayload` | `refused`, `returns_original`, `undocumented` |
-| `RuleOutcome` | `delivered`, `rejected`, `auth_failed`, `throttled`, `ambiguous`, `effect_assumed` |
+| `RuleOutcome` | `delivered`, `rejected`, `auth_failed`, `throttled`, `ambiguous`, `effect_assumed`, `job_started` |
 | `ExtractionSource` | `json_pointer`, `response_header`, `first_element` |
 | `ConditionOp` | `eq`, `ne`, `lt`, `le`, `gt`, `ge`, `in` |
 | `ThrottleSource` | `retry_after` |
@@ -207,7 +207,8 @@ more reserved headers and the stricter definition rules below. Registry version 
 throttle declaration of a pack: `ResetForm`, `ThrottleScope` and two bounds (below). Registry
 version 6 includes the guarantee class `probe_reconcile`, the `OnAbsent` enum and two settle-delay
 bounds (below). Registry version 7 includes response conditions: `ConditionOp`, the extraction source
-`first_element` and five bounds (below). A change to the list of statuses that may be read as "the vendor did not act"
+`first_element` and five bounds (below). Registry version 8 includes jobs: the rule outcome `job_started`,
+the template part `job_ref`, the `job` block of a definition and five bounds (below). A change to the list of statuses that may be read as "the vendor did not act"
 (`kNoEffectStatuses`) raises the version too, and the lowest accepted version with it, because it
 judges differently what an accepted version allows.
 
@@ -245,7 +246,8 @@ fault is reported.
   is the pack author's own declaration for each variable; validation cannot check that a
   variable declared `operational` holds no personal data. A key filter is a fourth kind of
   template part, not a variable: it is allowed only as the whole value of one query parameter of a
-  check request (see "Class C" below).
+  check request (see "Class C" below). A job reference is a fifth kind: it is allowed only as a whole
+  path segment or a whole query value of a poll read (see "Jobs" below).
 - A constant is at most 256 bytes of text without control bytes: well-formed UTF-8 in a query
   value, the body or a rule's string literal, ASCII only in a header value. A path constant is
   unreserved bytes only, non-empty, not `.` and not holding `..`, so it needs no encoding. A
@@ -295,7 +297,10 @@ fault is reported.
   (`kMinProbeSettleDelay`, `kMaxProbeSettleDelay`). Registry version 7 holds, for conditions: 4 in a rule
   (`kMaxConditionsPerRule`), 32 literals in a set (`kMaxConditionSetLiterals`), 1,000 elements in a
   list that is read (`kMaxConditionListElements`), 10,000 elements visited for one response
-  (`kMaxConditionVisits`) and 10 lists read by one definition (`kMaxConditionListsPerDefinition`). A key filter field is at most 64 bytes
+  (`kMaxConditionVisits`) and 10 lists read by one definition (`kMaxConditionListsPerDefinition`). Registry
+  version 8 holds, for jobs: a poll interval of 10 seconds to 1 hour (`kMinJobInterval`, `kMaxJobInterval`),
+  a time limit of 1 minute to 7 days (`kMinJobMaxWait`, `kMaxJobMaxWait`) and a job reference of at
+  most 256 bytes (`kMaxJobReferenceBytes`, equal to `kMaxExternalRefBytes`). A key filter field is at most 64 bytes
   (`kMaxKeyFilterFieldLen`, in the encoders).
 - Reserved headers (any letter case, plus every name starting `Proxy-` or `X-Forwarded-`):
   Host, Content-Length, Transfer-Encoding, Connection, Expect, Accept-Encoding, Authorization,
@@ -319,6 +324,7 @@ validator does not detect a rule that an earlier rule shadows.
 | `auth_failed`, `throttled` | the range meets 200-299 |
 | `ambiguous` | on a read, or the range meets 200-299 and the rule has no condition (`when`) |
 | `effect_assumed` | on a read, or (mutation) the range is not wholly inside 300-399 |
+| `job_started` | on a read, on a mutation without a `job`, or the range is not wholly inside 200-202 |
 | any outcome but `ambiguous` or `effect_assumed` | (mutation) the range meets 300-399 |
 | any outcome but `ambiguous` | (mutation) the range holds a status in 100-199 or 400-599 that is not one of 400, 401, 403, 404, 405, 406, 410, 411, 412, 413, 414, 415, 422, 428, 429 and 431 |
 
@@ -375,6 +381,39 @@ definition without `matches`, or with a field that is not `is_key_filter_field`,
 too (a read has no body). The pointers of a row are relative to the row. The check request declares no
 variables, so nothing a submitter supplied reaches it.
 
+### Jobs
+
+A mutation may carry a `job` (`JobDecl`; in a pack the `job` object, see
+[`outbound-pack-format.md`](outbound-pack-format.md#jobs-a-mutation-that-starts-a-job)): it says that the
+call only starts a job at the vendor. It holds the pointer to the job reference in the start answer
+(`reference`, not the root), the id of the read that asks about the job (`poll`), the wait between two
+asks (`interval`, 10 seconds to 1 hour), the longest total wait (`max_wait`, 1 minute to 7 days), the
+statement `failed_has_no_effect` and four sets of 1 to 4 conditions: `succeeded`, `failed` and `running`
+(1 to 4 each) and `partial` (0 to 4). The validator refuses:
+
+- a `job` on a read, on a `repeat_safe` mutation or on a class C mutation (`JobFault`, place `job`). Only class D (`none`) and class A (`receiver_dedup`) carry one: the
+  check of class C proves that a record exists, which for a job says only that it started;
+- a `reference` that is not a well-formed pointer or is the root pointer (`JobFault`, `job.reference`) and a
+  `poll` that is not an identifier (`JobFault`, `job.poll`);
+- an `interval` or a `max_wait` outside its bounds, and an `interval` above the `max_wait`
+  (`BoundOutOfRange`, `job.interval_seconds` or `job.max_wait_seconds`);
+- a set with too many or too few conditions, or a condition the registry does not allow
+  (`ConditionFault`, for example `job.succeeded[1]`);
+- a `job` with no rule that says `job_started` (`JobFault`, place `rules`);
+- a `job_started` rule on a read, on a mutation without a `job` or outside 200-202
+  (`RuleOutcomeNotAllowed`);
+- in `validate_definitions`, after every member passed on its own: a `poll` that names no member that
+  is a job poll (`JobFault`, `job.poll`), and, for one job, the lists read by the poll's own rules and
+  by the four sets together being more than `kMaxConditionListsPerDefinition` (`ConditionFault`, place
+  `job`).
+
+A **job poll** is a read that holds a job reference (`is_job_poll`: a path segment or a query value is a
+`JobRef`). The validator refuses a `JobRef` anywhere but a whole path segment or a whole query value of
+a GET read with no variables and no `matches`, and a second one in the same definition
+(`JobRefFault`); a header part and a body leaf never hold one. A poll takes no variable, so nothing a
+submitter supplied reaches it. The enqueue service refuses a submit of a job poll as
+`definition_not_allowed`, as for a check request.
+
 ### Extraction
 
 Mutations only. A spec reads a JSON pointer, a response header (kept as opaque text) or a pointer
@@ -424,6 +463,12 @@ it is total on one that was never validated, and a definition it cannot render a
   compact, so equal input gives equal bytes. A body that is one placeholder is allowed. The
   256 KiB bound is on the RENDERED bytes, escapes counted: the writer keeps a running size and
   stops with `BodyTooLarge` as soon as it passes the bound. Exactly 256 KiB is accepted.
+- Job reference: a definition with a `JobRef` in a path segment or a query value needs
+  `RenderInput::job_ref` to pass `is_job_reference` (1 to 256 bytes, each 0x21 to 0x7E, none of `/ \ % ? #`,
+  not `.` or `..`), else `BadServerValue`, found where the part is met. The value is encoded as one path
+  segment or one query value, like a variable, so it cannot add a segment, a query or a host. A
+  definition without a job reference ignores `job_ref`. A job reference in a header value or a body is
+  `BadDefinition`.
 - Wire key: used only by a keyed definition: a mutation with a `receiver_dedup` or `probe_reconcile`
   guarantee, or a read with `matches`. A keyed definition needs a key of 1 to 64 bytes of
   `A-Za-z0-9-_` (`BadWireKey`). Any other definition ignores the key and never writes it. A class C
@@ -516,8 +561,8 @@ for a rule's conditions, `server/core/src/outbound_conditions.{hpp,cpp}` (`condi
 Pure: no I/O, no clock (`now` is passed in), no secret type; stateless, so safe to call from
 several threads. `evaluate_response` runs `validate_definition` on the definition on every call
 (see "Fail closed" below). The outcomes are
-`delivered`, `rejected`, `auth_failed`, `throttled`, `ambiguous`, `effect_assumed`, `no_effect`
-and `read_failed` (`ContractOutcome`); there is no conflict outcome.
+`delivered`, `rejected`, `auth_failed`, `throttled`, `ambiguous`, `effect_assumed`, `no_effect`,
+`read_failed` and `job_started` (`ContractOutcome`); there is no conflict outcome.
 
 The steps, in order:
 
@@ -577,6 +622,15 @@ The steps, in order:
    (`kNoEffectStatuses` and `is_ambiguous_only_status` in `outbound_request_definition.hpp`): a 1xx,
    4xx or 5xx status that is not on the no-effect list is never read as "it did not happen".
 4. Extraction (below), only when the outcome is `delivered` and the definition is a mutation.
+5. A rule that says `job_started` (only a mutation with a `job` has one) decides `job_started` when the
+   job's reference can be read at the job's `reference` pointer by the rules for a reference (see
+   "Extraction values") and passes `is_job_reference`. The reference is returned in
+   `ResponseVerdict::job`, and no extraction of the definition runs. When the reference cannot be read,
+   `job` is set with no reference and the outcome is `ambiguous` with `undecidable` set.
+6. A definition with a `job` never answers `effect_assumed`. Where steps 1 to 4 would (a redirect, a 2xx
+   that no rule matched, a 2xx whose body could not be read when no rule for the status has
+   conditions, a `delivered` rule whose reference cannot be read), the outcome is `ambiguous`. A started
+   job is an unclear send.
 
 `by_rule` is what the sender reads on a `401` for an OAuth connection: a `401` that a rule decided
 as `auth_failed` can end in an early retry with a new token, and one the status table decided keeps
@@ -589,6 +643,11 @@ A read that declares `matches` is never `delivered` here: where the rules or the
 has been checked (`evaluate_probe`, "Probe evaluation" below). Every other outcome (`auth_failed`,
 `throttled`, `rejected`, the table's `read_failed`) is as for any read. `classify_send_result` reaches
 this through `evaluate_response`, so it too never says `delivered` for a check request.
+
+A job poll (a read that holds a job reference) is the same: where the rules or the table would say
+`delivered`, `evaluate_response` answers `read_failed`, `undecidable` set, `by_rule` false and no
+`rule_index`, because the answer means nothing until the four sets of the job have judged it
+(`evaluate_job_poll`, "Job evaluation" below).
 
 A rule may map a status range to `ambiguous` on a mutation, which overrides the status default (a
 2xx status only when the rule has conditions). A
@@ -645,6 +704,40 @@ false, no `rule_index` and no finding. An empty array is `none`, one element `on
 non-empty string or integer of at most 1 KiB, without control bytes); a reference that cannot be read leaves the
 finding `one` with no reference and the fault in `reference_fault`.
 
+## Job evaluation
+
+Owner: `server/core/src/outbound_outcome_rules.{hpp,cpp}` (`evaluate_job_poll`). It reads the answer to
+the poll of a job and says what the answer says about the job. It sends nothing: it is given a response
+the caller already holds. Nothing in the server calls it yet, because nothing sends the poll.
+
+`evaluate_job_poll(start, poll, response, ctx)` returns a `JobVerdict`: an `Evaluation` like
+`evaluate_response`'s and a `finding` (`succeeded`, `partial`, `failed`, `running` or `unknown`) that is set
+exactly when the evaluation is `delivered`. Retry-After is read from every response. The answer is a
+finding only when all of these hold:
+
+- `start` and `poll` both pass `validate_definition`, `start` declares a `job`, that job's `poll` is
+  `poll.id`, and `poll` is a job poll. Otherwise the verdict is `read_failed`, `undecidable`, with no
+  finding;
+- the poll's own rules and status table say `delivered`; any other outcome (`auth_failed`, `throttled`,
+  `rejected`, `read_failed`) keeps its own outcome, with no finding;
+- the status is 200, 201 or 202 and the body is usable (identity-encoded, non-empty, strict JSON).
+  Otherwise the verdict is `read_failed`, `undecidable`, with no finding.
+
+Then all four sets of the job are judged on every call, with one visit budget shared with the poll's rules,
+by `conditions_hold` and nothing else. A set that is absent counts as false (an empty set holds, so the
+function is never called on one).
+
+| What holds | Finding |
+|---|---|
+| exactly one set is true and every other declared set is false | that set: `succeeded`, `partial`, `failed` or `running` |
+| no set is true | `unknown` |
+| two or more sets are true | `unknown` |
+| any set is in doubt (a wrong type, an unreadable list, a spent budget) | `unknown` |
+
+The order the sets are written in decides nothing. `unknown` is neither done nor failed. `succeeded`
+is a statement about the vendor's job, not a delivery: the verdict carries no extracted value and does
+not move a request to a state.
+
 ## Extraction values
 
 Owner: `server/core/src/outbound_outcome_rules.{hpp,cpp}` (`extract_one` and the last step of
@@ -691,7 +784,8 @@ the only 1.1 code that includes the transport header (`outbound_transport.hpp`).
   mutation and `read_failed` on a read, undecidable. A complete response (`Definite`) goes through
   `evaluate_response`, which validates the definition (a refused one is `ambiguous` on a mutation
   and `read_failed` on a read, undecidable). On a mutation, `NotSent` is `no_effect`, `Ambiguous` is `ambiguous` and
-  `EffectAssumed` is `effect_assumed`; on a read each of these is `read_failed`. Only a complete
+  `EffectAssumed` is `effect_assumed`, except that a definition with a `job` is never `effect_assumed`: for
+  it a transport `EffectAssumed` is `ambiguous`; on a read each of these is `read_failed`. Only a complete
   response carries a Retry-After fact or extracted values. The transport's reason is returned for
   logs and takes no part in the verdict.
 - The response body bound of the evaluator (1 MiB) is tied to `OutboundBodyCap::StatusOnly` by a
@@ -782,6 +876,17 @@ secret; this is the one place a credential is put into a request.
   as `none` unless the pack's rules say otherwise; none of them sends anything again.
 - The same record listed twice is counted as two rows, so a vendor that repeats a row makes the
   check find more than one row. The sender words it as "the check found more than one row".
+- The server does not poll. An answer that a `job_started` rule decides, and one whose job reference
+  cannot be read, end the send as an unclear one: the request waits in `needs_resolution` with the reason
+  `ambiguous_send`, and it is never `delivered`. The sender stores no job reference, so the operator
+  looks for the job at the vendor by what identifies the request. Nothing sends the poll read, so
+  `evaluate_job_poll` has no caller in the server, and the server acts on none of `interval`,
+  `max_wait` and `failed_has_no_effect`.
+- A started job is found by its reference alone. A vendor that returns only a link, and no separate
+  reference, is not supported: the server never follows an address from an answer, reads no `Location`
+  header and refuses redirects. The poll goes to the pack's own path on the same connection.
+- The sets of a job are judged on one answer. A vendor that pages the answer, or whose states overlap,
+  gives `unknown`, which is neither done nor failed.
 - The evaluator reports facts. It does not retry, wait, probe or give up, and it does not check a
   request's expiry itself; the sender passes a check's deadline as the expiry.
 - The evaluator and the renderer hold no retention rule and no queue cap. The request store keeps
@@ -828,4 +933,6 @@ and in the 1.11 contract suite, which are outside this floor.
 - `tests/unit/server/test_outbound_conditions.cpp`, `tests/unit/server/test_outbound_outcome_rules.cpp`,
   `tests/unit/server/test_outbound_extraction.cpp`, `tests/unit/server/test_outbound_prepare.cpp`,
   `tests/unit/server/test_outbound_injection.cpp`
+- `tests/unit/fixtures/outbound-contract/fixture_job_api.json` (an invented vendor whose start answers 202 and
+  whose jobs end succeeded, partly done, failed or running)
 - `tests/test_outbound_seam_lexical.py`

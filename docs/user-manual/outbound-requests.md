@@ -145,6 +145,13 @@ was given, never its value.
   [how to decide](../outbound-runbook.md#how-to-decide-delivered-or-not-delivered).
   Every resolve names the attempt number you read (`expected_attempt_no`), so a request that has moved
   on since you looked is refused, not changed.
+- **A started job waits for you.** A pack can say that a call only starts a job at the vendor. When the
+  vendor's answer says so, the request waits in `needs_resolution` as for any unclear send, and Yuzu never
+  marks it `delivered` itself. The server does not poll and does not follow a link the vendor returns, and it
+  keeps no reference to the job. Look at the job at the vendor before you choose. If it is running,
+  wait. `send_again` can start a second job, so choose it only when the vendor has no job or its job failed
+  and changed nothing. See [how to
+  decide](../outbound-runbook.md#how-to-decide-delivered-or-not-delivered).
 - **A class C request checks first.** A request of a pack that declares guarantee class C
   (`probe_reconcile`) whose send was unclear waits in `needs_resolution` while the server asks the
   vendor for the record itself with the pack's check request (a read sent after the pack's settle
@@ -299,6 +306,7 @@ leader and are dropped by a restart or a change of leader. The
 
 ## Limits
 
+- A read that asks about a started job (a job poll) cannot be submitted, whatever the connection allows.
 - Requests waiting for an operator hold queue slots until an operator cancels, resolves or abandons them (a class C request whose check marks it `delivered` is released without one).
 - Revoking a token does not recall requests it already queued.
 - A pack change after a request is queued ends the request `dead`; resubmitting with the same

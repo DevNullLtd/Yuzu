@@ -1943,8 +1943,9 @@ TEST_CASE("outbound submit ticket[pg]: a check request is refused by the real se
     CHECK(e["data"]["reason"] == "definition_not_allowed");
     CHECK(e["data"]["retry_after_ms"].is_null());
     const auto remediation = e["data"]["remediation"].get<std::string>();
-    CHECK(remediation.find("a check request (a read with `matches`) cannot be submitted") !=
-          std::string::npos);
+    CHECK(remediation.find(
+              "a check request (a read with `matches`) or a job poll (a read that holds a job "
+              "reference) cannot be submitted") != std::string::npos);
 
     // The dry run before the mint refused it: no ticket, no submit, no read of the connection, no
     // stored request and no audit row of the service.

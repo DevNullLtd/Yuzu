@@ -35,7 +35,18 @@
 ///     ordered comparison or a count does not.
 ///   - a response condition (OutcomeRule::when) compares a pointer or a count with literals its
 ///     operator takes, and one definition reads at most kMaxConditionListsPerDefinition lists, so
-///     its lists at their longest stay within the visit budget of one response.
+///     its lists at their longest stay within the visit budget of one response. A job's four
+///     condition sets are read from one poll answer together with the poll's own rules, so those
+///     lists count together too (validate_definitions).
+///   - a job (RequestDefinition::job) says that a mutation only starts a job at the vendor: where
+///     the job's reference sits in the answer, which read of the same set asks about the job
+///     (`poll`), how often and for how long, and what its answer must hold to read as succeeded,
+///     partly done, failed or still running. Only a mutation of class None or ReceiverDedup may
+///     carry one, with at least one `job_started` rule. A `job_started` rule is allowed on no other
+///     definition and only on 200 to 202. The poll is a GET read with no variables and no
+///     `matches` that holds the job reference placeholder (JobRef) once, as a whole path segment or
+///     a whole query value, and nowhere else: never a header, never the body. validate_definitions
+///     checks that `poll` names such a read. The server does not poll.
 ///   - the wire key (the key a receiver-dedup mutation sends so the vendor can recognise a
 ///     repeat, and a probe-and-reconcile one so a check can find the record) appears only in a
 ///     mutation of one of those two classes whose key is carried in the body: as a whole path
@@ -113,7 +124,8 @@ enum class DefinitionFaultCode : std::uint8_t {
     BadPlaceholder,         ///< a template names no declared variable or is not a placeholder
     BodyTemplateFault,      ///< the body template is too large, too deep or not clean
     RuleRange,              ///< a status range outside 100-599 or with lo above hi
-    RuleOutcomeNotAllowed,  ///< this outcome is not allowed on this status range or effect
+    RuleOutcomeNotAllowed,  ///< this outcome is not allowed on this status range, effect or
+                            ///< definition (`job_started` needs a job)
     TooManyRules,           ///< more than kMaxRulesPerDefinition
     NotProcessedNotAllowed, ///< a not-processed status that is not allowed, or on a read
     TooManyNotProcessed,    ///< more than kMaxNotProcessed
@@ -143,8 +155,10 @@ enum class DefinitionFaultCode : std::uint8_t {
     ProbeMatchFault,           ///< `matches` off a GET read with no variables, or a bad pointer
     KeyFilterFault,            ///< a key filter not in its one place, not once, or a bad field
     ProbeReferenceFault,       ///< a class ProbeReconcile `probe` that is no id or no probe read
-    ConditionFault,            ///< a response condition is not one the registry allows, a rule has
-                               ///< too many, or the definition reads too many lists
+    ConditionFault,            ///< a response condition is not one the registry allows, a rule or a
+                               ///< job set has too many or too few, or too many lists are read
+    JobFault,                  ///< the `job` block is wrong or stands where it may not
+    JobRefFault,               ///< a job reference not in its one place
     Unimplemented,             ///< an enumerator with no validation case (the sweep catches this)
     kCount,
 };
@@ -237,6 +251,10 @@ enum class DefinitionFaultCode : std::uint8_t {
         return "probe_reference_fault";
     case C::ConditionFault:
         return "condition_fault";
+    case C::JobFault:
+        return "job_fault";
+    case C::JobRefFault:
+        return "job_ref_fault";
     case C::Unimplemented:
         return "unimplemented";
     case C::kCount:
@@ -279,7 +297,11 @@ struct WireKeyRef {};
 struct KeyFilter {
     std::string field;
 };
-using TemplatePart = std::variant<Constant, VariableRef, WireKeyRef, KeyFilter>;
+/// The job reference of a started job, read from the start answer and put in the one path segment
+/// or query value of the poll read that holds it, through that position's encoder. Only a poll read
+/// holds one (see the file comment).
+struct JobRef {};
+using TemplatePart = std::variant<Constant, VariableRef, WireKeyRef, KeyFilter, JobRef>;
 
 /// One variable a definition declares. The model has no optional variables. `max_len` bounds a
 /// String's bytes; `min` and `max` bound an Integer; a Boolean has no bound. Each ignores the
@@ -398,6 +420,25 @@ struct ProbeMatch {
     std::optional<PackPointer> reference_pointer;
 };
 
+/// What a mutation says about a job it only starts. `reference` is where the job's reference sits
+/// in the start answer (not the root). `poll` is the id of a read of the same set that asks about
+/// the job. `interval` is the wait between two asks and `max_wait` the longest total wait. A poll
+/// answer is read with the four condition sets: `succeeded`, `failed` and `running` hold 1 to
+/// kMaxConditionsPerRule conditions, `partial` 0 to that many. `failed_has_no_effect` is the pack
+/// author's statement that a failed job changed nothing at the vendor. Which set holds, and what
+/// follows, is in outbound_outcome_rules.hpp.
+struct JobDecl {
+    PackPointer reference;
+    std::string poll;
+    std::chrono::seconds interval{};
+    std::chrono::seconds max_wait{};
+    bool failed_has_no_effect = false;
+    std::vector<Condition> succeeded;
+    std::vector<Condition> failed;
+    std::vector<Condition> running;
+    std::vector<Condition> partial;
+};
+
 // --- the definition ---------------------------------------------------------------------------
 
 struct RequestDefinition {
@@ -422,6 +463,8 @@ struct RequestDefinition {
     std::optional<GuaranteeDecl> guarantee; ///< mutations only
     /// A probe read only: a GET with no variables, named by a class ProbeReconcile mutation.
     std::optional<ProbeMatch> matches;
+    /// A mutation of class None or ReceiverDedup that only starts a job.
+    std::optional<JobDecl> job;
 };
 
 /// Where and why a definition was refused. `definition_id` is the id when it is a valid
@@ -445,13 +488,21 @@ struct DefinitionFault {
 /// header may not use any reserved name, `X-Api-Key` included.
 [[nodiscard]] bool connection_header_allowed(std::string_view name) noexcept;
 
+/// Is `def` a job poll: does a path segment or a query value of it hold a JobRef? Says nothing
+/// about whether it is valid.
+[[nodiscard]] bool is_job_poll(const RequestDefinition& def) noexcept;
+
 /// The first fault in `def`, or nullopt when it is valid. Never throws a JSON error.
 [[nodiscard]] std::optional<DefinitionFault> validate_definition(const RequestDefinition& def);
 
 /// More than kMaxDefinitionsPerPack members is `TooManyEntries` before any member is looked at.
 /// Otherwise each member in order: valid (validate_definition), then its id not already seen
 /// (`DuplicateId`, reported on the first member whose id repeats an earlier one). A fault of one
-/// member carries its index.
+/// member carries its index. Then, for each member with a `job`: its `poll` must name a member that
+/// is_job_poll (`JobFault` at "job.poll"), and the lists that poll's rules read, with the lists of
+/// the job's four condition sets, must not exceed kMaxConditionListsPerDefinition (`ConditionFault`
+/// at "job"). For a class ProbeReconcile member, its `probe` must name a read with `matches`
+/// (`ProbeReferenceFault`).
 [[nodiscard]] std::optional<DefinitionFault>
 validate_definitions(std::span<const RequestDefinition> defs);
 

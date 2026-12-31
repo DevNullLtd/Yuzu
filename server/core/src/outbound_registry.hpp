@@ -53,8 +53,9 @@ namespace yuzu::server::outbound {
 /// follow kMaxEvidenceNoteBytes. Version 6 includes the probe-and-reconcile guarantee class, its
 /// `OnAbsent` enum and the two settle-delay bounds that follow kMaxDedupWindow. Version 7 includes
 /// response conditions: `ConditionOp`, the extraction source `FirstElement` and the condition
-/// bounds that follow kMaxExtractionsPerDefinition.
-inline constexpr std::uint32_t kOutboundRegistryVersion = 7;
+/// bounds that follow kMaxExtractionsPerDefinition. Version 8 includes jobs: the rule outcome
+/// `job_started` and the job bounds that follow kMaxProbeSettleDelay.
+inline constexpr std::uint32_t kOutboundRegistryVersion = 8;
 /// The lowest registry version a pack may state. A pack that states a version from this one up to
 /// kOutboundRegistryVersion is read, and may use only what its own version has. This holds while a
 /// new version only adds: a change that refuses, renders or judges differently something an
@@ -63,6 +64,9 @@ inline constexpr std::uint32_t kMinOutboundRegistryVersion = 6;
 static_assert(kMinOutboundRegistryVersion <= kOutboundRegistryVersion);
 /// The registry version that has response conditions. A pack that states a lower one may use none.
 inline constexpr std::uint32_t kConditionsRegistryVersion = 7;
+/// The registry version that has jobs: the `job` block, the job reference placeholder and the rule
+/// outcome `job_started`. A pack that states a lower one may use none.
+inline constexpr std::uint32_t kJobsRegistryVersion = 8;
 
 /// Whether a request may change the vendor's state.
 enum class Effect : std::uint8_t { Read, Mutation, kCount };
@@ -118,6 +122,8 @@ enum class SameKeyDifferentPayload : std::uint8_t {
 ///   Throttled: the vendor asked us to slow down.
 ///   Ambiguous: the response does not settle whether the request took effect.
 ///   EffectAssumed: a redirect-class response on a mutation: assume the effect happened.
+///   JobStarted: the mutation started a job at the vendor and the job is not done. The reply holds
+///   the job's reference. The server does not poll: the request waits for an operator.
 enum class RuleOutcome : std::uint8_t {
     Delivered,
     Rejected,
@@ -125,6 +131,7 @@ enum class RuleOutcome : std::uint8_t {
     Throttled,
     Ambiguous,
     EffectAssumed,
+    JobStarted,
     kCount
 };
 
@@ -217,8 +224,8 @@ template <class E, std::size_t N> struct NameTable {
         v);
 }
 [[nodiscard]] constexpr std::string_view name(RuleOutcome v) noexcept {
-    return NameTable<RuleOutcome, 6>{
-        {"delivered", "rejected", "auth_failed", "throttled", "ambiguous", "effect_assumed"}}(v);
+    return NameTable<RuleOutcome, 7>{{"delivered", "rejected", "auth_failed", "throttled",
+                                      "ambiguous", "effect_assumed", "job_started"}}(v);
 }
 [[nodiscard]] constexpr std::string_view name(ExtractionSource v) noexcept {
     return NameTable<ExtractionSource, 3>{{"json_pointer", "response_header", "first_element"}}(v);
@@ -325,6 +332,15 @@ inline constexpr std::chrono::seconds kMaxDedupWindow{30 * 24 * 3600};
 /// Shortest and longest wait between an uncertain send and the check that looks for its record.
 inline constexpr std::chrono::seconds kMinProbeSettleDelay{1};
 inline constexpr std::chrono::seconds kMaxProbeSettleDelay{3600};
+/// Shortest and longest wait between two asks about a job, and shortest and longest total wait for
+/// a job to end.
+inline constexpr std::chrono::seconds kMinJobInterval{10};
+inline constexpr std::chrono::seconds kMaxJobInterval{3600};
+inline constexpr std::chrono::seconds kMinJobMaxWait{60};
+inline constexpr std::chrono::seconds kMaxJobMaxWait{7LL * 24 * 3600};
+/// Longest job reference, in bytes. The unit tests pin it equal to the store's cap on an external
+/// reference (kMaxExternalRefBytes); this header cannot include that one.
+inline constexpr std::size_t kMaxJobReferenceBytes = 256;
 
 // Pack bounds (outbound_pack.hpp).
 /// Largest pack document, in bytes.
@@ -404,6 +420,20 @@ namespace detail {
         return false;
     for (const auto b : secret) {
         if (b < 0x21 || b > 0x7E)
+            return false;
+    }
+    return true;
+}
+
+/// A job reference a vendor may name and the engine may put in one path segment or one query value:
+/// 1 to kMaxJobReferenceBytes bytes, each visible ASCII (0x21 to 0x7E), none of `/`, `\`, `%`, `?`
+/// and `#`, and not `.` or `..`. A reference with one of those bytes is refused, never encoded.
+[[nodiscard]] constexpr bool is_job_reference(std::string_view ref) noexcept {
+    if (ref.empty() || ref.size() > kMaxJobReferenceBytes || ref == "." || ref == "..")
+        return false;
+    for (const char c : ref) {
+        const auto b = static_cast<unsigned char>(c);
+        if (b < 0x21 || b > 0x7E || c == '/' || c == '\\' || c == '%' || c == '?' || c == '#')
             return false;
     }
     return true;

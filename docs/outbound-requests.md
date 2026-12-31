@@ -161,9 +161,10 @@ The enqueue service refuses a submit, and stores nothing, when:
    characters of letters, digits and `. _ : -`, or the lifetime is not between one second and 7 days (default 24 hours);
 3. no loaded pack has the definition (`unknown_definition`), or the definition is a check request, a
    read that declares `matches` (the probe of a `probe_reconcile` mutation, see the [pack
-   format](outbound-pack-format.md#class-c-probe_reconcile-and-its-check-request)). A check request is
-   refused as `definition_not_allowed` before the connection is read, whatever the connection allows:
-   no submitter queues a check, and the sender refuses a queued one itself (`definition_not_allowed`). It sends the check of a `probe_reconcile`
+   format](outbound-pack-format.md#class-c-probe_reconcile-and-its-check-request)), or a job poll, a read
+   that holds a job reference (see the [pack format](outbound-pack-format.md#jobs-a-mutation-that-starts-a-job)).
+   Either is refused as `definition_not_allowed` before the connection is read, whatever the connection allows:
+   no submitter queues one, and the sender refuses a queued check request itself (`definition_not_allowed`). It sends the check of a `probe_reconcile`
    mutation of unclear outcome only as that mutation's own check ([the check of an unclear send](#the-check-of-an-unclear-class-c-send));
 4. the connection does not exist (a connection store failure is an error, never "no such
    connection"), is paused, or does not allow the definition;
@@ -788,6 +789,11 @@ Every timestamp is written by Postgres (`now()`). No server clock value is bound
 
 ## Known limits
 
+- **A started job waits for an operator.** A mutation whose pack declares a `job` can end with an answer that
+  says only that the vendor started a job. The server does not poll and does not follow a link the vendor
+  returns. The request goes to `needs_resolution` as for any unclear send, and the sender never marks it
+  `delivered`. The vendor holds a job: look at it before you choose `send_again`, because sending again can
+  start a second one ([how to decide](outbound-runbook.md#how-to-decide-delivered-or-not-delivered)).
 - **Variable values are kept for 30 days after the request ended, the rest of the request for 180.** A
   request that has ended (delivered, dead without an ordering key, cancelled, expired or abandoned) has its variable values
   removed 30 days after it ended and is deleted, with its attempt records, 180 days after it ended.

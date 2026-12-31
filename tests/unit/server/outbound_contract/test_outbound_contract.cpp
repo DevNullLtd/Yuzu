@@ -7,6 +7,10 @@
  * declared answer and each answer that may have had an effect is read, and where the vendor's
  * reference is read from.
  *
+ * A third pack, a job API read from the fixture directory, has its own cases at the end of the pure
+ * layer: a mutation that only starts a job, the read that asks about it, and how each answer is
+ * read.
+ *
  * Two layers. The pure layer (pack parse, render, response evaluation) has no sockets. The wire
  * layer sends the rendered request over loopback to the fake vendor through the real transport;
  * it is compiled out when OUTBOUND_CONTRACT_PURE_ONLY is defined, so the mutation script can
@@ -40,9 +44,11 @@
 #include <cstdint>
 #include <expected>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -458,6 +464,393 @@ TEST_CASE("T-CON extraction: reference only from the declared place", "[outbound
             }
         }
     }
+}
+
+// ── Job API fixture ──────────────────────────────────────────────────────────
+// A third pack, read from the fixture directory: a mutation that only starts a job (answer 202,
+// class none) and the read that asks about it. Its own cases follow; the cases above run over the
+// two packs that start no job. The canned answers are test inputs written by hand from an
+// invented vendor's shape; nothing has been run against a real service.
+
+namespace {
+
+std::string job_fixture_bytes() {
+    const auto bytes = detail::read_file(std::filesystem::path{YUZU_TEST_FIXTURE_DIR} /
+                                         "outbound-contract" / "fixture_job_api.json");
+    INFO("fixture_job_api.json not found");
+    REQUIRE(bytes.has_value());
+    return *bytes;
+}
+
+ob::Pack load_job_pack() {
+    auto parsed = ob::parse_pack(job_fixture_bytes());
+    std::string why;
+    if (!parsed.has_value()) {
+        why = std::string{ob::pack_fault_name(parsed.error().code)} + " at " + parsed.error().where;
+    }
+    INFO("fixture_job_api refused: " << why);
+    REQUIRE(parsed.has_value());
+    return std::move(*parsed);
+}
+
+ob::VariableValues export_values() {
+    return {{"dataset", "sales_2026"}, {"row_limit", "250"}};
+}
+
+std::expected<ob::RenderedRequest, ob::RenderFault> render_job(const ob::RequestDefinition& def,
+                                                               const ob::VariableValues& vars,
+                                                               std::string_view job_ref,
+                                                               std::string_view prefix = "") {
+    return ob::render(def, ob::RenderInput{prefix, {}, vars, kProbeKey, kProbeRequestId, job_ref});
+}
+
+ob::ResponseVerdict judge_start(const ob::RequestDefinition& start, int status,
+                                const std::string& body, const Headers& headers = {}) {
+    return ob::evaluate_response(
+        start, ob::CompleteResponse{status, ob::HeaderView{headers}, body, false}, ctx());
+}
+
+ob::JobVerdict judge_poll(const ob::RequestDefinition& start, const ob::RequestDefinition& poll,
+                          int status, const std::string& body, const Headers& headers = {}) {
+    return ob::evaluate_job_poll(
+        start, poll, ob::CompleteResponse{status, ob::HeaderView{headers}, body, false}, ctx());
+}
+
+/// A poll answer body of the fixture vendor.
+std::string poll_body(std::string_view phase, int skipped, int error_code) {
+    return std::string{R"json({"phase":")json"} + std::string{phase} + R"json(","skipped":)json" +
+           std::to_string(skipped) + R"json(,"error_code":)json" + std::to_string(error_code) + "}";
+}
+
+} // namespace
+
+TEST_CASE("T-CON job: the pack loads and declares the start, the poll and how to read it",
+          "[outbound_contract]") {
+    const auto pack = load_job_pack();
+    CHECK(pack.name() == "fixture_job_api");
+    CHECK(pack.version() == 1);
+    CHECK(pack.registry_version() == 8);
+    CHECK_FALSE(pack.receiver_dedup_evidence().has_value());
+    REQUIRE(pack.definitions().size() == 2);
+
+    const auto& start = find_def(pack, "start_export");
+    CHECK(start.effect == ob::Effect::Mutation);
+    CHECK(start.method == ob::HttpMethod::Post);
+    REQUIRE(start.guarantee.has_value());
+    CHECK(std::holds_alternative<ob::NoGuaranteeDecl>(*start.guarantee));
+    CHECK_FALSE(ob::is_job_poll(start));
+    REQUIRE(start.job.has_value());
+    CHECK(start.job->reference.text == "/export/token");
+    CHECK(start.job->poll == "check_export");
+    CHECK(start.job->interval == std::chrono::seconds{15});
+    CHECK(start.job->max_wait == std::chrono::seconds{7200});
+    CHECK(start.job->failed_has_no_effect);
+    CHECK(start.job->succeeded.size() == 3);
+    CHECK(start.job->partial.size() == 3);
+    CHECK(start.job->failed.size() == 1);
+    CHECK(start.job->running.size() == 1);
+
+    const auto& poll = find_def(pack, "check_export");
+    CHECK(poll.effect == ob::Effect::Read);
+    CHECK(poll.method == ob::HttpMethod::Get);
+    CHECK(poll.variables.empty());
+    CHECK_FALSE(poll.job.has_value());
+    CHECK(ob::is_job_poll(poll));
+}
+
+TEST_CASE("T-CON job: the start and the poll render byte for byte", "[outbound_contract]") {
+    const auto pack = load_job_pack();
+    const auto& start = find_def(pack, "start_export");
+    const auto& poll = find_def(pack, "check_export");
+
+    // The start carries no key, no header and no reference; a reference given to it is ignored.
+    for (const std::string_view ref : {std::string_view{}, std::string_view{"a/b"}}) {
+        const auto r = render_job(start, export_values(), ref);
+        REQUIRE(r.has_value());
+        CHECK(r->method == ob::HttpMethod::Post);
+        CHECK(r->path_and_query == "/v2/exports");
+        CHECK(r->headers.empty());
+        CHECK(r->body == R"json({"dataset":"sales_2026","limit":250})json");
+        CHECK(r->content_type == "application/json");
+    }
+    // Its bounds, both sides.
+    auto vars = export_values();
+    for (const auto& [name, value, ok] : std::vector<std::tuple<std::string, std::string, bool>>{
+             {"row_limit", "0", false},
+             {"row_limit", "1", true},
+             {"row_limit", "5000", true},
+             {"row_limit", "5001", false},
+             {"dataset", std::string(48, 'd'), true},
+             {"dataset", std::string(49, 'd'), false}}) {
+        INFO(name << "=" << value.size() << " bytes");
+        vars = export_values();
+        vars[name] = value;
+        const auto r = render_job(start, vars, "");
+        CHECK(r.has_value() == ok);
+        if (!ok) {
+            REQUIRE_FALSE(r.has_value());
+            CHECK(r.error() == ob::RenderFault::BadValue);
+        }
+    }
+
+    // The poll holds the reference as one query value and nothing else.
+    const ob::VariableValues none;
+    auto r = render_job(poll, none, "exp-7f3a9c");
+    REQUIRE(r.has_value());
+    CHECK(r->method == ob::HttpMethod::Get);
+    CHECK(r->path_and_query == "/v2/exports/status?token=exp-7f3a9c");
+    CHECK(r->headers.empty());
+    CHECK(r->body.empty());
+    CHECK(r->content_type.empty());
+    r = render_job(poll, none, "exp-7f3a9c", "/x");
+    REQUIRE(r.has_value());
+    CHECK(r->path_and_query == "/x/v2/exports/status?token=exp-7f3a9c");
+    // A reference that needs encoding is one value; it cannot add a parameter or a path.
+    r = render_job(poll, none, "ab:12&x=1@z");
+    REQUIRE(r.has_value());
+    CHECK(r->path_and_query == "/v2/exports/status?token=ab%3A12%26x%3D1%40z");
+    // At the cap it renders, one byte over it and in each refused form it does not.
+    CHECK(render_job(poll, none, std::string(256, 'e')).has_value());
+    for (const std::string& bad :
+         {std::string{}, std::string(257, 'e'), std::string{"a/b"}, std::string{"a\\b"},
+          std::string{"a%2Fb"}, std::string{"a?b"}, std::string{"a#b"}, std::string{"."},
+          std::string{".."}, std::string{"a b"}}) {
+        INFO(bad.size() << " bytes: " << bad.substr(0, 8));
+        const auto refused = render_job(poll, none, bad);
+        REQUIRE_FALSE(refused.has_value());
+        CHECK(refused.error() == ob::RenderFault::BadServerValue);
+    }
+}
+
+TEST_CASE("T-CON job: the start answer is a started job or an unclear send, never delivered",
+          "[outbound_contract]") {
+    const auto pack = load_job_pack();
+    const auto& start = find_def(pack, "start_export");
+
+    // 202 with a readable reference: the job started, by the first rule.
+    auto v = judge_start(start, 202, R"json({"export":{"token":"exp-7f3a9c"}})json");
+    CHECK(v.evaluation.outcome == Out::JobStarted);
+    CHECK(v.evaluation.by_rule);
+    CHECK(v.evaluation.rule_index == std::optional<std::size_t>{0});
+    CHECK_FALSE(v.evaluation.undecidable);
+    REQUIRE(v.job.has_value());
+    CHECK(v.job->reference == std::optional<std::string>{"exp-7f3a9c"});
+
+    // The reference at the cap is kept; one byte over it, or in a refused form, is not a reference.
+    v = judge_start(start, 202,
+                    R"json({"export":{"token":")json" + std::string(256, 'T') + R"json("}})json");
+    CHECK(v.evaluation.outcome == Out::JobStarted);
+    REQUIRE(v.job.has_value());
+    CHECK(v.job->reference == std::optional<std::string>{std::string(256, 'T')});
+    for (const std::string& token :
+         {std::string(257, 'T'), std::string{}, std::string{"a/b"}, std::string{"a\\b"},
+          std::string{"a%2Fb"}, std::string{"a?b"}, std::string{"a#b"}, std::string{"."},
+          std::string{".."}, std::string{"a b"}}) {
+        INFO(token.size() << " bytes: " << token.substr(0, 8));
+        v = judge_start(start, 202, R"json({"export":{"token":")json" + token + R"json("}})json");
+        CHECK(v.evaluation.outcome == Out::Ambiguous);
+        CHECK(v.evaluation.undecidable);
+        REQUIRE(v.job.has_value());
+        CHECK_FALSE(v.job->reference.has_value());
+    }
+    // No reference at the declared place, or a null there.
+    for (const std::string& body :
+         {std::string{R"json({"export":{}})json"},
+          std::string{R"json({"export":{"token":null}})json"},
+          std::string{R"json({"token":"exp-1"})json"}, std::string{"{}"}}) {
+        INFO(body);
+        v = judge_start(start, 202, body);
+        CHECK(v.evaluation.outcome == Out::Ambiguous);
+        CHECK(v.evaluation.undecidable);
+        REQUIRE(v.job.has_value());
+        CHECK_FALSE(v.job->reference.has_value());
+    }
+    // A body that is not JSON, or none: still an unclear send and never a started job.
+    for (const std::string& body : {std::string{"<html>gateway page</html>"}, std::string{}}) {
+        v = judge_start(start, 202, body);
+        CHECK(v.evaluation.outcome == Out::Ambiguous);
+        CHECK(v.evaluation.undecidable);
+    }
+
+    // Where the rules say nothing about a success or a redirect, a job definition does not assume.
+    const std::string ok_body = R"json({"export":{"token":"exp-7f3a9c"}})json";
+    for (const int status : {200, 201, 204, 302, 303}) {
+        INFO(status);
+        v = judge_start(start, status, ok_body);
+        CHECK(v.evaluation.outcome == Out::Ambiguous);
+        CHECK_FALSE(v.evaluation.by_rule);
+        CHECK_FALSE(v.job.has_value());
+    }
+    // A status that may have had an effect reads as unclear, as for any mutation.
+    for (const int status : {408, 409, 500, 502, 503, 504}) {
+        INFO(status);
+        v = judge_start(start, status, "");
+        CHECK(v.evaluation.outcome == Out::Ambiguous);
+        CHECK_FALSE(v.job.has_value());
+    }
+    // The vendor's own refusals keep their rows.
+    v = judge_start(start, 401, "");
+    CHECK(v.evaluation.outcome == Out::AuthFailed);
+    v = judge_start(start, 422, "");
+    CHECK(v.evaluation.outcome == Out::Rejected);
+    v = judge_start(start, 429, "", {{"Retry-After", "30"}});
+    CHECK(v.evaluation.outcome == Out::Throttled);
+    REQUIRE(v.evaluation.retry_after.has_value());
+    CHECK(v.evaluation.retry_after->delay == std::chrono::seconds{30});
+    CHECK_FALSE(v.job.has_value());
+
+    // Every status the evaluator can be asked about: a job start is never delivered, never
+    // assumed, and sets `job` only for the status the rule names.
+    for (int status = 100; status <= 599; ++status) {
+        v = judge_start(start, status, ok_body);
+        INFO(status);
+        CHECK(v.evaluation.outcome != Out::Delivered);
+        CHECK(v.evaluation.outcome != Out::EffectAssumed);
+        CHECK(v.job.has_value() == (status == 202));
+    }
+}
+
+TEST_CASE("T-CON job: the poll answer is one finding or unknown", "[outbound_contract]") {
+    const auto pack = load_job_pack();
+    const auto& start = find_def(pack, "start_export");
+    const auto& poll = find_def(pack, "check_export");
+
+    struct Case {
+        const char* label;
+        std::string body;
+        ob::JobFinding finding;
+    };
+    using F = ob::JobFinding;
+    const std::vector<Case> cases = {
+        {"queued", poll_body("queued", 0, 0), F::Running},
+        {"working", poll_body("working", 0, 0), F::Running},
+        {"finished whole", poll_body("finished", 0, 0), F::Succeeded},
+        {"finished with rows skipped", poll_body("finished", 14, 0), F::Partial},
+        {"finished with one row skipped", poll_body("finished", 1, 0), F::Partial},
+        {"aborted with an error", poll_body("aborted", 0, 3), F::Failed},
+        {"finished with an error", poll_body("finished", 0, 2), F::Failed},
+        // None of the four holds.
+        {"a phase no set names", poll_body("paused", 0, 0), F::Unknown},
+        {"an empty object", "{}", F::Unknown},
+        {"an array", "[]", F::Unknown},
+        {"a null", "null", F::Unknown},
+        // Two hold at once: the order the sets are written in decides nothing.
+        {"running and failed", poll_body("working", 0, 3), F::Unknown},
+        {"queued and failed", poll_body("queued", 5, 1), F::Unknown},
+        // One is in doubt, whatever the others say.
+        {"a phase of another type", R"json({"phase":7,"skipped":0,"error_code":0})json",
+         F::Unknown},
+        {"a count of another type",
+         R"json({"phase":"finished","skipped":"many","error_code":0})json", F::Unknown},
+        {"an error code of another type",
+         R"json({"phase":"working","skipped":0,"error_code":"3"})json", F::Unknown},
+        {"a float count", R"json({"phase":"finished","skipped":1.5,"error_code":0})json",
+         F::Unknown},
+    };
+    for (const auto& c : cases) {
+        for (const int status : {200, 201, 202}) {
+            INFO(c.label << " at " << status);
+            const auto v = judge_poll(start, poll, status, c.body);
+            CHECK(v.evaluation.outcome == Out::Delivered);
+            CHECK_FALSE(v.evaluation.undecidable);
+            REQUIRE(v.finding.has_value());
+            CHECK(*v.finding == c.finding);
+        }
+    }
+    // Every finding is reached by some answer above.
+    for (const auto finding : {F::Succeeded, F::Partial, F::Failed, F::Running, F::Unknown}) {
+        CHECK(std::ranges::any_of(cases, [&](const Case& c) { return c.finding == finding; }));
+    }
+}
+
+TEST_CASE("T-CON job: a poll answer that is no answer is no finding", "[outbound_contract]") {
+    const auto pack = load_job_pack();
+    const auto& start = find_def(pack, "start_export");
+    const auto& poll = find_def(pack, "check_export");
+    const std::string good = poll_body("finished", 0, 0);
+
+    // A success status outside 200 to 202, an empty body and a body that is not JSON are read
+    // failures, however the body would have been read.
+    struct Row {
+        int status;
+        std::string body;
+    };
+    for (const auto& row : std::vector<Row>{{204, good},
+                                            {203, good},
+                                            {206, good},
+                                            {299, good},
+                                            {200, ""},
+                                            {200, "<html>gateway page</html>"},
+                                            {200, "{\"phase\":"}}) {
+        INFO(row.status << " " << row.body.substr(0, 12));
+        const auto v = judge_poll(start, poll, row.status, row.body);
+        CHECK(v.evaluation.outcome == Out::ReadFailed);
+        CHECK(v.evaluation.undecidable);
+        CHECK_FALSE(v.finding.has_value());
+    }
+    // A body that is not identity-encoded is not read.
+    const std::string body = good;
+    const auto encoded = ob::evaluate_job_poll(
+        start, poll, ob::CompleteResponse{200, ob::HeaderView{}, body, true}, ctx());
+    CHECK(encoded.evaluation.outcome == Out::ReadFailed);
+    CHECK_FALSE(encoded.finding.has_value());
+
+    // The poll's own table decides the rest, and none of it is a finding.
+    struct Pass {
+        int status;
+        Out outcome;
+    };
+    for (const auto& row : std::vector<Pass>{{401, Out::AuthFailed},
+                                             {429, Out::Throttled},
+                                             {404, Out::Rejected},
+                                             {422, Out::Rejected},
+                                             {408, Out::ReadFailed},
+                                             {500, Out::ReadFailed},
+                                             {503, Out::ReadFailed},
+                                             {302, Out::ReadFailed}}) {
+        INFO(row.status);
+        const auto v = judge_poll(start, poll, row.status, good);
+        CHECK(v.evaluation.outcome == row.outcome);
+        CHECK_FALSE(v.finding.has_value());
+    }
+    const auto throttled = judge_poll(start, poll, 429, "", {{"Retry-After", "30"}});
+    CHECK(throttled.evaluation.outcome == Out::Throttled);
+    REQUIRE(throttled.evaluation.retry_after.has_value());
+    CHECK(throttled.evaluation.retry_after->delay == std::chrono::seconds{30});
+
+    // The poll read is never judged delivered by the general entry point.
+    const auto general = judge_start(poll, 200, good);
+    CHECK(general.evaluation.outcome != Out::Delivered);
+}
+
+TEST_CASE("T-CON job: a pair that is not a start and its poll gives no finding",
+          "[outbound_contract]") {
+    const auto pack = load_job_pack();
+    const auto& start = find_def(pack, "start_export");
+    const auto& poll = find_def(pack, "check_export");
+    const std::string good = poll_body("finished", 0, 0);
+
+    const auto expect_none = [&](const ob::JobVerdict& v) {
+        CHECK(v.evaluation.outcome == Out::ReadFailed);
+        CHECK(v.evaluation.undecidable);
+        CHECK_FALSE(v.finding.has_value());
+    };
+    // Swapped, or the same definition twice.
+    expect_none(judge_poll(poll, start, 200, good));
+    expect_none(judge_poll(poll, poll, 200, good));
+    expect_none(judge_poll(start, start, 200, good));
+    // The start names another read.
+    auto other = start;
+    other.job->poll = "check_other";
+    expect_none(judge_poll(other, poll, 200, good));
+    // A read that is not a poll, with the right id.
+    auto not_a_poll = poll;
+    not_a_poll.query.clear();
+    expect_none(judge_poll(start, not_a_poll, 200, good));
+    // A definition the validator refuses.
+    auto broken = start;
+    broken.job->interval = std::chrono::seconds{1};
+    expect_none(judge_poll(broken, poll, 200, good));
 }
 
 // ── Wire layer ───────────────────────────────────────────────────────────────

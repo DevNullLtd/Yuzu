@@ -148,7 +148,8 @@ unclear after that point (a timeout or a reset after bytes were written, a serve
 treats as ambiguous, a worker that threw, or a claim that expired after the intent), the request
 waits here. So does one whose answer arrived, a 2xx included, when the pack's conditions could not be
 read from it or a rule of the pack calls it unclear, for example because only part of the work was
-done; the request does not show that this is why. In every case the request cannot be repeated safely
+done, and so does one whose answer says the vendor started a job (the server does not poll); the
+request does not show that this is why. In every case the request cannot be repeated safely
 and cannot be called failed. It waits for you.
 
 A request of a class C pack does not wait for you at once: it waits for the sender's own check first
@@ -191,14 +192,18 @@ Do not guess. Look at the vendor first.
    resolve (the MCP get shows it too).
 2. Look in the vendor for the record the request would have created. Use the vendor's own search,
    with whatever identifies the request in its content. A reference Yuzu held, if any, is in
-   `external_ref`; it is untrusted vendor text.
+   `external_ref`; it is untrusted vendor text. When the pack declares a job for the definition, the
+   vendor may hold a started job and Yuzu stores no reference to it: look at the job's state at the vendor
+   (running, done, done in part, failed) before you decide. The server does not poll and does not follow a
+   link the vendor returned.
 3. Decide:
 
 | What you found | Action | Result |
 |---|---|---|
 | The record exists | `resolve` with `action: "delivered"`, and the vendor's reference as `external_ref` if you have it | `delivered`, reason `operator_delivered`. Marked as resolved by an operator |
 | The record exists, but only part of the work was done | Finish the rest at the vendor, or submit the rest as a new request with a new caller key. Then `resolve` with `action: "delivered"`. A new request with the same ordering key is sent only after you resolve this one. Do not send the whole request again | `delivered`, reason `operator_delivered` |
-| No record, and you are sure the request never took effect | `resolve` with `action: "send_again"` and `confirm_duplicate_risk: true` | `pending` with a new generation (a new wire key); the sender sends it again. Refused while a check is open (`check_open`) and after a check found more than one row (`duplicate_found`) |
+| The vendor's job is running | Wait and look again. `delivered` at this point would record work that is not done, and `send_again` would start a second job | the request stays in `needs_resolution` |
+| No record, and you are sure the request never took effect (for a job: the vendor has no job, or you have seen that the vendor's job failed and changed nothing) | `resolve` with `action: "send_again"` and `confirm_duplicate_risk: true` | `pending` with a new generation (a new wire key); the sender sends it again. Refused while a check is open (`check_open`) and after a check found more than one row (`duplicate_found`) |
 | No record, and it should not be sent at all | `resolve` with `action: "abandon"` | `abandoned`, reason `operator_abandoned`. Frees the queue slot |
 | You cannot tell | wait, or abandon | Waiting costs queue capacity only. Send again only if you accept a possible duplicate |
 

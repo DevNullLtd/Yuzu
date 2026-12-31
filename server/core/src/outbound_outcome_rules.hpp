@@ -6,7 +6,9 @@
 /// reads the values a definition asks to keep (extraction) and, with the Retry-After reader
 /// (outbound_retry_after.hpp), states the vendor's request to slow down as a fact.
 /// evaluate_probe reads the answer to a probe (a read that declares `matches`) as a finding: none,
-/// one or many records carrying a request's wire key.
+/// one or many records carrying a request's wire key. evaluate_job_poll reads the answer to a job
+/// poll (the read that a `job` block names) as a finding: succeeded, partial, failed, running or
+/// unknown.
 ///
 /// Pure: no I/O, no clock (`now` is passed in), no store, no transport and no secret type. The
 /// response is borrowed for one call. The evaluator keeps no state, so it may be called from
@@ -50,6 +52,13 @@
 ///      keeps an empty or boolean value). Every value that cannot be read, the reference
 ///      included, is a fault in `Extracted::faults`, and a fault of any other value leaves the
 ///      outcome as it was.
+///   5. A rule that says `job_started` (only a mutation with a `job` block has one) decides
+///      `JobStarted` when the job's reference can be read: by extract_one's rules for a reference,
+///      and it must pass is_job_reference. The reference is kept in `ResponseVerdict::job`. When
+///      it cannot be read, `job` is set with no reference and the outcome is `Ambiguous` with
+///      `undecidable` set. No extraction of the definition runs for a started job.
+///   6. A definition with a `job` block never answers `EffectAssumed`: where steps 1 to 4 would,
+///      the outcome is `Ambiguous`. The server does not poll, so a started job is an unclear send.
 ///
 /// A rule that yields `Ambiguous` has `by_rule` set; the table's `Ambiguous` does not. What an
 /// `Ambiguous` leads to (a wait for an operator, a probe) is the caller's, not decided here.
@@ -64,8 +73,9 @@
 /// condition; `Delivered` outside 2xx; a rule whose range reaches outside 100-599; a no-effect
 /// outcome on an ambiguous-only status or a 3xx; `EffectAssumed` outside 3xx; a rule outcome
 /// outside the enum; `Ambiguous` or `EffectAssumed` in a read; a not-processed list or an
-/// extraction on a read; a pointer whose parsed and text halves disagree. A definition that
-/// passes validation never reaches this paragraph, so for it the steps above are as written.
+/// extraction on a read; a pointer whose parsed and text halves disagree; a `job` block or a
+/// `job_started` rule where it may not stand. A definition that passes validation never reaches
+/// this paragraph, so for it the steps above are as written.
 /// Reads of the body go through `pointer_get` on a const document, which never throws a JSON
 /// error; an allocation failure (`std::bad_alloc`) is not caught.
 ///
@@ -81,9 +91,13 @@
 /// Throttled, Rejected, ReadFailed) is as it would be for any read. evaluate_probe is the entry
 /// point for such a read; see its comment.
 ///
-/// The three enum dispatches of this file, `to_contract`, `extract_one` and `probe_finding_name`,
-/// are exhaustive switches with no default: a new enumerator is a compiler warning (-Wswitch) and
-/// a failed static_assert on its kRows table.
+/// A job poll (is_job_poll, outbound_request_definition.hpp) is the same: evaluate_response never
+/// says `Delivered` for it, because its answer means nothing until the sets of the `job` block
+/// that names it have judged it. evaluate_job_poll is its entry point.
+///
+/// The four enum dispatches of this file, `to_contract`, `extract_one`, `probe_finding_name` and
+/// `job_finding_name`, are exhaustive switches with no default: a new enumerator is a compiler
+/// warning (-Wswitch) and a failed static_assert on its kRows table.
 
 #include <nlohmann/json.hpp>
 
@@ -111,9 +125,12 @@ namespace yuzu::server::outbound {
 ///   Ambiguous: the response does not settle whether the request took effect.
 ///   EffectAssumed: assume the effect happened (a redirect, or a success whose reference could not
 ///                  be read, or whose body could not when no rule for the status has conditions,
-///                  or a transport result that says the same).
+///                  or a transport result that says the same). Never the answer for a definition
+///                  with a `job` block.
 ///   NoEffect: the request did not reach the vendor, or the vendor says it did not process it.
 ///   ReadFailed: a read that did not return what it asked for.
+///   JobStarted: the vendor started a job and its reference was read. The request has not taken
+///               effect yet, and the server does not poll.
 enum class ContractOutcome : std::uint8_t {
     Delivered,
     Rejected,
@@ -123,6 +140,7 @@ enum class ContractOutcome : std::uint8_t {
     EffectAssumed,
     NoEffect,
     ReadFailed,
+    JobStarted,
     kCount
 };
 
@@ -142,6 +160,8 @@ enum class ContractOutcome : std::uint8_t {
         return ContractOutcome::Ambiguous;
     case RuleOutcome::EffectAssumed:
         return ContractOutcome::EffectAssumed;
+    case RuleOutcome::JobStarted:
+        return ContractOutcome::JobStarted;
     case RuleOutcome::kCount:
         break;
     }
@@ -164,7 +184,8 @@ struct Evaluation {
     bool by_rule = false;                  ///< true only when a rule matched
     std::optional<std::size_t> rule_index; ///< set exactly when by_rule is
     bool undecidable = false; ///< a rule needed the body and it was unusable, one of its
-                              ///< conditions was in doubt, or fail closed
+                              ///< conditions was in doubt, a started job's reference could not
+                              ///< be read, or fail closed
     /// Set whenever a readable Retry-After header exists, whatever the outcome.
     std::optional<RetryAfter> retry_after;
 };
@@ -190,9 +211,17 @@ struct Extracted {
     std::vector<std::pair<std::string, ExtractFault>> faults;
 };
 
+/// The job a `job_started` rule found. `reference` is set when it could be read, and then the
+/// outcome is `JobStarted`; when it could not, the outcome is `Ambiguous`.
+struct JobStart {
+    std::optional<std::string> reference;
+};
+
 struct ResponseVerdict {
     Evaluation evaluation;
     Extracted extracted;
+    /// Set exactly when a `job_started` rule decided the response.
+    std::optional<JobStart> job;
 };
 
 /// THE entry point: the verdict on `response` under `def`, with `ctx` for Retry-After. It
@@ -285,6 +314,62 @@ struct ProbeVerdict {
 [[nodiscard]] ProbeVerdict evaluate_probe(const RequestDefinition& def, std::string_view wire_key,
                                           const CompleteResponse& response, const EvalContext& ctx);
 
+/// What the answer to a job poll says about the job.
+enum class JobFinding : std::uint8_t { Succeeded, Partial, Failed, Running, Unknown, kCount };
+
+[[nodiscard]] constexpr std::string_view job_finding_name(JobFinding f) noexcept {
+    switch (f) {
+    case JobFinding::Succeeded:
+        return "succeeded";
+    case JobFinding::Partial:
+        return "partial";
+    case JobFinding::Failed:
+        return "failed";
+    case JobFinding::Running:
+        return "running";
+    case JobFinding::Unknown:
+        return "unknown";
+    case JobFinding::kCount:
+        break;
+    }
+    return "unknown";
+}
+/// The spelling rows_complete reads, as for every other enum of the engine.
+[[nodiscard]] constexpr std::string_view name(JobFinding f) noexcept {
+    return job_finding_name(f);
+}
+
+/// The verdict on one job poll answer.
+///   evaluation: the verdict under the poll's own rules and table, as evaluate_response gives it
+///               for any read, except that a refused definition, a `Delivered` answer whose status
+///               is not 200, 201 or 202, and an unusable body are `ReadFailed` with `undecidable`
+///               set (and `by_rule` false, no `rule_index`).
+///   finding:    set exactly when `evaluation.outcome` is `Delivered`.
+struct JobVerdict {
+    Evaluation evaluation;
+    std::optional<JobFinding> finding;
+};
+
+/// The verdict on the answer to the poll `poll` of the job that `start` started. The answer is a
+/// finding only when ALL of these hold; otherwise there is no finding and the outcome is
+/// `ReadFailed`, undecidable, except where the second item passes another outcome through:
+///   - `start` and `poll` pass validate_definition, `start` declares a `job`, that job's `poll` is
+///     `poll.id`, and `poll` is a job poll (is_job_poll);
+///   - the poll's own rules and table say `Delivered` (any other outcome is passed through
+///     unchanged);
+///   - the status is 200, 201 or 202 and the body is usable (identity-encoded, non-empty, strict
+///     JSON).
+/// Then all four sets of the job (succeeded, partial, failed, running) are judged, every time,
+/// under one visit budget shared with the poll's rules, by conditions_hold and nothing else. A set
+/// that is empty or absent (only `partial` can be) counts as false. When exactly one set is true
+/// and every other set is false, the finding is that set's. In every other case (none true, two or
+/// more true, or any set in doubt) it is `Unknown`, which is neither done nor failed. Retry-After
+/// is read from the headers whatever the outcome. Reads the response only; no I/O.
+[[nodiscard]] JobVerdict evaluate_job_poll(const RequestDefinition& start,
+                                           const RequestDefinition& poll,
+                                           const CompleteResponse& response,
+                                           const EvalContext& ctx);
+
 // --- contract rows ---------------------------------------------------------------------------
 // One table per enum that this file dispatches on. rows_complete proves each enumerator has a row
 // at compile time; the two tests named in each row exercise every enumerator through
@@ -307,6 +392,9 @@ inline constexpr ContractRow kRowsRuleOutcome[] = {
      "T-SWEEP rule outcome: every outcome maps and evaluates",
      "T-OUT rule outcome: refusals and fail closed"},
     {static_cast<std::uint8_t>(RuleOutcome::EffectAssumed),
+     "T-SWEEP rule outcome: every outcome maps and evaluates",
+     "T-OUT rule outcome: refusals and fail closed"},
+    {static_cast<std::uint8_t>(RuleOutcome::JobStarted),
      "T-SWEEP rule outcome: every outcome maps and evaluates",
      "T-OUT rule outcome: refusals and fail closed"},
 };
@@ -337,5 +425,23 @@ inline constexpr ContractRow kRowsProbeFinding[] = {
      "T-PROBE probe finding: answers that are no finding"},
 };
 static_assert(rows_complete<ProbeFinding>(kRowsProbeFinding));
+
+inline constexpr ContractRow kRowsJobFinding[] = {
+    {static_cast<std::uint8_t>(JobFinding::Succeeded),
+     "T-SWEEP job finding: every finding is reached",
+     "T-JOB job finding: answers that are unknown or no finding"},
+    {static_cast<std::uint8_t>(JobFinding::Partial),
+     "T-SWEEP job finding: every finding is reached",
+     "T-JOB job finding: answers that are unknown or no finding"},
+    {static_cast<std::uint8_t>(JobFinding::Failed), "T-SWEEP job finding: every finding is reached",
+     "T-JOB job finding: answers that are unknown or no finding"},
+    {static_cast<std::uint8_t>(JobFinding::Running),
+     "T-SWEEP job finding: every finding is reached",
+     "T-JOB job finding: answers that are unknown or no finding"},
+    {static_cast<std::uint8_t>(JobFinding::Unknown),
+     "T-SWEEP job finding: every finding is reached",
+     "T-JOB job finding: answers that are unknown or no finding"},
+};
+static_assert(rows_complete<JobFinding>(kRowsJobFinding));
 
 } // namespace yuzu::server::outbound

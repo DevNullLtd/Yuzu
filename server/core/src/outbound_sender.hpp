@@ -22,14 +22,15 @@
 /// fetched from its token endpoint, see outbound_token.hpp) instead of a sealed credential.
 ///
 /// THE RESULT TABLE (outbound_sender.cpp, `map_result`; docs/outbound-sender.md has it row by
-/// row): delivered and a success whose reference could not be read end `delivered`; a definite
-/// refusal ends `dead`; a refused credential, a throttle, a send that did not reach the vendor, a
-/// vendor answer of no effect and a failed read of the answer wait in retry_wait (backoff, a
-/// vendor's Retry-After as a floor; a throttle that ends the request, see `throttle_ends_request`,
-/// goes to `dead`); only an answer classed ambiguous, or a value outside the table, waits in
-/// needs_resolution and is never repeated. A request of a class other than C waits there for an
-/// operator; a class C mutation waits with an open check (below). There is no re-send of a class A
-/// request in this release: an ambiguous answer is handled as for every other class.
+/// row): delivered and a success whose reference could not be read end `delivered` (not for a
+/// definition with a `job` block, which never assumes an effect); a definite refusal ends `dead`; a
+/// refused credential, a throttle, a send that did not reach the vendor, a vendor answer of no
+/// effect and a failed read of the answer wait in retry_wait (backoff, a vendor's Retry-After as a
+/// floor; a throttle that ends the request, see `throttle_ends_request`, goes to `dead`); only an
+/// answer classed ambiguous, a started job (the server does not poll) or a value outside the table
+/// waits in needs_resolution and is never repeated. A request of a class other than C waits there
+/// for an operator; a class C mutation waits with an open check (below). There is no re-send of a
+/// class A request in this release: an ambiguous answer is handled as for every other class.
 ///
 /// THE CHECK OF A CLASS C MUTATION: an unclear send of a mutation whose definition declares the
 /// probe-and-reconcile guarantee waits in needs_resolution with an open check, which `map_result`

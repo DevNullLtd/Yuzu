@@ -394,12 +394,14 @@ TEST_CASE("submit_refusal_of: every error has a fixed answer and the hints are t
     CHECK(submit_refusal_of(RequestError::KeyConflict).status == 409);
     CHECK(submit_refusal_of(RequestError::ConnectionPaused).status == 409);
     CHECK(submit_refusal_of(RequestError::DefinitionNotAllowed).status == 409);
-    // Its remediation names the connection's allowed definitions and says a check request cannot be
-    // submitted.
+    // Its remediation names the connection's allowed definitions and says a check request and a job
+    // poll cannot be submitted.
     const auto not_allowed =
         std::string{submit_refusal_of(RequestError::DefinitionNotAllowed).remediation};
     CHECK(has(not_allowed, "allowed definitions"));
-    CHECK(has(not_allowed, "a check request (a read with `matches`) cannot be submitted"));
+    CHECK(has(not_allowed,
+              "a check request (a read with `matches`) or a job poll (a read that holds a job "
+              "reference) cannot be submitted"));
     for (const auto e :
          {RequestError::BadSubmitter, RequestError::BadCallerKey, RequestError::BadOrderingKey,
           RequestError::BadTtl, RequestError::UnknownDefinition, RequestError::UnknownConnection,
@@ -1071,7 +1073,9 @@ TEST_CASE("submit: a check request is 409 definition_not_allowed through the rea
           std::string{request_error_message(RequestError::DefinitionNotAllowed)});
     REQUIRE(j["error"].contains("remediation"));
     const auto remediation = j["error"]["remediation"].get<std::string>();
-    CHECK(has(remediation, "a check request (a read with `matches`) cannot be submitted"));
+    CHECK(has(remediation,
+              "a check request (a read with `matches`) or a job poll (a read that holds a job "
+              "reference) cannot be submitted"));
     CHECK(has(remediation, "allowed definitions"));
     CHECK_FALSE(res->has_header("Retry-After"));
 

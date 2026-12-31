@@ -399,6 +399,129 @@ TEST_CASE("dry run: a check request is refused before the connection is read",
     CHECK(gone.backend.connection_reads == 0);
 }
 
+namespace {
+
+/// A mutation that only starts a job and the read that asks about it. The read is a job poll: it
+/// is never queued by a submitter.
+const char* const kJobPack =
+    R"({"pack_format":1,"registry_version":8,"name":"example_api","version":1,"definitions":[)"
+    R"({"id":"start_job","effect":"mutation","method":"post","path_segments":["jobs"],)"
+    R"("variables":[{"name":"title","type":"string","data_class":"operational","max_len":64}],)"
+    R"("body_template":{"title":{"$var":"title"}},)"
+    R"("rules":[{"status_lo":202,"status_hi":202,"outcome":"job_started"}],)"
+    R"("guarantee":{"class":"none"},)"
+    R"("job":{"reference":"/id","poll":"read_job","interval_seconds":30,"max_wait_seconds":3600,)"
+    R"("succeeded":[{"pointer":"/state","op":"eq","value":"done"}],)"
+    R"("failed":[{"pointer":"/state","op":"eq","value":"failed"}],)"
+    R"("running":[{"pointer":"/state","op":"eq","value":"running"}]}},)"
+    R"({"id":"read_job","effect":"read","method":"get",)"
+    R"("path_segments":["jobs",{"$job_ref":true},"state"]},)"
+    R"({"id":"read_job_by_query","effect":"read","method":"get","path_segments":["jobs"],)"
+    R"("query":[{"name":"id","value":{"$job_ref":true}}]}]})";
+
+/// A rig over the job pack whose connection allows every definition of it.
+void use_job_pack(Rig& rig) {
+    rig.catalogue = yuzu::test::request_catalogue(kJobPack);
+    rig.backend.conn->spec.allowed = {{"example_api", "start_job"},
+                                      {"example_api", "read_job"},
+                                      {"example_api", "read_job_by_query"}};
+}
+
+SubmitRequest poll_request(const Rig& rig, const char* id) {
+    auto r = rig.request();
+    r.definition_id = id;
+    r.caller_key.reset();
+    r.variables.clear();
+    return r;
+}
+
+} // namespace
+
+TEST_CASE("submit: a job poll is refused right after the definition is found, before the "
+          "connection is read",
+          "[outbound_enqueue][outbound_job]") {
+    for (const char* id : {"read_job", "read_job_by_query"}) {
+        INFO(id);
+        yuzu::MetricsRegistry metrics;
+        Rig rig;
+        use_job_pack(rig);
+        rig.service.set_metrics(&metrics);
+        const auto out = rig.service.submit(poll_request(rig, id));
+        REQUIRE_FALSE(out.has_value());
+        CHECK(error_of(out) == Err::DefinitionNotAllowed);
+        CHECK(rig.backend.connection_reads == 0);
+        CHECK(rig.backend.stored.empty());
+        CHECK(rig.rows.empty());
+        CHECK(metrics.serialize().find(
+                  "yuzu_server_outbound_submit_refused_total{reason=\"definition_"
+                  "not_allowed\"} 1") != std::string::npos);
+
+        // Whatever the connection would have said, the answer is the same: it is never read.
+        for (const auto& arrange : std::vector<std::function<void(FakeBackend&)>>{
+                 [](FakeBackend& b) { b.conn = std::unexpected(ConnectionError::NotFound); },
+                 [](FakeBackend& b) {
+                     b.conn = std::unexpected(ConnectionError::StoreUnavailable);
+                 },
+                 [](FakeBackend& b) {
+                     b.conn->paused = true;
+                 }}) {
+            Rig other;
+            use_job_pack(other);
+            arrange(other.backend);
+            CHECK(error_of(other.service.submit(poll_request(other, id))) ==
+                  Err::DefinitionNotAllowed);
+            CHECK(other.backend.connection_reads == 0);
+        }
+
+        // A caller key, an ordering key and a ttl do not change it.
+        auto keyed = poll_request(rig, id);
+        keyed.caller_key = "order-42";
+        keyed.ordering_key = "lane-1";
+        keyed.ttl = std::chrono::seconds{60};
+        CHECK(error_of(rig.service.submit(keyed)) == Err::DefinitionNotAllowed);
+        CHECK(rig.backend.connection_reads == 0);
+
+        // The syntax checks and the unknown-definition check still come first.
+        auto bad = poll_request(rig, id);
+        bad.ttl = std::chrono::seconds{0};
+        CHECK(error_of(rig.service.submit(bad)) == Err::BadTtl);
+        bad = poll_request(rig, id);
+        bad.definition_id = "nope";
+        CHECK(error_of(rig.service.submit(bad)) == Err::UnknownDefinition);
+    }
+}
+
+TEST_CASE("dry run: a job poll is refused before the connection is read",
+          "[outbound_enqueue][outbound_job]") {
+    Rig rig;
+    use_job_pack(rig);
+    CHECK(error_of(rig.service.dry_run(poll_request(rig, "read_job"))) ==
+          Err::DefinitionNotAllowed);
+    CHECK(error_of(rig.service.dry_run(poll_request(rig, "read_job_by_query"))) ==
+          Err::DefinitionNotAllowed);
+    CHECK(rig.backend.connection_reads == 0);
+    CHECK(rig.backend.key_lookups == 0);
+    CHECK(rig.backend.room_checks == 0);
+    CHECK(rig.rows.empty());
+}
+
+TEST_CASE("submit: the mutation that starts a job is queued, and its dry render needs no reference",
+          "[outbound_enqueue][outbound_job]") {
+    Rig rig;
+    use_job_pack(rig);
+    auto r = poll_request(rig, "start_job");
+    r.variables = {{"title", "hello"}};
+    const auto dry = rig.service.dry_run(r);
+    REQUIRE(dry.has_value());
+    CHECK(static_cast<std::size_t>(dry->body_bytes) == std::string{R"({"title":"hello"})"}.size());
+    const auto out = rig.service.submit(r);
+    REQUIRE(out.has_value());
+    REQUIRE(rig.backend.stored.size() == 1);
+    CHECK(rig.backend.stored[0].definition_id == "start_job");
+    CHECK(rig.catalogue.find_pack("example_api")->registry_version() == 8);
+    CHECK(rig.backend.connection_reads >= 1);
+}
+
 TEST_CASE("submit: a class ProbeReconcile mutation is queued, and its dry render holds a wire key",
           "[outbound_enqueue][outbound_probe]") {
     Rig rig;

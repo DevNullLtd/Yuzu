@@ -7,6 +7,7 @@
 #include <yuzu/log_token.hpp> // utf8_sequence_length: the one UTF-8 rule
 
 #include <algorithm>
+#include <array>
 #include <limits>
 
 #include "outbound_encoders.hpp" // is_wire_key: the wire key charset
@@ -108,7 +109,7 @@ void set_undecidable(Evaluation& e, const RequestDefinition& def, bool mutation,
 }
 
 /// The rule at `index` matched: its outcome. The definition passed validate_definition (the caller
-/// checks), so the outcome is one of the six the enum names; to_contract's empty answer cannot
+/// checks), so the outcome is one of the seven the enum names; to_contract's empty answer cannot
 /// happen and is read as Ambiguous / ReadFailed rather than dereferenced.
 void apply_rule(Evaluation& e, const OutcomeRule& rule, std::size_t index, bool mutation) {
     e.by_rule = true;
@@ -260,8 +261,9 @@ bool extract_all(const RequestDefinition& def, LazyBody& body, VisitBudget& budg
 
 // --- probe --------------------------------------------------------------------------------------
 
-/// A 2xx answer that is not a complete, checked list, or a refused definition or wire key at any
-/// status: a read that failed, undecidable. No rule decided the verdict, so no rule is named.
+/// A 2xx answer that is not a complete, checked list or a readable job answer, or a refused
+/// definition or wire key at any status: a read that failed, undecidable. No rule decided the
+/// verdict, so no rule is named.
 void probe_unreadable(Evaluation& e) {
     e.outcome = Out::ReadFailed;
     e.by_rule = false;
@@ -298,6 +300,57 @@ void read_probe_reference(const PackPointer& pointer, const Json& row, HeaderVie
         out.reference = std::move(*value);
     else
         out.reference_fault = value.error();
+}
+
+// --- jobs ---------------------------------------------------------------------------------------
+
+/// A `job_started` rule decided: read the job's reference from the body, by extract_one's rules for
+/// a reference, and keep it only when it is a job reference. Otherwise the job is recorded with no
+/// reference and the response is an unclear send, whose cause is undecidable.
+void read_job_start(const RequestDefinition& def, LazyBody& body, VisitBudget& budget,
+                    HeaderView headers, ResponseVerdict& verdict) {
+    verdict.job.emplace();
+    if (def.job.has_value()) {
+        ExtractionSpec spec;
+        spec.name = "job_reference";
+        spec.source = ExtractionSource::JsonPointer;
+        spec.pointer = def.job->reference;
+        spec.is_reference = true;
+        auto value = extract_one(spec, body.get(), headers, budget);
+        if (value.has_value() && is_job_reference(*value)) {
+            verdict.job->reference = std::move(*value);
+            return;
+        }
+    }
+    verdict.evaluation.outcome = Out::Ambiguous;
+    verdict.evaluation.undecidable = true;
+}
+
+/// Does `set` hold in `doc`? An empty or absent set is false: conditions_hold says true for no
+/// conditions, and a set that is not declared says nothing about the job.
+Truth judge_set(const std::vector<Condition>& set, const Json& doc, VisitBudget& budget) {
+    if (set.empty())
+        return Truth::False;
+    return conditions_hold(set, doc, budget);
+}
+
+/// What the four sets (succeeded, partial, failed, running, in that order) say: the one that holds
+/// when exactly one does and the others are false; otherwise Unknown, whether none holds, two or
+/// more do, or any is in doubt.
+JobFinding pick_job_finding(const std::array<Truth, 4>& held) noexcept {
+    constexpr std::array<JobFinding, 4> kFindings{JobFinding::Succeeded, JobFinding::Partial,
+                                                  JobFinding::Failed, JobFinding::Running};
+    std::optional<std::size_t> hit;
+    for (std::size_t i = 0; i < held.size(); ++i) {
+        if (held[i] == Truth::Doubt)
+            return JobFinding::Unknown;
+        if (held[i] == Truth::True) {
+            if (hit.has_value())
+                return JobFinding::Unknown;
+            hit = i;
+        }
+    }
+    return hit.has_value() ? kFindings[*hit] : JobFinding::Unknown;
 }
 
 } // namespace
@@ -353,17 +406,23 @@ ResponseVerdict evaluate_response(const RequestDefinition& def, const CompleteRe
     VisitBudget budget; // one for the response: its rules and its extractions share it
     decide(def, response, body, budget, mutation, e);
 
-    // A read with `matches` is answered by evaluate_probe; a plain verdict of Delivered for it
-    // would read an unchecked list as a finding.
-    if (def.matches.has_value() && e.outcome == Out::Delivered) {
+    // A read with `matches` is answered by evaluate_probe and a job poll by evaluate_job_poll; a
+    // plain verdict of Delivered for either would read an unchecked answer as a finding.
+    if ((def.matches.has_value() || is_job_poll(def)) && e.outcome == Out::Delivered) {
         probe_unreadable(e);
         return verdict;
     }
+
+    if (e.outcome == Out::JobStarted)
+        read_job_start(def, body, budget, response.headers, verdict);
 
     if (mutation && e.outcome == Out::Delivered &&
         extract_all(def, body, budget, response.headers, verdict.extracted)) {
         e.outcome = Out::EffectAssumed;
     }
+    // A job never assumes its effect: the answer that would have said so says unclear.
+    if (def.job.has_value() && e.outcome == Out::EffectAssumed)
+        e.outcome = Out::Ambiguous;
     return verdict;
 }
 
@@ -402,6 +461,44 @@ ProbeVerdict evaluate_probe(const RequestDefinition& def, std::string_view wire_
                                     : ProbeFinding::Many;
     if (*verdict.finding == ProbeFinding::One && m.reference_pointer.has_value())
         read_probe_reference(*m.reference_pointer, list->front(), response.headers, verdict);
+    return verdict;
+}
+
+JobVerdict evaluate_job_poll(const RequestDefinition& start, const RequestDefinition& poll,
+                             const CompleteResponse& response, const EvalContext& ctx) {
+    JobVerdict verdict;
+    Evaluation& e = verdict.evaluation;
+    e.retry_after = read_throttle(ThrottleSource::RetryAfter, response.headers, ctx);
+
+    // Fail closed, as evaluate_probe does: no finding unless both definitions are valid, `start`
+    // declares a job and names `poll` as its poll, and `poll` is a job poll.
+    if (validate_definition(start).has_value() || validate_definition(poll).has_value() ||
+        !start.job.has_value() || start.job->poll != poll.id || !is_job_poll(poll)) {
+        probe_unreadable(e);
+        return verdict;
+    }
+
+    LazyBody body{response};
+    VisitBudget budget; // one for the answer: the poll's rules and the four sets share it
+    decide(poll, response, body, budget, /*mutation=*/false, e);
+    if (e.outcome != Out::Delivered)
+        return verdict; // the rules or the table said something else (or the body was unusable)
+
+    // Only a 200, 201 or 202 with a usable body is read.
+    const bool status_ok = response.status >= 200 && response.status <= 202;
+    const Json* doc = status_ok ? body.get() : nullptr;
+    if (doc == nullptr) {
+        probe_unreadable(e);
+        return verdict;
+    }
+
+    // All four sets are judged every time, in this order, so the order a pack states them in
+    // cannot decide the answer.
+    const JobDecl& job = *start.job;
+    const std::array<Truth, 4> held{
+        judge_set(job.succeeded, *doc, budget), judge_set(job.partial, *doc, budget),
+        judge_set(job.failed, *doc, budget), judge_set(job.running, *doc, budget)};
+    verdict.finding = pick_job_finding(held);
     return verdict;
 }
 

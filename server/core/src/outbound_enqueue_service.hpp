@@ -9,9 +9,11 @@
 /// removed before the request is sent, so the sender repeats the connection checks on
 /// the claimed row.
 /// A definition that is a check request (a read with `matches`, the probe of a probe-and-reconcile
-/// mutation) is refused with DefinitionNotAllowed right after it is found, before the connection
-/// is read, whatever the connection allows: a submitter never queues one. The sender does not
-/// repeat this one check.
+/// mutation) or a job poll (a read whose path or query holds a job reference, is_job_poll) is
+/// refused with DefinitionNotAllowed right after it is found, before the connection is read,
+/// whatever the connection allows: a submitter never queues one. The sender repeats this check for
+/// a check request, which it sends only as the check of its mutation, and refuses a queued one; it
+/// does not repeat it for a job poll.
 /// This service opens no credential and sends nothing. The caller, the submit surface, authorises the
 /// submitter; this service only records who it was told.
 ///

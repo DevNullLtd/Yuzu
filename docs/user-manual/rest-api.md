@@ -15153,7 +15153,7 @@ request only: the lost row of an `existing: true` re-post is not repaired).
 | `200` | the same caller key and payload: the first request is returned (`existing: true`), from the request or, within 30 days after it was deleted, from its dedup record |
 | `400` | a caller fault: malformed body (`bad_body`), unknown definition, bad variables, bad key, bad ordering key (`bad_ordering_key`, a fixed message that never repeats the value), an ordering key without a caller key (`ordering_key_needs_caller_key`), bad lifetime, unknown connection (the `reason` field says which) |
 | `403` | no `OutboundRequest:Execute`, a federated principal, or a lower-tier token |
-| `409` | the caller key was used with a different payload, the connection is paused, or the definition cannot be submitted on it (`definition_not_allowed`): the connection does not allow it, or it is a check request (a read with `matches`), which is refused whatever the connection allows |
+| `409` | the caller key was used with a different payload, the connection is paused, or the definition cannot be submitted on it (`definition_not_allowed`): the connection does not allow it, or it is a check request (a read with `matches`) or a job poll (a read that holds a job reference), which is refused whatever the connection allows |
 | `413` | the body is over 1 MiB |
 | `411`, `415` | from the pre-routing body cap |
 | `429` | the queue is full: `Retry-After: 30` and `retry_after_ms: 30000` |

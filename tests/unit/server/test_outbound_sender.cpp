@@ -106,6 +106,31 @@ std::string conditions_pack_json() {
 })json";
 }
 
+/// A pack whose one mutation only starts a job (registry version 8). A 202 holds the job's
+/// reference; a 200 with an id is a job that finished at once. The read `check_job` is the poll.
+const char* jobs_pack_json() {
+    return R"json({
+  "pack_format": 1, "registry_version": 8, "name": "jobs_api", "version": 1,
+  "definitions": [
+   {"id": "start_job", "effect": "mutation", "method": "post", "path_segments": ["api", "jobs"],
+    "variables": [{"name": "title", "type": "string", "data_class": "operational", "max_len": 200}],
+    "body_template": {"title": {"$var": "title"}},
+    "extraction": [{"name": "ref", "source": "json_pointer", "pointer": "/id",
+                    "is_reference": true}],
+    "rules": [{"status_lo": 200, "status_hi": 200, "pointer": "/id", "outcome": "delivered"},
+              {"status_lo": 202, "status_hi": 202, "outcome": "job_started"},
+              {"status_lo": 302, "status_hi": 302, "outcome": "effect_assumed"}],
+    "job": {"reference": "/job/id", "poll": "check_job", "interval_seconds": 30,
+            "max_wait_seconds": 3600,
+            "succeeded": [{"pointer": "/state", "op": "eq", "value": "done"}],
+            "failed": [{"pointer": "/state", "op": "eq", "value": "failed"}],
+            "running": [{"pointer": "/state", "op": "eq", "value": "running"}]},
+    "guarantee": {"class": "none"}},
+   {"id": "check_job", "effect": "read", "method": "get",
+    "path_segments": ["api", "jobs", {"$job_ref": true}]}]
+})json";
+}
+
 /// A pack that declares the headers that carry its budget: the count left in the window and the
 /// time the window ends, as epoch seconds. `scope` is "group" or "definition". It has two
 /// definitions, so a budget shared by both and one kept per definition can be told apart.
@@ -208,7 +233,7 @@ DefinitionCatalogue make_catalogue() {
     for (const std::string& text :
          {std::string{sender_pack_json()}, budget_pack_json("budget_api", "group"),
           budget_pack_json("budget_def_api", "definition"), std::string{probe_pack_json()},
-          probe_budget_pack_json(), conditions_pack_json()}) {
+          probe_budget_pack_json(), conditions_pack_json(), std::string{jobs_pack_json()}}) {
         auto pack = parse_pack(text);
         if (!pack)
             throw std::runtime_error("fixture pack refused at " + pack.error().where);
@@ -476,6 +501,7 @@ struct Rig {
                           {"probe_api", "find_strict"}};
         for (const char* id : {"create_record", "create_checked", "find_record"})
             c.spec.allowed.push_back({"conditions_api", id});
+        c.spec.allowed.push_back({"jobs_api", "start_job"});
         backend.conn = c;
         backend.queue.push_back(record());
         SenderDeps deps{backend,
@@ -1108,6 +1134,15 @@ TEST_CASE("sender: the result table, row by row", "[outbound_sender]") {
     check(input(C::EffectAssumed, T::EffectAssumed), S::Delivered, "delivered_reference_unknown",
           0s);
     check(input(C::EffectAssumed, T::Definite), S::Delivered, "delivered_reference_unknown", 0s);
+    // A started job is never delivered: the server does not poll, so it is an unclear send. It
+    // holds neither the connection nor the quota group.
+    const auto job =
+        check(input(C::JobStarted, T::Definite), S::NeedsResolution, "ambiguous_send", 0s);
+    CHECK(job.pacer_hold == 0s);
+    CHECK(job.group_hold == 0s);
+    CHECK_FALSE(job.throttled);
+    CHECK_FALSE(job.spec.external_ref.has_value());
+    CHECK(job.spec.probe == ProbeStep::None);
 }
 
 TEST_CASE("sender: the attempt's result text names what happened", "[outbound_sender]") {
@@ -1125,6 +1160,7 @@ TEST_CASE("sender: the attempt's result text names what happened", "[outbound_se
     CHECK(map_result(ended, kCeiling).spec.result == "throttled");
     CHECK(map_result(input(C::EffectAssumed, T::EffectAssumed), kCeiling).spec.result ==
           "delivered_reference_unknown");
+    CHECK(map_result(input(C::JobStarted, T::Definite), kCeiling).spec.result == "ambiguous");
 }
 
 TEST_CASE("sender: a throttle waits the larger of the backoff and Retry-After, and holds the quota "
@@ -2175,6 +2211,62 @@ TEST_CASE("sender: a success a condition cannot be read from is not recorded as 
     REQUIRE(clean.backend.settles.size() == 1);
     CHECK(clean.backend.settles[0].to == S::Delivered);
     CHECK(clean.backend.settles[0].reason == "delivered");
+}
+
+TEST_CASE("sender: a started job waits for an operator and is never delivered or sent again",
+          "[outbound_sender]") {
+    const auto run = [](SendResult answer) {
+        Rig rig;
+        rig.backend.queue = {rig.pack_record("jobs_api", "start_job")};
+        rig.transport.result = std::move(answer);
+        CHECK(rig.tick() == 1);
+        CHECK(rig.tick() == 0);
+        CHECK(rig.transport.sends == 1);
+        REQUIRE(rig.backend.settles.size() == 1);
+        CHECK(rig.backend.releases.empty());
+        return rig.backend.settles[0];
+    };
+    SECTION("a 202 with a job reference") {
+        const auto settle = run(definite(202, R"({"job":{"id":"job-17"}})"));
+        CHECK(settle.to == S::NeedsResolution);
+        CHECK(settle.reason == "ambiguous_send");
+        CHECK(settle.probe == ProbeStep::None);
+        CHECK_FALSE(settle.external_ref.has_value());
+    }
+    SECTION("a 202 whose reference cannot be read") {
+        for (const char* body :
+             {R"({"job":{}})", R"({"job":{"id":"a/b"}})", R"({"job":{"id":true}})", "", "<html>"}) {
+            INFO(body);
+            const auto settle = run(definite(202, body));
+            CHECK(settle.to == S::NeedsResolution);
+            CHECK(settle.reason == "ambiguous_send");
+        }
+    }
+    SECTION("a success no rule matched is not assumed") {
+        const auto settle = run(definite(201, R"({"id":"abc"})"));
+        CHECK(settle.to == S::NeedsResolution);
+        CHECK(settle.reason == "ambiguous_send");
+    }
+    SECTION("a redirect rule that assumes the effect is not followed") {
+        const auto settle = run(definite(302, ""));
+        CHECK(settle.to == S::NeedsResolution);
+        CHECK(settle.reason == "ambiguous_send");
+    }
+    SECTION("a 2xx answer that did not finish is not assumed") {
+        SendResult cut;
+        cut.core.outcome = SendOutcome::EffectAssumed;
+        cut.core.reason = OutcomeReason::SuccessTruncated;
+        cut.core.status = 202;
+        const auto settle = run(std::move(cut));
+        CHECK(settle.to == S::NeedsResolution);
+        CHECK(settle.reason == "ambiguous_send");
+    }
+    SECTION("a job that finished at once is delivered") {
+        const auto settle = run(definite(200, R"({"id":"abc"})"));
+        CHECK(settle.to == S::Delivered);
+        CHECK(settle.reason == "delivered");
+        CHECK(settle.external_ref == std::optional<std::string>{"abc"});
+    }
 }
 
 TEST_CASE("sender: a mutation of any other class opens no check",
@@ -3860,8 +3952,9 @@ TEST_CASE("map_probe_result: the table, with no row that ends in retry_wait, dea
     CHECK(none.spec.reason == "probe_found_none");
     CHECK_FALSE(none.spec.duplicate_found);
     // A finding with an outcome other than Delivered is no finding: the check asks again.
-    for (const auto outcome : {C::Rejected, C::AuthFailed, C::Throttled, C::Ambiguous,
-                               C::EffectAssumed, C::NoEffect, C::ReadFailed, C::kCount}) {
+    for (const auto outcome :
+         {C::Rejected, C::AuthFailed, C::Throttled, C::Ambiguous, C::EffectAssumed, C::NoEffect,
+          C::ReadFailed, C::JobStarted, C::kCount}) {
         for (const auto finding : {F::None, F::One, F::Many}) {
             INFO(static_cast<int>(outcome) << "/" << static_cast<int>(finding));
             const auto mapped = map_probe_result(input_of(outcome, finding), kCeiling);
