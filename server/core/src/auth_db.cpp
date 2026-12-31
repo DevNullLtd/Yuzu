@@ -1058,12 +1058,10 @@ std::expected<bool, AuthDBError> AuthDB::seed_admin_if_empty(const std::string& 
     return seeded;
 }
 
-std::expected<void, AuthDBError> AuthDB::upsert_sso_identity(const std::string& principal,
-                                                              const std::string& iss,
-                                                              const std::string& sub,
-                                                              const std::string& display_name,
-                                                              const std::string& source,
-                                                              const std::string& idp_admin_group) {
+std::expected<auth::SsoAdminFactChange, AuthDBError>
+AuthDB::upsert_sso_identity(const std::string& principal, const std::string& iss,
+                            const std::string& sub, const std::string& display_name,
+                            const std::string& source, const std::string& idp_admin_group) {
     if (principal.starts_with(kEngineReservedPrefix)) {
         spdlog::warn("upsert_sso_identity rejected reserved 'engine:' principal: '{}'",
                      ::yuzu::log_key_token(principal));
@@ -1098,8 +1096,18 @@ std::expected<void, AuthDBError> AuthDB::upsert_sso_identity(const std::string& 
     // The administrator-group fact (#5182) is written on EVERY sign-in, in both arms, from the
     // one decision the session was minted with: a non-empty `idp_admin_group` records it with
     // the database clock, an empty one stores NULL (a sign-in that did not resolve admin, for
-    // any reason, leaves nothing attested). The ON CONFLICT arm takes the new value as is, so a
-    // demoting sign-in clears an earlier assertion.
+    // any reason, leaves nothing attested), so a demoting sign-in clears an earlier assertion.
+    // Two cases in the ON CONFLICT arm do not take a new assertion:
+    //   - an inactive row holds no fact: both columns are NULL, so a deactivated account that
+    //     retries sign-in cannot refresh the timestamp;
+    //   - an ASSERTING sign-in whose transaction began before the one that last wrote the row
+    //     (`last_seen_at > now()`) keeps the newer sign-in's fact. A clearing sign-in is not
+    //     subject to this: removing the fact always applies, so a database clock that steps
+    //     back cannot hold off a demotion. `last_seen_at` never moves back (GREATEST), or a
+    //     third sign-in could overtake the newest one.
+    //
+    // The transaction first takes a per-principal advisory lock, so the pre-image read below is
+    // the value this write replaces, including when two first sign-ins race to INSERT the row.
     //
     // The upsert runs in one short transaction whose lock wait is bounded by `SET LOCAL
     // lock_timeout` (set_config(..., true), a bound parameter, as recheck_role_locked does) at
@@ -1109,6 +1117,7 @@ std::expected<void, AuthDBError> AuthDB::upsert_sso_identity(const std::string& 
     // an ordinary failed statement: the txn rolls back and the caller counts WriteFailed. A
     // lost COMMIT acknowledgement is indeterminate and also reads WriteFailed.
     std::string sqlstate; // of the failed statement; empty when none (zero rows, BEGIN, COMMIT)
+    auth::SsoAdminFactChange change;
     const bool committed = impl_->pool.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
         pg::PgResult set_lt = pg::exec_params(
             conn, "SELECT set_config('lock_timeout', $1, true)",
@@ -1117,6 +1126,25 @@ std::expected<void, AuthDBError> AuthDB::upsert_sso_identity(const std::string& 
             sqlstate = sqlstate_of(set_lt);
             return false;
         }
+        pg::PgResult serial = pg::exec_params(
+            conn,
+            "SELECT pg_advisory_xact_lock(hashtextextended('auth.sso_identity:' || $1::text, 0))",
+            std::vector<std::string>{principal});
+        if (serial.status() != PGRES_TUPLES_OK) {
+            sqlstate = sqlstate_of(serial);
+            return false;
+        }
+        pg::PgResult prior = pg::exec_params(
+            conn,
+            "SELECT COALESCE(idp_admin_group, '') FROM auth.users WHERE username = $1 "
+            "FOR NO KEY UPDATE",
+            std::vector<std::string>{principal});
+        if (prior.status() != PGRES_TUPLES_OK) {
+            sqlstate = sqlstate_of(prior);
+            return false;
+        }
+        if (PQntuples(prior.get()) != 0)
+            change.previous_group = col_str(prior.get(), 0, 0);
         pg::PgResult res = pg::exec_params(
             conn,
             "INSERT INTO auth.users(username, password_hash, salt_hex, role, identity_source, "
@@ -1125,16 +1153,26 @@ std::expected<void, AuthDBError> AuthDB::upsert_sso_identity(const std::string& 
             "VALUES ($1, '', '', 'user', $2, $3, $4, $5, now(), NULLIF($6::text, ''), "
             "        CASE WHEN $6::text <> '' THEN now() END) "
             "ON CONFLICT (username) DO UPDATE SET "
-            "  display_name = excluded.display_name, last_seen_at = now(), "
-            "  idp_admin_group = excluded.idp_admin_group, "
-            "  idp_admin_asserted_at = excluded.idp_admin_asserted_at "
-            "RETURNING id",
+            "  display_name = excluded.display_name, "
+            "  last_seen_at = GREATEST(users.last_seen_at, now()), "
+            "  idp_admin_group = CASE WHEN NOT users.is_active THEN NULL "
+            "       WHEN excluded.idp_admin_group IS NULL THEN NULL "
+            "       WHEN users.last_seen_at > now() THEN users.idp_admin_group "
+            "       ELSE excluded.idp_admin_group END, "
+            "  idp_admin_asserted_at = CASE WHEN NOT users.is_active THEN NULL "
+            "       WHEN excluded.idp_admin_asserted_at IS NULL THEN NULL "
+            "       WHEN users.last_seen_at > now() THEN users.idp_admin_asserted_at "
+            "       ELSE excluded.idp_admin_asserted_at END "
+            "RETURNING COALESCE(idp_admin_group, '')",
             std::vector<std::string>{principal, source, iss, sub, display, idp_admin_group});
         if (res.status() != PGRES_TUPLES_OK) {
             sqlstate = sqlstate_of(res);
             return false;
         }
-        return PQntuples(res.get()) != 0;
+        if (PQntuples(res.get()) == 0)
+            return false;
+        change.stored_group = col_str(res.get(), 0, 0);
+        return true;
     });
     if (!committed) {
         spdlog::error("upsert_sso_identity failed for '{}' (sqlstate {})",
@@ -1142,7 +1180,64 @@ std::expected<void, AuthDBError> AuthDB::upsert_sso_identity(const std::string& 
                       sqlstate.empty() ? std::string_view{"none"} : std::string_view{sqlstate});
         return std::unexpected(AuthDBError::WriteFailed);
     }
-    return {};
+    return change;
+}
+
+std::expected<auth::SsoAdminFactChange, AuthDBError>
+AuthDB::clear_sso_admin_fact(const std::string& principal) {
+    if (!is_valid_principal(principal) || has_embedded_nul(principal))
+        return std::unexpected(AuthDBError::InvalidUsername);
+    std::string sqlstate;
+    auth::SsoAdminFactChange change;
+    const bool committed = impl_->pool.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
+        pg::PgResult set_lt = pg::exec_params(
+            conn, "SELECT set_config('lock_timeout', $1, true)",
+            std::vector<std::string>{std::to_string(kWriteTimeout.count()) + "ms"});
+        if (set_lt.status() != PGRES_TUPLES_OK) {
+            sqlstate = sqlstate_of(set_lt);
+            return false;
+        }
+        pg::PgResult serial = pg::exec_params(
+            conn,
+            "SELECT pg_advisory_xact_lock(hashtextextended('auth.sso_identity:' || $1::text, 0))",
+            std::vector<std::string>{principal});
+        if (serial.status() != PGRES_TUPLES_OK) {
+            sqlstate = sqlstate_of(serial);
+            return false;
+        }
+        pg::PgResult prior = pg::exec_params(
+            conn,
+            "SELECT COALESCE(idp_admin_group, '') FROM auth.users "
+            "WHERE username = $1 AND identity_source = 'oidc' FOR NO KEY UPDATE",
+            std::vector<std::string>{principal});
+        if (prior.status() != PGRES_TUPLES_OK) {
+            sqlstate = sqlstate_of(prior);
+            return false;
+        }
+        if (PQntuples(prior.get()) == 0)
+            return true;
+        change.previous_group = col_str(prior.get(), 0, 0);
+        if (change.previous_group.empty())
+            return true;
+        pg::PgResult res = pg::exec_params(
+            conn,
+            "UPDATE auth.users SET idp_admin_group = NULL, idp_admin_asserted_at = NULL, "
+            "  last_seen_at = GREATEST(last_seen_at, now()) "
+            "WHERE username = $1 AND identity_source = 'oidc'",
+            std::vector<std::string>{principal});
+        if (res.status() != PGRES_COMMAND_OK) {
+            sqlstate = sqlstate_of(res);
+            return false;
+        }
+        return true;
+    });
+    if (!committed) {
+        spdlog::error("clear_sso_admin_fact failed for '{}' (sqlstate {})",
+                      ::yuzu::log_key_token(principal),
+                      sqlstate.empty() ? std::string_view{"none"} : std::string_view{sqlstate});
+        return std::unexpected(AuthDBError::WriteFailed);
+    }
+    return change;
 }
 
 std::expected<auth::UserEntry, AuthDBError> AuthDB::get_user(const std::string& username) {

@@ -5,6 +5,7 @@ Release:        1%{?dist}
 Summary:        Yuzu endpoint management agent
 License:        AGPL-3.0-or-later
 URL:            https://github.com/DevNullLtd/Yuzu
+Requires:       procps-ng
 Suggests:       zenity libnotify
 
 %description

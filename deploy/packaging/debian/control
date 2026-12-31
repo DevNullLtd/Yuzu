@@ -16,7 +16,7 @@ Description: Yuzu endpoint management server
 
 Package: yuzu-agent
 Architecture: amd64 arm64
-Depends: ${shlibs:Depends}, ${misc:Depends}, adduser
+Depends: ${shlibs:Depends}, ${misc:Depends}, adduser, procps
 Description: Yuzu endpoint management agent
  Enterprise endpoint management platform — agent component.
  Runs on managed endpoints with plugin architecture for

@@ -10,7 +10,10 @@
  *                      each row tagged with its source. Windows-only; a
  *                      Windows-only concept.
  *
- * Output is pipe-delimited via write_output().
+ * Output is pipe-delimited via write_output(): products and status answer in the `protection`
+ * row schema (agents/shared/protection_row_schema.hpp), a leading
+ * `status|<action>|<level>|<tokens or ->` row first, then `av_product` / `av_status` rows. The
+ * decisions are in antivirus_parsers.hpp and antivirus_legs.hpp; this file is the OS shell.
  *
  * Acquisition (ADR-3002 native/argv migration): Windows reads
  * root\SecurityCenter2 and root\Microsoft\Windows\Defender directly via the
@@ -19,32 +22,30 @@
  * exclusion lists directly from the registry (rung 1). Linux/macOS acquire
  * via yuzu::agent::run_bounded_subprocess — direct argv, no shell, bounded
  * deadline (rung 2; no native replacement exists for `pgrep`/PlistBuddy/
- * `systemextensionsctl` in this plugin), except the two definitions-
- * freshness reads, which are plain `stat()` calls (rung 1). See
+ * `systemextensionsctl` in this plugin), except the install-path and
+ * definitions-freshness reads, which are agent-core's bounded `stat()`
+ * (yuzu/agent/path_stat_read.hpp, rung 1, ADR-3008). See
  * docs/agent-spawn-sink-manifest.md for the per-site evidence rows.
  */
 
 #include <yuzu/plugin.hpp>
+#include <yuzu/agent/path_stat_read.hpp>
 
+#include "antivirus_legs.hpp"
 #include "antivirus_parsers.hpp"
 
+#include <inventory_status_row.hpp>
+
 #include <algorithm>
+#include <cerrno>
 #include <format>
+#include <optional>
 #include <string>
 #include <string_view>
 
-#ifndef _WIN32
-#include <chrono>
-#include <yuzu/agent/runner_status.hpp>    // yuzu::agent::forward_runner_failure (ABI4 result seam)
-#include <yuzu/agent/subprocess_runner.hpp> // yuzu::agent::run_bounded_subprocess
-#endif
-
-#if defined(__linux__) || defined(__APPLE__)
-#include <ctime>       // std::tm / strftime — definitions-freshness mtime render
-#include <sys/stat.h>  // ::stat() (rung 1) — ClamAV daily.cvd / XProtect bundle mtime
-#endif
 #if defined(__linux__)
-#include <filesystem>
+#include <mount_table_read.hpp>
+#include <posix_secure_read.hpp> // yuzu::shared::read_file_no_follow (byte-capped, link-refusing)
 #endif
 
 #ifdef _WIN32
@@ -58,18 +59,27 @@
 #include <win_reg_handle.hpp> // yuzu::win::RegKey (PR1.7)
 #include <win_profiles.hpp>   // yuzu::win::enumerate_value_names (PR1.7)
 #include <wmi_bounded.hpp>    // yuzu::shared::wmi::run_bounded_wmi_query (WP-A, wave 3)
+// antivirus_legs.hpp spells this token out: it builds where wmi_bounded.hpp does not.
+static_assert(std::string_view{yuzu::shared::wmi::error_tokens::kWmiDeadlineExceeded} ==
+              "wmi_deadline_exceeded");
 #endif
 
 namespace {
 
-#ifndef _WIN32
-// Per-call wall-clock bound for the POSIX acquisition tools (pgrep/
-// PlistBuddy/systemextensionsctl). Generous enough never to fire in
-// practice, short enough that a wedged tool cannot pin the instruction
-// worker indefinitely — matches the users/certificates migration precedent's
-// kUsersCmdDeadline.
-constexpr std::chrono::seconds kAvCmdDeadline{5};
-#endif
+// Writes an Answer: the status row first, then its rows, then the typed result. A clean answer
+// is OK/FULL; a constrained one is CONSTRAINED/PARTIAL unless the runner's own class is set.
+void emit(yuzu::CommandContext& ctx, std::string_view action, const yuzu::antivirus::Answer& a) {
+    ctx.write_output(yuzu::shared::format_status_row(action, a.level, a.token));
+    for (const auto& row : a.rows)
+        ctx.write_output(row);
+    if (a.typed)
+        ctx.set_result_status(a.typed->status, a.typed->completeness, a.typed->provenance);
+    else if (a.level == yuzu::shared::StatusLevel::constrained)
+        ctx.set_result_status(YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                              a.token);
+    else
+        ctx.set_result_status(YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_FULL, "");
+}
 
 #ifdef _WIN32
 
@@ -79,32 +89,8 @@ void list_av_products_win(yuzu::CommandContext& ctx) {
     // sink: no manifest row — in-process WMI/COM (rung 1), not a spawn.
     auto result = yuzu::shared::wmi::run_bounded_wmi_query(
         L"root\\SecurityCenter2", L"SELECT displayName, productState FROM AntiVirusProduct");
-
-    if (result.error) {
-        // Most commonly root\SecurityCenter2 being entirely absent (Windows
-        // Server SKUs don't ship Security Center at all), but *result.error
-        // carries whatever the helper actually observed rather than
-        // asserting that one cause unconditionally — a typed unavailable
-        // result with real provenance, never a crash or a fabricated
-        // "0 products".
-        ctx.write_output(std::format("not_available|SecurityCenter2 query failed: {}",
-                                     yuzu::antivirus::sanitize_field(*result.error)));
-        ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_PARTIAL,
-                              "antivirus:securitycenter2_unavailable");
-        return;
-    }
-
-    auto lines = yuzu::antivirus::render_wsc_products(result.rows);
-    if (lines.empty()) {
-        ctx.write_output("av_count|0");
-    } else {
-        for (const auto& line : lines)
-            ctx.write_output(line);
-    }
-    if (result.truncated) {
-        ctx.set_result_status(YUZU_RESULT_STATUS_OK, YUZU_RESULT_COMPLETENESS_PARTIAL,
-                              "antivirus:securitycenter2_truncated");
-    }
+    emit(ctx, "products",
+         yuzu::antivirus::wsc_products_answer(result.error, result.truncated, result.rows));
 }
 
 void defender_status_win(yuzu::CommandContext& ctx) {
@@ -113,25 +99,8 @@ void defender_status_win(yuzu::CommandContext& ctx) {
         L"root\\Microsoft\\Windows\\Defender",
         L"SELECT RealTimeProtectionEnabled, AntivirusSignatureVersion, "
         L"AntivirusSignatureLastUpdated, QuickScanEndTime FROM MSFT_MpComputerStatus");
-
-    if (result.error) {
-        // This namespace is absent when Defender isn't the active AV or is
-        // uninstalled -- a different, non-error condition from "Defender is
-        // installed but the query broke" that the helper doesn't distinguish
-        // today, so both are reported the same honest way rather than
-        // guessing which applies.
-        ctx.write_output(std::format("not_available|Defender status query failed: {}",
-                                     yuzu::antivirus::sanitize_field(*result.error)));
-        ctx.set_result_status(YUZU_RESULT_STATUS_UNAVAILABLE, YUZU_RESULT_COMPLETENESS_PARTIAL,
-                              "antivirus:defender_namespace_unavailable");
-        return;
-    }
-    if (result.rows.empty()) {
-        ctx.write_output("status|not_available");
-        return;
-    }
-    for (const auto& line : yuzu::antivirus::render_defender_status(result.rows.front()))
-        ctx.write_output(line);
+    emit(ctx, "status",
+         yuzu::antivirus::defender_status_answer(result.error, result.truncated, result.rows));
 }
 
 // Ordered worst-to-best so a plain `std::max` across all six subkey reads
@@ -247,250 +216,64 @@ void av_exclusions_win(yuzu::CommandContext& ctx) {
     }
 }
 
-#elif defined(__linux__)
+#else
 
-// ── Linux: pgrep-based product/status detection ─────────────────────────────
+// ── Linux and macOS: the OS reads the leg decisions run over ────────────────
 
-// Shared by both do_products_linux() and do_status_linux() -- one helper,
-// so a status() call checks liveness the exact same way products() does
-// rather than a second, potentially-drifting implementation.
-// Sink IDs for each call site live in docs/agent-spawn-sink-manifest.md as
-// antivirus/<calling-function>#<n> — the CALLER (list_av_products_linux /
-// list_status_linux), not this shared helper, is the site's Location.
-bool pgrep_running(yuzu::CommandContext& ctx, bool& status_forwarded,
-                   std::string_view process_name, bool full_cmdline) {
-    auto pgrep = yuzu::agent::probe_tool_path({"/usr/bin/pgrep", "/bin/pgrep"});
-    auto res = yuzu::agent::run_bounded_subprocess(
-        {pgrep, full_cmdline ? "-f" : "-x", std::string(process_name)},
-        yuzu::agent::SubprocessOptions{.deadline = kAvCmdDeadline});
-    if (!status_forwarded)
-        status_forwarded = yuzu::agent::forward_runner_failure(ctx, res);
-    return !res.lines.empty();
-}
-
-void list_av_products_linux(yuzu::CommandContext& ctx) {
-    bool status_forwarded = false;
-    int found = 0;
-
-    // sink: antivirus/list_av_products_linux#1
-    if (pgrep_running(ctx, status_forwarded, "clamd", false)) {
-        ctx.write_output("av|ClamAV|running");
-        ++found;
-    }
-
-    // sink: antivirus/list_av_products_linux#2
-    if (pgrep_running(ctx, status_forwarded, "falcon-sensor", false)) {
-        ctx.write_output("av|CrowdStrike Falcon|running");
-        ++found;
-    } else if (std::filesystem::exists("/opt/CrowdStrike")) {
-        ctx.write_output("av|CrowdStrike Falcon|installed");
-        ++found;
-    }
-
-    // sink: antivirus/list_av_products_linux#3
-    if (pgrep_running(ctx, status_forwarded, "sophos", true)) {
-        ctx.write_output("av|Sophos|running");
-        ++found;
-    } else if (std::filesystem::exists("/opt/sophos-av")) {
-        ctx.write_output("av|Sophos|installed");
-        ++found;
-    }
-
-    if (found == 0) {
-        ctx.write_output("av_count|0");
-    }
-}
-
-void list_status_linux(yuzu::CommandContext& ctx) {
-    bool status_forwarded = false;
-
-    // ClamAV: real liveness (same pgrep check as products()) plus a genuine
-    // "definitions last updated" fact via a plain stat() on ClamAV's own
-    // signature database -- rung 1, no subprocess at all -- when clamd is
-    // actually present. This is the honest replacement for the previous
-    // hardcoded "not_available" on every Linux status() call.
-    // sink: antivirus/list_status_linux#1
-    const bool clamd_running = pgrep_running(ctx, status_forwarded, "clamd", false);
-    ctx.write_output(std::format("av|ClamAV|{}", clamd_running ? "running" : "not_running"));
-    if (clamd_running) {
-        struct stat st{};
-        if (::stat("/var/lib/clamav/daily.cvd", &st) == 0) {
-            char buf[32];
-            std::tm tm_buf{};
-            if (::gmtime_r(&st.st_mtime, &tm_buf) != nullptr &&
-                std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &tm_buf) > 0) {
-                ctx.write_output(std::format("last_update|{}", buf));
-            }
-        }
-    }
-
-    // Other EDRs: presence-only, honestly constrained -- this plugin has no
-    // rung-1 way to read CrowdStrike/Sophos's own definitions state on
-    // Linux, so it reports detection, never fabricated freshness data.
-    // sink: antivirus/list_status_linux#2
-    const bool falcon_running = pgrep_running(ctx, status_forwarded, "falcon-sensor", false);
-    ctx.write_output(
-        std::format("av|CrowdStrike Falcon|{}", falcon_running ? "detected" : "not_detected"));
-
-    // sink: antivirus/list_status_linux#3
-    const bool sophos_running = pgrep_running(ctx, status_forwarded, "sophos", true);
-    ctx.write_output(std::format("av|Sophos|{}", sophos_running ? "detected" : "not_detected"));
-}
-
-#elif defined(__APPLE__)
-
-// ── macOS: PlistBuddy/systemextensionsctl/pgrep via the bounded runner ──────
-
-constexpr const char* kXProtectInfoPlist =
-    "/Library/Apple/System/Library/CoreServices/XProtect.bundle/Contents/Info.plist";
-constexpr const char* kXProtectAppInfoPlist =
-    "/Library/Apple/System/Library/CoreServices/XProtect.app/Contents/Info.plist";
-constexpr const char* kMrtAppInfoPlist =
-    "/Library/Apple/System/Library/CoreServices/MRT.app/Contents/Info.plist";
-
-// Direct argv, no shell -- the old `2>/dev/null` suffix is simply this
-// call's default merge_stderr=false (child stderr discarded), the runner's
-// documented equivalent. Returns a copy (not a view) so the result outlives
-// the SubprocessResult this function's own `res` goes out of scope with.
-// Sink IDs live in docs/agent-spawn-sink-manifest.md as
-// antivirus/<calling-function>#<n> — the CALLER, not this shared helper, is
-// the site's Location.
-std::string read_plist_version(yuzu::CommandContext& ctx, bool& status_forwarded,
-                               const char* plist_path) {
-    auto res = yuzu::agent::run_bounded_subprocess(
-        {"/usr/libexec/PlistBuddy", "-c", "Print :CFBundleShortVersionString", plist_path},
-        yuzu::agent::SubprocessOptions{.deadline = kAvCmdDeadline});
-    if (!status_forwarded)
-        status_forwarded = yuzu::agent::forward_runner_failure(ctx, res);
-    return std::string(yuzu::antivirus::parse_plist_version(res.output));
-}
-
-void list_av_products_macos(yuzu::CommandContext& ctx) {
-    bool status_forwarded = false;
-
-    // XProtect: probe the definition bundle instead of asserting it — the
-    // old hardcoded "active" reported protection without reading anything.
-    // sink: antivirus/list_av_products_macos#1
-    auto xp_ver = read_plist_version(ctx, status_forwarded, kXProtectInfoPlist);
-    if (!xp_ver.empty()) {
-        ctx.write_output("av|XProtect|active");
-        ctx.write_output(std::format("xprotect_version|{}", xp_ver));
-    } else {
-        ctx.write_output("av|XProtect|unknown");
-    }
-
-    // Third-party EDR/AV: the authoritative source is the endpoint-security
-    // system-extension registry (unprivileged read); modern EDRs must
-    // register there. Emits an av row per extension plus a detail row with
-    // bundle id and version.
-    // sink: antivirus/list_av_products_macos#2
-    auto sysext_res = yuzu::agent::run_bounded_subprocess(
-        {"/usr/bin/systemextensionsctl", "list"},
-        yuzu::agent::SubprocessOptions{.deadline = kAvCmdDeadline});
-    if (!status_forwarded)
-        status_forwarded = yuzu::agent::forward_runner_failure(ctx, sysext_res);
-    auto exts = yuzu::antivirus::parse_sysext_list(sysext_res.output);
-    std::string es_names;
-    for (const auto& ext : exts) {
-        if (!yuzu::antivirus::is_endpoint_security(ext))
-            continue;
-        ctx.write_output(std::format("av|{}|{}", yuzu::antivirus::sanitize_field(ext.name),
-                                      yuzu::antivirus::sysext_av_state(ext)));
-        ctx.write_output(std::format("edr|{}|{}", yuzu::antivirus::sanitize_field(ext.bundle_id),
-                                      yuzu::antivirus::sanitize_field(ext.version)));
-        es_names += ext.name;
-        es_names += '|';
-        es_names += ext.bundle_id;
-        es_names += '\n';
-    }
-
-    // Process-detection fallback for agents that predate (or sit outside)
-    // the extension registry; skipped when the registry already reported
-    // that vendor. The CrowdStrike daemon is falcond, not falcon.
-    if (!yuzu::antivirus::contains_insensitive(es_names, "crowdstrike") &&
-        !yuzu::antivirus::contains_insensitive(es_names, "falcon")) {
-        // sink: antivirus/list_av_products_macos#3
-        auto falcon_res = yuzu::agent::run_bounded_subprocess(
-            {"/usr/bin/pgrep", "-x", "falcond"},
-            yuzu::agent::SubprocessOptions{.deadline = kAvCmdDeadline});
-        if (!status_forwarded)
-            status_forwarded = yuzu::agent::forward_runner_failure(ctx, falcon_res);
-        if (!falcon_res.lines.empty())
-            ctx.write_output("av|CrowdStrike Falcon|running");
-    }
-    if (!yuzu::antivirus::contains_insensitive(es_names, "sophos")) {
-        // sink: antivirus/list_av_products_macos#4
-        auto sophos_res = yuzu::agent::run_bounded_subprocess(
-            {"/usr/bin/pgrep", "-f", "sophos"},
-            yuzu::agent::SubprocessOptions{.deadline = kAvCmdDeadline});
-        if (!status_forwarded)
-            status_forwarded = yuzu::agent::forward_runner_failure(ctx, sophos_res);
-        if (!sophos_res.lines.empty())
-            ctx.write_output("av|Sophos|running");
-    }
-}
-
-void xprotect_status_macos(yuzu::CommandContext& ctx) {
-    // Defender-status analogue built from what macOS can actually prove:
-    // XProtect definition version + bundle freshness, and the
-    // Remediator/MRT engine versions. No realtime_protection row — macOS
-    // exposes no queryable equivalent, and asserting one would be false
-    // confidence.
-    bool status_forwarded = false;
-
-    // sink: antivirus/xprotect_status_macos#1
-    auto ver = read_plist_version(ctx, status_forwarded, kXProtectInfoPlist);
-    if (ver.empty()) {
-        ctx.write_output("status|unknown");
-        return;
-    }
-    ctx.write_output(std::format("definition_version|{}", ver));
-
-    // Definitions freshness: a plain stat() on the bundle's Info.plist —
-    // rung 1, no subprocess (replaces the `/usr/bin/stat -f %Sm -t …` spawn
-    // this used to run). Same `%Y-%m-%dT%H:%M:%S` local-time render BSD
-    // stat's %Sm produced, so the operator-facing value is byte-identical.
-    // sink: no manifest row — in-process stat() (rung 1), not a spawn.
-    struct stat st{};
-    if (::stat(kXProtectInfoPlist, &st) == 0) {
-        char buf[32];
-        std::tm tm_buf{};
-        if (::localtime_r(&st.st_mtime, &tm_buf) != nullptr &&
-            std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%S", &tm_buf) > 0) {
-            ctx.write_output(std::format("last_update|{}", buf));
-        }
-    }
-
-    // sink: antivirus/xprotect_status_macos#2
-    auto remediator = read_plist_version(ctx, status_forwarded, kXProtectAppInfoPlist);
-    if (!remediator.empty())
-        ctx.write_output(std::format("remediator_version|{}", remediator));
-
-    // sink: antivirus/xprotect_status_macos#3
-    auto mrt = read_plist_version(ctx, status_forwarded, kMrtAppInfoPlist);
-    if (!mrt.empty())
-        ctx.write_output(std::format("mrt_version|{}", mrt));
+yuzu::antivirus::Host posix_host() {
+    yuzu::antivirus::Host h;
+    // sink: antivirus/posix_host#1 — rung 2, compile-time argv through the bounded runner.
+    h.run = [](const std::vector<std::string>& argv, const yuzu::agent::SubprocessOptions& opts) {
+        return yuzu::agent::run_bounded_subprocess(argv, opts);
+    };
+    // sink: no manifest row — in-process bounded stat() in agent-core (rung 1), not a spawn.
+    h.probe_file = [](const std::string& path) {
+        const auto r = yuzu::agent::read_path_stat(path, yuzu::agent::kPathStatDeadline);
+        return yuzu::antivirus::file_stat(r.status, r.err, r.mtime);
+    };
+#if defined(__linux__)
+    // A kernel file, which ADR-3008 D7 lets a plugin read itself.
+    h.read_status = [](const std::string& pid) -> std::optional<std::string> {
+        auto r = yuzu::shared::read_file_no_follow("/proc/" + pid + "/status", 65536);
+        if (r.ok())
+            return std::move(r.data);
+        if (r.err == ENOENT || r.err == ESRCH) // the process exited since pgrep listed it
+            return std::string{};
+        return std::nullopt;
+    };
+    // The shared mount-table reader (ADR-3020). pgrep reads each process's files.
+    h.proc_visibility = [] {
+        namespace walk = yuzu::shared::fs_walk;
+        const auto proc = yuzu::shared::open_dir_no_follow("/proc");
+        if (!proc.opened())
+            return yuzu::shared::ProcVisibility::unknown;
+        return walk::read_proc_visibility(proc.dir.fd(), walk::kMaxMountTable, true);
+    };
+#else
+    h.pgrep = "/usr/bin/pgrep";
+#endif
+    return h;
 }
 
 #endif
 
 // ── ABI4 capability declarations (#2204) ────────────────────────────────────
 //
-// Windows: products/status now read WMI in process (rung 1); av_exclusions
+// Windows: products/status read WMI in process (rung 1); av_exclusions
 // reads the registry in process (rung 1). Linux/macOS: no rung-1 API exists
-// for this data in this plugin, so pgrep/PlistBuddy/systemextensionsctl/stat
-// run as direct-argv bounded-runner invocations (rung 2) — never a shell.
-// "status" now has a real Linux leg (ClamAV liveness + definitions mtime,
-// other EDRs presence-only) instead of a hardcoded not_available row.
+// for the product probes in this plugin, so pgrep/PlistBuddy/systemextensionsctl
+// run as direct-argv bounded-runner invocations (rung 2) — never a shell; the
+// Linux status answer is a bounded stat() of the ClamAV database (rung 1).
 const YuzuActionDescriptor kActionDescriptors[] = {
     {"products",
      /* linux   = */ {YUZU_SUPPORT_SUPPORTED, 2, "pgrep+filesystem_probe", nullptr},
      /* macos   = */ {YUZU_SUPPORT_SUPPORTED, 2, "plistbuddy+systemextensionsctl+pgrep", nullptr},
      /* windows = */ {YUZU_SUPPORT_SUPPORTED, 1, "wmi_securitycenter2", nullptr}},
     {"status",
-     /* linux   = */ {YUZU_SUPPORT_SUPPORTED, 2, "pgrep+stat",
-                       "ClamAV liveness+definitions mtime; CrowdStrike/Sophos presence-only"},
-     /* macos   = */ {YUZU_SUPPORT_SUPPORTED, 2, "plistbuddy+stat", nullptr},
+     /* linux   = */ {YUZU_SUPPORT_SUPPORTED, 1, "stat",
+                       "ClamAV database file time; realtime protection is not readable"},
+     /* macos   = */ {YUZU_SUPPORT_SUPPORTED, 2, "plistbuddy+stat",
+                       "XProtect bundle file time; realtime protection is not readable"},
      /* windows = */ {YUZU_SUPPORT_SUPPORTED, 1, "wmi_defender_status", nullptr}},
     {"av_exclusions",
      /* linux   = */ {YUZU_SUPPORT_UNSUPPORTED, 0, nullptr, "Windows-only concept"},
@@ -504,7 +287,7 @@ const YuzuActionDescriptor kActionDescriptors[] = {
 class AntivirusPlugin final : public yuzu::Plugin {
 public:
     std::string_view name() const noexcept override { return "antivirus"; }
-    std::string_view version() const noexcept override { return "0.3.0"; }
+    std::string_view version() const noexcept override { return "0.4.0"; }
     std::string_view description() const noexcept override {
         return "Antivirus product detection, status, and Defender exclusions";
     }
@@ -531,9 +314,12 @@ public:
 #ifdef _WIN32
             list_av_products_win(ctx);
 #elif defined(__linux__)
-            list_av_products_linux(ctx);
+            // Looked for here only: `status` runs no pgrep.
+            auto host = posix_host();
+            host.pgrep = yuzu::agent::probe_tool_path({"/usr/bin/pgrep", "/bin/pgrep"});
+            emit(ctx, "products", yuzu::antivirus::linux_products(host));
 #elif defined(__APPLE__)
-            list_av_products_macos(ctx);
+            emit(ctx, "products", yuzu::antivirus::macos_products(posix_host()));
 #endif
             return 0;
         }
@@ -542,11 +328,9 @@ public:
 #ifdef _WIN32
             defender_status_win(ctx);
 #elif defined(__linux__)
-            list_status_linux(ctx);
+            emit(ctx, "status", yuzu::antivirus::linux_status(posix_host()));
 #elif defined(__APPLE__)
-            xprotect_status_macos(ctx);
-#else
-            ctx.write_output("status|not_available");
+            emit(ctx, "status", yuzu::antivirus::macos_status(posix_host()));
 #endif
             return 0;
         }

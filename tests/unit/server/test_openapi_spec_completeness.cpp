@@ -2646,7 +2646,7 @@ TEST_CASE("openapi documents: every operation has a unique, well-formed and pinn
     // docs/user-manual/upgrading.md and in the change's changelog fragment. The count is
     // derived from the document (it is the number of operations); the one hand-kept number
     // for it lives in the typed-response test's exclusion list, not here.
-    static const std::string kOperationIdChecksum = "\"c7cdffe03059f051\"";
+    static const std::string kOperationIdChecksum = "\"b9346730c4395eeb\"";
     static const std::regex kShape("^[a-z][A-Za-z0-9]*$");
     for (const bool with_guides : {false, true}) {
         INFO("form: " << form_name(with_guides));
@@ -2686,9 +2686,11 @@ TEST_CASE("openapi documents: no text cites an issue, an ADR, a build wave or th
     // /swagger and in generated clients. It states behaviour; it does not cite the issue, ADR
     // decision, design section, build wave, SOC 2 control, review gate or C++ symbol that shaped
     // it. Every string value in the document is checked, in both forms (keys are not text).
+    // "governance status" (and the governance_status field and its operationId) is the product
+    // field, not the review process.
     static const std::regex kInternal(
         R"((^|[^A-Za-z0-9])#[0-9]+\b|\bADR-?[0-9]{4}|\bSOC ?2\b|\b[Ii]ssues? [0-9]|\b[Pp]ull request [0-9]|github\.com|\bmanifest_by_name\b|\bCC-?[0-9]|\bPhase [0-9]|\bWave [0-9]|)"
-        R"(\bPRs? ?[0-9]|\bWS-[A-Z][0-9]|\bA2-R[0-9]|\bINV-[0-9]|\bUP-[0-9]+|\bCDX-|[Gg]overnance|)"
+        R"(\bPRs? ?[0-9]|\bWS-[A-Z][0-9]|\bA2-R[0-9]|\bINV-[0-9]|\bUP-[0-9]+|\bCDX-|[Gg]overnance(?!_status| status|Status)|)"
         R"(\bGate [0-9]|fix round|re-review|[Aa]pi-parity|API-parity|\bBatch [A-Z]\b|\bsprint\b|§|)"
         R"(decision log|docs/adr/|\badr/[0-9]{4}|[A-Za-z_]+::[A-Za-z_]|\.(hpp|cpp)\b|\b[a-z]+_fn\b|)"
         R"(\bk[A-Z][a-z]+[A-Z]\w*|\(new\)|\([A-B][0-9]\)|\bA4 (error )?envelope|\bB[12]\b|)"
@@ -4424,10 +4426,30 @@ TEST_CASE("openapi_spec_json(): the outbound credential routes name their 409 an
         CHECK(has((*op)["responses"]["200"]["description"], "{id, revision, next_revision}"));
         CHECK(has((*op)["description"], "new_next_revision"));
     }
+    // The test: its 409 tokens, the wait of its 429, and a closed reply.
+    const json& test = operation("/credential/test", "post");
+    for (const char* token :
+         {"test_not_supported", "changed", "next_missing", "next_unusable", "error.reason"})
+        CHECK(has(answer_409(test), token));
+    CHECK(has(test["responses"]["429"]["description"], "test_too_soon"));
+    CHECK(test["responses"]["429"]["headers"].contains("Retry-After"));
+    CHECK(has(test["responses"]["503"]["description"], "test_busy"));
+    CHECK(
+        has(test["responses"]["503"]["description"], "test_failed; retry_after_ms is one minute"));
+    CHECK(has(test["responses"]["503"]["headers"]["Retry-After"]["description"], "test_failed"));
+    CHECK(has(test["description"], "does not show that the resource accepts that token"));
+    const json& reply =
+        spec["components"]["schemas"]["OutboundCredentialTestResult"]["properties"]["data"];
+    CHECK(reply["required"].size() == 5);
+    CHECK(reply["properties"].size() == 6); // and audit_persisted
+    CHECK(reply["properties"]["result"]["enum"] ==
+          json({"ok", "refused", "unavailable", "invalid_response"}));
+    CHECK(reply["properties"]["status_class"]["enum"] ==
+          json({"2xx", "3xx", "4xx", "5xx", "none"}));
     // A delete takes a staged credential with it.
     CHECK(has(operation("", "delete")["description"], "staged next credential"));
 
-    // The guide lists the three credential writes under Write and their audit verbs. Only the
+    // The guide lists the four credential operations under Write and their audit verbs. Only the
     // document with guides carries it.
     const json guided = json::parse(yuzu::server::openapi_spec_with_guides_json(), nullptr,
                                     /*allow_exceptions=*/false);
@@ -4439,11 +4461,11 @@ TEST_CASE("openapi_spec_json(): the outbound credential routes name their 409 an
     }
     REQUIRE(guide != nullptr);
     const std::string permissions = (*guide)["access"]["permissions"].dump();
-    CHECK(permissions.find("stage, promote and discard") != std::string::npos);
+    CHECK(permissions.find("stage, test, promote and discard") != std::string::npos);
     const std::string audit = (*guide)["access"]["audit"].dump();
     for (const char* verb :
          {"outbound.connection.credential.stage", "outbound.connection.credential.promote",
-          "outbound.connection.credential.discard"})
+          "outbound.connection.credential.discard", "outbound.connection.credential.test"})
         CHECK(audit.find(verb) != std::string::npos);
     const std::string notes = (*guide)["access"]["notes"].dump();
     CHECK(notes.find("outbound.connection.credential.*") != std::string::npos);
@@ -4463,4 +4485,15 @@ TEST_CASE("openapi_spec_json(): the get of one outbound request declares its 422
     CHECK(text.find("cancel or abandon by id") != std::string::npos);
     CHECK(responses["422"]["content"]["application/json"]["schema"]["$ref"] ==
           "#/components/schemas/A4ErrorEnvelope");
+}
+
+TEST_CASE("openapi_spec_json(): the check of an outbound request says only class C is looked at",
+          "[openapi][outbound_duplicate]") {
+    // The text of the `check` object, wherever the document keeps it. A caller must not read an
+    // unflagged request of another class as one that was looked at.
+    const std::string& spec = yuzu::server::openapi_spec_json();
+    CHECK(spec.find("Only a request of guarantee class C (a definition that declares "
+                    "probe_reconcile) is looked at") != std::string::npos);
+    CHECK(spec.find("A delivered request that was sent more than once is read once more") ==
+          std::string::npos);
 }

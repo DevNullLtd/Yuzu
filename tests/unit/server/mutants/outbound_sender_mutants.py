@@ -96,9 +96,9 @@ MUTANTS = [
         ("if (stored.spec != snapshot.spec || stored.paused != snapshot.paused ||\n        stored.revision != snapshot.revision)",
          "if (false)")]),
     ("14-mismatch-report-removed", "outbound_connection_store.cpp", [
-        ("on_binding_mismatch_(snapshot.id);", "static_cast<void>(snapshot.id);")]),
+        ("on_binding_mismatch_(snapshot.id, column);", "static_cast<void>(column);")]),
     ("16-missing-secret-branch-removed", "outbound_connection_store.cpp", [
-        ("(void)codec_.decrypt(secret_id(snapshot.id), Bytes{});", ";")]),
+        ("(void)codec_.decrypt(secret_id(stored.id), Bytes{});", ";")]),
     ("17-wipe-removed", "outbound_sender.cpp", [
         ("::yuzu::secure_zero(request_->headers[index_].second);", ";")]),
     ("18-intent-audit-first-removed", "outbound_sender.cpp", [
