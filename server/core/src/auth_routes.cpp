@@ -1,4 +1,5 @@
 #include "auth_routes.hpp"
+#include "rate_limiter.hpp" // write_rate_limited_response (#8307)
 #include "request_credential_pin.hpp"
 #include "oidc_writer_gate.hpp"
 
@@ -2762,13 +2763,14 @@ PasswordCheckResult AuthRoutes::verify_password_with_lockout(const std::string& 
     const bool break_glass_attempt = opts.lockout_exempt && opts.metric_route == "login";
     const bool login_route = opts.metric_route == "login";
     std::optional<Pbkdf2Budget::Slot> pbkdf2_slot;
+    // #8307: an over-length password never matches, so it never earns a known-device slot.
     if (break_glass_attempt) {
         pbkdf2_slot.emplace(acquire_pbkdf2(Pbkdf2Class::kBreakGlass, req, opts.metric_route));
     } else {
-        pbkdf2_slot.emplace(acquire_pbkdf2(!login_route         ? Pbkdf2Class::kAuthenticated
-                                                                 : Pbkdf2Class::kUnauthenticated,
-                                           req, opts.metric_route,
-                                           login_route ? std::string{} : "u:" + username));
+        pbkdf2_slot.emplace(acquire_pbkdf2(
+            !login_route ? Pbkdf2Class::kAuthenticated : Pbkdf2Class::kUnauthenticated, req,
+            opts.metric_route, login_route ? std::string{} : "u:" + username,
+            login_route && !auth::password_exceeds_max(password) ? &username : nullptr));
     }
     if (!pbkdf2_slot->ok())
         return {PasswordCheckOutcome::kBusy, std::nullopt, {}};
@@ -3065,9 +3067,139 @@ void AuthRoutes::count_budget_refusal(const std::string& route, const char* cls,
             .increment();
 }
 
+void AuthRoutes::load_device_cookie_key() {
+    device_key_.reset();
+    auto* m = auth_mgr_.metrics_registry();
+    // Off by configuration: the gauge stays unset, so its alert does not fire.
+    if (cfg_.auth_mode == "sso-only")
+        return;
+    const char* reason = "no_auth_store";
+    if (auto* db = auth_mgr_.auth_db_ptr()) {
+        if (auto key = db->load_or_create_device_cookie_key())
+            device_key_ = device_cookie::Key{key->id, std::move(key->secret)};
+        else
+            reason = degrade_reason(key.error());
+    }
+    if (!device_key_)
+        spdlog::warn("known-device cookie key could not be loaded ({}): no cookie is issued or "
+                     "honoured until a restart loads it (an unreadable stored row must be "
+                     "deleted first), so a flood of login attempts can refuse returning "
+                     "browsers too",
+                     reason);
+    if (m)
+        m->gauge("yuzu_auth_device_key_ready").set(device_key_ ? 1.0 : 0.0);
+}
+
+std::optional<device_cookie::Claim> AuthRoutes::device_claim(const httplib::Request& req) const {
+    if (!device_key_ || cfg_.auth_mode == "sso-only")
+        return std::nullopt;
+    const auto value = find_cookie_value(req.get_header_value("Cookie"),
+                                         device_cookie::cookie_name(cfg_.https_enabled));
+    const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                         std::chrono::system_clock::now().time_since_epoch())
+                         .count();
+    return device_cookie::verify(*device_key_, value, now);
+}
+
+std::string AuthRoutes::device_cookie_limiter_key(const httplib::Request& req) const {
+    if (req.method != "POST" || (req.path != "/login" && req.path != "/login/mfa"))
+        return {};
+    const auto claim = device_claim(req);
+    return claim ? device_cookie::account_key(*claim) : std::string{};
+}
+
+namespace {
+thread_local bool device_only_admission = false;
+}
+
+void AuthRoutes::note_device_only_admission(bool device_only) {
+    device_only_admission = device_only;
+}
+
+bool AuthRoutes::take_device_only_admission() {
+    return std::exchange(device_only_admission, false);
+}
+
+std::optional<bool> AuthRoutes::device_account_matches(const device_cookie::Claim& claim,
+                                                       const std::string& username) const {
+    auto* db = auth_mgr_.auth_db_ptr();
+    if (!db || !device_key_ ||
+        (!cfg_.break_glass_user.empty() && username == cfg_.break_glass_user))
+        return false;
+    const auto account = db->device_account(username);
+    if (!account)
+        return std::nullopt;
+    return *account && (*account)->id == claim.user_id &&
+           device_cookie::detail::equal_const_time(
+               claim.pw_tag, device_cookie::password_tag(*device_key_, (*account)->password_hash));
+}
+
+bool AuthRoutes::refuse_device_only(const httplib::Request& req, httplib::Response& res,
+                                    const std::optional<std::string>& username) const {
+    const auto claim = device_claim(req);
+    if (claim && username) {
+        const auto matches = device_account_matches(*claim, *username);
+        if (matches.value_or(false))
+            return false;
+        if (auto* m = auth_mgr_.metrics_registry(); m && !matches)
+            m->counter("yuzu_auth_device_lane_total", {{"result", "store_error"}}).increment();
+    }
+    write_rate_limited_response(res);
+    return true;
+}
+
+Pbkdf2Budget::Slot AuthRoutes::try_device_lane(const httplib::Request& req,
+                                               const std::string& username) {
+    const auto claim = device_claim(req);
+    if (!claim || (!cfg_.break_glass_user.empty() && username == cfg_.break_glass_user))
+        return {};
+    const auto count = [this](const char* result) {
+        if (auto* m = auth_mgr_.metrics_registry())
+            m->counter("yuzu_auth_device_lane_total", {{"result", result}}).increment();
+    };
+    // Slot first, so the database read below is bounded by the lane and the per-account rate.
+    auto slot = pbkdf2_budget_.try_acquire_device(device_cookie::account_key(*claim));
+    if (!slot.ok()) {
+        count(slot.refusal() == Pbkdf2Refusal::kRate           ? "rate_limited"
+              : slot.refusal() == Pbkdf2Refusal::kPerPrincipal ? "account_busy"
+                                                               : "lane_full");
+        return slot;
+    }
+    const auto matches = device_account_matches(*claim, username);
+    if (!matches) {
+        count("store_error");
+        return {};
+    }
+    if (!*matches) {
+        count("mismatch");
+        return {};
+    }
+    count("admitted");
+    return slot;
+}
+
+void AuthRoutes::issue_device_cookie(httplib::Response& res, const std::string& username,
+                                     const std::string& verified_hash_hex) {
+    auto* db = auth_mgr_.auth_db_ptr();
+    if (!device_key_ || !db || cfg_.auth_mode == "sso-only" ||
+        (!cfg_.break_glass_user.empty() && username == cfg_.break_glass_user))
+        return;
+    const auto account = db->device_account(username);
+    // A password changed since the verify: no cookie for the older one.
+    if (!account || !*account || (*account)->password_hash != verified_hash_hex)
+        return;
+    const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                         std::chrono::system_clock::now().time_since_epoch())
+                         .count();
+    const auto value = device_cookie::mint(*device_key_, (*account)->id, verified_hash_hex, now);
+    if (!value.empty())
+        res.set_header("Set-Cookie", device_cookie::set_cookie_header(cfg_.https_enabled, value));
+}
+
 Pbkdf2Budget::Slot AuthRoutes::acquire_pbkdf2(Pbkdf2Class cls, const httplib::Request& req,
                                               const std::string& route,
-                                              const std::string& principal) {
+                                              const std::string& principal,
+                                              const std::string* device_username) {
     // #8307: the per-source and break-glass keys are the resolved client (canonical address,
     // IPv6 on its /64, a trusted proxy's X-Forwarded-For claim), not the raw TCP peer. Not
     // counted here: the pre-routing login limiter counts each login-bucket request once.
@@ -3083,6 +3215,12 @@ Pbkdf2Budget::Slot AuthRoutes::acquire_pbkdf2(Pbkdf2Class cls, const httplib::Re
     }
     auto slot = pbkdf2_budget_.try_acquire(cls, client.key, principal);
     if (!slot.ok()) {
+        // #8307: reserved, then ordinary, then the known-device lane. A request it does not
+        // admit is refused exactly as one with no cookie.
+        if (device_username) {
+            if (auto device = try_device_lane(req, *device_username); device.ok())
+                return device;
+        }
         if (auto* m = auth_mgr_.metrics_registry())
             m->counter("yuzu_auth_pbkdf2_budget_rejected_total",
                        {{"route", route},
@@ -3595,6 +3733,9 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
     sink.Post("/login", [this](const httplib::Request& req, httplib::Response& res) {
         auto username = extract_form_value(req.body, "username");
         auto password = extract_form_value(req.body, "password");
+        // #8307: the cookie's bucket alone admits only a request naming the cookie's account.
+        if (take_device_only_admission() && refuse_device_only(req, res, username))
+            return;
 
         // The configured break-glass account is EXEMPT from failed-login lockout
         // while in hardened mode (governance Hermes-F / UP-13 / security-LOW): the
@@ -4113,6 +4254,7 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
             }
             mark_login_source_known(username, verified_hash_hex, req);
             res.set_header("Set-Cookie", "yuzu_session=" + token + session_cookie_attrs());
+            issue_device_cookie(res, username, verified_hash_hex);
             res.set_content(R"({"status":"ok"})", "application/json");
             // Mint-time audit row uses the explicit-principal helper —
             // request has no session cookie yet so the default
@@ -4197,6 +4339,21 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
         auto pending = extract_form_value(req.body, "mfa_pending_token");
         auto code = extract_form_value(req.body, "code");
 
+        // #8307: as on /login, judged on the pending login's account, BEFORE the entry is taken.
+        if (take_device_only_admission()) {
+            std::optional<std::string> pending_user;
+            {
+                std::lock_guard lock(mfa_pending_mu_);
+                reap_mfa_pending_locked();
+                const auto it = mfa_pending_.find(pending);
+                if (it != mfa_pending_.end() && it->second.kind != PendingKind::enrollment &&
+                    !it->second.break_glass)
+                    pending_user = it->second.username;
+            }
+            if (refuse_device_only(req, res, pending_user))
+                return;
+        }
+
         // Look up + atomically take ownership of the entry under the
         // lock — without the move, two concurrent submits with the same
         // pending token + same valid code would both succeed and mint
@@ -4255,7 +4412,9 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
         // accounts alike (no lock-state oracle), and nothing needs refunding.
         std::optional<Pbkdf2Budget::Slot> recovery_slot;
         if (!mfa_code_is_totp_shape(code)) {
-            recovery_slot.emplace(acquire_pbkdf2(Pbkdf2Class::kUnauthenticated, req, "mfa_recovery"));
+            recovery_slot.emplace(acquire_pbkdf2(Pbkdf2Class::kUnauthenticated, req, "mfa_recovery",
+                                                 {},
+                                                 entry.break_glass ? nullptr : &entry.username));
             if (!recovery_slot->ok()) {
                 // Nothing was verified or counted: give the pending token back (if still within
                 // its TTL) so the Retry-After hint is honest.
@@ -4604,6 +4763,7 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
         }
         mark_login_source_known(entry.username, entry.hash_hex, req);
         res.set_header("Set-Cookie", "yuzu_session=" + token + session_cookie_attrs());
+        issue_device_cookie(res, entry.username, entry.hash_hex);
         res.set_content(R"({"status":"ok"})", "application/json");
         // Canonical auth.login row so SIEM queries that key on it for
         // session-creation parity across password, OIDC, and MFA paths
@@ -4941,6 +5101,7 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
         }
         mark_login_source_known(entry.username, entry.hash_hex, req);
         res.set_header("Set-Cookie", "yuzu_session=" + token + session_cookie_attrs());
+        issue_device_cookie(res, entry.username, entry.hash_hex);
         nlohmann::json body = {{"status", "ok"}, {"recovery_codes", recovery_codes}};
         res.set_content(body.dump(), "application/json");
         // Canonical auth.login row (session-creation parity with the

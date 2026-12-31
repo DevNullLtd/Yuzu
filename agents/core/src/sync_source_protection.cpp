@@ -425,9 +425,11 @@ SyncSource make_protection_source(ProtectionPlugins plugins,
                 case CollectorCall::Outcome::completed:
                     // A plugin's own subprocess cut short reads as "bounded" too.
                     if (carries_bounded_cause(call.result.result_provenance) ||
-                        std::ranges::find(kSkipRunnerProvenance,
-                                          std::string_view{call.result.result_provenance}) !=
-                            kSkipRunnerProvenance.end())
+                        any_provenance_token(
+                            call.result.result_provenance, [](std::string_view token) {
+                                return std::ranges::find(kSkipRunnerProvenance, token) !=
+                                       kSkipRunnerProvenance.end();
+                            }))
                         outcome = "bounded";
                     break;
                 }

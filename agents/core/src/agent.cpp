@@ -3006,6 +3006,9 @@ public:
                     // Optional sixth device_ci plugin: san_inventory (fc_hba / iscsi
                     // sections). Absent -> those sections report plugin_not_loaded.
                     const YuzuPluginDescriptor* san_descriptor = nullptr;
+                    // device_ci's posture scalars (mgmt_posture, virtualization, bitlocker),
+                    // each optional and gated by the fleet switches.
+                    DeviceCiPosturePlugins ci_posture;
                     // SLE (ADR-3018): the software_licensing source's backing plugin.
                     const YuzuPluginDescriptor* license_descriptor = nullptr;
                     // Wave 7 PR7.2: the app_usage source's backing plugin (last-used
@@ -3045,7 +3048,12 @@ public:
                             protection_plugins.bitlocker = handle.descriptor();
                         else if (pname == "services")
                             protection_plugins.services = handle.descriptor();
+                        else if (pname == "mgmt_posture")
+                            ci_posture.mgmt_posture = handle.descriptor();
+                        else if (pname == "virtualization")
+                            ci_posture.virtualization = handle.descriptor();
                     }
+                    ci_posture.bitlocker = protection_plugins.bitlocker; // one lookup, two sources
                     if (cfg_.inventory_disable) {
                         // Deploy-time opt-out (ADR-0016 / works-council co-determination
                         // control): never start the daily-sync thread — NO source collects
@@ -3062,7 +3070,7 @@ public:
                                                 netcfg_descriptor, diskact_descriptor,
                                                 san_descriptor, license_descriptor,
                                                 app_usage_descriptor, protection_plugins,
-                                                sync_stub = std::move(sync_stub)]() {
+                                                ci_posture, sync_stub = std::move(sync_stub)]() {
                         auto should_stop = [this]() {
                             return stop_requested_.load(std::memory_order_acquire) ||
                                    sync_stop_.load(std::memory_order_acquire);
@@ -3146,15 +3154,14 @@ public:
                         // ADR-0016 device-CI inventory: stable hardware/OS identity (CMDB
                         // CI record). Idles unless the four identity plugins are loaded;
                         // disk_actions and san_inventory are optional (their sections report
-                        // plugin_not_loaded). Its nine section actions run on
+                        // plugin_not_loaded), and so are the posture plugins, which the fleet
+                        // switches also gate. Its section actions run on
                         // `collector_workers_`, the same agent-lifetime object as
                         // installed_software's.
-                        scheduler.add_source(make_device_ci_source(hw_descriptor, devid_descriptor,
-                                                                   osinfo_descriptor,
-                                                                   netcfg_descriptor,
-                                                                   diskact_descriptor,
-                                                                   san_descriptor,
-                                                                   collector_workers_));
+                        scheduler.add_source(make_device_ci_source(
+                            hw_descriptor, devid_descriptor, osinfo_descriptor, netcfg_descriptor,
+                            diskact_descriptor, san_descriptor, ci_posture, collector_workers_,
+                            collector_enabled_));
                         // SLE (ADR-3018): detected software licences. Idles when the
                         // license_scan plugin isn't loaded (null descriptor). The
                         // per-user user_ref knob (Decision 11) and its persisted

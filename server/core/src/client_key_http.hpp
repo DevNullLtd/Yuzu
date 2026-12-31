@@ -67,12 +67,15 @@ namespace yuzu::server::client_key {
 /// them; this bounds their memory.
 inline constexpr std::size_t kReservedMaxBuckets = std::size_t{1} << 16;
 
-/// The pre-routing limiters: the two ordinary ones, and the two only reserved sources use.
+/// The pre-routing limiters: the two ordinary ones, the two only reserved sources use, and the
+/// known-device cookie's (#8307).
 struct LimiterSet {
     RateLimiter& login;
     RateLimiter& api;
     RateLimiter& login_reserved;
     RateLimiter& api_reserved;
+    /// #8307: POST /login and /login/mfa carrying a verified known-device cookie.
+    RateLimiter& login_device;
 };
 
 [[nodiscard]] inline RateLimiter& limiter_for(const LimiterSet& set, bool is_login, bool reserved) {
@@ -84,16 +87,28 @@ struct LimiterSet {
 struct Admission {
     bool admitted{false};
     Result key;
+    /// Admitted only by a known-device cookie's bucket (#8307): the handler must refuse with the
+    /// same 429 unless the account it is about is the cookie's.
+    bool device_only{false};
 };
 
 /// The pre-routing rate-limit decision: one key, one limiter, one token. A reserved source has
 /// its own limiter instance (same rate), so keys created by other sources can neither fill its
-/// map nor spend its overflow bucket (#10879). It is still rate limited.
+/// map nor spend its overflow bucket (#10879). It is still rate limited. `device_key` is
+/// non-empty only for a login request whose known-device cookie verified (#8307): when such a
+/// request's unreserved source bucket refuses, it may still spend a token of the cookie's own
+/// instance, and is then marked `device_only`.
 [[nodiscard]] inline Admission admit_rate_limit(const LimiterSet& set, const httplib::Request& req,
-                                                bool is_login, const TrustedProxyConfig& cfg) {
+                                                bool is_login, const TrustedProxyConfig& cfg,
+                                                const std::string& device_key = {}) {
     auto key = limiter_key_for(req, is_login, cfg);
-    const bool ok = limiter_for(set, is_login, key.reserved).allow(key.key);
-    return {ok, std::move(key)};
+    // The source's bucket is charged first, whether or not a cookie came with the request, so a
+    // cookie can only add admission, never take it away.
+    if (limiter_for(set, is_login, key.reserved).allow(key.key))
+        return {true, std::move(key)};
+    const bool device =
+        is_login && !key.reserved && !device_key.empty() && set.login_device.allow(device_key);
+    return {device, std::move(key), device};
 }
 
 /// The boot log of the resolved posture: a WARN for each trusted range wider than /16 (IPv4) or
