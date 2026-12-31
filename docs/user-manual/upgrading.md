@@ -23,18 +23,18 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 - **An outbound connection judges an IPv6 address by the IPv4 address it holds under each declared NAT64 prefix** (`--oidc-nat64-prefix`). The address is accepted only if its own class and every one of those IPv4 addresses are accepted. A declared prefix can only refuse. An outbound connection learns no prefix by itself.
 - **An outbound connection and a CRL source refuse this machine's own addresses.** They are every unicast address of every local network interface, read each time, and each listen option (`--listen`, `--management`, `--web-address`, `--gateway-upstream`) whose host is a numeric address that is not the all-zero address. No name is looked up: a listen host that is a name or a gRPC URI adds nothing, because the interfaces cover what it can bind. An IPv6 address that holds one of them (IPv4-mapped, SIIT, IPv4-compatible, 6to4, the well-known NAT64 prefix or a declared prefix) is refused too. The check applies to a send, a token request, the test of a staged credential and the check made when a connection is written. CRL source registration uses the same reader.
 - **When the interfaces cannot be read**, nothing is sent. A send returns to `retry_wait` with the reason `not_sent` and is tried again, and the circuit breaker does not count it. A token request is tried again as part of its send. A credential test answers `unavailable` and the operator repeats it. A create, or a replace that changes the host or token host, answers `503` with `reason` `own_addresses_unavailable`, stores nothing and writes one `failure` audit row. A CRL source registration answers `503` and registers nothing.
-- **Webhooks, offload targets and the ClickHouse sink** get the metadata change only. They accept loopback and private addresses, and they do not check this server's own addresses. OIDC and CRL sources get the metadata change; their other rules are their own.
+- **Webhooks, offload targets and the ClickHouse sink** are refused the metadata addresses and nothing more. They accept loopback and private addresses, and they do not check this server's own addresses. OIDC and CRL sources are refused the metadata addresses and apply their own rules.
 
-**What to check.** These reads list the rows the build refuses.
+**What to check.** These reads list the destinations the build refuses.
 
 1. Outbound connections: `GET /api/v1/outbound/connections` and read `host` and, for an `oauth2_client_credentials` connection, `oauth.token_host`. List every connection whose host is this machine's name, one of its addresses, or a vendor name that resolves to this server or to a proxy on it.
 2. CRL sources: `GET /api/v1/crypto/revocation-sources` and read each `crl_urls` host. List every source whose host is this machine.
 3. Webhooks, offload targets and ClickHouse: `GET /api/webhooks`, `GET /api/v1/offload-targets` and the `--clickhouse-url` value. List every URL whose host is a cloud metadata address above.
 
-**What each shows after the upgrade.**
+**What a refused destination shows.**
 
-- An outbound connection kept as it is: a send to it is refused. The request ends `not_sent` with the reason `destination_refused` and stays that way until it expires (24 hours by default). The connection itself reads the same, and a `PUT` that keeps its host is not checked again. Move the host to a public address, or remove the connection.
-- A CRL source kept as it is: the source stays listed. A `PUT` that names a host of this machine is refused. Register the CA's published address instead.
+- An outbound connection whose host is refused: a send to it is refused. The request ends `not_sent` with the reason `destination_refused` and stays that way until it expires (24 hours by default). The connection itself reads as any other, and a `PUT` that keeps its host is not checked. Move the host to a public address, or remove the connection.
+- A CRL source on a host of this machine is refused at registration, and so is a `PUT` that names one. Register the CA's published address instead.
 - A webhook or offload target at a metadata address: the delivery is not attempted and is recorded as `destination_refused`. A ClickHouse URL whose host is a literal metadata address stops the server from starting, with a message that names the reason and never the value.
 
 **Who is affected.** A deployment with a destination at one of the addresses above, or an outbound connection or CRL source whose host resolves to an address of this machine. Ordinary public destinations are not affected.

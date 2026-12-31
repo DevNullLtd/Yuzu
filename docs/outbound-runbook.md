@@ -939,7 +939,7 @@ What you see:
 - A write of a connection (create, or a replace that changes the host or the token host): `503` with `reason`
   `own_addresses_unavailable` and the text "this server's own addresses could not be determined", with
   `retry_after_ms` 5000. The write stores nothing and writes one `failure` audit row, and the log has one
-  warning for the connection in five minutes, that its network interfaces could not be read. Repeat the call.
+  warning for the connection in five minutes, that this server's network interfaces could not be read. Repeat the call.
 - A check of a class C request: the check is sent through the same transport, so it is not sent. It ends at
   its deadline (the pack's settle delay plus one hour after the unclear send) with `probe_timed_out`, and the
   request then waits for an operator: see [a request waits for its check](#a-request-waits-for-its-check).
