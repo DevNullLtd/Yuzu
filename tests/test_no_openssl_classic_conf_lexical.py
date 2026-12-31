@@ -19,12 +19,11 @@ comment after code, still fails. Wired into tests/meson.build (suite
 'docs') and docs-lint.yml.
 """
 import re
+import subprocess
 import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(REPO_ROOT / "scripts" / "ci"))
-import bounded_git  # noqa: E402  (bounded git listing, #9637)
 
 ROOTS = ["server", "agents", "common", "sdk", "gateway"]
 EXTS = (".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".hxx", ".mm", ".m", ".ipp")
@@ -87,7 +86,10 @@ def _selfcheck() -> None:
 
 def main() -> int:
     _selfcheck()
-    tracked = bounded_git.ls_files(REPO_ROOT, "--", *ROOTS, reads=lambda rel: rel.endswith(EXTS))
+    tracked = subprocess.run(
+        ["git", "ls-files", "-z", "--", *ROOTS],
+        cwd=REPO_ROOT, check=True, capture_output=True, text=True, timeout=60,
+    ).stdout.split("\0")
     read = set()
     hits = []
     for rel in tracked:
