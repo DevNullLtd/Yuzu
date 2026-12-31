@@ -775,22 +775,7 @@ TEST_CASE("ServerImpl's boot sequence seeds no components kill switch, at either
     CHECK_FALSE(seeded_blocks(source).contains("components"));
 }
 
-TEST_CASE("ServerImpl's boot sequence actually calls "
-          "seed_kill_switch_default_off(\"process_introspect\", ...) and fails the boot "
-          "closed on a seed error — source tripwire against server.cpp, since a full "
-          "ServerImpl construction is not practical at the unit level",
-          "[server][killswitch][source_tripwire]") {
-    const auto block = require_seed_block("process_introspect");
-
-    // The seed reason is public (it is stored and shown to an operator): the exact text, split
-    // across two source literals, and no roadmap-wave wording.
-    CHECK(block.find("\"default-off: forensics class; enable per PUT \"") != std::string::npos);
-    CHECK(block.find("\"/api/v1/plugin-config/process_introspect/kill-switch\"") !=
-          std::string::npos);
-    CHECK(block.find("Wave ") == std::string::npos);
-}
-
-TEST_CASE("ServerImpl's boot sequence seeds NO default-off kill switch for files, and the five "
+TEST_CASE("ServerImpl's boot sequence seeds NO default-off kill switch for files, and the four "
           "remaining plugin-level seeds are still present and still fail the boot closed — source "
           "tripwire against server.cpp, since a full ServerImpl construction is not practical at the "
           "unit level",
@@ -801,9 +786,13 @@ TEST_CASE("ServerImpl's boot sequence seeds NO default-off kill switch for files
     // an operator sets it, and nothing here turns one on.
     CHECK(seeded.find("files") == seeded.end());
 
-    // The five plugins that still start off, each failing the boot closed on a seed error.
-    const std::set<std::string> still_off = {"execution_artifacts", "browser_inventory", "privacy_permissions",
-                                             "remote_access_audit", "process_introspect"};
+    // processes, inspect included, ships ON under either name.
+    CHECK_FALSE(seeded.contains("processes"));
+    CHECK_FALSE(seeded.contains("process_introspect"));
+
+    // The four plugins that still start off, each failing the boot closed on a seed error.
+    const std::set<std::string> still_off = {"execution_artifacts", "browser_inventory",
+                                             "privacy_permissions", "remote_access_audit"};
     std::set<std::string> present;
     for (const auto& [name, block] : seeded) {
         present.insert(name);
