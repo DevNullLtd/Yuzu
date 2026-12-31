@@ -30,6 +30,18 @@ Live from PR 1.2:
  12. `outbound_pack.{hpp,cpp}` construct no `json_pointer`; `parse_pack_pointer` builds them all.
  13. `server.cpp` calls `load_packs(kBundledOutboundPacks)` and the failure branch sets
      `startup_failed_`. A source scan only; it does not prove behaviour.
+Live from the pack store PR:
+ 20. the pack store's wiring in `server.cpp`: made once, after the packs are loaded and before the
+     connection store; the start refused (`startup_failed_ = true`) both when it is not open and
+     when `record_shipped_packs(*outbound_pack_store_, kBundledOutboundPacks,
+     yuzu::kFullVersionString, metrics_)` returns false; that call made once; the member declared;
+     reset in `stop()` after the web listener's join and before the pool. A source scan; it does
+     not prove behaviour.
+ 21. among production sources only `server.cpp`, `health_routes.cpp` / `health_routes.hpp` and the
+     store's own two files include `outbound_pack_store.hpp`: the store is a record, nothing sends
+     from it.
+21b. the pack store's `look_up` makes one database call: the key and the digest are read in one
+     snapshot, so another server's commit is seen by both or by neither.
 Live from PR 1.1c-2:
   6. every header name in the brace list of `forbidden_header` in `outbound_transport.cpp` (the
      names the transport owns) is also reserved by the registry (`kReservedHeaders` or the
@@ -59,18 +71,6 @@ Live from PR 3.5:
  16c. `outbound_credential_trial.{hpp,cpp}`: never names `OAuthTokenSource`, starts no thread and
      sleeps never, calls `call_token_endpoint(` once, and logs through one spdlog call whose
      arguments are the format literal, the connection id and the fixed result.
-Live from the pack store PR:
- 20. the pack store's wiring in `server.cpp`: made once, after the packs are loaded and before the
-     connection store; the start refused (`startup_failed_ = true`) both when it is not open and
-     when `record_shipped_packs(*outbound_pack_store_, kBundledOutboundPacks,
-     yuzu::kFullVersionString, metrics_)` returns false; that call made once; the member declared;
-     reset in `stop()` after the web listener's join and before the pool. A source scan; it does
-     not prove behaviour.
- 21. among production sources only `server.cpp`, `health_routes.cpp` / `health_routes.hpp` and the
-     store's own two files include `outbound_pack_store.hpp`: the store is a record, nothing sends
-     from it.
-21b. the pack store's `look_up` makes one database call: the key and the digest are read in one
-     snapshot, so another server's commit is seen by both or by neither.
 Check 3 has no target yet (no file includes an outbound store): it is a function with a synthetic
 mutant (a self-test input that must fail) so a target-less check cannot rot. A later PR makes it
 live and extends ONE_ONE_FILES.
