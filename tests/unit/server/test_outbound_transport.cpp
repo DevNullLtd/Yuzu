@@ -2283,7 +2283,7 @@ TEST_CASE("outbound_transport: our certificate beside a bundle, a pin and a floo
         REQUIRE(cs[0].client_chain_sha256.size() == 2);
         CHECK(cs[0].client_chain_sha256[0] == fx.pki.leaf_sha256);
     }
-    SECTION("a pin that matches nothing still refuses the vendor, which saw our certificate") {
+    SECTION("a pin that matches nothing still refuses the vendor, before any request byte") {
         settings.spki_pins = {other_pin()};
         fv::Listener l{asking_listener(fv::ClientAuth::Required, fx.pki.root.cert_pem)};
         REQUIRE(l.ok());

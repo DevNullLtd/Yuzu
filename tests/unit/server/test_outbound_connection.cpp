@@ -1119,11 +1119,13 @@ TEST_CASE("connection: the token endpoint takes the connection's TLS settings on
         // Another port of the same host.
         s.oauth.token_port = static_cast<std::uint16_t>(s.port + 1);
         CHECK(token_endpoint_tls(s) == tls_floor(TlsFloor::Tls13));
+        REQUIRE(token_endpoint_tls(s).has_value());
         CHECK_FALSE(token_endpoint_tls(s)->has_client_certificate());
         // Another host on the same port.
         s.oauth.token_port = s.port;
         s.oauth.token_host = "login.example.com";
         CHECK(token_endpoint_tls(s) == tls_floor(TlsFloor::Tls13));
+        REQUIRE(token_endpoint_tls(s).has_value());
         CHECK_FALSE(token_endpoint_tls(s)->has_client_certificate());
     }
     SECTION("a client certificate and the default floor, on another host: no settings at all") {

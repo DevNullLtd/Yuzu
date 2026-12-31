@@ -541,11 +541,11 @@ TEST_CASE("FileKeyProvider: load_key_strict says missing for a folder or file th
         FileKeyProvider provider(d.root.path / "not-there");
         CHECK(strict_fault(provider, "k") == StrictKeyFault::Missing);
     }
-    SECTION("the folder is a file") {
+    SECTION("the folder path is a regular file: unsafe, not missing") {
         const auto plain = d.root.path / "plain";
         std::ofstream(plain) << "x";
         FileKeyProvider provider(plain);
-        CHECK(strict_fault(provider, "k") == StrictKeyFault::Missing);
+        CHECK(strict_fault(provider, "k") == StrictKeyFault::Unsafe);
     }
 }
 
@@ -644,12 +644,11 @@ TEST_CASE("FileKeyProvider: load_key_strict refuses what is not a regular file, 
 }
 
 TEST_CASE("FileKeyProvider: load_key_strict asks about the owner of the folder and of the file",
-          "[key_provider][strict][security]") {
+          "[key_provider][strict][security][root_only]") {
     if (::geteuid() != 0) {
         // A file or a folder of another user cannot be made without privilege. The owner rules
         // are exercised only when the suite runs as root.
-        WARN("owner cases not run: they need root to change an owner");
-        return;
+        SKIP("owner cases not run: they need root to change an owner");
     }
     StrictDir d;
     FileKeyProvider provider(d.folder);

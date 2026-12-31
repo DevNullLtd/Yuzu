@@ -1195,6 +1195,7 @@ TEST_CASE("sender token client key: a fault reading the key for the token call h
         CHECK(rig.tick() == 1);
         CHECK(rig.transport.token_calls == 1);
         CHECK(rig.transport.resource_sends == 1);
+        REQUIRE(rig.transport.token_requests.size() == 1);
         CHECK(rig.transport.token_requests[0].client_identity != nullptr);
     }
 }

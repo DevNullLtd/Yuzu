@@ -4560,10 +4560,12 @@ TEST_CASE("sender client key: a fault the source reports maps to its own refusal
     rig.backend.conn->spec.tls = ids.settings();
     source.fail_with(ClientIdentityFault::CertificateExpired);
     CHECK(rig.tick() == 1);
+    REQUIRE(rig.backend.releases.size() == 1);
     CHECK(rig.backend.releases.back().reason == "client_certificate_expired");
     source.fail_with(ClientIdentityFault::KeyUnavailable);
     rig.backend.queue = {rig.record()};
     CHECK(rig.tick() == 1);
+    REQUIRE(rig.backend.releases.size() == 2);
     CHECK(rig.backend.releases.back().reason == "client_key_unavailable");
     CHECK(rig.transport.sends == 0);
     CHECK(send_refusal_is_hold(SendRefusal::ClientKeyUnavailable));

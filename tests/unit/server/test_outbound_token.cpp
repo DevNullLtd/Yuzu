@@ -2248,6 +2248,7 @@ TEST_CASE("T-TOK client key: a connection that names no client certificate never
     c.spec.tls = trust_for_test();
     REQUIRE(rig.source->acquire(c).has_value());
     CHECK(counting.loads() == 0);
+    REQUIRE(rig.transport.requests.size() == 1);
     CHECK(rig.transport.requests[0].client_identity == nullptr);
 }
 
@@ -2291,6 +2292,7 @@ TEST_CASE("T-TOK client key: a fault reading the key ends the fetch with no call
         counting.fail_with(std::nullopt);
         REQUIRE(rig.source->acquire(c).has_value());
         CHECK(rig.transport.calls == 1);
+        REQUIRE(rig.transport.requests.size() == 1);
         CHECK(rig.transport.requests[0].client_identity != nullptr);
     }
     CHECK(token_fault_kind_name(TokenFaultKind::ClientKeyUnavailable) == "client_key_unavailable");

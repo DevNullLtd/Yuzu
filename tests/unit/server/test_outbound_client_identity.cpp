@@ -28,6 +28,7 @@
 
 #include <cstdint>
 #include <ctime>
+#include <expected>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -37,6 +38,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #ifndef _WIN32
@@ -99,6 +101,13 @@ ob::TlsSettings settings_for(const oc::Pki& pki, std::string key = "vendor-a") {
     s.client_cert_pem = std::move(*chain);
     s.client_key = std::move(key);
     return s;
+}
+
+/// The canonical form of `pem` as a client chain; a refusal fails the case.
+std::string canonical_of(const std::string& pem) {
+    auto chain = ob::canonical_client_chain(pem);
+    REQUIRE(chain);
+    return std::move(*chain);
 }
 
 bool queue_is_empty() {
@@ -306,7 +315,7 @@ TEST_CASE("outbound_client_identity: a single certificate and a chain of three",
         const auto leaf = oc::make_cert(key.get(), oc::client_leaf_spec());
         rig.put("vendor-a", oc::key_pem(key.get()));
         ob::TlsSettings s;
-        s.client_cert_pem = *ob::canonical_client_chain(leaf.pem);
+        s.client_cert_pem = canonical_of(leaf.pem);
         s.client_key = "vendor-a";
         const auto id = source.load(s);
         REQUIRE(id);
@@ -320,7 +329,7 @@ TEST_CASE("outbound_client_identity: a single certificate and a chain of three",
         const auto pki = oc::make_pki();
         rig.put("vendor-a", oc::key_pem(pki.leaf_key.get()));
         ob::TlsSettings s = settings_for(pki);
-        s.client_cert_pem = *ob::canonical_client_chain(pki.chain() + pki.root.pem);
+        s.client_cert_pem = canonical_of(pki.chain() + pki.root.pem);
         const auto id = source.load(s);
         REQUIRE(id);
         const auto ctx = new_ctx();
@@ -356,7 +365,7 @@ TEST_CASE("outbound_client_identity: apply_client_identity says false when a ste
         const auto alone = oc::make_cert(key.get(), oc::client_leaf_spec());
         rig.put("vendor-b", oc::key_pem(key.get()));
         ob::TlsSettings s;
-        s.client_cert_pem = *ob::canonical_client_chain(alone.pem);
+        s.client_cert_pem = canonical_of(alone.pem);
         s.client_key = "vendor-b";
         const auto second = source.load(s);
         REQUIRE(second);
@@ -773,7 +782,8 @@ TEST_CASE("outbound_client_identity: a log line holds the key's name and a cause
     CHECK(log.find("BEGIN") == std::string::npos);
     CHECK(log.find("secret-phrase-77") == std::string::npos);
     CHECK(log.find("error:") == std::string::npos);
-    for (const auto* pem : {&good, &wrong, &protected_key, &s.client_cert_pem}) {
+    const std::string certificate_text = s.client_cert_pem;
+    for (const std::string* pem : {&good, &wrong, &protected_key, &certificate_text}) {
         for (const auto& line : body_lines(*pem))
             CHECK(log.find(line) == std::string::npos);
     }

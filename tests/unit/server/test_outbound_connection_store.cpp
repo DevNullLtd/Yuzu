@@ -4423,14 +4423,17 @@ TEST_CASE("connection store[pg]: the TLS settings table has its columns, its CHE
     // A client certificate and its key name come together or not at all.
     CHECK(sql_refused(f.dsn(), with(", client_cert_pem, min_version", ", 'x', '1.3'")));
     CHECK(sql_refused(f.dsn(), with(", client_key, min_version", ", 'k', '1.3'")));
-    CHECK(sql_refused(f.dsn(), with(", client_cert_pem, client_key", ", 'x', ''")));
-    CHECK(sql_refused(f.dsn(), with(", client_cert_pem, client_key", ", '', 'k'")));
-    CHECK(sql_refused(f.dsn(), with(", client_cert_pem, client_key", ", NULL, NULL")));
+    // The floor is given in each, so the pair is the only thing the row can be refused for.
     CHECK(sql_refused(f.dsn(), with(", client_cert_pem, client_key, min_version",
                                     ", 'x', '', '1.3'")));
+    CHECK(sql_refused(f.dsn(), with(", client_cert_pem, client_key, min_version",
+                                    ", '', 'k', '1.3'")));
+    CHECK(sql_refused(f.dsn(), with(", client_cert_pem, client_key, min_version",
+                                    ", NULL, NULL, '1.3'")));
     CHECK(f.value("SELECT count(*) FROM " + std::string{kTlsTable}) == "0");
     // The pair alone is settings, at the default floor.
-    CHECK_FALSE(sql_refused(f.dsn(), with(", client_cert_pem, client_key", ", 'x', 'k'")));
+    CHECK_FALSE(sql_refused(f.dsn(), with(", client_cert_pem, client_key, min_version",
+                                          ", 'x', 'k', '1.2'")));
     f.sql("DELETE FROM " + std::string{kTlsTable});
     // Each member alone is enough, and the text members default to empty.
     CHECK_FALSE(sql_refused(f.dsn(), with(", min_version", ", '1.3'")));
@@ -5270,20 +5273,26 @@ TEST_CASE("connection store[pg]: a database at migration 5 keeps its rows and ta
     const auto read = reopened.get(id);
     REQUIRE(read.has_value());
     CHECK(read->spec.tls == tls_full());
-    CHECK(reopened.get(floor)->spec.tls == tls_floor_only());
+    const auto floor_read = reopened.get(floor);
+    REQUIRE(floor_read.has_value());
+    CHECK(floor_read->spec.tls == tls_floor_only());
     CHECK(reopened.open_credential(*read).has_value());
     // The migrated store writes a client certificate, with the credential kept.
     REQUIRE(reopened
                 .update(id, read->revision, spec_with(read->spec, tls_full_client()), std::nullopt)
                 .has_value());
-    CHECK(reopened.get(id)->spec.tls == tls_full_client());
+    const auto client_read = reopened.get(id);
+    REQUIRE(client_read.has_value());
+    CHECK(client_read->spec.tls == tls_full_client());
+    CHECK(reopened.open_credential(*client_read).has_value());
     // The old CHECK is gone: a client certificate alone is a row.
-    const auto spec = reopened.get(floor)->spec;
     REQUIRE(reopened
-                .update(floor, reopened.get(floor)->revision, spec_with(spec, tls_client()),
+                .update(floor, floor_read->revision, spec_with(floor_read->spec, tls_client()),
                         std::nullopt)
                 .has_value());
-    CHECK(reopened.get(floor)->spec.tls == tls_client());
+    const auto alone_read = reopened.get(floor);
+    REQUIRE(alone_read.has_value());
+    CHECK(alone_read->spec.tls == tls_client());
 }
 
 TEST_CASE("connection store[pg]: a connection without authentication takes TLS settings with no "

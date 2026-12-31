@@ -3836,7 +3836,10 @@ TEST_CASE("outbound connection routes[pg]: a bad tls body is refused without ech
          "client_cert_pem and client_key"},
         {json{{"client_cert_pem", key_block}, {"client_key", "vendor-a"}}, "bad_body",
          "tls.client_cert_pem must hold only PEM certificates"},
-        {json{{"client_cert_pem", "x"}, {"client_key", key_block}}, "bad_body",
+        // The certificate is judged first, so a usable one is needed for the key name to be.
+        {json{{"client_cert_pem", yuzu::test::make_client_material().cert_pem},
+              {"client_key", key_block}},
+         "bad_body",
          "tls.client_key must be a name of 1 to 64 characters from a-z, 0-9, - and _, starting "
          "with a letter or a digit"},
         {json{{"client_key", "vendor-a"}}, "bad_body",
@@ -4117,6 +4120,7 @@ TEST_CASE("outbound connection routes[pg]: a replace says what becomes of a clie
     REQUIRE(kept->status == 200);
     CHECK(source.loads() == loads + 1);
     CHECK(h.stored(id).spec.tls == before.spec.tls);
+    REQUIRE_FALSE(h.audit.empty());
     CHECK(h.audit.back().detail.find("credential=kept") != std::string::npos);
     CHECK(h.audit.back().detail.find("tls_before") == std::string::npos);
     loads = source.loads();

@@ -145,9 +145,12 @@ private:
     int fd_;
 };
 
-/// The fault for a failed open: a link is unsafe, an absent folder or file is missing.
-[[nodiscard]] StrictKeyFault open_fault(int error) noexcept {
-    if (error == ELOOP)
+/// The fault for a failed open. A link is unsafe and an absent folder or file is missing. The
+/// folder is opened as a directory without following a link: a link to a folder, or a path that is
+/// not a folder, makes that open fail with ENOTDIR (ELOOP on some systems), which is unsafe. The
+/// file is opened inside an open folder, where ENOTDIR cannot mean a link and counts as missing.
+[[nodiscard]] StrictKeyFault open_fault(int error, bool folder) noexcept {
+    if (error == ELOOP || (folder && error == ENOTDIR))
         return StrictKeyFault::Unsafe;
     return error == ENOENT || error == ENOTDIR ? StrictKeyFault::Missing : StrictKeyFault::ReadFailed;
 }
@@ -595,7 +598,7 @@ FileKeyProvider::load_key_strict(std::string_view key_id) const {
         return std::unexpected(StrictKeyFault::BadName);
     const UniqueFd dir{::open(base_dir_.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)};
     if (!dir.ok())
-        return std::unexpected(open_fault(errno));
+        return std::unexpected(open_fault(errno, true));
     struct stat folder{};
     if (::fstat(dir.get(), &folder) != 0)
         return std::unexpected(StrictKeyFault::ReadFailed);
@@ -607,7 +610,7 @@ FileKeyProvider::load_key_strict(std::string_view key_id) const {
     const UniqueFd file{
         ::openat(dir.get(), name.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)};
     if (!file.ok())
-        return std::unexpected(open_fault(errno));
+        return std::unexpected(open_fault(errno, false));
     struct stat seen{};
     if (::fstat(file.get(), &seen) != 0)
         return std::unexpected(StrictKeyFault::ReadFailed);

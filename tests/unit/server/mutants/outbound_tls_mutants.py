@@ -14,7 +14,10 @@ tagged [outbound_tls], [outbound_tls_transport], [outbound_client_certificate],
 A mutant marked GAP has no test case that fails for it yet; it reports SURVIVED until the case is
 written.
 
-  * The unmodified copy (baseline) must pass, run at least one case and skip none.
+  * The unmodified copy (baseline) must pass, run at least one case and skip none. The one
+    exception: the case tagged [root_only] (the owner rules of the strict key read, which need
+    root to change an owner) is left out when this script is not run as root, and the output says
+    so. Run as root it is included and must pass.
   * A mutant is KILLED when the build succeeds, the run reports the baseline's case count and at
     least one case fails. A build failure, a timeout, a crash or a patch whose anchor is not found
     exactly once is an ERROR, never a kill.
@@ -58,8 +61,13 @@ SOURCES = tuple(f"{SRC}/{n}.cpp" for n in ("outbound_tls", "outbound_transport",
 TESTS = ("tests/unit/test_runner_main.cpp",) + tuple(f"tests/unit/server/{n}.cpp" for n in (
     "fake_vendor/fake_vendor", "test_outbound_tls", "test_outbound_transport",
     "test_outbound_client_identity", "test_key_provider"))
+# The one case that needs root to change an owner is tagged [root_only] and skips itself when the
+# suite does not run as root. A skip fails the baseline, so that case alone is left out of the
+# run when this script is not run as root (the run then says so); every other skip still fails it.
+ROOT_ONLY_LEFT_OUT = os.geteuid() != 0
 CASES = ("[outbound_tls],[outbound_tls_transport],[outbound_client_certificate],"
-         "[outbound_client_identity],[key_provider][strict]")
+         "[outbound_client_identity],[key_provider][strict]" +
+         ("~[root_only]" if ROOT_ONLY_LEFT_OUT else ""))
 
 # name, file under server/core/src, [(old, new)]. Every anchor must occur exactly once.
 MUTANTS = [
@@ -548,6 +556,9 @@ def main():
         work, cache = Path(td), {}
         cases, failed, skipped = build_and_run(build, args, work, "baseline", None, [], cache)
         note(f"baseline: {cases} cases, {failed} failed, {skipped} skipped")
+        if ROOT_ONLY_LEFT_OUT:
+            note("not run as root: the [root_only] case (owner rules of the strict key read) is "
+                 "left out of the baseline and of every mutant run")
         if failed or skipped or not cases:
             ok = False
         elif args.baseline_only:

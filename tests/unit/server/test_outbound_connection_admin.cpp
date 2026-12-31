@@ -297,6 +297,8 @@ TEST_CASE("refusal_of: every store error has a status, fixed text and an audit c
             break;
         case E::NextUnusable:
         case E::CurrentUnusable:
+        case E::ClientKeyUnavailable:
+        case E::ClientCertificateExpired:
             status = 409;
             caller = false; // the stored value failed, not the caller: audited as a failure
             break;
@@ -1236,6 +1238,7 @@ TEST_CASE("connection body: a client certificate and its key name are read, both
     empty["client_key"] = "";
     const auto none = parse_connection_body(body_with_tls(empty).dump(), BodyMode::Create);
     REQUIRE(none.has_value());
+    REQUIRE(none->spec.tls.has_value());
     CHECK_FALSE(none->spec.tls->has_client_certificate());
     CHECK(none->spec.tls->client_cert_pem.empty());
     CHECK(none->spec.tls->client_key.empty());
@@ -1381,7 +1384,7 @@ TEST_CASE("connection_projection: a client certificate is a flag and an end time
           "[outbound_connection_admin][outbound_tls][outbound_client_cert]") {
     auto c = stored();
     c.spec.tls = tls_settings();
-    auto p = connection_projection(c)["tls"];
+    nlohmann::json p = connection_projection(c).at("tls");
     CHECK(p.at("client_certificate") == false);
     CHECK(p.at("client_certificate_not_after").is_null());
 
@@ -1390,7 +1393,7 @@ TEST_CASE("connection_projection: a client certificate is a flag and an end time
     const auto info = describe_client_certificate(client.client_cert_pem);
     REQUIRE(info.has_value());
     const auto projection = connection_projection(c);
-    p = projection["tls"];
+    p = projection.at("tls");
     CHECK(p.at("client_certificate") == true);
     CHECK(p.at("client_certificate_not_after") == info->not_after);
     CHECK(p.at("client_certificate_not_after").is_number_integer());
