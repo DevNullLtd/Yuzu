@@ -914,7 +914,7 @@ state the settle gave it (an ambiguous send is never repeated; a request that se
 - **Alert rules are samples.** `docs/prometheus/yuzu-alerts.yml` carries a group `yuzu-outbound`
   (dead and expired requests, requests waiting for an operator, a filling queue, a sender that is
   not claiming, an owed audit row, an owed audit row that is holding retries, a refused credential,
-  requests held for a client key or certificate, retention); the three needs-resolution alerts leave out requests whose check is open and before its deadline; it fires only when an operator
+  requests held for a client key or certificate, retention, a stored pack that differs from the server's copy); the three needs-resolution alerts leave out requests whose check is open and before its deadline; it fires only when an operator
   loads that file and routes the alerts, and the [runbook](outbound-runbook.md#alerts-and-what-to-do)
   says what to do for each. Without it the metrics and the audit rows are the signals; an
   operator cancels, resolves or replays a stuck, `needs_resolution` or `dead` request through the REST
@@ -974,13 +974,15 @@ What the sender and its wiring borrow, and what is cleared or joined before the 
   before a send, or a failover to an asynchronous standby that lacks the last commits, a request that
   was already sent can come back queued and be sent again. Stop every replica before a restore and
   keep them stopped until the restored queue has been inspected (the pause flag is stored in the
-  database, so a restore reverts it and pausing the connections first does not help). Expect requests
+  database, so a restore reverts it and pausing the connections first does not help; pause them in the
+  restored database before you start a server, as in
+  [the runbook](outbound-runbook.md#restoring-the-database-for-the-pack-store)). Expect requests
   sent after the backup point to be sent again and check the vendor side. Synchronous commit applies
   to failover only: it lowers the chance that a standby lacks the last commits, and does nothing for
   a restore. Requests can be
   submitted from this release, so this matters now.
 - **Upgrading a fleet**: the deployment contract is a hard cutover (a fresh deployment; no
-  in-place, rolling or mixed-version upgrade), so no drain procedure is given. A replica whose pack digest or definition set differs becomes the leader, ends every queued
+  in-place, rolling or mixed-version upgrade), so this page gives no drain procedure. A replica whose pack digest or definition set differs becomes the leader, ends every queued
   request of that pack `dead` (a changed digest or a definition change is a denial), and the caller
   key of a dead request stays bound.
 - **Key trouble**: a credential that cannot be decrypted holds its requests (they are retried every

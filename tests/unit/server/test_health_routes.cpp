@@ -27,6 +27,7 @@
 #include "file_search_job_store.hpp"
 #include "key_provider.hpp"
 #include "outbound_connection_store.hpp"
+#include "outbound_pack_store.hpp"
 #include "outbound_request_store.hpp"
 #include "outbound_pack.hpp"
 #include "pg/secret_codec.hpp"
@@ -124,6 +125,7 @@ struct Harness {
     FileSearchJobStore* file_search_job_store{nullptr}; // null unless a case wires one
     CaStore* ca_store{nullptr}; // #6527: null unless a case wires one
     outbound::OutboundConnectionStore* outbound_connection_store{nullptr}; // null unless wired
+    outbound::OutboundPackStore* outbound_pack_store{nullptr};             // null unless wired
     outbound::OutboundRequestStore* outbound_request_store{nullptr};       // null unless wired
     ExecutionTracker* execution_tracker{nullptr}; // null unless a case wires one
 
@@ -230,6 +232,7 @@ struct Harness {
         deps.file_search_job_store = file_search_job_store;
         deps.ca_store = ca_store;
         deps.outbound_connection_store = outbound_connection_store;
+        deps.outbound_pack_store = outbound_pack_store;
         deps.outbound_request_store = outbound_request_store;
         deps.execution_tracker = execution_tracker;
         deps.plaintext_probe_sink =
@@ -1176,6 +1179,65 @@ TEST_CASE("health_routes[pg]: an opened, migrated outbound_connection_store is o
     REQUIRE(ready);
     const auto failed = json::parse(ready->body)["failed_stores"].get<std::vector<std::string>>();
     CHECK(std::find(failed.begin(), failed.end(), "outbound_connection_store") == failed.end());
+}
+
+TEST_CASE(
+    "health_routes: a null or not-open outbound_pack_store fails /readyz and shows on /health",
+    "[server][routes][health_routes][outbound_pack_store]") {
+    const auto listed = [](Harness& h) {
+        const auto r = h.sink.Get("/readyz");
+        REQUIRE(r);
+        CHECK(r->status == 503);
+        const auto failed = json::parse(r->body)["failed_stores"].get<std::vector<std::string>>();
+        return std::find(failed.begin(), failed.end(), "outbound_pack_store") != failed.end();
+    };
+    SECTION("null") {
+        Harness h;
+        h.wire();
+        CHECK(listed(h));
+    }
+    SECTION("wired but not open: listed on both, and /health reads degraded") {
+        yuzu::server::pg::PgPool pool{{.conninfo = "this is not a conninfo string"}};
+        outbound::OutboundPackStore store{pool};
+        REQUIRE_FALSE(store.is_open());
+        Harness h;
+        h.session_present = false;
+        h.outbound_pack_store = &store;
+        h.wire();
+        CHECK(listed(h));
+        const auto health = h.sink.Get("/health");
+        REQUIRE(health);
+        const auto body = json::parse(health->body);
+        // The harness wires no other store, so this is "degraded" whatever this store's state: only
+        // the per-store entry below and the /readyz list tell the cases apart.
+        CHECK(body["status"] == "degraded");
+        REQUIRE(body["stores"].contains("outbound_pack_store"));
+        CHECK(body["stores"]["outbound_pack_store"] == "error");
+    }
+}
+
+TEST_CASE("health_routes[pg]: an opened, migrated outbound_pack_store is ok on /health and not "
+          "listed by /readyz",
+          "[server][pg][routes][health_routes][outbound_pack_store]") {
+    YUZU_REQUIRE_PG_MIGRATION_DB(db);
+    yuzu::server::pg::PgPool pool{{.conninfo = db.dsn(), .size = 2}};
+    outbound::OutboundPackStore store{pool};
+    REQUIRE(store.is_open());
+    Harness h;
+    h.session_present = false;
+    h.outbound_pack_store = &store;
+    h.wire();
+    const auto health = h.sink.Get("/health");
+    REQUIRE(health);
+    const auto body = json::parse(health->body);
+    REQUIRE(body["stores"].contains("outbound_pack_store"));
+    CHECK(body["stores"]["outbound_pack_store"] == "ok");
+    // Other stores are not wired in this harness, so /readyz is 503, but not on account of this
+    // one.
+    const auto ready = h.sink.Get("/readyz");
+    REQUIRE(ready);
+    const auto failed = json::parse(ready->body)["failed_stores"].get<std::vector<std::string>>();
+    CHECK(std::find(failed.begin(), failed.end(), "outbound_pack_store") == failed.end());
 }
 
 TEST_CASE("health_routes: a null or not-open outbound_request_store fails /readyz and shows on "
