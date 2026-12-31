@@ -46286,6 +46286,9 @@ static std::map<std::string, nlohmann::json> gated_minimal_instances() {
         {"set_crypto_dashboard_layout", nlohmann::json::parse(R"({"widgets":[]})")},
         {"create_instruction_set", nlohmann::json::parse(R"({"name":"n"})")},
         {"replace_software_normalization_pack", nlohmann::json::parse(R"({"content":"c"})")},
+        {"set_software_product_governance",
+         nlohmann::json::parse(
+             R"({"norm_key":"k","governance_status":"approved","managed":true})")},
         {"reject_software_curation", nlohmann::json::parse(R"({"key":"k"})")},
         {"curate_software_alias", nlohmann::json::parse(R"({"ecosystem":"e","raw_name":"r","vendor":"v","product":"p"})")},
         {"delete_software_lifecycle_rules", nlohmann::json::parse(R"({})")},
@@ -71103,11 +71106,12 @@ TEST_CASE("MCP Integration: get_fleet_posture_fast carries the blocked count in 
 namespace {
 constexpr const char* kSam29Reads[] = {"list_software_lifecycle_rules",
                                        "get_software_normalization_status",
-                                       "list_software_curation_queue"};
+                                       "list_software_curation_queue", "list_software_products"};
 constexpr const char* kSam29Writes[] = {"import_software_lifecycle_rules",
                                         "delete_software_lifecycle_rules", "curate_software_alias",
                                         "reject_software_curation",
-                                        "replace_software_normalization_pack"};
+                                        "replace_software_normalization_pack",
+                                        "set_software_product_governance"};
 
 const std::string kSam29Csv =
     "product_key,version_prefix,event,date,source_reference\n"
@@ -71131,6 +71135,10 @@ const std::string kSam29Alias =
     R"({"ecosystem":"windows","raw_name":"Contoso Studio Standard","raw_publisher":"Contoso Ltd",)"
     R"("vendor":"Contoso","product":"Studio","category":"other"})";
 
+// A governance write that passes every check up to the store.
+const std::string kSam29Governance =
+    R"({"norm_key":"contoso:studio","governance_status":"approved","managed":true})";
+
 const std::string kSam29LifecyclePath = "/api/v1/inventory/software/lifecycle/rules";
 const std::string kSam29CurationBase = "/api/v1/inventory/software/normalization";
 
@@ -71147,7 +71155,9 @@ const std::vector<std::pair<std::string, std::string>>& sam29_valid_calls() {
          kSam29Alias},
         {"reject_software_curation", R"({"key":"YWxwaGEfHxJwbQ"})"},
         {"replace_software_normalization_pack",
-         nlohmann::json{{"content", std::string{yuzu::server::kSoftwareNormalizationSeed}}}.dump()}};
+         nlohmann::json{{"content", std::string{yuzu::server::kSoftwareNormalizationSeed}}}.dump()},
+        {"list_software_products", "{}"},
+        {"set_software_product_governance", kSam29Governance}};
     return calls;
 }
 
@@ -71224,7 +71234,7 @@ nlohmann::json sam29_import_args(const std::string& name = "rules.csv") {
 }
 } // namespace
 
-TEST_CASE("MCP SAM-29 tools: tools/list advertises all eight, classified and typed",
+TEST_CASE("MCP SAM-29 tools: tools/list advertises all ten, classified and typed",
           "[mcp][inventory][software]") {
     McpTestServer ts;
     ts.start();
@@ -71236,7 +71246,9 @@ TEST_CASE("MCP SAM-29 tools: tools/list advertises all eight, classified and typ
         {"curate_software_alias",
          nlohmann::json::array({"ecosystem", "raw_name", "vendor", "product"})},
         {"reject_software_curation", nlohmann::json::array({"key"})},
-        {"replace_software_normalization_pack", nlohmann::json::array({"content"})}};
+        {"replace_software_normalization_pack", nlohmann::json::array({"content"})},
+        {"set_software_product_governance",
+         nlohmann::json::array({"norm_key", "governance_status", "managed"})}};
     int found = 0;
     for (const auto& t : tools) {
         const auto name = t["name"].get<std::string>();
@@ -71248,9 +71260,11 @@ TEST_CASE("MCP SAM-29 tools: tools/list advertises all eight, classified and typ
         INFO(name);
         CHECK(t["annotations"]["readOnlyHint"] == !is_write);
         CHECK(t["annotations"]["destructiveHint"] == is_write);
-        // delete and reject are idempotent; import, curate and the pack replace are not.
+        // delete, reject and the governance write are idempotent; import, curate and the pack
+        // replace are not.
         const bool idempotent = !is_write || name == "delete_software_lifecycle_rules" ||
-                                name == "reject_software_curation";
+                                name == "reject_software_curation" ||
+                                name == "set_software_product_governance";
         CHECK(t["annotations"]["idempotentHint"] == idempotent);
         CHECK(t["inputSchema"]["additionalProperties"] == false);
         CHECK_FALSE(t["outputSchema"]["properties"].empty());
@@ -71273,11 +71287,13 @@ TEST_CASE("MCP SAM-29 tools: tools/list advertises all eight, classified and typ
             CHECK(t["inputSchema"]["properties"]["content"]["maxLength"] == 1048576);
         if (name == "reject_software_curation")
             CHECK(t["inputSchema"]["properties"]["key"]["maxLength"] == 3204);
+        if (name == "set_software_product_governance")
+            CHECK(t["inputSchema"]["properties"]["norm_key"]["maxLength"] == 770);
     }
-    CHECK(found == 8);
+    CHECK(found == 10);
 }
 
-TEST_CASE("MCP SAM-29 tools: the orientation families cover all eight",
+TEST_CASE("MCP SAM-29 tools: the orientation families cover all ten",
           "[mcp][inventory][software]") {
     for (const auto& [tool, args] : sam29_valid_calls()) {
         INFO(tool);
@@ -71408,7 +71424,11 @@ TEST_CASE("MCP SAM-29 tools: strict arguments are -32602 and reach nothing",
         {"reject_software_curation", R"({"key":5})"},
         {"reject_software_curation", "{}"},
         {"replace_software_normalization_pack", R"({"content":5})"},
-        {"replace_software_normalization_pack", "{}"}};
+        {"replace_software_normalization_pack", "{}"},
+        {"list_software_products", R"({"limit":0})"},
+        {"list_software_products", R"({"limit":10001})"},
+        {"list_software_products", R"({"limit":"5"})"},
+        {"list_software_products", R"({"x":1})"}};
     for (const auto& [tool, args] : bad) {
         auto body = mcp_tool_call(rig.ts, tool, args);
         INFO(tool << " -> " << body.dump().substr(0, 300));
@@ -71526,6 +71546,24 @@ TEST_CASE("MCP SAM-29 curation tools: the refusals are the REST texts, audited d
                                             kSam29CurationBase + "/pack", "x", "text/csv");
     refuse("replace_software_normalization_pack", {{"content", "x"}},
            "inventory.software.curation.pack", rest_pack);
+
+    // The governance write has no surface-side check: each refusal is the shared function's.
+    const auto good = nlohmann::json::parse(kSam29Governance);
+    const auto bad = [&](const char* field, nlohmann::json value, const std::string& expected) {
+        auto args = good;
+        args[field] = std::move(value);
+        CHECK(sam29_rest_error(rig.curation_sink, "PUT",
+                               kSam29CurationBase + "/products/governance-status", args.dump(),
+                               "application/json") == expected);
+        refuse("set_software_product_governance", args, "inventory.software.curation.governance",
+               expected);
+    };
+    bad("governance_status", "banned",
+        "governance_status must be approved, prohibited, evaluation or none");
+    bad("managed", "true", "managed must be true or false");
+    bad("norm_key", "", "invalid product key");
+    bad("norm_key", std::string(771, 'k'), "invalid product key");
+    bad("note", "x", "unknown field: only norm_key, governance_status and managed");
 }
 
 TEST_CASE("MCP SAM-29 curation tools: a degraded store is a retryable error, and a write's requested "
@@ -71545,6 +71583,7 @@ TEST_CASE("MCP SAM-29 curation tools: a degraded store is a retryable error, and
     // Reads: a degraded read is never an empty success.
     fails("get_software_normalization_status", "{}", "normalisation status read degraded");
     fails("list_software_curation_queue", "{}", "curation queue read degraded");
+    fails("list_software_products", "{}", "product list read degraded");
     CHECK(sam29_domain_audits(rig.ts) == 0); // an admitted read writes no domain row
 
     const auto key = *yuzu::server::curation_keys::encode_key({"alpha", "", "rpm"});
@@ -71556,7 +71595,9 @@ TEST_CASE("MCP SAM-29 curation tools: a degraded store is a retryable error, and
          "inventory.software.curation.reject", "curation write failed"},
         {"replace_software_normalization_pack",
          nlohmann::json{{"content", std::string{yuzu::server::kSoftwareNormalizationSeed}}}.dump(),
-         "inventory.software.curation.pack", "pack replace failed"}};
+         "inventory.software.curation.pack", "pack replace failed"},
+        {"set_software_product_governance", kSam29Governance,
+         "inventory.software.curation.governance", "governance write failed"}};
     for (const auto& [tool, args, verb, write_failure] : writes) {
         INFO(tool);
         // The row is stored, then the (closed) store fails the write.
@@ -71590,7 +71631,7 @@ yuzu::test::PgTestTemplate sam29_registry_tpl{"prodreg", [](const std::string& d
         throw std::runtime_error("prodreg template: store failed to migrate");
 }};
 
-// The eight outputSchemas as tools/list serves them. A missing schema fails here, never lets
+// The ten outputSchemas as tools/list serves them. A missing schema fails here, never lets
 // schema_violation pass vacuously.
 std::map<std::string, nlohmann::json> sam29_output_schemas(McpTestServer& ts) {
     auto res = ts.call(R"({"jsonrpc":"2.0","method":"tools/list","id":7100})");
@@ -71605,7 +71646,7 @@ std::map<std::string, nlohmann::json> sam29_output_schemas(McpTestServer& ts) {
             schemas[name] = t["outputSchema"];
         }
     }
-    REQUIRE(schemas.size() == 8);
+    REQUIRE(schemas.size() == 10);
     return schemas;
 }
 
@@ -72008,6 +72049,39 @@ TEST_CASE("MCP SAM-29 curation: the writes equal the REST routes' data and error
           "the stored pack already has version " + replaced["pack_version"].get<std::string>());
 }
 
+TEST_CASE("MCP product governance: the list and the write equal the REST routes' data",
+          "[mcp][pg][inventory][software]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, sam29_registry_tpl);
+    Sam29Curation rig{db.dsn()};
+    const std::string base = kSam29CurationBase;
+    const auto key = rig.mcp_data("curate_software_alias", kSam29Alias)["norm_key"];
+    CHECK(rig.mcp_data("list_software_products") == rig.rest_data("GET", base + "/products", 200));
+
+    const auto body =
+        nlohmann::json{{"norm_key", key}, {"governance_status", "prohibited"}, {"managed", true}}
+            .dump();
+    const auto mcp_mark = rig.ts.audit_log.size();
+    const auto set = rig.mcp_data("set_software_product_governance", body);
+    const auto mcp_rows = sam29_mcp_domain_rows(rig.ts, mcp_mark);
+    const auto rest_mark = rig.rest_audit.size();
+    CHECK(set == rig.rest_data("PUT", base + "/products/governance-status", 200, body));
+    sam29_check_same_audit(mcp_rows, sam29_since(rig.rest_audit, rest_mark));
+    CHECK(set["norm_key"] == key);
+    CHECK(set["governance_status"] == "prohibited");
+    CHECK(set["managed"] == true);
+    const auto listed = rig.mcp_data("list_software_products", R"({"limit":1})");
+    REQUIRE(listed["items"].size() == 1);
+    CHECK(listed["items"][0] == set);
+    CHECK(listed["truncated"] == false);
+
+    const auto unknown = mcp_tool_call(
+        rig.ts, "set_software_product_governance",
+        R"({"norm_key":"acme:nothing","governance_status":"approved","managed":false})");
+    REQUIRE(unknown.contains("error"));
+    CHECK(unknown["error"]["code"] == yuzu::server::mcp::kInvalidParams);
+    CHECK(unknown["error"]["message"] == "no product with that norm_key");
+}
+
 TEST_CASE("MCP SAM-29 curation: a requested row that cannot be stored leaves the stores untouched",
           "[mcp][pg][inventory][software]") {
     YUZU_REQUIRE_PG_DB_TPL(db, sam29_registry_tpl);
@@ -72071,6 +72145,12 @@ TEST_CASE("MCP SAM-29: a lost generic row on any write serves the result flagged
             "stored");
     flagged(lifecycle, "delete_software_lifecycle_rules", "{}", "removed");
     flagged(curation, "curate_software_alias", kSam29Alias, "alias_key");
+    const auto product_key = curation.mcp_data("list_software_products")["items"][0]["norm_key"];
+    flagged(curation, "set_software_product_governance",
+            nlohmann::json{
+                {"norm_key", product_key}, {"governance_status", "approved"}, {"managed", true}}
+                .dump(),
+            "norm_key");
     flagged(curation, "reject_software_curation", nlohmann::json{{"key", key}}.dump(), "rejected");
     flagged(curation, "replace_software_normalization_pack",
             nlohmann::json{{"content", std::string{yuzu::server::kSoftwareNormalizationSeed}}}.dump(),
