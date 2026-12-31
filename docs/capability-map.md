@@ -363,7 +363,7 @@ Not implemented. Legacy reverse lookup on IP addresses.
 
 ### 5.1 Process Enumeration :white_check_mark: `T1`
 
-`processes` plugin (cross-platform): listing, name query, image hashes, parent ids and, with the `detail` action, owner, times, memory, I/O and state per process, and, with the `open_files` action, the descriptors a process holds open (files, directories, pipes, sockets and devices) with the SHA-256 of each file. `procfetch` for formatted view with executable hash.
+`processes` plugin (cross-platform): listing, name query, image hashes, parent ids and, with the `detail` action, owner, times, memory, I/O and state per process, and, with the `open_files` action, the descriptors a process holds open (files, directories, pipes, sockets and devices) with the SHA-256 of each file, or with `kind=mapped` the files it has mapped as code. `procfetch` for formatted view with executable hash.
 
 ### 5.2 Process Termination :x: `T1` *(verified 2026-09-07)*
 
@@ -1593,7 +1593,7 @@ Source #1 (`agents/core/src/sync_source_installed_software.{hpp,cpp}`) → born-
 
 ### 35.3 Device CI (Hardware/OS Identity) :white_check_mark: `T2` *(verified 2026-11-14)*
 
-**Regraded 2026-11-14: Partial → Done (ingest + read surface shipped).** Source #3 (`agents/core/src/sync_source_device_ci.{hpp,cpp}`) → born-on-Postgres `DeviceInventoryStore` (`server/core/src/device_inventory_store.{hpp,cpp}`) — serial/UUID/MAC, GDPR-personal-data / works-council-relevant per CLAUDE.md's routed-concerns table — with versioned record sections. Read surface: the `/hardware` and `/hardware/ci` dashboard pages, `GET /api/v1/hardware` and `GET /api/v1/hardware/{id}`, the repair routes `POST /api/v1/hardware/{id}/sync` and `POST /api/v1/hardware/sync`, and MCP `list_hardware_ci` / `get_hardware_ci` (registry records in `mcp_tools_hardware.cpp`) plus `sync_hardware_software`; the store is in `/readyz`. Caveat: "CMDB-style" means serial/UUID correlation keys only — there is no external CMDB connector (§25.5). *(Evidence: `server/core/src/hardware_routes.cpp`; `docs/user-manual/inventory.md`.)*
+**Regraded 2026-11-14: Partial → Done (ingest + read surface shipped).** Source #3 (`agents/core/src/sync_source_device_ci.{hpp,cpp}`) → born-on-Postgres `DeviceInventoryStore` (`server/core/src/device_inventory_store.{hpp,cpp}`) — serial/UUID/MAC, GDPR-personal-data / works-council-relevant per CLAUDE.md's routed-concerns table — with versioned record sections and the OS and posture values (release name, time zone, last boot, install date, directory site, encryption summary, MDM enrolment and provider, virtual-machine flag and hypervisor, with a server-derived `vm_role`; REST and MCP, not the Hardware pages). Read surface: the `/hardware` and `/hardware/ci` dashboard pages, `GET /api/v1/hardware` and `GET /api/v1/hardware/{id}`, the repair routes `POST /api/v1/hardware/{id}/sync` and `POST /api/v1/hardware/sync`, and MCP `list_hardware_ci` / `get_hardware_ci` (registry records in `mcp_tools_hardware.cpp`) plus `sync_hardware_software`; the store is in `/readyz`. Caveat: "CMDB-style" means serial/UUID correlation keys only — there is no external CMDB connector (§25.5). *(Evidence: `server/core/src/hardware_routes.cpp`; `docs/user-manual/inventory.md`.)*
 
 ### 35.4 Software Catalogue and `/inventory` Dashboard :white_check_mark: `T2` *(verified 2026-09-07)*
 
