@@ -1373,6 +1373,12 @@ TEST_CASE("issuance: a bearer cannot rotate its way to a later-expiring administ
         store.set_sso_admin_token_policy(make_token_admin_policy(-1));
         refused(sibling.token_id, std::nullopt);
     }
+    SECTION("authority switched off: a later tiered sibling still rotates") {
+        const ApiToken tiered =
+            seed_token(store, principal, "tiered", now + 60 * kDay, "", "supervised");
+        store.set_sso_admin_token_policy(make_token_admin_policy(-1));
+        CHECK(rotate_as_bearer(tiered.token_id, std::nullopt).has_value());
+    }
     SECTION("authority switched off: a later sibling over the default limit") {
         const ApiToken later = seed_token(store, principal, "later", now + 200 * kDay);
         store.set_sso_admin_token_policy(make_token_admin_policy(-1));
