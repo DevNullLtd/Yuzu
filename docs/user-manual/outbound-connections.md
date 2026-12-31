@@ -612,7 +612,7 @@ line such as `-rw------- 1000/1000 1704 ... vendor_a.key`: a regular file (`-`),
 owner. A file extracted from a tar is a new regular file with one hard link, and `docker cp` does not show the
 link count. If your deployment runs the container as another account (`user:` in the compose file), or the image has no
 account `yuzu`, set `OWNER` to that uid and gid yourself, for example `OWNER=1000:1000`. Then delete the key file
-you started from, `rm vendor_a.key`, and keep the key in the place where
+you started from, `rm "$KEY.key"`, and keep the key in the place where
 you keep your secrets. `/etc/yuzu/certs` must be a volume or a bind mount, or the key is gone when the container is
 created again. A server with its own volume needs its own copy (in a compose file with a second server, use that
 service's name in the second line); servers that share one volume need it
