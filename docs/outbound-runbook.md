@@ -926,13 +926,13 @@ nothing was sent`. It names the host as the log shows it, never an address. The 
 
 | Class in the log | What it means |
 |---|---|
-| `own-address` | the host is, or resolves to, an address of this server: an address of one of its network interfaces, a numeric listen address, or an IPv6 address that holds one |
-| `cloud-metadata` | the host is, or resolves to, a cloud metadata address other than `169.254.169.254`, which is logged as `link-local` |
+| `own-address` | the host is, or resolves to, a public address of this server: an address of one of its network interfaces, a numeric listen address, or an IPv6 address that holds one. An address of this server that is not public is logged as its own class, for example `private` |
+| `cloud-metadata` | the host is, or resolves to, a cloud metadata address other than `169.254.169.254`, which is logged as `link-local` in all its forms |
 | `loopback`, `private`, `carrier-grade-nat`, `unique-local`, `link-local`, `non-global`, `unspecified`, `multicast`, `reserved` | the host is, or resolves to, an address that is not public |
 
 What to do:
 
-1. Resolve the name from the server host, with the resolver the server uses, and compare the answer with the class in the log. A vendor name that resolves to this server or to a proxy on it is refused as `own-address`: the vendor name must resolve to the vendor's public address from the server. A name that answers an internal address for the server only (split-horizon DNS, a hosts file entry) is refused as the class of that address.
+1. Resolve the name from the server host, with the resolver the server uses, and compare the answer with the class in the log. A vendor name that resolves to this server or to a proxy on it is refused as `own-address` when that address is public, and as the class of the address when it is not: the vendor name must resolve to the vendor's public address from the server. A name that answers an internal address for the server only (split-horizon DNS, a hosts file entry) is refused as the class of that address.
 2. Fix the name resolution, or replace the connection with the host the vendor publishes. A replace that changes the host or the token host needs the credential again.
 3. Nothing needs resetting: the next send judges the addresses again.
 
