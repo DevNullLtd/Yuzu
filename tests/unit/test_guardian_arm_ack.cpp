@@ -4514,6 +4514,16 @@ TEST_CASE("#10874 ledger: the older observation goes first", "[spark][ack][10874
     CHECK(r.next(1) == std::vector<std::string>{"z-old"});
 }
 
+TEST_CASE("#10874 ledger: rules due on the same tick go oldest observation first, not id order",
+          "[spark][ack][10874]") {
+    Retry10874 r;
+    r.observe({"z-old"}, "/a"); // tick 1, due on tick 2
+    r.observe({"a-new"}, "/b"); // tick 2, due on tick 3
+    *r.now += 60s;
+    REQUIRE(r.f.ledger.take_due_retries(32) == std::vector<std::string>{"z-old"}); // next: tick 3
+    CHECK(r.next() == std::vector<std::string>{"z-old", "a-new"});
+}
+
 TEST_CASE("#10874 ledger: a committed retry removes the counted failure; a synchronous Armed "
           "does the same",
           "[spark][ack][10874]") {

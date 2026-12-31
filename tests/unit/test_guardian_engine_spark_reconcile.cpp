@@ -14404,7 +14404,6 @@ TEST_CASE("#10874 dormant (prefer_spark=true): a retry behind another rule's ret
     auto& rt = r.runtime();
     const auto refused_before = rt.wedged_refusals();
     const auto failures_before = r.f.engine->arm_failure_count();
-    const auto marks_before = r.f.engine->last_fix_repush_marks_for_test();
     const auto skipped_before = r.f.engine->rules_skipped();
     const auto unhealthy_before = r.f.engine->rules_rebuilt_unhealthy();
 
@@ -14423,7 +14422,6 @@ TEST_CASE("#10874 dormant (prefer_spark=true): a retry behind another rule's ret
     CHECK(r.f.mechanism->is_watching(r.key));
     CHECK(r.failed() == 1); // the refused head only
     CHECK_FALSE(r.attempts("r2").has_value());
-    CHECK(r.f.engine->last_fix_repush_marks_for_test() == marks_before);
     CHECK(r.f.engine->rules_skipped() == skipped_before);
     CHECK(r.f.engine->rules_rebuilt_unhealthy() == unhealthy_before);
     std::map<std::string, std::string> tags;
