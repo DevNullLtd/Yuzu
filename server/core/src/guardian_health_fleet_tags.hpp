@@ -12,7 +12,8 @@
 /// #4472 added the 9th row, the compensating-teardown deadline count, and the second age row;
 /// #5404 added rows 10-20, the Spark claim-lifecycle counters and the retained-tombstone count;
 /// #7658 added the two routine Spark-path volume rows (`rules_skipped`, `rules_rebuilt_unhealthy`),
-/// #10475 a third (`valve_forced_reapplies`)
+/// #10475 a third (`valve_forced_reapplies`); #11101 added the three resend-copy rows
+/// (`evicted_current`, `replay_stuck`, `unacked`), the last a current count, not cumulative,
 /// and, in a THIRD table, the labelled COUNT-OF-AGENTS family for the three Spark runtime catch
 /// counters, `kGuardianSparkFaultMetrics`, bound to the agent's `GuardianSparkFaultStats`).
 /// Single source of truth for the `yuzu.guardian_*` heartbeat tag keys this rollup consumes,
@@ -367,6 +368,20 @@ inline constexpr GuardianHealthMetric kGuardianHealthMetrics[] = {
     // and are NOT counted in yuzu_fleet_guardian_health_reporting (see
     // is_guardian_health_volume_row). The three should-stay-0 Spark runtime catch counters are NOT
     // here: they are a count of agents, in kGuardianSparkFaultMetrics below.
+    {"yuzu.guardian_evicted_current", "yuzu_fleet_guardian_evicted_current",
+     "Fleet sum of Guardian reports agents lost from their resend copy before the gateway said "
+     "they were settled (#11101): pushed out by the copy's size cap (384 reports, 768 KiB), or "
+     "larger than 128 KiB and never copied. Counted only once an ack has been received on the "
+     "connection. A lost copy is not proof the report never reached the server. MONITOR-ONLY, "
+     "same posture as the rest of this family"},
+    {"yuzu.guardian_replay_stuck", "yuzu_fleet_guardian_replay_stuck",
+     "Fleet sum of Guardian reports agents stopped resending and dropped after eight resends "
+     "during which acks kept arriving (#11101). MONITOR-ONLY, same posture as the rest of this "
+     "family"},
+    {"yuzu.guardian_unacked", "yuzu_fleet_guardian_unacked",
+     "Fleet sum of the Guardian reports agents hold now because nothing has said they are settled "
+     "(#11101). A CURRENT count, not cumulative. Behind a gateway that sends no acks it stays at "
+     "the copy's cap. MONITOR-ONLY, same posture as the rest of this family"},
     {"yuzu.guardian_rules_skipped", "yuzu_fleet_guardian_rules_skipped",
      "Fleet sum of rules a push (full or delta) or the boot re-arm left alone because the agent "
      "confirmed their arm healthy and "

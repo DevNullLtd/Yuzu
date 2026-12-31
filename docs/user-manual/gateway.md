@@ -2921,7 +2921,9 @@ read "What can still be lost" below before you rely on it.
   the report back, and they stay out of the paging alerts only for that reason (owner decision, 2026-12-17: they are
   lost, not returned; commit `c26b58bd3d` made them so; the gateway reads no agent build's capability, only the answer).
   The exemption ends when that later agent release ships: from then a `no_custody` increase
-  means an agent that should keep a copy answered that it does not, and it is to be paged on.
+  means an agent that should keep a copy answered that it does not, and it is to be paged on. The agent
+  half is in the development tree (#11101) and in no released build; its contract, including the `ack`
+  command that releases its copy, is design document section 7.3.
 - **Owed agents.** When the gateway gives up on a report with a `returned` reason it records that
   the agent is owed a replay: one small row per agent, in the supervisor's table beside the held
   reports (so a restart of the upstream process keeps it), counted by `yuzu_gw_guardian_owed_agents`
@@ -3008,10 +3010,9 @@ read "What can still be lost" below before you rely on it.
     while the row is owed, until the agent answers `held` again), and while the
     replay gate is shut (the server cannot be reached, which is when reports are given up) none is sent
     for as long as it stays shut. In a test with the gate shut, no signal was sent in 300 s; that is the
-    length of the test, not a limit. What keeps the later reports in the agent's copy is the freeze the
-    one hold started. The agent half (a later agent release, not built) is bound to keep every report frozen until the
-    agent answers the replay round with `done`, including the reports given up after `held` (the
-    design document, section 7.3, "What `held` covers"), but no released agent does: until one
+    length of the test, not a limit. What keeps the later reports in the agent's copy is that the
+    agent discards nothing for its age: only an ack, its size cap or its resend cap removes a report
+    (design document section 7.3, "What `held` covers"). No released agent keeps a copy yet: until one
     does, treat a long outage as a risk of losing the reports given up late in it, not as covered.
   - `replay` goes to an owed agent only while the gateway is able to take what comes back: the
     upstream client is running, the circuit breaker is closed (or half open with a Guardian report
@@ -3565,8 +3566,8 @@ What the first deployment of the hold and replay should expect, stated plainly:
   with a backoff that climbs to 10 minutes, so it comes round about every 11 minutes (a design
   estimate, not measured) until the server refuses it as permanent (`rejected`, only once the server
   change exists), a newer report of its rule replaces it, or an operator acts. The agent half
-  is planned never to drop a report that is the current verdict of its rule for being replayed,
-  so the cycle is visible, on `yuzu_gw_guardian_owed_oldest_age_seconds`, and not ended by a count.
+  drops a report after 8 resends only while acks keep arriving (its `replay_stuck` count); with no ack
+  for that agent the cycle stays visible on `yuzu_gw_guardian_owed_oldest_age_seconds`.
 - **Agents behind one NAT address, or one IPv6 /64, share one quarter of the hold.** In an outage
   they reach `peer_full` sooner and recover about half as fast. Setting `guardian_hold_peer_divisor`
   to 1 turns the bound off at the price of letting one address take the whole hold; the key is read at

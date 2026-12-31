@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""Static lexical gate over agents/core/src/agent.cpp: the Guardian report copy and resend (#11101).
+
+The copy and its thread are unit-tested in guardian_resend_tail.hpp; the AgentImpl wiring has no
+gRPC seam (#1492), so nothing else notices if it is removed. Pinned here:
+
+  1. Both report writers call guardian_resend_.keep() and set the ack opt-in AFTER the unsendable
+     refusal and the link-down check, and BEFORE the Write.
+  2. The custody signals are handled in the `__guard__` branch BEFORE the `!guardian_` check and
+     guardian_->dispatch, and reply SUCCESS only.
+  3. The stream is announced before the Guardian sink is published, the thread is started there,
+     disconnected() runs before the sink is reset, and quiesce_run_workers() joins it.
+  4. The resender member is declared after guardian_sink_stream_ (destroyed before it) and before
+     the DEX observer and the engine (which both send through it).
+  5. No GuardianEngine lock and no detached thread in guardian_resend_tail.hpp.
+
+`//` comments are stripped and whitespace collapsed before matching. Carries an in-memory mutation
+self-test. Lexical only.
+
+Usage: python3 tests/test_agent_guardian_resend_wiring_lexical.py
+"""
+import re
+import sys
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+AGENT_CPP = ROOT / "agents" / "core" / "src" / "agent.cpp"
+TAIL_HPP = ROOT / "agents" / "core" / "src" / "guardian_resend_tail.hpp"
+
+
+def normalise(src):
+    return re.sub(r"[ \t\n\r\f\v]+", " ", re.sub(r"//.*", "", src))
+
+
+def problems(agent_src, tail_src):
+    t, h, out = normalise(agent_src), normalise(tail_src), []
+    opt_in = (r"if \( ?guardian_resend_\.keep\( ?{ev}, ?resp\.payload\(\) ?\) ?\) "
+              r"resp\.set_output\( ?yuzu::agent::guardian_resend::kAckOptIn ?\); ")
+    if not re.search(r"if \( ?!guardian_sink_stream_ ?\) return LegacySendOutcome::LinkDown; "
+                     + opt_in.replace("{ev}", "ev")
+                     + r"return guardian_sink_stream_->Write\(", t):
+        out.append("emit_guardian_event no longer keeps the report between the link check and the Write (1)")
+    if not re.search(r"if \( ?!guardian_sink_stream_ ?\) return SendResult::Retain; "
+                     + opt_in.replace("{ev}", "wire_ev")
+                     + r"ok = guardian_sink_stream_->Write\(", t):
+        out.append("send_guardian_outbox_entry no longer keeps the report between the link check and the Write (1)")
+
+    signal = re.search(r"guardian_resend_\.on_signal\( ?cmd\.action\(\), ?cmd\.command_id\(\), ?"
+                       r"cmd\.payload\(\), ?guardian_ != nullptr ?\)", t)
+    engine_check = t.find("if (!guardian_) { resp.set_status(pb::CommandResponse::FAILURE);")
+    dispatch = t.find("guardian_->dispatch(cmd)")
+    if not signal or engine_check < 0 or dispatch < 0 or not signal.start() < engine_check < dispatch:
+        out.append("the custody signals are no longer handled before the engine check and dispatch (2)")
+    else:
+        block = t[signal.start():engine_check]
+        if "FAILURE" in block or "resp.set_status(pb::CommandResponse::SUCCESS);" not in block:
+            out.append("a custody signal reply is no longer SUCCESS only (2)")
+        if "continue;" not in block:
+            out.append("a custody signal can fall through to dispatch (2)")
+
+    published = t.find("guardian_sink_stream_ = stream;")
+    connected = t.find("guardian_resend_.connected();")
+    started = t.find("guardian_resend_.start(")
+    if published < 0 or not 0 <= connected < published or started < 0 or not started < published:
+        out.append("the stream is no longer announced and the thread started before the sink is published (3)")
+    if not re.search(r"guardian_resend_\.disconnected\(\); \{ std::lock_guard lock\(stream_write_mu_\); "
+                     r"guardian_sink_stream_\.reset\(\); \}", t):
+        out.append("disconnected() no longer runs before the sink is reset (3)")
+    quiesce = re.search(r"void quiesce_run_workers\(\) noexcept \{(.*?)update_thread_\.join\(\); \}", t)
+    if not quiesce or "guardian_resend_.stop();" not in quiesce.group(1):
+        out.append("quiesce_run_workers() no longer joins the resender thread (3)")
+
+    order = [t.find("std::shared_ptr<SubscribeStream> guardian_sink_stream_;"),
+             t.find("yuzu::agent::GuardianResender guardian_resend_;"),
+             t.find("std::unique_ptr<ISignalObserver> dex_observer_;"),
+             t.find("std::unique_ptr<GuardianEngine> guardian_;")]
+    if min(order) < 0 or order != sorted(order):
+        out.append("guardian_resend_ is no longer declared between the sink stream and its senders (4)")
+
+    if "detach(" in h or re.search(r"\bmtx_\b", h):
+        out.append("guardian_resend_tail.hpp detaches a thread or takes an engine lock (5)")
+    return out
+
+
+AGENT_MUTATIONS = [
+    ("legacy keep removed", "if (guardian_resend_.keep(ev, resp.payload()))", "if (false)"),
+    ("spark keep removed", "if (guardian_resend_.keep(wire_ev, resp.payload()))", "if (false)"),
+    ("signals skip when there is no engine", "guardian_ != nullptr)", "true)"),
+    ("connected removed", "guardian_resend_.connected();", ""),
+    ("start removed", "guardian_resend_.start(", "(void)("),
+    ("disconnected removed", "guardian_resend_.disconnected();", ""),
+    ("join removed", "guardian_resend_.stop();", ""),
+    ("member declared after the engine", "    yuzu::agent::GuardianResender guardian_resend_;\n", ""),
+]
+TAIL_MUTATIONS = [
+    ("detached thread", "thread_.join();", "thread_.detach();"),
+]
+
+
+class ResendWiring(unittest.TestCase):
+    agent = AGENT_CPP.read_text(encoding="utf-8")
+    tail = TAIL_HPP.read_text(encoding="utf-8")
+
+    def test_clean(self):
+        self.assertEqual(problems(self.agent, self.tail), [])
+
+    def test_mutations_are_caught(self):
+        for name, old, new in AGENT_MUTATIONS:
+            with self.subTest(name):
+                self.assertEqual(self.agent.count(old), 1, f"stale mutation pattern: {name}")
+                self.assertTrue(problems(self.agent.replace(old, new), self.tail), name)
+        for name, old, new in TAIL_MUTATIONS:
+            with self.subTest(name):
+                self.assertEqual(self.tail.count(old), 1, f"stale mutation pattern: {name}")
+                self.assertTrue(problems(self.agent, self.tail.replace(old, new)), name)
+
+
+if __name__ == "__main__":
+    sys.exit(unittest.main(verbosity=1))

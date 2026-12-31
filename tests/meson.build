@@ -368,6 +368,7 @@ agent_test_exe = executable(
     'unit/test_guardian_arm_heartbeat.cpp', # rung 9c PR-3
     'unit/test_guardian_baseline_heartbeat.cpp', # #5605
     'unit/test_guardian_health_heartbeat.cpp',
+    'unit/test_guardian_resend_tail.cpp', # #11101: the agent's copy of sent reports
     'unit/test_guardian_backend_heartbeat.cpp',
     'unit/test_guardian_unsupported_heartbeat.cpp',
     'unit/test_plugin_heartbeat_tags.cpp', # #1567: plugin KV -> heartbeat tag bridge (pure, lambda-fed)
@@ -6322,6 +6323,15 @@ test('status-tag class table completeness lexical gate (ADR-0073 D1)',
 test('agent guardian sender-refusal wiring lexical gate (#5690)',
   _python3_test,
   args: [files('test_agent_guardian_refusal_wiring_lexical.py')],
+  suite: 'agent',
+  timeout: 30,
+)
+
+# #11101: the agent's copy of sent Guardian reports is wired into AgentImpl send, signal, stream
+# and teardown paths that have no gRPC seam. Carries its own in-memory mutation self-test.
+test('agent guardian report resend wiring lexical gate (#11101)',
+  _python3_test,
+  args: [files('test_agent_guardian_resend_wiring_lexical.py')],
   suite: 'agent',
   timeout: 30,
 )

@@ -133,6 +133,9 @@ GuardianHealthStats all_nonzero_stats() {
     s.detach_post_commit_failures = 17;    // #5404
     s.claims_dropped_at_stop = 18;         // #5404
     s.ack_maint_exceptions = 19;           // #5404
+    s.evicted_current = 31;                // #11101
+    s.replay_stuck = 32;                   // #11101
+    s.unacked = 33;                        // #11101
     s.rules_skipped = 21;                  // #7658
     s.rules_rebuilt_unhealthy = 22;        // #7658
     s.valve_forced_reapplies = 24;         // #10475
@@ -188,6 +191,9 @@ TEST_CASE("guardian health: agent emit keys bind exactly to the server table",
         {"yuzu.guardian_detach_post_commit_failures", "17"},   // #5404
         {"yuzu.guardian_claims_dropped_at_stop", "18"},        // #5404
         {"yuzu.guardian_ack_maint_exceptions", "19"},          // #5404
+        {"yuzu.guardian_evicted_current", "31"},               // #11101
+        {"yuzu.guardian_replay_stuck", "32"},                  // #11101
+        {"yuzu.guardian_unacked", "33"},                       // #11101
         {"yuzu.guardian_rules_skipped", "21"},                 // #7658
         {"yuzu.guardian_rules_rebuilt_unhealthy", "22"},       // #7658
         {"yuzu.guardian_valve_forced_reapplies", "24"},        // #10475

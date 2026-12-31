@@ -11,6 +11,14 @@ A statement elsewhere on this page that a rollback, a mixed fleet or an in-place
 
 Running `dev` between releases? Some entries below describe changes on `dev` that are not in a release yet. For what a `git pull` of `dev` changed, run the repository script `python3 scripts/whats-new.py` (`--versions` for the version bumps, rebuild notes and Docker image bumps); see `changelog.d/README.md`.
 
+## Behaviour change: agents keep sent Guardian reports until the gateway acknowledges them (#11101)
+
+**Upgrade order: server, then gateway, then agents.** An agent with this change releases its copy of a report only when the gateway sends an acknowledgement, which the gateway sends when the server answers `acknowledged=true`. A server from before #11076 answers `acknowledged=true` even when it failed to store a report, and the agent would then discard a report nobody stored.
+
+- **Behind a gateway with no acknowledgement** an upgraded agent sends nothing again unasked. It answers `hold` and `replay`, holds at most 384 reports (768 KiB), and reports them as `yuzu.guardian_unacked`.
+- **Directly connected agents** get no acknowledgement in this release and behave the same way.
+- **To do.** Nothing beyond the order. No configuration or data migration.
+
 ## Behaviour change: fleet and host topology replies are returned only after their access row is saved
 
 **Not a Breaking lead:** no flag or route is added or removed. A server whose audit store is writable serves these routes.

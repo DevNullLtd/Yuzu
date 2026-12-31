@@ -77,7 +77,7 @@ inline constexpr std::array<std::string_view, 6> kIntervalKeys = {
 /// Every static state key the agent core emits, in byte order. `yuzu.uptime_s`
 /// is listed while the agent still emits it; ADR-0073 D1 retires it in slice 5
 /// (for `yuzu.started_at`), and that change edits this list.
-inline constexpr std::array<std::string_view, 141> kStateKeys = {
+inline constexpr std::array<std::string_view, 144> kStateKeys = {
     "yuzu.agent_version",
     "yuzu.arch",
     "yuzu.clock_jumps",
@@ -121,6 +121,7 @@ inline constexpr std::array<std::string_view, 141> kStateKeys = {
     "yuzu.guardian_disarm_pending_age_seconds",
     "yuzu.guardian_disarms_retained",
     "yuzu.guardian_drain_exceptions",
+    "yuzu.guardian_evicted_current",
     "yuzu.guardian_fix_disabled",
     "yuzu.guardian_fix_reports_dropped",
     "yuzu.guardian_fix_writes_stalled",
@@ -169,6 +170,7 @@ inline constexpr std::array<std::string_view, 141> kStateKeys = {
     "yuzu.guardian_orphan_disarms_started",
     "yuzu.guardian_outbox_backpressure_drops",
     "yuzu.guardian_priority_demoted",
+    "yuzu.guardian_replay_stuck",
     "yuzu.guardian_retained_tombstones",
     "yuzu.guardian_rules_rebuilt_unhealthy",
     "yuzu.guardian_rules_skipped",
@@ -180,6 +182,7 @@ inline constexpr std::array<std::string_view, 141> kStateKeys = {
     "yuzu.guardian_sweep_health_query_failures",
     "yuzu.guardian_sweep_snapshot_failures",
     "yuzu.guardian_tombstones_released_by_reaper",
+    "yuzu.guardian_unacked",
     "yuzu.guardian_unhealthy_refreshed",
     "yuzu.guardian_unhealthy_suppressed",
     "yuzu.guardian_valve_forced_reapplies",

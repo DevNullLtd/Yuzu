@@ -166,6 +166,15 @@ inline constexpr char kGuardianDisarmPendingAgeTag[] = "yuzu.guardian_disarm_pen
 /// deadline, a CURRENT count. Sparse (0 omits); structurally absent while prefer_spark_ is false.
 inline constexpr char kGuardianFixWritesStalledTag[] = "yuzu.guardian_fix_writes_stalled";
 
+/// #11101, the agent's copy of sent reports (guardian_resend_tail.hpp), all sparse and rolled up as
+/// a fleet SUM. evicted_current: cumulative reports the copy lost to its size cap, or too large to
+/// keep. replay_stuck: cumulative reports dropped after eight resends while acks were arriving.
+/// unacked: the CURRENT number of reports held. The two loss counts move only once an ack has been
+/// received on the connection.
+inline constexpr char kGuardianEvictedCurrentTag[] = "yuzu.guardian_evicted_current";
+inline constexpr char kGuardianReplayStuckTag[] = "yuzu.guardian_replay_stuck";
+inline constexpr char kGuardianUnackedTag[] = "yuzu.guardian_unacked";
+
 /// M1 health-stream telemetry (F5: widened from a single scalar to a stats struct, mirroring
 /// GuardianJournalStats in guardian_journal_heartbeat.hpp, now that there are three sibling
 /// counters instead of one; #4783 commit 4 added the legacy-sink loss-visibility pair; a
@@ -194,6 +203,9 @@ struct GuardianHealthStats {
     std::uint64_t claims_dropped_at_stop{0};          ///< #5404 P1
     std::uint64_t ack_maint_exceptions{0};            ///< #5404 P2
     std::uint64_t fix_writes_stalled{0};              ///< engine-owned, a current count
+    std::uint64_t evicted_current{0};                 ///< #11101: agent-owned (the report copy)
+    std::uint64_t replay_stuck{0};                    ///< #11101: agent-owned (the report copy)
+    std::uint64_t unacked{0};                         ///< #11101: agent-owned, a current count
     std::uint64_t rules_skipped{0};                   ///< #7658: engine-owned, filled by the engine
     std::uint64_t rules_rebuilt_unhealthy{0};         ///< #7658: engine-owned, filled by the engine
     std::uint64_t valve_forced_reapplies{0};          ///< #10475: engine-owned, filled by the engine
@@ -256,6 +268,12 @@ void emit_guardian_health_heartbeat_tags(TagMap& tags, const GuardianHealthStats
         tags[kGuardianAckMaintExceptionsTag] = std::to_string(s.ack_maint_exceptions);
     if (s.fix_writes_stalled != 0)
         tags[kGuardianFixWritesStalledTag] = std::to_string(s.fix_writes_stalled);
+    if (s.evicted_current != 0)
+        tags[kGuardianEvictedCurrentTag] = std::to_string(s.evicted_current);
+    if (s.replay_stuck != 0)
+        tags[kGuardianReplayStuckTag] = std::to_string(s.replay_stuck);
+    if (s.unacked != 0)
+        tags[kGuardianUnackedTag] = std::to_string(s.unacked);
     if (s.rules_skipped != 0)
         tags[kGuardianRulesSkippedTag] = std::to_string(s.rules_skipped);
     if (s.rules_rebuilt_unhealthy != 0)

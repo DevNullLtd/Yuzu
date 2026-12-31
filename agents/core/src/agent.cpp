@@ -86,6 +86,7 @@ __declspec(allocate(".CRT$XCB"))
 #include "guardian_arm_heartbeat.hpp"     // emit_guardian_arm_heartbeat_tags (rung 9c PR-3)
 #include "guardian_backend.hpp"           // GuardianBackend, guardian_backend_from_state/label (F7)
 #include "guardian_health_heartbeat.hpp"  // emit_guardian_health_heartbeat_tags (M1)
+#include "guardian_resend_tail.hpp"       // the copy of sent Guardian reports (#11101)
 #include "guardian_baseline_heartbeat.hpp" // emit_guardian_baseline_* heartbeat tags (#4045, #5605)
 #include "guardian_baseline_persister.hpp" // kBaselineShutdownGrace (#4045; static_assert below)
 #include "guardian_boot_epoch.hpp"         // claim_guardian_boot_epoch (UP-14)
@@ -2905,6 +2906,41 @@ public:
                 }
                 spdlog::info("Subscribe stream opened - waiting for commands");
 
+                // #11101: before the sink is published, so what the copy holds now is exactly what
+                // an earlier stream carried. The two callbacks run on the one resender thread.
+                guardian_resend_.connected();
+                try {
+                    guardian_resend_.start(
+                        [this](const std::string& payload) {
+                            pb::CommandResponse resp;
+                            resp.set_plugin("__guard__");
+                            resp.set_action("event");
+                            resp.set_status(pb::CommandResponse::SUCCESS);
+                            resp.set_payload(payload);
+                            resp.set_output(yuzu::agent::guardian_resend::kAckOptIn);
+                            std::lock_guard lock(stream_write_mu_);
+                            return guardian_sink_stream_ &&
+                                   guardian_sink_stream_->Write(resp, grpc::WriteOptions());
+                        },
+                        [this](const std::string& command_id) {
+                            pb::CommandResponse resp; // the `done` that ends a replay round
+                            resp.set_command_id(command_id);
+                            resp.set_plugin("__guard__");
+                            resp.set_action("replay");
+                            resp.set_status(pb::CommandResponse::SUCCESS);
+                            resp.set_output("done");
+                            resp.mutable_sent_at()->set_millis_epoch(
+                                std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::system_clock::now().time_since_epoch())
+                                    .count());
+                            std::lock_guard lock(stream_write_mu_);
+                            return guardian_sink_stream_ &&
+                                   guardian_sink_stream_->Write(resp, grpc::WriteOptions());
+                        });
+                } catch (const std::exception& e) {
+                    spdlog::error("Guardian report resend thread did not start: {}", e.what());
+                }
+
                 // Step 4: publish this stream as the Guardian sink target and wire
                 // the event-sink now the stream is up and BEFORE any push arrives, so
                 // a guard started by a push has a live sink. Drift events ship as a
@@ -3789,6 +3825,7 @@ public:
                                 // outbox's own capacity-rejection counter, previously wired to
                                 // NOTHING in production - an on-call operator had no fleet
                                 // signal for a chronic main-outbox jam. Sparse: 0 omits its tag.
+                                const auto resend = guardian_resend_.stats(); // #11101
                                 emit_guardian_health_heartbeat_tags(
                                     tags,
                                     GuardianHealthStats{
@@ -3811,7 +3848,10 @@ public:
                                         // (the #5403 disarm_deadline_elapsed count rides
                                         // collect_guardian_spark_health_tags below)
                                         .legacy_sink_dropped_unwired =
-                                            guardian_->legacy_sink_dropped_unwired()});
+                                            guardian_->legacy_sink_dropped_unwired(),
+                                        .evicted_current = resend.evicted,
+                                        .replay_stuck = resend.capped,
+                                        .unacked = resend.unacked});
                                 // F7 (#2298 rung 2): per-type CURRENT count of rules classified
                                 // Unsupported (neither backend enforces them) - fleet-loud via
                                 // mech_unsupported_total, sparse (0 omits its tag).
@@ -4647,8 +4687,11 @@ public:
                         // undeduplicated for this one command.
                     }
 
-                    spdlog::info("Received command: plugin={}, action={}, id={}", cmd.plugin(),
-                                 cmd.action(), cmd.command_id());
+                    // #11101: the gateway's `ack` can arrive every second; it is not worth a line.
+                    if (cmd.plugin() != kDedupBypassPlugin || cmd.action() != "ack") {
+                        spdlog::info("Received command: plugin={}, action={}, id={}", cmd.plugin(),
+                                     cmd.action(), cmd.command_id());
+                    }
 
                     // Reserved-name dispatch — must run before the plugin match
                     // loop so a third-party plugin cannot shadow Guardian (the
@@ -4662,6 +4705,22 @@ public:
                                             std::chrono::system_clock::now().time_since_epoch())
                                             .count();
                         resp.mutable_sent_at()->set_millis_epoch(epoch_ms);
+                        // #11101: `ack`, `hold` and `replay` are about the report copy, not the
+                        // engine. Answered SUCCESS or not at all: a FAILURE would tell the gateway
+                        // that this agent keeps no copy.
+                        const auto custody = guardian_resend_.on_signal(
+                            cmd.action(), cmd.command_id(), cmd.payload(), guardian_ != nullptr);
+                        if (custody.handled) {
+                            if (custody.reply) {
+                                resp.set_plugin("__guard__");
+                                resp.set_action(cmd.action());
+                                resp.set_status(pb::CommandResponse::SUCCESS);
+                                resp.set_output(custody.reply);
+                                std::lock_guard lock(stream_write_mu_);
+                                stream->Write(resp, grpc::WriteOptions());
+                            }
+                            continue;
+                        }
                         if (!guardian_) {
                             resp.set_status(pb::CommandResponse::FAILURE);
                             resp.set_exit_code(1);
@@ -4923,6 +4982,7 @@ public:
                 // a guard. Guards keep running across the reconnect; the next iteration
                 // republishes the new stream and the heartbeat reconcile (M5) catches up
                 // any generation missed while the link was down.
+                guardian_resend_.disconnected(); // #11101: stop any resend round
                 {
                     std::lock_guard lock(stream_write_mu_);
                     guardian_sink_stream_.reset();
@@ -5273,6 +5333,9 @@ private:
         std::lock_guard lock(stream_write_mu_);
         if (!guardian_sink_stream_)
             return LegacySendOutcome::LinkDown;
+        // #11101: copied BEFORE the Write, so an ack cannot arrive ahead of the entry.
+        if (guardian_resend_.keep(ev, resp.payload()))
+            resp.set_output(yuzu::agent::guardian_resend::kAckOptIn);
         return guardian_sink_stream_->Write(resp, grpc::WriteOptions()) ? LegacySendOutcome::Sent
                                                                         : LegacySendOutcome::WriteFailed;
     }
@@ -5346,6 +5409,8 @@ private:
             std::lock_guard lock(stream_write_mu_);
             if (!guardian_sink_stream_)
                 return SendResult::Retain; // link down between reconnects; keep + retry (A3)
+            if (guardian_resend_.keep(wire_ev, resp.payload()))
+                resp.set_output(yuzu::agent::guardian_resend::kAckOptIn);
             ok = guardian_sink_stream_->Write(resp, grpc::WriteOptions());
         } // stream_write_mu_ released before any I/O below — a slow/blocked log write must never
           // stall every other sender on this stream (heartbeats, command responses, the legacy
@@ -5881,6 +5946,9 @@ private:
         keepalive_stop_.store(true, std::memory_order_release);
         if (keepalive_thread_.joinable())
             keepalive_thread_.join();
+        // #11101: the resender writes through stream_write_mu_. It checks for the stop between
+        // reports, and the stream is already dead here, so a Write in flight fails.
+        guardian_resend_.stop();
         sync_stop_.store(true, std::memory_order_release);
         cancel_ctx(sync_ctx_); // unblock an in-flight ReportInventory before joining
         if (sync_thread_.joinable())
@@ -6133,6 +6201,10 @@ private:
     // via active_io_workers()/hard_exit.hpp, same contract as (2) the DEX observer's
     // OS-callback threads, still synchronous and drained by dex_observer_->stop().
     std::shared_ptr<SubscribeStream> guardian_sink_stream_;
+    // #11101: the copy of sent Guardian reports and its one resender thread. Declared AFTER
+    // stream_write_mu_ + guardian_sink_stream_ (its thread writes through both, so it is destroyed
+    // first) and BEFORE dex_observer_ and guardian_, which both send reports through it.
+    yuzu::agent::GuardianResender guardian_resend_;
     // Fleet-wide DEX signal observer (multi-signal). Declared AFTER stream_write_mu_
     // + guardian_sink_stream_ (same reasoning as guardian_): its OS-callbacks emit
     // through emit_guardian_event(), so its dtor (which stop()s the subscriptions +
