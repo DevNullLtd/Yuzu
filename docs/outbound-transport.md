@@ -308,7 +308,7 @@ that follows runs inside the tunnel.
 | `write_failed` | The CONNECT could not be written. A proxy that refused and reset the connection before the CONNECT was written also reads as this, with status 0 |
 | `read_failed` | The answer could not be read |
 | `closed` | The proxy closed before the blank line, or the socket was shut down locally |
-| `deadline` | The deadline had passed before a send or read, or while waiting; a failure noticed after it also reads as this. A service that is not a proxy and stays silent after a banner ends here too |
+| `deadline` | The deadline had passed before a send or read, or while waiting; a failed send or read, or a close, noticed after it also reads as this. A service that is not a proxy and stays silent after a banner ends here too |
 | `head_too_large` | No blank line within 8,192 bytes |
 | `malformed` | The status line is not of the form above |
 | `refused` | A status of three digits starting 1 to 5, outside 2xx, other than 407 (a 1xx included) |
@@ -316,17 +316,21 @@ that follows runs inside the tunnel.
 | `second_session` | A second TLS session started on the same context |
 
 Another thread may shut the socket down but never close it. The exchange then reads `write_failed`,
-`closed` or `deadline`, or, if the cut lands after the answer, ends with `none` on a dead socket.
+`closed` or `deadline`, or, if the cut lands after the answer, ends as that answer decides (for
+a 2xx: `none`, on a dead socket).
 
 **What a caller must do.**
 
 - Write no request unless the handshake succeeded and the tunnel is open. The tunnel speaks only of
   the exchange.
+- Verify the certificate against the target's name with the connection's own trust settings. The proxy
+  is not trusted.
 - Give the connection up if `arm` returns false.
 - Ignore SIGPIPE process-wide: after a fault OpenSSL writes with `write()`, which raises it on a
   socket that was shut down.
 - Apply `proxy_sign_in_allowed` to the address it connects to before it passes a credential.
-- Connect only to an address that was judged, and judge every address a name resolves to.
+- Connect only to an address that was judged, and judge every address a name resolves to. Judge the
+  address it asks the proxy for as well as the proxy's own address.
 - Use one tunnel per context, one SSL, one connection and one thread at a time. A second handshake
   on the same SSL does not run the exchange. Do not call `SSL_clear` or `SSL_dup` on that SSL, and do
   not set a per-SSL info callback: it replaces the context's.

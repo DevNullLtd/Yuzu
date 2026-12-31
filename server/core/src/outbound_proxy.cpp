@@ -1,8 +1,8 @@
 /// @file outbound_proxy.cpp
-/// The server's forward proxy setting (outbound_proxy.hpp): the shape of `HOST:PORT`, the shape of
+/// A forward proxy setting (outbound_proxy.hpp, no caller): the shape of `HOST:PORT`, the shape of
 /// `user:password`, the one `Basic` header value, and the sign-in address rule.
 ///
-/// The credential is copied once, into the header value, and the caller's string is wiped on every
+/// The credential is encoded once, into the header value, and the caller's string is wiped on every
 /// path out of `make`. The header is built straight into a wiping buffer: no intermediate
 /// `std::string` ever holds the Base64 text or the plain credential after `make` returns.
 

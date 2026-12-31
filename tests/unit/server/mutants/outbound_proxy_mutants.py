@@ -12,9 +12,7 @@ only ever read: their SHA-256 is checked before and after the run.
   * A mutant is run on its named killer case only (the fourth member), at most 120 s. It is KILLED
     when the build succeeds, the run matches as many cases as the baseline does for that name, and
     at least one fails. A build failure, a timeout, a crash or a patch whose anchor is not found
-    exactly once is an ERROR, never a kill. One exception: a timeout of a mutant listed in
-    WEDGES_HANDSHAKE is reported as KILLED (timeout), because that mutant leaves the client
-    waiting in a handshake that cannot finish, so the case cannot end.
+    exactly once is an ERROR, never a kill.
   * --check-anchors also checks that each killer name occurs in the name of a TEST_CASE.
   * No test of these units needs Postgres.
 
@@ -178,7 +176,8 @@ MUTANTS = [
         ("        if (Clock::now() >= deadline_) // checked before every send, the first included\n            return fail(TunnelFault::Deadline, fd);\n", "")],
      T + "a deadline that has already passed is a Deadline and sends nothing"),
     ("33-failed-socket-not-shut-down", "outbound_tunnel.cpp", [
-        ("        ::shutdown(fd, SHUT_RDWR); // never close: the library owns the descriptor", "")],
+        ("        ::shutdown(fd, SHUT_RDWR); // never close: the library owns the descriptor",
+         "        static_cast<void>(fd);")],
      T + "when the proxy fails the exchange the descriptor stays open and is shut down"),
     ("34-failed-socket-closed-not-shut-down", "outbound_tunnel.cpp", [
         ("::shutdown(fd, SHUT_RDWR); // never close", "::close(fd); // never close")],
@@ -397,9 +396,6 @@ MUTANTS = [
      T + "a CONNECT that has to wait for room in the send queue arrives whole and once"),
 ]
 
-# Mutants that leave the client waiting in a handshake that cannot finish: the killer case cannot
-# end, so a timeout counts as a kill for these and for no other mutant.
-WEDGES_HANDSHAKE = {"33-failed-socket-not-shut-down"}
 RUN_LIMIT = 120  # seconds for one mutant's killer case
 
 
@@ -429,8 +425,11 @@ def catch_spec(killer):
 
 def matching_cases(exe, killer):
     """How many cases `exe` selects for `killer`, by --list-tests (nothing is run)."""
-    run = subprocess.run([str(exe), catch_spec(killer), "--list-tests"], capture_output=True,
-                         text=True, timeout=60)
+    try:
+        run = subprocess.run([str(exe), catch_spec(killer), "--list-tests"], capture_output=True,
+                             text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"listing the cases for {killer!r} ran past 60 s") from None
     m = re.search(r"^(\d+) matching test cases?", run.stdout, re.M)
     if not m or int(m.group(1)) == 0:
         raise RuntimeError(f"no case matches {killer!r}")
@@ -621,9 +620,7 @@ def main():
                     verdict = (f"KILLED (run, {f} cases failed)" if n == expected and f
                                else f"SURVIVED ({n} cases, {f} failed)")
                 except subprocess.TimeoutExpired:
-                    verdict = ("KILLED (timeout: the handshake wedged)"
-                               if name in WEDGES_HANDSHAKE
-                               else f"ERROR: the killer case ran past {RUN_LIMIT} s")
+                    verdict = f"ERROR: the killer case ran past {RUN_LIMIT} s"
                 except (RuntimeError, ValueError) as e:
                     verdict = f"ERROR: {e}"
                 ok = ok and verdict.startswith("KILLED")

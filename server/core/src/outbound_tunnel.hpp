@@ -27,7 +27,8 @@
 ///
 /// THREADS. The request thread runs the callback and reads the state. Another thread may shut
 /// the socket down, never close it. The callback then reads WriteFailed, Closed or Deadline, or,
-/// if the cut lands after the answer, ends with None on a dead socket.
+/// if the cut lands after the answer, ends as that answer decides (for a 2xx: None, on a dead
+/// socket).
 ///
 /// LIFETIME. `arm` stores `this` in the context's ex data, so the tunnel must outlive every use
 /// of the context. It cannot be copied or moved. The module logs nothing and never returns the
@@ -36,6 +37,8 @@
 /// CALLER OBLIGATIONS.
 ///  - Write no request unless the handshake succeeded AND `open()` is true. `open()` speaks only of
 ///    the exchange.
+///  - Verify the certificate against the target's name with the connection's own trust settings.
+///    The proxy is not trusted.
 ///  - If `arm` returns false, give the connection up.
 ///  - Ignore SIGPIPE process-wide: after a fault OpenSSL writes with `write()`, which raises it on
 ///    a socket that was shut down.
@@ -78,8 +81,8 @@ enum class TunnelFault : std::uint8_t {
     WriteFailed,   ///< the request could not be written
     ReadFailed,    ///< the answer could not be read
     Closed,        ///< the proxy closed before the blank line, or the socket was shut down locally
-    Deadline,      ///< the deadline had passed before a send or read, or while waiting; a failure
-                   ///< noticed after it also reads as this
+    Deadline,      ///< the deadline had passed before a send or read, or while waiting; a failed
+                   ///< send or read, or a close, noticed after it also reads as this
     HeadTooLarge,  ///< no blank line within kMaxTunnelHeadBytes
     Malformed,     ///< the status line is not `HTTP/1.0|1.1`, a space, three digits starting 1 to
                    ///< 5, then a space or CR

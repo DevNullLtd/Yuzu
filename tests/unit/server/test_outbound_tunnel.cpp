@@ -10,9 +10,9 @@
  * tunnel.
  *
  * Nothing here uses a fixed port, a file or an HTTP library. Every wait has an absolute bound, and
- * no result depends on how long a wait took. Every thread is joined on every path (a test that
- * fails mid-way still stops and joins its proxy), and SIGPIPE is blocked on the threads that write
- * to a socket the other side has shut down.
+ * a case that checks how long a run took allows seconds of slack. Every thread is joined on every
+ * path (a test that fails mid-way still stops and joins its proxy), and SIGPIPE is blocked on the
+ * threads that write to a socket the other side has shut down.
  */
 
 #include "../../../server/core/src/outbound_tunnel.hpp"
@@ -117,7 +117,7 @@ struct BioFree {
 using BioPtr = std::unique_ptr<BIO, BioFree>;
 
 /// Owns one file descriptor and closes it when it goes out of scope, also when a REQUIRE or a
-/// constructor throws. `release()` gives it up without a close. File-local: this file is built
+/// constructor throws. File-local: this file is built
 /// alone by the mutation script, so it cannot share a helper with another test file.
 class OwnedFd {
 public:
@@ -136,7 +136,6 @@ public:
     ~OwnedFd() { reset(); }
 
     [[nodiscard]] int get() const noexcept { return fd_; }
-    [[nodiscard]] int release() noexcept { return std::exchange(fd_, -1); }
     void reset() noexcept {
         if (fd_ >= 0)
             ::close(fd_);
@@ -226,7 +225,7 @@ public:
 
     [[nodiscard]] int client() const noexcept { return client_.get(); }
     /// The proxy thread owns its end from here on.
-    [[nodiscard]] int take_proxy() noexcept { return proxy_.release(); }
+    [[nodiscard]] OwnedFd take_proxy() noexcept { return std::move(proxy_); }
 
 private:
     OwnedFd client_;
@@ -328,11 +327,10 @@ void count_hello(int write_p, int, int content_type, const void* buf, std::size_
 
 class ScriptedProxy {
 public:
-    /// Takes over `proxy_fd` at once: it is closed on every path, a constructor that throws
-    /// included.
-    ScriptedProxy(int proxy_fd, int client_fd, Script script)
-        : end_(proxy_fd), fd_(proxy_fd), client_fd_(client_fd), stop_fd_(::eventfd(0, EFD_CLOEXEC)),
-          script_(std::move(script)) {
+    /// Owns `proxy_end`: it is closed on every path, a constructor that throws included.
+    ScriptedProxy(OwnedFd proxy_end, int client_fd, Script script)
+        : end_(std::move(proxy_end)), fd_(end_.get()), client_fd_(client_fd),
+          stop_fd_(::eventfd(0, EFD_CLOEXEC)), script_(std::move(script)) {
         if (stop_fd_.get() < 0)
             throw std::runtime_error("eventfd");
         thread_ = std::thread([this] { run(); });
@@ -686,7 +684,7 @@ struct Opts {
     std::string address = "192.0.2.7";
     std::uint16_t port = 8443;
     std::string auth;
-    Clock::duration window = kWindow; // the tunnel's deadline, from the start of the run
+    Clock::duration window = kWindow; // the tunnel's deadline, from just before the handshake
     bool nonblocking = false;
     int version = 0; // both sides
     bool hrr = false;
@@ -747,9 +745,17 @@ Outcome run(Script script, const Opts& o = {}) {
     Outcome out;
     SocketPair sp;
     const bool expect_hang_up_from_module = script.then != Then::Tls;
+    // The socket is made ready before the proxy starts, so that `drain_after` counts from a full
+    // queue.
+    if (o.nonblocking)
+        make_nonblocking(sp.client());
+    if (o.cut_write_first)
+        ::shutdown(sp.client(), SHUT_WR);
+    if (o.fill_send_queue)
+        out.prefilled = fill_send_queue(sp.client());
     ScriptedProxy proxy(sp.take_proxy(), sp.client(), std::move(script));
-    // The deadline starts here, after the setup above and just before the handshake, so that the
-    // time the setup takes never counts against it.
+    // The deadline starts here, after the socket and the proxy are ready: only making and arming
+    // the tunnel and the SSL come between it and the handshake.
     out.deadline = Clock::now() + o.window;
     auto tun = ob::ProxyTunnel::make(o.address, o.port, buffer_of(o.auth), out.deadline);
     REQUIRE(tun);
@@ -757,12 +763,6 @@ Outcome run(Script script, const Opts& o = {}) {
     const SslPtr ssl(SSL_new(ctx.get()));
     REQUIRE(ssl);
     REQUIRE(SSL_set_fd(ssl.get(), sp.client()) == 1);
-    if (o.nonblocking)
-        make_nonblocking(sp.client());
-    if (o.cut_write_first)
-        ::shutdown(sp.client(), SHUT_WR);
-    if (o.fill_send_queue)
-        out.prefilled = fill_send_queue(sp.client());
 
     out.connected = ssl_connect(ssl.get(), sp.client());
     out.finished = Clock::now();
@@ -1741,6 +1741,7 @@ TEST_CASE("tunnel: when the proxy fails the exchange the descriptor stays open a
         CHECK_FALSE(out.open);
         CHECK(out.fd_open);
         CHECK(out.fd_shut_down);
+        CHECK(out.seen.after == 0); // no ClientHello followed the CONNECT
     }
 }
 

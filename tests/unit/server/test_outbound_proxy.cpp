@@ -322,7 +322,7 @@ TEST_CASE("outbound_proxy: the longest credential's header is accepted by the tu
         ob::ProxyTunnel::make("10.0.0.7", (*p)->port(), (*p)->authorization(),
                               std::chrono::steady_clock::now() + std::chrono::seconds(5));
     REQUIRE(tunnel != nullptr);
-    CHECK(tunnel->fault() == ob::TunnelFault::NotStarted);
+    CHECK((tunnel->fault() == ob::TunnelFault::NotStarted));
 }
 
 TEST_CASE("outbound_proxy: authorization() is a fresh copy each time and the proxy keeps its own",
