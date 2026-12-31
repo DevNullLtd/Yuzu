@@ -726,7 +726,7 @@ FAMILIES = {
 # REGRESSION LOCK, not seam progress.
 #
 # KNOWN LIMITS of "store-definition-free" here (include-closure only, same as every family):
-#   - a header that merely FORWARD-DECLARES a store (`auth.hpp`, `authz_gates.hpp`,
+#   - a header that merely FORWARD-DECLARES a store (`auth_types.hpp`, `authz_gates.hpp`,
 #     `dex_routes.hpp`, `preflight_routes.hpp`) is allowed; calling through it needs
 #     the full definition, which the closure walk would catch.
 #   - external angle headers (`<sqlite3.h>`, `<libpq-fe.h>`) are opaque to the walk;

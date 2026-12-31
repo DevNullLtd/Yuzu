@@ -1207,8 +1207,9 @@ public:
     // Text inputs are length-capped (`kMaxEnrollmentTextLength`) and rejected on
     // an embedded NUL (`StoreError::InvalidInput`), never silently truncated.
 
-    /// Shared with `auth::AuthManager` (defined in auth_types.hpp, which must not
-    /// include this header): the create result and the atomic-consume outcome.
+    /// Shared with `auth::AuthManager` (auth.hpp must not include this header;
+    /// the types are defined in auth_types.hpp): the create result and the
+    /// atomic-consume outcome.
     using CreatedEnrollmentToken = auth::CreatedEnrollmentToken;
     using ConsumeEnrollResult = auth::ConsumeEnrollResult;
 

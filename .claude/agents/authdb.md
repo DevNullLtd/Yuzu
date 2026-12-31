@@ -66,7 +66,7 @@ canonical list lives here. For broader auth/RBAC/crypto context, defer to the
   never owned by `AuthDB` itself.
 - `server/core/src/pg/secret_codec.{hpp,cpp}` — ADR-0010 envelope encryption;
   `AuthDB` is its first production consumer (`mfa_totp_secret`).
-- `server/core/src/auth.{hpp,cpp}` — In-process `AuthManager`; holds a
+- `server/core/include/yuzu/server/{auth,auth_types}.hpp`, `server/core/src/auth.cpp` — In-process `AuthManager`; holds a
   non-owning `AuthDB*` via `set_auth_db()`. (NOT `auth_manager.{hpp,cpp}` —
   that filename does not exist in this repo.)
 - `server/core/src/auth_routes.{hpp,cpp}` — REST surface (`/api/settings/users`,

@@ -6793,7 +6793,7 @@ config-as-seed-only / fresh-start, role-field ignored, gate-level audit,
 MFA fail-closed on secret-read failure, cleanup cadence, snapshot-and-release
 publishing) live in `.claude/agents/authdb.md` — the AuthDB review agent
 loads them on any change to `auth_db.{hpp,cpp}` / `auth_routes.{hpp,cpp}` /
-`auth.{hpp,cpp}`.
+`auth.{hpp,cpp}` / `auth_types.hpp`.
 
 ### Availability coupling and the transient-blip ride-out (#2396)
 

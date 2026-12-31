@@ -2,6 +2,23 @@
 
 #include <yuzu/server/auth_types.hpp>
 
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <filesystem>
+#include <functional>
+#include <mutex>
+#include <optional>
+#include <shared_mutex>
+#include <span>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
 namespace yuzu::server::auth {
 
 class AuthManager {
@@ -167,7 +184,7 @@ public:
     /// caller's nullopt→401 path already covers this. `duration` is assumed
     /// already clamped to the configured `--jit-max-elevation-secs` cap by the
     /// caller; the durable grant additionally stamps `elevation_issued_at` so
-    /// the `kMaxElevationWindow` ceiling (auth.hpp) can bound it wall-clock.
+    /// the `kMaxElevationWindow` ceiling (auth_types.hpp) can bound it wall-clock.
     std::optional<std::chrono::system_clock::time_point>
     elevate_session(const std::string& token, std::chrono::seconds duration);
 
@@ -858,7 +875,7 @@ public:
     /// deployment still mints `user` unconditionally (thin-slice-compatible).
     /// The session's `auth_source` is `"saml"`. `last_activity_at` is stamped
     /// per the standing invariant: any new session-creation site MUST stamp it
-    /// or the idle-eviction gate will instantly expire the session (auth.hpp §78).
+    /// or the idle-eviction gate will instantly expire the session (see `Session::last_activity_at`, auth_types.hpp).
     ///
     /// ADR-2001 PR4a — the session's STABLE `username` (authorization
     /// principal) is `saml::saml_principal_id(entity_id, name_id)`
