@@ -16,7 +16,7 @@ kind: InstructionDefinition
 metadata:
   id: device.network.netstat_attribution
   displayName: Network Connections with Process Attribution
-  version: 1.0.0
+  version: 1.0.1
   description: >
     Enumerates all active TCP/UDP connections and listening sockets on
     the endpoint, resolving the owning process for each and returning

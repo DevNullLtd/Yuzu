@@ -16874,3 +16874,21 @@ tests:
         exp_samples:
           - labels: 'ALERTS{alertname="YuzuOutboundRetentionLockHeld", alertstate="firing", job="yuzu", target="payload", severity="warning"}'
             value: 1
+
+  # ── YuzuAuthDeviceKeyNotReady (#8307) ───────────────────────────────────
+
+  # CASE - a replica that failed to load the known-device cookie key fires, and only that replica.
+  # A replica with no series at all (--auth-mode=sso-only) stays quiet.
+  - interval: 1m
+    name: known-device cookie key - a failed load fires per instance
+    input_series:
+      - series: 'yuzu_auth_device_key_ready{job="yuzu",instance="s1"}'
+        values: "0x30"
+      - series: 'yuzu_auth_device_key_ready{job="yuzu",instance="s2"}'
+        values: "1x30"
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="YuzuAuthDeviceKeyNotReady", alertstate="firing"}'
+        eval_time: 10m
+        exp_samples:
+          - labels: 'ALERTS{alertname="YuzuAuthDeviceKeyNotReady", alertstate="firing", instance="s1", job="yuzu", severity="warning"}'
+            value: 1
