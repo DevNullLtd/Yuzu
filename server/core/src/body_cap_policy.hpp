@@ -687,9 +687,10 @@ inline constexpr BodyCapEntry kBodyCapTable[] = {
     {kBodyCapAnyMethod, "/api/v1/config", 16u * 1024, false, "config", kJsonValuesOff},
 
     // /api/v1/inventory/software/normalization/ — the software-title curation REST v1 routes
-    // (software_curation_routes.cpp). The body-bearing routes are POST .../aliases (one JSON
-    // object of at most eight strings, each capped at 256 bytes by the handler) and POST
-    // .../queue/{key}/reject (bodyless); the GETs (status, queue) are bodyless. 64 KiB is
+    // (software_curation_routes.cpp). The body-bearing routes are PUT .../products/governance-status
+    // (three fields, norm_key at most 770 bytes), POST .../aliases (one JSON object of at most eight
+    // strings, each capped at 256 bytes by the handler) and POST .../queue/{key}/reject (bodyless);
+    // the GETs (status, queue, products) are bodyless. 64 KiB is
     // generous headroom over that shape while holding an unauthenticated flood 64x under the
     // 4 MiB catch-all (the admission gate runs in the handler, after httplib buffers the body).
     // ANY method: the GET siblings share the prefix (rule 4 in the routed-concern row).

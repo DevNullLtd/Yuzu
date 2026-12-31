@@ -64,6 +64,10 @@
 /// outside `kCategories` is written to the dimension as `other` (its `category` column is
 /// constrained to that set).
 ///
+/// `products.governance_status` and `products.managed` (ADR-3018 Decision 15) are outside that
+/// contract: they are never copied to `title_dimension`, so a write of them cannot change a
+/// title's resolution and takes no normalisation lock and no sentinel.
+///
 /// Normaliser contract: every stored key (`product_aliases.raw_name`, `products.norm_key`,
 /// `title_dimension` resolutions) is derived with `normalize_title`, `normalize_vendor` and
 /// `alias_key`. There is no normaliser-version column; a change to the output of any of
@@ -120,6 +124,9 @@ struct ProductRow {
     std::string cpe_product; ///< our own pack/curated column; "" when unset
     std::string origin;      ///< "matcher" | "pack" | "curated" | "birth"
     std::string category;    ///< closed vocabulary, see software_normalization_pack.hpp
+    // v3: operator governance tags.
+    std::string governance_status{"none"}; ///< "approved" | "prohibited" | "evaluation" | "none"
+    bool managed{false};                   ///< managed-application flag
 };
 
 /// One match link: how a raw (source, raw_name, raw_publisher) triple resolved
@@ -293,6 +300,13 @@ public:
     /// drill. AUTHORITATIVE read: `std::nullopt` on a store/pool/query degrade
     /// (NEVER a silent empty); an empty value = a genuinely empty registry.
     [[nodiscard]] std::optional<std::vector<ProductRow>> list_products(int limit);
+
+    /// Set one product's governance tags. `status` is one of the four `governance_status` words
+    /// (the column CHECK refuses any other). A value holding the updated row; a value holding
+    /// `std::nullopt` when no product has that `norm_key`; `std::unexpected(kDegraded)` on a
+    /// store/pool/query failure. No normalisation lock and no dimension sentinel (see above).
+    [[nodiscard]] std::expected<std::optional<ProductRow>, RegistryReadError>
+    set_governance(std::string_view norm_key, std::string_view status, bool managed);
 
     /// All match links for one product, (source, raw_name)-sorted, capped.
     /// AUTHORITATIVE read: `std::nullopt` on a degrade. A `product_id <= 0` is

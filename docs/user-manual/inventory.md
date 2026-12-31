@@ -923,6 +923,29 @@ document and the plugin kill switches reach the machines.
 
 ## Reading the inventory
 
+**When a row reads `unconfirmed` because the device is silent.** A software or component row
+reads `current` only while its device keeps reporting. Once the device's last accepted
+installed-software report (a full one or a hash-only poll) is more than 72 hours old, measured
+on the database clock, every row of that device reads `unconfirmed` (a switched-off facet still
+reads `disabled`). This applies to the software lists and their `status` filter, every export
+format (CSV, JSON, JSONL and XLSX), the component totals (`devices_unconfirmed`), each host
+facet's `row_status` and the `component_coverage=incomplete` filter. The 72 hours are fixed
+(three missed reports at the default daily interval), so a device whose group collects every 72
+hours or less often reads `unconfirmed` between its reports. On a row, `last_seen` is the
+device's last accepted report, which the 72 hours count from; `last_confirmed_at` (or
+`component_last_confirmed_at`) is when the facet last sent its rows in a full or delta section.
+The hourly component totals pick a silent device up at their next refresh.
+
+The Hardware list and record (`/api/v1/hardware`, `list_hardware_ci`, `get_hardware_ci`) carry
+a `status` of `current` or `unconfirmed` with the same window, counted from when the device was
+last heard from; `last_seen` is its last-confirmed time. The amber `stale` mark after 48 hours
+is a separate, earlier signal and does not change the status. The dashboard Hardware list and record
+pages show an `unconfirmed` pill on the same rule. The installed-software list
+inside a device record carries no per-row status, and the record's `status` is about contact
+with the device only: the list is unconfirmed when the record's `software_last_seen` is `0`,
+`null` or more than 72 hours old.
+
+
 The data lands in the Postgres schema **`software_inventory_store`**:
 
 - `installed_software(agent_id, name, version, publisher, install_date, kind,
@@ -1287,7 +1310,7 @@ Three REST reads show how installed-software collection is going. Parameters and
 [REST API](rest-api.md#get-apiv1inventorysoftwarehosts).
 
 - **`GET /api/v1/inventory/software/plugin-health`** is the fleet view: one entry per facet (collector) with the number of devices in each status, the share timing out or failing, collection time and bytes read (p50, p95, max) and the ten slowest devices. Start here.
-- **`GET /api/v1/inventory/software/hosts`** and **`/hosts/{agent_id}`** are the per-device view: each device's last report time and, per facet, the status, the short `token` explaining it, when it was last confirmed, and what the last collection cost. Use `q` to find a device by hostname or agent id among the devices the roster holds (seen in the last 30 days, the newest 100,000: a search that finds nothing proves nothing while `roster_truncated` is `true`, and a device quiet for over 30 days is listed but not matched; tracked by #7790), and `last_synced_before` to list devices that have gone quiet. `component_coverage=incomplete` (with `component_kind`) lists the devices whose component inventory is incomplete: never sent, switched off, status-only, partial or still in the first-collection hold ([The Daily Sync](daily-sync.md#which-devices-have-incomplete-coverage)); it is REST only, and the MCP tool `list_software_hosts` does not take it yet.
+- **`GET /api/v1/inventory/software/hosts`** and **`/hosts/{agent_id}`** are the per-device view: each device's last report time and, per facet, the status, the short `token` explaining it, when it was last confirmed, and what the last collection cost. Use `q` to find a device by hostname or agent id among the devices the roster holds (seen in the last 30 days, the newest 100,000: a search that finds nothing proves nothing while `roster_truncated` is `true`, and a device quiet for over 30 days is listed but not matched; tracked by #7790), and `last_synced_before` to list devices that have gone quiet. `component_coverage=incomplete` (with `component_kind`) lists the devices whose component inventory is incomplete: never sent, switched off, status-only, partial, silent for more than 72 hours or still in the first-collection hold ([The Daily Sync](daily-sync.md#which-devices-have-incomplete-coverage)); it is REST only, and the MCP tool `list_software_hosts` does not take it yet.
 - **`GET /api/v1/inventory/software/summary`** gives devices reporting and stale (no report for 48 hours), install, removal and upgrade counts for the last 24 hours and 7 days, and the catalogue size.
 
 **MCP access.** Each read has an MCP twin that returns the same `data` object as the route: `list_software_hosts`, `get_software_host`, `list_software_changes`, `get_software_summary` and `get_software_plugin_health`. They need the same `Inventory:Read` grant, apply the same management-group scope, and are strict about input: an unknown argument or an out-of-range value is refused where the REST route clamps. A device outside the caller's scope and an unknown device answer the same not-found.
@@ -1577,8 +1600,8 @@ place, **Hardware** and **Software**, each its own page:
     OS, component, version (and where it was read from), path, the application folder it
     sits in, status and **Last synced**; it has no install type or last-confirmed column.
     **Last synced** turns amber after 48 hours. **Load more rows** continues from the
-    cursor. For component searches the count card also shows how many of the devices were
-    not confirmed by their last report, with a link that lists only those; installs searches
+    cursor. For component searches the count card also shows how many of the devices are
+    **Not confirmed, or silent for 72 h**, with a link that lists only those; installs searches
     carry no such figure because the model does not return one. An account scoped to
     management groups gets the rows on its own devices and no fleet count (a count of part
     of the fleet could be read as the whole), and a store that does not answer shows a retry
@@ -2274,6 +2297,15 @@ The server turns every distinct installed-software title into a stable identity 
 - **Metrics and alerts.** `yuzu_software_titles{norm_status}`, `yuzu_software_unnormalized_ratio` (install-weighted, the headline coverage figure), `yuzu_software_normalization_curation_queue_size`, `yuzu_software_normalization_pack_info{pack_version}` and the job's run, duration and last-success series. `YuzuSoftwareNormalizationStale` fires when no clean tick has completed for over two hours; `YuzuSoftwareNormalizationFailing` fires when two hourly ticks fail within three hours. The ratio is not exported until the title list has had a first non-empty read, and it keeps its last value if the list later becomes empty; an empty list is never reported as a perfect score.
 - **When the catalogue rollup stalls.** The job's title list is rebuilt by the hourly catalogue rollup, so it inherits that rollup's limits, including its scale ceiling of about 6,000 endpoints. When the rollup stops completing, the title list stops refreshing, the normalisation gauges freeze at their last values and no new title is picked up, while the job itself keeps ticking cleanly, so neither normalisation alert fires. The signal is the catalogue rollup's own alerts (`YuzuInventoryCatalogRollupStale` and `YuzuInventoryCatalogRollupFailing`): check them first.
 
+### Product governance status
+
+Each catalogue product carries two labels an operator sets through the [REST API](rest-api.md#catalogue-product-governance-status) or MCP:
+
+- **`governance_status`**: `approved`, `prohibited`, `evaluation` or `none` (the default).
+- **`managed`**: whether the product is a managed application (default `false`).
+
+No rule acts on either value: marking a product `prohibited` blocks, removes and alerts on nothing. Setting them does not change how titles resolve to products, and replacing the alias pack keeps them. There is no page for them. `GET /api/v1/inventory/software/normalization/products` lists them, and the MCP tools `list_software_products` and `set_software_product_governance` list and set them (see [MCP tools](mcp.md)).
+
 ### Software lifecycle (server store)
 
 The server keeps the dates after which a software title or an operating system version is past support, so a later software view can say whether an installed version is supported. The store, the evaluator and the REST routes that import, list and remove the imported rule set exist so far: nothing reads the evaluated state yet (no REST route, MCP tool, page or background job), and no host reports lifecycle dates yet.
@@ -2360,11 +2392,48 @@ and levels the agent sends.
   one. A consumer takes the
   derived cells from every row of a full walk; a delta pull does not deliver them on a record
   whose stored content did not change (see [REST API](rest-api.md)).
+  Ten OS and posture values ride in the same `ci` object, each `null` when the agent sent no
+  value, and each with a status-only section. A failed or unsupported read gives its reason on the
+  section. A section that reads `ok` beside a `null` value has no reason: the read answered and
+  held no value (for example an OS with no release name, a Windows host in no directory site, or a
+  machine with no hypervisor). Linux does not read MDM enrolment, so `mdm_enrolled` and
+  `mdm_provider` are always `null` there, and that alone adds no reason to `mgmt`.
+
+  | Field | Windows | Linux | macOS | Section |
+  |---|---|---|---|---|
+  | `os_display_version` | `DisplayVersion`, else `ReleaseId` | `VERSION_ID` of `/etc/os-release` | product version | `os_display_version` |
+  | `timezone` | the Windows zone name | the zoneinfo name | the zoneinfo name | `timezone` |
+  | `last_boot` | unix seconds, floored to a minute | the same | the same | `last_boot` |
+  | `os_install_date` | unix seconds, the registry `InstallDate` | the creation time of `/` | the Setup Assistant completion time | `install_date` |
+  | `directory_site` | the directory site | `null` (not read) | `null` (not read) | `site` |
+  | `encryption_summary` | `full`, `partial` or `none` | `null` (not derivable) | `full`, `partial` or `none` (APFS volumes) | `encryption` |
+  | `mdm_enrolled` | `true` or `false` | `null` | `true` or `false` | `mgmt` |
+  | `mdm_provider` | the host of the discovery URL | `null` | the management server host | `mgmt` |
+  | `vm_flag` | `yes` or `no` | `yes` or `no` | `yes` or `no` | `virt` |
+  | `hypervisor` | the hypervisor of a guest or hypervisor host | the same | the same | `virt` |
+
+  `timezone` is the operating system's own name, so a Windows name and an IANA name for one place
+  are different strings. `encryption_summary` comes from the per-volume states of the `bitlocker`
+  answer: `full` when every volume is `encrypted`, `none` when every volume is `not_encrypted` or
+  `suspended` (an encrypted volume with protection suspended counts as off), and `partial`
+  otherwise. It is `null` with `agent:encryption_unknown` when a volume is `encrypting`,
+  `decrypting` or `unknown`, the listing is partial or the answer lists no volume, and on Linux,
+  where the listing names encrypted containers only (an empty listing included), with
+  `agent:encryption_summary_not_derivable`. A failed read
+  replaces the stored value with `null`; a read that does not complete keeps the stored record.
+  `vm_role` is derived by the server when the record is served: `physical`, `vm`, `cloud_pc` (a
+  virtual machine whose model contains `Cloud PC` or `Windows 365`) or `unknown` (no `vm_flag`).
+  The two model names follow the vendor's device-filter guide and were not checked on such a
+  host. It is not stored and does not change `content_hash` or `changed_at`. The Hardware page
+  does not show these eleven fields; read them from REST or MCP.
   `blob_version` says which format an agent last sent. A device whose agent is still on
   the original format has **no** section rows stored — read that as "not stored", not
   "the device has none". A section reported `constrained` with reason `server_cap:<n>`
   means the server kept only the first `n` rows; `server:machine_id_shape` on the
   `machine_id` section means the reported machine ID was not a hash and was discarded;
+`server:value_shape` on the `last_boot`, `install_date`, `encryption`, `mgmt` or `virt` section
+means a value outside its vocabulary (unix seconds of at most 19 digits; `full`, `partial` or
+`none`; `true` or `false`; `yes` or `no`) was discarded and the section is served `constrained`;
   `server:row_count_mismatch` means the rows stored for the section no longer match the count
   recorded when the device last synced in full (rows were lost outside the product, for example
   a partial database restore), so the section is served `constrained` and incomplete with its
@@ -2384,7 +2453,7 @@ and levels the agent sends.
   rows, so no device sync clears it. The verdict is recomputed on every read, so a transient
   provider fault may clear on a later read; a persistent one needs an operator to fix the server's
   OpenSSL provider or FIPS configuration (for example `openssl list -providers` in the server's
-  environment). None of the tokens is stored: all are worked out each time the record is read,
+  environment). None of the mismatch or digest tokens is stored: all are worked out each time the record is read,
   so they never appear in the `device_ci_section` query further down. Each faulted section of a
   read composed is also counted in `yuzu_hardware_section_integrity_total` ([Metrics](metrics.md#hardware-record-section-integrity-metric-7159)).
   Reading the record again does not clear either mismatch token (it may clear
@@ -2433,7 +2502,9 @@ and levels the agent sends.
 - **Delta pulls and the removals feed.** A scheduled pull into an external CMDB reads only what
   changed: `GET /api/v1/hardware-ci?changed_since=<value>` returns the records whose content
   changed at or after the value (each row carries `changed_at`), and the first response of a walk
-  carries `next_changed_since` to keep for the next run. A delta never says that a device is gone.
+  carries `next_changed_since` to keep for the next run. `last_boot` is part of the content, so a
+  restart changes `content_hash` and `changed_at`; uptime itself is not sent. A delta never says
+  that a device is gone.
   That signal is the device removals feed, `GET /api/v1/inventory/removals?removed_since=<value>`
   (MCP: `list_device_removals`): one tombstone per decommissioned device, holding the `agent_id` and
   `removed_at` only (no serial, MAC address or system UUID), kept for 90 days, with `complete_since`

@@ -44,8 +44,8 @@ Each capability is rated on two axes:
 > outside its own domain, and each entry counts once against its `T1`/`T2`/`T3` tier label.
 > Reproduce with:
 > `awk '/^### [0-9]+\.[0-9]+/ { if ($0 ~ /:white_check_mark:/) d++; else if ($0 ~ /:large_orange_diamond:/) p++; else if ($0 ~ /:x:/) n++ } END { print d, p, n, d+p+n }' docs/capability-map.md`
-> → `223 50 51 324`. Tier tallies (`Foundation`=T1, `Advanced`=T2, `Future`=T3) add the same
-> awk pattern filtered on `` `T1` ``/`` `T2` ``/`` `T3` `` → T1 `55 2 2 59`, T2 `156 35 28 219`,
+> → `223 51 50 324`. Tier tallies (`Foundation`=T1, `Advanced`=T2, `Future`=T3) add the same
+> awk pattern filtered on `` `T1` ``/`` `T2` ``/`` `T3` `` → T1 `55 2 2 59`, T2 `156 36 27 219`,
 > T3 `12 13 21 46`.
 > **v4.1 re-verification (2026-11-14).** A row-by-row audit of this file against the code (taken
 > at dev @ 54c5c2b37, 2026-11-13) was applied here and its claims re-checked against the code at
@@ -67,10 +67,10 @@ Each capability is rated on two axes:
 
 ```
 Foundation   [==============================--]  55/59 done  (93%) (2 partial)
-Advanced     [=======================---------]  156/219 done  (71%) (35 partial)
+Advanced     [=======================---------]  156/219 done  (71%) (36 partial)
 Future       [========------------------------]  12/46 done  (26%) (13 partial)
 ─────────────────────────────────────────────────────────────────
-Overall      [======================----------]  223/324 done  (69%) (50 partial)
+Overall      [======================----------]  223/324 done  (69%) (51 partial)
 ```
 
 | Domain | Total | Done | Partial | Not Started |
@@ -101,7 +101,7 @@ Overall      [======================----------]  223/324 done  (69%) (50 partial
 | 24. Integration and Extensibility | 11 | 9 | 0 | 2 |
 | 25. Connector Framework | 5 | 0 | 0 | 5 |
 | 26. Inventory Repositories | 4 | 0 | 1 | 3 |
-| 27. Software Licensing & Entitlements (SLE) | 6 | 1 | 2 | 3 |
+| 27. Software Licensing & Entitlements (SLE) | 6 | 1 | 3 | 2 |
 | 28. Response Visualization | 9 | 5 | 2 | 2 |
 | 29. Consumer Applications | 4 | 0 | 1 | 3 |
 | 30. Scope Walking & Result Sets | 4 | 3 | 1 | 0 |
@@ -114,11 +114,11 @@ Overall      [======================----------]  223/324 done  (69%) (50 partial
 | 37. Internal PKI / Certificate Authority | 9 | 8 | 1 | 0 |
 | 38. Server Storage Substrate — PostgreSQL | 4 | 4 | 0 | 0 |
 | 39. Headless Platform — Engine Principals & On-Behalf-Of (ADR-1005) | 5 | 4 | 0 | 1 |
-| **Subtotal (domains 1–39)** | **300** | **217** | **40** | **43** |
+| **Subtotal (domains 1–39)** | **300** | **217** | **41** | **42** |
 | 40. Reflex — Agent-Local Automated Response | 4 | 0 | 0 | 4 |
 | 41. Cryptographic Asset Inventory | 8 | 2 | 2 | 4 |
 | 42. Endpoint Security Posture | 12 | 4 | 8 | 0 |
-| **TOTAL** | **324** | **223** | **50** | **51** |
+| **TOTAL** | **324** | **223** | **51** | **50** |
 
 > **Scaffolded vs production-quality.** The percentages above measure feature presence, not enterprise hardening. "Done" means "implemented and functional" — not "hardened, observable, and proven at large-fleet scale" on every domain. Known gaps at the §-level (e.g. configurable heartbeat in §1.2, unified diagnostics bundle in §1.3, runtime plugin install in §1.5) remain even where a domain is marked Done. The `docs/capability-agentic-audit-2026-05.md` audit (figures as of 2026-05 — its counts predate this v4.1 tally) is the source for the production-quality dimension; subsequent reviews should keep it current.
 
@@ -1334,9 +1334,9 @@ Partial. `ProductRegistryStore` (`server/core/src/product_registry_store.{hpp,cp
 
 Not implemented (the `software_licensing` sync parser explicitly skips entitlement records). Entitlement records (product, metric-typed quantity — seats in v1 — license_type, term/renewal, cost) from five sources. Compliance calculation: installed vs. entitled with over/under-licensed reporting (ADR-3018 Decision 12; non-seat metrics stored faithfully, evaluated per the ADR's Direction ladder).
 
-### 27.4 Software Tags :x: `T2`
+### 27.4 Software Tags :large_orange_diamond: `T2`
 
-Not implemented. Server-side tags on product registry entries for categorization (approved, prohibited, eval). Usable in Management Group rules.
+Partial. Each catalogue product carries a governance status (`approved`, `prohibited`, `evaluation` or `none`) and a managed-application flag, set and listed over REST (`GET /api/v1/inventory/software/normalization/products`, `PUT .../products/governance-status`) and MCP (`list_software_products`, `set_software_product_governance`). No rule acts on either value. **Missing:** free-form tags and use in Management Group rules.
 
 ### 27.5 License Compliance Dashboard :x: `T2`
 
@@ -1593,7 +1593,7 @@ Source #1 (`agents/core/src/sync_source_installed_software.{hpp,cpp}`) → born-
 
 ### 35.3 Device CI (Hardware/OS Identity) :white_check_mark: `T2` *(verified 2026-11-14)*
 
-**Regraded 2026-11-14: Partial → Done (ingest + read surface shipped).** Source #3 (`agents/core/src/sync_source_device_ci.{hpp,cpp}`) → born-on-Postgres `DeviceInventoryStore` (`server/core/src/device_inventory_store.{hpp,cpp}`) — serial/UUID/MAC, GDPR-personal-data / works-council-relevant per CLAUDE.md's routed-concerns table — with versioned record sections. Read surface: the `/hardware` and `/hardware/ci` dashboard pages, `GET /api/v1/hardware` and `GET /api/v1/hardware/{id}`, the repair routes `POST /api/v1/hardware/{id}/sync` and `POST /api/v1/hardware/sync`, and MCP `list_hardware_ci` / `get_hardware_ci` (registry records in `mcp_tools_hardware.cpp`) plus `sync_hardware_software`; the store is in `/readyz`. Caveat: "CMDB-style" means serial/UUID correlation keys only — there is no external CMDB connector (§25.5). *(Evidence: `server/core/src/hardware_routes.cpp`; `docs/user-manual/inventory.md`.)*
+**Regraded 2026-11-14: Partial → Done (ingest + read surface shipped).** Source #3 (`agents/core/src/sync_source_device_ci.{hpp,cpp}`) → born-on-Postgres `DeviceInventoryStore` (`server/core/src/device_inventory_store.{hpp,cpp}`) — serial/UUID/MAC, GDPR-personal-data / works-council-relevant per CLAUDE.md's routed-concerns table — with versioned record sections and the OS and posture values (release name, time zone, last boot, install date, directory site, encryption summary, MDM enrolment and provider, virtual-machine flag and hypervisor, with a server-derived `vm_role`; REST and MCP, not the Hardware pages). Read surface: the `/hardware` and `/hardware/ci` dashboard pages, `GET /api/v1/hardware` and `GET /api/v1/hardware/{id}`, the repair routes `POST /api/v1/hardware/{id}/sync` and `POST /api/v1/hardware/sync`, and MCP `list_hardware_ci` / `get_hardware_ci` (registry records in `mcp_tools_hardware.cpp`) plus `sync_hardware_software`; the store is in `/readyz`. Caveat: "CMDB-style" means serial/UUID correlation keys only — there is no external CMDB connector (§25.5). *(Evidence: `server/core/src/hardware_routes.cpp`; `docs/user-manual/inventory.md`.)*
 
 ### 35.4 Software Catalogue and `/inventory` Dashboard :white_check_mark: `T2` *(verified 2026-09-07)*
 

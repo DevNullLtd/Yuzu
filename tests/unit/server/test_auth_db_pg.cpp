@@ -4466,12 +4466,101 @@ TEST_CASE("AuthDB upsert_sso_identity asserts, clears and re-asserts the adminis
     REQUIRE(h.db.upsert_sso_identity(p, "https://idp.example", "sub-9", "N", "oidc").has_value());
     CHECK(idp_fact(h.conn.get(), p).group_null);
 
-    // A deactivated row stays deactivated (is_active untouched) while the fact is still written.
-    run_sql(h.conn.get(), "UPDATE auth.users SET is_active = FALSE WHERE username = '" + p + "'");
+    // A deactivated row stays deactivated (is_active untouched) and takes no fact, so a retry
+    // cannot refresh the assertion time. The row is deactivated directly, leaving an earlier
+    // fact in place, to show the sign-in itself removes it.
     sign_in("grp-admin");
-    CHECK(scalar(h.conn.get(), "SELECT is_active::text FROM auth.users WHERE username = $1", {p}) ==
-          "false");
-    CHECK(idp_fact(h.conn.get(), p).group == "grp-admin");
+    run_sql(h.conn.get(), "UPDATE auth.users SET is_active = FALSE WHERE username = '" + p + "'");
+    for (int i = 0; i < 2; ++i) {
+        sign_in("grp-admin");
+        CHECK(scalar(h.conn.get(), "SELECT is_active::text FROM auth.users WHERE username = $1",
+                     {p}) == "false");
+        f = idp_fact(h.conn.get(), p);
+        CHECK(f.group_null);
+        CHECK(f.at_null);
+    }
+}
+
+TEST_CASE("AuthDB upsert_sso_identity: an older sign-in cannot restore the administrator-group "
+          "fact, a demotion always clears it, last_seen_at never moves back",
+          "[pg][auth_db][idp_admin_fact]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    Harness h{db.dsn()};
+    const std::string p = "oidc:https://idp.example#order";
+    const auto sign_in = [&](const std::string& group) {
+        auto r = h.db.upsert_sso_identity(p, "https://idp.example", "order", "N", "oidc", group);
+        REQUIRE(r.has_value());
+        return *r;
+    };
+    // Stands for a row written by a sign-in whose transaction began after this one's.
+    const auto newer_sign_in_wrote = [&](const std::string& set_fact) {
+        run_sql(h.conn.get(), "UPDATE auth.users SET last_seen_at = now() + interval '1 hour', " +
+                                  set_fact + " WHERE username = '" + p + "'");
+    };
+    const auto seen = [&] {
+        return scalar(h.conn.get(), "SELECT last_seen_at::text FROM auth.users WHERE username = $1",
+                      {p});
+    };
+
+    sign_in("grp-admin");
+    newer_sign_in_wrote("idp_admin_group = NULL, idp_admin_asserted_at = NULL"); // a demotion
+    const auto newest = seen();
+    // The older administrator sign-in does not restore the fact, twice over: the first must not
+    // have moved last_seen_at back for the second to pass.
+    for (int i = 0; i < 2; ++i) {
+        const auto change = sign_in("grp-admin");
+        CHECK(change.previous_group.empty());
+        CHECK(change.stored_group.empty());
+        CHECK(idp_fact(h.conn.get(), p).group_null);
+        CHECK(seen() == newest);
+    }
+
+    // A demoting sign-in always clears, even when the row looks newer (a database clock that
+    // stepped back must not hold off a demotion), and last_seen_at still does not move back.
+    newer_sign_in_wrote("idp_admin_group = 'grp-admin', idp_admin_asserted_at = now()");
+    const auto before_demotion = seen();
+    const auto change = sign_in("");
+    CHECK(change.previous_group == "grp-admin");
+    CHECK(change.stored_group.empty());
+    CHECK(idp_fact(h.conn.get(), p).group_null);
+    CHECK(seen() == before_demotion);
+}
+
+TEST_CASE("AuthDB upsert_sso_identity reports the recorded group before and after each write",
+          "[pg][auth_db][idp_admin_fact]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    Harness h{db.dsn()};
+    const std::string p = "oidc:https://idp.example#pre";
+    const auto expect = [&](const std::string& group, const std::string& before) {
+        auto r = h.db.upsert_sso_identity(p, "https://idp.example", "pre", "N", "oidc", group);
+        REQUIRE(r.has_value());
+        CHECK(r->previous_group == before);
+        CHECK(r->stored_group == group);
+    };
+    expect("g1", "");   // INSERT arm
+    expect("g1", "g1"); // re-assertion: no transition
+    expect("g2", "g1");
+    expect("", "g2");
+    expect("", "");
+}
+
+TEST_CASE("AuthDB remove_user clears the administrator-group fact",
+          "[pg][auth_db][idp_admin_fact]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    Harness h{db.dsn()};
+    const std::string p = "oidc:https://idp.example#gone";
+    const std::string other = "oidc:https://idp.example#stays";
+    for (const auto& [who, sub] : {std::pair<std::string, std::string>{p, "gone"},
+                                   std::pair<std::string, std::string>{other, "stays"}})
+        REQUIRE(h.db.upsert_sso_identity(who, "https://idp.example", sub, "N", "oidc", "grp-admin")
+                    .has_value());
+    auto removed = h.db.remove_user(p);
+    REQUIRE(removed.has_value());
+    CHECK(*removed);
+    const auto f = idp_fact(h.conn.get(), p);
+    CHECK(f.group_null);
+    CHECK(f.at_null);
+    CHECK(idp_fact(h.conn.get(), other).group == "grp-admin");
 }
 
 TEST_CASE("AuthDB upsert_sso_identity refuses an embedded NUL in the group and leaves the fact",
@@ -4583,7 +4672,7 @@ TEST_CASE("AuthDB upsert_sso_identity bounds its lock wait and fails closed on a
     PgConn locker = connect(db.dsn());
     run_sql(locker.get(), "BEGIN");
     run_sql(locker.get(), "SELECT 1 FROM auth.users WHERE username = '" + p + "' FOR UPDATE");
-    std::optional<std::expected<void, AuthDBError>> res;
+    std::optional<std::expected<yuzu::server::auth::SsoAdminFactChange, AuthDBError>> res;
     std::chrono::steady_clock::duration waited{};
     {
         std::jthread t([&] {
@@ -4592,7 +4681,7 @@ TEST_CASE("AuthDB upsert_sso_identity bounds its lock wait and fails closed on a
                                            "grp-admin");
             waited = std::chrono::steady_clock::now() - start;
         });
-        CHECK(yuzu::test::wait_for_pg_lock_waiter(db.dsn(), "%INSERT INTO auth.users%"));
+        CHECK(yuzu::test::wait_for_pg_lock_waiter(db.dsn(), "%FOR NO KEY UPDATE%"));
     } // joins once the bounded lock wait expires, with the row lock still held
     run_sql(locker.get(), "ROLLBACK");
     REQUIRE(res.has_value());

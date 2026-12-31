@@ -6,13 +6,13 @@
 #include "device_ci_section_digest.hpp" // the one digest function the store also writes with
 #include "device_ci_kinds.hpp" // the section registry: kind order and declared columns (constexpr only)
 #include "hardware_derived_facts.hpp" // read-time derived cells (pure; no store, no sections)
+#include "software_list_model.hpp"    // kRowUnconfirmedAfterS
 #include "tag_store.hpp" // TagStore::validate_key - the .cpp only; the header stays store-free (#6558)
 
 #include <algorithm>
 #include <array>
 #include <cctype>
 #include <charconv>
-#include <chrono>
 #include <cstdint>
 #include <limits>
 #include <unordered_set>
@@ -682,7 +682,13 @@ HardwareListPage build_hardware_list_page(std::vector<InventoryDeviceRow> roster
     return page;
 }
 
-nlohmann::json hardware_row_json(const InventoryDeviceRow& row) {
+std::string_view derive_device_status(std::int64_t last_seen_ms, std::int64_t now_ms) noexcept {
+    const bool fresh =
+        last_seen_ms > 0 && now_ms - last_seen_ms <= software_list::kRowUnconfirmedAfterS * 1000;
+    return fresh ? "current" : "unconfirmed";
+}
+
+nlohmann::json hardware_row_json(const InventoryDeviceRow& row, std::int64_t now_ms) {
     return nlohmann::json{
         {"agent_id", row.agent_id},
         {"hostname", row.hostname.empty() ? row.agent_id : row.hostname},
@@ -692,6 +698,7 @@ nlohmann::json hardware_row_json(const InventoryDeviceRow& row) {
         {"stale", row.stale},
         {"last_seen", row.last_seen},
         {"last_seen_ms", row.last_seen_ms},
+        {"status", derive_device_status(row.last_seen_ms, now_ms)},
         {"ci_present", !is_blank_sentinel(row.ci_serial) || !is_blank_sentinel(row.ci_model)},
         {"serial", ci_json(row.ci_serial)},
         {"model", ci_json(row.ci_model)},
@@ -706,11 +713,14 @@ nlohmann::json hardware_row_json(const InventoryDeviceRow& row) {
         {"arch", row.arch.empty() ? ci_json(row.ci_arch) : nlohmann::json(row.arch)},
         {"domain", ci_json(row.ci_domain)},
         {"primary_mac", ci_json(row.ci_primary_mac)},
-        {"agent_version", row.agent_version.empty() ? nlohmann::json(nullptr) : nlohmann::json(row.agent_version)},
+        {"agent_version",
+         row.agent_version.empty() ? nlohmann::json(nullptr) : nlohmann::json(row.agent_version)},
         {"ips", row.ips.empty() ? nlohmann::json(nullptr) : nlohmann::json(row.ips)},
-        {"tags", [&] {
+        {"tags",
+         [&] {
              nlohmann::json t = nlohmann::json::array();
-             for (const auto& [k, v] : row.tags) t.push_back({{"key", k}, {"value", v}});
+             for (const auto& [k, v] : row.tags)
+                 t.push_back({{"key", k}, {"value", v}});
              return t;
          }()},
         {"dex_score", row.dex_score < 0 ? nlohmann::json(nullptr) : nlohmann::json(row.dex_score)},
@@ -718,10 +728,11 @@ nlohmann::json hardware_row_json(const InventoryDeviceRow& row) {
 }
 
 nlohmann::json hardware_list_json(const HardwareListPage& page, bool ci_degraded,
-                                  std::size_t devices_omitted, bool tags_degraded) {
+                                  std::size_t devices_omitted, bool tags_degraded,
+                                  std::int64_t now_ms) {
     nlohmann::json rows = nlohmann::json::array();
     for (const auto& row : page.rows)
-        rows.push_back(hardware_row_json(row));
+        rows.push_back(hardware_row_json(row, now_ms));
     return nlohmann::json{
         {"devices", std::move(rows)},
         {"count", page.rows.size()},
@@ -756,6 +767,18 @@ bool agent_supports_sync_now(std::string_view agent_version) noexcept {
     return parts && *parts >= kSyncNowMinAgentVersion; // lexicographic on {major, minor, patch}
 }
 
+std::string_view derive_vm_role(std::string_view vm_flag, std::string_view model) {
+    if (vm_flag == "no")
+        return "physical";
+    if (vm_flag != "yes")
+        return "unknown";
+    // The model names of cloud-hosted desktops, as the vendor's device-filter guide gives them.
+    for (const std::string_view name : {"Cloud PC", "Windows 365"})
+        if (model.find(name) != std::string_view::npos)
+            return "cloud_pc";
+    return "vm";
+}
+
 nlohmann::json hardware_ci_scalars_json(const DeviceCiRecord& ci) {
     nlohmann::json j{
         {"manufacturer", ci_json(ci.manufacturer)}, {"model", ci_json(ci.model)},
@@ -782,6 +805,18 @@ nlohmann::json hardware_ci_scalars_json(const DeviceCiRecord& ci) {
         {"machine_id_hash", ci_json_ph(ci.machine_id_hash)},
         {"machine_id_algorithm", ci_json_ph(ci.machine_id_algorithm)},
         {"machine_id_source", ci_json_ph(ci.machine_id_source)},
+        // OS and posture scalars (wire positions 33-42). Null when the agent sent no value.
+        {"os_display_version", ci_json_ph(ci.os_display_version)},
+        {"timezone", ci_json_ph(ci.timezone)},
+        {"last_boot", ci_json_ph(ci.last_boot)},
+        {"os_install_date", ci_json_ph(ci.os_install_date)},
+        {"directory_site", ci_json_ph(ci.directory_site)},
+        {"encryption_summary", ci_json_ph(ci.encryption_summary)},
+        {"mdm_enrolled", ci_json_ph(ci.mdm_enrolled)},
+        {"mdm_provider", ci_json_ph(ci.mdm_provider)},
+        {"vm_flag", ci_json_ph(ci.vm_flag)},
+        {"hypervisor", ci_json_ph(ci.hypervisor)},
+        {"vm_role", derive_vm_role(ci.vm_flag, ci.model)},
     };
     add_derived_facts(j);
     return j;
@@ -853,7 +888,7 @@ nlohmann::json hardware_ci_sections_json(const DeviceCiRecord& ci, const std::ve
     return served_ci_sections(ci, sections).json;
 }
 
-nlohmann::json hardware_ci_json(const HardwareCiDetail& detail, std::int64_t /*now_secs*/) {
+nlohmann::json hardware_ci_json(const HardwareCiDetail& detail, std::int64_t now_secs) {
     nlohmann::json out;
     if (detail.identity) {
         out["agent_id"] = detail.identity->agent_id;
@@ -869,6 +904,8 @@ nlohmann::json hardware_ci_json(const HardwareCiDetail& detail, std::int64_t /*n
         out["online"] = false;
         out["last_seen"] = nullptr;
     }
+    out["status"] =
+        derive_device_status(detail.identity ? detail.identity->last_seen_ms : -1, now_secs * 1000);
 
     out["identity_state"] = detail.identity ? "found" : detail.identity_degraded ? "degraded" : "absent";
 
