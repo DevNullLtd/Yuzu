@@ -1025,6 +1025,7 @@ yuzu_server_core_lib = static_library(
     'src/webhook_store.cpp',
     'src/outbound_transport.cpp',   # #9380: outbound HTTP transport (no caller yet; the sender lands later)
     'src/outbound_tunnel.cpp', # outbound REST engine: the CONNECT exchange with a forward proxy (OpenSSL)
+    'src/outbound_proxy.cpp', # outbound REST engine: the forward proxy setting (address, credential header, sign-in address rule; not used by the server yet)
     'src/outbound_tls.cpp', # outbound REST engine: TLS trust settings of a connection (OpenSSL; callers: the connection rules, the connection administration, the store, the transport)
     'src/offload_target_store.cpp',
     'src/outbound_request_store.cpp', # outbound REST engine (PR 1.5): request store (Postgres)

@@ -13,6 +13,8 @@ The code lives in `server/core/src/`:
 | `outbound_send_classify.hpp` | `SendFacts`, `classify`, `response_complete`, `pre_write_allow_listed` and `local_failure`. It includes `httplib.h` (for `httplib::Error`), so only `outbound_transport.cpp` and the outcome unit test include it; `outbound_transport.hpp` does not |
 | `outbound_close_guard.hpp` | `CloseGuard`, which decides how the socket is released |
 | `outbound_transport.hpp`, `outbound_transport.cpp` | `OutboundTransport` and `HttplibOutboundTransport` |
+| `outbound_tunnel.hpp`, `outbound_tunnel.cpp` | `ProxyTunnel`: the CONNECT exchange with a forward proxy. Not used yet (see [The proxy units](#the-proxy-units-not-used-yet)) |
+| `outbound_proxy.hpp`, `outbound_proxy.cpp` | `OutboundProxy`, the checked address and sign-in of one proxy, and `proxy_sign_in_allowed`. Not used yet |
 
 The header comments restate the rules below at the source. This page collects them in one place
 and gives the evidence behind them. The evidence is the PR 0.2 spike of cpp-httplib 0.59.0 on
@@ -263,6 +265,82 @@ registry, so the four series are exposed (all 0) and count the sender's sends an
 OAuth connections; the series stay at 0
 until an account holding `OutboundConnection:Write` creates a connection that allows a definition and a local account holding
 `OutboundRequest:Execute` submits a request for it. The reason is in the log only, not in a label. See [Prometheus Metrics](user-manual/metrics.md#outbound-transport-metrics).
+
+## The proxy units (not used yet)
+
+**Nothing sends through a proxy. There is no setting for one, and every request goes direct.** Two
+units exist and no other code calls them. This section says what each does, so that a caller can
+rely on it. The error texts of the settings name `--outbound-proxy` and
+`--outbound-proxy-credential-file`, the names the options will have.
+
+### The CONNECT exchange (`ProxyTunnel`)
+
+A caller makes one tunnel for one TLS client context and arms it on that context. OpenSSL then runs
+the exchange at the start of the handshake, before the first TLS byte is written, so the handshake
+that follows runs inside the tunnel.
+
+- **What it writes.** Exactly `CONNECT a:p HTTP/1.1`, `Host: a:p`, an optional `Proxy-Authorization`
+  line and the blank line. `a` is written from a parsed IP address, an IPv6 one in brackets, in its
+  canonical text. The class takes no host name: a name, brackets, a scope id or a port of 0 give no
+  tunnel. The authorization value is `0x20` to `0x7e` bytes only and at most 1,024 of them.
+- **What it reads.** One byte per `recv`, up to the first blank line, so nothing after it is taken
+  from the socket. The head may be 8,192 bytes at most: exactly that many are accepted. The status
+  line must be `HTTP/1.0` or `HTTP/1.1`, a space, three digits starting 1 to 5, then a space or CR.
+  A 2xx opens the tunnel. No header is read for meaning.
+- **Time.** One deadline bounds the whole exchange. Reads and writes never block; they wait with
+  `poll` up to the deadline.
+- **The request bytes are wiped** once written or failed, the credential included. The module logs
+  nothing.
+- **When it fails** the socket is shut down, never closed (the HTTP library owns it), so the handshake
+  fails and no byte of a request is sent. The state is one of these faults:
+
+| Fault | Meaning |
+|---|---|
+| `none` | The tunnel is open |
+| `not_started` | No handshake has started |
+| `already_hooked` | The context already has an info callback, or a data slot could not be made or set |
+| `no_socket` | The session has no socket descriptor |
+| `write_failed` | The CONNECT could not be written |
+| `read_failed` | The answer could not be read |
+| `closed` | The proxy closed before the blank line |
+| `deadline` | The deadline passed while waiting, or the peer went away after it |
+| `head_too_large` | No blank line within 8,192 bytes |
+| `malformed` | The status line is not of the form above |
+| `refused` | A status outside 2xx other than 407 (a 1xx included) |
+| `sign_in` | The proxy answered 407 |
+| `second_session` | A second TLS session started on the same context |
+
+A caller must read the fault after the handshake and must write no request unless the tunnel is open.
+
+### The setting (`OutboundProxy`)
+
+`OutboundProxy::make(host_port, credential)` checks one proxy and returns an immutable value, or a
+fixed error text that holds no byte of either argument. It judges the shape only; the address is not
+judged, so a loopback or link-local proxy parses. A caller must judge every resolved address.
+
+- **`HOST:PORT`** accepts a DNS name, an IPv4 address in canonical form or an IPv6 address in
+  brackets, then `:` and a port from 1 to 65535 with no leading zero. A name has labels of 1 to 63
+  letters, digits, `-` or `_`, no label starting or ending with `-`, at most 253 bytes, no trailing
+  dot, and a last label that is not all digits. The text is lower-cased and at most 300 bytes.
+- **It refuses** a scheme, a path, a query, user information, a space, a control byte, a byte above
+  `0x7e`, an IPv6 address without brackets or with a zone id, an IPv4 address in brackets, a missing
+  or empty port, and any number-like spelling the system resolver would read as an address
+  (`0x7f.1`, `2130706433`, `127.1`, `010.0.0.1`).
+- **The credential** is empty (no sign-in) or `user:password`. The user is not empty and ends at the
+  first colon; the password may hold colons and may be empty. Every byte is `0x20` to `0x7e`, and
+  there are at most 762, so that `Basic <base64>` fits the 1,024 bytes of the authorization limit.
+- **The credential is wiped.** `make` cleanses the caller's string, its whole capacity, and clears
+  it, whether it succeeds or refuses. The value keeps only the finished header, in a wiping buffer,
+  and `authorization()` gives a fresh copy for each attempt.
+
+### Where a sign-in may go
+
+The proxy reads `Proxy-Authorization` in clear. `proxy_sign_in_allowed(address)` answers true only
+for one IP address that is an IPv4 address in 10.0.0.0/8, 172.16.0.0/12 or 192.168.0.0/16, an IPv4-
+mapped one of those, or an IPv6 address in fc00::/7. It answers false for everything else: a name, a
+text with a port or brackets, loopback, link-local, carrier-grade NAT, public addresses, the metadata
+address inside fc00::/7, and translated forms of private addresses (NAT64, 6to4, IPv4-compatible). A
+caller must apply it to every address the proxy's name resolves to before it sends a sign-in.
 
 ## Known limits
 

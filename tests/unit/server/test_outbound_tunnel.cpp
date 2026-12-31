@@ -2,7 +2,7 @@
  * test_outbound_tunnel.cpp: the CONNECT exchange with a forward proxy that runs inside a TLS
  * client's handshake (server/core/src/outbound_tunnel.hpp).
  *
- * Every case runs the module as production does: a plain OpenSSL client SSL_CTX is armed with a
+ * Every case runs the module as a caller would: a plain OpenSSL client SSL_CTX is armed with a
  * ProxyTunnel and an SSL is bound to one end of a socketpair. A scripted proxy thread holds the
  * other end. It reads the CONNECT up to its blank line, answers as the case says and then closes,
  * reads to the end of the stream, or becomes a real OpenSSL TLS server on the same socket (with a

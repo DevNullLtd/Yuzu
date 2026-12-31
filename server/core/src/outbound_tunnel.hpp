@@ -3,6 +3,10 @@
 /// @file outbound_tunnel.hpp
 /// The CONNECT exchange with a forward proxy, run inside a TLS client's handshake. Linux only.
 ///
+/// NOT USED YET. Nothing in the server uses this unit: no option sets a proxy and no request goes
+/// through one. Every outbound request goes direct. A caller must also judge the address it asks
+/// the proxy for, and the proxy's own address, before using it.
+///
 /// HOW. The HTTP library connects a TCP socket to the proxy. OpenSSL then calls the info callback
 /// that `arm` installs, at the start of the handshake and before the first TLS byte. The callback
 /// sends `CONNECT <address>:<port>`, reads the proxy's answer and returns, so the handshake goes
