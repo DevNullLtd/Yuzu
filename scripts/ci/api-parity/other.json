@@ -825,5 +825,13 @@
     "rest_v1_twin": null,
     "mcp_twin": null,
     "status": "exception:#9381 revisit:2027-03-31 REST only by owner ruling: MCP never tests a connection credential or handles it (ADR-1005 credential rotation entry); MCP has list_outbound_connections and get_outbound_connection"
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/outbound/packs/{param}/content",
+    "capability_id": "get.api-v1-outbound-packs-param-content",
+    "rest_v1_twin": null,
+    "mcp_twin": null,
+    "status": "exception:#10490 revisit:2027-03-31 REST only: the exact bytes of a stored pack are text written outside this server, so MCP does not return them; MCP has list_outbound_packs and get_outbound_pack"
   }
 ]

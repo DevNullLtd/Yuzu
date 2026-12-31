@@ -903,6 +903,7 @@ yuzu_server_core_lib = static_library(
     'src/mcp_tools_crypto.cpp',
     'src/mcp_tools_dex.cpp',
     'src/mcp_tools_outbound.cpp',
+    'src/mcp_tools_outbound_packs.cpp',
     'src/mcp_tools_guardian_baseline.cpp',
     'src/mcp_transport.cpp',
     'src/compliance_model.cpp',
@@ -1034,6 +1035,7 @@ yuzu_server_core_lib = static_library(
     'src/outbound_resolution_service.cpp', # outbound REST engine (PR 1.9): operator cancel and resolve (service over the request store)
     'src/outbound_enqueue_service.cpp', # outbound REST engine (PR 1.5): enqueue service (no production caller until PR 1.8)
     'src/outbound_pack_store.cpp', # outbound REST engine: record of every shipped pack version (Postgres; callers: server.cpp at boot, the health routes)
+    'src/outbound_pack_admin.cpp', # outbound REST engine: what the pack store shows, the list and the one version as JSON for REST and MCP (pure; callers: outbound_pack_routes.cpp, mcp_tools_outbound_packs.cpp)
     'src/outbound_connection_store.cpp', # outbound REST engine (PR 1.3): connection store (Postgres, SecretCodec)
     'src/outbound_credential_trial.cpp', # outbound REST engine: the test of a staged OAuth credential (one token call, limits; caller: the connection routes)
     'src/outbound_token.cpp', # outbound REST engine (PR 3.1): OAuth2 client credentials token source (fetch, cache, single flight; caller: the sender)
@@ -1168,6 +1170,7 @@ yuzu_server_routes_lib = static_library(
     'src/crypto_ui.cpp',      # /crypto slice 1: pure HTML renderers
     'src/revocation_source_routes.cpp',  # R1: /api/v1/crypto/revocation-sources REST twins
     'src/outbound_connection_routes.cpp', # outbound REST engine (PR 1.4): /api/v1/outbound/connections
+    'src/outbound_pack_routes.cpp', # outbound REST engine: /api/v1/outbound/packs, the stored pack versions
     'src/outbound_request_routes.cpp', # outbound REST engine (PR 1.8): /api/v1/outbound/requests
     'src/outbound_request_visibility.cpp', # outbound request reads: the one read-scope resolver
     'src/outbound_resolution_routes.cpp', # outbound REST engine (PR 1.9): /api/v1/outbound/requests/{id}/cancel and /resolve

@@ -354,6 +354,10 @@ inline constexpr TwinRow kExpectedTwins[] = {
     // Write, so both are write tools, and at the supervised tier each is approval-gated.
     {"preview_outbound_request", "OutboundRequest", "Write", false},
     {"replay_outbound_request", "OutboundRequest", "Write", false},
+    // The stored request packs: twins of GET /api/v1/outbound/packs and GET
+    // /api/v1/outbound/packs/{id}. Both are reads, so every tier reads them.
+    {"list_outbound_packs", "OutboundPack", "Read", true},
+    {"get_outbound_pack", "OutboundPack", "Read", true},
 };
 
 } // namespace yuzu::server::twin_table

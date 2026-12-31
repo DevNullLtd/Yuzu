@@ -3,8 +3,12 @@
 triggers of the two tables and the guard function), the schema check at open (each probe line), the
 one recording call `record_shipped` (the look-up before the insert, the insert, the definitions, the
 look-up after it, the comparison of what is stored with the server's copy, the answer for each
-outcome, the faults, the isolation level, the commit) and the start call `record_shipped_packs` (what
-counts as a mismatch, the gauge, the log lines, what stops the start).
+outcome, the faults, the isolation level, the commit), the start call `record_shipped_packs` (what
+counts as a mismatch, the gauge, the log lines, what stops the start), the two reads `list` and `get`
+(the order, the limit and the total, the digest comparison, the definition rows, the shape of every
+answer, the time in UTC) and the views of the stored packs (outbound_pack_admin.cpp: the fields of
+each audience, the comparison of the definition rows with the pack, the fault code, the names and
+refusals of the read errors).
 
 Each mutant is one patch (or a few, in one file) applied to a COPY of the server sources in a fresh
 temporary directory. The source under test (the pack store) and the test file that judges it are
@@ -37,6 +41,10 @@ Left out, and why:
     or of the digest, which the next test refuses, so the bound changes nothing.
   * The insert answering more than one row or another column count, and the look-ups answering
     other columns than the statements name: no database state does it (the suite header says so).
+  * The isolation level of `get`: the pack row and its definition rows are read in one snapshot, and
+    no test can make a writer commit between the two statements, so no mutant of it is killed.
+  * The not-open test at the start of `list` and `get`: a store that is not open has no usable
+    connection either, so the steps after it give the same answer.
   * A check replaced by another expression under the same name: the keys-and-checks probe reads only
     that a validated check of the name exists, so no test closes the store on it.
   * The foreign-key trigger probe being exact, and its test of the function's schema: the database
@@ -96,15 +104,18 @@ def _load(name, path):
 SIBLING = _load("outbound_request_mutants_sibling", HERE / "outbound_request_mutants.py")
 Build = SIBLING.Build  # the compile and link commands of an existing build directory
 
-SOURCES = (f"{SRC}/outbound_pack_store.cpp",)
+SOURCES = (f"{SRC}/outbound_pack_store.cpp", f"{SRC}/outbound_pack_admin.cpp")
 
 # suite name -> (test file, case filter)
 SUITES = {
     "store": ("test_outbound_pack_store", "[outbound_pack_store]"),
+    "admin": ("test_outbound_pack_admin", "[outbound_pack_admin]"),
 }
-TESTS = ("tests/unit/test_runner_main.cpp", "tests/unit/server/test_outbound_pack_store.cpp")
+TESTS = ("tests/unit/test_runner_main.cpp", "tests/unit/server/test_outbound_pack_store.cpp",
+         "tests/unit/server/test_outbound_pack_admin.cpp")
 
 STORE_CPP = "outbound_pack_store.cpp"
+ADMIN_CPP = "outbound_pack_admin.cpp"
 
 # The test cases the mutants are expected to be killed by (the names of the cases).
 T_MIGRATED = "pack store[pg]: a fresh database is migrated and a second open changes nothing"
@@ -169,6 +180,26 @@ T_FKOFF = ("pack store[pg]: an internal trigger of the foreign key that is off o
            "leaves the store closed")
 T_IDENT = ("pack store[pg]: an identity or a default that is not the migration's leaves the store "
            "closed")
+T_RD_EMPTY = ("pack store[pg]: an empty store is an empty list with a total of 0, and no id is "
+              "found")
+T_RD_BYTES = ("pack store[pg]: a recorded pack is listed and opened with every column and its "
+              "exact bytes")
+T_RD_ODD = ("pack store[pg]: bytes that are not text come back exactly, and the pack reads as "
+            "unreadable")
+T_RD_IMPORTED = ("pack store[pg]: an imported row shows with its fields and the time in UTC, and a "
+                 "pack the parser refuses is listed and opened")
+T_RD_ORDER = "pack store[pg]: the list is newest first, limited to 1000 with the total of all"
+T_RD_ALTERED = ("pack store[pg]: bytes that do not match the stored digest are Damaged, logged by "
+                "id and digests")
+T_RD_SHAPE = "pack store[pg]: an answer of the wrong shape is StoreUnavailable, logged once"
+T_RD_FAIL = "pack store[pg]: a read that fails is StoreUnavailable and never an empty answer"
+A_ERRORS = "pack admin: every read error has a name and a refusal"
+A_LIST = ("pack admin: the list view has the fields of its audience and says when it is cut")
+A_ONE = "pack admin: one version shows its definitions, and REST also shows the path"
+A_MCP = "pack admin: the MCP view leaves out what a person wrote and says so"
+A_DAMAGED = "pack admin: rows that are not the pack's are Damaged for either audience"
+A_NAME = "pack admin: a name, version or registry version that is not the pack's is Damaged"
+A_UNREADABLE = "pack admin: a pack the parser refuses is shown as unreadable with its rows"
 T_OTHERKEY = ("pack store[pg]: a key on other columns, or a foreign key that cascades, leaves the "
               "store closed")
 
@@ -704,6 +735,144 @@ MUTANTS = [
                                  '" AND t.relname = \'definition\' AND g.tgconstraint IN (SELECT')),
         (STORE_CPP, replace_once('    "pack:RI_FKey_noaction_del:O",\n', '')),
         (STORE_CPP, replace_once('    "pack:RI_FKey_noaction_upd:O",\n', ''))]),
+
+    # --- the reads of the store: list and get ---
+    # 92 the bytes are given out whatever their digest
+    ("92-get-does-not-compare-the-digest", ("store",), T_RD_ALTERED, [
+        (STORE_CPP, replace_once("if (actual_hex != out.summary.digest) {", "if (false) {"))]),
+    # 93 a difference of digest answers as a fault of the store
+    ("93-damaged-answers-as-unavailable", ("store",), T_RD_ALTERED, [
+        (STORE_CPP, replace_once("return std::unexpected(Error::Damaged);",
+                                 "return std::unexpected(Error::StoreUnavailable);"))]),
+    # 94 the list takes one more than the limit
+    ("94-list-limit-is-one-more", ("store",), T_RD_ORDER, [
+        (STORE_CPP, replace_once("std::to_string(kMaxListedPacks);",
+                                 "std::to_string(kMaxListedPacks + 1);"))]),
+    # 95 the list takes one less than the limit
+    ("95-list-limit-is-one-less", ("store",), T_RD_ORDER, [
+        (STORE_CPP, replace_once("std::to_string(kMaxListedPacks);",
+                                 "std::to_string(kMaxListedPacks - 1);"))]),
+    # 96 the list is oldest first (and the shape check of the order is gone)
+    ("96-list-is-oldest-first", ("store",), T_RD_ORDER, [
+        (STORE_CPP, replace_once('"DESC LIMIT "', '"ASC LIMIT "')),
+        (STORE_CPP, replace_once("(row == 0 || (*total == out.total && summary->id < "
+                                 "out.packs.back().id));",
+                                 "(row == 0 || *total == out.total);"))]),
+    # 97 the total is the number of rows listed
+    ("97-list-total-is-the-page", ("store",), T_RD_ORDER, [
+        (STORE_CPP, replace_once("(row == 0 || (*total == out.total && summary->id < "
+                                 "out.packs.back().id));",
+                                 "(row == 0 || summary->id < out.packs.back().id);")),
+        (STORE_CPP, replace_once("out.total = *total;", "out.total = rows;"))]),
+    # 98 the definition rows come in the order of their ids
+    ("98-definitions-are-not-in-position-order", ("store",), T_RD_BYTES, [
+        (STORE_CPP, replace_once('ORDER BY position"', 'ORDER BY definition_id"'))]),
+    # 99 an id that is not stored answers as a fault of the store
+    ("99-not-found-answers-as-unavailable", ("store",), T_RD_EMPTY, [
+        (STORE_CPP, replace_once("return std::unexpected(Error::NotFound);",
+                                 "return std::unexpected(Error::StoreUnavailable);"))]),
+    # 100 an answer of the wrong shape reads as no pack
+    ("100-wrong-shape-answers-as-not-found", ("store",), T_RD_SHAPE + "; " + T_RD_FAIL, [
+        (STORE_CPP, replace_once('return unavailable(failure(pack, "read failed").c_str());',
+                                 "return std::unexpected(Error::NotFound);"))]),
+    # 101 a list that failed, or has the wrong shape, is given out as far as it was read
+    ("101-list-fault-answers-with-what-was-read", ("store",), T_RD_SHAPE + "; " + T_RD_FAIL, [
+        (STORE_CPP, replace_once("        if (shaped)\n            return out;\n",
+                                 "        return out;\n"))]),
+    # 102 the bytes are read as C text, which stops at a NUL byte
+    ("102-bytes-are-cut-at-a-nul-byte", ("store",), T_RD_ODD, [
+        (STORE_CPP, replace_once("std::string{reinterpret_cast<const char*>(raw.get()), length}",
+                                 "std::string{reinterpret_cast<const char*>(raw.get())}"))]),
+    # 103 the time is in the session's zone
+    ("103-time-is-in-the-session-zone", ("store",), T_RD_IMPORTED, [
+        (STORE_CPP, replace_once("p.recorded_at AT TIME ZONE 'UTC'", "p.recorded_at"))]),
+    # 104 the source reference and the recorder are read in each other's column
+    ("104-source-ref-and-recorder-are-swapped", ("store",), T_RD_BYTES + "; " + T_RD_IMPORTED, [
+        (STORE_CPP, replace_once('"p.source_ref, p.recorded_by, p.recorded_build, "',
+                                 '"p.recorded_by, p.source_ref, p.recorded_build, "'))]),
+    # 105 a source that the table does not allow is given out
+    ("105-list-accepts-another-source", ("store",), T_RD_SHAPE, [
+        (STORE_CPP, replace_once('(source != "shipped" && source != "imported") || ', ""))]),
+
+    # --- the views: outbound_pack_admin.cpp ---
+    # 106 the source reference and the recorder reach every audience
+    ("106-summary-shows-the-recorder-to-every-audience", ("admin",), A_LIST + "; " + A_MCP, [
+        (ADMIN_CPP, replace_once("    if (audience == PackAudience::Rest) {\n"
+                                 '        out["source_ref"]',
+                                 "    if (true) {\n"
+                                 '        out["source_ref"]'))]),
+    # 107 the path reaches every audience
+    ("107-definition-shows-the-path-to-every-audience", ("admin",), A_MCP, [
+        (ADMIN_CPP, replace_once("    if (audience == PackAudience::Rest)\n"
+                                 '        out["path"] = path_of(def);',
+                                 '    out["path"] = path_of(def);'))]),
+    # 108 the list view does not name the fields it left out
+    ("108-list-view-names-no-omitted-field", ("admin",), A_LIST, [
+        (ADMIN_CPP, replace_once('json::array({"recorded_by", "source_ref"})', "json::array()"))]),
+    # 109 the version view does not name the path among the fields it left out
+    ("109-version-view-does-not-name-the-path", ("admin",), A_MCP, [
+        (ADMIN_CPP, replace_once('json::array({"definitions.path", "recorded_by", "source_ref"})',
+                                 'json::array({"recorded_by", "source_ref"})'))]),
+    # 110 the rows are never compared with the pack
+    ("110-rows-are-not-compared-with-the-pack", ("admin",), A_DAMAGED, [
+        (ADMIN_CPP, replace_once("if (!std::ranges::equal(", "if (false && !std::ranges::equal("))]),
+    # 111 the rows are compared by effect and class only
+    ("111-comparison-ignores-the-id", ("admin",), A_DAMAGED, [
+        (ADMIN_CPP, replace_once("return def.id == row.id && name(def.effect) == row.effect &&",
+                                 "return name(def.effect) == row.effect &&"))]),
+    # 112 the rows are compared by id and class only
+    ("112-comparison-ignores-the-effect", ("admin",), A_DAMAGED, [
+        (ADMIN_CPP, replace_once("return def.id == row.id && name(def.effect) == row.effect &&",
+                                 "return def.id == row.id &&"))]),
+    # 113 the rows are compared by id and effect only
+    ("113-comparison-ignores-the-class", ("admin",), A_DAMAGED, [
+        (ADMIN_CPP, replace_once("class_of(def) == row.guarantee_class;", "true;"))]),
+    # 114 the fault code does not say which fault of the JSON it was
+    ("114-fault-code-lacks-the-json-fault", ("admin",), A_UNREADABLE, [
+        (ADMIN_CPP, replace_once('code += ":" + std::string{json_fault_name(*pack.error().json)};',
+                                 ""))]),
+    # 115 the fault code does not say which fault of the definition it was
+    ("115-fault-code-lacks-the-definition-fault", ("admin",), A_UNREADABLE, [
+        (ADMIN_CPP, replace_once('code += ":" + std::string{definition_fault_name('
+                                 "*pack.error().definition)};", ""))]),
+    # 116 a list that holds every version reads as cut
+    ("116-truncated-at-the-edge", ("admin",), A_LIST, [
+        (ADMIN_CPP, replace_once("list.total > static_cast<std::int64_t>(list.packs.size())",
+                                 "list.total >= static_cast<std::int64_t>(list.packs.size())"))]),
+    # 117 the wire key of a path is not marked
+    ("117-path-spells-the-wire-key-as-a-variable", ("admin",), A_ONE, [
+        (ADMIN_CPP, replace_once('out += "{$wire_key}";', 'out += "{wire_key}";'))]),
+    # 118 a variable of a path is shown without braces
+    ("118-path-shows-a-variable-without-braces", ("admin",), A_ONE, [
+        (ADMIN_CPP, replace_once('out += "{" + variable->name + "}";',
+                                 "out += variable->name;"))]),
+    # 119 a missing version answers 404 with another status
+    ("119-not-found-refusal-is-a-400", ("admin",), A_ERRORS, [
+        (ADMIN_CPP, replace_once('return {404, "no stored pack has this id", true, false};',
+                                 'return {400, "no stored pack has this id", true, false};'))]),
+    # 120 an unavailable store is not marked retryable
+    ("120-unavailable-refusal-is-not-retryable", ("admin",), A_ERRORS, [
+        (ADMIN_CPP, replace_once('return {503, "the pack store is not available", false, true};',
+                                 'return {503, "the pack store is not available", false, false};'))]),
+    # 121 a damaged pack is blamed on the caller
+    ("121-damaged-refusal-blames-the-caller", ("admin",), A_ERRORS, [
+        (ADMIN_CPP, replace_once('return {500, "the stored pack does not match its record", false, '
+                                 "false};",
+                                 'return {500, "the stored pack does not match its record", true, '
+                                 "false};"))]),
+    # 123 the name of the pack is not compared with the stored column
+    ("123-comparison-ignores-the-name", ("admin",), A_NAME, [
+        (ADMIN_CPP, replace_once("if (pack->name() != stored.summary.name || ", "if ("))]),
+    # 124 the version is not compared
+    ("124-comparison-ignores-the-version", ("admin",), A_NAME, [
+        (ADMIN_CPP, replace_once("pack->version() != stored.summary.version ||", "false ||"))]),
+    # 125 the registry version is not compared
+    ("125-comparison-ignores-the-registry-version", ("admin",), A_NAME, [
+        (ADMIN_CPP, replace_once("pack->registry_version() != stored.summary.registry_version)",
+                                 "false)"))]),
+    # 122 an error has another name
+    ("122-damaged-has-another-name", ("admin",), A_ERRORS, [
+        (ADMIN_CPP, replace_once('"damaged"', '"damage"'))]),
 ]
 assert len({m[0] for m in MUTANTS}) == len(MUTANTS)
 
