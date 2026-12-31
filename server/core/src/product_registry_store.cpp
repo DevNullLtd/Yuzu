@@ -44,8 +44,8 @@ const std::vector<pg::PgMigration>& migrations() {
     // Unqualified DDL: the runner sets `search_path` to the store schema for
     // the migration transaction, so these tables land in
     // `product_registry_store`. Runtime statements below schema-qualify
-    // explicitly. v2 is the SAM.4 normalisation layer; the product_tags
-    // migration (PR4) is the next version, not part of v2.
+    // explicitly. v2 is the SAM.4 normalisation layer and v3 the governance
+    // columns on `products`.
     static const std::vector<pg::PgMigration> kMigrations = {
         {1,
          // Canonical product identities (roadmap §7.1). norm_key is the
@@ -139,6 +139,14 @@ const std::vector<pg::PgMigration>& migrations() {
          "  first_queued_at BIGINT NOT NULL,"
          "  last_seen_at    BIGINT NOT NULL,"
          "  PRIMARY KEY (raw_name, raw_publisher, ecosystem));"},
+        {3,
+         // Operator governance tags on the canonical product (ADR-3018 Decision 15: product
+         // tags stay core). Constant defaults: no table rewrite. They live on `products` alone,
+         // never on `title_dimension`.
+         "ALTER TABLE products "
+         "  ADD COLUMN IF NOT EXISTS governance_status TEXT NOT NULL DEFAULT 'none' "
+         "    CHECK (governance_status IN ('approved', 'prohibited', 'evaluation', 'none')),"
+         "  ADD COLUMN IF NOT EXISTS managed BOOLEAN NOT NULL DEFAULT FALSE;"},
     };
     return kMigrations;
 }
@@ -204,7 +212,7 @@ double result_f64(const pg::PgResult& res, int row, int col) {
 // Shared SELECT column list for product reads, order matched by fill_product.
 constexpr const char* kProductCols =
     "product_id, norm_key, vendor, title, edition, platform, created_at, updated_at, "
-    "purl_type, cpe_product, origin, category";
+    "purl_type, cpe_product, origin, category, governance_status, managed";
 
 // `c0` is the column offset of the product block (0 for a plain products read).
 void fill_product(const pg::PgResult& res, int row, ProductRow& out, int c0 = 0) {
@@ -220,6 +228,8 @@ void fill_product(const pg::PgResult& res, int row, ProductRow& out, int c0 = 0)
     out.cpe_product = PQgetvalue(res.get(), row, c0 + 9);
     out.origin = PQgetvalue(res.get(), row, c0 + 10);
     out.category = PQgetvalue(res.get(), row, c0 + 11);
+    out.governance_status = PQgetvalue(res.get(), row, c0 + 12);
+    out.managed = PQgetvalue(res.get(), row, c0 + 13)[0] == 't';
 }
 
 /// The dimension invalidation lock (see the header's "Dimension invalidation contract"): the
@@ -649,6 +659,39 @@ std::optional<std::vector<ProductRow>> ProductRegistryStore::list_products(int l
         out.push_back(std::move(r));
     }
     return out;
+}
+
+std::expected<std::optional<ProductRow>, RegistryReadError>
+ProductRegistryStore::set_governance(std::string_view norm_key, std::string_view status,
+                                     bool managed) {
+    if (!open_)
+        return std::unexpected(RegistryReadError::kDegraded);
+    if (norm_key.empty())
+        return std::optional<ProductRow>{};
+    auto lease = pool_.try_acquire_for(kAcquireTimeout);
+    if (!lease) {
+        spdlog::warn("ProductRegistryStore: set_governance failed — no connection ({})",
+                     pool_.last_error());
+        return std::unexpected(RegistryReadError::kDegraded);
+    }
+    const std::string sql = std::string("UPDATE product_registry_store.products "
+                                        "SET governance_status = $2, managed = $3::boolean, "
+                                        "updated_at = $4::bigint WHERE norm_key = $1 RETURNING ") +
+                            kProductCols;
+    pg::PgResult res = pg::exec_params(
+        lease.get(), sql.c_str(),
+        std::vector<std::string>{std::string(norm_key), std::string(status),
+                                 managed ? "true" : "false", std::to_string(now_secs())});
+    if (res.status() != PGRES_TUPLES_OK) {
+        spdlog::warn("ProductRegistryStore: set_governance failed: {}",
+                     PQerrorMessage(lease.get()));
+        return std::unexpected(RegistryReadError::kDegraded);
+    }
+    if (PQntuples(res.get()) == 0)
+        return std::optional<ProductRow>{};
+    ProductRow out;
+    fill_product(res, 0, out);
+    return std::optional<ProductRow>{std::move(out)};
 }
 
 std::optional<std::vector<ProductAliasRow>>
@@ -1118,7 +1161,8 @@ ProductRegistryStore::read_normalization_aliases(PGconn* conn,
         conn,
         "SELECT a.source, a.raw_name, a.raw_publisher, "
         "  p.product_id, p.norm_key, p.vendor, p.title, p.edition, p.platform, p.created_at, "
-        "  p.updated_at, p.purl_type, p.cpe_product, p.origin, p.category "
+        "  p.updated_at, p.purl_type, p.cpe_product, p.origin, p.category, p.governance_status, "
+        "  p.managed "
         "FROM product_registry_store.product_aliases a "
         "JOIN product_registry_store.products p ON p.product_id = a.product_id "
         "WHERE a.status = 'active' AND a.source = ANY($2::text[]) "

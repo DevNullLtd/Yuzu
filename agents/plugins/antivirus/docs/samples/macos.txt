@@ -1,15 +1,17 @@
-captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-09-07 · euid 501 (jsmith) · leg-hash a4abf06e398d
+captured: macos macOS 27.3.1 arm64 · bare-metal · 2026-12-29 · euid 501 (interactive user) · leg-hash c9afa7068bfb
 == action=products
-av|XProtect|active
-xprotect_version|5358
-[result_status] UNDECLARED / UNKNOWN / 
+status|products|supported|-
+av_product|XProtect|active
+xprotect_version|5380|-
+[result_status] OK / FULL / 
 
 == action=status
-definition_version|5358
-last_update|2026-08-28T08:11:38
-remediator_version|157
-mrt_version|1.93
-[result_status] UNDECLARED / UNKNOWN / 
+status|status|supported|-
+av_status|unknown|2026-12-14
+definition_version|5380|-
+remediator_version|171|-
+mrt_version|1.93|-
+[result_status] OK / FULL / 
 
 == action=av_exclusions
 unsupported|av_exclusions is Windows-only

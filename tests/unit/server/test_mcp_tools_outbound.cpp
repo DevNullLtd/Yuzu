@@ -1147,6 +1147,58 @@ TEST_CASE("outbound request tools: get shows the check only while it is open or 
         CHECK_FALSE(item.contains("check"));
 }
 
+TEST_CASE("outbound request tools: get shows the check of a delivered request that the duplicate "
+          "look flagged, and offers no action",
+          "[mcp][outbound_request][outbound_duplicate]") {
+    Harness h;
+    auto plain = make_record(kRequestId, ob::RequestState::Delivered);
+    auto flagged = make_record("0b0c4f60-1111-4222-8333-000000000006", ob::RequestState::Delivered);
+    flagged.duplicate_found = true;
+    h.records = {plain, flagged};
+    const auto schema = h.served_tool(kGet)["outputSchema"];
+
+    // The schema's own text says where a delivered request's flag comes from.
+    REQUIRE(schema["properties"].contains("check"));
+    const auto& check_schema = schema["properties"]["check"];
+    REQUIRE(check_schema.contains("description"));
+    CHECK(check_schema["description"].get<std::string>().find("duplicate look") !=
+          std::string::npos);
+    CHECK(check_schema["properties"]["duplicate_found"]["description"].get<std::string>().find(
+              "duplicate look") != std::string::npos);
+
+    // Only a class C request is looked at, and both texts say so.
+    CHECK(check_schema["description"].get<std::string>().find(
+              "Only a request of guarantee class C (a definition that declares probe_reconcile) is "
+              "looked at") != std::string::npos);
+
+    const std::string get_text = h.served_tool(kGet)["description"].get<std::string>();
+    CHECK(get_text.find("delivered request with check.duplicate_found true") != std::string::npos);
+    CHECK(get_text.find("of a class C (probe_reconcile) request sent more than once") !=
+          std::string::npos);
+
+    const auto a = structured_of(h.call(kGet, {{"id", plain.id}}));
+    CHECK(yuzu::test::schema_violation(schema, a) == "");
+    CHECK_FALSE(a.contains("check"));
+    CHECK(a["state"] == "delivered");
+    CHECK(a["accepted_actions"] == json::array());
+
+    const auto b = structured_of(h.call(kGet, {{"id", flagged.id}}));
+    CHECK(yuzu::test::schema_violation(schema, b) == "");
+    REQUIRE(b.contains("check"));
+    CHECK(b["check"] == json{{"open", false}, {"duplicate_found", true}});
+    CHECK_FALSE(b["check"].contains("deadline_ms"));
+    CHECK(b["state"] == a["state"]);
+    CHECK(b["outcome_reason"] == a["outcome_reason"]);
+    CHECK(b["external_ref"] == a["external_ref"]);
+    CHECK(b["updated_at_ms"] == a["updated_at_ms"]);
+    CHECK(b["accepted_actions"] == json::array());
+
+    // The list rows carry no check.
+    const auto listed = structured_of(h.call(kList, json::object()));
+    for (const auto& item : listed["requests"])
+        CHECK_FALSE(item.contains("check"));
+}
+
 TEST_CASE("outbound request tools: operator and readonly tokens are refused a submit",
           "[mcp][outbound_request]") {
     for (const std::string tier : {"readonly", "operator"}) {
@@ -3011,6 +3063,84 @@ TEST_CASE("outbound replay tools: a supervised replay with no approval manager r
     Harness h;
     CHECK(error_of(h.call(kReplay, replay_args()))["code"] == kTierDenied);
     CHECK(h.replay_calls == 0);
+}
+
+namespace {
+
+bool has_text(const std::string& text, std::string_view needle) {
+    return text.find(needle) != std::string::npos;
+}
+
+// What a new submit of the same work needs, in every text that advises one: a search of the vendor
+// that depends on fields a cancel keeps. `outcome_reason` is not one of them.
+void check_search_before_new_submit(const std::string& text) {
+    INFO(text);
+    CHECK(has_text(text, "search the vendor for the record unless the request shows that nothing "
+                         "was sent"));
+    CHECK(has_text(text, "attempt_no is 0 or 1"));
+    CHECK(has_text(text, "generation is 1"));
+    CHECK(has_text(text, "outcome is absent or not_sent"));
+    // All four: a claim lost after the send started, then resolved as delivered, writes no outcome.
+    CHECK(has_text(text, "state is not sending, needs_resolution, delivered or abandoned"));
+    CHECK(has_text(text, "state is delivered or the record is there"));
+    CHECK((has_text(text, "do not submit") || has_text(text, "nor submit the work again")));
+    CHECK(has_text(text, "finds nothing is not proof"));
+}
+
+void check_cancel_text(const std::string& text) {
+    check_search_before_new_submit(text);
+    const auto replaced = text.find("replaces outcome_reason with " +
+                                    std::string{ob::reason::kOperatorCancelled} +
+                                    " and keeps outcome, attempt_no and generation");
+    const auto after = text.find("After the cancel and before that new");
+    const auto search = text.find("search the vendor for the record");
+    REQUIRE(replaced != std::string::npos);
+    REQUIRE(after != std::string::npos);
+    REQUIRE(search != std::string::npos);
+    // The search comes after the cancel: Yuzu may still retry a request that is not cancelled yet.
+    CHECK(replaced < after);
+    CHECK(after < search);
+    // The condition is not the reason, which the cancel has replaced.
+    CHECK_FALSE(has_text(text, ob::reason::kRejectedByVendor));
+    CHECK_FALSE(has_text(text, ob::reason::kThrottleBeyondHorizon));
+    CHECK(has_text(text, "If you cannot read the request, search"));
+}
+
+void check_replay_text(const std::string& text) {
+    check_search_before_new_submit(text);
+    CHECK(has_text(text, "Yuzu treats a dead request as having had no effect in its current "
+                         "generation"));
+    CHECK_FALSE(has_text(text, "ended without an effect"));
+    // An earlier attempt counts too: the last outcome alone does not show it.
+    CHECK(has_text(text, "this or an earlier attempt"));
+    CHECK(has_text(text, "outcome shows only the last settled attempt"));
+    CHECK(has_text(text, "does not check that the vendor created nothing before it answered"));
+    CHECK(has_text(text, "neither replay the request nor submit the work again"));
+}
+
+} // namespace
+
+TEST_CASE("outbound resolution tools: the replay, preview and cancel descriptions ask for the "
+          "vendor search before a dead request is sent or submitted again",
+          "[mcp][outbound_replay][outbound_resolution]") {
+    Harness h;
+    const auto description_of = [&h](const char* tool) {
+        return h.served_tool(tool)["description"].get<std::string>();
+    };
+    check_replay_text(description_of(kReplay));
+    check_search_before_new_submit(description_of(kPreview));
+    check_cancel_text(description_of(kCancel));
+}
+
+TEST_CASE("outbound resolution routes: the OpenAPI replay and cancel descriptions ask for the "
+          "vendor search before a dead request is sent or submitted again",
+          "[rest][outbound_replay][outbound_resolution]") {
+    const auto spec = json::parse(yuzu::server::openapi_spec_json());
+    const auto description_of = [&spec](const char* path) {
+        return spec.at("paths").at(path).at("post").at("description").get<std::string>();
+    };
+    check_replay_text(description_of("/outbound/requests/{id}/replay"));
+    check_cancel_text(description_of("/outbound/requests/{id}/cancel"));
 }
 
 TEST_CASE("outbound replay tools: the schemas and descriptions answer the agentic questions",

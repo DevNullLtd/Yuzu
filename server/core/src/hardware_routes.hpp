@@ -69,9 +69,10 @@ class HttpRouteSink;
 /// The CI list: KPI strip, search box, OS/status chips, breadcrumb, sortable table,
 /// pagination. `roster_unavailable` = the RosterFn itself is unwired/failed (distinct
 /// from `ci_degraded`, which only means the CI *columns* are blank on live rows).
+/// `now_ms` (epoch milliseconds) is the clock each row's unconfirmed pill is derived against.
 std::string render_hardware_list_fragment(const HardwareListPage& page, bool ci_degraded,
-                                          bool roster_unavailable, bool results_only = false,
-                                          bool tags_degraded = false);
+                                          bool roster_unavailable, bool results_only,
+                                          bool tags_degraded, std::int64_t now_ms);
 
 /// What the CI record may OFFER the caller beyond reading — computed by the route
 /// (online state, agent version floor, Execute / Tag:Write probes) and passed to
@@ -106,7 +107,7 @@ struct HwCiAffordances {
 std::string render_hardware_lens_bar(const std::string& agent_id, const std::string& active, bool oob,
                                      bool containment_ui = kContainmentUi);
 
-/// The CI record: back link + header (hostname/OS/online/last-seen/agent id/Sync now)
+/// The CI record: back link + header (hostname/OS/online/last-seen/unconfirmed/agent id/Sync now)
 /// + lens tabs + the active lens's body. `lens` in {"overview","software","tags","actions"}.
 std::string render_hardware_ci_fragment(const std::string& agent_id, const HardwareCiDetail& detail,
                                         const std::string& lens, std::int64_t now_secs,

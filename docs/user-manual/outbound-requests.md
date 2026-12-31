@@ -137,8 +137,8 @@ was given, never its value.
   may already have received it: that releases the key, so the requests waiting behind it can be sent. A
   `dead` request without an ordering key cannot be cancelled. To resubmit work whose earlier request
   ended `dead` with an ordering key, cancel that request first (or replay it): a new request on the same
-  key queues behind it. When the vendor's answer ended it, search the vendor for the record first (see
-  [Preview and replay](#preview-and-replay)).
+  key queues behind it. Before you resubmit, search the vendor for the record, unless
+  [the request shows that nothing was sent](../outbound-runbook.md#when-to-search-the-vendor-first).
 - **Resolve** acts on a request in `needs_resolution` (the outcome is unknown). Choose `delivered`
   (you found the record in the vendor; give its reference if you have it), `send_again` or `abandon`.
   Every resolve names the attempt number you read (`expected_attempt_no`), so a request that has moved
@@ -163,6 +163,17 @@ was given, never its value.
   withdrawn, and a `replay` of that resend is refused if it ends `dead`); a late single match stays on the attempt, so after
   `probe_timed_out` read the attempts and search the vendor before you send again. No shipped pack uses
   class C today, so the ServiceNow pack's requests wait for you after an unclear send.
+- **A delivered class C request that was sent more than once is looked at again.** After a `send_again`
+  or a `replay` the request carries a new key for each generation, so the vendor can hold a record for
+  each. An hour after such a request is `delivered`, the server reads the vendor once more for every
+  generation and adds up the records. It only reads, and nothing else about the request changes. When it
+  finds more than one record the single get shows `check` with `open` false and `duplicate_found` true;
+  search the vendor by the reference or the record, keep one and close the other there (the steps are in
+  the [operator runbook](../outbound-runbook.md#a-delivered-request-is-flagged-as-a-possible-duplicate)).
+  A request with no such flag may still have a duplicate: a look that found at most one record, or that
+  got no usable answer in seven days, leaves nothing on the request, and a request sent once
+  is not looked at. A look is made only when the sender has nothing else to
+  send or check.
 - **Sending again can deliver the request twice.** If the first attempt reached the vendor, the
   vendor may already have acted on it. You must confirm this (`confirm_duplicate_risk: true`), and a
   browser session needs MFA step-up. Over MCP the call is held for an approval ticket (supervised
@@ -206,10 +217,9 @@ metrics, and the reference is not written to the audit row.
   generation, so the vendor sees a new idempotency key, and a full default lifetime (24 hours). It keeps
   its submitter, its caller key, its variables and, if it has one, its ordering key and its place in the
   key's order. It needs no duplicate-risk confirmation, because Yuzu treats a `dead` request as
-  having had no effect in its current generation. When the vendor's answer ended the request
-  (`rejected_by_vendor` or `throttle_beyond_horizon`), Yuzu does not check that the vendor created nothing
-  before it answered: search the vendor for the record before you replay, or before you submit the work
-  again. A replay needs MFA step-up on a browser session and, over MCP, an approval ticket
+  having had no effect in its current generation. Yuzu does not check that the vendor created nothing before it
+  answered: search the vendor for the record before you replay, or before you submit the work again, unless
+  [the request shows that nothing was sent](../outbound-runbook.md#when-to-search-the-vendor-first). A replay needs MFA step-up on a browser session and, over MCP, an approval ticket
   (supervised tier). It counts toward the queue limits as a submit does. The check that refuses a replay
   as `effect_unknown` covers only the attempt of the latest claim. If an operator sent the request again
   before (its `generation` is above 1 after a `send_again`), read the earlier attempts in the audit rows of
