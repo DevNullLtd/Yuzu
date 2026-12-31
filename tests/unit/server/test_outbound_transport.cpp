@@ -2229,8 +2229,12 @@ TEST_CASE("outbound_transport: the warning for an unreadable own-address set nam
     log.stop();
     const std::string text = log.text();
     CHECK(count_of(text, "this server's network interfaces could not be read") == 2);
-    CHECK(count_of(text, "own-unknown-a.example.test") == 1);
-    CHECK(count_of(text, "own-unknown-b.example.test") == 1);
+    // Each send also logs its own result line, which names the host: count the warning only.
+    for (const char* host : {"own-unknown-a.example.test", "own-unknown-b.example.test"}) {
+        CAPTURE(host);
+        CHECK(count_of(text, std::string("send to http://") + host +
+                                 ": this server's network interfaces could not be read") == 1);
+    }
     CHECK(text.find("198.51.100.7") == std::string::npos);
     CHECK(text.find("/x?y=") == std::string::npos);
 }
@@ -2240,35 +2244,40 @@ TEST_CASE("outbound_transport: the warning for a refused destination names the h
           "[outbound_transport][outbound_address_rules]") {
     const auto reads = std::make_shared<std::atomic<int>>(0);
     HookCounter hooks;
-    // 192.0.2.10 is the server's own; 169.254.169.254 is a metadata address.
-    ob::HttplibOutboundTransport own(with_rules(hooks, own_rules({{"192.0.2.10"}}, reads)),
-                                     fixed_lookup({"192.0.2.10"}),
-                                     std::make_shared<net::ResolverPool>());
-    ob::HttplibOutboundTransport meta(with_rules(hooks, own_rules({{"192.0.2.10"}}, reads)),
-                                      fixed_lookup({"169.254.169.254"}),
-                                      std::make_shared<net::ResolverPool>());
+    struct Case {
+        const char* host;
+        const char* address; // what the host resolves to; 192.0.2.10 is the server's own
+        const char* refused_class;
+    };
     // The throttle is per process: each host name here is used by this case only.
+    const std::vector<Case> cases = {
+        {"refused-own-a.example.test", "192.0.2.10", "own-address"},
+        {"refused-own-b.example.test", "192.0.2.10", "own-address"},
+        {"refused-link-local.example.test", "169.254.169.254", "link-local"},
+        {"refused-metadata.example.test", "100.100.100.200", "cloud-metadata"},
+    };
     yuzu::test::LogCapture log;
-    for (const char* url :
-         {"http://refused-own-a.example.test/x?y=1", "http://refused-own-a.example.test/x?y=2",
-          "http://refused-own-b.example.test/x?y=1"}) {
-        YUZU_CHECK_SEND(timed_send(own, post(url, "{}"), deadline_in(3s)).r, O::NotSent,
-                        R::DestinationRefused);
-    }
-    for (const char* url :
-         {"http://refused-meta-a.example.test/x", "http://refused-meta-a.example.test/y"}) {
-        YUZU_CHECK_SEND(timed_send(meta, post(url, "{}"), deadline_in(3s)).r, O::NotSent,
-                        R::DestinationRefused);
+    for (const auto& c : cases) {
+        CAPTURE(c.host);
+        ob::HttplibOutboundTransport t(with_rules(hooks, own_rules({{"192.0.2.10"}}, reads)),
+                                       fixed_lookup({c.address}),
+                                       std::make_shared<net::ResolverPool>());
+        for (const char* path : {"/x?y=1", "/x?y=2"}) {
+            const auto tr =
+                timed_send(t, post(std::string("http://") + c.host + path, "{}"), deadline_in(3s));
+            YUZU_CHECK_SEND(tr.r, O::NotSent, R::DestinationRefused);
+        }
     }
     log.stop();
     const std::string text = log.text();
-    CHECK(count_of(text, "refused-own-a.example.test") == 1);
-    CHECK(count_of(text, "refused-own-b.example.test") == 1);
-    CHECK(count_of(text, "refused-meta-a.example.test") == 1);
-    CHECK(count_of(text, "own-address") == 2);
-    CHECK(count_of(text, "cloud-metadata") == 1);
-    CHECK(text.find("192.0.2.10") == std::string::npos);
-    CHECK(text.find("169.254.169.254") == std::string::npos);
+    CHECK(count_of(text, ": destination refused (") == cases.size());
+    for (const auto& c : cases) {
+        CAPTURE(c.host);
+        // Each send also logs its own result line, which names the host: count the warning only.
+        CHECK(count_of(text, std::string("send to http://") + c.host + ": destination refused (" +
+                                 c.refused_class + "); nothing was sent") == 1);
+        CHECK(text.find(c.address) == std::string::npos);
+    }
     CHECK(text.find("/x?y=") == std::string::npos);
 }
 
@@ -2280,9 +2289,10 @@ TEST_CASE("outbound_transport: no rules leaves the destination answers alone",
     REQUIRE(cfg.address_rules == nullptr);
     ob::HttplibOutboundTransport t(cfg, fixed_lookup({"127.0.0.1"}),
                                    std::make_shared<net::ResolverPool>());
-    YUZU_CHECK_SEND(timed_send(t, request(l.url()), deadline_in(3s)).r, O::Definite, R::Complete);
-    YUZU_CHECK_SEND(timed_send(t, request("http://169.254.169.254/"), deadline_in(3s)).r,
-                    O::NotSent, R::DestinationRefused);
+    const auto sent = timed_send(t, request(l.url()), deadline_in(3s));
+    YUZU_CHECK_SEND(sent.r, O::Definite, R::Complete);
+    const auto refused = timed_send(t, request("http://169.254.169.254/"), deadline_in(3s));
+    YUZU_CHECK_SEND(refused.r, O::NotSent, R::DestinationRefused);
 }
 
 #endif // !YUZU_TSAN_BUILD
