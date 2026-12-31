@@ -678,7 +678,8 @@ void InventoryRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                     o.version = r.entry.version;
                     o.path = r.entry.install_location;
                     o.install_type = r.entry.install_type;
-                    o.status = std::string(swl::derive_status(r.facet_status, r.facet_enabled));
+                    o.status = std::string(
+                        swl::derive_status(r.facet_status, r.facet_enabled, r.device_stale));
                     o.last_confirmed_at = r.last_confirmed_at;
                     return o;
                 },
@@ -724,8 +725,8 @@ void InventoryRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 o.version_source = r.version_source;
                 o.path = r.path;
                 o.anchor_app = r.anchor_app;
-                o.status = std::string(
-                    swl::derive_component_status(r.facet_status, r.facet_enabled, r.facet_token));
+                o.status = std::string(swl::derive_component_status(r.facet_status, r.facet_enabled,
+                                                                    r.facet_token, r.device_stale));
                 return o;
             },
             &swl::read_component_totals);

@@ -9378,8 +9378,8 @@ groups:
             is `no_store`/`pool_acquire_timeout`/`query_error`, never a bad-input
             case). Usually PostgreSQL pool saturation / failover — correlate
             with the pool metrics.
-      # OIDC sign-in refused because the administrator-group record could not be
-      # written to auth.users (#5182). yuzu_auth_sso_admin_fact_write_total is
+      # A write of the administrator-group record on auth.users failed (#5182). The
+      # identity write refuses the sign-in; the early removal does not by itself. yuzu_auth_sso_admin_fact_write_total is
       # pre-seeded to 0 for every result, so increase() is meaningful from the first
       # scrape. A single refusal keeps the 10m increase above zero for the whole
       # window, so one refused sign-in fires after the 2m hold; that is deliberate:
@@ -9394,12 +9394,12 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: "OIDC sign-ins refused on {{ $labels.instance }}: the auth store write failed"
+          summary: "OIDC administrator record writes failing on {{ $labels.instance }}"
           description: >-
             yuzu_auth_sso_admin_fact_write_total{result="failed"} increased on
-            {{ $labels.instance }}: OIDC sign-ins are being refused (the user lands on
-            /login?error=sso_failed, no cookie is set, the session just minted is ended)
-            because the administrator-group record could not be written to auth.users.
+            {{ $labels.instance }}. A failed identity write refuses the sign-in (the user lands on
+            /login?error=sso_failed, no cookie is set, the session just minted is ended). A failed early removal of the record refuses
+            nothing by itself and is audited as auth.oidc_admin_fact with transition=clear_failed.
             The identity provider is not the cause. Check the auth database's
             reachability and connection pool, the `auth.oidc_login_failed` audit rows
             with reason=identity_fact_write_failed, and
@@ -10617,6 +10617,40 @@ groups:
             unchecked. Check /readyz and the SCIM schema, then pool exhaustion on this server.
             Callers retry; rotation and bearer-only automation resume once the check can decide.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/metrics.md#api-token-issuance-hardening-metrics"
+  - name: yuzu-token-admin-authority
+    # An API token of a single sign-on user acts as administrator only when two reads answer: the
+    # owner's grant and group record, then the token's own row (after the account role read). When one cannot be answered
+    # the request is served with role user (so an admin-only call answers 403, not 503) and
+    # yuzu_auth_token_admin_authority_total is incremented with result unavailable or
+    # token_unavailable. Integrations that depend on the token then fail on a fault that does not
+    # otherwise name itself.
+    #
+    # The rule has the shape of YuzuTokenIssuanceGateUnavailable: the 5 minute increase must stay
+    # above zero for 10 minutes, so one failed read or a short burst never pages.
+    #
+    # Known blind spots: nothing is counted while no such token is in use; in a total database
+    # outage tokens are refused once the 60 s validate cache lapses, so the rule may not reach its
+    # hold; a stream recheck is not counted;
+    # the count is per replica.
+    rules:
+      - alert: YuzuTokenAdminAuthorityUnavailable
+        expr: |
+          sum by (instance) (
+            increase(yuzu_auth_token_admin_authority_total{result=~"unavailable|token_unavailable"}[5m])
+          ) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "SSO administrators' API tokens are being treated as ordinary users"
+          description: >-
+            yuzu_auth_token_admin_authority_total{result="unavailable" or "token_unavailable"}
+            has been increasing on {{ $labels.instance }} for 10 minutes: a database read (the account role, the grant or the token row) needed
+            to give an SSO administrator's API token its authority could not be answered, so the
+            token acts as a user and admin-only calls answer 403. Nothing was granted
+            unchecked. Check the auth database, the RBAC and API token schemas and pool
+            exhaustion on this server. The next request after recovery is decided normally.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/ops-runbooks/auth-db-recovery.md#sso-administrator-api-tokens-answered-403"
   - name: yuzu-metrics-scrape
     # /metrics requires authentication from every peer unless the server runs with
     # --metrics-no-auth or the opt-in --metrics-trust-loopback. A scrape job that sends no
@@ -10935,8 +10969,10 @@ groups:
             ordering key, or submit a new request when it cannot be replayed (its payload is
             gone, the attempt of its latest claim may have reached the vendor, or the payload
             itself must change). Before a replay or a new request, search the vendor for the
-            record when the reason is rejected_by_vendor or throttle_beyond_horizon: the vendor
-            answered, and Yuzu does not check that it created nothing before that. The replay checks
+            record unless the request shows that nothing was sent (attempt_no is 0 or 1,
+            generation is 1, outcome is absent or not_sent, and state is not sending,
+            needs_resolution, delivered or abandoned): Yuzu does not check that the vendor created
+            nothing before it answered. The replay checks
             only the attempt of the latest claim: when an operator sent the request again earlier,
             read its earlier attempts and search the vendor first. A dead request that has an
             ordering key holds its key until it is cancelled, or replayed and then ends: a new

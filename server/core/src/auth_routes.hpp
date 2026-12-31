@@ -1048,16 +1048,33 @@ public:
 
     /// Build a synthetic session from a validated API token. Two-branch on the
     /// token's persisted `principal_kind` (design doc §6):
-    ///  - "human" (or any legacy/unset value): exactly the pre-#2021 behavior
-    ///    — attribute to the creating user, re-resolve their current role.
-    ///    Always returns a session.
+    ///  - "human": attribute to the creating user and re-resolve their current
+    ///    role (a service-scoped token is always `user`). An eligible plain
+    ///    token of an `oidc:` owner whose role is `user` is `admin` when the
+    ///    owner holds the grant and a fresh group record and the token's own
+    ///    durable row is live (#5182); returns `nullopt` when that row is
+    ///    definitively dead. Every unanswered read leaves `user`.
     ///  - "engine": the session IS the engine principal (`auth_source =
     ///    "engine_token"`); role/authority resolve from RBAC assignments, never
     ///    `get_user_role`. Consults `engine_principal_store_` — a missing/
     ///    revoked or unreachable-store outcome returns `nullopt` (fail-closed;
     ///    no session), as does a null `engine_principal_store_` (not yet wired).
+    /// `count_role_cap=false` (a stream recheck) suppresses the per-session counters.
     std::optional<auth::Session> synthesize_token_session(const ApiToken& api_token,
                                                           bool count_role_cap = true);
+
+    /// The administrator group and issuer configured now; either is empty when not configured.
+    struct OidcAdminBinding {
+        std::string admin_group;
+        std::string issuer;
+    };
+    [[nodiscard]] OidcAdminBinding current_oidc_admin_binding() const;
+
+    /// `yuzu_auth_token_admin_authority_total{result}` and its closed label set.
+    static constexpr const char* kTokenAdminMetric = "yuzu_auth_token_admin_authority_total";
+    static constexpr std::array<const char*, 8> kTokenAdminResults{
+        "admin",          "no_grant",      "no_group_fact",      "unavailable", "token_unavailable",
+        "token_not_live", "token_changed", "lifetime_ineligible"};
 
     /// Inject the engine-principal auth-lookup store (nullable — a null
     /// pointer makes every engine-kind token fail closed with no session,

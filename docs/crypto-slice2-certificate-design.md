@@ -1343,7 +1343,7 @@ A caller holding `Inventory:Read` but not `CertificateInventory:Read` gets the l
 
 ### Standing invariants
 
-> **Pointer (2026-12-06).** ADR-0077 section 7 (W3) designs one narrow, not-yet-built exception to
+> **Pointer (2026-12-06).** ADR-0080 section 7 (W3) designs one narrow, not-yet-built exception to
 > invariant 2 below: a classical customer issuing CA, registered through this same path, may anchor
 > route B's enrollment proofs only, never a TLS peer or any other PKI decision. Until the slice that
 > builds that proof amends this list with `security-guardian`, invariant 2 stands as written

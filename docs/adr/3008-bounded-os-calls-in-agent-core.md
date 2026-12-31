@@ -150,9 +150,10 @@ call together.
   `forward_bounded_failure()` writes `<prefix>:<cause>`; `shares` and `filesystem_posture` carry the
   same cause token through their own status writers.
 - Echo skips the tick on a user or mapped-drive read that did not complete, and keeps its baseline.
-- The `device_ci` daily-sync source skips the cycle on a section action whose answer's provenance ends
-  in one of these causes (`carries_bounded_cause()`), and on the required `memory` action whose answer's
-  provenance ends in one, and the stored record stands (ADR-0016).
+- The `device_ci` daily-sync source skips the cycle on a section action whose answer's provenance, a
+  comma-separated list, has a token ending in one of these causes (`carries_bounded_cause()`) or a
+  token `subprocess_runner:deadline`, and on the required `memory` action whose answer's provenance
+  has a token ending in one, and the stored record stands (ADR-0016).
 - The `CONSTRAINED` rule above covers reporting actions. A dispatched Echo collect reports the
   events it recorded and sets no status; the skip shows in `echo.status` health and in `snapshot`.
 - The return code follows each plugin's existing convention: an unanswered read returns 1 in
@@ -189,7 +190,7 @@ call together.
 - Of the headers this decision adds, a plugin includes `bounded_status.hpp`, `binary_version_read.hpp`,
   `process_detail_read.hpp`, `account_name_read.hpp`, `open_descriptor_read.hpp`, `macos_firmlinks_read.hpp` and `path_stat_read.hpp` (each of which itself includes only `bounded_status.hpp` of this decision's headers),
   `file_content_read.hpp`, `file_content_write.hpp`, `efi_variable_read.hpp`, `walk_read.hpp`, `action_slot.hpp`,
-  `pkgdb_changes_read.hpp`, `pkgdb_files_read.hpp` and the `win_*.hpp` headers only (among them
+  `luks_scan_read.hpp`, `pkgdb_changes_read.hpp`, `pkgdb_files_read.hpp` and the `win_*.hpp` headers only (among them
   `win_profile_list_read.hpp`, read by the certificates `discover` and `scan` Windows shells). It does not include
   `bounded_single_flight.hpp`. `action_slot.hpp` is not a bounded read: it keeps one process-wide slot per certificates
   action, held for a whole call by a guard whose destructor is the only release, with the slot built on the driver's
@@ -315,6 +316,14 @@ Two Linux reads of the package databases (`yuzu::agent`) run on the driver, each
 |---|---|---|---|---|---|
 | `read_package_files_bounded` | `pkgdb_files_read.hpp` | `kPackageFilesDeadline` | 9500 ms | `g_package_files_slot` | the wait for the slot and the file lists of one package name from the dpkg and rpm databases |
 | `read_package_changes_bounded` | `pkgdb_changes_read.hpp` | `kPackageChangesDeadline` | 20000 ms | `g_changes_slot` (the seam has its own, `g_changes_test_slot`) | the wait for the slot, the roster of every installed package from the dpkg status files and the rpm database, and for dpkg one no-follow `fstatat` of each package's list file, then the update-journal check and a second roster stamp, so a dpkg run in between refuses the read; the reader polls the deadline every 256 packages. A caller deadline longer than the constant is cut to it |
+
+One Linux scan of the block devices (`yuzu::agent`, the `bitlocker` plugin) runs on the driver on its own slot:
+
+| Function (`yuzu::agent`) | Header | Constant | Deadline | Slot | One deadline covers |
+|---|---|---|---|---|---|
+| `read_luks_devices_bounded` | `luks_scan_read.hpp` | `kLuksScanDeadline` | 9500 ms | `g_luks_scan_slot` | the wait for the slot, the listing of `/sys/class/block` and, per listed device, a read-only open, the check of the node's device number and the reads of the LUKS header on that descriptor (offset 0, then the LUKS2 second header positions where there is no header there, or, where there is a valid one, one read of the first 2 MiB, up to 4 MiB for the largest LUKS2 header area, and one of the last 2 MiB), then, for a device with a LUKS signature, the sysfs listing of its holders and partitions; the scan checks the deadline between two devices |
+
+`kLuksScanDeadline` is the value of `kPackageFilesDeadline`, the nearest bounded read of a Linux database. Measured 2026-12-29 on a local WSL Linux host (kernel 6.18, a privileged container, 29 listed block devices: virtual disks, loop, RAM and device-mapper devices, one of them an open LUKS volume; a debug build; the whole `bitlocker` capture run as an account with the two capabilities of the packaged unit; ten runs each): at most 58 ms with the page cache warm and 153 ms with it dropped before each run, so the deadline is more than 60 times the worst of these. A host with slow, failing or many more block devices was not measured. The 58 ms and 153 ms figures are of the listing and the offset 0 reads. A device with no header there costs up to nine more 512-byte reads; with them, a Linux container on a local Mac host (arm64, 43 listed block devices, six of them loop images made for the run) took at most 7 ms (ten runs warm, ten with caches dropped). A device with a valid header costs that one larger read; a container on the same host (44 listed block devices, six of them LUKS loop images) took at most 17 ms over them (ten runs, caches dropped before each). Those runs did not make the read of the last 2 MiB, whose cost is not measured.
 
 One macOS read of the file search (`yuzu::agent`, `macos_firmlinks_read.hpp`, the all-volumes root and the root `/`) runs on the driver on its own slot:
 
@@ -715,6 +724,20 @@ for the duty percent of the time (Imprint passes 50), which is why the deadline 
 deadline stretched by 100/duty. The deadline and the stretch come from one pace limit, so a change to the duty
 changes both. Owner ruling 2026-12-18: the walk and hash deadlines on a real rotating disk, and on a Windows
 cold cache, stay unmeasured and are recorded as such; the D6 four-times rule is not shown for them.
+
+**`device_ci` OS and posture reads (2026-12-29).** The `device_ci` daily-sync source reads `os_info`
+`os_display_version`, `timezone`, `last_boot` and `install_date`, `device_identity` `site`,
+`bitlocker` `state`, `mgmt_posture` `posture` and `virtualization` `host` as section actions under
+`kDeviceCiSectionLimit` (60 s, `agents/core/src/sync_source_device_ci.hpp`), with no new constant and
+no new slot; the bounds inside each plugin are as they are for a dispatch. Measurement (2026-12-30, debug
+builds, each read five times through `tools/plugin-capture`, so process start and plugin load are
+included and each time is an upper bound): the worst healthy call was 1.9 s on a macOS arm64 host
+(the first call of one process; the others at most 0.33 s), 134 ms in an elevated Windows session and
+133 ms in a Linux virtual machine as root. `kDeviceCiSectionLimit` holds only if the worst healthy
+time is 15 s or less (4x, D6): it is, and the limit is at least 30 times the worst time. `device_identity` `site` answers
+`unsupported_os` on macOS and Linux, and the Linux virtual machine has little for `bitlocker`,
+`mgmt_posture` and `virtualization` to read. Not covered: a slow or network-backed disk, a cold boot,
+a release build, a run as LocalSystem, a domain-joined or MDM-managed Windows host under load.
 
 ### D7. Not covered; stays in #3925
 

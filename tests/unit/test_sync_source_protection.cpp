@@ -11,6 +11,11 @@
 #include "sync_scheduler.hpp"
 #include "sync_source_protection.hpp"
 
+#include <bitlocker_linux_parsers.hpp>
+#include <bitlocker_macos_leg.hpp>
+#include <bitlocker_windows_wmi.hpp>
+#include <constraint_accumulator.hpp>
+#include <inventory_status_row.hpp>
 #include "antivirus_parsers.hpp"
 
 #include <protection_row_schema.hpp>
@@ -451,17 +456,79 @@ TEST_CASE("protection parse: the volume row cap holds at 64 and refuses 65",
     CHECK(over.rows.empty());
 }
 
-TEST_CASE("protection parse: the bitlocker answers of this build carry no schema rows",
+namespace {
+
+// The answer the bitlocker plugin writes for `rows`: the real status row writer, then the rows.
+std::string bitlocker_answer(const std::vector<std::string>& rows) {
+    std::string text = yuzu::shared::format_status_row("state", yuzu::shared::StatusLevel::supported, "") + "\n";
+    for (const auto& row : rows)
+        text += row + "\n";
+    return text;
+}
+
+} // namespace
+
+TEST_CASE("protection parse: each OS leg's bitlocker rows parse to the expected encryption section",
           "[sync][protection][parse]") {
-    for (const char* text :
-         {"volume|C:|Fully Encrypted|100|XTS-AES 128|On\n", "volume|none|no_encrypted_volumes\n",
-          "vaultx|enabled\nvolume|Data Vol|APFS|Encrypted\n",
-          "error|permission_denied: administrator privilege required\n"}) {
-        const auto s = parse_state(text);
-        CHECK(s.level == "unavailable");
-        CHECK(s.reason == "agent:no_status_row");
-        CHECK(s.rows.empty());
-    }
+    // Windows: a lettered volume and a GUID-only volume, through the real mapping and a canned
+    // WMI executor.
+    namespace win = yuzu::bitlocker::windows;
+    win::EncryptableVolume lettered;
+    lettered.device_id = "\\\\?\\Volume{aaaaaaaa-0000-0000-0000-000000000000}\\";
+    lettered.drive_letter = "C:";
+    lettered.protection_status_raw = "1";
+    win::EncryptableVolume guid_only = lettered;
+    guid_only.drive_letter.clear();
+    guid_only.device_id = "\\\\?\\Volume{bbbbbbbb-0000-0000-0000-000000000000}\\";
+    guid_only.protection_status_raw = "0";
+    yuzu::shared::ConstraintAccumulator constraint;
+    const auto windows_rows = win::acquire_state_rows(
+        {lettered, guid_only},
+        [](const std::string&, const std::string& method) -> std::optional<win::WmiRow> {
+            if (method == "GetConversionStatus")
+                return win::WmiRow{{"ReturnValue", "0"}, {"ConversionStatus", "1"}};
+            return win::WmiRow{{"ReturnValue", "0"}, {"EncryptionMethod", "7"}};
+        },
+        constraint);
+    CHECK_FALSE(constraint.any_failure());
+    const auto w = parse_state(bitlocker_answer(windows_rows));
+    CHECK(w.level == "ok");
+    CHECK(w.rows == Rows{{"C:", "encrypted", "xts_aes_256"},
+                         {"bbbbbbbb-0000-0000-0000-000000000000", "suspended", "xts_aes_256"}});
+
+    // Linux: two LUKS devices.
+    yuzu::shared::ConstraintAccumulator linux_constraint;
+    const auto l = parse_state(bitlocker_answer(
+        yuzu::bitlocker::linux_dm::luks_state_rows({"sda3", "dm-0"}, {}, {}, {}, linux_constraint)));
+    CHECK(l.level == "ok");
+    CHECK(l.rows == Rows{{"dm-0", "encrypted", "-"}, {"sda3", "encrypted", "-"}});
+
+    // macOS: the leg over an injected runner, a Data volume and a Preboot volume.
+    const auto leg = yuzu::bitlocker::macos::run_state_leg([](const std::vector<std::string>& argv) {
+        yuzu::agent::SubprocessResult r;
+        r.tool_ran = true;
+        r.exit_code = 0;
+        r.termination_reason = yuzu::agent::TerminationReason::exited;
+        r.output = argv.front() == "/usr/bin/fdesetup"
+                       ? "FileVault is On.\n"
+                       : "+-> Volume disk3s5 00000000-0000-0000-0000-000000000035\n"
+                         "|   APFS Volume Disk (Role):   disk3s5 (Data)\n"
+                         "|   FileVault:                 Yes (Unlocked)\n"
+                         "+-> Volume disk3s2 00000000-0000-0000-0000-000000000032\n"
+                         "|   APFS Volume Disk (Role):   disk3s2 (Preboot)\n"
+                         "|   FileVault:                 No\n";
+        return r;
+    });
+    const auto m = parse_state(bitlocker_answer(leg.rows));
+    CHECK(m.level == "ok");
+    CHECK(m.rows == Rows{{"disk3s5", "encrypted", "-"}});
+}
+
+TEST_CASE("protection parse: an answer with no volume is an ok, empty section",
+          "[sync][protection][parse]") {
+    const auto s = parse_state(bitlocker_answer({}));
+    CHECK(s.level == "ok");
+    CHECK(s.rows.empty());
 }
 
 TEST_CASE("protection parse: constrained and unsupported encryption answers are status-only",
@@ -474,6 +541,41 @@ TEST_CASE("protection parse: constrained and unsupported encryption answers are 
     CHECK(u.level == "unsupported");
     CHECK(u.reason == "os:no_encryption");
     CHECK(u.rows.empty());
+}
+
+namespace {
+// Lines between `== action=<action>` and its `[result_status]` line of a committed real capture.
+// A missing sample or an empty section is a failure, never a skip.
+std::string bitlocker_capture_section(const char* os, std::string_view action) {
+    const auto path = std::filesystem::path(YUZU_PLUGIN_SRC_DIR) / "bitlocker" / "docs" / "samples" /
+                      (std::string(os) + ".txt");
+    REQUIRE(std::filesystem::exists(path));
+    std::ifstream in(path);
+    std::string line, out;
+    bool on = false;
+    const std::string want = "== action=" + std::string(action);
+    while (std::getline(in, line)) {
+        if (line.rfind("== action=", 0) == 0) {
+            on = (line == want);
+        } else if (line.rfind("[result_status]", 0) == 0) {
+            on = false;
+        } else if (on) {
+            out += line + '\n';
+        }
+    }
+    REQUIRE_FALSE(out.empty());
+    return out;
+}
+} // namespace
+
+TEST_CASE("protection parse: every committed bitlocker capture reads as an ok schema answer",
+          "[sync][protection][parse][capture]") {
+    for (const char* os : {"windows", "macos", "linux"}) {
+        CAPTURE(os);
+        const auto state = parse_state(bitlocker_capture_section(os, "state"));
+        CHECK(state.level == "ok");
+        CHECK(state.reason.empty());
+    }
 }
 
 // ── typed result precedence ─────────────────────────────────────────────────
@@ -907,14 +1009,23 @@ TEST_CASE("protection collect: a plugin busy on another dispatch reads busy; the
 
 TEST_CASE("protection collect: a plugin read that did not complete skips the cycle",
           "[sync][protection][skip]") {
-    reset_protection_fakes();
-    g_pa[1]["state"].provenance = "bitlocker:deadline_exceeded";
-    g_pa[1]["state"].status = YUZU_RESULT_STATUS_CONSTRAINED;
-    g_pa[1]["state"].completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
-    Rig rig;
-    auto src = rig.source();
-    CHECK_FALSE(src.collect().has_value());
-    CHECK(src.skip_reason() == "bitlocker.state:bounded");
+    // The provenance strings the bitlocker legs write: the Linux scan's three and a Windows reason.
+    for (const char* provenance :
+         {"luks:deadline_exceeded", "luks:call_in_progress", "luks:abandoned_call_pending",
+          "bitlocker:volume_method_failed,bitlocker:deadline_exceeded",
+          // The cut-short read need not be the last token of the list.
+          "bitlocker:deadline_exceeded,bitlocker:volume_method_failed",
+          "subprocess_runner:signaled,bitlocker:volume_method_failed"}) {
+        CAPTURE(provenance);
+        reset_protection_fakes();
+        g_pa[1]["state"].provenance = provenance;
+        g_pa[1]["state"].status = YUZU_RESULT_STATUS_CONSTRAINED;
+        g_pa[1]["state"].completeness = YUZU_RESULT_COMPLETENESS_PARTIAL;
+        Rig rig;
+        auto src = rig.source();
+        CHECK_FALSE(src.collect().has_value());
+        CHECK(src.skip_reason() == "bitlocker.state:bounded");
+    }
 }
 
 TEST_CASE("protection collect: a runner failure token skips the cycle or sends, by class",

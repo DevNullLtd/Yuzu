@@ -575,9 +575,9 @@ A replay moves the request from `dead` back to `pending`, reason `operator_repla
   generation: the sender ends a request `dead` when a send-time check refused it, when it reads the
   vendor's answer as a rejection, or when a throttle outlasted its life, and every send whose outcome it
   reads as unknown goes to `needs_resolution`, which has its own action (`send_again`, with
-  `confirm_duplicate_risk`). When the vendor's answer ended the request (`rejected_by_vendor` or
-  `throttle_beyond_horizon`), Yuzu does not check that the vendor created nothing before it answered, so
-  search the vendor for the record before the replay. The preview token is the confirmation. As a second
+  `confirm_duplicate_risk`). Yuzu does not check that the vendor created nothing before it
+  answered, so search the vendor for the record before the replay, unless
+  [the request shows that nothing was sent](outbound-runbook.md#when-to-search-the-vendor-first). The preview token is the confirmation. As a second
   guard, a replay is refused as `effect_unknown` when the attempt of the request's latest claim (the attempt
   row whose number is the request's own attempt number) has no settled result, arrived late, or ended
   `ambiguous` or by an exception. A claim that a check refused before the send writes no attempt row, so an
@@ -610,7 +610,7 @@ The refusals of a replay, in the order they are made (the first that applies is 
 | `wrong_state` | `409` | the request is not `dead` |
 | `duplicate_found` | `409` | a check found more than one row for the request, even when a `send_again` was accepted before the finding arrived |
 | `attempt_mismatch` | `409` | `expected_attempt_no` is not the request's current attempt number |
-| `payload_expired` | `409` | the request's variables were removed 30 days after it ended; submit a new request |
+| `payload_expired` | `409` | the request's variables were removed 30 days after it ended; submit a new request, but first search the vendor for the record unless [the request shows that nothing was sent](outbound-runbook.md#when-to-search-the-vendor-first) |
 | `effect_unknown` | `409` | the attempt of the request's latest claim may have reached the vendor (an attempt of an earlier claim is not checked) |
 | `not_replayable` | `422` | the preview would be refused (a fixed refusal token is named) |
 | `preview_stale` | `409` | the token no longer matches the request or its connection's revision |
@@ -638,8 +638,8 @@ What cannot be corrected by a replay needs a new submit with a new caller key: a
 recreated one has another id, so the request never matches it), a pack that changed (only a build that
 ships the original pack bytes clears it), variables that were wrong, and a request whose variables were
 removed. A request that has an ordering key still holds the key, so a new request on that key queues behind
-it: cancel the `dead` request first. When the vendor's answer ended the request (`rejected_by_vendor` or
-`throttle_beyond_horizon`), search the vendor for the record before the new submit too. Before a replay,
+it: cancel the `dead` request first. Search the vendor for the record before the
+new submit too, unless [the request shows that nothing was sent](outbound-runbook.md#when-to-search-the-vendor-first). Before a replay,
 check that the work was not already submitted again under a new caller key and delivered: a replay of the
 old request would send it a second time, and the replay does not look for that.
 
@@ -864,8 +864,8 @@ Every timestamp is written by Postgres (`now()`). No server clock value is bound
   ordering key loses its variables 30 days after it ended and can then no longer be replayed
   (`payload_expired`). A replay sends with a new idempotency key and never asks for a duplicate-risk
   confirmation, because Yuzu treats a `dead` request as having had no effect in its current generation (a
-  reading of the vendor's answer when the reason is `rejected_by_vendor` or `throttle_beyond_horizon`, so
-  search the vendor first); a vendor that may have
+  reading of the vendor's answers, so search the vendor first unless
+  [the request shows that nothing was sent](outbound-runbook.md#when-to-search-the-vendor-first)); a vendor that may have
   acted on an earlier send is the case of `needs_resolution` and `send_again`, and a request whose latest
   claim's attempt may have had an effect is refused as `effect_unknown`. That check does not look at the
   attempts of earlier claims: when an operator sent the request again earlier, an earlier attempt may have
