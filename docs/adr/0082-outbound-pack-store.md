@@ -206,8 +206,9 @@ except the three below.
   row is unaltered. `recorded_at` and `recorded_build` say when and by which build this database first recorded
   the version, not when it first shipped. The list shows the digest column as stored and does not compare it with the
   bytes.
-- **Audit.** A successful read writes no audit row on REST, as the connection reads write none; a refused read
-  writes the usual `auth.permission_required` row. An MCP read writes the usual `mcp.<tool>` row. A read shows no
+- **Audit.** A successful read writes no audit row on REST, as the connection reads write none; a caller
+  refused `OutboundPack:Read` gets the usual `auth.permission_required` row. An MCP read writes the usual
+  `mcp.<tool>` row. A read shows no
   credential, no variable value and no personal data of a shipped pack. The change that adds import decides the
   read audit on REST, at the time it settles the account name and its erasure (decision 8), because an imported row
   holds an account name and author text that the content route returns. That change reviews
@@ -216,9 +217,9 @@ except the three below.
 - **Failures are in the log.** The reads have no degrade counter, unlike the connection and request stores. A
   failed or damaged read writes an error line to the server log (`OutboundPackStore:` or `Outbound packs:`): it
   holds the pack id where one version is concerned (a connection or statement failure can have none), the column
-  name for a row with a value this store never writes, and both digests for bytes that do not match their digest, and never the bytes or
-  any text of a row. Those lines are the signal. A REST failure counts in the HTTP 5xx rate; an MCP failure is
-  a JSON-RPC error that is not a 5xx, so it is in no 5xx count and writes a `failure` row of the audit log
+  name for a row with a value this store never writes, and both digests for bytes that do not match their digest,
+  and never the bytes or any text of a row. Those lines are the signal. A REST failure counts in the HTTP 5xx
+  rate; an MCP failure is a JSON-RPC error that is not a 5xx, so it is in no 5xx count and writes a `failure` row of the audit log
   (`mcp.<tool>`).
 - **Operators can look up definition names.** The definitions of a version give the pack name and the
   definition id that a connection's allowed list takes (#10490). The stored list is every version this database

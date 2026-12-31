@@ -15120,8 +15120,9 @@ removes a pack.
 
 **Permission.** `OutboundPack:Read`, seeded to `Administrator` only and in the authorization topology
 floor, so with RBAC off the three routes need an administrator session. A service-scoped token is
-refused. A successful read writes no audit row (as the connection reads); a refused one writes the usual
-`auth.permission_required` row. The routes send `Cache-Control: no-store, private`.
+refused. A successful read writes no audit row (as the connection reads); a caller refused
+`OutboundPack:Read` gets the usual `auth.permission_required` row. The routes send
+`Cache-Control: no-store, private`.
 
 #### `GET /api/v1/outbound/packs`
 

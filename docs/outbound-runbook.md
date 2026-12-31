@@ -1519,7 +1519,7 @@ hold the word `damaged`, which is the `reason` of the audit row `mcp.<tool>` (ou
   match the digest stored with them; the bytes parse as a pack and the pack's name, version, pack format or
   registry version differ from the columns stored beside them; or the definition rows differ from the pack's own
   definitions in count, order, id, effect or guarantee class. The list and one version answer `damaged` when a
-  row has a value that this store never writes (an id below 1, a `source` that is neither `shipped` nor `imported`,
+  row has a value that this store never writes (an id below 1, which only the list shows, a `source` that is neither `shipped` nor `imported`,
   a version, pack format, registry version or size below 1, a digest that is not 64 hexadecimal characters, or a
   recording time that is not an ordinary date); one such row makes the whole list answer `damaged`. The server writes the bytes, the digest and the definition rows in one
   transaction from one pack, and the database refuses an UPDATE, a DELETE and a digest that is not the SHA-256 of
@@ -1573,7 +1573,9 @@ hold the word `damaged`, which is the `reason` of the audit row `mcp.<tool>` (ou
     other causes leave one); a whole consistent version added by SQL INSERT, which the database does not refuse and
     which, with `source` `shipped`, reads as sound; row-level security forced on `pack` by its owner, which
     makes the reads show fewer rows or none (the list answers `200` with fewer packs, or `total` 0, and an id
-    answers `404`; forced on `definition` alone, it makes sound versions read as `damaged`); and `content` changed together with its `digest` to another valid pack with the same name,
+    answers `404`; forced on `definition` alone, one version
+    reads as `damaged` and the list shows 0 definitions; step 1 of the foreign-key repair below says how
+    to take it off); and `content` changed together with its `digest` to another valid pack with the same name,
     version, registry version and definition rows. For changed `content` and `digest`, a version that this build
     ships is compared at start: watch `yuzu_server_outbound_stored_pack_mismatch` and the alert
     `YuzuOutboundStoredPackMismatch`. For an older version, or an added one that claims to be shipped, there are two ways to compare its
@@ -1599,8 +1601,10 @@ hold the word `damaged`, which is the `reason` of the audit row `mcp.<tool>` (ou
   choices to repair are those of a mismatch: a build whose pack file has a higher `version` stores the new
   version beside the old one, and a new database holds nothing you need in an evaluation or test setup. A
   restore of the whole database is not a remedy (see the warning in that section). A row with a value that this
-  store never writes keeps the list at `damaged` for as long as it exists, a higher `version` does not change
-  that, and the other versions can be read by their id.
+  store never writes keeps the list at `damaged` for as long as it is
+  among the newest 1000. A higher `version` does not change
+  that, so for such a row the choices are a new database in an evaluation or test setup, or the report above. The
+  other versions can be read by their id.
 
 A `503` from the same routes (`store_unavailable`) means the server has no database connection for the read, a
 read failed, an answer had a shape the server does not accept, or the server's own parser failed while it
