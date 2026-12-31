@@ -11,7 +11,13 @@ endif
 # this plugin by path (same shape as users_plugin_lib).
 processes_plugin_lib = shared_library(
   'processes',
-  files('src/processes_plugin.cpp'),
+  # The three inspect shells are each empty off their own OS, so they are listed unconditionally.
+  files(
+    'src/processes_plugin.cpp',
+    'src/processes_inspect_linux.cpp',
+    'src/processes_inspect_macos.cpp',
+    'src/processes_inspect_windows.cpp',
+  ),
   name_prefix: '',
   include_directories: include_directories('../../shared'),  # win_str.hpp (#1681, _WIN32-gated)
   dependencies: processes_deps,

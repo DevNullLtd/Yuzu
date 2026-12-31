@@ -787,6 +787,37 @@ TEST_CASE("capability catalogue: process_introspect.inspect pins its exact class
     check_row(*classified);
 }
 
+/// Exact-row pin for `processes.inspect`: the listing actions' boundary (Inventory:Read, Low, no
+/// execute gate, ordinary stored rows), checked on the fragment AND as the composed registry
+/// classifies it. Data above the inspect contract is a new action with its own row, not a facet.
+TEST_CASE("capability catalogue: processes.inspect pins its exact classification",
+          "[server][dispatch][capability]") {
+    const auto check_row = [](const CommandCapability& r) {
+        CHECK(r.plugin == "processes");
+        CHECK(r.action == "inspect");
+        CHECK(r.dispatch_class == DispatchClass::ReadOnly);
+        CHECK(r.mutability == Mutability::None);
+        CHECK(r.securable == "Inventory");
+        CHECK(r.operation == authz::Operation::Read);
+        CHECK(r.risk_tier == authz::RiskTier::Low);
+        CHECK(r.execute_gate == ExecuteGate::None);
+        CHECK(r.stored_rows == StoredRowTier::Ordinary);
+        CHECK_FALSE(r.system_reserved);
+    };
+    std::size_t found = 0;
+    for (const auto& r : capdecls::plugin_action_catalogue_b()) {
+        if (r.plugin == "processes" && r.action == "inspect") {
+            check_row(r);
+            ++found;
+        }
+    }
+    CHECK(found == 1);
+    auto registry = build_registry(all_labeled_sources());
+    const auto classified = registry.classify("processes", "inspect");
+    REQUIRE(classified.has_value());
+    check_row(*classified);
+}
+
 /// Exact-row pin for `app_usage.foreground_switch` (ADR-3020): the one switch of the foreground
 /// collector. Mutating and Reversible (the opposite call undoes it), on the single-target
 /// `Forensics` securable at `Write`, `Medium` (the floor for a write), behind `AdminOrApproval`

@@ -1,5 +1,5 @@
 /**
- * test_processes_inspect_local_dispatcher.cpp -- loads the ACTUAL built process_introspect plugin
+ * test_processes_inspect_local_dispatcher.cpp -- loads the ACTUAL built processes plugin
  * via PluginHandle::load and drives `inspect` through yuzu::agent::LocalDispatcher, so the real
  * per-OS leg executes on the build host. Modelled on test_remote_access_audit_local_dispatcher.cpp.
  *
@@ -78,7 +78,7 @@ constexpr const char* kPluginExt = ".so";
 #endif
 
 fs::path find_plugin() {
-    const std::string lib_name = std::string{"process_introspect"} + kPluginExt;
+    const std::string lib_name = std::string{"processes"} + kPluginExt;
     std::vector<fs::path> candidates;
 #if defined(_MSC_VER)
 #pragma warning(push)
@@ -89,12 +89,12 @@ fs::path find_plugin() {
 #pragma warning(pop)
 #endif
     if (build_root)
-        candidates.emplace_back(fs::path{build_root} / "agents" / "plugins" / "process_introspect" /
+        candidates.emplace_back(fs::path{build_root} / "agents" / "plugins" / "processes" /
                                 lib_name);
     candidates.emplace_back(fs::path{"agents"} / "plugins" / "process_introspect" / lib_name);
-    candidates.emplace_back(fs::path{".."} / "agents" / "plugins" / "process_introspect" / lib_name);
+    candidates.emplace_back(fs::path{".."} / "agents" / "plugins" / "processes" / lib_name);
     for (const char* b : {"build-macos", "build-linux", "build-windows"})
-        candidates.emplace_back(fs::path{b} / "agents" / "plugins" / "process_introspect" / lib_name);
+        candidates.emplace_back(fs::path{b} / "agents" / "plugins" / "processes" / lib_name);
     for (const auto& c : candidates)
         if (std::error_code ec; fs::exists(c, ec))
             return c;
@@ -144,22 +144,28 @@ std::string own_pid() {
 
 } // namespace
 
-TEST_CASE("processes inspect: one action, constrained on all three OSes",
+TEST_CASE("processes inspect: listed by the processes plugin, constrained on all three OSes",
           "[processes_inspect]") {
     auto plugin = load_plugin();
     if (!plugin) {
         require_plugin_or_skip();
         return;
     }
-    CHECK(std::string_view{plugin->descriptor->name} == "process_introspect");
+    CHECK(std::string_view{plugin->descriptor->name} == "processes");
+    bool listed = false;
+    for (const char* const* a = plugin->descriptor->actions; *a != nullptr; ++a)
+        listed = listed || std::string_view{*a} == "inspect";
+    CHECK(listed);
     REQUIRE(plugin->descriptor->action_descriptors != nullptr);
-    REQUIRE(plugin->descriptor->action_descriptor_count == 1);
-    const auto& d = plugin->descriptor->action_descriptors[0];
-    CHECK(std::string_view{d.action} == "inspect");
-    CHECK(d.linux_leg.support == YUZU_SUPPORT_CONSTRAINED);
-    CHECK(d.macos_leg.support == YUZU_SUPPORT_CONSTRAINED);
-    CHECK(d.windows_leg.support == YUZU_SUPPORT_CONSTRAINED);
-    CHECK(d.windows_leg.rung == 1);
+    const YuzuActionDescriptor* d = nullptr;
+    for (std::size_t n = 0; n < plugin->descriptor->action_descriptor_count; ++n)
+        if (std::string_view{plugin->descriptor->action_descriptors[n].action} == "inspect")
+            d = &plugin->descriptor->action_descriptors[n];
+    REQUIRE(d != nullptr);
+    CHECK(d->linux_leg.support == YUZU_SUPPORT_CONSTRAINED);
+    CHECK(d->macos_leg.support == YUZU_SUPPORT_CONSTRAINED);
+    CHECK(d->windows_leg.support == YUZU_SUPPORT_CONSTRAINED);
+    CHECK(d->windows_leg.rung == 1);
 }
 
 TEST_CASE("processes inspect: an unknown action is refused with one non-status line",
