@@ -811,9 +811,16 @@ this is the agent's side.
   finished oneshot unit (`active (exited)`) reads `stopped`. `stopped`: the service is listed and is
   not running; on Windows that covers every other state (stopped, paused, start or stop pending).
   `not_found`: no listed service has that name. On Linux the list holds the units systemd has
-  loaded: a unit file that exists and was never loaded reads `not_found`, and so does a name that
-  another unit only refers to (not found, inactive). On Windows kernel and file-system drivers are
-  not listed, so a driver name reads `not_found`.
+  loaded, and the plugin adds each watched unit that `systemctl show` finds installed, so a
+  disabled, stopped service reads `stopped` (a masked one too), and so does an instance of an
+  installed template that is not running (`getty@tty9`). An alias that systemd holds only for an
+  enabled unit reads `not_found` while the unit is disabled: list the unit's own name. A service
+  that socket activation starts reads `stopped` until a connection starts it (a socket that starts
+  one instance per connection never starts the service itself); the `.socket` name reads
+  `not_found`, since only service units are read. A name compared with the listed units only (see the matching rules above) reads `not_found`
+  unless systemd has its unit loaded. On macOS `launchctl list` holds loaded jobs only, so a job
+  that is installed but not loaded (a disabled LaunchDaemon, for one) reads `not_found`. On Windows
+  kernel and file-system drivers are not listed, so a driver name reads `not_found`.
 - **A status per section.** The report holds one status record per section, with a level (`ok`,
   `constrained`, `unsupported`, `unavailable`, `permission_denied` or `disabled`) and a short
   reason token, and rows only at level `ok`. A section that is not `ok` is status only: the server
