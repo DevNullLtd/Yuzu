@@ -3248,6 +3248,15 @@ read "What can still be lost" below before you rely on it.
   takes no gate. After such a kill or error the repair makes new admissions and deletes wait while
   it runs (164 to 252 ms at 250,000 held events, measured; at most 100 ms more if a live admission has not ended, in
   which case the check tries again a second later).
+- **Reports from agents that keep a copy.** A frame marked `ack1` (#11101) is admitted only while
+  the hold stays within **half** of the node's entry cap and byte budget, and within half of its
+  source address's share; held reports of both kinds count towards those totals. So the resends of
+  agents that keep a copy cannot use the other half, which stays open to reports that cannot be sent
+  again. The per-agent bounds are not halved. A marked frame over a half is refused like any other
+  (`queue_full`, `bytes_full` or `peer_full`): counted returned, the agent is owed and asked to
+  send it again. A replay is admitted under the same halves, so at the smallest caps, where an
+  address's share is two tails, one address has room for **one** marked tail at a time, not two;
+  a second agent behind it is refused, owed and replayed later.
 - **Per-address share.** One source address may hold at most `guardian_hold_peer_divisor` (default
   4) parts of the hold: 1/4 of the byte budget and of the entry cap, and never less than two replay
   tails (768 entries, 1.5 MiB), so one address can always have two replays at once. The address is
@@ -3259,7 +3268,9 @@ read "What can still be lost" below before you rely on it.
   trusted proxy, or text that is not an address) is not counted against any address, because a
   share for "unknown" would put every agent behind one proxy into one bucket. A frame over the share
   is refused as `peer_full`, counted returned and the agent is owed a replay; nothing held is
-  evicted. The order of the bounds is agent, address, node. A replay also needs room for its tail in
+  evicted. A report from an agent that keeps a copy (its frame is marked `ack1`, #11101) has half
+  this share and half the node's caps (see "Reports from agents that keep a copy"). The order of the
+  bounds is agent, address, node. A replay also needs room for its tail in
   the address's share, counting the tails of the replays already out for that address. The cost:
   an office of agents behind one NAT address shares one quarter of the hold, so in an outage it
   reaches `peer_full` sooner and recovers about half as fast as a fleet with its own addresses; the
@@ -3491,14 +3502,15 @@ down. A slot is freed when the agent answers `done` (or the replay times out), a
 new replays once a second, at most 200 a tick, so a freed slot is used again at the next tick. One
 source address may take only `guardian_hold_peer_divisor` of the hold (a quarter by default) and never
 less than two tails, so with every agent behind one address the slots are the byte share divided by
-768 KiB, rounded down (the last column is that arithmetic, not a measurement, except that 85 matches
-the measured one-address run below).
+768 KiB, rounded down. Replayed reports are marked `ack1`, so they have **half** that share (see
+"Reports from agents that keep a copy"): the last column is that arithmetic, not a measurement, and
+the one-address run below was measured before the halving.
 
-| `guardian_hold_max_bytes` | replays out at once | of which one address (a quarter) |
+| `guardian_hold_max_bytes` | replays out at once | full tails one address can hold (half of its quarter) |
 |---|---|---|
-| 8 MiB (the floor) | 5 | 2 |
-| 64 MiB | 42 | 21 |
-| 256 MiB (the default) | 170 | 85 |
+| 8 MiB (the floor) | 5 | 1 |
+| 64 MiB | 42 | 10 |
+| 256 MiB (the default) | 170 | 42 |
 | 1 GiB (the ceiling) | 325 at the default `guardian_hold_max` (the entry half: 125,000 / 384), 682 if you raise that to 524,000 | not derived here |
 
 **What was measured** (all of it with a stub server and agents simulated by processes on one machine;

@@ -1202,6 +1202,13 @@ repeats what is still unacknowledged. A `settled` or `no_custody` row owes nothi
 the next registration. A row whose agent has had no session on this node for 120 seconds is deleted
 (`absent`).
 
+**Half the hold for agents that keep a copy (owner ruling, 2026-12-31).** A frame marked `ack1` is
+admitted only while the node's totals, and its source address's, stay within half of the entry cap,
+byte budget and address share (held reports of both kinds count); per-agent bounds are not halved.
+The resends of kept copies therefore cannot use the other half, which a report from an agent that
+keeps none needs, because it cannot be sent again. A marked frame refused this way is returned
+(`queue_full`, `bytes_full` or `peer_full`), the agent is owed and asked to replay.
+
 **Where this leaves a gap.** Nothing asks for a report the gateway never gave up on (lost before the
 gateway admitted it), or once the owed row is gone: the agent stayed away from that gateway node for
 120 seconds, moved to another node, or the gateway restarted. An agent with no `ack` since it started
@@ -3415,7 +3422,8 @@ Guardian ladder must check these.
   its limits. The count is not a reservation at admission: a replayed report can still be refused for
   room (`agent_full`, `peer_full`, `queue_full`, `bytes_full`) and returned, and the agent is then owed
   again. Replayed reports pass the same admission caps as any
-  other, so signals cannot fill the hold past them.
+  other, so signals cannot fill the hold past them, and a report marked `ack1` gets only half of the
+  node's and its address's caps (section 7.3).
 
 ---
 

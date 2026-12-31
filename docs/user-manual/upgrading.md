@@ -20,6 +20,7 @@ Running `dev` between releases? Some entries below describe changes on `dev` tha
 - **Directly connected agents** get no acknowledgement in this release and behave the same way.
 - **Event retention below 7 days.** An agent can send a report again for up to 7 days after it first kept it. If `--guardian-event-retention-days` is below 7 (default 30, no minimum), the server can have pruned the report by then, store the resent one as new and raise its alert a second time. Keep it at 7 or more.
 - **Gateway: a pending replay now survives a reconnect.** When the gateway has given a report up, it keeps that request across the agent's reconnect and asks the new session to send its copy. `yuzu_gw_guardian_owed_dropped_total` has the one reason `absent`.
+- **Gateway: agents that keep a copy get half the hold.** Their reports are admitted only up to half of the node's caps and of one address's share, so their resends leave the other half for agents that keep none. Behind one address (NAT, one IPv6 /64) this halves the room their replays have, so a large backlog from such a site takes longer to drain.
 - **`yuzu_fleet_guardian_health_reporting` now counts healthy agents too.** An agent holding a report not yet acknowledged sends `yuzu.guardian_unacked`, which counts toward this gauge, so a nonzero value no longer implies a fault counter.
 - **To do.** Nothing beyond the order and the retention setting above. No data migration.
 

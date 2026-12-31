@@ -43,6 +43,9 @@
 %%%   unparseable address, which is not bounded). The order is agent, peer, node; a refusal gives
 %%%   back every earlier reservation, and `delete/1' gives the share back by the key of the entry's
 %%%   own stored peer. Divisor 1 turns it off and takes no peer counter at all.
+%%%   A frame marked `output' = `ack1' (its agent keeps a copy, #11101) is admitted only
+%%%   while the node's and its peer's totals stay within HALF of those bounds (entries and
+%%%   bytes, held frames of both kinds counted); the per agent bounds are not halved.
 %%%   A refusal NEVER evicts or alters a held entry and leaves every counter as it
 %%%   found it. The bounds are reserved with atomic counters before the row is
 %%%   written, so the stored totals never exceed a bound; under concurrent
@@ -474,6 +477,10 @@ admit_with(AgentId, Frame, Origin, NowMs, Held)
     end.
 
 do_admit(A, Max, MaxBytes, PerAgent, AgentId, Frame, Origin, NowMs) ->
+    %% A frame whose agent keeps a copy (`ack1', #11101) may fill only half of the node's and the
+    %% peer's bounds: it can be sent again, so its resends never take the room of a report from an
+    %% agent that keeps none. The agent's own bounds are not halved.
+    Share = share_of(Frame),
     Bytes = frame_bytes(Frame),
     AgentKey = {agent, AgentId},
     %% The agent's entry count and byte total move in ONE atomic update, so a
@@ -489,15 +496,27 @@ do_admit(A, Max, MaxBytes, PerAgent, AgentId, Frame, Origin, NowMs) ->
         false ->
             %% The order of the bounds is agent, peer, node: a refusal names the first one the
             %% frame is over and gives back every reservation made before it.
-            case peer_reserve(Max, MaxBytes, maps:get(peer, Origin, undefined), Bytes) of
+            case peer_reserve(Max, MaxBytes, maps:get(peer, Origin, undefined), Bytes, Share) of
                 refused ->
                     fault(admit_refused),
                     agent_release(AgentId, Bytes),
                     {error, peer_full};
                 {ok, PeerKey} ->
                     fault(admit_peer),
-                    do_admit_node(A, Max, MaxBytes, AgentId, PeerKey, Bytes, Frame, Origin, NowMs)
+                    do_admit_node(A, Max div Share, MaxBytes div Share, AgentId, PeerKey, Bytes,
+                                  Frame, Origin, NowMs)
             end
+    end.
+
+%% 2 for a frame marked for acknowledgement (either key shape), else 1.
+share_of(#{output := Output}) -> share_of_marker(Output);
+share_of(#{<<"output">> := Output}) -> share_of_marker(Output);
+share_of(_Frame) -> 1.
+
+share_of_marker(Output) ->
+    case Output =:= yuzu_gw_guardian_constants:ack_marker() of
+        true  -> 2;
+        false -> 1
     end.
 
 do_admit_node(A, Max, MaxBytes, AgentId, PeerKey, Bytes, Frame, Origin, NowMs) ->
@@ -1429,7 +1448,7 @@ peer_counter(Key, Pos) ->
 %% the bound is off or the peer has no bucket: nothing was taken), or `refused' with every counter
 %% as it was. Raised first and checked after, like the agent's, so concurrent admissions cannot
 %% pass the bound together.
-peer_reserve(Max, MaxBytes, Peer, Bytes) ->
+peer_reserve(Max, MaxBytes, Peer, Bytes, Share) ->
     case peer_divisor() of
         1 ->
             {ok, none};
@@ -1443,7 +1462,7 @@ peer_reserve(Max, MaxBytes, Peer, Bytes) ->
                     PeerKey = {peer, Key},
                     [N, B] = ets:update_counter(?TABLE, PeerKey, [{2, 1}, {3, Bytes}],
                                                 {PeerKey, 0, 0}),
-                    case N > Entries orelse B > Cap of
+                    case N > Entries div Share orelse B > Cap div Share of
                         true  -> peer_unreserve(Key, Bytes), refused;
                         false -> {ok, Key}
                     end

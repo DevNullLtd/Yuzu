@@ -163,6 +163,8 @@ guardian_forward_test_() ->
        {timeout, 30, fun no_custody_ttl_end_balances/0}},
       {"#10803: the held entry carries its session's id and peer, and the give-up of it uses them",
        {timeout, 30, fun the_entry_carries_its_sessions_origin/0}},
+      {"#11101: frames marked ack1 fill at most half the hold: a further one is returned and owed, and an unmarked report is still accepted",
+       {timeout, 30, fun marked_frames_leave_room_for_agents_with_no_copy/0}},
       {"the refusal at admission marks the agent owed (agent_full, bytes_full, queue_full) but not too_large",
        {timeout, 30, fun owed_at_the_admission_site/0}},
       {"#10803 (sec-4, erl-5): the restart index rebuild reads no frame body: it never calls scan/0, and every entry is indexed again",
@@ -1798,6 +1800,28 @@ refusals_are_lost_not_accepted() ->
     ok = yuzu_gw_upstream:forward_guardian_message(<<"b1">>, Big),
     ok = yuzu_gw_upstream:forward_guardian_message(<<"b2">>, Big),
     ?assertEqual(1, c(forward_returned, bytes_full)).
+
+%% #11101: with the hold half full of frames from agents that keep a copy, a further one is
+%% returned (the agent is owed and asked to send it again), never lost, and a report of an agent
+%% that keeps none is still held.
+marked_frames_leave_room_for_agents_with_no_copy() ->
+    block_workers(),
+    yuzu_gw_guardian_store:delete_table(),
+    application:set_env(yuzu_gw, guardian_hold_max, 1000),
+    ok = yuzu_gw_guardian_store:ensure_table(),
+    trip_open(),
+    Marked = (frame(1))#{output => <<"ack1">>},
+    [ok = yuzu_gw_upstream:forward_guardian_message(agent(I rem 10), Marked)
+     || I <- lists:seq(1, 500)],
+    ok = yuzu_gw_upstream:forward_guardian_message(<<"keeper">>, Marked),
+    fwd(<<"no-copy">>, 1),
+    barrier(),
+    ?assertEqual(501, c(forward_accepted)),
+    ?assertEqual(1, c(forward_returned, queue_full)),
+    ?assertEqual(0, c(forward_lost)),
+    ?assertMatch(#{state := owed}, owed(<<"keeper">>)),
+    ?assertEqual(1, yuzu_gw_guardian_store:agent_count(<<"no-copy">>)),
+    assert_balanced().
 
 %% CH-5 (sec-1 fairness): with the breaker open nothing drains, so the hold fills. One
 %% agent of 100 KiB frames takes only its own byte share (1/16 of the budget, never below
