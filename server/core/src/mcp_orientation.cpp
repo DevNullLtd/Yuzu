@@ -98,7 +98,7 @@ constexpr std::string_view kInventory[] = {"query_inventory", "list_inventory_ta
                                            "set_software_collection_settings",
                                            "get_software_host_collection_settings",
                                            // SAM-29: the lifecycle-rule and normalisation
-                                           // curation twins (three reads, five writes).
+                                           // curation twins (four reads, six writes).
                                            "list_software_lifecycle_rules",
                                            "import_software_lifecycle_rules",
                                            "delete_software_lifecycle_rules",
@@ -107,6 +107,8 @@ constexpr std::string_view kInventory[] = {"query_inventory", "list_inventory_ta
                                            "curate_software_alias",
                                            "reject_software_curation",
                                            "replace_software_normalization_pack",
+                                           "list_software_products",
+                                           "set_software_product_governance",
                                            // SAM-21: the components lookup twin.
                                            "query_software_components"};
 constexpr std::string_view kCompliance[] = {
@@ -242,6 +244,10 @@ constexpr std::string_view kDiscovery[] = {"discover_permissions", "discover_ins
 // list_guardian_baselines / get_guardian_baseline read the Baseline catalogue and one Baseline's
 // raw census; the census can differ from the dashboard percentage. create_guardian_baseline /
 // update_guardian_baseline edit the stored Baseline only; they never change what agents enforce.
+// deploy_guardian_baseline makes agents enforce a Baseline's member Guards fleet-wide and
+// delete_guardian_baseline removes one (a deployed one stops delivering its Guards): both are
+// fleet-wide changes of what agents enforce, and both need an approval ticket (a deploy of
+// observe-only members needs none).
 constexpr std::string_view kGuardian[] = {
     "get_guardian_status",         "list_guardian_rules",
     "get_guardian_rule_status",    "list_guardian_events",
@@ -251,7 +257,8 @@ constexpr std::string_view kGuardian[] = {
     "get_guardian_agent_status",   "get_guardian_device_compliance",
     "raise_guardian_policy_generation", "get_guardian_policy_generation",
     "list_guardian_baselines",      "get_guardian_baseline",
-    "create_guardian_baseline",     "update_guardian_baseline"};
+    "create_guardian_baseline",     "update_guardian_baseline",
+    "deploy_guardian_baseline",     "delete_guardian_baseline"};
 // #4036 (api-parity Batch A) — the /auto pre-flight ASSESS + deploy ACT
 // stages' read twins. Own family, distinct from Fleet & agents / Live
 // execution: these are owner-scoped readiness/preview reads over the
@@ -479,8 +486,9 @@ constexpr std::array<ToolFamily, 45> kFamilies{{
     {"Discovery", "enumerate permissions, instructions, routes, scope kinds, and plugins",
      kDiscovery},
     {"Guardian",
-     "live Guardian rule/event state, per-device guard status and recovery of the "
-     "policy generation (not the schema catalog -- see Policy & compliance for that)",
+     "live Guardian rule/event state, per-device guard status, Baselines (read, create, update, "
+     "deploy and delete) and recovery of the policy generation (not the schema catalog -- see "
+     "Policy & compliance for that)",
      kGuardian},
     {"Pre-flight & deploy",
      "owner-scoped saved pre-flight runs, the deploy-config go/warn "

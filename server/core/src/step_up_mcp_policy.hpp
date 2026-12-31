@@ -121,6 +121,8 @@ inline constexpr McpStepUpPolicyEntry kMcpStepUpPolicy[] = {
     step_up_mcp_detail::pending("create_guardian_rule",                 "POST",   R"(/api/v1/guaranteed-state/rules)"),
     step_up_mcp_detail::pending("create_guardian_baseline",             "POST",   R"(/api/v1/guaranteed-state/baselines)"),
     step_up_mcp_detail::pending("update_guardian_baseline",             "PUT",    R"(/api/v1/guaranteed-state/baselines/([^/]+))"),
+    step_up_mcp_detail::pending("deploy_guardian_baseline",             "POST",   R"(/api/v1/guaranteed-state/baselines/([^/]+)/deploy)"),
+    step_up_mcp_detail::pending("delete_guardian_baseline",             "DELETE", R"(/api/v1/guaranteed-state/baselines/([^/]+))"),
     step_up_mcp_detail::pending("update_guardian_rule",                 "PUT",    R"(/api/v1/guaranteed-state/rules/([A-Za-z0-9._\-]+))"),
     // Infrastructure:Delete / Write
     step_up_mcp_detail::exempt ("delete_result_set",                    step_up_detail::kOperationalData,   "DELETE", R"(/api/v1/result-sets/(rs_[0-9a-f]+))"),
@@ -156,6 +158,7 @@ inline constexpr McpStepUpPolicyEntry kMcpStepUpPolicy[] = {
     step_up_mcp_detail::exempt ("curate_software_alias",                step_up_detail::kReferenceDataReplace, "POST", R"(/api/v1/inventory/software/normalization/aliases)"),
     step_up_mcp_detail::exempt ("reject_software_curation",             step_up_detail::kOperationalData,   "POST",   R"(/api/v1/inventory/software/normalization/queue/([A-Za-z0-9_-]+)/reject)"),
     step_up_mcp_detail::exempt ("replace_software_normalization_pack",  step_up_detail::kReferenceDataReplace, "POST", R"(/api/v1/inventory/software/normalization/pack)"),
+    step_up_mcp_detail::exempt ("set_software_product_governance",      step_up_detail::kReferenceDataReplace, "PUT", R"(/api/v1/inventory/software/normalization/products/governance-status)"),
     // License:Write
     step_up_mcp_detail::pending("activate_platform_license",            "POST",   R"(/api/v1/license)"),
     // ManagementGroup:Write
@@ -241,10 +244,12 @@ inline constexpr std::size_t kMcpPendingBaselineMax = 44;
 /// kRequired cannot be listed here and must be kExempt. Many baseline tools also have a kRequired
 /// twin; this list is not the only such group. The class of these entries needs a maintainer
 /// ruling once an MCP step-up consumer exists. Sorted, unique.
-inline constexpr std::array<std::string_view, 13> kMcpPendingBecauseRestTwinRequired = {
+inline constexpr std::array<std::string_view, 15> kMcpPendingBecauseRestTwinRequired = {
     "bump_device_removals_epoch",
     "cancel_outbound_request",
     "create_guardian_baseline",
+    "delete_guardian_baseline",
+    "deploy_guardian_baseline",
     "raise_guardian_policy_generation",
     "register_revocation_source",
     "remove_revocation_source",

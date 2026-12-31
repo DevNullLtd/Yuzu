@@ -617,8 +617,10 @@ inline constexpr BodyCapEntry kBodyCapTable[] = {
     {kBodyCapAnyMethod, "/api/v1/guaranteed-state/policy-generation", 1u * 1024, false,
      "guardian_policy_generation", kJsonValuesOff},
 
-    // /api/v1/guaranteed-state/baselines: the Guardian Baseline create (POST) and update
-    // (PUT .../{baseline_id}) routes (rest_api_v1.cpp). The largest legitimate body is a name of
+    // /api/v1/guaranteed-state/baselines: the Guardian Baseline create (POST), update
+    // (PUT .../{baseline_id}), deploy (POST .../{baseline_id}/deploy) and delete (DELETE
+    // .../{baseline_id}) routes (rest_api_v1.cpp). The deploy body is at most 1 KiB and a delete
+    // takes none; both handlers enforce those bounds themselves after the buffer below. The largest legitimate body is a name of
     // 200 bytes, a description of 2048 bytes and 500 member rule ids of 256 bytes each, about
     // 131 KB in the plain form and under 150 KB with worst-case string escaping; 256 KiB leaves
     // framing headroom, so a legitimate request is never refused here and a flood is held 16x
@@ -685,9 +687,10 @@ inline constexpr BodyCapEntry kBodyCapTable[] = {
     {kBodyCapAnyMethod, "/api/v1/config", 16u * 1024, false, "config", kJsonValuesOff},
 
     // /api/v1/inventory/software/normalization/ — the software-title curation REST v1 routes
-    // (software_curation_routes.cpp). The body-bearing routes are POST .../aliases (one JSON
-    // object of at most eight strings, each capped at 256 bytes by the handler) and POST
-    // .../queue/{key}/reject (bodyless); the GETs (status, queue) are bodyless. 64 KiB is
+    // (software_curation_routes.cpp). The body-bearing routes are PUT .../products/governance-status
+    // (three fields, norm_key at most 770 bytes), POST .../aliases (one JSON object of at most eight
+    // strings, each capped at 256 bytes by the handler) and POST .../queue/{key}/reject (bodyless);
+    // the GETs (status, queue, products) are bodyless. 64 KiB is
     // generous headroom over that shape while holding an unauthenticated flood 64x under the
     // 4 MiB catch-all (the admission gate runs in the handler, after httplib buffers the body).
     // ANY method: the GET siblings share the prefix (rule 4 in the routed-concern row).

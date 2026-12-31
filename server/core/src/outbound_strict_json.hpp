@@ -87,6 +87,11 @@ enum class JsonFault : std::uint8_t {
 [[nodiscard]] std::expected<nlohmann::json, JsonFault> parse_strict(std::string_view body,
                                                                     std::size_t max_bytes);
 
+/// Zeroes the bytes of every string value of `tree`, at any depth, with `yuzu::secure_zero`, and
+/// leaves each of them empty. Object keys are not zeroed. The tree keeps its shape. For a document
+/// that may hold a secret; parse_strict calls it on the partial tree of a document it refuses.
+void zero_strings(nlohmann::json& tree) noexcept;
+
 /// The value at `ptr` in `doc`, or nullptr when there is none: a missing key, an array index
 /// that is out of range or not a canonical RFC 6901 index ("0" or no leading zero), the "-"
 /// token, or a path that steps into a scalar. The root pointer returns `&doc`. Only an allocation

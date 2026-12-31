@@ -3489,8 +3489,11 @@ std::string AuthManager::create_oidc_session(const std::string& display_name,
                                              const std::string& iss,
                                              const std::vector<std::string>& groups,
                                              const std::string& admin_group_id,
-                                             std::chrono::system_clock::time_point mfa_verified_at) {
+                                             std::chrono::system_clock::time_point mfa_verified_at,
+                                             std::string* resolved_admin_group) {
     Role role = resolve_role_from_groups(groups, admin_group_id);
+    if (resolved_admin_group)
+        *resolved_admin_group = role == Role::admin ? admin_group_id : std::string{};
 
     // #1837 — the STABLE authorization principal is `iss` + `sub`, never a
     // display name. `sub` is only guaranteed unique per-issuer (RFC 7519),
@@ -3532,12 +3535,31 @@ std::string AuthManager::create_oidc_session(const std::string& display_name,
     return token;
 }
 
+bool AuthManager::clear_sso_admin_fact(const std::string& principal,
+                                       SsoAdminFactChange* fact_change) {
+    if (!auth_db_)
+        return true;
+    auto result = auth_db_->clear_sso_admin_fact(principal);
+    if (!result) {
+        if (result.error() == yuzu::server::AuthDBError::InvalidUsername)
+            return true; // no row can exist
+        if (metrics_)
+            metrics_->counter("yuzu_auth_sso_admin_fact_write_total", {{"result", "failed"}})
+                .increment();
+        return false;
+    }
+    if (fact_change)
+        *fact_change = std::move(*result);
+    return true;
+}
+
 // #1852, #5182: see the header doc for the outcome and lock-ordering contract.
 SsoProvisionOutcome AuthManager::provision_sso_identity(const std::string& principal,
                                                         const std::string& iss,
                                                         const std::string& sub,
                                                         const std::string& display_name,
-                                                        const std::string& idp_admin_group) {
+                                                        const std::string& idp_admin_group,
+                                                        SsoAdminFactChange* fact_change) {
     if (!auth_db_) {
         // Legacy config-file-only deployment: no durable store to provision into. Not an
         // error: elevation is unreachable for this deployment mode regardless (POST
@@ -3563,7 +3585,10 @@ SsoProvisionOutcome AuthManager::provision_sso_identity(const std::string& princ
         count_fact("failed");
         return SsoProvisionOutcome::kWriteFailed;
     }
-    count_fact(idp_admin_group.empty() ? "cleared" : "asserted");
+    // What the row holds now, not what was asked: an inactive or newer row discards an assertion.
+    count_fact(result->stored_group.empty() ? "cleared" : "asserted");
+    if (fact_change)
+        *fact_change = std::move(*result);
     // governance round (sec-LOW/UP-5) — observable IdP-provisioning volume.
     // Every successful login re-runs this upsert (it is also the re-login
     // refresh path, not just first-provision), so a sustained spike is a

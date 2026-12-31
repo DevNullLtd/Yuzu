@@ -17,6 +17,8 @@
  *          (linux_thread_caps.hpp; docs/agent-privilege-model.md).
  *   macOS  dataless materialisation off for the whole walk (a dataless file or directory then fails its open
  *          instead of downloading inside a call the deadline cannot interrupt), and the throttled disk class.
+ * The walk does not run when the drop (Linux) or the dataless policy (macOS) did not take: the worker's result
+ * is a throw.
  *
  * A MATCHED FILE IS READ ONLY WHEN A FILTER ASKS. It is opened (O_RDONLY | O_NONBLOCK | O_NOFOLLOW) for its
  * size, time and extents and not read. With a `version` filter, one bounded agent-core call
@@ -26,7 +28,8 @@
  * THE PACKAGE PROBE (package_files, Linux only; file_search_package.hpp). The paths come from a package
  * database, already validated and mapped to a searched mount by the pure slice. Each is reached from "/" by
  * no-follow directory opens; the leaf is looked at without following it (one fstatat call site) and only a
- * regular file is opened, with the same flags as a search match. The ONE link text this plugin reads is the
+ * regular file is opened, with the same flags as a search match. A file whose descriptor cannot be statted has no
+ * identity to report and is an unreadable row. The ONE link text this plugin reads is the
  * merged-usr alias's, one readlinkat call site on the root descriptor for six fixed names.
  */
 #include "file_search_execute.hpp"
@@ -42,12 +45,14 @@
 #include <posix_secure_read.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <expected>
 #include <functional>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -115,15 +120,18 @@ verified_firmlinks_of(const std::string& root, const yuzu::shared::MountTable& t
 
 /// The host's mount table (fsw::read_mount_table: /proc/<pid>/mountinfo on Linux, getmntinfo_r_np on macOS), streamed
 /// through the keep rule: the table is never held whole. nullopt when it cannot be had in full, and when `stop` answers
-/// true before the table read or, on macOS, before the firmlink read (a read in flight runs to its own end). On macOS, a
-/// table for `/`, for every volume or for a root on the Data volume also carries the verified firmlinks when the bounded
-/// read answered them.
+/// true. Linux asks it before the table read and before every read(2) of it. macOS asks it before the table read (one
+/// kernel call) and before the firmlink read, and a call in flight there runs to its own end. On macOS, a table for
+/// `/`, for every volume or for a root on the Data volume also carries the verified firmlinks when the bounded read
+/// answered them.
 std::optional<yuzu::shared::MountTable> os_read_mounts(const std::string& root,
                                                        const std::function<bool()>& stop, bool /*depth_limited*/) {
     if (stop && stop())
         return std::nullopt;
+#if defined(__linux__)
+    auto table = fsw::read_mount_table(keep_for(root), fsw::kMaxKeptMounts, stop);
+#else
     auto table = fsw::read_mount_table(keep_for(root));
-#if defined(__APPLE__)
     if (table) {
         if (stop && stop())
             return std::nullopt;
@@ -207,26 +215,29 @@ UnitLeg os_make_leg(const Unit& unit) {
 
 namespace {
 
-/// The package_files probe of one slice. Directory hops are no-follow opens kept as a stack, so paths under
-/// one directory open it once; the leaf is looked at without following it, and only a regular file is
-/// opened, for its size, time and extents, and never read. No link is followed anywhere. Every lookup runs
-/// inside around_lookup_hook(); the extent request does not (the search leg's rule). Only the Linux factory
-/// below makes one; the class is plain POSIX and compiles on macOS too.
+/// The package_files probe of one slice. Directory hops are no-follow opens kept as a stack, so paths under one
+/// directory open it once; a held directory is reused only while its name still leads to it. The leaf is looked
+/// at without following it, and only a regular file is opened, for its size, time and extents, and never read.
+/// No link is followed anywhere. Every lookup runs inside around_lookup_hook(); the extent request does not
+/// (the search leg's rule). Only the Linux factory below makes one for the plugin; the class is plain POSIX and
+/// compiles on macOS too.
 class LinuxPackageProbe {
 public:
+    explicit LinuxPackageProbe(DescriptorStat descriptor_stat) : descriptor_stat_(std::move(descriptor_stat)) {}
+
     ProbeResult look(const std::vector<std::string>& components) {
         ProbeResult out;
         yuzu::shared::FileOpen leaf;
-        around_([&] { out = lookup(components, leaf); });
+        under_hook([&] { out = lookup(components, leaf); });
         if (!leaf.opened())
             return out;
-        out.file.facts = {.opened = true, .size = leaf.size, .mtime = static_cast<std::int64_t>(leaf.mtime.tv_sec)};
-        out.file.extents.state = ExtentsState::failed; // stays so with no fstat
         struct stat st {};
-        if (::fstat(leaf.file.fd(), &st) == 0) {
-            out.id = {static_cast<std::uint64_t>(st.st_dev), static_cast<std::uint64_t>(st.st_ino)};
-            out.file.extents = read_file_extents(leaf.file.fd(), st);
-        }
+        // No identity, no facts: an identity that was not read is the pair 0:0, the same for every such file.
+        if (descriptor_stat_(leaf.file.fd(), st) != 0)
+            return {.kind = ProbeKind::unreadable};
+        out.file.facts = {.opened = true, .size = leaf.size, .mtime = static_cast<std::int64_t>(leaf.mtime.tv_sec)};
+        out.id = {static_cast<std::uint64_t>(st.st_dev), static_cast<std::uint64_t>(st.st_ino)};
+        out.file.extents = read_file_extents(leaf.file.fd(), st);
         return out;
     }
 
@@ -234,7 +245,7 @@ public:
     /// only. The link is never followed. nullopt unless the whole text fits the buffer.
     std::optional<std::string> link_text(const std::string& name) {
         std::optional<std::string> out;
-        around_([&] {
+        under_hook([&] {
             if (!is_alias_name(name) || !open_root())
                 return;
             char text[64];
@@ -246,6 +257,17 @@ public:
     }
 
 private:
+    /// Runs `call` inside around_lookup_hook(), which is empty on macOS.
+    void under_hook(const std::function<void()>& call) { around_ ? around_(call) : call(); }
+
+    /// A directory below "/" kept open, with the identity its descriptor gave when it was opened.
+    struct Held {
+        std::string name;
+        yuzu::shared::ScopedDir dir;
+        dev_t dev;
+        ino_t ino;
+    };
+
     [[nodiscard]] bool open_root() {
         if (!root_.opened())
             root_ = yuzu::shared::open_dir_no_follow("/");
@@ -271,11 +293,14 @@ private:
             return {.kind = ProbeKind::unreadable};
         const std::size_t hops = components.size() - 1;
         std::size_t held = 0;
-        while (held < hops && held < stack_.size() && stack_[held].first == components[held])
-            ++held;
-        stack_.erase(stack_.begin() + static_cast<std::ptrdiff_t>(held), stack_.end());
-        int parent = stack_.empty() ? root_.dir.fd() : stack_.back().second.fd();
+        int parent = root_.dir.fd();
         struct stat st {};
+        // A rename or a replacement since the open drops that directory and every hop below it.
+        while (held < hops && held < stack_.size() && stack_[held].name == components[held] &&
+               look_at(parent, components[held], st) == 0 && st.st_dev == stack_[held].dev &&
+               st.st_ino == stack_[held].ino)
+            parent = stack_[held++].dir.fd();
+        stack_.erase(stack_.begin() + static_cast<std::ptrdiff_t>(held), stack_.end());
         for (std::size_t i = held; i < hops; ++i) {
             sh::DirOpen next = sh::open_dir_no_follow_at(parent, components[i].c_str());
             if (!next.opened()) {
@@ -285,8 +310,11 @@ private:
                     return {.kind = ProbeKind::link, .first_hop_link = i == 0};
                 return failed(next.err);
             }
-            stack_.emplace_back(components[i], std::move(next.dir));
-            parent = stack_.back().second.fd();
+            struct stat opened {};
+            if (descriptor_stat_(next.dir.fd(), opened) != 0)
+                return {.kind = ProbeKind::unreadable}; // nothing is held that could not be told apart later
+            stack_.push_back({components[i], std::move(next.dir), opened.st_dev, opened.st_ino});
+            parent = stack_.back().dir.fd();
         }
         if (const int err = look_at(parent, components.back(), st); err != 0)
             return failed(err);
@@ -308,21 +336,26 @@ private:
     }
 
     fsw::AroundLookup around_ = around_lookup_hook();
+    DescriptorStat descriptor_stat_;
     yuzu::shared::DirOpen root_;
-    std::vector<std::pair<std::string, yuzu::shared::ScopedDir>> stack_; // the open hops below "/"
+    std::vector<Held> stack_; // the open hops below "/"
 };
 
 } // namespace
 
+PackageProbe make_posix_package_probe(DescriptorStat descriptor_stat) {
+    if (!descriptor_stat)
+        descriptor_stat = [](int fd, struct stat& st) { return ::fstat(fd, &st); };
+    const auto probe = std::make_shared<LinuxPackageProbe>(std::move(descriptor_stat));
+    PackageProbe out;
+    out.look = [probe](const std::vector<std::string>& components) { return probe->look(components); };
+    out.link_text = [probe](const std::string& name) { return probe->link_text(name); };
+    return out;
+}
+
 PackageProbeFactory os_make_package_probe() {
 #if defined(__linux__)
-    return [] {
-        const auto probe = std::make_shared<LinuxPackageProbe>();
-        PackageProbe out;
-        out.look = [probe](const std::vector<std::string>& components) { return probe->look(components); };
-        out.link_text = [probe](const std::string& name) { return probe->link_text(name); };
-        return out;
-    };
+    return [] { return make_posix_package_probe(); };
 #else
     return {}; // package_files is Linux only
 #endif
@@ -338,6 +371,8 @@ bool os_draw_cursor_key(CursorKey& key) noexcept {
 
 namespace {
 
+std::atomic<bool> g_worker_environment_failure{false}; // the test seam of WorkerEnvironment::ok()
+
 /// What the worker thread sets up before the walk. Linux settings die with the thread; the macOS dataless
 /// guard is restored by its destructor, so it is held across the WHOLE walk by living in this object.
 class WorkerEnvironment {
@@ -345,6 +380,8 @@ public:
     WorkerEnvironment() noexcept {
 #if defined(__linux__)
         (void)yuzu::shared::thread_caps::drop_effective(yuzu::shared::thread_caps::kCapDacReadSearch);
+        // read back, not drop_effective's answer, which is false both for "nothing to drop" and for a failure
+        cap_dropped_ = yuzu::shared::thread_caps::effective_lacks(yuzu::shared::thread_caps::kCapDacReadSearch);
         // IOPRIO_WHO_PROCESS with who 0 is the calling thread; class IDLE (3) in the class bits.
         (void)::syscall(SYS_ioprio_set, 1, 0, 3 << 13);
 #elif defined(__APPLE__)
@@ -352,16 +389,36 @@ public:
 #endif
     }
 
+    /// false when what the walk depends on did not take: on Linux the capability is still effective, or the
+    /// thread's set could not be read; on macOS dataless materialisation is still on.
+    [[nodiscard]] bool ok() const noexcept {
+        if (g_worker_environment_failure.load())
+            return false;
+#if defined(__APPLE__)
+        return dataless_off_.ok();
+#else
+        return cap_dropped_;
+#endif
+    }
+
 private:
 #if defined(__APPLE__)
     yuzu::shared::DatalessMaterializationOff dataless_off_;
+#else
+    bool cap_dropped_{false};
 #endif
 };
 
 } // namespace
 
+void set_worker_environment_failure_for_test(bool fail) {
+    g_worker_environment_failure.store(fail);
+}
+
 void os_in_worker_environment(const std::function<void()>& body) {
     const WorkerEnvironment environment;
+    if (!environment.ok())
+        throw std::runtime_error("files: the worker read environment did not take");
     body();
 }
 

@@ -107,6 +107,20 @@ private:
     std::string& s_;
 };
 
+/// Zeroes every string of a parsed JSON tree when it goes out of scope.
+class TreeWipe {
+public:
+    explicit TreeWipe(nlohmann::json& tree) noexcept : tree_(tree) {}
+    ~TreeWipe() { zero_strings(tree_); }
+    TreeWipe(const TreeWipe&) = delete;
+    TreeWipe& operator=(const TreeWipe&) = delete;
+    TreeWipe(TreeWipe&&) = delete;
+    TreeWipe& operator=(TreeWipe&&) = delete;
+
+private:
+    nlohmann::json& tree_;
+};
+
 [[nodiscard]] std::string_view status_class_of(int status) noexcept {
     if (status >= 200 && status < 300)
         return "2xx";
@@ -224,26 +238,19 @@ std::expected<ParsedToken, TokenParseFault> parse_token_response(std::string_vie
     auto doc = parse_strict(body, kMaxTokenResponseBytes);
     if (!doc)
         return std::unexpected(TokenParseFault::NotJson);
+    // The tree holds its own copy of the token, and any other string the answer carried: every
+    // string of it is zeroed on every path out of here, the return of a token included (the token
+    // is copied into its own buffer before this guard runs).
+    const TreeWipe wipe_tree{*doc};
     if (!doc->is_object())
         return std::unexpected(TokenParseFault::NotObject);
-
-    // The tree holds its own copy of the token: zero it on every path out of here.
-    std::string* held = nullptr;
-    struct Scrub {
-        std::string*& p;
-        ~Scrub() {
-            if (p != nullptr)
-                ::yuzu::secure_zero(*p);
-        }
-    } const scrub{held};
 
     const auto token_at = doc->find("access_token");
     if (token_at == doc->end())
         return std::unexpected(TokenParseFault::NoAccessToken);
     if (!token_at->is_string())
         return std::unexpected(TokenParseFault::BadAccessToken);
-    std::string& text = token_at->get_ref<std::string&>();
-    held = &text;
+    const std::string& text = token_at->get_ref<const std::string&>();
     const std::span<const std::uint8_t> token_bytes{
         reinterpret_cast<const std::uint8_t*>(text.data()), text.size()};
     if (text.size() > kMaxAccessTokenBytes || !visible_ascii_secret(token_bytes))
@@ -272,6 +279,66 @@ std::expected<ParsedToken, TokenParseFault> parse_token_response(std::string_vie
         lifetime = std::chrono::seconds{static_cast<std::int64_t>(seconds)};
     }
     return ParsedToken{SecureBuffer{token_bytes}, lifetime};
+}
+
+TokenCall call_token_endpoint(OutboundTransport& transport, const OAuthSettings& oauth,
+                              std::string_view url_scheme, const DestinationPolicy& policy,
+                              const OpenedCredential& credential,
+                              std::chrono::milliseconds deadline) {
+    TokenCall out;
+    auto request =
+        build_token_request(oauth, url_scheme, policy, credential.user(), credential.secret());
+    if (!request) {
+        // The stored credential cannot be sent under the connection's client authentication: no
+        // call is made, and the operator has to change the credential or the style.
+        out.kind = TokenFaultKind::Refused;
+        return out;
+    }
+    const RequestWipe wipe_request{*request};
+    SendResult sent = transport.send(*request, Deadline{SteadyClock::now() + deadline});
+    const StringWipe wipe_body{sent.core.response_body};
+
+    const SendCore& core = sent.core;
+    out.note = TokenFetchNote{"unavailable", status_class_of(core.status)};
+    const auto fail = [&out](TokenFaultKind kind) {
+        out.kind = kind;
+        out.note->result = fetch_result_of(kind);
+    };
+    if (core.outcome != SendOutcome::Definite) {
+        fail(TokenFaultKind::Unavailable);
+        return out;
+    }
+    const int status = core.status;
+    if (status == 200) {
+        // The transport reports an encoded 200 (and one over its size cap) as EffectAssumed, which
+        // is counted `unavailable` above, so this check is a second guard.
+        if (core.body_not_identity) {
+            fail(TokenFaultKind::InvalidResponse);
+            return out;
+        }
+        auto parsed = parse_token_response(core.response_body);
+        if (!parsed) {
+            fail(TokenFaultKind::InvalidResponse);
+            return out;
+        }
+        out.token = std::move(*parsed);
+        out.note->result = "ok";
+        return out;
+    }
+    if (status == 408 || status == 425 || status == 429 || (status >= 500 && status <= 599)) {
+        fail(TokenFaultKind::Unavailable);
+        const auto wall = std::chrono::system_clock::now();
+        out.retry_after =
+            read_throttle(ThrottleSource::RetryAfter, HeaderView{core.response_headers},
+                          EvalContext{wall, wall + kRetryAfterHorizonCap});
+        return out;
+    }
+    if (status >= 400 && status <= 499) {
+        fail(TokenFaultKind::Refused);
+        return out;
+    }
+    fail(TokenFaultKind::InvalidResponse);
+    return out;
 }
 
 std::string token_fetch_audit_detail(std::int64_t connection_id, const TokenFetchNote& note) {
@@ -443,60 +510,13 @@ OAuthTokenSource::Fetched OAuthTokenSource::fetch(const Connection& snapshot) {
     }
     const DestinationPolicy policy =
         cfg_.policy.has_value() ? *cfg_.policy : snapshot.destination_policy();
-    auto request = build_token_request(snapshot.spec.oauth, cfg_.url_scheme, policy, opened->user(),
-                                       opened->secret());
-    if (!request) {
-        // The stored credential cannot be sent under the connection's client authentication: no
-        // call is made, and the operator has to change the credential or the style.
-        out.kind = TokenFaultKind::Refused;
-        return out;
-    }
-    const RequestWipe wipe_request{*request};
     out.fetched_at = now_();
-    SendResult sent =
-        cfg_.transport.send(*request, Deadline{SteadyClock::now() + cfg_.fetch_deadline});
-    const StringWipe wipe_body{sent.core.response_body};
-
-    const SendCore& core = sent.core;
-    out.note = TokenFetchNote{"unavailable", status_class_of(core.status)};
-    const auto fail = [&out](TokenFaultKind kind) {
-        out.kind = kind;
-        out.note->result = fetch_result_of(kind);
-    };
-    if (core.outcome != SendOutcome::Definite) {
-        fail(TokenFaultKind::Unavailable);
-        return out;
-    }
-    const int status = core.status;
-    if (status == 200) {
-        // The transport reports an encoded 200 (and one over its size cap) as EffectAssumed, which
-        // is counted `unavailable` above, so this check is a second guard.
-        if (core.body_not_identity) {
-            fail(TokenFaultKind::InvalidResponse);
-            return out;
-        }
-        auto parsed = parse_token_response(core.response_body);
-        if (!parsed) {
-            fail(TokenFaultKind::InvalidResponse);
-            return out;
-        }
-        out.token = std::move(*parsed);
-        out.note->result = "ok";
-        return out;
-    }
-    if (status == 408 || status == 425 || status == 429 || (status >= 500 && status <= 599)) {
-        fail(TokenFaultKind::Unavailable);
-        const auto wall = std::chrono::system_clock::now();
-        out.retry_after =
-            read_throttle(ThrottleSource::RetryAfter, HeaderView{core.response_headers},
-                          EvalContext{wall, wall + kRetryAfterHorizonCap});
-        return out;
-    }
-    if (status >= 400 && status <= 499) {
-        fail(TokenFaultKind::Refused);
-        return out;
-    }
-    fail(TokenFaultKind::InvalidResponse);
+    TokenCall call = call_token_endpoint(cfg_.transport, snapshot.spec.oauth, cfg_.url_scheme,
+                                         policy, *opened, cfg_.fetch_deadline);
+    out.token = std::move(call.token);
+    out.kind = call.kind;
+    out.retry_after = call.retry_after;
+    out.note = call.note;
     return out;
 }
 

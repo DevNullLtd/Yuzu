@@ -32,6 +32,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <format>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -161,7 +162,8 @@ TEST_CASE("request store: a store that did not open refuses everything", "[outbo
     yuzu::MetricsRegistry metrics;
     store.set_metrics(&metrics);
     CHECK(error_of(store.enqueue(make("k"))) == Err::Unavailable);
-    CHECK(error_of(store.get("11111111-2222-3333-4444-555555555555")) == Err::Unavailable);
+    CHECK(error_of(store.get("11111111-2222-3333-4444-555555555555", RequestReadScope::all())) ==
+          Err::Unavailable);
     CHECK(error_of(store.list_by_state(S::Pending, 10)) == Err::Unavailable);
     CHECK(error_of(store.count_queue()) == Err::Unavailable);
     CHECK(error_of(store.expire_due(10)) == Err::Unavailable);
@@ -208,7 +210,7 @@ TEST_CASE("request store[pg]: enqueue stores one pending request the database ti
     REQUIRE(out.has_value());
     CHECK_FALSE(out->existing);
     CHECK(out->state == S::Pending);
-    const auto rec = f.store->get(out->id);
+    const auto rec = f.store->get(out->id, RequestReadScope::all());
     REQUIRE(rec.has_value());
     CHECK(rec->id == out->id);
     CHECK(rec->state == S::Pending);
@@ -234,7 +236,7 @@ TEST_CASE("request store[pg]: enqueue stores one pending request the database ti
     // The times are the database's: within a few seconds of its own clock.
     CHECK(f.value("SELECT abs(extract(epoch from now() - created_at)) < 5 FROM "
                   "outbound_request_store.request") == "t");
-    const auto with_vars = f.store->get(out->id, true);
+    const auto with_vars = f.store->get(out->id, RequestReadScope::all(), true);
     REQUIRE(with_vars.has_value());
     CHECK(with_vars->variables == req.variables); // exact bytes, NUL included
 }
@@ -243,7 +245,7 @@ TEST_CASE("request store[pg]: the default lifetime is applied", "[pg][outbound_r
     Fixture f;
     const auto out = f.store->enqueue(make(std::nullopt));
     REQUIRE(out.has_value());
-    const auto rec = f.store->get(out->id);
+    const auto rec = f.store->get(out->id, RequestReadScope::all());
     REQUIRE(rec.has_value());
     CHECK(rec->expires_at_ms - rec->created_at_ms == 24 * 3600 * 1000);
     CHECK_FALSE(rec->caller_key.has_value());
@@ -433,13 +435,13 @@ TEST_CASE("request store[pg]: expire_due expires only unsent due requests",
     std::vector<std::string> want{ids[0], ids[1]};
     std::sort(want.begin(), want.end());
     CHECK(*expired == want);
-    CHECK(f.store->get(ids[0]).value().state == S::Expired);
-    CHECK(f.store->get(ids[0]).value().outcome_reason == "expired_unsent");
-    CHECK(f.store->get(ids[1]).value().state == S::Expired);
-    CHECK(f.store->get(ids[2]).value().state == S::Sending);
-    CHECK(f.store->get(ids[3]).value().state == S::NeedsResolution);
-    CHECK(f.store->get(ids[4]).value().state == S::Delivered);
-    CHECK(f.store->get(ids[5]).value().state == S::Pending);
+    CHECK(f.store->get(ids[0], RequestReadScope::all()).value().state == S::Expired);
+    CHECK(f.store->get(ids[0], RequestReadScope::all()).value().outcome_reason == "expired_unsent");
+    CHECK(f.store->get(ids[1], RequestReadScope::all()).value().state == S::Expired);
+    CHECK(f.store->get(ids[2], RequestReadScope::all()).value().state == S::Sending);
+    CHECK(f.store->get(ids[3], RequestReadScope::all()).value().state == S::NeedsResolution);
+    CHECK(f.store->get(ids[4], RequestReadScope::all()).value().state == S::Delivered);
+    CHECK(f.store->get(ids[5], RequestReadScope::all()).value().state == S::Pending);
     // Nothing left to do, and no attempt row was written.
     CHECK(f.store->expire_due(100).value().empty());
     CHECK(f.value("SELECT count(*) FROM outbound_request_store.attempt") == "0");
@@ -460,14 +462,15 @@ TEST_CASE("request store[pg]: expire_due keeps the reason of an owed audit row",
     set(ids[1], past + ", state = 'retry_wait', outcome_reason = 'http_503'");
     set(ids[2], past + ", audit_owed = true"); // pending: no stored reason
     REQUIRE(f.store->expire_due(100).value().size() == 3);
-    const auto owed = f.store->get(ids[0]).value();
+    const auto owed = f.store->get(ids[0], RequestReadScope::all()).value();
     CHECK(owed.state == S::Expired);
     CHECK(owed.outcome_reason == "http_503"); // kept: the flag is set
     CHECK(owed.audit_owed);
-    CHECK(f.store->get(ids[1]).value().state == S::Expired);
-    CHECK(f.store->get(ids[1]).value().outcome_reason == "expired_unsent"); // replaced
-    CHECK(f.store->get(ids[2]).value().state == S::Expired);
-    CHECK(f.store->get(ids[2]).value().outcome_reason == "expired_unsent");
+    CHECK(f.store->get(ids[1], RequestReadScope::all()).value().state == S::Expired);
+    CHECK(f.store->get(ids[1], RequestReadScope::all()).value().outcome_reason ==
+          "expired_unsent"); // replaced
+    CHECK(f.store->get(ids[2], RequestReadScope::all()).value().state == S::Expired);
+    CHECK(f.store->get(ids[2], RequestReadScope::all()).value().outcome_reason == "expired_unsent");
 }
 
 TEST_CASE("request store[pg]: expire_due honours its limit and runs again",
@@ -489,8 +492,9 @@ TEST_CASE("request store[pg]: reads", "[pg][outbound_request]") {
     const auto b = f.store->enqueue(make("r2"));
     const auto c = f.store->enqueue(make("r3"));
     REQUIRE((a && b && c));
-    CHECK(error_of(f.store->get("not-a-uuid")) == Err::BadId);
-    CHECK(error_of(f.store->get("00000000-0000-0000-0000-000000000000")) == Err::NotFound);
+    CHECK(error_of(f.store->get("not-a-uuid", RequestReadScope::all())) == Err::BadId);
+    CHECK(error_of(f.store->get("00000000-0000-0000-0000-000000000000", RequestReadScope::all())) ==
+          Err::NotFound);
     const auto list = f.store->list_by_state(S::Pending, 2);
     REQUIRE(list.has_value());
     REQUIRE(list->size() == 2);
@@ -518,7 +522,7 @@ TEST_CASE("request store[pg]: a read that fails on a database error is counted",
     CHECK(degrades("query_error") == 0);
     f.sql("DROP TABLE outbound_request_store.attempt;"
           "DROP TABLE outbound_request_store.request");
-    CHECK(error_of(f.store->get(a->id)) == Err::DbError);
+    CHECK(error_of(f.store->get(a->id, RequestReadScope::all())) == Err::DbError);
     CHECK(degrades("query_error") == 1);
     CHECK(error_of(f.store->list_by_state(S::Pending, 10)) == Err::DbError);
     CHECK(degrades("query_error") == 2);
@@ -865,7 +869,8 @@ TEST_CASE("request store[pg]: no request value reaches the log", "[pg][outbound_
     f.sql("DROP TABLE outbound_request_store.attempt; DROP TABLE outbound_request_store.request");
     auto req = make("secret-caller-key", "secret-submitter", "secret-payload-text");
     CHECK(error_of(f.store->enqueue(req)) == Err::DbError);
-    CHECK(error_of(f.store->get("11111111-2222-3333-4444-555555555555")) == Err::DbError);
+    CHECK(error_of(f.store->get("11111111-2222-3333-4444-555555555555", RequestReadScope::all())) ==
+          Err::DbError);
     CHECK(error_of(f.store->list_by_state(S::Pending, 5)) == Err::DbError);
     CHECK(error_of(f.store->expire_due(5)) == Err::DbError);
     spdlog::set_default_logger(previous);
@@ -885,7 +890,7 @@ TEST_CASE("request store: the 1.8 reads and writes refuse on a store that did no
     OutboundRequestStore store{pool};
     REQUIRE_FALSE(store.is_open());
     const std::string id = "11111111-2222-3333-4444-555555555555";
-    CHECK(error_of(store.list({}, std::nullopt, 10)) == Err::Unavailable);
+    CHECK(error_of(store.list(RequestReadScope::all(), {}, std::nullopt, 10)) == Err::Unavailable);
     CHECK(error_of(store.find_by_key(*sha256_bytes("ns"), "key")) == Err::Unavailable);
     CHECK(error_of(store.has_room("alice", 1)) == Err::Unavailable);
     CHECK(error_of(store.mark_audit_owed(id)) == Err::Unavailable);
@@ -931,10 +936,10 @@ TEST_CASE("request store[pg]: the token id is stored and read back, NULL when th
     const auto a = f.store->enqueue(with);
     const auto b = f.store->enqueue(make("tok-2"));
     REQUIRE((a && b));
-    CHECK(f.store->get(a->id).value().token_id == "tok_abc123");
-    CHECK_FALSE(f.store->get(b->id).value().token_id.has_value());
+    CHECK(f.store->get(a->id, RequestReadScope::all()).value().token_id == "tok_abc123");
+    CHECK_FALSE(f.store->get(b->id, RequestReadScope::all()).value().token_id.has_value());
     // Listed rows carry it too.
-    const auto page = f.store->list({}, std::nullopt, 10);
+    const auto page = f.store->list(RequestReadScope::all(), {}, std::nullopt, 10);
     REQUIRE(page.has_value());
     int with_token = 0;
     for (const auto& r : page->rows)
@@ -968,7 +973,7 @@ TEST_CASE("request store[pg]: list is newest first, pages by cursor and never re
     for (std::size_t i = 0; i < ids.size(); ++i)
         f.sql("UPDATE outbound_request_store.request SET created_at = '" + times[i] +
               "', expires_at = '2027-01-01 00:00:00+00' WHERE id = '" + ids[i] + "'");
-    const auto all = f.store->list({}, std::nullopt, 100);
+    const auto all = f.store->list(RequestReadScope::all(), {}, std::nullopt, 100);
     REQUIRE(all.has_value());
     REQUIRE(all->rows.size() == 6);
     CHECK_FALSE(all->next.has_value());
@@ -988,7 +993,7 @@ TEST_CASE("request store[pg]: list is newest first, pages by cursor and never re
         std::vector<std::string> seen;
         std::optional<ListCursor> cursor;
         for (int guard = 0; guard < 10; ++guard) {
-            const auto page = f.store->list({}, cursor, size);
+            const auto page = f.store->list(RequestReadScope::all(), {}, cursor, size);
             REQUIRE(page.has_value());
             CHECK(page->rows.size() <= size);
             for (const auto& r : page->rows)
@@ -1005,11 +1010,11 @@ TEST_CASE("request store[pg]: list is newest first, pages by cursor and never re
             CHECK(seen[i] == all->rows[i].id);
     }
     // A cursor that went through the text form pages the same way.
-    const auto first = f.store->list({}, std::nullopt, 2);
+    const auto first = f.store->list(RequestReadScope::all(), {}, std::nullopt, 2);
     REQUIRE((first.has_value() && first->next.has_value()));
     const auto parsed = parse_list_cursor(encode_list_cursor(*first->next));
     REQUIRE(parsed.has_value());
-    const auto second = f.store->list({}, parsed, 2);
+    const auto second = f.store->list(RequestReadScope::all(), {}, parsed, 2);
     REQUIRE(second.has_value());
     CHECK(second->rows.at(0).id == all->rows[2].id);
 }
@@ -1026,32 +1031,32 @@ TEST_CASE("request store[pg]: list filters on state and connection and caps its 
     f.sql("UPDATE outbound_request_store.request SET connection_id = 9 WHERE id = '" + b->id + "'");
     ListFilter dead;
     dead.state = S::Dead;
-    const auto only_dead = f.store->list(dead, std::nullopt, 10);
+    const auto only_dead = f.store->list(RequestReadScope::all(), dead, std::nullopt, 10);
     REQUIRE(only_dead.has_value());
     REQUIRE(only_dead->rows.size() == 1);
     CHECK(only_dead->rows[0].id == a->id);
     ListFilter conn9;
     conn9.connection_id = 9;
-    const auto only_9 = f.store->list(conn9, std::nullopt, 10);
+    const auto only_9 = f.store->list(RequestReadScope::all(), conn9, std::nullopt, 10);
     REQUIRE(only_9.has_value());
     REQUIRE(only_9->rows.size() == 1);
     CHECK(only_9->rows[0].id == b->id);
     ListFilter both;
     both.state = S::Pending;
     both.connection_id = 7;
-    CHECK(f.store->list(both, std::nullopt, 10).value().rows.empty());
+    CHECK(f.store->list(RequestReadScope::all(), both, std::nullopt, 10).value().rows.empty());
     // A page is at most kMaxListPage, and a limit of zero still returns one row.
     f.sql(bulk_insert(kMaxListPage + 20, "delivered", 1, "many"));
-    const auto big = f.store->list({}, std::nullopt, 5000);
+    const auto big = f.store->list(RequestReadScope::all(), {}, std::nullopt, 5000);
     REQUIRE(big.has_value());
     CHECK(big->rows.size() == kMaxListPage);
     CHECK(big->next.has_value());
-    CHECK(f.store->list({}, std::nullopt, 0).value().rows.size() == 1);
+    CHECK(f.store->list(RequestReadScope::all(), {}, std::nullopt, 0).value().rows.size() == 1);
     // The rows of one statement share one timestamp: paging still visits every row once.
     std::size_t total = 0;
     std::optional<ListCursor> cursor;
     for (int guard = 0; guard < 10; ++guard) {
-        const auto page = f.store->list({}, cursor, 50);
+        const auto page = f.store->list(RequestReadScope::all(), {}, cursor, 50);
         REQUIRE(page.has_value());
         total += page->rows.size();
         if (!page->next)
@@ -1060,8 +1065,10 @@ TEST_CASE("request store[pg]: list filters on state and connection and caps its 
     }
     CHECK(total == kMaxListPage + 22);
     // A cursor with an id that is not a uuid, or a negative time, is refused, not read as page one.
-    CHECK(error_of(f.store->list({}, ListCursor{5, "not-a-uuid"}, 10)) == Err::BadId);
-    CHECK(error_of(f.store->list({}, ListCursor{-1, "11111111-2222-3333-4444-555555555555"}, 10)) ==
+    CHECK(error_of(f.store->list(RequestReadScope::all(), {}, ListCursor{5, "not-a-uuid"}, 10)) ==
+          Err::BadId);
+    CHECK(error_of(f.store->list(RequestReadScope::all(), {},
+                                 ListCursor{-1, "11111111-2222-3333-4444-555555555555"}, 10)) ==
           Err::BadId);
 }
 
@@ -1070,7 +1077,7 @@ TEST_CASE("request store[pg]: list answers a database error as an error, never a
     Fixture f;
     REQUIRE(f.store->enqueue(make("e-1")).has_value());
     f.sql("ALTER TABLE outbound_request_store.request RENAME COLUMN body_bytes TO body_bytes_x");
-    CHECK(error_of(f.store->list({}, std::nullopt, 10)) == Err::DbError);
+    CHECK(error_of(f.store->list(RequestReadScope::all(), {}, std::nullopt, 10)) == Err::DbError);
 }
 
 TEST_CASE("request store[pg]: find_by_key reads one key and writes nothing",
@@ -1193,7 +1200,7 @@ TEST_CASE("request store[pg]: enqueue sets submit_audit_owed, mark_audit_owed ra
     CHECK(f.store->mark_audit_owed(a->id).value());
     CHECK(col(a->id, "submit_audit_owed") == "true");
     // The sender's attempt-guarded clear does not touch it, whatever the attempt number.
-    CHECK(f.store->mark_audit_written(a->id, 1).value());
+    CHECK(f.store->mark_audit_written(a->id, 1, col(a->id, "outcome_reason")).value());
     CHECK(col(a->id, "audit_owed") == "false");
     CHECK(col(a->id, "submit_audit_owed") == "true");
     // A re-post of an existing request inserts nothing and so sets nothing.
@@ -1248,9 +1255,9 @@ TEST_CASE("request store[pg]: migration v3 adds the tombstone, the trigger, the 
           "prune index",
           "[pg][outbound_request][outbound_retention]") {
     Fixture f;
-    // The store is at its latest version (migrations 4 and 5 follow migration 3).
+    // The store is at its latest version (migrations 4 to 7 follow migration 3).
     CHECK(f.value("SELECT version FROM public.schema_meta WHERE store = "
-                  "'outbound_request_store'") == "5");
+                  "'outbound_request_store'") == "7");
     CHECK(f.value("SELECT count(*) FROM pg_indexes WHERE schemaname = 'outbound_request_store' "
                   "AND indexname IN ('request_prune_idx','dedup_tombstone_pruned_idx')") == "2");
     // The prune index is partial: a request that has not ended has no entry in it.
@@ -1806,14 +1813,21 @@ constexpr const char* kPayloadDroppableAtSqlBeforeV5 =
     "AND payload_dropped_at IS NULL "
     "THEN (EXTRACT(EPOCH FROM (updated_at AT TIME ZONE 'UTC')) * 1000)::bigint END";
 
-/// Rewinds the database to what a build with migration 4 left: no ordering key, sequence number,
-/// sequence or ordering index, the three indexes migration 5 recreates as they were before it, the
-/// recorded version 4 and no recorded hash for version 5. Dropping the two columns takes with it
-/// every index that names them.
+/// Sets the database to schema version 4: none of the check columns of migration 6 and none of the
+/// duplicate look columns of migration 7 (dropping a column takes with it every constraint and
+/// index that names it), no ordering key, sequence number, sequence or ordering index, the three
+/// indexes migration 5 creates in their version 4 form, the recorded version 4 and no recorded
+/// hash for version 5, 6 or 7. Dropping the columns takes with it every index that names them.
 void rewind_to_version_4(const Fixture& f) {
     const std::string prunable = kPrunableAtSqlBeforeV5;
     const std::string droppable = kPayloadDroppableAtSqlBeforeV5;
-    f.sql("ALTER TABLE outbound_request_store.request DROP COLUMN ordering_key;"
+    f.sql("ALTER TABLE outbound_request_store.request DROP COLUMN probe_deadline, DROP COLUMN "
+          "probe_next_at, DROP COLUMN probe_checks, DROP COLUMN probe_delay_s, DROP COLUMN "
+          "duplicate_found, DROP COLUMN claim_is_probe;"
+          "ALTER TABLE outbound_request_store.request DROP COLUMN effect_sends, DROP COLUMN "
+          "dup_next_at, DROP COLUMN dup_generation, DROP COLUMN dup_rows, DROP COLUMN "
+          "dup_result;"
+          "ALTER TABLE outbound_request_store.request DROP COLUMN ordering_key;"
           "ALTER TABLE outbound_request_store.request DROP COLUMN ordering_seq;"
           "DROP SEQUENCE IF EXISTS outbound_request_store.request_ordering_seq;"
           "CREATE INDEX request_prune_idx ON outbound_request_store.request ((" +
@@ -1826,7 +1840,7 @@ void rewind_to_version_4(const Fixture& f) {
           "(submitter) WHERE state IN ('pending','sending','retry_wait','needs_resolution');"
           "UPDATE public.schema_meta SET version = 4 WHERE store = 'outbound_request_store';"
           "DELETE FROM public.yuzu_schema_migrations WHERE store = 'outbound_request_store' AND "
-          "version = 5");
+          "version IN (5, 6, 7)");
 }
 
 /// The text of one `request` insert that sets `payload_dropped_at`, in `state`.
@@ -1853,11 +1867,15 @@ TEST_CASE("request store[pg]: migration 3 is applied with the text its hash was 
           "[pg][outbound_request][outbound_retention]") {
     Fixture f;
     CHECK(recorded_hash(f, 3) == kMigration3Sha256);
-    // Migrations 4 and 5 have their own recorded hashes, and they are other ones.
+    // Migrations 4 to 7 have their own recorded hashes, and they are other ones.
     CHECK(recorded_hash(f, 4).size() == 64);
     CHECK(recorded_hash(f, 4) != kMigration3Sha256);
     CHECK(recorded_hash(f, 5).size() == 64);
     CHECK(recorded_hash(f, 5) != recorded_hash(f, 4));
+    CHECK(recorded_hash(f, 6).size() == 64);
+    CHECK(recorded_hash(f, 6) != recorded_hash(f, 5));
+    CHECK(recorded_hash(f, 7).size() == 64);
+    CHECK(recorded_hash(f, 7) != recorded_hash(f, 6));
 }
 
 TEST_CASE("request store[pg]: migration v4 adds the payload drop marker, its check and its index",
@@ -1979,18 +1997,18 @@ TEST_CASE("request store[pg]: a request whose payload was dropped answers by id 
     const auto first = f.store->enqueue(req);
     REQUIRE(first.has_value());
     end_request(f, first->id, "delivered");
-    const auto before = f.store->get(first->id, true);
+    const auto before = f.store->get(first->id, RequestReadScope::all(), true);
     REQUIRE(before.has_value());
     REQUIRE(before->variables.has_value());
     CHECK_FALSE(before->variables->empty());
     f.sql("UPDATE outbound_request_store.request SET updated_at = now() - interval '40 days' "
           "WHERE id = '" +
           first->id + "'");
-    const auto aged = f.store->get(first->id, false);
+    const auto aged = f.store->get(first->id, RequestReadScope::all(), false);
     REQUIRE(aged.has_value());
     drop_payload(f, first->id);
 
-    const auto after = f.store->get(first->id, true);
+    const auto after = f.store->get(first->id, RequestReadScope::all(), true);
     REQUIRE(after.has_value());
     // The variables are empty and nothing else changed, the last change time included.
     REQUIRE(after->variables.has_value());
@@ -2026,11 +2044,11 @@ TEST_CASE("request store[pg]: a request whose payload was dropped answers by id 
     CHECK(ended->size() == 1);
 }
 
-TEST_CASE("request store[pg]: migrations 4 and 5 applied to a store that holds rows keep them",
+TEST_CASE("request store[pg]: migrations 4 to 7 applied to a store that holds rows keep them",
           "[pg][outbound_request][outbound_retention]") {
     Fixture f;
-    // Remove what migrations 4 and 5 add (their columns, checks, sequence and indexes) and their
-    // recorded versions and hashes, so the next open applies both to a store that holds rows.
+    // Remove what migrations 4 to 7 add (their columns, checks, sequence and indexes) and their
+    // recorded versions and hashes, so the next open applies all four to a store that holds rows.
     rewind_to_version_4(f);
     f.sql("DROP INDEX outbound_request_store.request_payload_drop_idx;"
           "ALTER TABLE outbound_request_store.request DROP CONSTRAINT "
@@ -2046,15 +2064,25 @@ TEST_CASE("request store[pg]: migrations 4 and 5 applied to a store that holds r
     f.sql("UPDATE outbound_request_store.request SET updated_at = now() - interval '40 days' "
           "WHERE state IN ('delivered', 'dead')");
     {
-        // Opening the store applies migrations 4 and 5, and the probe then finds their objects.
+        // Opening the store applies migrations 4 to 7, and the probe then finds their objects.
         OutboundRequestStore upgraded{*f.pool};
         REQUIRE(upgraded.is_open());
     }
     CHECK(f.value("SELECT version FROM public.schema_meta WHERE store = "
-                  "'outbound_request_store'") == "5");
+                  "'outbound_request_store'") == "7");
     CHECK(recorded_hash(f, 3) == kMigration3Sha256);
     CHECK(recorded_hash(f, 4).size() == 64);
     CHECK(recorded_hash(f, 5).size() == 64);
+    CHECK(recorded_hash(f, 6).size() == 64);
+    CHECK(recorded_hash(f, 7).size() == 64);
+    // The rows that migration 6 was applied to hold no check: no times, no delay, no checks sent,
+    // and the flags false.
+    CHECK(f.count("probe_deadline IS NULL AND probe_next_at IS NULL AND probe_delay_s IS NULL AND "
+                  "probe_checks = 0 AND NOT duplicate_found AND NOT claim_is_probe") == "4");
+    // And the rows that migration 7 was applied to hold no send count and no look: they are never
+    // looked at.
+    CHECK(f.count("effect_sends = 0 AND dup_next_at IS NULL AND dup_generation = 1 AND "
+                  "dup_rows = 0 AND dup_result IS NULL") == "4");
     // Every existing row has its payload, and the aged ended ones are the drop pass's candidates.
     CHECK(f.count("payload_dropped_at IS NULL") == "4");
     CHECK(f.count("(" + std::string{kPayloadDroppableAtSql} + ") IS NOT NULL") == "3");
@@ -2218,4 +2246,339 @@ TEST_CASE("request store[pg]: an ended request that never blocked a key does not
               "g");
     CHECK(f.store->has_room("alice", 1).value());
     CHECK(f.store->enqueue(make("fits")).has_value());
+}
+
+// --- read scope: a read sees the requests of one submitter, or all of them
+// -------------------------
+
+namespace {
+
+/// A request of `submitter` with creation time `second` seconds past a fixed minute, so the order
+/// of rows is set by the test. Returns its id.
+std::string enqueue_at(Fixture& f, const std::string& submitter, const std::string& key,
+                       int second) {
+    const auto out = f.store->enqueue(make(key, submitter));
+    REQUIRE(out.has_value());
+    const std::string stamp = std::format("2026-12-01 10:00:{:02d}+00", second);
+    f.sql("UPDATE outbound_request_store.request SET created_at = '" + stamp +
+          "', expires_at = '2027-01-01 00:00:00+00' WHERE id = '" + out->id + "'");
+    return out->id;
+}
+
+/// Makes the checked read of one row fail: it keeps an ordering key but has no position, which the
+/// table's own constraint forbids and the row parser refuses.
+void make_unreadable(Fixture& f, const std::string& id) {
+    f.sql("ALTER TABLE outbound_request_store.request DROP CONSTRAINT "
+          "request_ordering_seq_with_key");
+    f.sql("UPDATE outbound_request_store.request SET ordering_key = 'broken' WHERE id = '" + id +
+          "'");
+}
+
+/// The ids of every page of one scope, walked with `size` rows a page. Each page but the last holds
+/// exactly `size` rows and names the next cursor; the last names none.
+std::vector<std::string> walk_pages(Fixture& f, const RequestReadScope& scope,
+                                    const ListFilter& filter, std::size_t size,
+                                    std::size_t expected_total) {
+    std::vector<std::string> seen;
+    std::optional<ListCursor> cursor;
+    const std::size_t expected_pages = (expected_total + size - 1) / size;
+    std::size_t pages = 0;
+    for (std::size_t guard = 0; guard < expected_pages + 2; ++guard) {
+        const auto page = f.store->list(scope, filter, cursor, size);
+        REQUIRE(page.has_value());
+        ++pages;
+        for (const auto& r : page->rows)
+            seen.push_back(r.id);
+        if (!page->next) {
+            CHECK(page->rows.size() == expected_total - size * (expected_pages - 1));
+            break;
+        }
+        CHECK(page->rows.size() == size);
+        CHECK(page->next->id == page->rows.back().id);
+        CHECK(page->next->created_at_ms == page->rows.back().created_at_ms);
+        cursor = page->next;
+    }
+    CHECK(pages == expected_pages);
+    return seen;
+}
+
+} // namespace
+
+TEST_CASE("request store[pg]: an own scope pages only that submitter's rows, in full pages",
+          "[pg][outbound_request][outbound_scope]") {
+    Fixture f;
+    // Alice and bob interleave, then bob has the newest rows: a page of alice's rows cannot be
+    // made from the newest rows of the table.
+    for (int i = 0; i < 6; ++i) {
+        enqueue_at(f, "alice", "a-" + std::to_string(i), 1 + 2 * i);
+        enqueue_at(f, "bob", "b-" + std::to_string(i), 2 + 2 * i);
+    }
+    for (int i = 0; i < 4; ++i)
+        enqueue_at(f, "bob", "b-new-" + std::to_string(i), 20 + i);
+
+    const auto everything = f.store->list(RequestReadScope::all(), {}, std::nullopt, 100);
+    REQUIRE(everything.has_value());
+    REQUIRE(everything->rows.size() == 16);
+    CHECK_FALSE(everything->next.has_value());
+    std::vector<std::string> alice_ids;
+    std::vector<std::string> bob_ids;
+    for (const auto& r : everything->rows)
+        (r.submitter == "alice" ? alice_ids : bob_ids).push_back(r.id);
+    REQUIRE(alice_ids.size() == 6);
+    REQUIRE(bob_ids.size() == 10);
+
+    // Every page size, including one that divides the rows exactly and one that holds them all.
+    for (const std::size_t size :
+         {std::size_t{1}, std::size_t{2}, std::size_t{4}, std::size_t{6}, std::size_t{7}}) {
+        INFO("page size " << size);
+        CHECK(walk_pages(f, RequestReadScope::own("alice"), {}, size, alice_ids.size()) ==
+              alice_ids);
+        CHECK(walk_pages(f, RequestReadScope::own("bob"), {}, size, bob_ids.size()) == bob_ids);
+    }
+    // The newest rows of the table are bob's, and a page of three of alice's rows is still full.
+    const auto first = f.store->list(RequestReadScope::own("alice"), {}, std::nullopt, 3);
+    REQUIRE(first.has_value());
+    REQUIRE(first->rows.size() == 3);
+    CHECK(first->next.has_value());
+    for (const auto& r : first->rows)
+        CHECK(r.submitter == "alice");
+    // The all scope walks both, in the same order as the one-page read.
+    std::vector<std::string> walked;
+    std::optional<ListCursor> cursor;
+    for (int guard = 0; guard < 20; ++guard) {
+        const auto page = f.store->list(RequestReadScope::all(), {}, cursor, 5);
+        REQUIRE(page.has_value());
+        for (const auto& r : page->rows)
+            walked.push_back(r.id);
+        if (!page->next)
+            break;
+        cursor = page->next;
+    }
+    REQUIRE(walked.size() == 16);
+    for (std::size_t i = 0; i < walked.size(); ++i)
+        CHECK(walked[i] == everything->rows[i].id);
+}
+
+TEST_CASE("request store[pg]: rows of two submitters with the same creation time page without a "
+          "gap or a repeat",
+          "[pg][outbound_request][outbound_scope]") {
+    Fixture f;
+    // Each second holds one request of each submitter, so the order inside a second is the id's.
+    for (int i = 0; i < 5; ++i) {
+        enqueue_at(f, "alice", "t-a-" + std::to_string(i), 1 + i);
+        enqueue_at(f, "bob", "t-b-" + std::to_string(i), 1 + i);
+    }
+    const auto everything = f.store->list(RequestReadScope::all(), {}, std::nullopt, 100);
+    REQUIRE(everything.has_value());
+    REQUIRE(everything->rows.size() == 10);
+    std::vector<std::string> alice_ids;
+    std::vector<std::string> bob_ids;
+    for (const auto& r : everything->rows)
+        (r.submitter == "alice" ? alice_ids : bob_ids).push_back(r.id);
+    REQUIRE(alice_ids.size() == 5);
+    REQUIRE(bob_ids.size() == 5);
+    for (const std::size_t size : {std::size_t{1}, std::size_t{2}, std::size_t{3}}) {
+        INFO("page size " << size);
+        CHECK(walk_pages(f, RequestReadScope::own("alice"), {}, size, 5) == alice_ids);
+        CHECK(walk_pages(f, RequestReadScope::own("bob"), {}, size, 5) == bob_ids);
+    }
+}
+
+TEST_CASE("request store[pg]: list filters on state and connection inside one submitter's rows",
+          "[pg][outbound_request][outbound_scope]") {
+    Fixture f;
+    const auto alice_dead = enqueue_at(f, "alice", "f-a-dead", 1);
+    const auto alice_pending_9 = enqueue_at(f, "alice", "f-a-9", 2);
+    const auto bob_dead = enqueue_at(f, "bob", "f-b-dead", 3);
+    const auto bob_dead_9 = enqueue_at(f, "bob", "f-b-dead-9", 4);
+    for (const auto& id : {alice_dead, bob_dead, bob_dead_9})
+        f.sql("UPDATE outbound_request_store.request SET state = 'dead', outcome_reason = 'x' "
+              "WHERE id = '" +
+              id + "'");
+    for (const auto& id : {alice_pending_9, bob_dead_9})
+        f.sql("UPDATE outbound_request_store.request SET connection_id = 9 WHERE id = '" + id +
+              "'");
+
+    const auto ids_of = [&](const RequestReadScope& scope, const ListFilter& filter) {
+        const auto page = f.store->list(scope, filter, std::nullopt, 10);
+        REQUIRE(page.has_value());
+        std::vector<std::string> ids;
+        for (const auto& r : page->rows)
+            ids.push_back(r.id);
+        return ids;
+    };
+    ListFilter dead;
+    dead.state = S::Dead;
+    ListFilter conn9;
+    conn9.connection_id = 9;
+    ListFilter dead_on_9;
+    dead_on_9.state = S::Dead;
+    dead_on_9.connection_id = 9;
+
+    const auto own = RequestReadScope::own("alice");
+    CHECK(ids_of(own, dead) == std::vector<std::string>{alice_dead});
+    CHECK(ids_of(own, conn9) == std::vector<std::string>{alice_pending_9});
+    CHECK(ids_of(own, dead_on_9).empty());
+    const auto all = RequestReadScope::all();
+    CHECK(ids_of(all, dead) == std::vector<std::string>{bob_dead_9, bob_dead, alice_dead});
+    CHECK(ids_of(all, dead_on_9) == std::vector<std::string>{bob_dead_9});
+}
+
+TEST_CASE("request store[pg]: a cursor taken from another submitter's row pages only own rows",
+          "[pg][outbound_request][outbound_scope]") {
+    Fixture f;
+    std::vector<std::string> alice_ids;
+    for (int i = 0; i < 4; ++i) {
+        alice_ids.push_back(enqueue_at(f, "alice", "c-a-" + std::to_string(i), 1 + 2 * i));
+        enqueue_at(f, "bob", "c-b-" + std::to_string(i), 2 + 2 * i);
+    }
+    std::reverse(alice_ids.begin(), alice_ids.end()); // newest first
+    // Bob's first page, newest first: its cursor names a row of bob's (second 6).
+    const auto bob_page = f.store->list(RequestReadScope::own("bob"), {}, std::nullopt, 2);
+    REQUIRE(bob_page.has_value());
+    REQUIRE(bob_page->next.has_value());
+    REQUIRE(bob_page->rows.size() == 2);
+    CHECK(bob_page->next->id == bob_page->rows.back().id);
+
+    const auto page = f.store->list(RequestReadScope::own("alice"), {}, bob_page->next, 10);
+    REQUIRE(page.has_value());
+    CHECK_FALSE(page->next.has_value());
+    // Alice's rows older than that cursor (seconds 1, 3, 5), and none of bob's.
+    REQUIRE(page->rows.size() == 3);
+    CHECK(page->rows[0].id == alice_ids[1]);
+    CHECK(page->rows[1].id == alice_ids[2]);
+    CHECK(page->rows[2].id == alice_ids[3]);
+    for (const auto& r : page->rows)
+        CHECK(r.submitter == "alice");
+}
+
+TEST_CASE("request store[pg]: another submitter's id reads exactly as an unknown id",
+          "[pg][outbound_request][outbound_scope]") {
+    Fixture f;
+    const auto alice_id = enqueue_at(f, "alice", "g-a", 1);
+    const auto bob_id = enqueue_at(f, "bob", "g-b", 2);
+    const std::string unknown = "00000000-0000-0000-0000-000000000000";
+    const auto own = RequestReadScope::own("alice");
+
+    CHECK(f.store->get(alice_id, own).has_value());
+    CHECK(f.store->get(alice_id, own, true).has_value());
+    CHECK(f.store->head_of(alice_id, own).has_value());
+    CHECK(error_of(f.store->get(unknown, own)) == Err::NotFound);
+    CHECK(error_of(f.store->get(bob_id, own)) == error_of(f.store->get(unknown, own)));
+    CHECK(error_of(f.store->get(bob_id, own, true)) == Err::NotFound);
+    CHECK(error_of(f.store->head_of(unknown, own)) == Err::NotFound);
+    CHECK(error_of(f.store->head_of(bob_id, own)) == error_of(f.store->head_of(unknown, own)));
+    // An id that is not a uuid is the same refusal under every scope.
+    CHECK(error_of(f.store->get("not-a-uuid", own)) == Err::BadId);
+    CHECK(error_of(f.store->get("not-a-uuid", RequestReadScope::all())) == Err::BadId);
+    CHECK(error_of(f.store->head_of("not-a-uuid", own)) == Err::BadId);
+    // A hidden row is a miss, not a database fault.
+    CHECK(f.metrics.counter(kDegrade, {{"reason", "query_error"}}).value() == 0);
+
+    // The same ids under the other scopes.
+    const auto bob_own = f.store->get(bob_id, RequestReadScope::own("bob"), true);
+    REQUIRE(bob_own.has_value());
+    CHECK(bob_own->submitter == "bob");
+    CHECK(bob_own->variables.has_value());
+    const auto bob_all = f.store->get(bob_id, RequestReadScope::all());
+    REQUIRE(bob_all.has_value());
+    CHECK(bob_all->id == bob_id);
+    CHECK(f.store->head_of(bob_id, RequestReadScope::all()).has_value());
+    CHECK(f.store->get(alice_id, RequestReadScope::all()).has_value());
+}
+
+TEST_CASE("request store[pg]: a row another submitter owns is not parsed; the owner's keeps its "
+          "answer",
+          "[pg][outbound_request][outbound_scope]") {
+    Fixture f;
+    const auto alice_bad = enqueue_at(f, "alice", "u-a-bad", 1);
+    const auto alice_ok = enqueue_at(f, "alice", "u-a-ok", 2);
+    const auto bob_bad = enqueue_at(f, "bob", "u-b-bad", 3);
+    make_unreadable(f, alice_bad);
+    f.sql("UPDATE outbound_request_store.request SET ordering_key = 'broken' WHERE id = '" +
+          bob_bad + "'");
+    const auto own = RequestReadScope::own("alice");
+
+    // The unreadable row of its owner is UnreadableRow (the query worked and the row fails the
+    // checked parse), and its columns still read.
+    CHECK(error_of(f.store->get(alice_bad, own)) == Err::UnreadableRow);
+    CHECK(error_of(f.store->get(alice_bad, RequestReadScope::all())) == Err::UnreadableRow);
+    const auto head = f.store->head_of(alice_bad, own);
+    REQUIRE(head.has_value());
+    CHECK(head->state == S::Pending);
+    // Another submitter's unreadable row is the unknown-id answer, for the read and the columns.
+    CHECK(error_of(f.store->get(bob_bad, own)) == Err::NotFound);
+    CHECK(error_of(f.store->head_of(bob_bad, own)) == Err::NotFound);
+    CHECK(error_of(f.store->get(bob_bad, RequestReadScope::all())) == Err::UnreadableRow);
+    CHECK(f.store->get(alice_ok, own).has_value());
+
+    // A list fails on a row it would return and not on one it never reads. Alice's own list holds
+    // her unreadable row, so it fails; bob's holds his own, so it fails; with it made readable, a
+    // list of one submitter does not meet the other's unreadable row.
+    CHECK(error_of(f.store->list(own, {}, std::nullopt, 10)) == Err::DbError);
+    CHECK(error_of(f.store->list(RequestReadScope::own("bob"), {}, std::nullopt, 10)) ==
+          Err::DbError);
+    CHECK(error_of(f.store->list(RequestReadScope::all(), {}, std::nullopt, 10)) == Err::DbError);
+    f.sql("UPDATE outbound_request_store.request SET ordering_key = NULL WHERE id = '" + alice_bad +
+          "'");
+    const auto page = f.store->list(own, {}, std::nullopt, 10);
+    REQUIRE(page.has_value());
+    CHECK(page->rows.size() == 2);
+    for (const auto& r : page->rows)
+        CHECK(r.submitter == "alice");
+}
+
+TEST_CASE("request store[pg]: get answers a failed query as DbError and a fetched row it cannot "
+          "parse as UnreadableRow",
+          "[pg][outbound_request][outbound_scope]") {
+    Fixture f;
+    const auto id = enqueue_at(f, "alice", "s1-a", 1);
+    const auto own = RequestReadScope::own("alice");
+    // A column the checked read selects and the columns read does not: the get's query fails.
+    f.sql("ALTER TABLE outbound_request_store.request RENAME COLUMN body_bytes TO body_bytes_x");
+    CHECK(error_of(f.store->get(id, own)) == Err::DbError);
+    CHECK(error_of(f.store->get(id, RequestReadScope::all())) == Err::DbError);
+    CHECK(f.store->head_of(id, own).has_value());
+    f.sql("ALTER TABLE outbound_request_store.request RENAME COLUMN body_bytes_x TO body_bytes");
+    CHECK(f.store->get(id, own).has_value());
+    // A row the query returns and the parser refuses.
+    make_unreadable(f, id);
+    CHECK(error_of(f.store->get(id, own)) == Err::UnreadableRow);
+    CHECK(f.store->head_of(id, own).has_value());
+    // The submitter's row stays NotFound to another reader, whatever its state.
+    CHECK(error_of(f.store->get(id, RequestReadScope::own("bob"))) == Err::NotFound);
+}
+
+TEST_CASE("request store[pg]: an empty username matches no row and never reads as all",
+          "[pg][outbound_request][outbound_scope]") {
+    Fixture f;
+    const auto id = enqueue_at(f, "alice", "e-a", 1);
+    enqueue_at(f, "bob", "e-b", 2);
+    const auto none = RequestReadScope::own("");
+    REQUIRE(none.submitter().has_value());
+    CHECK(none.submitter()->empty());
+    const auto page = f.store->list(none, {}, std::nullopt, 10);
+    REQUIRE(page.has_value());
+    CHECK(page->rows.empty());
+    CHECK_FALSE(page->next.has_value());
+    CHECK(error_of(f.store->get(id, none)) == Err::NotFound);
+    CHECK(error_of(f.store->head_of(id, none)) == Err::NotFound);
+    CHECK(f.store->list(RequestReadScope::all(), {}, std::nullopt, 10).value().rows.size() == 2);
+}
+
+TEST_CASE("request store[pg]: the submitter is matched exactly, by case, space and no pattern",
+          "[pg][outbound_request][outbound_scope]") {
+    Fixture f;
+    const auto id = enqueue_at(f, "alice", "x-a", 1);
+    for (const char* name : {"Alice", "ALICE", "alice ", " alice", "alic", "alic%", "%", "a%",
+                             "alic_", "_", "alice\\", "alice%"}) {
+        INFO("username " << name);
+        const auto scope = RequestReadScope::own(name);
+        const auto page = f.store->list(scope, {}, std::nullopt, 10);
+        REQUIRE(page.has_value());
+        CHECK(page->rows.empty());
+        CHECK(error_of(f.store->get(id, scope)) == Err::NotFound);
+        CHECK(error_of(f.store->head_of(id, scope)) == Err::NotFound);
+    }
+    CHECK(f.store->get(id, RequestReadScope::own("alice")).has_value());
 }

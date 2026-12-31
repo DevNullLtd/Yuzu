@@ -279,6 +279,16 @@ struct Session {
     /// Never infer principal kind from the shape of `username`.
     std::string principal_kind{"human"};
 
+    /// True when `role` is the user floor because the account's role could not be read (the auth
+    /// store failed), not because the account holds that role. Set only by
+    /// `AuthRoutes::synthesize_token_session`, only for a human token session whose
+    /// `AuthManager::get_user_role` answered `DbError`; never set for a missing or invalid
+    /// account, and never persisted (token sessions are synthesized per request). The floor stays
+    /// in force. Its one reader is the legacy branch of `AuthRoutes::require_permission_impl`,
+    /// which answers a retryable 503 instead of a 403 when this is set and the admin role it
+    /// would have refused for was the thing that could not be read.
+    bool role_unread{false};
+
     /// True iff this session authenticates as an ADR-0031 engine principal.
     /// The canonical engine-session discriminator (#2343): every decision, gate
     /// and audit-class site on a `Session` uses this, so a session classified as
@@ -802,6 +812,14 @@ enum class SsoProvisionOutcome : std::uint8_t {
     kOk,               ///< the row was written, or there is no durable store to write
     kInvalidPrincipal, ///< the store refused the principal id shape; no row can exist
     kWriteFailed,      ///< any other store failure (pool, SQL, embedded NUL)
+};
+
+/// What one SSO sign-in's write did to the account's administrator-group record (#5182): the
+/// recorded group before and after, empty when nothing is recorded. Equal values are not a
+/// transition (a re-assertion of the same group only refreshes the time).
+struct SsoAdminFactChange {
+    std::string previous_group;
+    std::string stored_group;
 };
 
 /// Outcome of `AuthManager::update_role_checked` (#4966), the demotion twin of `RemoveUserOutcome`.
@@ -1658,11 +1676,14 @@ public:
     /// specific SSO audit row's `display=`/`email=` detail field instead (see
     /// /auth/callback's `audit_log_for_principal` calls). A durable directory
     /// is tracked in #1852.
+    /// `resolved_admin_group`, when non-null, receives the group this session was minted
+    /// `admin` through, or empty for `user`: the one admin decision of the sign-in (#5182).
     std::string create_oidc_session(const std::string& display_name, const std::string& email,
                                     const std::string& oidc_sub, const std::string& iss,
                                     const std::vector<std::string>& groups = {},
                                     const std::string& admin_group_id = {},
-                                    std::chrono::system_clock::time_point mfa_verified_at = {});
+                                    std::chrono::system_clock::time_point mfa_verified_at = {},
+                                    std::string* resolved_admin_group = nullptr);
 
     /// Create an ephemeral session for a verified SAML assertion's NameID.
     /// Role: admin if `groups` contains `admin_group` (exact match), user
@@ -1699,6 +1720,12 @@ public:
                                     const std::string& saml_display_name = {},
                                     const std::string& saml_email = {});
 
+    /// Forwards to `AuthDB::clear_sso_admin_fact`; true with no AuthDB or on success. A false
+    /// answer means the record may still stand. Same lock-ordering contract as
+    /// `provision_sso_identity`.
+    [[nodiscard]] bool clear_sso_admin_fact(const std::string& principal,
+                                            SsoAdminFactChange* fact_change);
+
     /// #1852 — auto-provision (or refresh) a durable `users` row for an
     /// OIDC-authenticated principal, so JIT admin elevation (which reads
     /// `auth.db users.elevation_eligible`) has something to key on. Forwards
@@ -1714,9 +1741,12 @@ public:
     ///
     /// `idp_admin_group` is the administrator group the sign-in resolved admin
     /// through, or empty when it resolved `user` for any reason. The caller
-    /// derives it from the SAME decision the session was minted with, never a
-    /// second one. A non-empty value is recorded with the database clock, an
-    /// empty one clears the record (see `AuthDB::upsert_sso_identity`).
+    /// passes what `create_oidc_session` reported in `resolved_admin_group`,
+    /// never a second derivation. A non-empty value is recorded with the
+    /// database clock, an empty one clears the record; an inactive row, or one
+    /// written by a newer sign-in, does not take an assertion (see
+    /// `AuthDB::upsert_sso_identity`). `fact_change`, when non-null, is filled on
+    /// a successful durable write, for the caller's transition audit row.
     ///
     /// Outcome: `kOk` (written, or no durable store), `kInvalidPrincipal` (the
     /// store refused the id shape: no row can exist, the sign-in proceeds) or
@@ -1725,11 +1755,11 @@ public:
     /// sign-in whose write failed would leave an earlier administrator record
     /// in place). This method is OIDC only; a SAML sign-in writes its row through
     /// `provision_saml_identity` below.
-    [[nodiscard]] SsoProvisionOutcome provision_sso_identity(const std::string& principal,
-                                                             const std::string& iss,
-                                                             const std::string& sub,
-                                                             const std::string& display_name,
-                                                             const std::string& idp_admin_group);
+    [[nodiscard]] SsoProvisionOutcome
+    provision_sso_identity(const std::string& principal, const std::string& iss,
+                           const std::string& sub, const std::string& display_name,
+                           const std::string& idp_admin_group,
+                           SsoAdminFactChange* fact_change = nullptr);
 
     /// The SAML twin: write (or refresh) the durable `users` row of a SAML-authenticated
     /// principal, so the row an account's state is read from exists for every SSO identity (the

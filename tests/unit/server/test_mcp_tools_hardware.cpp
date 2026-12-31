@@ -1022,6 +1022,47 @@ TEST_CASE("mcp hardware twins: get_hardware_ci is the REST data object byte for 
     }
 }
 
+TEST_CASE("mcp hardware twins: get_hardware_ci reads back the OS and posture values",
+          "[mcp][hardware]") {
+    Twin t;
+    HardwareCiDetail d = full_detail("vm");
+    auto rec = **d.ci;
+    rec.model = "Cloud PC Enterprise 2vCPU/8GB/128GB";
+    rec.last_boot = "1700000040";
+    rec.encryption_summary = "full";
+    rec.mdm_enrolled = "true";
+    rec.vm_flag = "yes";
+    rec.hypervisor = "hyperv";
+    d.ci = std::optional<DeviceCiRecord>{rec};
+    t.ci_by_id["vm"] = d;
+    const json got = t.call("get_hardware_ci", {{"agent_id", "vm"}});
+    const json ci = got["result"]["structuredContent"]["ci"];
+    CHECK(ci["last_boot"] == "1700000040");
+    CHECK(ci["encryption_summary"] == "full");
+    CHECK(ci["mdm_enrolled"] == "true");
+    CHECK(ci["vm_flag"] == "yes");
+    CHECK(ci["hypervisor"] == "hyperv");
+    CHECK(ci["vm_role"] == "cloud_pc");
+    CHECK(ci["timezone"].is_null()); // not sent
+}
+
+TEST_CASE("mcp hardware twins: get_hardware_ci carries the device status", "[mcp][hardware]") {
+    Twin t;
+    HardwareCiDetail heard = full_detail("now");
+    heard.identity->last_seen_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                       std::chrono::system_clock::now().time_since_epoch())
+                                       .count();
+    t.ci_by_id["now"] = heard;
+    t.ci_by_id["old"] = full_detail("old"); // the fixture's receipt time is years old
+
+    for (const auto& [id, want] : {std::pair{"now", "current"}, std::pair{"old", "unconfirmed"}}) {
+        INFO("device " << id);
+        const json mcp = t.call("get_hardware_ci", {{"agent_id", id}});
+        REQUIRE_FALSE(mcp.contains("error"));
+        CHECK(mcp["result"]["structuredContent"]["status"] == want);
+    }
+}
+
 // ───────────────────────── output schema conformance ───────────────────────────
 
 TEST_CASE("mcp hardware twins: every answer conforms to the published output schema",

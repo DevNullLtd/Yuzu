@@ -150,9 +150,10 @@ call together.
   `forward_bounded_failure()` writes `<prefix>:<cause>`; `shares` and `filesystem_posture` carry the
   same cause token through their own status writers.
 - Echo skips the tick on a user or mapped-drive read that did not complete, and keeps its baseline.
-- The `device_ci` daily-sync source skips the cycle on a section action whose answer's provenance ends
-  in one of these causes (`carries_bounded_cause()`), and on the required `memory` action whose answer's
-  provenance ends in one, and the stored record stands (ADR-0016).
+- The `device_ci` daily-sync source skips the cycle on a section action whose answer's provenance, a
+  comma-separated list, has a token ending in one of these causes (`carries_bounded_cause()`) or a
+  token `subprocess_runner:deadline`, and on the required `memory` action whose answer's provenance
+  has a token ending in one, and the stored record stands (ADR-0016).
 - The `CONSTRAINED` rule above covers reporting actions. A dispatched Echo collect reports the
   events it recorded and sets no status; the skip shows in `echo.status` health and in `snapshot`.
 - The return code follows each plugin's existing convention: an unanswered read returns 1 in
@@ -187,8 +188,9 @@ call together.
 ### D5. The plugin boundary
 
 - Of the headers this decision adds, a plugin includes `bounded_status.hpp`, `binary_version_read.hpp`,
-  `process_detail_read.hpp`, `account_name_read.hpp`, `open_descriptor_read.hpp` and `macos_firmlinks_read.hpp` (each of which itself includes only `bounded_status.hpp` of this decision's headers),
-  `file_content_read.hpp`, `file_content_write.hpp`, `efi_variable_read.hpp`, `walk_read.hpp`, `action_slot.hpp` and the `win_*.hpp` headers only (among them
+  `process_detail_read.hpp`, `account_name_read.hpp`, `open_descriptor_read.hpp`, `macos_firmlinks_read.hpp` and `path_stat_read.hpp` (each of which itself includes only `bounded_status.hpp` of this decision's headers),
+  `file_content_read.hpp`, `file_content_write.hpp`, `efi_variable_read.hpp`, `walk_read.hpp`, `action_slot.hpp`,
+  `luks_scan_read.hpp`, `pkgdb_changes_read.hpp`, `pkgdb_files_read.hpp` and the `win_*.hpp` headers only (among them
   `win_profile_list_read.hpp`, read by the certificates `discover` and `scan` Windows shells). It does not include
   `bounded_single_flight.hpp`. `action_slot.hpp` is not a bounded read: it keeps one process-wide slot per certificates
   action, held for a whole call by a guard whose destructor is the only release, with the slot built on the driver's
@@ -286,6 +288,7 @@ call together.
 | `read_smb_sessions` | `win_session_enum.hpp` | `kSmbSessionsDeadline` | 5000 ms | `g_smb_slot` | all pages at one level |
 | `read_share_page` | `win_share_enum.hpp` | `kShareEnumDeadline` | 5000 ms | `g_share_slot` | one page |
 | `read_vss_snapshots` | `win_vss_snapshots.hpp` | `kVssDeadline` | 15000 ms | `g_vss_slot` | the whole walk, up to 1,024 entries |
+| `read_update_history` | `win_update_history.hpp` | `kUpdateHistoryDeadline` | 20000 ms | `g_history_slot` (the seam has its own, `g_history_test_slot`) | the whole walk: the update session, the searcher, the count of history entries and one `QueryHistory` for the newest up to 2,000, each entry copied out (title, update id, date, operation, result); the first call can start the update service. A caller deadline longer than the constant is cut to it |
 | `read_wts_sessions` | `win_wts_sessions.hpp` | `kWtsSessionsDeadline` | 5000 ms | `g_wts_slot` | the list and its queries, up to 4,096 sessions |
 | `read_account_sids` | `win_account_sid.hpp` | `kAccountSidDeadline` | 5000 ms | `g_account_sid_slot` | one lookup call for up to 64 account names |
 | `run_session_task` | `win_session_task.hpp` (agent-core `src/`, not in the include directory a plugin sees) | `kSessionTaskRunDeadline` | 10000 ms | `g_run_slot` | one start of the helper task in one session |
@@ -307,13 +310,31 @@ Three macOS reads of the certificates `discover` action (`yuzu::agent`, `keychai
 | `read_keychain_search_list_bounded` | `kKeychainListDeadline` | 5000 ms | `g_keychain_list_slot` | the system and common domain search lists, up to 64 keychains |
 | `read_trust_settings_page_bounded` | `kTrustSettingsDeadline` | 15000 ms | `g_trust_settings_slot` | the certificates with trust settings in one domain and the settings of one page, up to 20,000 certificates looked at |
 
+Two Linux reads of the package databases (`yuzu::agent`) run on the driver, each on its own slot:
+
+| Function (`yuzu::agent`) | Header | Constant | Deadline | Slot | One deadline covers |
+|---|---|---|---|---|---|
+| `read_package_files_bounded` | `pkgdb_files_read.hpp` | `kPackageFilesDeadline` | 9500 ms | `g_package_files_slot` | the wait for the slot and the file lists of one package name from the dpkg and rpm databases |
+| `read_package_changes_bounded` | `pkgdb_changes_read.hpp` | `kPackageChangesDeadline` | 20000 ms | `g_changes_slot` (the seam has its own, `g_changes_test_slot`) | the wait for the slot, the roster of every installed package from the dpkg status files and the rpm database, and for dpkg one no-follow `fstatat` of each package's list file, then the update-journal check and a second roster stamp, so a dpkg run in between refuses the read; the reader polls the deadline every 256 packages. A caller deadline longer than the constant is cut to it |
+
+One Linux scan of the block devices (`yuzu::agent`, the `bitlocker` plugin) runs on the driver on its own slot:
+
+| Function (`yuzu::agent`) | Header | Constant | Deadline | Slot | One deadline covers |
+|---|---|---|---|---|---|
+| `read_luks_devices_bounded` | `luks_scan_read.hpp` | `kLuksScanDeadline` | 9500 ms | `g_luks_scan_slot` | the wait for the slot, the listing of `/sys/class/block` and, per listed device, a read-only open, the check of the node's device number and the reads of the LUKS header on that descriptor (offset 0, then the LUKS2 second header positions where there is no header there, or, where there is a valid one, one read of the first 2 MiB, up to 4 MiB for the largest LUKS2 header area, and one of the last 2 MiB), then, for a device with a LUKS signature, the sysfs listing of its holders and partitions; the scan checks the deadline between two devices |
+
+`kLuksScanDeadline` is the value of `kPackageFilesDeadline`, the nearest bounded read of a Linux database. Measured 2026-12-29 on a local WSL Linux host (kernel 6.18, a privileged container, 29 listed block devices: virtual disks, loop, RAM and device-mapper devices, one of them an open LUKS volume; a debug build; the whole `bitlocker` capture run as an account with the two capabilities of the packaged unit; ten runs each): at most 58 ms with the page cache warm and 153 ms with it dropped before each run, so the deadline is more than 60 times the worst of these. A host with slow, failing or many more block devices was not measured. The 58 ms and 153 ms figures are of the listing and the offset 0 reads. A device with no header there costs up to nine more 512-byte reads; with them, a Linux container on a local Mac host (arm64, 43 listed block devices, six of them loop images made for the run) took at most 7 ms (ten runs warm, ten with caches dropped). A device with a valid header costs that one larger read; a container on the same host (44 listed block devices, six of them LUKS loop images) took at most 17 ms over them (ten runs, caches dropped before each). Those runs did not make the read of the last 2 MiB, whose cost is not measured.
+
 One macOS read of the file search (`yuzu::agent`, `macos_firmlinks_read.hpp`, the all-volumes root and the root `/`) runs on the driver on its own slot:
 
 | Function (`yuzu::agent`) | Header | Constant | Deadline | Slot | One deadline covers |
 |---|---|---|---|---|---|
 | `read_macos_firmlinks` | `macos_firmlinks_read.hpp` | `kFirmlinksReadDeadline` | 2000 ms | `g_firmlinks_slot` | one no-follow read of `/usr/share/firmlinks` and an open of both sides of each probeable pair as directories, with no link at any hop |
+| `read_path_stat` | `path_stat_read.hpp` | `kPathStatDeadline` | 2000 ms | `g_path_stat_slot` | one `stat()` of one path, links followed; a second call waits behind a healthy one inside its own deadline, and a stat that never returns makes every later path read answer `Abandoned` until it does |
 
 Measurement for `read_macos_firmlinks` (2026-12-14, one macOS 27.2.1 arm64 host under a build load, a debug build of agent-core, a list of 19 pairs of which 18 verified; a throwaway program with the same call, not committed): 96 calls in eight processes, the first call of each included, every one answered `Completed` with a verified list. The calls took 0.111 ms at the fastest, about 0.12 ms at the median and 1.742 ms at the slowest, the first call of one process. `kFirmlinksReadDeadline` holds only if the worst healthy time is 500 ms or less (4x, D6): it is, by a factor of about 290, so the constant stays at 2000 ms. Not covered: a host whose root volume is slow or network-backed, and a cold boot.
+
+Measurement for `read_path_stat` (2026-12-29, one macOS 27.3.1 arm64 host under load, a debug build of agent-core; a throwaway program with the same call, not committed): 288 calls in three processes over the XProtect bundle plist and three vendor install paths, every one `Completed`, 0.017 ms at the fastest, about 0.03 ms at the median and 2.6 ms at the slowest. `kPathStatDeadline` holds while the worst healthy time is 500 ms or less (4x, D6). Linux has not been measured.
 
 One macOS call of the user-session bridge, `read_gui_sessions` (`yuzu::agent`, internal to agent-core, not in the include directory a plugin sees), runs on the driver on its own slot, `g_gui_sessions_slot`. Its two neighbours are not driver calls. `kick_session_helper` holds no slot: each `launchctl` run is bounded and reaped by the subprocess runner's own deadline (`run_bounded_subprocess`, ADR-3002), and all the runs of one start fit inside `kSessionKickDeadline`. The three runs of a start that finds no job loaded (a kickstart that answers not loaded, the bootstrap, the kickstart) took 67 to 69 ms in total over five runs of a stand-in job on one Mac (unprivileged, macOS 27.2.1, arm64); four times that is far inside the 5000 ms bound. The channel's connect wait (`kMacConnectBound`) is a wait on a condition.
 
@@ -647,6 +668,10 @@ A tag set on macOS that lands late is a recorded limit: a set already entered co
 
 Measurement for `read_directory_site` (2026-12-23, one Windows 11 host that is not joined to a domain, MSVC debug build, an elevated administrator token and the LocalSystem account): 25 consecutive runs of the plugin's `site` action per account, whole-process wall time including process start, with `device_name` as the baseline for the process cost; every run answered, `N/A`, the answer for a host in no site. As administrator, `site` took 22 ms at the fastest, 23 ms at the median and 36 ms at the slowest; as LocalSystem, 21, 22 and 25 ms; the baseline took 20, 23 and 73 ms as administrator and 19, 22 and 25 ms as LocalSystem. The read is not timed apart from the process. `kDirectorySiteDeadline` holds only if the worst healthy time is 1,250 ms or less (4x, D6): the slowest run is under 3% of that bar, and the 5000 ms deadline is about 140 times the slowest run, so the constant stays at 5000 ms. `read_computer_dn` is not measured: the `ou` action makes no directory call on a host that is not joined (it answers `N/A` after the join-status read), so its 25 runs timed that read and not the call to `GetComputerObjectNameW`, and the 5000 ms of `kComputerDnDeadline` is not shown against a worst healthy time. Not measured: a host joined to a domain, where each call reaches a domain controller, a slow or unreachable controller, a release build and a standard-user token; a host that measures a healthy call over 1,250 ms raises the constants.
 
+Measurement for `read_update_history` (2026-12-24, one bare-metal Windows 11 Pro host, OS build 26300, MSVC debug build, quiet box, the LocalSystem token; a throwaway test case in a scratch tree, not committed): the history held 264 entries, and every call answered `Completed` with all 264 and `truncated` clear. With the update service stopped, the first call in a fresh process, which starts the service, took 269.7 ms and a second such call took 163.4 ms. With the service running, three fresh processes of ten calls each took 15.6 ms at the fastest and 20.4 ms at the slowest, the first call of a process being the slowest in each. `kUpdateHistoryDeadline` holds only if the worst healthy time is 5,000 ms or less (4x, D6): the slowest call, a cold start, took 269.7 ms, so the 20,000 ms deadline is about 74 times it and the constant stays at 20,000 ms. Not covered: a history near the 2,000-entry cap, an update service that is wedged or slow to start, a standard or service-account token other than LocalSystem, and a release build; a host that measures a healthy call over 5,000 ms raises the constant.
+
+Measurement for `read_package_changes_bounded` (2026-12-24, one x86-64 Ubuntu 26.04.1 virtual machine, kernel 6.18.58.1 under a Windows host, a debug build, quiet box, run as root; a throwaway test case in a scratch tree, not committed): the dpkg database held 741 packages, and every one of 62 calls answered `Completed` with all 741 and no failure token. The first call after the page cache was dropped took 100.6 ms and a second such call 93.9 ms; three fresh processes of 20 calls each, with the cache warm, took 5.8 ms at the fastest and 8.6 ms at the slowest. `kPackageChangesDeadline` holds only if the worst healthy time is 5,000 ms or less (4x, D6): the slowest call, a cold read, took 100.6 ms, so the 20,000 ms deadline is about 199 times it and the constant stays at 20,000 ms. The rpm leg of the same constant (2026-12-28, the database of a `fedora:41` container, RPM 4.20.1, 1007 packages, 34 MB, copied into a fixture directory and read on one x86-64 Linux virtual machine, kernel 6.18.58.1 under a Windows host, a debug build, one-minute load average 2.0 at the start, run as root; a throwaway test case in a scratch tree, not committed): the first call of each of five processes answered `Completed` with all 1007 packages and no failure token. The first call after the page cache was dropped took 72.1 ms and a second such call 36.2 ms; three fresh processes of 20 calls each, with the cache warm, took 14.5 ms at the fastest and 18.2 ms at the slowest, so the deadline is about 277 times the slowest call and the constant stays. Not covered: the database of an installed rpm-based host, a host with several thousand packages, a spinning or network-backed disk, and a non-root uid; a host that measures a healthy read over 5,000 ms raises the constant.
+
 The walk reads of the Imprint baseline (`yuzu::agent`, `walk_read.hpp`, ADR-3019) run on the same driver on
 every OS. Each takes the caller's stop flag: once it is set, the wait ends within `kGiveUpGrace` (2000 ms) and
 the call reads `TimedOut`. The page, stamp and hash reads below have one slot per volume each, keyed by the volume's walk root, so a call that never returns holds its own volume's slot only; past 384 distinct (read, root) pairs the later roots share one slot per read. Windows holds four slots for a root (page, stamp, hash and the handle hash inside it), so 96 roots fit before slots are shared; the other systems hold three, 128 roots.
@@ -700,6 +725,20 @@ deadline stretched by 100/duty. The deadline and the stretch come from one pace 
 changes both. Owner ruling 2026-12-18: the walk and hash deadlines on a real rotating disk, and on a Windows
 cold cache, stay unmeasured and are recorded as such; the D6 four-times rule is not shown for them.
 
+**`device_ci` OS and posture reads (2026-12-29).** The `device_ci` daily-sync source reads `os_info`
+`os_display_version`, `timezone`, `last_boot` and `install_date`, `device_identity` `site`,
+`bitlocker` `state`, `mgmt_posture` `posture` and `virtualization` `host` as section actions under
+`kDeviceCiSectionLimit` (60 s, `agents/core/src/sync_source_device_ci.hpp`), with no new constant and
+no new slot; the bounds inside each plugin are as they are for a dispatch. Measurement (2026-12-30, debug
+builds, each read five times through `tools/plugin-capture`, so process start and plugin load are
+included and each time is an upper bound): the worst healthy call was 1.9 s on a macOS arm64 host
+(the first call of one process; the others at most 0.33 s), 134 ms in an elevated Windows session and
+133 ms in a Linux virtual machine as root. `kDeviceCiSectionLimit` holds only if the worst healthy
+time is 15 s or less (4x, D6): it is, and the limit is at least 30 times the worst time. `device_identity` `site` answers
+`unsupported_os` on macOS and Linux, and the Linux virtual machine has little for `bitlocker`,
+`mgmt_posture` and `virtualization` to read. Not covered: a slow or network-backed disk, a cold boot,
+a release build, a run as LocalSystem, a domain-joined or MDM-managed Windows host under load.
+
 ### D7. Not covered; stays in #3925
 
 - File reads on dead network mounts (including a `read_file_content_chunk` of a path on a mount nothing
@@ -730,7 +769,9 @@ cold cache, stay unmeasured and are recorded as such; the D6 four-times rule is 
   plugin's reads of the attributes under `/sys/class/dmi/id` are of this kind: the directory is the
   kernel's, each attribute name is a literal, no path comes from a caller, and each is one no-follow read
   capped at 256 bytes (`read_file_no_follow_at`); `model_name` reads `sys_vendor`, `product_name` and
-  `product_version` this way. A new fixed-path read of the same kind joins this entry only when the file
+  `product_version` this way. The `antivirus` plugin's reads of `/proc/<pid>/status`, for each pid `pgrep`
+  lists (the pid is digits only; capped at 64 KiB), are of this kind: each is one no-follow read
+  (`read_file_no_follow`). A new fixed-path read of the same kind joins this entry only when the file
   belongs to the kernel or the base system and no path comes from a caller; any other path needs its own
   agent-core function (D1).
 - The `device_identity` reads of `/etc/sssd/sssd.conf` on Linux, on the plugin's action thread with no

@@ -2,6 +2,8 @@
 #include "request_credential_pin.hpp"
 #include "oidc_writer_gate.hpp"
 
+#include "refusal_log_throttle.hpp"
+#include "token_admin_eligibility.hpp"
 #include <yuzu/log_token.hpp> // log_key_token: the IdP callback error parameters in a log line
 #include <yuzu/metrics.hpp>
 #include <yuzu/server/auth_db.hpp>
@@ -214,15 +216,18 @@ static std::string oidc_bind_cookie_clear(bool https) {
 // a request start to finish on one thread and the gates are synchronous, so a probe never leaks
 // into another request's audit writes.
 //
-// ONE exception to "a token caller's row is never withheld", and it is not a probe: a stream
-// recheck (#7815). `AuthRoutes::fleet_read_for_stream_recheck` sets `stream_recheck` and an
+// TWO production exceptions to "a token caller's row is never withheld". The first is the
+// read-tier probe, `AuthRoutes::probe_permission_for_read_tier` (#4654): it sets
+// `withhold_all`, and every row written through `audit_log` is withheld for every credential
+// class, because a tier or scope answer is not an access attempt. The second is not a probe: a
+// stream recheck (#7815). `AuthRoutes::fleet_read_for_stream_recheck` sets `stream_recheck` and an
 // `injected_session`; while the marker is set, `require_auth` returns the injected session
 // instead of resolving the request (so the recheck does not slide a cookie session's idle window
 // and does not read the credential twice), and `audit_log` withholds EVERY row for every caller
 // class (a recheck that ran once per stream per tick would otherwise write a row per tick on a
 // degraded store, and after a revoke could not resolve who to attribute it to). The stream's own
-// close row, written with the attach-time principal, replaces them. The marker is set in that one
-// function and nowhere else, and this type is file-local: nothing outside this file can build a
+// close row, written with the attach-time principal, replaces them. The `stream_recheck` marker is set
+// in that one function and nowhere else, and this type is file-local: nothing outside this file can build a
 // scope, so no request path can reach the injection.
 struct AuditProbeScope;
 thread_local AuditProbeScope* g_probe_scope = nullptr;
@@ -244,9 +249,9 @@ struct AuditProbeScope {
     bool stream_recheck = false;                   ///< stream recheck only: see above
     /// When true, `audit_log` writes NOTHING while this scope is the innermost one, for every
     /// credential class. Used only by `probe_permission_for_read_tier` (#4654 owner ruling R6,
-    /// 2026-12-12): a tier answer is not an access attempt, so even a token or engine caller's
-    /// denial row is withheld there. Every other probe leaves it false and keeps the
-    /// cookie-only rule above.
+    /// 2026-12-12; the outbound request read scope asks it too): a tier or scope answer is not an
+    /// access attempt, so even a token or engine caller's denial row is withheld there. Every other
+    /// probe leaves it false and keeps the cookie-only rule above.
     bool withhold_all{false};
     AuditProbeScope* prev;
     AuditProbeScope() : prev(g_probe_scope) { g_probe_scope = this; }
@@ -411,7 +416,14 @@ AuthRoutes::AuthRoutes(Config& cfg, auth::AuthManager& auth_mgr, RbacStore* rbac
     : cfg_(cfg), auth_mgr_(auth_mgr), rbac_store_(rbac_store), api_token_store_(api_token_store),
       audit_store_(audit_store), mgmt_group_store_(mgmt_group_store), tag_store_(tag_store),
       analytics_store_(analytics_store), oidc_mu_(oidc_mu), oidc_provider_(oidc_provider),
-      saml_provider_(saml_provider) {}
+      saml_provider_(saml_provider) {
+    // Pre-seed the closed label set of the SSO-administrator token decision (#5182), so a
+    // rate over a label that has not fired yet reads 0 and not "no data".
+    if (auto* m = auth_mgr_.metrics_registry()) {
+        for (const char* result : kTokenAdminResults)
+            m->counter(kTokenAdminMetric, {{"result", result}});
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Static utilities
@@ -530,6 +542,18 @@ std::string AuthRoutes::extract_form_value(const std::string& body, const std::s
 // Auth helpers
 // ---------------------------------------------------------------------------
 
+AuthRoutes::OidcAdminBinding AuthRoutes::current_oidc_admin_binding() const {
+    // A Settings save rewrites both under the exclusive lock, so take them together, the same
+    // way the sign-in callback reads the group.
+    yuzu::server::oidc::OidcWriterGate::instance().reader_pass();
+    std::shared_lock oidc_lock(oidc_mu_);
+    // Without an issuer and a client id there is no OIDC configuration for a recorded sign-in
+    // to belong to.
+    if (cfg_.oidc_issuer.empty() || cfg_.oidc_client_id.empty())
+        return {};
+    return {cfg_.oidc_admin_group, cfg_.oidc_issuer};
+}
+
 std::optional<auth::Session> AuthRoutes::synthesize_token_session(const ApiToken& api_token,
                                                                   bool count_role_cap) {
     // F4 (Hermes pass-2 HIGH H3): explicit three-way branch on the PERSISTED
@@ -610,9 +634,103 @@ std::optional<auth::Session> AuthRoutes::synthesize_token_session(const ApiToken
             // case, and a 503 on every token request during a PG blip is a much
             // larger behaviour change. A DbError is still signalled by
             // `yuzu_auth_get_user_role_store_error_total` (incremented inside
-            // get_user_role()).
+            // get_user_role()). The floor is kept; `role_unread` records that a store error
+            // (never a missing account) produced it, for the one gate that answers a retryable
+            // 503 when the admin role it would refuse for could not be read.
             auto legacy_role = auth_mgr_.get_user_role(api_token.principal_id);
             synth.role = legacy_role.value_or(auth::Role::user);
+            synth.role_unread =
+                !legacy_role && legacy_role.error() == auth::AuthManager::GetUserRoleError::DbError;
+
+            // ---- SSO administrator authority (#5182) ----------------------------
+            // Only ever raises `user` to `admin`, and only on a definite yes from every
+            // source: an eligible token, the owner's grant and fresh group record, and the
+            // token's own durable row. Every unknown leaves `user`; a row that is
+            // definitively dead gives no session. Nothing is cached, here or per request:
+            // a reused yes would keep authority after it was withdrawn. The two reads are
+            // lock-free, each on its own lease, never nested.
+            const bool role_unanswered = synth.role_unread;
+            if (role_unanswered || (legacy_role && *legacy_role == auth::Role::user)) {
+                const auto policy = make_token_admin_policy(cfg_.sso_admin_token_max_lifetime_days);
+                const auto eligibility_of = [&policy](const ApiToken& t) {
+                    return token_admin_eligibility(t.principal_kind, t.principal_id,
+                                                   t.scope_service, t.mcp_tier, t.lifetime_origin(),
+                                                   t.expires_at, policy);
+                };
+                // Not counted on a stream recheck (#7815): it would count one session every
+                // tick.
+                const auto count = [&](const char* result) {
+                    if (auto* m = count_role_cap ? auth_mgr_.metrics_registry() : nullptr)
+                        m->counter(kTokenAdminMetric, {{"result", result}}).increment();
+                };
+                const auto log_unanswered = [&api_token](const char* read) {
+                    static RefusalLogThrottle throttle;
+                    if (throttle.should_warn(read))
+                        spdlog::error("SSO administrator token authority: the {} read could not "
+                                      "be answered; the token of '{}' is treated as a user",
+                                      read, ::yuzu::log_key_token(api_token.principal_id));
+                };
+
+                switch (eligibility_of(api_token)) {
+                case TokenAdminEligibility::kEligible: {
+                    if (role_unanswered) {
+                        count("unavailable");
+                        log_unanswered("account role");
+                        break;
+                    }
+                    const auto binding = current_oidc_admin_binding();
+                    const auto authority =
+                        rbac_store_
+                            ? rbac_store_->sso_principal_admin_authority(
+                                  api_token.principal_id, binding.admin_group, binding.issuer,
+                                  std::chrono::seconds(policy.fact_freshness_secs()))
+                            : SsoAdminAuthority::kUnavailable;
+                    if (authority == SsoAdminAuthority::kNoGrant) {
+                        count("no_grant");
+                    } else if (authority == SsoAdminAuthority::kNoGroupFact) {
+                        count("no_group_fact");
+                    } else if (authority != SsoAdminAuthority::kHeld) {
+                        count("unavailable");
+                        log_unanswered("grant");
+                    } else {
+                        // The token was authenticated from a cache up to 60 s old. Read its
+                        // own row, and no other credential's, before it acts as admin.
+                        ApiTokenStore::AuthoritativeRow current;
+                        if (api_token_store_)
+                            current = api_token_store_->token_row_authoritative(api_token.token_id);
+                        using State = ApiTokenStore::AuthoritativeRow::State;
+                        if (current.state == State::kNotLive) {
+                            count("token_not_live");
+                            return std::nullopt;
+                        }
+                        if (current.state != State::kLive || !current.row) {
+                            count("token_unavailable");
+                            log_unanswered("token row");
+                        } else if (current.row->principal_id != api_token.principal_id ||
+                                   current.row->principal_kind != api_token.principal_kind ||
+                                   eligibility_of(*current.row) !=
+                                       TokenAdminEligibility::kEligible) {
+                            count("token_changed");
+                        } else {
+                            synth.role = auth::Role::admin;
+                            count("admin");
+                        }
+                    }
+                    break;
+                }
+                case TokenAdminEligibility::kLifetimeUnbounded:
+                case TokenAdminEligibility::kLifetimeTooLong:
+                case TokenAdminEligibility::kLifetimeInvalid:
+                    count("lifetime_ineligible");
+                    break;
+                // Not a plain single-sign-on user token: the rule does not apply to it.
+                case TokenAdminEligibility::kNotHuman:
+                case TokenAdminEligibility::kNotSso:
+                case TokenAdminEligibility::kServiceScoped:
+                case TokenAdminEligibility::kMcpTier:
+                    break;
+                }
+            }
         }
 
         return synth;
@@ -985,8 +1103,9 @@ auth::CredentialCheck AuthRoutes::stream_credential_core(
                 if (resolved && (state == R::kValid || state == R::kValidStale)) {
                     // The caller wants the session this token authenticates as. Built from the
                     // row just read, by the one synthesis a fresh request uses. A refusal here is
-                    // an engine principal that went away, or a store that stopped answering,
-                    // between the two reads: not a definitive revocation, so indeterminate.
+                    // an engine principal that went away, a store that stopped answering, or an
+                    // administrator token revoked between the two reads: answered as
+                    // indeterminate, and the next recheck reads the row again.
                     auto synthesized =
                         synthesize_token_session(*checked.token, /*count_role_cap=*/false);
                     if (!synthesized)
@@ -1027,6 +1146,7 @@ std::optional<auth::Session> AuthRoutes::require_auth(const httplib::Request& re
         return g_probe_scope->injected_session;
     }
     if (auto session = resolve_session(req)) {
+        request_pin::note_gate_role(auth::effective_role(*session));
         if (g_probe_scope && !g_probe_scope->session)
             g_probe_scope->session = session; // the gate's own session; see AuditProbeScope
         return session;
@@ -1135,7 +1255,9 @@ AuthRoutes::TierProbe AuthRoutes::probe_permission_for_read_tier(const httplib::
     if (require_permission_impl(req, discarded, securable_type, operation,
                                 RbacDegradeMapping::UnavailableAs503))
         return TierProbe::kAllowed;
-    // 503: the RBAC read failed. 401: the probe's OWN session lookup (`require_auth`, a second
+    // 503: the answer could not be completed: an RBAC read failed, the enforcement state could
+    // not be confirmed, or the account's role could not be read. 401: the probe's OWN session
+    // lookup (`require_auth`, a second
     // lookup after the route's) found no session: a SessionStore degrade or a session or token
     // that expired between the two. Every caller of this probe has ALREADY authenticated, so a 401
     // here means "could not confirm", not "lacks the permission"; reading it as kDenied would send
@@ -1327,8 +1449,9 @@ bool AuthRoutes::require_permission(const httplib::Request& req, httplib::Respon
                                     const std::string& operation) {
     // Every route keeps ADR-0041's documented answer: an RBAC read that could not be completed
     // is a 403 (deny-on-degrade). Only the callers of probe_permission_unavailable_aware (the
-    // Forensics-tier resolver, the software collection settings per-group routes) opt into the 503
-    // mapping.
+    // Forensics-tier resolver, the software collection settings per-group routes) and of
+    // probe_permission_for_read_tier (the approval read tier and owner admission, the outbound
+    // request read scope) opt into the 503 mapping.
     return require_permission_impl(req, res, securable_type, operation,
                                    RbacDegradeMapping::DenyAs403);
 }
@@ -1376,10 +1499,11 @@ bool AuthRoutes::require_permission_impl(const httplib::Request& req, httplib::R
             return false;
         }
         // The engine decision is `engine_grant_checked`, the same chokepoint the list-read and
-        // fleet-read engine gates use. It reads the grant only on a view proven fresh and
-        // enforced; a view proven fresh and disabled admits nothing; a degraded view, whose
-        // enforcement state cannot be confirmed, is refused without reading a grant, because
-        // RBAC may be genuinely off and an engine has no legacy fallback to land on. Engine
+        // fleet-read engine gates use. It reads the grant whenever the cached enforcement flag
+        // is on, whether or not the view is fresh; a view proven fresh with the flag off admits
+        // nothing; a stale view with the flag off, whose enforcement state cannot be confirmed,
+        // is refused without reading a grant, because RBAC may be genuinely off and an engine
+        // has no legacy fallback to land on. Engine
         // authority stays RBAC-only: an engine is admitted solely through that check, never
         // through a legacy or service-scoped path. `engine_unavailable` is set when the answer
         // could not be completed (a failed grant read or an unconfirmed state), so the opt-in
@@ -1569,13 +1693,31 @@ bool AuthRoutes::require_permission_impl(const httplib::Request& req, httplib::R
     // a wholly unwired store (`rbac_store_==nullptr` → short-circuits to legacy).
     // This is the SAME predicate the ADR-0017 per-row scope filters key on, so the
     // gate and the filter can never disagree on a corrupt store.
-    if (rbac_store_ && rbac_enforcement_in_effect(rbac_store_)) {
-        const auto checked =
-            rbac_store_->check_permission_checked(session->username, securable_type, operation);
-        if (!checked && degrade == RbacDegradeMapping::UnavailableAs503) {
-            // Opt-in only (probe_permission_unavailable_aware): a read that could not be completed
-            // is a retryable outage, not a missing grant. Every other route takes the 403 below.
-            respond_rbac_unavailable(req, res, securable_type, operation, "RBAC");
+    //
+    // The branch is chosen from ONE read of the label: `rbac_enforcement_in_effect` is
+    // `label != kDisabled`, so the branch is the one that predicate gives, for every caller.
+    // The label does nothing else here.
+    const RbacEnforcementLabel enforcement = rbac_enforcement_label(rbac_store_);
+    if (rbac_store_ && enforcement != RbacEnforcementLabel::kDisabled) {
+        const bool opt_in = degrade == RbacDegradeMapping::UnavailableAs503;
+        // Opt-in only: a missing grant in `require_permission_impl` is definitive only when the
+        // stored RBAC setting, read in the same statement as the grant
+        // (`RbacStore::check_permission_confirmed`), is on. A setting that is off, missing or
+        // unreadable is the retryable answer, never a refusal. The default mapping reads
+        // the permission with `check_permission_checked`.
+        const auto checked = opt_in ? rbac_store_->check_permission_confirmed(
+                                          session->username, securable_type, operation)
+                                    : rbac_store_->check_permission_checked(
+                                          session->username, securable_type, operation);
+        if (!checked && opt_in) {
+            // A read that could not be completed is a retryable outage, not a missing grant,
+            // and so is a "no grant" the enforcement state does not support. Every other route
+            // takes the 403 below.
+            respond_rbac_unavailable(req, res, securable_type, operation,
+                                     std::string_view{checked.error()} ==
+                                             kRbacErrEnforcementUnconfirmed
+                                         ? "RBAC enforcement unconfirmed"
+                                         : "RBAC");
             return false;
         }
         if (!checked.value_or(false)) {
@@ -1615,6 +1757,13 @@ bool AuthRoutes::require_permission_impl(const httplib::Request& req, httplib::R
         !floored && legacy_self_service_allow(securable_type, operation);
     if ((operation != "Read" || floored) && !self_service_exempt &&
         auth::effective_role(*session) != auth::Role::admin) {
+        if (degrade == RbacDegradeMapping::UnavailableAs503 && session->role_unread) {
+            // Opt-in only. The admin role this refusal is for could not be read (the session
+            // holds the user floor because the account's role read failed), so the refusal is
+            // the retryable outage it is, not a definitive "not an administrator".
+            respond_rbac_unavailable(req, res, securable_type, operation, "account role unread");
+            return false;
+        }
         const std::string reason =
             (floored ? std::string("topology floor: non-admin role denied ")
                      : std::string("non-admin role denied ")) +
@@ -2293,6 +2442,12 @@ AuditEvent AuthRoutes::make_audit_event(const httplib::Request& req, const std::
         // audited as `admin` (the role it was AUTHORIZED as), not the base role —
         // SOC 2 evidence-integrity (#1748 H1). A no-op for non-elevated sessions.
         event.principal_role = auth::role_to_string(auth::effective_role(*session));
+        // A token's role is resolved afresh each time, from reads that can fail or a grant that
+        // can go mid-request. The row names the role the request was admitted with (labelling
+        // only; no gate reads it).
+        if (!session->api_token_id.empty())
+            if (const auto role = request_pin::gate_role())
+                event.principal_role = auth::role_to_string(*role);
         event.session_id = session_correlator(req);
         // principal_class_of(req) above can only distinguish by credential
         // presentation (bearer token → "agent"), which mislabels an engine
@@ -5359,6 +5514,24 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
             std::shared_lock oidc_lock(oidc_mu_);
             superseded = oidc_provider_.get() != provider.get();
         }
+        // One durable row per change of the recorded administrator group.
+        const auto audit_fact_change = [this, &req](const std::string& principal,
+                                                    const std::string& role,
+                                                    const auth::SsoAdminFactChange& change) {
+            const auto& before = change.previous_group;
+            const auto& after = change.stored_group;
+            if (before == after)
+                return;
+            std::string fact_detail = std::string("transition=") + (before.empty()  ? "asserted"
+                                                                    : after.empty() ? "cleared"
+                                                                                    : "changed");
+            if (!before.empty())
+                fact_detail += ";previous_group=" + detail::sanitize_detail_value(before);
+            if (!after.empty())
+                fact_detail += ";admin_group=" + detail::sanitize_detail_value(after);
+            audit_log_for_principal(req, "auth.oidc_admin_fact", "ok", principal, role, "User",
+                                    principal, fact_detail);
+        };
         if (!result || superseded)
             provider = oidc::OidcProvider::Lease{};
         else if (after_first_provider_check_for_test_)
@@ -5371,6 +5544,22 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
         // to NOT clearing.
         if (binding_verified)
             res.set_header("Set-Cookie", oidc_bind_cookie_clear(cfg_.https_enabled));
+
+        // #5182: a sign-in that resolves `user` removes an earlier administrator record now,
+        // before any check below can refuse it. A failure does not refuse here (that would not
+        // remove the record): it is counted and audited, and the identity write below tries
+        // again and refuses the sign-in if it cannot.
+        if (result && auth::resolve_role_from_groups(result.value().groups,
+                                                     admin_group_setting) != auth::Role::admin) {
+            const std::string principal =
+                oidc::oidc_principal_id(result.value().iss, result.value().sub);
+            auth::SsoAdminFactChange cleared;
+            if (auth_mgr_.clear_sso_admin_fact(principal, &cleared))
+                audit_fact_change(principal, "user", cleared);
+            else
+                audit_log_for_principal(req, "auth.oidc_admin_fact", "failure", principal, "user",
+                                        "User", principal, "transition=clear_failed");
+        }
         if (!result) {
             // A binding refusal keeps the generic user-facing shape; only the audit detail and
             // the analytics event name it, by a fixed token (never the provider's free text).
@@ -5680,20 +5869,17 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
             mfa_at = (asserted > now) ? now : asserted; // clamp a future iat to "now"
         }
 
-        // The administrator-group fact this sign-in records (#5182): the configured group when
-        // the groups claim resolves admin (the same function and inputs the session is minted
-        // from just below), else empty. An absent groups claim, or an overage pointer in place
+        // The administrator-group fact this sign-in records (#5182) is the one admin decision
+        // the session is minted with, reported back by the mint: the configured group when the
+        // session is admin, else empty. An absent groups claim, or an overage pointer in place
         // of the list, reaches here with an empty list, so it resolves user and records
         // nothing. A list of more than `RbacStore::kMaxIdpGroupsPerLogin` groups is refused
         // earlier when an `rbac_store_` exists; without one it reaches here and is compared
         // in full.
-        const std::string idp_admin_group =
-            auth::resolve_role_from_groups(claims.groups, admin_gid) == auth::Role::admin
-                ? admin_gid
-                : std::string{};
-
-        auto session_token = auth_mgr_.create_oidc_session(display, email, claims.sub, claims.iss,
-                                                           claims.groups, admin_gid, mfa_at);
+        std::string idp_admin_group;
+        auto session_token =
+            auth_mgr_.create_oidc_session(display, email, claims.sub, claims.iss, claims.groups,
+                                          admin_gid, mfa_at, &idp_admin_group);
 
         // `create_oidc_session` returns an EMPTY token when the durable session row could not be
         // persisted (ADR-0007 fail-safe). That is a failed login, not a success: no session
@@ -5774,8 +5960,9 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
         // sign-in proceeds as before.
         // Only the two outcomes below let the sign-in proceed; any other value refuses it, so
         // an outcome added later fails closed.
-        const auto provisioned = auth_mgr_.provision_sso_identity(username, claims.iss, claims.sub,
-                                                                  display, idp_admin_group);
+        auth::SsoAdminFactChange fact_change;
+        const auto provisioned = auth_mgr_.provision_sso_identity(
+            username, claims.iss, claims.sub, display, idp_admin_group, &fact_change);
         if (provisioned != auth::SsoProvisionOutcome::kOk &&
             provisioned != auth::SsoProvisionOutcome::kInvalidPrincipal) {
             const bool persisted = auth_mgr_.invalidate_session(session_token);
@@ -5783,9 +5970,12 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
                          "fact for '{}' could not be written{}",
                          ::yuzu::log_key_token(username),
                          persisted ? "" : " (the durable session delete failed)");
+            // `fact=` is what this sign-in would have recorded: the write did not confirm, so
+            // the stored record may still say otherwise.
             audit_log_for_principal(req, "auth.oidc_login_failed", "failure", username, "user", "",
                                     "",
-                                    std::string("reason=identity_fact_write_failed") +
+                                    std::string("reason=identity_fact_write_failed;fact=") +
+                                        (idp_admin_group.empty() ? "cleared" : "asserted") +
                                         (persisted ? "" : ";db_persisted=false"));
             emit_event("auth.oidc_login_failed", req,
                        {{"source_ip", req.remote_addr}, {"error", "identity_fact_write_failed"}},
@@ -5797,6 +5987,10 @@ void AuthRoutes::register_routes(HttpRouteSink& sink) {
             res.set_redirect("/login?error=sso_failed");
             return;
         }
+
+        // #5182: written here, before the checks below can still refuse the sign-in: the change
+        // is already committed.
+        audit_fact_change(username, idp_admin_group.empty() ? "user" : "admin", fact_change);
 
         // ADR-2001 §2/D2 — form a durable SCIM identity link (if the
         // configured link-claim value matches EXACTLY ONE active SCIM

@@ -1,7 +1,8 @@
 /**
- * test_rest_guardian_baseline_writes.cpp -- POST /api/v1/guaranteed-state/baselines and
- * PUT /api/v1/guaranteed-state/baselines/{baseline_id} through TestRouteSink, with real Postgres
- * Baseline and Guard stores behind stub gates.
+ * test_rest_guardian_baseline_writes.cpp -- POST /api/v1/guaranteed-state/baselines,
+ * PUT /api/v1/guaranteed-state/baselines/{baseline_id}, POST .../{baseline_id}/deploy and
+ * DELETE .../{baseline_id} through TestRouteSink, with real Postgres Baseline and Guard stores
+ * behind stub gates.
  *
  * Disclosed fakes: auth_fn, perm_fn, step_up_fn and audit_fn are stubs (the audit stub records
  * every row and can refuse one by result). The real gates over a real RbacStore are in
@@ -25,6 +26,9 @@
 
 #include "../test_helpers.hpp"
 
+#include "guardian_baseline_lifecycle_metric.hpp"
+#include <yuzu/metrics.hpp>
+
 #include <catch2/catch_test_macros.hpp>
 #include <libpq-fe.h>
 #include <nlohmann/json.hpp>
@@ -34,6 +38,7 @@
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <type_traits>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -80,6 +85,8 @@ GuaranteedStateRuleRow make_rule(const std::string& rule_id) {
 constexpr const char* kBaselines = "/api/v1/guaranteed-state/baselines";
 constexpr const char* kCreateAction = "guaranteed_state.baseline.create";
 constexpr const char* kUpdateAction = "guaranteed_state.baseline.update";
+constexpr const char* kDeployAction = "guaranteed_state.baseline.deploy";
+constexpr const char* kDeleteAction = "guaranteed_state.baseline.delete";
 
 struct AuditRow {
     std::string action, result, target_type, target_id, detail;
@@ -102,6 +109,7 @@ struct Harness {
     std::string session_user{"alice"};
     std::string session_auth_source{"api_token"};
     std::string session_scope_service;
+    std::string session_mcp_tier;
     bool grant_perms{true};
     std::vector<std::string> perm_calls;
     bool step_up_ok{true};
@@ -112,10 +120,17 @@ struct Harness {
     /// Runs right after a row with result `attempted` is stored: the window in which a session
     /// can end, a grant can be withdrawn or another editor can change the Baseline.
     std::function<void()> after_attempt;
+    /// Runs right after a row with any other result is stored: the window between a closing row
+    /// and the read-back that follows it.
+    std::function<void()> after_closing;
     bool session_gone{false}; // auth_fn answers nothing (and writes no status of its own)
     int mutations{0};
     int push_calls{0};
+    /// What the stub fleet push answers (an agent count, -1 or -2), and what it was asked.
+    int push_return{0};
+    std::vector<std::pair<std::string, bool>> push_args;
 
+    yuzu::MetricsRegistry metrics; // outlives the routes that count into it
     RestApiV1 api;
     yuzu::server::test::TestRouteSink sink; // declared AFTER the route owner it registers
 
@@ -152,6 +167,7 @@ struct Harness {
             s.role = auth::Role::admin;
             s.auth_source = session_auth_source;
             s.token_scope_service = session_scope_service;
+            s.mcp_tier = session_mcp_tier;
             return s;
         };
         auto perm_fn = [this](const httplib::Request&, httplib::Response& res,
@@ -171,6 +187,8 @@ struct Harness {
             audit.push_back({action, result, target_type, target_id, detail, session_user});
             if (result == "attempted" && after_attempt)
                 after_attempt();
+            else if (result != "attempted" && after_closing)
+                after_closing();
             return true;
         };
         // The session-bound writer the routes use in production: the row names the session it
@@ -188,6 +206,8 @@ struct Harness {
                         {action, result, target_type, target_id, detail, session.username});
                     if (result == "attempted" && after_attempt)
                         after_attempt();
+                    else if (result != "attempted" && after_closing)
+                        after_closing();
                     return true;
                 });
         StepUpFn step_up = [this](const httplib::Request&, httplib::Response& res,
@@ -211,15 +231,16 @@ struct Harness {
             /*audit_store=*/nullptr, /*tag_push_fn=*/{}, /*inventory_store=*/nullptr,
             /*product_pack_store=*/nullptr, /*sw_deploy_store=*/nullptr,
             /*device_token_store=*/nullptr, /*license_store=*/nullptr, gs.get(),
-            /*metrics_registry=*/nullptr, /*session_revoke_fn=*/{},
+            /*metrics_registry=*/&metrics, /*session_revoke_fn=*/{},
             /*execution_event_bus=*/nullptr, /*result_set_store=*/nullptr,
             /*command_dispatch_fn=*/{}, step_up,
             /*guardian_push_fn=*/
-            RestApiV1::GuardianPushFn{
-                [this](const std::string&, bool, bool, const guardian::PushIntentFn&) {
-                    ++push_calls;
-                    return 0;
-                }},
+            RestApiV1::GuardianPushFn{[this](const std::string& scope, bool full_sync, bool,
+                                             const guardian::PushIntentFn&) {
+                ++push_calls;
+                push_args.emplace_back(scope, full_sync);
+                return push_return;
+            }},
             /*dex_perf_fn=*/{}, /*network_api=*/nullptr, /*lockout_clear_fn=*/{}, wired,
             /*scoped_perm_fn=*/{}, /*software_inventory_store=*/nullptr, /*response_scope_fn=*/{},
             /*engine_principal_store=*/nullptr, /*access_review_store=*/nullptr,
@@ -230,6 +251,19 @@ struct Harness {
     }
 
     void seed_guard(const std::string& id) { REQUIRE(gs->create_rule(make_rule(id))); }
+
+    // A Guard an agent can arm: a recognised spark and assertion that fit together.
+    void seed_armable_guard(const std::string& id, const std::string& mode = "enforce",
+                            bool enabled = true) {
+        auto rule = make_rule(id);
+        rule.enforcement_mode = mode;
+        rule.enabled = enabled;
+        rule.spec_json =
+            R"({"spark":{"type":"registry-change","params":{"hive":"HKLM"}},)"
+            R"("assertion":{"type":"registry-value-equals","params":{"value_name":"Start",)"
+            R"("expected":"4"}},"remediation":{"type":"alert-only"}})";
+        REQUIRE(gs->create_rule(rule));
+    }
 
     std::string seed_baseline(const std::string& name,
                               const std::vector<std::string>& members = {}) {
@@ -244,6 +278,16 @@ struct Harness {
             REQUIRE(baselines->set_members(*id, members).has_value());
         mutations = 0;
         return *id;
+    }
+
+    // Remove the Guard store's generation row, so no later bump finds a row to raise.
+    void remove_generation_row() {
+        pg::PgConn conn{PQconnectdb(gs_db->dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        pg::PgResult r{PQexec(conn.get(),
+                              "DELETE FROM guaranteed_state_store.guardian_meta WHERE key = "
+                              "'policy_generation'")};
+        REQUIRE(r.ok());
     }
 
     void bl_exec(const std::string& sql) {
@@ -281,6 +325,24 @@ struct Harness {
     Resp update(const std::string& id, const json& body,
                 const std::unordered_map<std::string, std::string>& headers = {}) {
         return update(id, body.dump(), headers);
+    }
+    Resp deploy(const std::string& id, const std::string& body = {},
+                const std::unordered_map<std::string, std::string>& headers = {}) {
+        return send("POST", std::string(kBaselines) + "/" + id + "/deploy", body, headers);
+    }
+    // A json body only; a string literal stays the text overload above.
+    template <class J, class = std::enable_if_t<std::is_same_v<J, json>>>
+    Resp deploy(const std::string& id, const J& body,
+                const std::unordered_map<std::string, std::string>& headers = {}) {
+        return deploy(id, body.dump(), headers);
+    }
+    /// `query` is the raw query text without the `?`.
+    Resp del(const std::string& id, const std::string& query = {},
+             const std::unordered_map<std::string, std::string>& headers = {},
+             const std::string& body = {}) {
+        return send("DELETE",
+                    std::string(kBaselines) + "/" + id + (query.empty() ? "" : "?" + query), body,
+                    headers);
     }
     /// The version token a read of the Baseline hands out now.
     std::string token_of(const std::string& id) {
@@ -707,7 +769,8 @@ TEST_CASE("baseline REST update: it needs at least one field and refuses unknown
     CHECK(h.mutations == 0);
 }
 
-TEST_CASE("baseline REST update: unknown id is a 404, a malformed id a 400 with no audit row",
+TEST_CASE("baseline REST update: unknown id is a 404, a malformed id a 400 with a denied row naming a "
+          "fixed placeholder",
           "[guardian][baseline_write][rest][pg]") {
     Harness h;
     auto missing = h.update("ffffffffffff", json{{"name", "x"}});
@@ -725,7 +788,15 @@ TEST_CASE("baseline REST update: unknown id is a 404, a malformed id a 400 with 
         CHECK(r.status == 400);
         CHECK(message_of(r.body) == "baseline_id must be 12 lowercase hex characters");
     }
-    CHECK(h.audit.empty());
+    // One denied row per refusal, as on the deploy and delete routes; the path bytes never reach
+    // it, a fixed placeholder does.
+    REQUIRE(h.audit.size() == 4);
+    for (const auto& a : h.audit) {
+        CHECK(a.action == kUpdateAction);
+        CHECK(a.result == "denied");
+        CHECK(a.target_id == "invalid-id");
+        CHECK(a.detail == "baseline_id malformed");
+    }
 }
 
 TEST_CASE("baseline REST update: unknown rule ids and a taken name change nothing",
@@ -1607,4 +1678,1095 @@ TEST_CASE("baseline REST names: blank, control byte and a tab at the edge are re
         CHECK(message_of(r.body) == c.message);
     }
     CHECK(h.baseline_count() == 0);
+}
+
+// ═════════════════════════════════════════════════════════════════════════════════════════════════
+// POST /api/v1/guaranteed-state/baselines/{baseline_id}/deploy
+// DELETE /api/v1/guaranteed-state/baselines/{baseline_id}
+// ═════════════════════════════════════════════════════════════════════════════════════════════════
+
+namespace {
+
+std::vector<std::string> results_of(const std::vector<AuditRow>& rows) {
+    std::vector<std::string> out;
+    for (const auto& r : rows)
+        out.push_back(r.result);
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("baseline REST deploy: a Baseline with an armable member deploys, answers the typed view "
+          "and writes attempted then success",
+          "[guardian][baseline_lifecycle][rest][pg]") {
+    Harness h;
+    h.seed_armable_guard("g.a");
+    const auto id = h.seed_baseline("B", {"g.a"});
+    h.push_return = 3;
+    const auto generation_before = h.generation();
+
+    auto r = h.deploy(id);
+    REQUIRE(r.status == 200);
+    CHECK(r.body["meta"]["api_version"] == "v1");
+    const auto& d = r.body["data"];
+    CHECK(d["baseline_id"] == id);
+    CHECK(d["name"] == "B");
+    CHECK(d["lifecycle"] == "deployed");
+    CHECK(d["member_rule_ids"] == json::array({"g.a"}));
+    CHECK(d["members_changed_since_deploy"] == false);
+    CHECK(d["redeploy_required"] == false);
+    CHECK(d["deploy"]["was_deployed"] == false);
+    CHECK(d["deploy"]["member_count"] == 1);
+    CHECK(d["deploy"]["fan_out"] == "dispatched");
+    CHECK(d["deploy"]["agents"] == 3);
+    CHECK(d["deploy"]["generation_bump"] == "applied");
+    CHECK_FALSE(d.contains("audit_persisted"));
+    // The ETag is the token the deploy itself produced, and the body carries the same value.
+    CHECK(r.etag == "\"" + std::to_string(d["updated_at"].get<std::int64_t>()) + "\"");
+    CHECK(h.token_of(id) == std::to_string(d["updated_at"].get<std::int64_t>()));
+
+    // What the fleet enforces now: the snapshot, a raised generation and one full-sync push.
+    const auto stored = h.baselines->get_baseline(id);
+    REQUIRE(stored.has_value());
+    CHECK(stored->lifecycle == "deployed");
+    CHECK(stored->deployed_snapshot == R"(["g.a"])");
+    CHECK(stored->deployed_by == "alice");
+    CHECK(h.generation() > generation_before);
+    REQUIRE(h.push_args.size() == 1);
+    CHECK(h.push_args[0] == std::make_pair(std::string{}, true));
+    CHECK(h.perm_calls.front() == "GuaranteedState:Push");
+    CHECK(h.step_up_actions ==
+          std::vector<std::string>{"POST /api/v1/guaranteed-state/baselines/{baseline_id}/deploy"});
+
+    const auto rows = h.rows(kDeployAction);
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0].result == "attempted");
+    CHECK(rows[0].detail == "no preconditions");
+    CHECK(rows[0].target_type == "GuaranteedState");
+    CHECK(rows[0].target_id == id);
+    CHECK(rows[1].result == "success");
+    CHECK(
+        rows[1].detail.starts_with("B deployed fleet-wide (agents=3, members=1) members_sha256="));
+    CHECK(rows[1].target_id == id);
+    CHECK(rows[0].actor == "alice");
+    CHECK(rows[1].actor == "alice");
+}
+
+TEST_CASE(
+    "baseline REST deploy: a push that did not run or was deferred is still a 200 that says so",
+    "[guardian][baseline_lifecycle][rest][pg]") {
+    Harness h;
+    h.seed_armable_guard("g.a");
+    const auto id = h.seed_baseline("B", {"g.a"});
+
+    h.push_return = -1;
+    auto none = h.deploy(id);
+    REQUIRE(none.status == 200);
+    CHECK(none.body["data"]["deploy"]["fan_out"] == "not_dispatched");
+    CHECK(none.body["data"]["deploy"]["agents"].is_null());
+    CHECK(none.body["data"]["deploy"]["was_deployed"] == false);
+    CHECK(h.audit.back().result == "success");
+    CHECK(h.audit.back().detail.starts_with(
+        "B deployed fleet-wide (push not wired/failed, members=1)"));
+
+    h.audit.clear();
+    h.push_return = -2;
+    auto deferred = h.deploy(id);
+    REQUIRE(deferred.status == 200);
+    CHECK(deferred.body["data"]["deploy"]["fan_out"] == "deferred");
+    CHECK(deferred.body["data"]["deploy"]["agents"].is_null());
+    CHECK(deferred.body["data"]["deploy"]["was_deployed"] == true); // a re-deploy
+    CHECK(h.audit.back().result == "degraded");
+}
+
+TEST_CASE("baseline REST deploy: an empty rule set needs the acknowledgement, a refusal writes one "
+          "denied row and no attempted row",
+          "[guardian][baseline_lifecycle][rest][ack][pg]") {
+    Harness h;
+    h.seed_guard("g.noarm"); // a Guard with no structured spec cannot be armed
+    const auto empty = h.seed_baseline("Empty");
+    const auto unarmable = h.seed_baseline("Unarmable", {"g.noarm"});
+
+    for (const auto& id : {empty, unarmable}) {
+        h.audit.clear();
+        auto r = h.deploy(id);
+        INFO(id);
+        CHECK(r.status == 400);
+        REQUIRE(r.body.contains("error"));
+        CHECK(message_of(r.body).find("no enabled Guard an agent can arm") != std::string::npos);
+        CHECK(r.body["error"]["remediation"].get<std::string>().find(
+                  "acknowledge_empty_rule_set") != std::string::npos);
+        CHECK(h.baselines->get_baseline(id)->lifecycle == "draft");
+        REQUIRE(h.audit.size() == 1);
+        CHECK(h.audit[0].action == kDeployAction);
+        CHECK(h.audit[0].result == "denied");
+        CHECK(h.audit[0].target_id == id);
+    }
+    CHECK(h.audit[0].detail == "empty rule set not acknowledged rules=1 members=1 effective=0");
+    CHECK(h.push_calls == 0);
+    CHECK(h.mutations == 0);
+
+    // false is not an acknowledgement.
+    CHECK(h.deploy(empty, json{{"acknowledge_empty_rule_set", false}}).status == 400);
+
+    // true is, and the attempted row says so.
+    h.audit.clear();
+    auto ok = h.deploy(empty, json{{"acknowledge_empty_rule_set", true}});
+    REQUIRE(ok.status == 200);
+    CHECK(ok.body["data"]["lifecycle"] == "deployed");
+    CHECK(ok.body["data"]["deploy"]["member_count"] == 0);
+    REQUIRE(h.audit.size() == 2);
+    CHECK(h.audit[0].result == "attempted");
+    CHECK(h.audit[0].detail == "ack_empty_rule_set=true");
+    CHECK(h.baselines->get_baseline(empty)->deployed_snapshot == "[]");
+}
+
+TEST_CASE("baseline REST deploy: the acknowledgement is harmless when the set is not empty",
+          "[guardian][baseline_lifecycle][rest][ack][pg]") {
+    Harness h;
+    h.seed_armable_guard("g.a");
+    const auto id = h.seed_baseline("B", {"g.a"});
+    auto r = h.deploy(id, json{{"acknowledge_empty_rule_set", true}});
+    CHECK(r.status == 200);
+    CHECK(h.rows(kDeployAction)[0].detail == "ack_empty_rule_set=true");
+}
+
+TEST_CASE(
+    "baseline REST deploy: a malformed, unknown-field, non-boolean or oversize body is refused "
+    "and changes nothing",
+    "[guardian][baseline_lifecycle][rest][pg]") {
+    Harness h;
+    h.seed_armable_guard("g.a");
+    const auto id = h.seed_baseline("B", {"g.a"});
+    struct Case {
+        std::string body;
+        int status;
+        std::string detail;
+    };
+    const std::vector<Case> cases{
+        {"{", 400, "invalid JSON body"},
+        {"[]", 400, "invalid JSON body"},
+        {"\"yes\"", 400, "invalid JSON body"},
+        {R"({"acknowledge_empty_rule_set":"true"})", 400, "invalid acknowledgement"},
+        {R"({"acknowledge_empty_rule_set":1})", 400, "invalid acknowledgement"},
+        {R"({"acknowledge_empty_rule_set":null})", 400, "invalid acknowledgement"},
+        {R"({"acknowledge":true})", 400, "unknown request field"},
+        {R"({"acknowledge_empty_rule_set":true,"extra":1})", 400, "unknown request field"},
+        {std::string(1025, ' '), 413, "request body too large"},
+    };
+    for (const auto& c : cases) {
+        INFO(c.body.substr(0, 64));
+        h.audit.clear();
+        auto r = h.deploy(id, c.body);
+        CHECK(r.status == c.status);
+        REQUIRE(r.body.contains("error"));
+        REQUIRE(h.audit.size() == 1);
+        CHECK(h.audit[0].result == "denied");
+        CHECK(h.audit[0].detail == c.detail);
+        CHECK(h.baselines->get_baseline(id)->lifecycle == "draft");
+    }
+    // A nesting bomb is refused before it is parsed.
+    {
+        h.audit.clear();
+        std::string deep;
+        for (int i = 0; i < 100; ++i)
+            deep += "[";
+        auto r = h.deploy(id, deep);
+        CHECK(r.status == 400);
+        REQUIRE(h.audit.size() == 1);
+        CHECK(h.audit[0].detail == "request body nests too deeply");
+    }
+    // The only accepted query is none: the acknowledgement is a body field here.
+    {
+        h.audit.clear();
+        auto r = h.send(
+            "POST", std::string(kBaselines) + "/" + id + "/deploy?acknowledge_empty_rule_set=true",
+            "");
+        CHECK(r.status == 400);
+        REQUIRE(h.audit.size() == 1);
+        CHECK(h.audit[0].detail == "unexpected query parameter");
+    }
+    CHECK(h.push_calls == 0);
+    CHECK(h.mutations == 0);
+    // An empty body, a whitespace-free empty object and a body of exactly 1 KiB of spaces around
+    // an object are all fine.
+    CHECK(h.deploy(id, "").status == 200);
+    CHECK(h.deploy(id, "{}").status == 200);
+}
+
+TEST_CASE(
+    "baseline REST deploy: unknown id is a 404 with a denied row, a malformed id a 400 with a denied row naming a fixed placeholder",
+    "[guardian][baseline_lifecycle][rest][pg]") {
+    Harness h;
+    auto missing = h.deploy("0123456789ab");
+    CHECK(missing.status == 404);
+    CHECK(message_of(missing.body) == "baseline not found");
+    REQUIRE(h.audit.size() == 1);
+    CHECK(h.audit[0].action == kDeployAction);
+    CHECK(h.audit[0].result == "denied");
+    CHECK(h.audit[0].detail == "no such baseline");
+    CHECK(h.audit[0].target_id == "0123456789ab");
+
+    h.audit.clear();
+    for (const auto* bad : {"0123456789AB", "short", "0123456789abc", "A1B2%0AFAKE"}) {
+        INFO(bad);
+        auto r = h.deploy(bad);
+        CHECK(r.status == 400);
+        CHECK(message_of(r.body) == "baseline_id must be 12 lowercase hex characters");
+    }
+    // One denied row per refusal; the path bytes never reach it, a fixed placeholder does.
+    REQUIRE(h.audit.size() == 4);
+    for (const auto& a : h.audit) {
+        CHECK(a.action == kDeployAction);
+        CHECK(a.result == "denied");
+        CHECK(a.target_id == "invalid-id");
+        CHECK(a.detail == "baseline_id malformed");
+    }
+    CHECK(h.push_calls == 0);
+}
+
+TEST_CASE("baseline REST deploy: If-Match is optional, a stale one is a 412 and a matching one is "
+          "accepted quoted or bare",
+          "[guardian][baseline_lifecycle][rest][ifmatch][pg]") {
+    Harness h;
+    h.seed_armable_guard("g.a");
+    h.seed_armable_guard("g.b");
+    const auto id = h.seed_baseline("B", {"g.a"});
+
+    const auto stale = h.token_of(id);
+    REQUIRE(h.update(id, json{{"description", "theirs"}}).status == 200);
+    h.audit.clear();
+    h.mutations = 0;
+
+    auto r = h.deploy(id, "", {{"If-Match", stale}});
+    CHECK(r.status == 412);
+    CHECK(r.body["error"]["code"] == 412);
+    CHECK(r.body["error"]["retry_after_ms"].is_null());
+    CHECK(r.body["error"]["remediation"].get<std::string>().find("If-Match") != std::string::npos);
+    CHECK(h.baselines->get_baseline(id)->lifecycle == "draft");
+    CHECK(h.mutations == 0);
+    CHECK(h.push_calls == 0);
+    REQUIRE(h.audit.size() == 1); // refused before an attempted row
+    CHECK(h.audit[0].result == "denied");
+    CHECK(h.audit[0].detail == "precondition failed");
+
+    // A malformed value is a 400 with its own denied row.
+    for (const auto* bad : {"*", "W/\"1\"", "abc", "1,2", ""}) {
+        INFO(bad);
+        h.audit.clear();
+        auto m = h.deploy(id, "", {{"If-Match", bad}});
+        CHECK(m.status == 400);
+        REQUIRE(h.audit.size() == 1);
+        CHECK(h.audit[0].detail == "invalid If-Match");
+    }
+
+    // The current token, quoted or bare, is accepted, and the attempted row records it.
+    h.audit.clear();
+    auto quoted = h.deploy(id, "", {{"If-Match", "\"" + h.token_of(id) + "\""}});
+    REQUIRE(quoted.status == 200);
+    CHECK(h.rows(kDeployAction)[0].detail.starts_with("if_match="));
+    auto bare = h.deploy(id, "", {{"If-Match", h.token_of(id)}});
+    CHECK(bare.status == 200);
+    // Absent applies whatever the Baseline holds now.
+    CHECK(h.deploy(id).status == 200);
+}
+
+TEST_CASE("baseline REST deploy: a change that lands after the read is caught by the write itself",
+          "[guardian][baseline_lifecycle][rest][ifmatch][pg]") {
+    Harness h;
+    h.seed_armable_guard("g.a");
+    const auto id = h.seed_baseline("B", {"g.a"});
+    const auto token = h.token_of(id);
+    h.after_attempt = [&] {
+        REQUIRE(h.baselines
+                    ->update_baseline_atomic(id, std::nullopt, std::string{"theirs"}, "bob",
+                                             std::nullopt)
+                    .has_value());
+        h.after_attempt = nullptr;
+    };
+    auto r = h.deploy(id, "", {{"If-Match", token}});
+    CHECK(r.status == 412);
+    CHECK(h.baselines->get_baseline(id)->lifecycle == "draft");
+    CHECK(h.push_calls == 0);
+    REQUIRE(h.audit.size() == 2);
+    CHECK(h.audit[0].result == "attempted");
+    CHECK(h.audit[1].result == "denied");
+    CHECK(h.audit[1].detail == "precondition failed");
+}
+
+TEST_CASE("baseline REST deploy: a lost connection after the write is a 503 with no retry advice",
+          "[guardian][baseline_lifecycle][rest][unconfirmed][pg]") {
+    Harness h;
+    h.seed_armable_guard("g.a");
+    const auto id = h.seed_baseline("B", {"g.a"});
+    const auto generation_before = h.generation();
+    h.audit_fail_results.clear();
+    yuzu::test::install_baseline_connection_drop(h.bl_db->dsn(), "UPDATE");
+    auto r = h.deploy(id);
+    CHECK(r.status == 503);
+    CHECK(message_of(r.body) == "the outcome is not confirmed; read the Baseline before repeating");
+    CHECK(r.body["error"]["retry_after_ms"].is_null());
+    CHECK(r.body["error"]["remediation"] ==
+          "the outcome is not confirmed; read the Baseline before repeating.");
+    CHECK(r.text.find("nothing was changed") == std::string::npos);
+    // Nothing converged: no hook, no push, no generation raise.
+    CHECK(h.push_calls == 0);
+    CHECK(h.mutations == 0);
+    CHECK(h.generation() == generation_before);
+    // The closing row keeps the name and the member set read before the write.
+    REQUIRE(h.audit.size() == 2);
+    CHECK(h.audit[0].result == "attempted");
+    CHECK(h.audit[1].result == "failure");
+    CHECK(h.audit[1].detail.starts_with("outcome unconfirmed name=B members=1 members_sha256="));
+}
+
+TEST_CASE("baseline REST delete: a lost connection after the write is a 503 with no retry advice",
+          "[guardian][baseline_lifecycle][rest][unconfirmed][pg]") {
+    Harness h;
+    h.seed_armable_guard("g.a");
+    const auto id = h.seed_baseline("B", {"g.a"});
+    REQUIRE(h.deploy(id).status == 200);
+    h.audit.clear();
+    h.push_calls = 0;
+    h.mutations = 0;
+    const auto generation_before = h.generation();
+    h.audit_fail_results.clear();
+    yuzu::test::install_baseline_connection_drop(h.bl_db->dsn(), "DELETE");
+    auto r = h.del(id, "acknowledge_empty_rule_set=true");
+    CHECK(r.status == 503);
+    CHECK(message_of(r.body) == "the outcome is not confirmed; read the Baseline before repeating");
+    CHECK(r.body["error"]["retry_after_ms"].is_null());
+    CHECK(r.text.find("nothing was changed") == std::string::npos);
+    CHECK(h.push_calls == 0);
+    CHECK(h.mutations == 0);
+    CHECK(h.generation() == generation_before);
+    // The withdrawn snapshot's count and digest survive the lost reply.
+    REQUIRE(h.audit.size() == 2);
+    CHECK(h.audit[0].result == "attempted");
+    CHECK(h.audit[1].result == "failure");
+    CHECK(h.audit[1].detail.starts_with("outcome unconfirmed name=B members=1 members_sha256="));
+}
+
+TEST_CASE("baseline REST deploy: an attempted row that cannot be stored changes nothing",
+          "[guardian][baseline_lifecycle][rest][audit][pg]") {
+    Harness h;
+    h.seed_armable_guard("g.a");
+    const auto id = h.seed_baseline("B", {"g.a"});
+    const auto generation_before = h.generation();
+    h.audit_fail_results = {"attempted"};
+    auto r = h.deploy(id);
+    CHECK(r.status == 503);
+    CHECK(r.audit_failed_header);
+    CHECK(r.body["error"]["retry_after_ms"] == 5000);
+    CHECK(h.baselines->get_baseline(id)->lifecycle == "draft");
+    CHECK(h.generation() == generation_before);
+    CHECK(h.push_calls == 0);
+    CHECK(h.mutations == 0);
+    CHECK(h.audit.empty());
+}
+
+TEST_CASE("baseline REST deploy: a lost closing row keeps the 200 and flags the response",
+          "[guardian][baseline_lifecycle][rest][audit][pg]") {
+    Harness h;
+    h.seed_armable_guard("g.a");
+    const auto id = h.seed_baseline("B", {"g.a"});
+    h.audit_fail_results = {"success"};
+    auto r = h.deploy(id);
+    CHECK(r.status == 200);
+    CHECK(r.audit_failed_header);
+    CHECK(r.body["data"]["audit_persisted"] == false);
+    CHECK(r.body["data"]["lifecycle"] == "deployed");
+    CHECK(h.baselines->get_baseline(id)->lifecycle == "deployed");
+    REQUIRE(h.audit.size() == 1);
+    CHECK(h.audit[0].result == "attempted");
+}
+
+TEST_CASE("baseline REST deploy and delete: a generation that could not be raised is in the answer "
+          "and the closing row",
+          "[guardian][baseline_lifecycle][rest][pg][generation_bump]") {
+    Harness h;
+    h.seed_armable_guard("g.a");
+    const auto id = h.seed_baseline("B", {"g.a"});
+    h.remove_generation_row();
+    h.push_return = 3;
+    auto r = h.deploy(id);
+    REQUIRE(r.status == 200);
+    CHECK(r.body["data"]["deploy"]["generation_bump"] == "failed");
+    CHECK(r.body["data"]["deploy"]["fan_out"] == "not_dispatched");
+    CHECK(r.body["data"]["deploy"]["agents"].is_null());
+    REQUIRE(h.audit.size() == 2);
+    CHECK(h.audit[1].result == "degraded");
+    CHECK(h.audit[1].detail.find(" generation_bump=failed") != std::string::npos);
+
+    h.audit.clear();
+    auto d = h.del(id, "acknowledge_empty_rule_set=true");
+    REQUIRE(d.status == 200);
+    CHECK(d.body["data"]["generation_bump"] == "failed");
+    CHECK(d.body["data"]["fan_out"] == "not_dispatched");
+    REQUIRE(h.audit.size() == 2);
+    CHECK(h.audit[1].result == "degraded");
+    CHECK(h.audit[1].detail.find(" generation_bump=failed") != std::string::npos);
+}
+
+TEST_CASE("baseline REST deploy: a closed or unwired Baseline store is a 503",
+          "[guardian][baseline_lifecycle][rest][pg]") {
+    {
+        Harness h(/*wire_baselines=*/false);
+        auto r = h.deploy("0123456789ab");
+        CHECK(r.status == 503);
+        CHECK(r.body["error"]["retry_after_ms"].is_null());
+        CHECK(h.audit.empty());
+        auto d = h.del("0123456789ab");
+        CHECK(d.status == 503);
+        CHECK(h.audit.empty());
+    }
+    {
+        Harness h(/*wire_baselines=*/false, /*wire_closed_store=*/true);
+        auto r = h.deploy("0123456789ab");
+        CHECK(r.status == 503);
+        // The store was not reachable before any write, so nothing was changed and a retry is safe.
+        CHECK(r.body["error"]["retry_after_ms"] == 5000);
+        CHECK(r.body["error"]["remediation"] == "retry shortly");
+        CHECK(r.text.find("nothing was changed") != std::string::npos);
+        CHECK(r.text.find("192.0.2.1") == std::string::npos);
+        REQUIRE(h.audit.size() == 1);
+        CHECK(h.audit[0].result == "failure");
+        CHECK(h.audit[0].detail == "store unavailable");
+        h.audit.clear();
+        auto d = h.del("0123456789ab");
+        CHECK(d.status == 503);
+        REQUIRE(h.audit.size() == 1);
+        CHECK(h.audit[0].action == kDeleteAction);
+        CHECK(h.audit[0].result == "failure");
+    }
+}
+
+TEST_CASE("baseline REST deploy: a deploy that cannot be read back is a 503 that says to read first",
+          "[guardian][baseline_lifecycle][rest][pg]") {
+    Harness h;
+    h.seed_armable_guard("g.a");
+    const auto id = h.seed_baseline("B", {"g.a"});
+    // The members are dropped after the closing row, so the deploy itself completes and only the
+    // read-back that follows it faults.
+    h.after_closing = [&] {
+        h.bl_exec("DROP TABLE baseline_store.baseline_rules");
+        h.after_closing = nullptr;
+    };
+    auto r = h.deploy(id);
+    CHECK(r.status == 503);
+    CHECK(message_of(r.body) ==
+          "the Baseline was deployed (baseline_id " + id + ") but could not be read back");
+    CHECK(r.body["error"]["retry_after_ms"].is_null());
+    const auto remediation = r.body["error"]["remediation"].get<std::string>();
+    CHECK(remediation.find("read the Baseline with GET /api/v1/guaranteed-state/baselines/" + id +
+                           " before changing it again") != std::string::npos);
+    CHECK(remediation.find("a repeat of the deploy after that read is safe") != std::string::npos);
+    CHECK(remediation.find("policy generation") != std::string::npos);
+    CHECK(r.text.find("nothing was changed") == std::string::npos);
+    // The deploy stands and is recorded as made.
+    REQUIRE(h.audit.size() == 2);
+    CHECK(h.audit[0].result == "attempted");
+    CHECK(h.audit[1].result == "success");
+    CHECK(h.baselines->get_baseline(id)->lifecycle == "deployed");
+}
+
+TEST_CASE("baseline REST deploy and delete: a read that faults before any write is a retryable 503",
+          "[guardian][baseline_lifecycle][rest][pg]") {
+    Harness h;
+    h.seed_armable_guard("g.a");
+    const auto id = h.seed_baseline("B", {"g.a"});
+    const auto generation_before = h.generation();
+
+    const auto check_retryable = [&](const Harness::Resp& r, const char* action) {
+        CAPTURE(action);
+        CHECK(r.status == 503);
+        CHECK(message_of(r.body) == "Guardian Baseline store unavailable; nothing was changed");
+        CHECK(r.body["error"]["retry_after_ms"] == 5000);
+        CHECK(r.body["error"]["remediation"] == "retry shortly");
+        // A refusal decided before the first write writes one failure row and no attempted row.
+        REQUIRE(h.audit.size() == 1);
+        CHECK(h.audit[0].action == action);
+        CHECK(h.audit[0].result == "failure");
+        CHECK(h.audit[0].detail == "store unavailable");
+        CHECK(h.push_calls == 0);
+        CHECK(h.generation() == generation_before);
+    };
+
+    SECTION("a deploy whose member read faults") {
+        h.bl_exec("DROP TABLE baseline_store.baseline_rules");
+        check_retryable(h.deploy(id), kDeployAction);
+        CHECK(h.baselines->get_baseline(id)->lifecycle == "draft");
+    }
+    SECTION("a deploy whose Baseline read faults") {
+        h.bl_exec("ALTER TABLE baseline_store.baselines RENAME TO yuzu_test_gone");
+        check_retryable(h.deploy(id), kDeployAction);
+    }
+    SECTION("a delete whose Baseline read faults") {
+        h.bl_exec("ALTER TABLE baseline_store.baselines RENAME TO yuzu_test_gone");
+        check_retryable(h.del(id), kDeleteAction);
+    }
+}
+
+TEST_CASE("baseline REST deploy: a row removed between the read and the write is a 404",
+          "[guardian][baseline_lifecycle][rest][pg]") {
+    Harness h;
+    h.seed_armable_guard("g.a");
+    const auto id = h.seed_baseline("B", {"g.a"});
+    h.after_attempt = [&] {
+        h.bl_exec("DELETE FROM baseline_store.baselines WHERE baseline_id = '" + id + "'");
+        h.after_attempt = nullptr;
+    };
+    auto r = h.deploy(id, "", {{"If-Match", h.token_of(id)}});
+    CHECK(r.status == 404);
+    CHECK(h.push_calls == 0);
+    REQUIRE(h.audit.size() == 2);
+    CHECK(h.audit[1].result == "denied");
+    CHECK(h.audit[1].detail == "baseline removed during the request");
+}
+
+TEST_CASE("baseline REST deploy: a refused deploy of a member set the caller never saw is a 412",
+          "[guardian][baseline_lifecycle][rest][ifmatch][pg]") {
+    // The version token moves when the Baseline's members change, so a client holding the token it
+    // read refuses to deploy the new members unseen. A Guard edit does not move it (documented).
+    Harness h;
+    h.seed_armable_guard("g.a");
+    h.seed_armable_guard("g.b");
+    const auto id = h.seed_baseline("B", {"g.a"});
+    const auto token = h.token_of(id);
+    REQUIRE(h.update(id, json{{"member_rule_ids", {"g.a", "g.b"}}}, {{"If-Match", token}}).status ==
+            200);
+    auto r = h.deploy(id, "", {{"If-Match", token}});
+    CHECK(r.status == 412);
+    CHECK(h.baselines->get_baseline(id)->lifecycle == "draft");
+    // A Guard edit does not change the token: the deploy goes through.
+    const auto fresh = h.token_of(id);
+    auto read = h.gs->get_rule("g.a");
+    REQUIRE(read.has_value());
+    REQUIRE(read->has_value());
+    auto edited = **read;
+    edited.name = "edited";
+    REQUIRE(h.gs->update_rule(edited));
+    CHECK(h.token_of(id) == fresh);
+    CHECK(h.deploy(id, "", {{"If-Match", fresh}}).status == 200);
+}
+
+// ── delete ───────────────────────────────────────────────────────────────────────────────────────
+
+TEST_CASE(
+    "baseline REST delete: a draft deletes without an acknowledgement and reports not_applicable",
+    "[guardian][baseline_lifecycle][rest][pg]") {
+    Harness h;
+    const auto id = h.seed_baseline("Draft");
+    auto r = h.del(id);
+    REQUIRE(r.status == 200);
+    CHECK(r.body["meta"]["api_version"] == "v1");
+    const auto& d = r.body["data"];
+    CHECK(d["baseline_id"] == id);
+    CHECK(d["name"] == "Draft");
+    CHECK(d["was_deployed"] == false);
+    CHECK(d["fan_out"] == "not_applicable");
+    CHECK(d["agents"].is_null());
+    CHECK_FALSE(d.contains("generation_bump"));
+    CHECK_FALSE(d.contains("audit_persisted"));
+    CHECK_FALSE(h.baselines->get_baseline(id).has_value());
+    CHECK(h.push_calls == 0);
+    CHECK(h.perm_calls.front() == "GuaranteedState:Delete");
+    CHECK(h.step_up_actions ==
+          std::vector<std::string>{"DELETE /api/v1/guaranteed-state/baselines/{baseline_id}"});
+    const auto rows = h.rows(kDeleteAction);
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0].result == "attempted");
+    CHECK(rows[0].detail == "no preconditions");
+    CHECK(rows[1].result == "success");
+    CHECK(rows[1].detail == "Draft (draft)");
+    CHECK(rows[1].target_id == id);
+
+    // A repeat after a lost response is a 404, not a second delete.
+    h.audit.clear();
+    auto again = h.del(id);
+    CHECK(again.status == 404);
+    REQUIRE(h.audit.size() == 1);
+    CHECK(h.audit[0].result == "denied");
+    CHECK(h.audit[0].detail == "no such baseline");
+}
+
+TEST_CASE(
+    "baseline REST delete: a deployed Baseline needs the acknowledgement as a query parameter",
+    "[guardian][baseline_lifecycle][rest][ack][pg]") {
+    Harness h;
+    h.seed_armable_guard("g.a");
+    const auto id = h.seed_baseline("B", {"g.a"});
+    REQUIRE(h.deploy(id).status == 200);
+    h.audit.clear();
+    h.push_calls = 0;
+    h.push_args.clear();
+    h.mutations = 0;
+
+    for (const char* query : {"", "acknowledge_empty_rule_set=false"}) {
+        INFO(query);
+        h.audit.clear();
+        auto r = h.del(id, query);
+        CHECK(r.status == 400);
+        CHECK(message_of(r.body).find("is deployed") != std::string::npos);
+        CHECK(r.body["error"]["remediation"].get<std::string>().find(
+                  "acknowledge_empty_rule_set=true") != std::string::npos);
+        REQUIRE(h.audit.size() == 1);
+        CHECK(h.audit[0].result == "denied");
+        CHECK(h.audit[0].detail == "deployed baseline delete not acknowledged");
+        CHECK(h.baselines->get_baseline(id).has_value());
+    }
+    CHECK(h.push_calls == 0);
+    CHECK(h.mutations == 0);
+
+    // A body is not where DELETE takes it.
+    h.audit.clear();
+    auto in_body = h.del(id, "", {}, R"({"acknowledge_empty_rule_set":true})");
+    CHECK(in_body.status == 400);
+    REQUIRE(h.audit.size() == 1);
+    CHECK(h.audit[0].detail == "unexpected request body");
+    CHECK(h.baselines->get_baseline(id).has_value());
+
+    h.audit.clear();
+    h.push_return = 4;
+    auto r = h.del(id, "acknowledge_empty_rule_set=true");
+    REQUIRE(r.status == 200);
+    CHECK(r.body["data"]["was_deployed"] == true);
+    CHECK(r.body["data"]["fan_out"] == "dispatched");
+    CHECK(r.body["data"]["agents"] == 4);
+    CHECK(r.body["data"]["generation_bump"] == "applied");
+    CHECK_FALSE(h.baselines->get_baseline(id).has_value());
+    REQUIRE(h.push_args.size() == 1);
+    CHECK(h.push_args[0] == std::make_pair(std::string{}, true));
+    const auto rows = h.rows(kDeleteAction);
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0].result == "attempted");
+    CHECK(rows[0].detail == "ack_empty_rule_set=true");
+    CHECK(rows[1].result == "success");
+    CHECK(rows[1].detail.starts_with("B (was deployed; reconciled agents=4) members=1 members_sha256="));
+}
+
+TEST_CASE(
+    "baseline REST delete: a push that did not run or was deferred is still a 200 that says so",
+    "[guardian][baseline_lifecycle][rest][pg]") {
+    Harness h;
+    h.seed_armable_guard("g.a");
+    const auto a = h.seed_baseline("A", {"g.a"});
+    const auto b = h.seed_baseline("Bb", {"g.a"});
+    REQUIRE(h.deploy(a).status == 200);
+    REQUIRE(h.deploy(b).status == 200);
+    h.audit.clear();
+
+    h.push_return = -1;
+    auto none = h.del(a, "acknowledge_empty_rule_set=true");
+    REQUIRE(none.status == 200);
+    CHECK(none.body["data"]["fan_out"] == "not_dispatched");
+    CHECK(none.body["data"]["agents"].is_null());
+    CHECK(h.audit.back().result == "success");
+    CHECK(h.audit.back().detail.starts_with(
+        "A (was deployed; push not wired or failed; fleet not re-converged) members=1 "
+        "members_sha256="));
+
+    h.audit.clear();
+    h.push_return = -2;
+    auto deferred = h.del(b, "acknowledge_empty_rule_set=true");
+    REQUIRE(deferred.status == 200);
+    CHECK(deferred.body["data"]["fan_out"] == "deferred");
+    CHECK(h.audit.back().result == "degraded");
+}
+
+TEST_CASE("baseline REST delete: the query is strict",
+          "[guardian][baseline_lifecycle][rest][ack][pg]") {
+    Harness h;
+    h.seed_armable_guard("g.a");
+    const auto id = h.seed_baseline("B", {"g.a"});
+    REQUIRE(h.deploy(id).status == 200);
+    h.audit.clear();
+    for (const char* query : {"acknowledge_empty_rule_set=yes", "acknowledge_empty_rule_set=TRUE",
+                              "acknowledge_empty_rule_set=",
+                              "acknowledge_empty_rule_set=false&acknowledge_empty_rule_set=true",
+                              "acknowledge_empty_rule_set=true&x=1", "force=true"}) {
+        INFO(query);
+        h.audit.clear();
+        auto r = h.del(id, query);
+        CHECK(r.status == 400);
+        REQUIRE(h.audit.size() == 1);
+        CHECK(h.audit[0].result == "denied");
+        CHECK(h.baselines->get_baseline(id).has_value());
+    }
+    CHECK(h.push_calls == 1); // only the deploy's
+}
+
+TEST_CASE(
+    "baseline REST delete: If-Match is optional and a stale one is a 412 that changes nothing",
+    "[guardian][baseline_lifecycle][rest][ifmatch][pg]") {
+    Harness h;
+    const auto id = h.seed_baseline("B");
+    const auto stale = h.token_of(id);
+    REQUIRE(h.update(id, json{{"description", "theirs"}}).status == 200);
+    h.audit.clear();
+    h.mutations = 0;
+
+    auto r = h.del(id, "", {{"If-Match", stale}});
+    CHECK(r.status == 412);
+    CHECK(h.baselines->get_baseline(id).has_value());
+    CHECK(h.mutations == 0);
+    REQUIRE(h.audit.size() == 1);
+    CHECK(h.audit[0].result == "denied");
+    CHECK(h.audit[0].detail == "precondition failed");
+
+    h.audit.clear();
+    auto bad = h.del(id, "", {{"If-Match", "abc"}});
+    CHECK(bad.status == 400);
+    REQUIRE(h.audit.size() == 1);
+    CHECK(h.audit[0].detail == "invalid If-Match");
+
+    auto ok = h.del(id, "", {{"If-Match", "\"" + h.token_of(id) + "\""}});
+    CHECK(ok.status == 200);
+    CHECK_FALSE(h.baselines->get_baseline(id).has_value());
+}
+
+TEST_CASE("baseline REST delete: a change that lands after the read is caught by the write itself",
+          "[guardian][baseline_lifecycle][rest][ifmatch][pg]") {
+    Harness h;
+    const auto id = h.seed_baseline("B");
+    const auto token = h.token_of(id);
+    h.after_attempt = [&] {
+        REQUIRE(h.baselines
+                    ->update_baseline_atomic(id, std::nullopt, std::string{"theirs"}, "bob",
+                                             std::nullopt)
+                    .has_value());
+        h.after_attempt = nullptr;
+    };
+    auto r = h.del(id, "", {{"If-Match", token}});
+    CHECK(r.status == 412);
+    CHECK(h.baselines->get_baseline(id).has_value());
+    REQUIRE(h.audit.size() == 2);
+    CHECK(h.audit[1].result == "denied");
+    CHECK(h.audit[1].detail == "precondition failed");
+}
+
+TEST_CASE("baseline REST deploy and delete: with no If-Match a change after the read is still a 412",
+          "[guardian][baseline_lifecycle][rest][ifmatch][pg]") {
+    // The operations compare the version token of the row they read, so a caller that sent no
+    // If-Match is refused the same way when the Baseline changes between the read and the write.
+    Harness h;
+    h.seed_armable_guard("g.a");
+    h.seed_armable_guard("g.b");
+    const auto draft = h.seed_baseline("B", {"g.a"});
+    h.after_attempt = [&] {
+        REQUIRE(h.baselines->set_members(draft, {"g.a", "g.b"}).has_value());
+        h.after_attempt = nullptr;
+    };
+    auto r = h.deploy(draft);
+    CHECK(r.status == 412);
+    CHECK(h.baselines->get_baseline(draft)->lifecycle == "draft");
+    CHECK(h.push_calls == 0);
+    REQUIRE(h.audit.size() == 2);
+    CHECK(h.audit[0].result == "attempted");
+    CHECK(h.audit[1].result == "denied");
+    CHECK(h.audit[1].detail == "precondition failed");
+
+    // A draft delete refused the same way keeps the row.
+    h.audit.clear();
+    const auto other = h.seed_baseline("C", {"g.a"});
+    h.after_attempt = [&] {
+        REQUIRE(h.baselines->set_members(other, {"g.b"}).has_value());
+        h.after_attempt = nullptr;
+    };
+    auto d = h.del(other);
+    CHECK(d.status == 412);
+    CHECK(h.baselines->get_baseline(other).has_value());
+    REQUIRE(h.audit.size() == 2);
+    CHECK(h.audit[1].result == "denied");
+    CHECK(h.audit[1].detail == "precondition failed");
+}
+
+TEST_CASE(
+    "baseline REST delete: unknown id is a 404 with a denied row, a malformed id a 400 with a denied row naming a fixed placeholder",
+    "[guardian][baseline_lifecycle][rest][pg]") {
+    Harness h;
+    auto missing = h.del("0123456789ab");
+    CHECK(missing.status == 404);
+    REQUIRE(h.audit.size() == 1);
+    CHECK(h.audit[0].action == kDeleteAction);
+    CHECK(h.audit[0].result == "denied");
+    h.audit.clear();
+    for (const auto* bad : {"0123456789AB", "short", "A1B2%0AFAKE"}) {
+        INFO(bad);
+        CHECK(h.del(bad).status == 400);
+    }
+    REQUIRE(h.audit.size() == 3);
+    for (const auto& a : h.audit) {
+        CHECK(a.action == kDeleteAction);
+        CHECK(a.result == "denied");
+        CHECK(a.target_id == "invalid-id");
+        CHECK(a.detail == "baseline_id malformed");
+    }
+}
+
+TEST_CASE("baseline REST delete: an attempted row that cannot be stored changes nothing; a lost "
+          "closing row keeps the 200",
+          "[guardian][baseline_lifecycle][rest][audit][pg]") {
+    Harness h;
+    const auto id = h.seed_baseline("B");
+    h.audit_fail_results = {"attempted"};
+    auto r = h.del(id);
+    CHECK(r.status == 503);
+    CHECK(r.audit_failed_header);
+    CHECK(r.body["error"]["retry_after_ms"] == 5000);
+    CHECK(h.baselines->get_baseline(id).has_value());
+    CHECK(h.mutations == 0);
+    CHECK(h.audit.empty());
+
+    h.audit_fail_results = {"success"};
+    auto lost = h.del(id);
+    CHECK(lost.status == 200);
+    CHECK(lost.audit_failed_header);
+    CHECK(lost.body["data"]["audit_persisted"] == false);
+    CHECK_FALSE(h.baselines->get_baseline(id).has_value());
+}
+
+// ── gates ────────────────────────────────────────────────────────────────────────────────────────
+
+TEST_CASE("baseline REST lifecycle: each route asks for its own permission",
+          "[guardian][baseline_lifecycle][rest][authz][pg]") {
+    Harness h;
+    h.seed_armable_guard("g.a");
+    const auto id = h.seed_baseline("B", {"g.a"});
+    h.grant_perms = false;
+    CHECK(h.deploy(id).status == 403);
+    CHECK(h.del(id).status == 403);
+    CHECK(h.perm_calls ==
+          std::vector<std::string>{"GuaranteedState:Push", "GuaranteedState:Delete"});
+    CHECK(h.audit.empty());
+    CHECK(h.baselines->get_baseline(id)->lifecycle == "draft");
+    CHECK(h.push_calls == 0);
+}
+
+TEST_CASE("baseline REST lifecycle: a token that carries an MCP tier is refused before the "
+          "permission check",
+          "[guardian][baseline_lifecycle][rest][authz][pg]") {
+    Harness h;
+    h.seed_armable_guard("g.a");
+    const auto id = h.seed_baseline("B", {"g.a"});
+    for (const char* tier : {"readonly", "operator", "supervised"}) {
+        INFO(tier);
+        h.audit.clear();
+        h.session_mcp_tier = tier;
+        auto dep = h.deploy(id);
+        auto del = h.del(id, "acknowledge_empty_rule_set=true");
+        CHECK(dep.status == 403);
+        CHECK(del.status == 403);
+        CHECK(message_of(dep.body).find("deploy_guardian_baseline") != std::string::npos);
+        CHECK(message_of(del.body).find("delete_guardian_baseline") != std::string::npos);
+        REQUIRE(h.audit.size() == 2);
+        CHECK(h.audit[0].action == kDeployAction);
+        CHECK(h.audit[0].result == "denied");
+        CHECK(h.audit[0].target_id == id);
+        CHECK(h.audit[1].action == kDeleteAction);
+        CHECK(h.audit[1].result == "denied");
+    }
+    // Neither the permission gate nor the step-up nor any write was reached.
+    CHECK(h.perm_calls.empty());
+    CHECK(h.step_up_actions.empty());
+    CHECK(h.baselines->get_baseline(id)->lifecycle == "draft");
+    CHECK(h.push_calls == 0);
+    // A plain token is admitted.
+    h.session_mcp_tier.clear();
+    CHECK(h.deploy(id).status == 200);
+}
+
+TEST_CASE("baseline REST lifecycle: a service-scoped session is refused with a denial row and no "
+          "permission named",
+          "[guardian][baseline_lifecycle][rest][authz][pg]") {
+    Harness h;
+    h.seed_armable_guard("g.a");
+    const auto id = h.seed_baseline("B", {"g.a"});
+    h.session_scope_service = "printers";
+    auto dep = h.deploy(id);
+    auto del = h.del(id, "acknowledge_empty_rule_set=true");
+    auto bad = h.deploy("A1B2%0AFAKE");
+    for (const auto& r : {dep, del, bad}) {
+        CHECK(r.status == 403);
+        CHECK(r.text.find("GuaranteedState:") == std::string::npos);
+        CHECK_FALSE(r.body["error"].contains("permission"));
+    }
+    REQUIRE(h.audit.size() == 3);
+    CHECK(h.audit[0].action == kDeployAction);
+    CHECK(h.audit[0].result == "denied");
+    CHECK(h.audit[0].target_id == id);
+    CHECK(h.audit[1].action == kDeleteAction);
+    CHECK(h.audit[2].action == kDeployAction);
+    CHECK(h.audit[2].target_id.empty()); // a refusal before the id is judged carries no target
+    CHECK(h.perm_calls.empty());
+    CHECK(h.baselines->get_baseline(id)->lifecycle == "draft");
+}
+
+TEST_CASE(
+    "baseline REST lifecycle: a refused step-up is the step-up's own answer and changes nothing",
+    "[guardian][baseline_lifecycle][rest][stepup][pg]") {
+    Harness h;
+    h.seed_armable_guard("g.a");
+    const auto id = h.seed_baseline("B", {"g.a"});
+    h.step_up_ok = false;
+    CHECK(h.deploy(id).status == 401);
+    CHECK(h.del(id, "acknowledge_empty_rule_set=true").status == 401);
+    CHECK(h.step_up_actions ==
+          std::vector<std::string>{"POST /api/v1/guaranteed-state/baselines/{baseline_id}/deploy",
+                                   "DELETE /api/v1/guaranteed-state/baselines/{baseline_id}"});
+    CHECK(h.audit.empty());
+    CHECK(h.baselines->get_baseline(id)->lifecycle == "draft");
+    CHECK(h.push_calls == 0);
+}
+
+TEST_CASE("baseline REST lifecycle: a cookie session from another site is refused, a token is not",
+          "[guardian][baseline_lifecycle][rest][authz][csrf][pg]") {
+    Harness h;
+    h.seed_armable_guard("g.a");
+    const auto id = h.seed_baseline("B", {"g.a"});
+    h.sink.default_headers = {{"Host", "yuzu.test"}, {"Origin", "https://evil.example"}};
+    h.session_auth_source = "local";
+    CHECK(h.deploy(id).status == 403);
+    CHECK(h.del(id, "acknowledge_empty_rule_set=true").status == 403);
+    REQUIRE(h.audit.size() == 2);
+    for (const auto& row : h.audit) {
+        CHECK(row.action == "csrf.denied");
+        CHECK(row.result == "denied");
+    }
+    CHECK(h.audit[0].target_id == "guaranteed_state_baseline_deploy");
+    CHECK(h.audit[1].target_id == "guaranteed_state_baseline_delete");
+    CHECK(h.baselines->get_baseline(id)->lifecycle == "draft");
+    h.session_auth_source = "api_token";
+    CHECK(h.deploy(id).status == 200);
+}
+
+TEST_CASE(
+    "baseline REST lifecycle: a session or grant that ends after the attempted row changes nothing",
+    "[guardian][baseline_lifecycle][rest][authz][pg]") {
+    Harness h;
+    h.seed_armable_guard("g.a");
+    const auto id = h.seed_baseline("B", {"g.a"});
+    SECTION("session gone, deploy") {
+        h.after_attempt = [&h] {
+            h.session_gone = true;
+        };
+        CHECK(h.deploy(id).status == 401);
+        CHECK(h.baselines->get_baseline(id)->lifecycle == "draft");
+        REQUIRE(h.audit.size() == 2);
+        CHECK(h.audit[1].result == "denied");
+        CHECK(h.audit[1].detail == "session no longer valid");
+    }
+    SECTION("a different account resolves, delete") {
+        h.after_attempt = [&h] {
+            h.session_user = "mallory";
+        };
+        CHECK(h.del(id).status == 401);
+        CHECK(h.baselines->get_baseline(id).has_value());
+        REQUIRE(h.audit.size() == 2);
+        CHECK(h.audit[1].actor == "alice");
+        CHECK(h.audit[1].detail == "session no longer valid");
+    }
+    SECTION("an MCP tier or a service scope appears, deploy and delete") {
+        h.after_attempt = [&h] { h.session_mcp_tier = "supervised"; };
+        CHECK(h.deploy(id).status == 403);
+        CHECK(h.baselines->get_baseline(id)->lifecycle == "draft");
+        REQUIRE(h.audit.size() == 2);
+        CHECK(h.audit[1].result == "denied");
+        CHECK(h.audit[1].detail == "session no longer valid");
+        h.audit.clear();
+        h.session_mcp_tier.clear();
+        h.after_attempt = [&h] { h.session_scope_service = "printers"; };
+        // The service-scope refusal runs before the first read on a fresh request, so the window
+        // is only reachable by a scope that appears after the attempted row.
+        CHECK(h.del(id).status == 403);
+        CHECK(h.baselines->get_baseline(id).has_value());
+        REQUIRE(h.audit.size() == 2);
+        CHECK(h.audit[1].detail == "session no longer valid");
+    }
+    SECTION("grant withdrawn, deploy") {
+        h.after_attempt = [&h] {
+            h.grant_perms = false;
+        };
+        CHECK(h.deploy(id).status == 403);
+        CHECK(h.baselines->get_baseline(id)->lifecycle == "draft");
+        REQUIRE(h.audit.size() == 2);
+        CHECK(h.audit[1].detail == "permission no longer held");
+    }
+    SECTION("grant withdrawn, delete") {
+        h.after_attempt = [&h] {
+            h.grant_perms = false;
+        };
+        CHECK(h.del(id).status == 403);
+        CHECK(h.baselines->get_baseline(id).has_value());
+        REQUIRE(h.audit.size() == 2);
+        CHECK(h.audit[1].detail == "permission no longer held");
+    }
+    CHECK(h.mutations == 0);
+    CHECK(h.push_calls == 0);
+}
+
+TEST_CASE(
+    "baseline REST lifecycle: every row of a request names the one session the route resolved",
+    "[guardian][baseline_lifecycle][rest][audit][pg]") {
+    Harness h;
+    h.seed_armable_guard("g.a");
+    const auto id = h.seed_baseline("B", {"g.a"});
+    REQUIRE(h.deploy(id).status == 200);
+    REQUIRE(h.del(id, "acknowledge_empty_rule_set=true").status == 200);
+    CHECK(results_of(h.audit) ==
+          std::vector<std::string>{"attempted", "success", "attempted", "success"});
+    for (const auto& row : h.audit)
+        CHECK(row.actor == "alice");
+}
+
+// ── the lifecycle counter: one count per deploy or delete that reached the operation ────────────
+
+namespace {
+
+std::uint64_t lifecycle_count(Harness& h, const char* action, const char* result) {
+    return static_cast<std::uint64_t>(
+        h.metrics
+            .counter(guardian::kBaselineLifecycleMetric,
+                     {{"action", action}, {"surface", "rest"}, {"result", result}})
+            .value());
+}
+
+} // namespace
+
+TEST_CASE("baseline REST deploy and delete count one lifecycle result per attempt",
+          "[guardian][baseline_lifecycle][rest][metrics][pg]") {
+    Harness h;
+    const auto id = h.baselines->create_baseline([] {
+        Baseline b;
+        b.name = "Counted";
+        b.created_by = "seeder";
+        b.updated_by = "seeder";
+        return b;
+    }());
+    REQUIRE(id.has_value());
+
+    // A request that never reaches the operation is not counted (a malformed body here).
+    CHECK(h.deploy(*id, "not json").status == 400);
+    CHECK(lifecycle_count(h, "deploy", "refused") == 0);
+
+    // A Baseline that arms nothing, sent without the acknowledgement.
+    CHECK(h.deploy(*id).status == 400);
+    CHECK(lifecycle_count(h, "deploy", "refused") == 1);
+    CHECK(lifecycle_count(h, "deploy", "applied") == 0);
+
+    CHECK(h.deploy(*id, json{{"acknowledge_empty_rule_set", true}}).status == 200);
+    CHECK(lifecycle_count(h, "deploy", "applied") == 1);
+    CHECK(lifecycle_count(h, "deploy", "refused") == 1);
+
+    // A deployed Baseline's delete without the acknowledgement, then with it.
+    CHECK(h.del(*id).status == 400);
+    CHECK(lifecycle_count(h, "delete", "refused") == 1);
+    CHECK(h.del(*id, "acknowledge_empty_rule_set=true").status == 200);
+    CHECK(lifecycle_count(h, "delete", "applied") == 1);
+
+    // The other surfaces' series are untouched.
+    CHECK(h.metrics
+              .counter(guardian::kBaselineLifecycleMetric,
+                       {{"action", "deploy"}, {"surface", "mcp"}, {"result", "applied"}})
+              .value() == 0);
 }

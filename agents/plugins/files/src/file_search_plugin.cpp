@@ -45,17 +45,22 @@
  * RTLD_NODELETE; Windows: GetModuleHandleExW with the pin flag): the module stays mapped for the life of the
  * process, and the worker can finish on its own time. Init fails if the pin cannot be taken.
  *
- * SHUTDOWN. shutdown() clears the context pointer the heartbeat writes through, sets the stop flag (a
- * running walk ends at its next entry) and waits a short bounded quiesce for a call in flight. On the
- * orderly stop the agent drains its thread pool before it calls shutdown(), so the stop flag never meets a
- * running slice. When shutdown() runs first (the agent's exit path), a call still in flight when the
- * quiesce bound passes finishes on its pool thread, inside the pinned module: it releases the slot, records
- * its abandoned worker and writes its rows. An abandoned worker touches only state it co-owns.
+ * SHUTDOWN. shutdown() sets the stop flag (a running walk ends at its next entry), stops the heartbeat
+ * publisher and waits for a call in flight, the two waits inside one short bound. On the orderly stop the
+ * agent drains its thread pool before it calls shutdown(), so the stop flag never meets a running slice.
+ * When shutdown() runs first (the agent's exit path), a call still in flight when the bound passes finishes
+ * on its pool thread, inside the pinned module: it releases the slot, records its abandoned worker and writes
+ * its rows. An abandoned worker touches only state it co-owns.
+ * A heartbeat store call blocked past the bound is not waited for. After shutdown() returns, at most one
+ * store call admitted before the stop may still start or finish, and none follows it. It is made on the
+ * thread that called execute(), and the agent keeps the plugin context and its store until it has joined its
+ * dispatch threads.
  */
 
 #include <yuzu/plugin.hpp>
 
 #include "file_search_execute.hpp"
+#include "file_search_heartbeat.hpp"
 #include "file_search_package.hpp"
 #include "files_actions.hpp"
 
@@ -64,7 +69,6 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
-#include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -252,42 +256,25 @@ constexpr std::chrono::milliseconds kShutdownQuiesce{3'000};
 
 // ---- the heartbeat counters and the log line ----
 
-// The plugin's own KV namespace, read by the agent on every heartbeat (docs/observability-conventions.md,
-// "Plugin heartbeat-tag bridge"): at most eight keys, each a bounded counter of what slices did since the
-// agent started.
-constexpr std::array<const char*, 8> kHeartbeatKeys = {
-    "heartbeat.slices",    "heartbeat.budget_stops", "heartbeat.stalled", "heartbeat.unstable",
-    "heartbeat.timed_out", "heartbeat.rejected",     "heartbeat.failed",  "heartbeat.gaps"};
-
-std::mutex g_heartbeat_mutex;              // guards the totals and the context pointer
-std::array<std::uint64_t, 8> g_totals{};   // under g_heartbeat_mutex
-YuzuPluginContext* g_plugin_ctx = nullptr; // under g_heartbeat_mutex; null before init and after shutdown
+fs_plugin::HeartbeatPublisher g_heartbeat;
 
 void publish_heartbeat(const fs_plugin::SliceCounters& c) {
-    const std::array<std::uint64_t, 8> delta = {c.slices,    c.budget_stops, c.stalled, c.unstable,
-                                                c.timed_out, c.rejected,     c.failed,  c.gaps};
-    const std::lock_guard<std::mutex> lock(g_heartbeat_mutex);
-    for (std::size_t i = 0; i < delta.size(); ++i) {
-        if (delta[i] == 0)
-            continue;
-        g_totals[i] += delta[i];
-        if (g_plugin_ctx != nullptr) {
-            yuzu::PluginContext pctx{g_plugin_ctx};
-            (void)pctx.storage_set(kHeartbeatKeys[i], std::to_string(g_totals[i]));
-        }
-    }
+    g_heartbeat.publish({c.slices, c.budget_stops, c.stalled, c.unstable, c.timed_out, c.rejected, c.failed, c.gaps});
 }
 
 /// One WARN per slice that ended without a result (the action, the query prefix and the reason: never a path
 /// or a pattern), one INFO per slice that stopped at a budget. A retryable slice logs here too: the search goes on
 /// from the same cursor, and the reason says which kind it was. One INFO more for a slice the device load check
 /// refused, ended early or slowed: the status it answered with, then the signals and the values of the last
-/// reading judged busy.
+/// reading judged busy. The WARN names the unit's source, and one INFO more says that a slice gave up on a read whose
+/// slot stayed busy or abandoned.
 void log_slice(std::string_view action, const fs_plugin::SliceResult& r) {
-    if (r.status == fs_plugin::Status::failed)
-        spdlog::warn("files: {} {} slice failed: {}", action, r.query, r.reason);
+    if (const std::string failed = fs_plugin::failed_slice_log_text(action, r); !failed.empty())
+        spdlog::warn("{}", failed);
     else if (r.counters.budget_stops != 0)
         spdlog::info("files: {} {} slice stopped at a budget: {}", action, r.query, r.reason);
+    if (const std::string given_up = fs_plugin::given_up_log_text(action, r); !given_up.empty())
+        spdlog::info("{}", given_up);
     if (const std::string busy = fs_plugin::fsr::load_log_text(r.load, fs_plugin::to_token(r.status));
         !busy.empty())
         spdlog::info("files: {} {} device busy, {}", action, r.query, busy);
@@ -384,27 +371,28 @@ public:
         fs_plugin::clear_stop();
         // Before any dispatch: the file actions refuse the agent's own data, log and key paths.
         yuzu::filesystem::init_reserved_set(ctx);
-        const std::lock_guard<std::mutex> lock(g_heartbeat_mutex);
-        g_plugin_ctx = ctx.raw();
+        // start() first: it follows a store call still admitted from an earlier run, so the deletes below are
+        // the last writes to the keys until this run counts something.
+        g_heartbeat.start([raw = ctx.raw()](std::string_view key, const std::string& value) {
+            yuzu::PluginContext pctx{raw};
+            (void)pctx.storage_set(key, value);
+        });
         // "Since the agent started": the KV is a file that outlives the process and the totals restart at
         // zero, so a key this process never counts would keep the last process's value. Delete them all: a
         // tag is absent until this process counts something (a counter that never fired is absent, not
         // zero). Through the C entry: init must not throw, and PluginContext::storage_delete builds a
         // std::string.
-        g_totals.fill(0);
-        for (const char* key : kHeartbeatKeys)
-            (void)yuzu_ctx_storage_delete(g_plugin_ctx, key);
+        for (const char* key : fs_plugin::kHeartbeatKeys)
+            (void)yuzu_ctx_storage_delete(ctx.raw(), key);
         return {};
     }
 
     // The reserved set is deliberately not cleared here: a call racing shutdown must still refuse.
     void shutdown(yuzu::PluginContext& /*ctx*/) noexcept override {
-        {
-            const std::lock_guard<std::mutex> lock(g_heartbeat_mutex);
-            g_plugin_ctx = nullptr; // nothing below writes through a context again
-        }
         fs_plugin::request_stop(); // a running walk ends at its next entry
         const auto give_up = std::chrono::steady_clock::now() + kShutdownQuiesce;
+        // A false answer leaves at most one admitted store call running: see SHUTDOWN above.
+        (void)g_heartbeat.quiesce(give_up);
         while (g_in_flight.load(std::memory_order_acquire) != 0 && std::chrono::steady_clock::now() < give_up)
             std::this_thread::sleep_for(std::chrono::milliseconds{10});
     }

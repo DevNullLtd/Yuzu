@@ -64,14 +64,15 @@ MUTANTS = [
         ('fence_sql(fence) + " RETURNING " + record_columns(true);',
          'std::string{"true"} + " RETURNING " + record_columns(true);')]),
     ("02-settle-fence-removed", "outbound_request_store.cpp", [
-        ('fence_sql(fence) + " RETURNING id";', 'std::string{"true"} + " RETURNING id";')]),
+        ('"claim_is_probe = $12::boolean AND " +\n            fence_sql(fence) + " RETURNING id";',
+         '"claim_is_probe = $12::boolean AND " +\n            std::string{"true"} + " RETURNING id";')]),
     ("03-settle-ignores-token", "outbound_request_store.cpp", [
-        ('"WHERE id = $1::uuid AND attempt_token = $2::uuid AND state = \'sending\' AND " +',
-         '"WHERE id = $1::uuid AND ($2::uuid IS NOT NULL) AND state = \'sending\' AND " +')]),
+        ('"WHERE id = $1::uuid AND attempt_token = $2::uuid AND state = \'sending\' AND "\n            "claim_is_probe = $12::boolean AND " +',
+         '"WHERE id = $1::uuid AND ($2::uuid IS NOT NULL) AND state = \'sending\' AND "\n            "claim_is_probe = $12::boolean AND " +')]),
     ("04-intent-ignores-claim-expiry", "outbound_request_store.cpp", [
         ('"state = \'sending\' AND claim_expires_at > now() AND " +', '"state = \'sending\' AND " +')]),
     ("05-intent-skipped", "outbound_sender.cpp", [
-        ("const auto intent = deps_.backend.record_send_intent(rec_.id, token_, *f);",
+        ("const auto intent =\n            deps_.backend.record_send_intent(rec_.id, token_, *f, intent_probe_delay());",
          "const std::expected<bool, RequestError> intent = true;\n        static_cast<void>(f);")]),
     ("06-send-despite-refused-intent", "outbound_sender.cpp", [
         ("        if (!*intent) {\n            spdlog::info(\"outbound_sender: request {}: the intent was refused; not sent\", rec_.id);\n            return BeforeSend::Stop;\n        }\n",
@@ -95,14 +96,14 @@ MUTANTS = [
         ("if (stored.spec != snapshot.spec || stored.paused != snapshot.paused ||\n        stored.revision != snapshot.revision)",
          "if (false)")]),
     ("14-mismatch-report-removed", "outbound_connection_store.cpp", [
-        ("on_binding_mismatch_(snapshot.id);", "static_cast<void>(snapshot.id);")]),
+        ("on_binding_mismatch_(snapshot.id, column);", "static_cast<void>(column);")]),
     ("16-missing-secret-branch-removed", "outbound_connection_store.cpp", [
-        ("(void)codec_.decrypt(secret_id(snapshot.id), Bytes{});", ";")]),
+        ("(void)codec_.decrypt(secret_id(stored.id), Bytes{});", ";")]),
     ("17-wipe-removed", "outbound_sender.cpp", [
         ("::yuzu::secure_zero(request_->headers[index_].second);", ";")]),
     ("18-intent-audit-first-removed", "outbound_sender.cpp", [
-        ('if (!audit(kIntentAction, "attempted", base_detail()))',
-         'if (false && !audit(kIntentAction, "attempted", base_detail()))')]),
+        ('if (!audit(kIntentAction, "attempted", base_detail() + check_tag()))',
+         'if (false && !audit(kIntentAction, "attempted", base_detail() + check_tag()))')]),
     ("19-settle-does-not-set-audit-owed", "outbound_request_store.cpp", [
         ('"audit_owed = true, attempt_token = NULL, claim_expires_at = NULL, updated_at = now() "',
          '"audit_owed = audit_owed, attempt_token = NULL, claim_expires_at = NULL, updated_at = now() "')]),
@@ -116,7 +117,7 @@ MUTANTS = [
         ('fence_sql(fence) +\n            " ORDER BY claim_expires_at, id LIMIT $1::bigint FOR UPDATE SKIP LOCKED";',
          'std::string{"true"} +\n            " ORDER BY claim_expires_at, id LIMIT $1::bigint FOR UPDATE SKIP LOCKED";'),
         # the move statement carries the fence too: both are removed
-        ('fence_sql(fence) + " RETURNING r.state";', 'std::string{"true"} + " RETURNING r.state";')]),
+        ('fence_sql(fence) + " RETURNING r.id::text, r.state";', 'std::string{"true"} + " RETURNING r.id::text, r.state";')]),
     ("24-recheck-ignores-leadership", "outbound_sender.cpp", [
         ("if (!leading || stopping || !room) {", "if (stopping || !room) {")]),
     ("25-recheck-ignores-claim-room", "outbound_sender.cpp", [
@@ -132,27 +133,27 @@ MUTANTS = [
     # The claim does not take a retry_wait request that owes its earlier attempt's outcome row.
     # Killed by "an owed retry_wait request is not claimed until its row is stored".
     ("33-claim-takes-an-owed-retry-wait-request", "outbound_request_store.cpp", [
-        ("\"AND NOT (r.audit_owed AND r.state = 'retry_wait') \"", '""'),
-        ("\"('pending','retry_wait') AND NOT (audit_owed AND state = 'retry_wait') AND \" +",
-         "\"('pending','retry_wait') AND \" +")]),
+        ("\"now() AND NOT (r.audit_owed AND r.state = 'retry_wait')\";", '"now()";'),
+        ("(state IN ('pending','retry_wait') AND NOT (audit_owed AND state = 'retry_wait')) ",
+         "(state IN ('pending','retry_wait')) ")]),
     # The pick (the inner term) alone is dropped: the outer re-check refuses the picked row, so
     # the claim answers nothing while another request is due. Killed by the same case.
     ("33b-claim-picks-an-owed-retry-wait-request", "outbound_request_store.cpp", [
-        ("\"AND NOT (r.audit_owed AND r.state = 'retry_wait') \"", '""')]),
+        ("\"now() AND NOT (r.audit_owed AND r.state = 'retry_wait')\";", '"now()";')]),
     # The guard also holds a pending request that carries the flag. Killed by "a pending request
     # is claimed whatever its audit flag says".
     ("34-claim-holds-a-pending-request-that-owes-a-row", "outbound_request_store.cpp", [
-        ("\"AND NOT (r.audit_owed AND r.state = 'retry_wait') \"", "\"AND NOT r.audit_owed \""),
-        ("\"('pending','retry_wait') AND NOT (audit_owed AND state = 'retry_wait') AND \" +",
-         "\"('pending','retry_wait') AND NOT audit_owed AND \" +")]),
+        ("\"now() AND NOT (r.audit_owed AND r.state = 'retry_wait')\";", "\"now() AND NOT r.audit_owed\";"),
+        ("(state IN ('pending','retry_wait') AND NOT (audit_owed AND state = 'retry_wait')) ",
+         "(state IN ('pending','retry_wait') AND NOT audit_owed) ")]),
     # The guard reads the submit flag too. Killed by "an owed retry_wait request is not claimed
     # until its row is stored" (the submit flag stays set after the row is stored).
     ("35-claim-guard-reads-the-submit-flag", "outbound_request_store.cpp", [
-        ("\"AND NOT (r.audit_owed AND r.state = 'retry_wait') \"",
-         "\"AND NOT ((r.audit_owed OR r.submit_audit_owed) AND r.state = 'retry_wait') \""),
-        ("\"('pending','retry_wait') AND NOT (audit_owed AND state = 'retry_wait') AND \" +",
-         "\"('pending','retry_wait') AND NOT ((audit_owed OR submit_audit_owed) AND state = "
-         "'retry_wait') AND \" +")]),
+        ("\"now() AND NOT (r.audit_owed AND r.state = 'retry_wait')\";",
+         "\"now() AND NOT ((r.audit_owed OR r.submit_audit_owed) AND r.state = 'retry_wait')\";"),
+        ("(state IN ('pending','retry_wait') AND NOT (audit_owed AND state = 'retry_wait')) ",
+         "(state IN ('pending','retry_wait') AND NOT ((audit_owed OR submit_audit_owed) AND state = "
+         "'retry_wait')) ")]),
     # The oldest-owed read counts a request that is being sent. Killed by "the oldest owed row is
     # the age of the oldest owed request that is not sending".
     ("36-oldest-owed-read-counts-a-sending-request", "outbound_request_store.cpp", [
