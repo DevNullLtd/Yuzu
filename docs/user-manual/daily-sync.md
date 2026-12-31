@@ -538,8 +538,9 @@ that kind is not already marked), then `cut=`. Match a token by its words, not b
 
 The hosts read lists the devices that report installed software but have no component section
 that reads `current`: a device that never sent one, one whose collection is switched off, one
-whose last section was status-only, one flagged `=part` or `cut=`, and a newly enrolled device
-until its second collection.
+whose last section was status-only, one flagged `=part` or `cut=`, one silent for more than 72
+hours (its last accepted installed-software report), and a newly enrolled device until its
+second collection.
 
 ```bash
 # Devices whose component inventory is incomplete (within your scope):

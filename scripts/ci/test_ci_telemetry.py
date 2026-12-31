@@ -722,7 +722,7 @@ def main() -> int:
             encoding="utf-8",
         )
         for base, name, secs in (
-            ("testlog-nonpg-cheap", "echo - yuzu:echo unit tests", "11.0"),
+            ("testlog-nonpg", "echo - yuzu:echo unit tests", "11.0"),
             ("testlog-pg", "server-pg - yuzu:server pg unit tests shard A", "400.0"),
             ("testlog", "x - yuzu:stale entry", "1.0"),
         ):
@@ -743,9 +743,15 @@ def main() -> int:
         finish_args = argparse.Namespace(
             job_name="Linux gcc-15 debug", triplet="x64-linux",
             builddir=str(builddir), conclusion="success",
-            logbase=["testlog-nonpg-cheap", "testlog-nonpg-server", "testlog-pg"],
+            # testlog-absent has no junit file: the import must skip it.
+            logbase=["testlog-nonpg", "testlog-absent", "testlog-pg"],
         )
-        check(telemetry.finish(finish_args, env) == 0, "logbase finish failed", failures)
+        noise = io.StringIO()
+        with redirect_stdout(noise), redirect_stderr(noise):
+            finish_rc = telemetry.finish(finish_args, env)
+        check(finish_rc == 0, "logbase finish failed", failures)
+        check("::warning" not in noise.getvalue(),
+              f"logbase finish warned: {noise.getvalue()}", failures)
         with closing(sqlite3.connect(db)) as conn:
             suites = conn.execute(
                 "SELECT suite_name FROM ci_test_suites ORDER BY suite_name"

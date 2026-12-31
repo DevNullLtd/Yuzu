@@ -2611,6 +2611,21 @@ WouldStrandResult RbacStore::would_strand_last_administrator(const std::string& 
     return RbacAdminAuthorityOwner{pool_, lifecycle_lock_timeout_}.would_strand_last_administrator(username);
 }
 
+// Thin delegation to the ADR-0012 §3 owner: no SQL here. Any failure is `kUnavailable`, so an
+// unanswered read never grants administrator authority.
+SsoAdminAuthority RbacStore::sso_principal_admin_authority(
+    const std::string& principal_id, const std::string& configured_admin_group,
+    const std::string& configured_issuer, std::chrono::seconds max_fact_age) const {
+    if (!open_)
+        return SsoAdminAuthority::kUnavailable;
+    try {
+        return RbacAdminAuthorityOwner{pool_}.sso_principal_admin_authority(
+            principal_id, configured_admin_group, configured_issuer, max_fact_age);
+    } catch (...) {
+        return SsoAdminAuthority::kUnavailable;
+    }
+}
+
 // ── Groups CRUD ──────────────────────────────────────────────────────────────
 
 std::vector<RbacGroup> RbacStore::list_groups() const {
