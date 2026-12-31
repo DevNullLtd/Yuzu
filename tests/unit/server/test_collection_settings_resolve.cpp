@@ -441,7 +441,7 @@ TEST_CASE("collection settings resolve: carried component kill switches",
         CHECK(text({{"components", true}}) == with_lines(line("components")));
     }
     SECTION("every carried key is a legal agent name and the table is sorted") {
-        CHECK(cs::kKillCarried.size() == 9);
+        CHECK(cs::kKillCarried.size() == 11);
         std::string_view prev;
         for (const auto& c : cs::kKillCarried) {
             CHECK(c.key >= prev);
