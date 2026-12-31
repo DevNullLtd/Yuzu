@@ -33,6 +33,13 @@ namespace schema = yuzu::shared;
 using yuzu::shared::split_pipe;
 using yuzu::shared::unescape_pipes;
 
+// The runner provenance of a plugin tool that was cut short with its read unfinished (the tokens
+// forward_runner_failure writes): the cycle is skipped and retried. `spawn_error` (the tool is
+// missing) and `line_limit` (a deliberate bounded stop) are states of the host, so they are not
+// listed: the section is sent with the plugin's own status.
+constexpr std::array<std::string_view, 3> kSkipRunnerProvenance = {
+    "subprocess_runner:deadline", "subprocess_runner:cancelled", "subprocess_runner:signaled"};
+
 constexpr std::size_t kMaxTokens = 6; // a row is at most four fields; a longer line is refused
 
 ProtectionSection status_only(std::string_view level, std::string reason) {
@@ -77,13 +84,6 @@ std::optional<std::vector<std::string>> read_row(std::string_view section,
         return std::vector<std::string>{std::string(t[1]), std::string(t[2]), std::string(t[3])};
     }
     return std::nullopt;
-}
-
-// Whether a plugin's own subprocess hit its deadline: the provenance forward_runner_failure writes.
-bool is_runner_deadline(std::string_view provenance) {
-    SubprocessResult r;
-    r.termination_reason = TerminationReason::deadline;
-    return provenance == classify_runner_failure(r)->provenance;
 }
 
 // The section of a call that gave no readable answer (switched off, not loaded, failed, typed as
@@ -154,16 +154,19 @@ ProtectionSection parse_protection_rows(std::string_view section, std::string_vi
 
     std::optional<yuzu::shared::StatusRow> status;
     std::size_t status_rows = 0;
-    // A status line for this action counts at any width: one too short to parse is a bad
-    // status, never a missing one.
+    bool wrong_width = false;
+    // A status line for this action counts at any width: one too short or too long is a bad
+    // status, never a missing one. The shared grammar reads fields past the fourth as absent;
+    // this source's status row is exactly four fields.
     for (const auto& t : lines)
         if (yuzu::shared::is_status_line(t) && t.size() >= 2 && t[1] == action) {
             ++status_rows;
+            wrong_width = wrong_width || t.size() != 4;
             status = yuzu::shared::parse_status_row(t, action);
         }
     if (status_rows == 0)
         return status_only("unavailable", "agent:no_status_row");
-    if (status_rows > 1 || !status || !status->level)
+    if (status_rows > 1 || wrong_width || !status || !status->level)
         return status_only("unavailable", "agent:bad_status");
     const std::string tokens = status->tokens == "-" ? std::string{} : status->tokens;
     if (*status->level == yuzu::shared::StatusLevel::constrained)
@@ -420,9 +423,11 @@ SyncSource make_protection_source(ProtectionPlugins plugins,
                     outcome = "not_loaded";
                     break;
                 case CollectorCall::Outcome::completed:
-                    // A plugin's own subprocess that hit its deadline reads as "bounded" too.
+                    // A plugin's own subprocess cut short reads as "bounded" too.
                     if (carries_bounded_cause(call.result.result_provenance) ||
-                        is_runner_deadline(call.result.result_provenance))
+                        std::ranges::find(kSkipRunnerProvenance,
+                                          std::string_view{call.result.result_provenance}) !=
+                            kSkipRunnerProvenance.end())
                         outcome = "bounded";
                     break;
                 }

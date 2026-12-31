@@ -1,122 +1,142 @@
 /**
- * test_bitlocker_linux_parsers.cpp — bitlocker_linux_parsers.hpp (Wave-3
- * native-acquisition migration: libblkid TYPE enumeration + plain
- * /sys/class/block/dm-N/dm/uuid reads, replacing the `lsblk`+`cryptsetup
- * status` shell-outs).
- *
- * Portable and unguarded — pure string/UUID handling, no filesystem I/O,
- * so this TU carries no platform guard and runs on every leg. Fixtures are
- * SYNTHETIC, built to the documented dm-crypt uuid format
- * ("CRYPT-<SUBSYS>-<uuid-no-dashes>-<mapper-name>") — a privileged Docker
- * loopback-LUKS capture was attempted for this migration but no Docker
- * daemon was reachable in the sandbox this was written in (see the
- * migration's commit message).
+ * test_bitlocker_linux_parsers.cpp -- bitlocker_linux_parsers.hpp: the AM-12 row of a LUKS block
+ * device, the row cap and the rule for a device that was not probed. Portable and unguarded: pure
+ * string and errno handling, no filesystem I/O.
  */
 #include "bitlocker_linux_parsers.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <cerrno>
+#include <string>
+#include <vector>
+
 using namespace yuzu::bitlocker::linux_dm;
 
-TEST_CASE("add_uuid_dashes inserts the canonical 8-4-4-4-12 pattern",
+TEST_CASE("format_state_row: a LUKS device is an encrypted volume with no method",
           "[agent][bitlocker_linux_parsers]") {
-    CHECK(add_uuid_dashes("a1b2c3d4e5f647a1b2c3d4e5f6a7b8c9") ==
-          "a1b2c3d4-e5f6-47a1-b2c3-d4e5f6a7b8c9");
+    CHECK(format_state_row("sda3", "encrypted") == "encryption|sda3|encrypted|-");
+    CHECK(format_state_row("nvme0n1p3", "encrypted") == "encryption|nvme0n1p3|encrypted|-");
+    CHECK(format_state_row("dm-0", "encrypted") == "encryption|dm-0|encrypted|-");
 }
 
-TEST_CASE("add_uuid_dashes leaves a malformed value unchanged",
-          "[agent][bitlocker_linux_parsers]") {
-    CHECK(add_uuid_dashes("too-short") == "too-short");
-    CHECK(add_uuid_dashes("") == "");
-    CHECK(add_uuid_dashes("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz") ==
-          "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"); // 32 chars but not hex — never guessed
+TEST_CASE("format_state_row: a name the schema refuses gets no row", "[agent][bitlocker_linux_parsers]") {
+    for (const std::string name : {"", "/dev/sda3", "my disk", "a|b", "-sda"}) {
+        CAPTURE(name);
+        CHECK_FALSE(format_state_row(name, "encrypted").has_value());
+    }
+    CHECK_FALSE(format_state_row(std::string(65, 'a'), "encrypted").has_value());
 }
 
-TEST_CASE("parse_dm_uuid decodes a LUKS2 mapping (synthetic fixture)",
+TEST_CASE("luks_state_rows: rows in device order, a refused name skipped and the answer constrained",
           "[agent][bitlocker_linux_parsers]") {
-    // Synthetic, built to the documented CRYPT-<SUBSYS>-<uuid>-<name> shape.
-    constexpr std::string_view kUuid =
-        "CRYPT-LUKS2-a1b2c3d4e5f647a1b2c3d4e5f6a7b8c9-cryptroot\n";
-    auto mapping = parse_dm_uuid("dm-0", kUuid);
-    REQUIRE(mapping.has_value());
-    CHECK(mapping->dm_name == "dm-0");
-    CHECK(mapping->luks_version == "LUKS2");
-    CHECK(mapping->uuid_no_dashes == "a1b2c3d4e5f647a1b2c3d4e5f6a7b8c9");
-    CHECK(mapping->mapper_name == "cryptroot");
+    yuzu::shared::ConstraintAccumulator clean;
+    CHECK(luks_state_rows({"sda3", "dm-1"}, {}, {}, {}, clean) ==
+          std::vector<std::string>{"encryption|sda3|encrypted|-", "encryption|dm-1|encrypted|-"});
+    CHECK_FALSE(clean.any_failure());
+
+    yuzu::shared::ConstraintAccumulator none;
+    CHECK(luks_state_rows({}, {}, {}, {}, none).empty());
+    CHECK_FALSE(none.any_failure());
+
+    yuzu::shared::ConstraintAccumulator refused;
+    CHECK(luks_state_rows({"sda3", "/dev/x"}, {}, {}, {}, refused) ==
+          std::vector<std::string>{"encryption|sda3|encrypted|-"});
+    CHECK(refused.reason() == "bitlocker:volume_id_unreadable");
 }
 
-TEST_CASE("parse_dm_uuid decodes a LUKS1 mapping (synthetic fixture)",
+TEST_CASE("luks_state_rows: a device with no valid primary header is an unknown row, constrained",
           "[agent][bitlocker_linux_parsers]") {
-    constexpr std::string_view kUuid =
-        "CRYPT-LUKS1-deadbeefcafebabe0123456789abcdef-luks-home";
-    auto mapping = parse_dm_uuid("dm-3", kUuid);
-    REQUIRE(mapping.has_value());
-    CHECK(mapping->luks_version == "LUKS1");
-    CHECK(mapping->uuid_no_dashes == "deadbeefcafebabe0123456789abcdef");
-    // Mapper name itself contains a dash ("luks-home") — taken whole, not
-    // split further, since only the first two dashes are structural.
-    CHECK(mapping->mapper_name == "luks-home");
+    yuzu::shared::ConstraintAccumulator damaged;
+    CHECK(luks_state_rows({"sda3"}, {"sdb"}, {}, {}, damaged) ==
+          std::vector<std::string>{"encryption|sda3|encrypted|-", "encryption|sdb|unknown|-"});
+    CHECK(damaged.reason() == "bitlocker:luks_primary_header_invalid");
 }
 
-TEST_CASE("parse_dm_uuid returns nullopt for a non-dm-crypt target",
-          "[agent][bitlocker_linux_parsers]") {
-    // LVM's own dm uuid convention — must not be misread as a CRYPT target.
-    CHECK_FALSE(parse_dm_uuid("dm-1", "LVM-abcdef0123456789abcdef0123456789-lv--root").has_value());
+TEST_CASE("luks_state_rows: a device under re-encryption is an unknown row, constrained",
+          "[bitlocker_linux_parsers]") {
+    yuzu::shared::ConstraintAccumulator constraint;
+    CHECK(luks_state_rows({"sda3"}, {}, {"sdb"}, {}, constraint) ==
+          std::vector<std::string>{"encryption|sda3|encrypted|-", "encryption|sdb|unknown|-"});
+    CHECK(constraint.reason() == "bitlocker:luks_reencryption_in_progress");
 }
 
-TEST_CASE("parse_dm_uuid returns a mapping with empty luks_version for a non-LUKS CRYPT target",
+TEST_CASE("luks_state_rows: a device with the null cipher is an unknown row, constrained",
           "[agent][bitlocker_linux_parsers]") {
-    // A plain (unauthenticated) dm-crypt volume, no LUKS header at all.
-    constexpr std::string_view kUuid =
-        "CRYPT-PLAIN-00000000000000000000000000000000-swap";
-    auto mapping = parse_dm_uuid("dm-2", kUuid);
-    REQUIRE(mapping.has_value());
-    CHECK(mapping->luks_version.empty()); // not guessed as LUKS1/LUKS2
+    yuzu::shared::ConstraintAccumulator constraint;
+    CHECK(luks_state_rows({"sda3"}, {}, {}, {"sdb"}, constraint) ==
+          std::vector<std::string>{"encryption|sda3|encrypted|-", "encryption|sdb|unknown|-"});
+    CHECK(constraint.reason() == "bitlocker:luks_null_cipher");
 }
 
-TEST_CASE("parse_dm_uuid returns nullopt for malformed/short input",
+TEST_CASE("luks_state_rows: the row cap holds at the schema's limit and constrains past it",
           "[agent][bitlocker_linux_parsers]") {
-    CHECK_FALSE(parse_dm_uuid("dm-9", "").has_value());
-    CHECK_FALSE(parse_dm_uuid("dm-9", "CRYPT-LUKS2").has_value());
-    CHECK_FALSE(parse_dm_uuid("dm-9", "CRYPT-LUKS2-notactuallyhex-name").has_value());
-    CHECK_FALSE(parse_dm_uuid("dm-9", "CRYPT-LUKS2-a1b2c3d4e5f647a1b2c3d4e5f6a7b8c9-").has_value());
-}
-
-TEST_CASE("has_open_mapping matches a blkid-reported dashed UUID against a dashless dm/uuid",
-          "[agent][bitlocker_linux_parsers]") {
-    LuksBlockDevice device{"sda2", "a1b2c3d4-e5f6-47a1-b2c3-d4e5f6a7b8c9"};
-    std::vector<DmCryptMapping> mappings = {
-        {"dm-0", "cryptroot", "LUKS2", "a1b2c3d4e5f647a1b2c3d4e5f6a7b8c9"},
+    const auto names = [](std::size_t n) {
+        std::vector<std::string> v;
+        for (std::size_t i = 0; i < n; ++i)
+            v.push_back("sd" + std::to_string(i));
+        return v;
     };
-    CHECK(has_open_mapping(device, mappings));
+    yuzu::shared::ConstraintAccumulator at_cap;
+    CHECK(luks_state_rows(names(yuzu::shared::kProtectionMaxVolumes), {}, {}, {}, at_cap).size() ==
+          yuzu::shared::kProtectionMaxVolumes);
+    CHECK_FALSE(at_cap.any_failure());
+
+    yuzu::shared::ConstraintAccumulator over_cap;
+    CHECK(luks_state_rows(names(yuzu::shared::kProtectionMaxVolumes + 1), {}, {}, {}, over_cap).size() ==
+          yuzu::shared::kProtectionMaxVolumes);
+    CHECK(over_cap.reason() == "bitlocker:volume_rows_capped");
 }
 
-TEST_CASE("has_open_mapping matches case-insensitively",
+TEST_CASE("record_unread: only EACCES or EPERM on a listed device is a refusal",
           "[agent][bitlocker_linux_parsers]") {
-    LuksBlockDevice device{"sda2", "A1B2C3D4-E5F6-47A1-B2C3-D4E5F6A7B8C9"};
-    std::vector<DmCryptMapping> mappings = {
-        {"dm-0", "cryptroot", "LUKS2", "a1b2c3d4e5f647a1b2c3d4e5f6a7b8c9"},
+    yuzu::shared::ConstraintAccumulator nothing;
+    CHECK_FALSE(record_unread(false, {}, nothing));
+    CHECK_FALSE(nothing.any_failure());
+
+    for (const int err : {EACCES, EPERM}) {
+        CAPTURE(err);
+        yuzu::shared::ConstraintAccumulator constraint;
+        CHECK(record_unread(false, {err}, constraint));
+    }
+}
+
+TEST_CASE("record_unread: every part of the scan that did not complete is its own closed token",
+          "[agent][bitlocker_linux_parsers]") {
+    const auto reason_of = [](bool listing_failed, std::vector<int> unread) {
+        yuzu::shared::ConstraintAccumulator constraint;
+        CHECK_FALSE(record_unread(listing_failed, unread, constraint));
+        return constraint.reason();
     };
-    CHECK(has_open_mapping(device, mappings));
+    CHECK(reason_of(true, {}) == "bitlocker:block_listing_failed");
+    // A listed device with no /dev node is a device not read.
+    CHECK(reason_of(false, {ENOENT}) == "bitlocker:device_open_failed");
+    CHECK(reason_of(false, {EIO, ENXIO}) == "bitlocker:device_open_failed");
+    CHECK(reason_of(true, {EBUSY}) ==
+          "bitlocker:block_listing_failed,bitlocker:device_open_failed");
 }
 
-TEST_CASE("has_open_mapping is false when no mapping matches (closed volume)",
+TEST_CASE("scan_refusal: a scan that did not complete or was refused yields no row",
           "[agent][bitlocker_linux_parsers]") {
-    LuksBlockDevice device{"sdb1", "11111111-2222-3333-4444-555555555555"};
-    std::vector<DmCryptMapping> mappings = {
-        {"dm-0", "cryptroot", "LUKS2", "a1b2c3d4e5f647a1b2c3d4e5f6a7b8c9"},
-    };
-    CHECK_FALSE(has_open_mapping(device, mappings));
-}
-
-TEST_CASE("has_open_mapping is false against an empty mapping list",
-          "[agent][bitlocker_linux_parsers]") {
-    LuksBlockDevice device{"sda2", "a1b2c3d4-e5f6-47a1-b2c3-d4e5f6a7b8c9"};
-    CHECK_FALSE(has_open_mapping(device, {}));
-}
-
-TEST_CASE("format_volume_row keeps the pre-migration 4-token shape",
-          "[agent][bitlocker_linux_parsers]") {
-    CHECK(format_volume_row("sda2", true) == "volume|sda2|crypto_LUKS|active");
-    CHECK(format_volume_row("sda2", false) == "volume|sda2|crypto_LUKS|inactive");
+    using yuzu::bitlocker::linux_dm::ScanRefusal;
+    for (const std::string failure :
+         {"luks:deadline_exceeded", "luks:call_in_progress", "luks:abandoned_call_pending",
+          "luks:unsupported"}) {
+        CAPTURE(failure);
+        yuzu::shared::ConstraintAccumulator constraint;
+        CHECK(scan_refusal(failure, false, {}, constraint) ==
+              ScanRefusal{YUZU_RESULT_STATUS_CONSTRAINED, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                          failure});
+    }
+    yuzu::shared::ConstraintAccumulator refused;
+    CHECK(scan_refusal("", false, {EACCES}, refused) ==
+          ScanRefusal{YUZU_RESULT_STATUS_PERMISSION_DENIED, YUZU_RESULT_COMPLETENESS_PARTIAL,
+                      "bitlocker:block_devices_unreadable"});
+    // A device missed for another reason leaves the rows as the answer, and it is constrained.
+    yuzu::shared::ConstraintAccumulator missed;
+    CHECK_FALSE(scan_refusal("", false, {EIO}, missed).has_value());
+    CHECK(missed.reason() == "bitlocker:device_open_failed");
+    yuzu::shared::ConstraintAccumulator clean;
+    CHECK_FALSE(scan_refusal("", false, {}, clean).has_value());
+    CHECK_FALSE(clean.any_failure());
 }

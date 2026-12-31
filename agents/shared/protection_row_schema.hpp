@@ -48,8 +48,11 @@ inline constexpr std::array<std::string_view, 4> kProtectionSections = {
     kProtectionAvProductSection, kProtectionAvStatusSection, kProtectionEncryptionSection,
     kProtectionServiceSection};
 
-/// Rows per section and bytes per field. The blob cap (16 KiB, sync_source_protection.hpp) holds
-/// the worst case at or under 80 %.
+/// The cap on one report's blob: the agent renders under it and the server refuses a report over
+/// it (protection_ingestion.hpp keeps its own copy, pinned equal by test_protection_schema_parity).
+inline constexpr std::size_t kProtectionMaxBlobBytes = 16u * 1024;
+
+/// Rows per section and bytes per field. The blob cap holds the worst case at or under 80 %.
 inline constexpr std::size_t kProtectionMaxAvProducts = 16;
 inline constexpr std::size_t kProtectionMaxAvStatusRows = 1;
 inline constexpr std::size_t kProtectionMaxVolumes = 64;

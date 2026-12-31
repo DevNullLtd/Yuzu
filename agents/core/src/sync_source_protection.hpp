@@ -43,10 +43,10 @@ struct ProtectionSection {
     std::vector<std::vector<std::string>> rows;
 };
 
-/// The server's cap on one report (protection_ingestion.cpp restates it and must stay equal). The
+/// The server's cap on one report (the shared schema header names it). The
 /// blob is a `cfg` record, then per section a `st` status record and, at level `ok`, one record per
 /// row: unit separator (0x1F) between fields, record separator (0x1E) after each record.
-inline constexpr std::size_t kProtectionMaxBlobBytes = 16u * 1024;
+inline constexpr std::size_t kProtectionMaxBlobBytes = yuzu::shared::kProtectionMaxBlobBytes;
 
 /// The largest blob the schema's own caps allow: `cfg|schema|2`, four status records with a full
 /// section name, level and reason, 16 products and 64 volumes at their widest, one av_status row
@@ -67,12 +67,13 @@ static_assert(kProtectionWorstCaseBlobBytes * 10 <= kProtectionMaxBlobBytes * 8,
 
 /// Parse one plugin answer (`text`, the captured output of `action`) into the schema rows of
 /// `section`. The answer must carry exactly one `status|<action>|...` row: none gives
-/// `unavailable|agent:no_status_row`, two or an unknown level `unavailable|agent:bad_status`; a
-/// `constrained` or `unsupported` row gives a status-only section carrying the row's tokens; only
-/// `supported` reads the rows. A row out of vocabulary or shape, a key seen twice and a second
-/// av_status row are dropped and the section becomes `unavailable|agent:rows_dropped=<n>`; more
-/// rows than the section's cap gives `unavailable|agent:row_cap`. Rows of any other kind are not
-/// part of the schema and are skipped. Pure.
+/// `unavailable|agent:no_status_row`; two, an unknown level or a status row of any width but four
+/// give `unavailable|agent:bad_status`; a `constrained` or `unsupported` row gives a status-only
+/// section carrying the row's tokens; only `supported` reads the rows. A row out of vocabulary or
+/// shape, a key seen twice and a second av_status row are dropped and the section becomes
+/// `unavailable|agent:rows_dropped=<n>`; more rows than the section's cap gives
+/// `unavailable|agent:row_cap`. Rows of any other kind are not part of the schema and are skipped.
+/// Pure.
 YUZU_EXPORT ProtectionSection parse_protection_rows(std::string_view section,
                                                      std::string_view action,
                                                      std::string_view text);

@@ -541,8 +541,9 @@ that kind is not already marked), then `cut=`. Match a token by its words, not b
 
 The hosts read lists the devices that report installed software but have no component section
 that reads `current`: a device that never sent one, one whose collection is switched off, one
-whose last section was status-only, one flagged `=part` or `cut=`, and a newly enrolled device
-until its second collection.
+whose last section was status-only, one flagged `=part` or `cut=`, one silent for more than 72
+hours (its last accepted installed-software report), and a newly enrolled device until its
+second collection.
 
 ```bash
 # Devices whose component inventory is incomplete (within your scope):
@@ -781,11 +782,19 @@ this is the agent's side.
   keeps the rows it already holds for that section and shows them with the status, so a plugin
   that fails one day does not erase the last good answer. One section failing does not stop the
   others when each plugin call answered. An `antivirus` or `bitlocker` call that gets no answer
-  within 60 seconds skips the whole cycle (`skip_backoff`, a retry one hour later), and the skip
-  is counted on `yuzu_fleet_inventory_sync_skipping{source="protection"}`. A `services.list` call
-  that gets no answer does not: the report is sent, and only the `service` section reads not
-  answered. A plugin that is not loaded is not a skip: its section reads `unavailable` and the
-  report is still sent.
+  within 60 seconds, or whose run was cut short by a deadline, a cancellation or a signal, skips the
+  whole cycle: nothing is sent and the stored report stands (`skip_backoff`, a retry one hour
+  later). An `antivirus` path check that does not answer within its deadline does the same, as does
+  a Windows anti-virus WMI query that runs past its deadline. So do these `bitlocker` answers:
+  `bitlocker:deadline_exceeded` (a Windows WMI deadline), `luks:deadline_exceeded`,
+  `luks:call_in_progress` and `luks:abandoned_call_pending` (the Linux scan) and
+  `subprocess_runner:deadline` (a macOS tool cut at its deadline). A check that stays blocked, such
+  as a Linux block device that stops answering, skips every cycle and every section until it returns
+  or the agent restarts. The skip is counted on
+  `yuzu_fleet_inventory_sync_skipping{source="protection"}`. A plugin that is not loaded is not a
+  skip: its section reads `unavailable` and the report is still sent. A `services.list` call that
+  gets no answer does not skip either: the report is sent, and only the `service` section reads not
+  answered.
 - **The `service` section's levels.** Only `ok` carries rows.
   - No settings document applied yet: `unavailable` with `agent:awaiting_settings`, and
     `services.list` is not called. A device that holds no settings document and whose effective
@@ -803,12 +812,14 @@ this is the agent's side.
     all).
 
   - `unavailable` with `agent:no_answer`: `services.list` gave no answer (still busy, refused or
-    past 60 seconds), or a `systemctl` or `launchctl` run hit the plugin's 20 second deadline. The
-    other sections are sent as usual.
+    past 60 seconds), or a `systemctl` or `launchctl` run hit the plugin's 20 second deadline, was
+    cancelled or was killed by a signal. The other sections are sent as usual.
 - **Where it runs.** Where the `antivirus`, `bitlocker` and `services` plugins are loaded. A plugin
   that is not loaded gives its section the level `unavailable` and the reason
-  `agent:plugin_not_loaded`. In this build neither the `antivirus` nor the `bitlocker` plugin
-  answers in the row schema, so those three sections carry a status and no rows.
+  `agent:plugin_not_loaded`. In this build the `antivirus` and `bitlocker` plugins answer in the row
+  schema, so a stored report carries rows for the two anti-virus sections and a row per volume the
+  `bitlocker` plugin reports (each encryptable volume on Windows, each LUKS device on Linux, each
+  APFS volume except Preboot, Recovery, VM, xART, Hardware and Update on macOS).
 - **How to opt out.** Switch off the `antivirus`, `bitlocker` or `services` plugin with the plugin
   kill switches. The switch is carried to the device with its other collection settings (see
   "Registered apps and the kill switch"), and the section it feeds reads `disabled` (the `service`
