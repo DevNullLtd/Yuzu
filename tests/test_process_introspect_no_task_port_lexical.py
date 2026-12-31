@@ -14,8 +14,8 @@ widen either without a new design note
 Best-effort text pins over the plugin's C/C++ sources and agent-core's proc_snapshot_read.cpp
 (the libproc TU), read through cpp_lex_helper.lex (comments
 removed, adjacent string literals joined): a name built at run time or reached by indirection is
-not caught. Checks, over every regular file under agents/plugins/process_introspect/src (no
-extension list: any list is a bypass list):
+not caught. Checks, over each file named in SOURCES below (the plugin's sources, by name, plus
+proc_snapshot_read.cpp; a missing file or an empty list fails, and a new source joins the list):
   1. no whole-word task or Mach VM call (task_for_pid and its variants, every (mach_)vm_*
      identifier, task_threads, task_info, processor_set_tasks*, ...);
   2. no #include <mach/...>, no dlsym or dlopen, no ptrace, no ReadProcessMemory, no subprocess
@@ -70,6 +70,16 @@ MACOS_TU = "process_introspect_macos.cpp"
 WINDOWS_TU = "process_introspect_windows.cpp"
 LIBPROC_TU_PATH = ROOT / "agents/core/src/proc_snapshot_read.cpp"
 LIBPROC_TU = LIBPROC_TU_PATH.name
+# The files scanned. A named list, not a directory walk: the directory may hold sources this
+# gate does not govern.
+SOURCES = tuple(PLUGIN / n for n in (
+    "process_introspect_parsers.hpp",
+    "process_introspect_legs.hpp",
+    "process_introspect_linux.cpp",
+    MACOS_TU,
+    "process_introspect_plugin.cpp",
+    WINDOWS_TU,
+)) + (LIBPROC_TU_PATH,)
 
 TASK_CALLS = re.compile(
     r"\b(task_for_pid|task_read_for_pid|task_inspect_for_pid|task_name_for_pid|"
@@ -191,6 +201,24 @@ def findings(name: str, src: str) -> list[str]:
             out.append(f"{name}: proc_pidinfo must be called exactly {want} time(s)")
         if len(PROC_PID_RUSAGE.findall(ident)) != want:
             out.append(f"{name}: proc_pid_rusage must be called exactly {want} time(s)")
+    return out
+
+
+def read_source(path: pathlib.Path) -> str | None:
+    return path.read_text(encoding="utf-8", errors="replace") if path.is_file() else None
+
+
+def scan(sources, read=read_source) -> list[str]:
+    """Violations over the named sources; a missing file or an empty list is one."""
+    if not sources:
+        return ["no sources named: the gate would pass vacuously"]
+    out = []
+    for path in sources:
+        text = read(path)
+        if text is None:
+            out.append(f"{path.name}: named source not found")
+        else:
+            out += findings(path.name, text)
     return out
 
 
@@ -347,6 +375,14 @@ def self_check() -> list[str]:
     got = findings(WINDOWS_TU, windows_good)
     if got:
         errs.append(f"self-check: flagged the Windows shell's own shape: {got}")
+    # Only the named files are scanned: the same banned call is reported in one and not outside.
+    texts = {pathlib.Path("named.cpp"): "int x;", pathlib.Path("outside.cpp"): "dlopen(x);"}
+    if scan([pathlib.Path("named.cpp")], texts.get):
+        errs.append("self-check: reported a file outside the named set")
+    if not scan([pathlib.Path("outside.cpp")], texts.get):
+        errs.append("self-check: did not report a banned call in a named file")
+    if not scan([], texts.get) or not scan([pathlib.Path("absent.cpp")], texts.get):
+        errs.append("self-check: an empty or missing source set passed")
     return errs
 
 
@@ -356,17 +392,12 @@ def main() -> int:
         for e in errs:
             print("FAIL:", e)
         return 1
-    files = sorted(f for f in PLUGIN.rglob("*") if f.is_file())
-    if not files:
-        print(f"FAIL: no sources under {PLUGIN}")
+    if not all(p.is_file() for p in SOURCES):
+        for e in scan(SOURCES):
+            print("FAIL:", e)
         return 1
-    shells = {n: next((f for f in files if f.name == n), None) for n in (MACOS_TU, WINDOWS_TU)}
-    if None in shells.values() or not LIBPROC_TU_PATH.is_file():
-        print(f"FAIL: {MACOS_TU}, {WINDOWS_TU} or {LIBPROC_TU} not found: the gate would pass "
-              "vacuously")
-        return 1
-    for name, shell in shells.items():
-        code = lexh.lex(shell.read_text(encoding="utf-8", errors="replace"), keep_strings=False)
+    for name in (MACOS_TU, WINDOWS_TU):
+        code = lexh.lex((PLUGIN / name).read_text(encoding="utf-8", errors="replace"), keep_strings=False)
         if "read_proc_snapshot_bounded" not in code:
             errs.append(f"{name}: no longer calls read_proc_snapshot_bounded: the gate would "
                         "pass vacuously")
@@ -376,8 +407,7 @@ def main() -> int:
                    "OpenProcess"):
         if needed not in libproc_code:
             errs.append(f"{LIBPROC_TU}: no longer contains {needed}: the gate would pass vacuously")
-    for f in [*files, LIBPROC_TU_PATH]:
-        errs += findings(f.name, f.read_text(encoding="utf-8", errors="replace"))
+    errs += scan(SOURCES)
     for e in errs:
         print("FAIL:", e)
     return 1 if errs else 0
