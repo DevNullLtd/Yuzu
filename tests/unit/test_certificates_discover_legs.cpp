@@ -30,10 +30,12 @@
 #include <yuzu/agent/file_content_read.hpp>
 
 #include <fs_walk_posix.hpp>
+#include <certificates_discover_linux_plan.hpp>
 #include <fs_walk_win.hpp> // the pure FILETIME helpers compile on every OS
 
 #include "cert_budget_shims.hpp"
 #include "cert_corpus_fixtures.hpp"
+#include "certificates_counting_fakes.hpp"
 #include "test_helpers.hpp"
 
 #include <openssl/x509.h>
@@ -63,14 +65,9 @@ namespace fs = std::filesystem;
 namespace corpus = yuzu::test::certcorpus;
 namespace win = yuzu::certificates_win;
 
-namespace {
+using yuzu::test::certcorpus::raw_of;
 
-std::string raw_of(const std::string& hex) {
-    std::string out;
-    for (std::size_t i = 0; i + 1 < hex.size(); i += 2)
-        out += static_cast<char>(std::stoi(hex.substr(i, 2), nullptr, 16));
-    return out;
-}
+namespace {
 
 std::string pem(const std::string& label, const std::string& der) {
     const std::string b64 = yuzu::shared::base64_encode(der);
@@ -2537,4 +2534,102 @@ TEST_CASE("held leg: a plan under another key replaces the leg, and the first le
     r.take("root-b"); // another plan
     CHECK(first.expired());
     CHECK(r.alive());
+}
+
+TEST_CASE("discover p11-kit root: a directory of other names is listed and only the .p11-kit file is read",
+          "[certificates_discover_legs]") {
+    const std::string dir(cd::kLinuxP11KitRoots[0]);
+    const std::string stanza = "[p11-kit-object-v1]\nlabel: \"x\"\n" + pem("CERTIFICATE", raw_of(corpus::kEd25519Hex));
+    const auto sliced = [&](yuzu::test::certcount::CountingFs& tree) {
+        std::vector<cd::Source> plan;
+        for (auto& s : cd::linux_store_plan(std::vector<std::string>{},
+                                            [&](std::vector<std::string>) { return tree.leg(); }))
+            if (s.id == "linux:p11kit:" + dir)
+                plan.push_back(std::move(s));
+        REQUIRE(plan.size() == 1);
+        const cd::Request req = cd::parse_request([](std::string_view) { return std::string{}; });
+        cd::SliceEnv env;
+        env.request = &req;
+        env.make_plan = [&] { return plan; };
+        env.key.value = [] {
+            yuzu::shared::sealed_token::Key k{};
+            k.fill(0x33);
+            return k;
+        }();
+        env.decode = [](sc::Kind, std::span<const unsigned char> b, std::optional<std::int64_t> as_of, sc::Budget&) {
+            return yuzu::cert_x509::decode_x509(b, as_of);
+        };
+        std::vector<std::string> rows;
+        REQUIRE(cd::run_slice(env, [&](std::string_view r) { rows.emplace_back(r); }).exit_code == 0);
+        return rows;
+    };
+    yuzu::test::certcount::CountingFs alone;
+    alone.add(dir + "/anchor.p11-kit", stanza);
+    const auto control = sliced(alone);
+    REQUIRE(std::ranges::any_of(control, [](const std::string& r) { return r.starts_with("cert|"); }));
+
+    yuzu::test::certcount::CountingFs crowded;
+    crowded.add(dir + "/anchor.p11-kit", stanza);
+    for (int i = 0; i < 100; ++i) // a certificate under another name: read, it would add rows
+        crowded.add(dir + "/other" + std::to_string(i) + ".pem", pem("CERTIFICATE", raw_of(corpus::kEcCaHex)));
+    CHECK(sliced(crowded) == control); // the rows and the coverage counts
+    CHECK(crowded.total_reads() == 1);
+    CHECK(crowded.reads_of(dir + "/anchor.p11-kit") == 1);
+}
+
+TEST_CASE("discover file leg: a directory of key files is listed once for their key presence however many it holds",
+          "[certificates_discover_legs]") {
+    yuzu::test::certcount::CountingFs tree;
+    const std::string one = pem("CERTIFICATE", raw_of(corpus::kEd25519Hex));
+    for (const char* dir : {"/keys/a", "/keys/b"})
+        for (int i = 0; i < 300; ++i)
+            tree.add(dir + std::string("/k") + std::to_string(1000 + i) + ".pub", one);
+    tree.add("/keys/a/k1000", "x"); // the named file of one public file of each directory
+    tree.add("/keys/b/k1299", "x");
+    cd::FileRoot root = yuzu::test::certcount::counting_root(
+        "/keys", [](const std::string& name) { return name.ends_with(".pub") ? cd::Admit::read : cd::Admit::skip; });
+    root.key_sibling = [](const std::string& name) { return name.substr(0, name.size() - 4); };
+    const auto walked = yuzu::test::certcount::walk_source(cd::file_reader(std::move(root), tree.leg()));
+    REQUIRE(walked.items.size() == 600);
+    CHECK(walked.reads > 2); // the listing is kept across the read calls of the reader, not only within one
+    CHECK(tree.lists_of("/keys/a") == 1);
+    CHECK(tree.lists_of("/keys/b") == 1);
+}
+
+#if !defined(_WIN32)
+TEST_CASE("discover file leg: the refused-mount list is prepared once per leg however many files and copies read",
+          "[certificates_discover_legs]") {
+    yuzu::test::TempDir tmp{"yuzu_test_certprep_"};
+    REQUIRE(fs::create_directories(tmp.path));
+    const fs::path root = fs::canonical(tmp.path);
+    std::vector<std::string> mounts;
+    for (int i = 0; i < 1000; ++i)
+        mounts.push_back("/mnt/m" + std::to_string(i));
+    const std::size_t before = yuzu::agent::detail::refused_mounts_prepared_for_test();
+    const cd::FileLeg leg = cd::make_posix_file_leg(mounts, {});
+    const cd::FileLeg copy = leg;
+    CHECK(yuzu::agent::detail::refused_mounts_prepared_for_test() == before); // a leg never read through prepares none
+    for (int i = 0; i < 20; ++i) {
+        const fs::path file = root / ("f" + std::to_string(i));
+        write_file(file, "x");
+        CHECK(leg.read_chunk(file.string(), 0, 16).status == cd::rd::ReadStatus::ok);
+        CHECK(copy.read_chunk(file.string(), 0, 16).status == cd::rd::ReadStatus::ok);
+    }
+    CHECK(yuzu::agent::detail::refused_mounts_prepared_for_test() - before == 1);
+    CHECK(leg.read_chunk("/mnt/m7/x", 0, 16).status == cd::rd::ReadStatus::mount_refused);
+}
+#endif
+
+TEST_CASE("discover file leg: a file that only carries certificates is no certificate file, and says nothing",
+          "[certificates_discover_legs]") {
+    yuzu::test::certcount::CountingFs tree;
+    const std::string der = raw_of(corpus::kEd25519Hex);
+    tree.add("/r/a.mobileprovision", "<plist version=\"1.0\"><dict><key>DeveloperCertificates</key><array><data>" +
+                                         yuzu::shared::base64_encode(der) + "</data></array></dict></plist>");
+    tree.add("/r/b.jwk", "{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\"}");
+    tree.add("/r/c.pem", pem("CERTIFICATE", der)); // the control: the one file discover reads certificates from
+    const auto walked = yuzu::test::certcount::walk_source(
+        cd::file_reader(yuzu::test::certcount::counting_root("/r"), tree.leg()));
+    CHECK(walked.gaps.empty());
+    CHECK(walked.items.size() == 1);
 }

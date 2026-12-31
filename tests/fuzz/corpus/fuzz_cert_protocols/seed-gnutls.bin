@@ -1,0 +1,5 @@
+[overrides]
+secure-hash = sha256
+disabled-version = tls1.0
+[priorities]
+SYSTEM = NORMAL:-VERS-TLS1.0

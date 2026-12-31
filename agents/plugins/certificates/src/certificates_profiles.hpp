@@ -256,7 +256,8 @@ inline void walk_payloads(xmlNodePtr array, int depth, Walk& w) {
         return out;
     certificates_protocols::detail::XmlDocGuard g{xmlReadMemory(bytes.data(), static_cast<int>(bytes.size()),
                                                                 "profile.plist", nullptr,
-                                                                XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING)};
+                                                                XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING |
+                                                                    XML_PARSE_NODICT)};
     if (g.d == nullptr || (g.d->intSubset != nullptr && (g.d->intSubset->entities != nullptr ||
                                                          g.d->intSubset->pentities != nullptr)))
         return out;

@@ -1,0 +1,4 @@
+network={
+  key_mgmt=WPA-EAP
+  ca_cert="/etc/a.pem"
+}
