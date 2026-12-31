@@ -767,6 +767,8 @@ yuzu_server_core_lib = static_library(
     'src/outbound_circuit_breaker.cpp', # outbound REST engine (PR 2.2): per-connection circuit breaker (in memory, no I/O; caller: the sender)
     'src/outbound_submitter_authority.cpp', # outbound REST engine (PR 1.8): the send-time submitter check (caller: the sender wiring)
     'src/outbound_submitter_authority_reads.cpp', # outbound REST engine (PR 1.8): the production reads behind that check (caller: server.cpp)
+    'src/outbound_submit_batch.cpp', # outbound REST engine: many submits in one call, shape, runner and answer (callers: outbound_request_routes.cpp, mcp_tools_outbound.cpp)
+    'src/outbound_submit_batch_ticket.cpp', # outbound REST engine: the approval ticket of a batch (caller: mcp_server.cpp)
     'src/outbound_submit_ticket.cpp', # outbound REST engine (PR 1.8): MCP submit arguments, approval ticket subject and gate checks (callers: mcp_server.cpp, mcp_tools_outbound.cpp)
     'src/app_shell.cpp',
     'src/enrolment_render.cpp', # Groups and enrolment page: pure enrolment fragment renderers
