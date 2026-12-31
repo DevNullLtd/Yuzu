@@ -925,6 +925,12 @@ def core_problems(core_srcs):
     return found
 
 
+@functools.lru_cache(maxsize=None)
+def wired_counts(code, site, then):
+    """(sites, handled) for one WIRED row. Cached: every self-test edit reruns the whole gate."""
+    return tuple(len(re.findall(p, code)) for p in (site, site + then))
+
+
 def problems(srcs, table, seam_names):
     found, counts = [], {}
     seam = re.compile(r"\b(" + "|".join(sorted(seam_names)) + r")\b")
@@ -943,7 +949,7 @@ def problems(srcs, table, seam_names):
                          "GRANDFATHERED (and the table in ADR-3008)")
     for name, site, then, expected in WIRED:
         code = blank(srcs.get(name, ""))
-        sites, handled = (len(re.findall(p, code)) for p in (site, site + then))
+        sites, handled = wired_counts(code, site, then)
         if (sites, handled) != (expected, expected):
             found.append(f"{name}: {handled} of {sites} `{site}` sites are handled, {expected} "
                          "expected: keep the bounded-answer wiring (ADR-3008)")
