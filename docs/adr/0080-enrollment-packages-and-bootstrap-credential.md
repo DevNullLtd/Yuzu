@@ -1,9 +1,10 @@
-# ADR-0077: Enrollment packages: the certificate an agent carries before its first connection
+# ADR-0080: Enrollment packages: the certificate an agent carries before its first connection
 
 - **Status:** Proposed. Decisions taken by Nathan Dornbrook on 2026-12-06 (the package itself, and later the same day the domain-joined Windows route and the credential's life after enrollment); the ADR is ratified with ADR-0074's wave 0 sign-off. Text marked as from the governance review of 2026-12-06, to be confirmed at the wave 0 sign-off, is the review's; Nathan Dornbrook confirmed the review's changes later on 2026-12-06, so that text now reads as confirmed, and the markers stay as a record of where it came from. Text this ADR marks as the design of a later slice, for its review to confirm, is not yet confirmed; the Gate 8 additions to section 4 were signed off by him on 2026-12-06 (ADR-0074, update of 2026-12-06, item 27), and the retirement paragraph in section 4 is his decision of the same day (item 28).
 - **Shipped:** nothing. Today an agent enrolls over a port that does not require a client certificate (see Context). Do not cite this ADR as a current capability.
 - **Date:** 2026-12-06 (ML-DSA deferred by Nathan Dornbrook on 2026-12-08: "Update (2026-12-08)" at the end; his later decisions of 2026-12-08 and 2026-12-09 on the reported elliptic-curve weakness: the two updates after it)
 - **Authors:** Nathan Dornbrook
+- **Renumbered:** from 0077 on 2026-12-29, because `0077-outbound-connection-store.md` took that number first. The governance ledgers of PR #6703 still cite it as ADR-0077.
 - **Supersedes:** nothing. Supplies the credential that ADR-0074's update of 2026-12-06 (one mutual-TLS agent port, D2) requires.
 - **Related:**
   - ADR-0074 (gateway transport security and topology), its updates of 2026-12-06 to D2, D3, D4, D6, D7 and D8.
