@@ -38,7 +38,9 @@ inline constexpr std::size_t kDescriptorNameCap = 4096;                    ///< 
 inline constexpr std::size_t kProcNetTableCap = std::size_t{8} << 20;      ///< one /proc/net table
 inline constexpr std::size_t kMountInfoCap = std::size_t{1} << 20;         ///< this process's mount table
 
-enum class DescriptorKind : std::uint8_t { file, directory, pipe, socket, device, other };
+/// `mapped` is not a descriptor: it is a file a process has mapped as code (mapped_files.hpp), in a
+/// listing of its own.
+enum class DescriptorKind : std::uint8_t { file, directory, pipe, socket, device, other, mapped };
 
 /// Whether the object still has a name in the filesystem.
 enum class LinkState : std::uint8_t { linked, unlinked, unknown };

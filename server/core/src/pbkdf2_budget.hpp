@@ -25,10 +25,17 @@
 ///     session holder cannot fill even that. The split with kUnauthenticated is fixed (no
 ///     borrowing), so neither class can fill the main share and starve /login or step-up.
 ///   - kReserved (a login-route or sign-in MFA recovery-code hash from a reserved
-///     source, #10879) is a small EXTRA lane of kReservedLaneSlots outside C, with no per-source or per-principal
-///     sub-budget. The caller tries it first and falls back to the ordinary class when it is
-///     full, so other sources filling every lane above cannot stop a reserved source hashing.
-///     It does not count toward `in_flight()` or the peak.
+///     source, #10879) is a small EXTRA lane of kReservedLaneSlots outside C, with no per-source or
+///     per-principal sub-budget. The caller tries it first and falls back to the ordinary class
+///     when it is full, so other sources filling every lane above cannot stop a reserved source
+///     hashing. It does not count toward `in_flight()` or the peak.
+///   - kDevice (a login-route or sign-in MFA recovery-code hash carrying a known-device cookie,
+///     #8307) is another small EXTRA lane of `lanes_for_cap(C).device` = min(4, max(1, C/8))
+///     slots outside C, taken only after the ordinary class refused: one slot per account key and
+///     at most one admission per key per `kDeviceMinInterval`. Callers use `try_acquire_device`,
+///     keyed on the account id and password tag of a VERIFIED cookie; idle entries older than
+///     the interval are dropped, so the state holds only recent and in-flight keys. It does not
+///     count toward `in_flight()` or the peak.
 /// Per-source keys are per class ("bg:" prefix for break-glass), so an unauthenticated hash from
 /// an address never blocks that address's break-glass attempt and vice versa.
 /// Header-only, no I/O.
@@ -36,6 +43,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -50,8 +58,13 @@ inline constexpr int kBreakGlassLaneMax = 4;
 /// Slots of the reserved-source lane, on top of the cap.
 inline constexpr int kReservedLaneSlots = 2;
 
-enum class Pbkdf2Class { kUnauthenticated, kAuthenticated, kBreakGlass, kReserved };
-enum class Pbkdf2Refusal { kNone, kPerSource, kPerPrincipal, kClassFull, kGlobalFull };
+/// Upper bound of the known-device lane (the lane is min(this, max(1, cap/8))).
+inline constexpr int kDeviceLaneMax = 4;
+/// Least time between two device-lane admissions of one account.
+inline constexpr std::chrono::milliseconds kDeviceMinInterval{1000};
+
+enum class Pbkdf2Class { kUnauthenticated, kAuthenticated, kBreakGlass, kReserved, kDevice };
+enum class Pbkdf2Refusal { kNone, kPerSource, kPerPrincipal, kClassFull, kGlobalFull, kRate };
 
 class Pbkdf2Budget {
 public:
@@ -79,13 +92,15 @@ public:
         int main;
         int authenticated;
         int unauthenticated;
+        int device;
     };
     static Lanes lanes_for_cap(int cap) {
         const int c = cap < 4 ? 4 : cap;
         const int bg = bg_cap(c);
         const int main = c - bg;
         const int auth = std::max(1, main / 2);
-        return {bg, main, auth, std::max(1, main - auth)};
+        return {bg, main, auth, std::max(1, main - auth),
+                std::min(kDeviceLaneMax, std::max(1, c / 8))};
     }
     /// Slots of the break-glass floor, and the bound on the other two classes together.
     int break_glass_cap() const { return bg_cap(cap()); }
@@ -95,6 +110,11 @@ public:
     void set_per_principal_cap(int c) {
         std::lock_guard lk(mu_);
         per_principal_cap_ = c < 1 ? 1 : c;
+    }
+    /// Test seam for the per-account device admission interval (production keeps the default).
+    void set_device_min_interval(std::chrono::milliseconds d) {
+        std::lock_guard lk(mu_);
+        device_interval_ = d;
     }
     int in_flight() const {
         std::lock_guard lk(mu_);
@@ -149,6 +169,9 @@ public:
             ++reserved_;
             return Slot{this, cls, std::string{}};
         }
+        // The device lane has its own entry (`try_acquire_device`): it is never an ordinary class.
+        if (cls == Pbkdf2Class::kDevice)
+            return Slot{Pbkdf2Refusal::kClassFull};
         // Build everything that can throw (the key copy) BEFORE touching a counter, so a
         // bad_alloc cannot leak a slot.
         std::string key = cls == Pbkdf2Class::kAuthenticated ? principal
@@ -198,7 +221,34 @@ public:
         return Slot{this, cls, std::move(key)};
     }
 
+    /// A device-lane slot for `key`, the account key of a verified known-device cookie.
+    [[nodiscard]] Slot try_acquire_device(std::string key) {
+        std::lock_guard lk(mu_);
+        const auto now = std::chrono::steady_clock::now();
+        std::erase_if(device_accounts_, [&](const auto& e) {
+            return !e.second.in_flight && now - e.second.admitted_at >= device_interval_;
+        });
+        const auto it = device_accounts_.find(key);
+        if (it != device_accounts_.end())
+            return Slot{it->second.in_flight ? Pbkdf2Refusal::kPerPrincipal : Pbkdf2Refusal::kRate};
+        if (device_ >= lanes_for_cap(cap_).device)
+            return Slot{Pbkdf2Refusal::kClassFull};
+        device_accounts_.try_emplace(key, DeviceAccountState{now, true}); // may throw first
+        ++device_;
+        return Slot{this, Pbkdf2Class::kDevice, std::move(key)};
+    }
+    /// Test seam: how many account keys the device lane holds state for.
+    std::size_t device_state_count() const {
+        std::lock_guard lk(mu_);
+        return device_accounts_.size();
+    }
+
 private:
+    struct DeviceAccountState {
+        std::chrono::steady_clock::time_point admitted_at{};
+        bool in_flight{false};
+    };
+
     static int bg_cap(int cap) {
         return std::min(kBreakGlassLaneMax, std::max(1, std::max(1, cap / 2) / 2));
     }
@@ -207,6 +257,13 @@ private:
         std::lock_guard lk(mu_);
         if (cls == Pbkdf2Class::kReserved) {
             --reserved_;
+            return;
+        }
+        if (cls == Pbkdf2Class::kDevice) {
+            --device_;
+            // The entry stays: it carries the admission time, until the next acquire drops it.
+            if (auto it = device_accounts_.find(key); it != device_accounts_.end())
+                it->second.in_flight = false;
             return;
         }
         --total_;
@@ -227,6 +284,9 @@ private:
     int break_glass_{0};
     int auth_{0};
     int reserved_{0};
+    int device_{0};
+    std::chrono::milliseconds device_interval_{kDeviceMinInterval};
+    std::unordered_map<std::string, DeviceAccountState> device_accounts_;
     int per_principal_cap_{3};
     std::unordered_map<std::string, int> per_principal_;
     std::unordered_map<std::string, int> per_source_;
@@ -240,6 +300,7 @@ struct LoginSizing {
     int break_glass_lane;       // min(4, cap/4), one per source address
     int unauthenticated_lane;
     int authenticated_lane;
+    int device_lane;            // min(4, max(1, cap/8)), outside the cap
     bool small_pool;            // pool < 64: the lanes are reduced
     bool per_source_covers_lane; // per-source cap >= unauthenticated lane: one address can fill it
     bool pool_crowded;          // cap >= pool: logins alone can occupy every worker
@@ -253,6 +314,7 @@ inline LoginSizing login_sizing(std::size_t pool, int per_source_cap) {
             ln.break_glass,
             ln.unauthenticated,
             ln.authenticated,
+            ln.device,
             pool < 64 || ln.break_glass < kBreakGlassLaneMax,
             per_source_cap >= ln.unauthenticated,
             static_cast<std::size_t>(cap) >= pool};
@@ -264,6 +326,8 @@ inline const char* to_string(Pbkdf2Refusal r) {
     case Pbkdf2Refusal::kPerPrincipal: return "per_principal";
     case Pbkdf2Refusal::kClassFull: return "class_full";
     case Pbkdf2Refusal::kGlobalFull: return "global_full";
+    case Pbkdf2Refusal::kRate:
+        return "rate";
     default: return "none";
     }
 }

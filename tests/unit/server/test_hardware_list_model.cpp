@@ -474,7 +474,7 @@ TEST_CASE("hardware_row_json: agent_version/ips/dex_score render null when blank
     r.ips.clear();
     r.dex_score = -1;
 
-    const auto j = hardware_row_json(r);
+    const auto j = hardware_row_json(r, 0);
     CHECK(j["agent_version"].is_null());
     CHECK(j["ips"].is_null());
     CHECK(j["dex_score"].is_null());
@@ -487,7 +487,7 @@ TEST_CASE("hardware_row_json: agent_version/ips/dex_score render real values whe
     r.ips = {"10.0.0.1"};
     r.dex_score = 87;
 
-    const auto j = hardware_row_json(r);
+    const auto j = hardware_row_json(r, 0);
     CHECK(j["agent_version"] == "0.14.0");
     CHECK(j["ips"] == nlohmann::json::array({"10.0.0.1"}));
     CHECK(j["dex_score"] == 87);
@@ -498,7 +498,7 @@ TEST_CASE("hardware_row_json: arch renders null only when BOTH the self-report a
     InventoryDeviceRow r = make_row("a1");
     r.arch.clear();
     r.ci_arch.clear();
-    CHECK(hardware_row_json(r)["arch"].is_null());
+    CHECK(hardware_row_json(r, 0)["arch"].is_null());
 }
 
 TEST_CASE("hardware_row_json: arch falls back to ci_arch when the self-report is empty",
@@ -506,7 +506,7 @@ TEST_CASE("hardware_row_json: arch falls back to ci_arch when the self-report is
     InventoryDeviceRow r = make_row("a1");
     r.arch.clear();
     r.ci_arch = "aarch64";
-    CHECK(hardware_row_json(r)["arch"] == "aarch64");
+    CHECK(hardware_row_json(r, 0)["arch"] == "aarch64");
 }
 
 TEST_CASE("hardware_row_json: arch prefers the self-report over ci_arch when both are present",
@@ -514,7 +514,7 @@ TEST_CASE("hardware_row_json: arch prefers the self-report over ci_arch when bot
     InventoryDeviceRow r = make_row("a1");
     r.arch = "x86_64";
     r.ci_arch = "aarch64"; // stale device-CI sync — self-report wins
-    CHECK(hardware_row_json(r)["arch"] == "x86_64");
+    CHECK(hardware_row_json(r, 0)["arch"] == "x86_64");
 }
 
 TEST_CASE("hardware_row_json: blank/unknown ci_* sentinels render null, ci_present false",
@@ -522,13 +522,60 @@ TEST_CASE("hardware_row_json: blank/unknown ci_* sentinels render null, ci_prese
     InventoryDeviceRow r = make_row("a1");
     r.ci_serial = "unknown";
     r.ci_model.clear();
-    const auto j = hardware_row_json(r);
+    const auto j = hardware_row_json(r, 0);
     CHECK(j["serial"].is_null());
     CHECK(j["model"].is_null());
     CHECK(j["ci_present"] == false);
 }
 
+// ── derive_device_status ─────────────────────────────────────────────────────
+
+TEST_CASE("derive_device_status: the 72 h window, and an unknown time is never current",
+          "[hardware][model]") {
+    constexpr std::int64_t kNow = 1'800'000'000'000;
+    constexpr std::int64_t kWindowMs = 259'200'000;
+    CHECK(derive_device_status(kNow - kWindowMs + 1000, kNow) == "current");
+    CHECK(derive_device_status(kNow - kWindowMs, kNow) == "current");
+    CHECK(derive_device_status(kNow - kWindowMs - 1000, kNow) == "unconfirmed");
+    CHECK(derive_device_status(0, kNow) == "unconfirmed");
+    CHECK(derive_device_status(-1, kNow) == "unconfirmed");
+}
+
+TEST_CASE("hardware_row_json and hardware_ci_json carry the device status",
+          "[hardware][model][json]") {
+    constexpr std::int64_t kNowSecs = 1'800'000'000;
+    InventoryDeviceRow r = make_row("a1");
+    r.last_seen_ms = (kNowSecs - 60) * 1000;
+    CHECK(hardware_row_json(r, kNowSecs * 1000)["status"] == "current");
+    HardwareCiDetail d;
+    d.identity = r;
+    CHECK(hardware_ci_json(d, kNowSecs)["status"] == "current");
+
+    d.identity->last_seen_ms = (kNowSecs - 259'260) * 1000;
+    CHECK(hardware_row_json(*d.identity, kNowSecs * 1000)["status"] == "unconfirmed");
+    CHECK(hardware_ci_json(d, kNowSecs)["status"] == "unconfirmed");
+    d.identity.reset();
+    CHECK(hardware_ci_json(d, kNowSecs)["status"] == "unconfirmed");
+}
+
 // ── hardware_list_json ───────────────────────────────────────────────────────
+
+TEST_CASE("hardware_list_json: each row's status is derived against the caller's clock",
+          "[hardware][model][json]") {
+    constexpr std::int64_t kNowMs = 1'800'000'000'000;
+    InventoryDeviceRow fresh = make_row("a1");
+    fresh.last_seen_ms = kNowMs - 60'000;
+    InventoryDeviceRow silent = make_row("b1");
+    silent.last_seen_ms = kNowMs - 259'260'000;
+    HardwareListQuery q;
+    q.sort = "name";
+    q.limit = 50;
+    const auto j = hardware_list_json(build_hardware_list_page({fresh, silent}, q),
+                                      /*ci_degraded=*/false, /*devices_omitted=*/0,
+                                      /*tags_degraded=*/false, kNowMs);
+    CHECK(j["devices"][0]["status"] == "current");
+    CHECK(j["devices"][1]["status"] == "unconfirmed");
+}
 
 TEST_CASE("hardware_list_json: ci_degraded suppresses with_ci to null, never a stale count",
           "[hardware][model][json]") {
@@ -539,7 +586,7 @@ TEST_CASE("hardware_list_json: ci_degraded suppresses with_ci to null, never a s
     const auto page = build_hardware_list_page(roster, q);
 
     const auto j = hardware_list_json(page, /*ci_degraded=*/true, /*devices_omitted=*/3,
-                                      /*tags_degraded=*/true);
+                                      /*tags_degraded=*/true, /*now_ms=*/0);
     CHECK(j["ci_degraded"] == true);
     CHECK(j["tags_degraded"] == true);
     CHECK(j["devices_omitted"] == 3);
@@ -559,7 +606,7 @@ TEST_CASE("hardware_list_json: with_ci renders the real count when not degraded"
     const auto page = build_hardware_list_page(roster, q);
 
     const auto j = hardware_list_json(page, /*ci_degraded=*/false, /*devices_omitted=*/0,
-                                      /*tags_degraded=*/false);
+                                      /*tags_degraded=*/false, /*now_ms=*/0);
     CHECK(j["kpis"]["with_ci"] == 1);
     CHECK(j["ci_degraded"] == false);
     CHECK(j["tags_degraded"] == false);
@@ -582,7 +629,7 @@ TEST_CASE("hardware_list_json: a truncated roster is reported as a lower bound, 
     page.roster_truncated = true;
 
     const auto j = hardware_list_json(page, /*ci_degraded=*/false, /*devices_omitted=*/0,
-                                      /*tags_degraded=*/false);
+                                      /*tags_degraded=*/false, /*now_ms=*/0);
     CHECK(j["roster_truncated"] == true);
     CHECK(j["roster_cap"] == kOfflineRosterRowCap);
     CHECK(j["roster_cap"] == OfflineEndpointStore::kQueryRowCap);
@@ -778,6 +825,55 @@ TEST_CASE("hardware_ci_json: the v2 identity scalars are served and the - placeh
         REQUIRE(vj["ci"].contains(k));
         CHECK(vj["ci"][k].is_null());
     }
+}
+
+TEST_CASE("derive_vm_role: the closed table", "[hardware][model][vm_role]") {
+    using yuzu::server::derive_vm_role;
+    CHECK(derive_vm_role("no", "Latitude 7420") == "physical");
+    CHECK(derive_vm_role("no", "Cloud PC Enterprise 2vCPU/8GB/128GB") == "physical");
+    CHECK(derive_vm_role("yes", "VMware7,1") == "vm");
+    CHECK(derive_vm_role("yes", "Cloud PC Enterprise 2vCPU/8GB/128GB") == "cloud_pc");
+    CHECK(derive_vm_role("yes", "Windows 365 Frontline") == "cloud_pc");
+    CHECK(derive_vm_role("yes", "") == "vm");
+    CHECK(derive_vm_role("", "Cloud PC") == "unknown");
+    CHECK(derive_vm_role("maybe", "VMware7,1") == "unknown");
+}
+
+TEST_CASE("hardware_ci_json: the OS and posture values are served, and null when not sent",
+          "[hardware][model][json]") {
+    auto d = v2_detail({});
+    d.ci->value().os_display_version = "23H2";
+    d.ci->value().timezone = "GMT Standard Time";
+    d.ci->value().last_boot = "1700000040";
+    d.ci->value().os_install_date = "1650000000";
+    d.ci->value().directory_site = "HQ";
+    d.ci->value().encryption_summary = "full";
+    d.ci->value().mdm_enrolled = "true";
+    d.ci->value().mdm_provider = "mdm.example.com";
+    d.ci->value().vm_flag = "yes";
+    d.ci->value().hypervisor = "hyperv";
+    const auto j = hardware_ci_json(d, 0);
+    CHECK(j["ci"]["os_display_version"] == "23H2");
+    CHECK(j["ci"]["timezone"] == "GMT Standard Time");
+    CHECK(j["ci"]["last_boot"] == "1700000040");
+    CHECK(j["ci"]["os_install_date"] == "1650000000");
+    CHECK(j["ci"]["directory_site"] == "HQ");
+    CHECK(j["ci"]["encryption_summary"] == "full");
+    CHECK(j["ci"]["mdm_enrolled"] == "true");
+    CHECK(j["ci"]["mdm_provider"] == "mdm.example.com");
+    CHECK(j["ci"]["vm_flag"] == "yes");
+    CHECK(j["ci"]["hypervisor"] == "hyperv");
+    CHECK(j["ci"]["vm_role"] == "vm");
+
+    const auto blank = hardware_ci_json(v2_detail({}), 0);
+    for (const char* k : {"os_display_version", "timezone", "last_boot", "os_install_date",
+                          "directory_site", "encryption_summary", "mdm_enrolled", "mdm_provider",
+                          "vm_flag", "hypervisor"}) {
+        INFO(k);
+        REQUIRE(blank["ci"].contains(k));
+        CHECK(blank["ci"][k].is_null());
+    }
+    CHECK(blank["ci"]["vm_role"] == "unknown");
 }
 
 TEST_CASE("hardware_ci_json: a clean ok list section serves its rows keyed by the declared columns",
@@ -1468,10 +1564,10 @@ TEST_CASE("hardware_ci_json: a duplicated section kind is served once and the fi
     CHECK(section_of(j, "cpu")["rows"][0]["model"] == "First");
 }
 
-// Every registry kind either has a `*_source` mapping in ci_sections_json (status-only kinds) or
-// serves `source: null` (list kinds). A new status-only kind added to the registry without a
-// mapping serves null here and fails, instead of silently carrying a null source.
-TEST_CASE("hardware_ci_json: every status-only registry kind has a source mapping and list kinds serve null",
+// The chassis, board and machine-id kinds serve their `*_source` scalar; every other kind (list
+// kinds, and the status-only kinds whose values carry no source) serves `source: null`. A new kind
+// with a source scalar must be added to the list here.
+TEST_CASE("hardware_ci_json: the identity groups serve their source and every other kind null",
           "[hardware][model][json][sections]") {
     std::vector<DeviceCiSection> all;
     for (const auto& def : kDeviceCiSections)
@@ -1483,7 +1579,8 @@ TEST_CASE("hardware_ci_json: every status-only registry kind has a source mappin
         INFO(def.section);
         const auto& sec = section_of(j, def.section);
         REQUIRE(sec.is_object());
-        if (def.table == nullptr)
+        const std::string_view kind{def.section};
+        if (kind == "chassis" || kind == "baseboard" || kind == "machine_id")
             CHECK(sec["source"].is_string());
         else
             CHECK(sec["source"].is_null());
@@ -2592,7 +2689,7 @@ TEST_CASE("hardware_ci_scalars_json: derived cells leave every section verdict u
 
 TEST_CASE("hardware_row_json: a list row carries none of the derived keys",
           "[hardware][model][json][derived]") {
-    const auto j = hardware_row_json(make_row("a1"));
+    const auto j = hardware_row_json(make_row("a1"), 0);
     for (const char* k : kDerivedKeys) {
         INFO(k);
         CHECK_FALSE(j.contains(k));
