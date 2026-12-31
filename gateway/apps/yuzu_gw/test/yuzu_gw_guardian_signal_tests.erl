@@ -97,6 +97,8 @@ guardian_signal_test_() ->
        fun a_replay_needs_room_in_the_peers_share/0},
       {"CH-22 (#10803): at one address no more replays are asked than the hold takes marked frames for",
        fun a_replay_to_one_address_asks_no_more_than_the_hold_takes/0},
+      {"CH-22 (#10803): the byte half of the address share bounds the replays at one address",
+       fun a_replay_to_one_address_is_bound_by_half_the_bytes/0},
       {"COD-R3-04: an older frame time (a frame a repair found later) never moves an agent's replay activity back",
        fun an_older_frame_never_moves_the_stamp_back/0},
       {"a frame of an agent with no replay in the air changes nothing",
@@ -1076,6 +1078,21 @@ a_replay_to_one_address_asks_no_more_than_the_hold_takes() ->
     _ = tick(62 * ?SEC, wide(), S1),
     ?assertEqual([], [R || {_, replay, _} = R <- signals()]),
     application:unset_env(yuzu_gw, guardian_hold_max).
+
+%% The byte half of the address share: at 8 MiB of hold the share is 2 MiB and half of it takes
+%% one tail of bytes (768 KiB), not two, while the default entry cap has room for many.
+a_replay_to_one_address_is_bound_by_half_the_bytes() ->
+    application:set_env(yuzu_gw, guardian_hold_max_bytes, 8388608),
+    yuzu_gw_guardian_store:delete_table(),
+    ok = yuzu_gw_guardian_store:ensure_table(),
+    ?assertMatch(#{bytes := 2097152}, yuzu_gw_guardian_store:peer_limits()),
+    Origin = #{session => undefined, peer => <<"198.51.100.9">>},
+    Agents = [agent(I) || I <- [1, 2, 3]],
+    [session(A) || A <- Agents],
+    [ok = yuzu_gw_guardian_store:mark_owed(A, Origin, I) || {I, A} <- lists:zip([1, 2, 3], Agents)],
+    _ = tick(61 * ?SEC, wide(), yuzu_gw_guardian_signal:new()),
+    ?assertEqual(1, length([A || {A, replay, _} <- signals()])),
+    application:unset_env(yuzu_gw, guardian_hold_max_bytes).
 
 %% Many agents owed at once, the server back: every one replays and sends its frames,
 %% the hold never passes half of its bounds counting the reservations, no frame is
