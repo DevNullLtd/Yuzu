@@ -39,7 +39,7 @@ This plugin's priority is asserted, not evidenced: it was built from a reading o
 
 A BIOS or CSM (legacy-BIOS compatibility) boot has no efivars, many kernels have no lockdown LSM (Linux Security Module) and a default Windows install has no DeviceGuard values. Each of these is an `absent` row that adds no reason token and leaves the status `OK`. The rule differs by OS, because a not-found can also mean the surface itself was never exposed.
 
-- **Linux.** A leaf `ENOENT` is `absent` only when the parent pseudo-filesystem is confirmed present. For `code_integrity`, `/sys/kernel/security` must be mounted as securityfs (checked by the `statfs` magic number); if it is not, the `ENOENT` becomes `ENODEV` and the row reads `unreadable` with `<key>:errno_19`. For `secure_boot`, `/sys/firmware/efi/efivars` must be efivarfs whenever `/sys/firmware/efi` exists; if `/sys/firmware/efi` does not exist at all the host is treated as non-UEFI and the variables read `absent`. A refusal (`EACCES`, `EPERM`) is `unreadable` with `<key>:eacces`, and a file of 4096 bytes or more is `unreadable` with `<key>:errno_27`.
+- **Linux.** A leaf `ENOENT` is `absent` only when the parent pseudo-filesystem is confirmed present. For `code_integrity`, `/sys/kernel/security` must be mounted as securityfs (checked by the `statfs` magic number); if it is not, the `ENOENT` becomes `ENODEV` and the row reads `unreadable` with `<key>:errno_19`. For `secure_boot`, `/sys/firmware/efi/efivars` must be efivarfs whenever `/sys/firmware/efi` exists; if `/sys/firmware/efi` does not exist and `/sys/firmware` is sysfs, the host is treated as non-UEFI and the variables read `absent`; if `/sys/firmware` is not sysfs (a container runtime that masks it) or cannot be examined, they read `unreadable` with `<key>:errno_19`. A refusal (`EACCES`, `EPERM`) is `unreadable` with `<key>:eacces`, and a file of 4096 bytes or more is `unreadable` with `<key>:errno_27`.
 - **macOS.** `spctl` and `csrutil` are sealed-system-volume binaries with no legitimate "not there" case, so a tool that cannot be started (including a missing binary) reads `unreadable`, never `absent`. Text that parses is trusted whatever the exit status.
 - **Windows.** The decision is made per key. `SecureBoot\State`, `CI\Policy` and both `DeviceGuard` keys can genuinely be missing on a real host and read `absent`. `Lsa` is foundational NT infrastructure with no evidenced not-found case, so a missing `Lsa` key reads `unreadable` with `lsa:key_missing`; a `LsaCfgFlags` value missing from an opened `Lsa` key is still legitimately `absent`.
 
@@ -71,12 +71,12 @@ flowchart TD
   C -->|"4096 bytes or more"| U2["unreadable, key:errno_27 (file too large)"]
   B -->|"ENOENT"| D{"parent surface present?"}
   D -->|"surface missing"| U3["unreadable, key:errno_19"]
-  D -->|"present, or no /sys/firmware/efi"| AB["absent, no token"]
+  D -->|"present, or no efi directory under a sysfs /sys/firmware"| AB["absent, no token"]
   B -->|"EACCES or EPERM"| U4["unreadable, key:eacces, status PERMISSION_DENIED"]
   B -->|"other errno"| U5["unreadable, key:errno_n"]
 ```
 
-"Surface missing" means securityfs is not mounted at `/sys/kernel/security`, or `/sys/firmware/efi` exists but `/sys/firmware/efi/efivars` is not efivarfs. A host with no `/sys/firmware/efi` takes the `absent` branch, and a container that hides that directory is indistinguishable from a BIOS boot, which is why caveat 1 exists.
+"Surface missing" means securityfs is not mounted at `/sys/kernel/security`, `/sys/firmware/efi` exists but `/sys/firmware/efi/efivars` is not efivarfs, or there is no `/sys/firmware/efi` and `/sys/firmware` is not sysfs. A host with no `efi` directory under a sysfs `/sys/firmware` takes the `absent` branch, and a container whose sysfs lacks that directory is indistinguishable from a BIOS boot, which is why caveat 1 exists.
 
 #### macOS tool outcome
 
@@ -223,7 +223,7 @@ code_integrity|linux|lockdown|-|unreadable
 
 ## Caveats and known gaps
 
-1. **A container without `/sys/firmware/efi` reads Secure Boot as `absent`, even on a Secure Boot host.** The mount check separates "mounted, but this value is absent" from "the surface is not mounted" for the securityfs reads, but not for efivarfs: a default container's `/sys` tree omits `/sys/firmware/efi` whatever the host's firmware, and neither `deploy/docker/Dockerfile.agent` nor the repository's compose files bind-mount it. Closing this needs a deploy-side change (bind-mounting `/sys/firmware/efi` read-only into the agent container), and the Linux sample, a container capture, shows exactly this on its two `secure_boot` rows.
+1. **A container whose sysfs lacks `/sys/firmware/efi` reads Secure Boot as `absent`, even on a Secure Boot host.** A `/sys/firmware` that is masked (not sysfs) reads `unreadable`. A sysfs `/sys/firmware` with no `efi` directory cannot be told from a BIOS boot, whatever the host's firmware is, and neither `deploy/docker/Dockerfile.agent` nor the repository's compose files bind-mount it. Closing this needs a deploy-side change (bind-mounting `/sys/firmware/efi` read-only into the agent container), and the Linux sample, a container capture, shows exactly this on its two `secure_boot` rows.
 2. **Configured policy, not runtime proof.** The Windows rows read registry values, which say what is configured. Whether Device Guard, HVCI or Credential Guard is actually running is a separate runtime fact (`Win32_DeviceGuard`) that this plugin does not query, and it does not call WLDP.
 3. **macOS `secure_boot` is unsupported, and `code_integrity` parses tool text.** There is no public API for the boot-security policy and `bputil` is a recovery-environment tool that is not run, so `secure_boot` always reports `UNAVAILABLE` on a Mac. Gatekeeper and SIP have no library API either, so both are read from a tool's text: the parsers match an exact line and report anything else as `unmodelled`. Security.framework `SecStaticCode*` is not used, because every call in that family validates one named code object's own signature, not a machine-wide enforcement setting.
 4. **Fixed reads, no discovery.** The plugin reads only the keys named above; it does not walk securityfs or the registry (apart from listing the value names under `CI\Policy`), and it does not report TPM or measured-boot state.

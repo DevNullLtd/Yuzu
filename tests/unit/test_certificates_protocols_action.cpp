@@ -51,19 +51,14 @@
 
 using namespace yuzu::certificates_protocols;
 
+using yuzu::test::certcorpus::raw_of;
+
 namespace {
 
 namespace corpus = yuzu::test::certcorpus;
 namespace win = yuzu::agent::win;
 namespace sc = yuzu::shared::cert;
 using Bounded = yuzu::agent::BoundedStatus;
-
-std::string raw_of(const std::string& hex) {
-    std::string out;
-    for (std::size_t i = 0; i + 1 < hex.size(); i += 2)
-        out += static_cast<char>(std::stoi(hex.substr(i, 2), nullptr, 16));
-    return out;
-}
 
 std::string pem(const std::string& label, const std::string& der) {
     const std::string b64 = yuzu::shared::base64_encode(der);
@@ -2388,4 +2383,87 @@ TEST_CASE("protocols collection: a holder keeps the collection for the next slic
     CHECK(script->reads == 2); // collected again, the rows before the cursor digested
     CHECK(texts(after) == rows_of(*script, 4, 6));
     CHECK(after.finished);
+}
+
+TEST_CASE("protocols resolver: the slice clock is asked between the decoded objects of a file", "[protocols][action]") {
+    Fake f;
+    f.files["/etc/ssl/three.pem"] = pem("CERTIFICATE", kLeaf) + pem("CERTIFICATE", kLeaf) + pem("CERTIFICATE", kLeaf);
+    int asks = 0, stop_at = 0;
+    auto bd = f.boundaries();
+    bd.out_of_time = [&] { return ++asks == stop_at; };
+    {
+        ResolveMemo memo(false, false);
+        auto b = path_binding("/etc/ssl/three.pem");
+        CHECK_FALSE(resolve_binding(b, bd, memo).out_of_time);
+    }
+    const int whole = asks;
+    int framing = 0; // the asks of the parse alone
+    {
+        auto budget = yuzu::shared::cert::production_budget([&] { return ++framing == 0; });
+        (void)yuzu::certificates_discover::parse_cert_file("three.pem", f.files["/etc/ssl/three.pem"], budget);
+    }
+    CHECK(whole == 1 + framing + 3); // on entry, the parse, then once per object
+
+    ResolveMemo memo(false, false);
+    auto b = path_binding("/etc/ssl/three.pem");
+    const auto resolve_before = b.resolve;
+    asks = 0;
+    stop_at = whole; // the ask before the third decode
+    CHECK(resolve_binding(b, bd, memo).out_of_time);
+    CHECK(b.resolve == resolve_before);
+    CHECK(b.cert_id == "-");
+    // nothing was kept: the next call with a live clock reads the file again and resolves it whole
+    stop_at = 0;
+    const auto reads = f.calls.size();
+    CHECK_FALSE(resolve_binding(b, bd, memo).out_of_time);
+    CHECK(b.resolve == Resolve::resolved);
+    CHECK(f.calls.size() == reads + 1);
+}
+
+TEST_CASE("protocols resolver: the slice clock is asked between decodes of a file over the object cap",
+          "[protocols][action]") {
+    Fake f;
+    const std::string block = pem("CERTIFICATE", std::string("\x30\x00", 2));
+    std::string many;
+    for (std::size_t i = 0; i <= yuzu::shared::cert::kMaxCertsPerSource; ++i)
+        many += block;
+    f.files["/etc/ssl/many.pem"] = many;
+    int framing = 0; // the asks of the parse alone, which ends at the cap
+    {
+        auto budget = yuzu::shared::cert::production_budget([&] { return ++framing == 0; });
+        (void)yuzu::certificates_discover::parse_cert_file("many.pem", many, budget);
+        REQUIRE(budget.stopped() == yuzu::shared::cert::BudgetStop::objects);
+    }
+    const int stop_at = 1 + framing + 2; // on entry, the parse, then the ask before the second decode
+    int asks = 0;
+    auto bd = f.boundaries();
+    bd.out_of_time = [&] { return ++asks == stop_at; };
+    ResolveMemo memo(false, false);
+    auto b = path_binding("/etc/ssl/many.pem");
+    const auto resolve_before = b.resolve;
+    CHECK(resolve_binding(b, bd, memo).out_of_time);
+    CHECK(asks == stop_at);
+    CHECK(b.resolve == resolve_before);
+    CHECK(b.cert_id == "-");
+    // nothing was kept: the next call reads the file again
+    CHECK_FALSE(resolve_binding(b, bd, memo).out_of_time);
+    CHECK(f.calls.size() == 2);
+}
+
+TEST_CASE("protocols source: the digest of a mixed row set is pinned and a setting is delivered as the leg emitted it",
+          "[protocols][source]") {
+    auto script = std::make_shared<Script>();
+    script->rows = {setting_row("k0"), Row{sha1_binding_of(kThumb)}, setting_row("k1")};
+    const auto spec = scripted("t.one", Family::tls, "alpha", script);
+    Fake fake;
+    const auto c = protocol_source(spec, slice_state(fake)).read("", 100, 1u << 20);
+    REQUIRE(c.items.size() == 3);
+    CHECK(c.items[0].row == format_row(script->rows[0]));
+    CHECK(c.items[1].row != format_row(script->rows[1])); // the binding was resolved, on a copy
+    CHECK(c.items[2].row == format_row(script->rows[2]));
+    // the digest is of the rows as the leg emitted them: a cursor sealed over it stays valid between builds
+    std::string hex;
+    for (const auto byte : digest_of_rows(*script, 3))
+        hex += std::string{"0123456789abcdef"[byte >> 4], "0123456789abcdef"[byte & 0xF]};
+    CHECK(hex == "6606adceb0b0140e78f50cbab4ae9a95");
 }

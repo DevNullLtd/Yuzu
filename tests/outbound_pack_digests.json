@@ -1,0 +1,10 @@
+{
+  "format": 1,
+  "packs": [
+    {
+      "name": "servicenow_table",
+      "version": 3,
+      "sha256": "4d8c7368ad26128de6bd6a82d2a1d6faad25e4a0b1ac2bb7b0994e68c155dc63"
+    }
+  ]
+}
