@@ -262,8 +262,7 @@ def run_harness(args, *, input=None, check: bool = False, capture_output: bool =
             except subprocess.TimeoutExpired:
                 pipe_held = True
                 # Something outside the group still holds a pipe: give up on it. Not
-                # on Windows, where closing a pipe a reader thread holds would block
-                # (scripts/ci/bounded_git.py makes the same exception).
+                # on Windows, where closing a pipe a reader thread holds would block.
                 if os.name != "nt":
                     for pipe in (process.stdin, process.stdout, process.stderr):
                         if pipe is not None:
