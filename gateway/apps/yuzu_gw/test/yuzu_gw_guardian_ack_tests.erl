@@ -83,6 +83,50 @@ node_cap_test_() ->
         end
      end}.
 
+%% A full command leaves as the 256th ref is added, with no flush at all.
+add_ack_sends_at_256_test_() ->
+    {setup,
+     fun() ->
+         {ok, _} = application:ensure_all_started(telemetry),
+         ok = yuzu_gw_test_registry:ensure(),
+         ok = meck:new(yuzu_gw_agent, [passthrough, no_link]),
+         Test = self(),
+         ok = meck:expect(yuzu_gw_agent, guardian_ack,
+                          fun(A, R) -> Test ! {acked, A, R}, ok end)
+     end,
+     fun(_) -> meck:unload(yuzu_gw_agent) end,
+     {spawn,
+      fun() ->
+          Test = self(),
+          ok = meck:expect(yuzu_gw_agent, guardian_ack,
+                           fun(A, R) -> Test ! {acked, A, R}, ok end),
+          Add = fun(I, S) -> yuzu_gw_guardian_signal:add_ack(<<"p">>, <<I:128>>, S) end,
+          S255 = lists:foldl(Add, yuzu_gw_guardian_signal:new(), lists:seq(1, 255)),
+          ?assertEqual([], casts()),
+          ?assertEqual(255, yuzu_gw_guardian_signal:pending_acks(S255)),
+          S256 = Add(256, S255),
+          ?assertEqual([{<<"p">>, [<<I:128>> || I <- lists:seq(1, 256)]}], casts()),
+          ?assertEqual(0, yuzu_gw_guardian_signal:pending_acks(S256))
+      end}}.
+
+%% A session that is not streaming yet drops an ack and counts its refs.
+not_streaming_states_drop_test_() ->
+    {setup,
+     fun() -> {ok, _} = application:ensure_all_started(telemetry) end,
+     fun(_) -> ok end,
+     {spawn,
+      fun() ->
+          Id = counters(),
+          try
+              [?assertEqual(keep_state_and_data,
+                            yuzu_gw_agent:State(cast, {guardian_ack, [<<1:128>>]}, unused))
+               || State <- [registering, recovering, connecting]],
+              ?assertEqual(3, count({acks_dropped, not_streaming}))
+          after
+              uncount(Id)
+          end
+      end}}.
+
 %%%===================================================================
 %%% Upstream to session
 %%%===================================================================
@@ -98,6 +142,12 @@ upstream_ack_test_() ->
       {"the refs of one tick go in one command, in delivery order, never to another agent",
        fun batched_and_never_crossed/0},
       {"an agent reaching 256 refs is flushed at once", {timeout, 30, fun full_batch_goes_at_once/0}},
+      {"a tick that faults after the flush does not send the acks again",
+       fun faulting_tick_sends_once/0},
+      {"an entry gone before its ack is noted is not acknowledged",
+       fun gone_entry_is_not_acked/0},
+      {"code_change upgrades a signal state from before the acks",
+       fun code_change_upgrades_the_signal_state/0},
       {"an agent with no session has its refs dropped, not kept",
        fun no_session_drops/0}]}.
 
@@ -127,30 +177,86 @@ nothing_else_is_acked() ->
 batched_and_never_crossed() ->
     session(<<"ack-a">>),
     session(<<"ack-b">>),
-    %% the tick is held off while the forwards deliver, so both agents' refs wait for one
-    ok = sys:suspend(yuzu_gw_upstream),
+    %% no flush until this test asks for one, so both agents' refs wait for the same one
+    hold_flush(),
     [fwd(<<"ack-a">>, marked(P)) || P <- [<<"a1">>, <<"a2">>, <<"a3">>]],
     fwd(<<"ack-b">>, marked(<<"b1">>)),
-    ok = sys:resume(yuzu_gw_upstream),
     await(fun() -> count(delivered) =:= 4 end),
+    _ = yuzu_gw_upstream:circuit_state(),
+    ?assertEqual([], casts()),
+    release_flush(),
     tick(),
     Casts = casts(),
-    A = lists:append([R || {<<"ack-a">>, R} <- Casts]),
-    B = lists:append([R || {<<"ack-b">>, R} <- Casts]),
-    ?assertEqual([ref(<<"a1">>), ref(<<"a2">>), ref(<<"a3">>)], A),
-    ?assertEqual([ref(<<"b1">>)], B),
-    %% at most one command per agent per tick (the real tick may split the batch once)
-    ?assert(length(Casts) =< 4).
+    ?assertEqual(2, length(Casts)),
+    ?assertEqual([ref(<<"a1">>), ref(<<"a2">>), ref(<<"a3">>)],
+                 proplists:get_value(<<"ack-a">>, Casts)),
+    ?assertEqual([ref(<<"b1">>)], proplists:get_value(<<"ack-b">>, Casts)).
 
 full_batch_goes_at_once() ->
     session(<<"ack-a">>),
+    hold_flush(),
     [fwd(<<"ack-a">>, marked(<<I:32>>)) || I <- lists:seq(1, 300)],
     await(fun() -> count(delivered) =:= 300 end),
+    _ = yuzu_gw_upstream:circuit_state(),
+    %% the full command left on its own, before any flush
+    [{<<"ack-a">>, First}] = casts(),
+    ?assertEqual(256, length(First)),
+    release_flush(),
     tick(),
-    Casts = casts(),
-    ?assert(lists:all(fun({_, R}) -> length(R) =< 256 end, Casts)),
-    ?assertEqual([ref(<<I:32>>) || I <- lists:seq(1, 300)],
-                 lists:append([R || {_, R} <- Casts])).
+    [{<<"ack-a">>, Rest}] = casts(),
+    ?assertEqual([ref(<<I:32>>) || I <- lists:seq(1, 300)], First ++ Rest).
+
+%% A tick that faults after the acks were sent does not send them again.
+faulting_tick_sends_once() ->
+    session(<<"ack-a">>),
+    hold_flush(),
+    fwd(<<"ack-a">>, marked(<<"once">>)),
+    await(fun() -> count(delivered) =:= 1 end),
+    ok = meck:new(yuzu_gw_guardian_store, [passthrough, no_link]),
+    ok = meck:expect(yuzu_gw_guardian_store, asked_count, fun() -> error(boom) end),
+    try
+        release_flush(),
+        tick(),
+        tick(),
+        ?assertEqual([{<<"ack-a">>, [ref(<<"once">>)]}], casts())
+    after
+        meck:unload(yuzu_gw_guardian_store)
+    end.
+
+%% The held entry is gone by the time the ack is noted: nothing to name, nothing sent.
+gone_entry_is_not_acked() ->
+    session(<<"ack-a">>),
+    ok = meck:new(yuzu_gw_guardian_store, [passthrough, no_link]),
+    ok = meck:expect(yuzu_gw_guardian_store, frame, fun(_) -> gone end),
+    try
+        fwd(<<"ack-a">>, marked(<<"gone">>)),
+        await(fun() -> count(delivered) =:= 1 end),
+        tick(),
+        ?assertEqual([], casts()),
+        ?assert(meck:called(yuzu_gw_guardian_store, frame, '_'))
+    after
+        meck:unload(yuzu_gw_guardian_store)
+    end.
+
+%% A state from before the acks is upgraded in place, and then acknowledges.
+code_change_upgrades_the_signal_state() ->
+    session(<<"ack-a">>),
+    ok = sys:suspend(yuzu_gw_upstream),
+    _ = sys:replace_state(yuzu_gw_upstream,
+                          fun(S) ->
+                              list_to_tuple([old_signal_state(E) || E <- tuple_to_list(S)])
+                          end),
+    ok = sys:change_code(yuzu_gw_upstream, yuzu_gw_upstream, undefined, []),
+    ok = sys:resume(yuzu_gw_upstream),
+    fwd(<<"ack-a">>, marked(?VECTOR)),
+    await(fun() -> count(delivered) =:= 1 end),
+    tick(),
+    ?assertEqual([binary:decode_hex(?VECTOR_HEX)], refs_of(<<"ack-a">>)).
+
+old_signal_state(E) when is_tuple(E), element(1, E) =:= sig ->
+    {sig, #{}, #{}, undefined};
+old_signal_state(E) ->
+    E.
 
 no_session_drops() ->
     fwd(<<"ack-gone">>, marked(<<"x">>)),
@@ -266,6 +372,7 @@ setup() ->
     #{owner => Owner, handler => Id, upstream => Upstream}.
 
 cleanup(#{owner := Owner, handler := Id, upstream := Upstream}) ->
+    catch meck:unload(yuzu_gw_guardian_signal),
     gen_server:stop(Upstream, shutdown, 5000),
     [begin ok = yuzu_gw_registry:deregister_agent(A), P ! stop end
      || {A, P} <- ets:tab2list(?SESSIONS)],
@@ -320,6 +427,14 @@ casts() ->
 
 refs_of(Agent) ->
     lists:append([R || {A, R} <- casts(), A =:= Agent]).
+
+%% The upstream's flush does nothing until release_flush/0: the refs wait for it.
+hold_flush() ->
+    ok = meck:new(yuzu_gw_guardian_signal, [passthrough, no_link]),
+    ok = meck:expect(yuzu_gw_guardian_signal, flush_acks, fun(S) -> S end).
+
+release_flush() ->
+    meck:unload(yuzu_gw_guardian_signal).
 
 await(Pred) -> await(Pred, 10000).
 await(Pred, Left) ->

@@ -2898,7 +2898,7 @@ code_change(_OldVsn, State, _Extra) ->
     %% A cell put by an older version has fewer slots than this one writes:
     %% replace it with one that keeps the old slots.
     ok = grow_cell(),
-    {ok, add_trailing_fields(State)}.
+    {ok, upgrade_gsig(add_trailing_fields(State))}.
 
 %% A state from before OWNER-RESTART and NOTIFY-ACK (#5695) lacks the fields
 %% they appended to the record, in this order: settle_waiters, then the retry
@@ -2940,6 +2940,12 @@ add_trailing_fields(State) when is_tuple(State), element(1, State) =:= state ->
         false -> State
     end;
 add_trailing_fields(State) ->
+    State.
+
+%% A state from before the Guardian acks has a shorter signal state inside `gsig'.
+upgrade_gsig(#state{gsig = Sig} = State) ->
+    State#state{gsig = yuzu_gw_guardian_signal:upgrade(Sig)};
+upgrade_gsig(State) ->
     State.
 
 settle_upgraded(#state{eps = Eps} = State) when map_size(Eps) =:= 0 ->
@@ -5179,7 +5185,9 @@ guardian_owed_sweep(#state{gowed_swept_ms = Last} = State) ->
 %% breaker, the last success and the failing heads are this process's; the module decides
 %% the rest. A fault in it is logged (at most once a second) and costs this tick's signals,
 %% never this process: it also drives the notify path.
-guardian_signal_tick(#state{gsig = Sig} = State) ->
+guardian_signal_tick(State0) ->
+    %% The acks go first and their state is kept whatever the rest of the tick does.
+    #state{gsig = Sig} = State = guardian_flush_acks(State0),
     Now = erlang:monotonic_time(millisecond),
     try
         {Gate, Why} = guardian_signal_gate(State, Now),
@@ -5191,6 +5199,17 @@ guardian_signal_tick(#state{gsig = Sig} = State) ->
         Class:Reason ->
             yuzu_gw_safe_call:warn_limited(guardian_signal_tick_failed,
                                            "The guardian signal tick failed: ~p:~p", [Class, Reason]),
+            State
+    end.
+
+guardian_flush_acks(#state{gsig = Sig} = State) ->
+    try yuzu_gw_guardian_signal:flush_acks(Sig) of
+        Sig1 -> State#state{gsig = Sig1}
+    catch
+        Class:Reason ->
+            yuzu_gw_safe_call:warn_limited(guardian_ack_flush_failed,
+                                           "Sending the guardian acks failed: ~p:~p",
+                                           [Class, Reason]),
             State
     end.
 

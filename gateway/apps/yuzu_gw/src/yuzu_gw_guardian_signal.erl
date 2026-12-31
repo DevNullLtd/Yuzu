@@ -92,7 +92,7 @@
 -export([first_hold/1, hold_on_entry/2]).
 -export([new/0, tick/3, note_frame/3, note_frame/4, reserved/1]).
 -export([gate_reasons/0]).
--export([ack_ref/1, ack_command/1, add_ack/3, flush_acks/1, pending_acks/1]).
+-export([ack_ref/1, ack_command/1, add_ack/3, flush_acks/1, pending_acks/1, upgrade/1]).
 -export([absent_ms/0, hold_interval_ms/0, ask_timeout_ms/0, ask_max_ms/0,
          replays_per_tick/0, reserve_entries/0, reserve_bytes/0]).
 
@@ -142,8 +142,8 @@
 -define(PROBE_INTERVAL_MS, 30000).
 %% New replays in one tick.
 -define(REPLAYS_PER_TICK, 200).
-%% One replaying agent counts as a full tail (counted, not set aside at admission): 384 entries (256 rule reports and 128 DEX
-%% observations, the agent's copy) and 768 KiB.
+%% One replaying agent counts as a full tail (counted, not set aside at admission): 384 entries and 768
+%% KiB (the agent's whole copy).
 -define(RESERVE_ENTRIES, yuzu_gw_guardian_constants:tail_entries()).
 -define(RESERVE_BYTES, yuzu_gw_guardian_constants:tail_bytes()).
 
@@ -300,12 +300,14 @@ note_frame(AgentId, _Seq, Now, #sig{frames = Frames} = Sig) ->
 
 %% @doc One tick at Now (monotonic ms): time out the replays that got no answer, send the
 %% replays the gate and the room allow, then the holds; report the counted replays. Never
-%% blocks: every send is a cast to the agent's session process.
+%% blocks: every send is a cast to the agent's session process. The waiting acks are NOT sent
+%% here: the caller flushes them first and keeps the flushed state (flush_acks/1), so a fault
+%% later in the tick cannot send them twice.
 -spec tick(integer(), gate(), state()) -> state().
 tick(Now, Gate, Sig0) ->
     Sig1 = timeouts(Now, Sig0),
     %% Whatever a count says, the rows decide: no shortcut for "nothing owed".
-    Sig2 = hold(Now, replay(Now, Gate, flush_acks(Sig1))),
+    Sig2 = hold(Now, replay(Now, Gate, Sig1)),
     telemetry:execute([yuzu, gw, guardian, replay_reserved], #{agents => reserved(Sig2)}, #{}),
     Sig2.
 
@@ -337,6 +339,13 @@ add_ack(AgentId, Ref, #sig{acks = Acks, ack_count = Total} = Sig) ->
 flush_acks(#sig{acks = Acks} = Sig) ->
     maps:foreach(fun(AgentId, {_N, Refs}) -> send_acks(AgentId, Refs) end, Acks),
     Sig#sig{acks = #{}, ack_count = 0}.
+
+%% @doc A state built before the acks existed, with the two ack fields added (code_change).
+-spec upgrade(state() | {sig, map(), map(), undefined | integer()}) -> state().
+upgrade({sig, Frames, Absent, ProbeMs}) ->
+    #sig{frames = Frames, absent = Absent, probe_ms = ProbeMs};
+upgrade(#sig{} = Sig) ->
+    Sig.
 
 %% @doc The number of refs waiting, for the tests.
 -spec pending_acks(state()) -> non_neg_integer().
