@@ -2338,7 +2338,7 @@ TEST_CASE("pack store[pg]: a row the table's writer does not make is Damaged, lo
     };
     SECTION("a time that is infinity") {
         odd(insert_imported_sql("zzsentinel_a", 1, text_bytes("one"), "r", "u", "'infinity'"), 2,
-            12);
+            "recorded_at");
     }
     SECTION("a time in the year 10000") {
         odd(insert_imported_sql("zzsentinel_a", 1, text_bytes("one"), "r", "u",
