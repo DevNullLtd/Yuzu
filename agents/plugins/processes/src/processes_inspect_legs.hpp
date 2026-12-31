@@ -603,6 +603,8 @@ struct WinSource {
     case ReadState::io:
         return refuse(StatusState::unavailable, "identity_unreadable", kWinTok);
     }
+    if (s.win_opened_pid == 0) // GetProcessId failed: the handle names no process to judge
+        return refuse(StatusState::unavailable, "identity_unreadable", kWinTok);
     if (s.win_opened_pid != req.pid)
         return refuse(StatusState::unavailable, "no_such_process", kWinTok);
     if (s.win_wait_failed)

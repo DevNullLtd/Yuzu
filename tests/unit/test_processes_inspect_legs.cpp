@@ -1473,6 +1473,11 @@ TEST_CASE("processes inspect Windows: an identity the handle cannot give is refu
         check_win_refusal(fk, StatusState::unavailable, "no_such_process");
     }
     {
+        WinFake fk; // GetProcessId answered 0
+        fk.result.snap.win_opened_pid = 0;
+        check_win_refusal(fk, StatusState::unavailable, "identity_unreadable");
+    }
+    {
         WinFake fk;
         fk.result.snap.win_exited_before = true;
         fk.result.snap.win_exited_after = true;
