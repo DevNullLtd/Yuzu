@@ -585,7 +585,7 @@ inline std::optional<KeyOptions> parse_key_options(std::string_view s) {
 struct ReadKey {
     KeyFacts facts;
     std::string type_token; ///< as written, one of the known names
-    std::string blob;       ///< the base64-decoded bytes exactly as the line holds them
+    yuzu::shared::SecretBytes blob; ///< the base64-decoded bytes exactly as the line holds them; wiped when destroyed
 };
 
 /// One attempt to read a key off the front of a line. `key` is empty when the line holds none.
@@ -620,7 +620,7 @@ inline ReadKeyResult try_read_key(std::string_view s, std::size_t at) {
         if (c != '\r' && c != '\v' && c != '\f')
             token.push_back(c);
     }
-    const auto blob = yuzu::shared::base64_decode<yuzu::shared::SecretBytes>(token.view());
+    auto blob = yuzu::shared::base64_decode<yuzu::shared::SecretBytes>(token.view());
     if (!blob)
         return {};
 
@@ -637,7 +637,7 @@ inline ReadKeyResult try_read_key(std::string_view s, std::size_t at) {
         if (!same)
             return {};
         ReadKeyResult out;
-        out.key = ReadKey{std::move(*facts), std::string(type_token), std::string(blob->view())};
+        out.key = ReadKey{std::move(*facts), std::string(type_token), std::move(*blob)};
         return out;
     }
     // A type this table does not know (ssh-dss, a newer algorithm) is refused: its blob cannot be

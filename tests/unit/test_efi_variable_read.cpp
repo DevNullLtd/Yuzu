@@ -444,6 +444,20 @@ TEST_CASE("classify_open_failure: any other errno is failed, whatever the probes
                 }
 }
 
+TEST_CASE("efi variable read: EAGAIN from the open is failed, never absent or unavailable", "[efi][efi_variable_read]") {
+    Facts f;
+    f.open_errno = EAGAIN;
+    f.firmware_is_sysfs = true; // the facts that would make a missing file absent change nothing
+    CHECK(answer(f).variable == EfiVariableStatus::failed);
+}
+
+TEST_CASE("efi variable read: a system with no /sys/firmware is surface_unavailable, never absent",
+          "[efi][efi_variable_read]") {
+    Facts f;
+    f.open_errno = ENOENT; // no efi directory, no efivars mount, and statfs of /sys/firmware fails: not sysfs
+    CHECK(answer(f).variable == EfiVariableStatus::surface_unavailable);
+}
+
 TEST_CASE("efi variable read: a failed open reaches the verdict through the classifier", "[efi][efi_variable_read]") {
     // The facts a worker gathers for a failed open are the classifier's three inputs; the verdict is its answer.
     Facts f; // a default value is an open that failed with no errno

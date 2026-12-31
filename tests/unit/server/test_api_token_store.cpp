@@ -466,6 +466,112 @@ TEST_CASE("ApiTokenStore: last_used_at updated on validation", "[pg][token][auth
     CHECK(after[0].last_used_at > 0);
 }
 
+// ── token_row_authoritative: by-id durable read ──────────────────────────────
+
+TEST_CASE("ApiTokenStore: token_row_authoritative answers from the row and leaves "
+          "cache, counters and last_used_at alone",
+          "[pg][token][auth][authoritative]") {
+    using State = ApiTokenStore::AuthoritativeRow::State;
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::apitoken_pg_template);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ApiTokenStore store{pool};
+
+    REQUIRE(store.create_token("Point read", "alice").has_value());
+    const auto token_id = store.list_tokens("alice").value().at(0).token_id;
+
+    const auto hits = store.cache_hits();
+    const auto misses = store.cache_misses();
+
+    const auto live = store.token_row_authoritative(token_id);
+    REQUIRE(live.state == State::kLive);
+    REQUIRE(live.row.has_value());
+    CHECK(live.row->token_id == token_id);
+    CHECK(live.row->principal_id == "alice");
+    CHECK(live.row->token_hash.empty());
+
+    for (const auto* id : {"nonexistent", ""}) {
+        const auto absent = store.token_row_authoritative(id);
+        CHECK(absent.state == State::kNotLive);
+        CHECK_FALSE(absent.row.has_value());
+    }
+
+    CHECK(store.cache_hits() == hits);
+    CHECK(store.cache_misses() == misses);
+    CHECK(store.cache_size() == 0);
+    CHECK(store.list_tokens("alice").value().at(0).last_used_at == 0);
+}
+
+TEST_CASE("ApiTokenStore: token_row_authoritative sees a revoke or expiry the validate "
+          "cache has not",
+          "[pg][token][auth][authoritative]") {
+    using State = ApiTokenStore::AuthoritativeRow::State;
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::apitoken_pg_template);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    ApiTokenStore store{pool};
+    ApiTokenStore other{pool}; // a second replica
+
+    auto raw_revoked = store.create_token("Revoked elsewhere", "alice");
+    auto raw_expired = store.create_token("Expired in the row", "bob");
+    REQUIRE(raw_revoked.has_value());
+    REQUIRE(raw_expired.has_value());
+    const auto revoked_id = store.token_id_of(*raw_revoked);
+    const auto expired_id = store.token_id_of(*raw_expired);
+    REQUIRE(store.validate_token(*raw_revoked).has_value()); // now cached on `store`
+    REQUIRE(store.validate_token(*raw_expired).has_value());
+
+    REQUIRE(other.revoke_token(revoked_id).value());
+    {
+        PgConn conn{PQconnectdb(db.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        const std::string sql =
+            "UPDATE api_token_store.api_tokens SET expires_at = 1 WHERE token_id = '" + expired_id +
+            "'";
+        PgResult res{PQexec(conn.get(), sql.c_str())};
+        REQUIRE(res.ok());
+    }
+
+    const auto hits = store.cache_hits();
+    const auto misses = store.cache_misses();
+    for (const auto& id : {revoked_id, expired_id}) {
+        const auto answer = store.token_row_authoritative(id);
+        CHECK(answer.state == State::kNotLive);
+        CHECK_FALSE(answer.row.has_value());
+    }
+    CHECK(store.cache_hits() == hits);
+    CHECK(store.cache_misses() == misses);
+    CHECK(store.cache_size() == 2); // neither entry erased
+}
+
+TEST_CASE("ApiTokenStore: token_row_authoritative reports a lease or query failure as "
+          "kUnavailable",
+          "[pg][token][auth][authoritative]") {
+    using State = ApiTokenStore::AuthoritativeRow::State;
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::apitoken_pg_template);
+    PgPool pool{{.conninfo = db.dsn(), .size = 1}};
+    ApiTokenStore store{pool};
+
+    REQUIRE(store.create_token("Unreachable", "alice").has_value());
+    const auto token_id = store.list_tokens("alice").value().at(0).token_id;
+
+    SECTION("saturated pool") {
+        auto held = pool.try_acquire_for(std::chrono::seconds{5});
+        REQUIRE(static_cast<bool>(held));
+        const auto answer = store.token_row_authoritative(token_id);
+        CHECK(answer.state == State::kUnavailable);
+        CHECK_FALSE(answer.row.has_value());
+    }
+    SECTION("failed query") {
+        PgConn conn{PQconnectdb(db.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        PgResult res{
+            PQexec(conn.get(), "ALTER TABLE api_token_store.api_tokens RENAME TO api_tokens_gone")};
+        REQUIRE(res.ok());
+        const auto answer = store.token_row_authoritative(token_id);
+        CHECK(answer.state == State::kUnavailable);
+        CHECK_FALSE(answer.row.has_value());
+    }
+}
+
 TEST_CASE("ApiTokenStore: empty name rejected", "[pg][token][crud]") {
     YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::apitoken_pg_template);
     PgPool pool{{.conninfo = db.dsn(), .size = 4}};

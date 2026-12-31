@@ -68,6 +68,7 @@
 // header sits last, below the libpq-fe.h third-party include above.
 #include "refusal_log_throttle.hpp"  // RefusalLogThrottle: bounds the issuance error/warn lines
 #include "token_issuance_caller.hpp" // IssuanceCaller, IssuanceVerdict, IssuanceGateFn
+#include "token_admin_eligibility.hpp"    // TokenAdminPolicy (create-by-ineligible-bearer refusal)
 #include <yuzu/audit_retention_rules.hpp> // Facts/Anomaly/classify — this store's rotation sweep
                                      // REUSES the shared pure decision function rather than
                                      // forking a second copy, the same way
@@ -273,9 +274,18 @@ public:
     /// An interactive (cookie) `caller` has no token row to recheck; only the gate applies (the
     /// residual is documented in docs/auth-architecture.md "Token issuance hardening").
     ///
+    /// A bearer may not launder its class: if the new token would be eligible to carry
+    /// administrator authority (`token_admin_eligibility` under the configured policy) and the
+    /// caller's own row is not, the create is refused with `kIssuanceBearerIneligibleMsg`. This
+    /// judges the two tokens' own fields only, never a role grant or the identity provider's
+    /// group. Interactive callers are not subject to it. Rotation needs no class check (the
+    /// successor keeps the predecessor's class and lineage); the bearer expiry rule still
+    /// applies to it.
+    ///
     /// Errors: `token issuance refused` (gate refused, caller recheck failed, unrecognised
-    /// caller; REST 403 / MCP kPermissionDenied), `... unavailable - try again` (gate, lock,
-    /// pool or caller-row read failure; retryable), plus every `create_token` validation string.
+    /// caller, ineligible bearer; REST 403 / MCP kPermissionDenied), `... unavailable - try again`
+    /// (gate, lock, pool or caller-row read failure; retryable), plus every `create_token`
+    /// validation string.
     [[nodiscard]] std::expected<std::string, std::string>
     create_token_for(const IssuanceCaller& caller, const std::string& name,
                      const std::string& principal_id, int64_t expires_at = 0,
@@ -289,6 +299,14 @@ public:
     /// serves requests, never during.
     void set_issuance_gate(IssuanceGateFn fn);
     [[nodiscard]] bool issuance_gate_wired() const noexcept { return static_cast<bool>(issuance_gate_); }
+
+    /// Installs the operator's lifetime limit for tokens that may carry administrator
+    /// authority. Unset = the 90-day default, so `sso_admin_token_policy_wired()` exists for a
+    /// boot assertion. Call once before the server serves requests, never during.
+    void set_sso_admin_token_policy(TokenAdminPolicy policy);
+    [[nodiscard]] bool sso_admin_token_policy_wired() const noexcept {
+        return sso_admin_token_policy_wired_;
+    }
 
     /// Issuance-hardening counters, published by the server's gauge loop. `caller_invalid`:
     /// an unrecognised caller, an empty bearer id, or a bearer whose row failed the under-lock
@@ -308,6 +326,11 @@ public:
     }
     uint64_t issuance_bearer_lifetime_refused() const noexcept {
         return issuance_bearer_lifetime_refused_.load(std::memory_order_relaxed);
+    }
+    /// Creates refused because the calling bearer may not carry administrator authority and the
+    /// requested token may.
+    uint64_t issuance_bearer_admin_ineligible() const noexcept {
+        return issuance_bearer_admin_ineligible_.load(std::memory_order_relaxed);
     }
     uint64_t issuance_store_unavailable() const noexcept {
         return issuance_store_unavailable_.load(std::memory_order_relaxed);
@@ -356,6 +379,25 @@ public:
     /// re-validation stays O(cache-refresh), not O(streams × tick)). Under `kAuthoritative`
     /// every call is one read: a lease or query failure is `kUnavailable`, never `kInvalid`.
     CheckedToken validate_token_checked(const std::string& raw_token, TokenReadMode mode);
+
+    /// Answer of `token_row_authoritative`.
+    struct AuthoritativeRow {
+        enum class State {
+            kLive,        ///< the row exists, unrevoked, unexpired
+            kNotLive,     ///< DEFINITIVELY no row, revoked, or expired
+            kUnavailable, ///< lease or query failure: indeterminate, NOT a revocation
+        };
+        State state = State::kUnavailable;
+        std::optional<ApiToken> row; ///< engaged iff kLive; `token_hash` is not populated
+    };
+
+    /// The durable row for `token_id`, for a caller that holds the id of an already
+    /// authenticated token and must not be served from the 60 s cache. One autocommit
+    /// primary-key read of that row and no other. Same contract as
+    /// `TokenReadMode::kAuthoritative`: touches the cache neither way, counts neither a hit
+    /// nor a miss, and writes nothing (no `last_used_at`). It is not an authentication:
+    /// it checks no secret.
+    [[nodiscard]] AuthoritativeRow token_row_authoritative(const std::string& token_id);
 
     /// Length of a `token_id`: that many leading hex digits of the raw token's SHA-256.
     static constexpr std::size_t kTokenIdLength = 24;
@@ -745,6 +787,8 @@ public:
     ///   Applies to every account, not only SSO ones. The folded text hides the cause from the
     ///   client only: a non-null `bearer_lifetime_refused` is set true on exactly this refusal
     ///   (never cleared by the store), so the route can audit `refused=bearer_lifetime`.
+    ///   The same refusal answers a successor that may carry SSO administrator authority and
+    ///   would expire later than the calling token.
     ///
     /// Lifetime is measured on the LINEAGE (`lifetime_origin_at` .. `expires_at`), not
     /// `expires_at - created_at`, which a rotation resets.
@@ -1411,6 +1455,10 @@ private:
     // Token issuance hardening. `issuance_gate_` is written once by server.cpp before serving
     // (set_issuance_gate) and read-only thereafter. Null = admit (see set_issuance_gate).
     IssuanceGateFn issuance_gate_;
+    // Same discipline as `issuance_gate_`: written once before serving, read-only thereafter.
+    TokenAdminPolicy sso_admin_token_policy_{};
+    bool sso_admin_token_policy_wired_{false};
+    mutable std::atomic<uint64_t> issuance_bearer_admin_ineligible_{0};
     mutable std::atomic<uint64_t> issuance_caller_invalid_{0};
     mutable std::atomic<uint64_t> issuance_gate_refused_{0};
     mutable std::atomic<uint64_t> issuance_gate_unavailable_{0};

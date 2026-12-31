@@ -65,6 +65,7 @@
 #include <openssl/crypto.h>
 
 #include <algorithm>
+#include <charconv>
 #include <array>
 #include <cctype>
 #include <chrono>
@@ -170,11 +171,11 @@ inline constexpr std::string_view kContainerFormatKey = "container.format";
 /// range and never whole.
 enum class Magic { none, pem, der, jks, jceks, sqlite, keybox, openpgp, ssh, pe, macho, cvc };
 
-/// True when `text` holds the BEGIN marker of a certificate or PKCS#7 block at the start of a line (the line rule
-/// scan_pem applies), so the PEM readers would find a block to read.
+/// True when `text` holds the BEGIN marker of a certificate or PKCS#7 block at the start of a line (pem_line_start,
+/// the rule scan_pem applies), so the PEM readers would find a block to read.
 [[nodiscard]] inline bool has_certificate_pem(std::string_view text) noexcept {
     for (std::size_t at = text.find(kPemMarker); at != std::string_view::npos; at = text.find(kPemMarker, at + 1)) {
-        if (at != 0 && text[at - 1] != '\n' && text[at - 1] != '\r')
+        if (!shc::pem_line_start(text, at))
             continue;
         const std::string_view label = text.substr(at + kPemMarker.size());
         if (std::ranges::any_of(kCertificatePemLabels, [&](std::string_view l) { return label.starts_with(l); }))
@@ -217,6 +218,8 @@ enum class Magic { none, pem, der, jks, jceks, sqlite, keybox, openpgp, ssh, pe,
 /// sniff. An executable image is no hit either: it is read by range, never whole. The sniff parses nothing: it looks at
 /// the first 64 KiB of a file and decides whether the file is read.
 [[nodiscard]] inline bool sniff_hit(std::string_view first_bytes) {
+    if (shc::utf16_bom(first_bytes))
+        return has_certificate_pem(shc::narrow_utf16(first_bytes).view());
     const Magic m = sniff_magic(first_bytes);
     if (m == Magic::pem)
         return has_certificate_pem(first_bytes);
@@ -331,6 +334,12 @@ inline void gap_of_end(cd::ParsedFile& out, keystore::NssEnd end, bool budget_ok
 inline constexpr std::array<shc::Kind, 6> kRelativeKinds = {shc::Kind::crl,           shc::Kind::csr, shc::Kind::attr_cert,
                                                             shc::Kind::ocsp_response, shc::Kind::ctl, shc::Kind::timestamp_token};
 
+/// A trust list or a timestamp token is an object of its file and is charged against the file's cap before it is
+/// delivered. Every other kind is admitted as charged: this helper charges only the two signed tokens.
+[[nodiscard]] inline bool admit_signed_token(shc::Kind kind, std::size_t octets, shc::Budget& budget) {
+    return (kind != shc::Kind::ctl && kind != shc::Kind::timestamp_token) || budget.admit_object(octets);
+}
+
 /// The first of `kinds` whose decoder accepts `bytes` (decode_object: `walked_as_object` is the acceptance), or none.
 /// The decoders read under the file's `budget`: a refusal of it ends the search, and the caller names it.
 [[nodiscard]] inline std::optional<shc::Kind> first_accepting(std::string_view bytes, std::span<const shc::Kind> kinds,
@@ -409,7 +418,7 @@ inline constexpr std::string_view kSignFormatKey = "sign.format";
     case cms::Role::timestamp_signer: return "timestamp_signer";
     case cms::Role::timestamp_chain: return "timestamp_chain";
     }
-    return "chain";
+    std::unreachable(); // every enumerator returns above
 }
 
 [[nodiscard]] inline std::string_view bytes_view(const std::vector<unsigned char>& v) noexcept {
@@ -596,13 +605,13 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
     case profiles::Payload::pkcs12: return "pkcs12";
     case profiles::Payload::developer: return "developer";
     }
-    return "root";
+    std::unreachable(); // every enumerator returns above
 }
 
 /// A configuration or provisioning profile: only its certificate payloads leave it (certificates_profiles.hpp), each with
 /// `profile.kind` and `profile.payload`. A signed profile (a CMS SignedData) is unwrapped to its property list first; a
 /// SignedData that cms::read_signed_data does not read (a segmented eContent included) is `partial|format_unsupported` for
-/// the file, never a silent miss, and a binary property list is `unsupported|format_unsupported`. A root, pkcs1, pem or
+/// the file, never a silent miss, and so is a binary property list and a payload list that is not an array. A root, pkcs1, pem or
 /// developer payload is read by the certificate parser. A pkcs12 payload is read with NO delivered password (the profile's
 /// own password is never read, so a locked one is `keystore_locked`). A payload is a certificate to this reader, never a
 /// place: no object has an offset. The unwrapped plist, every payload buffer and `scratch` are wiping buffers.
@@ -697,6 +706,20 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
         if (detail::is_profile_name(lower))
             return detail::parse_profile_file(name, bytes, budget, scratch);
     }
+    // PEM text saved as UTF-16 is narrowed into a wiping buffer and read as the PEM file it is. Its offsets are mapped
+    // back to the file's; an object over the bound is not delivered in pieces, which are cut from the file's own bytes
+    if (shc::utf16_bom(bytes)) {
+        const yuzu::shared::SecretBytes text = shc::narrow_utf16(bytes);
+        if (text.view().find(kPemMarker) != std::string_view::npos) {
+            out = parse_scan_file(name, text.view(), budget, scratch, operator_password);
+            if (std::erase_if(out.objects, [](const cd::FileObject& o) { return o.over_bound.has_value(); }) != 0)
+                cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "resource_exhausted"});
+            for (cd::FileObject& o : out.objects)
+                if (o.offset)
+                    o.offset = 2 + 2 * *o.offset;
+            return out;
+        }
+    }
 
     // the DER of a relative that no decoder before it claimed: the object of the first of `kinds` whose decoder accepts
     // the bytes, or of `sniffed`, a kind the caller's own sniff established
@@ -706,7 +729,9 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
         auto kind = detail::first_accepting(bytes, kinds, budget);
         if (!kind)
             kind = sniffed;
-        if (kind)
+        if (kind && !detail::admit_signed_token(*kind, bytes.size(), budget))
+            detail::gap_of_budget(out, budget);
+        else if (kind)
             out.objects.push_back(ssh::detail::object_of(bytes, *kind, 0, std::nullopt, "der", false));
         return kind.has_value();
     };
@@ -768,7 +793,7 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
             detail::first_accepting(bytes, std::span<const shc::Kind>(detail::kRelativeKinds).last(2), budget);
         if (auto p7 = keystore::parse_pkcs7_der(bytes, 0, budget, budget.objects() - before)) {
             detail::set_format(*p7, "pkcs7");
-            if (signed_kind) // the token first, the certificates it carries after it
+            if (signed_kind && detail::admit_signed_token(*signed_kind, bytes.size(), budget)) // the token first
                 p7->objects.insert(p7->objects.begin(), ssh::detail::object_of(bytes, *signed_kind, 0, std::nullopt, "pkcs7", false));
             detail::gap_of_budget(*p7, budget);
             return std::move(*p7);
@@ -877,6 +902,13 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
 // the shells (certificates_scan_{linux,macos,win}.cpp) only resolve what the OS has to resolve (the mount table, the
 // known folders, the local users) and hand the roots to scan_source.
 
+/// Whether `X:/...` names an absolute path on this host. On a POSIX host it is a relative one.
+#ifdef _WIN32
+inline constexpr bool kDriveRoots = true;
+#else
+inline constexpr bool kDriveRoots = false;
+#endif
+
 /// One directory tree to walk: an absolute path in the walker's form (`/` separated, `X:/...` on Windows) and how
 /// many directory levels below it are walked.
 struct ScanRoot {
@@ -889,6 +921,8 @@ struct ScanRoot {
     std::function<cd::Admit(const std::string&)> admit{};
     bool key_sibling = false;
     std::optional<std::uint64_t> owner{};
+    /// Whether the path may be a drive form (`X:/...`): true for a Windows root, and on a Windows host for any.
+    bool drive_path = kDriveRoots;
 };
 
 struct RootSpec {
@@ -896,10 +930,11 @@ struct RootSpec {
     std::size_t depth;
 };
 
-/// A root is absolute, has no NUL, and no `.`, `..` or empty component (a trailing slash included): a table never
-/// holds one and a root spelled that way is never opened (scan_source).
-[[nodiscard]] inline bool valid_root(std::string_view p) noexcept {
-    const bool drive = p.size() >= 3 && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':' && p[2] == '/';
+/// A root is absolute on the platform it belongs to (`drive_paths`: a drive form is absolute there), has no NUL, and
+/// no `.`, `..` or empty component (a trailing slash included): a table never holds one and a root spelled that way is
+/// never opened (scan_source).
+[[nodiscard]] inline bool valid_root(std::string_view p, bool drive_paths = kDriveRoots) noexcept {
+    const bool drive = drive_paths && p.size() >= 3 && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':' && p[2] == '/';
     if (p.empty() || p.find('\0') != std::string_view::npos || p.size() > cd::kMaxPositionBytes || !(p[0] == '/' || drive))
         return false;
     if (p.size() > 1 && p.back() == '/') // a trailing slash is an empty component: `/a/b/` is not a root
@@ -1007,6 +1042,8 @@ inline constexpr std::size_t kMaxScanUsers = 64;
     if (system_drive)
         for (const RootSpec& r : kWindowsSystemDriveRoots)
             out.push_back({*system_drive + "/" + std::string(r.path), r.depth});
+    for (ScanRoot& r : out)
+        r.drive_path = true; // Windows roots, whatever host builds the plan
     return out;
 }
 
@@ -1065,11 +1102,13 @@ struct PasswdLine {
         line = line.substr(colon + 1);
     }
     PasswdLine out;
-    if (n < 7 || f[2].empty() || f[2].size() > 10 || !std::ranges::all_of(f[2], [](char c) { return c >= '0' && c <= '9'; }))
+    if (n < 7 || f[2].empty() || f[2].size() > 10)
+        return out;
+    const auto [end, ec] = std::from_chars(f[2].data(), f[2].data() + f[2].size(), out.uid);
+    if (ec != std::errc{} || end != f[2].data() + f[2].size())
         return out;
     out.parsed = true;
     out.name = f[0];
-    out.uid = std::stoull(std::string(f[2]));
     std::string_view home = f[5];
     if (home.size() > 1 && home.back() == '/')
         home.remove_suffix(1);
@@ -1350,7 +1389,7 @@ scan_dir_rule(const ScanRoot& root, const char* operator_password, std::shared_p
                                             std::shared_ptr<const Accounts> accounts = nullptr,
                                             std::shared_ptr<std::vector<cd::ReadRoot>> read_roots = nullptr) {
     const std::string id = "scan:" + root.path;
-    if (!valid_root(root.path))
+    if (!valid_root(root.path, root.drive_path))
         return cd::failed_source(id, kScanKind);
     // a user directory of Windows or macOS is never entered, whatever root reaches it (ADR-3010 D10a): not as a child of a
     // root, and not as the root itself

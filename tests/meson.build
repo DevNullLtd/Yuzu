@@ -721,10 +721,16 @@ agent_test_exe = executable(
     'unit/test_processes_open_files_rows.cpp', # processes plugin: open_files row text, one schema for both row kinds (processes_open_files_rows.hpp), portable; [processes][agent]
     'unit/test_processes_open_files_answer.cpp', # processes plugin: the open_files answer, hash budget, verdict and causes (processes_open_files_answer.hpp), portable; [processes][agent]
     'unit/test_open_descriptors_linux.cpp',    # open descriptors: one Linux process over an injected /proc source, the socket endpoint join, the list (agents/shared/open_descriptors_linux.hpp, open_descriptors.hpp), portable; [open_descriptors][agent]
+    'unit/test_mapped_files.cpp',              # mapped files: the distinct-file account and caps (agents/shared/mapped_files.hpp), portable; [mapped_files][agent]
+    'unit/test_mapped_files_linux.cpp',        # mapped files: a /proc maps line and one Linux process over an injected source (agents/shared/mapped_files_linux.hpp), portable; [mapped_files][agent]
     'unit/test_open_descriptors_macos.cpp',    # open descriptors: one macOS process over plain mirrors of the libproc answers, the two rusage samples, socket endpoints (agents/shared/open_descriptors_macos.hpp), portable; [open_descriptors][agent]
+    'unit/test_mapped_files_macos.cpp',        # mapped files: one macOS process over mirrors of the libproc region answers (agents/shared/mapped_files_macos.hpp), portable; [mapped_files][agent]
     'unit/test_open_descriptor_read.cpp',      # open descriptors: the bounded call (agents/core open_descriptor_read.hpp), a stalled reader through the test seam, and one real listing of this process, a held-unreaped child and a pid that cannot exist; [open_descriptors][bounded_os_call][agent]
+    'unit/test_mapped_file_read.cpp',          # mapped files: the bounded call (agents/core mapped_file_read.hpp), a stalled reader through the test seam, and one real listing of this process; [mapped_files][bounded_os_call][agent]
     'unit/test_open_descriptor_hash.cpp',      # open descriptors: the bounded hash call (agents/core open_descriptor_hash.hpp): deadline and byte clamps, a stalled body through the test seam, the field mapping and the deadline function; [open_descriptors][bounded_os_call][agent]
+    'unit/test_mapped_file_hash.cpp',          # mapped files: the digest of the file at a listed path while it is still the listed one, and the stalled body through the seam; [mapped_files][bounded_os_call][agent]
     'unit/test_open_descriptors_win.cpp',      # open descriptors: the Windows handle snapshot, per-handle facts, owner-pid tables and one process's assembly over fixtures (agents/shared/open_descriptors_win.hpp), portable; [open_descriptors][agent]
+    'unit/test_mapped_files_win.cpp',          # mapped files: the Windows image walk, the name bracket around the identity read, the name predicate and decode (agents/shared/mapped_files_win.hpp), portable; [mapped_files][agent]
     'unit/test_open_descriptors_hash.cpp',     # open descriptors: the decisions of hashing the file behind a descriptor over fixtures (agents/shared/open_descriptors_hash.hpp), portable; [open_descriptors][open_descriptors_hash][agent]
     'unit/test_open_descriptor_probe_lane.cpp', # open descriptors: the probe lane (agents/core/src/open_descriptor_probe_lane.hpp) over an injected job: ownership, release order, thread lifetime; portable; [open_descriptors][bounded_os_call][agent]
     'unit/test_bounded_single_flight.cpp',      # the shared single-flight slot, bounded driver and status mapping (portable; the call is injected)
@@ -1386,6 +1392,24 @@ if host_machine.system() != 'windows' and get_option('b_sanitize') == 'none'
   )
 endif
 
+# ── Certificate walks under allocation failure (separate binary, deliberately) ──
+# test_cert_alloc.cpp replaces the global operator new/delete, as the SMBIOS budget binary above does.
+if host_machine.system() != 'windows' and get_option('b_sanitize') == 'none'
+  cert_alloc_exe = executable(
+    'yuzu_cert_alloc_tests',
+    files('unit/test_cert_alloc.cpp'),
+    include_directories: [include_directories('../agents/shared', '../agents/core/include', '../agents/plugins/certificates/src')],
+    dependencies: [yuzu_sdk_dep, catch2_dep, nlohmann_dep, agent_test_openssl_dep, libxml2_dep, spdlog_dep],
+  )
+  test(
+    'certificate allocation failure',
+    cert_alloc_exe,
+    args: ['--allow-running-no-tests', '--durations=yes'],
+    suite: 'agent',
+    timeout: 30,
+  )
+endif
+
 # ── Plugin ABI containment under allocation failure (separate binary, deliberately) ──
 # test_plugin_abi_oom_containment.cpp replaces the global operator new/delete and defines the
 # yuzu_ctx_* host entry points itself (the real ones allocate), so it is not a source of
@@ -1828,6 +1852,18 @@ if host_machine.system() != 'windows'
   )
 endif
 
+# Its Windows twin, over the handle count: the same reason to run alone. Windows only.
+if host_machine.system() == 'windows'
+  test(
+    'processes open_files handle count',
+    agent_test_exe,
+    args: ['[open_files_handles]', '--durations=yes'],
+    suite: 'agent',
+    timeout: 60,
+    depends: agent_shard_deps,
+  )
+endif
+
 # The Registry sweeper scale cases (#10013), four hidden cases. They arm 257, 256 and 500 real
 # registry watches and watch the sweeper's pass counter, which costs seconds per case, and agent
 # shards B and D have almost no headroom (see the shard budget notes above), so the cases are hidden
@@ -2220,6 +2256,7 @@ if build_server
       'unit/server/test_mfa_disable_owner.cpp', # #6079 PR 2c: MfaDisableOwner one-transaction factor clear + session end + outcome audit row
       'unit/server/test_auto_approve.cpp',
       'unit/server/test_cidr_match.cpp',
+      'unit/server/test_device_cookie.cpp',    # #8307: what a known-device cookie verify refuses (pure, no PG)
       'unit/server/test_client_key.cpp',       # #8307 part A: login client-key resolver + boot validation + real Pbkdf2Budget/RateLimiter occupancy (no PG)
       'unit/server/test_runtime_config_secret_redaction.cpp',
       'unit/server/test_runtime_config_store.cpp',
@@ -2491,6 +2528,7 @@ if build_server
       'unit/server/test_service_minter_authority.cpp', # a service-scoped token's minting account: active and holding the pair (pure + [pg][authz])
       'unit/server/test_exec_visible_facts.cpp', # the reads behind a session's Execution:Execute visible set ([pg][authz])
       'unit/server/test_token_lifetime_policy.cpp', # pure lineage-lifetime decision code
+      'unit/server/test_token_admin_eligibility.cpp', # pure: which tokens may carry SSO administrator authority
       'unit/server/test_rotation_sweep_naming.cpp', # P2 #11: sweep-driver metric/audit family discrimination by principal_kind
       'unit/server/test_rotation_warn_dedup.cpp', # P2 #11: successor-unused log/count/audit cadence (audit is once per state, never per tick)
       'unit/server/test_engine_principal_store.cpp',
@@ -2513,6 +2551,8 @@ if build_server
       'unit/server/test_access_review_model.cpp',
       'unit/server/test_access_review_store.cpp',
       'unit/server/test_access_review_grant_owner.cpp',
+      'unit/server/test_rbac_admin_authority_owner_read.cpp', # SSO principal admin authority owner read ([pg][auth_db])
+      'unit/server/test_token_admin_authority.cpp', # synthesis: an SSO administrator's token is admin ([pg])
       'unit/server/test_session_store.cpp',
       'unit/server/test_session_dbclock.cpp',
       'unit/server/test_auth_session_store.cpp',
@@ -2684,6 +2724,7 @@ if build_server
       'unit/server/test_guardian_reconcile_budget.cpp', # #5513: reconcile admission budget (leaky bucket)
       'unit/server/test_guardian_reconcile_gate.cpp', # #5513: reconcile claim map + admit-before-claim ordering
       'unit/server/test_server_guardian_reconcile_options.cpp', # #5513: reconcile budget flags: names, defaults, env, validation
+      'unit/server/test_server_token_authority_options.cpp', # --sso-admin-token-max-lifetime-days: name, default, env, range
       'unit/server/test_guardian_generation_cache.cpp', # #5513: TTL-cached policy-generation read
       'unit/server/test_guardian_rule_bundle.cpp', # #5513: per-generation rule-bundle memo
       'unit/server/test_guardian_reconcile_flow.cpp', # #5513: the heartbeat reconcile control flow (GuardianReconcileFlow::run)
@@ -5995,6 +6036,16 @@ test('open descriptor reader lexical gate',
   timeout: 120,
 )
 
+# The mapped-file units (agent core) name what a process has mapped and read no memory of it: the one
+# libproc flavour, the one Windows process right, one checked open per hash leg, pure headers with no
+# OS call and no plugin naming a seam are pinned in source text. Carries its own mutation self-test.
+test('mapped files lexical gate',
+  _python3_test,
+  args: [files('test_mapped_files_lexical.py')],
+  suite: 'agent',
+  timeout: 120,
+)
+
 # #8985: the Spark mechanism test-control exports (`*_for_test` in spark_mechanism.hpp) are
 # YUZU_EXPORT; no production file may name one except the three that define them. Lexical; carries
 # its own mutation self-test.
@@ -7694,6 +7745,22 @@ test('token issuance tripwire selftest',
   # One scan of the tree plus a re-scan of just the pinned files per mutation: about 25 seconds on
   # an idle machine. It keeps the same generous bound as the owner-key selftest for a loaded runner.
   timeout: 300,
+)
+
+# SSO administrator token authority (#5182): one call site for each of the two added reads, one
+# eligibility predicate, one setting wired and asserted. Best-effort lexical tripwire with an
+# in-memory mutation selftest (--selftest).
+test('token admin authority tripwire',
+  _python3_test,
+  args: [files('test_token_admin_authority_tripwire.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+test('token admin authority tripwire selftest',
+  _python3_test,
+  args: [files('test_token_admin_authority_tripwire.py'), '--selftest'],
+  suite: 'docs',
+  timeout: 120,
 )
 
 # yuzu_fleet_plugin_init_failed label catalogue: the one production set_known_plugins(...) line must
