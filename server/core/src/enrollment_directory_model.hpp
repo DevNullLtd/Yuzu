@@ -36,7 +36,7 @@
 /// two functions below it in this file.
 
 #include <yuzu/server/auto_approve.hpp> // auth::AutoApproveRule
-#include <yuzu/server/auth.hpp>         // auth::PendingAgent
+#include <yuzu/server/auth_types.hpp>   // auth::PendingAgent
 
 #include <nlohmann/json.hpp>
 

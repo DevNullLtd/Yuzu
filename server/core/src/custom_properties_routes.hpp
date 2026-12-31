@@ -55,7 +55,7 @@
 /// This is the pre-existing server.cpp behaviour, copied as-is; it is not
 /// this extraction's place to change it.
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include <httplib.h>
 

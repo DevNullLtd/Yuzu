@@ -2835,7 +2835,7 @@ store" below) — `invalidate_user_sessions` today is purely the in-memory
 sweep described at the top of this bullet, for every `auth_source`.
 
 Implementation: `Session::username`/`display_name`
-(`auth.hpp`), `AuthManager::create_oidc_session` (`auth.cpp`), the
+(`auth_types.hpp`), `AuthManager::create_oidc_session` (`auth.cpp`), the
 stable-id construction and per-audit-row `display=`/`email=` detail
 attachment in `auth_routes.cpp` `/auth/callback`, `RbacStore` legacy SQLite
 migration v3 (`rbac_store.cpp`; distinct from the PG schema's own v3,
@@ -3440,7 +3440,7 @@ richer mapping: a SCIM-provisioned user is `role=admin` **iff** they are
 currently a member of the group whose `displayName` equals
 `--scim-admin-group` (`YUZU_SCIM_ADMIN_GROUP`, default empty — no SCIM
 group grants admin). This calls the same `resolve_role_from_groups`
-(`server/core/include/yuzu/server/auth.hpp`) helper SAML (#1826) and OIDC
+(`server/core/include/yuzu/server/auth_types.hpp`) helper SAML (#1826) and OIDC
 already use for their own `--saml-admin-group`/`--oidc-admin-group`
 mapping — one role-resolution function, three callers, not three
 divergent implementations. Role is recomputed (never left stale) at every

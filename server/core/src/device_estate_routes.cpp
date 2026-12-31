@@ -6,7 +6,7 @@
 #include "device_estate_render.hpp"
 #include "http_route_sink.hpp"
 
-#include <yuzu/server/auth.hpp> // auth::agent_id_is_audit_safe
+#include <yuzu/server/auth_types.hpp> // auth::agent_id_is_audit_safe
 
 #include <algorithm>
 

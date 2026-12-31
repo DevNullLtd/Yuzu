@@ -6714,7 +6714,7 @@ env keys with defaults, which a reverted build ignores.
   agent id is empty or longer than 256 bytes (size <N> bytes)` (the size only;
   0 for a value that is not a binary). That is the server's own bound
   (`server/core/src/gateway_service_impl.cpp`, `kMaxAgentIdLength` in
-  `auth.hpp`), so an agent sees the same status class as before, only earlier and
+  `auth_types.hpp`), so an agent sees the same status class as before, only earlier and
   without an upstream call. Before this change the gateway counted a request the
   server refused as wrong as an upstream failure, which could open the breaker;
   the problem pre-dates this change. As defence in depth the server

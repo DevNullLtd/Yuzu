@@ -74,7 +74,7 @@
 
 #include "echo_timeline_page_ui.hpp" // kEchoTimelineUi: the default of Deps::echo_timeline_ui
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include <httplib.h>
 

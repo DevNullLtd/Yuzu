@@ -139,6 +139,7 @@
 #include "test_offload_target_store_pg_helper.hpp" // OffloadTargetStorePg — shared PG+SecretCodec fixture
 
 #include <yuzu/metrics.hpp>
+#include <yuzu/server/auth.hpp>
 #include <algorithm>
 
 #include <catch2/catch_approx.hpp>

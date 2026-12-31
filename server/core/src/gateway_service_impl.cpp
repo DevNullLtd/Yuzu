@@ -45,6 +45,7 @@
 #include "peer_ip.hpp"
 
 #include <yuzu/log_token.hpp>
+#include <yuzu/server/auth.hpp>
 
 namespace yuzu::server::detail {
 

@@ -9,7 +9,7 @@
 
 #include <yuzu/log_token.hpp>
 #include <yuzu/metrics.hpp>
-#include <yuzu/server/auth.hpp> // auth::kMaxAgentIdLength (the ingest key bound)
+#include <yuzu/server/auth_types.hpp> // auth::kMaxAgentIdLength (the ingest key bound)
 
 #include <libpq-fe.h>
 #include <nlohmann/json.hpp>

@@ -125,6 +125,7 @@
 #include <yuzu/log_token.hpp> // is_valid_rule_id — shared REST/MCP/agent rule id charset (#4665)
 #include <yuzu/server/auth_db.hpp> // is_valid_username, is_valid_principal
 #include <yuzu/version_string.hpp> // canon_version (VERIFY compare version match)
+#include <yuzu/server/auth.hpp>
 
 // nlohmann/json is retained ONLY for parsing request bodies (json::parse) and for deriving the
 // default OpenAPI document from the literal (openapi_spec_json(), once per process).

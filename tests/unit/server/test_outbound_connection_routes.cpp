@@ -19,6 +19,7 @@
 #include <nlohmann/json.hpp>
 #include <yuzu/metrics.hpp>
 #include <yuzu/server/server.hpp> // Config
+#include <yuzu/server/auth.hpp>
 #include <spdlog/sinks/ostream_sink.h>
 #include <spdlog/spdlog.h>
 

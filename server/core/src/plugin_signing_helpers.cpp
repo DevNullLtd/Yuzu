@@ -1,6 +1,6 @@
 #include "plugin_signing_helpers.hpp"
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 // pem.h before bio.h — keeps PEM_*_X509 macros declared.
 #include <openssl/pem.h>

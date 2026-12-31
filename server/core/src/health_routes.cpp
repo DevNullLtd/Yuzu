@@ -72,6 +72,7 @@
 #include <yuzu/server/scim_store.hpp>
 #include <yuzu/server/server.hpp>
 #include <yuzu/version.hpp>
+#include <yuzu/server/auth.hpp>
 
 #include <nlohmann/json.hpp>
 
