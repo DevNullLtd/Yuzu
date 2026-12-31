@@ -188,6 +188,12 @@ TEST_CASE("carries_bounded_cause reads the provenance forward_bounded_failure wr
     CHECK_FALSE(carries_bounded_cause("wmi_deadline_exceeded"));
     CHECK_FALSE(carries_bounded_cause("windows:volumes:deadline_exceeded:extra"));
     CHECK_FALSE(carries_bounded_cause("windows:volumes:unread"));
+    // A comma-separated list: every token counts, not only the last.
+    CHECK(carries_bounded_cause("win:join_info:deadline_exceeded,win:enrollments:win32_13"));
+    CHECK(carries_bounded_cause("win:join_info:win32_5,win:enrollments:call_in_progress"));
+    CHECK_FALSE(carries_bounded_cause("win:a:unread,win:b:deadline_exceeded:extra"));
+    CHECK_FALSE(carries_bounded_cause("win:a:unread,wmi_deadline_exceeded"));
+    CHECK_FALSE(carries_bounded_cause("win:a:unread,"));
     // Every cause forward_bounded_failure can write is one it recognises.
     for (const auto status : {BoundedStatus::TimedOut, BoundedStatus::Busy,
                               BoundedStatus::Abandoned, BoundedStatus::Rejected})

@@ -9,7 +9,8 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       no spelling at all of the three NTFS-only control codes the NTFS reads use and of the
       volume-extents code read_volumes uses (BANNED_CODES: a code is an
       argument, so a call pattern would not see it);
-  (b) no include of the agent-core driver bounded_single_flight.hpp, and no use of a *_for_test
+  (b) no include of the agent-core driver bounded_single_flight.hpp or of agents/core/src/
+      open_descriptor_hash_internal.hpp, and no use of a *_for_test
       seam declared in agents/core/include/yuzu/agent/win_*.hpp, proc_snapshot_read.hpp,
       pkgdb_files_read.hpp, pkgdb_changes_read.hpp, binary_version_read.hpp, efi_variable_read.hpp, macos_firmlinks_read.hpp,
       path_stat_read.hpp, walk_read.hpp or
@@ -49,7 +50,8 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       file behind a descriptor of another process and the fourth gives one action its digest cache's token; the
       first two have no entry in ALLOWED, and the last two have one, the processes plugin's `open_files` action
       (processes/src/processes_plugin.cpp); a plugin that first names one adds its file here, on purpose, in the
-      change that adds the consumer;
+      change that adds the consumer. `read_mapped_files` and `hash_mapped_file`
+      (agents/core/include/yuzu/agent/mapped_file_read.hpp) are under the same rule;
   (j) over agent-core's own win_file_hash.hpp, win_file_hash.cpp and win_held_file.hpp (not plugins): the
       unit enables no privilege (no FILE_FLAG_BACKUP_SEMANTICS, AdjustTokenPrivileges, SeBackupPrivilege or its
       relatives), moves no file pointer (no SetFilePointer(Ex): reads are positioned), spells no
@@ -135,8 +137,8 @@ Over agents/plugins/**/*.{cpp,hpp,mm}, with comments and string/char literals bl
       constraint texts keep the cut add_constraint_text reports;
   (t) over agent-core's own bounded_single_flight.hpp (not plugins): a static_assert requires the late-return hook to be
       nothrow-move-constructible and nothrow-invocable, because it runs where the worker releases the slot;
-  (u) over agent-core's own open_descriptor_hash.hpp and open_descriptor_hash.cpp (not plugins): the production signature
-      of hash_open_descriptor takes no std::function and no default argument (ADR-3008 D5), and both files exist, so the
+  (u) over agent-core's own open_descriptor_hash.hpp and open_descriptor_hash.cpp, and the mapped-file header and TUs
+      (not plugins): the production signature of hash_open_descriptor, read_mapped_files and hash_mapped_file takes no std::function and no default argument (ADR-3008 D5), and both files exist, so the
       export cannot be moved out from under the gate. The call shapes of the descriptor hash's own TU are
       gated in tests/test_open_descriptors_lexical.py;
   (x) over agent-core's own win_wlan.hpp and win_wlan.cpp (not plugins): the production signatures of read_wlan_networks
@@ -212,6 +214,9 @@ ALLOWED = {("firewall/src/firewall_plugin.cpp", "GetAdaptersAddresses"),
            # the one consumer of the descriptor hash and of its digest-cache token: the processes plugin's `open_files`
            ("processes/src/processes_plugin.cpp", "hash_open_descriptor"),
            ("processes/src/processes_plugin.cpp", "new_descriptor_hash_action_token"),
+           # and the one consumer of the mapped-file listing and its hash: `open_files` with kind=mapped
+           ("processes/src/processes_plugin.cpp", "read_mapped_files"),
+           ("processes/src/processes_plugin.cpp", "hash_mapped_file"),
            # the one consumer of the bounded macOS firmlink read (the all-volumes and root `/` searches on macOS)
            ("files/src/file_search_posix.cpp", "read_macos_firmlinks"),
            # the digest a search takes of a matched file, one bounded chunk per call, once in each OS shell
@@ -366,6 +371,7 @@ DIRECT_WRITE = re.compile(
 ONE_CALLER_READ = re.compile(r"\b(read_efi_variable|read_volume_names|read_macos_firmlinks)\b")
 HANDLE_HASH = re.compile(r"\b(hash_file_handle_bounded|hash_held_file_on_worker|hash_open_descriptor|"
                          r"new_descriptor_hash_action_token)\b")
+MAPPED_FILES = re.compile(r"\b(read_mapped_files|hash_mapped_file)\b")
 # (o): a shared atomic made in a plugin's own text. Only the Imprint plugin hands such a flag to an agent-core worker.
 PLUGIN_FLAG_DIRS = ("imprint/",)
 SHARED_FLAG = re.compile(r"\b(?:make_shared|allocate_shared)\s*<\s*(?:const\s+)?(?:std::)?atomic\b"
@@ -394,6 +400,9 @@ HASH_HELD_DEFINITION = re.compile(r"\bhash_held_file_on_worker\s*\([^)]*\)\s*\{"
 # std::function: the pattern ends the name at the open parenthesis, so it matches the production function only.
 DESCRIPTOR_HASH_UNIT = ("include/yuzu/agent/open_descriptor_hash.hpp", "src/open_descriptor_hash.cpp")
 DESCRIPTOR_HASH_SIGNATURE = re.compile(r"\bhash_open_descriptor\s*\([^)]*(std::function|=)")
+# (u): the mapped-file exports, under the same signature rule.
+MAPPED_UNIT = ("include/yuzu/agent/mapped_file_read.hpp", "src/mapped_file_read.cpp", "src/mapped_file_hash.cpp")
+MAPPED_SIGNATURE = re.compile(r"\b(?:read_mapped_files|hash_mapped_file)\s*\([^)]*(std::function|=)")
 # (p): agent-core's profile list read, relative to agents/core. read_profile_list_for_test is the seam, which may take a
 # std::function: the pattern ends the name at the open parenthesis, so it matches the production function only.
 PROFILE_LIST_UNIT = ("include/yuzu/agent/win_profile_list_read.hpp", "src/win_profile_list_read.cpp")
@@ -527,6 +536,8 @@ FILE_EA_ALIAS = re.compile(r"\bNoReparseHandle\s+\w+\s*[({]\s*[\w:]+(?:(?:\.|->)
 HANDLE_HASH_RAW_ALIAS = re.compile(
     r"\bNoReparseHandle\s+\w+\s*[({]\s*(?:(?:static|reinterpret)_cast\s*<[^<>]*>\s*\(\s*)?file_handle\b")
 INCLUDE = re.compile(r"^[ \t]*#[ \t]*include\b", re.M)
+# (b): agent-core's own header between the descriptor hash and the mapped-file hash. No plugin includes it.
+HASH_INTERNAL = re.compile(r'[ \t]*[<"][^<>"\n]*\bopen_descriptor_hash_internal\.hpp[>"]')
 DRIVER = re.compile(r'[ \t]*[<"][^<>"\n]*\bbounded_single_flight\.hpp[>"]')
 TOKEN = re.compile(
     r"//(?:\\\n|[^\n])*"                                                 # line comment
@@ -572,7 +583,7 @@ def seams():
                       headers / "path_stat_read.hpp",
                       headers / "walk_read.hpp", headers / "luks_scan_read.hpp",
                       core / "src" / "device_load_read.hpp", core / "src" / "open_descriptor_hash_seam.hpp",
-                      core / "src" / "win_held_file.hpp")
+                      core / "src" / "win_held_file.hpp", core / "src" / "mapped_file_read_seam.hpp")
             for name in re.findall(r"\b(\w+_for_test)\s*\(", blank(p.read_text(encoding="utf-8")))}
 
 
@@ -588,6 +599,8 @@ def scan(name, raw, seam):
         found.append(f"{name}: spells {m[1]}: use the bounded agent-core read (ADR-3008)")
     if any(DRIVER.match(raw, m.end()) for m in INCLUDE.finditer(code)):
         found.append(f"{name}: includes bounded_single_flight.hpp, which is agent-core only")
+    if any(HASH_INTERNAL.match(raw, m.end()) for m in INCLUDE.finditer(code)):
+        found.append(f"{name}: includes open_descriptor_hash_internal.hpp, which is agent-core only")
     for m in seam.finditer(code):
         found.append(f"{name}: names {m[1]}, a seam for test binaries")
     if DETACH.search(code):
@@ -619,6 +632,10 @@ def scan(name, raw, seam):
         if (name, m[1]) not in ALLOWED:
             found.append(f"{name}: names {m[1]}, the bounded handle hash: no plugin names it yet; the file "
                          "that first does adds itself to ALLOWED here, on purpose (ADR-3008)")
+    for m in MAPPED_FILES.finditer(code):
+        if (name, m[1]) not in ALLOWED:
+            found.append(f"{name}: names {m[1]}, the bounded mapped-file listing or its hash: only the files in "
+                         "ALLOWED here may; a new consumer adds its file there, on purpose (ADR-3008)")
     if name.startswith("certificates/"):
         for m in PROFILE_HELPERS.finditer(code):
             found.append(f"{name}: names {m[1]}, a registry walk with no wall-clock bound: the certificates plugin "
@@ -675,7 +692,7 @@ def keychain_problems(rel, code):
 def core_sources():
     core = ROOT / "agents" / "core"
     return {rel: (core / rel).read_text(encoding="utf-8") for rel in (*HANDLE_HASH_UNIT, *FILE_EA_UNIT, *PROFILE_LIST_UNIT, *ACTION_SLOT_UNIT,
-                        *KEYCHAIN_UNIT, *DRIVER_UNIT, *DESCRIPTOR_HASH_UNIT, *DIRECTORY_READ_UNIT, *WLAN_UNIT,
+                        *KEYCHAIN_UNIT, *DRIVER_UNIT, *DESCRIPTOR_HASH_UNIT, *MAPPED_UNIT, *DIRECTORY_READ_UNIT, *WLAN_UNIT,
                         *CHANGES_READ_UNIT, *UPDATE_HISTORY_UNIT, *PACKAGE_CHANGES_UNIT,
                         *PATH_STAT_UNIT, *WALK_TAG_FILES)}
 
@@ -819,9 +836,9 @@ def core_problems(core_srcs):
     hash's signature. (w): the package-changes read's shell. (x): the update history and package-changes signatures."""
     found = [f"{rel}: missing: the unit is gated here (ADR-3008)"
              for rel in dict.fromkeys((*HANDLE_HASH_UNIT, *PROFILE_LIST_UNIT, *WLAN_UNIT, *ACTION_SLOT_UNIT, *KEYCHAIN_UNIT,
-                                       *DRIVER_UNIT, *DESCRIPTOR_HASH_UNIT, *DIRECTORY_READ_UNIT,
+                                       *DRIVER_UNIT, *DESCRIPTOR_HASH_UNIT, *MAPPED_UNIT, *DIRECTORY_READ_UNIT,
                                        *CHANGES_READ_UNIT, *UPDATE_HISTORY_UNIT, *PACKAGE_CHANGES_UNIT,
-                                       *PATH_STAT_UNIT))
+                                        *PATH_STAT_UNIT))
              if rel not in core_srcs]
     found += file_ea_problems(core_srcs)
     for rel in sorted(core_srcs):
@@ -868,6 +885,10 @@ def core_problems(core_srcs):
         if rel in DESCRIPTOR_HASH_UNIT:
             for m in DESCRIPTOR_HASH_SIGNATURE.finditer(code):
                 found.append(f"{rel}: hash_open_descriptor takes {m[1]!r}: an exported production function "
+                             "takes no std::function and no default argument (ADR-3008 D5)")
+        if rel in MAPPED_UNIT:
+            for m in MAPPED_SIGNATURE.finditer(code):
+                found.append(f"{rel}: a mapped-file function takes {m[1]!r}: an exported production function "
                              "takes no std::function and no default argument (ADR-3008 D5)")
         if rel in PROFILE_LIST_UNIT:
             for m in PROFILE_LIST_SIGNATURE.finditer(code):
@@ -1051,6 +1072,7 @@ class BoundedOsCall(unittest.TestCase):
              "spells IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS"),
             (new, "#include <yuzu/agent/bounded_single_flight.hpp>", "agent-core only"),
             (new, '  #  include "bounded_single_flight.hpp"', "agent-core only"),
+            (new, '#include "open_descriptor_hash_internal.hpp"', "open_descriptor_hash_internal.hpp, which is agent-core only"),
             (new, "auto r = read_vss_snapshots_for_test(d, f);", "seam for test binaries"),
             (new, "auto r = read_update_history_for_test(d, f);", "seam for test binaries"),
             (new, "void f() { searcher->QueryHistory(0, 5, &out); }", "calls QueryHistory"),
@@ -1106,6 +1128,9 @@ class BoundedOsCall(unittest.TestCase):
              "names hash_open_descriptor"),
             (new, "auto r = yuzu::agent::hash_open_descriptor_for_test(s, b, q, d);", "seam for test binaries"),
             (new, "auto r = yuzu::agent::hash_pinned_source_for_test(s, src, q, d);", "seam for test binaries"),
+            (new, "auto r = yuzu::agent::read_mapped_files(p, d);", "names read_mapped_files"),
+            (other_processes, "auto r = yuzu::agent::hash_mapped_file(q, d);", "names hash_mapped_file"),
+            (new, "auto r = yuzu::agent::read_mapped_files_for_test(s, f, d);", "seam for test binaries"),
             (new, "yuzu::agent::detail::set_descriptor_hash_dataless_guard_failure_for_test(true);",
              "seam for test binaries"),
             # an unbounded registry walk of the profile list or the loaded user hives in a certificates file
@@ -1388,6 +1413,13 @@ class BoundedOsCall(unittest.TestCase):
                 got = core_problems({k: v for k, v in self.core.items() if k != rel})
                 self.assertEqual(len(got), 1, got)
                 self.assertTrue(got[0].startswith(rel + ":") and "missing" in got[0], got)
+
+    def test_selftest_the_mapped_file_exports_take_no_default_or_function(self):
+        for rel in MAPPED_UNIT:
+            weakened = self.core[rel] + "\nYUZU_EXPORT int hash_mapped_file(int r, int d = 3);\n"
+            got = core_problems({**self.core, rel: weakened})
+            self.assertEqual(len(got), 1, got)
+            self.assertTrue(got[0].startswith(rel + ":") and "'='" in got[0], got)
 
     def test_selftest_the_profile_list_read_takes_no_default_or_function(self):
         header, source = PROFILE_LIST_UNIT
