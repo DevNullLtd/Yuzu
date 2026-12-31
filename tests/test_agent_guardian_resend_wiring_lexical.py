@@ -61,9 +61,10 @@ def problems(agent_src, tail_src):
     else:
         block = t[signal.start():engine_check]
         if "FAILURE" in block or not re.search(
-                r"guardian_resend::fill_signal_reply\( ?resp, ?cmd\.action\(\), ?custody\.reply ?\);",
+                r"guardian_resend::fill_signal_reply\( ?resp, ?cmd\.action\(\), ?custody\.reply ?\); "
+                r"std::lock_guard lock\(stream_write_mu_\); stream->Write\(resp, grpc::WriteOptions\(\)\);",
                 block):
-            out.append("a custody signal reply is no longer the header's SUCCESS reply (2)")
+            out.append("a custody signal reply is no longer the header's SUCCESS reply, written (2)")
         if "continue;" not in block:
             out.append("a custody signal can fall through to dispatch (2)")
 
@@ -130,6 +131,10 @@ AGENT_MUTATIONS = [
     ("resend frame not from the header", "make_resend_frame<", "make_other_frame<"),
     ("done frame not from the header", "make_done_frame<", "make_other_frame<"),
     ("signal reply not from the header", "guardian_resend::fill_signal_reply(", "(void)("),
+    ("signal reply not written",
+     "custody.reply);\n                                std::lock_guard lock(stream_write_mu_);\n"
+     "                                stream->Write(resp, grpc::WriteOptions());",
+     "custody.reply);"),
     ("evicted feed removed", ".evicted_current = resend.evicted,", ""),
     ("join removed", "guardian_resend_.stop();", ""),
     ("member declared after the engine", "    yuzu::agent::GuardianResender guardian_resend_;\n", ""),

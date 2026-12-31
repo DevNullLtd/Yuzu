@@ -11,11 +11,11 @@
 /// pending-Spark-Disarm deadline count, plus the separate MAX-rollup age table below;
 /// #4472 added the 9th row, the compensating-teardown deadline count, and the second age row;
 /// #5404 added rows 10-20, the Spark claim-lifecycle counters and the retained-tombstone count;
-/// #7658 added the two routine Spark-path volume rows (`rules_skipped`, `rules_rebuilt_unhealthy`),
-/// #10475 a third (`valve_forced_reapplies`); #11101 added the three resend-copy rows
-/// (`evicted_current`, `replay_stuck`, `unacked`), the last a current count, not cumulative,
+/// #7658 added the two routine Spark-path volume rows (`rules_skipped`, `rules_rebuilt_unhealthy`)
 /// and, in a THIRD table, the labelled COUNT-OF-AGENTS family for the three Spark runtime catch
-/// counters, `kGuardianSparkFaultMetrics`, bound to the agent's `GuardianSparkFaultStats`).
+/// counters, `kGuardianSparkFaultMetrics`, bound to the agent's `GuardianSparkFaultStats`;
+/// #10475 added a third volume row (`valve_forced_reapplies`); #11101 added the three resend-copy
+/// rows (`evicted_current`, `replay_stuck`, `unacked`, the last a current count, not cumulative).
 /// Single source of truth for the `yuzu.guardian_*` heartbeat tag keys this rollup consumes,
 /// the `yuzu_fleet_guardian_*` gauge names they roll up into, their HELP text, and the
 /// forged-value-safe parse of the agent-supplied values.
@@ -361,13 +361,7 @@ inline constexpr GuardianHealthMetric kGuardianHealthMetrics[] = {
      "or service is not written again; agent restart clears it. Counts a call that is slow, hung, "
      "or waiting behind a hung one. Absent while prefer_spark is off. MONITOR-ONLY, same posture "
      "as the rest of this family"},
-    // ---- #7658: the two routine Spark-path volume counters (SUM, graph-only) ----
-    // Sparse (0 omits the tag) and structurally ABSENT while prefer_spark_ is false: the skip and
-    // rebuild decisions exist only on the Spark path. They carry the VOLUME bound
-    // (kMaxGuardianHealthVolumeCount, 2^53 - 1, a saturating sum) instead of the 1e9 fault ceiling,
-    // and are NOT counted in yuzu_fleet_guardian_health_reporting (see
-    // is_guardian_health_volume_row). The three should-stay-0 Spark runtime catch counters are NOT
-    // here: they are a count of agents, in kGuardianSparkFaultMetrics below.
+    // ---- #11101: the agent's report copy (two cumulative loss counts and one current count) ----
     {"yuzu.guardian_evicted_current", "yuzu_fleet_guardian_evicted_current",
      "Fleet sum of Guardian reports agents lost from their resend copy before the gateway said "
      "they were settled (#11101): pushed out by the copy's size cap (384 reports, 768 KiB), "
@@ -385,6 +379,13 @@ inline constexpr GuardianHealthMetric kGuardianHealthMetrics[] = {
      "(#11101). A CURRENT count, not cumulative, and nonzero on healthy agents. Behind a gateway "
      "that sends no acks it can climb to the copy's cap (384 per agent) and stay there. "
      "MONITOR-ONLY, same posture as the rest of this family"},
+    // ---- #7658: the two routine Spark-path volume counters (SUM, graph-only) ----
+    // Sparse (0 omits the tag) and structurally ABSENT while prefer_spark_ is false: the skip and
+    // rebuild decisions exist only on the Spark path. They carry the VOLUME bound
+    // (kMaxGuardianHealthVolumeCount, 2^53 - 1, a saturating sum) instead of the 1e9 fault ceiling,
+    // and are NOT counted in yuzu_fleet_guardian_health_reporting (see
+    // is_guardian_health_volume_row). The three should-stay-0 Spark runtime catch counters are NOT
+    // here: they are a count of agents, in kGuardianSparkFaultMetrics below.
     {"yuzu.guardian_rules_skipped", "yuzu_fleet_guardian_rules_skipped",
      "Fleet sum of rules a push (full or delta) or the boot re-arm left alone because the agent "
      "confirmed their arm healthy and "
