@@ -23,7 +23,12 @@ This describes the build on a fresh database.
   tables and its triggers, as for the other stores.
 - **A start that is refused.** The server does not start when the store cannot be created or
   checked: the migration fails, a table, column, key, check or trigger is missing or changed, a trigger was added,
-  a statement fails, or a shipped pack cannot be recorded or read back. The log line begins
+  a statement fails, or a shipped pack cannot be recorded or read back. The check also refuses a guard
+  trigger that is limited to some columns, a foreign-key trigger of the `definition` table that is missing or
+  switched off, a `pack.id` that is not an identity column, a `recorded_at` that has lost its default, and a
+  default or identity on any other column. A database whose tables were left in one of those states by hand
+  needs the repair that [the runbook](../outbound-runbook.md#the-server-refuses-to-start-on-the-pack-store) gives for the
+  log line, before the server starts. The log line begins
   `[PG] Refusing to start`, and the lines before it, which begin `OutboundPackStore:` or
   `PgMigrationRunner:`, name the cause. [The runbook](../outbound-runbook.md#the-server-refuses-to-start-on-the-pack-store) lists
   the log lines with their causes and repairs.
@@ -34,8 +39,16 @@ This describes the build on a fresh database.
   pack whose bytes change does end the requests still to be sent for it (`pack_changed`), so let
   the requests of that pack finish before you install a build that changes it. See [the
   runbook](../outbound-runbook.md#a-stored-pack-differs-from-the-servers-copy).
-- **What reads the store.** Nothing sends from it, and it has no route, tool or screen. A stored
-  version cannot be changed or removed through the server.
+- **What reads the store.** Nothing sends from it. An account with `OutboundPack:Read` (a new securable
+  type, seeded to `Administrator` only, in the topology floor) reads it: `GET /api/v1/outbound/packs`,
+  `GET /api/v1/outbound/packs/{id}` and, for the exact bytes, `GET /api/v1/outbound/packs/{id}/content`, and the MCP
+  tools `list_outbound_packs` and `get_outbound_pack`. A role that is not `Administrator` needs the grant
+  that [RBAC](rbac.md) describes, a direct database write. This is how to look up the pack name and the
+  definition ids that a connection's allowed list takes. A stored version cannot be changed or removed
+  through the server, and there is no screen.
+- **Three new OpenAPI operations.** The document has `getOutboundPacks`, `getOutboundPacksById` and
+  `getOutboundPacksByIdContent`, typed. No existing `operationId` is renamed, so a generated client only
+  gains methods.
 - **Health.** `/health` and `/readyz` report the store as `outbound_pack_store`. A content mismatch
   does not show there: watch the gauge `yuzu_server_outbound_stored_pack_mismatch` for it.
 - **Alert.** The sample rules file has `YuzuOutboundStoredPackMismatch` in the group
@@ -836,7 +849,7 @@ both. There is no schema change, flag or configuration. See
 
 ## Behaviour change: outbound request reads cover the caller's own requests, and `OutboundRequestAll:Read` covers every submitter's
 
-`OutboundRequestAll` is a securable type (42 in all). Only its `Read` operation is used, and the
+`OutboundRequestAll` is a securable type (43 in all). Only its `Read` operation is used, and the
 Administrator role holds it, so the default is administrator-only. See
 [outbound requests](outbound-requests.md#who-can-read) and [RBAC](rbac.md).
 

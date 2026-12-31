@@ -123,6 +123,7 @@ A separate, narrower shape applies to ordinary mutation routes that audit a chan
   - [Guaranteed State](#guaranteed-state)
   - [File Search Jobs](#file-search-jobs)
   - [Outbound Connections](#outbound-connections)
+  - [Outbound Packs](#outbound-packs)
   - [Outbound Requests](#outbound-requests)
 - [Legacy API Endpoints](#legacy-api-endpoints)
   - [Commands](#commands)
@@ -15099,6 +15100,151 @@ number you sent, the call was not applied and sending it again is safe. A commit
   "meta": { "api_version": "v1" }
 }
 ```
+
+### Outbound Packs
+
+The request packs stored in this server's database, read only. A pack is the file that names the
+definitions a connection may allow; the list shows every stored version and one read shows the
+definitions of a version, which is how an operator finds a definition id for a connection's
+allowed list (see [Outbound connections](outbound-connections.md#finding-the-definitions-of-a-pack)).
+The server records the packs it ships; a version of an imported pack would show `source`
+`imported`, and this server records none. The reads change nothing, and no route writes, imports or
+removes a pack.
+
+| Method and path | MCP twin | Permission |
+|---|---|---|
+| `GET /api/v1/outbound/packs` | `list_outbound_packs` | `OutboundPack:Read` |
+| `GET /api/v1/outbound/packs/{id}` | `get_outbound_pack` | `OutboundPack:Read` |
+| `GET /api/v1/outbound/packs/{id}/content` | none | `OutboundPack:Read` |
+
+**Permission.** `OutboundPack:Read`, seeded to `Administrator` only and in the authorization topology
+floor, so with RBAC off the three routes need an administrator session. A service-scoped token is
+refused. The routes are not audited (as the connection reads) and send `Cache-Control: no-store, private`.
+
+#### `GET /api/v1/outbound/packs`
+
+The stored versions, newest first, at most 1000, not paged. `data` is `{packs, total, truncated}`:
+`total` counts every stored version and `truncated` is `true` when `packs` holds fewer. Each entry has
+`id`, `source` (`shipped` or `imported`), `name`, `version`, `pack_format`, `registry_version`, `digest`
+(the SHA-256 of the stored bytes, in hex), `size_bytes`, `definition_count`, `source_ref` (the content
+file name the server recorded), `recorded_by` (empty for a shipped pack), `recorded_build` and
+`recorded_at` (UTC, set by the database clock). A snapshot when read.
+
+```bash
+curl -sS -H "Authorization: Bearer $YUZU_TOKEN" "$YUZU_URL/api/v1/outbound/packs"
+```
+
+```json
+{
+  "data": {
+    "packs": [
+      {
+        "id": 1,
+        "source": "shipped",
+        "name": "servicenow_table",
+        "version": 3,
+        "pack_format": 1,
+        "registry_version": 1,
+        "digest": "4d8c7368ad26128de6bd6a82d2a1d6faad25e4a0b1ac2bb7b0994e68c155dc63",
+        "size_bytes": 3361,
+        "definition_count": 2,
+        "source_ref": "servicenow-table.json",
+        "recorded_by": "",
+        "recorded_build": "0.17.0",
+        "recorded_at": "2026-12-30T21:04:05Z"
+      }
+    ],
+    "total": 1,
+    "truncated": false
+  },
+  "meta": { "api_version": "v1" }
+}
+```
+
+#### `GET /api/v1/outbound/packs/{id}`
+
+One stored version, with the fields of a list entry and:
+
+| Field | Meaning |
+|---|---|
+| `readable` | `true` when the server's pack parser accepts the stored bytes |
+| `fault` | `null` when `readable`; otherwise `{code, where}`: the parser's fault name (with the JSON fault name and the definition fault name added after a colon when there is one) and the place in the pack |
+| `definitions` | one entry per definition, in pack order: `id`, `effect`, `guarantee_class` (empty when the definition declares none), `method`, `path` and `variables` (each with `name`, `type` and `data_class`) |
+
+`path` shows each segment after a `/`: a constant as written, a variable as `{name}` and the request's wire key as `{$wire_key}`. The path is text
+the pack's author wrote, so MCP does not return it. When the parser refuses the stored bytes, the answer
+is still `200`: `readable` is `false`, `definitions` come from the stored definition rows, and `method`,
+`path` and `variables` are `null`. The answer is `500` (`damaged`) when the bytes do not match the stored
+digest, or when the pack parses but its name, version or registry version differ from the stored columns, or its definitions differ from the stored definition rows in count,
+order, id, effect or class. The stored pack is not used for any send: the sender, the connection checks
+and the replay preview use the packs in the server.
+
+```json
+{
+  "data": {
+    "id": 1,
+    "source": "shipped",
+    "name": "servicenow_table",
+    "version": 3,
+    "pack_format": 1,
+    "registry_version": 1,
+    "digest": "4d8c7368ad26128de6bd6a82d2a1d6faad25e4a0b1ac2bb7b0994e68c155dc63",
+    "size_bytes": 3361,
+    "definition_count": 2,
+    "source_ref": "servicenow-table.json",
+    "recorded_by": "",
+    "recorded_build": "0.17.0",
+    "recorded_at": "2026-12-30T21:04:05Z",
+    "readable": true,
+    "fault": null,
+    "definitions": [
+      {
+        "id": "create_incident",
+        "effect": "mutation",
+        "guarantee_class": "none",
+        "method": "post",
+        "path": "/api/now/table/incident",
+        "variables": [
+          { "name": "short_description", "type": "string", "data_class": "personal" }
+        ]
+      }
+    ]
+  },
+  "meta": { "api_version": "v1" }
+}
+```
+
+(The example shows one definition and one variable; a real answer lists all of them.)
+
+#### `GET /api/v1/outbound/packs/{id}/content`
+
+The exact bytes of the stored version, as an attachment (`Content-Disposition: attachment;
+filename="outbound-pack-<id>.json"`, `Content-Type: application/octet-stream`, `X-Content-Type-Options:
+nosniff`). Their SHA-256 is the `digest` of the version. The route is REST only: the bytes carry the same
+author text that MCP leaves out, and MCP returns structured answers, not files. The server checks the bytes
+against the stored digest and, when they parse as a pack, the stored definition rows against the pack's,
+before it answers, and answers `500` (`damaged`) and no bytes when either differs. Bytes that the pack
+parser refuses are still served.
+
+```bash
+curl -sS -H "Authorization: Bearer $YUZU_TOKEN" -o servicenow_table-3.json \
+  "$YUZU_URL/api/v1/outbound/packs/1/content"
+sha256sum servicenow_table-3.json
+```
+
+#### Errors
+
+| Status | When |
+|---|---|
+| `401` | no valid credential |
+| `403` | no `OutboundPack:Read`, or a service-scoped token |
+| `404` | no stored version has this id (`not_found`); an `{id}` of 0, or digits that do not fit a 64-bit integer, is answered the same way |
+| `500` | `damaged`: the stored bytes do not match the stored digest, or the definition rows differ from the pack's. The answer is not retryable, and nothing returns a partial answer |
+| `503` | `store_unavailable`: the store is not open, has no connection, a statement failed or an answer had the wrong shape. `retry_after_ms` is 5000. A route that is not wired answers `503` with no retry hint |
+
+`error.reason` holds the closed token (`not_found`, `damaged` or `store_unavailable`).
+
+For a `damaged` answer see [the runbook](../outbound-runbook.md#a-stored-pack-reads-as-damaged).
 
 ### Outbound Requests
 

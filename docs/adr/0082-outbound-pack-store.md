@@ -17,8 +17,8 @@ those parsed copies. Each stored request records the name, version and digest of
 made against, but no database holds a pack's bytes, or a version that no request used.
 
 Later work (importing a pack, choosing a version for a connection) needs a record of every pack
-version, with its exact bytes, that ordinary SQL cannot edit. This ADR adds the record and nothing
-that reads it. It claims no control: the store is a record, not an integrity control (decision 4).
+version, with its exact bytes, that ordinary SQL cannot edit. This ADR adds the record and, in its 2026-12-31 update, the reads of it
+(decision 9). It claims no control: the store is a record, not an integrity control (decision 4).
 
 ## Decision
 
@@ -88,7 +88,7 @@ that reads it. It claims no control: the store is a record, not an integrity con
    shipped name and version holds other bytes than the server's copy, or the server's bytes are
    stored under another entry, the server logs an error that names the pack, the version, the
    server's digest and the stored digest (`none` when no shipped row has that name and version),
-   counts it in the gauge `yuzu_server_outbound_stored_pack_mismatch`, and starts. Nothing reads the
+   counts it in the gauge `yuzu_server_outbound_stored_pack_mismatch`, and starts. Nothing sends from the
    stored copy, so refusing would stop the whole server, and every other feature with it, to protect
    nothing. The sender, the connection checks and the replay preview use the server's copy. The
    sample alert `YuzuOutboundStoredPackMismatch` reads the gauge. A mismatch writes no audit row: the
@@ -109,8 +109,9 @@ that reads it. It claims no control: the store is a record, not an integrity con
    to remove a row is documented. Whether and how an imported pack may be removed is for the change
    that adds import. That change must also settle what an account name in `recorded_by` is (it is
    personal data) and how it is erased, before it writes one.
-9. **Storage only.** There is no REST route, MCP tool, screen, import, activation or deletion, and
-   nothing sends from the store. The store is shown as `outbound_pack_store` on `/health` and
+9. **Storage and reads only.** The stored versions can be read over REST and MCP (see the
+   2026-12-31 update). There is no import, activation, deletion or screen, and nothing sends from the
+   store. The store is shown as `outbound_pack_store` on `/health` and
    `/readyz` (open or not, latched at start); a content mismatch does not show there, it shows in
    the gauge.
 10. **A digest list in the repository.** `tests/outbound_pack_digests.json` lists the name, version
@@ -142,7 +143,7 @@ that reads it. It claims no control: the store is a record, not an integrity con
 
 ## Alternatives considered
 
-- **Refuse the start on a mismatch.** Rejected: nothing reads the stored copy, so the refusal
+- **Refuse the start on a mismatch.** Rejected: nothing sends from the stored copy, so the refusal
   protects nothing and a bad row would stop the whole server.
 - **Store only the digest.** Rejected: later work needs the exact bytes to show and to send from.
 - **Unique on name and version alone.** Rejected: an imported pack could then block a later release
@@ -158,3 +159,57 @@ that reads it. It claims no control: the store is a record, not an integrity con
   separate role would be a deployment change this ADR does not make.
 - **Insert first and compare after.** Rejected: it writes, takes a lock and uses an identity value at
   every start, so a held lock could refuse the start of a database that already holds every pack.
+
+## Update, 2026-12-31: the stored packs can be read, and the start check covers three more things
+
+**Reads.** A new securable type, `OutboundPack`, has one operation in use, `Read`. It is seeded to
+`Administrator` only and `OutboundPack:Read` is in the authorization topology floor, so with RBAC off the
+reads need an administrator session. A service-scoped token is refused. Three REST routes and two MCP tools
+read the store:
+
+| REST | MCP | Answer |
+|---|---|---|
+| `GET /api/v1/outbound/packs` | `list_outbound_packs` | the stored versions, newest first, at most 1000, with the total |
+| `GET /api/v1/outbound/packs/{id}` | `get_outbound_pack` | one version with its definitions |
+| `GET /api/v1/outbound/packs/{id}/content` | none | the exact stored bytes, as an attachment |
+
+A read changes nothing and sends nothing. Both surfaces build their answers from the same two reads of
+`OutboundPackStore` and the same view functions (`outbound_pack_admin.hpp`), so they show the same fields.
+
+- **REST shows every field.** MCP leaves out three kinds of text that a person outside this server may have
+  written: the account in `recorded_by`, the `source_ref`, and the request path of each definition. The MCP
+  answer names what it left out (`omitted_fields`) so that a reader does not take the absence for an empty
+  value. This server records only shipped packs, so `recorded_by` is empty on every row it writes.
+- **The content route has no MCP twin.** The bytes are a file of up to 1 MiB that carries the same author
+  text, and MCP answers with structured results, not downloads. It is a reviewed exception in the ADR-1005
+  ledger.
+- **A version that cannot be read as a pack is shown, not hidden.** When the pack parser refuses the stored
+  bytes, the answer is `200` with `readable` false, the parser's fault and the definition rows as stored.
+  When the bytes do not match the stored digest, or the pack parses and its name, version or registry version differ from the stored columns, or its definitions differ from the
+  stored definition rows (count, order, id, effect or class), the answer is `damaged`: `500` on REST, an
+  internal error on MCP, with no retry hint on either. A store that cannot answer is `503` with a retry hint on REST
+  and an internal error with `retry_after_ms` on MCP. A read never answers with a partial or empty list in
+  place of an error (ADR-0036).
+- **Not audited on REST**, as the connection reads are not. An MCP read writes the usual `mcp.<tool>` row.
+  A read shows no credential, no variable value and no personal data of a shipped pack.
+- **Operators can look up definition names.** The definitions of a version give the pack name and the
+  definition id that a connection's allowed list takes (#10490).
+
+Decision 9's other limits stand: nothing imports, activates or removes a stored version, and the sender,
+the connection checks and the replay preview use the packs in the server.
+
+**The start check covers three more things** (decision 5; #11281, first three points). The store is open
+only when, in addition to what decision 5 lists:
+
+1. no guard trigger is limited to some columns: a trigger that fires only on `UPDATE OF <columns>` would let
+   an update of any other column pass;
+2. the four internal triggers that the database made for the foreign key of `definition` are present and in
+   their ordinary state, and the foreign key has no others: with them switched off, a definition row could
+   be written for a pack that does not exist;
+3. `pack.id` is an identity column of the `always` kind, `recorded_at` has the default `now()`, and every
+   other column has neither an identity nor a default.
+
+A start that finds any of these changed is refused, with the log lines that the runbook lists. The check
+does not stop the database role that owns the tables, which can alter a table, switch a trigger off and put
+it back between two starts; the check runs at start and no more often. Decision 4's statement of true
+strength covers these checks as it covers the others.

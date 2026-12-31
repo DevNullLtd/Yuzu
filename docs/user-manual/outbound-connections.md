@@ -97,6 +97,21 @@ when host, port, path prefix, scheme and key header (and, for `oauth2_client_cre
 host, token port and token path) are unchanged and, for `oauth2_client_credentials`, `client_auth`
 does not move to `basic`; `none` drops it. It is also allowed only when the CA bundle and the pins of `tls` equal the stored ones.
 
+### Finding the definitions of a pack
+
+`allowed_definitions` names each definition by pack name and definition id. To see which
+names exist, read the stored packs: `GET /api/v1/outbound/packs` lists every stored version with its name
+and version, and `GET /api/v1/outbound/packs/{id}` lists the definitions of one version, with each
+definition's `id`, `effect`, `guarantee_class`, method, path and variables. The MCP tools
+`list_outbound_packs` and `get_outbound_pack` give the same without the request path and the source
+text. Use the pack's `name` as `pack` and the definition's `id` as `definition_id`. The reads need
+`OutboundPack:Read` (`Administrator` only by default), see [RBAC](rbac.md) and [the REST
+reference](rest-api.md#outbound-packs).
+
+The stored list shows every version this database holds. A connection can allow only a definition of a pack the
+server ships, and a version the server does not ship cannot be sent from, so the stored list is not a list of
+what a connection may allow. The stored bytes are not used for sending.
+
 ### OAuth 2.0 client credentials
 
 With `auth_scheme` `oauth2_client_credentials`, Yuzu fetches an access token from a token endpoint
@@ -647,7 +662,7 @@ write route and writes no audit row of its own.
 
 ## MCP
 
-`list_outbound_connections`, `get_outbound_connection` and `list_outbound_connection_health` only.
+`list_outbound_connections`, `get_outbound_connection` and `list_outbound_connection_health` only. (The stored packs have their own two read tools, `list_outbound_packs` and `get_outbound_pack`; see [Finding the definitions of a pack](#finding-the-definitions-of-a-pack).)
 The first two return `id`, `slug`, `paused`, `auth_scheme` (which may be `oauth2_client_credentials`),
 `origin` (scheme, host and port), `quota_group`, `tls` (`null`, or `{custom_ca, spki_pins, min_version}`:
 whether a custom CA bundle is set, the number of pins and the floor, never a certificate or a pin) and

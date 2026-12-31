@@ -1461,6 +1461,13 @@ when it began.
 
   For a stored digest of `none`, find the entry that holds the bytes:
   `SELECT source, name, version FROM outbound_pack_store.pack WHERE digest = decode('<server digest>', 'hex');`
+
+  Without SQL, an account with `OutboundPack:Read` (`Administrator` by default) sees the same through the
+  server: `GET /api/v1/outbound/packs` lists every stored version with its `name`, `version`, `digest`,
+  `recorded_build` and `recorded_at`, and a digest in the list that is not the server's digest in the log line
+  is the mismatch. `GET /api/v1/outbound/packs/{id}/content` returns the stored bytes of one version; their
+  SHA-256 is its `digest`, so `sha256sum` of the file shows what the database holds. The MCP tool
+  `list_outbound_packs` shows the same list (without `source_ref` and `recorded_by`). The reads change nothing.
 - **Do.** No send needs stopping. A stored version cannot be edited or removed through the server,
   and the database refuses it; do not switch the protections off. A restore of the whole database is
   not a remedy: it returns every store in that database (requests and their dedup records, audit
@@ -1488,6 +1495,40 @@ when it began.
      start the server on it.
   Each replica clears its own value when it restarts and finds no mismatch.
 
+### A stored pack reads as damaged
+
+`GET /api/v1/outbound/packs/{id}` or `GET /api/v1/outbound/packs/{id}/content` answers `500` with the reason
+`damaged`, or the MCP tool `get_outbound_pack` answers an internal error that names it.
+
+- **Meaning.** The stored version cannot be trusted: its bytes do not match the digest stored with it, or the
+  bytes parse as a pack and the pack's name, version or registry version differ from the columns stored beside
+  them, or the definition rows stored beside them differ from the pack's own definitions in count, order, id,
+  effect or guarantee class. The server writes the bytes, the digest and the definition rows in
+  one transaction from one pack, and the database refuses an UPDATE, a DELETE and a digest that is not the
+  SHA-256 of the bytes, so a difference means someone changed the database outside the server (the role that owns the tables can
+  switch a trigger or a check off). A server never gives a partial answer for such a version: it does not show
+  the bytes, the list of definitions or the digest as if they were sound. A version whose bytes do not parse
+  as a pack is another case: its get answers `200` with `readable` `false` and the parser's fault, and it is not
+  `damaged`.
+- **Read.** `GET /api/v1/outbound/packs` still lists the version, with the digest as stored, the build and the
+  time that recorded it. Open each version you need by its `id`: one that answers `damaged` is the one to report.
+  When the bytes do not match the digest, the server log has `OutboundPackStore: pack <id>: the stored bytes have
+  digest <hex> and the stored digest is <hex>`; a difference in the definition rows writes no log line, so the
+  answer is the only sign.
+  A shipped version that has other bytes than the server's copy is also counted by
+  `yuzu_server_outbound_stored_pack_mismatch` and logged at start (see [A stored pack differs from the server's
+  copy](#a-stored-pack-differs-from-the-servers-copy)).
+- **Do.** No send needs stopping: the sender, the connection checks and the replay preview use the packs in the
+  server, not the stored copy. Do not edit the row or switch a protection off. Report the `id`, the name, the
+  version, the digest as the list shows it, the build and the time to the project, with no row content. The
+  choices to repair are those of a mismatch: a build whose pack file has a higher `version` stores the new
+  version beside the old one, and a new database holds nothing you need in an evaluation or test setup. A
+  restore of the whole database is not a remedy (see the warning in that section).
+
+A `503` from the same routes (`store_unavailable`) means the store is not open, has no connection, a read failed
+or an answer had a shape the server does not accept. `/readyz` shows `outbound_pack_store`; repeat the read, and
+if it keeps failing read the server log for `OutboundPackStore:` lines.
+
 ## The server refuses to start on the pack store
 
 The server checks the pack store at every start and records each shipped pack in it. When that
@@ -1505,7 +1546,8 @@ on `pack`, `definition_no_change` and `definition_no_truncate` on `definition`. 
 The text is `<table>:<name>:<type>:<state>:<guard>`: the type is 27 (UPDATE and DELETE) or 34
 (TRUNCATE) for the store's own, the state is `O` on, `D` switched off, `A` always or `R` replica
 sessions only, and the guard is `true` when the trigger calls the store's own, unaltered function and has no `WHEN`
-condition. Repair as the
+condition and no column list (a trigger limited to some columns, `UPDATE OF <columns>`, would let an update
+of any other column pass, so its guard is `false`). Repair as the
 role that owns the tables, with every replica stopped, and put a name with capital letters in double
 quotes:
 
@@ -1518,12 +1560,65 @@ quotes:
 - **Another name is found with the guard `false`, or while none of the four is missing:** someone added it. Find out who uses it first (it can
   belong to a database audit tool), then `DROP TRIGGER <name> ON outbound_pack_store.<table>;`. The
   server does not start while it is there. Never drop one of the four.
-- **One of the four is missing and was not renamed, or is found with state `O`:** it is missing or
-  changed. Read "a missing or changed part" in the table.
+- **One of the four is missing and was not renamed, or is found with state `O` and the guard `false`:** it is
+  missing or changed (a `WHEN` condition, a column list or another function). Read "a missing or changed
+  part" in the table. For a trigger that is limited to some columns or has a `WHEN` condition there is a
+  narrower repair than a restore: with every replica stopped, as the role that owns the tables, replace it
+  (`DROP TRIGGER <name> ON outbound_pack_store.<table>;` then, for `pack_no_change` or `definition_no_change`,
+  `CREATE TRIGGER <name> BEFORE UPDATE OR DELETE ON outbound_pack_store.<table> FOR EACH ROW EXECUTE FUNCTION outbound_pack_store.pack_store_refuse_change();`
+  and, for `pack_no_truncate` or `definition_no_truncate`, `CREATE TRIGGER <name> BEFORE TRUNCATE ON
+  outbound_pack_store.<table> FOR EACH STATEMENT EXECUTE FUNCTION outbound_pack_store.pack_store_refuse_change();`),
+  start one server, and then open every stored version (`GET /api/v1/outbound/packs/{id}`): rows that were
+  changed while the trigger was limited can read as `damaged`. A row that was changed in a column the pack does
+  not read back (`source_ref`, `recorded_by`, `recorded_build`, `recorded_at`) shows in no read check, and the
+  start-time comparison does not cover it either. Decide, with whoever owns the database, whether that is
+  acceptable; if it is not, restore.
+
+**Foreign-key triggers.** The foreign key from `definition` to `pack` runs through four triggers that the
+database makes itself and the schema check also reads: on `definition` the checks `RI_FKey_check_ins` and
+`RI_FKey_check_upd`, on `pack` the checks `RI_FKey_noaction_del` and `RI_FKey_noaction_upd`. The log lines are
+`OutboundPackStore: missing or altered (foreign key triggers): <table>:<function>:O` for one it expects and does not find in the
+ordinary state, and `OutboundPackStore: found but not expected (foreign key triggers): <table>:<function>:<state>`
+for one it finds in another state (`D` switched off, `A` always, `R` replica sessions only) or one it does not
+expect on the key. With one of them switched off, a definition row could be written for a pack that does not
+exist, or a pack could be removed from under its definitions. The database lets only a superuser switch these
+triggers back on. With every replica stopped, find them by the constraint they belong to, and enable each one
+that is not `O`, by its name in double quotes:
+
+```sql
+SELECT g.tgname, t.relname, p.proname, g.tgenabled
+  FROM pg_trigger g JOIN pg_class t ON t.oid = g.tgrelid JOIN pg_proc p ON p.oid = g.tgfoid
+  WHERE g.tgconstraint = (SELECT oid FROM pg_constraint
+                           WHERE conname = 'definition_pack_id_fkey'
+                             AND conrelid = 'outbound_pack_store.definition'::regclass);
+ALTER TABLE outbound_pack_store.<relname> ENABLE TRIGGER "<tgname>";
+```
+
+Find out who switched them off: rows could be written or removed while they were off, so after the start open every
+stored version (`GET /api/v1/outbound/packs/{id}`) and report one that reads as `damaged`. A foreign-key
+trigger that is missing, or one that runs another function than the four, needs the restore described in the table.
+
+**Identity and defaults.** The check also reads each column's identity and default. The log line is
+`OutboundPackStore: missing or altered (columns): <table>.<column> <type> not null ...`, and it names the text the
+column should have: `pack.id bigint not null identity always`, `pack.recorded_at timestamp with time zone not
+null default now()`, or the plain text of any other column (`pack.name text not null`), which then has an
+identity or a default that it should not have. Repair as the role that owns the tables, with every replica
+stopped (`\d outbound_pack_store.pack` in `psql` shows what the column is):
+
+- **`pack.id` is not an identity column:** `ALTER TABLE outbound_pack_store.pack ALTER COLUMN id ADD GENERATED
+  ALWAYS AS IDENTITY (START WITH <highest stored id + 1>);` (read the highest id with `SELECT MAX(id) FROM
+  outbound_pack_store.pack;`). An identity that is `by default` shows the same line: `ALTER TABLE
+  outbound_pack_store.pack ALTER COLUMN id SET GENERATED ALWAYS;`. A column that also has a default needs `ALTER COLUMN id DROP DEFAULT` first.
+- **`recorded_at` has lost its default, or has another one:** `ALTER TABLE outbound_pack_store.pack ALTER COLUMN
+  recorded_at SET DEFAULT now();`. A row stored while the default was another one holds the time that default
+  gave, not the database clock, and nothing marks it; compare `recorded_at` of the newest rows in
+  `GET /api/v1/outbound/packs` with the time you know the server started.
+- **Any other column has a default or an identity:** `ALTER TABLE outbound_pack_store.<table> ALTER COLUMN <column> DROP DEFAULT;`
+  or `... DROP IDENTITY;`.
 
 | Log line | Cause | Action |
 |---|---|---|
-| `OutboundPackStore: missing or altered (columns)` or `(keys and checks)`, or a trigger that the list above sends here | A missing or changed part. The check reads the columns, then the keys and checks, then the triggers, and stops at the first kind that fails | The server repairs nothing. This needs a restore of the database from a backup made before the damage: read [restoring the database for the pack store](#restoring-the-database-for-the-pack-store) first |
+| `OutboundPackStore: missing or altered (columns)` or `(keys and checks)`, or a trigger that the list above sends here (the identity and default lines and the foreign-key triggers have their own repairs above) | A missing or changed part. The check reads the columns (with their identity and default), then the keys and checks, then the triggers, then the foreign-key triggers, and stops at the first kind that fails | The server repairs nothing. This needs a restore of the database from a backup made before the damage: read [restoring the database for the pack store](#restoring-the-database-for-the-pack-store) first |
 | A `PgMigrationRunner:` line that names `outbound_pack_store` and says `is at version 0 in schema_meta but its schema already contains tables` | The migration record does not fit the tables | As the row above |
 | A `PgMigrationRunner:` line that names `outbound_pack_store` and says it `recorded migration v1` with another SHA-256, or that a recorded hash `is not a lowercase SHA-256` | The recorded migration is not the one this build has, or the record is damaged | Change nothing in the database until you have read, and then follow, [the section on a recorded migration that differs](user-manual/upgrading.md#behaviour-change-a-postgres-store-refuses-to-open-when-its-recorded-migration-differs-from-this-build-the-server-stops-except-for-three-stores) |
 | Any other `PgMigrationRunner:` line that names `outbound_pack_store` (most end in the PostgreSQL message), or `OutboundPackStore: schema migration failed` with no such line before it | The schema could not be created, or its record could not be read: a lock wait, a timeout, a lost connection, or a role that lacks a privilege (it needs `CREATE` on the database at every start) | Clear the cause the message gives. With no message, treat it as a lost connection. Then start the server |
