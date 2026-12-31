@@ -16,7 +16,7 @@ kind: InstructionDefinition
 metadata:
   id: device.network.netstat_list
   displayName: Network Connections (netstat)
-  version: 1.0.0
+  version: 1.0.1
   description: >
     Enumerates all active TCP/UDP connections and listening sockets on
     the endpoint, returning protocol, local and remote addresses and
