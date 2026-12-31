@@ -2996,9 +2996,9 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
      have no MCP twin, by the owner's ruling of 2026-12-16: MCP never creates, changes, pauses or
      deletes an outbound connection and never handles its credential. MCP has the two reads,
      `list_outbound_connections` and `get_outbound_connection`. Ledgered as five v1-keyed
-     `exception:#9381 revisit:2027-03-31` rows in `scripts/ci/api-parity/other.json`. An operator
-     names definitions by pack and id, and reads them from the stored packs (the 2026-12-31 entry below;
-     #10490). Approved by the owner of the outbound REST
+     `exception:#9381 revisit:2027-03-31` rows in `scripts/ci/api-parity/other.json`. The same
+     connections surface has no definitions catalogue on REST or MCP yet: an operator names
+     definitions by pack and id (tracked in #10490). Approved by the owner of the outbound REST
      engine work on 2026-12-18, recorded on #6700. The TLS trust settings (`tls`) are read on both
      surfaces, and the MCP read gives less: it returns only whether a custom CA is set, the number of pins and
      the version floor, so the certificates and the pins are read over REST.
@@ -3017,12 +3017,14 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
      /api/v1/outbound/packs` and `GET /api/v1/outbound/packs/{id}` have the MCP twins `list_outbound_packs`
      and `get_outbound_pack`. `GET /api/v1/outbound/packs/{id}/content` (the exact stored bytes of a pack
      version, up to 1 MiB, as an attachment) has no MCP twin: the bytes are a file download that carries
-     text the pack's author wrote, and MCP answers with structured results. The two MCP reads leave out
+     text the pack's author wrote, and MCP answers with structured results. This entry is dated after the connections
+     entry above and does not change it: the definitions catalogue that entry names as missing is the stored packs read
+     here. The two MCP reads leave out
      what a person outside this server may have written (each definition's request path, `source_ref`,
      `recorded_by`) and name the omitted fields in the answer. Ledgered as one v1-keyed
      `exception:#10490 revisit:2027-03-31` row in `scripts/ci/api-parity/other.json`. The MCP reads are
-     `OutboundPack:Read`, the securable of the three routes. Recorded by the change author; ADR-owner
-     acceptance pending.
+     `OutboundPack:Read`, the securable of the three routes. The exception is recorded in this ledger
+     (#10490, revisit 2027-03-31); ADR-owner acceptance is pending.
 
 ## Interim rules (until the named follow-ups ship)
 

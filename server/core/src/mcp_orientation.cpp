@@ -568,8 +568,8 @@ constexpr std::array<ToolFamily, 46> kFamilies{{
      kOutboundRequests},
     {"Outbound request packs",
      "read the stored versions of the request packs this server recorded, with each "
-     "version's definitions (text a person outside this server may have written is left "
-     "out; the exact bytes are REST only)",
+     "version's definitions (recorded_by, source_ref and each definition's path are left "
+     "out; they and the exact bytes are REST only)",
      kOutboundPacks},
 }};
 

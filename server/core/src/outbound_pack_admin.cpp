@@ -1,7 +1,12 @@
 #include "outbound_pack_admin.hpp"
 
+#include <spdlog/spdlog.h>
+
 #include <algorithm>
 #include <array>
+#include <cstdint>
+#include <string_view>
+#include <utility>
 #include <variant>
 
 #include "outbound_pack.hpp"
@@ -72,6 +77,14 @@ json definition_json(const RequestDefinition& def, PackAudience audience) {
     return out;
 }
 
+/// Answers Damaged for stored version `id` and logs which part differs: a fixed word, never a
+/// value of the stored row or the pack.
+std::unexpected<PackReadError> damaged(std::int64_t id, std::string_view part) {
+    spdlog::error("Outbound packs: pack {}: damaged, the {} differs from the stored record", id,
+                  part);
+    return std::unexpected(PackReadError::Damaged);
+}
+
 } // namespace
 
 std::string_view pack_read_error_name(PackReadError error) noexcept {
@@ -108,17 +121,31 @@ std::expected<json, PackReadError> pack_view(const StoredPack& stored, PackAudie
     json out = summary_json(stored.summary, audience);
     json definitions = json::array();
     const auto pack = parse_pack(stored.content);
+    const auto id = stored.summary.id;
+    if (!pack && pack.error().code == PackFaultCode::Internal) {
+        // A fault of this server while parsing, not a property of the bytes: a later read can
+        // succeed.
+        spdlog::error("Outbound packs: pack {}: the stored bytes could not be checked, a fault of "
+                      "this server",
+                      id);
+        return std::unexpected(PackReadError::StoreUnavailable);
+    }
     if (pack) {
-        if (pack->name() != stored.summary.name || pack->version() != stored.summary.version ||
-            pack->registry_version() != stored.summary.registry_version)
-            return std::unexpected(PackReadError::Damaged);
+        if (pack->name() != stored.summary.name)
+            return damaged(id, "name");
+        if (pack->version() != stored.summary.version)
+            return damaged(id, "version");
+        if (stored.summary.pack_format != static_cast<std::int64_t>(kPackFormatVersion))
+            return damaged(id, "pack format");
+        if (pack->registry_version() != stored.summary.registry_version)
+            return damaged(id, "registry version");
         const auto parsed = pack->definitions();
         if (!std::ranges::equal(parsed, stored.definitions,
                                 [](const RequestDefinition& def, const StoredDefinitionRow& row) {
                                     return def.id == row.id && name(def.effect) == row.effect &&
                                            class_of(def) == row.guarantee_class;
                                 }))
-            return std::unexpected(PackReadError::Damaged);
+            return damaged(id, "definition rows");
         for (const auto& def : parsed)
             definitions.push_back(definition_json(def, audience));
         out["fault"] = nullptr;

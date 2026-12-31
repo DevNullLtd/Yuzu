@@ -10,9 +10,10 @@
 /// shipped packs, and the table's `source` column also allows `imported`, so a row of that source
 /// shows as it is stored.
 ///
-/// The REST view shows every field. The MCP view leaves out the text that a person outside this
-/// server may have written: `recorded_by`, `source_ref` and the path of each definition. It says
-/// which fields it left out, so a reader does not take their absence for an empty value.
+/// The REST view shows every field. The MCP view leaves out `recorded_by`, `source_ref` and the
+/// path of each definition, and it names them in `omitted_fields`, so a reader does not take their
+/// absence for an empty value. The stored bytes are not part of either view: REST has a route for
+/// them and MCP has none.
 
 #include <nlohmann/json.hpp>
 
@@ -26,7 +27,8 @@
 
 namespace yuzu::server::outbound {
 
-/// The target type of the audit row an MCP read writes.
+/// The securable the pack reads are checked against, as `OutboundPack:Read`. The routes pass it to
+/// the permission gate. An MCP read writes its audit row under the tool's name, not under this.
 inline constexpr std::string_view kPackTargetType = "OutboundPack";
 /// The most versions one list answers with.
 inline constexpr std::size_t kMaxListedPacks = 1000;
@@ -64,11 +66,15 @@ struct StoredPack {
 
 enum class PackReadError : std::uint8_t {
     NotFound, // no stored version has this id
-    Damaged,  // the bytes do not match the stored digest, or the pack's name, version or registry
-              // version differ from the stored columns, or the definition rows differ from the
-              // pack's
-    StoreUnavailable, // not open, no connection, a statement failed, or an answer of the wrong
-                      // shape
+    /// A stored version that does not agree with itself, which a retry cannot cure: the bytes do
+    /// not match the stored digest; the name, version, pack format or registry version the pack
+    /// declares differ from the stored columns; the definition rows differ from the pack's; or a
+    /// row has a column that is not a value this table's writer makes.
+    Damaged,
+    /// Not open, no connection, a statement failed, an answer of the wrong shape, or the pack
+    /// parser failed inside this server (an allocation or digest fault, not a property of the
+    /// bytes).
+    StoreUnavailable,
 };
 /// "not_found", "damaged", "store_unavailable".
 [[nodiscard]] std::string_view pack_read_error_name(PackReadError) noexcept;
@@ -88,15 +94,17 @@ struct PackReads {
     std::function<std::expected<StoredPack, PackReadError>(std::int64_t id)> get;
 };
 
-/// Rest shows every field. Mcp leaves out the text a person outside this server may have written.
+/// Rest shows every field. Mcp leaves out `recorded_by`, `source_ref` and each definition's path.
 enum class PackAudience : std::uint8_t { Rest, Mcp };
 
 /// `{"packs":[...], "total":N, "truncated":bool}`; Mcp also names the fields it left out.
 [[nodiscard]] nlohmann::json pack_list_view(const StoredPackList&, PackAudience);
 /// One version: its fields, whether its bytes parse (`readable`), why not (`fault`) and its
 /// definitions. Damaged when the bytes parse but the pack's name, version or registry version
-/// differ from the stored columns, or the definition rows differ from the pack's (count, order, id,
-/// effect or class). A version whose bytes do not parse is shown with the rows alone.
+/// differ from the stored columns, the stored pack format is not the one this server reads, or the
+/// definition rows differ from the pack's (count, order, id, effect or class); the log then names
+/// the stored id and the part that differs, never a value. StoreUnavailable when the parser failed
+/// inside this server. A version whose bytes do not parse is shown with the rows alone.
 [[nodiscard]] std::expected<nlohmann::json, PackReadError> pack_view(const StoredPack&,
                                                                      PackAudience);
 

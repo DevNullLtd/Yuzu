@@ -13,6 +13,8 @@ Running `dev` between releases? Some entries below describe changes on `dev` tha
 
 ## Behaviour change: new `outbound_pack_store` schema, and a start that is refused without it
 
+**In short.** Affected: an administrator who reads the stored request packs, a role other than `Administrator` that should read them, and a database whose pack tables were altered by hand. To do: nothing, unless the server refuses to start (then follow [the runbook](../outbound-runbook.md#the-server-refuses-to-start-on-the-pack-store) for the log line) or another role needs `OutboundPack:Read` (a direct database write, see [RBAC](rbac.md)). A database whose tables only this store's migration made passes the start check.
+
 This describes the build on a fresh database.
 
 - **Schema.** The server creates the `outbound_pack_store` schema (tables `pack` and `definition`,
@@ -23,7 +25,7 @@ This describes the build on a fresh database.
   tables and its triggers, as for the other stores.
 - **A start that is refused.** The server does not start when the store cannot be created or
   checked: the migration fails, a table, column, key, check or trigger is missing or changed, a trigger was added,
-  a statement fails, or a shipped pack cannot be recorded or read back. The check also refuses a guard
+  a statement fails, or a shipped pack cannot be recorded or read back. The check refuses a guard
   trigger that is limited to some columns, a foreign-key trigger of the `definition` table that is missing or
   switched off, a `pack.id` that is not an identity column, a `recorded_at` that has lost its default, and a
   default or identity on any other column. A database whose tables were left in one of those states by hand
@@ -39,16 +41,18 @@ This describes the build on a fresh database.
   pack whose bytes change does end the requests still to be sent for it (`pack_changed`), so let
   the requests of that pack finish before you install a build that changes it. See [the
   runbook](../outbound-runbook.md#a-stored-pack-differs-from-the-servers-copy).
-- **What reads the store.** Nothing sends from it. An account with `OutboundPack:Read` (a new securable
-  type, seeded to `Administrator` only, in the topology floor) reads it: `GET /api/v1/outbound/packs`,
+- **What reads the store.** Nothing sends from it. An account with `OutboundPack:Read` (a securable
+  type seeded to `Administrator` only, in the topology floor) reads it: `GET /api/v1/outbound/packs`,
   `GET /api/v1/outbound/packs/{id}` and, for the exact bytes, `GET /api/v1/outbound/packs/{id}/content`, and the MCP
   tools `list_outbound_packs` and `get_outbound_pack`. A role that is not `Administrator` needs the grant
-  that [RBAC](rbac.md) describes, a direct database write. This is how to look up the pack name and the
-  definition ids that a connection's allowed list takes. A stored version cannot be changed or removed
-  through the server, and there is no screen.
-- **Three new OpenAPI operations.** The document has `getOutboundPacks`, `getOutboundPacksById` and
-  `getOutboundPacksByIdContent`, typed. No existing `operationId` is renamed, so a generated client only
-  gains methods.
+  that [RBAC](rbac.md) describes, a direct database write. `Administrator` holds all five operations of the
+  type, so its effective permission count in an access review export is 218. This is how to look up the pack
+  name and the definition ids that a connection's allowed list takes. A successful read writes no audit row on REST
+  and the usual `mcp.<tool>` row on MCP. A stored version cannot be changed or removed through the server, and
+  there is no screen. A read answers `damaged` (`500`) when the rows of a version do not agree; the runbook says
+  [what that means and what no read check shows](../outbound-runbook.md#a-stored-pack-reads-as-damaged).
+- **OpenAPI.** The document has the operations `getOutboundPacks`, `getOutboundPacksById` and
+  `getOutboundPacksByIdContent`, typed.
 - **Health.** `/health` and `/readyz` report the store as `outbound_pack_store`. A content mismatch
   does not show there: watch the gauge `yuzu_server_outbound_stored_pack_mismatch` for it.
 - **Alert.** The sample rules file has `YuzuOutboundStoredPackMismatch` in the group

@@ -15120,16 +15120,21 @@ removes a pack.
 
 **Permission.** `OutboundPack:Read`, seeded to `Administrator` only and in the authorization topology
 floor, so with RBAC off the three routes need an administrator session. A service-scoped token is
-refused. The routes are not audited (as the connection reads) and send `Cache-Control: no-store, private`.
+refused. A successful read writes no audit row (as the connection reads); a refused one writes the usual
+`auth.permission_required` row. The routes send `Cache-Control: no-store, private`.
 
 #### `GET /api/v1/outbound/packs`
 
 The stored versions, newest first, at most 1000, not paged. `data` is `{packs, total, truncated}`:
 `total` counts every stored version and `truncated` is `true` when `packs` holds fewer. Each entry has
 `id`, `source` (`shipped` or `imported`), `name`, `version`, `pack_format`, `registry_version`, `digest`
-(the SHA-256 of the stored bytes, in hex), `size_bytes`, `definition_count`, `source_ref` (the content
+(the digest column as stored, in hex: the list does not read the bytes, so the list does not compare it with them
+and `GET /api/v1/outbound/packs/{id}` does), `size_bytes`, `definition_count`, `source_ref` (the content
 file name the server recorded), `recorded_by` (empty for a shipped pack), `recorded_build` and
-`recorded_at` (UTC, set by the database clock). A snapshot when read.
+`recorded_at` (UTC). `recorded_at` and `recorded_build` are the time and the build with which this database
+first recorded the version, not when it was first shipped. A snapshot when read. A row with a value that
+this store never writes (an id below 1, or a recording time that is not an ordinary date) makes the list
+answer `500` (`damaged`) instead of a partial list; the server log names the row.
 
 ```bash
 curl -sS -H "Authorization: Bearer $YUZU_TOKEN" "$YUZU_URL/api/v1/outbound/packs"
@@ -15145,7 +15150,7 @@ curl -sS -H "Authorization: Bearer $YUZU_TOKEN" "$YUZU_URL/api/v1/outbound/packs
         "name": "servicenow_table",
         "version": 3,
         "pack_format": 1,
-        "registry_version": 1,
+        "registry_version": 6,
         "digest": "4d8c7368ad26128de6bd6a82d2a1d6faad25e4a0b1ac2bb7b0994e68c155dc63",
         "size_bytes": 3361,
         "definition_count": 2,
@@ -15175,10 +15180,15 @@ One stored version, with the fields of a list entry and:
 `path` shows each segment after a `/`: a constant as written, a variable as `{name}` and the request's wire key as `{$wire_key}`. The path is text
 the pack's author wrote, so MCP does not return it. When the parser refuses the stored bytes, the answer
 is still `200`: `readable` is `false`, `definitions` come from the stored definition rows, and `method`,
-`path` and `variables` are `null`. The answer is `500` (`damaged`) when the bytes do not match the stored
-digest, or when the pack parses but its name, version or registry version differ from the stored columns, or its definitions differ from the stored definition rows in count,
-order, id, effect or class. The stored pack is not used for any send: the sender, the connection checks
-and the replay preview use the packs in the server.
+`path` and `variables` are `null`. A version recorded for an older registry version reads that way once the
+server's registry version is higher (`fault.code` `registry_version_too_old`); that is expected, and its name,
+version and definition rows are not compared then (see [the runbook](../outbound-runbook.md#a-stored-pack-reads-as-damaged)).
+The answer is `500` (`damaged`) when the bytes do not match the stored digest, or when the pack parses but its name,
+version, pack format or registry version differ from the stored columns, or its definitions differ from the stored
+definition rows in count, order, id, effect or class. `recorded_at` and `recorded_build` are the time and the build with which this
+database first recorded the version, not when it was first shipped. The stored pack is not used for any send: the sender, the connection checks
+and the replay preview use the packs in the server. An answer without `damaged` is not proof that the row is
+unaltered; [the runbook](../outbound-runbook.md#a-stored-pack-reads-as-damaged) lists what the checks cover and what they do not.
 
 ```json
 {
@@ -15188,7 +15198,7 @@ and the replay preview use the packs in the server.
     "name": "servicenow_table",
     "version": 3,
     "pack_format": 1,
-    "registry_version": 1,
+    "registry_version": 6,
     "digest": "4d8c7368ad26128de6bd6a82d2a1d6faad25e4a0b1ac2bb7b0994e68c155dc63",
     "size_bytes": 3361,
     "definition_count": 2,
@@ -15225,7 +15235,8 @@ nosniff`). Their SHA-256 is the `digest` of the version. The route is REST only:
 author text that MCP leaves out, and MCP returns structured answers, not files. The server checks the bytes
 against the stored digest and, when they parse as a pack, the stored definition rows against the pack's,
 before it answers, and answers `500` (`damaged`) and no bytes when either differs. Bytes that the pack
-parser refuses are still served.
+parser refuses are still served. The content route has no MCP twin: that is an exception recorded in the ADR-1005 ledger
+(#10490, revisit 2027-03-31), with ADR-owner acceptance pending.
 
 ```bash
 curl -sS -H "Authorization: Bearer $YUZU_TOKEN" -o servicenow_table-3.json \
@@ -15240,8 +15251,8 @@ sha256sum servicenow_table-3.json
 | `401` | no valid credential |
 | `403` | no `OutboundPack:Read`, or a service-scoped token |
 | `404` | no stored version has this id (`not_found`); an `{id}` of 0, or digits that do not fit a 64-bit integer, is answered the same way |
-| `500` | `damaged`: the stored bytes do not match the stored digest, or the definition rows differ from the pack's. The answer is not retryable, and nothing returns a partial answer |
-| `503` | `store_unavailable`: the store is not open, has no connection, a statement failed or an answer had the wrong shape. `retry_after_ms` is 5000. A route that is not wired answers `503` with no retry hint |
+| `500` | `damaged`: the rows of the version do not agree: the stored bytes do not match the stored digest, or the pack's name, version, pack format or registry version differ from the stored columns, or the definition rows differ from the pack's; the list answers it for a row with a value this store never writes. The answer is not retryable, and nothing returns a partial answer. It shows that the rows disagree, not why, and an answer without it is not proof that a row is unaltered: see the runbook |
+| `503` | `store_unavailable`: no database connection for the read, a statement failed, an answer had the wrong shape or the server's own parser failed while it checked the bytes. `retry_after_ms` is 5000. A route that is not wired answers `503` with no reason and no retry hint |
 
 `error.reason` holds the closed token (`not_found`, `damaged` or `store_unavailable`).
 

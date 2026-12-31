@@ -11,16 +11,20 @@
  * The reads (list and get) are tested here too: every column and the exact bytes back (also bytes
  * that are not text), newest first with the 1000 limit and the total, an empty table, an imported
  * row, the time in UTC, a pack the parser refuses, altered bytes (Damaged, logged by id and
- * digests), definition rows that are missing or moved (read as they are, Damaged from the view),
- * answers of the wrong shape, the faults, that a read changes nothing, and that the MCP view holds
- * no text a person wrote. The views alone are in test_outbound_pack_admin.cpp.
+ * digests), definition rows that are missing or moved or a pack format that is not the server's
+ * (read as they are, Damaged from the view), a row with a column the table's writer does not make
+ * (Damaged, logged by its id and column), the faults, that a read changes nothing, and that the
+ * MCP view leaves out the recorder, the source reference and the path. The views alone are in
+ * test_outbound_pack_admin.cpp.
  *
  * The [pg] cases skip when YUZU_TEST_POSTGRES_DSN is unset and fail when it is set but broken
  * (docs/postgres-store-playbook.md section 7). The cases without that tag need no database.
  *
  * Not reached, because no database state makes them happen: an insert of one row that returns
- * more than one row or another number of columns, and a look-up whose columns differ from the
- * statement's. Their checks are defence against a changed statement.
+ * more than one row or another number of columns, a look-up whose columns differ from the
+ * statement's, a read of the list or of one version that answers another number of columns or
+ * rows, and bytes read for one version whose length is not the row's `octet_length`. Their checks
+ * are defence against a changed statement.
  *
  * Not made stronger: /health reads "degraded" in test_health_routes.cpp whatever this store's
  * state, because the harness wires no other store; the per-store entry and the /readyz list are
@@ -1673,6 +1677,47 @@ TEST_CASE("pack store[pg]: an internal trigger of the foreign key that is off or
     CHECK(restored.is_open());
 }
 
+TEST_CASE("pack store[pg]: an internal trigger of the foreign key that runs a function of the same "
+          "name outside pg_catalog leaves the store closed",
+          "[pg][outbound_pack_store]") {
+    // Catches: a probe that matches the function by name alone, so that a trigger repointed to a
+    // function of another schema reads as the database's own. Pointing a trigger at another
+    // function needs a superuser. A role that is not one reports the case as skipped, with the
+    // reason, and never as passed.
+    Fixture f;
+    const auto triggers = foreign_key_triggers(f);
+    REQUIRE(triggers.size() == 4);
+    const auto& first = triggers.front();
+    const std::string other = "yuzu_test_other_schema";
+    const auto error = sql_error(
+        f.dsn(), "CREATE SCHEMA " + other + "; CREATE FUNCTION " + other + "." +
+                     quote_ident(first.function) +
+                     "() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$");
+    if (has(error, "permission denied"))
+        SKIP("the test role cannot create a schema and a function: " << error);
+    REQUIRE(error.empty());
+    const auto point = [&](const std::string& function) {
+        return "UPDATE pg_trigger SET tgfoid = '" + function +
+               "'::regproc WHERE tgname = " + quote(first.name) + " AND tgrelid = '" + kS + "." +
+               first.table + "'::regclass";
+    };
+    const auto moved = sql_error(f.dsn(), point(other + "." + quote_ident(first.function)));
+    if (has(moved, "permission denied"))
+        SKIP(
+            "the test role is not a superuser, so it cannot change an internal trigger: " << moved);
+    REQUIRE(moved.empty());
+    {
+        LogCapture log;
+        OutboundPackStore reopened{*f.pool};
+        CHECK_FALSE(reopened.is_open());
+        CHECK(has(log.text(), "missing or altered (foreign key triggers): " + first.table + ":" +
+                                  first.function + ":O"));
+    }
+    REQUIRE(sql_error(f.dsn(), point("pg_catalog." + quote_ident(first.function))).empty());
+    OutboundPackStore restored{*f.pool};
+    CHECK(restored.is_open());
+}
+
 TEST_CASE("pack store[pg]: an identity or a default that is not the migration's leaves the store "
           "closed",
           "[pg][outbound_pack_store]") {
@@ -1876,6 +1921,26 @@ std::string insert_imported_sql(const std::string& name, std::uint32_t version,
            ", 'test-build', " + recorded_at + ")";
 }
 
+/// An INSERT of a row of source `imported` with the id the caller names: the identity column takes
+/// it with OVERRIDING SYSTEM VALUE.
+std::string insert_with_id_sql(std::int64_t id, const std::string& name,
+                               const std::string& content_expr) {
+    return std::string{"INSERT INTO "} + kS +
+           ".pack (id, name, version, pack_format, registry_version, digest, content, source, "
+           "source_ref, recorded_by, recorded_build) OVERRIDING SYSTEM VALUE VALUES (" +
+           std::to_string(id) + ", " + quote(name) + ", 1, 1, " +
+           std::to_string(kOutboundRegistryVersion) + ", sha256(" + content_expr + "), " +
+           content_expr + ", 'imported', 'r', 'u', 'b')";
+}
+
+std::size_t count_of(const std::string& haystack, std::string_view needle) {
+    std::size_t n = 0;
+    for (auto at = haystack.find(needle); at != std::string::npos;
+         at = haystack.find(needle, at + needle.size()))
+        ++n;
+    return n;
+}
+
 /// Definition rows for the pack named `name`: `rows` is SQL VALUES of (id, position, effect,
 /// class).
 std::string insert_definition_rows_sql(const std::string& name, const std::string& rows) {
@@ -2008,6 +2073,23 @@ TEST_CASE("pack store[pg]: bytes that are not text come back exactly, and the pa
     CHECK(view->at("readable") == false);
     CHECK(view->at("fault").at("code").get<std::string>().starts_with("json"));
     CHECK(view->at("definitions").empty());
+
+    // The same bytes from a session that returns bytea in its escape form.
+    const auto escape_dsn = f.dsn() + " options='-c bytea_output=escape'";
+    {
+        PgConn conn{PQconnectdb(escape_dsn.c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        PgResult res{PQexec(conn.get(), "SHOW bytea_output")};
+        REQUIRE(res.ok());
+        REQUIRE(std::string_view{PQgetvalue(res.get(), 0, 0)} == "escape");
+    }
+    PgPool escaped{{.conninfo = escape_dsn, .size = 1}};
+    OutboundPackStore other{escaped};
+    REQUIRE(other.is_open());
+    const auto in_escape = other.get(1);
+    REQUIRE(in_escape.has_value());
+    CHECK(in_escape->content == expected);
+    CHECK(in_escape->summary.size_bytes == 9);
 }
 
 TEST_CASE("pack store[pg]: an imported row shows with its fields and the time in UTC, and a pack "
@@ -2075,8 +2157,10 @@ TEST_CASE("pack store[pg]: an imported row shows with its fields and the time in
     CHECK(refused_view->at("definitions")[1].at("path").is_null());
 }
 
-TEST_CASE("pack store[pg]: the MCP view holds no text that a person wrote, and the REST view does",
-          "[pg][outbound_pack_store]") {
+TEST_CASE(
+    "pack store[pg]: the MCP view leaves out the recorder, the source reference and the path, "
+    "and the REST view has them",
+    "[pg][outbound_pack_store]") {
     // Catches: a path, a source reference or a recorder name that reaches an MCP answer.
     Fixture f;
     auto text = pack_text("imp_api", 4);
@@ -2168,8 +2252,8 @@ TEST_CASE("pack store[pg]: bytes that do not match the stored digest are Damaged
     CHECK(listed->packs[0].digest == hex_of(bytes));
 }
 
-TEST_CASE("pack store[pg]: definition rows that are missing or moved are read as they are, and the "
-          "view calls the pack Damaged",
+TEST_CASE("pack store[pg]: definition rows that are missing or moved, or a pack format that is not "
+          "the server's, are read as they are, and the view calls the pack Damaged",
           "[pg][outbound_pack_store]") {
     // Catches: a read that repairs or hides a difference between the rows and the pack.
     Fixture f;
@@ -2210,23 +2294,88 @@ TEST_CASE("pack store[pg]: definition rows that are missing or moved are read as
         damaged_after("UPDATE " + def +
                       " SET guarantee_class = 'none' WHERE definition_id = 'create_record'");
     }
+    SECTION("a pack format that is not the one the server reads") {
+        const auto r = damaged_after("UPDATE " + std::string{kS} + ".pack SET pack_format = 7");
+        CHECK(r.summary.pack_format == 7);
+    }
 }
 
-TEST_CASE("pack store[pg]: an answer of the wrong shape is StoreUnavailable, logged once",
+TEST_CASE("pack store[pg]: a row the table's writer does not make is Damaged, logged by its id and "
+          "column",
           "[pg][outbound_pack_store]") {
-    // Catches: a row the table should refuse, shown as if it were a stored pack.
+    // Catches: a row that a retry cannot mend answered as a store that may come back, a log that
+    // names no row, a log that holds text of the row, and one odd row that hides the sound ones.
     Fixture f;
-    f.trigger_and_checks_off();
-    f.sql(insert_pack_sql("odd", 1, "bundled", "", text_bytes("x")));
-    LogCapture log;
-    const auto listed = f.store->list();
-    REQUIRE_FALSE(listed.has_value());
-    CHECK(listed.error() == PackReadError::StoreUnavailable);
-    CHECK(has(log.text(), "OutboundPackStore: list failed"));
-    const auto one = f.store->get(1);
-    REQUIRE_FALSE(one.has_value());
-    CHECK(one.error() == PackReadError::StoreUnavailable);
-    CHECK(has(log.text(), "OutboundPackStore: pack 1: read failed"));
+    REQUIRE(f.store->record_shipped("a.json", pack_text("example_api", 1), "b").has_value());
+    const auto odd = [&](const std::string& insert, std::int64_t id, int column) {
+        f.sql(insert);
+        const auto where = "(id " + std::to_string(id) + ", column " + std::to_string(column) + ")";
+        {
+            LogCapture log;
+            const auto listed = f.store->list();
+            REQUIRE_FALSE(listed.has_value());
+            CHECK(listed.error() == PackReadError::Damaged);
+            const auto text = log.text();
+            CHECK(has(text, "OutboundPackStore: list: a stored row is not what this table's "
+                            "writer makes " +
+                                where));
+            CHECK(count_of(text, "a stored row is not") == 1);
+            CHECK_FALSE(has(text, "zzsentinel"));
+        }
+        {
+            LogCapture log;
+            const auto one = f.store->get(id);
+            REQUIRE_FALSE(one.has_value());
+            CHECK(one.error() == PackReadError::Damaged);
+            CHECK(has(log.text(), "OutboundPackStore: get: a stored row is not what this table's "
+                                  "writer makes " +
+                                      where));
+            CHECK_FALSE(has(log.text(), "zzsentinel"));
+        }
+        // The sound version beside it is read by its id.
+        CHECK(f.store->get(1).has_value());
+    };
+    SECTION("a time that is infinity") {
+        odd(insert_imported_sql("zzsentinel_a", 1, text_bytes("one"), "r", "u", "'infinity'"), 2,
+            12);
+    }
+    SECTION("a time in the year 10000") {
+        odd(insert_imported_sql("zzsentinel_a", 1, text_bytes("one"), "r", "u",
+                                "'10000-01-01 00:00:00+00'"),
+            2, 12);
+    }
+    SECTION("an id below 1") {
+        odd(insert_with_id_sql(-5, "zzsentinel_a", text_bytes("one")), -5, 0);
+    }
+    SECTION("an id of 0") {
+        odd(insert_with_id_sql(0, "zzsentinel_a", text_bytes("one")), 0, 0);
+    }
+    SECTION("a source the table does not know") {
+        f.trigger_and_checks_off();
+        odd(insert_pack_sql("zzsentinel_a", 1, "bundled", "", text_bytes("one")), 2, 1);
+    }
+    SECTION("a version of 0") {
+        f.trigger_and_checks_off();
+        odd(insert_pack_sql("zzsentinel_a", 0, "imported", "u", text_bytes("one")), 2, 3);
+    }
+    SECTION("a pack format of 0") {
+        f.trigger_and_checks_off();
+        odd(insert_pack_sql("zzsentinel_a", 1, "imported", "u", text_bytes("one"), "", 0), 2, 4);
+    }
+    SECTION("a registry version of 0") {
+        f.trigger_and_checks_off();
+        odd(insert_pack_sql("zzsentinel_a", 1, "imported", "u", text_bytes("one"), "", 1, 0), 2, 5);
+    }
+    SECTION("a digest that is not 32 bytes") {
+        f.trigger_and_checks_off();
+        odd(insert_pack_sql("zzsentinel_a", 1, "imported", "u", text_bytes("one"),
+                            "decode('01', 'hex')"),
+            2, 6);
+    }
+    SECTION("no bytes") {
+        f.trigger_and_checks_off();
+        odd(insert_pack_sql("zzsentinel_a", 1, "imported", "u", "''::bytea"), 2, 7);
+    }
 }
 
 TEST_CASE("pack store[pg]: a read that fails is StoreUnavailable and never an empty answer",
@@ -2251,12 +2400,16 @@ TEST_CASE("pack store[pg]: a read that fails is StoreUnavailable and never an em
         REQUIRE(f.store->record_shipped("a.json", pack_text("example_api", 1), "b").has_value());
         auto held = f.pool->acquire();
         REQUIRE(static_cast<bool>(held));
+        LogCapture log;
         const auto listed = f.store->list();
         REQUIRE_FALSE(listed.has_value());
         CHECK(listed.error() == PackReadError::StoreUnavailable);
         const auto one = f.store->get(1);
         REQUIRE_FALSE(one.has_value());
         CHECK(one.error() == PackReadError::StoreUnavailable);
+        // Both name the cause the pool gives.
+        CHECK(has(log.text(), "OutboundPackStore: list: no database connection ("));
+        CHECK(has(log.text(), "OutboundPackStore: pack 1: no database connection ("));
         held.reset();
         // The fault is not remembered.
         CHECK(f.store->list().has_value());

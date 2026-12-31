@@ -476,10 +476,29 @@ TEST_CASE("outbound pack tools: the served metadata is bounded, typed and honest
         const auto required = served["outputSchema"]["required"].get<std::vector<std::string>>();
         CHECK(std::find(required.begin(), required.end(), "omitted_fields") != required.end());
         const std::string description = served["description"].get<std::string>();
-        for (const char* needle :
-             {"Read-only", "recorded_by", "source_ref", "own copy",
-              "this server records only the packs it ships", "OutboundPack:Read"})
+        // What an agent has only from tools/list: what it is for, the next tool, that the answer
+        // is a snapshot, what the recorded fields mean and what the answer leaves out.
+        std::vector<const char*> needles{"Read-only",
+                                         "recorded_by",
+                                         "source_ref",
+                                         "own copy",
+                                         "this server records only the packs it ships",
+                                         "OutboundPack:Read",
+                                         "allowed list",
+                                         "snapshot read at call time",
+                                         "first recorded the version",
+                                         "not proof that"};
+        if (std::string{tool} == kList)
+            for (const char* needle : {"then call get_outbound_pack", "an empty list means none",
+                                       "does not compare it with the bytes"})
+                needles.push_back(needle);
+        else
+            for (const char* needle : {"list_outbound_connections", "checked against the stored",
+                                       "each definition's path", "the stored bytes"})
+                needles.push_back(needle);
+        for (const char* needle : needles)
             CHECK(description.find(needle) != std::string::npos);
+        CHECK(description.find("a person outside this server") == std::string::npos);
     }
     const auto list_input = h.served_tool(kList)["inputSchema"];
     CHECK(list_input["properties"].empty());

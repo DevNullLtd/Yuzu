@@ -530,3 +530,26 @@ TEST_CASE("outbound pack routes[pg]: with RBAC off a non-administrator is refuse
         CHECK(h.get(suffix)->status == 200);
     }
 }
+
+TEST_CASE("outbound pack routes[pg]: with RBAC on a user without the grant is refused and nothing "
+          "is read",
+          "[pg][outbound_pack_routes][rbac]") {
+    // Catches: a route that reads before the permission is decided, or that admits a caller whose
+    // role holds no OutboundPack:Read. The control is the administrator the gates assigned.
+    RealGates gates{/*rbac_on=*/true};
+    Harness h;
+    use_real_gates(h, gates);
+    for (const char* suffix : {"", "/1", "/1/content"}) {
+        INFO(suffix);
+        h.events.clear();
+        h.sink.default_headers = {{"Cookie", gates.cookie("viewer", auth::Role::user)}};
+        const auto refused = h.get(suffix);
+        INFO(refused->body);
+        CHECK(refused->status == 403);
+        CHECK(refused->body.find("sample_api") == std::string::npos);
+        CHECK(h.reads() == 0);
+
+        h.sink.default_headers = {{"Cookie", gates.cookie("minter", auth::Role::admin)}};
+        CHECK(h.get(suffix)->status == 200);
+    }
+}

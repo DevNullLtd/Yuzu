@@ -80,9 +80,9 @@ void OutboundPackRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         return deps_.auth_fn(req, res).has_value() && deps_.perm_fn(req, res, kTargetType, "Read");
     };
 
-    // One version: its view, or its exact bytes. The bytes are never served for a damaged version,
-    // which the view finds (its definition rows against the pack's) after the read has checked the
-    // digest.
+    // One version: its view, or its exact bytes. The bytes are never served for a damaged version:
+    // the read has checked the digest, and the view then checks the stored columns and the
+    // definition rows against the pack.
     const auto one = [this, gate](const httplib::Request& req, httplib::Response& res,
                                   bool content) {
         if (!gate(req, res))

@@ -80,11 +80,16 @@ list and one version without the request path of a definition, the source refere
 account. A version's answer shows each definition's id, effect, guarantee class, method and variables,
 so a pack's definition ids can be read without SQL. The `source` column has the values `shipped` and
 `imported`; this server records only shipped packs. An answer is built from the stored bytes, which the
-server parses with the same parser as at start. When the bytes parse, the answer also checks the
-stored name, version and registry version and the stored definition rows against the pack's: a difference in
-name, version, registry version, count, order, id, effect or class, or bytes that
+server parses with the same parser as at start. When the bytes parse, the answer checks the
+stored name, version, pack format and registry version and the stored definition rows against the pack's: a difference in
+name, version, pack format, registry version, count, order, id, effect or class, or bytes that
 do not match the stored digest, is a `damaged` answer (`500`), never a partial one. When the bytes do not
-parse, the answer is `200` with `readable` `false` and the parser's fault. See the [REST
+parse, the answer is `200` with `readable` `false` and the parser's fault. The parser accepts one registry
+version, the server's: when the server's is higher than the one a stored version was recorded for, that
+version reads `readable` `false` with the fault `registry_version_too_old`, which is expected, and its name,
+version and definition rows are not compared then. An answer without `damaged` is not proof that a row is
+unaltered; the runbook lists [what no read check
+shows](outbound-runbook.md#a-stored-pack-reads-as-damaged). See the [REST
 reference](user-manual/rest-api.md#outbound-packs) and the [runbook](outbound-runbook.md#a-stored-pack-reads-as-damaged).
 
 The comparison covers the bytes and digest of the versions this server ships, and nothing else.

@@ -108,9 +108,16 @@ text. Use the pack's `name` as `pack` and the definition's `id` as `definition_i
 `OutboundPack:Read` (`Administrator` only by default), see [RBAC](rbac.md) and [the REST
 reference](rest-api.md#outbound-packs).
 
-The stored list shows every version this database holds. A connection can allow only a definition of a pack the
-server ships, and a version the server does not ship cannot be sent from, so the stored list is not a list of
-what a connection may allow. The stored bytes are not used for sending.
+The stored list shows every version this database holds, and it does not mark the one the running server ships.
+The server's own version of a pack is the one named in the start log line `OutboundPackStore: pack <name> version <n>
+recorded` (or `already recorded`, with its digest): the stored version with that name, version and digest is the
+one in use. A connection can allow only a definition of a pack the server ships, and a version the server does not
+ship cannot be sent from, so the stored list is not a list of what a connection may allow. A connection read shows
+`available` for each allowed definition. The stored bytes are not used for sending. A version that reads
+`readable` `false`, for example one recorded for an older registry version, shows its definition ids from the
+stored rows only. `recorded_at` and `recorded_build` are the time and the build with which this database first
+recorded the version, not when it was first shipped. An answer of `damaged` means the rows of the version do not
+agree, and an answer without it is not proof that a row is unaltered: see [the runbook](../outbound-runbook.md#a-stored-pack-reads-as-damaged).
 
 ### OAuth 2.0 client credentials
 

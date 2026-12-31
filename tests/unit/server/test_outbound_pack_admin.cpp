@@ -6,12 +6,16 @@
  * Pure: the stored versions are built here, so no database is needed. The cases that read them
  * from the store are in test_outbound_pack_store.cpp.
  *
- * What is pinned: the exact field set of each view for each audience; that the MCP view holds no
- * text that a person outside this server may have written (the source reference, the recorder, a
- * definition's path, and the places of a pack's fault); that a stored version whose rows differ
- * from its pack in count, order, id, effect or class is Damaged, as is one whose name, version or
- * registry version is not the pack's; and that a pack the parser
- * refuses is shown as unreadable with the rows alone, not refused.
+ * What is pinned: the exact field set of each view for each audience; that the MCP view leaves out
+ * the source reference, the recorder and each definition's path, and names them; that a stored
+ * version whose rows differ from its pack in count, order, id, effect or class is Damaged, as is
+ * one whose name, version, pack format or registry version is not the pack's; that the log of a
+ * damaged version names its id and the part that differs, never a value; and that a pack the
+ * parser refuses is shown as unreadable with the rows alone, not refused.
+ *
+ * Not reached: a pack parser that answers `Internal` (an allocation failure, or a digest that
+ * cannot be worked out) makes pack_view answer StoreUnavailable. No input makes the parser do
+ * that, and the view has no seam to make it, so no case covers it.
  */
 #include "outbound_pack_admin.hpp"
 
@@ -21,10 +25,15 @@
 
 #include <nlohmann/json.hpp>
 
+#include <spdlog/sinks/ostream_sink.h>
+#include <spdlog/spdlog.h>
+
 #include <cstdint>
 #include <functional>
 #include <initializer_list>
+#include <memory>
 #include <set>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -135,6 +144,24 @@ Keys with(Keys base, std::initializer_list<const char*> more) {
 bool has(const std::string& haystack, std::string_view needle) {
     return haystack.find(needle) != std::string::npos;
 }
+
+/// Captures the default logger for its lifetime and puts the old one back, also when a check
+/// throws.
+struct LogCapture {
+    std::ostringstream out;
+    std::shared_ptr<spdlog::logger> previous;
+    LogCapture() {
+        auto sink = std::make_shared<spdlog::sinks::ostream_sink_mt>(out);
+        auto logger = std::make_shared<spdlog::logger>("outbound_pack_admin_test", sink);
+        logger->set_level(spdlog::level::trace);
+        previous = spdlog::default_logger();
+        spdlog::set_default_logger(logger);
+    }
+    ~LogCapture() { spdlog::set_default_logger(previous); }
+    LogCapture(const LogCapture&) = delete;
+    LogCapture& operator=(const LogCapture&) = delete;
+    [[nodiscard]] std::string text() const { return out.str(); }
+};
 
 } // namespace
 
@@ -340,10 +367,11 @@ TEST_CASE("pack admin: rows that are not the pack's are Damaged for either audie
     }
 }
 
-TEST_CASE("pack admin: a name, version or registry version that is not the pack's is Damaged",
+TEST_CASE("pack admin: a name, version, pack format or registry version that is not the pack's "
+          "is Damaged",
           "[outbound_pack_admin]") {
-    // Catches: a view that shows a name or a version the bytes do not have, which an operator
-    // would copy.
+    // Catches: a view that shows a name, a version or a format the bytes do not have, which an
+    // operator would copy.
     const auto damaged = [](const std::function<void(StoredPackSummary&)>& change) {
         auto pack = stored(pack_text(), rows_of_pack());
         change(pack.summary);
@@ -359,9 +387,61 @@ TEST_CASE("pack admin: a name, version or registry version that is not the pack'
     SECTION("another version") {
         damaged([](StoredPackSummary& s) { s.version = 8; });
     }
+    SECTION("another pack format") {
+        damaged([](StoredPackSummary& s) { s.pack_format = 7; });
+    }
+    SECTION("a pack format of 0") {
+        damaged([](StoredPackSummary& s) { s.pack_format = 0; });
+    }
     SECTION("another registry version") {
         damaged([](StoredPackSummary& s) { s.registry_version += 1; });
     }
+}
+
+TEST_CASE("pack admin: a damaged version is logged by its id and the part that differs, never a "
+          "value",
+          "[outbound_pack_admin]") {
+    // Catches: damage that leaves no trace on REST, a log line that does not say which part
+    // differs, and one that holds a stored or pack value.
+    struct Row {
+        std::string part;
+        std::function<void(StoredPack&)> change;
+    };
+    const std::vector<Row> rows{{"name",
+                                 [](StoredPack& p) {
+                                     p.summary.name = "zzsentinel_other";
+                                 }},
+                                {"version",
+                                 [](StoredPack& p) {
+                                     p.summary.version = 8123456;
+                                 }},
+                                {"pack format",
+                                 [](StoredPack& p) {
+                                     p.summary.pack_format = 7123456;
+                                 }},
+                                {"registry version",
+                                 [](StoredPack& p) {
+                                     p.summary.registry_version += 8123456;
+                                 }},
+                                {"definition rows", [](StoredPack& p) {
+                                     p.definitions[0].id = "zzsentinel_row";
+                                 }}};
+    for (const auto& row : rows) {
+        INFO(row.part);
+        auto pack = stored(pack_text(), rows_of_pack());
+        row.change(pack);
+        LogCapture log;
+        REQUIRE_FALSE(pack_view(pack, PackAudience::Rest).has_value());
+        const auto text = log.text();
+        CHECK(has(text, "Outbound packs: pack 3: damaged, the " + row.part + " differs"));
+        CHECK_FALSE(has(text, "sentinel"));
+        CHECK_FALSE(has(text, "123456"));
+        CHECK_FALSE(has(text, "full_api"));
+    }
+    // A sound version logs nothing.
+    LogCapture quiet;
+    REQUIRE(pack_view(stored(pack_text(), rows_of_pack()), PackAudience::Rest).has_value());
+    CHECK(quiet.text().empty());
 }
 
 TEST_CASE("pack admin: a pack the parser refuses is shown as unreadable with its rows",
