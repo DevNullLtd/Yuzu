@@ -17,6 +17,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
@@ -417,13 +418,43 @@ std::optional<Look> look_up(PGconn* conn, const std::string& name, const std::st
 
 // --- reading ---------------------------------------------------------------------------------
 
-/// The columns of one stored version without its bytes, as summary_at reads them (0 to 12).
-constexpr const char* kSummaryColumns =
-    "p.id, p.source, p.name, p.version, p.pack_format, p.registry_version, "
-    "encode(p.digest, 'hex'), octet_length(p.content), "
-    "(SELECT count(*) FROM outbound_pack_store.definition d WHERE d.pack_id = p.id), "
-    "p.source_ref, p.recorded_by, p.recorded_build, "
-    "to_char(p.recorded_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')";
+/// One column of a stored version without its bytes: the name the log gives it, and what the
+/// statements select for it.
+struct SummaryColumn {
+    std::string_view name;
+    std::string_view select;
+};
+
+/// The columns of one stored version without its bytes, in the order summary_at reads them (0 to
+/// 12). The statements' select list is built from this array, so a column's place and its name
+/// are one fact.
+constexpr std::array<SummaryColumn, 13> kSummaryColumns{{
+    {"id", "p.id"},
+    {"source", "p.source"},
+    {"name", "p.name"},
+    {"version", "p.version"},
+    {"pack_format", "p.pack_format"},
+    {"registry_version", "p.registry_version"},
+    {"digest", "encode(p.digest, 'hex')"},
+    {"size_bytes", "octet_length(p.content)"},
+    {"definition_count",
+     "(SELECT count(*) FROM outbound_pack_store.definition d WHERE d.pack_id = p.id)"},
+    {"source_ref", "p.source_ref"},
+    {"recorded_by", "p.recorded_by"},
+    {"recorded_build", "p.recorded_build"},
+    {"recorded_at", "to_char(p.recorded_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')"},
+}};
+
+/// The select list of the thirteen columns.
+std::string summary_select_list() {
+    std::string list;
+    for (const auto& column : kSummaryColumns) {
+        if (!list.empty())
+            list += ", ";
+        list += column.select;
+    }
+    return list;
+}
 
 /// A whole non-negative number, or nothing.
 std::optional<std::int64_t> number_at(const pg::PgResult& res, int row, int column) {
@@ -435,11 +466,11 @@ std::optional<std::int64_t> number_at(const pg::PgResult& res, int row, int colu
     return value;
 }
 
-/// The version at `row`, or the number of the first column found that is not a value this table's
-/// writer makes. The table's own checks refuse most of those values, and the start check confirms
-/// that the checks exist. Two columns have no check: `id` (an identity column can be written with
-/// OVERRIDING SYSTEM VALUE) and `recorded_at` (it can be infinite, or in the year 10000 or later,
-/// which the 20-character form of the time does not fit).
+/// The version at `row`, or the place in kSummaryColumns of the first column found that is not a
+/// value this table's writer makes. The table's own checks refuse most of those values, and the
+/// start check confirms that the checks exist. Two columns have no check: `id` (an identity column
+/// can be written with OVERRIDING SYSTEM VALUE) and `recorded_at` (it can be infinite, or in the
+/// year 10000 or later, which the 20-character form of the time does not fit).
 std::expected<StoredPackSummary, int> summary_at(const pg::PgResult& res, int row) {
     // The numbers, each with the least value the table holds: a count may be 0, the rest are 1 up.
     struct Number {
@@ -471,17 +502,18 @@ std::expected<StoredPackSummary, int> summary_at(const pg::PgResult& res, int ro
 }
 
 /// Logs a row whose column is not a value this table's writer makes, and answers Damaged. The log
-/// holds the row's id as the database gave it, only when it is a whole number, and the number of
-/// the column: no other value, so no text of the row.
+/// holds the row's id as the database gave it, only when it is a whole number, and the name of
+/// the column (`column` is its place in kSummaryColumns): no other value, so no text of the row.
 std::unexpected<PackReadError> odd_row(const char* read, const pg::PgResult& res, int row,
                                        int column) {
     const auto id = text_at(res, row, 0);
     const auto digits = id.starts_with('-') ? id.substr(1) : id;
     const bool whole = !digits.empty() && digits.size() <= 19 &&
                        std::ranges::all_of(digits, [](char c) { return c >= '0' && c <= '9'; });
+    const auto name = kSummaryColumns[static_cast<std::size_t>(column)].name;
     spdlog::error("OutboundPackStore: {}: a stored row is not what this table's writer makes (id "
                   "{}, column {})",
-                  read, whole ? id : std::string_view{"not a number"}, column);
+                  read, whole ? id : std::string_view{"not a number"}, name);
     return std::unexpected(PackReadError::Damaged);
 }
 
@@ -631,8 +663,8 @@ std::expected<StoredPackList, PackReadError> OutboundPackStore::list() const {
             return std::unexpected(PackReadError::StoreUnavailable);
         }
         // The total is a scalar subquery, so it counts the table once and the rows are not
-        // buffered behind a window; it is still one statement, so one snapshot.
-        const std::string sql = std::string{"SELECT "} + kSummaryColumns +
+        // buffered behind a window; it is one statement, so one snapshot.
+        const std::string sql = "SELECT " + summary_select_list() +
                                 ", (SELECT count(*) FROM outbound_pack_store.pack) FROM "
                                 "outbound_pack_store.pack p ORDER BY p.id DESC LIMIT " +
                                 std::to_string(kMaxListedPacks);
@@ -680,7 +712,7 @@ std::expected<StoredPack, PackReadError> OutboundPackStore::get(std::int64_t id)
             return std::unexpected(Error::StoreUnavailable);
         pg::PgTxn txn{conn}; // one snapshot for both statements; rolls back on any return
         const std::string sql =
-            std::string{"SELECT "} + kSummaryColumns +
+            "SELECT " + summary_select_list() +
             ", p.content FROM outbound_pack_store.pack p WHERE p.id = $1::bigint";
         const std::vector<std::string> key{std::to_string(id)};
         const pg::PgResult pack = pg::exec_params(conn, sql.c_str(), key);

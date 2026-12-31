@@ -38,7 +38,8 @@ Live from the pack store PR:
      reset in `stop()` after the web listener's join and before the pool. Its two reads: the
      `outbound_pack_reads` value made once with a `list` and a `get` closure, each of which answers
      `PackReadError::StoreUnavailable` for a null `outbound_pack_store_` before it calls the
-     store; `OutboundPackRoutes` registered once with `.reads = outbound_pack_reads`; and
+     store; `OutboundPackRoutes` registered once with `.auth_fn = auth_fn`, `.perm_fn = perm_fn` and
+     `.reads = outbound_pack_reads`; and
      `tool_deps.outbound_pack_reads = outbound_pack_reads;` assigned once. A source scan; it does
      not prove behaviour.
  21. among production sources only `server.cpp`, `health_routes.cpp` / `health_routes.hpp` and the
@@ -537,6 +538,8 @@ _STARTUP_FAILED_RE = re.compile(r"\bstartup_failed_\s*=\s*true\s*;")
 _PACK_READS_RE = re.compile(r"\boutbound::PackReads\s+outbound_pack_reads\s*\{")
 _PACK_ROUTES_CALL_RE = re.compile(r"\boutbound_pack_routes_\s*->\s*register_routes\s*\(")
 _PACK_READS_TO_ROUTES_RE = re.compile(r"\.\s*reads\s*=\s*outbound_pack_reads\s*[,}]")
+_PACK_ROUTES_AUTH_RE = re.compile(r"\.\s*auth_fn\s*=\s*auth_fn\s*[,}]")
+_PACK_ROUTES_PERM_RE = re.compile(r"\.\s*perm_fn\s*=\s*perm_fn\s*[,}]")
 _PACK_READS_TO_TOOLS_RE = re.compile(
     r"\btool_deps\s*\.\s*outbound_pack_reads\s*=\s*outbound_pack_reads\s*;")
 _PACK_READ_REFUSES_RE = re.compile(
@@ -583,6 +586,10 @@ def _pack_reads_problems(code):
             code[routes[0].end():routes_end])) != 1:
         problems.append("OutboundPackRoutes is not registered exactly once with "
                         ".reads = outbound_pack_reads")
+    for gate_re, gate in ((_PACK_ROUTES_AUTH_RE, ".auth_fn = auth_fn"),
+                          (_PACK_ROUTES_PERM_RE, ".perm_fn = perm_fn")):
+        if routes_end < 0 or len(gate_re.findall(code[routes[0].end():routes_end])) != 1:
+            problems.append("OutboundPackRoutes is not registered exactly once with " + gate)
     if len(_PACK_READS_TO_TOOLS_RE.findall(code)) != 1:
         problems.append("tool_deps.outbound_pack_reads is not assigned outbound_pack_reads exactly "
                         "once")
@@ -1647,6 +1654,15 @@ class Check20(unittest.TestCase):
                 ("routes without the reads", g.replace(".reads = outbound_pack_reads", ".reads = {}")),
                 ("routes another reads", g.replace(".reads = outbound_pack_reads",
                                                    ".reads = other_reads")),
+                # the routes not given the session gate or the permission gate of the server
+                ("routes without the session gate", g.replace(".auth_fn = auth_fn",
+                                                              ".auth_fn = {}")),
+                ("routes another session gate", g.replace(".auth_fn = auth_fn",
+                                                          ".auth_fn = other_auth_fn")),
+                ("routes without the permission gate", g.replace(".perm_fn = perm_fn",
+                                                                 ".perm_fn = {}")),
+                ("routes another permission gate", g.replace(".perm_fn = perm_fn",
+                                                             ".perm_fn = draw_perm_fn")),
                 # the tools not handed the reads, handed them twice, or handed something else
                 ("no tools", g.replace(tools, "")),
                 ("tools twice", g.replace(tools, tools + tools)),

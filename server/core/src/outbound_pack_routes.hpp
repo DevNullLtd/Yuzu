@@ -9,12 +9,13 @@
 ///
 /// GATE, in order, on every route: `Cache-Control: no-store, private`, `Vary` and the correlation
 /// id; an unwired gate or read answers 503; `auth_fn`; `perm_fn` for `OutboundPack:Read`; then the
-/// read. Nothing is read before the gates pass. A read changes nothing and writes no audit row.
+/// read. Nothing is read before the gates pass. A read changes nothing; a successful read writes no
+/// audit row, and a refusal writes the permission gate's usual row.
 /// A path id that is 0, or whose digits do not fit a 64-bit integer, answers 404 as an unknown id
 /// does. Read errors are the A4 envelope, with `error.reason` from `pack_read_error_name`; the 503
 /// of an unwired gate or read has no reason and no retry hint. A damaged version answers its error
-/// and never its bytes. A version whose bytes the pack parser refuses is still shown (`readable`
-/// false) and still served.
+/// and never its bytes. A version whose bytes the pack parser refuses is shown (`readable`
+/// false) and served.
 
 #include <functional>
 #include <optional>

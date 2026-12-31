@@ -223,7 +223,7 @@ TEST_CASE("outbound pack routes: a version whose bytes do not parse is a 200 wit
     CHECK_FALSE(data_of(*res).at("fault").at("code").get<std::string>().empty());
     CHECK(data_of(*res).at("definitions").at(0).at("path").is_null());
     CHECK(data_of(*res).at("definitions").at(0).at("method").is_null());
-    // The bytes are still served.
+    // The bytes are served.
     const auto bytes = h.get("/9/content");
     CHECK(bytes->status == 200);
     CHECK(bytes->body == "not a pack");

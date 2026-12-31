@@ -101,7 +101,7 @@ public:
     /// The stored versions, newest first, at most kMaxListedPacks, with the number stored. One
     /// statement, so the rows and the total agree; the bytes are not read. An empty table is an
     /// empty list with a total of 0. Damaged when a row has a column that is not a value this
-    /// table's writer makes (the log names the row's id and the column number, no other value); one
+    /// table's writer makes (the log names the row's id and the column's name, no other value); one
     /// such row refuses the whole list. StoreUnavailable when the store is not open, no connection
     /// is free within 4 seconds (the pool cuts the wait to its fast-fail limit, 500 ms by default,
     /// when every connection is already in use), a statement fails or an answer has the wrong shape

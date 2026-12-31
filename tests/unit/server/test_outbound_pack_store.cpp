@@ -2304,12 +2304,13 @@ TEST_CASE("pack store[pg]: a row the table's writer does not make is Damaged, lo
           "column",
           "[pg][outbound_pack_store]") {
     // Catches: a row that a retry cannot mend answered as a store that may come back, a log that
-    // names no row, a log that holds text of the row, and one odd row that hides the sound ones.
+    // names no row or no column, a log that holds text of the row, and a sound version that cannot
+    // be read by its id because of an odd row beside it (the list does refuse, as its header says).
     Fixture f;
     REQUIRE(f.store->record_shipped("a.json", pack_text("example_api", 1), "b").has_value());
-    const auto odd = [&](const std::string& insert, std::int64_t id, int column) {
+    const auto odd = [&](const std::string& insert, std::int64_t id, const std::string& column) {
         f.sql(insert);
-        const auto where = "(id " + std::to_string(id) + ", column " + std::to_string(column) + ")";
+        const auto where = "(id " + std::to_string(id) + ", column " + column + ")";
         {
             LogCapture log;
             const auto listed = f.store->list();
@@ -2342,39 +2343,41 @@ TEST_CASE("pack store[pg]: a row the table's writer does not make is Damaged, lo
     SECTION("a time in the year 10000") {
         odd(insert_imported_sql("zzsentinel_a", 1, text_bytes("one"), "r", "u",
                                 "'10000-01-01 00:00:00+00'"),
-            2, 12);
+            2, "recorded_at");
     }
     SECTION("an id below 1") {
-        odd(insert_with_id_sql(-5, "zzsentinel_a", text_bytes("one")), -5, 0);
+        odd(insert_with_id_sql(-5, "zzsentinel_a", text_bytes("one")), -5, "id");
     }
     SECTION("an id of 0") {
-        odd(insert_with_id_sql(0, "zzsentinel_a", text_bytes("one")), 0, 0);
+        odd(insert_with_id_sql(0, "zzsentinel_a", text_bytes("one")), 0, "id");
     }
     SECTION("a source the table does not know") {
         f.trigger_and_checks_off();
-        odd(insert_pack_sql("zzsentinel_a", 1, "bundled", "", text_bytes("one")), 2, 1);
+        odd(insert_pack_sql("zzsentinel_a", 1, "bundled", "", text_bytes("one")), 2, "source");
     }
     SECTION("a version of 0") {
         f.trigger_and_checks_off();
-        odd(insert_pack_sql("zzsentinel_a", 0, "imported", "u", text_bytes("one")), 2, 3);
+        odd(insert_pack_sql("zzsentinel_a", 0, "imported", "u", text_bytes("one")), 2, "version");
     }
     SECTION("a pack format of 0") {
         f.trigger_and_checks_off();
-        odd(insert_pack_sql("zzsentinel_a", 1, "imported", "u", text_bytes("one"), "", 0), 2, 4);
+        odd(insert_pack_sql("zzsentinel_a", 1, "imported", "u", text_bytes("one"), "", 0), 2,
+            "pack_format");
     }
     SECTION("a registry version of 0") {
         f.trigger_and_checks_off();
-        odd(insert_pack_sql("zzsentinel_a", 1, "imported", "u", text_bytes("one"), "", 1, 0), 2, 5);
+        odd(insert_pack_sql("zzsentinel_a", 1, "imported", "u", text_bytes("one"), "", 1, 0), 2,
+            "registry_version");
     }
     SECTION("a digest that is not 32 bytes") {
         f.trigger_and_checks_off();
         odd(insert_pack_sql("zzsentinel_a", 1, "imported", "u", text_bytes("one"),
                             "decode('01', 'hex')"),
-            2, 6);
+            2, "digest");
     }
     SECTION("no bytes") {
         f.trigger_and_checks_off();
-        odd(insert_pack_sql("zzsentinel_a", 1, "imported", "u", "''::bytea"), 2, 7);
+        odd(insert_pack_sql("zzsentinel_a", 1, "imported", "u", "''::bytea"), 2, "size_bytes");
     }
 }
 

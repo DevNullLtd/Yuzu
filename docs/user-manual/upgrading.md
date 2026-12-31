@@ -26,7 +26,7 @@ This describes the build on a fresh database.
 - **A start that is refused.** The server does not start when the store cannot be created or
   checked: the migration fails, a table, column, key, check or trigger is missing or changed, a trigger was added,
   a statement fails, or a shipped pack cannot be recorded or read back. The check refuses a guard
-  trigger that is limited to some columns, a foreign-key trigger of the `definition` table that is missing or
+  trigger that is limited to some columns, a trigger of the foreign key from `definition` to `pack` that is missing or
   switched off, a `pack.id` that is not an identity column, a `recorded_at` that has lost its default, and a
   default or identity on any other column. A database whose tables were left in one of those states by hand
   needs the repair that [the runbook](../outbound-runbook.md#the-server-refuses-to-start-on-the-pack-store) gives for the

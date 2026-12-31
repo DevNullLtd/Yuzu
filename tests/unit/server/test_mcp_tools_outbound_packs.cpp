@@ -489,8 +489,9 @@ TEST_CASE("outbound pack tools: the served metadata is bounded, typed and honest
                                          "first recorded the version",
                                          "not proof that"};
         if (std::string{tool} == kList)
-            for (const char* needle : {"then call get_outbound_pack", "an empty list means none",
-                                       "does not compare it with the bytes"})
+            for (const char* needle :
+                 {"then call get_outbound_pack", "an empty list means that this read found no",
+                  "does not compare it with the bytes"})
                 needles.push_back(needle);
         else
             for (const char* needle : {"list_outbound_connections", "checked against the stored",

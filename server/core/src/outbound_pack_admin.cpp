@@ -135,6 +135,8 @@ std::expected<json, PackReadError> pack_view(const StoredPack& stored, PackAudie
             return damaged(id, "name");
         if (pack->version() != stored.summary.version)
             return damaged(id, "version");
+        // The parser accepts one pack format, so a pack that parsed has kPackFormatVersion. A
+        // parser that accepts more than one format must compare with the parsed pack's own.
         if (stored.summary.pack_format != static_cast<std::int64_t>(kPackFormatVersion))
             return damaged(id, "pack format");
         if (pack->registry_version() != stored.summary.registry_version)

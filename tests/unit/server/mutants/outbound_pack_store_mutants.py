@@ -63,6 +63,10 @@ Left out, and why:
   * The bytes read for one version not fitting the row's length, the commit's own message in `get`,
     and a statement of `list` or `get` that answers another number of columns or rows: no database
     state makes them happen.
+  * The row-count test of the definition rows in `get` (`PQntuples(rows) != definition_count`:
+    the count is a subquery of the same snapshot) and the test that the list's total is not below
+    the rows read (`*total >= rows`: a count of the whole table cannot be below a LIMITed read): no
+    database state makes either fail, so neither is mutated.
   * A column with no check of its own and no value that fails it (`definition_count`, the name, the
     source reference, the recorder, the build): the odd-row check reads the other columns only.
 
@@ -811,8 +815,10 @@ MUTANTS = [
         (STORE_CPP, replace_once("p.recorded_at AT TIME ZONE 'UTC'", "p.recorded_at"))]),
     # 104 the source reference and the recorder are read in each other's column
     ("104-source-ref-and-recorder-are-swapped", ("store",), T_RD_BYTES + "; " + T_RD_IMPORTED, [
-        (STORE_CPP, replace_once('"p.source_ref, p.recorded_by, p.recorded_build, "',
-                                 '"p.recorded_by, p.source_ref, p.recorded_build, "'))]),
+        (STORE_CPP, replace_once('{"source_ref", "p.source_ref"},',
+                                 '{"source_ref", "p.recorded_by"},')),
+        (STORE_CPP, replace_once('{"recorded_by", "p.recorded_by"},',
+                                 '{"recorded_by", "p.source_ref"},'))]),
     # 105 a source that the table does not allow is given out
     ("105-list-accepts-another-source", ("store",), T_RD_ODDROW, [
         (STORE_CPP, replace_once('if (source != "shipped" && source != "imported")',
@@ -910,12 +916,12 @@ MUTANTS = [
                                  'return unavailable("odd row");'))]),
     # 128 the log does not name the row
     ("128-odd-row-log-names-no-id", ("store",), T_RD_ODDROW, [
-        (STORE_CPP, replace_once('read, whole ? id : std::string_view{"not a number"}, column);',
-                                 'read, std::string_view{"not a number"}, column);'))]),
+        (STORE_CPP, replace_once('read, whole ? id : std::string_view{"not a number"}, name);',
+                                 'read, std::string_view{"not a number"}, name);'))]),
     # 129 the log does not name the column
     ("129-odd-row-log-names-no-column", ("store",), T_RD_ODDROW, [
-        (STORE_CPP, replace_once('read, whole ? id : std::string_view{"not a number"}, column);',
-                                 'read, whole ? id : std::string_view{"not a number"}, 0);'))]),
+        (STORE_CPP, replace_once('read, whole ? id : std::string_view{"not a number"}, name);',
+                                 'read, whole ? id : std::string_view{"not a number"}, "");'))]),
     # 130 an id of 0 is a version
     ("130-an-id-of-zero-is-a-version", ("store",), T_RD_ODDROW, [
         (STORE_CPP, replace_once("{{0, 1}, {3, 1},", "{{0, 0}, {3, 1},"))]),
@@ -975,6 +981,10 @@ MUTANTS = [
     ("145-damage-log-holds-a-value", ("admin",), A_LOG, [
         (ADMIN_CPP, replace_once('return damaged(id, "name");',
                                  'return damaged(id, "name " + stored.summary.name);'))]),
+    # 146 the log names the first column whatever the column is
+    ("146-odd-row-log-names-the-first-column", ("store",), T_RD_ODDROW, [
+        (STORE_CPP, replace_once("kSummaryColumns[static_cast<std::size_t>(column)].name",
+                                 "kSummaryColumns[0].name"))]),
 ]
 assert len({m[0] for m in MUTANTS}) == len(MUTANTS)
 
