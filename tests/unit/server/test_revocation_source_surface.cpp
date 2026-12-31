@@ -43,7 +43,9 @@
 #include <chrono>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace yuzu::server;
@@ -539,47 +541,37 @@ TEST_CASE("revocation source validation: refused address classes, no override",
     CHECK_THAT(e.message, ContainsSubstring("does not resolve"));
 }
 
-TEST_CASE("revocation source validation: a wildcard bind expands to every local address",
-          "[revocation_source][pg]") {
-    // The production environment builder: a wildcard listener makes every interface address
-    // "own". The interface list is the host's (read live), so this asserts only the properties
-    // that hold on any host: a listener with a LITERAL address names exactly it. A listen host
-    // that is a name goes through an injected lookup, never the system resolver.
-    auto env = rs::make_system_egress_env({"10.9.9.9:50051", "[2001:db8::7]:8080"});
-    const auto own_opt = env.local_addresses(std::chrono::seconds(5));
-    REQUIRE(own_opt.has_value());
-    const auto& own = *own_opt;
-    CHECK(std::count(own.begin(), own.end(), "10.9.9.9") == 1);
-    CHECK(std::count(own.begin(), own.end(), "2001:db8::7") == 1);
-    // A wildcard listener contributes at least the loopback interface of any host.
-    auto wild = rs::make_system_egress_env({"0.0.0.0:50051"});
-    const auto all = wild.local_addresses(std::chrono::seconds(5));
-    REQUIRE(all.has_value());
-    CHECK_FALSE(all->empty());
-    auto wild6 = rs::make_system_egress_env({"[::]:50051"});
-    REQUIRE(wild6.local_addresses(std::chrono::seconds(5)).has_value());
-    CHECK_FALSE(wild6.local_addresses(std::chrono::seconds(5))->empty());
-    // A disabled listener (empty spec) contributes nothing and is NOT a wildcard.
-    auto disabled = rs::make_system_egress_env({"", "10.9.9.9:1"});
-    REQUIRE(disabled.local_addresses(std::chrono::seconds(5)).has_value());
-    CHECK(*disabled.local_addresses(std::chrono::seconds(5)) == std::vector<std::string>{"10.9.9.9"});
-    // A listen host that does not resolve makes the set unknown (an error), never "fewer". The
-    // lookup is injected, so no DNS runs. A lookup that was not busy is kUnavailable.
-    auto unresolvable = rs::make_system_egress_env(
-        {"listener.test:1"}, {}, [](const std::string&) { return net::ResolveResult{}; });
-    const auto unknown = unresolvable.local_addresses(std::chrono::seconds(5));
-    REQUIRE_FALSE(unknown.has_value());
-    CHECK(unknown.error() == rs::EgressEnv::OwnAddressesError::kUnavailable);
-    // A listen host that resolves contributes exactly the addresses the lookup returned.
-    auto resolvable = rs::make_system_egress_env({"listener.test:1"}, {}, [](const std::string&) {
-        net::ResolveResult r;
-        r.status = net::ResolveStatus::kOk;
-        r.addresses = {"192.0.2.44"};
-        return r;
-    });
-    const auto got = resolvable.local_addresses(std::chrono::seconds(5));
-    REQUIRE(got.has_value());
-    CHECK(*got == std::vector<std::string>{"192.0.2.44"});
+TEST_CASE(
+    "revocation source validation: every interface address is refused, whatever the listen options",
+    "[revocation_source][pg]") {
+    // The production environment builder hands the reader it is given to the service as is. The
+    // interface list is fixed here (the pure `own_address_set`), and no listen option is a
+    // wildcard: the listener is one numeric address that is on no interface, so the interface
+    // addresses are own because they are read, not because a wildcard names them.
+    const auto reader = [] {
+        return net::own_address_set(
+            std::vector<std::string>{"10.9.9.9", "2001:db8::7", "127.0.0.1"},
+            {"192.0.2.44:50051", "listener.test:1", ""});
+    };
+    auto env = rs::make_system_egress_env(reader);
+    CHECK(env.local_addresses() == reader());
+    env.resolve = rstest::fake_env(rstest::default_dns()).resolve;
+    Fx fx(std::move(env));
+    const std::vector<std::pair<const char*, std::string>> own{
+        {"an interface address (literal)", "http://10.9.9.9/a.crl"},
+        {"an interface IPv6 address (literal)", "http://[2001:db8::7]/a.crl"},
+        {"an interface address, IPv4-mapped", "http://[::ffff:10.9.9.9]/a.crl"},
+        {"a name resolving to an interface address", "http://self.example.com/a.crl"},
+        {"a numeric listen address that is on no interface", "http://192.0.2.44/a.crl"},
+        {"a numeric listen address, IPv4-mapped", "http://[::ffff:192.0.2.44]/a.crl"}};
+    for (const auto& [what, url] : own) {
+        INFO(what);
+        const auto e = refused(fx, with_url(url, {"public", "private", "non-global"}));
+        CHECK(e.param == "crl_urls[0].url");
+        CHECK_THAT(e.message, ContainsSubstring("always refused"));
+    }
+    // An address that is not this machine's still registers.
+    CHECK(fx.svc.validate_registration(with_url("http://crl.example.com/a.crl")).has_value());
 }
 
 TEST_CASE("revocation source validation: address classes are shown, then confirmed",
@@ -1500,97 +1492,42 @@ TEST_CASE("revocation source MCP: a DENY on the grant is honoured as on REST (se
     CHECK(json::parse(fx.h.mcp_call_tool(kList, json::object())->body).contains("result"));
 }
 
-TEST_CASE("revocation source: own addresses that cannot be determined fail registration CLOSED",
+TEST_CASE("revocation source: an unreadable own-address set counts own_addresses_unavailable, "
+          "never dns_busy",
           "[revocation_source][pg]") {
-    std::vector<std::string> degrades;
-    Fx fx(rstest::fake_env(rstest::default_dns(), {.own_fails = true, .degrades = &degrades}));
-    fx.admin(false);
-    for (const char* url : {"http://crl.example.com/a.crl", "http://93.184.216.34/a.crl"}) {
-        INFO(url);
-        auto b = rstest::valid_body();
-        b["crl_urls"] = json::array({rstest::url_entry(url, {"public"})});
-        auto r = fx.rest_post(b);
-        REQUIRE(r->status == 503);
-        CHECK(data_of(*r)["error"]["retry_after_ms"] == 5000);
+    // nullopt from the reader and no reader at all are the same refusal: a retryable 503, nothing
+    // registered, and the one reason `own_addresses_unavailable`. `dns_busy` belongs to URL host
+    // lookups, so the own-address read never produces it.
+    for (const bool no_reader : {false, true}) {
+        INFO((no_reader ? "no reader" : "reader answers nullopt"));
+        std::vector<std::string> degrades;
+        auto env =
+            rstest::fake_env(rstest::default_dns(), {.own_fails = true, .degrades = &degrades});
+        if (no_reader)
+            env.local_addresses = nullptr;
+        Fx fx(std::move(env));
+        fx.admin(false);
+        for (const char* url : {"http://crl.example.com/a.crl", "http://93.184.216.34/a.crl"}) {
+            INFO(url);
+            auto b = rstest::valid_body();
+            b["crl_urls"] = json::array({rstest::url_entry(url, {"public"})});
+            auto r = fx.rest_post(b);
+            REQUIRE(r->status == 503);
+            CHECK(data_of(*r)["error"]["retry_after_ms"] == 5000);
+            CHECK(data_of(*r)["error"]["message"] ==
+                  "this server's own addresses could not be determined; retry");
+        }
+        CHECK(fx.store.list()->empty());
+        CHECK(degrades ==
+              std::vector<std::string>{"own_addresses_unavailable", "own_addresses_unavailable"});
+        // Over MCP too: a retryable error, nothing registered, the same reason counted again.
+        auto m = fx.h.mcp_call_tool_approved(kRegister, rstest::valid_body("Other CA"));
+        CHECK(mcp_error_code(*m) == yuzu::server::mcp::kInternalError);
+        CHECK(fx.store.list()->empty());
+        CHECK(degrades == std::vector<std::string>{"own_addresses_unavailable",
+                                                   "own_addresses_unavailable",
+                                                   "own_addresses_unavailable"});
     }
-    CHECK(fx.store.list()->empty());
-    CHECK(degrades == std::vector<std::string>{"own_addresses_unavailable", "own_addresses_unavailable"});
-    // Over MCP too: a retryable error, nothing registered.
-    auto m = fx.h.mcp_call_tool_approved(kRegister, rstest::valid_body("Other CA"));
-    CHECK(mcp_error_code(*m) == yuzu::server::mcp::kInternalError);
-    CHECK(fx.store.list()->empty());
-}
-
-TEST_CASE("revocation source: a listen-host lookup refused for pool capacity counts dns_busy",
-          "[revocation_source][pg]") {
-    // The listen-host lookup runs in the injected pool. A pool at a cap of 0 refuses every lookup
-    // as busy without starting it, so the lookup function must never run.
-    auto lookup_runs = std::make_shared<std::atomic<int>>(0);
-    const net::LookupFn lookup = [lookup_runs](const std::string&) {
-        ++*lookup_runs;
-        net::ResolveResult r;
-        r.status = net::ResolveStatus::kOk;
-        r.addresses = {"192.0.2.44"};
-        return r;
-    };
-    auto full = std::make_shared<net::ResolverPool>(0);
-    // The environment's own-address function is the production one; only its resolver pool and
-    // lookup are injected. Everything else (the DNS table, the counter) is the fake's.
-    std::vector<std::string> degrades;
-    auto env = rstest::fake_env(rstest::default_dns(), {.degrades = &degrades});
-    env.local_addresses =
-        rs::make_system_egress_env({"listener.test:1"}, {}, lookup, full).local_addresses;
-    // The environment itself reports the cause.
-    const auto direct = rs::make_system_egress_env({"listener.test:1"}, {}, lookup, full)
-                            .local_addresses(std::chrono::seconds(5));
-    REQUIRE_FALSE(direct.has_value());
-    CHECK(direct.error() == rs::EgressEnv::OwnAddressesError::kBusy);
-    CHECK(lookup_runs->load() == 0);
-
-    Fx fx(std::move(env));
-    fx.admin(false);
-    for (const char* url : {"http://crl.example.com/a.crl", "http://93.184.216.34/a.crl"}) {
-        INFO(url);
-        auto b = rstest::valid_body();
-        b["crl_urls"] = json::array({rstest::url_entry(url, {"public"})});
-        auto r = fx.rest_post(b);
-        // The same refusal as every other retryable cause: a 503 with the same retry hint, and
-        // nothing registered. Only the counter's reason says the pool was at its cap.
-        REQUIRE(r->status == 503);
-        CHECK(data_of(*r)["error"]["retry_after_ms"] == 5000);
-        CHECK(data_of(*r)["error"]["message"] ==
-              "this server's own addresses could not be determined; retry");
-    }
-    CHECK(fx.store.list()->empty());
-    CHECK(degrades == std::vector<std::string>{"dns_busy", "dns_busy"});
-    CHECK(lookup_runs->load() == 0);
-    // Over MCP too: a retryable error, nothing registered, one more dns_busy.
-    auto m = fx.h.mcp_call_tool_approved(kRegister, rstest::valid_body("Other CA"));
-    CHECK(mcp_error_code(*m) == yuzu::server::mcp::kInternalError);
-    CHECK(fx.store.list()->empty());
-    CHECK(degrades == std::vector<std::string>{"dns_busy", "dns_busy", "dns_busy"});
-}
-
-TEST_CASE("revocation source: a listen-host lookup that failed for another cause counts "
-          "own_addresses_unavailable",
-          "[revocation_source][pg]") {
-    // A pool with room, and a lookup that answers "no such name": the set is unknown but the
-    // pool was not at its cap, so the reason stays own_addresses_unavailable.
-    auto roomy = std::make_shared<net::ResolverPool>(4);
-    std::vector<std::string> degrades;
-    auto env = rstest::fake_env(rstest::default_dns(), {.degrades = &degrades});
-    env.local_addresses =
-        rs::make_system_egress_env({"listener.test:1"}, {},
-                                   [](const std::string&) { return net::ResolveResult{}; }, roomy)
-            .local_addresses;
-    Fx fx(std::move(env));
-    fx.admin(false);
-    auto b = rstest::valid_body();
-    auto r = fx.rest_post(b);
-    REQUIRE(r->status == 503);
-    CHECK(data_of(*r)["error"]["retry_after_ms"] == 5000);
-    CHECK(fx.store.list()->empty());
-    CHECK(degrades == std::vector<std::string>{"own_addresses_unavailable"});
 }
 
 TEST_CASE("revocation source: a name lookup that times out is a retryable 503, the budget is shared",

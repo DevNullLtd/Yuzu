@@ -219,14 +219,19 @@ is the watchdog's.
 - The destination is vetted by `vet_delivery_destination`, the server's outbound destination guard,
   with the policy the caller passes. There is no default policy.
 - `TransportConfig::address_rules` carries the rules of an outbound connection: the NAT64 prefixes
-  declared with `--oidc-nat64-prefix` and a reader of this server's own addresses. With rules, every
-  address is judged by its class and by the IPv4 address it holds under each declared prefix, and
-  only when all pass is the own-address set read, once for the call, and every address compared with
-  it. A declared prefix can refuse an address, never permit one. A set that cannot be read, or an
-  entry of it that cannot be parsed, ends the call `not_sent` with reason
-  `destination_resolver_busy`: nothing is sent, the request is tried again, and the circuit
-  breaker does not count it. One warning is logged, throttled, with the connection's host as the
-  log shows it and no address.
+  declared with `--oidc-nat64-prefix` and one reader of this server's own addresses. With rules,
+  every address is judged by its class and by the IPv4 address it holds under each declared
+  prefix, and only when all pass is the own-address set read, once for the call, and every address
+  compared with it. A declared prefix can refuse an address, never permit one. The set is every
+  unicast address of every local network interface plus each numeric listen address; no name is
+  looked up for it. A set that cannot be read (the interfaces cannot be read, they give no address,
+  or an address does not parse) ends the call `not_sent` with reason `destination_resolver_busy`:
+  nothing is sent, the request is tried again, and the circuit breaker does not count it. One
+  warning for each such host in five minutes says that this server's network interfaces could not
+  be read, with the connection's host as the log shows it and no address. A destination refused by
+  the guard (this server's own address included) ends `not_sent` with reason `destination_refused`
+  and logs one warning for each host in five minutes with the closed class label and no address. The guard's `resolve_timeout` bounds the name lookup only; the interface read is a
+  local call outside that bound.
 - The transport tries at most `kMaxDeliveryConnectAddresses` (4) vetted addresses.
 - It moves to the next address **only** when the outcome is `not_sent` with reason
   `pre_write_error` and the error is not a local failure (`InvalidHeaders`, `SSLLoadingCerts` or

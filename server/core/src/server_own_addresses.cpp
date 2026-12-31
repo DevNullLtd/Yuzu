@@ -1,8 +1,5 @@
 #include "server_own_addresses.hpp"
 
-#include "bounded_resolver.hpp"
-#include "oidc_egress_policy.hpp"
-
 #ifdef _WIN32
 // clang-format off
 #include <winsock2.h>
@@ -18,14 +15,11 @@
 #include <sys/socket.h>
 #endif
 
-#include <algorithm>
 #include <cstring>
 #include <memory>
 #include <utility>
 
 namespace yuzu::server::net {
-
-namespace eg = ::yuzu::server::oidc::egress;
 
 namespace {
 
@@ -92,65 +86,11 @@ std::optional<std::vector<std::string>> interface_addresses() {
     return out;
 }
 
-// "host", "host:port", "[v6]:port" or a bare IPv6 literal -> the host part.
-std::string spec_host(std::string spec) {
-    if (!spec.empty() && spec.front() == '[') {
-        const auto close = spec.find(']');
-        return close == std::string::npos ? spec.substr(1) : spec.substr(1, close - 1);
-    }
-    const auto first = spec.find(':');
-    if (first == std::string::npos)
-        return spec;
-    if (spec.find(':', first + 1) != std::string::npos)
-        return spec; // a bare IPv6 literal
-    return spec.substr(0, first);
-}
-
-bool is_wildcard(const std::string& host) {
-    return host.empty() || host == "0.0.0.0" || host == "::";
-}
-
 } // namespace
 
-OwnAddressesFn make_own_addresses_fn(std::vector<std::string> listen_specs, LookupFn lookup,
-                                     std::shared_ptr<ResolverPool> pool) {
-    return [specs = std::move(listen_specs), lookup = std::move(lookup),
-            pool = std::move(pool)](std::chrono::milliseconds budget)
-               -> std::expected<std::vector<std::string>, OwnAddressesError> {
-        using Err = OwnAddressesError;
-        const auto until = std::chrono::steady_clock::now() + budget;
-        std::vector<std::string> out;
-        std::optional<std::vector<std::string>> ifaces; // read once, only if a wildcard needs it
-        for (const auto& spec : specs) {
-            if (spec.empty())
-                continue; // a disabled listener (for example no gateway upstream address)
-            const std::string host = spec_host(spec);
-            if (is_wildcard(host)) {
-                // A wildcard bind is every address on every local interface.
-                if (!ifaces)
-                    ifaces = interface_addresses();
-                if (!ifaces)
-                    return std::unexpected(Err::kUnavailable);
-                out.insert(out.end(), ifaces->begin(), ifaces->end());
-            } else if (eg::classify_literal(host).has_value()) {
-                out.push_back(host);
-            } else {
-                // A listen host that is a name: its addresses are the server's own. If it cannot be
-                // resolved the set is incomplete, so the answer is "unknown", never "fewer".
-                // Inside the caller's budget: a slow listen-host lookup cannot stretch the check.
-                const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    until - std::chrono::steady_clock::now());
-                if (left <= std::chrono::milliseconds{0})
-                    return std::unexpected(Err::kUnavailable);
-                const auto r =
-                    bounded_resolve(host, std::min(kPerLookupBudget, left), lookup, pool);
-                if (r.status != ResolveStatus::kOk)
-                    return std::unexpected(r.status == ResolveStatus::kBusy ? Err::kBusy
-                                                                            : Err::kUnavailable);
-                out.insert(out.end(), r.addresses.begin(), r.addresses.end());
-            }
-        }
-        return out;
+OwnAddressesFn make_own_addresses_fn(std::vector<std::string> listen_specs) {
+    return [specs = std::move(listen_specs)]() {
+        return own_address_set(interface_addresses(), specs);
     };
 }
 

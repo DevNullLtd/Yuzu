@@ -17,10 +17,10 @@
 ///     userinfo, no fragment, at most 2,048 bytes, ASCII only (IDNs as punycode). The host is
 ///     resolved HERE and every address classified. Refused outright with no override: the
 ///     always-refused tier (unspecified, link-local, cloud metadata, multicast, reserved),
-///     loopback, and every address the server itself is bound to or listening on. Any other
-///     class must be named in `confirmed_address_classes` - the administrator is shown the
-///     classes in the 400 and resends with them - and is stored; the fetcher (2b-1b) refuses an
-///     address outside the confirmed classes on every fetch.
+///     loopback, and every address of this machine's network interfaces or named as a listen
+///     address. Any other class must be named in `confirmed_address_classes` - the administrator
+///     is shown the classes in the 400 and resends with them - and is stored; the fetcher (2b-1b)
+///     refuses an address outside the confirmed classes on every fetch.
 ///
 /// The address classifier is `oidc_egress_policy.hpp`'s, included as is (a pure header with no
 /// OIDC state), not copied. The resolver and the "own addresses" set are injected (`EgressEnv`)
@@ -115,14 +115,11 @@ struct EgressEnv {
     };
     /// Resolve `host` within `budget`.
     std::function<Resolved(const std::string& host, std::chrono::milliseconds budget)> resolve;
-    /// Why the own-address set could not be determined (see server_own_addresses.hpp): kBusy is
-    /// counted `dns_busy`, as a refused URL host lookup is; kUnavailable is counted
-    /// `own_addresses_unavailable`.
-    using OwnAddressesError = net::OwnAddressesError;
-    /// Every address the server is bound to or listening on, with a wildcard bind expanded to every
-    /// address on every local interface; `budget` bounds any listen-host name lookups (the total,
-    /// not per host). An error = it could NOT be determined: registration then FAILS CLOSED with a
-    /// retryable 503, never proceeds on a partial set.
+    /// This server's own addresses: every unicast address of every local interface plus each
+    /// numeric listen address (see server_own_addresses.hpp). nullopt, or no callback, = it could
+    /// NOT be determined: registration then FAILS CLOSED with a retryable 503 counted
+    /// `own_addresses_unavailable`, never proceeds on a partial set. `dns_busy` is for URL host
+    /// lookups only.
     net::OwnAddressesFn local_addresses;
     /// NAT64 prefixes (RFC 6052) the operator declared (`--oidc-nat64-prefix`): an IPv6 address
     /// inside one is classified, and compared with this server's own addresses, by the IPv4 address
@@ -137,15 +134,11 @@ struct EgressEnv {
     std::function<void(std::string_view reason)> note_degrade;
 };
 
-/// The production environment. `listen_specs` are the configured listener addresses
-/// ("host", "host:port" or "[v6]:port"; an empty spec is a disabled listener and is skipped);
-/// a wildcard host expands to every interface address. `listen_lookup` replaces the system
-/// resolver for a listen host that is a name and `listen_pool` replaces the process resolver pool
-/// it resolves in (both tests only; empty = the system resolver and the process pool).
+/// The production environment. `own_addresses` is the one reader of this server's own addresses
+/// (`net::make_own_addresses_fn`), shared with the outbound connection rules.
 [[nodiscard]] EgressEnv make_system_egress_env(
-    std::vector<std::string> listen_specs,
-    std::vector<::yuzu::server::oidc::egress::Nat64Prefix> nat64_prefixes = {},
-    net::LookupFn listen_lookup = {}, std::shared_ptr<net::ResolverPool> listen_pool = {});
+    net::OwnAddressesFn own_addresses,
+    std::vector<::yuzu::server::oidc::egress::Nat64Prefix> nat64_prefixes = {});
 
 struct ListResult {
     std::vector<RevocationSourceRecord> sources;

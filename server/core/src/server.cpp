@@ -9737,18 +9737,22 @@ public:
             }
         }
 
+        // The reader of this server's own addresses: the local interfaces plus the numeric
+        // listen addresses. ONE reader, given to the outbound connection rules below and to the
+        // CRL source check.
+        const auto own_addresses = net::make_own_addresses_fn(
+            {cfg_.listen_address, cfg_.management_address, cfg_.web_address,
+             cfg_.gateway_upstream_address});
+
         // The extra destination rules of every outbound connection call: the NAT64 prefixes
-        // declared with --oidc-nat64-prefix and this server's own addresses (the four listen
-        // addresses the CRL source check reads). ONE object, given to the sender's transport,
-        // the credential test's transport and the connection routes. A prefix list that does
-        // not parse refuses the start.
+        // declared with --oidc-nat64-prefix and this server's own addresses. ONE object, given
+        // to the sender's transport, the credential test's transport and the connection routes.
+        // A prefix list that does not parse refuses the start.
         if (!startup_failed_) {
             if (auto prefixes = oidc::egress::parse_nat64_prefix_list(cfg_.oidc_nat64_prefixes)) {
                 outbound_address_rules_ = std::make_shared<const AddressRules>(
                     AddressRules{.nat64_prefixes = std::move(*prefixes),
-                                 .own_addresses = net::make_own_addresses_fn(
-                                     {cfg_.listen_address, cfg_.management_address,
-                                      cfg_.web_address, cfg_.gateway_upstream_address})});
+                                 .own_addresses = own_addresses});
             } else {
                 spdlog::error("Refusing to start: --oidc-nat64-prefix does not parse, so the "
                               "outbound connection address check cannot apply it");
@@ -10167,8 +10171,8 @@ public:
                               "not be created/opened)");
                 startup_failed_ = true;
             } else {
-                // The service owns the registration-time address check: the listener addresses
-                // are the server's own, which a registered CRL URL may never name.
+                // The service owns the registration-time address check: this server's own
+                // addresses, which a registered CRL URL may never name.
                 // NAT64 prefixes the operator declared (--oidc-nat64-prefix) are decoded, so
                 // Pref64 + 169.254.169.254 classifies as metadata, not as "public IPv6".
                 std::vector<oidc::egress::Nat64Prefix> nat64;
@@ -10181,10 +10185,8 @@ public:
                                   "CRL source address check cannot apply it");
                     startup_failed_ = true;
                 }
-                auto egress_env = revocation_source::make_system_egress_env(
-                    {cfg_.listen_address, cfg_.management_address, cfg_.web_address,
-                     cfg_.gateway_upstream_address},
-                    std::move(nat64));
+                auto egress_env =
+                    revocation_source::make_system_egress_env(own_addresses, std::move(nat64));
                 egress_env.note_degrade = [this](std::string_view reason) {
                     metrics_
                         .counter("yuzu_server_revocation_source_degrade_total",

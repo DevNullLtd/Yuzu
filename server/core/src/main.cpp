@@ -1086,7 +1086,8 @@ int main(int argc, char* argv[]) {
                    "network does not announce them. A configured prefix asserts that a NAT64 "
                    "translator lives there and can permit HTTPS connections to ULA addresses "
                    "even when --oidc-allow-private-networks is off: declare only actual "
-                   "translation prefixes (always-refused addresses stay blocked). Default: none")
+                   "translation prefixes (always-refused addresses stay blocked). For outbound "
+                   "connections a prefix is not learned and can only refuse. Default: none")
         ->envname("YUZU_OIDC_NAT64_PREFIXES")
         ->check(CLI::Validator(
             [](const std::string& value) -> std::string {

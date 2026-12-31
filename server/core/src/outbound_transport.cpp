@@ -9,7 +9,8 @@
 ///     (NotSent `InvalidRequest`); nothing below runs for an invalid request.
 ///  2. The destination is vetted once (`vet_delivery_destination`, bounded by min(3 s, D - now)),
 ///     before any client exists (R5.8). With `TransportConfig::address_rules` it is also judged
-///     against this server's own addresses; when those cannot be read the call is NotSent
+///     against this server's own addresses; a refusal logs one throttled warning with the class
+///     label and no address, and when the addresses cannot be read the call is NotSent
 ///     `DestinationResolverBusy` and logs one throttled warning.
 ///  3. One guarded attempt per vetted address (at most `kMaxDeliveryConnectAddresses`), while
 ///     now < D. Each attempt: close guard (an unready guard, `reserved()` false, builds no client:
@@ -820,9 +821,18 @@ void warn_own_addresses_unknown(std::string_view url) {
     static RefusalThrottle throttle;
     const std::string host = url_log_host(url);
     if (throttle.admit(static_cast<std::int64_t>(std::hash<std::string>{}(host))))
-        spdlog::warn("OutboundTransport: send to {}: this server's own addresses could not be "
-                     "determined; nothing was sent and the send may be retried",
+        spdlog::warn("OutboundTransport: send to {}: this server's network interfaces could not "
+                     "be read; nothing was sent and the send may be retried",
                      host);
+}
+
+/// The same throttle for a refused destination. It names the closed class label and no address.
+void warn_destination_refused(std::string_view url, const char* refused_class) {
+    static RefusalThrottle throttle;
+    const std::string host = url_log_host(url);
+    if (throttle.admit(static_cast<std::int64_t>(std::hash<std::string>{}(host))))
+        spdlog::warn("OutboundTransport: send to {}: destination refused ({}); nothing was sent",
+                     host, refused_class);
 }
 
 void send_call(const TransportConfig& cfg, const net::LookupFn& lookup,
@@ -847,6 +857,7 @@ void send_call(const TransportConfig& cfg, const net::LookupFn& lookup,
                                  lookup, pool, cfg.address_rules.get());
     switch (vetted.verdict) {
     case DestinationVerdict::Refused:
+        warn_destination_refused(request.url, vetted.refused_class);
         out.core = core_of(OutcomeReason::DestinationRefused);
         return;
     case DestinationVerdict::OwnAddressesUnknown:

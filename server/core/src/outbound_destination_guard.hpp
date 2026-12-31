@@ -49,7 +49,8 @@
 /// address passed by class. It does not know a translated public address, a load balancer, the
 /// container host, another replica, the database or the gateway. A set that cannot be read, or
 /// rules with no reader, refuse with `OwnAddressesUnknown`: nothing is sent, and the caller may
-/// retry. The lookup and the own-address read share the one `resolve_timeout`.
+/// retry. `resolve_timeout` bounds the name lookup only. The interface read is a local call
+/// outside that bound.
 ///
 /// RESOLVE ONCE, CONNECT PINNED. The delivery path resolves a NAME exactly once, vets every
 /// answer, and connects to the vetted address (httplib `set_hostname_addr_map`, which keeps the
@@ -129,8 +130,8 @@ struct VettedDestination {
 struct AddressRules {
     /// Prefixes declared with `--oidc-nat64-prefix`. They only add refusals.
     std::vector<oidc::egress::Nat64Prefix> nat64_prefixes;
-    /// Reads this server's own addresses. Empty = no reader: every judgement refuses with
-    /// `OwnAddressesUnknown`.
+    /// Reads this server's own addresses. Empty = no reader, and nullopt = not determined: either
+    /// refuses with `OwnAddressesUnknown`.
     net::OwnAddressesFn own_addresses;
 };
 
@@ -334,12 +335,11 @@ judge_address(const DestinationPolicy& policy, std::string_view text,
 
 namespace detail {
 
-/// Judge `addrs` (see `vet_resolved_addresses`). `own_budget` bounds the own-address read.
+/// Judge `addrs` (see `vet_resolved_addresses`).
 [[nodiscard]] inline VettedDestination vet_answers(const std::string& host,
                                                    const DestinationPolicy& policy,
                                                    const std::vector<std::string>& addrs,
-                                                   const AddressRules* rules,
-                                                   std::chrono::milliseconds own_budget) {
+                                                   const AddressRules* rules) {
     VettedDestination out;
     out.host = host;
     if (addrs.empty())
@@ -364,23 +364,16 @@ namespace detail {
         out.verdict = DestinationVerdict::OwnAddressesUnknown;
         if (!rules->own_addresses)
             return out;
-        const auto own_text = rules->own_addresses(own_budget);
-        if (!own_text)
+        const auto own = rules->own_addresses();
+        if (!own)
             return out;
-        std::set<net::IpAddr> own;
-        for (const auto& t : *own_text) {
-            const auto parsed = net::parse_ip_addr(t);
-            if (!parsed)
-                return out; // an entry that is not an address: the set cannot be trusted
-            own.insert(*parsed);
-        }
         for (const auto& a : addrs) {
             const auto parsed = net::parse_ip_addr(a);
             if (!parsed) {
                 out.verdict = DestinationVerdict::Unresolved;
                 return out;
             }
-            if (net::is_own_address(*parsed, own, prefixes)) {
+            if (net::is_own_address(*parsed, *own, prefixes)) {
                 out.verdict = DestinationVerdict::Refused;
                 out.refused_class = "own-address";
                 return out;
@@ -402,32 +395,31 @@ namespace detail {
 
 /// Judge every address of one resolver answer against `policy`. Any refused address refuses the
 /// whole answer: the caller does not control which one a connect would pick. Pure when `rules` is
-/// null. With rules, see ADDRESS RULES in the file banner; the own-address read gets 3 seconds.
+/// null. With rules, see ADDRESS RULES in the file banner.
 [[nodiscard]] inline VettedDestination vet_resolved_addresses(const std::string& host,
                                                               const DestinationPolicy& policy,
                                                               const std::vector<std::string>& addrs,
                                                               const AddressRules* rules = nullptr) {
-    return detail::vet_answers(host, policy, addrs, rules, std::chrono::seconds(3));
+    return detail::vet_answers(host, policy, addrs, rules);
 }
 
 /// Delivery-time vetting of `url`'s destination under `policy`: a literal is judged directly; a
 /// name is resolved ONCE through the delivery pool of the bounded resolver (`lookup` and `pool`
 /// injectable for tests) and every answer judged. The caller connects to `pinned_ips` in order when
-/// non-empty. With `rules`, a literal is judged by the same rules as a resolved answer, and the
-/// lookup and the own-address read together take at most `resolve_timeout`.
+/// non-empty. With `rules`, a literal is judged by the same rules as a resolved answer.
+/// `resolve_timeout` bounds the name lookup only.
 [[nodiscard]] inline VettedDestination
 vet_delivery_destination(std::string_view url, const DestinationPolicy& policy,
                          std::chrono::milliseconds resolve_timeout = std::chrono::seconds(3),
                          net::LookupFn lookup = {}, std::shared_ptr<net::ResolverPool> pool = {},
                          const AddressRules* rules = nullptr) {
-    const auto started = std::chrono::steady_clock::now();
     const auto parts = url_delivery_parts(url);
     VettedDestination out;
     out.host = detail::bare_host(parts.host_port);
     if (out.host.empty())
         return out; // Unresolved: not a host we can judge
     if (oidc::egress::classify_literal(out.host)) {
-        out = detail::vet_answers(out.host, policy, {out.host}, rules, resolve_timeout);
+        out = detail::vet_answers(out.host, policy, {out.host}, rules);
         out.pinned_ips.clear(); // literal: nothing to pin
         return out;
     }
@@ -440,10 +432,7 @@ vet_delivery_destination(std::string_view url, const DestinationPolicy& policy,
     }
     if (resolved.status != net::ResolveStatus::kOk)
         return out; // Unresolved
-    const auto left = resolve_timeout - std::chrono::duration_cast<std::chrono::milliseconds>(
-                                            std::chrono::steady_clock::now() - started);
-    return detail::vet_answers(out.host, policy, resolved.addresses, rules,
-                               std::max(left, std::chrono::milliseconds{0}));
+    return detail::vet_answers(out.host, policy, resolved.addresses, rules);
 }
 
 } // namespace yuzu::server

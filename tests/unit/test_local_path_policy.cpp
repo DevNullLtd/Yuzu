@@ -1527,6 +1527,24 @@ TEST_CASE("windows_updates plugin: the TCP probe path runs to completion (addrin
     CHECK(contains(r.captured, "summary|targets_tested|1|"));
 }
 
+TEST_CASE(
+    "windows_updates plugin: a cloud metadata target is refused and shows no DNS or TCP result",
+    "[shared][outbound][windows_updates]") {
+    // 192.0.0.192 and 169.254.169.254 are literals, so nothing is looked up from outside: the row
+    // is the refusal alone, with no dns_ok, tcp_ok or address in it.
+    auto plugin = load_or_fail("windows_updates");
+    for (const char* url : {"http://192.0.0.192/", "http://169.254.169.254/"}) {
+        CAPTURE(url);
+        std::vector<YuzuParam> params{{"targets", url}, {"timeout_seconds", "1"}};
+        yuzu::agent::LocalDispatcher dispatcher;
+        const auto r = dispatcher.run(plugin.descriptor, "patch_connectivity", params);
+        CHECK(
+            contains(r.captured, std::string{"target|"} + url + "|refused|address_not_probeable"));
+        CHECK_FALSE(contains(r.captured, "dns_ok"));
+        CHECK_FALSE(contains(r.captured, "tcp_ok"));
+    }
+}
+
 #ifdef __linux__
 namespace {
 

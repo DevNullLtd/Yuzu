@@ -56,7 +56,7 @@ enum class OutcomeReason : std::uint8_t {
     InvalidRequest,           ///< bad method, forbidden header, CR/LF/NUL, unparseable URL
     DestinationRefused,       ///< destination policy refused every address
     DestinationUnresolved,    ///< the name did not resolve
-    DestinationResolverBusy,  ///< no resolver slot, or own addresses unreadable
+    DestinationResolverBusy,  ///< no resolver slot, or the network interfaces unreadable
     DeadlineBeforeConnect,    ///< D reached before any client was constructed
     LocalResourceUnavailable, ///< guard not ready, watchdog thread or adopt failed; no request byte
     PreWriteError,            ///< allow-listed error AND the header writer never fired (C5)

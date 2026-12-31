@@ -406,20 +406,27 @@ token host), the host must be public:
   refused if any answer is not public, or if it does not resolve. The reply does not say which
   address or class was refused;
 - an address that is one of this server's own, or an IPv6 address that holds one (IPv4-mapped, SIIT,
-  IPv4-compatible, 6to4, the well-known NAT64 prefix or a declared prefix), is refused;
+  IPv4-compatible, 6to4, the well-known NAT64 prefix or a declared prefix), is refused. The answer
+  is `400` with the text "destination refused: the host must be a public address that is not one
+  of this server's own"; for the token host the text says "the token host must be" in place of
+  "the host must be";
 - an IPv6 address is also judged by the IPv4 address it holds under each NAT64 prefix declared with
   `--oidc-nat64-prefix` (see [Authentication](authentication.md#network-and-trust)), and refused
-  if any of them is not public. A declared prefix can only add a refusal.
+  if any of them is not public. A declared prefix can only refuse. An outbound connection learns
+  no prefix by itself, so without that option none is applied.
 
 The cloud metadata addresses are refused with no switch: `169.254.169.254`, `100.100.100.200`,
 `168.63.129.16`, `192.0.0.192`, all of `fd00:ec2::/32`, `fd20:ce::254` and `fd00:c1::a9fe:a9fe`.
 
-This server's own addresses are every address it listens on, a wildcard listen address as every
-address of every local interface, and a listen host name as the addresses it resolves to. If they
-cannot be determined (an interface read fails, or a listen host name does not resolve in time), the
-host check answers `503` with `reason` `own_addresses_unavailable` and the text "this server's own
-addresses could not be determined", and nothing is written. The answer is retryable: `error.retry_after_ms`
-is 5000 and there is no `Retry-After` header. It applies to the host and to the token host.
+This server's own addresses are every unicast address of every local network interface, read for
+each check, and each listen option whose host is a numeric address that is not the all-zero address.
+No name is looked up for them: a listen host that is a name or a gRPC URI adds nothing, because the
+interfaces cover what it can bind. If the interfaces cannot be read, or give no address, the host
+check answers `503` with `reason` `own_addresses_unavailable` and the text "this server's own
+addresses could not be determined". It stores nothing and writes one `failure` audit row. The
+answer is retryable: `error.retry_after_ms` is 5000 and there is no `Retry-After` header. It
+applies to the host and to the token host. The three-second limit above covers the name lookup
+only; the interface read is a local call outside it.
 
 A server with no working name resolution cannot create a connection to a named host. A replace that
 keeps the host (and the token host), and pause, resume and delete, look nothing up. **The check is advisory**: it catches
@@ -428,9 +435,11 @@ later; a sender must judge every address again when it sends, and does, by the s
 including this server's own addresses.
 
 **What the checks do not know.** A NAT64 prefix that was not declared is not recognised, so an
-address behind it is judged as the plain IPv6 address it is. The own-address check does not know a
-translated public address, a load balancer in front of this server, the container host, another
-Yuzu server in a highly available deployment, the database or the gateway.
+address behind it is judged as the plain IPv6 address it is. An address the kernel accepts only
+through a local route, and that is on no interface, is known only if it is a numeric listen address.
+The own-address check does not know a translated public address, a load balancer in front of this
+server, the container host, another Yuzu server in a highly available deployment, the database or
+the gateway.
 
 ### TLS trust settings
 
@@ -749,7 +758,8 @@ means that the result is not recorded and the call may have been made: treat the
   and the pins do not protect the client secret there.
 - The host check at write time is advisory, as above.
 - A NAT64 prefix that was not declared is not recognised, and the own-address check does not
-  know a translated public address, a load balancer, the container host, another replica, the
+  know an address the kernel accepts only through a local route (unless it is a numeric listen
+  address), a translated public address, a load balancer, the container host, another replica, the
   database or the gateway ([The host check](#the-host-check)).
 - No MCP create, replace or credential stage, promote, discard or test, and API tokens skip MFA.
 - The circuit state in the health read and the panel is the leader's, a snapshot of the moment it is

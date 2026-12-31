@@ -11186,7 +11186,7 @@ Registers a CA and its CRL URLs. `PUT` replaces a source with the same body. `PU
 - `name`: 1 to 128 bytes of UTF-8 without control characters (free text, escaped on render).
 - `ca_certificates`: 1 to 8 PEM `CERTIFICATE` blocks, one per string, nothing else in the string. Each must parse, be a CA (`basicConstraints` `cA=TRUE`) and carry `cRLSign` if it has a key usage extension. **All must share one subject Name**: a source is one CA, and several keys let a CA renewal keep verifying. The server keeps each certificate's SHA-256, subject key identifier and public-key hash, and the subject Name hash.
 - `crl_urls`: 1 to 8 objects. `url` is `http` or `https`, with a host, no userinfo, no fragment, at most 2,048 bytes, ASCII only (give an internationalised host as punycode); `file:`, LDAP, UNC and anything else is refused.
-- **The host is resolved at registration**, and every address it resolves to is classified. **Refused with no override** (also by the fetcher on every fetch): unspecified, link-local, cloud-metadata, multicast and reserved addresses, **loopback**, and **every address this server is bound to or listening on** (a wildcard bind covers every local interface address). In an HA deployment the last refusal covers only the replica that handled the request, not the other replicas' addresses; only an administrator can register a URL, so reaching another replica's listener needs an administrator to name it.
+- **The host is resolved at registration**, and every address it resolves to is classified. **Refused with no override** (also by the fetcher on every fetch): unspecified, link-local, cloud-metadata, multicast and reserved addresses, **loopback**, and **every address of this machine** (every unicast address of every local network interface, read each time, whatever the listen options say, and each numeric listen address; when the interfaces cannot be read the request is a retryable `503`). In an HA deployment the last refusal covers only the replica that handled the request, not the other replicas' addresses; only an administrator can register a URL, so reaching another replica's listener needs an administrator to name it.
 - **NAT64 prefixes:** IPv6 hosts are judged by the IPv4 address they embed (the well-known `64:ff9b::/96`, 6to4, IPv4-mapped, and the prefixes the operator declared with `--oidc-nat64-prefix`). SIIT (`::ffff:0:0:0/96`) and IPv4-compatible (`::/96`) addresses are judged by the IPv4 address they embed too, but never as more open than `non-global`, so `::ffff:0:a9fe:a9fe` is link-local and refused. An address in the local-use NAT64 prefix `64:ff9b:1::/48` is refused with no override unless a declared prefix covers it: where its IPv4 address sits depends on the network's prefix length, so declare that prefix, with its exact length, with `--oidc-nat64-prefix` (a wrong length decodes the wrong IPv4 address). Declared prefixes only at registration: no RFC 7050 (`ipv4only.arpa`) discovery is done, so an address behind a prefix the network advertises but the operator did not declare is judged here as plain IPv6 (except in `64:ff9b:1::/48`, which is refused as above). The fetcher (a later release) discovers the network's prefixes and re-judges every address at fetch time, so a class confirmed now can still be refused at the first fetch if discovery shows a different class.
 - **Any other class must be confirmed.** `confirmed_address_classes` lists the classes you accept the server fetching from: `public`, `private`, `carrier-grade-nat`, `unique-local`, `non-global`. Omit it and the request is refused `400` with the classes the host resolves to; resend with them. The classes the host resolved to are stored with the URL (a listed class it did not resolve to is not kept, and a `PUT` replaces them with the classes it resolves to then), and the fetcher refuses an address outside them (an address class that later changes is refused, not followed).
 - At most **64** sources, **one per CA**: registering a CA that is already registered is `409` and names the existing source in `error.remediation`.
@@ -14918,6 +14918,11 @@ min_version}` (the settings are public, and `ca_certificates` lists each certifi
 Create a connection (`201`, `Location`). **Permission:** `OutboundConnection:Write`, MFA step-up.
 Body and errors: [Outbound connections](outbound-connections.md#rest).
 
+`host` takes public addresses only, and not one of this server's own. A host is refused (`400`) if
+any answer is not public or is one of this server's own addresses. The answer is `503`
+(`error.reason` `own_addresses_unavailable`, retryable, `retry_after_ms` 5000) when this server's own
+addresses could not be determined. See [the host check](outbound-connections.md#the-host-check).
+
 `auth_scheme` is one of `none`, `basic`, `bearer_static`, `api_key_header` and
 `oauth2_client_credentials`. The last takes a nested `oauth` object (token path, client
 authentication `basic` or `form`, and optionally token host, token port, scope and extra form
@@ -14943,7 +14948,8 @@ another host or port gets the version floor alone. Fields and rules:
 #### `PUT /api/v1/outbound/connections/{id}`
 
 Replace everything but the slug and the pause flag; the body states the `revision` read.
-**Permission:** `OutboundConnection:Write`, MFA step-up. A replace that omits `credential` keeps the
+**Permission:** `OutboundConnection:Write`, MFA step-up. A replace that changes the host or the token
+host is judged as a create is, including the `503` `own_addresses_unavailable` answer. A replace that omits `credential` keeps the
 stored one, unless the host, port, path prefix, scheme or key header changed, the token host, port
 or path of an `oauth2_client_credentials` connection changed, or its client authentication moved
 to `basic`, or its CA bundle or pins changed: `400`, send the credential again. A replace must state `tls`

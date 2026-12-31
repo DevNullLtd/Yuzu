@@ -37,6 +37,7 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -1665,16 +1666,18 @@ namespace {
 /// This server's own addresses as a test sets them; `rules()` borrows this object.
 struct OwnSet {
     std::vector<std::string> addresses;
-    std::optional<yuzu::server::net::OwnAddressesError> error;
+    bool unknown{false}; ///< every read answers "could not be determined"
     std::atomic<int> reads{0};
     [[nodiscard]] std::shared_ptr<const yuzu::server::AddressRules> rules() {
         yuzu::server::AddressRules r;
-        r.own_addresses = [this](std::chrono::milliseconds)
-            -> std::expected<std::vector<std::string>, yuzu::server::net::OwnAddressesError> {
+        r.own_addresses = [this]() -> std::optional<std::set<yuzu::server::net::IpAddr>> {
             ++reads;
-            if (error)
-                return std::unexpected(*error);
-            return addresses;
+            if (unknown)
+                return std::nullopt;
+            std::set<yuzu::server::net::IpAddr> out;
+            for (const auto& text : addresses)
+                out.insert(*yuzu::server::net::parse_ip_addr(text));
+            return out;
         };
         return std::make_shared<const yuzu::server::AddressRules>(std::move(r));
     }
@@ -2034,14 +2037,13 @@ TEST_CASE("T-TOK call wire: this server's own address is not called, and the set
         refused(rig.call(style, DestinationPolicy::legacy_delivery()));
     CHECK(own.reads == 2);
     // The set cannot be read.
-    own.addresses = {};
-    own.error = yuzu::server::net::OwnAddressesError::kBusy;
+    own.unknown = true;
     refused(rig.call(OAuthClientAuth::Basic, DestinationPolicy::legacy_delivery()));
     CHECK(own.reads == 3);
     std::this_thread::sleep_for(tst::kQuiet);
     CHECK(rig.listener->accepted() == 0);
     // Readable, and not the endpoint's address: the retry is sent.
-    own.error.reset();
+    own.unknown = false;
     own.addresses = {"192.0.2.1"};
     const TokenCall call = rig.call(OAuthClientAuth::Basic, DestinationPolicy::legacy_delivery());
     REQUIRE(call.token.has_value());

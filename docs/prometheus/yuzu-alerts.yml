@@ -10541,13 +10541,17 @@ groups:
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/authentication.md#oidc-sign-in-fails"
 
   - name: yuzu-crl-source
-    # Registering or replacing a CRL source (POST, PUT and their MCP twins) resolves each URL host,
-    # and each listen-host name of this server, through a resolver pool that holds at most 16
-    # lookups. When the pool is at its cap, or a lookup worker could not be started, a lookup is
-    # refused and not started; the request is answered with a retryable 503 and
+    # Registering or replacing a CRL source (POST, PUT and their MCP twins) resolves each URL host
+    # through a resolver pool that holds at most 16 lookups. When the pool is at its cap, or a
+    # lookup worker could not be started, a lookup is refused and not started; the request is
+    # answered with a retryable 503 and
     # yuzu_server_revocation_source_degrade_total{reason="dns_busy"} is incremented once. All six reasons (own_addresses_unavailable, dns_unavailable, dns_timeout,
     # dns_busy, dns_budget_exhausted, validation_busy) are zero-seeded at boot. Only dns_busy is
     # alerted: the others are outcomes of a single request that the caller sees in its own 503.
+    #
+    # No shipped alert names own_addresses_unavailable. It counts a failed read of this server's
+    # network interfaces, which looks up no name and never counts as dns_busy. The same read also
+    # holds back outbound connection sends, and nothing here covers that.
     #
     # Only registration resolves names today: no CRL fetcher exists yet, so a refused fetch cannot
     # be counted here. When one lands, its lookups must reach this same counter under dns_busy

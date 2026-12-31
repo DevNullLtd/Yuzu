@@ -50,7 +50,7 @@ read the earlier attempts first.
 |---|---|---|
 | `pending` | queued, not yet claimed | `cancel` if it should not be sent |
 | `sending` | the sender holds it and is sending now | none. `cancel` is refused (`in_flight`); wait for the attempt to finish |
-| `retry_wait` | not sent or not delivered; the sender will try again | `cancel` if it should not be tried again. Otherwise wait, and fix the cause (a paused connection, a refused credential, a token endpoint that is down or refuses the client, a vendor that keeps failing: see "When a connection's breaker is open"). A vendor throttle or a quota group hold needs no fix: see "When the vendor throttles". A `pending` or `retry_wait` request behind an open breaker keeps its state until the breaker closes |
+| `retry_wait` | not sent or not delivered; the sender will try again | `cancel` if it should not be tried again. Otherwise wait, and fix the cause (a paused connection, a refused credential, a token endpoint that is down or refuses the client, a vendor that keeps failing: see "When a connection's breaker is open"). A vendor throttle or a quota group hold needs no fix: see "When the vendor throttles". A request whose server log line reads `reason destination_resolver_busy`, or `destination refused`, needs the fix in [A destination is refused](#a-destination-is-refused) or [This server's own addresses cannot be read](#this-servers-own-addresses-cannot-be-read). The reason `destination_resolver_busy` is also logged when the resolver pool was full; only the interface cause comes with the warning about the network interfaces. A `pending` or `retry_wait` request behind an open breaker keeps its state until the breaker closes |
 | `needs_resolution` | the outcome is unknown: the request may or may not have reached the vendor | decide, then `resolve` (below). The one thing that moves it on without you is the sender's check of a class C request, which marks it `delivered` when it finds one row; every other request in this state waits for you. If it has an ordering key, the later requests of the key wait until it is resolved. A request that shows a `check` object (class C) is waiting for the sender's check: see [a request waits for its check](#a-request-waits-for-its-check). `send_again` is refused for it until the check ends |
 | `delivered` | finished: sent, or marked delivered by an operator | none, unless the single get shows `check.duplicate_found` true: see [a delivered request is flagged as a possible duplicate](#a-delivered-request-is-flagged-as-a-possible-duplicate) |
 | `dead` | finished: refused by the vendor or ended by a send-time check | `preview`, then `replay` it to send it again as the same request ([A `dead` request is to be sent again](#a-dead-request-is-to-be-sent-again)), or leave it. A `replay` is refused `409` `duplicate_found` when a check found more than one row for the request ([a request waits for its check](#a-request-waits-for-its-check)). Or submit a new request with a new caller key. Search the vendor for the record before either, unless [the request shows that nothing was sent](#when-to-search-the-vendor-first). A `dead` request that has an ordering key still holds its key: `replay` it (it is then sent in its place and holds the key until it ends), or `cancel` it to release the key and let the later requests be sent ([A key is blocked](#a-key-is-blocked)) |
@@ -889,44 +889,79 @@ A direct database change leaves no audit row. Put in the change record who did i
 connections, the row you kept and the `trust:` values; the create and delete rows of the temporary connection
 are the audit rows that go with it.
 
-## This server's own addresses cannot be read
+## A destination is refused
 
-Every call to a connection's destination (a send, a token request and the test of a staged
-credential) first checks that the destination is not this server itself. The server's own addresses
-are every address it listens on (`--listen`, `--management`, `--web-address`, `--gateway-upstream`),
-a wildcard address as every address of every local interface, and a listen name as the addresses it
-resolves to. The server reads them once for each call, after the destination has passed its class
-checks. If it cannot read them, it sends nothing.
+Every call to a connection's destination (a send, a token request and the test of a staged credential)
+judges every address the host name resolves to. A destination that is not a public address, or that is one
+of this server's own addresses, is refused. Nothing is sent, so there is no duplicate risk and nothing to
+`resolve`. A send returns to `retry_wait` with the reason `not_sent`, is tried again after a backoff, and
+ends `expired` at its own expiry (24 hours by default) if the cause stays.
 
-What you see:
+The server log has one warning for each host in five minutes, in the form `destination refused (<class>);
+nothing was sent`. It names the host as the log shows it, never an address. The class tells the cause:
 
-- A send: the request returns to `retry_wait` with the reason `not_sent`, and the next try waits the
-  usual backoff. The vendor was not contacted, so there is no duplicate risk and nothing to resolve.
-  The request is sent when the addresses can be read, or ends `expired` at its own expiry.
-- A token request: the request waits as for `token_unavailable` (see above), and the token call
-  counts as `unavailable` in `yuzu_server_outbound_token_fetches_total`.
-- A credential test: the result is `unavailable`.
-- A write of a connection (create, or a replace that changes the host or the token host): `503` with
-  `reason` `own_addresses_unavailable` and the text "this server's own addresses could not be
-  determined", with `retry_after_ms` 5000. Nothing is written. Repeat the call.
-- The circuit breaker does not count any of these, so it does not open for this cause.
-- The server log has one warning for the cause, throttled, naming the connection's host as the log
-  shows it and no address.
+| Class in the log | What it means |
+|---|---|
+| `own-address` | the host is, or resolves to, an address of this server: an address of one of its network interfaces, a numeric listen address, or an IPv6 address that holds one |
+| `cloud-metadata` | the host is, or resolves to, a cloud metadata address |
+| `loopback`, `private`, `carrier-grade-nat`, `unique-local`, `link-local`, `non-global`, `unspecified`, `multicast`, `reserved` | the host is, or resolves to, an address that is not public |
 
 What to do:
 
-1. Find the cause on the server host. The usual ones are a listen name that does not resolve (check
-   the name in the four options above and the host's resolver), a resolver that is slow, down or
-   already busy with other lookups, and a host whose network interfaces cannot be listed (a
-   restricted container or a sandbox).
-2. Fix it. Nothing needs resetting. The next call reads the addresses again.
-3. A listen address that is a literal or a wildcard needs no name lookup. Only a listen name does, so
-   a server whose four options hold no name reads its own addresses from the interface list alone.
+1. Resolve the name from the server host, with the resolver the server uses, and compare the answer with the class in the log. A vendor name that resolves to this server or to a proxy on it is refused as `own-address`: the vendor name must resolve to the vendor's public address from the server. A name that answers an internal address for the server only (split-horizon DNS, a hosts file entry) is refused as the class of that address.
+2. Fix the name resolution, or replace the connection with the host the vendor publishes. A replace that changes the host or the token host needs the credential again.
+3. Nothing needs resetting: the next send judges the addresses again.
 
-Limits. The check knows the addresses the server holds. It does not know a translated public
-address, a load balancer in front of the server, the container host, another Yuzu server in a
-highly available deployment, the database or the gateway. A NAT64 prefix that was not declared with
-`--oidc-nat64-prefix` is not recognised either.
+There is no switch and no way to approve a private network or a proxy. A vendor that can be reached only through
+a private address or a proxy cannot be used.
+
+## This server's own addresses cannot be read
+
+Every call to a connection's destination first checks that the destination is not this server itself. The
+server's own addresses are every unicast address of every local network interface, which it reads for each
+call, and each listen option (`--listen`, `--management`, `--web-address`, `--gateway-upstream`) whose host
+is a numeric address that is not the all-zero address. No name is looked up: a listen name adds nothing,
+because the interfaces cover what it can bind. The server reads them once for each call, after the
+destination has passed its class checks. If the interfaces cannot be read, or the read gives no address, it
+sends nothing. The cause is always the interface read.
+
+What you see:
+
+- A send: the request returns to `retry_wait` with the reason `not_sent`. The server log has one warning for
+  each host in five minutes: "this server's network interfaces could not be read", and the line for the
+  send reads `outcome not_sent reason destination_resolver_busy`. The vendor was not contacted, so there is no
+  duplicate risk and nothing to resolve. The next try waits the usual backoff, which can reach 15 minutes,
+  so a send can start up to 15 minutes after the cause is fixed. The request ends `expired` at its own
+  expiry (24 hours by default) if the cause stays.
+- A token request: the request waits as for `token_unavailable` (see above), and the token call counts as
+  `unavailable` in `yuzu_server_outbound_token_fetches_total`.
+- A credential test: the result is `unavailable`. It is not tried again: repeat the test.
+- A write of a connection (create, or a replace that changes the host or the token host): `503` with `reason`
+  `own_addresses_unavailable` and the text "this server's own addresses could not be determined", with
+  `retry_after_ms` 5000. The write stores nothing and writes one `failure` audit row, and the log has one
+  warning for the connection in five minutes, that its network interfaces could not be read. Repeat the call.
+- A check of a class C request: the check is sent through the same transport, so it is not sent. It ends at
+  its deadline (the pack's settle delay plus one hour after the unclear send) with `probe_timed_out`, and the
+  request then waits for an operator: see [a request waits for its check](#a-request-waits-for-its-check).
+- The circuit breaker does not count any of these, so it does not open for this cause.
+- CRL source registration uses the same reader and answers a retryable `503` (see the [server
+  administration manual](user-manual/server-admin.md#registering-a-crl-source)).
+
+No shipped alert names this cause. The signs are the log warning above, requests in `retry_wait` whose
+attempts grow while the vendor is up, and, for CRL source registration, the counter
+`yuzu_server_revocation_source_degrade_total{reason="own_addresses_unavailable"}`.
+
+What to do:
+
+1. Find the cause on the server host. A restricted container or sandbox that does not let the process list
+   its network interfaces is the usual one, as is a host whose interfaces hold no address.
+2. Fix it. Nothing needs resetting. The next call reads the addresses again.
+
+Limits. The check knows the addresses the server holds: those of its interfaces, and a numeric listen address
+that is on no interface. An address the kernel accepts only through a local route is known only if it is a
+numeric listen address. The check does not know a translated public address, a load balancer in front of the
+server, the container host, another Yuzu server in a highly available deployment, the database or the
+gateway. A NAT64 prefix that was not declared with `--oidc-nat64-prefix` is not recognised either.
 
 ## A vendor secret is to be changed
 

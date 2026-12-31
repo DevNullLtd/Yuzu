@@ -85,24 +85,33 @@ The destination must be a public address. The same rules apply to the token endp
   `0xa9fea9fe`) is refused.
 - The cloud metadata addresses are refused, with no switch: `169.254.169.254` (in the link-local
   block), `100.100.100.200`, `168.63.129.16`, `192.0.0.192`, the whole `fd00:ec2::/32` block,
-  `fd20:ce::254` and `fd00:c1::a9fe:a9fe`. The rest of `192.0.0.0/24` and of `fc00::/7` keep their own
-  classes, and are refused as non-public.
+  `fd20:ce::254` and `fd00:c1::a9fe:a9fe`. The rest of `192.0.0.0/24` and of `fc00::/7` are refused
+  as non-public.
 - An IPv6 address is also judged by the IPv4 address it holds under each NAT64 prefix declared with
   `--oidc-nat64-prefix`. It must be accepted by its own class and by every one of those
-  embedded addresses. A declared prefix can only add a refusal here; it never permits an address.
-- This server's own addresses are refused: every address it listens on, a wildcard listen address
-  as every address of every local interface, and a listen host name as the addresses it resolves
-  to. An IPv6 address that holds one of them (IPv4-mapped, SIIT, IPv4-compatible, 6to4, the
-  well-known NAT64 prefix or a declared prefix) is refused too.
+  embedded addresses. A declared prefix can only refuse; it never permits an address. An outbound
+  connection learns no prefix by itself: without `--oidc-nat64-prefix` none is known.
+- This server's own addresses are refused. They are every unicast address of every local network
+  interface, read each time, and each listen option whose host is a numeric address that is not
+  the all-zero address (`--listen`, `--management`, `--web-address`, `--gateway-upstream`). No
+  name is looked up: a listen host that is a name or a gRPC URI (`dns:`, `unix:`) adds nothing,
+  because the interfaces cover what it can bind. An IPv6 address that holds an own address
+  (IPv4-mapped, SIIT, IPv4-compatible, 6to4, the well-known NAT64 prefix or a declared prefix) is
+  refused too.
+- If the interfaces cannot be read, or the read gives no address, this server's own addresses are
+  unknown. Unknown is never read as empty.
 - The store does not look a DNS name up. The REST surface does when it creates a connection or
   changes its host or, for a client-credentials connection, its token host, and refuses a name with any non-public answer or none
   ([user manual](user-manual/outbound-connections.md#the-host-check)). That check is advisory: the
   tier of a connection (`DestinationPolicy::public_only`) is the one a sender must vet every
   resolved address under, at send time.
 - The same rules apply to every call to the destination: a send, a token request, the test of a
-  staged credential and the check made when a connection is written. A send, a token request or a
-  test that cannot read this server's own addresses sends nothing and ends `not_sent`, and the
-  request is tried again. A write answers `503` (`own_addresses_unavailable`).
+  staged credential and the check made when a connection is written. A send or a token request
+  that finds the own addresses unknown sends nothing and ends `not_sent`; the request is tried
+  again. A credential test answers `unavailable` and the operator repeats it. A write answers
+  `503` (`own_addresses_unavailable`).
+- The time limit on the name lookup does not cover the interface read. That read is a local call
+  to the operating system.
 
 There is no way to approve a private network. There is no proxy support.
 
@@ -111,6 +120,8 @@ Known limits:
 - A NAT64 prefix that nobody declared cannot be recognised. On a network with its own NAT64
   prefix inside `2000::/3` that is not declared, an address that translates to a private IPv4
   destination classifies as public.
+- An address the kernel accepts only through a local route, and that is on no interface, is known
+  only if it is itself a numeric listen address.
 - The own-address check knows the addresses this server holds. It does not know a translated
   public address, a load balancer in front of the server, the container host, another replica, the
   database or the gateway. A destination on one of those is judged only by its class.

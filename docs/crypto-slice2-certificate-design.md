@@ -1416,11 +1416,15 @@ Owed before the fetcher: the CRL store's migration v2 for the three #6590 ruling
   address class shown to the administrator, who confirms it. Refused outright, at registration and
   on every fetch, with no override: the always-refused tier that `oidc_egress_policy.hpp:12-22`
   defines (unspecified, link-local, cloud metadata, multicast, reserved), **loopback**, and **every
-  address the server itself is bound to or listening on**. A wildcard bind (`0.0.0.0` or `::`)
-  expands to every address on every local interface. **Disclosed limit:** in an HA deployment the
-  refusal covers only the fetching replica's own addresses, not the other replicas'; reaching
-  another replica's listener needs a registered URL naming it, which only an administrator can
-  register. That classifier is hoisted to a shared pure header rather than copied.
+  address of this machine**: every unicast address of every local network interface (read each
+  time, whatever the listen options say) and each numeric listen address. No name is looked up for
+  it. When the interfaces cannot be read, or give no address, registration answers a retryable
+  `503`. The outbound connection guard uses the same reader (`server_own_addresses.*`). An address
+  the kernel accepts only through a local route, and that is on no interface, is known only if it
+  is a numeric listen address. **Disclosed limit:** in an HA deployment the refusal covers only
+  the fetching replica's own addresses, not the other replicas'; reaching another replica's
+  listener needs a registered URL naming it, which only an administrator can register.
+  That classifier is hoisted to a shared pure header rather than copied.
 - **IPv6 at registration: declared prefixes only** (owner ruling on #6583, 2026-11-04). An IPv6
   address that embeds an IPv4 address is judged by that IPv4 address for the well-known
   `64:ff9b::/96`, 6to4, IPv4-mapped and the operator-declared (`--oidc-nat64-prefix`) prefixes.

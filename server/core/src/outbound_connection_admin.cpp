@@ -614,7 +614,8 @@ Refusal refusal_of(ConnectionError error) noexcept {
     case E::BadHost:
         return caller(400, "host must be a lower-case DNS name or an IP address literal");
     case E::DestinationRefused:
-        return caller(400, "destination refused: the host must be a public address");
+        return caller(400, "destination refused: the host must be a public address that is not "
+                           "one of this server's own");
     case E::BadPort:
         return caller(400, "port must be from 1 to 65535");
     case E::BadPathPrefix:

@@ -1,22 +1,30 @@
 /**
  * test_server_own_addresses.cpp -- server_own_addresses.hpp: the comparison of an address with this
- * server's own addresses (pure, inline) and the reader that builds the own-address set from the
- * listen specs. Documentation addresses throughout; the resolver is injected, so nothing here
- * touches DNS. A wildcard listen address reads the host's interfaces, so those cases assert only
- * what holds on any host.
+ * server's own addresses (pure, inline), the set built from an interface list and the listen specs
+ * (`own_address_set`, pure), and the live reader (`make_own_addresses_fn`). Documentation addresses
+ * throughout. The live cases compare the reader with the interface list this file reads for itself,
+ * so they hold on any host that has a loopback interface.
  */
 #include "server_own_addresses.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
+#ifndef _WIN32
+#include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#endif
+
 #include <algorithm>
 #include <array>
-#include <atomic>
-#include <chrono>
+#include <cstdint>
+#include <cstring>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
-#include <thread>
+#include <type_traits>
 #include <vector>
 
 using namespace yuzu::server::net;
@@ -37,17 +45,72 @@ std::set<IpAddr> own_of(std::initializer_list<const char*> texts) {
     return s;
 }
 
+std::set<IpAddr> plus(std::set<IpAddr> s, const char* text) {
+    s.insert(ip(text));
+    return s;
+}
+
 eg::Nat64Prefix prefix(const std::string& text) {
     const auto p = eg::parse_nat64_prefix(text);
     REQUIRE(p.has_value());
     return *p;
 }
 
-ResolveResult answer(std::vector<std::string> a) {
-    ResolveResult r;
-    r.status = a.empty() ? ResolveStatus::kNotFound : ResolveStatus::kOk;
-    r.addresses = std::move(a);
-    return r;
+using Texts = std::optional<std::vector<std::string>>;
+
+Texts texts(std::vector<std::string> v) {
+    return Texts{std::move(v)};
+}
+
+bool all_zero(const IpAddr& a) {
+    return std::ranges::all_of(a.b, [](std::uint8_t x) { return x == 0; });
+}
+
+bool is_loopback(const IpAddr& a) {
+    return a == ip("127.0.0.1") || a == ip("::1");
+}
+
+// The interface list, read here from the OS with no use of the code under test: every unicast IPv4
+// and IPv6 address of every interface, an IPv4-mapped address folded to IPv4 as `parse_ip_addr`
+// does. nullopt on a host this file has no reader for.
+std::optional<std::set<IpAddr>> interfaces_read_by_the_test() {
+#ifdef _WIN32
+    return std::nullopt;
+#else
+    struct ifaddrs* raw = nullptr;
+    if (::getifaddrs(&raw) != 0)
+        return std::nullopt;
+    const std::unique_ptr<struct ifaddrs, decltype(&::freeifaddrs)> list(raw, ::freeifaddrs);
+    std::set<IpAddr> out;
+    for (const struct ifaddrs* i = list.get(); i != nullptr; i = i->ifa_next) {
+        if (i->ifa_addr == nullptr)
+            continue;
+        IpAddr a;
+        if (i->ifa_addr->sa_family == AF_INET) {
+            sockaddr_in v{};
+            std::memcpy(&v, i->ifa_addr, sizeof(v));
+            a.v4 = true;
+            std::memcpy(a.b.data(), &v.sin_addr, 4);
+        } else if (i->ifa_addr->sa_family == AF_INET6) {
+            sockaddr_in6 v{};
+            std::memcpy(&v, i->ifa_addr, sizeof(v));
+            std::memcpy(a.b.data(), &v.sin6_addr, 16);
+            const bool mapped =
+                std::all_of(a.b.begin(), a.b.begin() + 10, [](std::uint8_t x) { return x == 0; }) &&
+                a.b[10] == 0xff && a.b[11] == 0xff;
+            if (mapped) {
+                IpAddr folded;
+                folded.v4 = true;
+                std::copy(a.b.begin() + 12, a.b.end(), folded.b.begin());
+                a = folded;
+            }
+        } else {
+            continue;
+        }
+        out.insert(a);
+    }
+    return out;
+#endif
 }
 
 constexpr std::span<const eg::Nat64Prefix> kNoPrefixes{};
@@ -126,120 +189,142 @@ TEST_CASE("own addresses: is_own_address compares the address and every form it 
     CHECK_FALSE(is_own_address(ip("192.0.2.44"), {}, declared));
 }
 
-TEST_CASE("own addresses: the reader answers the literals of the listen specs",
+TEST_CASE("own addresses: the set is the interface list plus each numeric listen address",
           "[server_own_addresses]") {
-    const auto fn = make_own_addresses_fn(
-        {"192.0.2.44:50051", "[2001:db8::7]:8080", "2001:db8::8", "198.51.100.9"});
-    const auto got = fn(std::chrono::seconds(5));
+    const auto ifaces = texts({"127.0.0.1", "::1", "198.51.100.9", "fe80::1%eth0"});
+    const std::set<IpAddr> base = own_of({"127.0.0.1", "::1", "198.51.100.9", "fe80::1"});
+    // No listen option: the interfaces alone.
+    REQUIRE(own_address_set(ifaces, {}).has_value());
+    CHECK(*own_address_set(ifaces, {}) == base);
+    // A numeric listen address that is on no interface is added: IPv4 with a port, bracketed IPv6
+    // with a port, a bare IPv6 literal, an IPv4-mapped one (folded to IPv4) and a bare IPv4.
+    auto want = base;
+    want.insert(ip("192.0.2.44"));
+    want.insert(ip("2001:db8::7"));
+    want.insert(ip("2001:db8::8"));
+    want.insert(ip("192.0.2.45"));
+    const auto got = own_address_set(
+        ifaces, {"192.0.2.44:50051", "[2001:db8::7]:8080", "2001:db8::8", "[::ffff:192.0.2.45]:1"});
     REQUIRE(got.has_value());
-    CHECK(*got ==
-          std::vector<std::string>{"192.0.2.44", "2001:db8::7", "2001:db8::8", "198.51.100.9"});
-    // A disabled listener (empty spec) contributes nothing and is not a wildcard.
-    const auto disabled = make_own_addresses_fn({"", "192.0.2.44:1"})(std::chrono::seconds(5));
-    REQUIRE(disabled.has_value());
-    CHECK(*disabled == std::vector<std::string>{"192.0.2.44"});
-    // No listener at all is a set of nothing, not an error.
-    const auto none = make_own_addresses_fn({})(std::chrono::seconds(5));
-    REQUIRE(none.has_value());
-    CHECK(none->empty());
+    CHECK(*got == want);
+    CHECK(*own_address_set(ifaces, {"192.0.2.44"}) == plus(base, "192.0.2.44"));
+    // A listen address that is already on an interface changes nothing, and a disabled listener
+    // (empty spec) adds nothing.
+    CHECK(*own_address_set(ifaces, {"198.51.100.9:1", "", "[::1]:2"}) == base);
 }
 
-TEST_CASE("own addresses: a wildcard listen address is every local interface address",
+TEST_CASE("own addresses: a listen option that is not a numeric address adds nothing",
           "[server_own_addresses]") {
-    // The interface list is the host's, so only what holds on any host is asserted: a wildcard
-    // contributes at least the loopback interface, and a literal beside it stays in the answer.
-    for (const char* spec : {"0.0.0.0:50051", "[::]:50051", ":50051", ""}) {
+    const auto ifaces = texts({"127.0.0.1", "198.51.100.9"});
+    const auto base = *own_address_set(ifaces, {});
+    // A name, a gRPC URI and text that is not an address: the interfaces cover what each can bind.
+    for (const char* spec :
+         {"listener.test:1", "listener.test", "dns:///192.0.2.44:1", "dns:///[::1]:1", "unix:/x",
+          "unix:///run/yuzu.sock", "0:1", "192.0.2.256:1", "[2001:db8::zz]:1", "garbage"}) {
         INFO(spec);
-        const auto got = make_own_addresses_fn({spec, "192.0.2.44:1"})(std::chrono::seconds(5));
+        const auto got = own_address_set(ifaces, {spec});
         REQUIRE(got.has_value());
-        CHECK(std::ranges::count(*got, "192.0.2.44") >= 1);
-        if (std::string(spec).empty()) {
-            CHECK(*got == std::vector<std::string>{"192.0.2.44"});
-        } else {
-            CHECK(got->size() > 1);
-            // The wildcard is expanded, not passed on as the text of the wildcard address.
-            CHECK(std::ranges::count(*got, "0.0.0.0") == 0);
-            CHECK(std::ranges::count(*got, "::") == 0);
-        }
+        CHECK(*got == base);
     }
 }
 
-TEST_CASE("own addresses: a listen name is what it resolves to, in either position",
-          "[server_own_addresses]") {
-    std::atomic<int> runs{0};
-    const LookupFn lookup = [&runs](const std::string& host) {
-        ++runs;
-        return host == "listener.test" ? answer({"192.0.2.44", "2001:db8::7"}) : answer({});
-    };
-    const auto first = make_own_addresses_fn({"listener.test:1", "198.51.100.9:2"},
-                                             lookup)(std::chrono::seconds(5));
-    REQUIRE(first.has_value());
-    CHECK(*first == std::vector<std::string>{"192.0.2.44", "2001:db8::7", "198.51.100.9"});
-    const auto last = make_own_addresses_fn({"198.51.100.9:2", "listener.test:1"},
-                                            lookup)(std::chrono::seconds(5));
-    REQUIRE(last.has_value());
-    CHECK(*last == std::vector<std::string>{"198.51.100.9", "192.0.2.44", "2001:db8::7"});
-    CHECK(runs.load() == 2);
+TEST_CASE("own addresses: an all-zero address never enters the set", "[server_own_addresses]") {
+    const auto ifaces = texts({"127.0.0.1", "198.51.100.9"});
+    const auto base = *own_address_set(ifaces, {});
+    // The all-zero address in every spelling: bare, with a port, bracketed, compressed or written
+    // out, and IPv4-mapped. The set holds the interfaces and nothing else.
+    for (const char* spec :
+         {"0.0.0.0", "0.0.0.0:1", "[::]:1", "::", "::0", "[::0]:1", "0:0:0:0:0:0:0:0",
+          "[0:0:0:0:0:0:0:0]:1", "[::ffff:0.0.0.0]:1", "::ffff:0.0.0.0", ":1", ""}) {
+        INFO(spec);
+        const auto got = own_address_set(ifaces, {spec});
+        REQUIRE(got.has_value());
+        CHECK(*got == base);
+    }
+    // The same holds beside a real listen address, and for an all-zero entry in the interface list.
+    CHECK(*own_address_set(ifaces, {"0.0.0.0:1", "192.0.2.44:2", "[::]:3"}) ==
+          plus(base, "192.0.2.44"));
+    const auto with_zero = own_address_set(texts({"0.0.0.0", "::", "127.0.0.1"}), {});
+    REQUIRE(with_zero.has_value());
+    CHECK(*with_zero == own_of({"127.0.0.1"}));
+    // A host whose interface list holds only an all-zero address has read no address at all.
+    CHECK_FALSE(own_address_set(texts({"0.0.0.0"}), {}).has_value());
 }
 
-TEST_CASE("own addresses: a listen name that does not resolve makes the set unknown, never smaller",
-          "[server_own_addresses]") {
-    const LookupFn lookup = [](const std::string&) {
-        return answer({});
-    };
-    // The name fails whether it comes first or last, and a literal beside it does not rescue it.
-    for (const auto& specs : {std::vector<std::string>{"listener.test:1"},
-                              std::vector<std::string>{"listener.test:1", "192.0.2.44:1"},
-                              std::vector<std::string>{"192.0.2.44:1", "listener.test:1"}}) {
-        const auto got = make_own_addresses_fn(specs, lookup)(std::chrono::seconds(5));
-        REQUIRE_FALSE(got.has_value());
-        CHECK(got.error() == OwnAddressesError::kUnavailable);
+TEST_CASE("own addresses: an interface list that cannot be read or holds no address makes the set "
+          "unknown",
+          "[server_own_addresses][security]") {
+    const std::vector<std::vector<std::string>> specs{
+        {}, {"0.0.0.0:1"}, {"192.0.2.44:1"}, {"listener.test:1", "[2001:db8::7]:1"}};
+    for (const auto& s : specs) {
+        // Not readable, or readable and empty: unknown, whatever the listen options hold. A numeric
+        // listen address does not make a set out of nothing.
+        CHECK_FALSE(own_address_set(std::nullopt, s).has_value());
+        CHECK_FALSE(own_address_set(texts({}), s).has_value());
+        // One entry that is not an address makes the whole list untrusted, wherever it stands.
+        CHECK_FALSE(own_address_set(texts({"garbage"}), s).has_value());
+        CHECK_FALSE(own_address_set(texts({"garbage", "127.0.0.1"}), s).has_value());
+        CHECK_FALSE(own_address_set(texts({"127.0.0.1", "garbage"}), s).has_value());
+        CHECK_FALSE(own_address_set(texts({"127.0.0.1", "", "198.51.100.9"}), s).has_value());
+        CHECK_FALSE(own_address_set(texts({"192.0.2.256"}), s).has_value());
     }
 }
 
-TEST_CASE("own addresses: a refused lookup is busy, and the lookup is not started",
+TEST_CASE("own addresses: the reader answers the interface list, whatever the listen options are",
           "[server_own_addresses]") {
-    std::atomic<int> runs{0};
-    const LookupFn lookup = [&runs](const std::string&) {
-        ++runs;
-        return answer({"192.0.2.44"});
-    };
-    const auto full = std::make_shared<ResolverPool>(0);
-    const auto got =
-        make_own_addresses_fn({"listener.test:1"}, lookup, full)(std::chrono::seconds(5));
-    REQUIRE_FALSE(got.has_value());
-    CHECK(got.error() == OwnAddressesError::kBusy);
-    CHECK(runs.load() == 0);
+    const auto want = interfaces_read_by_the_test();
+    if (!want)
+        SKIP("this file reads the interface list only where getifaddrs exists");
+    REQUIRE_FALSE(want->empty());
+    const std::vector<std::vector<std::string>> options{
+        {},
+        {"0.0.0.0:1"},
+        {"[::]:1"},
+        {":1"},
+        {"[::0]:1"},
+        {"::0"},
+        {"0:0:0:0:0:0:0:0"},
+        {"[::ffff:0.0.0.0]:1"},
+        {"0:1"},
+        {"00.0.0.0:1"},
+        {"listener.test:1"},
+        {"dns:///0.0.0.0:1"},
+        {"unix:/x"},
+        {"0.0.0.0:1", "[::]:2", "", "unix:/x", "listener.test:3"}};
+    for (const auto& specs : options) {
+        INFO((specs.empty() ? std::string("(none)") : specs.front()));
+        const auto reader = make_own_addresses_fn(specs);
+        const auto got = reader();
+        REQUIRE(got.has_value());
+        CHECK(*got == *want);
+        CHECK(std::ranges::any_of(*got, is_loopback));
+        CHECK(std::ranges::none_of(*got, all_zero));
+        // The reader reads every time it is asked, and its answer does not depend on the call.
+        CHECK(reader() == got);
+    }
 }
 
-TEST_CASE("own addresses: the listen-name lookups stay inside the budget",
+TEST_CASE("own addresses: the reader adds each numeric listen address to the interface list",
           "[server_own_addresses]") {
-    // The worker outlives the call, so what it touches is shared, never a local of the test.
-    const auto runs = std::make_shared<std::atomic<int>>(0);
-    const LookupFn slow = [runs](const std::string&) {
-        ++*runs;
-        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
-        return answer({"192.0.2.44"});
-    };
-    const auto pool = std::make_shared<ResolverPool>();
-    // A lookup that outlasts the budget is unknown, and the caller is back before it ends.
-    const auto t0 = std::chrono::steady_clock::now();
-    const auto late =
-        make_own_addresses_fn({"listener.test:1"}, slow, pool)(std::chrono::milliseconds(50));
-    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(1000));
-    REQUIRE_FALSE(late.has_value());
-    CHECK(late.error() == OwnAddressesError::kUnavailable);
-    // No budget left at all: the name is not looked up. First wait until the first worker has
-    // started, so its own count cannot land after the reading below.
-    for (int i = 0; i < 500 && runs->load() == 0; ++i)
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    const int before = runs->load();
-    // A lookup that was started is counted by the pool at once, whether or not its worker has run.
-    const auto counted = pool->outcome_counts();
-    const auto none =
-        make_own_addresses_fn({"listener.test:1"}, slow, pool)(std::chrono::milliseconds(0));
-    REQUIRE_FALSE(none.has_value());
-    CHECK(none.error() == OwnAddressesError::kUnavailable);
-    CHECK(runs->load() == before);
-    CHECK(pool->outcome_counts() == counted);
+    const auto ifaces = interfaces_read_by_the_test();
+    if (!ifaces)
+        SKIP("this file reads the interface list only where getifaddrs exists");
+    const auto got = make_own_addresses_fn({"192.0.2.44:50051", "[2001:db8::7]:8080", "2001:db8::8",
+                                            "listener.test:1", "0.0.0.0:2"})();
+    REQUIRE(got.has_value());
+    auto want = *ifaces;
+    for (const char* t : {"192.0.2.44", "2001:db8::7", "2001:db8::8"})
+        want.insert(ip(t));
+    CHECK(*got == want);
+}
+
+TEST_CASE("own addresses: no listen option reaches a resolver", "[server_own_addresses]") {
+    // The reader takes the listen options and nothing else: it has no lookup function and no
+    // resolver pool to call, so a listen name can only add nothing.
+    static_assert(std::is_invocable_v<decltype(&make_own_addresses_fn), std::vector<std::string>>);
+    static_assert(
+        !std::is_invocable_v<decltype(&make_own_addresses_fn), std::vector<std::string>, int>);
+    const auto got = own_address_set(texts({"127.0.0.1"}), {"listener.test:1"});
+    REQUIRE(got.has_value());
+    CHECK(*got == own_of({"127.0.0.1"}));
 }

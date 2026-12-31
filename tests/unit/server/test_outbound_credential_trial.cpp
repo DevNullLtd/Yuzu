@@ -38,6 +38,7 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -1447,16 +1448,18 @@ namespace {
 /// This server's own addresses as a test sets them; `rules()` borrows this object.
 struct OwnSet {
     std::vector<std::string> addresses;
-    std::optional<yuzu::server::net::OwnAddressesError> error;
+    bool unknown{false}; ///< every read answers "could not be determined"
     std::atomic<int> reads{0};
     [[nodiscard]] std::shared_ptr<const yuzu::server::AddressRules> rules() {
         yuzu::server::AddressRules r;
-        r.own_addresses = [this](std::chrono::milliseconds)
-            -> std::expected<std::vector<std::string>, yuzu::server::net::OwnAddressesError> {
+        r.own_addresses = [this]() -> std::optional<std::set<yuzu::server::net::IpAddr>> {
             ++reads;
-            if (error)
-                return std::unexpected(*error);
-            return addresses;
+            if (unknown)
+                return std::nullopt;
+            std::set<yuzu::server::net::IpAddr> out;
+            for (const auto& text : addresses)
+                out.insert(*yuzu::server::net::parse_ip_addr(text));
+            return out;
         };
         return std::make_shared<const yuzu::server::AddressRules>(std::move(r));
     }
@@ -1479,8 +1482,7 @@ TEST_CASE("T-TRIAL wire: this server's own address is not called, and the set is
     unavailable(rig.test());
     CHECK(own.reads == 1);
     // The set cannot be read.
-    own.addresses = {};
-    own.error = yuzu::server::net::OwnAddressesError::kUnavailable;
+    own.unknown = true;
     unavailable(rig.test(8)); // another connection: one test of a connection per minute
     CHECK(own.reads == 2);
     std::this_thread::sleep_for(tst::kQuiet);

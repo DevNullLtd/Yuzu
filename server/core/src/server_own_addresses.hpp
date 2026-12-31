@@ -6,10 +6,10 @@
 /// outbound connection guard (outbound_destination_guard.hpp, `AddressRules`). EXTEND it, never
 /// copy it into a second own-address rule.
 ///
-/// The pure half is inline here: `IpAddr`, `parse_ip_addr`, `embedded_ipv4_forms` and
-/// `is_own_address`. A test program that includes this header links without
-/// server_own_addresses.cpp and can use all of it. Only `make_own_addresses_fn`, which reads the
-/// host's interfaces and resolves listen names, lives in the .cpp.
+/// The pure half is inline here: `IpAddr`, `parse_ip_addr`, `embedded_ipv4_forms`,
+/// `is_own_address`, `spec_host` and `own_address_set`. A test program that includes this header
+/// links without server_own_addresses.cpp and can use all of it. Only `make_own_addresses_fn`,
+/// which reads the host's interfaces, lives in the .cpp.
 ///
 /// COMPARISON. An address is the server's own when it equals an own address, or when it holds one
 /// as an embedded IPv4 address: IPv4-mapped (::ffff:a.b.c.d, folded into the IPv4 address by
@@ -19,22 +19,22 @@
 /// translator, a load balancer or a container host, or an address of another replica, the
 /// database or the gateway.
 ///
-/// OWN ADDRESSES. `make_own_addresses_fn` answers every address the server is bound to or
-/// listening on. A wildcard listen address is every unicast address of every local interface; a
-/// listen name is what it resolves to. When the set cannot be determined the answer is an error,
-/// never a partial set: a caller fails closed.
+/// OWN ADDRESSES. `make_own_addresses_fn` answers every unicast address of every local network
+/// interface, read on every call, plus each listen option whose host is a numeric address other
+/// than the all-zero address. No name is looked up: a listen host that is a name, a gRPC URI
+/// (`dns:`, `unix:`) or anything else that is not a numeric address adds nothing, because the
+/// interfaces cover what it can bind. When the interfaces cannot be read, or the read gives no
+/// address, the answer is nullopt, never a partial set: a caller fails closed. An address the
+/// kernel accepts only through a local route, not on an interface, is known only when it is a
+/// numeric listen address.
 
-#include "bounded_resolver.hpp"
 #include "oidc_egress_policy.hpp"
 
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <expected>
 #include <functional>
-#include <memory>
 #include <optional>
 #include <set>
 #include <span>
@@ -42,9 +42,6 @@
 #include <vector>
 
 namespace yuzu::server::net {
-
-/// The time one name lookup may take.
-inline constexpr std::chrono::milliseconds kPerLookupBudget{5000};
 
 /// An IP address as 16 bytes plus a family flag. An IPv4 address keeps its four bytes first and
 /// `v4` set. Ordered, so it can key a `std::set`.
@@ -136,23 +133,55 @@ is_own_address(const IpAddr& a, const std::set<IpAddr>& own,
     return std::ranges::any_of(forms, [&own](const IpAddr& e) { return own.contains(e); });
 }
 
-/// Why the own-address set could not be determined. kBusy = a listen-name lookup was refused
-/// because the resolver pool was at its cap; kUnavailable = any other cause (interface
-/// enumeration failed, or a listen name did not resolve, ran out of time or failed).
-enum class OwnAddressesError { kUnavailable, kBusy };
+/// This server's own addresses, or nullopt when they could not be determined. Called on every use,
+/// so a later address change is seen.
+using OwnAddressesFn = std::function<std::optional<std::set<IpAddr>>()>;
 
-/// Every address the server is bound to or listening on, as numeric text. The argument bounds the
-/// listen-name lookups in total. An error means the set could not be determined.
-using OwnAddressesFn = std::function<std::expected<std::vector<std::string>, OwnAddressesError>(
-    std::chrono::milliseconds)>;
+/// "host", "host:port", "[v6]:port" or a bare IPv6 literal -> the host part.
+[[nodiscard]] inline std::string spec_host(std::string spec) {
+    if (!spec.empty() && spec.front() == '[') {
+        const auto close = spec.find(']');
+        return close == std::string::npos ? spec.substr(1) : spec.substr(1, close - 1);
+    }
+    const auto first = spec.find(':');
+    if (first == std::string::npos)
+        return spec;
+    if (spec.find(':', first + 1) != std::string::npos)
+        return spec; // a bare IPv6 literal
+    return spec.substr(0, first);
+}
 
-/// The production reader. `listen_specs` are the configured listener addresses ("host",
-/// "host:port", "[v6]:port" or a bare IPv6 literal; an empty spec is a disabled listener and is
-/// skipped). `lookup` replaces the system resolver for a listen name and `pool` replaces the
-/// process resolver pool it resolves in (tests only; empty = the system resolver and the process
-/// pool).
-[[nodiscard]] OwnAddressesFn make_own_addresses_fn(std::vector<std::string> listen_specs,
-                                                   LookupFn lookup = {},
-                                                   std::shared_ptr<ResolverPool> pool = {});
+/// The set from the interface addresses (numeric text, nullopt = the OS could not say) and the
+/// configured listen options. nullopt when the interface read failed, gave no address, or holds
+/// an entry that is not an address. A listen option adds its host only when that is a numeric
+/// address; an empty option (a disabled listener) and every other host add nothing. The
+/// all-zero address, in any spelling that parses to it, never enters the set.
+[[nodiscard]] inline std::optional<std::set<IpAddr>>
+own_address_set(const std::optional<std::vector<std::string>>& interface_texts,
+                const std::vector<std::string>& listen_specs) {
+    if (!interface_texts || interface_texts->empty())
+        return std::nullopt;
+    std::set<IpAddr> own;
+    const auto add = [&own](const IpAddr& a) {
+        if (!std::ranges::all_of(a.b, [](std::uint8_t x) { return x == 0; }))
+            own.insert(a);
+    };
+    for (const auto& t : *interface_texts) {
+        const auto a = parse_ip_addr(t);
+        if (!a)
+            return std::nullopt;
+        add(*a);
+    }
+    for (const auto& spec : listen_specs)
+        if (const auto a = parse_ip_addr(spec_host(spec)))
+            add(*a);
+    if (own.empty())
+        return std::nullopt;
+    return own;
+}
+
+/// The production reader: the live interface list and `listen_specs` (the configured listener
+/// options) through `own_address_set`.
+[[nodiscard]] OwnAddressesFn make_own_addresses_fn(std::vector<std::string> listen_specs);
 
 } // namespace yuzu::server::net

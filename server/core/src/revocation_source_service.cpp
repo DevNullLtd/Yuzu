@@ -425,6 +425,8 @@ bool confirmable(std::string_view name) {
 // first use) and the whole request shares one name-resolution budget, so a body with eight slow
 // hosts cannot hold a worker for eight times the per-lookup bound.
 constexpr std::chrono::milliseconds kRequestBudget{15000};
+// The time one URL host lookup may take.
+constexpr std::chrono::milliseconds kPerLookupBudget{5000};
 
 struct Ctx {
     const EgressEnv& env;
@@ -447,31 +449,14 @@ std::expected<void, ServiceError> load_own(Ctx& ctx) {
     if (ctx.own_loaded)
         return {};
     // No callback = the set cannot be determined: the same fail-closed answer as a failed one.
-    std::expected<std::vector<std::string>, EgressEnv::OwnAddressesError> addrs =
-        std::unexpected(EgressEnv::OwnAddressesError::kUnavailable);
-    if (ctx.env.local_addresses) {
-        const auto now = std::chrono::steady_clock::now();
-        const auto remaining =
-            now >= ctx.deadline
-                ? std::chrono::milliseconds{0}
-                : std::chrono::duration_cast<std::chrono::milliseconds>(ctx.deadline - now);
-        addrs = ctx.env.local_addresses(remaining);
-    }
+    auto addrs = ctx.env.local_addresses ? ctx.env.local_addresses() : std::nullopt;
     if (!addrs) {
         spdlog::error("revocation source: this server's own addresses could not be determined "
-                      "(interface enumeration failed, or a listen host lookup failed, timed out "
-                      "or was not started because the resolver pool was at its cap or a worker "
-                      "could not be started); refusing registrations until it can");
-        // A refusal because the resolver pool was at its cap is counted like a refused URL host
-        // lookup; the answer to the caller is the same retryable 503 either way.
-        ctx.degrade(addrs.error() == EgressEnv::OwnAddressesError::kBusy
-                        ? "dns_busy"
-                        : "own_addresses_unavailable");
+                      "(interface enumeration failed); refusing registrations until it can");
+        ctx.degrade("own_addresses_unavailable");
         return unavailable("this server's own addresses could not be determined; retry");
     }
-    for (const auto& t : *addrs)
-        if (const auto a = parse_ip_addr(t))
-            ctx.own.insert(*a);
+    ctx.own = std::move(*addrs);
     ctx.own_loaded = true;
     return {};
 }
@@ -491,7 +476,7 @@ host_classes(const UrlParts& parts, Ctx& ctx, const std::string& param) {
                                "fewer URLs");
         }
         const auto budget = std::min<std::chrono::milliseconds>(
-            net::kPerLookupBudget,
+            kPerLookupBudget,
             std::chrono::duration_cast<std::chrono::milliseconds>(ctx.deadline - now));
         EgressEnv::Resolved r;
         if (ctx.env.resolve)
@@ -524,8 +509,8 @@ host_classes(const UrlParts& parts, Ctx& ctx, const std::string& param) {
         // IPv6 here, and the 2b-1b fetcher re-classifies it against discovered prefixes.
         const auto& declared = ctx.env.nat64_prefixes;
         if (net::is_own_address(*a, ctx.own, declared))
-            return invalid(param, "the host resolves to an address this server is bound to or "
-                                  "listening on; that is always refused");
+            return invalid(param, "the host resolves to one of this server's own addresses; "
+                                  "that is always refused");
         // A local-use NAT64 address (64:ff9b:1::/48) cannot be decoded without its prefix length,
         // so it is refused unless a declared prefix covers it: the IPv4 address it stands for could
         // be any class, this server included.
@@ -635,17 +620,14 @@ EgressEnv::Resolved system_resolve(const std::string& host, std::chrono::millise
 
 } // namespace
 
-EgressEnv make_system_egress_env(std::vector<std::string> listen_specs,
-                                 std::vector<eg::Nat64Prefix> nat64_prefixes,
-                                 net::LookupFn listen_lookup,
-                                 std::shared_ptr<net::ResolverPool> listen_pool) {
+EgressEnv make_system_egress_env(net::OwnAddressesFn own_addresses,
+                                 std::vector<eg::Nat64Prefix> nat64_prefixes) {
     EgressEnv env;
     env.resolve = [](const std::string& host, std::chrono::milliseconds budget) {
         return system_resolve(host, budget);
     };
     env.nat64_prefixes = std::move(nat64_prefixes);
-    env.local_addresses = net::make_own_addresses_fn(
-        std::move(listen_specs), std::move(listen_lookup), std::move(listen_pool));
+    env.local_addresses = std::move(own_addresses);
     return env;
 }
 

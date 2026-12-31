@@ -12,12 +12,15 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
-#include <expected>
 #include <iterator>
+#include <memory>
+#include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <type_traits>
@@ -483,7 +486,7 @@ namespace {
 namespace eg = yuzu::server::oidc::egress;
 
 const DestinationPolicy kPublicOnly = DestinationPolicy::public_only();
-using OwnReply = std::expected<std::vector<std::string>, net::OwnAddressesError>;
+using OwnReply = std::optional<std::set<net::IpAddr>>; // nullopt = could not be determined
 
 // The first `length` bits of 2a0e:b107:122:344:5566:7788:99aa:bbcc, the rest zero: a prefix in
 // public space, so an address under it is public by its own class.
@@ -537,27 +540,31 @@ std::string under(const eg::Nat64Prefix& p, const eg::Ipv4& v4) {
 constexpr eg::Ipv4 kPublicV4{93, 184, 216, 34};
 const std::string kPublicText = "93.184.216.34";
 
-// A rules object whose own-address reader counts its calls and the budget it was given.
+// A rules object whose own-address reader counts its calls.
 struct Probe {
     AddressRules rules;
     int calls{0};
-    std::chrono::milliseconds seen_budget{-1};
     Probe(std::vector<eg::Nat64Prefix> prefixes, OwnReply reply) {
         rules.nat64_prefixes = std::move(prefixes);
-        rules.own_addresses = [this, reply = std::move(reply)](std::chrono::milliseconds b) {
+        rules.own_addresses = [this, reply = std::move(reply)]() {
             ++calls;
-            seen_budget = b;
             return reply;
         };
     }
     Probe(const Probe&) = delete;
 };
 
-OwnReply own_is(std::vector<std::string> a) {
-    return OwnReply{std::move(a)};
+OwnReply own_is(const std::vector<std::string>& a) {
+    std::set<net::IpAddr> s;
+    for (const auto& t : a) {
+        const auto parsed = net::parse_ip_addr(t);
+        REQUIRE(parsed.has_value());
+        s.insert(*parsed);
+    }
+    return s;
 }
-OwnReply own_fails(net::OwnAddressesError e) {
-    return std::unexpected(e);
+OwnReply own_unknown() {
+    return std::nullopt;
 }
 
 VettedDestination by_literal(const DestinationPolicy& policy, const std::string& addr,
@@ -766,7 +773,7 @@ TEST_CASE("address rules: the class judgement comes first, for a literal host to
     CHECK(std::string{v.refused_class} == "link-local");
     CHECK(probe.calls == 0);
     // Nothing is read for an answer that is empty, not an address, unresolved or busy.
-    Probe failing({}, own_fails(net::OwnAddressesError::kUnavailable));
+    Probe failing({}, own_unknown());
     CHECK(by_answer(kPublicOnly, {}, &failing.rules).verdict == DestinationVerdict::Unresolved);
     CHECK(by_answer(kPublicOnly, {"not-an-address"}, &failing.rules).verdict ==
           DestinationVerdict::Unresolved);
@@ -784,24 +791,20 @@ TEST_CASE("address rules: the class judgement comes first, for a literal host to
 TEST_CASE("address rules: an own-address set that cannot be read is unknown, never empty",
           "[outbound_destination_guard][security]") {
     const auto unknown = DestinationVerdict::OwnAddressesUnknown;
-    for (const auto e : {net::OwnAddressesError::kUnavailable, net::OwnAddressesError::kBusy}) {
-        Probe probe({}, own_fails(e));
-        check_all(probe, kPublicOnly, kPublicText, unknown, "", 1);
-        check_all(probe, kPublicOnly, "2a0e:b107::8", unknown, "", 1);
-        check_all(probe, kLegacy, "10.0.0.5", unknown, "", 1);
-    }
-    // No reader at all.
+    Probe probe({}, own_unknown());
+    check_all(probe, kPublicOnly, kPublicText, unknown, "", 1);
+    check_all(probe, kPublicOnly, "2a0e:b107::8", unknown, "", 1);
+    check_all(probe, kLegacy, "10.0.0.5", unknown, "", 1);
+    // No reader at all: the same answer, on every path.
     AddressRules unset;
     CHECK(by_literal(kPublicOnly, kPublicText, &unset).verdict == unknown);
     CHECK(by_name(kPublicOnly, {kPublicText}, &unset).verdict == unknown);
     CHECK(by_answer(kPublicOnly, {kPublicText}, &unset).verdict == unknown);
-    // An entry that is not an address makes the whole set untrusted, wherever it stands.
-    for (const auto& set :
-         {std::vector<std::string>{"garbage"}, std::vector<std::string>{"garbage", "93.184.216.99"},
-          std::vector<std::string>{"93.184.216.99", "garbage"}}) {
-        Probe probe({}, own_is(set));
-        check_all(probe, kPublicOnly, kPublicText, unknown, "", 1);
-    }
+    CHECK(by_answer(kLegacy, {"10.0.0.5"}, &unset).verdict == unknown);
+    // A rules object with prefixes and no reader is still unknown, never an allow.
+    AddressRules prefixes_only;
+    prefixes_only.nat64_prefixes = {declared(96)};
+    CHECK(by_answer(kPublicOnly, {kPublicText}, &prefixes_only).verdict == unknown);
     // A set that was read and holds nothing is an answer, not an error.
     Probe empty({}, own_is({}));
     check_all(empty, kPublicOnly, kPublicText, kAllow, "", 1);
@@ -812,26 +815,82 @@ TEST_CASE("address rules: an own-address set that cannot be read is unknown, nev
     CHECK(v.pinned_ips.empty());
 }
 
-TEST_CASE("address rules: the lookup and the own-address read share one timeout",
-          "[outbound_destination_guard][security]") {
-    // The lookup takes at least 100 ms of a 2 s budget, so the read gets at most 1.9 s.
+TEST_CASE(
+    "address rules: the timeout bounds the name lookup only, and the reader takes no argument",
+    "[outbound_destination_guard][security]") {
+    // The reader is called with nothing: no budget reaches it, so a caller cannot expect one.
+    static_assert(std::is_invocable_v<net::OwnAddressesFn>);
+    static_assert(!std::is_invocable_v<net::OwnAddressesFn, std::chrono::milliseconds>);
+    // A lookup that outlasts the timeout is unresolved and the set is not read.
     Probe probe({}, own_is({}));
     auto slow = [](const std::string&) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
         return answer({kPublicText});
     };
-    const auto v = vet_delivery_destination("https://h.example/x", kPublicOnly,
-                                            std::chrono::seconds(2), slow, {}, &probe.rules);
-    CHECK(v.verdict == kAllow);
+    const auto late =
+        vet_delivery_destination("https://h.example/x", kPublicOnly, std::chrono::milliseconds(20),
+                                 slow, std::make_shared<net::ResolverPool>(), &probe.rules);
+    CHECK(late.verdict == DestinationVerdict::Unresolved);
+    CHECK(probe.calls == 0);
+    // A lookup inside the timeout reaches the one read.
+    auto quick = [](const std::string&) {
+        return answer({kPublicText});
+    };
+    const auto ok = vet_delivery_destination("https://h.example/x", kPublicOnly,
+                                             std::chrono::seconds(2), quick, {}, &probe.rules);
+    CHECK(ok.verdict == kAllow);
     CHECK(probe.calls == 1);
-    CHECK(probe.seen_budget <= std::chrono::milliseconds(1900));
-    CHECK(probe.seen_budget > std::chrono::milliseconds(0));
-    // A literal needs no lookup: the read gets the whole timeout. A bare answer has 3 seconds.
-    probe.calls = 0;
-    (void)by_literal(kPublicOnly, kPublicText, &probe.rules);
-    CHECK(probe.seen_budget == std::chrono::seconds(1));
-    (void)vet_resolved_addresses("h.example", kPublicOnly, {kPublicText}, &probe.rules);
-    CHECK(probe.seen_budget == std::chrono::seconds(3));
+}
+
+TEST_CASE("address rules: several threads share one const rules object",
+          "[outbound_destination_guard][security]") {
+    // One `const AddressRules` judged from several threads at once, as the sender, the credential
+    // test and the routes do. The reader's own state is atomic; the judgement keeps none. The
+    // results are read on this thread, so no assertion runs on a worker.
+    const auto reads = std::make_shared<std::atomic<int>>(0);
+    AddressRules mutable_rules;
+    mutable_rules.nat64_prefixes = {declared(96)};
+    mutable_rules.own_addresses = [reads]() {
+        ++*reads;
+        return own_is({kPublicText});
+    };
+    const AddressRules rules = std::move(mutable_rules);
+    constexpr int kThreads = 8;
+    constexpr int kRounds = 200;
+    struct Seen {
+        int own{0};
+        int allowed{0};
+        int other{0};
+    };
+    std::vector<Seen> seen(kThreads);
+    std::vector<std::thread> workers;
+    for (int i = 0; i < kThreads; ++i)
+        workers.emplace_back([&rules, &seen, i] {
+            for (int r = 0; r < kRounds; ++r) {
+                const auto own =
+                    vet_resolved_addresses("h.example", kPublicOnly, {kPublicText}, &rules);
+                const auto fine =
+                    vet_resolved_addresses("h.example", kPublicOnly, {"93.184.216.35"}, &rules);
+                const auto class_refused =
+                    vet_resolved_addresses("h.example", kPublicOnly, {"10.0.0.5"}, &rules);
+                seen[static_cast<std::size_t>(i)].own +=
+                    own.verdict == DestinationVerdict::Refused &&
+                    std::string{own.refused_class} == "own-address";
+                seen[static_cast<std::size_t>(i)].allowed +=
+                    fine.verdict == DestinationVerdict::Allow;
+                seen[static_cast<std::size_t>(i)].other +=
+                    class_refused.verdict == DestinationVerdict::Refused;
+            }
+        });
+    for (auto& w : workers)
+        w.join();
+    for (const auto& s : seen) {
+        CHECK(s.own == kRounds);
+        CHECK(s.allowed == kRounds);
+        CHECK(s.other == kRounds);
+    }
+    // One read per judgement that reached the set: the class-refused address reads nothing.
+    CHECK(reads->load() == kThreads * kRounds * 2);
 }
 
 TEST_CASE("address rules: null rules leave the answers of the legacy tier alone",
