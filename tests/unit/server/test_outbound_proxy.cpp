@@ -1,6 +1,6 @@
 /**
- * test_outbound_proxy.cpp: the forward proxy setting (server/core/src/outbound_proxy.hpp, not used
- * by the server yet): the shape of HOST:PORT, the shape of user:password, the one Basic header
+ * test_outbound_proxy.cpp: the forward proxy setting (server/core/src/outbound_proxy.hpp, which
+ * has no caller): the shape of HOST:PORT, the shape of user:password, the one Basic header
  * value, the wipe of the credential on every path, and the address rule for sending a sign-in in
  * clear.
  *
@@ -11,11 +11,11 @@
 #include "../../../server/core/src/outbound_proxy.hpp"
 
 #include <catch2/catch_test_macros.hpp>
-#include <catch2/generators/catch_generators.hpp>
 
 #include <openssl/evp.h>
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -44,6 +44,11 @@ namespace {
 constexpr std::string_view kBadAddress =
     "--outbound-proxy must be HOST:PORT: a DNS name, an IPv4 address or a [IPv6] address, then a "
     "port from 1 to 65535, with no scheme, path or user name";
+constexpr std::string_view kBadCredential =
+    "--outbound-proxy-credential-file must hold user:password: a user name, a colon, then the "
+    "password, in printable ASCII only";
+constexpr std::string_view kLongCredential =
+    "--outbound-proxy-credential-file holds a credential longer than 762 bytes";
 
 std::string text_of(const SecureBuffer& b) {
     return std::string(reinterpret_cast<const char*>(b.data()), b.size());
@@ -208,6 +213,7 @@ TEST_CASE("outbound_proxy: the error text names the option and holds no byte of 
           "[outbound_proxy][security]") {
     const auto bad_credential = made("proxy:3128", "no-colon-secret");
     REQUIRE_FALSE(bad_credential.has_value());
+    CHECK(bad_credential.error() == kBadCredential);
     CHECK(bad_credential.error().find("--outbound-proxy-credential-file") != std::string::npos);
     CHECK(bad_credential.error().find("no-colon-secret") == std::string::npos);
     CHECK(bad_credential.error().find("proxy:3128") == std::string::npos);
@@ -220,6 +226,7 @@ TEST_CASE("outbound_proxy: the error text names the option and holds no byte of 
 
     const auto too_long = made("proxy:3128", "u:" + std::string(ob::kMaxProxyCredentialBytes, 'x'));
     REQUIRE_FALSE(too_long.has_value());
+    CHECK(too_long.error() == kLongCredential);
     CHECK(too_long.error().find("--outbound-proxy-credential-file") != std::string::npos);
     CHECK(too_long.error().find("xxxx") == std::string::npos);
 }
@@ -284,7 +291,7 @@ TEST_CASE("outbound_proxy: a credential that is not user:password in printable A
         INFO(c);
         const auto p = made("10.0.0.7:3128", c);
         REQUIRE_FALSE(p.has_value());
-        CHECK(p.error().find("--outbound-proxy-credential-file") != std::string::npos);
+        CHECK(p.error() == kBadCredential);
     }
 }
 
@@ -301,7 +308,21 @@ TEST_CASE(
     CHECK(text_of(header) == "Basic " + base64_of(longest));
 
     const auto over = made("10.0.0.7:3128", longest + "p");
-    CHECK_FALSE(over.has_value());
+    REQUIRE_FALSE(over.has_value());
+    CHECK(over.error() == kLongCredential);
+}
+
+TEST_CASE("outbound_proxy: the longest credential's header is accepted by the tunnel as it is",
+          "[outbound_proxy]") {
+    const std::string longest = "u:" + std::string(ob::kMaxProxyCredentialBytes - 2, 'p');
+    const auto p = made("10.0.0.7:3128", longest);
+    REQUIRE(p.has_value());
+    // The header the proxy hands out goes into the tunnel whole: one byte more would be refused.
+    const auto tunnel =
+        ob::ProxyTunnel::make("10.0.0.7", (*p)->port(), (*p)->authorization(),
+                              std::chrono::steady_clock::now() + std::chrono::seconds(5));
+    REQUIRE(tunnel != nullptr);
+    CHECK(tunnel->fault() == ob::TunnelFault::NotStarted);
 }
 
 TEST_CASE("outbound_proxy: authorization() is a fresh copy each time and the proxy keeps its own",
@@ -407,6 +428,10 @@ TEST_CASE("outbound_proxy: a sign-in may go to RFC 1918 and unique-local address
         INFO(a);
         CHECK(ob::proxy_sign_in_allowed(a));
     }
+    // A limit of the rule, pinned as it is: a NAT64 prefix that the operator chose inside
+    // fc00::/7 counts as private, although a translator sends the connect on to the embedded
+    // address (here 8.8.8.8).
+    CHECK(ob::proxy_sign_in_allowed("fd00:64::808:808"));
     for (const char* a :
          {"9.255.255.255",
           "11.0.0.1", // around 10/8

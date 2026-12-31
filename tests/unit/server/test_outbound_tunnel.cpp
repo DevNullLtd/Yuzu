@@ -9,10 +9,10 @@
  * certificate made in memory), so a handshake and an application round trip can run through the
  * tunnel.
  *
- * Nothing here uses a fixed port, a file, an HTTP library or a sleep as synchronisation. Every
- * wait is a poll with an absolute bound, every thread is joined on every path (a test that fails
- * mid-way still stops and joins its proxy), and SIGPIPE is blocked on the threads that write to a
- * socket the other side has shut down.
+ * Nothing here uses a fixed port, a file or an HTTP library. Every wait has an absolute bound, and
+ * no result depends on how long a wait took. Every thread is joined on every path (a test that
+ * fails mid-way still stops and joins its proxy), and SIGPIPE is blocked on the threads that write
+ * to a socket the other side has shut down.
  */
 
 #include "../../../server/core/src/outbound_tunnel.hpp"
@@ -31,6 +31,7 @@
 #include <catch2/catch_tostring.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include <openssl/bio.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/ssl.h>
@@ -97,6 +98,8 @@ constexpr auto kWindow = 5s;
 
 constexpr std::string_view kPing = "ping-from-client-0123456789";
 constexpr std::string_view kPong = "pong-from-server-0123456789";
+/// The byte a case queues on the client's socket before the CONNECT (see `fill_send_queue`).
+constexpr char kFiller = 'z';
 
 // ── Small owners ─────────────────────────────────────────────────────────────
 
@@ -108,6 +111,41 @@ struct SslFree {
     void operator()(SSL* s) const noexcept { SSL_free(s); }
 };
 using SslPtr = std::unique_ptr<SSL, SslFree>;
+struct BioFree {
+    void operator()(BIO* b) const noexcept { BIO_free(b); }
+};
+using BioPtr = std::unique_ptr<BIO, BioFree>;
+
+/// Owns one file descriptor and closes it when it goes out of scope, also when a REQUIRE or a
+/// constructor throws. `release()` gives it up without a close. File-local: this file is built
+/// alone by the mutation script, so it cannot share a helper with another test file.
+class OwnedFd {
+public:
+    OwnedFd() noexcept = default;
+    explicit OwnedFd(int fd) noexcept : fd_(fd) {}
+    OwnedFd(OwnedFd&& o) noexcept : fd_(std::exchange(o.fd_, -1)) {}
+    OwnedFd& operator=(OwnedFd&& o) noexcept {
+        if (this != &o) {
+            reset();
+            fd_ = std::exchange(o.fd_, -1);
+        }
+        return *this;
+    }
+    OwnedFd(const OwnedFd&) = delete;
+    OwnedFd& operator=(const OwnedFd&) = delete;
+    ~OwnedFd() { reset(); }
+
+    [[nodiscard]] int get() const noexcept { return fd_; }
+    [[nodiscard]] int release() noexcept { return std::exchange(fd_, -1); }
+    void reset() noexcept {
+        if (fd_ >= 0)
+            ::close(fd_);
+        fd_ = -1;
+    }
+
+private:
+    int fd_ = -1;
+};
 
 SecureBuffer buffer_of(std::string_view s) {
     SecureBuffer b(s.size());
@@ -174,8 +212,8 @@ public:
         int sv[2];
         if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0)
             throw std::runtime_error("socketpair");
-        client_ = sv[0];
-        proxy_ = sv[1];
+        client_ = OwnedFd(sv[0]);
+        proxy_ = OwnedFd(sv[1]);
         // A backstop for a blocking OpenSSL read; the module itself never blocks.
         const timeval tv{10, 0};
         for (const int fd : sv) {
@@ -183,22 +221,16 @@ public:
             ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
         }
     }
-    ~SocketPair() {
-        if (client_ >= 0)
-            ::close(client_);
-        if (proxy_ >= 0)
-            ::close(proxy_);
-    }
     SocketPair(const SocketPair&) = delete;
     SocketPair& operator=(const SocketPair&) = delete;
 
-    [[nodiscard]] int client() const noexcept { return client_; }
+    [[nodiscard]] int client() const noexcept { return client_.get(); }
     /// The proxy thread owns its end from here on.
-    [[nodiscard]] int take_proxy() noexcept { return std::exchange(proxy_, -1); }
+    [[nodiscard]] int take_proxy() noexcept { return proxy_.release(); }
 
 private:
-    int client_ = -1;
-    int proxy_ = -1;
+    OwnedFd client_;
+    OwnedFd proxy_;
 };
 
 // ── A certificate made in memory ─────────────────────────────────────────────
@@ -255,14 +287,18 @@ struct TlsServer {
     bool extra_ticket = false; // TLS 1.3: send one more ticket after the handshake
     bool key_update = false;   // TLS 1.3: ask the client to update its keys
     bool renegotiate = false;  // TLS 1.2: ask the client for a renegotiation
+    bool echo = false;         // after the first reply, send every later message back
 };
 
 struct Script {
-    bool connect = true;                     // false: speak TLS at once, no CONNECT is read
-    std::size_t read_only = 0;               // > 0: read only this much of the head, then close
-    std::string answer;                      // sent after the head; empty: no answer
-    bool bytewise = false;                   // send the answer one byte per send
-    bool shutdown_client_after_head = false; // this thread cuts the client's socket
+    bool connect = true;                      // false: speak TLS at once, no CONNECT is read
+    std::size_t read_only = 0;                // > 0: read only this much of the head, then close
+    std::string answer;                       // sent after the head; empty: no answer
+    bool bytewise = false;                    // send the answer one byte per send
+    bool shutdown_client_after_head = false;  // this thread cuts the client's socket
+    char filler = 0;                          // != 0: read and drop leading bytes of this value
+    std::chrono::milliseconds drain_after{0}; // wait this long before the first read
+    bool hold = false;                        // read nothing until the peer has hung up
     Then then = Then::ReadToEof;
     TlsServer tls;
 };
@@ -272,9 +308,11 @@ struct Seen {
     std::string head; // the bytes of the CONNECT read, through the blank line
     bool head_complete = false;
     bool not_connect = false; // the first bytes were not a CONNECT
-    std::size_t early = 0;    // bytes already queued from the client when the answer went out
-    std::size_t after = 0;    // bytes read after the head (ReadToEof)
-    bool eof = false;         // the peer's end of stream was read (ReadToEof)
+    /// Bytes already queued from the client when the answer went out; with `hold`, all it sent.
+    std::size_t early = 0;
+    std::size_t after = 0;     // bytes read after the head (ReadToEof)
+    bool eof = false;          // the peer's end of stream was read (ReadToEof)
+    std::size_t discarded = 0; // leading filler bytes dropped before the head
     bool tls_ok = false;
     int hellos = 0;            // ClientHellos the TLS server received
     unsigned long tls_err = 0; // first TLS error on the server side
@@ -290,19 +328,20 @@ void count_hello(int write_p, int, int content_type, const void* buf, std::size_
 
 class ScriptedProxy {
 public:
+    /// Takes over `proxy_fd` at once: it is closed on every path, a constructor that throws
+    /// included.
     ScriptedProxy(int proxy_fd, int client_fd, Script script)
-        : fd_(proxy_fd), client_fd_(client_fd), stop_fd_(::eventfd(0, EFD_CLOEXEC)),
+        : end_(proxy_fd), fd_(proxy_fd), client_fd_(client_fd), stop_fd_(::eventfd(0, EFD_CLOEXEC)),
           script_(std::move(script)) {
-        if (stop_fd_ < 0)
+        if (stop_fd_.get() < 0)
             throw std::runtime_error("eventfd");
         thread_ = std::thread([this] { run(); });
     }
     ~ScriptedProxy() {
         const std::uint64_t one = 1;
-        [[maybe_unused]] const auto w = ::write(stop_fd_, &one, sizeof one);
+        [[maybe_unused]] const auto w = ::write(stop_fd_.get(), &one, sizeof one);
         ::shutdown(client_fd_, SHUT_RDWR); // frees a blocking TLS read; the client fd outlives us
         join();
-        ::close(stop_fd_);
     }
     ScriptedProxy(const ScriptedProxy&) = delete;
     ScriptedProxy& operator=(const ScriptedProxy&) = delete;
@@ -324,15 +363,29 @@ private:
     enum class Head { Complete, NotConnect, Eof, Timeout, Stopped, Partial };
 
     void run() {
+        // The local owns the proxy end while the script runs and closes it when the script ends,
+        // so the client reads the end of the stream then.
+        const OwnedFd end = std::move(end_);
         try {
             body();
         } catch (...) {
             seen_.not_connect = true;
         }
-        ::close(fd_);
     }
 
     void body() {
+        if (script_.hold) {
+            // Reads nothing until the client has hung up: with no event asked for, poll reports
+            // only that. Then counts all the client ever sent.
+            (void)wait_fd(fd_, 0, Clock::now() + kBound, stop_fd_.get());
+            char buf[4096];
+            for (ssize_t n = 0; (n = ::recv(fd_, buf, sizeof buf, MSG_DONTWAIT)) > 0;)
+                seen_.early += static_cast<std::size_t>(n);
+            return;
+        }
+        if (script_.drain_after > 0ms &&
+            wait_fd(stop_fd_.get(), POLLIN, Clock::now() + script_.drain_after) != Wait::Timeout)
+            return; // stopped before the wait was over
         if (!script_.connect) {
             serve_tls();
             return;
@@ -370,7 +423,7 @@ private:
                 return Head::Complete;
             if (seen_.head.size() >= 4096)
                 return Head::NotConnect;
-            switch (wait_fd(fd_, POLLIN, until, stop_fd_)) {
+            switch (wait_fd(fd_, POLLIN, until, stop_fd_.get())) {
             case Wait::Timeout:
                 return Head::Timeout;
             case Wait::Stopped:
@@ -381,6 +434,10 @@ private:
             char c = 0;
             const ssize_t n = ::recv(fd_, &c, 1, MSG_DONTWAIT);
             if (n == 1) {
+                if (script_.filler != 0 && seen_.head.empty() && c == script_.filler) {
+                    ++seen_.discarded; // the bytes the case queued ahead of the CONNECT
+                    continue;
+                }
                 seen_.head.push_back(c);
                 if (seen_.head.size() <= kStart.size() &&
                     kStart.substr(0, seen_.head.size()) != seen_.head)
@@ -412,7 +469,7 @@ private:
             if (n < 0 && errno == EINTR)
                 continue;
             if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
-                wait_fd(fd_, POLLOUT, until, stop_fd_) == Wait::Ready)
+                wait_fd(fd_, POLLOUT, until, stop_fd_.get()) == Wait::Ready)
                 continue;
             return false;
         }
@@ -441,7 +498,7 @@ private:
                 // Everything but the last byte is out. A client that went on without the answer
                 // would have sent its first TLS byte by now: give it a short window to show it.
                 // This is an observation window, not synchronisation: nothing depends on it.
-                (void)wait_fd(fd_, POLLIN, Clock::now() + 20ms, stop_fd_);
+                (void)wait_fd(fd_, POLLIN, Clock::now() + 20ms, stop_fd_.get());
                 seen_.early = queued_from_client();
             }
             if (!send_all(std::string_view(script_.answer).substr(i, 1)))
@@ -454,7 +511,7 @@ private:
     void read_to_eof() {
         const auto until = Clock::now() + kBound;
         for (;;) {
-            if (wait_fd(fd_, POLLIN, until, stop_fd_) != Wait::Ready)
+            if (wait_fd(fd_, POLLIN, until, stop_fd_.get()) != Wait::Ready)
                 return;
             char buf[512];
             const ssize_t n = ::recv(fd_, buf, sizeof buf, MSG_DONTWAIT);
@@ -523,12 +580,15 @@ private:
             if (n <= 0)
                 return;
             seen_.app_in.append(buf, static_cast<std::size_t>(n));
+            if (cfg.echo && SSL_write(ssl.get(), buf, n) != n)
+                return;
         }
     }
 
-    int fd_;
+    OwnedFd end_;  // the proxy end; run() moves it into a local that closes it
+    const int fd_; // the same descriptor, for the script's own calls
     int client_fd_;
-    int stop_fd_;
+    OwnedFd stop_fd_;
     Script script_;
     Seen seen_;
     std::thread thread_; // last: it starts in the constructor body
@@ -632,13 +692,17 @@ struct Opts {
     bool hrr = false;
     bool roundtrip = true;        // after a handshake that worked, send a message, read the reply
     bool cut_write_first = false; // shut the client's write side before the handshake
+    bool fill_send_queue = false; // queue filler on the client's socket until a send would block
 };
 
 struct Outcome {
     bool connected = false;
     ob::TunnelFault fault = ob::TunnelFault::NotStarted;
     bool open = false;
+    ob::TunnelFault fault_after = ob::TunnelFault::NotStarted; // read again after the round trip
+    bool open_after = false;
     int status = -1;
+    std::size_t prefilled = 0; // filler bytes queued before the handshake
     Clock::time_point deadline;
     Clock::time_point finished; // when SSL_connect returned
     unsigned long ssl_err = 0;
@@ -648,6 +712,26 @@ struct Outcome {
     std::string reply; // what the client read from the tunnel
     Seen seen;
 };
+
+/// Shrinks the send buffer of `fd` and queues `kFiller` bytes until one more send would block.
+/// Returns the number of bytes queued.
+std::size_t fill_send_queue(int fd) {
+    const int small = 1; // the kernel raises it to its minimum
+    REQUIRE(::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &small, sizeof small) == 0);
+    const std::string chunk(512, kFiller);
+    std::size_t queued = 0;
+    for (int i = 0; i < 4096; ++i) {
+        const ssize_t n = ::send(fd, chunk.data(), chunk.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (n < 0) {
+            REQUIRE((errno == EAGAIN || errno == EWOULDBLOCK));
+            REQUIRE(queued > 0);
+            return queued;
+        }
+        queued += static_cast<std::size_t>(n);
+    }
+    FAIL("the send queue did not fill");
+    return queued;
+}
 
 bool is_hung_up_fault(ob::TunnelFault f) {
     return f != ob::TunnelFault::None && f != ob::TunnelFault::NotStarted;
@@ -660,16 +744,16 @@ Outcome run(Script script, const Opts& o = {}) {
     script.tls.hrr = script.tls.hrr || o.hrr;
 
     const CtxPtr ctx = client_ctx(o.version, o.hrr);
-    const auto t0 = Clock::now();
     Outcome out;
-    out.deadline = t0 + o.window;
-    auto tun = ob::ProxyTunnel::make(o.address, o.port, buffer_of(o.auth), out.deadline);
-    REQUIRE(tun);
-    REQUIRE(tun->arm(ctx.get()));
-
     SocketPair sp;
     const bool expect_hang_up_from_module = script.then != Then::Tls;
     ScriptedProxy proxy(sp.take_proxy(), sp.client(), std::move(script));
+    // The deadline starts here, after the setup above and just before the handshake, so that the
+    // time the setup takes never counts against it.
+    out.deadline = Clock::now() + o.window;
+    auto tun = ob::ProxyTunnel::make(o.address, o.port, buffer_of(o.auth), out.deadline);
+    REQUIRE(tun);
+    REQUIRE(tun->arm(ctx.get()));
     const SslPtr ssl(SSL_new(ctx.get()));
     REQUIRE(ssl);
     REQUIRE(SSL_set_fd(ssl.get(), sp.client()) == 1);
@@ -677,6 +761,8 @@ Outcome run(Script script, const Opts& o = {}) {
         make_nonblocking(sp.client());
     if (o.cut_write_first)
         ::shutdown(sp.client(), SHUT_WR);
+    if (o.fill_send_queue)
+        out.prefilled = fill_send_queue(sp.client());
 
     out.connected = ssl_connect(ssl.get(), sp.client());
     out.finished = Clock::now();
@@ -693,6 +779,8 @@ Outcome run(Script script, const Opts& o = {}) {
             }
         }
     }
+    out.fault_after = tun->fault();
+    out.open_after = tun->open();
     if (is_hung_up_fault(out.fault)) {
         out.fd_open = is_open_fd(sp.client());
         out.fd_shut_down = is_shut_down(sp.client());
@@ -883,6 +971,19 @@ TEST_CASE("tunnel: make refuses anything that is not an IP literal", "[outbound_
     }
 }
 
+TEST_CASE("tunnel: make takes an address text of 45 bytes and refuses a longer one",
+          "[outbound_tunnel]") {
+    // The longest text of an IPv6 address the parser reads: an IPv4-mapped one with every group
+    // written in full.
+    const std::string longest = "0000:0000:0000:0000:0000:ffff:255.255.255.255";
+    REQUIRE(longest.size() == 45);
+    CHECK(make_plain(longest));
+    CHECK_FALSE(make_plain(longest + "0"));  // 46 bytes
+    CHECK_FALSE(make_plain(longest + "00")); // 47 bytes
+    CHECK_FALSE(make_plain(std::string(4096, '1')));
+    CHECK_FALSE(make_plain(std::string(4096, ':')));
+}
+
 TEST_CASE("tunnel: make refuses port 0", "[outbound_tunnel]") {
     CHECK_FALSE(make_plain("192.0.2.7", 0));
     CHECK_FALSE(make_plain("2001:db8::1", 0));
@@ -1056,6 +1157,8 @@ TEST_CASE("tunnel: a TLS handshake and a round trip run through the tunnel", "[o
     CHECK(out.open);
     CHECK(out.status == 200);
     CHECK(out.roundtrip_ok);
+    CHECK(out.fault_after == ob::TunnelFault::None); // open after the round trip, too
+    CHECK(out.open_after);
     CHECK(out.seen.tls_ok);
     CHECK(out.seen.hellos == 1);
     CHECK(out.seen.app_in == kPing);
@@ -1082,6 +1185,9 @@ TEST_CASE("tunnel: TLS 1.3 post-handshake messages do not start a second exchang
     CHECK(out.roundtrip_ok);
     CHECK(out.open);
     CHECK(out.fault == ob::TunnelFault::None);
+    // The new ticket or the key update is read with the reply, so look again after the round trip.
+    CHECK(out.open_after);
+    CHECK(out.fault_after == ob::TunnelFault::None);
     CHECK(out.seen.hellos == 1);
     CHECK(out.seen.app_in == kPing);
 }
@@ -1099,6 +1205,8 @@ TEST_CASE("tunnel: a HelloRetryRequest does not start a second exchange", "[outb
     CHECK(out.roundtrip_ok);
     CHECK(out.open);
     CHECK(out.fault == ob::TunnelFault::None);
+    CHECK(out.open_after);
+    CHECK(out.fault_after == ob::TunnelFault::None);
     CHECK(out.status == 200);
     CHECK(out.seen.head.starts_with("CONNECT "));
     CHECK(out.seen.head.find("CONNECT", 1) == std::string::npos);
@@ -1119,6 +1227,8 @@ TEST_CASE("tunnel: a TLS 1.2 renegotiation does not start a second exchange", "[
     CHECK(out.roundtrip_ok);
     CHECK(out.open);
     CHECK(out.fault == ob::TunnelFault::None);
+    CHECK(out.open_after); // the renegotiation runs while the reply is read
+    CHECK(out.fault_after == ob::TunnelFault::None);
     CHECK(out.seen.app_in == kPing);
     CHECK(out.seen.app_in.find("CONNECT") == std::string::npos);
 }
@@ -1446,6 +1556,61 @@ TEST_CASE("tunnel: a socket that cannot be written is WriteFailed", "[outbound_t
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
+// A send queue with no room
+// ═════════════════════════════════════════════════════════════════════════════
+
+TEST_CASE("tunnel: a CONNECT that has to wait for room in the send queue arrives whole and once",
+          "[outbound_tunnel]") {
+    const bool nonblocking = GENERATE(false, true);
+    INFO("nonblocking " << nonblocking);
+    // The client's queue is full when the exchange starts, so the first send finds no room. The
+    // proxy reads nothing for a while, drops the filler ahead of the CONNECT, and then answers.
+    // The delay keeps the queue full while the first send runs. If the client is slower than that,
+    // the send finds room and the result is the same.
+    Script s = tls_proxy();
+    s.filler = kFiller;
+    s.drain_after = 300ms;
+    Opts o;
+    o.nonblocking = nonblocking;
+    o.fill_send_queue = true;
+    const auto out = run(s, o);
+    REQUIRE(out.prefilled > 0);
+    REQUIRE(out.connected);
+    CHECK(out.fault == ob::TunnelFault::None);
+    CHECK(out.open);
+    CHECK(out.status == 200);
+    CHECK(out.roundtrip_ok);
+    CHECK(out.seen.discarded == out.prefilled); // all of the filler was ahead of the CONNECT
+    CHECK(out.seen.head == "CONNECT 192.0.2.7:8443 HTTP/1.1\r\nHost: 192.0.2.7:8443\r\n\r\n");
+    CHECK(out.seen.early == 0);
+    CHECK(out.seen.hellos == 1);
+    CHECK(out.seen.app_in == kPing);
+}
+
+TEST_CASE("tunnel: a send queue that is never drained ends at the deadline with the socket shut",
+          "[outbound_tunnel]") {
+    const bool nonblocking = GENERATE(false, true);
+    INFO("nonblocking " << nonblocking);
+    Script s;
+    s.hold = true; // the proxy never reads
+    Opts o;
+    o.nonblocking = nonblocking;
+    o.window = 300ms;
+    o.fill_send_queue = true;
+    const auto out = run(s, o);
+    REQUIRE(out.prefilled > 0);
+    CHECK(out.fault == ob::TunnelFault::Deadline);
+    CHECK_FALSE(out.open);
+    CHECK_FALSE(out.connected);
+    CHECK(out.status == 0);
+    CHECK(out.finished >= out.deadline);     // not before the deadline
+    CHECK(out.finished < out.deadline + 5s); // and not long after it
+    CHECK(out.fd_open);
+    CHECK(out.fd_shut_down);
+    CHECK(out.seen.early == out.prefilled); // the filler, and not one byte of a CONNECT
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
 // The deadline
 // ═════════════════════════════════════════════════════════════════════════════
 
@@ -1454,7 +1619,7 @@ TEST_CASE("tunnel: a proxy that stays silent runs into the deadline", "[outbound
     INFO("nonblocking " << nonblocking);
     Opts o;
     o.nonblocking = nonblocking;
-    o.window = 150ms;
+    o.window = 1s; // long enough that the CONNECT is sent before the deadline
     SECTION("no answer at all") {
         const auto out = run(answer_then(""), o);
         CHECK(out.fault == ob::TunnelFault::Deadline);
@@ -1474,6 +1639,15 @@ TEST_CASE("tunnel: a proxy that stays silent runs into the deadline", "[outbound
         const auto out = run(answer_then("HTTP/1.1 200 OK\r\n\r"), o);
         CHECK(out.fault == ob::TunnelFault::Deadline);
         CHECK_FALSE(out.open);
+    }
+    SECTION("a service that is not a proxy: a banner, then silence with the socket held open") {
+        const auto out = run(answer_then("SSH-2.0-OpenSSH_9.6\r\n"), o);
+        CHECK(out.fault == ob::TunnelFault::Deadline);
+        CHECK(out.status == 0);
+        CHECK(out.finished >= out.deadline);
+        CHECK(out.finished < out.deadline + 5s);
+        // The CONNECT went out, nothing followed it (no ClientHello), and the socket is shut.
+        check_refused_cleanly(out);
     }
 }
 
@@ -1540,7 +1714,8 @@ TEST_CASE("tunnel: a refused tunnel sends nothing after the CONNECT", "[outbound
     }
 }
 
-TEST_CASE("tunnel: on every fault the descriptor is open and shut down", "[outbound_tunnel]") {
+TEST_CASE("tunnel: when the proxy fails the exchange the descriptor stays open and is shut down",
+          "[outbound_tunnel]") {
     struct Row {
         Script script;
         Opts opts;
@@ -1549,7 +1724,7 @@ TEST_CASE("tunnel: on every fault the descriptor is open and shut down", "[outbo
     std::vector<Row> rows;
     {
         Opts o;
-        o.window = 150ms;
+        o.window = 1s;
         rows.push_back({answer_then(""), o, ob::TunnelFault::Deadline});
     }
     rows.push_back({answer_then("", Then::Close), {}, ob::TunnelFault::Closed});
@@ -1682,11 +1857,11 @@ TEST_CASE("tunnel: a session with memory BIOs has no socket", "[outbound_tunnel]
     REQUIRE(tun->arm(ctx.get()));
     const SslPtr ssl(SSL_new(ctx.get()));
     REQUIRE(ssl);
-    BIO* in = BIO_new(BIO_s_mem());
-    BIO* out = BIO_new(BIO_s_mem());
-    REQUIRE(in != nullptr);
-    REQUIRE(out != nullptr);
-    SSL_set_bio(ssl.get(), in, out); // the SSL owns both from here
+    BioPtr in(BIO_new(BIO_s_mem())); // owned here until SSL_set_bio takes it
+    BioPtr out(BIO_new(BIO_s_mem()));
+    REQUIRE(in);
+    REQUIRE(out);
+    SSL_set_bio(ssl.get(), in.release(), out.release()); // the SSL owns both from here
     SSL_set_connect_state(ssl.get());
     ERR_clear_error();
     (void)SSL_do_handshake(ssl.get());
@@ -1712,13 +1887,20 @@ TEST_CASE("tunnel: a second session on the context is refused and sends nothing"
     REQUIRE(tun);
     REQUIRE(tun->arm(ctx.get()));
 
+    // The first session opens, carries a message each way and stays up.
     SocketPair sp1;
-    ScriptedProxy proxy1(sp1.take_proxy(), sp1.client(), tls_proxy());
+    Script first = tls_proxy();
+    first.tls.echo = true; // every later message comes back
+    ScriptedProxy proxy1(sp1.take_proxy(), sp1.client(), first);
     SslPtr ssl1(SSL_new(ctx.get()));
     REQUIRE(ssl1);
     REQUIRE(SSL_set_fd(ssl1.get(), sp1.client()) == 1);
     REQUIRE(ssl_connect(ssl1.get(), sp1.client()));
     REQUIRE(tun->open());
+    REQUIRE(ssl_write_all(ssl1.get(), sp1.client(), kPing));
+    REQUIRE(ssl_read_exact(ssl1.get(), sp1.client(), kPong.size()) == std::string(kPong));
+    CHECK(tun->open());
+    CHECK(tun->status() == 200);
     if (free_first)
         ssl1.reset(); // its address may be reused by the next SSL
 
@@ -1732,12 +1914,24 @@ TEST_CASE("tunnel: a second session on the context is refused and sends nothing"
     CHECK_FALSE(ssl_connect(ssl2.get(), sp2.client()));
     CHECK(tun->fault() == ob::TunnelFault::SecondSession);
     CHECK_FALSE(tun->open());
+    CHECK(tun->status() == 200); // the first answer is kept
     CHECK(is_open_fd(sp2.client()));
     CHECK(is_shut_down(sp2.client()));
     proxy2.join();                     // the proxy sees the socket shut down by itself
     CHECK(proxy2.seen().head.empty()); // not even a CONNECT
     CHECK_FALSE(proxy2.seen().head_complete);
-    (void)proxy1.finish();
+    CHECK_FALSE(proxy2.seen().not_connect);
+    CHECK(proxy2.seen().after == 0);
+
+    // The first socket was not touched: while its session lives it carries a round trip.
+    if (!free_first) {
+        CHECK(ssl_write_all(ssl1.get(), sp1.client(), kPing));
+        CHECK(ssl_read_exact(ssl1.get(), sp1.client(), kPing.size()) == std::string(kPing));
+    }
+    const auto& seen1 = proxy1.finish();
+    CHECK(seen1.hellos == 1);
+    CHECK(seen1.app_in ==
+          (free_first ? std::string(kPing) : std::string(kPing) + std::string(kPing)));
 }
 
 TEST_CASE("tunnel: a second session is refused whatever address the first one had",
@@ -1788,6 +1982,7 @@ TEST_CASE("tunnel: a second session after an earlier fault also reads SecondSess
     REQUIRE(SSL_set_fd(ssl1.get(), sp1.client()) == 1);
     CHECK_FALSE(ssl_connect(ssl1.get(), sp1.client()));
     CHECK(tun->fault() == ob::TunnelFault::Refused);
+    CHECK(tun->status() == 403);
     proxy1.join();
 
     SocketPair sp2;
@@ -1798,10 +1993,52 @@ TEST_CASE("tunnel: a second session after an earlier fault also reads SecondSess
     CHECK_FALSE(ssl_connect(ssl2.get(), sp2.client()));
     CHECK(tun->fault() == ob::TunnelFault::SecondSession);
     CHECK_FALSE(tun->open());
+    CHECK(tun->status() == 403); // the first answer is kept
     CHECK(is_open_fd(sp2.client()));
     CHECK(is_shut_down(sp2.client()));
     proxy2.join();
     CHECK(proxy2.seen().head.empty());
+}
+
+TEST_CASE("tunnel: a second session after a 407 reads SecondSession, the credential goes out once",
+          "[outbound_tunnel]") {
+    const std::string marker = "Basic Q1JFRF9NQVJLRVJfNDI=";
+    const SigpipeGuard guard;
+    const CtxPtr ctx = client_ctx();
+    auto tun = make_plain("192.0.2.7", 8443, marker);
+    REQUIRE(tun);
+    REQUIRE(tun->arm(ctx.get()));
+
+    SocketPair sp1;
+    ScriptedProxy proxy1(sp1.take_proxy(), sp1.client(),
+                         answer_then(ok_head(407, "Proxy Authentication Required")));
+    const SslPtr ssl1(SSL_new(ctx.get()));
+    REQUIRE(ssl1);
+    REQUIRE(SSL_set_fd(ssl1.get(), sp1.client()) == 1);
+    CHECK_FALSE(ssl_connect(ssl1.get(), sp1.client()));
+    CHECK(tun->fault() == ob::TunnelFault::SignIn);
+    CHECK(tun->status() == 407);
+    proxy1.join();
+
+    SocketPair sp2;
+    ScriptedProxy proxy2(sp2.take_proxy(), sp2.client(), answer_then(""));
+    const SslPtr ssl2(SSL_new(ctx.get()));
+    REQUIRE(ssl2);
+    REQUIRE(SSL_set_fd(ssl2.get(), sp2.client()) == 1);
+    CHECK_FALSE(ssl_connect(ssl2.get(), sp2.client()));
+    CHECK(tun->fault() == ob::TunnelFault::SecondSession);
+    CHECK_FALSE(tun->open());
+    CHECK(tun->status() == 407); // the cause of the first fault is kept
+    CHECK(is_open_fd(sp2.client()));
+    CHECK(is_shut_down(sp2.client()));
+    proxy2.join();
+    CHECK(proxy2.seen().head.empty()); // the second socket never saw the credential
+
+    // The credential was written once, in the first CONNECT.
+    const std::string& head = proxy1.seen().head;
+    const auto first_at = head.find(marker);
+    REQUIRE(first_at != std::string::npos);
+    CHECK(head.find(marker, first_at + 1) == std::string::npos);
 }
 
 TEST_CASE("tunnel: a session that never starts a handshake leaves the tunnel as it was",

@@ -8,6 +8,7 @@
 
 #include "outbound_tunnel.hpp"
 
+#include <openssl/crypto.h>
 #include <openssl/ssl.h>
 
 #include <arpa/inet.h>
@@ -69,6 +70,19 @@ int ssl_slot() noexcept {
     return kSlot;
 }
 
+/// Cleanses the answer buffer when the exchange ends, on every path: a proxy may echo the
+/// credential back into the head.
+class HeadCleanse {
+public:
+    explicit HeadCleanse(std::array<char, kMaxTunnelHeadBytes>& head) noexcept : head_(head) {}
+    ~HeadCleanse() { OPENSSL_cleanse(head_.data(), head_.size()); }
+    HeadCleanse(const HeadCleanse&) = delete;
+    HeadCleanse& operator=(const HeadCleanse&) = delete;
+
+private:
+    std::array<char, kMaxTunnelHeadBytes>& head_;
+};
+
 } // namespace
 
 std::unique_ptr<ProxyTunnel> ProxyTunnel::make(std::string_view address, std::uint16_t port,
@@ -119,7 +133,7 @@ std::unique_ptr<ProxyTunnel> ProxyTunnel::make(std::string_view address, std::ui
             off += p.size();
         }
         authorization.wipe();
-        // NOLINTNEXTLINE(modernize-make-unique): the constructor is private
+        // The constructor is private, so std::make_unique cannot be used.
         return std::unique_ptr<ProxyTunnel>(new ProxyTunnel(std::move(request), deadline));
     } catch (...) {
         return nullptr;
@@ -158,8 +172,8 @@ void ProxyTunnel::on_info(const ssl_st* ssl, int where, int /*ret*/) noexcept {
         self->fail(TunnelFault::SecondSession, fd);
         return;
     }
-    // OpenSSL hands the callback its own mutable session as a const pointer.
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
+    // OpenSSL hands the callback its own mutable session as a const pointer, so the const is cast
+    // away here.
     if (SSL_set_ex_data(const_cast<ssl_st*>(ssl), ssl_slot(), self) != 1)
         self->fail(TunnelFault::AlreadyHooked, fd);
     else if (fd < 0)
@@ -187,6 +201,7 @@ void ProxyTunnel::exchange(int fd) noexcept {
     }
     request_.wipe(); // written: the credential is no longer needed
     std::array<char, kMaxTunnelHeadBytes> head;
+    const HeadCleanse cleanse(head);
     std::size_t n = 0;
     for (;;) {
         if (n == head.size())

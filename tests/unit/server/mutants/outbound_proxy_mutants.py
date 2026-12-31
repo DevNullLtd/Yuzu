@@ -2,28 +2,31 @@
 """Mutation suite for the CONNECT exchange (outbound_tunnel.cpp) and the forward proxy setting
 (outbound_proxy.cpp) of the outbound REST engine.
 
-Each mutant is one text patch applied to a COPY of the server sources in a fresh temporary
+Each mutant is one or more text patches applied to a COPY of the server sources in a fresh temporary
 directory. The two units and their tests (test_outbound_tunnel.cpp, test_outbound_proxy.cpp), with
 the runner's own main, are compiled with the compile commands of an existing build directory and
 linked against that build's libraries; only those objects come from the copy. The real files are
 only ever read: their SHA-256 is checked before and after the run.
 
   * The unmodified copy (baseline) must pass, run at least one case and skip none.
-  * A mutant is KILLED when the build succeeds, the run reports the baseline's case count and at
-    least one case fails. A build failure, a timeout, a crash or a patch whose anchor is not found
-    exactly once is an ERROR, never a kill.
-  * Each mutant names the test case that is meant to kill it (the fourth member). --check-anchors
-    also checks that the name occurs in a test file.
+  * A mutant is run on its named killer case only (the fourth member), at most 120 s. It is KILLED
+    when the build succeeds, the run matches as many cases as the baseline does for that name, and
+    at least one fails. A build failure, a timeout, a crash or a patch whose anchor is not found
+    exactly once is an ERROR, never a kill. One exception: a timeout of a mutant listed in
+    WEDGES_HANDSHAKE is reported as KILLED (timeout), because that mutant leaves the client
+    waiting in a handshake that cannot finish, so the case cannot end.
+  * --check-anchors also checks that each killer name occurs in the name of a TEST_CASE.
   * No test of these units needs Postgres.
 
 What is not mutated, and why: the wipe of the request buffer in outbound_tunnel.cpp (the buffer's
 destructor wipes it too, so only the time of the wipe differs and no test can observe that); the
-size and control-byte guards at the start of parse_address, the empty-brackets check, the port
-test `v == 0` and the size check on the finished header in outbound_proxy.cpp (each is also
-refused by a later check, so no input tells them apart);
-the address length and empty-address checks in `ProxyTunnel::make` (removing the first is a stack
-overrun, not a failing case; removing the second changes nothing, as inet_pton refuses an empty
-text).
+cleanse of the answer head array in outbound_tunnel.cpp (the array is on the stack of a function
+that has returned, so no test can read it); the size and control-byte guards at the start of
+parse_address, the empty-brackets check, the port test `v == 0` and the size check on the finished
+header in outbound_proxy.cpp (each is also refused by a later check, so no input tells them apart);
+the upper edge of the address length check in `ProxyTunnel::make` (a text of 46 bytes or more is
+refused by the parser as well, and removing the check is a stack overrun, not a failing case; the
+lower edge is mutant 95) and its empty-address check (inet_pton refuses an empty text).
 
 Not a meson test: it is run by hand, one C++ build at a time:
   nice -n 19 python3 <this file> --build DIR --report FILE
@@ -176,10 +179,10 @@ MUTANTS = [
      T + "a deadline that has already passed is a Deadline and sends nothing"),
     ("33-failed-socket-not-shut-down", "outbound_tunnel.cpp", [
         ("        ::shutdown(fd, SHUT_RDWR); // never close: the library owns the descriptor", "")],
-     T + "on every fault the descriptor is open and shut down"),
+     T + "when the proxy fails the exchange the descriptor stays open and is shut down"),
     ("34-failed-socket-closed-not-shut-down", "outbound_tunnel.cpp", [
         ("::shutdown(fd, SHUT_RDWR); // never close", "::close(fd); // never close")],
-     T + "on every fault the descriptor is open and shut down"),
+     T + "when the proxy fails the exchange the descriptor stays open and is shut down"),
     # ---- arm and the callback -----------------------------------------------------------------
     ("35-existing-info-callback-overwritten", "outbound_tunnel.cpp", [
         ("SSL_CTX_get_info_callback(ctx) != nullptr ||", "")],
@@ -216,7 +219,8 @@ MUTANTS = [
         ("            hp[close + 1] != ':')", "            false)")],
      P + "every other shape of HOST:PORT is refused with one fixed text"),
     ("46-ipv6-text-not-checked", "outbound_proxy.cpp", [
-        ("        if (!egress::parse_ipv6(host)) // no zone id", "        if (false) // no zone id")],
+        ("        if (!egress::parse_ipv6(host))\n            return std::nullopt;\n        port_text = hp.substr(close + 2);",
+         "        if (false)\n            return std::nullopt;\n        port_text = hp.substr(close + 2);")],
      P + "every other shape of HOST:PORT is refused with one fixed text"),
     ("47-ipv6-address-not-lower-cased", "outbound_proxy.cpp", [
         ("        host.assign(hp.substr(1, close - 1));\n        for (char& c : host)\n            c = lower(c);\n",
@@ -343,10 +347,10 @@ MUTANTS = [
         ("        s_.resize(s_.capacity()); // never reallocates: the size grows to the capacity\n", "")],
      P + "make wipes the credential, the capacity included, on every path"),
     ("84-wipe-writes-nothing", "outbound_proxy.cpp", [
-        ("            OPENSSL_cleanse(s_.data(), s_.size());", "            static_cast<void>(s_.data());")],
+        ("        ::yuzu::secure_zero(s_);", "        s_.clear();")],
      P + "make wipes the credential, the capacity included, on every path"),
     ("85-credential-string-left-full", "outbound_proxy.cpp", [
-        ("        s_.clear();\n    }\n    WipeOnExit(const", "    }\n    WipeOnExit(const")],
+        ("        ::yuzu::secure_zero(s_);", "        explicit_bzero(s_.data(), s_.size());")],
      P + "make wipes the credential, the capacity included, on every path"),
     # ---- where a sign-in may go -----------------------------------------------------------
     ("86-any-ipv4-address-accepted-for-a-sign-in", "outbound_proxy.cpp", [
@@ -377,7 +381,26 @@ MUTANTS = [
         ("egress::classify_ipv4(egress::Ipv4{a[12], a[13], a[14], a[15]}) ==\n                         egress::AddressClass::Private;",
          "true;")],
      P + "a sign-in may go to RFC 1918 and unique-local addresses only"),
+    # ---- later additions -----------------------------------------------------------------------
+    ("94-credential-error-texts-swapped", "outbound_proxy.cpp", [
+        ("if (cred.size() > kMaxProxyCredentialBytes)\n                return std::unexpected(std::string(kLongCredential));",
+         "if (cred.size() > kMaxProxyCredentialBytes)\n                return std::unexpected(std::string(kBadCredential));"),
+        ("if (colon == std::string_view::npos || colon == 0)\n                return std::unexpected(std::string(kBadCredential));",
+         "if (colon == std::string_view::npos || colon == 0)\n                return std::unexpected(std::string(kLongCredential));")],
+     P + "a credential that is not user:password in printable ASCII is refused"),
+    ("95-address-text-of-45-bytes-refused", "outbound_tunnel.cpp", [
+        ("address.size() >= INET6_ADDRSTRLEN", "address.size() >= INET6_ADDRSTRLEN - 1")],
+     T + "make takes an address text of 45 bytes and refuses a longer one"),
+    ("96-send-that-would-block-is-a-failure", "outbound_tunnel.cpp", [
+        ("        } else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {",
+         "        } else if (false) {")],
+     T + "a CONNECT that has to wait for room in the send queue arrives whole and once"),
 ]
+
+# Mutants that leave the client waiting in a handshake that cannot finish: the killer case cannot
+# end, so a timeout counts as a kill for these and for no other mutant.
+WEDGES_HANDSHAKE = {"33-failed-socket-not-shut-down"}
+RUN_LIMIT = 120  # seconds for one mutant's killer case
 
 
 def hashes():
@@ -386,8 +409,32 @@ def hashes():
     return {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
 
 
+def case_names():
+    """The names of every TEST_CASE of the two test files."""
+    names = []
+    for t in TEST_FILES:
+        text = (REPO / t).read_text(encoding="utf-8")
+        names += re.findall(r'TEST_CASE\(\s*"((?:[^"\\]|\\.)*)"', text)
+    return names
+
+
 def killer_exists(killer):
-    return any(killer in (REPO / t).read_text(encoding="utf-8") for t in TEST_FILES)
+    return any(killer in n for n in case_names())
+
+
+def catch_spec(killer):
+    """A Catch2 test spec that matches every case whose name holds `killer`."""
+    return "*" + re.sub(r'([,\[\]\\"])', r"\\\1", killer) + "*"
+
+
+def matching_cases(exe, killer):
+    """How many cases `exe` selects for `killer`, by --list-tests (nothing is run)."""
+    run = subprocess.run([str(exe), catch_spec(killer), "--list-tests"], capture_output=True,
+                         text=True, timeout=60)
+    m = re.search(r"^(\d+) matching test cases?", run.stdout, re.M)
+    if not m or int(m.group(1)) == 0:
+        raise RuntimeError(f"no case matches {killer!r}")
+    return int(m.group(1))
 
 
 def patch(text, patches, name):
@@ -442,21 +489,28 @@ class Build:
                                lambda m: (m.group(1) or "") + str(tree / d), a)
                 cmd.append(a)
         cmd += ["-g0", "-c", str(tree / rel), "-o", str(out)]
-        done = subprocess.run(cmd, cwd=entry["directory"], capture_output=True, text=True,
-                              timeout=1800)
+        try:
+            done = subprocess.run(cmd, cwd=entry["directory"], capture_output=True, text=True,
+                                  timeout=1800)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(f"compile of {rel} timed out") from None
         if done.returncode != 0:
             raise RuntimeError(f"compile of {rel} failed:\n{done.stderr[:3000]}")
 
     def link(self, objects, out):
         cmd = ["c++", "-o", str(out), *map(str, objects), *self.link_args]
-        done = subprocess.run(cmd, cwd=self.dir, capture_output=True, text=True, timeout=1800)
+        try:
+            done = subprocess.run(cmd, cwd=self.dir, capture_output=True, text=True, timeout=1800)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("link timed out") from None
         if done.returncode != 0:
             raise RuntimeError(f"link failed:\n{done.stderr[:3000]}")
 
 
-def build_and_run(build, args, work, name, target, patches, cache):
+def build_and_run(build, args, work, name, target, patches, cache, killer=None):
     """(case count, failed count, skipped count) of the patched copy; raises otherwise. `cache`
-    holds the baseline objects, reused for every unit the patch cannot reach."""
+    holds the baseline objects, reused for every unit the patch cannot reach. With `killer`, only
+    the cases whose name holds it are run, for at most RUN_LIMIT seconds."""
     tree = work / name
     shutil.copytree(REPO / SRC, tree / SRC)
     shutil.copytree(REPO / "tests/unit", tree / "tests/unit",
@@ -481,7 +535,9 @@ def build_and_run(build, args, work, name, target, patches, cache):
         cache.update(dict(zip(SOURCES + TESTS, objects)))
     exe = tree / "t"
     build.link(objects, exe)
-    run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=900)
+    cmd = [str(exe)] + ([catch_spec(killer)] if killer else [])
+    run = subprocess.run(cmd, capture_output=True, text=True,
+                         timeout=RUN_LIMIT if killer else 900)
     out = run.stdout + run.stderr
     ok = re.search(r"^All tests passed \(\d+ assertions? in (\d+) test cases?\)", out, re.M)
     if ok and run.returncode == 0:
@@ -506,7 +562,7 @@ def check_anchors(selected):
             if patch(before, patches, name) == before:
                 raise ValueError(f"{name}: the patch of {target} changed nothing")
             if not killer_exists(killer):
-                raise ValueError(f"{name}: no test case is named {killer!r}")
+                raise ValueError(f"{name}: no TEST_CASE name holds {killer!r}")
             print(f"{name}: anchors ok ({target}); killed by: {killer}")
         except ValueError as e:
             ok = False
@@ -556,12 +612,19 @@ def main():
         elif args.baseline_only:
             pass
         else:
-            for name, target, patches, _killer in selected:
+            baseline_exe = work / "baseline" / "t"
+            for name, target, patches, killer in selected:
                 try:
-                    n, f, _ = build_and_run(build, args, work, name, target, patches, cache)
-                    verdict = (f"KILLED (run, {f} cases failed)" if n == cases and f
+                    expected = matching_cases(baseline_exe, killer)
+                    n, f, _ = build_and_run(build, args, work, name, target, patches, cache,
+                                            killer)
+                    verdict = (f"KILLED (run, {f} cases failed)" if n == expected and f
                                else f"SURVIVED ({n} cases, {f} failed)")
-                except (RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
+                except subprocess.TimeoutExpired:
+                    verdict = ("KILLED (timeout: the handshake wedged)"
+                               if name in WEDGES_HANDSHAKE
+                               else f"ERROR: the killer case ran past {RUN_LIMIT} s")
+                except (RuntimeError, ValueError) as e:
                     verdict = f"ERROR: {e}"
                 ok = ok and verdict.startswith("KILLED")
                 note(f"{name}: {verdict}")

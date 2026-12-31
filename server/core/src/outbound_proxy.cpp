@@ -2,7 +2,7 @@
 /// The server's forward proxy setting (outbound_proxy.hpp): the shape of `HOST:PORT`, the shape of
 /// `user:password`, the one `Basic` header value, and the sign-in address rule.
 ///
-/// The credential is read once, into the header value, and the caller's string is wiped on every
+/// The credential is copied once, into the header value, and the caller's string is wiped on every
 /// path out of `make`. The header is built straight into a wiping buffer: no intermediate
 /// `std::string` ever holds the Base64 text or the plain credential after `make` returns.
 
@@ -11,7 +11,7 @@
 #include "oidc_egress_policy.hpp"
 #include "outbound_destination_guard.hpp"
 
-#include <openssl/crypto.h>
+#include <yuzu/secure_zero.hpp>
 
 #include <cstring>
 #include <memory>
@@ -30,19 +30,17 @@ constexpr const char* kBadCredential =
     "--outbound-proxy-credential-file must hold user:password: a user name, a colon, then the "
     "password, in printable ASCII only";
 constexpr const char* kLongCredential =
-    "--outbound-proxy-credential-file holds too long a credential";
+    "--outbound-proxy-credential-file holds a credential longer than 762 bytes";
 
-/// Cleanses and empties `s` when it goes out of scope, on every path. The bytes past `size()` up
-/// to `capacity()` are cleansed too: a string that was read in pieces may have held the secret
-/// there before it shrank.
+/// Zeroes and empties `s` when it goes out of scope, on every path. The bytes past `size()` up to
+/// `capacity()` are zeroed too: a string that was read in pieces may have held the secret there
+/// before it shrank.
 class WipeOnExit {
 public:
     explicit WipeOnExit(std::string& s) noexcept : s_(s) {}
     ~WipeOnExit() {
         s_.resize(s_.capacity()); // never reallocates: the size grows to the capacity
-        if (!s_.empty())
-            OPENSSL_cleanse(s_.data(), s_.size());
-        s_.clear();
+        ::yuzu::secure_zero(s_);
     }
     WipeOnExit(const WipeOnExit&) = delete;
     WipeOnExit& operator=(const WipeOnExit&) = delete;
@@ -132,7 +130,9 @@ struct Parsed {
         host.assign(hp.substr(1, close - 1));
         for (char& c : host)
             c = lower(c);
-        if (!egress::parse_ipv6(host)) // no zone id, no brackets inside, canonical text only
+        // The text is checked, not normalised: no zone id, no brackets inside, but `::1` and
+        // `0:0:0:0:0:0:0:1` both pass. `address()` is the lower-cased input.
+        if (!egress::parse_ipv6(host))
             return std::nullopt;
         port_text = hp.substr(close + 2);
     } else {
@@ -148,8 +148,8 @@ struct Parsed {
         if (!egress::parse_ipv4(host)) {
             if (!dns_name_ok(host))
                 return std::nullopt;
-            // A spelling the operating system's resolver reads as a number by itself (`0x7f.1`,
-            // `2130706433`, `010.0.0.1`) is an address in disguise, not a name.
+            // A spelling the operating system's resolver reads as a number by itself
+            // (`0x7f.0x1`, `0xa9fea9fe`, `127.0.0.0x1`) is an address in disguise, not a name.
             if (yuzu::server::detail::resolver_reads_as_numeric_host(host))
                 return std::nullopt;
         }
@@ -214,7 +214,7 @@ OutboundProxy::make(std::string_view host_port, std::string& credential) {
             if (header.size() > kMaxProxyAuthorizationBytes)
                 return std::unexpected(std::string(kLongCredential));
         }
-        // NOLINTNEXTLINE(modernize-make-shared): the constructor is private
+        // The constructor is private, so std::make_shared cannot be used.
         return std::shared_ptr<const OutboundProxy>(
             new OutboundProxy(parsed->address, parsed->port, std::move(header)));
     } catch (...) {
@@ -235,7 +235,8 @@ bool proxy_sign_in_allowed(std::string_view address) noexcept {
     if (!v6)
         return false;
     const auto& a = *v6;
-    if ((a[0] & 0xfe) == 0xfc) // fc00::/7, except the one metadata address in it
+    // fc00::/7, except the cloud metadata addresses the classifier refuses
+    if ((a[0] & 0xfe) == 0xfc)
         return egress::classify_ipv6(a) == egress::AddressClass::UniqueLocal;
     // ::ffff:a.b.c.d: the connect lands on the IPv4 address
     bool mapped = a[10] == 0xff && a[11] == 0xff;
