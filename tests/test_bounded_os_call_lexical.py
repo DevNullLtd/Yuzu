@@ -498,6 +498,7 @@ MAC_TAG_INCLUDE = re.compile(r'[ \t]*[<"][^<>"\n]*\bmac_file_tag\.hpp[>"]')
 MAC_TAG_NEEDLES = ("xattr", "mac_file_tag")  # every call and the include name spell one: the raw text is a superset of the code
 
 
+@functools.lru_cache(maxsize=None)
 def mac_tag_candidate(raw):
     """Plain substring tests, because a regex over all of agents/ for each of the self-test's passes costs seconds."""
     return any(needle in raw for needle in MAC_TAG_NEEDLES)
@@ -569,12 +570,20 @@ TOKEN = re.compile(
 @functools.lru_cache(maxsize=None)
 def blank(text):
     """Blank comments and literals in one left-to-right pass; offsets and newlines are kept."""
-    return TOKEN.sub(lambda m: m["num"] or re.sub(r"[^\n]", " ", m[0]), text)
+    return TOKEN.sub(lambda m: m["num"] or "\n".join(" " * len(line) for line in m[0].split("\n")), text)
 
 
+# The caches below, like blank's and scan's, are keyed on the full text value (str is immutable), so an edited file is a
+# new key and no answer can be stale. The self-tests re-read the whole tree hundreds of times with one file changed.
+@functools.lru_cache(maxsize=None)
 def blank_core(text):
     """`blank` after the compiler's line splice: an identifier split by backslash-newline is one token to it."""
     return blank(re.sub(r"\\\r?\n", "", text))
+
+
+@functools.lru_cache(maxsize=None)
+def count(pattern, text):
+    return len(re.findall(pattern, text))
 
 
 def replace_last(text, old, new):
@@ -682,6 +691,7 @@ def body_of(code, definition):
     return ""
 
 
+@functools.lru_cache(maxsize=None)
 def keychain_problems(rel, code):
     """(s): the match limit of a keychain query, the buffer of a keychain string, the flags of one over its bound and
     the page read's dialog switch."""
@@ -708,7 +718,7 @@ def keychain_problems(rel, code):
         found.append(f"{rel}: a label over the bound is reported: set label_over_bound from the state cfstring_text gave")
     if (len(CONSTRAINT_CUT.findall(code)), len(CONSTRAINT_TEXT.findall(code))) != (2, 2):
         found.append(f"{rel}: both constraint texts must keep the cut add_constraint_text reports")
-    return found
+    return tuple(found)
 
 
 def core_sources():
@@ -727,6 +737,11 @@ def outside_sources():
             for p in root.rglob(ext):
                 out[p.relative_to(ROOT / "agents").as_posix()] = p.read_text(encoding="utf-8", errors="replace")
     return out
+
+
+@functools.lru_cache(maxsize=None)
+def first_file_ea(text):
+    return FILE_EA.search(blank_core(text))
 
 
 def walk_tag_problems(core_srcs, outside):
@@ -768,7 +783,7 @@ def walk_tag_problems(core_srcs, outside):
     for rel, text in sorted(outside.items()):
         if rel in skip:
             continue
-        m = FILE_EA.search(blank_core(text))
+        m = first_file_ea(text)
         if m:
             found.append(f"{rel}: names {m[1]}: the walk (agents/core/src/walk_read.cpp) is the one caller of the tag "
                          "attribute calls (ADR-3019 D10)")
@@ -836,7 +851,7 @@ def file_ea_problems(core_srcs):
         return found
     both = "\n".join(blank_core(core_srcs[rel]) for rel in FILE_EA_UNIT)
     for what, pattern in FILE_EA_ONCE:
-        n = len(pattern.findall(both))
+        n = count(pattern, both)
         if n != 1:
             found.append(f"win_file_ea: {n} {what}s, 1 expected: one set, one query and one write right, each "
                          "behind the one worker (ADR-3008)")
@@ -844,7 +859,7 @@ def file_ea_problems(core_srcs):
     if not FILE_EA_OPS_OWNER.search(source):
         found.append(f"{FILE_EA_UNIT[1]}: os_ops does not take a move-only handle and empty it into its one owner "
                      "before it builds the closures (ADR-3008 D3)")
-    sites, pinned = len(FILE_EA_RUN_SITE.findall(source)), len(FILE_EA_RUN_CALL.findall(source))
+    sites, pinned = count(FILE_EA_RUN_SITE, source), count(FILE_EA_RUN_CALL, source)
     if (sites, pinned) != (1, 1):
         found.append(f"{FILE_EA_UNIT[1]}: {pinned} of {sites} run(g_file_ea_slot, ...) sites hand os_ops a moved "
                      "handle, 1 expected: a second owner can close the handles on the calling thread, after the "
@@ -991,7 +1006,7 @@ def problems(srcs, table, seam_names):
                          "GRANDFATHERED (and the table in ADR-3008)")
     for name, site, then, expected in WIRED:
         code = blank(srcs.get(name, ""))
-        sites, handled = (len(re.findall(p, code)) for p in (site, site + then))
+        sites, handled = (count(p, code) for p in (site, site + then))
         if (sites, handled) != (expected, expected):
             found.append(f"{name}: {handled} of {sites} `{site}` sites are handled, {expected} "
                          "expected: keep the bounded-answer wiring (ADR-3008)")
