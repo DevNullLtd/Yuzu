@@ -829,7 +829,8 @@ TEST_CASE("file_search ntfs source: a file with many names is asked of the deadl
     REQUIRE(r.walk.gaps.size() == 2);
     CHECK(r.walk.gaps[0].path == "/C:/m4.hit");
     CHECK(r.walk.gaps[1].path == "/C:/m5.hit");
-    CHECK(r.walk.gaps[0].cause == fsr::GapCause::name_too_long);
+    CHECK(r.walk.gaps[0].cause == fsr::GapCause::slice_cut);
+    CHECK(r.walk.gaps[1].cause == fsr::GapCause::slice_cut);
     CHECK(r.walk.position == at_position(0, 21)); // z.hit is for the next slice
 
     // the same cut by the caller's hook (a stop request, a load yield, a worker given up on)
@@ -847,6 +848,31 @@ TEST_CASE("file_search ntfs source: a file with many names is asked of the deadl
     r = f.slice();
     CHECK(f.makes == 7);
     CHECK(r.walk.stop == fsw::Stop::complete);
+}
+
+TEST_CASE("file_search ntfs source: the names a deadline or the stop hook cuts are slice_cut gaps in name order",
+          "[file_search][file_search_ntfs]") {
+    Fake f;
+    f.page(0, 100, {rec(21, u"many.hit")});
+    f.names_of[21] = links({u"\\m3.hit", u"\\m2.hit", u"\\m1.hit"});
+    const auto gaps = [&] {
+        const NtfsEnumResult r = f.slice();
+        Strs out;
+        for (const auto& g : r.walk.gaps) {
+            CHECK(g.cause == fsr::GapCause::slice_cut);
+            out.push_back(g.path);
+        }
+        return out;
+    };
+    SECTION("the deadline") {
+        f.make_takes = 10s; // the first name takes the whole slice
+        CHECK(gaps() == Strs{"/C:/m1.hit", "/C:/m2.hit"});
+    }
+    SECTION("the stop hook") {
+        f.full_hook = [&f] { return f.makes >= 1; };
+        CHECK(gaps() == Strs{"/C:/m1.hit", "/C:/m2.hit"});
+    }
+    CHECK(f.emitted == Strs{"/C:/m3.hit"});
 }
 
 TEST_CASE("file_search ntfs source: a file the row cap would cut is dropped whole, with its gaps and counts",

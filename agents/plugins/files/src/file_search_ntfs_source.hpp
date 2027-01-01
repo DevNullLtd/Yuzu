@@ -31,8 +31,8 @@
  * are counted together (`commit`). On a slice that already holds a row, a file whose names do not all fit what
  * is left of the budget or the time is dropped whole (`discard`) and the slice ends before it, at the last
  * finished record, so the next slice emits it from its first name and no name is reported twice. On a slice
- * that holds no row yet, what fits is emitted and the rest are named as name_too_long gaps: a file larger than
- * a whole slice must still move the search on.
+ * that holds no row yet, what fits is emitted and the rest are named as gaps, in name order: slice_cut when the
+ * deadline or the hook cut them, else name_too_long. A file larger than a whole slice must still move the search on.
  *
  * THE POSITION. No new cursor grammar: Position{root_dev = the volume serial, no dirs, after = the 16 hex
  * digits of the page's start record number (the start FRN without its sequence half) then the 16 of the last
@@ -442,7 +442,9 @@ private:
         std::size_t made_rows = 0;
         std::size_t dropped = 0;
         bool full = false;
-        bool tried = false; // a name's facts have been read
+        bool tried = false;           // a name's facts have been read
+        std::vector<std::string> cut; // the names an empty slice could not take
+        auto cause = fsr::GapCause::name_too_long;
         for (const std::u16string& path : answer.paths) {
             const auto label = ntfs_path_label(mount_point_, path);
             if (!label) {
@@ -473,9 +475,14 @@ private:
                     return false;
                 }
                 full = true;
+                if (over) // the deadline or the caller's hook cut it, not the slice's size
+                    cause = fsr::GapCause::slice_cut;
             }
-            add_gap(*label, fsr::GapCause::name_too_long); // only a slice with no row gets here
+            cut.push_back(*label); // only a slice with no row gets here
         }
+        std::sort(cut.begin(), cut.end());
+        for (std::string& path : cut)
+            add_gap(std::move(path), cause);
         out_.walk.rows += emit_.commit();
         if (answer.truncated || answer.paths.empty())
             ++dropped;
