@@ -282,8 +282,8 @@ A release can never ship a name that an imported pack holds, so a connection tha
 end up running an imported pack. A copy of a shipped pack must be renamed.
 
 **Decision 4, the cost of definition rows.** The import adds no derived column, so that cost does not arise. An
-imported version has no copy in the server to compare with: a read checks its bytes against the stored digest, and a
-change by the role that owns the tables that keeps the two in step is not noticed.
+imported version has no copy in the server to compare with: a read checks its bytes against the
+stored digest, and it does not notice a change that the owner of the tables makes to both.
 
 **Decision 8, the account name.** For an imported row `recorded_by` holds the account name of the administrator who
 imported it, so that the record outlives the audit row, which expires. The name is personal data. It is erased by a
@@ -334,6 +334,6 @@ and the replay preview use is built from the packs that ship with the server, an
 start comparison does not look at an imported version. An imported pack is never overwritten, never has a shipped
 name, and is used by nothing that sends. No connection accepts a `custom_` definition id.
 
-**No import counter.** The import has no metric. The caller sees every answer at once, the audit rows are the record
+**No import counter.** The import adds no metric of its own. The caller sees every answer at once, the audit rows are the record
 (an `attempted` row with no result row is an unknown outcome), and a store fault writes an ERROR line to the log with
 the digest of the file and none of its bytes. A counter and an alert are not decided here.

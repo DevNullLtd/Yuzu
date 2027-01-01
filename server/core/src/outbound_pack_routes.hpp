@@ -19,17 +19,17 @@
 /// and never its bytes. A version whose bytes the pack parser refuses is shown (`readable`
 /// false) and served.
 ///
-/// GATE of the import, in order: the headers as above; an unwired gate or seam answers 503 (the
-/// reads are unaffected); the body's value budget and `step_up_fn`'s central stage, which run
-/// before the handler (an engine session is refused 403 there, with an `mfa.step_up.required` row
-/// and no `outbound.pack.import` row); `auth_fn`; a service-scoped token, an engine session and an
-/// MCP-tier token are each refused with their own audit reason (`rest_admin_session_denials.hpp`);
-/// `perm_fn` for `OutboundPack:Write`; `admin_fn`, the shared administrator decision; the same-site
-/// rule for a cookie session; MFA step-up (`step_up_fn`); the content type
-/// (`application/octet-stream` or `application/json`, else 415); `check_pack_import` (the body's
-/// size, `sha256`, `origin`, the digest, the parser, the name, all before the database); `admin_fn`
-/// once more, so a demotion during the checks is refused; the `attempted` audit row; `import_fn`;
-/// the result row.
+/// GATE of the import. Before the handler: the body's value budget and the central step-up stage
+/// (an engine session is refused 403 there, with an `mfa.step_up.required` row and no
+/// `outbound.pack.import` row). In the handler, in order: the headers as above; an unwired gate or
+/// seam answers 503 (the reads are unaffected); `auth_fn`; a service-scoped token, an engine
+/// session and an MCP-tier token are each refused with their own audit reason
+/// (`rest_admin_session_denials.hpp`); `perm_fn` for `OutboundPack:Write`; `admin_fn`, the shared
+/// administrator decision; the same-site rule for a cookie session; MFA step-up (`step_up_fn`); the
+/// content type (`application/octet-stream` or `application/json`, else 415); `check_pack_import`
+/// (the body's size, `sha256`, `origin`, the digest, the parser, the name, all before the
+/// database); `admin_fn` once more, so a demotion during the checks is refused; the `attempted`
+/// audit row; `import_fn`; the result row.
 ///
 /// WHO MAY IMPORT: an account that holds the Administrator role itself, and can sign in. With RBAC
 /// off, an account whose stored role is Administrator; with RBAC on, an account with a direct
@@ -45,12 +45,12 @@
 /// caller's authority (a caller who is not an administrator, or an administrator decision that
 /// cannot be made) writes one `denied` row whose detail is the decision's reason and has no `cid=`;
 /// the service-scoped, engine-session and MCP-token refusals write the rows of
-/// `rest_admin_session_denials.hpp`. Every refusal from the content-type check on writes one row
-/// (`denied` for a caller's fault, `failure` otherwise) whose detail starts with `cid=` and names
-/// the reason, and for a digest mismatch both digests, for a clash the stored digest, and for a
-/// pack the parser refused its code and place; no text of the file's content. The `attempted` row
-/// is written before the store is asked, and a failure to write it answers 503 with nothing
-/// stored. The result row is `success` (201 with `Location` for a new version, 200 with
+/// `rest_admin_session_denials.hpp`. A refusal of the content type, of the file or of the store
+/// writes one row (`denied` for a caller's fault, `failure` otherwise) whose detail starts with
+/// `cid=` and names the reason, and for a digest mismatch both digests, for a clash the stored
+/// digest, and for a pack the parser refused its code and place; no text of the file's content. The
+/// `attempted` row is written before the store is asked, and a failure to write it answers 503 with
+/// nothing stored. The result row is `success` (201 with `Location` for a new version, 200 with
 /// `already_stored` true for the same bytes) or the refusal row. A lost result row keeps the 2xx,
 /// sets `Sec-Audit-Failed` and `audit_persisted: false`; an `attempted` row with no result row
 /// means the outcome was not recorded. Caller text in a detail passes `audit_token`.

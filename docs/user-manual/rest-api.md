@@ -15285,17 +15285,18 @@ limit of 200. The route has no MCP twin: that is an exception recorded in the AD
 2027-03-31), with ADR-owner acceptance pending.
 
 **Who may call.** Every rule below applies. For a cookie session the server-wide same-site check runs first. The central MFA step-up check (`kRequired`, as for
-the other step-up routes) runs before the handler: an MFA-enrolled local cookie session needs a fresh proof; an account with no
-MFA enrolled and an API-token caller pass this step, and so does every caller when `--mfa-step-up-window-secs` is `0` or less. The central check also refuses an engine
-principal: it writes an `mfa.step_up.required` audit row (`result` `error`, reason `engine_principal_denied`), and no
+the other step-up routes) runs before the handler: an MFA-enrolled local cookie session needs a fresh proof;
+an OIDC session is judged by the MFA its identity provider reported and by `--mfa-enforcement`; a SAML session is refused
+`403`; a local account with no MFA enrolled and an API-token caller pass. When `--mfa-step-up-window-secs` is `0` or less
+every caller except an engine principal passes this step. The central check always refuses an engine principal: it writes an `mfa.step_up.required` audit row (`result` `error`, reason `engine_principal_denied`), and no
 `outbound.pack.import` row exists for that call. The handler then checks, in this order: a signed-in caller; not a
 service-scoped token, an engine principal or an MCP-tier token of any tier (each is refused `403`, and a service-scoped
 or MCP-tier refusal writes an `outbound.pack.import` `denied` row of its own); `OutboundPack:Write`; and an
 **administrator**, by the same decision as the certificate revocation sources and the RBAC grant routes. The
 administrator must be an **active account that holds the `Administrator` role directly**: with RBAC off, a local account
 whose stored role is `Administrator`; with RBAC on, a local or OIDC account with a direct grant.
-`403` `not_administrator` refuses a role held only through a group, a SAML session, an OIDC session while RBAC is off, an elevated session (rights
-that come from an elevation, not from a grant) and a custom role that holds `OutboundPack:Write`; its remediation says
+`403` `not_administrator` refuses a role held only through a group, a SAML session that the step-up check let pass, an OIDC
+session while RBAC is off, an elevated session (rights that come from an elevation, not from a grant) and a custom role that holds `OutboundPack:Write`; its remediation says
 that the account needs the `Administrator` role granted to it directly, not through a group. The administrator decision is
 made again after the file has passed its checks and before the store step starts. The store step can then wait for its
 turn, a connection and the database lock, about 11 seconds in all, and an account demoted in that time can store the
@@ -15306,8 +15307,8 @@ that holds one can import: protect it like an administrator credential. The rout
 
 | Parameter | Rule |
 |---|---|
-| `sha256` | 64 hexadecimal digits, either case, the SHA-256 of the body's exact bytes. `400` `invalid_sha256` when it is absent, given with two different values or not 64 hex digits (the HTTP library hands an exactly repeated pair to the route once). It shows that the file arrived as sent; it does not show who wrote it |
-| `origin` | 1 to 200 bytes of printable ASCII (`0x20` to `0x7E`), such as a change number. `400` `invalid_origin` when it is absent, given with two different values, empty, longer or holds another byte. It is stored for good as `source_ref`, shown to every account with `OutboundPack:Read`, copied into the `outbound.pack.import` audit rows and sent in the URL, where a proxy may log it: put no secret and no person's name in it. Percent-encode the space, `+`, `&`, `#` and `%`: the server reads `+` as a space, `&` ends the value and a client drops everything after `#`. If the same file is sent again with another `origin`, the first one is kept |
+| `sha256` | 64 hexadecimal digits, either case, the SHA-256 of the body's exact bytes. `400` `invalid_sha256` when it is absent, given more than once or not 64 hex digits (an exact repeat of the same `sha256=` text counts once). It shows that the file arrived as sent; it does not show who wrote it |
+| `origin` | 1 to 200 bytes of printable ASCII (`0x20` to `0x7E`), such as a change number. `400` `invalid_origin` when it is absent, empty, longer than 200 bytes, given more than once (an exact repeat counts once) or holds a byte outside that range. It is stored for good as `source_ref`, shown over REST to every account with `OutboundPack:Read`, copied into the `outbound.pack.import` audit rows and sent in the URL, where a proxy may log it: put no secret and no person's name in it. Percent-encode the space, `+`, `&`, `#` and `%`: the server reads `+` as a space, `&` ends the value and a client drops everything after `#`. If the same file is sent again with another `origin`, the first one is kept |
 
 **Request.** `Content-Type` must be `application/octet-stream` or `application/json` (parameters after a
 semicolon are allowed, the name is not case-sensitive); any other type, including the form type that `curl -d`
@@ -15333,7 +15334,7 @@ answers `store_unavailable` when it does not get it. Getting a database connecti
 | 200 imported versions are already stored | `409` `pack_limit` |
 | Otherwise | `201`, `Location: /api/v1/outbound/packs/<id>`, `already_stored` `false` |
 
-A version number below, or skipped after, the stored ones is stored like any other: the name and the version together must be new.
+A version number that is lower than a stored one, or that skips numbers, is stored like any other: the name and the version together must be new.
 The imported versions are counted across every name. No route and no other part of the product removes a stored pack
 or raises the limit, so the 200 are used up for good: import a release, not every build of a pipeline. To count what
 is stored, count the entries of `GET /api/v1/outbound/packs` whose `source` is `imported` (`total` counts the shipped
@@ -15357,8 +15358,8 @@ stored.
 
 A `200` says that the stored bytes, digest, name, version, registry version and number of definitions are the file's.
 `GET /api/v1/outbound/packs/{id}` compares every definition row as well, so it can answer `damaged` for a version that an
-import reported as already stored. A retry after an unclear answer is judged by the parser of the build that runs it: a
-file that this build's parser refuses answers `invalid_pack`, whether or not an earlier request stored it. In that case
+import reported as already stored. The parser reads the file before the store is asked, so a file that the
+parser refuses answers `invalid_pack` even when its bytes are already stored. In that case
 read `GET /api/v1/outbound/packs` and compare `digest`.
 
 ```bash
@@ -15430,7 +15431,7 @@ registry version, counts and digests, and the `origin` you gave.
 |---|---|---|
 | `400` | `invalid_sha256`, `invalid_origin`, `digest_mismatch`, `invalid_pack`, `name_reserved` | As above. A caller fault: nothing is stored |
 | `401` | | No valid credential, or a stale MFA proof (the step-up envelope) |
-| `403` | `not_administrator` | The caller holds `OutboundPack:Write` but does not hold the `Administrator` role itself: a custom role, a role held only through a group, a SAML session, an OIDC session while RBAC is off, or an elevated session |
+| `403` | `not_administrator` | The caller holds `OutboundPack:Write` but does not hold the `Administrator` role itself: a custom role, a role held only through a group, a SAML session that the step-up check let pass, an OIDC session while RBAC is off, or an elevated session |
 | `403` | | A service-scoped token, an engine principal or an MCP-tier token; no `OutboundPack:Write`; a cross-site cookie write |
 | `409` | `version_exists`, `pack_limit` | As above |
 | `411` | | No `Content-Length` (or a chunked body): refused by the body cap before the handler runs |
@@ -15444,7 +15445,8 @@ registry version, counts and digests, and the `origin` you gave.
 | `503` | | The `attempted` audit row cannot be written (`Sec-Audit-Failed`). This request stored nothing; retry |
 | `503` | | No `error.reason` and no `retry_after_ms`: the import seam is not wired, a fault that lasts until the server restarts. This request stored nothing |
 
-Every `503` except `outcome_unknown` carries the meaning given under **Unclear answers**. A `503` with the header
+Every `503` except `outcome_unknown` carries the meaning given under **Unclear answers**, also the `503` of the permission
+gate and of the step-up check, which have their own text. A `503` with the header
 `Sec-Audit-Failed` and the reason `outcome_unknown` means that the result row was lost as well.
 
 **Unclear answers.** Every `503` of the import except `outcome_unknown` means: this request stored nothing. If an

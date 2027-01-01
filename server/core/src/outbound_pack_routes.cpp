@@ -18,6 +18,7 @@
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
+#include <yuzu/log_token.hpp>
 
 #include "body_cap_policy.hpp" // the pre-routing twin of the two import limits
 #include "rest_a4_envelope_http.hpp"
@@ -229,7 +230,8 @@ void OutboundPackRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             const bool unavailable =
                 decision.outcome == revocation_source::AdminDecision::Outcome::kUnavailable;
             if (unavailable)
-                spdlog::warn("{}: {} (user={})", action, decision.audit_reason, session->username);
+                spdlog::warn("{}: {} (user={})", action, decision.audit_reason,
+                             ::yuzu::log_token(session->username));
             (void)detail::emit_behavioral_audit(deps_.audit_fn, req, res, action, "denied",
                                                 kTargetType, target, decision.audit_reason);
             if (unavailable)

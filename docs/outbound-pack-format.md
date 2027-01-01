@@ -141,8 +141,7 @@ them too, and no route removes them. If a secret was imported, change it at the 
 runbook](outbound-runbook.md#a-pack-that-was-imported-holds-a-password)).
 
 **What is recorded.** The version's row holds the bytes, the digest, the origin text as stated, the account name of the
-importer, the build and the time. The `origin` is kept for good, shown to every account with `OutboundPack:Read` and
-copied into the audit rows of the import, and it travels in the URL, where a proxy may log it: put no secret and no
+importer, the build and the time. The `origin` is kept for good, shown over REST to every account with `OutboundPack:Read` and copied into the audit rows of the import, and it travels in the URL, where a proxy may log it: put no secret and no
 person's name in it, and give a change number rather than a link that carries a token. The account name is personal data: the [runbook](outbound-runbook.md#erasing-the-name-of-the-account-that-imported-a-pack)
 says how a database administrator erases it. Each import writes audit rows ([audit
 log](user-manual/audit-log.md)).

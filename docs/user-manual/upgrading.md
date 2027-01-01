@@ -69,8 +69,8 @@ This describes the build on a fresh database.
   (the file as the raw body, at most 256 KiB, at most 200 imported versions). It needs `OutboundPack:Write` and an
   active account that holds the `Administrator` role directly: a local account or, while RBAC is on, an OIDC account. A
   custom role that holds `Write`, a role held only through a group, a SAML session and an elevated session are refused, so a
-  site whose administrators hold the role only through single sign-on groups needs one direct grant before anyone can import. An MFA-enrolled local
-  cookie session needs a fresh MFA proof; an account with no MFA enrolled and an API token pass that step, so a program
+  site whose administrators hold the role only through single sign-on groups needs one direct grant before anyone can import. An MFA-enrolled local cookie
+  session needs a fresh MFA proof; an OIDC session is judged by the MFA its identity provider reported and by `--mfa-enforcement`; a local account with no MFA enrolled and an API token pass that step, so a program
   that holds an administrator's API token can import: protect it like an administrator credential. The file's name must
   start with `custom_`. A file is checked for its shape by the same parser as the
   shipped packs and is shown as `imported, not checked by Yuzu`. It is stored for good: no route and no other part of the

@@ -2044,8 +2044,8 @@ file had no clear answer, that one may have stored it: send the same file again.
 | `400` `digest_mismatch` | The SHA-256 of the body is not the one you gave. The answer and the audit row show both. The usual cause is a client that changed the bytes: send the file with `curl --data-binary`, never `-d`, and work the digest out from the same file |
 | `400` `invalid_pack` | The parser refused the file. The answer and the audit row name the parser's fault and the place in the file, never a value. Correct the file at that place and import it again |
 | `400` `name_reserved` | The name does not start with `custom_`. Rename the pack so that it does |
-| `403` `not_administrator` | The caller does not hold the `Administrator` role itself: a role held through a group, a SAML session, an elevated session, a custom role and, while RBAC is off, an OIDC session are refused. Import with an account that holds the grant itself |
-| `403`, no `error.reason` | A service-scoped token, an MCP-tier token or an engine principal, or a caller without `OutboundPack:Write`, or a cross-site cookie write. Each refusal has its own message. An engine principal is refused by the central step-up check and leaves an `mfa.step_up.required` row, not an `outbound.pack.import` row |
+| `403` `not_administrator` | The caller does not hold the `Administrator` role itself: a role held through a group, an elevated session, a custom role and, while RBAC is off, an OIDC session are refused. Import with an account that holds the grant itself |
+| `403`, no `error.reason` | A service-scoped token, an MCP-tier token, an engine principal or a SAML session (the MFA step-up check refuses it), or a caller without `OutboundPack:Write`, or a cross-site cookie write. Each refusal has its own message. An engine principal is refused by the central step-up check and leaves an `mfa.step_up.required` row, not an `outbound.pack.import` row |
 | `409` `version_exists` | Another file with this name and version is stored. The answer gives its digest. Nothing was overwritten. Give your file a higher `version` |
 | `409` `pack_limit` | 200 imported versions are stored. See [The 200 limit](#the-200-limit-and-no-removal) |
 | `413`, `415` | The body is over 256 KiB or holds more than 20,000 JSON values, or its `Content-Type` is not `application/octet-stream` or `application/json` |
@@ -2059,8 +2059,8 @@ file had no clear answer, that one may have stored it: send the same file again.
 | `200` or `201` with the header `Sec-Audit-Failed` and `audit_persisted` `false` | The pack is stored; its result row was not written. Record the import yourself |
 
 An import whose answer never reached you (a dropped connection, a timeout) is the same case: send the same file
-again. A retry is judged by the parser of the build that runs it: if that parser refuses the file, the answer is
-`invalid_pack` whether or not an earlier request stored it. Then read `GET /api/v1/outbound/packs` and compare `digest`
+again. The parser reads the file before the store is asked: if it refuses the file, the answer is
+`invalid_pack` even when the bytes are already stored. Then read `GET /api/v1/outbound/packs` and compare `digest`
 with the SHA-256 of your file; `recorded_by` and `recorded_at` on the row tell you whether your request stored it. Bear in
 mind that the list answers `500` (`damaged`) when any one row holds a value this store never writes: then send the file again
 instead, which answers for that file alone.
@@ -2092,10 +2092,10 @@ SELECT l.pid, l.granted, a.state, a.xact_start, now()-a.xact_start AS open_for,
 The row with `granted` `t` is the holder. Read its state before you end it:
 
 - **`idle in transaction`**: its server stopped or vanished between two statements (a paused or lost host, a partition).
-  The PostgreSQL defaults (`tcp_keepalives_idle` 7200 seconds, `idle_in_transaction_session_timeout` 0) do not end such a session
-  soon. `SELECT pg_terminate_backend(<pid>)` rolls its import back; that import stored nothing, and the next import can take the lock.
-- **`wait_event` `SyncRep`**: the commit is waiting for a synchronous standby. The commit has already happened on this server.
-  Ending the session keeps the pack on this server, and it may be missing on the standby. A wait for a standby has no time
+  With PostgreSQL's defaults nothing ends such a session soon: `idle_in_transaction_session_timeout` is 0 (off), and the
+  first keepalive goes out after the operating system's time, 2 hours on Linux. `SELECT pg_terminate_backend(<pid>)` rolls its import back; that import stored nothing, and the next import can take the lock.
+- **`wait_event` `SyncRep`**: the commit is waiting for a synchronous standby. PostgreSQL has
+  already committed on its own side. Ending the session keeps the pack on this server, and it may be missing on the standby. A wait for a standby has no time
   limit from the server's statement timeout. Bring the standby back ([high-availability PostgreSQL](user-manual/ha-postgres.md)
   says when writes stall) rather than ending the session. After a failover, read `GET /api/v1/outbound/packs` and import the
   file again if its row is missing; the same file is stored once.
@@ -2125,9 +2125,8 @@ administrator can erase.
 
 At most 200 imported versions are stored, counted across every name. The 201st import is refused `409` `pack_limit`.
 Nothing in the product removes an imported version or raises the limit, the database refuses a `DELETE` and a `TRUNCATE` on the
-tables, and the limit has no setting. So a production database that reaches 200 cannot import again in this build, and every
-correction of a file uses another of the 200. Import a release, not every build of a pipeline, and do not let a script loop over
-an administrator's API token. A new database holds none, which is no remedy for a database that holds data you need. Do not switch
+tables, and the limit has no setting. So a production database that reaches 200 cannot import another version, and every correction of a file uses another of the 200. Import a release, not every build of a pipeline, and do not let a script loop over
+an administrator's API token. Do not switch
 the triggers off to remove a row: the one change this page gives for the tables is the erasure of an account name and an origin
 below.
 

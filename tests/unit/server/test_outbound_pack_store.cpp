@@ -3028,7 +3028,7 @@ TEST_CASE("pack import[pg]: a name without custom_ is refused before a connectio
           "[pg][outbound_pack_store]") {
     // Catches: a shipped name stored as imported, and a name check that needs the database.
     Fixture f(1);
-    auto held = f.pool->acquire(); // any statement would now be StoreUnavailable
+    auto held = f.pool->acquire(); // any statement would be StoreUnavailable
     REQUIRE(static_cast<bool>(held));
     std::vector<std::string> texts{pack_text("example_api", 1), pack_text("widget_table", 1),
                                    pack_text("customer_api", 1), pack_text("custom", 1)};
