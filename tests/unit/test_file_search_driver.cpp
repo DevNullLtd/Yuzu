@@ -4618,6 +4618,44 @@ TEST_CASE("file_search driver: a multi-name file the byte budget cuts is counted
     CHECK(complete(run));
 }
 
+TEST_CASE("file_search driver: a name the byte budget leaves out does not count against its folder",
+          "[file_search][file_search_driver][ntfs]") {
+    std::string deep;
+    for (int i = 0; i < 13; ++i)
+        deep += "/" + std::string(205, '%');
+    const auto name = [&](int i, std::size_t pad) {
+        return deep + "/yuzu-fs-control-" + std::to_string(1000 + i) + std::string(pad, 'x') + ".bin";
+    };
+    // The bytes of each of the first two names' rows, with `pad` more characters in every name.
+    const auto sizes = [&](std::size_t pad) {
+        NtfsRig n;
+        n.record(0, 100, 20, name(0, pad));
+        n.link(20, name(1, pad));
+        const Run run = search(n.rig, kCtl, "/C:");
+        const Strs match = rows_of_kind(run, "match|");
+        const Strs extents = rows_of_kind(run, "extents|");
+        REQUIRE(match.size() == 2);
+        REQUIRE(extents.size() == 2);
+        return std::pair{match[0].size() + extents[0].size() + 2, match[1].size() + extents[1].size() + 2};
+    };
+    // A size at which one file's names fill a slice's match budget one short of the folder's cap.
+    const auto [first, linked] = sizes(0);
+    const std::size_t each = (kMatchRowBudget + linked - first) / (kMaxMatchesPerDirectory - 1);
+    REQUIRE(each >= linked);
+    const std::size_t pad = each - linked;
+    NtfsRig n;
+    n.record(0, 100, 20, name(0, pad));
+    for (int i = 1; i <= static_cast<int>(kMaxMatchesPerDirectory); ++i)
+        n.link(20, name(i, pad));
+    n.record(0, 100, 21, name(900, pad));
+    const Run run = search(n.rig, kCtl, "/C:");
+    REQUIRE(run.slices.size() == 2);
+    CHECK(found(Run{{run.slices[0]}}).size() == kMaxMatchesPerDirectory - 1);
+    CHECK(found(Run{{run.slices[1]}}) == Strs{"/C:" + name(900, pad)});
+    for (const std::string& gap : rows_of_kind(run, "gap|"))
+        CHECK_FALSE(gap.ends_with("|match_cap"));
+}
+
 TEST_CASE("file_search driver: a cursor is bound to its source, and stands when the choice comes back",
           "[file_search][file_search_driver][ntfs]") {
     NtfsRig n;

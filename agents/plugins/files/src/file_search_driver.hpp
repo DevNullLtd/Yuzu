@@ -597,10 +597,6 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
                     }
                 }
             }
-            // With no filter the cap counts every name judged a match, counted once the facts above did not refuse
-            // its folder (a dataless refusal is no match). With a filter it counts REPORTED matches only, below.
-            if (!filtering)
-                ++made_per_dir[dir];
             std::string row = format_match_row(m);
             if (row.size() > kMaxMatchRowBytes || extents_row.size() > kMaxMatchRowBytes) {
                 // cannot be reported within the row bound
@@ -616,9 +612,8 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
             made_bytes += bytes;
             made_lines += lines;
             ++made_names;
-            // With a filter the folder's cap counts REPORTED matches only: counted here, when rows are made.
-            if (filtering)
-                ++made_per_dir[dir];
+            // The folder's cap counts reported matches only: a name that made no row takes none of it.
+            ++made_per_dir[dir];
             made_rows.push_back(std::move(row));
             if (!extents_row.empty())
                 made_rows.push_back(std::move(extents_row));
