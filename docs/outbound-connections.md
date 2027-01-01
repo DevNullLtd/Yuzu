@@ -105,7 +105,8 @@ The destination must be a public address. The same rules apply to the token endp
   tier of a connection (`DestinationPolicy::public_only`) is the one a sender must vet every
   resolved address under, at send time.
 - The same rules apply to every call to the destination: a send, a token request, the test of a
-  staged credential and the check made when a connection is written. A send or a token request
+  staged credential, the check of a class C request, the duplicate look of a delivered request and
+  the check made when a connection is written. A send or a token request
   that finds the own addresses unknown sends nothing and ends `not_sent`; the request is tried
   again. A credential test answers `unavailable` and the operator repeats it. A write answers
   `503` (`own_addresses_unavailable`).

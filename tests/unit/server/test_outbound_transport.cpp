@@ -2591,6 +2591,42 @@ TEST_CASE("outbound_transport: an unreadable or missing own-address set is NotSe
     CHECK(l.accepted() == 0);
 }
 
+TEST_CASE("outbound_transport: a refused destination is refused with a client certificate too, and "
+          "the certificate is never shown",
+          "[outbound_transport][outbound_address_rules][outbound_client_certificate]") {
+    const ClientFixture fx;
+    fv::Listener l{asking_listener(fv::ClientAuth::Required, fx.pki.root.cert_pem)};
+    REQUIRE(l.ok());
+    const auto settings = fx.settings();
+    const auto identity = fx.identity(settings);
+    REQUIRE(identity);
+    const auto reads = std::make_shared<std::atomic<int>>(0);
+    struct Case {
+        const char* what;
+        std::shared_ptr<const AddressRules> rules;
+        R want;
+    };
+    const std::vector<Case> cases{
+        {"an own address", own_rules({{"127.0.0.1"}}, reads), R::DestinationRefused},
+        {"the set could not be determined", own_rules(std::nullopt, reads),
+         R::DestinationResolverBusy},
+    };
+    for (const auto& c : cases) {
+        CAPTURE(c.what);
+        reads->store(0);
+        HookCounter hooks;
+        ob::HttplibOutboundTransport t(with_rules(hooks, c.rules), fixed_lookup({"127.0.0.1"}),
+                                       std::make_shared<net::ResolverPool>());
+        const auto tr = timed_send(t, identity_request(l, settings, identity), deadline_in(3s));
+        YUZU_CHECK_SEND(tr.r, O::NotSent, c.want);
+        CHECK(tr.r.attempts == 0);
+        CHECK(reads->load() == 1);
+        CHECK(hooks.calls->load() == 0); // no client object existed
+    }
+    std::this_thread::sleep_for(kQuiet);
+    CHECK(l.accepted() == 0);
+}
+
 TEST_CASE("outbound_transport: the warning for an unreadable own-address set names the cause, "
           "the host and no address, once per host",
           "[outbound_transport][outbound_address_rules]") {

@@ -4349,6 +4349,45 @@ TEST_CASE("outbound connection routes[pg]: a client certificate whose key cannot
     CHECK(h.call("POST", kBase, create.dump())->status == 201);
 }
 
+TEST_CASE("outbound connection routes[pg]: with a client certificate and an unreadable own-address "
+          "set, the key is judged first and each refusal writes one row",
+          "[pg][outbound_connection_routes][outbound_client_cert][outbound_address_rules]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    yuzu::test::ClientIdentityFixture fixture;
+    yuzu::test::CountingIdentitySource source{fixture.source()};
+    OwnSet own;
+    own.unknown = true;
+    Harness h;
+    h.identities = &source;
+    h.rules = own.rules();
+    h.start();
+    auto body = create_body("mtls");
+    body["tls"] = client_tls_object(fixture);
+
+    // Both faults: the key answers, before any lookup or read of the own set.
+    fixture.remove_key();
+    const auto both = h.call("POST", kBase, body.dump());
+    INFO(both->body);
+    CHECK(both->status == 400);
+    CHECK(reason_of(*both) == "bad_client_key");
+    CHECK(h.lookups->load() == 0);
+    CHECK(own.reads == 0);
+    REQUIRE(h.audit.size() == 1);
+    CHECK(h.audit[0].result == "denied");
+
+    // The key mended: the own set answers.
+    fixture.write_key();
+    h.audit.clear();
+    const auto blind = h.call("POST", kBase, body.dump());
+    INFO(blind->body);
+    CHECK(blind->status == 503);
+    CHECK(reason_of(*blind) == "own_addresses_unavailable");
+    CHECK(own.reads == 1);
+    REQUIRE(h.audit.size() == 1);
+    CHECK(h.audit[0].result == "failure");
+    CHECK(h.count() == 0);
+}
+
 TEST_CASE("outbound connection routes[pg]: a client certificate with no key source is a 503 and "
           "stores nothing",
           "[pg][outbound_connection_routes][outbound_tls][outbound_client_cert]") {

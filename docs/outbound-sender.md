@@ -307,8 +307,9 @@ logged as a warning and tried again at the next pass. One pass ends at most 20 o
 check timed out: the owed row is the one for the unclear send, and the only trace of the timeout is the
 cleared check and a count in the server log. A check that was never sent can also reach its deadline:
 while an outcome audit row is owed, a check is not claimed, and a paused connection, an open circuit,
-a held quota group or a missing leader hold it as well, so `probe_timed_out` does not prove that a check
-ran. Until the sweep ends a check past its deadline, the request counts as held in the needs-resolution
+a held quota group, a client key that cannot be used, a client certificate that is out of date or a
+missing leader hold it as well. A check whose destination is refused, or that finds this server's own
+addresses unreadable, is not sent either. So `probe_timed_out` does not prove that a check ran. Until the sweep ends a check past its deadline, the request counts as held in the needs-resolution
 gauges (its age taken from the deadline) and not as open in `yuzu_server_outbound_probes_open`.
 With no leader nothing sweeps; `delivered` and
 `abandon` do not need the sweep and still work.
