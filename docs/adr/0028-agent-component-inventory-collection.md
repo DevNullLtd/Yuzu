@@ -1797,8 +1797,9 @@ An on-demand action is a separate walk of one kind with its own 43 seconds of wa
 legs of the coverage filter (the REST filter ships; the MCP twin is a recorded exception).
 
 **What is not measured.** How long a cycle takes on a real host, how many entries it examines and how
-often each bound is reached are not measured, and no pilot figure or percentile is claimed. The cost of
-the last cycle is published per device (`cycle_entries`, `cycle_ms`) and the share of devices at a limit
+often each bound is reached are not measured, and no pilot figure or percentile is claimed. Each device
+publishes `cycle_entries` and `cycle_ms`, the totals so far of the pass whose slice answered last (a refused
+slice writes neither), and the share of devices at a limit
 is the gauge `yuzu_software_facet_devices_at_limit`, behind the warning alert
 `YuzuInventoryComponentCycleAtLimit`, which is the kill criterion for the daily collection. The
 reference is [The Daily Sync](../user-manual/daily-sync.md).
