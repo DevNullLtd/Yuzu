@@ -397,7 +397,7 @@ A mutation may carry a `job` (`JobDecl`; in a pack the `job` object, see
 call only starts a job at the vendor. It holds the pointer to the job reference in the start answer
 (`reference`, not the root), the id of the read that asks about the job (`poll`), the wait between two
 asks (`interval`, 10 seconds to 1 hour), the longest total wait (`max_wait`, 1 minute to 7 days), the
-statement `failed_has_no_effect` and four sets of 1 to 4 conditions: `succeeded`, `failed` and `running`
+statement `failed_has_no_effect` and four sets of conditions: `succeeded`, `failed` and `running`
 (1 to 4 each) and `partial` (0 to 4). The validator refuses:
 
 - a `job` on a read, on a `repeat_safe` mutation or on a class C mutation (`JobFault`, place `job`). Only class D (`none`) and class A (`receiver_dedup`) carry one: the
@@ -413,8 +413,9 @@ statement `failed_has_no_effect` and four sets of 1 to 4 conditions: `succeeded`
 - a `job_started` rule on a read, on a mutation without a `job` or outside 200-202
   (`RuleOutcomeNotAllowed`);
 - in a definition with a `job`, a `delivered` rule whose range meets that of a `job_started` rule, or a
-  `rejected` rule whose range meets 200-299, that names no value (`RuleOutcomeNotAllowed`; see "Outcome
-  rules" above);
+  `rejected` rule whose range meets 200-299, that names no value (`RuleOutcomeNotAllowed`; a `rejected`
+  rule with no pointer and no `eq` or `in` condition on a pointer is `RejectedOn2xxNeedsPointer`, as in
+  any definition; see "Outcome rules" above);
 - in `validate_definitions`, after every member passed on its own: a `poll` that names no member that
   is a job poll (`JobFault`, `job.poll`), and, for one job, the lists read by the poll's own rules and
   by the four sets together being more than `kMaxConditionListsPerDefinition` (`ConditionFault`, place

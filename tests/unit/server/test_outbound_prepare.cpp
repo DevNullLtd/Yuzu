@@ -487,7 +487,7 @@ TEST_CASE("T-JOB classify_send_result: a definition with a job never assumes an 
         }
         CHECK(v.verdict.evaluation.outcome == want);
         CHECK_FALSE(v.verdict.job.has_value());
-        // The plain definition reads the same transport result as before: assumed.
+        // A definition without a job reads the same transport result as assumed.
         if (row.outcome == SendOutcome::EffectAssumed)
             CHECK(classify_send_result(plain, result, ctx()).verdict.evaluation.outcome ==
                   Out::EffectAssumed);

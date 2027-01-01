@@ -158,7 +158,8 @@ rules refuse it in a path segment, a header or a definition without `matches`, o
 as `key_filter_fault`, and in a body template as `bad_placeholder`. `{"$job_ref":true}`, for registry
 version 8, stands for the reference of a started job. It is accepted only as a whole path segment or a whole
 query value of a poll read (see [Jobs](#jobs-a-mutation-that-starts-a-job)), and its value must be `true`. The
-definition rules refuse it anywhere else, a header part and a body template included, as `job_ref_fault`.
+definition rules refuse it anywhere else, a header part and the body template of a POST, PUT or PATCH
+included, as `job_ref_fault` (any body template on a GET is `body_not_allowed`).
 
 **Variable**: `name`, `type` (`string`, `integer`, `boolean`) and `data_class` (`operational`,
 `personal`) are required. A `string` also requires `max_len` (1 to 4096); an `integer` requires
@@ -374,7 +375,8 @@ sent:
 A rule names a value when it has a `literal` that is not null, or a `when` condition on a `pointer` with
 `eq` or `in` whose value is not null. A bare `pointer`, a `ne`, a comparison of order (`lt`, `le`, `gt`,
 `ge`), a `count` and a null name none. The order of the rules does not matter. A rule of these two kinds
-that names no value is `rule_outcome_not_allowed`, at `rules[<i>]`. Without it a `delivered` rule could
+that names no value is `rule_outcome_not_allowed`, at `rules[<i>]` (a `rejected` rule with no pointer and no `eq` or `in` condition on a pointer is `rejected_on_2xx_needs_pointer`, as in any definition).
+Without this check a `delivered` rule could
 read an answer that only says a job was started as finished, and a `rejected` rule could read it as
 refused: the request would end `dead`, and a `dead` request can be replayed, which starts a second job.
 Allowed, for example: a `delivered` rule on 200 beside a `job_started` rule on 202; a `delivered` rule on
@@ -575,8 +577,8 @@ The server accepts packs that state registry version 6, 7 or 8 (`kMinOutboundReg
 `registry_version_too_old` (the pack must be revised). A pack may use only what its stated version
 has: `when` in a version 6 pack is `unknown_key`, and `first_element` is `unknown_name`. In a pack that
 states version 6 or 7, `job` is `unknown_key`, `{"$job_ref":true}` in a path segment, a query value or a
-header part is `bad_part`, and the outcome `job_started` is `unknown_name`: state 8. A `$job_ref` in a body
-template is `job_ref_fault` whatever version the pack states. The stated
+header part is `bad_part`, and the outcome `job_started` is `unknown_name`: state 8. A `$job_ref` in the
+body template of a POST, PUT or PATCH is `job_ref_fault` whatever version the pack states. The stated
 version is part of the pack's bytes and of its digest, so do not raise it in a pack that uses nothing
 new: requests queued under the other bytes would end `dead`, reason `pack_changed`, and a caller that
 repeats a submit with the same key gets `key_conflict`.

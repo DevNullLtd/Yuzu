@@ -156,8 +156,9 @@ of a class C request"); it never sends the mutation again. The table below is fo
 mutation (see the [pack format](outbound-pack-format.md#jobs-a-mutation-that-starts-a-job)), the sender
 settles it as the ambiguous send of the row above: `needs_resolution`, reason `ambiguous_send`, never
 `delivered`. The request keeps its queue slot and its ordering key until an operator resolves it. The
-sender stores no job reference and sends no read that asks about the job. The attempt record and the
-outcome audit row are those of any unclear send: the reason `ambiguous_send`, and `has_ref=false`. A read that holds a job
+sender stores no job reference and sends no read that asks about the job. The attempt record
+(result `ambiguous`) and the outcome audit row (reason `ambiguous_send`, `has_ref=false`) are those of any
+unclear send. A read that holds a job
 reference cannot be submitted: the enqueue service refuses it as `definition_not_allowed`, and the sender
 refuses a stored request that names one the same way (the request ends `dead`), before it opens the
 credential.

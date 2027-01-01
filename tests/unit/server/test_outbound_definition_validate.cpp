@@ -2664,7 +2664,7 @@ TEST_CASE("job: a repeat-safe mutation, class C and a read may not carry one",
     poll.job = job_decl();
     expect_fault(poll, Code::JobFault, "job");
 
-    // Without the job block the same definitions are what they were.
+    // Without the job block the same definitions are valid.
     CHECK(code_of(mutation_c()) == std::nullopt);
     CHECK(code_of(read_plain()) == std::nullopt);
 }
@@ -2867,7 +2867,8 @@ TEST_CASE("job: a delivered rule that meets the job start and a rejected rule on
     const auto bad = Code::RuleOutcomeNotAllowed;
     const OutcomeRule delivered{200, 299, std::nullopt, std::nullopt, RuleOutcome::Delivered};
     const OutcomeRule rejected{200, 299, ptr("/status"), std::nullopt, RuleOutcome::Rejected};
-    // A literal and a condition that name no value, and a condition that names one.
+    // Rules that name no value: no condition, a bare pointer, a null literal, `ne`, an ordered
+    // comparison, `eq` null and a count.
     const auto refused_delivered = {
         delivered,
         OutcomeRule{200, 299, ptr("/status"), std::nullopt, RuleOutcome::Delivered},
