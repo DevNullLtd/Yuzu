@@ -112,7 +112,10 @@ The stored list shows every version this database holds, and it does not mark th
 The server's own version of a pack is the one named in the start log line `OutboundPackStore: pack <name> version <n>
 recorded` (or `already recorded`, with its digest): the stored version with that name, version and digest is the
 one in use. A connection can allow only a definition of a pack the server ships, and a version the server does not
-ship cannot be sent from, so the stored list is not a list of what a connection may allow. Each allowed definition in a connection read shows
+ship cannot be sent from, so the stored list is not a list of what a connection may allow. An imported pack (`source`
+`imported`, shown as `imported, not checked by Yuzu`) is stored but cannot be named in the allowed list: a definition of a
+pack that is not among the packs that ship with the server is refused as an unknown definition, and nothing sends from an
+imported pack ([how a pack is imported](../outbound-pack-format.md#importing-a-pack)). Each allowed definition in a connection read shows
 `available`. The stored bytes are not used for sending. A version that reads
 `readable` `false`, for example one that states a registry version below the lowest one that the server accepts, shows its definition ids from the
 stored rows only. `recorded_at` and `recorded_build` are the time and the build with which this database first

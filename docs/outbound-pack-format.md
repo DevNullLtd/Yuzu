@@ -10,7 +10,8 @@ may hold is judged by `validate_definitions`; the rules are in
 
 One pack ships, [`servicenow_table`](outbound-servicenow-pack.md). A request is sent only when an
 administrator has created a connection that allows one of its definitions and has submitted a request
-for it.
+for it. An administrator can also [import a pack file](#importing-a-pack), which the server stores
+and nothing sends from.
 
 The format can declare the guarantee class `probe_reconcile` (class C) and the check request it
 needs ([Class C](#class-c-probe_reconcile-and-its-check-request)). The server parses and validates
@@ -27,7 +28,7 @@ the class.
 ## Adding a pack
 
 1. Put the file at `content/packs/<name>.json` (any `*.json` under `content/packs/` is an outbound
-   pack).
+   pack). The pack's name must not start with `custom_`: that prefix is the imported packs'.
 2. Rebuild the server. `server/core/scripts/embed_content.py` embeds the file's bytes unchanged
    (`kBundledOutboundPacks`). The build fails on a file that holds a non-ASCII byte, a NUL, a CR or
    the sequence `)BCT"` (write non-ASCII text as `\uXXXX`), and on two files with the same name.
@@ -51,6 +52,8 @@ and add a new entry; never edit the digest of an entry that exists, and keep the
 gate `tests/test_outbound_pack_digests.py` fails when:
 
 - a shipped pack's name, version and digest are not listed;
+- a shipped pack's name, or a list entry's name, starts with `custom_`, which only an imported pack may (the file and
+  the entry each fail);
 - a name and version, or a digest, is listed twice;
 - the list is malformed (an unknown key, a version below 1, a digest that is not 64 lower-case hex
   digits).
@@ -79,7 +82,7 @@ An operator with `OutboundPack:Read` can list the stored versions and open one: 
 list and one version without the request path of a definition, the source reference and the recording
 account. A version's answer shows each definition's id, effect, guarantee class, method and variables,
 so a pack's definition ids can be read without SQL. The `source` column has the values `shipped` and
-`imported`; this server records only shipped packs. An answer is built from the stored bytes, which the
+`imported`; `source_note` says in words which one a version is. An answer is built from the stored bytes, which the
 server parses with the same parser as at start. When the bytes parse, the answer checks the
 stored name, version, pack format and registry version and the stored definition rows against the pack's: a difference in
 name, version, pack format, registry version, count, order, id, effect or class, bytes that
@@ -93,7 +96,50 @@ is not proof that a row is unaltered; the runbook lists [what no read check
 shows](outbound-runbook.md#a-stored-pack-reads-as-damaged). See the [REST
 reference](user-manual/rest-api.md#outbound-packs) and the [runbook](outbound-runbook.md#a-stored-pack-reads-as-damaged).
 
-The comparison covers the bytes and digest of the versions this server ships, and nothing else.
+The comparison covers the bytes and digest of the versions this server ships, and nothing else. An imported version is
+not compared with anything.
+
+## Importing a pack
+
+An administrator can store a pack file with `POST /api/v1/outbound/packs` (the [REST
+reference](user-manual/rest-api.md#outbound-packs) has the parameters, the limits and every answer). The file is the
+body, as raw bytes, with its SHA-256 and a statement of where it came from (`origin`). The server checks it with the
+same parser that reads its own packs, stores the exact bytes for good and records the account that imported it. A
+stored pack can be listed and read with the stored-pack reads. **Nothing sends from an imported pack**: the sender,
+the connection checks and the replay preview use only the packs that ship with the server, so a connection cannot
+name a definition of an imported pack in its allowed list: the server refuses it as an unknown definition. No route
+removes an imported pack, and at most 200 imported versions are stored.
+
+**The name.** The name of an imported pack must start with `custom_`, and the name of a pack that ships with the server
+never does (`tests/test_outbound_pack_digests.py` refuses a shipped file whose name starts with it). An import whose
+name does not start with `custom_` is refused with `name_reserved`. Someone who copies a shipped pack and changes it
+must give the copy a new name that starts with `custom_`. The copy is a different pack, and a connection that allows
+the shipped one does not allow it. A name and version that is already stored with other bytes is refused
+(`version_exists`); give the file a higher `version`. The same bytes sent again answer `already_stored`.
+
+**What a pack decides.** A pack is not only a description: a send follows what the pack declares. The pack decides:
+
+- which fields of a request, and which parts of an answer, leave Yuzu (the path, the headers, the body template and the variables that fill them);
+- what counts as delivered (the response rules and conditions);
+- whether a write is safe to repeat (the guarantee class and its evidence note);
+- which variables are marked personal, and so which values a preview masks.
+
+**The checks cover shape, not truth.** The parser refuses a file whose keys, types, limits, registry version or
+definitions are not valid. It cannot tell whether a declared class is true of the vendor, whether a response rule
+means delivered, whether a variable marked as not personal is not personal, or whether a path goes where the file's
+author says. The `sha256` shows that the file arrived as sent, not who wrote it. An imported pack is therefore shown as
+`imported, not checked by Yuzu`. Read a file's definitions before you
+import it, because what it decides is stored for good.
+
+**Never put a secret in a pack.** A pack holds no credential: a credential belongs to a connection. The text of a
+file is not scanned for one. The server stores the exact bytes of what it is sent for good, a database backup keeps
+them too, and no route removes them. If a secret was imported, change it at the vendor ([the
+runbook](outbound-runbook.md#a-pack-that-was-imported-holds-a-password)).
+
+**What is recorded.** The version's row holds the bytes, the digest, the origin text as stated, the account name of the
+importer, the build and the time. The account name is personal data: the [runbook](outbound-runbook.md#erasing-the-name-of-the-account-that-imported-a-pack)
+says how a database administrator erases it. Each import writes audit rows ([audit
+log](user-manual/audit-log.md)).
 
 A pack whose bytes change under the same `version` is a different pack to the sender: a request
 records the pack's digest when it is queued, and a request whose pack has another digest when it is

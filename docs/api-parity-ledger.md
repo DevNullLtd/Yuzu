@@ -228,7 +228,7 @@ raw route is tracked by `#5856` (revisit by 2026-11-14).
 
 **Execution target list route and its MCP twin.** `GET /api/v1/executions/{id}/targets` (one page of a run's recorded target list, including the devices the dispatch never reached) is twinned by the MCP tool `get_execution_targets`, which reads through `ExecutionTracker::get_targets_checked`, admits through `execution_targets_visible` and builds its body with the route's builder. A twinned v1 route carries no ledger row. The 2026-12-15 entry of `docs/adr/1005-headless-platform-use-case-engines.md` removes its exception row and records where the tool differs from the route.
 
-**Stored outbound pack routes and their MCP twins.** `GET /api/v1/outbound/packs` and `GET /api/v1/outbound/packs/{id}` are read by the MCP tools `list_outbound_packs` and `get_outbound_pack`; both surfaces use the securable `OutboundPack:Read` and the same view functions, and MCP leaves out each definition's request path, `source_ref` and `recorded_by` and names them in `omitted_fields`. `GET /api/v1/outbound/packs/{id}/content` (the exact stored bytes, as an attachment) has no MCP twin: it is one v1-keyed `exception:#10490 revisit:2027-03-31` row (ADR-1005, 2026-12-31 entry; ADR-owner acceptance pending), and the untwinned baseline counts it (193).
+**Stored outbound pack routes and their MCP twins.** `GET /api/v1/outbound/packs` and `GET /api/v1/outbound/packs/{id}` are read by the MCP tools `list_outbound_packs` and `get_outbound_pack`; both surfaces use the securable `OutboundPack:Read` and the same view functions, and MCP leaves out each definition's request path, `source_ref` and `recorded_by` and names them in `omitted_fields`. `GET /api/v1/outbound/packs/{id}/content` (the exact stored bytes, as an attachment) has no MCP twin: it is one v1-keyed `exception:#10490 revisit:2027-03-31` row (ADR-1005, 2026-12-31 entry; ADR-owner acceptance pending), and the untwinned baseline counts it. `POST /api/v1/outbound/packs` (import a pack file) has no MCP twin either: it is a second v1-keyed `exception:#10490 revisit:2027-03-31` row (ADR-1005, 2027-01-01 entry; ADR-owner acceptance pending), because MCP never imports a pack, and the baseline counts it too (194). Both MCP reads carry `source_note`, the field that says an imported pack is not checked by Yuzu.
 
 ## Summary
 
@@ -259,12 +259,12 @@ raw route is tracked by `#5856` (revisit by 2026-11-14).
 | ota | 15 | 1 | 14 |
 | enrollment | 21 | 4 | 17 |
 | crypto | 5 | 5 | 0 |
-| other | 92 | 38 | 54 |
-| **Total** | **366** | **173** | **193** |
+| other | 93 | 38 | 55 |
+| **Total** | **367** | **173** | **194** |
 
-Registered `/api/vN/*` routes: 351. OpenAPI `paths` entries: 350. Missing from OpenAPI: 1 (1 carried in `check-api-parity.py`'s `ALLOWLIST_OPENAPI_MISSING` pending F2, 0 unallowlisted). MCP tools: 282.
+Registered `/api/vN/*` routes: 352. OpenAPI `paths` entries: 351. Missing from OpenAPI: 1 (1 carried in `check-api-parity.py`'s `ALLOWLIST_OPENAPI_MISSING` pending F2, 0 unallowlisted). MCP tools: 282.
 
-Ratchet baseline (untwinned rows; shrinks as routes are twinned, or rises only with a reviewed reason stated in the change that raises it): 193. Generic `planned:#2146` placeholder baseline (shrinks only; a new row names a specific issue): 57.
+Ratchet baseline (untwinned rows; shrinks as routes are twinned, or rises only with a reviewed reason stated in the change that raises it): 194. Generic `planned:#2146` placeholder baseline (shrinks only; a new row names a specific issue): 57.
 
 <!-- END GENERATED -->
 

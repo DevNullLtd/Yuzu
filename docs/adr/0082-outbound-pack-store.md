@@ -188,7 +188,8 @@ except the three below.
 - **REST shows every field.** MCP leaves out three kinds of text that a person outside this server may have
   written: the account in `recorded_by`, the `source_ref`, and the request path of each definition. The MCP
   answer names what it left out (`omitted_fields`) so that a reader does not take the absence for an empty
-  value. This server records only shipped packs, so `recorded_by` is empty on every row it writes.
+  value. `recorded_by` is empty on every shipped row; an imported row holds the importing account's name (the update of
+  2027-01-01 below).
 - **The content route has no MCP twin.** The bytes are a file of up to 1 MiB that carries text the pack's
   author wrote, and MCP answers with structured results, not downloads. It is an exception recorded in the
   ADR-1005 ledger (#10490, revisit 2027-03-31), with ADR-owner acceptance pending.
@@ -250,3 +251,64 @@ does not stop the database role that owns the tables, which can alter a table, s
 it back between two starts; the check runs at start and no more often. Decision 4's statement of true
 strength covers these checks as it covers the others. The repair of a switched-off foreign-key trigger is the table
 owner's, in one transaction (the runbook), and needs no superuser.
+
+## Update, 2027-01-01: an administrator can import a pack
+
+**Decisions this update changes.** Decision 9 (storage only: an import route exists; there is no
+activation and no removal, and nothing sends from the store), decision 3 (the open question of an imported pack whose
+bytes a release ships), decision 4 (the cost of derived columns), decision 8 (the account name and its erasure, and removal of an imported version) and the
+statement in the update of 2026-12-31 that the change that adds import decides the read audit and reviews
+`OutboundPack:Write`. The text above stays as it was ruled.
+
+**Import.** `POST /api/v1/outbound/packs?sha256=<64 hex>&origin=<text>` takes the pack file as the raw body (no MCP tool:
+MCP never imports, and the ADR-1005 ledger records it). The server checks, in this order and before it stores a byte:
+the size (256 KiB), the form of `sha256` and `origin`, the SHA-256 of the body against `sha256`, the engine's one pack
+parser, and the name. It then takes one advisory lock so that imports take turns, and in one transaction looks up the
+version, refuses a clash or the limit of 200 imported versions, stores the row and its definition rows, reads them back
+and commits. The same bytes sent again answer the stored row (`already_stored`), so a lost answer is safe to repeat.
+The same name and version with other bytes is refused and never overwritten. The store's schema stays at version 1: no
+migration. An `outbound.pack.import` audit row `attempted` is written before the store is touched (no row, no write),
+then a row for the result.
+
+**Decision 3, answered by a name rule.** The name of an imported pack must start with `custom_`, and no shipped pack's
+name may (the digest gate in the repository refuses one). The name is inside the bytes, so an imported pack and a
+shipped pack can never hold the same digest: the unique key on `digest` stays, with no per-source key and no migration.
+A release can never ship a name that an imported pack holds, so a connection that allows a pack by its name can never
+end up running an imported pack. A copy of a shipped pack must be renamed.
+
+**Decision 4, the cost of definition rows.** The import adds no derived column, so that cost does not arise. An
+imported version has no copy in the server to compare with: a read checks its bytes against the stored digest, and a
+change by the role that owns the tables that keeps the two in step is not noticed.
+
+**Decision 8, the account name.** For an imported row `recorded_by` holds the account name of the administrator who
+imported it, so that the record outlives the audit row, which expires. The name is personal data. It is erased by a
+database administrator, on the table owner's role, by one statement in one transaction that switches the row guard
+off and on again; the runbook gives it, following the access-review redaction procedure, and says that the statement
+has not been run and that database backups keep a copy. Yuzu writes no audit row for the erasure. No route removes an
+imported version and none is written: the limit of 200 bounds the growth, and the runbook says what to do when an
+imported file holds a secret (change it at the vendor). A removal is not decided here.
+
+**Read audit.** A successful read of the stored packs writes no audit row on REST, as for the connection reads: the
+reads need `OutboundPack:Read`, held by `Administrator` only and in the authorization topology floor, so the readers
+of an imported row's account name, origin text and bytes are administrators. A refused read writes the usual
+`auth.permission_required` row. The MCP reads write their usual `mcp.<tool>` row and leave out the account name, the
+origin text and the request paths.
+
+**`OutboundPack:Write`: held authority, and a real administrator.** `Write` is used by the import only.
+Holding it is not enough: the import also needs a durable `Administrator` role, by the shared administrator check that the
+certificate revocation sources use, read again just before the store is written. A custom role that holds `Write` is
+refused, and so is an administrator who holds the role only through a group. A service-scoped token, an engine
+principal and an MCP-tier token are refused before the permission is asked. The route is a `kRequired` MFA step-up
+row, and an administrator's own API token passes that step as on every such route. One person is enough: nothing can use the
+pack. `Delete` is held by `Administrator` and is used by nothing.
+
+**What "imported" means.** The parser checks the shape of the file, and the digest shows that it arrived as sent.
+Neither shows who wrote it or that what it declares is true: which fields leave Yuzu, what counts as delivered, whether a
+write is safe to repeat and which variables are personal are the file's statements. Every answer says `imported, not
+checked by Yuzu` (`source_note`). The bytes are
+stored for good, a secret in a file is not found by any scan, and backups keep them.
+
+**Nothing uses an imported pack.** The catalogue that the sender, the connection checks, the connection allowed lists
+and the replay preview use is built from the packs that ship with the server, and the import does not add to it. The
+start comparison does not look at an imported version. An imported pack is never overwritten, never has a shipped
+name, and is used by nothing that sends.

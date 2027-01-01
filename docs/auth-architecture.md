@@ -904,16 +904,16 @@ Full design: `docs/auth-mfa-design.md`. Summary:
 - **Step-up on high-risk surfaces** — `cfg.mfa_step_up_window_secs` (300 s
   default) controls how long after a TOTP proof high-risk endpoints
   accept the session as "stepped up." PR 2 introduced the gate on 11
-  sites and the `/login/mfa/stepup` proof route; it covers 64 mutating
-  routes (61 enforced by the chokepoint plus the 3 JIT-elevation routes) (user delete and role change, token, session, engine-principal,
+  sites and the `/login/mfa/stepup` proof route; it covers 65 mutating
+  routes (62 enforced by the chokepoint plus the 3 JIT-elevation routes) (user delete and role change, token, session, engine-principal,
   RBAC-assignment and enforcement-toggle lifecycle, password reset and
   unlock, Guardian rule write / push / policy-generation raise and guard update / delete,
   Guardian Baseline create / update / deploy / delete,
   removals-feed epoch bump, outbound request submit, outbound batch submit,
   software-package write, software-deploy start, approval approve and reject
   (`POST /api/approvals/{id}/approve|reject`), MFA recovery-code
-  regeneration and MFA disable, JIT elevation). 61 are enforced by the
-  central chokepoint described under "MFA step-up chokepoint" below (59
+  regeneration and MFA disable, JIT elevation). 62 are enforced by the
+  central chokepoint described under "MFA step-up chokepoint" below (60
   `kRequired` rows and the 2 `kFactorCredential` rows, MFA recovery-code
   regeneration and MFA disable); the three JIT-elevation routes apply their
   own stricter gate in the handler.
@@ -952,11 +952,11 @@ by each handler.
 - **One table.** `step_up_policy.hpp`'s `kStepUpPolicy` classifies every
   mutating (`POST`/`PUT`/`PATCH`/`DELETE`) route by its exact `(method,
   registered pattern)`; there are no prefixes or wildcards. The classes are
-  `kRequired` (a fresh proof is needed; 59 rows), `kFactorCredential` (the two
+  `kRequired` (a fresh proof is needed; 60 rows), `kFactorCredential` (the two
   rows that issue or retire a second factor, recovery-code regeneration and MFA
   disable: a fresh proof bound to the current factor, a local interactive
   session only, and never the window-0 hatch; a `static_assert` closes the class
-  to those two rows, which together with the 59 are the 61 enforced routes),
+  to those two rows, which together with the 60 are the 62 enforced routes),
   `kOwnGate` (the three JIT-elevation routes,
   whose handler applies a stricter gate that the chokepoint leaves alone),
   `kExempt` (a recorded reason: pre-session, self-service, read-shaped,
@@ -964,7 +964,7 @@ by each handler.
   class (`kPendingRuling`) for routes whose classification is still being
   decided, which the chokepoint treats as exempt: 73 REST rows today, a count
   pinned in a `static_assert` (`kPendingRulingMax`) that can only shrink. The
-  table has 288 mutating REST rows: 59 `kRequired`, 2 `kFactorCredential`, 3 `kOwnGate`,
+  table has 289 mutating REST rows: 60 `kRequired`, 2 `kFactorCredential`, 3 `kOwnGate`,
   151 `kExempt` and 73 `kPendingRuling`. Policy fragment create and re-approve, the two routes
   that store a fragment's authorised-pair record, are exempt under their own class
   (`kPolicySnapshotApproval`, owner ruling 2026-12-02); the rest of the policy routes are
@@ -1038,10 +1038,10 @@ by each handler.
   (`result=denied`, detail `engine_session_denied`) and its older body text
   are no longer produced there, so SIEM rules keyed on them need updating.
   `--mfa-step-up-window-secs 0` (or less) disables the stale-proof requirement and
-  the binding check on the 59 `kRequired` rows, but neither the engine denial nor
+  the binding check on the 60 `kRequired` rows, but neither the engine denial nor
   the null-store check below. The escape hatch precedes the SAML denial and the
   store read in `decide_step_up`, so at a window of 0 or less SAML sessions pass
-  all 59 `kRequired` routes and the authentication store is not read; no stale
+  all 60 `kRequired` routes and the authentication store is not read; no stale
   proof is refused (so none is recorded), while engine denials and unwired-store
   refusals are still recorded. The two `kFactorCredential` rows ignore the hatch:
   they always use the approver window (`min(window, 300)`, and 300 when the
@@ -1135,7 +1135,7 @@ by each handler.
   calls may be deleted once handlers consume the centrally resolved session or the
   repeated resolves are removed (#6200); the pin stays until then. Until then
   the in-handler calls remain
-  as defence in depth (63 distinct labels: one per enforced row, 61 (59
+  as defence in depth (64 distinct labels: one per enforced row, 62 (60
   `kRequired` and 2 `kFactorCredential`), plus the two the elevation path uses).
 - **Audit.** Refusals written by the chokepoint go through
   `AuthRoutes::audit_log`, so the actor is the resolved session. Every row is
@@ -1225,13 +1225,13 @@ by each handler.
   server's route table is sealed: a later mutating registration through the
   route sink that has no row is not registered, is logged as critical and
   makes the sink throw. Adding a mutating route therefore means adding a row.
-- **Scope.** A fresh MFA proof is required on 61 named high-risk routes (plus
+- **Scope.** A fresh MFA proof is required on 62 named high-risk routes (plus
   the three JIT-elevation routes, whose handlers apply their own gate) for
   MFA-enrolled local accounts and OIDC sessions per `--mfa-enforcement`;
   un-enrolled accounts and API/MCP tokens pass (except on the two
   `kFactorCredential` rows, which refuse every non-local session); engine
   principals are denied.
-  "High-risk" names these 61 routes; it is not a completeness claim. Other
+  "High-risk" names these 62 routes; it is not a completeness claim. Other
   mutating routes and all MCP tools are not MFA-step-up gated in this release:
   73 REST rows are still `kPendingRuling` (among them CA revoke and
   issue-code-signing, and `PUT /api/config/*`), and MCP is governed by the MCP tier
@@ -1310,7 +1310,7 @@ gate applied.
   starts at `0` ("never assigned") and the trigger assigns a value from the next enrolment change, so an enrolled account in a database an earlier build
   wrote (unsupported) reads generation `0`, is refused `503` (audit `reason=mfa_proof_unavailable`), and
   must have its factor cleared with `yuzu-server --mfa-reset <user>` (under `--mfa-enforcement=required`, or `admin-only` for an administrator, the user enrols again at next sign-in).
-- **Decisions are not re-checked under the row lock.** The approve and reject decision, the 59 ordinary
+- **Decisions are not re-checked under the row lock.** The approve and reject decision, the 60 ordinary
   step-up routes and the JIT elevation routes compare the generation once, at the gate read; only the
   factor-changing operations (Settings disable, recovery-code regeneration, the sign-in stamp) compare it
   again under the `auth.users` row lock. A clear that commits between the gate read and the decision lets
@@ -1573,7 +1573,7 @@ Consequences, each deliberate:
   in #6098).
 - **`--mfa-step-up-window-secs=0` no longer lowers approval assurance.** The approver window is 300
   seconds when the setting is `0`, so approvals keep their enrolled-factor and fresh-proof requirement
-  while the 59 `kRequired` step-up endpoints are switched off (the two `kFactorCredential` rows keep the same 300-second
+  while the 60 `kRequired` step-up endpoints are switched off (the two `kFactorCredential` rows keep the same 300-second
   window and their binding check). Decisions recorded before this control existed (including
   any made with the setting at `0`) gain no retroactive assurance; see
   `docs/user-manual/upgrading.md`.
@@ -3047,18 +3047,18 @@ applies to these two flags).
 ### MFA enforcement with SAML
 
 **MFA step-up is not supported for SAML sessions in this release.** A SAML
-session hitting any step-up-gated route (the 61 listed in the REST API
+session hitting any step-up-gated route (the 62 listed in the REST API
 reference under "Step-up envelope on high-risk endpoints": token, session,
 engine-principal and RBAC lifecycle, Guardian rule and guard writes, software
 deploy, approval approve/reject, user delete/role change, MFA recovery-code regeneration and disable),
 or any of the three JIT-elevation routes (64 routes in all; the elevation routes apply the same check in their own handler),
 receives a `403` with `"MFA step-up is not available for SAML sessions in this
 release"`, regardless of `--mfa-enforcement` mode (the one exception is a disabled window: with
-`--mfa-step-up-window-secs` at `0` or less, SAML sessions pass the 59 `kRequired` routes enforced by the
+`--mfa-step-up-window-secs` at `0` or less, SAML sessions pass the 60 `kRequired` routes enforced by the
 central check, but not the three JIT-elevation routes, which own their gate and substitute a
 300 s window, so those still deny SAML, and not the two `kFactorCredential` rows, which refuse every
 non-local session whatever the window, with their own `403` `managing an account's second factor
-requires a local interactive session`). Approval approve/reject are among the 59 `kRequired` central
+requires a local interactive session`). Approval approve/reject are among the 60 `kRequired` central
 routes, so with the window enabled the central check answers a SAML session first with this
 generic 403, and the handler never runs. They also carry their own, stricter approver gate
 (#6079), which refuses a SAML session in every configuration; the typed
@@ -4785,7 +4785,7 @@ ADR-0041, currently at v3).
 
 ### Outbound packs
 
-`OutboundPack` (`/api/v1/outbound/packs*`, the MCP tools `list_outbound_packs` and `get_outbound_pack`) is seeded to `Administrator` only and may be granted to a custom role. Only `Read` is used, and `OutboundPack:Read` is in the authorization topology floor: with RBAC off the three reads need an administrator session. The list shows each stored version's digest as stored, the build and time with which this database first recorded it and its definition count, and the get read shows its definitions; REST adds each definition's request path, the version's source reference and the recording account, which MCP leaves out because a person outside this server may have written that text. The exact bytes of a version are served by REST only (`GET /api/v1/outbound/packs/{id}/content`, an attachment), by the same permission. A successful read writes no audit row on REST (as the connection reads) and the usual `mcp.<tool>` row on MCP; a refusal writes the usual `auth.permission_required` row. A service-scoped token is refused. The reads change nothing, and there is no write, import or removal route.
+`OutboundPack` (`/api/v1/outbound/packs*`, the MCP tools `list_outbound_packs` and `get_outbound_pack`) is seeded to `Administrator` only and may be granted to a custom role. `Read` and `Write` are used (`Delete` is held and used by nothing), and `OutboundPack:Read` is in the authorization topology floor: with RBAC off the three reads need an administrator session. The list shows each stored version's digest as stored, the build and time with which this database first recorded it and its definition count, and the get read shows its definitions; REST adds each definition's request path, the version's source reference and the recording account, which MCP leaves out because a person outside this server may have written that text. The exact bytes of a version are served by REST only (`GET /api/v1/outbound/packs/{id}/content`, an attachment), by the same permission. A successful read writes no audit row on REST (as the connection reads) and the usual `mcp.<tool>` row on MCP; a refusal writes the usual `auth.permission_required` row. A service-scoped token is refused. The reads change nothing. The import, `POST /api/v1/outbound/packs`, stores a pack file for good and is the only write; no route removes a pack. The import needs a fresh MFA proof (a `kRequired` step-up row, labelled `POST /api/v1/outbound/packs`: an administrator's own API token passes that step as on every such row), a same-site request for a cookie session, a caller that is not a service-scoped token, an engine principal or an MCP-tier token of any tier (each refused `403` with its own audit reason; MCP has no import tool), `OutboundPack:Write`, and a **durable `Administrator` role**: the shared decision that the revocation sources use (`revocation_source::AdminDecision`), read again just before the pack is stored, so a custom role that holds `Write` is refused and so is an administrator who holds the role only through a group. One person is enough, because nothing can use the imported pack. The action `outbound.pack.import` writes an `attempted` row before the store is touched (no row, no write) and then a `success`, `denied` (a caller's fault) or `failure` row; a refusal before the `attempted` row writes that row alone, and a refusal by the permission check, the same-site check or the step-up check writes that check's own row. No row holds text from the file. The account name of the importer is stored in the pack's row as personal data ([runbook](outbound-runbook.md#erasing-the-name-of-the-account-that-imported-a-pack)).
 
 ### Outbound requests
 

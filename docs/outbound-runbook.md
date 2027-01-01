@@ -1567,7 +1567,7 @@ hold the word `damaged`, which is the `reason` of the audit row `mcp.<tool>` (ou
     more, a `source` of `shipped` or `imported`, a digest of 64 hexadecimal characters and a recording time in the
     ordinary form. The list does not read the bytes or the definition rows.
   - *Checked at start:* for each pack this build ships, the stored bytes and digest against the server's copy
-    (`yuzu_server_outbound_stored_pack_mismatch`).
+    (`yuzu_server_outbound_stored_pack_mismatch`). An imported version is compared with nothing at start.
   - *Not checked:* the columns `source_ref`, `recorded_by` and `recorded_build`; in `source` and `recorded_at` any
     value inside what the reads accept (`shipped` or `imported`, an ordinary date: a value outside answers
     `damaged`); the `position` numbers of the definition rows (only their order is compared); a version whose bytes
@@ -1849,6 +1849,110 @@ were removed or revoked after the backup return, and the audit rows since then a
    and those that were paused after it. The audit rows since the backup are lost with the restore, so
    ask the operators, or use a copy of the audit trail kept elsewhere.
 
+## Importing a pack
+
+An administrator stores a pack file with `POST /api/v1/outbound/packs` ([the REST
+reference](user-manual/rest-api.md#outbound-packs), [what a pack decides](outbound-pack-format.md#importing-a-pack)).
+An imported pack is a record: no send, connection check or replay preview uses it, and a connection cannot
+name it. So an import that went wrong has not sent anything. What it leaves is a stored file that no route removes.
+
+### An import was refused, or its answer was lost
+
+Read `error.reason` of the answer, and the `outbound.pack.import` rows of the [audit log](user-manual/audit-log.md), which
+hold the same reason and never text from the file.
+
+| Answer | What it means and what to do |
+|---|---|
+| `400` `invalid_sha256`, `invalid_origin` | The query is wrong. Give `sha256` once as 64 hex digits and `origin` once as 1 to 200 printable ASCII characters |
+| `400` `digest_mismatch` | The SHA-256 of the body is not the one you gave. The answer and the audit row show both. The usual cause is a client that changed the bytes: send the file with `curl --data-binary`, never `-d`, and work the digest out from the same file |
+| `400` `invalid_pack` | The parser refused the file. The answer and the audit row name the parser's fault and the place in the file, never a value. Correct the file at that place and import it again |
+| `400` `name_reserved` | The name does not start with `custom_`. Rename the pack |
+| `409` `version_exists` | Another file with this name and version is stored. The answer gives its digest. Nothing was overwritten. Give your file a higher `version` |
+| `409` `pack_limit` | 200 imported versions are stored. See [The 200 limit](#the-200-limit-and-no-removal) |
+| `413`, `415` | The body is over 256 KiB, or its `Content-Type` is not `application/octet-stream` or `application/json` |
+| `503` `check_failed`, `store_unavailable` | Nothing was stored. Send the same request again. `check_failed` is a fault of the server's own digest or parser: if it repeats, read the server log |
+| `503` `outcome_unknown` | The answer to the database's commit was lost, so the pack may or may not be stored. **Send the same file again.** If it was stored the answer is `200` with `already_stored` `true` and the row of the first import; if it was not, this call stores it. Nothing is stored twice |
+| `503` and the header `Sec-Audit-Failed` | The `attempted` audit row could not be written, so nothing was stored. Send the request again when the audit log is available |
+
+An import whose answer never reached you (a dropped connection, a timeout) is the same case: send the same file
+again. `GET /api/v1/outbound/packs` shows whether a version is stored, and `recorded_by` and `recorded_at` on the
+row tell you whether it was your first request that stored it.
+
+### A pack that was imported holds a password
+
+Change the password, key or token at the vendor. Do not wait for anything in Yuzu to remove it: no route removes an imported pack,
+the text of a file is not scanned for a secret, and a database backup keeps the bytes. Every administrator who can
+read the packs (`OutboundPack:Read`) can read the file from `GET /api/v1/outbound/packs/{id}/content`, and a database
+backup taken since the import holds it as well. Treat the old secret as disclosed to them. Then import the corrected file
+under a higher `version`, so that the stored list has a file that holds no secret beside it. The file with the secret
+stays stored.
+
+### The 200 limit, and no removal
+
+At most 200 imported versions are stored, counted across every name. The 201st import is refused `409` `pack_limit`.
+Nothing removes an imported version through the server, and the database refuses a `DELETE` and a `TRUNCATE` on the
+tables, so the limit cannot be freed by Yuzu, and it has no setting. In an evaluation or test setup that holds nothing you need, a new database has
+none stored. Do not switch the triggers off to remove a row. The one change this page gives for the tables is the erasure of an
+account name below.
+
+### Erasing the name of the account that imported a pack
+
+The column `recorded_by` of an imported pack holds the account name of the administrator who imported it. That is
+personal data. The row cannot be changed through the server, so it stays after the audit row of the import has
+expired. Erasing it is a change made by a database administrator who owns the table, as the personal-data
+redaction of the access review tables is: follow the procedure in [Periodic access
+reviews](auth-architecture.md#periodic-access-reviews-soc-2-cc62) (item 4, "Deliberate no-prune"), which also says to
+re-verify that the guard triggers are enabled again. Yuzu writes no audit row for it, so record it yourself.
+
+**What holds the name, and what this erases.**
+
+- `outbound_pack_store.pack.recorded_by`, for each imported version: erased below.
+- The `principal` of the audit rows `outbound.pack.import` (and the login, session and other rows of the same account): the
+  audit store has no guard triggers and keeps rows for the audit retention period (365 days by default). Erase or
+  export them as your audit policy says.
+- `source_ref` of the version holds the text the importer typed as `origin`. If it names a person, it is free text in the
+  same row: it is not changed by the statement below.
+- The file's own bytes hold whatever its author wrote, and cannot be erased.
+- **A database backup keeps a copy of all of this.** Erasing the live row does not change a backup. Follow the backup
+  retention of your site.
+
+**The statement.** The migration of the store (`migration_v1_sql` in `server/core/src/outbound_pack_store.cpp`)
+makes the schema `outbound_pack_store`, the table `pack`, and on it two guard triggers: `pack_no_change` (a row
+trigger, `BEFORE UPDATE OR DELETE`) and `pack_no_truncate` (a statement trigger, `BEFORE TRUNCATE`), both running
+`pack_store_refuse_change()`. `definition` has `definition_no_change` and `definition_no_truncate`. Only `pack_no_change`
+stands in the way of the update. A check on the table, `pack_recorded_by_matches_source`, requires `recorded_by` to
+be non-empty for an `imported` row, so the name is replaced by a fixed word and not by an empty text. Run it as the
+role that owns the table, in a `psql` session, in one transaction, and replace `<account name>` with the account's name
+(double any single quote in it). Read the rows first:
+
+```sql
+SELECT id, name, version, recorded_by, recorded_at
+  FROM outbound_pack_store.pack WHERE source = 'imported' AND recorded_by = '<account name>' ORDER BY id;
+```
+
+```sql
+BEGIN;
+ALTER TABLE outbound_pack_store.pack DISABLE TRIGGER pack_no_change;
+UPDATE outbound_pack_store.pack
+   SET recorded_by = 'erased'
+ WHERE source = 'imported' AND recorded_by = '<account name>';
+ALTER TABLE outbound_pack_store.pack ENABLE TRIGGER pack_no_change;
+SELECT tgname, tgenabled FROM pg_trigger
+ WHERE tgrelid = 'outbound_pack_store.pack'::regclass AND NOT tgisinternal ORDER BY tgname;
+COMMIT;
+```
+
+Before the `COMMIT`, check that the `UPDATE` reported the number of rows you read, and that the `SELECT` shows
+exactly two triggers, `pack_no_change` and `pack_no_truncate`, both with `tgenabled` `O`. If either is not so, run
+`ROLLBACK;`. The `ALTER TABLE` keeps the table locked until the end of the transaction, so no read, import or
+other session sees the trigger switched off, and the trigger is on again before the commit. The server's start check
+refuses a start when a guard trigger is not in its ordinary state (`O`), so a session that commits with a trigger
+left off stops the next start.
+
+**This SQL was not run.** It was written from the migration and the documented behaviour of PostgreSQL, and has not
+been run against a database. Try it first in a copy of the database, and read the rows again afterwards: `recorded_by`
+reads `erased`, the list answers `200`, and the start check passes.
+
 ## What the audit trail records
 
 Each operator action (cancel, resolve and replay) writes an `attempted` audit row first; if that row
@@ -1877,6 +1981,13 @@ MCP the generic `mcp.preview_outbound_request` row, and over REST the standard
 `auth.permission_required` denied row when the permission gate refuses the caller
 (`auth.approval_required` for a supervised MCP-tier token). See the [audit
 log](user-manual/audit-log.md).
+
+An import of a pack writes `outbound.pack.import` rows: an `attempted` row before the pack is stored and a row for the result
+(`success`, `denied` for a caller's fault, `failure` for any other). The rows name the pack's name, version, digest, size, registry
+version, number of definitions and the origin as the importer stated it, and whether the version was already stored;
+a refusal names its reason, with both digests of a mismatch, the stored digest of a clash, or the parser's fault code and
+place. They never hold text from the file. The reads of the stored packs write no row on REST ([audit
+log](user-manual/audit-log.md)).
 
 Ending a request as `expired` writes no audit row of its own; the count is logged. What stays for an
 expired request is its record in the store, whose variable values are removed 30 days after it ended
@@ -2022,3 +2133,6 @@ and the rows of any attempt that was made).
   the version floor only; a connection whose settings row cannot be read makes the list and health reads fail
   for every connection until it is repaired in the database.
 - The MCP step-up table is data only; the approval ticket is the control for the MCP tools.
+- An imported pack is stored for good and is not checked by Yuzu beyond its shape (see [what a pack
+  decides](outbound-pack-format.md#importing-a-pack)). No route removes one, at most 200 are stored, and the account
+  name of the importer is kept in the row until a database administrator erases it ([how](#erasing-the-name-of-the-account-that-imported-a-pack)).
