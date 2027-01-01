@@ -1,8 +1,8 @@
 # `execution_artifacts` plugin — hard invariants
 
 Detail for the `execution_artifacts` plugin (Windows execution-evidence reads: ShimCache, AmCache,
-Prefetch). `.claude/routed-concerns.md` carries the four catastrophic-if-violated invariants as a
-short always-loaded row; this document keeps the full original wording — the rationale, the defect
+Prefetch). The `execution_artifacts` routed-concern row (currently in
+`.claude/routed-concerns-parked.md`) carries the four catastrophic-if-violated invariants in short form; this document keeps the full original wording — the rationale, the defect
 history and the exact types. **The row carries the four invariants in condensed form and this document the original wording:
 where the two ever differ the stricter reading governs, and the row is corrected to match.** The
 wording below was moved out of that row unchanged.

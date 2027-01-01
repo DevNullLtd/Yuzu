@@ -20,17 +20,17 @@ Which routed-concerns file holds what (the four share CLAUDE.md's "Routed concer
 `routed-concerns-access-control.md` the auth, access-control and request-admission concerns;
 `routed-concerns-security-posture.md` the read-only security-posture plugin rows, the mutating registry row
 and the gateway rows (upstream peer authorization, origin trust, mgmt-plane peer authorization,
-agent-listener kernel TLS); `routed-concerns-software-estate.md` the
+agent-listener kernel TLS), except the rows now parked (below); `routed-concerns-software-estate.md` the
 Forensics and per-user-software-data concerns. A row is the catastrophic-if-violated invariant plus a doc
 pointer and nothing else: detail goes in the routed doc. This explanation used to be a header comment in
 `routed-concerns.md`, which cost that file 811 characters of its budget on every session.
 
 `.claude/routed-concerns-parked.md` is the fifth table and is **not** auto-loaded. It holds rows nobody is
 currently working on, moved there verbatim with their authority and triggers intact; `/governance` walks it
-with the other four. Its header states when a row is parked and when it comes back, and each live table ends
-with a list of its parked rows. Unlike a split, parking does lower the cost of every session.
+with the other four. Its header is the one home of the parking rule: when a row is parked and when it comes
+back. A live table with parked rows ends with a list of their trigger paths. Unlike a split, parking does lower the cost of every session.
 
-Every character in the six is paid on every session, whether or not the work touches that subject. A
+Every character in the six files of the table above is paid on every session, whether or not the work touches that subject. A
 `docs/` file costs nothing until something reads it.
 
 This ceiling has been hit four times. #2147 closed the first (44.6k → 23.1k, by moving the
@@ -152,7 +152,9 @@ resolved even on the author's own machine.
 3. **Dead pointers** — every backticked citation in those files resolves: a path-shaped one
    (with a directory component) must exist exactly, and a bare filename must match some tracked
    file's name. `STREAM.md` was cited for months and existed nowhere.
-4. **Routed-concern table structure** — no row sits in two tables, and every row has three populated columns, and no row's
+4. **Routed-concern table structure** — no row sits in two tables; the parked table is
+   never imported, and each parked row has exactly one item, carrying all its trigger paths, in its live
+   table's "Parked" list; every row has three populated columns, and no row's
    `Loaded by` column is a copy of its `Doc` column. A literal `|` inside a cell must be escaped as
    `\|`: an unescaped one shifts every column to its right, which is how one CATASTROPHIC row's
    agent list was silently overwritten while the table still looked well-formed. A row that names no

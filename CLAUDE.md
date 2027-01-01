@@ -81,7 +81,7 @@ with `git show origin/dev:<path>`, never a working-tree `ls`.
 ## Routed concerns (read the doc, not this file)
 
 One row per concern — catastrophic-if-violated invariants, routed doc, loading agents. Split across
-four files solely for the per-file ceiling: the first holds platform/product/data/observability
+four live files solely for the per-file ceiling: the first holds platform/product/data/observability
 concerns, the second auth, access-control, and request-admission chokepoints, the third the
 read-only security-posture plugin rows, the gateway rows (upstream peer authorization, origin
 trust, mgmt-plane peer authorization), the mutating `registry` rows, the same-site write-gate row,
@@ -96,8 +96,8 @@ authority as this file.
 
 **Parked rows:** concerns nobody is currently working on sit in `.claude/routed-concerns-parked.md`,
 which is not auto-loaded. Parked is not retired: a parked row has the same authority and the same
-unconditional trigger. Each live table ends with a list of its parked rows; open the parked file before
-touching one of those surfaces, and always for `/governance`.
+unconditional trigger. A live table with parked rows ends with a list of their trigger paths; open the
+parked file before touching anything on such a list, and always for `/governance`.
 
 ## Domain entry points
 

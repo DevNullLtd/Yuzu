@@ -88,7 +88,7 @@ with `git show origin/dev:<path>`, never a working-tree `ls`.
 ## Routed concerns (read the doc, not this file)
 
 One row per concern — catastrophic-if-violated invariants, routed doc, loading agents. Split across
-four files solely for the per-file ceiling: the first holds platform/product/data/observability
+four live files solely for the per-file ceiling: the first holds platform/product/data/observability
 concerns, the second auth, access-control, and request-admission chokepoints, the third the
 read-only security-posture plugin rows, the gateway rows (upstream peer authorization, origin
 trust, mgmt-plane peer authorization), the mutating `registry` rows, the same-site write-gate row,

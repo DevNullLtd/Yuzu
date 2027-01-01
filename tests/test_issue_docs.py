@@ -18,7 +18,8 @@ Invariants that must hold on every platform:
    routed-concern tables had independently reached 38,545 and 37,808 while
    AGENTS.md sat 25% over a cap nothing applied to it.
 
-   Also enforced on those six files:
+   Also enforced on those six files and on the parked routed-concern table
+   (.claude/routed-concerns-parked.md, which is never imported):
      - EXPIRES: markers -- a temporary section whose date has passed fails the
        build. A workstreams block outlived its stated window by four weeks,
        with its own teardown procedure already written, because nothing checked.
@@ -85,6 +86,9 @@ ROUTED_CONCERN_FILES = (
 # pointer and size checks as the live tables.
 PARKED_CONCERN_FILE = ".claude/routed-concerns-parked.md"
 
+# Readers that walk every table by hand, so they must name the parked one.
+PARKED_READERS = (".claude/skills/governance/SKILL.md", ".claude/agents/docs-writer.md")
+
 INSTRUCTION_FILES = (
     "CLAUDE.md",
     "AGENTS.md",
@@ -126,6 +130,117 @@ def _tracked_basenames() -> set[str]:
         _BASENAMES.update(pathlib.PurePosixPath(p).name
                           for p in bounded_git.ls_files(ROOT, reads=lambda _rel: False))
     return _BASENAMES
+
+
+def _tokens(text: str, agents: set[str]) -> set[str]:
+    """Backticked paths and symbols, compared verbatim; agent names are not triggers."""
+    return set(re.findall(r"`([^`]+)`", text)) - agents
+
+
+def check_parked(texts: dict[str, str], agents: set[str]) -> list[str]:
+    """Parked rows and the live tables' "Parked" lists agree, row for item, in order.
+
+    Not checked, because it needs history and GitHub: whether a row SHOULD be parked. Deleting a row
+    together with its list item is also invisible here; that is for review.
+    """
+    failures = []
+    seen: dict[str, str] = {}
+    parked: dict[str, list[tuple[str, set[str]]]] = {rel: [] for rel in ROUTED_CONCERN_FILES}
+    for rel in (*ROUTED_CONCERN_FILES, PARKED_CONCERN_FILE):
+        source = None
+        for lineno, line in enumerate(texts.get(rel, "").splitlines(), start=1):
+            where = f"{rel}:{lineno}"
+            if line.startswith("## "):
+                heading = re.search(r"\(from `([^`]+)`\)", line)
+                source = heading.group(1) if heading else None
+            if not line.lstrip().startswith("|"):
+                continue
+            if line != line.lstrip():
+                failures.append(f"{where}: indented table row; the other row checks would skip it.")
+            cells = line.strip().split("|")
+            if len(cells) != 5 or set(line.strip()) <= set("|-: ") or cells[1].strip() == "Concern":
+                continue
+            key = " ".join(re.sub(r"[*`]", "", cells[1]).split()).casefold()
+            if key in seen:
+                failures.append(f"{where}: this row is also at {seen[key]}. Parking MOVES a row; two copies drift.")
+            seen[key] = where
+            if rel == PARKED_CONCERN_FILE:
+                if source in parked:
+                    parked[source].append((where, _tokens(cells[3], agents)))
+                else:
+                    failures.append(f"{where}: parked row is not under a '## ... (from `<live table>`)' heading.")
+
+    for rel, rows in parked.items():
+        _, marker, tail = texts.get(rel, "").partition(f"**Parked in `{PARKED_CONCERN_FILE}`")
+        items = [line for line in tail.splitlines() if line.startswith("- ")]
+        if bool(marker) != bool(rows) or len(items) != len(rows):
+            failures.append(
+                f"{rel}: its 'Parked' list has {len(items)} item(s), but {PARKED_CONCERN_FILE} holds "
+                f"{len(rows)} row(s) from it. Each parked row needs exactly one item; no rows, no list."
+            )
+            continue
+        for item, (where, want) in zip(items, rows):
+            have = _tokens(item, agents)
+            if have != want:
+                failures.append(
+                    f"{rel}: 'Parked' item {item[2:40]!a}... does not match the 'Loaded by' cell at {where} "
+                    f"(missing {ascii(sorted(want - have))}, extra {ascii(sorted(have - want))})."
+                )
+
+    for rel in ("CLAUDE.md", "AGENTS.md", *ROUTED_CONCERN_FILES):
+        if re.search(r"@\S*routed-concerns-parked\.md", texts.get(rel, "")):
+            failures.append(f"{rel} imports {PARKED_CONCERN_FILE}: parked rows must not load into every session.")
+    for rel in ("CLAUDE.md", "AGENTS.md", *PARKED_READERS):
+        if rel in texts and PARKED_CONCERN_FILE not in texts[rel]:
+            failures.append(f"{rel} does not name {PARKED_CONCERN_FILE}: that reader would never open it.")
+    return failures
+
+
+def selftest() -> int:
+    """Each planted defect must be reported, and the clean fixture must not be."""
+    live, other = ROUTED_CONCERN_FILES[:2]
+    head = "| Concern | Doc | Loaded by |\n|---|---|---|\n"
+    row = "| **Alpha** one | `a.md` | `architect` on `a.*` / `b.hpp` |\n"
+    row2 = "| Beta | `b.md` | `architect` on `c.cpp` |\n"
+    hint = f"\n**Parked in `{PARKED_CONCERN_FILE}`. Open it:**\n\n- alpha: `a.*`, `b.hpp`\n- beta: `c.cpp`\n"
+    good = {rel: f"see `{PARKED_CONCERN_FILE}`\n" for rel in ("CLAUDE.md", "AGENTS.md", *PARKED_READERS)}
+    good |= {rel: head for rel in ROUTED_CONCERN_FILES}
+    good[live] = head + "| Gamma | `g.md` | `architect` on `g.cpp` |\n" + hint
+    good[PARKED_CONCERN_FILE] = f"## T (from `{live}`)\n\n{head}{row}{row2}"
+    P = PARKED_CONCERN_FILE
+
+    def edit(rel, old, new):
+        assert old in good[rel], (rel, old)
+        return {**good, rel: good[rel].replace(old, new)}
+
+    cases = {
+        "parked row deleted": edit(P, row2, ""),
+        "all parked rows deleted": edit(P, row + row2, ""),
+        "list removed": edit(live, hint, ""),
+        "list item removed": edit(live, "- beta: `c.cpp`\n", ""),
+        "trigger dropped from list": edit(live, ", `b.hpp`", ""),
+        "trigger added to row only": edit(P, "`c.cpp`", "`c.cpp` / `d.cpp`"),
+        "list items swapped": edit(live, "- alpha: `a.*`, `b.hpp`\n- beta: `c.cpp`", "- beta: `c.cpp`\n- alpha: `a.*`, `b.hpp`"),
+        "list with no parked rows": {**good, other: head + hint},
+        "row also live, spaced differently": edit(live, "| Gamma", "|  Alpha   one | `a.md` | `architect` on `a.*` |\n| Gamma"),
+        "indented row": edit(P, row2, " " + row2),
+        "row under no heading": edit(P, f"(from `{live}`)", ""),
+        "exact import": edit("CLAUDE.md", "see", f"@{P}\nsee"),
+        "dot-slash import": edit("CLAUDE.md", "see", f"@./{P}\nsee"),
+        "inline import": edit("AGENTS.md", "see", f"read @{P} see"),
+        "relative import in a live table": {**good, other: head + "@routed-concerns-parked.md\n"},
+        "reader stops naming it": {**good, PARKED_READERS[0]: "nothing\n"},
+    }
+    bad = [f"clean fixture reported: {check_parked(good, {'architect'})}"] if check_parked(good, {"architect"}) else []
+    bad += [f"not caught: {name}" for name, texts in cases.items() if not check_parked(texts, {"architect"})]
+    # Every parked row can come back: no rows and no list is a clean state.
+    empty = {**good, live: head + row + row2, P: "nothing parked\n"}
+    if check_parked(empty, {"architect"}):
+        bad.append(f"fully un-parked state reported: {check_parked(empty, {'architect'})}")
+    for line in bad:
+        print(f"  - {line}")
+    print(f"issue-docs self-test {'FAILED' if bad else 'OK'} ({len(cases)} planted defects)")
+    return 1 if bad else 0
 
 
 def main() -> int:
@@ -207,7 +322,6 @@ def main() -> int:
     #
     # test_issue_docs.py cannot judge whether a row routes to the RIGHT agents,
     # but it can prove every row still has three distinct, populated columns.
-    seen_concerns: dict[str, str] = {}
     for rel in (*ROUTED_CONCERN_FILES, PARKED_CONCERN_FILE):
         path = ROOT / rel
         if not path.exists():
@@ -231,12 +345,6 @@ def main() -> int:
             concern, doc, loaded_by = (c.strip() for c in cells[1:4])
             if concern.lower().startswith("concern"):
                 continue  # header row
-            if concern in seen_concerns:
-                failures.append(
-                    f"{rel}:{lineno}: this row is also at {seen_concerns[concern]}. "
-                    f"Parking or unparking MOVES a row; two copies will drift."
-                )
-            seen_concerns[concern] = f"{rel}:{lineno}"
             for name, value in (
                 ("Concern", concern), ("Doc", doc), ("Loaded by", loaded_by)
             ):
@@ -264,13 +372,15 @@ def main() -> int:
         if f"`{rel}`" not in agents_text:
             failures.append(f"AGENTS.md does not name {rel}: the Codex/Kimi leg would never open it.")
 
-    # The parked table is the reverse: never @-imported, but named by every reader that must open it,
-    # since nothing loads it for them.
-    if f"@{PARKED_CONCERN_FILE}" in claude_lines:
-        failures.append(f"CLAUDE.md @-imports {PARKED_CONCERN_FILE}: parked rows must not load into every session.")
-    for rel in ("CLAUDE.md", "AGENTS.md", ".claude/skills/governance/SKILL.md", *ROUTED_CONCERN_FILES):
-        if PARKED_CONCERN_FILE not in (ROOT / rel).read_text(encoding="utf-8"):
-            failures.append(f"{rel} does not name {PARKED_CONCERN_FILE}: its parked rows would never be opened.")
+    # 1d. The parked table is the reverse: never imported, so every reader that must open it has to say
+    # so, and each live table has to carry its parked rows' triggers.
+    texts = {
+        rel: (ROOT / rel).read_text(encoding="utf-8")
+        for rel in ("CLAUDE.md", "AGENTS.md", *PARKED_READERS, *ROUTED_CONCERN_FILES, PARKED_CONCERN_FILE)
+        if (ROOT / rel).exists()
+    }
+    agents = {p.stem for p in (ROOT / ".claude" / "agents").glob("*.md")}
+    failures += check_parked(texts, agents)
 
     # 2. do-not-close.txt parses clean
     dnc_path = ROOT / "scripts" / "tracker" / "do-not-close.txt"
@@ -338,4 +448,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(selftest() if sys.argv[1:] == ["--selftest"] else main())

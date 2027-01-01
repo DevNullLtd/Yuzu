@@ -87,7 +87,9 @@ jobs:
       # the never-close list. This job runs on every PR, so the invariant
       # actually binds.
       - name: Issue-lifecycle docs hygiene (CLAUDE.md cap, do-not-close.txt)
-        run: python3 tests/test_issue_docs.py
+        run: |
+          python3 tests/test_issue_docs.py --selftest
+          python3 tests/test_issue_docs.py
 
       # Gateway peer authorization incident advice: every 'restart the gateway'
       # instruction must carry the #5183 caveat and a conditional marker (a
