@@ -4656,6 +4656,23 @@ TEST_CASE("file_search driver: a name the byte budget leaves out does not count 
         CHECK_FALSE(gap.ends_with("|match_cap"));
 }
 
+TEST_CASE("file_search driver: matches past the depth limit on the file records give one depth gap at the boundary",
+          "[file_search][file_search_driver][ntfs][depth]") {
+    std::string boundary; // the first folder no walk enters
+    for (std::size_t level = 0; level <= fsr::kMaxPositionDepth; ++level)
+        boundary += "/d";
+    NtfsRig n;
+    SECTION("a match more than one level past it") { n.record(0, 100, 20, boundary + "/e/f/yuzu-fs-control-1.bin"); }
+    SECTION("two matches under it") {
+        n.record(0, 100, 20, boundary + "/e/yuzu-fs-control-1.bin");
+        n.record(0, 100, 21, boundary + "/g/h/yuzu-fs-control-2.bin");
+    }
+    const Run run = search(n.rig, kCtl, "/C:");
+    CHECK(found(run).empty());
+    CHECK(rows_of_kind(run, "gap|") == Strs{"gap|/C:" + boundary + "|depth"});
+    CHECK_FALSE(complete(run));
+}
+
 TEST_CASE("file_search driver: a cursor is bound to its source, and stands when the choice comes back",
           "[file_search][file_search_driver][ntfs]") {
     NtfsRig n;
