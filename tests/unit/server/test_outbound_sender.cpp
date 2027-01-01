@@ -2236,6 +2236,17 @@ TEST_CASE("sender: a started job waits for an operator and is never delivered or
         CHECK(settle.probe == ProbeStep::None);
         CHECK_FALSE(settle.external_ref.has_value());
     }
+    SECTION("its outcome row says the send was unclear and holds no reference") {
+        Rig rig;
+        rig.backend.queue = {rig.pack_record("jobs_api", "start_job")};
+        rig.transport.result = definite(202, R"({"job":{"id":"job-17"}})");
+        CHECK(rig.tick() == 1);
+        REQUIRE(rig.rows.size() == 2);
+        CHECK(rig.rows[1].action == "outbound.request.outcome");
+        CHECK(rig.rows[1].detail.find("reason=ambiguous_send") != std::string::npos);
+        CHECK(rig.rows[1].detail.find("has_ref=false") != std::string::npos);
+        CHECK(rig.rows[1].detail.find("job-17") == std::string::npos);
+    }
     SECTION("a 202 whose reference cannot be read") {
         for (const char* body :
              {R"({"job":{}})", R"({"job":{"id":"a/b"}})", R"({"job":{"id":true}})", "", "<html>"}) {
@@ -4228,6 +4239,27 @@ TEST_CASE("sender: a check request queued directly is refused and never sent",
     CHECK(rig.backend.releases[0].audit_owed);
     CHECK_FALSE(rig.backend.releases[0].probe_end);
     CHECK_FALSE(rig.logged("intent"));
+}
+
+TEST_CASE("sender: a job poll queued directly is refused and never sent",
+          "[outbound_sender][outbound_job]") {
+    Rig rig;
+    // The connection allows the poll, so the refusal is the sender's own and not the connection's.
+    rig.backend.conn->spec.allowed.push_back({"jobs_api", "check_job"});
+    // A job poll takes no variables, so the record is made from its start's.
+    auto record = rig.pack_record("jobs_api", "start_job");
+    record.definition_id = "check_job";
+    rig.backend.queue = {record};
+    CHECK(rig.tick() == 1);
+    CHECK(rig.transport.sends == 0);
+    CHECK(rig.backend.credential_opens == 0);
+    REQUIRE(rig.backend.releases.size() == 1);
+    CHECK(rig.backend.releases[0].to == S::Dead);
+    CHECK(rig.backend.releases[0].reason == "definition_not_allowed");
+    CHECK(rig.backend.releases[0].audit_owed);
+    CHECK_FALSE(rig.backend.releases[0].probe_end);
+    CHECK_FALSE(rig.logged("intent"));
+    CHECK(rig.backend.settles.empty());
 }
 
 TEST_CASE("sender: an exception after a check's intent asks again and never sends the mutation",

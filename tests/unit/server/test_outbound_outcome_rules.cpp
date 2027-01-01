@@ -2243,6 +2243,10 @@ TEST_CASE("T-JOB a reference that is not a job reference is an unclear send",
         started_with("a#b"),
         started_with("."),
         started_with(".."),
+        started_with("..a"),
+        started_with("a.."),
+        started_with("..."),
+        started_with("a..b"),
         started_with("has space"),
         started_with(" a"),
         started_with("a\tb"),
@@ -2270,7 +2274,7 @@ TEST_CASE("T-JOB a reference that is not a job reference is an unclear send",
     CHECK(dropped.evaluation.undecidable);
     // The twins: each of these is a job reference.
     for (const std::string& ok :
-         {at_bound, std::string{"a.b"}, std::string{"..a"}, std::string{"a.."}, std::string{"..."},
+         {at_bound, std::string{"a.b"}, std::string{"a.b.c"}, std::string{".a"}, std::string{"a."},
           std::string{"JOB_1-2~x"}, std::string{"a"}}) {
         INFO(ok);
         const auto v = eval(d, Resp{202, started_with(ok), {}, false});
@@ -2575,6 +2579,40 @@ TEST_CASE("T-JOB an answer that is not a success is passed through", "[outbound_
     check_job_found(vok, JobFinding::Failed);
     CHECK(vok.evaluation.by_rule);
     CHECK(vok.evaluation.rule_index == std::optional<std::size_t>{0});
+}
+
+TEST_CASE("T-JOB the poll's rules and the four sets share one visit budget", "[outbound_outcome]") {
+    // The answer: a list of the most elements a condition reads, none of them "failed".
+    std::string body = R"({"items":[)";
+    for (std::size_t i = 0; i < kMaxConditionListElements; ++i)
+        body += (i == 0 ? R"({"state":"new"})" : R"(,{"state":"new"})");
+    body += "]}";
+    // The job is succeeded when some element is "new": one more list of the same size.
+    auto decl = job_decl();
+    decl.succeeded = {count_cond("new", ConditionOp::Greater, 0)};
+    const auto start = job_start(decl, {status_rule(202, 202, RuleOutcome::JobStarted)});
+    // A poll of `reads` rules that each read the whole list and do not match, then one that
+    // delivers. The rules alone spend `reads` lists of the whole budget.
+    const auto poll_with = [](std::size_t reads) {
+        std::vector<OutcomeRule> rules;
+        for (std::size_t i = 0; i < reads; ++i)
+            rules.push_back(when_rule(200, 200, {count_cond("failed", ConditionOp::Equal, 5)},
+                                      RuleOutcome::Delivered));
+        rules.push_back(status_rule(200, 200, RuleOutcome::Delivered));
+        return job_poll(std::move(rules));
+    };
+    STATIC_REQUIRE(kMaxConditionVisits == 10 * kMaxConditionListElements);
+    // Nine lists in the poll and one in the sets are the ten a pair may read: the sets have
+    // exactly the visits they need, and the job has succeeded.
+    const auto within = poll_job(start, poll_with(9), 200, body);
+    check_job_found(within, JobFinding::Succeeded);
+    // Ten and one are over the cap, a pair the registry refuses as a whole. Each definition is
+    // valid alone, so the evaluator reads it, and the poll's rules have spent the budget: the set
+    // is in doubt, and the answer is unclear, never succeeded.
+    const auto over = poll_job(start, poll_with(10), 200, body);
+    check_job_found(over, JobFinding::Unclear);
+    CHECK(over.evaluation.by_rule);
+    CHECK(over.evaluation.rule_index == std::optional<std::size_t>{10});
 }
 
 TEST_CASE("T-JOB a pair that is not a job and its poll decides nothing", "[outbound_outcome]") {

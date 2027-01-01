@@ -87,7 +87,7 @@ held and denied by the same rows, with other outcomes: see "What each exit befor
 | The connection no longer exists | denial `connection_removed` |
 | The connection could not be read | hold `store_unavailable` |
 | The connection is **paused** | hold `connection_paused` (the credential is not opened; resume works) |
-| The connection does not allow the definition | denial `definition_not_allowed` |
+| The connection does not allow the definition, or the definition is a check request or a job poll (a read that no submitter queues) | denial `definition_not_allowed`, decided before the credential is opened |
 | No loaded pack has the definition | denial `definition_not_shipped` |
 | The pack digest is not the one the request was made against | denial `pack_changed` |
 | The connection row fails the write-time rules | denial `connection_invalid` |
@@ -156,8 +156,11 @@ of a class C request"); it never sends the mutation again. The table below is fo
 mutation (see the [pack format](outbound-pack-format.md#jobs-a-mutation-that-starts-a-job)), the sender
 settles it as the ambiguous send of the row above: `needs_resolution`, reason `ambiguous_send`, never
 `delivered`. The request keeps its queue slot and its ordering key until an operator resolves it. The
-sender stores no job reference and sends no read that asks about the job. A read that holds a job
-reference cannot be submitted: the enqueue service refuses it as `definition_not_allowed`.
+sender stores no job reference and sends no read that asks about the job. The attempt record and the
+outcome audit row are those of any unclear send: the reason `ambiguous_send`, and `has_ref=false`. A read that holds a job
+reference cannot be submitted: the enqueue service refuses it as `definition_not_allowed`, and the sender
+refuses a stored request that names one the same way (the request ends `dead`), before it opens the
+credential.
 
 **TLS trust settings.** Every request the sender prepares for a connection (a send, the automatic check of a
 class C request and the duplicate look) carries the connection's TLS settings, and so does every call to

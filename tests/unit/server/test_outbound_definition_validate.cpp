@@ -2837,6 +2837,152 @@ TEST_CASE("job: job_started stands only on 200 to 202 of a mutation with a job",
     expect_fault(past, bad, "rules[0]");
 }
 
+namespace {
+
+/// A job start whose rules are `extra` and the job_started rule on 202, in both orders.
+std::vector<RequestDefinition> job_starts_with(const OutcomeRule& extra) {
+    auto first = job_start();
+    first.rules = {extra, job_started_rule()};
+    auto last = job_start();
+    last.rules = {job_started_rule(), extra};
+    return {first, last};
+}
+
+/// `r` with one condition and no pointer or literal of its own.
+OutcomeRule with_when(OutcomeRule r, Condition c) {
+    r.when = {std::move(c)};
+    return r;
+}
+
+/// A rule of `outcome` on `lo` to `hi` that holds these conditions and nothing else.
+OutcomeRule when_rule(RuleOutcome outcome, std::uint16_t lo, std::uint16_t hi,
+                      std::vector<Condition> when) {
+    return OutcomeRule{lo, hi, std::nullopt, std::nullopt, outcome, std::move(when)};
+}
+
+} // namespace
+
+TEST_CASE("job: a delivered rule that meets the job start and a rejected rule on 2xx pin a value",
+          "[outbound_definition]") {
+    const auto bad = Code::RuleOutcomeNotAllowed;
+    const OutcomeRule delivered{200, 299, std::nullopt, std::nullopt, RuleOutcome::Delivered};
+    const OutcomeRule rejected{200, 299, ptr("/status"), std::nullopt, RuleOutcome::Rejected};
+    // A literal and a condition that name no value, and a condition that names one.
+    const auto refused_delivered = {
+        delivered,
+        OutcomeRule{200, 299, ptr("/status"), std::nullopt, RuleOutcome::Delivered},
+        OutcomeRule{200, 299, ptr("/status"), kNull, RuleOutcome::Delivered},
+        with_when(delivered, on("/state", ConditionOp::NotEqual, {std::string{"failed"}})),
+        with_when(delivered, on("/n", ConditionOp::Greater, {num(0)})),
+        with_when(delivered, on("/n", ConditionOp::LessOrEqual, {num(9)})),
+        with_when(delivered, on("/state", ConditionOp::Equal, {kNull})),
+        with_when(delivered, count_of_failed(ConditionOp::Equal, {num(0)})),
+        with_when(delivered, count_of_failed(ConditionOp::Greater, {num(0)}))};
+    std::size_t n = 0;
+    for (const auto& rule_under_test : refused_delivered) {
+        INFO("delivered form " << n++);
+        const auto defs = job_starts_with(rule_under_test);
+        expect_fault(defs[0], bad, "rules[0]");
+        expect_fault(defs[1], bad, "rules[1]");
+    }
+    // A delivered rule that only meets 202 is the same, and so is one that meets 201 to 202.
+    for (const auto& range : {std::pair{202, 202}, std::pair{201, 202}, std::pair{202, 299}}) {
+        INFO(range.first << "-" << range.second);
+        const auto defs = job_starts_with(OutcomeRule{
+            static_cast<std::uint16_t>(range.first), static_cast<std::uint16_t>(range.second),
+            std::nullopt, std::nullopt, RuleOutcome::Delivered});
+        expect_fault(defs[0], bad, "rules[0]");
+        expect_fault(defs[1], bad, "rules[1]");
+    }
+    // A job_started rule anywhere in the list counts, and the fault names the delivered rule.
+    auto two_starts = job_start();
+    two_starts.rules = {job_started_rule(201, 201), delivered, job_started_rule(202, 202)};
+    expect_fault(two_starts, bad, "rules[1]");
+
+    // Delivered rules that pin a value the vendor sent are allowed, in both orders.
+    const auto allowed_delivered = {
+        OutcomeRule{200, 299, ptr("/status"), RuleLiteral{"done"s}, RuleOutcome::Delivered},
+        OutcomeRule{200, 299, ptr("/flag"), RuleLiteral{true}, RuleOutcome::Delivered},
+        with_when(delivered, state_is("done")),
+        with_when(delivered, on("/state", ConditionOp::InSet, {"done"s, "ok"s})),
+        // One pinning condition among ones that do not pin is enough.
+        when_rule(RuleOutcome::Delivered, 200, 299,
+                  {on("/n", ConditionOp::Greater, {num(0)}), state_is("done")}),
+        // A delivered rule on 202 with `state eq "done"`.
+        when_rule(RuleOutcome::Delivered, 202, 202, {state_is("done")}),
+        // A delivered rule that meets no job_started status needs nothing.
+        OutcomeRule{200, 200, std::nullopt, std::nullopt, RuleOutcome::Delivered},
+        OutcomeRule{200, 201, std::nullopt, std::nullopt, RuleOutcome::Delivered},
+        OutcomeRule{203, 299, std::nullopt, std::nullopt, RuleOutcome::Delivered}};
+    n = 0;
+    for (const auto& rule_under_test : allowed_delivered) {
+        INFO("allowed delivered form " << n++);
+        for (const auto& d : job_starts_with(rule_under_test))
+            CHECK(code_of(d) == std::nullopt);
+    }
+    // A delivered rule is judged against the job_started ranges of the definition: one on 201
+    // alone leaves 200 free, and a delivered rule that reaches 201 is refused.
+    auto narrow = job_start();
+    narrow.rules = {job_started_rule(201, 201),
+                    OutcomeRule{200, 200, std::nullopt, std::nullopt, RuleOutcome::Delivered}};
+    CHECK(code_of(narrow) == std::nullopt);
+    narrow.rules[1].status_hi = 201;
+    expect_fault(narrow, bad, "rules[1]");
+
+    // A rejected rule that meets 200 to 299 pins a value too, whatever the job_started range.
+    const auto refused_rejected = {
+        rejected,
+        OutcomeRule{200, 200, ptr("/status"), std::nullopt, RuleOutcome::Rejected},
+        OutcomeRule{200, 299, ptr("/status"), kNull, RuleOutcome::Rejected},
+        OutcomeRule{250, 250, ptr("/status"), std::nullopt, RuleOutcome::Rejected},
+        with_when(rejected, on("/state", ConditionOp::NotEqual, {std::string{"ok"}})),
+        with_when(rejected, on("/n", ConditionOp::Less, {num(3)})),
+        with_when(rejected, on("/state", ConditionOp::Equal, {kNull})),
+        with_when(rejected, count_of_failed(ConditionOp::Greater, {num(0)}))};
+    n = 0;
+    for (const auto& rule_under_test : refused_rejected) {
+        INFO("rejected form " << n++);
+        const auto defs = job_starts_with(rule_under_test);
+        expect_fault(defs[0], bad, "rules[0]");
+        expect_fault(defs[1], bad, "rules[1]");
+    }
+    // It is the rejected rule's own range that matters: job_started on 202 alone does not excuse a
+    // pointer-only rejection on 200.
+    auto only_202 = job_start();
+    only_202.rules = {job_started_rule(202, 202),
+                      OutcomeRule{200, 200, ptr("/status"), std::nullopt, RuleOutcome::Rejected}};
+    expect_fault(only_202, bad, "rules[1]");
+
+    const auto allowed_rejected = {
+        OutcomeRule{200, 299, ptr("/status"), RuleLiteral{"error"s}, RuleOutcome::Rejected},
+        with_when(rejected, on("/status", ConditionOp::Equal, {std::string{"refused"}})),
+        with_when(rejected, on("/code", ConditionOp::InSet, {num(4), num(5)})),
+        // A status outside 200 to 299 needs nothing, 422 among them.
+        OutcomeRule{422, 422, std::nullopt, std::nullopt, RuleOutcome::Rejected},
+        OutcomeRule{400, 400, std::nullopt, std::nullopt, RuleOutcome::Rejected}};
+    n = 0;
+    for (const auto& rule_under_test : allowed_rejected) {
+        INFO("allowed rejected form " << n++);
+        for (const auto& d : job_starts_with(rule_under_test))
+            CHECK(code_of(d) == std::nullopt);
+    }
+
+    // The same rules in a definition with no job are accepted: a delivered rule of 200 to 299
+    // needs nothing, and a rejected rule on 2xx needs a pointer.
+    auto plain = mutation_d();
+    plain.rules = {delivered,
+                   OutcomeRule{200, 200, ptr("/status"), std::nullopt, RuleOutcome::Rejected}};
+    CHECK(code_of(plain) == std::nullopt);
+    plain.rules = {with_when(delivered, on("/state", ConditionOp::NotEqual, {std::string{"x"}})),
+                   with_when(rejected, state_is("failed"))};
+    CHECK(code_of(plain) == std::nullopt);
+    auto no_pointer = mutation_d();
+    no_pointer.rules = {OutcomeRule{200, 299, std::nullopt, std::nullopt, RuleOutcome::Rejected}};
+    expect_fault(no_pointer, Code::RejectedOn2xxNeedsPointer, "rules[0]");
+    // A poll is a read with no job of its own: its delivered rule reads the poll's answer.
+    CHECK(code_of(job_poll()) == std::nullopt);
+}
+
 TEST_CASE("job: a job reference stands once, as a whole path segment or query value of a GET read",
           "[outbound_definition]") {
     const auto bad = Code::JobRefFault;

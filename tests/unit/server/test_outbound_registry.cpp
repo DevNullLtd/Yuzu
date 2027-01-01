@@ -262,20 +262,24 @@ TEST_CASE("registry: the job bounds are the pinned numbers", "[outbound_registry
     // The longest interval is longer than the shortest total wait: the validator relates the two.
     STATIC_REQUIRE(kMaxJobInterval > kMinJobMaxWait);
     STATIC_REQUIRE(kMaxJobReferenceBytes == 256);
-    // A job reference is stored as the request's external reference, so the two caps agree.
+    // The server keeps no job reference; the cap equals the one on an external reference, so a
+    // reference a pack reads is never longer than one an operator may record.
     STATIC_REQUIRE(kMaxJobReferenceBytes == kMaxExternalRefBytes);
 }
 
 TEST_CASE("registry: is_job_reference accepts a plain reference and refuses every other byte",
           "[outbound_registry]") {
     for (const std::string_view ok :
-         {"a", "J-1", "job_0001", "3f2a9c10-77aa-4b1e-9c00-5e5e5e5e5e5e", "A.b", "..a", "a..", ".a",
-          "...", "~", "!", "x:y", "a+b=c"}) {
+         {"a", "J-1", "job_0001", "3f2a9c10-77aa-4b1e-9c00-5e5e5e5e5e5e", "A.b", ".a", "a.",
+          "a.b.c", ".a.", "~", "!", "x:y", "a+b=c"}) {
         INFO(ok);
         CHECK(is_job_reference(ok));
     }
-    // Empty, and the two names that are a dot segment on their own.
-    for (const std::string_view bad : {"", ".", ".."}) {
+    // Empty, the two names that are a dot segment on their own, and any value with two dots in a
+    // row, wherever they stand: every reference accepted encodes in a path segment and a query
+    // value.
+    for (const std::string_view bad :
+         {"", ".", "..", "..a", "a..", "a..b", "...", "....", "a...b", "..a..", "a/..", "../a"}) {
         INFO(bad);
         CHECK_FALSE(is_job_reference(bad));
     }
@@ -307,4 +311,5 @@ TEST_CASE("registry: is_job_reference holds the length bound on both sides",
     CHECK_FALSE(is_job_reference(std::string(kMaxJobReferenceBytes, 'a') + "/"));
     STATIC_REQUIRE(is_job_reference("job-1"));
     STATIC_REQUIRE_FALSE(is_job_reference("job/1"));
+    STATIC_REQUIRE_FALSE(is_job_reference("job..1"));
 }

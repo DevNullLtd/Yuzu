@@ -192,7 +192,8 @@ Do not guess. Look at the vendor first.
    resolve (the MCP get shows it too).
 2. Look in the vendor for the record the request would have created. Use the vendor's own search,
    with whatever identifies the request in its content. A reference Yuzu held, if any, is in
-   `external_ref`; it is untrusted vendor text. When the pack declares a job for the definition, the
+   `external_ref`; it is untrusted vendor text. When the definition has a `job` block in its pack (see
+   [Requests waiting for an operator](#requests-waiting-for-an-operator)), the
    vendor may hold a started job and Yuzu stores no reference to it: look at the job's state at the vendor
    (running, done, done in part, failed) before you decide. The server does not poll and does not follow a
    link the vendor returned.
@@ -200,8 +201,8 @@ Do not guess. Look at the vendor first.
 
 | What you found | Action | Result |
 |---|---|---|
-| The record exists | `resolve` with `action: "delivered"`, and the vendor's reference as `external_ref` if you have it | `delivered`, reason `operator_delivered`. Marked as resolved by an operator |
-| The record exists, but only part of the work was done | Finish the rest at the vendor, or submit the rest as a new request with a new caller key. Then `resolve` with `action: "delivered"`. A new request with the same ordering key is sent only after you resolve this one. Do not send the whole request again | `delivered`, reason `operator_delivered` |
+| The record exists (for a job: the vendor's job has ended and succeeded) | `resolve` with `action: "delivered"`, and the vendor's reference as `external_ref` if you have it | `delivered`, reason `operator_delivered`. Marked as resolved by an operator |
+| The record exists, but only part of the work was done (for a job: it ended with part of the work done) | Finish the rest at the vendor, or submit the rest as a new request with a new caller key. Then `resolve` with `action: "delivered"`. A new request with the same ordering key is sent only after you resolve this one. Do not send the whole request again | `delivered`, reason `operator_delivered` |
 | The vendor's job is running | Wait and look again. `delivered` at this point would record work that is not done, and `send_again` would start a second job | the request stays in `needs_resolution` |
 | No record, and you are sure the request never took effect (for a job: the vendor has no job, or you have seen that the vendor's job failed and changed nothing) | `resolve` with `action: "send_again"` and `confirm_duplicate_risk: true` | `pending` with a new generation (a new wire key); the sender sends it again. Refused while a check is open (`check_open`) and after a check found more than one row (`duplicate_found`) |
 | No record, and it should not be sent at all | `resolve` with `action: "abandon"` | `abandoned`, reason `operator_abandoned`. Frees the queue slot |
@@ -1252,10 +1253,15 @@ when it began.
 `YuzuOutboundNeedsResolution`, `YuzuOutboundNeedsResolutionBacklog` and
 `YuzuOutboundNeedsResolutionOverdue`.
 
-- **Meaning.** This is the designed behaviour for the one pack in this release (class D): an
-  ambiguous send waits for you. A class C request waits for the sender's check first and counts here
+- **Meaning.** An ambiguous send waits for you. That is the designed behaviour for a pack of class A or
+  class D (the one pack shipped, ServiceNow, is class D), and for a definition with a `job`. A class C
+  request waits for the sender's check first and counts here
   only once its check has ended (see [Why a request waits in
-  needs_resolution](#why-a-request-waits-in-needs_resolution)). The first alert tells you there is
+  needs_resolution](#why-a-request-waits-in-needs_resolution)). A request whose answer says the vendor
+  started a job waits here too, whether or not the job has finished, because the server does not poll. So
+  these alerts can fire for a healthy job. Tell such a request from a failed send by its definition: the
+  request names its `pack` and `definition_id` (the get and the list show both), and in the pack's file
+  under `content/packs/` (the file whose `name` is that pack) the definition has a `job` block. The first alert tells you there is
   work (1 to 99 waiting, and the oldest has not waited over 4 hours). The backlog alert replaces it at 100 or more and says many are waiting at once, which usually means the vendor was
   failing or slow for a while. For a pack with conditions it can also mean that the vendor changed its
   answers: if the vendor has the records, pause the connection and check the pack's conditions (see [the limits to plan

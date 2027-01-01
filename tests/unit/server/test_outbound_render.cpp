@@ -1963,6 +1963,10 @@ TEST_CASE("T-JOB render: a reference that is not a job reference is refused in b
         {"empty", ""},
         {"one dot", "."},
         {"two dots", ".."},
+        {"dots first", "..a"},
+        {"dots last", "a.."},
+        {"three dots", "..."},
+        {"dots inside", "a..b"},
         {"a slash", "a/b"},
         {"an encoded slash", "a%2Fb"},
         {"a backslash", "a\\b"},
@@ -1993,6 +1997,57 @@ TEST_CASE("T-JOB render: a reference that is not a job reference is refused in b
     const auto longest = go_ref(poll_in_path(), std::string(256, 'a'));
     REQUIRE(longest.has_value());
     CHECK(longest->path_and_query == "/jobs/" + std::string(256, 'a') + "/state");
+}
+
+TEST_CASE("T-JOB render: a reference is rendered exactly when it is a job reference",
+          "[outbound_render]") {
+    // Every string of one to three bytes over an alphabet of the bytes that matter, and the
+    // samples that name the dots. An accepted one is a path segment and a query value as it is
+    // (after encoding) and leaves no ".." in the request target; a refused one is never rendered.
+    std::vector<std::string> samples = {"..a",   "a..", "...", "a..b", "a.b",
+                                        "a.b.c", ".a",  "a.",  ".."};
+    const std::string alphabet = ".a%/ ~-";
+    for (const char c1 : alphabet) {
+        samples.emplace_back(1, c1);
+        for (const char c2 : alphabet) {
+            samples.push_back(std::string{c1, c2});
+            for (const char c3 : alphabet)
+                samples.push_back(std::string{c1, c2, c3});
+        }
+    }
+    std::size_t accepted = 0;
+    for (const auto& ref : samples) {
+        INFO(ref);
+        const bool allowed = is_job_reference(ref);
+        const auto in_path = go_ref(poll_in_path(), ref);
+        const auto in_query = go_ref(poll_in_query(), ref);
+        CHECK(in_path.has_value() == allowed);
+        CHECK(in_query.has_value() == allowed);
+        if (!allowed) {
+            CHECK(ref_fault(poll_in_path(), ref) == Fault::BadServerValue);
+            CHECK(ref_fault(poll_in_query(), ref) == Fault::BadServerValue);
+            continue;
+        }
+        ++accepted;
+        REQUIRE(in_path.has_value());
+        REQUIRE(in_query.has_value());
+        CHECK(in_path->path_and_query.find("..") == std::string::npos);
+        CHECK(in_query->path_and_query.find("..") == std::string::npos);
+    }
+    CHECK(accepted > 0);
+    // The dot samples in particular: none that holds ".." renders, and the ones that do not do.
+    for (const char* dotted : {"..a", "a..", "...", "a..b"}) {
+        INFO(dotted);
+        CHECK_FALSE(is_job_reference(dotted));
+        CHECK(ref_fault(poll_in_path(), dotted) == Fault::BadServerValue);
+        CHECK(ref_fault(poll_in_query(), dotted) == Fault::BadServerValue);
+    }
+    for (const char* plain : {"a.b", "a.b.c", ".a", "a."}) {
+        INFO(plain);
+        CHECK(is_job_reference(plain));
+        CHECK_FALSE(ref_fault(poll_in_path(), plain).has_value());
+        CHECK_FALSE(ref_fault(poll_in_query(), plain).has_value());
+    }
 }
 
 TEST_CASE("T-JOB render: the reference is never a header value or a body leaf",

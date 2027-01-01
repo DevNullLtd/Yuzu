@@ -319,14 +319,23 @@ validator does not detect a rule that an earlier rule shadows.
 
 | Rule | Refused when |
 |---|---|
-| `delivered` | the range is not wholly inside 200-299 |
-| `rejected` | the range meets 200-299 and the rule has neither a pointer (the empty root without a literal does not count) nor an `eq` or `in` condition on a pointer |
+| `delivered` | the range is not wholly inside 200-299; in a definition with a `job`, also when the range meets the range of any `job_started` rule and the rule names no value |
+| `rejected` | the range meets 200-299 and the rule has neither a pointer (the empty root without a literal does not count) nor an `eq` or `in` condition on a pointer; in a definition with a `job`, also when the range meets 200-299 and the rule names no value |
 | `auth_failed`, `throttled` | the range meets 200-299 |
 | `ambiguous` | on a read, or the range meets 200-299 and the rule has no condition (`when`) |
 | `effect_assumed` | on a read, or (mutation) the range is not wholly inside 300-399 |
 | `job_started` | on a read, on a mutation without a `job`, or the range is not wholly inside 200-202 |
 | any outcome but `ambiguous` or `effect_assumed` | (mutation) the range meets 300-399 |
 | any outcome but `ambiguous` | (mutation) the range holds a status in 100-199 or 400-599 that is not one of 400, 401, 403, 404, 405, 406, 410, 411, 412, 413, 414, 415, 422, 428, 429 and 431 |
+
+A rule **names a value** when it has a `literal` that is not null, or a `when` condition on a pointer
+with `eq` or `in` whose value is not null. A bare `pointer`, a `ne`, a comparison of order, a `count`
+and a null name none. The job conditions of the `delivered` and `rejected` rows (`RuleOutcomeNotAllowed`, place `rules[i]`) do
+not depend on the order of the rules. They keep a start answer from being read as finished (`delivered`) or
+as refused (`rejected`, which ends the request `dead`, and a `dead` request can be replayed, which
+starts a second job). A `delivered` rule on 200 beside a `job_started` rule on 202, a `delivered` rule on
+202 with `state eq "done"` and a `rejected` rule on 422 are allowed. A definition without a `job` is not
+affected.
 
 On a mutation, the only statuses in 100-199 and 400-599 that a rule may map to an outcome other
 than `ambiguous` are 400, 401, 403, 404, 405, 406, 410, 411, 412, 413, 414, 415, 422, 428, 429
@@ -393,7 +402,8 @@ statement `failed_has_no_effect` and four sets of 1 to 4 conditions: `succeeded`
 
 - a `job` on a read, on a `repeat_safe` mutation or on a class C mutation (`JobFault`, place `job`). Only class D (`none`) and class A (`receiver_dedup`) carry one: the
   check of class C proves that a record exists, which for a job says only that it started;
-- a `reference` that is not a well-formed pointer or is the root pointer (`JobFault`, `job.reference`) and a
+- a `reference` that is not a well-formed pointer or is the root pointer (`JobFault`, `job.reference`; in a
+  pack the parser refuses a pointer that does not parse first, as `bad_pointer`) and a
   `poll` that is not an identifier (`JobFault`, `job.poll`);
 - an `interval` or a `max_wait` outside its bounds, and an `interval` above the `max_wait`
   (`BoundOutOfRange`, `job.interval_seconds` or `job.max_wait_seconds`);
@@ -402,6 +412,9 @@ statement `failed_has_no_effect` and four sets of 1 to 4 conditions: `succeeded`
 - a `job` with no rule that says `job_started` (`JobFault`, place `rules`);
 - a `job_started` rule on a read, on a mutation without a `job` or outside 200-202
   (`RuleOutcomeNotAllowed`);
+- in a definition with a `job`, a `delivered` rule whose range meets that of a `job_started` rule, or a
+  `rejected` rule whose range meets 200-299, that names no value (`RuleOutcomeNotAllowed`; see "Outcome
+  rules" above);
 - in `validate_definitions`, after every member passed on its own: a `poll` that names no member that
   is a job poll (`JobFault`, `job.poll`), and, for one job, the lists read by the poll's own rules and
   by the four sets together being more than `kMaxConditionListsPerDefinition` (`ConditionFault`, place
@@ -412,7 +425,8 @@ A **job poll** is a read that holds a job reference (`is_job_poll`: a path segme
 a GET read with no variables and no `matches`, and a second one in the same definition
 (`JobRefFault`); a header part and a body leaf never hold one. A poll takes no variable, so nothing a
 submitter supplied reaches it. The enqueue service refuses a submit of a job poll as
-`definition_not_allowed`, as for a check request.
+`definition_not_allowed`, as for a check request, and the sender refuses a stored request that names one
+the same way, before the credential is opened.
 
 ### Extraction
 
@@ -465,7 +479,7 @@ it is total on one that was never validated, and a definition it cannot render a
   stops with `BodyTooLarge` as soon as it passes the bound. Exactly 256 KiB is accepted.
 - Job reference: a definition with a `JobRef` in a path segment or a query value needs
   `RenderInput::job_ref` to pass `is_job_reference` (1 to 256 bytes, each 0x21 to 0x7E, none of `/ \ % ? #`,
-  not `.` or `..`), else `BadServerValue`, found where the part is met. The value is encoded as one path
+  not `.` and no `..` anywhere in it), else `BadServerValue`, found where the part is met. The value is encoded as one path
   segment or one query value, like a variable, so it cannot add a segment, a query or a host. A
   definition without a job reference ignores `job_ref`. A job reference in a header value or a body is
   `BadDefinition`.
@@ -608,7 +622,7 @@ The steps, in order:
 
 | Status | Mutation | Read |
 |---|---|---|
-| 200-299 | `effect_assumed` | `delivered` (a read with `matches`: `read_failed`, see below) |
+| 200-299 | `effect_assumed` | `delivered` (a read with `matches` or a job poll: `read_failed`, see below) |
 | 300-399 | `effect_assumed` | `read_failed` |
 | 401 | `auth_failed` | `auth_failed` |
 | 408 | `ambiguous` | `read_failed` |
@@ -708,7 +722,7 @@ finding `one` with no reference and the fault in `reference_fault`.
 
 Owner: `server/core/src/outbound_outcome_rules.{hpp,cpp}` (`evaluate_job_poll`). It reads the answer to
 the poll of a job and says what the answer says about the job. It sends nothing: it is given a response
-the caller already holds. Nothing in the server calls it yet, because nothing sends the poll.
+the caller already holds. Nothing in the server calls it, because nothing sends the poll.
 
 `evaluate_job_poll(start, poll, response, ctx)` returns a `JobVerdict`: an `Evaluation` like
 `evaluate_response`'s and a `finding` (`succeeded`, `partial`, `failed`, `running` or `unclear`) that is set
@@ -850,7 +864,7 @@ secret; this is the one place a credential is put into a request.
 - `evaluate_response` runs `validate_definition` on every call, so a caller that validated at
   load pays for the check again on each response. `classify_send_result` reaches it only for a
   complete response (`Definite`); a result that is not one never reads the definition but for its
-  effect.
+  effect and whether it declares a job.
 - `Definite` from the transport means a complete response was read, not that the server acted on
   the request body.
 - A class C pack should ask the vendor for at least two rows: with a limit of one, a duplicate is
@@ -883,10 +897,14 @@ secret; this is the one place a credential is put into a request.
   `evaluate_job_poll` has no caller in the server, and the server acts on none of `interval`,
   `max_wait` and `failed_has_no_effect`.
 - A started job is found by its reference alone. A vendor that returns only a link, and no separate
-  reference, is not supported: the server never follows an address from an answer, reads no `Location`
-  header and refuses redirects. The poll goes to the pack's own path on the same connection.
+  reference, is not supported: the server never follows an address from an answer, never follows a
+  `Location` header and never takes a job reference from one, and refuses redirects. The poll goes to
+  the pack's own path on the same connection.
 - The sets of a job are judged on one answer. A vendor that pages the answer, or whose states overlap,
   gives `unclear`, which is neither done nor failed.
+- `evaluate_job_poll` judges the answer it is given. It does not check that the answer is about the job
+  that was asked for: that is the caller's to make sure of.
+- A poll that ends `rejected` or `read_failed` says nothing about how the job ended.
 - The evaluator reports facts. It does not retry, wait, probe or give up, and it does not check a
   request's expiry itself; the sender passes a check's deadline as the expiry.
 - The evaluator and the renderer hold no retention rule and no queue cap. The request store keeps

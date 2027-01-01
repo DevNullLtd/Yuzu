@@ -38,7 +38,7 @@ reason maps to exactly one outcome. The metric label and the log value use the s
 | `NotSent` | `not_sent` | No request byte could have left this host | Retry, or try the next address |
 | `Ambiguous` | `ambiguous` | Some or all of the request may have reached the server, and no complete answer that settles it came back | Must not retry blindly. Treat the effect as unknown |
 | `Definite` | `definite` | A complete response came back: a final status (200 or above), headers, and a body within the cap that was read to its end. For a 2xx answer, the request body was also fully written and acknowledged by the server host (or was empty) and the response body was identity-encoded. A non-2xx answer needs neither: it can come with request bytes still unacknowledged, and a non-identity body is dropped | Read the response and decide |
-| `EffectAssumed` | `effect_assumed` | The server answered 2xx and the request body was fully written, but the response could not be used: over the cap, truncated, the read failed, the deadline cut it, or the body was not identity-encoded | Treat the request as having taken effect |
+| `EffectAssumed` | `effect_assumed` | The server answered 2xx and the request body was fully written, but the response could not be used: over the cap, truncated, the read failed, the deadline cut it, or the body was not identity-encoded | Treat the request as having taken effect. The exception is a definition with a `job`, which the sender treats as an unclear send: it waits for an operator |
 
 ### `not_sent`: the header-writer rule
 
@@ -148,7 +148,9 @@ no acknowledgement sample was taken, and `final_mid_body` otherwise.
 - "Fully written" means the whole body was handed to the library **and** the unacknowledged
   payload was 0 when the final answer arrived.
 - A zero-length body counts as fully written.
-- A failure after a 2xx with the body fully written stays `effect_assumed`.
+- A failure after a 2xx with the body fully written stays `effect_assumed`. The transport does not read
+  the definition: for a definition with a `job`, the classification of the result
+  (`classify_send_result`) turns it into `ambiguous`.
 - A non-2xx early answer (for example 413 or 417) is not affected by this rule.
 
 The transport samples the acknowledgement state when the final answer arrives. It does this in

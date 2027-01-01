@@ -2,9 +2,12 @@
 """Mutation suite for the job vocabulary of the outbound engine: the judging of a started job and of
 a job poll (outbound_outcome_rules.cpp), what the validator allows a `job` block and a `job_started`
 rule (outbound_request_definition.cpp, outbound_registry.hpp), how a pack spells them and which
-registry version may (outbound_pack.cpp), and the three places that treat a started job as an unclear
-send or refuse a poll: the sender's result table (outbound_sender.cpp), the classifier of a transport
-result (outbound_prepare.hpp) and the enqueue service (outbound_enqueue_service.cpp).
+registry version may (outbound_pack.cpp), the rule that a `delivered` or `rejected` rule of a
+definition with a job must pin a value the vendor sent (outbound_request_definition.cpp), which
+references the engine accepts (outbound_registry.hpp), and the places that treat a started job as an
+unclear send or refuse a poll: the sender's result table and its refusal of a queued poll
+(outbound_sender.cpp), the classifier of a transport result (outbound_prepare.hpp) and the enqueue
+service (outbound_enqueue_service.cpp).
 
 Two groups, each with the harness of an existing suite. Each mutant is one text patch applied to a
 COPY of the sources in a fresh temporary directory. The real files are only ever read: their SHA-256
@@ -19,8 +22,13 @@ is checked before and after.
 
   * The unmodified copy (baseline) must pass, and must run at least one case.
   * A mutant is KILLED when the build succeeds, the run reports the baseline's case count and at
-    least one case fails. A build failure, a timeout, a crash or a patch whose anchor is not found
-    exactly once is an ERROR, never a kill.
+    least one case fails. A build that fails with static assertion errors only is KILLED too
+    (compile): the production header refuses it before any test runs, as in
+    outbound_send_classify_mutants.py. Any other build failure, a timeout, a crash or a patch whose
+    anchor is not found exactly once is an ERROR, never a kill.
+
+Each group hashes the real sources and the test files it builds before and after the run, and the
+run fails if one moved.
 
 Not a meson test: it is run by hand, one C++ build at a time:
   nice -n 19 python3 -I <this file> --vcpkg DIR --build DIR --report FILE
@@ -34,6 +42,8 @@ Exit 0 only when the baseline passes and every selected mutant is killed.
 """
 import argparse
 import importlib.util
+import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -78,8 +88,11 @@ LIGHT = [
          "            if (!hit.has_value())\n                hit = i;")]),
     ("03-doubt-ignored", RULES, [
         ("        if (held[i] == Truth::Doubt)\n            return JobFinding::Unclear;\n", "")]),
-    ("04-doubt-read-as-true", RULES, [
-        ("        if (held[i] == Truth::True) {", "        if (held[i] != Truth::False) {")]),
+    ("04-partial-and-failed-swapped", RULES, [
+        ("JobFinding::Succeeded, JobFinding::Partial,\n"
+         "                                                  JobFinding::Failed, JobFinding::Running};",
+         "JobFinding::Succeeded, JobFinding::Failed,\n"
+         "                                                  JobFinding::Partial, JobFinding::Running};")]),
     ("05-empty-set-asked", RULES, [
         ("    if (set.empty())\n        return Truth::False;\n    return conditions_hold(set, doc, budget);",
          "    return conditions_hold(set, doc, budget);")]),
@@ -133,8 +146,6 @@ LIGHT = [
     ("19-reference-read-without-the-reference-rules", RULES, [
         ("        spec.is_reference = true;\n        auto value = extract_one(spec, body.get(), headers, budget);",
          "        spec.is_reference = false;\n        auto value = extract_one(spec, body.get(), headers, budget);")]),
-    ("20-job-only-set-with-a-reference", RULES, [
-        ("    verdict.job.emplace();\n    if (def.job.has_value()) {", "    if (def.job.has_value()) {\n        verdict.job.emplace();")]),
     ("21-job-started-maps-to-delivered", OUTCOME_HPP, [
         ("    case RuleOutcome::JobStarted:\n        return ContractOutcome::JobStarted;",
          "    case RuleOutcome::JobStarted:\n        return ContractOutcome::Delivered;")]),
@@ -143,17 +154,18 @@ LIGHT = [
         ("b > 0x7E || c == '/' ||", "b > 0x7E ||")]),
     ("23-percent-allowed-in-a-reference", REGISTRY, [
         ("c == '\\\\' || c == '%' ||", "c == '\\\\' ||")]),
-    ("24-dots-allowed-as-a-reference", REGISTRY, [
-        ('|| ref == "." || ref == "..")', ")")]),
+    ("24-dot-allowed-as-a-reference", REGISTRY, [
+        ('ref.size() > kMaxJobReferenceBytes || ref == "." ||\n        ref.find("..")',
+         'ref.size() > kMaxJobReferenceBytes ||\n        ref.find("..")')]),
     ("25-reference-bound-off-by-one", REGISTRY, [
         ("ref.size() > kMaxJobReferenceBytes", "ref.size() > kMaxJobReferenceBytes + 1")]),
     # --- what a definition may say ---
     ("26-class-c-allowed-with-a-job", DEFN, [
         ("d.repeat_safe || !d.guarantee.has_value() ||\n        std::holds_alternative<ProbeReconcileDecl>(*d.guarantee))",
          "d.repeat_safe || !d.guarantee.has_value())")]),
-    ("27-repeat-safe-allowed-with-a-job", DEFN, [
-        ("d.effect != Effect::Mutation || d.repeat_safe || !d.guarantee.has_value() ||",
-         "d.effect != Effect::Mutation || !d.guarantee.has_value() ||")]),
+    ("27-interval-below-the-minimum-allowed", DEFN, [
+        ("if (j.interval < kMinJobInterval || j.interval > kMaxJobInterval)",
+         "if (j.interval > kMaxJobInterval)")]),
     ("28-job-started-allowed-on-any-success", DEFN, [
         ("!has_job || !within(r, 200, 202))", "!has_job || !within(r, 200, 299))")]),
     ("29-job-started-allowed-without-a-job", DEFN, [
@@ -179,30 +191,88 @@ LIGHT = [
     ("36-version-below-8-may-use-job-ref", PACK, [
         ("&&\n            registry >= kJobsRegistryVersion)\n            return TemplatePart{JobRef{}};",
          "&&\n            true)\n            return TemplatePart{JobRef{}};")]),
+    # --- a rule of a job's start that could read the start as done or as refused ---
+    ("37-delivered-on-a-start-status-needs-no-pin", DEFN, [
+        ("            reads_a_start = std::ranges::any_of(d.rules, [&](const OutcomeRule& s) {\n"
+         "                return s.outcome == RuleOutcome::JobStarted && meets(r, s.status_lo, s.status_hi);\n"
+         "            });",
+         "            reads_a_start = false;")]),
+    ("38-rejected-on-a-success-needs-no-pin", DEFN, [
+        ("            reads_a_start = meets(r, 200, 299);", "            reads_a_start = false;")]),
+    ("39-null-condition-counts-as-a-value", DEFN, [
+        ("    return pins_a_value(c) && !c.values.empty() &&\n"
+         "           !std::holds_alternative<std::monostate>(c.values.front());",
+         "    return pins_a_value(c) && !c.values.empty();")]),
+    ("40-null-literal-counts-as-a-value", DEFN, [
+        ("    if (r.literal.has_value() && !std::holds_alternative<std::monostate>(*r.literal))\n"
+         "        return true;",
+         "    if (r.literal.has_value())\n        return true;")]),
+    ("41-ne-counts-as-a-value", DEFN, [
+        ("    return pins_a_value(c) && !c.values.empty() &&\n"
+         "           !std::holds_alternative<std::monostate>(c.values.front());",
+         "    return (pins_a_value(c) || (c.pointer.has_value() && c.op == ConditionOp::NotEqual)) &&\n"
+         "           !c.values.empty() && !std::holds_alternative<std::monostate>(c.values.front());")]),
+    ("42-bare-pointer-counts-as-a-value", DEFN, [
+        ("    if (r.literal.has_value() && !std::holds_alternative<std::monostate>(*r.literal))\n"
+         "        return true;",
+         "    if (r.pointer.has_value() ||\n"
+         "        (r.literal.has_value() && !std::holds_alternative<std::monostate>(*r.literal)))\n"
+         "        return true;")]),
+    ("43-pin-rule-not-applied-to-a-job", DEFN, [
+        ("    return check_job_rules_pin_values(d);\n}", "    return std::nullopt;\n}")]),
+    # --- the poll's rules and the four sets share one visit budget ---
+    ("45-sets-get-a-fresh-visit-budget", RULES, [
+        ("    const JobDecl& job = *start.job;\n    const std::array<Truth, 4> held{",
+         "    const JobDecl& job = *start.job;\n    budget = VisitBudget{};\n"
+         "    const std::array<Truth, 4> held{")]),
+    # --- the reference: no `..` anywhere in it ---
+    ("44-dots-allowed-inside-a-reference", REGISTRY, [
+        ('ref == "." ||\n        ref.find("..") != std::string_view::npos)', 'ref == ".")')]),
 ]
 
 PS = None  # the heavy harness, loaded when the heavy group runs
 
 # name, file, [(old, new)], test filter of the cases that can kill it
 HEAVY = [
-    ("40-job-started-mapped-to-delivered", SENDER, [
+    ("60-job-started-mapped-to-delivered", SENDER, [
         ("    case ContractOutcome::JobStarted: // the server does not poll: a started job is an unclear send\n    case ContractOutcome::Ambiguous:",
          "    case ContractOutcome::JobStarted:\n        set(RequestState::Delivered, reason::kDelivered, reason::kDelivered);\n        return out;\n    case ContractOutcome::Ambiguous:")],
      "[outbound_sender]"),
-    ("41-job-started-mapped-to-a-retry", SENDER, [
+    ("61-job-started-mapped-to-a-retry", SENDER, [
         ("    case ContractOutcome::JobStarted: // the server does not poll: a started job is an unclear send\n    case ContractOutcome::Ambiguous:",
          "    case ContractOutcome::JobStarted:\n        wait(RequestState::RetryWait, reason::kReadFailed, reason::kReadFailed);\n        return out;\n    case ContractOutcome::Ambiguous:")],
      "[outbound_sender]"),
-    ("42-effect-assumed-kept-for-a-job-by-the-classifier", PREPARE, [
+    ("62-effect-assumed-kept-for-a-job-by-the-classifier", PREPARE, [
         ("        e.outcome = !mutation             ? ContractOutcome::ReadFailed\n"
          "                    : def.job.has_value() ? ContractOutcome::Ambiguous\n"
          "                                          : ContractOutcome::EffectAssumed;",
          "        e.outcome = mutation ? ContractOutcome::EffectAssumed : ContractOutcome::ReadFailed;")],
      "[outbound_prepare]"),
-    ("43-poll-read-allowed-at-enqueue", ENQUEUE, [
+    ("63-poll-read-allowed-at-enqueue", ENQUEUE, [
         ("    if (is_job_poll(*out.definition))\n        return std::unexpected(E::DefinitionNotAllowed);\n", "")],
      "[outbound_enqueue]"),
+    ("64-stored-poll-sent-by-the-sender", SENDER, [
+        ("        } else if (definition->matches.has_value() || is_job_poll(*definition)) {",
+         "        } else if (definition->matches.has_value()) {")],
+     "[outbound_sender]"),
 ]
+
+
+ERROR_LINE = re.compile(r"^(?P<file>[^\s:]+):\d+:\d+: error: (?P<msg>.*)$")
+# The harnesses keep the first 3000 bytes of the compiler's output in their error text.
+OUTPUT_KEPT = 3000
+
+
+def static_assert_only(message):
+    """True when `message` is a harness's build failure and every compiler error in it is a static
+    assertion, so that the production header refused the mutant before any test ran. A cut-off
+    output cannot be judged and is False."""
+    _, sep, output = message.partition("failed:\n")
+    if not sep or len(output) >= OUTPUT_KEPT:
+        return False
+    errors = [ERROR_LINE.match(line) for line in output.splitlines() if ": error:" in line]
+    return bool(errors) and all(m is not None and re.search(r"static[ _]assert", m["msg"])
+                                for m in errors)
 
 
 def check_anchors(selected_light, selected_heavy):
@@ -231,7 +301,10 @@ def run_light(args, selected, note):
         try:
             n, f = HARNESS.build_and_run(args, name, target, patches)
             verdict = "KILLED (run)" if n == cases and f else f"SURVIVED ({n} cases, {f} failed)"
-        except (RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
+        except RuntimeError as e:
+            verdict = ("KILLED (compile): a static assertion refuses it" if static_assert_only(str(e))
+                       else f"ERROR: {e}")
+        except (ValueError, subprocess.TimeoutExpired) as e:
             verdict = f"ERROR: {e}"
         ok = ok and verdict.startswith("KILLED")
         note(f"{name}: {verdict}")
@@ -246,6 +319,7 @@ def run_heavy(args, selected, note):
     PS.TESTS += ("tests/unit/server/test_outbound_enqueue_service.cpp",)
     build = PS.Build(args.build)
     ok = True
+    before = PS.hashes()  # the sources and test files this group builds, and its harness
     with tempfile.TemporaryDirectory(prefix="yuzu_test_mut_") as td:
         work, cache, base = Path(td), {}, {}
         base_exe = PS.build_tree(build, args, work, "baseline", {}, cache)
@@ -261,10 +335,16 @@ def run_heavy(args, selected, note):
                 n, f, s = PS.run_exe(exe, flt, name)
                 verdict = ("KILLED (run)" if n == base[flt][0] and f
                            else f"SURVIVED ({n} cases, {f} failed)")
-            except (RuntimeError, ValueError, subprocess.TimeoutExpired) as e:
+            except RuntimeError as e:
+                verdict = ("KILLED (compile): a static assertion refuses it"
+                           if static_assert_only(str(e)) else f"ERROR: {e}")
+            except (ValueError, subprocess.TimeoutExpired) as e:
                 verdict = f"ERROR: {e}"
             ok = ok and verdict.startswith("KILLED")
             note(f"{name}: {verdict}")
+    if PS.hashes() != before:
+        note("ERROR: a real file of the heavy group changed during the run")
+        ok = False
     return ok
 
 
@@ -280,6 +360,11 @@ def main():
     ap.add_argument("--baseline-only", action="store_true")
     ap.add_argument("--check-anchors", action="store_true")
     args = ap.parse_args()
+    # English compiler output: static_assert_only reads it.
+    os.environ["LC_ALL"] = "C"
+    os.environ["LANG"] = "C"
+    os.environ["GCC_COLORS"] = ""
+    os.environ["NO_COLOR"] = "1"
     light = [m for m in LIGHT if args.only in m[0] and args.group in ("light", "all")]
     heavy = [m for m in HEAVY if args.only in m[0] and args.group in ("heavy", "all")]
     if not light and not heavy:
@@ -306,7 +391,7 @@ def main():
     if heavy:
         ok = run_heavy(args, heavy, note) and ok
     if HARNESS.hashes() != before:
-        note("ERROR: a real source file changed during the run")
+        note("ERROR: a real file of the light group changed during the run")
         ok = False
     partial = args.only or args.baseline_only or args.group != "all"
     note(("PARTIAL RUN" if partial else "ALL MUTANTS KILLED") if ok else "FAILED")

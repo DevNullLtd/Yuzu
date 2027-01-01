@@ -129,8 +129,9 @@ namespace yuzu::server::outbound {
 ///                  with a `job` block.
 ///   NoEffect: the request did not reach the vendor, or the vendor says it did not process it.
 ///   ReadFailed: a read that did not return what it asked for.
-///   JobStarted: the vendor started a job and its reference was read. The request has not taken
-///               effect yet, and the server does not poll.
+///   JobStarted: the vendor started a job and its reference was read. The vendor holds a job and
+///               whether its work is done is not known, so it is never `NoEffect`. The server
+///               does not poll.
 enum class ContractOutcome : std::uint8_t {
     Delivered,
     Rejected,

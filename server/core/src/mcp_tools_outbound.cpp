@@ -1136,7 +1136,8 @@ constexpr ToolRecord kToolRecords[] = {
     {"resolve_outbound_request",
      "DUPLICATE RISK: action send_again sends the request a second time, and the vendor may "
      "already have applied the first send, so it can create a duplicate record or a second "
-     "effect; it needs confirm_duplicate_risk true. Settles one outbound request in state "
+     "effect; it needs confirm_duplicate_risk true. If the vendor is running a job for the "
+     "request, wait: send_again can start a second job. Settles one outbound request in state "
      "needs_resolution, that is, a send whose outcome the engine could not determine (the "
      "vendor may or may not have acted). Check the vendor first, then choose: delivered "
      "(the effect is there; optional external_ref records the vendor's reference), send_again "

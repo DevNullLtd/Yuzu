@@ -43,10 +43,14 @@
 ///     (`poll`), how often and for how long, and what its answer must hold to read as succeeded,
 ///     partly done, failed or still running. Only a mutation of class None or ReceiverDedup may
 ///     carry one, with at least one `job_started` rule. A `job_started` rule is allowed on no other
-///     definition and only on 200 to 202. The poll is a GET read with no variables and no
-///     `matches` that holds the job reference placeholder (JobRef) once, as a whole path segment or
-///     a whole query value, and nowhere else: never a header, never the body. validate_definitions
-///     checks that `poll` names such a read. The server does not poll.
+///     definition and only on 200 to 202. In such a definition a `delivered` rule whose statuses
+///     meet those of a `job_started` rule, and a `rejected` rule whose statuses meet 200 to 299,
+///     each pin a value the vendor sent (a literal that is not null, or an `eq` or `in` condition
+///     on a pointer with a value that is not null), so a status or a member that is merely present
+///     never reads a started job as done or as refused. The poll is a GET read with no variables
+///     and no `matches` that holds the job reference placeholder (JobRef) once, as a whole path
+///     segment or a whole query value, and nowhere else: never a header, never the body.
+///     validate_definitions checks that `poll` names such a read. The server does not poll.
 ///   - the wire key (the key a receiver-dedup mutation sends so the vendor can recognise a
 ///     repeat, and a probe-and-reconcile one so a check can find the record) appears only in a
 ///     mutation of one of those two classes whose key is carried in the body: as a whole path
@@ -449,7 +453,7 @@ struct RequestDefinition {
     bool repeat_safe = false;
     HttpMethod method = HttpMethod::Get;
     /// One part per path segment, below the connection's path prefix. A Constant, a VariableRef
-    /// or a WireKeyRef, never a mix inside one segment.
+    /// or a WireKeyRef, never a mix inside one segment. A job poll also allows a JobRef.
     std::vector<TemplatePart> path_segments;
     std::vector<QueryParam> query;
     std::vector<HeaderTemplate> headers;

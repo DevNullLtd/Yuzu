@@ -3730,6 +3730,10 @@ TEST_CASE("outbound resolution tools: the descriptions and schemas answer the ag
           "caller_key", "cannot verify", "OutboundRequest:Write", "outcome_unknown",
           "preview_stale", "not_replayable"})
         CHECK(description.find(needle) != std::string::npos);
+    // A vendor that is running a job for the request is waited for: sending again can start a
+    // second job.
+    CHECK(description.find("running a job for the request, wait: send_again can start a second "
+                           "job") != std::string::npos);
     const auto& schema = resolve["inputSchema"];
     CHECK(schema["additionalProperties"] == false);
     CHECK(schema["properties"]["action"]["enum"] ==
@@ -4334,6 +4338,18 @@ TEST_CASE("outbound resolution routes: the OpenAPI replay and cancel description
     };
     check_replay_text(description_of("/outbound/requests/{id}/replay"));
     check_cancel_text(description_of("/outbound/requests/{id}/cancel"));
+}
+
+TEST_CASE("outbound resolution routes: the OpenAPI resolve description says to wait for a job",
+          "[rest][outbound_resolution]") {
+    const auto spec = json::parse(yuzu::server::openapi_spec_json());
+    const auto text = spec.at("paths")
+                          .at("/outbound/requests/{id}/resolve")
+                          .at("post")
+                          .at("description")
+                          .get<std::string>();
+    CHECK(text.find("running a job for the request, wait: send_again can start a second job") !=
+          std::string::npos);
 }
 
 TEST_CASE("outbound replay tools: the schemas and descriptions answer the agentic questions",

@@ -93,8 +93,8 @@ enum class BodyEncoding : std::uint8_t { Json, kCount };
 ///   ReceiverDedup: the vendor deduplicates on a key we send (the wire key).
 ///   None: nothing; an uncertain send waits for an operator.
 ///   ProbeReconcile: the vendor has no dedup key, but the mutation carries the wire key in its
-///   body and the pack names a read (the check) that finds the record by it. The sender sends no
-///   check: an uncertain send waits for an operator, as for None.
+///   body and the pack names a read (the check) that finds the record by it. After an uncertain
+///   send the sender sends that check, and the check's finding decides what follows.
 enum class GuaranteeClass : std::uint8_t { ReceiverDedup, None, ProbeReconcile, kCount };
 
 /// What a probe-and-reconcile request does when its check finds no record.
@@ -303,7 +303,8 @@ inline constexpr std::size_t kMaxVariablesPerDefinition = 32;
 /// Most status codes in a definition's list of "the vendor did not process this" statuses.
 inline constexpr std::size_t kMaxNotProcessed = 16;
 inline constexpr std::size_t kMaxExtractionsPerDefinition = 16;
-/// Most conditions in one rule's `when`, and most literals in one `in` set.
+/// Most conditions in one rule's `when` and in each of a job's four condition sets, and most
+/// literals in one `in` set.
 inline constexpr std::size_t kMaxConditionsPerRule = 4;
 inline constexpr std::size_t kMaxConditionSetLiterals = 32;
 /// Longest response list a condition or a first-element extraction reads, in elements.
@@ -311,6 +312,7 @@ inline constexpr std::size_t kMaxConditionListElements = 1000;
 /// Most list elements visited for one response, by all its conditions and extractions together.
 inline constexpr std::size_t kMaxConditionVisits = 10'000;
 /// Most lists one definition may read: with more, its longest lists could pass the visit budget.
+/// For a job, its four condition sets and the rules of its poll are counted together.
 inline constexpr std::size_t kMaxConditionListsPerDefinition =
     kMaxConditionVisits / kMaxConditionListElements;
 /// Most path segments, query parameters or headers in one definition.
@@ -333,7 +335,9 @@ inline constexpr std::chrono::seconds kMaxDedupWindow{30 * 24 * 3600};
 inline constexpr std::chrono::seconds kMinProbeSettleDelay{1};
 inline constexpr std::chrono::seconds kMaxProbeSettleDelay{3600};
 /// Shortest and longest wait between two asks about a job, and shortest and longest total wait for
-/// a job to end.
+/// a job to end. The server checks and keeps these and does not act on them. A change that makes it
+/// act on a job's interval, its time limit or `failed_has_no_effect` changes what a version 8 pack
+/// does, so the minimum version rule (kMinOutboundRegistryVersion) judges it.
 inline constexpr std::chrono::seconds kMinJobInterval{10};
 inline constexpr std::chrono::seconds kMaxJobInterval{3600};
 inline constexpr std::chrono::seconds kMinJobMaxWait{60};
@@ -427,9 +431,12 @@ namespace detail {
 
 /// A job reference a vendor may name and the engine may put in one path segment or one query value:
 /// 1 to kMaxJobReferenceBytes bytes, each visible ASCII (0x21 to 0x7E), none of `/`, `\`, `%`, `?`
-/// and `#`, and not `.` or `..`. A reference with one of those bytes is refused, never encoded.
+/// and `#`, not `.`, and no `..` anywhere in it, so that every reference accepted here encodes in a
+/// path segment and in a query value. A reference with one of those bytes is refused, never
+/// encoded.
 [[nodiscard]] constexpr bool is_job_reference(std::string_view ref) noexcept {
-    if (ref.empty() || ref.size() > kMaxJobReferenceBytes || ref == "." || ref == "..")
+    if (ref.empty() || ref.size() > kMaxJobReferenceBytes || ref == "." ||
+        ref.find("..") != std::string_view::npos)
         return false;
     for (const char c : ref) {
         const auto b = static_cast<unsigned char>(c);

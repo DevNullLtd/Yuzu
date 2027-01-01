@@ -11,11 +11,11 @@
 /// A definition that is a check request (a read with `matches`, the probe of a probe-and-reconcile
 /// mutation) or a job poll (a read whose path or query holds a job reference, is_job_poll) is
 /// refused with DefinitionNotAllowed right after it is found, before the connection is read,
-/// whatever the connection allows: a submitter never queues one. The sender repeats this check for
-/// a check request, which it sends only as the check of its mutation, and refuses a queued one; it
-/// does not repeat it for a job poll.
-/// This service opens no credential and sends nothing. The caller, the submit surface, authorises the
-/// submitter; this service only records who it was told.
+/// whatever the connection allows: a submitter never queues one. The sender repeats this check on
+/// the claimed row: a check request is sent only as the check of its mutation, a job poll is never
+/// sent, and a queued row that names either ends `dead` with reason `definition_not_allowed`.
+/// This service opens no credential and sends nothing. The caller, the submit surface, authorises
+/// the submitter; this service only records who it was told.
 ///
 /// No request is stored on a refusal, and a refusal before the attempted audit row writes no row.
 /// A request's variables, its caller key and its ordering key never reach an audit row or a log

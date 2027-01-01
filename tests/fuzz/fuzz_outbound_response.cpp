@@ -12,15 +12,20 @@
 // that could not be decided is never "delivered" or "rejected" and never a record count, and on a
 // mutation it is ambiguous when a rule for the status has conditions; a rule whose conditions are
 // in doubt, reached first, stops the evaluation; and one whose conditions hold, reached first, is
-// the rule that decides. The last two are held against conditions_hold, so they check how its
-// answer is used, not the comparison itself: the unit tests check that.
+// the rule that decides, except that the rule of a job poll that says "delivered" is never read
+// that way by evaluate_response: the answer is a read that failed, undecidable, with no rule
+// named, because evaluate_job_poll alone reads a poll's answer. The last two are held against
+// conditions_hold, so they check how its answer is used, not the comparison itself: the unit
+// tests check that.
 //
 // Jobs: a definition with a `job` block never answers "effect assumed"; a started job has a job
 // reference that passes is_job_reference, and a job with no readable reference is unclear; a job
 // poll is never "delivered" by evaluate_response; under evaluate_job_poll a finding is set exactly
-// when the outcome is "delivered" (and then only on 200, 201 or 202), and a finding other than
-// "unclear" is the one set of the job that holds while every other set is false, judged again here
-// against conditions_hold.
+// when the outcome is "delivered" (and then only on 200, 201 or 202). A finding other than
+// "unclear" is the one set of the job that holds while every other set is false, and when exactly
+// one set holds and none is in doubt the finding is that set's, both judged again here against
+// conditions_hold. The poll's own rules share one visit budget with the four sets; the second
+// judging takes that into account.
 //
 // Registered in tests/fuzz/meson.build AND .clusterfuzzlite/build.sh, with the OpenSSL stand-in
 // headers of tests/fuzz/openssl_stub first on the include path. Keep the two in sync.
@@ -151,26 +156,50 @@ void judge_job_poll(const ob::RequestDefinition& start, const ob::RequestDefinit
         return;
     if (v.evaluation.undecidable || status < 200 || status > 202 || !doc.has_value())
         std::abort();
-    if (*v.finding == ob::JobFinding::Unclear)
-        return;
     const ob::JobDecl& job = *start.job;
     const std::array<const std::vector<ob::Condition>*, 4> sets{&job.succeeded, &job.partial,
                                                                 &job.failed, &job.running};
-    ob::VisitBudget budget;
-    std::size_t holding = 0;
-    std::size_t which = sets.size();
-    for (std::size_t i = 0; i < sets.size(); ++i) {
-        const auto truth =
-            sets[i]->empty() ? ob::Truth::False : ob::conditions_hold(*sets[i], *doc, budget);
-        if (truth == ob::Truth::Doubt)
-            std::abort();
-        if (truth == ob::Truth::True) {
-            ++holding;
-            which = i;
+    // Judges the four sets on `budget`: how many hold, which one is the last to, and whether any is
+    // in doubt.
+    struct Held {
+        std::size_t holding = 0;
+        std::size_t which = 4;
+        bool doubt = false;
+    };
+    const auto judge_sets = [&](ob::VisitBudget& budget) {
+        Held held;
+        for (std::size_t i = 0; i < sets.size(); ++i) {
+            const auto truth =
+                sets[i]->empty() ? ob::Truth::False : ob::conditions_hold(*sets[i], *doc, budget);
+            if (truth == ob::Truth::Doubt)
+                held.doubt = true;
+            if (truth == ob::Truth::True) {
+                ++held.holding;
+                held.which = i;
+            }
         }
-    }
+        return held;
+    };
     // The findings follow the order of the sets: succeeded, partial, failed, running.
-    if (holding != 1 || static_cast<std::size_t>(*v.finding) != which)
+    if (*v.finding != ob::JobFinding::Unclear) {
+        // The evaluator had at most a whole budget, so a whole budget here gives the same answers
+        // for the sets it read as certain.
+        ob::VisitBudget budget;
+        const auto held = judge_sets(budget);
+        if (held.doubt || held.holding != 1 || static_cast<std::size_t>(*v.finding) != held.which)
+            std::abort();
+        return;
+    }
+    // Unclear is right for no set, two or more, or a set in doubt. It is also the answer when the
+    // poll's own rules spent visits the sets needed, so the budget here is taken down by every rule
+    // of the poll that covers the status and has conditions, which is at least what they spent.
+    ob::VisitBudget budget;
+    for (const auto& rule : poll.rules) {
+        if (status >= rule.status_lo && status <= rule.status_hi && !rule.when.empty())
+            static_cast<void>(ob::conditions_hold(rule.when, *doc, budget));
+    }
+    const auto held = judge_sets(budget);
+    if (!held.doubt && held.holding == 1)
         std::abort();
 }
 
@@ -214,10 +243,20 @@ void judge(const ob::RequestDefinition& def, std::string_view body,
             (!once.evaluation.undecidable ||
              (def.effect == ob::Effect::Mutation && once.evaluation.outcome != Out::Ambiguous)))
             std::abort();
-        // A read with `matches` never names the rule that says delivered.
-        if (lead.holds == ob::Truth::True && !def.matches.has_value() &&
-            once.evaluation.rule_index != std::optional{lead.rule})
-            std::abort();
+        // A read with `matches` never names the rule that says delivered. Nor does a job poll: its
+        // "delivered" answer is a read that failed, undecidable, with no rule named. Any other rule
+        // of a poll is named as for any read.
+        if (lead.holds == ob::Truth::True && !def.matches.has_value()) {
+            const auto& ev = once.evaluation;
+            if (ob::is_job_poll(def) &&
+                def.rules[lead.rule].outcome == ob::RuleOutcome::Delivered) {
+                if (ev.outcome != Out::ReadFailed || !ev.undecidable || ev.by_rule ||
+                    ev.rule_index.has_value())
+                    std::abort();
+            } else if (ev.rule_index != std::optional{lead.rule}) {
+                std::abort();
+            }
+        }
         if (def.matches.has_value()) {
             const auto probe = ob::evaluate_probe(def, "abc123", response, ctx);
             if (probe.finding.has_value() &&

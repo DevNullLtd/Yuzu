@@ -107,7 +107,8 @@ packs were validated.
 ## Schema
 
 Apart from the placeholder keys `$var`, `$wire_key`, `$key_filter`, `$job_ref` and `$request_id`, the keys inside a definition are the member
-names of the definition model, except `window_seconds` (the member is `window`) and
+names of the definition model, except `window_seconds`, `settle_delay_seconds`, `interval_seconds` and
+`max_wait_seconds` (the members are `window`, `settle_delay`, `interval` and `max_wait`) and
 `guarantee.class` (the model holds the class as the declaration's type). Enumerator values
 are the registry names, exact case. Every object refuses a key that is not listed for it. Nothing
 is defaulted except the keys marked optional. JSON `null` is accepted only for a literal
@@ -206,7 +207,8 @@ A rule may carry conditions on the response body. All of them must hold, and so 
 A string literal is at most 256 bytes. A definition may read at most 10 lists, its `count` conditions
 and its `first_element` extractions together. A `rejected` rule for a 2xx status needs a `pointer`
 of its own (not `""` without a `literal`) or a condition with `pointer` and `eq` or `in`: "is not",
-"more than" and a count do not name what the vendor said.
+"more than" and a count do not name what the vendor said. A definition with a `job` asks more of a
+`rejected` rule for a 2xx status and of some `delivered` rules: see [Jobs](#jobs-a-mutation-that-starts-a-job).
 
 A missing key, or one the condition does not take, is refused as elsewhere in a pack. A float, an
 array or an object as a literal is `wrong_type`. Literals the operator does not take, too many or too
@@ -231,7 +233,7 @@ is tried. Otherwise one is in doubt, and no later rule, not-processed status or 
 used: a mutation is `ambiguous`, whatever the status, and a read is `read_failed`. A body that cannot be read as JSON
 does the same when a rule for that status has `when`, even if a rule with only a `pointer` is reached
 first. When no rule for the status has `when`, a mutation whose 2xx body cannot be read is
-`effect_assumed`. A rule with neither `pointer` nor `when` does not need the body: when it comes
+`effect_assumed` (`ambiguous` for a mutation with a `job`). A rule with neither `pointer` nor `when` does not need the body: when it comes
 first, it decides.
 
 An `ambiguous` mutation waits for an operator, or for its check request when it is class C, and is not
@@ -329,7 +331,10 @@ ended when it is asked about it with a read. A pack that uses jobs states regist
 treated as an unclear send: the request waits in `needs_resolution` for an operator and is never
 `delivered`. The format declares the job, the load checks it, and the server can judge the answer to a
 poll (see [`outbound-delivery-contract.md`](outbound-delivery-contract.md#job-evaluation)); nothing sends
-the poll.
+the poll. `interval_seconds` and `max_wait_seconds` are checked and kept, and nothing acts on them:
+neither ends a waiting request. The server keeps no job reference, so put a value that the vendor can
+search for into the start request (a variable, or `{"$request_id":true}`): an operator finds the job at
+the vendor by it.
 
 A mutation may carry a `job` object:
 
@@ -337,8 +342,8 @@ A mutation may carry a `job` object:
 |---|---|---|
 | `reference` | yes | a JSON pointer to the job reference in the answer to the start; not the root pointer |
 | `poll` | yes | the id of a read of the same pack that holds `{"$job_ref":true}` |
-| `interval_seconds` | yes | 10 to 3,600; not above `max_wait_seconds` |
-| `max_wait_seconds` | yes | 60 to 604,800 (7 days) |
+| `interval_seconds` | yes | 10 to 3,600; not above `max_wait_seconds`. Kept with the definition; nothing acts on it |
+| `max_wait_seconds` | yes | 60 to 604,800 (7 days). Kept with the definition; nothing acts on it, and it ends no waiting request |
 | `succeeded`, `failed`, `running` | yes | each an array of 1 to 4 conditions, as for `when` |
 | `partial` | optional | an array of 1 to 4 conditions; an empty array is `missing_key` |
 | `failed_has_no_effect` | optional (false) | boolean: the pack author's statement that a failed job changed nothing at the vendor. The server keeps it with the definition and does not act on it |
@@ -348,19 +353,38 @@ array is `missing_key`, as for `when`. A missing key, an unknown key and a wrong
 elsewhere in a pack. The definition rules refuse a bound as `bound_out_of_range` (place
 `job.interval_seconds` or `job.max_wait_seconds`; an interval above the time limit is refused at
 `job.interval_seconds`), a condition that the registry does not allow as `condition_fault` (place
-`job.succeeded[1]`), and a root `reference` or a `job` where it may not stand as `job_fault`.
+`job.succeeded[1]`), and a root `reference` or a `job` where it may not stand as `job_fault`. A `reference`
+that is not a well-formed pointer is `bad_pointer`, as for every pointer of a pack.
 
 **The start.** Only a mutation of class `none` or `receiver_dedup` may carry a `job`. With `repeat_safe` or
 class `probe_reconcile` it is `job_fault` at `job`: the check of class C proves that a record exists,
 which for a job says only that it started. A definition with a `job` needs at least one rule with the
 outcome `job_started` (`job_fault` at `rules`). That outcome is allowed only on a mutation with a `job`
 and only for a status range wholly inside 200 to 202; anywhere else it is `rule_outcome_not_allowed`. A
-`delivered` rule may stand beside it, for a vendor that sometimes finishes at once.
+`delivered` rule may stand beside it, for a vendor that sometimes finishes at once: on another status (a
+`delivered` rule on 200 beside a `job_started` rule on 202), or on the same status when it names a
+value, as the next paragraph says.
+
+**Rules that name a value.** In a definition with a `job`, two kinds of rule must name a value the vendor
+sent:
+
+- a `delivered` rule whose status range meets the range of any `job_started` rule of the definition;
+- a `rejected` rule whose status range meets 200 to 299.
+
+A rule names a value when it has a `literal` that is not null, or a `when` condition on a `pointer` with
+`eq` or `in` whose value is not null. A bare `pointer`, a `ne`, a comparison of order (`lt`, `le`, `gt`,
+`ge`), a `count` and a null name none. The order of the rules does not matter. A rule of these two kinds
+that names no value is `rule_outcome_not_allowed`, at `rules[<i>]`. Without it a `delivered` rule could
+read an answer that only says a job was started as finished, and a `rejected` rule could read it as
+refused: the request would end `dead`, and a `dead` request can be replayed, which starts a second job.
+Allowed, for example: a `delivered` rule on 200 beside a `job_started` rule on 202; a `delivered` rule on
+202 with `{"pointer": "/state", "op": "eq", "value": "done"}`; a `rejected` rule on 422. A definition
+without a `job` is not affected.
 
 When a `job_started` rule decides, the server reads the job reference at `reference`, by the rules for a
 reference ([extraction values](outbound-delivery-contract.md#extraction-values)). The reference must be 1
-to 256 bytes of visible ASCII (0x21 to 0x7E) without `/`, `\`, `%`, `?` or `#`, and not `.` or `..`.
-A reference that cannot be read or does not fit is not used, and the answer is `ambiguous`. In both cases
+to 256 bytes of visible ASCII (0x21 to 0x7E) without `/`, `\`, `%`, `?` or `#`, not `.`, and with no `..`
+anywhere in it. A reference that cannot be read or does not fit is not used, and the answer is `ambiguous`. In both cases
 the request waits for an operator. The reference is not stored on the request.
 
 A definition with a `job` never assumes an effect. Where the rules say `effect_assumed` for any other
@@ -372,10 +396,12 @@ exactly one `{"$job_ref":true}`, as a whole path segment or a whole query value.
 reference for that place, as it encodes a variable, so the reference cannot add a segment, a query or a
 host. A header and a body never hold it. A `$job_ref` in any other place, or twice in one definition, is
 `job_ref_fault`. A `poll` that names no read of the pack, or a read without one, is `job_fault` at
-`job.poll`. The poll read and the four sets of its job read at most 10 lists in all (`condition_fault` at
-`job`). A poll read cannot be submitted: the submit refuses it as `definition_not_allowed`, whatever the
-connection allows. The server never follows an address that the vendor returns, reads no `Location`
-header and refuses redirects; a vendor that gives a link and no separate reference is not supported.
+`job.poll`. The lists read by the poll's own rules and by the four sets of the job together may not
+exceed 10 (`condition_fault` at `job`). A poll read cannot be submitted: the submit refuses it as
+`definition_not_allowed`, whatever the connection allows, and the sender refuses a stored request that
+names one the same way, before it opens the credential. The server never follows an address that the vendor returns, never
+follows a `Location` header and never takes a job reference from one, and refuses redirects; a vendor
+that gives a link and no separate reference is not supported.
 
 **Judging the answer to a poll.** The poll's own rules and the status table decide first, as for any read:
 a refused credential, a throttle, a refusal and a failed read keep their own outcome. Only a status of 200,
@@ -389,7 +415,8 @@ nothing. A set that is left out counts as false.
 | none is true, or more than one, or any of them is in doubt | `unclear` |
 
 `unclear` is never done and never failed. A condition is true, false or in doubt as in
-[Conditions](#conditions-when).
+[Conditions](#conditions-when). Write the sets so that at most one can hold for any answer: two true sets
+give `unclear`. The load does not detect a set that can never hold.
 
 ```json
 {
@@ -548,7 +575,8 @@ The server accepts packs that state registry version 6, 7 or 8 (`kMinOutboundReg
 `registry_version_too_old` (the pack must be revised). A pack may use only what its stated version
 has: `when` in a version 6 pack is `unknown_key`, and `first_element` is `unknown_name`. In a pack that
 states version 6 or 7, `job` is `unknown_key`, `{"$job_ref":true}` in a path segment, a query value or a
-header part is `bad_part`, and the outcome `job_started` is `unknown_name`: state 8. The stated
+header part is `bad_part`, and the outcome `job_started` is `unknown_name`: state 8. A `$job_ref` in a body
+template is `job_ref_fault` whatever version the pack states. The stated
 version is part of the pack's bytes and of its digest, so do not raise it in a pack that uses nothing
 new: requests queued under the other bytes would end `dead`, reason `pack_changed`, and a caller that
 repeats a submit with the same key gets `key_conflict`.

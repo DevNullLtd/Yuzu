@@ -1069,14 +1069,16 @@ TEST_CASE("T-CON wire: a 5xx with a body is ambiguous, a 2xx over the cap is ass
     }
 }
 
-TEST_CASE("T-CON job: a shipped pack states the lowest version and uses no job word",
+TEST_CASE("T-CON job: a shipped pack uses no job word unless it states the version that has them",
           "[outbound_contract]") {
     CHECK_FALSE(yuzu::server::kBundledOutboundPacks.empty());
     for (const auto& [file, bytes] : yuzu::server::kBundledOutboundPacks) {
         INFO(file);
         const auto r = ob::parse_pack(bytes);
         REQUIRE(r.has_value());
-        CHECK(r->registry_version() == ob::kMinOutboundRegistryVersion);
+        CHECK(r->registry_version() >= ob::kMinOutboundRegistryVersion);
+        if (r->registry_version() >= ob::kJobsRegistryVersion)
+            continue;
         for (const auto& d : r->definitions()) {
             INFO(d.id);
             CHECK_FALSE(d.job.has_value());

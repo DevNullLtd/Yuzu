@@ -1110,9 +1110,10 @@ private:
                 return refuse(SendRefusal::InternalError);
             check_ref = DefinitionRef{rec_.pack, read->id};
             definition = read;
-        } else if (definition->matches.has_value()) {
-            // A check request is sent only as the check of its mutation, never as a request of its
-            // own, so a queued one is refused here.
+        } else if (definition->matches.has_value() || is_job_poll(*definition)) {
+            // A check request is sent only as the check of its mutation, and a job poll is never
+            // sent (the server does not poll), so a queued one of either is refused here, before
+            // any credential is opened.
             return refuse(SendRefusal::DefinitionNotAllowed);
         }
         definition_ = definition;

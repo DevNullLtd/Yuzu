@@ -132,6 +132,28 @@ const char* const kJob = R"json({
   ]
 })json";
 
+/// A copy of the job example on the pack format page, word for word: the page and this copy are
+/// kept the same by hand, as no test reads the page.
+const char* const kDocJob = R"json({
+  "pack_format": 1, "registry_version": 8, "name": "example_job_api", "version": 1,
+  "definitions": [{
+    "id": "start_export", "effect": "mutation", "method": "post",
+    "path_segments": ["exports"],
+    "rules": [{"status_lo": 202, "status_hi": 202, "outcome": "job_started"},
+              {"status_lo": 400, "status_hi": 401, "outcome": "rejected"}],
+    "guarantee": {"class": "none"},
+    "job": {"reference": "/job/id", "poll": "check_export",
+            "interval_seconds": 30, "max_wait_seconds": 3600,
+            "succeeded": [{"pointer": "/state", "op": "eq", "value": "done"}],
+            "partial": [{"pointer": "/state", "op": "eq", "value": "done_with_errors"}],
+            "failed": [{"pointer": "/state", "op": "eq", "value": "failed"}],
+            "running": [{"pointer": "/state", "op": "in", "values": ["queued", "running"]}]}
+  }, {
+    "id": "check_export", "effect": "read", "method": "get",
+    "path_segments": ["exports", {"$job_ref": true}]
+  }]
+})json";
+
 const char* const kMinimal =
     R"json({"pack_format":1,"registry_version":6,"name":"tiny","version":1,
   "definitions":[{"id":"ping","effect":"read","method":"get"}]})json";
@@ -150,6 +172,9 @@ json probe() {
 }
 json job_pack() {
     return json::parse(kJob);
+}
+json doc_job_pack() {
+    return json::parse(kDocJob);
 }
 
 /// The first definition of a pack.
@@ -1330,6 +1355,142 @@ TEST_CASE("T-PACK jobs: strict keys, types and names", "[outbound_pack]") {
              Fault::BadPart},
         },
         job_pack);
+}
+
+TEST_CASE("T-PACK jobs: the example on the pack format page loads", "[outbound_pack]") {
+    const auto pack = parse(doc_job_pack());
+    REQUIRE(pack.has_value());
+    CHECK(pack->registry_version() == 8U);
+    REQUIRE(pack->definitions().size() == 2);
+    const auto& start = pack->definitions()[0];
+    REQUIRE(start.job.has_value());
+    CHECK(start.job->poll == "check_export");
+    CHECK(start.job->reference.text == "/job/id");
+    CHECK(start.job->interval == std::chrono::seconds{30});
+    CHECK(start.job->max_wait == std::chrono::seconds{3600});
+    CHECK(start.job->succeeded.size() == 1);
+    CHECK(start.job->partial.size() == 1);
+    CHECK(start.job->failed.size() == 1);
+    CHECK(start.job->running.size() == 1);
+    CHECK(is_job_poll(pack->definitions()[1]));
+}
+
+namespace {
+
+json rule_json(int lo, int hi, const char* outcome) {
+    return json{{"status_lo", lo}, {"status_hi", hi}, {"outcome", outcome}};
+}
+/// `rule` with the conditions `when`.
+json with_when(json rule, json when) {
+    rule["when"] = std::move(when);
+    return rule;
+}
+/// A pack whose start definition holds `extra` after its own two rules (a job_started on 202 and a
+/// rejected on 422).
+json job_pack_with(json extra) {
+    auto j = job_pack();
+    def0(j)["rules"].push_back(std::move(extra));
+    return j;
+}
+
+} // namespace
+
+TEST_CASE("T-PACK jobs: a delivered rule on a status that starts a job must pin a value",
+          "[outbound_pack]") {
+    const auto pins = json::array({json{{"pointer", "/state"}, {"op", "eq"}, {"value", "done"}}});
+    const auto in_set =
+        json::array({json{{"pointer", "/state"}, {"op", "in"}, {"values", json::array({"done"})}}});
+    const auto ne = json::array({json{{"pointer", "/state"}, {"op", "ne"}, {"value", "x"}}});
+    const auto counts = count_conditions(1);
+    run_def({
+        {"unconditional, over the started status",
+         [&](json& j) { def0(j)["rules"].push_back(rule_json(200, 202, "delivered")); },
+         Def::RuleOutcomeNotAllowed, "definitions[0].rules[2]"},
+        {"unconditional, on the started status alone",
+         [&](json& j) { def0(j)["rules"].push_back(rule_json(202, 202, "delivered")); },
+         Def::RuleOutcomeNotAllowed, "definitions[0].rules[2]"},
+        {"a pointer and nothing else",
+         [&](json& j) {
+             auto r = rule_json(202, 202, "delivered");
+             r["pointer"] = "/state";
+             def0(j)["rules"].push_back(r);
+         },
+         Def::RuleOutcomeNotAllowed, "definitions[0].rules[2]"},
+        {"conditions that pin nothing: ne",
+         [&](json& j) {
+             def0(j)["rules"].push_back(with_when(rule_json(202, 202, "delivered"), ne));
+         },
+         Def::RuleOutcomeNotAllowed, "definitions[0].rules[2]"},
+        {"conditions that pin nothing: a count",
+         [&](json& j) {
+             def0(j)["rules"].push_back(with_when(rule_json(202, 202, "delivered"), counts));
+         },
+         Def::RuleOutcomeNotAllowed, "definitions[0].rules[2]"},
+        {"before the rule that starts the job",
+         [&](json& j) {
+             def0(j)["rules"].insert(def0(j)["rules"].begin(), rule_json(200, 202, "delivered"));
+         },
+         Def::RuleOutcomeNotAllowed, "definitions[0].rules[0]"},
+    });
+    // The twins: a value pinned by a literal or by a condition, a status the job does not start
+    // on, and a definition with no job.
+    auto literal = rule_json(202, 202, "delivered");
+    literal["pointer"] = "/state";
+    literal["literal"] = "done";
+    expect_ok(job_pack_with(literal));
+    expect_ok(job_pack_with(with_when(rule_json(202, 202, "delivered"), pins)));
+    expect_ok(job_pack_with(with_when(rule_json(200, 202, "delivered"), in_set)));
+    expect_ok(job_pack_with(rule_json(200, 200, "delivered")));
+    auto no_job = job_pack();
+    def0(no_job).erase("job");
+    def0(no_job)["rules"][0] = rule_json(200, 202, "delivered");
+    expect_ok(no_job);
+}
+
+TEST_CASE("T-PACK jobs: a rejected rule that covers a success status must pin a value",
+          "[outbound_pack]") {
+    const auto pins = json::array({json{{"pointer", "/error"}, {"op", "eq"}, {"value", "yes"}}});
+    const auto ne = json::array({json{{"pointer", "/error"}, {"op", "ne"}, {"value", "no"}}});
+    // A pointer alone is enough for a definition with no job, and not for one with a job: the
+    // answer that started the job could carry it.
+    const auto pointer_only = [](int lo, int hi) {
+        auto r = rule_json(lo, hi, "rejected");
+        r["pointer"] = "/error";
+        return r;
+    };
+    run_def({
+        {"a pointer and nothing else, over every success",
+         [&](json& j) { def0(j)["rules"].push_back(pointer_only(200, 299)); },
+         Def::RuleOutcomeNotAllowed, "definitions[0].rules[2]"},
+        {"a pointer and nothing else, on one success",
+         [&](json& j) { def0(j)["rules"].push_back(pointer_only(200, 200)); },
+         Def::RuleOutcomeNotAllowed, "definitions[0].rules[2]"},
+        {"a pointer and nothing else, before the rule that starts the job",
+         [&](json& j) {
+             def0(j)["rules"].insert(def0(j)["rules"].begin(), pointer_only(200, 299));
+         },
+         Def::RuleOutcomeNotAllowed, "definitions[0].rules[0]"},
+        {"a pointer and a condition that pins nothing: ne",
+         [&](json& j) {
+             auto r = with_when(rule_json(200, 299, "rejected"), ne);
+             r["pointer"] = "/error";
+             def0(j)["rules"].push_back(r);
+         },
+         Def::RuleOutcomeNotAllowed, "definitions[0].rules[2]"},
+    });
+    // The twins: pinned by a literal or by a condition, a status that is not a success (the
+    // pack's own 422), and a definition with no job.
+    auto literal = pointer_only(200, 299);
+    literal["literal"] = "yes";
+    expect_ok(job_pack_with(literal));
+    expect_ok(job_pack_with(with_when(rule_json(200, 299, "rejected"), pins)));
+    expect_ok(job_pack_with(pointer_only(400, 400)));
+    expect_ok(job_pack());
+    auto no_job = job_pack();
+    def0(no_job).erase("job");
+    def0(no_job)["rules"][0] = rule_json(200, 202, "delivered");
+    def0(no_job)["rules"].push_back(pointer_only(203, 299));
+    expect_ok(no_job);
 }
 
 TEST_CASE("T-PACK jobs: the validator's refusals keep their code and place", "[outbound_pack]") {

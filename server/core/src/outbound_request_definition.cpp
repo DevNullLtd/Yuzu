@@ -577,6 +577,20 @@ bool pins_a_value(const Condition& c) noexcept {
     return c.pointer.has_value() && (c.op == ConditionOp::Equal || c.op == ConditionOp::InSet);
 }
 
+/// Does `c` pin a value the vendor sent: a `when` on a pointer that is `eq` or `in` a value that is
+/// not null? A bare pointer, `ne`, an ordered comparison, a count and a null pin none.
+bool pins_a_sent_value(const Condition& c) noexcept {
+    return pins_a_value(c) && !c.values.empty() &&
+           !std::holds_alternative<std::monostate>(c.values.front());
+}
+
+/// Does `r` pin a value the vendor sent: a literal that is not null, or one condition that does?
+bool rule_pins_a_sent_value(const OutcomeRule& r) noexcept {
+    if (r.literal.has_value() && !std::holds_alternative<std::monostate>(*r.literal))
+        return true;
+    return std::ranges::any_of(r.when, pins_a_sent_value);
+}
+
 /// The lists the conditions and the extractions of `d` read, together: see
 /// kMaxConditionListsPerDefinition. The fault names the rules when they alone are over it.
 Check check_list_reads(const RequestDefinition& d) {
@@ -849,6 +863,27 @@ Check check_job_set(const std::vector<Condition>& set, std::size_t least,
     return std::nullopt;
 }
 
+/// In a definition with a job, a `delivered` rule whose statuses meet those of a `job_started` rule
+/// and a `rejected` rule whose statuses meet 200 to 299 must each pin a value the vendor sent: with
+/// none, the rule could read a started job as done, or as refused, and a refused request may be
+/// sent again, which starts a second job. The order of the rules does not matter.
+Check check_job_rules_pin_values(const RequestDefinition& d) {
+    for (std::size_t i = 0; i < d.rules.size(); ++i) {
+        const auto& r = d.rules[i];
+        bool reads_a_start = false;
+        if (r.outcome == RuleOutcome::Delivered) {
+            reads_a_start = std::ranges::any_of(d.rules, [&](const OutcomeRule& s) {
+                return s.outcome == RuleOutcome::JobStarted && meets(r, s.status_lo, s.status_hi);
+            });
+        } else if (r.outcome == RuleOutcome::Rejected) {
+            reads_a_start = meets(r, 200, 299);
+        }
+        if (reads_a_start && !rule_pins_a_sent_value(r))
+            return fail(Code::RuleOutcomeNotAllowed, std::format("rules[{}]", i));
+    }
+    return std::nullopt;
+}
+
 /// The `job` block of one definition. That its `poll` names a poll read of the set is checked by
 /// validate_definitions.
 Check check_job(const RequestDefinition& d) {
@@ -880,7 +915,7 @@ Check check_job(const RequestDefinition& d) {
     if (std::ranges::none_of(
             d.rules, [](const OutcomeRule& r) { return r.outcome == RuleOutcome::JobStarted; }))
         return fail(Code::JobFault, "rules");
-    return std::nullopt;
+    return check_job_rules_pin_values(d);
 }
 
 /// How many lists the conditions of `set` read.
