@@ -2677,6 +2677,39 @@ TEST_CASE("file_search driver: volumes dropped by the cap keep a later slice par
     CHECK(starts(row_of(run.last(), "coverage|"), "coverage|partial|"));
 }
 
+TEST_CASE("file_search driver: a slice that ends before it has a plan still states the carried dropped count",
+          "[file_search][file_search_driver]") {
+    Rig rig;
+    for (int i = 0; i < 70; ++i) { // 71 units, 64 planned
+        const std::string mp = "/r/u" + std::to_string(i);
+        rig.mounts.add(mp, "ext4", "8:" + std::to_string(20 + i));
+        rig.fs.add_file(mp + "/yuzu-fs-control.bin", "");
+    }
+    const SliceResult one = checked_slice(make_request(kCtl), rig.b);
+    REQUIRE_FALSE(one.cursor.empty());
+    const auto resumed = [&](std::string_view reason) {
+        const SliceResult r = checked_slice(make_request(kCtl, "/r", "files", one.cursor), rig.b);
+        CHECK(r.reason == reason);
+        CHECK(count_rows(Run{{r}}, "volumes_dropped|7") == 1);
+        CHECK(starts(row_of(r, "coverage|"), "coverage|partial|"));
+    };
+    rig.b.stop_requested = [] { return true; };
+    resumed("cancelled");
+    rig.b.stop_requested = {};
+    rig.b.read_mounts = [&rig](const std::string&) {
+        auto table = rig.mounts.table();
+        table.malformed = 1;
+        return std::optional<yuzu::shared::MountTable>(std::move(table));
+    };
+    resumed("mount_table_unreadable");
+    rig.b.read_mounts = [](const std::string&) { // a table with no mount that holds the root: no plan
+        Mounts elsewhere;
+        elsewhere.add("/other", "ext4", "8:9");
+        return std::optional<yuzu::shared::MountTable>(elsewhere.table());
+    };
+    resumed("mount_table_unreadable");
+}
+
 TEST_CASE("file_search driver: a drop in a later slice is carried after an earlier gap, and never lowered",
           "[file_search][file_search_driver]") {
     Rig rig;
