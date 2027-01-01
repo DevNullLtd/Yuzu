@@ -44,7 +44,7 @@ MUTANTS = [
         ("            return make_fault(Code::UnknownKey, where);\n    }\n    return std::nullopt;\n}\n\nCheck require_keys",
          "            continue;\n    }\n    return std::nullopt;\n}\n\nCheck require_keys")]),
     ("02-older-registry-accepted", "outbound_pack.cpp", [
-        ("registry.get<std::uint64_t>() < kOutboundRegistryVersion)",
+        ("registry.get<std::uint64_t>() < kMinOutboundRegistryVersion)",
          "registry.get<std::uint64_t>() < 1)")]),
     ("03-evidence-check-removed", "outbound_pack.cpp", [
         ("if (claimed && !out)", "if (claimed && !out && false)")]),

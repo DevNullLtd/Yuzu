@@ -171,6 +171,7 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"browser_policy", "policies", kWin | kLin | kMac},
     {"certificates", "delete", kWin | kLin | kMac},
     {"certificates", "discover", kWin | kLin | kMac},
+    {"certificates", "login_keychain", kMac},
     {"certificates", "protocols", kWin | kLin | kMac},
     {"certificates", "scan", kWin | kLin | kMac},
     {"certificates", "walk", kWin | kLin | kMac},

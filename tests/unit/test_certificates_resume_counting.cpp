@@ -686,35 +686,20 @@ TEST_CASE("a keyed source of 10,000 certificates reads every page once with the 
 }
 
 TEST_CASE("a whole list of 4,096 certificates is read once however many slices it takes", "[certificates_resume][carry]") {
-    constexpr std::size_t kBlocks = sc::kMaxCertsPerSource;
-    std::string pem;
-    for (std::size_t i = 0; i < kBlocks; ++i)
-        pem += pem_file(i);
-    std::size_t reads = 0;
-    cd::Source src;
-    src.id = "fake:whole";
-    src.kind = "user";
-    src.read = [&](const std::string& position, std::size_t, std::size_t) {
-        ++reads;
-        cd::Chunk chunk;
-        sc::Budget budget = sc::production_budget(sc::Budget::StopFn{});
-        const sc::PemScan scan = sc::scan_pem(pem, budget);
-        REQUIRE_FALSE(scan.cut);
-        cd::pem_list_chunk(chunk, scan, pem, position, {"user", "fake:whole", "/pem/list", "someone"});
-        return chunk;
-    };
-    std::vector<cd::Source> plan = {src};
+    cc::ListSource list;
+    list.n = sc::kMaxCertsPerSource;
+    std::vector<cd::Source> plan = {list.source()};
 
     cc::CountingCarry carry;
     const cc::SlicesRun kept = cc::run_slices(plan, &carry);
     REQUIRE(kept.slices.size() > 2);
-    CHECK(reads == 1);
-    CHECK(kept.count("cert") == kBlocks);
+    CHECK(list.reads.size() == 1);
+    CHECK(kept.count("cert") == sc::kMaxCertsPerSource);
     CHECK_FALSE(carry.holds());
 
-    reads = 0;
+    list.reads.clear();
     const cc::SlicesRun again = cc::run_slices(plan, nullptr);
-    CHECK(reads == again.slices.size()); // without the carry each slice reads the whole list
+    CHECK(list.reads.size() == again.slices.size()); // without the carry each slice reads the whole list
     CHECK(cc::scan_equal(slices_of(kept), slices_of(again)));
 }
 

@@ -927,13 +927,13 @@ TEST_CASE("capability catalogue: the files rows pin their exact classification",
 /// AdminOrApproval (it opens files nobody named) and declares no continuation parameter either: a spent
 /// ticket covers one dispatch, a resumed slice is another. `walk` reads every local disk after those places, is
 /// gated AdminOrApproval at High risk, and is the one certificates row that declares `cursor` as its continuation
-/// parameter: one approval covers the slices of one walk.
+/// parameter: one approval covers the slices of one walk. `login_keychain` is classified as `discover` is.
 /// The generic invariants accept ANY stored-row tier, so without this pin a dropped flag on one
 /// row would only surface as a boot refusal.
 TEST_CASE("capability catalogue: the certificates rows pin their exact classification and tier",
           "[server][dispatch][capability][forensics]") {
     const auto rows = capdecls::plugin_action_catalogue_certificates();
-    REQUIRE(rows.size() == 5);
+    REQUIRE(rows.size() == 6);
     const auto check_row = [](const CommandCapability& r, std::string_view action, DispatchClass dc,
                               Mutability m, authz::Operation op, authz::RiskTier risk,
                               ExecuteGate gate, std::string_view continuation = {}) {
@@ -957,7 +957,7 @@ TEST_CASE("capability catalogue: the certificates rows pin their exact classific
         if (r.action == "walk")
             check_row(*classified, r.action, DispatchClass::ReadOnly, Mutability::None, authz::Operation::Read,
                       authz::RiskTier::High, ExecuteGate::AdminOrApproval, "cursor");
-        else if (r.action == "discover" || r.action == "protocols")
+        else if (r.action == "discover" || r.action == "protocols" || r.action == "login_keychain")
             check_row(*classified, r.action, DispatchClass::ReadOnly, Mutability::None,
                       authz::Operation::Read, authz::RiskTier::Low, ExecuteGate::None);
         else if (r.action == "scan")
@@ -1128,7 +1128,7 @@ TEST_CASE("capability catalogue: certificates.scan takes its keystore password a
     CHECK(effective_securable(*scan, &other) == "Security");
     CHECK(effective_securable(*scan, &named) == "PluginSecret");
     // the other certificates actions take no secret
-    for (const char* action : {"discover", "protocols", "walk", "delete"}) {
+    for (const char* action : {"discover", "login_keychain", "protocols", "walk", "delete"}) {
         const auto row = registry.classify("certificates", action);
         REQUIRE(row.has_value());
         CHECK(row->secret_param.empty());
@@ -1577,8 +1577,8 @@ TEST_CASE("capability catalogue: every Forensics-securable plugin is in the resp
             CHECK(std::ranges::binary_search(set->names(), lower));
         }
     }
-    // The five certificates rows, the seven interaction rows and the three imprint rows (the tier is per plugin).
-    CHECK(flagged_rows == 15);
+    // The six certificates rows, the seven interaction rows and the three imprint rows (the tier is per plugin).
+    CHECK(flagged_rows == 16);
 }
 
 // #4990: the unresolved-provenance sentinel "~unverified" is safe as a stored plugin label only

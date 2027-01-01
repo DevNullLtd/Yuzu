@@ -123,6 +123,7 @@ A separate, narrower shape applies to ordinary mutation routes that audit a chan
   - [Guaranteed State](#guaranteed-state)
   - [File Search Jobs](#file-search-jobs)
   - [Outbound Connections](#outbound-connections)
+  - [Outbound Packs](#outbound-packs)
   - [Outbound Requests](#outbound-requests)
 - [Legacy API Endpoints](#legacy-api-endpoints)
   - [Commands](#commands)
@@ -1669,7 +1670,7 @@ The `expires_at` above is a placeholder epoch: with `mcp_tier` set it must be in
 | `expires_at` is not a JSON integer (`"7"`, `5.5`, `1e3`, `true`, `null`, `18446744073709551615`) | `400`: `expires_at must be a JSON integer (unix epoch seconds)` |
 | `expires_at` is negative, or a positive epoch that is not in the future | `400`: `expires_at must be 0 (never expires) or a unix epoch second in the future` |
 | Issuance refused: the calling token has been revoked or has expired, the calling token is not the caller's own, the session type is not recognised, or the caller is an SSO account whose SCIM resource is deactivated or no longer exists | `403`: `token issuance refused; if this persists, ask your administrator to confirm your account and the calling token are active` (one message for every cause); audited as `api_token.create` with outcome `denied` and `detail=issuance_refused` |
-| The requested token could carry SSO administrator authority, and the calling token may not carry it (tiered, scoped, or longer-lived than `--sso-admin-token-max-lifetime-days`) or expires earlier than the requested token would | `403`: `token issuance refused: this API token cannot create that token; a token that can carry administrator authority needs a calling token that can carry it too and may not expire later than it. Create it from a signed-in dashboard session, or, if only the expiry is later, request an earlier one`; audited `denied` with `detail=bearer_not_admin_eligible`. See [Tokens minted by an SSO administrator](authentication.md#tokens-minted-by-an-sso-administrator) |
+| The requested token could carry SSO administrator authority, and the calling token may not carry it (tiered, scoped, or longer-lived than `--sso-admin-token-max-lifetime-days`) or expires earlier than the requested token would. With `--sso-admin-token-max-lifetime-days=-1`, any create by a token of an `oidc:` token with no scope or MCP tier | `403`: `token issuance refused: this API token cannot create that token; a token that can carry administrator authority needs a calling token that can carry it too and may not expire later than it. Create it from a signed-in dashboard session, or, if only the expiry is later, request an earlier one`; audited `denied` with `detail=bearer_not_admin_eligible`. See [Tokens minted by an SSO administrator](authentication.md#tokens-minted-by-an-sso-administrator) |
 | The issuance check or the store write could not complete (database, lock or SCIM read failure) | `503` with `Retry-After: 2`, `retry_after_ms: 2000` in the body and a fixed message (no database detail): retry; audited as `api_token.create` with outcome `failure` and `detail=store_unavailable` |
 | The database rejected the insert with a permanent SQLSTATE (class 22, 23 or 42: a data, integrity or schema fault) | `500` with a fixed message (`token store rejected the request`), no `Retry-After` and no `retry_after_ms`: do not retry, an operator must repair the store; audited as `api_token.create` with outcome `failure` and `detail=store_rejected` |
 | A store-side validation error the checks above did not catch | `400` with the store's message; not audited |
@@ -1776,7 +1777,7 @@ A repeat by a different operator is refused with 409 (see Errors).
 | `overlap_secs` present in the body but not a JSON integer (a string, float, boolean, `null`, or a value above 9223372036854775807) | `400`: `overlap_secs must be an integer (seconds)` |
 | A non-blank body that is not a JSON object (truncated, array, string, number, `null`); an empty or whitespace-only body keeps the default | `400`: `request body must be a JSON object` |
 | Overlap window below the 24h floor, or above the 10-year ceiling | `400` |
-| The caller is an API or MCP token, the target is a plain sibling token (no `mcp_tier`, no `scope_service`), and the caller's own lineage lifetime is longer than the target's (a token may rotate only itself or an equal-or-longer-lived sibling); or the successor could carry SSO administrator authority and would expire later than the calling token | `400`: `no such token to rotate` (the same wording the authority-inheritance guard uses; the target is the caller's own token, so it discloses nothing about another principal's tokens). "Equal lifetime" means equal in seconds. Audited as `api_token.rotate` with outcome `failure` |
+| The caller is an API or MCP token, the target is a plain sibling token (no `mcp_tier`, no `scope_service`), and the caller's own lineage lifetime is longer than the target's (a token may rotate only itself or an equal-or-longer-lived sibling); or the successor could carry SSO administrator authority and would expire later than the calling token (with `-1`, any `oidc:` successor with no scope or MCP tier that would expire later) | `400`: `no such token to rotate` (the same wording the authority-inheritance guard uses; the target is the caller's own token, so it discloses nothing about another principal's tokens). "Equal lifetime" means equal in seconds. Audited as `api_token.rotate` with outcome `failure` |
 | Issuance refused: the calling token has been revoked or has expired, or the caller is an SSO account whose SCIM resource is deactivated or no longer exists | `403`: `token issuance refused; if this persists, ask your administrator to confirm your account and the calling token are active`; audited as `api_token.rotate` with outcome `denied` and `detail=issuance_refused` |
 | The issuance check could not complete (database, lock or SCIM read failure) | `503` with `Retry-After: 2` and `retry_after_ms: 2000` in the body: retry; audited as `api_token.rotate` with outcome `failure` and `detail=store_unavailable` (the same row for every `503` the issuance call itself answers, whatever the cause: the check, the lock or the write; a `503` from the lookup before it is not audited, and a read-back failure after the mint is audited `partial`) |
 | The database rejected the successor insert with a permanent SQLSTATE (class 22, 23 or 42) | `500` with a fixed message (`token store rejected the request`), no `Retry-After`: do not retry; audited as `api_token.rotate` with outcome `failure` and `detail=store_rejected` |
@@ -6799,9 +6800,9 @@ field rather than a header/status code.
 
 **Forensics-tier checks.** The one case where `check_result` is not the check's output: when
 the check instruction runs a Forensics-tier plugin (`app_usage`, `browser_inventory`,
-`certificates`, `execution_artifacts`, `imprint`, `interaction`, `privacy_permissions`, `remote_access_audit`), policy evaluation refuses it when the action carries an execute gate (every action of the tier except `interaction`'s `survey_result` and `survey_cancel`, which carry none (below), `imprint`'s `status`, and the read actions `list`, `details`, `discover` and `protocols` of `certificates`; `certificates.scan`, `certificates.walk` and `certificates.delete` carry one), so the
+`certificates`, `execution_artifacts`, `imprint`, `interaction`, `privacy_permissions`, `remote_access_audit`), policy evaluation refuses it when the action carries an execute gate (every action of the tier except `interaction`'s `survey_result` and `survey_cancel`, which carry none (below), `imprint`'s `status`, and the read actions `list`, `details`, `discover`, `protocols` and `login_keychain` of `certificates`; `certificates.scan`, `certificates.walk` and `certificates.delete` carry one), so the
 check is not sent and the agent's `status` is `blocked` with a `check_result` of
-`{"phase":"check","result":"blocked","reason":"gated","plugin":...,"action":...}`. A check on a `certificates` read action (`discover` or `protocols`), on `imprint.status` or on `interaction.survey_result` has no
+`{"phase":"check","result":"blocked","reason":"gated","plugin":...,"action":...}`. A check on a `certificates` read action (`discover`, `protocols` or `login_keychain`), on `imprint.status` or on `interaction.survey_result` has no
 execute gate: it is dispatched and scored. The agent's `status` is the verdict the policy's compliance expression gives
 (`compliant` or `non_compliant`, `error` when the response cannot be evaluated or the plugin fails, `unknown` when the
 device did not answer in the grace window), and its `check_result` is the fixed token
@@ -14911,8 +14912,10 @@ prefix or vendor text is returned. How the figures are built:
 One connection. **Permission:** `OutboundConnection:Read`. Not audited. An
 `oauth2_client_credentials` connection also returns its `oauth` object; no view returns the client
 id, the client secret or an access token. `tls` is `null`, or `{ca_pem, ca_certificates, spki_pins,
-min_version}` (the settings are public, and `ca_certificates` lists each certificate's `sha256` and
-`not_after`). `ca_certificates` is read-only: leave it out of the `tls` of a replace.
+min_version, client_cert_pem, client_certificate, client_key}` (the settings are public, `ca_certificates`
+lists each certificate's `sha256` and `not_after`, and `client_certificate` is `null` or `{sha256, not_before,
+not_after}` for our own certificate; `client_key` is the key's name, never the key). `ca_certificates` and
+`client_certificate` are read-only: leave both out of the `tls` of a replace.
 
 #### `POST /api/v1/outbound/connections`
 
@@ -14938,8 +14941,18 @@ and `min_version` (`"1.2"` or `"1.3"`). Each key is optional and at least one mu
 (`400` `bad_tls` otherwise); a fault in a key is `400` `bad_body` with fixed text that never repeats the
 value. `null`, or leaving `tls` out, means no settings. For an `oauth2_client_credentials` connection the
 bundle and the pins apply to a token endpoint at the connection's own host and port only; a token endpoint at
-another host or port gets the version floor alone. Fields and rules:
-[TLS trust settings](outbound-connections.md#tls-trust-settings).
+another host or port gets the version floor alone. `client_cert_pem` (our certificate, then its
+intermediates: certificate blocks only, with no text between them and no key; at most 4 certificates and
+12 KiB) and `client_key` (the name of a key file in the server's `outbound-client-keys` folder: 1 to 64
+characters of `a-z`, `0-9`, `_` and `-`, the first a letter or a digit; never a path or the key) are set
+together or not at all, and both empty means no certificate. A pair that names a client certificate is loaded
+once on the server that takes the call, before anything is stored: a certificate that is not allowed for client
+use is `400` `bad_body`, and one that is out of date, a key that cannot be used, a pair not usable by the TLS library with this
+certificate (an intermediate with an RSA key under 2048 bits, for one), or a key not read in time is `400` `bad_client_key`. A weak or unsupported key in our certificate, or a certificate of the chain that is not self-signed and carries a SHA-1 or MD5 signature, is `400` `bad_body` naming `tls.client_cert_pem`. The
+check covers only the server that answered. The token endpoint gets the client certificate only when it is at
+the connection's own host and port. Fields and rules:
+[TLS trust settings](outbound-connections.md#tls-trust-settings) and [the client certificate and key
+file](outbound-connections.md#client-certificate-and-key-file).
 
 #### `PUT /api/v1/outbound/connections/{id}`
 
@@ -14947,9 +14960,9 @@ Replace everything but the slug and the pause flag; the body states the `revisio
 **Permission:** `OutboundConnection:Write`, MFA step-up. A replace that omits `credential` keeps the
 stored one, unless the host, port, path prefix, scheme or key header changed, the token host, port
 or path of an `oauth2_client_credentials` connection changed, or its client authentication moved
-to `basic`, or its CA bundle or pins changed: `400`, send the credential again. A replace must state `tls`
+to `basic`, or its CA bundle or pins changed: `400`, send the credential again (a change of the client certificate or its key name does not need it). A replace must state `tls`
 for a connection that has TLS settings: the object, or `null` to remove them; leaving it out is `409`
-`tls_required`. Leave `ca_certificates` out of it (it is only in the read; sending it is `400` `bad_body`). A replace that keeps the stored credential keeps a staged
+`tls_required`. A replace that names a client certificate needs a pair that loads, so an expired certificate or a missing key file refuses it (`400` `bad_client_key`) even when the edit is to something else; pause, resume and delete are not affected. Both members empty removes the certificate, and `"tls": null` does when nothing else is set. Leave `ca_certificates` and `client_certificate` out of it (they are only in the read; sending either is `400` `bad_body`). A replace that keeps the stored credential keeps a staged
 one; a replace that carries a credential, or moves the connection to `none`, drops the staged credential and moves
 `next_revision` (the success audit row says `staged_credential=dropped`).
 
@@ -15042,14 +15055,16 @@ lifetime, scope, client id or secret, exact status, text from the endpoint or ad
 the resource accepts the token, that the new client has the same permissions, or that the connection's other
 settings let a send go out. Errors: `400`, `404`, `409`
 (`changed`; `next_missing`; `next_unusable`, one answer for every cause, with no call made; `test_not_supported`,
-the scheme is not `oauth2_client_credentials`), `429` (`test_too_soon`: this connection was tested in the last 60
+the scheme is not `oauth2_client_credentials`; `client_key_unavailable` or `client_certificate_expired`, for a
+connection that names a client certificate whose token endpoint is at its own host and port: the key cannot be
+used, or the certificate is out of date, and nobody is contacted), `429` (`test_too_soon`: this connection was tested in the last 60
 seconds or is being tested), `503` (`test_busy`: two tests are running; or the store or the audit log is unavailable,
 or the server is stopping; `test_failed` for an unexpected error, with no detail). The `429`, the `503` for
 `test_busy` and the `503` for `test_failed` carry `Retry-After` and `error.retry_after_ms`: for `test_too_soon` the
 time left of the minute once the earlier call has started and 10 seconds before that, 10 seconds for `test_busy`,
 and 60 seconds (`Retry-After: 60`, 60000) for `test_failed`. `error.reason` holds the token. Audited as `outbound.connection.credential.test`: an `attempted` row, then `success` for
 `ok` and `failure` for the other three results, with ` test_result=` and ` status_class=` added to the detail. The
-outcome is also `failure`, with a `reason=`, for `next_unusable`, `test_failed`, a store error or a stopping server
+outcome is also `failure`, with a `reason=`, for `next_unusable`, `client_key_unavailable`, `client_certificate_expired`, `test_failed`, a store error or a stopping server
 ([audit log](audit-log.md)). If the outcome
 row cannot be stored, the reply stays `200`, with `audit_persisted: false` in `data` and `Sec-Audit-Failed: true`.
 From an MCP client, call this route with an ordinary API token that holds `OutboundConnection:Write`, not with the
@@ -15100,6 +15115,168 @@ number you sent, the call was not applied and sending it again is safe. A commit
   "meta": { "api_version": "v1" }
 }
 ```
+
+### Outbound Packs
+
+The request packs stored in this server's database, read only. A pack is the file that names the
+definitions a connection may allow; the list shows every stored version and one read shows the
+definitions of a version, which is how an operator finds a definition id for a connection's
+allowed list (see [Outbound connections](outbound-connections.md#finding-the-definitions-of-a-pack)).
+The server records the packs it ships; a version of an imported pack would show `source`
+`imported`, and this server records none. The reads change nothing, and no route writes, imports or
+removes a pack.
+
+| Method and path | MCP twin | Permission |
+|---|---|---|
+| `GET /api/v1/outbound/packs` | `list_outbound_packs` | `OutboundPack:Read` |
+| `GET /api/v1/outbound/packs/{id}` | `get_outbound_pack` | `OutboundPack:Read` |
+| `GET /api/v1/outbound/packs/{id}/content` | none | `OutboundPack:Read` |
+
+**Permission.** `OutboundPack:Read`, seeded to `Administrator` only and in the authorization topology
+floor, so with RBAC off the three routes need an administrator session. A service-scoped token is
+refused. A successful read writes no audit row (as the connection reads); a caller refused
+`OutboundPack:Read` gets the usual `auth.permission_required` row. The routes send
+`Cache-Control: no-store, private`.
+
+#### `GET /api/v1/outbound/packs`
+
+The stored versions, newest first, at most 1000, not paged. `data` is `{packs, total, truncated}`:
+`total` counts every stored version and `truncated` is `true` when `packs` holds fewer. Each entry has
+`id`, `source` (`shipped` or `imported`), `name`, `version`, `pack_format`, `registry_version`, `digest`
+(the digest column as stored, in hex: the list does not read the bytes, so the list does not compare it with them
+and `GET /api/v1/outbound/packs/{id}` does), `size_bytes`, `definition_count`, `source_ref` (the content
+file name the server recorded), `recorded_by` (empty for a shipped pack), `recorded_build` and
+`recorded_at` (UTC). `recorded_at` and `recorded_build` are the time and the build with which this database
+first recorded the version, not when it was first shipped. A snapshot when read. A row with a value that
+this store never writes (an id below 1, a `source` that is neither `shipped` nor `imported`, a version, pack
+format, registry version or size below 1, a digest that is not 64 hexadecimal characters, or a recording time
+that is not an ordinary date) makes the list answer `500` (`damaged`) instead of a partial list; the server log
+names the row's id and the column.
+
+```bash
+curl -sS -H "Authorization: Bearer $YUZU_TOKEN" "$YUZU_URL/api/v1/outbound/packs"
+```
+
+```json
+{
+  "data": {
+    "packs": [
+      {
+        "id": 1,
+        "source": "shipped",
+        "name": "servicenow_table",
+        "version": 3,
+        "pack_format": 1,
+        "registry_version": 6,
+        "digest": "4d8c7368ad26128de6bd6a82d2a1d6faad25e4a0b1ac2bb7b0994e68c155dc63",
+        "size_bytes": 3361,
+        "definition_count": 2,
+        "source_ref": "servicenow-table.json",
+        "recorded_by": "",
+        "recorded_build": "0.17.0",
+        "recorded_at": "2026-12-30T21:04:05Z"
+      }
+    ],
+    "total": 1,
+    "truncated": false
+  },
+  "meta": { "api_version": "v1" }
+}
+```
+
+#### `GET /api/v1/outbound/packs/{id}`
+
+One stored version, with the fields of a list entry and:
+
+| Field | Meaning |
+|---|---|
+| `readable` | `true` when the server's pack parser accepts the stored bytes |
+| `fault` | `null` when `readable`; otherwise `{code, where}`: the parser's fault name (with the JSON fault name and the definition fault name added after a colon when there is one) and the place in the pack |
+| `definitions` | one entry per definition, in pack order: `id`, `effect`, `guarantee_class` (empty when the definition declares none), `method`, `path` and `variables` (each with `name`, `type` and `data_class`) |
+
+`path` shows each segment after a `/`: a constant as written, a variable as `{name}` and the request's wire key as `{$wire_key}`. The path is text
+the pack's author wrote, so MCP does not return it. When the parser refuses the stored bytes, the answer
+is `200`: `readable` is `false`, `definitions` come from the stored definition rows, and `method`,
+`path` and `variables` are `null`. A version that states a registry version below the lowest
+one that the server accepts reads that way (`fault.code` `registry_version_too_old`); that is expected, and none of its
+name, version, pack format, registry version or definition rows is compared then (see [the runbook](../outbound-runbook.md#a-stored-pack-reads-as-damaged)).
+The answer is `500` (`damaged`) when the bytes do not match the stored digest, or when the pack parses but its name,
+version, pack format or registry version differ from the stored columns, or its definitions differ from the stored
+definition rows in count, order, id, effect or class, or when a stored value is one this store never writes (as
+for the list). `recorded_at` and `recorded_build` are the time and the build with which this
+database first recorded the version, not when it was first shipped. The stored pack is not used for any send: the sender, the connection checks
+and the replay preview use the packs in the server. An answer that is not an error is not proof that the row is
+unaltered; [the runbook](../outbound-runbook.md#a-stored-pack-reads-as-damaged) lists what the checks cover and what they do not.
+
+```json
+{
+  "data": {
+    "id": 1,
+    "source": "shipped",
+    "name": "servicenow_table",
+    "version": 3,
+    "pack_format": 1,
+    "registry_version": 6,
+    "digest": "4d8c7368ad26128de6bd6a82d2a1d6faad25e4a0b1ac2bb7b0994e68c155dc63",
+    "size_bytes": 3361,
+    "definition_count": 2,
+    "source_ref": "servicenow-table.json",
+    "recorded_by": "",
+    "recorded_build": "0.17.0",
+    "recorded_at": "2026-12-30T21:04:05Z",
+    "readable": true,
+    "fault": null,
+    "definitions": [
+      {
+        "id": "create_incident",
+        "effect": "mutation",
+        "guarantee_class": "none",
+        "method": "post",
+        "path": "/api/now/table/incident",
+        "variables": [
+          { "name": "short_description", "type": "string", "data_class": "personal" }
+        ]
+      }
+    ]
+  },
+  "meta": { "api_version": "v1" }
+}
+```
+
+(The example shows one definition and one variable; a real answer lists all of them.)
+
+#### `GET /api/v1/outbound/packs/{id}/content`
+
+The exact bytes of the stored version, as an attachment (`Content-Disposition: attachment;
+filename="outbound-pack-<id>.json"`, `Content-Type: application/octet-stream`, `X-Content-Type-Options:
+nosniff`). Their SHA-256 is the `digest` of the version. The route is REST only: the bytes carry the same
+author text that MCP leaves out, and MCP returns structured answers, not files. The server checks the bytes
+against the stored digest and, when they parse as a pack, the stored name, version, pack format, registry
+version and definition rows against the pack's, before it answers, and answers `500` (`damaged`) and no bytes
+when they disagree or a stored value is one this store never writes (see the Errors table below and
+[the runbook](../outbound-runbook.md#a-stored-pack-reads-as-damaged)). Bytes that the pack
+parser refuses are served. The content route has no MCP twin: that is an exception recorded in the ADR-1005 ledger
+(#10490, revisit 2027-03-31), with ADR-owner acceptance pending.
+
+```bash
+curl -sS -H "Authorization: Bearer $YUZU_TOKEN" -o servicenow_table-3.json \
+  "$YUZU_URL/api/v1/outbound/packs/1/content"
+sha256sum servicenow_table-3.json
+```
+
+#### Errors
+
+| Status | When |
+|---|---|
+| `401` | no valid credential |
+| `403` | no `OutboundPack:Read`, or a service-scoped token |
+| `404` | no stored version has this id (`not_found`); an `{id}` of 0, or digits that do not fit a 64-bit integer, is answered the same way |
+| `500` | `damaged`: the rows of the version do not agree: the stored bytes do not match the stored digest, or the pack's name, version, pack format or registry version differ from the stored columns, or the definition rows differ from the pack's; the list and one version answer it for a row with a value this store never writes. The answer is not retryable, and nothing returns a partial answer. It shows that the rows disagree, not why, and an answer that is not an error is not proof that a row is unaltered: see the runbook |
+| `503` | `store_unavailable`: no database connection for the read, a statement failed, an answer had the wrong shape or the server's own parser failed while it checked the bytes. `retry_after_ms` is 5000. A route that is not wired answers `503` with no reason and no retry hint |
+
+`error.reason` holds the closed token (`not_found`, `damaged` or `store_unavailable`).
+
+For a `damaged` answer see [the runbook](../outbound-runbook.md#a-stored-pack-reads-as-damaged).
 
 ### Outbound Requests
 

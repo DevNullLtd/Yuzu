@@ -35,7 +35,12 @@ Live from the pack store PR:
      connection store; the start refused (`startup_failed_ = true`) both when it is not open and
      when `record_shipped_packs(*outbound_pack_store_, kBundledOutboundPacks,
      yuzu::kFullVersionString, metrics_)` returns false; that call made once; the member declared;
-     reset in `stop()` after the web listener's join and before the pool. A source scan; it does
+     reset in `stop()` after the web listener's join and before the pool. Its two reads: the
+     `outbound_pack_reads` value made once with a `list` and a `get` closure, each of which answers
+     `PackReadError::StoreUnavailable` for a null `outbound_pack_store_` before it calls the
+     store; `OutboundPackRoutes` registered once with `.auth_fn = auth_fn`, `.perm_fn = perm_fn` and
+     `.reads = outbound_pack_reads`; and
+     `tool_deps.outbound_pack_reads = outbound_pack_reads;` assigned once. A source scan; it does
      not prove behaviour.
  21. among production sources only `server.cpp`, `health_routes.cpp` / `health_routes.hpp` and the
      store's own two files include `outbound_pack_store.hpp`: the store is a record, nothing sends
@@ -191,6 +196,9 @@ ONE_ONE_FILES = (
     "tests/unit/server/test_outbound_retry_after.cpp",
     "server/core/src/outbound_outcome_rules.hpp",
     "server/core/src/outbound_outcome_rules.cpp",
+    "server/core/src/outbound_conditions.hpp",
+    "server/core/src/outbound_conditions.cpp",
+    "tests/unit/server/test_outbound_conditions.cpp",
     "server/core/src/outbound_prepare.hpp",
     "server/core/src/outbound_credential_injection.hpp",
     "tests/unit/server/test_outbound_outcome_rules.cpp",
@@ -530,6 +538,65 @@ _RECORD_BRANCH_RE = re.compile(
     r"\s*,\s*kBundledOutboundPacks\s*,\s*yuzu\s*::\s*kFullVersionString\s*,\s*metrics_\s*\)"
     r"\s*\)\s*\{(.*?)\n\s*\}", re.DOTALL)
 _STARTUP_FAILED_RE = re.compile(r"\bstartup_failed_\s*=\s*true\s*;")
+_PACK_READS_RE = re.compile(r"\boutbound::PackReads\s+outbound_pack_reads\s*\{")
+_PACK_ROUTES_CALL_RE = re.compile(r"\boutbound_pack_routes_\s*->\s*register_routes\s*\(")
+_PACK_READS_TO_ROUTES_RE = re.compile(r"\.\s*reads\s*=\s*outbound_pack_reads\s*[,}]")
+_PACK_ROUTES_AUTH_RE = re.compile(r"\.\s*auth_fn\s*=\s*auth_fn\s*[,}]")
+_PACK_ROUTES_PERM_RE = re.compile(r"\.\s*perm_fn\s*=\s*perm_fn\s*[,}]")
+_PACK_READS_TO_TOOLS_RE = re.compile(
+    r"\btool_deps\s*\.\s*outbound_pack_reads\s*=\s*outbound_pack_reads\s*;")
+_PACK_READ_REFUSES_RE = re.compile(
+    r"if\s*\(\s*!\s*outbound_pack_store_\s*\)\s*return\s+std\s*::\s*unexpected\s*\(\s*"
+    r"outbound\s*::\s*PackReadError\s*::\s*StoreUnavailable\s*\)\s*;")
+
+
+def _closure_body(code, start):
+    """The body of the lambda whose capture list opens at `code[start]`, or None."""
+    if start >= len(code) or code[start] != "[":
+        return None
+    cap_end = _closing(code, start)
+    brace = code.find("{", cap_end) if cap_end >= 0 else -1
+    if brace < 0 or ";" in code[cap_end + 1:brace]:
+        return None
+    end = _closing(code, brace)
+    return code[brace + 1:end] if end >= 0 else None
+
+
+def _pack_reads_problems(code):
+    """Problems with the pack reads: not made once as `outbound_pack_reads`, a `list` or `get`
+    closure that does not refuse a null store with StoreUnavailable before it calls the store, the
+    routes not registered once with the reads, or the tools not handed them once."""
+    problems = []
+    made = list(_PACK_READS_RE.finditer(code))
+    end = _closing(code, made[0].end() - 1) if len(made) == 1 else -1
+    if end < 0:
+        problems.append("the pack reads are not made exactly once, as outbound_pack_reads")
+    else:
+        body = code[made[0].end():end]
+        for member in ("list", "get"):
+            starts = [m.end() for m in re.finditer(r"\.\s*" + member + r"\s*=\s*(?=\[)", body)]
+            closure = _closure_body(body, starts[0]) if len(starts) == 1 else None
+            refuses = _PACK_READ_REFUSES_RE.search(closure) if closure is not None else None
+            call = (re.search(r"\boutbound_pack_store_\s*->\s*" + member + r"\s*\(", closure)
+                    if closure is not None else None)
+            if refuses is None or call is None or refuses.start() > call.start():
+                problems.append("the pack reads' " + member + " closure does not refuse a null "
+                                "outbound_pack_store_ with StoreUnavailable before it calls the "
+                                "store")
+    routes = list(_PACK_ROUTES_CALL_RE.finditer(code))
+    routes_end = _closing(code, routes[0].end() - 1) if len(routes) == 1 else -1
+    if routes_end < 0 or len(_PACK_READS_TO_ROUTES_RE.findall(
+            code[routes[0].end():routes_end])) != 1:
+        problems.append("OutboundPackRoutes is not registered exactly once with "
+                        ".reads = outbound_pack_reads")
+    for gate_re, gate in ((_PACK_ROUTES_AUTH_RE, ".auth_fn = auth_fn"),
+                          (_PACK_ROUTES_PERM_RE, ".perm_fn = perm_fn")):
+        if routes_end < 0 or len(gate_re.findall(code[routes[0].end():routes_end])) != 1:
+            problems.append("OutboundPackRoutes is not registered exactly once with " + gate)
+    if len(_PACK_READS_TO_TOOLS_RE.findall(code)) != 1:
+        problems.append("tool_deps.outbound_pack_reads is not assigned outbound_pack_reads exactly "
+                        "once")
+    return problems
 
 
 def check20(server_text):
@@ -575,7 +642,7 @@ def check20(server_text):
     if fn is None or None in order or order != sorted(order):
         problems.append("the pack store is not reset exactly once, after the web listener's join "
                         "and before the pool")
-    return problems
+    return problems + _pack_reads_problems(code)
 
 
 # --- who includes the pack store (check 21) ---------------------------------------------------
@@ -1459,6 +1526,23 @@ class Check20(unittest.TestCase):
         }
     }
     c = std::make_unique<outbound::OutboundConnectionStore>(*p);
+    const outbound::PackReads outbound_pack_reads{
+        .list = [this]() -> std::expected<outbound::StoredPackList, outbound::PackReadError> {
+            if (!outbound_pack_store_)
+                return std::unexpected(outbound::PackReadError::StoreUnavailable);
+            return outbound_pack_store_->list();
+        },
+        .get = [this](std::int64_t id)
+            -> std::expected<outbound::StoredPack, outbound::PackReadError> {
+            if (!outbound_pack_store_)
+                return std::unexpected(outbound::PackReadError::StoreUnavailable);
+            return outbound_pack_store_->get(id);
+        }};
+    outbound_pack_routes_->register_routes(
+        *web_server_, OutboundPackRoutes::Deps{.auth_fn = auth_fn,
+                                               .perm_fn = perm_fn,
+                                               .reads = outbound_pack_reads});
+    tool_deps.outbound_pack_reads = outbound_pack_reads;
     void ServerImpl::stop() {
         web_thread_.join();
         outbound_connection_store_.reset();
@@ -1525,6 +1609,76 @@ class Check20(unittest.TestCase):
         self.assertTrue(check20(g.replace("        outbound_pack_store_.reset();\n",
                                           "        // outbound_pack_store_.reset();\n")))
         self.assertTrue(check20(""))
+
+    def test_check20_pack_reads_mutants(self):
+        g = self.GOOD
+        refusal = ("            if (!outbound_pack_store_)\n"
+                   "                return std::unexpected(outbound::PackReadError::"
+                   "StoreUnavailable);\n")
+        self.assertEqual(2, g.count(refusal))
+        first = g.index(refusal)
+        second = g.index(refusal, first + 1)
+        without_list = g[:first] + g[first + len(refusal):]
+        without_get = g[:second] + g[second + len(refusal):]
+        reads_start = g.index("    const outbound::PackReads outbound_pack_reads{")
+        reads_end = g.index("    outbound_pack_routes_->register_routes(")
+        block = g[reads_start:reads_end]
+        routes = "    outbound_pack_routes_->register_routes("
+        routes_start = g.index(routes)
+        routes_end = g.index("    tool_deps.outbound_pack_reads")
+        routes_call = g[routes_start:routes_end]
+        tools = "    tool_deps.outbound_pack_reads = outbound_pack_reads;\n"
+        other = "std::unexpected(outbound::PackReadError::NotFound)"
+        late_call = refusal.replace("if (!outbound_pack_store_)\n", "if (false)\n")
+        for what, text in (
+                # the reads not made, made twice, or named differently
+                ("no reads", g.replace(block, "")),
+                ("reads twice", g.replace(block, block + block)),
+                ("reads renamed", g.replace("outbound::PackReads outbound_pack_reads{",
+                                            "outbound::PackReads pack_reads{")),
+                # a closure that does not refuse a null store, or refuses with another answer
+                ("list unguarded", without_list),
+                ("get unguarded", without_get),
+                ("list refuses otherwise", g.replace(refusal, refusal.replace(
+                    "std::unexpected(outbound::PackReadError::StoreUnavailable)", other), 1)),
+                ("get refuses otherwise", g[:second] + refusal.replace(
+                    "std::unexpected(outbound::PackReadError::StoreUnavailable)", other) +
+                    g[second + len(refusal):]),
+                ("list guard that never holds", g[:first] + late_call + g[first + len(refusal):]),
+                ("list guard after the call", g[:first] + g[first + len(refusal):].replace(
+                    "            return outbound_pack_store_->list();\n",
+                    "            return outbound_pack_store_->list();\n" + refusal, 1)),
+                ("get guard after the call", without_get.replace(
+                    "            return outbound_pack_store_->get(id);\n",
+                    "            return outbound_pack_store_->get(id);\n" + refusal, 1)),
+                # the routes not registered, registered twice, or not given the reads
+                ("no routes", g.replace(routes_call, "")),
+                ("routes twice", g.replace(routes_call, routes_call + routes_call)),
+                ("routes without the reads", g.replace(".reads = outbound_pack_reads", ".reads = {}")),
+                ("routes another reads", g.replace(".reads = outbound_pack_reads",
+                                                   ".reads = other_reads")),
+                # the routes not given the session gate or the permission gate of the server
+                ("routes without the session gate", g.replace(".auth_fn = auth_fn",
+                                                              ".auth_fn = {}")),
+                ("routes another session gate", g.replace(".auth_fn = auth_fn",
+                                                          ".auth_fn = other_auth_fn")),
+                ("routes without the permission gate", g.replace(".perm_fn = perm_fn",
+                                                                 ".perm_fn = {}")),
+                ("routes another permission gate", g.replace(".perm_fn = perm_fn",
+                                                             ".perm_fn = draw_perm_fn")),
+                # the tools not handed the reads, handed them twice, or handed something else
+                ("no tools", g.replace(tools, "")),
+                ("tools twice", g.replace(tools, tools + tools)),
+                ("tools another reads", g.replace(
+                    "tool_deps.outbound_pack_reads = outbound_pack_reads;",
+                    "tool_deps.outbound_pack_reads = {};")),
+        ):
+            self.assertNotEqual(g, text, what)
+            self.assertTrue(check20(text), what)
+            # the fault is found by the pack reads' own check, not by another one
+            self.assertTrue(_pack_reads_problems(_strip_comments(text)), what)
+        # a comment is not code
+        self.assertTrue(check20(g.replace(tools, "    // " + tools)))
 
 
 class Check21(unittest.TestCase):
