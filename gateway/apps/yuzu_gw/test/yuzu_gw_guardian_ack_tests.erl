@@ -146,7 +146,7 @@ upstream_ack_test_() ->
        fun faulting_tick_sends_once/0},
       {"an entry gone before its ack is noted is not acknowledged",
        fun gone_entry_is_not_acked/0},
-      {"code_change upgrades a signal state from before the acks",
+      {"code_change adds the ack fields to a signal state",
        fun code_change_upgrades_the_signal_state/0},
       {"an agent with no session has its refs dropped, not kept",
        fun no_session_drops/0}]}.
@@ -238,7 +238,7 @@ gone_entry_is_not_acked() ->
         meck:unload(yuzu_gw_guardian_store)
     end.
 
-%% A state from before the acks is upgraded in place, and then acknowledges.
+%% A signal state without the ack fields gets them in place, and then acknowledges.
 code_change_upgrades_the_signal_state() ->
     session(<<"ack-a">>),
     ok = sys:suspend(yuzu_gw_upstream),

@@ -1224,8 +1224,11 @@ can wait in the gateway hold.
 
 **What `held` covers (owner ruling, 2026-12-19).** After it answered `held`, a device keeps every
 report until it answers the replay round with `done`, including reports the gateway gives up after the
-`held` answer. An ack releases one; otherwise only the size cap and, for an observation or a
-superseded verdict, the resend cap remove it, counted as the heartbeat tags row says.
+`held` answer. An ack releases one; otherwise only the limits below remove it, counted as the
+heartbeat tags row says.
+
+**The resend cap (owner ruling, 2027-01-01).** It drops only an observation or a superseded verdict,
+never a rule's current verdict or a fix result. The size cap also applies.
 
 **The 7 day age (owner ruling, 2026-12-31)** is a separate, later bound: it drops any kept report,
 a current verdict included, first kept more than 7 days ago.

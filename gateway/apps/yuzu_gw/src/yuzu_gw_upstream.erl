@@ -2942,7 +2942,7 @@ add_trailing_fields(State) when is_tuple(State), element(1, State) =:= state ->
 add_trailing_fields(State) ->
     State.
 
-%% A state from before the Guardian acks has a shorter signal state inside `gsig'.
+%% code_change: add any ack fields the signal state inside `gsig' lacks.
 upgrade_gsig(#state{gsig = Sig} = State) ->
     State#state{gsig = yuzu_gw_guardian_signal:upgrade(Sig)};
 upgrade_gsig(State) ->

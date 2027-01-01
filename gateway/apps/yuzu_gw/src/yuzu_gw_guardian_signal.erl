@@ -345,7 +345,7 @@ flush_acks(#sig{acks = Acks} = Sig) ->
     maps:foreach(fun(AgentId, {_N, Refs}) -> send_acks(AgentId, Refs) end, Acks),
     Sig#sig{acks = #{}, ack_count = 0}.
 
-%% @doc A state built before the acks existed, with the two ack fields added (code_change).
+%% @doc Adds the two ack fields to a signal state tuple that lacks them (code_change).
 -spec upgrade(state() | {sig, map(), map(), undefined | integer()}) -> state().
 upgrade({sig, Frames, Absent, ProbeMs}) ->
     #sig{frames = Frames, absent = Absent, probe_ms = ProbeMs};

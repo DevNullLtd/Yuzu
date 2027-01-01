@@ -936,6 +936,9 @@ TEST_CASE("resender: stop waits for a write in flight", "[guardian][resend]") {
     while (!r.stop_requested() && std::chrono::steady_clock::now() < deadline)
         std::this_thread::yield();
     REQUIRE(r.stop_requested());
+    // Time for a stop() that did not wait for the write to return. A slow machine only makes
+    // this check weaker, it cannot fail it.
+    std::this_thread::sleep_for(100ms);
     CHECK_FALSE(stopped.load());
     {
         std::lock_guard lock(wire.mu);
