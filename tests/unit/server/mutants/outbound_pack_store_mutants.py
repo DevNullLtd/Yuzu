@@ -1304,7 +1304,8 @@ MUTANTS = [
     ("192-import-sets-no-lock-timeout", ("store",), I_TIMEOUT, [
         (STORE_CPP, replace_once("if (!command_ok(conn, kImportLockTimeoutSql, "
                                  '"lock timeout failed"))',
-                                 'if (!command_ok(conn, "SELECT 1", "lock timeout failed"))'))]),
+                                 'if (!command_ok(conn, "SET LOCAL lock_timeout = DEFAULT", '
+                                 '"lock timeout failed"))'))]),
     # 193 the lock timeout is another length
     ("193-import-lock-timeout-is-8-seconds", ("store",), I_TIMEOUT, [
         (STORE_CPP, replace_once("SET LOCAL lock_timeout = '3s'", "SET LOCAL lock_timeout = '8s'"))]),
