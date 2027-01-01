@@ -114,7 +114,7 @@ recorded` (or `already recorded`, with its digest): the stored version with that
 one in use. A connection can allow only a definition of a pack the server ships, and a version the server does not
 ship cannot be sent from, so the stored list is not a list of what a connection may allow. Each allowed definition in a connection read shows
 `available`. The stored bytes are not used for sending. A version that reads
-`readable` `false`, for example one that states a registry version that the server no longer accepts, shows its definition ids from the
+`readable` `false`, for example one that states a registry version below the lowest one that the server accepts, shows its definition ids from the
 stored rows only. `recorded_at` and `recorded_build` are the time and the build with which this database first
 recorded the version, not when it was first shipped. An answer of `damaged` means the rows of the version do not
 agree, and an answer that is not an error is not proof that a row is unaltered: see [the runbook](../outbound-runbook.md#a-stored-pack-reads-as-damaged).
