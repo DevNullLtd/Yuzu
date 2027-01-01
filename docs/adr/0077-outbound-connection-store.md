@@ -21,8 +21,8 @@ administrator, so it must not let the server be pointed at internal addresses.
 
 1. **A new store, born on Postgres.** `OutboundConnectionStore`, schema
    `outbound_connection_store` (the schema is named after the store class, as the playbook asks).
-   Three tables: `connection`, `connection_definition` and `connection_oauth` (foreign keys,
-   `ON DELETE CASCADE`). `connection_oauth` holds the token endpoint, client authentication style,
+   Four tables: `connection`, `connection_definition`, `connection_oauth` and `connection_tls`
+   (foreign keys, `ON DELETE CASCADE`; `connection_tls` is decision 13). `connection_oauth` holds the token endpoint, client authentication style,
    scope and extra form fields of a connection of scheme `oauth2_client_credentials`: it has a row
    for that scheme and for no other, written and read in the same transaction and statement as the
    connection. No backfill: there is no earlier store.
@@ -109,6 +109,41 @@ administrator, so it must not let the server be pointed at internal addresses.
     reads or changes none of the sender's token cache, failure memory, pacing or circuit breaker. It is limited
     to one call per connection per minute and two at once, in the memory of one process, so no column or table
     is added. Nothing is stored; the audit log holds the result. A promote needs no pass.
+13. **A connection can hold TLS trust settings, and the credential is bound to part of them.** Schema
+    version 5 adds `connection_tls`: `connection_id` (the key, `ON DELETE CASCADE`), `ca_pem` and
+    `spki_pins` (one comma-joined text, which Base64 never contains) as `TEXT NOT NULL DEFAULT ''`,
+    and `min_version`, a CHECK that it is `1.2` or `1.3`. A second CHECK refuses a row of defaults.
+    A row exists exactly when the connection has settings: `create` and `update` write or replace the
+    row in the transaction that writes the connection (an update deletes the row and inserts the new
+    one), and a connection with no settings has none. The settings are read in the statement that
+    reads the connection; the join repeats a connection's columns on each of its allowed definitions,
+    so the CA bundle and the pins come back on the first row of the connection only. A row that is
+    not in the canonical form the store writes (a bundle or pin list that does not equal its
+    canonical form, or settings `validate_tls` refuses) is a read failure, as a bad `connection_oauth`
+    row is, and the schema probe reads the table's columns at start. The row holds public data and
+    no secret.
+
+    The sealed credential binds the CA bundle and the pins, and not the version floor. A bundle or a
+    pin decides which server receives the credential, as the host does, so an administrator who may
+    edit a connection but does not hold the credential could otherwise name a bundle of their own.
+    When the settings narrow trust (a bundle or a pin), the plaintext uses layout 3 (layout 1 and the
+    digest) or layout 4 (layout 2 and the digest): the same fields, then the SHA-256 digest of the
+    bundle and the pins, each written with its length. Settings that do not narrow trust, and no
+    settings, use layouts 1 and 2. A row whose bundle or pins differ from the sealed ones, whether they were added to the
+    row or removed from it, is a binding mismatch (a layout that differs from the row's is refused
+    like any other), for the current and the staged credential. The answer depends on the operation: a
+    send is denied `credential_mismatch`, a stage answers `current_unusable` and a promote or a test answers
+    `next_unusable`. A digest that cannot be computed
+    refuses: a seal fails, and an open never goes on without it (`credential_unavailable` for a send,
+    `next_unusable` for a staged credential).
+    The floor only narrows what a send accepts and does not change who receives the credential, so it
+    is not bound and a change of it keeps the credential.
+
+    An update that keeps the stored credential compares the stored bundle and pins with the new ones
+    under the row lock, as it compares the host: a difference needs the credential again, and a staged
+    credential is dropped exactly as for a change of host. Limit: with scheme `none` there is no
+    credential, so nothing is sealed and an edit made directly in the database to the settings of such
+    a connection is not detected; an edit to the floor is not detected on any scheme.
 
 ## Consequences
 

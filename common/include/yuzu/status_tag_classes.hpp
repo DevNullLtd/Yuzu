@@ -77,7 +77,7 @@ inline constexpr std::array<std::string_view, 6> kIntervalKeys = {
 /// Every static state key the agent core emits, in byte order. `yuzu.uptime_s`
 /// is listed while the agent still emits it; ADR-0073 D1 retires it in slice 5
 /// (for `yuzu.started_at`), and that change edits this list.
-inline constexpr std::array<std::string_view, 144> kStateKeys = {
+inline constexpr std::array<std::string_view, 145> kStateKeys = {
     "yuzu.agent_version",
     "yuzu.arch",
     "yuzu.clock_jumps",
@@ -100,6 +100,7 @@ inline constexpr std::array<std::string_view, 144> kStateKeys = {
     "yuzu.guardian_ack_maint_exceptions",
     "yuzu.guardian_arm_failed",
     "yuzu.guardian_arm_pending",
+    "yuzu.guardian_arm_retries",
     "yuzu.guardian_arms_expired_behind_retained_disarm",
     "yuzu.guardian_backend",
     "yuzu.guardian_baseline_malformed_at_boot",

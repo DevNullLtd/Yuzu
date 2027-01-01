@@ -186,6 +186,7 @@ class BaselineStore;        // + fragment summary
 class OffloadTargetStore;
 namespace outbound {
 class OutboundConnectionStore;
+class OutboundPackStore;
 class OutboundRequestStore;
 } // namespace outbound
 class WebhookStore;
@@ -441,6 +442,7 @@ struct Deps {
     BaselineStore* baseline_store{nullptr};
     OffloadTargetStore* offload_target_store{nullptr};
     outbound::OutboundConnectionStore* outbound_connection_store{nullptr};
+    outbound::OutboundPackStore* outbound_pack_store{nullptr};
     outbound::OutboundRequestStore* outbound_request_store{nullptr};
     WebhookStore* webhook_store{nullptr};
     CaStore* ca_store{nullptr};

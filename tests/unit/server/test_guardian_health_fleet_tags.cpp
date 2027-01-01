@@ -127,6 +127,7 @@ GuardianHealthStats all_nonzero_stats() {
     s.retained_tombstones = 14;            // #5404
     s.disarms_retained = 41;               // #10874
     s.arms_expired_behind_retained_disarm = 42; // #10874
+    s.arm_retries = 43;                         // #10874
     s.fix_writes_stalled = 23;
     s.detach_sweep_left_residue = 15;      // #5404
     s.detach_claim_failures = 16;          // #5404
@@ -185,6 +186,7 @@ TEST_CASE("guardian health: agent emit keys bind exactly to the server table",
         {"yuzu.guardian_retained_tombstones", "14"},           // #5404
         {"yuzu.guardian_disarms_retained", "41"},              // #10874
         {"yuzu.guardian_arms_expired_behind_retained_disarm", "42"},
+        {"yuzu.guardian_arm_retries", "43"},                    // #10874
         {"yuzu.guardian_fix_writes_stalled", "23"},
         {"yuzu.guardian_detach_sweep_left_residue", "15"},     // #5404
         {"yuzu.guardian_detach_claim_failures", "16"},         // #5404

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "client_key.hpp"
+#include "device_cookie.hpp"
 #include "pbkdf2_budget.hpp"
 #include <thread>
 #include <algorithm>
@@ -346,6 +347,17 @@ public:
     /// least 4 (the budget's own minimum).
     void set_pbkdf2_cap(int cap) { pbkdf2_budget_.set_cap(cap); }
     Pbkdf2Budget& pbkdf2_budget() { return pbkdf2_budget_; }
+    /// #8307: load (or create) the known-device cookie key from the auth store. Call once, after
+    /// the store is wired and before any request is served. Never fails boot: on failure no
+    /// cookie is issued or honoured, with a warning and `yuzu_auth_device_key_ready` 0. Does
+    /// nothing under sso-only.
+    void load_device_cookie_key();
+    /// Set by the pre-routing handler for the login request it is about to hand to a route:
+    /// whether only the known-device bucket admitted it. Per worker thread; the route consumes it.
+    static void note_device_only_admission(bool device_only);
+    /// The pre-routing limiter's device key for `req`: non-empty only for POST /login and
+    /// /login/mfa whose known-device cookie verifies (MAC and expiry, no database).
+    [[nodiscard]] std::string device_cookie_limiter_key(const httplib::Request& req) const;
     /// #8307: the boot-time trusted-proxy posture `acquire_pbkdf2` keys its per-source and
     /// break-glass slots on (the same value the pre-routing login limiter uses; server.cpp sets
     /// both from one validated config). Default: none trusted, the key is the TCP peer.
@@ -1036,16 +1048,33 @@ public:
 
     /// Build a synthetic session from a validated API token. Two-branch on the
     /// token's persisted `principal_kind` (design doc §6):
-    ///  - "human" (or any legacy/unset value): exactly the pre-#2021 behavior
-    ///    — attribute to the creating user, re-resolve their current role.
-    ///    Always returns a session.
+    ///  - "human": attribute to the creating user and re-resolve their current
+    ///    role (a service-scoped token is always `user`). An eligible plain
+    ///    token of an `oidc:` owner whose role is `user` is `admin` when the
+    ///    owner holds the grant and a fresh group record and the token's own
+    ///    durable row is live (#5182); returns `nullopt` when that row is
+    ///    definitively dead. Every unanswered read leaves `user`.
     ///  - "engine": the session IS the engine principal (`auth_source =
     ///    "engine_token"`); role/authority resolve from RBAC assignments, never
     ///    `get_user_role`. Consults `engine_principal_store_` — a missing/
     ///    revoked or unreachable-store outcome returns `nullopt` (fail-closed;
     ///    no session), as does a null `engine_principal_store_` (not yet wired).
+    /// `count_role_cap=false` (a stream recheck) suppresses the per-session counters.
     std::optional<auth::Session> synthesize_token_session(const ApiToken& api_token,
                                                           bool count_role_cap = true);
+
+    /// The administrator group and issuer configured now; either is empty when not configured.
+    struct OidcAdminBinding {
+        std::string admin_group;
+        std::string issuer;
+    };
+    [[nodiscard]] OidcAdminBinding current_oidc_admin_binding() const;
+
+    /// `yuzu_auth_token_admin_authority_total{result}` and its closed label set.
+    static constexpr const char* kTokenAdminMetric = "yuzu_auth_token_admin_authority_total";
+    static constexpr std::array<const char*, 8> kTokenAdminResults{
+        "admin",          "no_grant",      "no_group_fact",      "unavailable", "token_unavailable",
+        "token_not_live", "token_changed", "lifetime_ineligible"};
 
     /// Inject the engine-principal auth-lookup store (nullable — a null
     /// pointer makes every engine-kind token fail closed with no session,
@@ -1785,9 +1814,32 @@ private:
     /// Acquire a PBKDF2 slot of `cls` for `req`'s source; counts a refusal by route/class/reason.
     /// Callers take it BEFORE any account-state decision (lock, reservation) so a full budget
     /// answers 429 identically for locked and unlocked accounts (no lock-state oracle).
+    /// `device_username` non-null lets a refused ordinary slot fall back to the known-device
+    /// lane for that account (#8307).
     Pbkdf2Budget::Slot acquire_pbkdf2(Pbkdf2Class cls, const httplib::Request& req,
-                                      const std::string& route,
-                                      const std::string& principal = {});
+                                      const std::string& route, const std::string& principal = {},
+                                      const std::string* device_username = nullptr);
+
+    // ── Known-device cookie (#8307) ───────────────────────────────────────────
+    std::optional<device_cookie::Key> device_key_; ///< written once, before serving
+    /// Whether `username` is the active account `claim` was issued to, password unchanged.
+    /// nullopt: the account could not be read.
+    std::optional<bool> device_account_matches(const device_cookie::Claim& claim,
+                                               const std::string& username) const;
+    /// True (and `res` is the limiter's 429) when this request was admitted by the known-device
+    /// bucket alone and is not about the cookie's account.
+    bool refuse_device_only(const httplib::Request& req, httplib::Response& res,
+                            const std::optional<std::string>& username) const;
+    static bool take_device_only_admission(); ///< reads and clears this worker's flag
+    /// The verified claim of `req`'s cookie; nullopt under sso-only or with no key.
+    [[nodiscard]] std::optional<device_cookie::Claim>
+    device_claim(const httplib::Request& req) const;
+    /// A device-lane slot when the cookie is for `username`'s account, active, and on its
+    /// current password; otherwise a refused slot.
+    Pbkdf2Budget::Slot try_device_lane(const httplib::Request& req, const std::string& username);
+    /// Set the cookie after a COMPLETED local-password sign-in. Any failure just skips it.
+    void issue_device_cookie(httplib::Response& res, const std::string& username,
+                             const std::string& verified_hash_hex);
 
     // ── Per-account durable MFA failure budget (WP03 F8/F15) ──────────────────
     // The ONE chokepoint for second-factor guess limiting, shared by

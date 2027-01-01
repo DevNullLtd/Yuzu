@@ -3,7 +3,7 @@
 credential injector leave in the memory they free (outbound REST engine).
 
 Each mutant is one text patch applied to a COPY of the server sources in a fresh temporary
-directory. The token module and the strict JSON parser, and the freed-block test
+directory. The token module, the strict JSON parser and the CA bundle reader, and the freed-block test
 (test_outbound_injection_freed.cpp, which replaces the global operator new and delete and looks
 at every block released while it is armed), are compiled with the compile commands of an existing
 build directory, the runner's own main, and linked against that build's libraries; only those
@@ -45,7 +45,8 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[4]
 SRC = "server/core/src"
-SOURCES = tuple(f"{SRC}/{n}.cpp" for n in ("outbound_token", "outbound_strict_json"))
+SOURCES = tuple(f"{SRC}/{n}.cpp" for n in (
+    "outbound_token", "outbound_strict_json", "outbound_tls"))
 TESTS = ("tests/unit/test_runner_main.cpp", "tests/unit/server/test_outbound_injection_freed.cpp")
 
 # name, file under server/core/src, [(old, new)]. Every anchor must occur exactly once.
@@ -92,6 +93,11 @@ MUTANTS = [
     ("15-basic-size-not-asked-before-the-build", "outbound_credential_injection.hpp", [
         ("        if (!value_fits(scheme, credential.user.size(), credential.secret.size()))\n            return std::unexpected(InjectFault::BadCredentialBytes);\n",
          "")]),
+    ("16-ca-block-copy-not-sized-for-its-line-end", "outbound_tls.cpp", [
+        ("    std::string text;\n    text.reserve(block.size() + 1);\n    text.append(block);\n    text.push_back('\\n');\n",
+         "    std::string text(block);\n    text.push_back('\\n');\n")]),
+    ("17-ca-block-copy-not-wiped", "outbound_tls.cpp", [
+        ("    const CleanseOnExit cleanse(text);\n", "")]),
 ]
 
 

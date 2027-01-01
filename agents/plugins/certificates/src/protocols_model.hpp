@@ -233,7 +233,7 @@ using Reason = ::yuzu::shared::cert::Reason;
 
 /// Open blocks (nginx blocks, Apache sections, swanctl path) a parser holds at once.
 inline constexpr std::size_t kMaxBlockDepth = 32;
-/// Words of one nginx statement held before its `;`.
+/// Words of one nginx statement held before its `;`: one more skips that statement alone (the source is partial).
 inline constexpr std::size_t kMaxStatementWords = 1024;
 /// Section names an openssl.cnf chain may name (ssl_conf section entries).
 inline constexpr std::size_t kMaxOpensslScopeNames = 64;
@@ -320,6 +320,9 @@ inline void wipe(std::string& s) {
     s.clear();
 }
 
+/// What a row whose value is withheld for naming a PIN appends to its scope.
+inline constexpr std::string_view kPinWithheldNote = ";value_withheld=pin_name";
+
 /// True when `text` names a PKCS#11 PIN (`pin-value` or `pin-source`, ASCII case folded) anywhere in it. The one
 /// spelling list: opaque_ref (references) and make_setting (setting values) both test it here.
 [[nodiscard]] inline bool names_pin(std::string_view text) {
@@ -370,6 +373,11 @@ inline bool bound_row(Setting& s) {
     cut |= detail::bound_field(s.value, kMaxProtoValueBytes, "value", notes);
     cut |= detail::bound_field(s.locator, kMaxProtoMetaBytes, "locator", notes);
     cut |= detail::bound_field(s.key, kMaxProtoMetaBytes, "key", notes);
+    // the withheld-value note leads the notes, so a scope cut keeps it
+    if (std::string_view{s.scope}.ends_with(detail::kPinWithheldNote)) {
+        s.scope.resize(s.scope.size() - detail::kPinWithheldNote.size());
+        notes.insert(0, detail::kPinWithheldNote);
+    }
     return detail::bound_scope(s.scope, notes) || cut;
 }
 
@@ -524,13 +532,14 @@ template <typename Parse>
 
 /// EVERY setting passes here (`s.value =` is written nowhere else), so no emitter can show a value that names a
 /// PIN: a value naming `pin-value` or `pin-source` (a PKCS#11 URI inside an ssl_conf_command value, say) is
-/// withheld as `-`, its buffer wiped first and then released with its capacity. Origin, scope and the
-/// source's coverage are untouched: the row keeps its key and locator, and `-` is the model's spelling for a
-/// value not shown. Only a PIN name withholds; a URI-form value without one (a key path, a cipher list) is
+/// withheld as `-`, its buffer wiped first and then released with its capacity, and the row says why:
+/// `;value_withheld=pin_name` in its scope, so it never reads as an empty value. Origin and the source's coverage
+/// are untouched: the row keeps its key and locator. Only a PIN name withholds; a URI-form value without one (a key path, a cipher list) is
 /// shown as written.
 [[nodiscard]] inline Setting make_setting(const FileCtx& f, Role role, Origin origin, std::size_t line,
                                           std::string scope, std::string key, std::string value) {
     if (detail::names_pin(value)) {
+        scope += detail::kPinWithheldNote;
         detail::wipe(value);
         std::string("-").swap(value);
     }
@@ -548,11 +557,16 @@ template <typename Parse>
 }
 
 namespace detail {
-/// The scheme of a URI-form reference (`pkcs11:`, `engine:`, `data:`, `store:`, `blob://`, `keystore://`):
-/// two or more scheme characters (RFC 3986: a letter, then letters, digits, `+`, `-` or `.`) and a `:`. One
-/// letter and a `:` is a Windows drive, not a scheme. It is read past leading blanks, control bytes and quote
-/// characters, which a quoted value (`" pkcs11:..."`) keeps and a reader strips. Empty when the reference is
-/// not URI-form.
+/// The URI schemes a certificate reference is written in. A `name:rest` with another name is a file or a
+/// `token:nickname`, not a URI.
+inline constexpr std::array<std::string_view, 7> kUriSchemes = {"pkcs11", "engine", "data", "store", "blob",
+                                                                "keystore", "file"};
+
+/// The scheme of a URI-form reference: one of kUriSchemes (ASCII case folded) and a `:`, or any scheme name
+/// (RFC 3986: a letter, then letters, digits, `+`, `-` or `.`) followed by `://`, whose authority can hold a
+/// password. One letter and a `:` is a Windows drive, not a scheme. It is read past leading blanks, control bytes
+/// and quote characters, which a quoted value (`" pkcs11:..."`) keeps and a reader strips. Empty when the
+/// reference is not URI-form.
 [[nodiscard]] inline std::string_view uri_scheme(std::string_view r) {
     std::size_t skip = 0;
     while (skip < r.size() && (static_cast<unsigned char>(r[skip]) <= ' ' || r[skip] == 0x7f || r[skip] == '"' || r[skip] == '\''))
@@ -563,7 +577,13 @@ namespace detail {
     std::size_t i = 1;
     while (i < r.size() && (std::isalnum(static_cast<unsigned char>(r[i])) != 0 || r[i] == '+' || r[i] == '-' || r[i] == '.'))
         ++i;
-    return i >= 2 && i < r.size() && r[i] == ':' ? r.substr(0, i) : std::string_view{};
+    if (i < 2 || i >= r.size() || r[i] != ':')
+        return {};
+    const auto name = r.substr(0, i);
+    const bool listed = std::ranges::any_of(kUriSchemes, [&](std::string_view scheme) {
+        return std::ranges::equal(name, scheme, [](char a, char b) { return std::tolower(static_cast<unsigned char>(a)) == b; });
+    });
+    return listed || r.substr(i + 1).starts_with("//") ? name : std::string_view{};
 }
 
 /// What a row may show of a certificate reference that can carry a secret: nullopt when the reference may
@@ -579,18 +599,16 @@ namespace detail {
 }
 } // namespace detail
 
-/// EVERY binding passes here, so no call site can show a reference in full that opaque_ref cuts: the cut
-/// reference replaces the text (its buffer wiped first, then released with its capacity) and the binding's
-/// resolve is `unsupported_ref`.
+/// EVERY binding passes here, so no call site can show a reference in full that opaque_ref cuts: the binding
+/// takes the cut reference and the text is never copied (it stays in the buffer `ref` views, the file's own for a
+/// parser), and the binding's resolve is `unsupported_ref`.
 [[nodiscard]] inline Binding make_binding(const FileCtx& f, Role role, std::size_t line, std::string scope,
-                                          std::string endpoint, RefKind kind, std::string ref,
+                                          std::string endpoint, RefKind kind, std::string_view ref,
                                           Use use = Use::presented) {
     Binding b;
-    if (auto cut = detail::opaque_ref(ref)) {
-        detail::wipe(ref);
-        ref.swap(*cut);
+    auto cut = detail::opaque_ref(ref);
+    if (cut)
         b.resolve = Resolve::unsupported_ref;
-    }
     b.family = f.family;
     b.implementation = std::string(f.implementation);
     b.role = role;
@@ -599,7 +617,7 @@ namespace detail {
     b.scope = std::move(scope);
     b.endpoint = std::move(endpoint);
     b.ref_kind = kind;
-    b.ref = std::move(ref);
+    b.ref = cut ? std::move(*cut) : std::string(ref);
     b.use = use;
     return b;
 }
@@ -625,6 +643,10 @@ namespace detail {
 namespace detail {
 inline std::string join_args(const std::vector<std::string>& args, std::size_t from = 0) {
     std::string out;
+    std::size_t total = 0;
+    for (std::size_t i = from; i < args.size(); ++i)
+        total += args[i].size() + 1;
+    out.reserve(total); // grown once: a statement at the word bound is not held twice while it is joined
     for (std::size_t i = from; i < args.size(); ++i) {
         if (!out.empty())
             out += ' ';

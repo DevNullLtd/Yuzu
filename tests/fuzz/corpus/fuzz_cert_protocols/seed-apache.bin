@@ -1,0 +1,5 @@
+ServerRoot "/etc/httpd"
+<VirtualHost *:443>
+  SSLEngine on
+  SSLCertificateFile conf/a.pem
+</VirtualHost>

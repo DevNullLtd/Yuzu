@@ -24,8 +24,8 @@ binary, not against a remembered snapshot.
 
 Runs as its own meson test() entry (suite: ['server', 'server-checks'] —
 the second label let the Windows non-pg Test step's assert-suite-cover.py
-select it until ADR-0035 made that leg agent-only; Linux selects it by name
-in its non-pg server invocation), NOT inside the cheap flake-retry selftest
+select it until ADR-0035 made that leg agent-only; Linux runs it in its non-pg
+half, selected by suite exclusion), NOT inside the cheap flake-retry selftest
 (suite: 'docs'): it needs the real yuzu_server_tests binary built, which
 the docs suite deliberately does not depend on. No Postgres connection
 needed — --list-tests only enumerates registered TEST_CASE macros, it
@@ -38,15 +38,13 @@ on the new/changed test() entry in tests/meson.build.
 
 Escape hatch if this checker itself is wrong: revert this file's own
 test() block in tests/meson.build ('server pg shard partition invariant',
-tests/meson.build's `if build_server` scope — not Linux-only). This is the
-one COMPLETE single-edit de-wire: it stops the check on every leg that
-builds the server, including Windows and macOS. Removing the
-'server pg shard partition invariant' token from ci.yml's Linux
-flake-retry.py invocation line (governance Gate 8, sre, #3443) is NOT
-equivalent and covers Linux only — the Windows and macOS legs invoke
-flake-retry.py with no --suite/name filter at all (it passes straight
-through to `meson test`), so they would keep running this test regardless
-of that edit. The separate 'check-pg-shard-partition selftest' entry
+inside the `if build_server` scope, so only Linux registers it) and, in the same
+change, remove that name from the `meson test --list` preflight in ci.yml's
+Linux test step and from the expected list in
+tests/shell/test_linux_concurrent_step.sh, or the preflight fails the non-pg
+half. Removing the name from the preflight alone does NOT stop the check: the
+Linux non-pg half selects by suite exclusion and still runs it. The separate
+'check-pg-shard-partition selftest' entry
 (suite: 'docs', added alongside test_check_pg_shard_partition.py) is
 untouched by either revert and stays running — it exercises only synthetic
 fixtures and asserts nothing about real shard state, so it is harmless to

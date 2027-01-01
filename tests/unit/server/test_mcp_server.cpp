@@ -5855,6 +5855,37 @@ TEST_CASE("MCP create_api_token: an issuance refusal is permission denied and a 
         CHECK(detail_of("api_token.create|denied") == "issuance_refused");
         CHECK(store.list_tokens("test-user")->size() == 1); // only the revoked bearer itself
     }
+    SECTION("a supervised bearer of a single sign-on principal cannot create a plain eligible "
+            "token, approval ticket notwithstanding") {
+        ts.mock_username = "oidc:alice";
+        const auto now = std::time(nullptr);
+        REQUIRE(
+            store.create_token("bearer", "oidc:alice", now + 3600, "", "supervised").has_value());
+        ts.mock_auth_source = "mcp_token";
+        ts.mock_api_token_id = store.list_tokens("oidc:alice")->front().token_id;
+        auto body = create("plain-key"); // no tier, never expires: not eligible, so admitted
+        REQUIRE(body.contains("result"));
+        const int id = 1900;
+        const std::string args =
+            R"("name":"eligible-key","expires_at":)" + std::to_string(now + 86400);
+        const std::string head = R"({"jsonrpc":"2.0","method":"tools/call","id":)" +
+                                 std::to_string(id) +
+                                 R"(,"params":{"name":"create_api_token","arguments":{)";
+        auto first = ts.call(head + args + "}}}");
+        REQUIRE(first);
+        const std::string approval_id =
+            nlohmann::json::parse(first->body)["error"]["data"]["approval_id"].get<std::string>();
+        REQUIRE(appr.approve(approval_id, "reviewer-bob", ""));
+        auto res = ts.call(head + args + R"(,"approval_id":")" + approval_id + R"("}}})");
+        REQUIRE(res);
+        auto refused = nlohmann::json::parse(res->body);
+        REQUIRE(refused.contains("error"));
+        CHECK(refused["error"]["code"] == yuzu::server::mcp::kPermissionDenied);
+        CHECK(refused["error"]["message"] == yuzu::server::kIssuanceBearerIneligibleMsg);
+        CHECK(detail_of("api_token.create|denied") == "bearer_not_admin_eligible");
+        CHECK(store.issuance_bearer_admin_ineligible() == 1);
+        CHECK(store.list_tokens("oidc:alice")->size() == 2); // the bearer and plain-key
+    }
     SECTION("the issuance gate cannot decide: internal error with retry_after_ms, "
             "failure/store_unavailable") {
         store.set_issuance_gate(
@@ -46235,6 +46266,11 @@ static std::map<std::string, nlohmann::json> gated_minimal_instances() {
         {"submit_outbound_request",
          nlohmann::json::parse(
              R"({"connection_id":3,"pack":"fixture","definition_id":"create_ticket","variables":{"summary":"s"},"caller_key":"k"})")},
+        // The batch submit has the same pair, so it is gated the same way; the ticket flow is
+        // covered by test_mcp_tools_outbound.cpp ("outbound batch ticket[pg]").
+        {"submit_outbound_request_batch",
+         nlohmann::json::parse(
+             R"({"items":[{"connection_id":3,"pack":"fixture","definition_id":"create_ticket","variables":{"summary":"s"},"caller_key":"k"}]})")},
         // The supervised tier tickets every non-read pair (the single rule in requires_approval()),
         // so each of these is gated too; a minimal instance per tool, accepted by its schema.
         {"rotate_api_token", nlohmann::json::parse(R"({"token_id":"t1"})")},

@@ -45,6 +45,8 @@ struct Pin {
     std::string first_id;
     /// Account of the first refused session naming someone other than `first`. Audit only.
     std::string refused_other;
+    /// The role of the last resolution a gate acted on. Audit labelling only.
+    std::optional<auth::Role> gate_role;
 };
 
 [[nodiscard]] inline Pin& current() {
@@ -58,6 +60,7 @@ inline void end_request() noexcept {
     pin.first.reset();
     pin.first_id.clear();
     pin.refused_other.clear();
+    pin.gate_role.reset();
 }
 
 /// Drops whatever an earlier request on this thread left and opens a new scope.
@@ -115,6 +118,19 @@ inline void begin_request() noexcept {
 [[nodiscard]] inline const auth::Session* first_actor() noexcept {
     const Pin& pin = current();
     return pin.open && pin.first ? &*pin.first : nullptr;
+}
+
+/// Records the role a gate is about to decide on. Never an authorization input.
+inline void note_gate_role(auth::Role role) noexcept {
+    Pin& pin = current();
+    if (pin.open)
+        pin.gate_role = role;
+}
+
+/// What `note_gate_role` last recorded in this request's scope.
+[[nodiscard]] inline std::optional<auth::Role> gate_role() noexcept {
+    const Pin& pin = current();
+    return pin.open ? pin.gate_role : std::nullopt;
 }
 
 /// The other account a refused credential of this request named, or empty. A route that records a

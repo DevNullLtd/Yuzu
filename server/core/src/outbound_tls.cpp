@@ -1,0 +1,392 @@
+/// @file outbound_tls.cpp
+/// The TLS trust settings of an outbound connection (outbound_tls.hpp): the strict reader of a
+/// custom CA bundle, the pin rules, the trust digest and the check of a connected peer's key.
+///
+/// WHAT THE BUNDLE READER ACCEPTS. Only blocks that start with the exact `BEGIN CERTIFICATE` line,
+/// separated by white space. Each block is read by itself, so text between blocks, a second marker
+/// inside a block, a header line, another PEM label (a private key, for one) and trailing bytes
+/// after the certificate's DER all end the read. A private key block is never decoded: the reader
+/// stops at its label. What it returns is built from the DER it verified, one block per
+/// certificate, so the same bundle always has the same text.
+///
+/// PASSWORDS. A block is read with `PEM_bytes_read_bio` and a callback that returns -1. OpenSSL
+/// reads a return of 0 as an empty password and decrypts with it, so only a negative value is a
+/// refusal: a block encrypted under an empty password is refused with the others, and nothing
+/// can ask for a password.
+///
+/// ERRORS. OpenSSL's error queue is cleared on every way out of a public function here, so no
+/// error of this module is left for a later caller to read, and no error text is kept or logged.
+/// A refusal is a code, never the input.
+
+#include "outbound_tls.hpp"
+
+#include "outbound_sha256.hpp"
+
+#include <openssl/asn1.h>
+#include <openssl/bio.h>
+#include <openssl/crypto.h>
+#include <openssl/err.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace yuzu::server::outbound {
+namespace {
+
+/// Clears this thread's OpenSSL error queue when it goes out of scope.
+class ErrorQueueGuard {
+public:
+    ErrorQueueGuard() noexcept = default;
+    ~ErrorQueueGuard() { ERR_clear_error(); }
+    ErrorQueueGuard(const ErrorQueueGuard&) = delete;
+    ErrorQueueGuard& operator=(const ErrorQueueGuard&) = delete;
+};
+
+struct BioFree {
+    void operator()(BIO* b) const noexcept { BIO_free(b); }
+};
+using BioPtr = std::unique_ptr<BIO, BioFree>;
+
+struct X509Free {
+    void operator()(X509* x) const noexcept { X509_free(x); }
+};
+using X509Ptr = std::unique_ptr<X509, X509Free>;
+
+struct Asn1TimeFree {
+    void operator()(ASN1_TIME* t) const noexcept { ASN1_TIME_free(t); }
+};
+using Asn1TimePtr = std::unique_ptr<ASN1_TIME, Asn1TimeFree>;
+
+/// The buffers `PEM_bytes_read_bio` hands out. The data buffer is cleansed before it is freed.
+class PemBytes {
+public:
+    PemBytes() noexcept = default;
+    ~PemBytes() {
+        OPENSSL_free(name);
+        OPENSSL_clear_free(data, static_cast<std::size_t>(len));
+    }
+    PemBytes(const PemBytes&) = delete;
+    PemBytes& operator=(const PemBytes&) = delete;
+
+    unsigned char* data = nullptr;
+    long len = 0;
+    char* name = nullptr;
+};
+
+/// Cleanses a string's bytes when it goes out of scope.
+class CleanseOnExit {
+public:
+    explicit CleanseOnExit(std::string& s) noexcept : s_(s) {}
+    ~CleanseOnExit() { OPENSSL_cleanse(s_.data(), s_.size()); }
+    CleanseOnExit(const CleanseOnExit&) = delete;
+    CleanseOnExit& operator=(const CleanseOnExit&) = delete;
+
+private:
+    std::string& s_;
+};
+
+/// The password callback of every PEM read. A negative return refuses the read; 0 would be an
+/// empty password.
+int refuse_password(char* /*buf*/, int /*size*/, int /*rwflag*/, void* /*userdata*/) {
+    return -1;
+}
+
+inline constexpr std::string_view kBegin = "-----BEGIN CERTIFICATE-----";
+inline constexpr std::string_view kEnd = "-----END CERTIFICATE-----";
+inline constexpr std::string_view kBeginPrefix = "-----BEGIN";
+inline constexpr std::int64_t kSecondsPerDay = 86400;
+
+[[nodiscard]] constexpr bool is_space(char c) noexcept {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+[[nodiscard]] std::string hex_lower(const Sha256Digest& digest) {
+    static constexpr std::string_view kHex = "0123456789abcdef";
+    std::string out;
+    out.reserve(digest.size() * 2);
+    for (const auto b : digest) {
+        out.push_back(kHex[b >> 4]);
+        out.push_back(kHex[b & 0x0f]);
+    }
+    return out;
+}
+
+/// What one certificate of a bundle is, once read.
+struct Entry {
+    std::string pem;            ///< its canonical block
+    std::string sha256;         ///< lower-case hex SHA-256 of its DER
+    std::int64_t not_after = 0; ///< seconds since the epoch
+};
+
+/// One block: the text from its BEGIN line to its END line.
+[[nodiscard]] std::expected<Entry, TlsFault> read_block(std::string_view block) {
+    // The reader wants a final line end after the END line; the copy carries it. The block is
+    // sized for it first, so the text is never moved to a larger block that is freed unwiped.
+    std::string text;
+    text.reserve(block.size() + 1);
+    text.append(block);
+    text.push_back('\n');
+    const CleanseOnExit cleanse(text);
+    const BioPtr in{BIO_new_mem_buf(text.data(), static_cast<int>(text.size()))};
+    if (!in)
+        return std::unexpected(TlsFault::CaNotCertificates);
+
+    PemBytes pem;
+    if (PEM_bytes_read_bio(&pem.data, &pem.len, &pem.name, "CERTIFICATE", in.get(), refuse_password,
+                           nullptr) != 1 ||
+        pem.len <= 0 || BIO_pending(in.get()) != 0)
+        return std::unexpected(TlsFault::CaNotCertificates);
+
+    // The whole DER must be one certificate: nothing is left after it.
+    const unsigned char* cursor = pem.data;
+    const X509Ptr cert{d2i_X509(nullptr, &cursor, pem.len)};
+    if (!cert || cursor != pem.data + pem.len)
+        return std::unexpected(TlsFault::CaNotCertificates);
+    if (X509_check_ca(cert.get()) == 0)
+        return std::unexpected(TlsFault::CaNotAuthority);
+
+    Entry entry;
+
+    // The digest is of the DER the library itself writes for this certificate: it is the form
+    // httplib's own store reports for it, so the two agree.
+    const int der_size = i2d_X509(cert.get(), nullptr);
+    if (der_size <= 0)
+        return std::unexpected(TlsFault::CaNotCertificates);
+    std::vector<unsigned char> der(static_cast<std::size_t>(der_size));
+    unsigned char* der_end = der.data();
+    if (i2d_X509(cert.get(), &der_end) != der_size)
+        return std::unexpected(TlsFault::CaNotCertificates);
+    // `unsigned char` bytes viewed as `char`: the view ends with `der`.
+    const auto digest =
+        sha256_bytes(std::string_view(reinterpret_cast<const char*>(der.data()), der.size()));
+    if (!digest)
+        return std::unexpected(TlsFault::CaNotCertificates);
+    entry.sha256 = hex_lower(*digest);
+
+    const Asn1TimePtr epoch{ASN1_TIME_set(nullptr, 0)};
+    int days = 0;
+    int seconds = 0;
+    const ASN1_TIME* not_after = X509_get0_notAfter(cert.get());
+    if (!epoch || !not_after || ASN1_TIME_diff(&days, &seconds, epoch.get(), not_after) != 1)
+        return std::unexpected(TlsFault::CaNotCertificates);
+    entry.not_after = static_cast<std::int64_t>(days) * kSecondsPerDay + seconds;
+
+    // Written again from the verified DER, so the text is canonical.
+    const BioPtr out{BIO_new(BIO_s_mem())};
+    if (!out || PEM_write_bio(out.get(), "CERTIFICATE", "", pem.data, pem.len) <= 0)
+        return std::unexpected(TlsFault::CaNotCertificates);
+    char* written = nullptr;
+    const long written_size = BIO_get_mem_data(out.get(), &written);
+    if (written_size <= 0 || written == nullptr)
+        return std::unexpected(TlsFault::CaNotCertificates);
+    entry.pem.assign(written, static_cast<std::size_t>(written_size));
+    return entry;
+}
+
+/// Every certificate of a bundle in order, or the first fault. The size is bounded before any
+/// parsing.
+[[nodiscard]] std::expected<std::vector<Entry>, TlsFault> read_bundle(std::string_view pem) {
+    if (pem.size() > kMaxCaBundleBytes)
+        return std::unexpected(TlsFault::CaTooLarge);
+    std::vector<Entry> entries;
+    std::size_t pos = 0;
+    for (;;) {
+        while (pos < pem.size() && is_space(pem[pos]))
+            ++pos;
+        if (pos == pem.size())
+            break;
+        if (!pem.substr(pos).starts_with(kBegin))
+            return std::unexpected(TlsFault::CaNotCertificates);
+        const auto end = pem.find(kEnd, pos + kBegin.size());
+        if (end == std::string_view::npos)
+            return std::unexpected(TlsFault::CaNotCertificates);
+        const auto stop = end + kEnd.size();
+        const auto block = pem.substr(pos, stop - pos);
+        if (block.find(kBeginPrefix, kBegin.size()) != std::string_view::npos)
+            return std::unexpected(TlsFault::CaNotCertificates);
+        auto entry = read_block(block);
+        if (!entry)
+            return std::unexpected(entry.error());
+        if (entries.size() == kMaxCaCertificates)
+            return std::unexpected(TlsFault::CaTooMany);
+        entries.push_back(std::move(*entry));
+        pos = stop;
+    }
+    if (entries.empty())
+        return std::unexpected(TlsFault::CaNotCertificates);
+    return entries;
+}
+
+// ── Pins ─────────────────────────────────────────────────────────────────────
+
+inline constexpr std::string_view kBase64 =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+inline constexpr std::size_t kPinFullGroups = 10; ///< 30 of the 32 bytes, 4 characters each
+static_assert(kSpkiPinChars == kPinFullGroups * 4 + 4);
+
+/// The one spelling of a SHA-256 value: standard alphabet, one `=`.
+[[nodiscard]] std::string encode_pin(const Sha256Digest& d) {
+    std::string out;
+    out.reserve(kSpkiPinChars);
+    for (std::size_t g = 0; g < kPinFullGroups; ++g) {
+        const std::uint32_t v = (static_cast<std::uint32_t>(d[g * 3]) << 16) |
+                                (static_cast<std::uint32_t>(d[g * 3 + 1]) << 8) |
+                                static_cast<std::uint32_t>(d[g * 3 + 2]);
+        out.push_back(kBase64[(v >> 18) & 0x3f]);
+        out.push_back(kBase64[(v >> 12) & 0x3f]);
+        out.push_back(kBase64[(v >> 6) & 0x3f]);
+        out.push_back(kBase64[v & 0x3f]);
+    }
+    const std::uint32_t v =
+        (static_cast<std::uint32_t>(d[30]) << 16) | (static_cast<std::uint32_t>(d[31]) << 8);
+    out.push_back(kBase64[(v >> 18) & 0x3f]);
+    out.push_back(kBase64[(v >> 12) & 0x3f]);
+    out.push_back(kBase64[(v >> 6) & 0x3f]);
+    out.push_back('=');
+    return out;
+}
+
+/// The 6-bit value of a Base64 character, or -1.
+[[nodiscard]] int base64_value(char c) noexcept {
+    const auto at = kBase64.find(c);
+    return at == std::string_view::npos ? -1 : static_cast<int>(at);
+}
+
+/// True when `text` is exactly what `encode_pin` writes for some value: 43 alphabet characters
+/// and one `=`, with the unused bits of the last character zero.
+[[nodiscard]] bool is_canonical_pin(std::string_view text) noexcept {
+    if (text.size() != kSpkiPinChars || text.back() != '=')
+        return false;
+    for (std::size_t i = 0; i + 1 < text.size(); ++i) {
+        if (base64_value(text[i]) < 0)
+            return false;
+    }
+    return (base64_value(text[kSpkiPinChars - 2]) & 0x03) == 0;
+}
+
+void append_field(std::string& out, std::string_view field) {
+    out += std::to_string(field.size());
+    out += ':';
+    out.append(field);
+}
+
+} // namespace
+
+std::expected<std::string, TlsFault> canonical_ca_bundle(std::string_view pem) {
+    const ErrorQueueGuard errors;
+    auto entries = read_bundle(pem);
+    if (!entries)
+        return std::unexpected(entries.error());
+    std::string out;
+    for (const auto& e : *entries)
+        out += e.pem;
+    // The canonical text has 64-column lines, so it can be longer than a bundle within the limit.
+    if (out.size() > kMaxCaBundleBytes)
+        return std::unexpected(TlsFault::CaTooLarge);
+    return out;
+}
+
+std::expected<std::vector<std::string>, TlsFault> canonical_pins(std::vector<std::string> pins) {
+    if (pins.size() > kMaxSpkiPins)
+        return std::unexpected(TlsFault::PinsTooMany);
+    for (const auto& pin : pins) {
+        if (!is_canonical_pin(pin))
+            return std::unexpected(TlsFault::PinMalformed);
+    }
+    std::ranges::sort(pins);
+    if (std::ranges::adjacent_find(pins) != pins.end())
+        return std::unexpected(TlsFault::PinDuplicate);
+    return pins;
+}
+
+std::optional<TlsFault> validate_tls(const TlsSettings& settings) {
+    if (settings.min_version != TlsFloor::Tls12 && settings.min_version != TlsFloor::Tls13)
+        return TlsFault::NotCanonical;
+    if (!settings.narrows_trust() && settings.min_version == TlsFloor::Tls12)
+        return TlsFault::Empty;
+    if (!settings.ca_pem.empty()) {
+        const auto bundle = canonical_ca_bundle(settings.ca_pem);
+        if (!bundle)
+            return bundle.error();
+        if (*bundle != settings.ca_pem)
+            return TlsFault::NotCanonical;
+    }
+    if (!settings.spki_pins.empty()) {
+        const auto pins = canonical_pins(settings.spki_pins);
+        if (!pins)
+            return pins.error();
+        if (*pins != settings.spki_pins)
+            return TlsFault::NotCanonical;
+    }
+    return std::nullopt;
+}
+
+std::optional<std::string> tls_trust_digest(const TlsSettings& settings) {
+    const ErrorQueueGuard errors;
+    std::string input;
+    append_field(input, settings.ca_pem);
+    append_field(input, std::to_string(settings.spki_pins.size()));
+    for (const auto& pin : settings.spki_pins)
+        append_field(input, pin);
+    const auto digest = sha256_bytes(input);
+    if (!digest)
+        return std::nullopt;
+    return hex_lower(*digest);
+}
+
+std::vector<CaCertificateInfo> describe_ca_bundle(std::string_view pem) {
+    const ErrorQueueGuard errors;
+    const auto entries = read_bundle(pem);
+    if (!entries)
+        return {};
+    std::vector<CaCertificateInfo> out;
+    out.reserve(entries->size());
+    for (const auto& e : *entries)
+        out.push_back(CaCertificateInfo{e.sha256, e.not_after});
+    return out;
+}
+
+bool peer_key_is_pinned(const ssl_st* session, const std::vector<std::string>& pins) noexcept {
+    if (session == nullptr || pins.empty())
+        return false;
+    try {
+        const ErrorQueueGuard errors;
+        const X509Ptr cert{SSL_get1_peer_certificate(session)};
+        if (!cert)
+            return false;
+        const X509_PUBKEY* key = X509_get_X509_PUBKEY(cert.get());
+        if (key == nullptr)
+            return false;
+        const int der_size = i2d_X509_PUBKEY(key, nullptr);
+        if (der_size <= 0)
+            return false;
+        std::vector<unsigned char> der(static_cast<std::size_t>(der_size));
+        unsigned char* der_end = der.data();
+        if (i2d_X509_PUBKEY(key, &der_end) != der_size)
+            return false;
+        // `unsigned char` bytes viewed as `char`: the view ends with `der`.
+        const auto digest =
+            sha256_bytes(std::string_view(reinterpret_cast<const char*>(der.data()), der.size()));
+        if (!digest)
+            return false;
+        const std::string seen = encode_pin(*digest);
+        return std::ranges::find(pins, seen) != pins.end();
+    } catch (...) {
+        return false;
+    }
+}
+
+} // namespace yuzu::server::outbound

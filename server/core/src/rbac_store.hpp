@@ -95,6 +95,16 @@ inline constexpr std::string_view kRbacErrEnforcementUnconfirmed =
 /// consumer is the audit-source label in `AuthRoutes::require_scoped_permission`.
 inline constexpr std::string_view kRbacErrMgmtGroupReadDegraded = "management group read degraded";
 
+/// Answer of `RbacStore::sso_principal_admin_authority` (#5182): may an `oidc:` principal's
+/// token be treated as an administrator's. Only `kHeld` is a yes; a caller maps every other
+/// value to "not an administrator".
+enum class SsoAdminAuthority {
+    kHeld,        ///< grant, active OIDC account and a fresh matching group fact
+    kNoGroupFact, ///< grant and account hold, but no fresh matching fact (or OIDC not configured)
+    kNoGrant,     ///< no user-type Administrator grant on an active OIDC-sourced account
+    kUnavailable, ///< the store could not answer
+};
+
 struct RbacRole {
     std::string name;
     std::string description;
@@ -723,6 +733,15 @@ public:
     /// BEFORE it does irreversible related work (revoking linked credentials). Best-effort only
     /// (see `WouldStrandResult`): the guard inside `deactivate_account` stays the authority.
     [[nodiscard]] WouldStrandResult would_strand_last_administrator(const std::string& username) const;
+
+    /// #5182: read-only check of the durable administrator authority of an SSO principal. Thin
+    /// delegation to `RbacAdminAuthorityOwner::sso_principal_admin_authority`, which owns the
+    /// contract. No cache. A closed store or any thrown error is `kUnavailable`.
+    [[nodiscard]] SsoAdminAuthority
+    sso_principal_admin_authority(const std::string& principal_id,
+                                  const std::string& configured_admin_group,
+                                  const std::string& configured_issuer,
+                                  std::chrono::seconds max_fact_age) const;
 
     // ── Groups CRUD (minimal — for future AD/Entra) ──────────────────────
     std::vector<RbacGroup> list_groups() const;

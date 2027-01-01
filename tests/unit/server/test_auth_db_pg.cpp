@@ -1622,7 +1622,7 @@ TEST_CASE("AuthDB migrates v1 -> v2: clean enrollment/pending shape + import_met
     REQUIRE(adb.is_open()); // the v2 and v3 steps applied
 
     PgConn conn = connect(db.dsn());
-    CHECK(scalar(conn.get(), "SELECT version FROM public.schema_meta WHERE store='auth'") == "6");
+    CHECK(scalar(conn.get(), "SELECT version FROM public.schema_meta WHERE store='auth'") == "7");
 
     // v1 dead shapes gone, clean shape present (no `is_used`, has `max_uses`/`token_id`).
     CHECK(scalar(conn.get(), "SELECT count(*) FROM auth.enrollment_tokens") == "0");
@@ -3051,7 +3051,7 @@ TEST_CASE("AuthDB migrates v3 -> v4: the MFA budget columns are added with inert
     run_sql(conn.get(), "UPDATE public.schema_meta SET version = 3 WHERE store = 'auth'");
     run_sql(conn.get(), "INSERT INTO auth.users (username) VALUES ('seed_v3')");
     CHECK(second_store_opens(db.dsn())); // applies v4, v5 and v6
-    CHECK(scalar(conn.get(), "SELECT version FROM public.schema_meta WHERE store='auth'") == "6");
+    CHECK(scalar(conn.get(), "SELECT version FROM public.schema_meta WHERE store='auth'") == "7");
     CHECK(scalar(conn.get(), "SELECT mfa_failed_count FROM auth.users WHERE username='seed_v3'") ==
           "0");
     CHECK(scalar(conn.get(),
@@ -3083,7 +3083,7 @@ TEST_CASE("AuthDB migrates v4 -> v5: the administrator-group columns are added a
                         "('oidc:https://idp#seed_v4', 'admin', 'oidc'), ('seed_local_v4', "
                         "'admin', 'local')");
     CHECK(second_store_opens(db.dsn())); // applies v5 and v6
-    CHECK(scalar(conn.get(), "SELECT version FROM public.schema_meta WHERE store='auth'") == "6");
+    CHECK(scalar(conn.get(), "SELECT version FROM public.schema_meta WHERE store='auth'") == "7");
     CHECK(scalar(conn.get(),
                  "SELECT count(*) FROM auth.users WHERE idp_admin_group IS NULL AND "
                  "idp_admin_asserted_at IS NULL AND username IN ('oidc:https://idp#seed_v4', "
@@ -3112,7 +3112,7 @@ TEST_CASE(
         REQUIRE(first.is_open());
     }
     PgConn conn = connect(db.dsn());
-    CHECK(scalar(conn.get(), "SELECT version FROM public.schema_meta WHERE store='auth'") == "6");
+    CHECK(scalar(conn.get(), "SELECT version FROM public.schema_meta WHERE store='auth'") == "7");
 
     // Rewind to the v2 shape (also drop the v4 MFA-budget and v5 administrator-group columns,
     // which a v2 database lacks): no column, no trigger, schema_meta at 2.
@@ -3127,7 +3127,7 @@ TEST_CASE(
                         "('seed_enrolled', now()), ('seed_never', NULL)");
 
     CHECK(second_store_opens(db.dsn())); // applies v3 to v6
-    CHECK(scalar(conn.get(), "SELECT version FROM public.schema_meta WHERE store='auth'") == "6");
+    CHECK(scalar(conn.get(), "SELECT version FROM public.schema_meta WHERE store='auth'") == "7");
     // No seed: a row that was already enrolled when the migration ran reads generation 0, which
     // every gate refuses until the account is re-enrolled (the cutover starts from a fresh
     // database). The next enrolment change assigns it a fresh value.
@@ -4466,12 +4466,101 @@ TEST_CASE("AuthDB upsert_sso_identity asserts, clears and re-asserts the adminis
     REQUIRE(h.db.upsert_sso_identity(p, "https://idp.example", "sub-9", "N", "oidc").has_value());
     CHECK(idp_fact(h.conn.get(), p).group_null);
 
-    // A deactivated row stays deactivated (is_active untouched) while the fact is still written.
-    run_sql(h.conn.get(), "UPDATE auth.users SET is_active = FALSE WHERE username = '" + p + "'");
+    // A deactivated row stays deactivated (is_active untouched) and takes no fact, so a retry
+    // cannot refresh the assertion time. The row is deactivated directly, leaving an earlier
+    // fact in place, to show the sign-in itself removes it.
     sign_in("grp-admin");
-    CHECK(scalar(h.conn.get(), "SELECT is_active::text FROM auth.users WHERE username = $1", {p}) ==
-          "false");
-    CHECK(idp_fact(h.conn.get(), p).group == "grp-admin");
+    run_sql(h.conn.get(), "UPDATE auth.users SET is_active = FALSE WHERE username = '" + p + "'");
+    for (int i = 0; i < 2; ++i) {
+        sign_in("grp-admin");
+        CHECK(scalar(h.conn.get(), "SELECT is_active::text FROM auth.users WHERE username = $1",
+                     {p}) == "false");
+        f = idp_fact(h.conn.get(), p);
+        CHECK(f.group_null);
+        CHECK(f.at_null);
+    }
+}
+
+TEST_CASE("AuthDB upsert_sso_identity: an older sign-in cannot restore the administrator-group "
+          "fact, a demotion always clears it, last_seen_at never moves back",
+          "[pg][auth_db][idp_admin_fact]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    Harness h{db.dsn()};
+    const std::string p = "oidc:https://idp.example#order";
+    const auto sign_in = [&](const std::string& group) {
+        auto r = h.db.upsert_sso_identity(p, "https://idp.example", "order", "N", "oidc", group);
+        REQUIRE(r.has_value());
+        return *r;
+    };
+    // Stands for a row written by a sign-in whose transaction began after this one's.
+    const auto newer_sign_in_wrote = [&](const std::string& set_fact) {
+        run_sql(h.conn.get(), "UPDATE auth.users SET last_seen_at = now() + interval '1 hour', " +
+                                  set_fact + " WHERE username = '" + p + "'");
+    };
+    const auto seen = [&] {
+        return scalar(h.conn.get(), "SELECT last_seen_at::text FROM auth.users WHERE username = $1",
+                      {p});
+    };
+
+    sign_in("grp-admin");
+    newer_sign_in_wrote("idp_admin_group = NULL, idp_admin_asserted_at = NULL"); // a demotion
+    const auto newest = seen();
+    // The older administrator sign-in does not restore the fact, twice over: the first must not
+    // have moved last_seen_at back for the second to pass.
+    for (int i = 0; i < 2; ++i) {
+        const auto change = sign_in("grp-admin");
+        CHECK(change.previous_group.empty());
+        CHECK(change.stored_group.empty());
+        CHECK(idp_fact(h.conn.get(), p).group_null);
+        CHECK(seen() == newest);
+    }
+
+    // A demoting sign-in always clears, even when the row looks newer (a database clock that
+    // stepped back must not hold off a demotion), and last_seen_at still does not move back.
+    newer_sign_in_wrote("idp_admin_group = 'grp-admin', idp_admin_asserted_at = now()");
+    const auto before_demotion = seen();
+    const auto change = sign_in("");
+    CHECK(change.previous_group == "grp-admin");
+    CHECK(change.stored_group.empty());
+    CHECK(idp_fact(h.conn.get(), p).group_null);
+    CHECK(seen() == before_demotion);
+}
+
+TEST_CASE("AuthDB upsert_sso_identity reports the recorded group before and after each write",
+          "[pg][auth_db][idp_admin_fact]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    Harness h{db.dsn()};
+    const std::string p = "oidc:https://idp.example#pre";
+    const auto expect = [&](const std::string& group, const std::string& before) {
+        auto r = h.db.upsert_sso_identity(p, "https://idp.example", "pre", "N", "oidc", group);
+        REQUIRE(r.has_value());
+        CHECK(r->previous_group == before);
+        CHECK(r->stored_group == group);
+    };
+    expect("g1", "");   // INSERT arm
+    expect("g1", "g1"); // re-assertion: no transition
+    expect("g2", "g1");
+    expect("", "g2");
+    expect("", "");
+}
+
+TEST_CASE("AuthDB remove_user clears the administrator-group fact",
+          "[pg][auth_db][idp_admin_fact]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, auth_db_tpl);
+    Harness h{db.dsn()};
+    const std::string p = "oidc:https://idp.example#gone";
+    const std::string other = "oidc:https://idp.example#stays";
+    for (const auto& [who, sub] : {std::pair<std::string, std::string>{p, "gone"},
+                                   std::pair<std::string, std::string>{other, "stays"}})
+        REQUIRE(h.db.upsert_sso_identity(who, "https://idp.example", sub, "N", "oidc", "grp-admin")
+                    .has_value());
+    auto removed = h.db.remove_user(p);
+    REQUIRE(removed.has_value());
+    CHECK(*removed);
+    const auto f = idp_fact(h.conn.get(), p);
+    CHECK(f.group_null);
+    CHECK(f.at_null);
+    CHECK(idp_fact(h.conn.get(), other).group == "grp-admin");
 }
 
 TEST_CASE("AuthDB upsert_sso_identity refuses an embedded NUL in the group and leaves the fact",
@@ -4583,7 +4672,7 @@ TEST_CASE("AuthDB upsert_sso_identity bounds its lock wait and fails closed on a
     PgConn locker = connect(db.dsn());
     run_sql(locker.get(), "BEGIN");
     run_sql(locker.get(), "SELECT 1 FROM auth.users WHERE username = '" + p + "' FOR UPDATE");
-    std::optional<std::expected<void, AuthDBError>> res;
+    std::optional<std::expected<yuzu::server::auth::SsoAdminFactChange, AuthDBError>> res;
     std::chrono::steady_clock::duration waited{};
     {
         std::jthread t([&] {
@@ -4592,7 +4681,7 @@ TEST_CASE("AuthDB upsert_sso_identity bounds its lock wait and fails closed on a
                                            "grp-admin");
             waited = std::chrono::steady_clock::now() - start;
         });
-        CHECK(yuzu::test::wait_for_pg_lock_waiter(db.dsn(), "%INSERT INTO auth.users%"));
+        CHECK(yuzu::test::wait_for_pg_lock_waiter(db.dsn(), "%FOR NO KEY UPDATE%"));
     } // joins once the bounded lock wait expires, with the row lock still held
     run_sql(locker.get(), "ROLLBACK");
     REQUIRE(res.has_value());

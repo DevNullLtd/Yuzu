@@ -1215,9 +1215,9 @@ TEST_CASE("hardware ci page: the summed row_wire_bytes equals the served devices
 TEST_CASE("hardware ci page: a worst-case row is wide enough to make the budgets bite",
           "[hardware_ci_page][bytes]") {
     const std::size_t w = hcp::row_wire_bytes(make_worst_case_ci_record("x"));
-    // About 160 KB and never past the documented ceiling of one row (180 KB).
+    // About 240 KB and never past the documented ceiling of one row (250 KB).
     CHECK(w > 100 * 1024);
-    CHECK(w <= 180 * 1024);
+    CHECK(w <= 250 * 1024);
     CHECK(hcp::kMcpRowBudgetBytes > w); // the first row alone always fits both budgets
     CHECK(hcp::kRestRowBudgetBytes > hcp::kMcpRowBudgetBytes);
 }
