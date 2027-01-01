@@ -473,18 +473,20 @@ InventoryStore::query(const InventoryQuery& q, const InventoryAgentScope& scope,
 
     std::vector<std::string> params;
     int p = 0;
-    std::string where = " WHERE plugin <> ALL($" + std::to_string(++p) + "::text[])";
+    // Use inventory_data_walk_idx's bytewise keys throughout. A locale change must
+    // not affect which agents pass the filters or which payload belongs to a key.
+    std::string where = " WHERE plugin COLLATE \"C\" <> ALL($" + std::to_string(++p) + "::text[])";
     params.push_back(typed_sources_param());
     if (!q.agent_id.empty()) {
-        where += " AND agent_id = $" + std::to_string(++p);
+        where += " AND agent_id COLLATE \"C\" = $" + std::to_string(++p);
         params.push_back(q.agent_id);
     }
     if (!q.plugin.empty()) {
-        where += " AND plugin = $" + std::to_string(++p);
+        where += " AND plugin COLLATE \"C\" = $" + std::to_string(++p);
         params.push_back(q.plugin);
     }
     if (scope) {
-        where += " AND agent_id = ANY($" + std::to_string(++p) + "::text[])";
+        where += " AND agent_id COLLATE \"C\" = ANY($" + std::to_string(++p) + "::text[])";
         params.push_back(agent_scope_param(*scope));
     }
     if (q.since) {
@@ -525,14 +527,15 @@ InventoryStore::query(const InventoryQuery& q, const InventoryAgentScope& scope,
         params.push_back(std::to_string(kBulkReadMaxRowsPerAgent));
         params.push_back(std::to_string(kBulkReadMaxBytesPerAgent));
         params.push_back(std::to_string(kMaxExcludedAgentsListed));
-        oversize_ctes = "oversize AS (SELECT agent_id FROM inventory_store.inventory_data" +
-                        matched + " GROUP BY agent_id HAVING COUNT(*) > $" +
+        oversize_ctes = "oversize AS (SELECT agent_id COLLATE \"C\" AS agent_id"
+                        " FROM inventory_store.inventory_data" +
+                        matched + " GROUP BY agent_id COLLATE \"C\" HAVING COUNT(*) > $" +
                         std::to_string(rows_param) +
                         "::bigint OR SUM(octet_length(data_json)::bigint + octet_length(agent_id)"
                         " + octet_length(plugin) + 8) > $" +
                         std::to_string(bytes_param) + "::bigint), ";
         oversize_filter = " AND NOT EXISTS (SELECT 1 FROM oversize o"
-                          " WHERE o.agent_id = inventory_data.agent_id)";
+                          " WHERE o.agent_id = inventory_data.agent_id COLLATE \"C\")";
         oversize_meta = ", (SELECT COUNT(*)::bigint FROM oversize) AS excluded_count,"
                         " (SELECT json_agg(f.agent_id ORDER BY f.agent_id COLLATE \"C\") FROM"
                         " (SELECT agent_id FROM oversize ORDER BY agent_id COLLATE \"C\" LIMIT $" +
@@ -587,7 +590,7 @@ InventoryStore::query(const InventoryQuery& q, const InventoryAgentScope& scope,
         oversize_columns +
         " FROM meta LEFT JOIN bounded_keys k ON TRUE"
         " LEFT JOIN inventory_store.inventory_data d"
-        " ON d.agent_id = k.agent_id AND d.plugin = k.plugin" +
+        " ON d.agent_id COLLATE \"C\" = k.agent_id AND d.plugin COLLATE \"C\" = k.plugin" +
         (q.walk
              ? " ORDER BY d.agent_id COLLATE \"C\", d.plugin COLLATE \"C\""
              : " ORDER BY d.collected_at DESC, d.agent_id COLLATE \"C\", d.plugin COLLATE \"C\"");
@@ -608,9 +611,9 @@ InventoryStore::query(const InventoryQuery& q, const InventoryAgentScope& scope,
     const auto bounded_count = n > 0 ? result_i64(res, 0, 5) : 0;
     out.reserve(static_cast<std::size_t>(bounded_count));
     for (int i = 0; i < n; ++i) {
-        // The meta LEFT JOIN returns one all-NULL data row when the first blob
-        // alone exceeds the byte budget; keep the truncation signal but no row.
-        if (PQgetisnull(res.get(), i, 0))
+        // A page with no bounded keys still carries a single metadata row.
+        if (PQgetisnull(res.get(), i, 0) || PQgetisnull(res.get(), i, 1) ||
+            PQgetisnull(res.get(), i, 2) || PQgetisnull(res.get(), i, 3))
             continue;
         InventoryRecord r;
         r.agent_id = PQgetvalue(res.get(), i, 0);
@@ -618,6 +621,16 @@ InventoryStore::query(const InventoryQuery& q, const InventoryAgentScope& scope,
         r.data_json = PQgetvalue(res.get(), i, 2);
         r.collected_at = result_i64(res, i, 3);
         out.push_back(std::move(r));
+    }
+    // A LEFT JOIN miss leaves a NULL row. Check both counts so a duplicated
+    // payload cannot mask a missing one. Only the byte budget may drop keys.
+    if (n != std::max<std::int64_t>(1, bounded_count) ||
+        !std::cmp_equal(out.size(), bounded_count)) {
+        static DegradeSampler sampler;
+        if (const auto d = note_read_degrade(metrics_, kReasonQueryError, sampler); d.should_log)
+            spdlog::warn("InventoryStore: query degraded — {} bounded keys, {} joined rows, "
+                         "{} payloads (occurrence {})", bounded_count, n, out.size(), d.occurrence);
+        return std::nullopt;
     }
     // Truncation signal (IS4/UP-5/UP-6): the result count hit the effective
     // limit, so more rows may exist past what is returned — a silent cap
