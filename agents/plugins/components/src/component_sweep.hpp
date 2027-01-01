@@ -251,8 +251,8 @@ sweep(const std::array<std::span<const std::string>, kKinds>& roots,
             break;
         }
         if (bounded.now() >= deadline) {
-            // The walk ends here. The shared counters are the slice's own and need no rollback; the
-            // folder's count is carried by the cursor, so it is put back.
+            // The walk ends here. The shared counters are the slice's own and are left as they are;
+            // the folder's count is carried by the cursor, so it is put back.
             k.lines.resize(lines_before);
             k.res.version_unreadable = unreadable_before;
             k.res.stop = stop_before;
