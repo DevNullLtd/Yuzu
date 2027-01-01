@@ -809,7 +809,7 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "deadline_exceeded, while that call is still blocked in the kernel the next dispatch reads "
          "abandoned_call_pending instead of starting another, and a dispatch that overlaps "
          "another's healthy read reads "
-         "call_in_progress (each is one unavailable status row and no other row); "
+         "call_in_progress (each is one constrained status row and no other row); "
          "the token folds the wall-clock start with the monotonic start stamp (one more libproc "
          "call, proc_pid_rusage(RUSAGE_INFO_V0)), so a pid recycled after a wall-clock step still "
          "reads pid_reused; "
@@ -831,7 +831,7 @@ const YuzuActionDescriptor kActionDescriptors[] = {
          "that exits during the read as torn_read; the read has a 5 second deadline: an "
          "unanswered call reads deadline_exceeded, while that call is still blocked the next "
          "dispatch reads abandoned_call_pending instead of starting another, and a dispatch that "
-         "overlaps another's healthy read reads call_in_progress (each is one unavailable status "
+         "overlaps another's healthy read reads call_in_progress (each is one constrained status "
          "row and no other row); the token's boot part is 00000000 and the rest is the process "
          "creation time, so two processes with one pid and one 100 ns creation time are not told "
          "apart"},

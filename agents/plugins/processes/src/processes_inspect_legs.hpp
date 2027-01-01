@@ -494,14 +494,14 @@ struct MacSource {
                           {}};
 
     const MacBsdInfo b = src.bsdinfo();
-    // A bounded call that did not answer is never an empty success and never `supported`: the
-    // named token says which, and the status is the same `unavailable` as every identity refusal.
+    // A bounded call that did not complete is `constrained` (ADR-3008 D4), never an empty success
+    // and never `supported`: the named token says which, and no other row is written.
     if (b.bound == MacBsdInfo::Bound::deadline_exceeded)
-        return refuse(StatusState::unavailable, "deadline_exceeded", kMacTok);
+        return refuse(StatusState::constrained, "deadline_exceeded", kMacTok);
     if (b.bound == MacBsdInfo::Bound::abandoned_pending)
-        return refuse(StatusState::unavailable, "abandoned_call_pending", kMacTok);
+        return refuse(StatusState::constrained, "abandoned_call_pending", kMacTok);
     if (b.bound == MacBsdInfo::Bound::call_in_progress)
-        return refuse(StatusState::unavailable, "call_in_progress", kMacTok);
+        return refuse(StatusState::constrained, "call_in_progress", kMacTok);
     switch (classify_macos_errno(b.err)) {
     case ReadState::ok:
         break;
@@ -589,8 +589,8 @@ struct WinSource {
                           {}};
 
     const yuzu::agent::ProcSnapshotResult r = src.snapshot();
-    if (r.status != yuzu::agent::ProcSnapshotStatus::Completed)
-        return refuse(StatusState::unavailable, yuzu::agent::bounded_cause(r.status), kWinTok);
+    if (r.status != yuzu::agent::ProcSnapshotStatus::Completed) // ADR-3008 D4
+        return refuse(StatusState::constrained, yuzu::agent::bounded_cause(r.status), kWinTok);
     const yuzu::agent::ProcSnapshot& s = r.snap;
     switch (classify_win_open_error(s.win_open_err)) {
     case ReadState::ok:

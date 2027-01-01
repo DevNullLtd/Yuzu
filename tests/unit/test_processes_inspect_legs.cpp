@@ -1206,7 +1206,7 @@ TEST_CASE("processes inspect macOS: a bounded call that did not answer is never 
         for (const std::string& st : {std::string{}, kMacToken}) {
             const auto r = run_mac(fk, Facet::sched, st);
             INFO(c.cause);
-            CHECK(r.status == StatusState::unavailable);
+            CHECK(r.status == StatusState::constrained);
             CHECK(r.reason == kMacTokPrefix + c.cause);
             CHECK(r.rows.empty());
         }
@@ -1280,7 +1280,7 @@ TEST_CASE("processes inspect macOS: nice value edges", "[processes_inspect]") {
 
 TEST_CASE("processes inspect macOS: no fault ever reads as supported or torn", "[processes_inspect]") {
     static const std::regex shape{R"(^[a-z_]+(\|[a-z0-9_.,:-]+)*$)"};
-    std::vector<MacFake> fakes(12);
+    std::vector<MacFake> fakes(13);
     fakes[1].info.err = ESRCH;
     fakes[2].info.err = EPERM;
     fakes[3].info.err = EIO;
@@ -1292,6 +1292,7 @@ TEST_CASE("processes inspect macOS: no fault ever reads as supported or torn", "
     fakes[9].info.err = EINVAL;
     fakes[10].info.start_usec = 1000000;
     fakes[11].boot = io(EIO);
+    fakes[12].info.bound = MacBsdInfo::Bound::deadline_exceeded;
     // "" is no guard; the well-formed token "0123abcd.1" never matches a fake's own, so it
     // sweeps the pid_reused branch.
     for (const std::string& start_time : {std::string{}, std::string{"0123abcd.1"}}) {
@@ -1307,9 +1308,11 @@ TEST_CASE("processes inspect macOS: no fault ever reads as supported or torn", "
                 // refuse and facet_token default to the Linux prefix, so a forgotten argument
                 // would compile and emit a linux: token on macOS.
                 CHECK(r.reason.starts_with(kMacTokPrefix));
-                if (r.status != StatusState::unavailable && r.status != StatusState::permission_denied &&
-                    r.status != StatusState::unsupported)
+                if (r.status == StatusState::constrained &&
+                    !r.reason.ends_with("deadline_exceeded"))
                     CHECK_FALSE(r.rows.empty());
+                else
+                    CHECK(r.rows.empty());
                 for (const auto& row : r.rows)
                     CHECK(std::regex_match(row, shape));
             }
@@ -1439,7 +1442,7 @@ TEST_CASE("processes inspect Windows: a bounded call that did not answer is neve
     for (const auto& [status, cause] : cases) {
         WinFake fk; // the numbers a fake still carries must not leak into an answer
         fk.result.status = status;
-        check_win_refusal(fk, StatusState::unavailable, cause);
+        check_win_refusal(fk, StatusState::constrained, cause);
     }
 }
 
@@ -1592,7 +1595,8 @@ TEST_CASE("processes inspect Windows: no input answers supported", "[processes_i
                 CHECK(r.status != StatusState::supported);
                 // refuse and facet_token default to the Linux prefix.
                 CHECK(r.reason.starts_with(kWinTokPrefix));
-                if (r.status == StatusState::constrained)
+                if (r.status == StatusState::constrained &&
+                    !r.reason.ends_with("deadline_exceeded"))
                     CHECK_FALSE(r.rows.empty());
                 else
                     CHECK(r.rows.empty());
