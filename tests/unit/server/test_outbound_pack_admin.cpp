@@ -3,6 +3,10 @@
  * list and one version as JSON for REST and for MCP, the names and refusals of the read errors,
  * and the check that a stored version's definition rows are the pack's.
  *
+ * It also covers the checks an import runs before anything is stored (check_pack_import), the
+ * names, refusals and audit texts of an import, and `source_note`, the words that say where a
+ * version came from.
+ *
  * Pure: the stored versions are built here, so no database is needed. The cases that read them
  * from the store are in test_outbound_pack_store.cpp.
  *
@@ -20,6 +24,7 @@
 #include "outbound_pack_admin.hpp"
 
 #include "outbound_registry.hpp"
+#include "sha256_hex.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -28,7 +33,9 @@
 #include <spdlog/sinks/ostream_sink.h>
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <cstdint>
+#include <expected>
 #include <functional>
 #include <initializer_list>
 #include <memory>
@@ -133,7 +140,8 @@ const Keys kSummaryKeys{"id",
                         "size_bytes",
                         "definition_count",
                         "recorded_build",
-                        "recorded_at"};
+                        "recorded_at",
+                        "source_note"};
 
 Keys with(Keys base, std::initializer_list<const char*> more) {
     for (const char* key : more)
@@ -499,5 +507,371 @@ TEST_CASE("pack admin: a pack the parser refuses is shown as unreadable with its
         const auto view = show(text, PackAudience::Mcp);
         CHECK(view.at("fault").at("code") == "unknown_key");
         CHECK_FALSE(has(view.dump(), "sentinel"));
+    }
+}
+
+namespace {
+
+/// A pack of one read definition under `name`, which parses.
+std::string custom_pack(const std::string& name = "custom_sample", int version = 3,
+                        const std::string& extra_key = {}) {
+    return std::string{R"json({"pack_format":1,"registry_version":)json"} +
+           std::to_string(kOutboundRegistryVersion) + R"json(,)json" + extra_key +
+           R"json("name":")json" + name + R"json(","version":)json" + std::to_string(version) +
+           R"json(,"definitions":[{"id":"ping","effect":"read","method":"get",)json"
+           R"json("path_segments":["records",{"$var":"item"}],"variables":[)json"
+           R"json({"name":"item","type":"string","data_class":"operational","max_len":32}]}]})json";
+}
+
+std::string digest_of(const std::string& text) {
+    const auto digest = yuzu::server::sha256_hex(text);
+    REQUIRE(digest.has_value());
+    return *digest;
+}
+
+using Checked = std::expected<CheckedPackImport, PackImportFault>;
+
+Checked check(const std::string& body, const std::vector<std::string>& sha256,
+              const std::vector<std::string>& origin) {
+    return check_pack_import(body, sha256, origin);
+}
+
+/// The error of a check that must fail.
+PackImportFault fault_of(const Checked& result) {
+    REQUIRE_FALSE(result.has_value());
+    return result.error();
+}
+
+PackImportError code_of(const std::string& body, const std::vector<std::string>& sha256,
+                        const std::vector<std::string>& origin) {
+    return fault_of(check(body, sha256, origin)).code;
+}
+
+/// `text` followed by newlines, so that it is `size` bytes.
+std::string padded_to(std::string text, std::size_t size) {
+    REQUIRE(text.size() <= size);
+    text.append(size - text.size(), '\n');
+    return text;
+}
+
+} // namespace
+
+TEST_CASE("pack admin: source_note says where a version came from, for both audiences",
+          "[outbound_pack_admin]") {
+    // Catches: a note missing from a view or an audience, the two sources told apart by nothing,
+    // and a note that calls an imported pack checked, verified, trusted, signed or safe.
+    const auto shipped = summary(1);
+    const auto imported = summary(2, "a change ticket", "someone");
+    for (const auto audience : {PackAudience::Rest, PackAudience::Mcp}) {
+        const auto list = pack_list_view(StoredPackList{{imported, shipped}, 2}, audience);
+        CHECK(list.at("packs")[0].at("source") == "imported");
+        CHECK(list.at("packs")[0].at("source_note") == "imported, not checked by Yuzu");
+        CHECK(list.at("packs")[1].at("source") == "shipped");
+        CHECK(list.at("packs")[1].at("source_note") == "shipped with this server's packs");
+        const auto one = pack_view(stored(pack_text(), rows_of_pack(), "ref", "someone"), audience);
+        REQUIRE(one.has_value());
+        CHECK(one->at("source_note") == "imported, not checked by Yuzu");
+        const auto other = pack_view(stored(pack_text(), rows_of_pack()), audience);
+        REQUIRE(other.has_value());
+        CHECK(other->at("source_note") == "shipped with this server's packs");
+    }
+    for (const char* word : {"verified", "trusted", "signed", "safe"}) {
+        INFO(word);
+        CHECK_FALSE(
+            has(pack_list_view(StoredPackList{{imported}, 1}, PackAudience::Rest).dump(), word));
+    }
+}
+
+TEST_CASE("pack admin: every import error has a name, a status, a blame and texts",
+          "[outbound_pack_admin]") {
+    // Catches: an error with no name or a repeated one, a wrong status, a caller's fault that is
+    // blamed on the server or the reverse, a retry hint on a refusal that retrying cannot change,
+    // and an error with no message.
+    struct Row {
+        PackImportError error;
+        std::string_view name;
+        int status;
+        bool caller_fault;
+        bool retryable;
+    };
+    const Row rows[] = {
+        {PackImportError::TooLarge, "too_large", 413, true, false},
+        {PackImportError::UnsupportedMediaType, "unsupported_media_type", 415, true, false},
+        {PackImportError::BadDigestParameter, "invalid_sha256", 400, true, false},
+        {PackImportError::BadOrigin, "invalid_origin", 400, true, false},
+        {PackImportError::DigestMismatch, "digest_mismatch", 400, true, false},
+        {PackImportError::InvalidPack, "invalid_pack", 400, true, false},
+        {PackImportError::NameReserved, "name_reserved", 400, true, false},
+        {PackImportError::VersionExists, "version_exists", 409, true, false},
+        {PackImportError::PackLimit, "pack_limit", 409, true, false},
+        {PackImportError::CheckFailed, "check_failed", 503, false, true},
+        {PackImportError::Damaged, "damaged", 500, false, false},
+        {PackImportError::StoreUnavailable, "store_unavailable", 503, false, true},
+        {PackImportError::OutcomeUnknown, "outcome_unknown", 503, false, true}};
+    std::set<std::string_view> names;
+    std::set<std::string_view> messages;
+    for (const auto& row : rows) {
+        INFO(row.name);
+        CHECK(pack_import_error_name(row.error) == row.name);
+        const auto refusal = pack_import_refusal_of(row.error);
+        CHECK(refusal.status == row.status);
+        CHECK(refusal.caller_fault == row.caller_fault);
+        CHECK(refusal.retryable == row.retryable);
+        CHECK_FALSE(refusal.message.empty());
+        CHECK_FALSE(
+            has(std::string{refusal.message} + std::string{refusal.remediation}, "sentinel"));
+        names.insert(row.name);
+        messages.insert(refusal.message);
+        if (refusal.retryable || row.error != PackImportError::Damaged)
+            CHECK_FALSE(refusal.remediation.empty());
+    }
+    CHECK(names.size() == 13);
+    CHECK(messages.size() == 13);
+    CHECK(pack_import_error_name(static_cast<PackImportError>(99)) == "unknown");
+    // The read error of the same name is the same word.
+    CHECK(pack_import_error_name(PackImportError::Damaged) ==
+          pack_read_error_name(PackReadError::Damaged));
+}
+
+TEST_CASE("pack admin: a sound file is accepted, with its bytes borrowed and its origin kept",
+          "[outbound_pack_admin]") {
+    // Catches: a file refused for the case of its digest, bytes copied or changed, and an origin
+    // that is not the caller's.
+    const auto body = custom_pack();
+    const auto digest = digest_of(body);
+    auto upper = digest;
+    std::ranges::transform(upper, upper.begin(), [](char c) {
+        return static_cast<char>(c >= 'a' && c <= 'f' ? c - 'a' + 'A' : c);
+    });
+    for (const auto& given : {digest, upper}) {
+        INFO(given);
+        const auto result = check(body, {given}, {"change 42, see the wiki"});
+        REQUIRE(result.has_value());
+        CHECK(result->pack.name() == "custom_sample");
+        CHECK(result->pack.version() == 3);
+        CHECK(result->bytes.data() == body.data());
+        CHECK(result->bytes.size() == body.size());
+        CHECK(result->origin == "change 42, see the wiki");
+    }
+    // An origin of exactly the longest length, and the printable ends of the range.
+    CHECK(check(body, {digest}, {std::string(kMaxOriginBytes, 'o')}).has_value());
+    CHECK(check(body, {digest}, {" ~"}).has_value());
+}
+
+TEST_CASE("pack admin: the size limit is exact and is the first check", "[outbound_pack_admin]") {
+    // Catches: a limit off by one, and a size judged after the digest or the parser.
+    const auto base = custom_pack();
+    const auto exact = padded_to(base, kMaxImportBytes);
+    const auto over = padded_to(base, kMaxImportBytes + 1);
+    CHECK(check(exact, {digest_of(exact)}, {"o"}).has_value());
+    CHECK(code_of(over, {digest_of(over)}, {"o"}) == PackImportError::TooLarge);
+    // Everything else is also wrong, and the size still comes first.
+    CHECK(code_of(over, {}, {}) == PackImportError::TooLarge);
+    CHECK(code_of(std::string(kMaxImportBytes + 1, 'x'), {"nothex"},
+                  {std::string{"o"}, std::string{"p"}}) == PackImportError::TooLarge);
+}
+
+TEST_CASE("pack admin: sha256 must be given once, as 64 hex digits, before the origin is read",
+          "[outbound_pack_admin]") {
+    // Catches: a missing, repeated, short, long or non-hex digest accepted, and a digest judged
+    // after the origin or the body.
+    const auto body = custom_pack();
+    const auto digest = digest_of(body);
+    const std::vector<std::vector<std::string>> bad{{},
+                                                    {digest, digest},
+                                                    {digest.substr(0, 63)},
+                                                    {digest + "0"},
+                                                    {"g" + digest.substr(1)},
+                                                    {" " + digest.substr(1)},
+                                                    {digest.substr(0, 63) + "\n"},
+                                                    {""}};
+    for (const auto& given : bad) {
+        INFO(given.size());
+        CHECK(code_of(body, given, {"o"}) == PackImportError::BadDigestParameter);
+        // The origin is wrong too, and the body is not a pack: the digest form is still first.
+        CHECK(code_of("not json", given, {}) == PackImportError::BadDigestParameter);
+    }
+}
+
+TEST_CASE("pack admin: origin must be given once, as 1 to 200 printable ASCII bytes",
+          "[outbound_pack_admin]") {
+    // Catches: a missing, repeated, empty, long or non-printable origin accepted, a limit off by
+    // one, and an origin judged after the digest.
+    const auto body = custom_pack();
+    const auto digest = digest_of(body);
+    const std::vector<std::vector<std::string>> bad{{},
+                                                    {std::string{"a"}, std::string{"b"}},
+                                                    {""},
+                                                    {std::string(kMaxOriginBytes + 1, 'o')},
+                                                    {"tab\there"},
+                                                    {"line\nbreak"},
+                                                    {std::string{"nul\0byte", 8}},
+                                                    {"del\x7f"},
+                                                    {"caf\xc3\xa9"},
+                                                    {"\x1f"}};
+    for (const auto& given : bad) {
+        INFO(given.size());
+        // The digest is wrong too, and the origin is still first.
+        CHECK(code_of(body, {digest}, given) == PackImportError::BadOrigin);
+        CHECK(code_of(body, {std::string(64, '0')}, given) == PackImportError::BadOrigin);
+    }
+}
+
+TEST_CASE("pack admin: a digest that is not the body's is refused with both, before the parser",
+          "[outbound_pack_admin]") {
+    // Catches: no comparison, a comparison of the wrong bytes, a caller's digest given back in its
+    // own case, and a body parsed before its digest is known to be the one the caller meant.
+    const auto body = custom_pack();
+    const auto other = digest_of(custom_pack("custom_other"));
+    auto upper = other;
+    std::ranges::transform(upper, upper.begin(), [](char c) {
+        return static_cast<char>(c >= 'a' && c <= 'f' ? c - 'a' + 'A' : c);
+    });
+    for (const auto& body_text : {body, std::string{"not json at all"}}) {
+        const auto fault = fault_of(check(body_text, {upper}, {"o"}));
+        CHECK(fault.code == PackImportError::DigestMismatch);
+        CHECK(fault.stated_digest == other);
+        CHECK(fault.actual_digest == digest_of(body_text));
+        CHECK(fault.stored_digest.empty());
+        CHECK(fault.pack_fault.empty());
+        CHECK(fault.where.empty());
+    }
+    // One byte of the body differs from the file whose digest was given.
+    auto edited = body;
+    edited.back() = ' ';
+    CHECK(code_of(edited, {digest_of(body)}, {"o"}) == PackImportError::DigestMismatch);
+    // A file with CRLF line ends is not the file whose digest was given.
+    CHECK(code_of(body + "\r\n", {digest_of(body)}, {"o"}) == PackImportError::DigestMismatch);
+}
+
+TEST_CASE("pack admin: a file the parser refuses says its code and place, never a value of it",
+          "[outbound_pack_admin]") {
+    // Catches: a refusal that names nothing, one that holds text of the file, and a parse that is
+    // not reached when the digest matches.
+    struct Row {
+        std::string body;
+        std::string code;
+        std::string where;
+    };
+    const Row rows[] = {
+        {"not json", "json:malformed", ""},
+        {custom_pack("custom_sample", 3, R"("zzsentinelkey":"zzsentinelvalue",)"), "unknown_key",
+         "zzsentinelkey"},
+    };
+    {
+        const auto& row = rows[0];
+        const auto fault = fault_of(check(row.body, {digest_of(row.body)}, {"o"}));
+        CHECK(fault.code == PackImportError::InvalidPack);
+        CHECK(fault.pack_fault == row.code);
+        CHECK(fault.where == row.where);
+    }
+    {
+        const auto body = rows[1].body;
+        const auto fault = fault_of(check(body, {digest_of(body)}, {"o"}));
+        CHECK(fault.code == PackImportError::InvalidPack);
+        CHECK(fault.pack_fault == "unknown_key");
+        CHECK_FALSE(has(fault.pack_fault + fault.where, "sentinel"));
+        CHECK_FALSE(has(pack_import_refusal_detail(fault), "sentinel"));
+    }
+    // The same code as the stored-version view shows for bytes that do not parse.
+    const auto view = pack_view(stored("not json", {{"a", "read", ""}}), PackAudience::Rest);
+    REQUIRE(view.has_value());
+    CHECK(view->at("fault").at("code") ==
+          fault_of(check("not json", {digest_of("not json")}, {"o"})).pack_fault);
+}
+
+TEST_CASE("pack admin: an imported pack's name must start with custom_", "[outbound_pack_admin]") {
+    // Catches: a name rule that is missing, that is a prefix test of another word, or that is
+    // applied before the parser (a file that does not parse is InvalidPack, not NameReserved).
+    for (const char* name :
+         {"servicenow_table", "custom", "acustom_x", "customs_x", "x_custom_y"}) {
+        INFO(name);
+        const auto body = custom_pack(name);
+        CHECK(code_of(body, {digest_of(body)}, {"o"}) == PackImportError::NameReserved);
+    }
+    const auto ok = custom_pack("custom_x");
+    CHECK(check(ok, {digest_of(ok)}, {"o"}).has_value());
+    // A file that does not parse is refused as a pack, whatever its name would have been.
+    CHECK(code_of("not json", {digest_of("not json")}, {"o"}) == PackImportError::InvalidPack);
+}
+
+TEST_CASE("pack admin: the attempt and success texts carry the fields, and a caller's text is "
+          "made log-safe",
+          "[outbound_pack_admin]") {
+    // Catches: a field missing or misnamed, a caller's origin that can forge another field, and a
+    // success text that names the wrong version of an already stored file.
+    const auto body = custom_pack("custom_sample", 3);
+    const auto digest = digest_of(body);
+    const auto checked = check(body, {digest}, {"a b=c,d"});
+    REQUIRE(checked.has_value());
+    const auto expected_fields = [&](const std::string& origin) {
+        return "name=custom_sample version=3 digest=" + digest +
+               " size=" + std::to_string(body.size()) +
+               " registry_version=" + std::to_string(kOutboundRegistryVersion) +
+               " definitions=1 origin=" + origin;
+    };
+    CHECK(pack_import_attempt_detail(*checked) == expected_fields("a_b_c_d"));
+
+    PackImportResult result{summary(5, "a b=c,d", "someone"), false};
+    result.summary.name = "custom_sample";
+    result.summary.version = 3;
+    result.summary.digest = digest;
+    result.summary.size_bytes = static_cast<std::int64_t>(body.size());
+    result.summary.definition_count = 1;
+    CHECK(pack_import_success_detail(result) ==
+          expected_fields("a_b_c_d") + " already_stored=false");
+    result.already_stored = true;
+    CHECK(pack_import_success_detail(result) ==
+          expected_fields("a_b_c_d") + " already_stored=true");
+    // The body's text is in neither.
+    CHECK_FALSE(has(pack_import_attempt_detail(*checked), "records"));
+    CHECK_FALSE(has(pack_import_success_detail(result), "records"));
+}
+
+TEST_CASE("pack admin: every refusal text names its reason, and only what it may",
+          "[outbound_pack_admin]") {
+    // Catches: a reason missing, a digest of a mismatch or a clash left out, the parser's place
+    // that can forge a field, and an unknown outcome that does not say so.
+    const auto detail = [](PackImportFault fault) {
+        return pack_import_refusal_detail(fault);
+    };
+    CHECK(detail({PackImportError::TooLarge}) == "reason=too_large");
+    CHECK(detail({PackImportError::UnsupportedMediaType}) == "reason=unsupported_media_type");
+    CHECK(detail({PackImportError::BadDigestParameter}) == "reason=invalid_sha256");
+    CHECK(detail({PackImportError::BadOrigin}) == "reason=invalid_origin");
+    CHECK(detail({PackImportError::NameReserved}) == "reason=name_reserved");
+    CHECK(detail({PackImportError::PackLimit}) == "reason=pack_limit");
+    CHECK(detail({PackImportError::CheckFailed}) == "reason=check_failed");
+    CHECK(detail({PackImportError::Damaged}) == "reason=damaged");
+    CHECK(detail({PackImportError::StoreUnavailable}) == "reason=store_unavailable");
+    CHECK(detail({PackImportError::OutcomeUnknown}) == "reason=outcome_unknown outcome=unknown");
+    CHECK(detail({PackImportError::DigestMismatch,
+                  std::string(64, 'a'),
+                  std::string(64, 'b'),
+                  {},
+                  {},
+                  {}}) == "reason=digest_mismatch stated=" + std::string(64, 'a') +
+                              " actual=" + std::string(64, 'b'));
+    CHECK(detail({PackImportError::VersionExists, {}, {}, std::string(64, 'c'), {}, {}}) ==
+          "reason=version_exists stored_digest=" + std::string(64, 'c'));
+    CHECK(
+        detail(
+            {PackImportError::InvalidPack, {}, {}, {}, "definition:bad_id", "definitions[2].id"}) ==
+        "reason=invalid_pack pack_fault=definition:bad_id where=definitions[2].id");
+    CHECK(detail({PackImportError::InvalidPack, {}, {}, {}, "unknown_key", "a b=c"}) ==
+          "reason=invalid_pack pack_fault=unknown_key where=a_b_c");
+}
+
+TEST_CASE("pack admin: the import view is the REST summary and says whether it was stored before",
+          "[outbound_pack_admin]") {
+    // Catches: an audience's fields dropped from the answer, and a flag that is not the result's.
+    for (const bool before : {false, true}) {
+        INFO(before);
+        const PackImportResult result{summary(5, "ref-text", "someone"), before};
+        const auto view = pack_import_view(result);
+        CHECK(keys_of(view) == with(kSummaryKeys, {"source_ref", "recorded_by", "already_stored"}));
+        CHECK(view.at("already_stored") == before);
+        CHECK(view.at("recorded_by") == "someone");
+        CHECK(view.at("source_note") == "imported, not checked by Yuzu");
     }
 }

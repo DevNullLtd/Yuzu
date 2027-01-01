@@ -17,6 +17,15 @@
  * MCP view leaves out the recorder, the source reference and the path. The views alone are in
  * test_outbound_pack_admin.cpp.
  *
+ * Importing (import_pack) is tested here too: every column and definition of a new pack and its
+ * exact bytes, the same bytes twice (the first importer, time and origin stay), a version with
+ * other bytes, older and skipped versions, the limit of 200 imported versions (shipped rows do not
+ * count), two imports at once, a name without the `custom_` prefix, an empty account, a failure at
+ * each statement, a connection lost before and at the commit, the lock wait and its timeout, rows
+ * that do not agree (Damaged), that no byte of the file is logged, that the start check of the
+ * shipped packs finds no mismatch after an import, and that no connection or request can name an
+ * imported pack.
+ *
  * The [pg] cases skip when YUZU_TEST_POSTGRES_DSN is unset and fail when it is set but broken
  * (docs/postgres-store-playbook.md section 7). The cases without that tag need no database.
  *
@@ -33,7 +42,11 @@
 #include "outbound_pack_store.hpp"
 
 #include "bundled_content.hpp"
+#include "outbound_connection.hpp"
+#include "outbound_connection_support.hpp"
+#include "outbound_enqueue_service.hpp"
 #include "outbound_pack.hpp"
+#include "outbound_request_support.hpp"
 #include "outbound_sha256.hpp"
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
@@ -2448,4 +2461,830 @@ TEST_CASE("pack store[pg]: a read that fails is StoreUnavailable and never an em
         }
         CHECK(f.store->list().has_value());
     }
+}
+
+// --- importing: import_pack ----------------------------------------------------------------------
+
+namespace {
+
+using Import = PackImportError;
+using ImportResult = std::expected<PackImportResult, PackImportFault>;
+
+/// A checked import of `bytes`, which the caller keeps alive.
+CheckedPackImport checked_of(const std::string& bytes, std::string origin = "ticket 101") {
+    auto pack = parse_pack(bytes);
+    REQUIRE(pack.has_value());
+    return CheckedPackImport{std::move(*pack), bytes, std::move(origin)};
+}
+
+std::optional<Import> import_error_of(const ImportResult& r) {
+    return r ? std::nullopt : std::optional<Import>{r.error().code};
+}
+
+ImportResult not_run() {
+    return std::unexpected(PackImportFault{.code = Import::StoreUnavailable});
+}
+
+std::string bytes_hex(std::string_view text) {
+    static constexpr char kDigits[] = "0123456789abcdef";
+    std::string out;
+    for (const unsigned char c : text) {
+        out += kDigits[c >> 4];
+        out += kDigits[c & 15];
+    }
+    return out;
+}
+
+/// `n` imported rows of other names (`custom_seed_1` ...), written by SQL, with no definition rows.
+void seed_imported(const Fixture& f, int n) {
+    f.sql(std::string{"INSERT INTO "} + kS +
+          ".pack (name, version, pack_format, registry_version, digest, content, source, "
+          "source_ref, recorded_by, recorded_build) SELECT 'custom_seed_' || n, 1, 1, " +
+          std::to_string(kMinOutboundRegistryVersion) +
+          ", sha256(convert_to('seed ' || n, 'UTF8')), convert_to('seed ' || n, 'UTF8'), "
+          "'imported', 'seed', 'seeder', 'seed-build' FROM generate_series(1, " +
+          std::to_string(n) + ") AS n");
+}
+
+std::string last_id(const Fixture& f) {
+    return f.value(std::string{"SELECT last_value FROM "} + kS + ".pack_id_seq");
+}
+
+constexpr const char* kTakeImportLock =
+    "SELECT pg_advisory_xact_lock(hashtextextended('outbound_pack_store:import', 0))";
+
+} // namespace
+
+TEST_CASE("pack import: a closed store refuses, and a name without the prefix is refused first",
+          "[outbound_pack_store]") {
+    PgPool pool{{.conninfo = "this is not a conninfo string"}};
+    OutboundPackStore store{pool};
+    REQUIRE_FALSE(store.is_open());
+    const auto good = pack_text("custom_acme", 1);
+    CHECK(import_error_of(store.import_pack(checked_of(good), "alice", "b")) ==
+          Import::StoreUnavailable);
+    const auto reserved = pack_text("example_api", 1);
+    CHECK(import_error_of(store.import_pack(checked_of(reserved), "alice", "b")) ==
+          Import::NameReserved);
+}
+
+TEST_CASE("pack import[pg]: a new pack is stored with every column, its definitions and its exact "
+          "bytes",
+          "[pg][outbound_pack_store]") {
+    // Catches: a column left out or written from the wrong value, a re-serialised copy of the
+    // bytes, and definition rows out of order.
+    Fixture f;
+    const auto bytes = pack_text("custom_acme", 3) + "\n\n  ";
+    const auto r = f.store->import_pack(checked_of(bytes, "ticket 7"), "alice", "build-one");
+    REQUIRE(r.has_value());
+    CHECK_FALSE(r->already_stored);
+    const auto& s = r->summary;
+    CHECK(s.id >= 1);
+    CHECK(s.source == "imported");
+    CHECK(s.name == "custom_acme");
+    CHECK(s.version == 3);
+    CHECK(s.pack_format == 1);
+    CHECK(s.registry_version == kMinOutboundRegistryVersion);
+    CHECK(s.digest == hex_of(bytes));
+    CHECK(s.size_bytes == static_cast<std::int64_t>(bytes.size()));
+    CHECK(s.definition_count == 2);
+    CHECK(s.source_ref == "ticket 7");
+    CHECK(s.recorded_by == "alice");
+    CHECK(s.recorded_build == "build-one");
+    CHECK(s.recorded_at.size() == 20);
+    CHECK(f.packs() == "1");
+    const auto col = [&](const std::string& expr) {
+        return f.value(std::string{"SELECT "} + expr + " FROM " + kS + ".pack");
+    };
+    CHECK(col("source") == "imported");
+    CHECK(col("name") == "custom_acme");
+    CHECK(col("version") == "3");
+    CHECK(col("pack_format") == "1");
+    CHECK(col("registry_version") == std::to_string(kMinOutboundRegistryVersion));
+    CHECK(col("encode(digest, 'hex')") == hex_of(bytes));
+    CHECK(col("encode(content, 'hex')") == bytes_hex(bytes));
+    CHECK(col("source_ref") == "ticket 7");
+    CHECK(col("recorded_by") == "alice");
+    CHECK(col("recorded_build") == "build-one");
+    CHECK(col("recorded_at <= now() AND recorded_at > now() - interval '1 minute'") == "t");
+    CHECK(f.value(std::string{"SELECT string_agg(definition_id || ':' || effect || ':' || "
+                              "guarantee_class || ':' || position, ',' ORDER BY position) FROM "} +
+                  kS + ".definition") == "create_record:mutation:receiver_dedup:0,ping:read::1");
+    CHECK(f.value(std::string{"SELECT count(DISTINCT pack_id) FROM "} + kS + ".definition") == "1");
+    // The read path shows the same row and the same bytes.
+    const auto stored = f.store->get(s.id);
+    REQUIRE(stored.has_value());
+    CHECK(stored->content == bytes);
+    CHECK(stored->summary.recorded_by == "alice");
+    CHECK(stored->summary.source == "imported");
+}
+
+TEST_CASE("pack import[pg]: the same bytes twice keep the first importer and add no row",
+          "[pg][outbound_pack_store]") {
+    // Catches: a second import that overwrites who, when or where, writes a row, or uses an id.
+    Fixture f;
+    const auto bytes = pack_text("custom_acme", 1);
+    const auto first = f.store->import_pack(checked_of(bytes, "ticket 1"), "alice", "build-one");
+    REQUIRE(first.has_value());
+    const auto before = f.everything();
+    const auto id_before = last_id(f);
+    const auto again = f.store->import_pack(checked_of(bytes, "ticket 2"), "bob", "build-two");
+    REQUIRE(again.has_value());
+    CHECK(again->already_stored);
+    CHECK(again->summary.id == first->summary.id);
+    CHECK(again->summary.recorded_by == "alice");
+    CHECK(again->summary.source_ref == "ticket 1");
+    CHECK(again->summary.recorded_build == "build-one");
+    CHECK(again->summary.recorded_at == first->summary.recorded_at);
+    CHECK(f.everything() == before);
+    CHECK(last_id(f) == id_before);
+    CHECK(f.packs() == "1");
+}
+
+TEST_CASE("pack import[pg]: the same version with other bytes is refused with the stored digest",
+          "[pg][outbound_pack_store]") {
+    // Catches: an overwrite, a clash answered as stored, and a refusal that names the new digest.
+    Fixture f;
+    const auto stored = pack_text("custom_acme", 1, 200);
+    const auto other = pack_text("custom_acme", 1, 300);
+    REQUIRE(f.store->import_pack(checked_of(stored), "alice", "b").has_value());
+    const auto before = f.everything();
+    const auto id_before = last_id(f);
+    const auto r = f.store->import_pack(checked_of(other), "bob", "b");
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error().code == Import::VersionExists);
+    CHECK(r.error().stored_digest == hex_of(stored));
+    CHECK(r.error().actual_digest.empty());
+    CHECK(f.everything() == before);
+    CHECK(last_id(f) == id_before);
+}
+
+TEST_CASE("pack import[pg]: an older or a skipped version is accepted",
+          "[pg][outbound_pack_store]") {
+    // The store pins nothing to "latest": any version number that is free is stored.
+    Fixture f;
+    for (const std::uint32_t version : {5u, 2u, 9u, 1u}) {
+        INFO(version);
+        const auto r =
+            f.store->import_pack(checked_of(pack_text("custom_acme", version)), "alice", "b");
+        REQUIRE(r.has_value());
+        CHECK_FALSE(r->already_stored);
+    }
+    CHECK(f.value(std::string{"SELECT string_agg(version::text, ',' ORDER BY version) FROM "} + kS +
+                  ".pack") == "1,2,5,9");
+    CHECK(f.definitions() == "8");
+}
+
+TEST_CASE("pack import[pg]: the 200th imported version is stored and the 201st is refused",
+          "[pg][outbound_pack_store]") {
+    // Catches: a limit off by one, shipped rows counted, and a limit that also refuses the answers
+    // that write nothing.
+    Fixture f;
+    REQUIRE(record_shipped_packs(*f.store, yuzu::server::kBundledOutboundPacks, "build-one",
+                                 f.metrics));
+    REQUIRE(f.packs("source = 'shipped'") != "0");
+    seed_imported(f, 199);
+    REQUIRE(f.packs("source = 'imported'") == "199");
+    const auto last = pack_text("custom_last", 1);
+    const auto r = f.store->import_pack(checked_of(last), "alice", "b");
+    REQUIRE(r.has_value());
+    CHECK_FALSE(r->already_stored);
+    CHECK(f.packs("source = 'imported'") == "200");
+
+    const auto before = f.everything();
+    const auto id_before = last_id(f);
+    const auto over = f.store->import_pack(checked_of(pack_text("custom_over", 1)), "alice", "b");
+    CHECK(import_error_of(over) == Import::PackLimit);
+    // At the limit, the answers that write nothing are given.
+    const auto same = f.store->import_pack(checked_of(last), "bob", "b");
+    REQUIRE(same.has_value());
+    CHECK(same->already_stored);
+    CHECK(same->summary.recorded_by == "alice");
+    const auto clash =
+        f.store->import_pack(checked_of(pack_text("custom_last", 1, 300)), "bob", "b");
+    REQUIRE_FALSE(clash.has_value());
+    CHECK(clash.error().code == Import::VersionExists);
+    CHECK(clash.error().stored_digest == hex_of(last));
+    CHECK(f.everything() == before);
+    CHECK(last_id(f) == id_before);
+}
+
+TEST_CASE("pack import[pg]: two imports of the same bytes at once store one row and both answer",
+          "[pg][outbound_pack_store]") {
+    // Catches: a second import that fails on the key the first one took, or stores twice. A
+    // probabilistic net: the calls overlap in some rounds, and the lock test below forces one.
+    Fixture f;
+    PgPool pool2{{.conninfo = f.dsn(), .size = 2}};
+    OutboundPackStore other{pool2};
+    REQUIRE(other.is_open());
+    constexpr int kRounds = 60;
+    int added = 0;
+    int again = 0;
+    int others = 0;
+    for (int round = 0; round < kRounds; ++round) {
+        const auto bytes = pack_text("custom_raced_" + std::to_string(round), 1);
+        const auto one = checked_of(bytes, "ticket a");
+        const auto two = checked_of(bytes, "ticket b");
+        ImportResult a = not_run();
+        ImportResult b = not_run();
+        Together pair{[&] { a = f.store->import_pack(one, "alice", "build-a"); },
+                      [&] {
+                          b = other.import_pack(two, "bob", "build-b");
+                      }};
+        pair.run();
+        const ImportResult* fresh = nullptr;
+        const ImportResult* stored = nullptr;
+        for (const auto* r : {&a, &b}) {
+            if (r->has_value() && !(*r)->already_stored)
+                fresh = r;
+            else if (r->has_value())
+                stored = r;
+            else
+                ++others;
+        }
+        if (fresh)
+            ++added;
+        if (stored)
+            ++again;
+        if (fresh && stored) {
+            // The one that waited answers the row the other wrote.
+            CHECK((*stored)->summary.id == (*fresh)->summary.id);
+            CHECK((*stored)->summary.recorded_by == (*fresh)->summary.recorded_by);
+        }
+    }
+    CHECK(others == 0);
+    CHECK(added == kRounds);
+    CHECK(again == kRounds);
+    CHECK(f.packs() == std::to_string(kRounds));
+    CHECK(f.definitions() == std::to_string(2 * kRounds));
+}
+
+TEST_CASE("pack import[pg]: two imports of one version with other bytes at once store one",
+          "[pg][outbound_pack_store]") {
+    // Catches: a lock taken after the look-up (the loser fails on the key instead of reading the
+    // winner's row, so it answers StoreUnavailable and not VersionExists).
+    Fixture f;
+    PgPool pool2{{.conninfo = f.dsn(), .size = 2}};
+    OutboundPackStore other{pool2};
+    REQUIRE(other.is_open());
+    constexpr int kRounds = 40;
+    int won = 0;
+    int clashed = 0;
+    int others = 0;
+    for (int round = 0; round < kRounds; ++round) {
+        const auto name = "custom_clash_" + std::to_string(round);
+        const auto x = pack_text(name, 1, 200);
+        const auto y = pack_text(name, 1, 300);
+        const auto one = checked_of(x);
+        const auto two = checked_of(y);
+        ImportResult a = not_run();
+        ImportResult b = not_run();
+        Together pair{[&] { a = f.store->import_pack(one, "alice", "b"); },
+                      [&] {
+                          b = other.import_pack(two, "bob", "b");
+                      }};
+        pair.run();
+        if (a.has_value() && !b.has_value() && b.error().code == Import::VersionExists) {
+            ++won;
+            ++clashed;
+            CHECK(b.error().stored_digest == hex_of(x));
+        } else if (b.has_value() && !a.has_value() && a.error().code == Import::VersionExists) {
+            ++won;
+            ++clashed;
+            CHECK(a.error().stored_digest == hex_of(y));
+        } else {
+            ++others;
+        }
+    }
+    CHECK(others == 0);
+    CHECK(won == kRounds);
+    CHECK(clashed == kRounds);
+    CHECK(f.packs() == std::to_string(kRounds));
+}
+
+TEST_CASE("pack import[pg]: two new imports at 199 stored leave exactly 200",
+          "[pg][outbound_pack_store]") {
+    // Catches: a count read before the other import's insert is visible, which lets both in.
+    for (int round = 0; round < 5; ++round) {
+        INFO(round);
+        Fixture f;
+        PgPool pool2{{.conninfo = f.dsn(), .size = 2}};
+        OutboundPackStore other{pool2};
+        REQUIRE(other.is_open());
+        seed_imported(f, 199);
+        const auto x = pack_text("custom_x", 1);
+        const auto y = pack_text("custom_y", 1);
+        const auto one = checked_of(x);
+        const auto two = checked_of(y);
+        ImportResult a = not_run();
+        ImportResult b = not_run();
+        Together pair{[&] { a = f.store->import_pack(one, "alice", "b"); },
+                      [&] {
+                          b = other.import_pack(two, "bob", "b");
+                      }};
+        pair.run();
+        CHECK(a.has_value() != b.has_value());
+        CHECK((a.has_value() ? import_error_of(b) : import_error_of(a)) == Import::PackLimit);
+        CHECK(f.packs("source = 'imported'") == "200");
+    }
+}
+
+TEST_CASE("pack import[pg]: an import that waits for the lock reads what the holder committed",
+          "[pg][outbound_pack_store]") {
+    // Catches: the lock taken after the first look-up, or not at all: the look-up would then not
+    // see the row the holder commits, and the insert would fail on its key.
+    Fixture f;
+    const auto bytes = pack_text("custom_acme", 1);
+    PgConn holder{PQconnectdb(f.dsn().c_str())};
+    REQUIRE(PQstatus(holder.get()) == CONNECTION_OK);
+    const auto run = [&](const std::string& sql) {
+        PgResult res{PQexec(holder.get(), sql.c_str())};
+        INFO(sql << " -> " << PQerrorMessage(holder.get()));
+        REQUIRE(res.ok());
+    };
+    run("BEGIN");
+    run(kTakeImportLock);
+    run(insert_imported_sql("custom_acme", 1, text_bytes(bytes), "ticket held", "carol"));
+    run(insert_definition_rows_sql("custom_acme",
+                                   "('create_record', 0, 'mutation', 'receiver_dedup'), "
+                                   "('ping', 1, 'read', '')"));
+    const auto mine = checked_of(bytes, "ticket mine");
+    ImportResult r = not_run();
+    bool waited = false;
+    {
+        // The second thread commits when a backend is seen waiting for a lock, or after 10 s.
+        Together pair{[&] { r = f.store->import_pack(mine, "alice", "build-b"); },
+                      [&] {
+                          waited = lock_waiter_appears(f.dsn(), 10000);
+                          PgResult done{PQexec(holder.get(), "COMMIT")};
+                      }};
+        pair.run();
+    }
+    CHECK(waited);
+    REQUIRE(r.has_value());
+    CHECK(r->already_stored);
+    CHECK(r->summary.recorded_by == "carol");
+    CHECK(r->summary.source_ref == "ticket held");
+    CHECK(f.packs() == "1");
+    CHECK(f.definitions() == "2");
+}
+
+TEST_CASE("pack import[pg]: a wait for the lock that the lock timeout ends stores nothing",
+          "[pg][outbound_pack_store]") {
+    Fixture f;
+    // The operator's own lock_timeout is kept by the pool, so the wait ends in 300 ms.
+    PgPool pool{{.conninfo = f.dsn() + " options='-c lock_timeout=300'", .size = 2}};
+    OutboundPackStore store{pool};
+    REQUIRE(store.is_open());
+    PgConn holder{PQconnectdb(f.dsn().c_str())};
+    REQUIRE(PQstatus(holder.get()) == CONNECTION_OK);
+    {
+        PgResult begin{PQexec(holder.get(), "BEGIN")};
+        REQUIRE(begin.ok());
+        PgResult lock{PQexec(holder.get(), kTakeImportLock)};
+        REQUIRE(lock.ok());
+    }
+    const auto bytes = pack_text("custom_acme", 1);
+    LogCapture log;
+    CHECK(import_error_of(store.import_pack(checked_of(bytes), "alice", "b")) ==
+          Import::StoreUnavailable);
+    CHECK(has(log.text(), "import lock failed"));
+    CHECK(f.packs() == "0");
+    CHECK(f.definitions() == "0");
+    {
+        PgResult done{PQexec(holder.get(), "COMMIT")};
+        REQUIRE(done.ok());
+    }
+    // Nothing is remembered: the same file is stored once the lock is free.
+    const auto later = store.import_pack(checked_of(bytes), "alice", "b");
+    REQUIRE(later.has_value());
+    CHECK_FALSE(later->already_stored);
+}
+
+TEST_CASE("pack import[pg]: a name without custom_ is refused before a connection is taken",
+          "[pg][outbound_pack_store]") {
+    // Catches: a shipped name stored as imported, and a name check that needs the database.
+    Fixture f(1);
+    auto held = f.pool->acquire(); // any statement would now be StoreUnavailable
+    REQUIRE(static_cast<bool>(held));
+    std::vector<std::string> texts{pack_text("example_api", 1), pack_text("widget_table", 1),
+                                   pack_text("customer_api", 1), pack_text("custom", 1)};
+    for (const auto& entry : yuzu::server::kBundledOutboundPacks)
+        texts.push_back(entry.second);
+    for (const auto& text : texts) {
+        const auto pack = parse_pack(text);
+        REQUIRE(pack.has_value());
+        INFO(pack->name());
+        CHECK(import_error_of(f.store->import_pack(checked_of(text), "alice", "b")) ==
+              Import::NameReserved);
+    }
+    held.reset();
+    CHECK(f.packs() == "0");
+    CHECK(f.definitions() == "0");
+}
+
+TEST_CASE("pack import[pg]: an empty account is refused, logged, and stores nothing",
+          "[pg][outbound_pack_store]") {
+    // Catches: a row that the table's own check (recorded_by is empty only for shipped) would
+    // refuse with a database error, and an import with no one to record.
+    Fixture f;
+    const auto bytes = pack_text("custom_acme", 1);
+    LogCapture log;
+    CHECK(import_error_of(f.store->import_pack(checked_of(bytes), "", "b")) ==
+          Import::StoreUnavailable);
+    CHECK(has(log.text(), "there is no account to record"));
+    CHECK(f.packs() == "0");
+    CHECK(f.definitions() == "0");
+    CHECK(f.store->import_pack(checked_of(bytes), "alice", "b").has_value());
+}
+
+TEST_CASE("pack import[pg]: a failure at a statement stores neither table's rows",
+          "[pg][outbound_pack_store]") {
+    const auto bytes = pack_text("custom_acme", 1);
+    const auto empty = [](const Fixture& f) {
+        CHECK(f.packs() == "0");
+        CHECK(f.definitions() == "0");
+    };
+    SECTION("no connection is free") {
+        Fixture f(1);
+        auto held = f.pool->acquire();
+        REQUIRE(static_cast<bool>(held));
+        LogCapture log;
+        CHECK(import_error_of(f.store->import_pack(checked_of(bytes), "alice", "b")) ==
+              Import::StoreUnavailable);
+        CHECK(has(log.text(), "no free connection"));
+        held.reset();
+        empty(f);
+        // The fault is not remembered.
+        CHECK(f.store->import_pack(checked_of(bytes), "alice", "b").has_value());
+    }
+    SECTION("the look-up fails") {
+        Fixture f;
+        f.sql(std::string{"DROP TABLE "} + kS + ".definition");
+        CHECK(import_error_of(f.store->import_pack(checked_of(bytes), "alice", "b")) ==
+              Import::StoreUnavailable);
+        CHECK(f.packs() == "0");
+    }
+    SECTION("the pack insert is refused") {
+        Fixture f;
+        f.sql(std::string{"CREATE FUNCTION "} + kS +
+              ".refuse_pack() RETURNS trigger LANGUAGE plpgsql "
+              "AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$");
+        f.sql(std::string{"CREATE TRIGGER refuse_pack BEFORE INSERT ON "} + kS +
+              ".pack FOR EACH ROW EXECUTE FUNCTION " + kS + ".refuse_pack()");
+        LogCapture log;
+        CHECK(import_error_of(f.store->import_pack(checked_of(bytes), "alice", "b")) ==
+              Import::StoreUnavailable);
+        CHECK(has(log.text(), "pack insert failed"));
+        empty(f);
+    }
+    SECTION("the second definition row is refused") {
+        Fixture f;
+        f.sql(std::string{"CREATE FUNCTION "} + kS +
+              ".refuse_second() RETURNS trigger LANGUAGE plpgsql "
+              "AS $$ BEGIN IF NEW.definition_id = 'ping' THEN RAISE EXCEPTION 'refused'; END IF; "
+              "RETURN NEW; END $$");
+        f.sql(std::string{"CREATE TRIGGER refuse_second BEFORE INSERT ON "} + kS +
+              ".definition FOR EACH ROW EXECUTE FUNCTION " + kS + ".refuse_second()");
+        CHECK(import_error_of(f.store->import_pack(checked_of(bytes), "alice", "b")) ==
+              Import::StoreUnavailable);
+        empty(f);
+    }
+    SECTION("the definitions insert stores fewer rows than the pack has") {
+        Fixture f;
+        f.sql(std::string{"CREATE FUNCTION "} + kS +
+              ".drop_ping() RETURNS trigger LANGUAGE plpgsql "
+              "AS $$ BEGIN IF NEW.definition_id = 'ping' THEN RETURN NULL; END IF; RETURN NEW; "
+              "END $$");
+        f.sql(std::string{"CREATE TRIGGER drop_ping BEFORE INSERT ON "} + kS +
+              ".definition FOR EACH ROW EXECUTE FUNCTION " + kS + ".drop_ping()");
+        LogCapture log;
+        CHECK(import_error_of(f.store->import_pack(checked_of(bytes), "alice", "b")) ==
+              Import::StoreUnavailable);
+        CHECK(has(log.text(), "definition insert failed"));
+        empty(f);
+    }
+    SECTION("the row read back is not the row written") {
+        Fixture f;
+        f.trigger_and_checks_off();
+        f.sql(std::string{"CREATE FUNCTION "} + kS +
+              ".rewrite_content() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN UPDATE " + kS +
+              ".pack SET content = convert_to('rewritten', 'UTF8') WHERE id = NEW.id; RETURN NULL; "
+              "END $$");
+        f.sql(std::string{"CREATE TRIGGER rewrite_content AFTER INSERT ON "} + kS +
+              ".pack FOR EACH ROW EXECUTE FUNCTION " + kS + ".rewrite_content()");
+        LogCapture log;
+        CHECK(import_error_of(f.store->import_pack(checked_of(bytes), "alice", "b")) ==
+              Import::Damaged);
+        CHECK(has(log.text(), "the rows of this version and digest do not agree"));
+        empty(f);
+    }
+    SECTION("the connection is lost before the commit") {
+        Fixture f;
+        f.sql(std::string{"CREATE FUNCTION "} + kS +
+              ".kill_me() RETURNS trigger LANGUAGE plpgsql "
+              "AS $$ BEGIN PERFORM pg_terminate_backend(pg_backend_pid()); PERFORM pg_sleep(2); "
+              "RETURN NEW; END $$");
+        f.sql(std::string{"CREATE TRIGGER kill_me BEFORE INSERT ON "} + kS +
+              ".pack FOR EACH ROW EXECUTE FUNCTION " + kS + ".kill_me()");
+        CHECK(import_error_of(f.store->import_pack(checked_of(bytes), "alice", "b")) ==
+              Import::StoreUnavailable);
+        f.sql(std::string{"DROP TRIGGER kill_me ON "} + kS + ".pack");
+        empty(f);
+        // The pool does not keep the dead connection: a later call works.
+        std::optional<bool> stored;
+        for (int attempt = 0; attempt < 3 && !stored; ++attempt) {
+            const auto r = f.store->import_pack(checked_of(bytes), "alice", "b");
+            if (r)
+                stored = !r->already_stored;
+        }
+        CHECK(stored == true);
+    }
+    SECTION("the commit is refused") {
+        Fixture f;
+        f.sql(std::string{"CREATE FUNCTION "} + kS +
+              ".fail_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION "
+              "'commit refused'; END $$");
+        f.sql(std::string{"CREATE CONSTRAINT TRIGGER fail_commit AFTER INSERT ON "} + kS +
+              ".pack DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION " + kS +
+              ".fail_commit()");
+        LogCapture log;
+        CHECK(import_error_of(f.store->import_pack(checked_of(bytes), "alice", "b")) ==
+              Import::OutcomeUnknown);
+        CHECK(has(log.text(), "commit failed: "));
+        empty(f);
+    }
+    SECTION("the connection is lost at the commit") {
+        Fixture f;
+        f.sql(std::string{"CREATE FUNCTION "} + kS +
+              ".kill_at_commit() RETURNS trigger LANGUAGE plpgsql "
+              "AS $$ BEGIN PERFORM pg_terminate_backend(pg_backend_pid()); PERFORM pg_sleep(2); "
+              "RETURN NULL; END $$");
+        f.sql(std::string{"CREATE CONSTRAINT TRIGGER kill_at_commit AFTER INSERT ON "} + kS +
+              ".pack DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION " + kS +
+              ".kill_at_commit()");
+        CHECK(import_error_of(f.store->import_pack(checked_of(bytes), "alice", "b")) ==
+              Import::OutcomeUnknown);
+        f.sql(std::string{"DROP TRIGGER kill_at_commit ON "} + kS + ".pack");
+        empty(f);
+        // Sending the same file again says what happened.
+        std::optional<bool> stored;
+        for (int attempt = 0; attempt < 3 && !stored; ++attempt) {
+            const auto r = f.store->import_pack(checked_of(bytes), "alice", "b");
+            if (r)
+                stored = !r->already_stored;
+        }
+        CHECK(stored == true);
+    }
+}
+
+TEST_CASE("pack import[pg]: rows that do not agree with each other or with the pack are Damaged",
+          "[pg][outbound_pack_store]") {
+    // Catches: a stored row taken as "already stored" without comparing it with the pack, and a
+    // row that holds only the digest taken as a clash or a new pack.
+    const auto bytes = pack_text("custom_acme", 1);
+    const auto rows = "('create_record', 0, 'mutation', 'receiver_dedup'), ('ping', 1, 'read', '')";
+    const auto damaged = [&](Fixture& f, std::string_view log_part = {}) {
+        const auto before = f.everything();
+        const auto id_before = last_id(f);
+        LogCapture log;
+        CHECK(import_error_of(f.store->import_pack(checked_of(bytes), "alice", "b")) ==
+              Import::Damaged);
+        CHECK(has(log.text(), log_part));
+        CHECK(f.everything() == before);
+        CHECK(last_id(f) == id_before);
+    };
+    SECTION("a shipped row holds the digest") {
+        Fixture f;
+        f.sql(insert_pack_sql("custom_acme", 1, "shipped", "", text_bytes(bytes)));
+        damaged(f);
+    }
+    SECTION("an imported row of another name holds the digest") {
+        Fixture f;
+        f.sql(insert_imported_sql("custom_other", 1, text_bytes(bytes), "ticket", "carol"));
+        damaged(f);
+    }
+    SECTION("the version's row has no definition rows") {
+        Fixture f;
+        f.sql(insert_imported_sql("custom_acme", 1, text_bytes(bytes), "ticket", "carol"));
+        damaged(f);
+    }
+    SECTION("the version's row states another registry version") {
+        Fixture f;
+        f.sql(insert_pack_sql("custom_acme", 1, "imported", "carol", text_bytes(bytes), "", 1,
+                              kOutboundRegistryVersion));
+        f.sql(insert_definition_rows_sql("custom_acme", rows));
+        damaged(f);
+    }
+    SECTION("the version's row has an id the writer does not make") {
+        Fixture f;
+        f.sql(insert_with_id_sql(0, "custom_acme", text_bytes(bytes)));
+        damaged(f, "column id");
+    }
+}
+
+TEST_CASE("pack import[pg]: a stored version of another pack format is Damaged and nothing changes",
+          "[pg][outbound_pack_store]") {
+    // Catches: the import's own bytes, stored under a pack format this server does not read, taken
+    // as already stored.
+    Fixture f;
+    const auto bytes = pack_text("custom_acme", 1);
+    f.sql(insert_pack_sql("custom_acme", 1, "imported", "carol", text_bytes(bytes), "", 2));
+    f.sql(insert_definition_rows_sql(
+        "custom_acme",
+        "('create_record', 0, 'mutation', 'receiver_dedup'), ('ping', 1, 'read', '')"));
+    REQUIRE(f.value(std::string{"SELECT pack_format FROM "} + kS + ".pack") == "2");
+    const auto before = f.everything();
+    const auto id_before = last_id(f);
+    CHECK(import_error_of(f.store->import_pack(checked_of(bytes), "alice", "b")) ==
+          Import::Damaged);
+    CHECK(f.everything() == before);
+    CHECK(last_id(f) == id_before);
+}
+
+TEST_CASE("pack import[pg]: a row read back with another recorder, origin or build is Damaged and "
+          "stores nothing",
+          "[pg][outbound_pack_store]") {
+    // Catches: a stored row that is not the one written (here a trigger that is added after the
+    // store has opened and passed its start check) taken as the answer.
+    const auto bytes = pack_text("custom_acme", 1);
+    const auto rewritten = [&](const std::string& column) {
+        INFO(column);
+        Fixture f;
+        f.sql(std::string{"CREATE FUNCTION "} + kS +
+              ".rewrite_column() RETURNS trigger LANGUAGE "
+              "plpgsql AS $$ BEGIN NEW." +
+              column + " := 'rewritten'; RETURN NEW; END $$");
+        f.sql(std::string{"CREATE TRIGGER rewrite_column BEFORE INSERT ON "} + kS +
+              ".pack FOR EACH ROW EXECUTE FUNCTION " + kS + ".rewrite_column()");
+        const auto before = f.everything();
+        LogCapture log;
+        CHECK(import_error_of(f.store->import_pack(checked_of(bytes, "ticket 5"), "alice",
+                                                   "build-one")) == Import::Damaged);
+        CHECK(has(log.text(), "the stored row differs from the one just written"));
+        CHECK(f.everything() == before);
+        CHECK(f.packs() == "0");
+        CHECK(f.definitions() == "0");
+    };
+    SECTION("the recorder") {
+        rewritten("recorded_by");
+    }
+    SECTION("the origin") {
+        rewritten("source_ref");
+    }
+    SECTION("the build") {
+        rewritten("recorded_build");
+    }
+}
+
+TEST_CASE("pack import[pg]: a version's row with other bytes and a second row that holds the "
+          "digest are Damaged",
+          "[pg][outbound_pack_store]") {
+    // Catches: two rows answering the look-up (the version's, and another that holds the import's
+    // digest) read as one, so that the first is taken as a clash or as the import.
+    const auto bytes = pack_text("custom_acme", 1);
+    const auto other = pack_text("custom_acme", 1, 300);
+    const auto run = [&](bool version_first) {
+        Fixture f;
+        const auto version_row =
+            insert_imported_sql("custom_acme", 1, text_bytes(other), "ticket", "carol");
+        const auto digest_row =
+            insert_imported_sql("custom_other", 1, text_bytes(bytes), "ticket", "carol");
+        f.sql(version_first ? version_row : digest_row);
+        f.sql(version_first ? digest_row : version_row);
+        REQUIRE(f.packs() == "2");
+        const auto before = f.everything();
+        const auto id_before = last_id(f);
+        LogCapture log;
+        CHECK(import_error_of(f.store->import_pack(checked_of(bytes), "alice", "b")) ==
+              Import::Damaged);
+        CHECK(has(log.text(), "the rows of this version and digest do not agree"));
+        CHECK(f.everything() == before);
+        CHECK(last_id(f) == id_before);
+    };
+    SECTION("the version's row is the first stored") {
+        run(true);
+    }
+    SECTION("the version's row is the second stored") {
+        run(false);
+    }
+}
+
+TEST_CASE("pack import[pg]: no byte of the file is logged", "[pg][outbound_pack_store]") {
+    // Catches: a log line that carries the file's text, or the database's quote of the row.
+    auto marked = [](std::uint32_t version, int shape = 200) {
+        auto text = pack_text("custom_acme", version, shape);
+        const std::string reference = "Example API guide, section 4";
+        text.replace(text.find(reference), reference.size(), "zqx-marker-7731");
+        return text;
+    };
+    Fixture f;
+    LogCapture log;
+    // The bytes are not the pack's: the database's own check refuses the row, and its error text
+    // quotes the failing row after the first line.
+    const auto wrong = marked(1, 300);
+    auto pack = parse_pack(marked(1));
+    REQUIRE(pack.has_value());
+    const CheckedPackImport mismatched{std::move(*pack), wrong, "ticket"};
+    CHECK(import_error_of(f.store->import_pack(mismatched, "alice", "b")) ==
+          Import::StoreUnavailable);
+    CHECK(has(log.text(), "import " + hex_of(marked(1)) + ": pack insert failed"));
+    CHECK(f.packs() == "0");
+    const auto stored = marked(2);
+    REQUIRE(f.store->import_pack(checked_of(stored), "alice", "b").has_value());
+    REQUIRE(f.store->import_pack(checked_of(stored), "alice", "b").has_value());
+    CHECK(import_error_of(f.store->import_pack(checked_of(marked(2, 300)), "alice", "b")) ==
+          Import::VersionExists);
+    f.sql(std::string{"CREATE FUNCTION "} + kS +
+          ".fail_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION "
+          "'commit refused'; END $$");
+    f.sql(std::string{"CREATE CONSTRAINT TRIGGER fail_commit AFTER INSERT ON "} + kS +
+          ".pack DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION " + kS +
+          ".fail_commit()");
+    CHECK(import_error_of(f.store->import_pack(checked_of(marked(3)), "alice", "b")) ==
+          Import::OutcomeUnknown);
+    CHECK(has(log.text(), "OutboundPackStore: import "));
+    CHECK_FALSE(has(log.text(), "zqx"));
+    CHECK_FALSE(has(log.text(), bytes_hex("zqx-marker-7731")));
+    CHECK_FALSE(has(log.text(), "alice"));
+}
+
+TEST_CASE("pack import[pg]: the start check of the shipped packs finds no mismatch after an import",
+          "[pg][outbound_pack_store]") {
+    Fixture f;
+    const auto bytes = pack_text("custom_acme", 1);
+    REQUIRE(f.store->import_pack(checked_of(bytes), "alice", "b").has_value());
+    const auto& shipped = yuzu::server::kBundledOutboundPacks;
+    LogCapture log;
+    CHECK(record_shipped_packs(*f.store, shipped, "build-one", f.metrics));
+    CHECK(f.metrics.gauge(kStoredPackMismatchMetric).value() == 0);
+    CHECK_FALSE(has(log.text(), "[error]"));
+    CHECK(f.packs("source = 'shipped'") == std::to_string(shipped.size()));
+    CHECK(f.packs("source = 'imported'") == "1");
+    // A second start records nothing and finds no mismatch.
+    CHECK(record_shipped_packs(*f.store, shipped, "build-two", f.metrics));
+    CHECK(f.metrics.gauge(kStoredPackMismatchMetric).value() == 0);
+    CHECK(f.packs() == std::to_string(shipped.size() + 1));
+}
+
+namespace {
+
+/// The one backend the enqueue service needs to refuse a definition: it answers no connection and
+/// stores nothing.
+class NoQueueBackend final : public SubmitBackend {
+public:
+    int enqueued = 0;
+    [[nodiscard]] bool open() const override { return true; }
+    [[nodiscard]] std::expected<Connection, ConnectionError>
+    connection(std::int64_t) const override {
+        return std::unexpected(ConnectionError::NotFound);
+    }
+    [[nodiscard]] std::expected<EnqueueOutcome, RequestError> enqueue(const NewRequest&) override {
+        ++enqueued;
+        return std::unexpected(RequestError::Unavailable);
+    }
+};
+
+} // namespace
+
+TEST_CASE("pack import[pg]: no connection or request can name an imported pack",
+          "[pg][outbound_pack_store]") {
+    // Catches: an import that reaches what sends. The catalogue is built from the packs the
+    // server ships, as the server builds it, and an import changes none of it.
+    Fixture f;
+    auto loaded = load_packs(yuzu::server::kBundledOutboundPacks);
+    REQUIRE(loaded.has_value());
+    REQUIRE_FALSE(loaded->empty());
+    const std::string shipped_pack = loaded->front().name();
+    const std::string shipped_definition{loaded->front().definitions().front().id};
+    const DefinitionCatalogue catalogue{std::move(*loaded)};
+    const auto bytes = pack_text("custom_acme", 1);
+    REQUIRE(f.store->import_pack(checked_of(bytes), "alice", "b").has_value());
+    CHECK(catalogue.find_pack("custom_acme") == nullptr);
+    CHECK(catalogue.find("custom_acme", "create_record") == nullptr);
+
+    auto spec = yuzu::test::spec_for(AuthScheme::None);
+    spec.allowed = {{shipped_pack, shipped_definition}};
+    CHECK_FALSE(validate_connection(spec, catalogue).has_value()); // the control: a shipped one
+    spec.allowed = {{"custom_acme", "create_record"}};
+    CHECK(validate_connection(spec, catalogue) == ConnectionError::UnknownDefinition);
+
+    NoQueueBackend backend;
+    OutboundEnqueueService service{backend, catalogue, [](const SubmitAuditRow&) {
+                                       return true;
+                                   }};
+    SubmitRequest request;
+    request.submitter = "alice";
+    request.audit_principal = "alice";
+    request.correlation_id = "corr-1";
+    request.connection_id = 7;
+    request.pack = "custom_acme";
+    request.definition_id = "create_record";
+    request.variables = {{"title", "a title"}};
+    CHECK(yuzu::test::error_of(service.submit(request)) == RequestError::UnknownDefinition);
+    CHECK(yuzu::test::error_of(service.dry_run(request)) == RequestError::UnknownDefinition);
+    request.pack = shipped_pack;
+    request.definition_id = shipped_definition;
+    CHECK(yuzu::test::error_of(service.submit(request)) != RequestError::UnknownDefinition);
+    CHECK(backend.enqueued == 0);
 }

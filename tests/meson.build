@@ -2467,9 +2467,9 @@ if build_server
       'unit/server/test_outbound_pack.cpp', # outbound REST engine (PR 1.2): pack format v1, caps, evidence, boot-load refusal (pure, no PG)
       'unit/server/outbound_contract/test_outbound_contract.cpp', # outbound REST engine (PR 1.11): vendor contract suite, pure layer and loopback wire layer (no PG)
       'unit/server/test_outbound_connection.cpp', # outbound REST engine (PR 1.3): connection types and write rules (pure, no PG)
-      'unit/server/test_outbound_pack_store.cpp', # outbound REST engine: pack store, [pg][outbound_pack_store] (some cases need no PG)
-      'unit/server/test_outbound_pack_admin.cpp', # outbound REST engine: the stored pack views, error names and refusals (pure, no PG)
-      'unit/server/test_outbound_pack_routes.cpp', # outbound REST engine: /api/v1/outbound/packs, [pg] for the real-gate cases
+      'unit/server/test_outbound_pack_store.cpp', # outbound REST engine: pack store and its import, [pg][outbound_pack_store] (some cases need no PG)
+      'unit/server/test_outbound_pack_admin.cpp', # outbound REST engine: the stored pack views, error names, refusals and the import checks (pure, no PG)
+      'unit/server/test_outbound_pack_routes.cpp', # outbound REST engine: /api/v1/outbound/packs reads and import, [pg] for the real-gate cases
       'unit/server/test_mcp_tools_outbound_packs.cpp', # outbound REST engine: list/get_outbound_pack MCP tools (no PG)
       'unit/server/test_outbound_connection_store.cpp', # outbound REST engine (PR 1.3): connection store, [pg][outbound_connection] (one case needs no PG)
       'unit/server/test_outbound_request.cpp', # outbound REST engine (PR 1.5): request state table, refusals, digests (pure, no PG)
@@ -5958,7 +5958,8 @@ test('outbound REST engine pack content lexical gate (PR 1.11)',
 )
 
 # The shipped outbound packs' digest list: every content/packs file is listed with its name, version
-# and SHA-256. The comparison with the base branch runs in docs-lint. Carries its own self-tests.
+# and SHA-256, and none is named with the prefix that only an imported pack has. The comparison with
+# the base branch runs in docs-lint. Carries its own self-tests.
 test('outbound REST engine pack digest list',
   _python3_test,
   args: [files('test_outbound_pack_digests.py')],

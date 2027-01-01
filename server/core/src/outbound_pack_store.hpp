@@ -6,10 +6,12 @@
 /// stored version). It follows the server store contract (ADR-0012); its own decisions are in
 /// docs/adr/0082-outbound-pack-store.md.
 ///
-/// What it is for: a record of every shipped pack version this database has seen, with its digest
-/// and where it came from. Nothing sends from it: the sender, the connection checks and the replay
-/// preview use the packs in the server (DefinitionCatalogue). It can be read: list() and get() show
-/// the stored versions (outbound_pack_admin.hpp), and change nothing.
+/// What it is for: a record of every shipped pack version this database has seen and of every pack
+/// an administrator imported, each with its digest and where it came from. An imported pack is what
+/// the importer said it is: the server checks its shape, not who wrote it or whether it is true.
+/// Nothing sends from any stored pack: the sender, the connection checks and the replay preview
+/// use the packs in the server (DefinitionCatalogue). It can be read: list() and get() show the
+/// stored versions (outbound_pack_admin.hpp), and change nothing.
 ///
 /// Never changed: triggers refuse UPDATE, DELETE and TRUNCATE on both tables, and a CHECK ties the
 /// digest to the bytes. This stops mistakes and ordinary SQL. It does not stop the role that owns
@@ -114,6 +116,25 @@ public:
     /// row has a column that is not a value this table's writer makes, as for list(). NotFound when
     /// no version has this id; StoreUnavailable as for list().
     [[nodiscard]] std::expected<StoredPack, PackReadError> get(std::int64_t id) const;
+
+    /// Stores an imported pack for good, in one READ COMMITTED transaction that takes a
+    /// database-wide advisory lock first, so imports take turns and each later statement sees the
+    /// import before it. The same bytes already imported answer the stored row with already_stored
+    /// and write nothing, so the first importer, time and origin stay. The same name and version
+    /// with other bytes is VersionExists with the stored digest. At kMaxImportedPacks imported
+    /// versions a new pack is PackLimit (after the two answers above). A name that does not start
+    /// with kImportedNamePrefix is NameReserved before any connection is taken. Damaged when the
+    /// rows found do not agree with each other or with the pack, or the row read back after the
+    /// insert is not the one written (nothing is stored). StoreUnavailable when nothing was stored:
+    /// the store is not open, `account` is empty, no connection is free within 4 seconds, a
+    /// statement fails (a wait for the lock that the pool's lock timeout ends is one), or an answer
+    /// has the wrong shape. OutcomeUnknown when the commit failed: the pack may or may not be
+    /// stored, and sending the same file again says which. `account`, the import's origin and
+    /// `build` (the server version) are recorded with a new row only. No byte of the file is
+    /// logged.
+    [[nodiscard]] std::expected<PackImportResult, PackImportFault>
+    import_pack(const CheckedPackImport& checked, const std::string& account,
+                std::string_view build);
 
 private:
     pg::PgPool& pool_;

@@ -585,7 +585,9 @@ VERBS = ("Get", "Post", "Put", "Delete", "Patch", "Options")
 # .../{param}/credential/test is one more v1-keyed `exception:#9381 revisit:2027-03-31` row.
 # 192 -> 193 (the exact bytes of a stored outbound pack): GET /api/v1/outbound/packs/{id}/content is
 # one more v1-keyed `exception:#10490 revisit:2027-03-31` row. MCP has the two reads, not the bytes.
-BASELINE_UNTWINNED = 193
+# 193 -> 194 (import of a request pack): POST /api/v1/outbound/packs is one more v1-keyed
+# `exception:#10490 revisit:2027-03-31` row. MCP never imports a pack.
+BASELINE_UNTWINNED = 194
 
 # The generic "planned:#2146" placeholder means "tracked by nobody in particular". It may only
 # SHRINK (a row flipped to a specific issue, a twin, or an exception); a new row names a specific
@@ -636,6 +638,8 @@ STRICT_EXCEPTION_PINS = {
     "post.api-v1-outbound-connections-param-credential-test": (9381, "2027-03-31"),
     # The exact bytes of a stored outbound pack: REST only, MCP has the two reads.
     "get.api-v1-outbound-packs-param-content": (10490, "2027-03-31"),
+    # The import of a request pack: REST only, a person stores a pack and MCP never does.
+    "post.api-v1-outbound-packs": (10490, "2027-03-31"),
     # #5955: temporary owner-accepted UI-only fragments (Dashboard, webhooks, General, Access).
     "get.fragments-access-principals-detail": (5955, "2026-11-30"),
     "get.fragments-access-principals-list": (5955, "2026-11-30"),

@@ -22,6 +22,7 @@
 #include "body_cap_policy.hpp"
 #include "guardian_baseline_ops_types.hpp"
 #include "outbound_connection_admin.hpp"
+#include "outbound_pack_admin.hpp"
 #include "dex_score_policy_form.hpp"
 #include "post_read_stage_test_support.hpp"
 #include "data_export.hpp"
@@ -337,6 +338,11 @@ constexpr ExpectedResolution kExpected[] = {
     {"POST",   "/api/v1/outbound/requests/batch",                      1024u * 1024, true, "outbound_requests_batch"},
     {"POST",   "/api/v1/outbound/requests/batchevil",                  1024u * 1024, true, "outbound_requests"},
     {"POST",   "/api/v1/outbound/requestsevil",                        4u * 1024 * 1024, false, "default"},
+    // Request packs: the import body is the pack file; the same row covers the bodyless GETs.
+    {"POST",   "/api/v1/outbound/packs",                               256u * 1024, true, "outbound_packs"},
+    {"GET",    "/api/v1/outbound/packs",                               256u * 1024, true, "outbound_packs"},
+    {"GET",    "/api/v1/outbound/packs/7/content",                     256u * 1024, true, "outbound_packs"},
+    {"POST",   "/api/v1/outbound/packsevil",                           4u * 1024 * 1024, false, "default"},
     // Catch-all default — ordinary JSON/form traffic.
     {"POST",   "/api/v1/some-ordinary-mutation-route",    4u * 1024 * 1024,   false, "default"},
     {"GET",    "/api/v1/devices",                         4u * 1024 * 1024,   false, "default"},
@@ -388,6 +394,7 @@ constexpr std::string_view kExpectedPathClasses[] = {
     "outbound_connections",
     "outbound_requests",
     "outbound_requests_batch",
+    "outbound_packs",
     "software_curation",
     "software_alias_pack",
     "software_collection_settings",
@@ -565,7 +572,8 @@ TEST_CASE("kBodyCapTable: the row count is locked", "[body_cap]") {
     // + outbound_connections(1: the outbound connection routes, 96 KiB and 2000 values).
     // + outbound_requests(1: the outbound request routes, 1 MiB and 1000 values).
     // + outbound_requests_batch(1: the batch submit, 1 MiB and 5000 values).
-    CHECK(std::size(kBodyCapTable) == 52);
+    // + outbound_packs(1: the request pack routes, 256 KiB and 20000 values).
+    CHECK(std::size(kBodyCapTable) == 53);
 }
 
 // The guardian_baseline row is derived from the write bounds (guardian_baseline_ops_types.hpp),
@@ -714,6 +722,9 @@ TEST_CASE("resolve_body_cap: requires_measurable is ON for /mcp/ and upload_sess
     CHECK(resolve_body_cap("POST", "/api/v1/outbound/requests").max_json_values == 1'000);
     CHECK(resolve_body_cap("POST", "/api/v1/outbound/requests/batch").requires_measurable);
     CHECK(resolve_body_cap("POST", "/api/v1/outbound/requests/batch").max_json_values == 5'000);
+    CHECK(resolve_body_cap("POST", "/api/v1/outbound/packs").requires_measurable);
+    CHECK(resolve_body_cap("GET", "/api/v1/outbound/packs/7/content").requires_measurable);
+    CHECK_FALSE(resolve_body_cap("POST", "/api/v1/outbound/packsevil").requires_measurable);
     // The longer row outranks the shorter one for the batch path only.
     CHECK(resolve_body_cap("POST", "/api/v1/outbound/requests/0b9b1f0e-6f0a/cancel")
               .max_json_values == 1'000);
@@ -1532,6 +1543,17 @@ TEST_CASE("kBodyCapTable: every row states a JSON value budget; an unscanned cla
             CHECK(entry.max_json_values <= 1'000'000);
             CHECK(entry.max_json_values >= 1'000);
         }
+    }
+}
+
+TEST_CASE("resolve_body_cap: the outbound_packs row is the import's own limits",
+          "[body_cap][json_budget][outbound]") {
+    namespace ob = yuzu::server::outbound;
+    for (const char* method : {"POST", "GET"}) {
+        const auto row = resolve_body_cap(method, "/api/v1/outbound/packs");
+        CHECK(row.path_class == std::string_view{"outbound_packs"});
+        CHECK(row.max_body_bytes == ob::kMaxImportBytes);
+        CHECK(row.max_json_values == ob::kMaxImportJsonValues);
     }
 }
 

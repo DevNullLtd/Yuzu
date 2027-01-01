@@ -529,6 +529,82 @@ std::optional<std::string> bytes_at(const pg::PgResult& res, int row, int column
     return std::string{reinterpret_cast<const char*>(raw.get()), length};
 }
 
+// --- importing -------------------------------------------------------------------------------
+
+std::unexpected<PackImportFault> import_fault(PackImportError code) {
+    return std::unexpected(PackImportFault{.code = code});
+}
+
+/// The one number of a one-row, one-column answer, or nothing.
+std::optional<std::int64_t> single_number_at(const pg::PgResult& res) {
+    if (res.status() != PGRES_TUPLES_OK || PQntuples(res.get()) != 1 || PQnfields(res.get()) != 1)
+        return std::nullopt;
+    return number_at(res, 0, 0);
+}
+
+/// What the pack table holds for an import: no row, or the imported row of its name and version,
+/// whose digest is the bytes' (`same`) or another.
+struct ImportLook {
+    std::optional<StoredPackSummary> row;
+    bool same{false};
+};
+
+/// Looks up, in ONE statement, every row that is the imported row of the name and version or holds
+/// the digest. One row that is the version's is the only answer besides none: a row that only holds
+/// the digest (a shipped row, or another name or version), two rows, a row whose digest is not its
+/// bytes' or whose bytes are not the import's while the digest is, or a column the table's writer
+/// does not make, is Damaged. StoreUnavailable, logged, when the statement fails or answers in the
+/// wrong shape.
+std::expected<ImportLook, PackImportError> import_look_up(PGconn* conn, const std::string& name,
+                                                          const std::string& version,
+                                                          const std::string& digest_hex,
+                                                          const std::string& content_hex) {
+    const std::string sql = "SELECT " + summary_select_list() +
+                            ", (p.source = 'imported' AND p.name = $1 AND p.version = $2::bigint), "
+                            "p.digest = decode($3, 'hex'), p.content = decode($4, 'hex'), "
+                            "p.digest = sha256(p.content) FROM outbound_pack_store.pack p WHERE "
+                            "(p.source = 'imported' AND p.name = $1 AND p.version = $2::bigint) OR "
+                            "p.digest = decode($3, 'hex')";
+    const pg::PgResult res = pg::exec_params(
+        conn, sql.c_str(), std::vector<std::string>{name, version, digest_hex, content_hex});
+    const int rows = res.status() == PGRES_TUPLES_OK ? PQntuples(res.get()) : -1;
+    const auto flag = [&](int row, int column) {
+        return text_at(res, row, column) == "t";
+    };
+    bool shaped = rows >= 0 && rows <= 2 && (rows == 0 || PQnfields(res.get()) == 17);
+    for (int row = 0; shaped && row < rows; ++row)
+        for (int column = 13; column < 17; ++column)
+            shaped = shaped && (flag(row, column) || text_at(res, row, column) == "f");
+    if (!shaped) {
+        spdlog::error("OutboundPackStore: {}", failure(res, "import look-up failed"));
+        return std::unexpected(PackImportError::StoreUnavailable);
+    }
+    if (rows == 0)
+        return ImportLook{};
+    const bool digest = flag(0, 14);
+    if (rows != 1 || !flag(0, 13) || !flag(0, 16) || (digest && !flag(0, 15))) {
+        spdlog::error("OutboundPackStore: import look-up: the rows of this version and digest do "
+                      "not agree");
+        return std::unexpected(PackImportError::Damaged);
+    }
+    auto summary = summary_at(res, 0);
+    if (!summary) {
+        (void)odd_row("import", res, 0, summary.error());
+        return std::unexpected(PackImportError::Damaged);
+    }
+    return ImportLook{std::move(*summary), digest};
+}
+
+/// Whether the stored version is the import's: the columns a pack states about itself.
+bool holds_pack(const StoredPackSummary& s, const CheckedPackImport& checked,
+                const std::string& digest_hex) {
+    return s.source == "imported" && s.name == checked.pack.name() &&
+           s.version == checked.pack.version() && s.pack_format == kPackFormatVersion &&
+           s.registry_version == checked.pack.registry_version() && s.digest == digest_hex &&
+           static_cast<std::size_t>(s.size_bytes) == checked.bytes.size() &&
+           static_cast<std::size_t>(s.definition_count) == checked.pack.definitions().size();
+}
+
 } // namespace
 
 OutboundPackStore::OutboundPackStore(pg::PgPool& pool) : pool_(pool) {
@@ -755,6 +831,111 @@ std::expected<StoredPack, PackReadError> OutboundPackStore::get(std::int64_t id)
             return std::unexpected(Error::Damaged);
         }
         return out;
+    } catch (const std::exception& e) {
+        return unavailable(e.what());
+    }
+}
+
+std::expected<PackImportResult, PackImportFault>
+OutboundPackStore::import_pack(const CheckedPackImport& checked, const std::string& account,
+                               std::string_view build) {
+    using Error = PackImportError;
+    const Pack& pack = checked.pack;
+    if (!pack.name().starts_with(kImportedNamePrefix))
+        return import_fault(Error::NameReserved);
+    if (!open_)
+        return import_fault(Error::StoreUnavailable);
+    if (account.empty()) {
+        spdlog::error("OutboundPackStore: import: there is no account to record");
+        return import_fault(Error::StoreUnavailable);
+    }
+    const std::string digest_hex =
+        hex_text({reinterpret_cast<const char*>(pack.digest().data()), pack.digest().size()});
+    const std::string content_hex = hex_text(checked.bytes);
+    const std::string version = std::to_string(pack.version());
+    // The log names the digest of the file, never a byte of it.
+    const auto unavailable = [&](const std::string& what) {
+        spdlog::error("OutboundPackStore: import {}: {}", digest_hex, what);
+        return import_fault(Error::StoreUnavailable);
+    };
+    const auto damaged = [&](const char* what) {
+        spdlog::error("OutboundPackStore: import {}: {}", digest_hex, what);
+        return import_fault(Error::Damaged);
+    };
+
+    try {
+        auto lease = pool_.try_acquire_for(kWriteTimeout);
+        if (!lease)
+            return unavailable("no free connection (" + pool_.last_error() + ")");
+        PGconn* conn = lease.get();
+        if (!command_ok(conn, "BEGIN ISOLATION LEVEL READ COMMITTED", "begin failed"))
+            return import_fault(Error::StoreUnavailable);
+        pg::PgTxn txn{conn}; // rolls back on any return or exception below
+
+        // The lock is its own statement, before the first look-up: in READ COMMITTED each later
+        // statement takes its snapshot after the wait, so it sees the import that held the lock.
+        // The pool's lock timeout ends a wait that is too long as a failed statement.
+        const pg::PgResult lock = pg::exec_params(
+            conn, "SELECT pg_advisory_xact_lock(hashtextextended('outbound_pack_store:import', 0))",
+            std::vector<std::string>{});
+        if (lock.status() != PGRES_TUPLES_OK)
+            return unavailable(failure(lock, "import lock failed"));
+
+        auto look = import_look_up(conn, pack.name(), version, digest_hex, content_hex);
+        if (!look)
+            return import_fault(look.error());
+        if (look->row) {
+            if (!look->same) {
+                PackImportFault clash{.code = Error::VersionExists};
+                clash.stored_digest = look->row->digest;
+                return std::unexpected(std::move(clash));
+            }
+            if (!holds_pack(*look->row, checked, digest_hex))
+                return damaged("the stored row is not the pack it holds the digest of");
+            return PackImportResult{std::move(*look->row), true};
+        }
+
+        const pg::PgResult held = pg::exec_params(
+            conn, "SELECT count(*) FROM outbound_pack_store.pack WHERE source = 'imported'",
+            std::vector<std::string>{});
+        const auto stored = single_number_at(held);
+        if (!stored)
+            return unavailable(failure(held, "import count failed"));
+        if (*stored >= kMaxImportedPacks)
+            return import_fault(Error::PackLimit);
+
+        const pg::PgResult added = pg::exec_params(
+            conn,
+            "INSERT INTO outbound_pack_store.pack (source, name, version, pack_format, "
+            "registry_version, digest, content, source_ref, recorded_by, recorded_build) "
+            "VALUES ('imported', $1, $2::bigint, $3::integer, $4::integer, decode($5, 'hex'), "
+            "decode($6, 'hex'), $7, $8, $9) RETURNING id",
+            std::vector<std::string>{pack.name(), version,
+                                     std::to_string(std::uint32_t{kPackFormatVersion}),
+                                     std::to_string(pack.registry_version()), digest_hex,
+                                     content_hex, checked.origin, account, std::string{build}});
+        const auto id = single_number_at(added);
+        if (!id || *id < 1)
+            return unavailable(failure(added, "pack insert failed"));
+        if (!insert_definitions(conn, *id, pack))
+            return import_fault(Error::StoreUnavailable);
+
+        // Read the row back through the shared columns: what is compared is what was stored.
+        auto again = import_look_up(conn, pack.name(), version, digest_hex, content_hex);
+        if (!again)
+            return import_fault(again.error());
+        const auto& row = again->row;
+        if (!row || !again->same || !holds_pack(*row, checked, digest_hex) || row->id != *id ||
+            row->recorded_by != account || row->source_ref != checked.origin ||
+            row->recorded_build != build)
+            return damaged("the stored row differs from the one just written");
+        PackImportResult out{std::move(*again->row), false};
+        if (txn.commit())
+            return out;
+        // The commit may have reached the database before the answer was lost.
+        spdlog::error("OutboundPackStore: import {}: {}", digest_hex,
+                      pg::query_failure_detail("commit failed", PQerrorMessage(conn)));
+        return import_fault(Error::OutcomeUnknown);
     } catch (const std::exception& e) {
         return unavailable(e.what());
     }

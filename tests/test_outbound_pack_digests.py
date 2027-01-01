@@ -10,10 +10,13 @@ list and the tree equal, and, in CI, keeps a listed entry from being changed or 
 Plain run (no arguments), also the meson test:
   1. every `content/packs/**/*.json` file, in any subfolder, which is the set the build embeds
      (`server/core/scripts/embed_content.py`), parses (strict: no duplicate key, no NaN or
-     Infinity), names a pack as `[a-z][a-z0-9_]{0,63}` with a version of 1 or more, and its name,
+     Infinity), names a pack as `[a-z][a-z0-9_]{0,63}` that does not start with `custom_` (that
+     prefix is the imported packs': a server refuses to import a pack without it, so a shipped
+     name with it could never be told from an import) with a version of 1 or more, and its name,
      version and SHA-256 are listed;
   2. the list is well formed: an object with exactly `format` (1) and `packs`; each entry exactly
-     `name`, `version`, `sha256` (64 lower-case hex); no name and version twice; no digest twice.
+     `name` (not starting with `custom_`), `version`, `sha256` (64 lower-case hex); no name and
+     version twice; no digest twice.
 
 `--base <commit>`: the plain checks, then the list as it was at `<commit>` (read with `git show`)
 must still be in the tree: every entry there is present, with the same digest. The run prints how
@@ -36,6 +39,7 @@ LIST_PATH = "tests/outbound_pack_digests.json"
 PACKS_DIR = "content/packs"
 _NAME_RE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _DIGEST_RE = re.compile(r"[0-9a-f]{64}")
+IMPORTED_PREFIX = "custom_"  # kImportedNamePrefix in server/core/src/outbound_pack_admin.hpp
 _ENTRY_KEYS = {"name", "version", "sha256"}
 
 
@@ -88,6 +92,10 @@ def read_list(text):
         if not isinstance(e["name"], str) or not _NAME_RE.fullmatch(e["name"]):
             problems.append(f"{where}: name is not [a-z][a-z0-9_]{{0,63}}")
             ok = False
+        elif e["name"].startswith(IMPORTED_PREFIX):
+            problems.append(f"{where}: name {e['name']} starts with {IMPORTED_PREFIX}, which only "
+                            f"an imported pack may")
+            ok = False
         if not _is_count(e["version"]):
             problems.append(f"{where}: version is not a whole number of 1 or more")
             ok = False
@@ -124,6 +132,9 @@ def shipped_packs(files):
         version = doc.get("version") if isinstance(doc, dict) else None
         if not isinstance(name, str) or not _NAME_RE.fullmatch(name):
             problems.append(f"{rel}: name is not [a-z][a-z0-9_]{{0,63}}")
+        elif name.startswith(IMPORTED_PREFIX):
+            problems.append(f"{rel}: name {name} starts with {IMPORTED_PREFIX}, which only an "
+                            f"imported pack may")
         elif not _is_count(version):
             problems.append(f"{rel}: version is not a whole number of 1 or more")
         else:
@@ -314,6 +325,42 @@ class Mutants(unittest.TestCase):
                      b'{"name": "alpha", "version": true}', b'{"name": "alpha", "version": NaN}',
                      b'{"name": "alpha"}', b"[]", b"\xff"):
             self.assertTrue(check({"content/packs/a.json": data}, self.good), data)
+
+    def test_a_shipped_pack_named_with_the_imported_prefix_fails(self):
+        for name in ("custom_alpha", "custom_", "custom_x_y"):
+            data = _pack(name)
+            files = {"content/packs/a.json": data}
+            # Listed with its true digest, so nothing but the name rule can fail it: the file
+            # fails, and so does the list entry.
+            problems = check(files, _list((name, 1, _digest(data))))
+            self.assertEqual(2, len(problems), (name, problems))
+            self.assertTrue(all("starts with custom_" in p for p in problems), problems)
+            self.assertTrue(any("content/packs/a.json" in p for p in problems), problems)
+            # The file alone is enough to fail the run.
+            packs, found = shipped_packs(files)
+            self.assertEqual(1, len(found), (name, found))
+            self.assertIn("content/packs/a.json", found[0])
+        # In a subfolder too, and beside a good pack.
+        data = _pack("custom_beta")
+        files = {"content/packs/a.json": self.data, "content/packs/vendor/b.json": data}
+        problems = check(files, _list(("alpha", 1, _digest(self.data)),
+                                      ("custom_beta", 1, _digest(data))))
+        self.assertEqual(2, len(problems), problems)
+        self.assertTrue(all("custom_beta" in p for p in problems), problems)
+        self.assertTrue(any("content/packs/vendor/b.json" in p for p in problems), problems)
+
+    def test_a_name_that_only_contains_or_resembles_the_prefix_passes(self):
+        for name in ("custom", "customer_x", "my_custom_x", "xcustom_y", "custom1_x"):
+            data = _pack(name)
+            self.assertEqual([], check({"content/packs/a.json": data},
+                                       _list((name, 1, _digest(data)))), name)
+
+    def test_a_list_entry_named_with_the_imported_prefix_fails(self):
+        problems = read_list(_list(("custom_alpha", 1, _digest(self.data))))[1]
+        self.assertEqual(1, len(problems), problems)
+        self.assertIn("starts with custom_", problems[0])
+        # Even when no file ships it.
+        self.assertTrue(check({}, _list(("custom_alpha", 1, _digest(self.data)))))
 
     def test_a_list_that_lists_a_pair_twice_fails(self):
         d = _digest(self.data)

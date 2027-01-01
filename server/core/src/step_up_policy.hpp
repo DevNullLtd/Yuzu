@@ -238,6 +238,8 @@ inline constexpr StepUpPolicyEntry kStepUpPolicy[] = {
     {"POST",   R"(/api/v1/outbound/requests/([0-9A-Za-z-]{1,64})/cancel)",       StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/outbound/requests/{id}/cancel"},
     {"POST",   R"(/api/v1/outbound/requests/([0-9A-Za-z-]{1,64})/resolve)",      StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/outbound/requests/{id}/resolve"},
     {"POST",   R"(/api/v1/outbound/requests/([0-9A-Za-z-]{1,64})/replay)",       StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/outbound/requests/{id}/replay"},
+    // Request pack import (outbound_pack_routes.cpp): stores a pack, and no route removes one.
+    {"POST",   R"(/api/v1/outbound/packs)",                                      StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/outbound/packs"},
     // Device removals feed epoch bump (hardware_routes.cpp): every removals consumer holding the old epoch
     // is refused and re-baselines, and a bump cannot be undone by the caller alone - admin-only, kRequired.
     {"POST",   R"(/api/v1/inventory/removals/epoch-bump)",                      StepUpClass::kRequired, step_up_detail::kNoReason, "POST /api/v1/inventory/removals/epoch-bump"},

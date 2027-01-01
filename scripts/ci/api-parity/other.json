@@ -833,5 +833,13 @@
     "rest_v1_twin": null,
     "mcp_twin": null,
     "status": "exception:#10490 revisit:2027-03-31 REST only: the exact bytes of a stored pack are a file download that carries text the pack's author wrote, and MCP answers with structured results, not files; MCP has list_outbound_packs and get_outbound_pack"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/outbound/packs",
+    "capability_id": "post.api-v1-outbound-packs",
+    "rest_v1_twin": null,
+    "mcp_twin": null,
+    "status": "exception:#10490 revisit:2027-03-31 REST only: MCP never imports a pack (ADR-1005 request pack import entry), so a person stores one and no agentic worker can; MCP has list_outbound_packs and get_outbound_pack"
   }
 ]

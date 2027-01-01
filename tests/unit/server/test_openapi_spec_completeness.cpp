@@ -53,6 +53,7 @@
 #include "license_store.hpp"
 #include "openapi_body_check.hpp"
 #include "openapi_spec_access.hpp"
+#include "outbound_pack_admin.hpp"   // the import refusals: each closed reason the path names
 #include "outbound_request.hpp"      // kMaxTtl: the lifetime bound the batch path states
 #include "outbound_submit_batch.hpp" // the limits, result words and reasons the batch path states
 #include "rest_api_v1.hpp"
@@ -72,6 +73,7 @@
 #include <atomic>
 #include <cctype>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <initializer_list>
 #include <iterator>
@@ -2648,7 +2650,7 @@ TEST_CASE("openapi documents: every operation has a unique, well-formed and pinn
     // docs/user-manual/upgrading.md and in the change's changelog fragment. The count is
     // derived from the document (it is the number of operations); the one hand-kept number
     // for it lives in the typed-response test's exclusion list, not here.
-    static const std::string kOperationIdChecksum = "\"32a72ee5f0cf6f37\"";
+    static const std::string kOperationIdChecksum = "\"82d4d1f0e665cbe9\"";
     static const std::regex kShape("^[a-z][A-Za-z0-9]*$");
     for (const bool with_guides : {false, true}) {
         INFO("form: " << form_name(with_guides));
@@ -4534,6 +4536,95 @@ TEST_CASE("openapi_spec_json(): the outbound connection routes document the tls 
     CHECK(has(list.at("description"), "TLS settings"));
     const json& get = spec.at("paths").at("/outbound/connections/{id}").at("get");
     CHECK(has(get.at("description"), "TLS settings"));
+}
+
+// The import of a request pack: the operation, its two query parameters, its raw body in both
+// media types, and one answer for every refusal the import can give, each naming its closed reason.
+TEST_CASE("openapi_spec_json(): the request pack import names its parameters, its bodies and every "
+          "refusal",
+          "[openapi][outbound][outbound_pack_import]") {
+    namespace ob = yuzu::server::outbound;
+    const json spec = json::parse(openapi_spec_json(), nullptr, /*allow_exceptions=*/false);
+    REQUIRE_FALSE(spec.is_discarded());
+    const auto has = [](const json& text, std::string_view needle) {
+        return text.get<std::string>().find(needle) != std::string::npos;
+    };
+    REQUIRE(spec.at("paths").contains("/outbound/packs"));
+    const json& path = spec.at("paths").at("/outbound/packs");
+    REQUIRE(path.contains("get"));
+    REQUIRE(path.contains("post"));
+    const json& post = path.at("post");
+    CHECK(post.at("operationId") == "postOutboundPacks");
+
+    // Both query parameters, required, with the form the import checks.
+    REQUIRE(post.at("parameters").size() == 2);
+    const json& sha256 = post.at("parameters").at(0);
+    CHECK(sha256.at("name") == "sha256");
+    CHECK(sha256.at("in") == "query");
+    CHECK(sha256.at("required") == true);
+    CHECK(sha256.at("schema").at("pattern") == "^[0-9A-Fa-f]{64}$");
+    const json& origin = post.at("parameters").at(1);
+    CHECK(origin.at("name") == "origin");
+    CHECK(origin.at("in") == "query");
+    CHECK(origin.at("required") == true);
+    CHECK(origin.at("schema").at("minLength") == 1);
+    CHECK(origin.at("schema").at("maxLength") == static_cast<int>(ob::kMaxOriginBytes));
+
+    // The file is the raw body, in the two media types the handler takes, and nothing else.
+    const json& body = post.at("requestBody");
+    CHECK(body.at("required") == true);
+    CHECK(body.at("content").size() == 2);
+    for (const char* media : {"application/octet-stream", "application/json"}) {
+        INFO(media);
+        REQUIRE(body.at("content").contains(media));
+        CHECK(body.at("content").at(media).at("schema").at("format") == "binary");
+    }
+    CHECK(has(post.at("description"), "256 KiB"));
+
+    // 200 and 201 carry the same result; only the 201 names a Location.
+    const json& ok = post.at("responses");
+    const std::string result = "#/components/schemas/OutboundPackImportResult";
+    CHECK(ok.at("200").at("content").at("application/json").at("schema").at("$ref") == result);
+    CHECK(ok.at("201").at("content").at("application/json").at("schema").at("$ref") == result);
+    CHECK(ok.at("201").at("headers").contains("Location"));
+    CHECK_FALSE(ok.at("200").at("headers").contains("Location"));
+    const json& schemas = spec.at("components").at("schemas");
+    const json& extra =
+        schemas.at("OutboundPackImportResult").at("properties").at("data").at("allOf");
+    CHECK(extra.at(0).at("$ref") == "#/components/schemas/OutboundPackSummary");
+    CHECK(extra.at(1).at("required") == json::array({"already_stored"}));
+
+    // Every refusal the import gives is an answer of the operation and names its closed reason.
+    for (std::uint8_t i = 0; i <= static_cast<std::uint8_t>(ob::PackImportError::OutcomeUnknown);
+         ++i) {
+        const auto error = static_cast<ob::PackImportError>(i);
+        const std::string name{ob::pack_import_error_name(error)};
+        const std::string status = std::to_string(ob::pack_import_refusal_of(error).status);
+        INFO(name << " -> " << status);
+        REQUIRE(ok.contains(status));
+        CHECK(has(ok.at(status).at("description"), name));
+    }
+    CHECK(has(ok.at("403").at("description"), "not_administrator"));
+    CHECK(has(ok.at("503").at("description"), "administrator_unavailable"));
+    for (const char* status : {"401", "403", "411", "413"})
+        CHECK(ok.contains(status));
+
+    // The source of a version is said in words where the packs are read, and only what this build
+    // does is said.
+    for (const char* name : {"OutboundPackSummary", "OutboundPackResult"}) {
+        INFO(name);
+        const json& schema = schemas.at(name);
+        CHECK(schema.at("properties").contains("source_note"));
+        CHECK(schema.at("properties").at("source_note").at("enum") ==
+              json({"shipped with this server's packs", "imported, not checked by Yuzu"}));
+        CHECK(schema.at("required").dump().find("\"source_note\"") != std::string::npos);
+        CHECK_FALSE(
+            has(schema.at("properties").at("source").at("description"), "only the packs it ships"));
+    }
+    CHECK_FALSE(has(path.at("get").at("description"), "records only the packs it ships"));
+    CHECK(has(path.at("get").at("description"), "source_note"));
+    CHECK_FALSE(has(spec.at("paths").at("/outbound/packs/{id}").at("get").at("description"),
+                    "records only"));
 }
 
 // The get of one outbound request declares the answer for a stored row that cannot be parsed.
