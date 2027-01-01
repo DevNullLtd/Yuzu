@@ -18755,14 +18755,10 @@ void RestApiV1::register_routes(
                           return;
                       const auto audit_failure = [&](std::string_view reason,
                                                      std::string_view extra = {}) {
-                          bool ok = true;
-                          if (audit_fn)
-                              ok =
-                                  audit_fn(req, "result_set.create", "failure", "ResultSet", "",
-                                           "reason=" + std::string(reason) +
-                                               " source_kind=inventory_query" + std::string(extra));
-                          if (!ok)
-                              res.set_header("Sec-Audit-Failed", "true");
+                          (void)detail::emit_behavioral_audit(
+                              audit_fn, req, res, "result_set.create", "failure", "ResultSet", "",
+                              "reason=" + std::string(reason) + " source_kind=inventory_query" +
+                                  std::string(extra));
                       };
                       // #2437-class guard: raw-text depth check before parse, same
                       // as the identical guard on POST /api/v1/result-sets above.

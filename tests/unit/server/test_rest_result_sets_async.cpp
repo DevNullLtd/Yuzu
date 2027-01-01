@@ -161,7 +161,7 @@ struct AsyncHarness {
     /// surface as `Sec-Audit-Failed: true` on the response rather than being
     /// swallowed — a refusal nobody can prove happened is not fail-closed.
     bool audit_ok{true};
-    bool throw_on_access_audit{false};
+    std::string throw_on_audit_action;
 
     // Fake-dispatch knobs / recording.
     std::vector<DispatchCall> calls;
@@ -298,8 +298,8 @@ struct AsyncHarness {
                                const std::string& result, const std::string&,
                                const std::string& target_id, const std::string& detail) -> bool {
             audits.push_back({action, result, detail, target_id});
-            if (throw_on_access_audit && action == "result_set.access")
-                throw std::runtime_error("injected access audit failure");
+            if (!throw_on_audit_action.empty() && action == throw_on_audit_action)
+                throw std::runtime_error("injected audit failure");
             return audit_ok;
         };
 
@@ -4577,6 +4577,8 @@ TEST_CASE("from-inventory-query: a failed continuation does not create a partial
     else
         yuzu::test::fail_on_second_result_page(db.dsn());
 
+    if (fault == Fault::CatalogPermission)
+        h.throw_on_audit_action = "result_set.create";
     int status = 0;
     auto request = nlohmann::json::parse(
         R"({"name":"child","conditions":[{"plugin":"custom","field":"field1","op":"exists","value":""}]})");
@@ -4593,6 +4595,7 @@ TEST_CASE("from-inventory-query: a failed continuation does not create a partial
         CHECK(body["error"]["message"] == "RESULT_SET_CATALOG_PERMISSION_DENIED");
         const auto& detail = body["error"];
         CHECK(detail.at("retry_after_ms").is_null());
+        CHECK(h.last_sec_audit_failed == "true");
         CHECK(detail.at("remediation") ==
               "restore catalog privileges for the Yuzu PostgreSQL role");
     } else if (fault == Fault::StaleOrdering || fault == Fault::SilentOmission) {
@@ -4751,7 +4754,8 @@ TEST_CASE("GET /api/v1/result-sets/{id}/members: deletion after ownership check 
     CAPTURE(audit, delete_before_request);
     h.audits.clear();
     h.audit_ok = audit != AuditResult::Rejected;
-    h.throw_on_access_audit = audit == AuditResult::Threw;
+    if (audit == AuditResult::Threw)
+        h.throw_on_audit_action = "result_set.access";
     bool deleted = false;
     auto remove_set = [&] { deleted = h.store->delete_set(id).has_value(); };
     if (delete_before_request)

@@ -54368,6 +54368,8 @@ TEST_CASE("MCP create_result_set_from_inventory_query: a failed continuation lea
     McpTestServer ts;
     ts.result_set_store_for_test = store.get();
     ts.inventory_store_for_test = &inventory;
+    if (fault == Fault::CatalogPermission)
+        ts.audit_throw_action_result_ = "result_set.create|failure";
     ts.start();
     auto request = nlohmann::json::parse(
         R"({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"create_result_set_from_inventory_query","arguments":{"name":"child","conditions":[{"plugin":"custom","field":"field1","op":"exists","value":""}]}}})");
@@ -54385,6 +54387,7 @@ TEST_CASE("MCP create_result_set_from_inventory_query: a failed continuation lea
         CHECK(body["error"]["message"] == "RESULT_SET_CATALOG_PERMISSION_DENIED");
         const auto& detail = body["error"]["data"];
         CHECK(detail.at("retry_after_ms").is_null());
+        CHECK(detail.at("audit_persisted") == false);
         CHECK(detail.at("remediation") ==
               "restore catalog privileges for the Yuzu PostgreSQL role");
     } else if (fault == Fault::StaleOrdering || fault == Fault::SilentOmission) {
