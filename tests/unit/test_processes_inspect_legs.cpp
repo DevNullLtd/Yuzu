@@ -162,7 +162,6 @@ int report_exec(YuzuCommandContext* raw_ctx, const char*, const YuzuParam*, std:
 }
 
 struct ExecArgs {
-    const char* action = "inspect";
     const char* pid = "4242";
     const char* facet = "oom";
     const char* start_time = "";
@@ -189,8 +188,8 @@ int status_row_then_throwing_leg(yuzu::CommandContext& ctx, const Request&) {
 
 int exec_exec(YuzuCommandContext* raw_ctx, const char*, const YuzuParam*, std::size_t) {
     yuzu::CommandContext ctx{raw_ctx};
-    return execute_inspect(ctx, g_exec.action, g_exec.pid, g_exec.facet, g_exec.start_time,
-                           g_exec.leg, "linux:leg:exception");
+    return execute_inspect(ctx, g_exec.pid, g_exec.facet, g_exec.start_time, g_exec.leg,
+                           "linux:leg:exception");
 }
 
 yuzu::agent::LocalDispatcher::Result dispatch(YuzuPluginDescriptor& d) {
@@ -897,15 +896,6 @@ TEST_CASE("processes inspect execute_inspect: validation, dispatch and containme
     YuzuPluginDescriptor d{};
     d.execute = &exec_exec;
 
-    g_exec = ExecArgs{};
-    g_exec.leg = &counting_leg;
-    {
-        g_exec.action = "other";
-        const auto r = dispatch(d);
-        CHECK(r.rc == 1);
-        CHECK(captured_rows(r.captured) == std::vector<std::string>{"unknown action: other"});
-        CHECK(g_exec.leg_calls == 0);
-    }
     for (const auto& bad : std::vector<std::pair<const char*, const char*>>{
              {"pid", "processes:inspect:invalid_pid"},
              {"facet", "processes:inspect:invalid_facet"},

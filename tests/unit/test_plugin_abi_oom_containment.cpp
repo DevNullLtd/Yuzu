@@ -356,8 +356,8 @@ TEST_CASE("processes inspect execute_inspect contains a leg that throws under su
     bool escaped = false;
     int rc = -1;
     try {
-        rc = yuzu::processes::inspect::execute_inspect(ctx, "inspect", "4242", "oom", "",
-                                                       &oom_inspect_leg, "linux:leg:exception");
+        rc = yuzu::processes::inspect::execute_inspect(ctx, "4242", "oom", "", &oom_inspect_leg,
+                                                       "linux:leg:exception");
     } catch (...) {
         escaped = true;
     }

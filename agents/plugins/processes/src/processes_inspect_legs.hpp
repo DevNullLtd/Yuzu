@@ -36,7 +36,6 @@
 #include "processes_inspect_parsers.hpp"
 
 #include <constraint_accumulator.hpp>
-#include <wire_utf8.hpp>
 #include <yuzu/agent/bounded_status.hpp>     // bounded_cause
 #include <yuzu/agent/proc_snapshot_read.hpp> // ProcSnapshotResult (header-only types)
 #include <yuzu/plugin.hpp>
@@ -657,21 +656,14 @@ int run_macos(yuzu::CommandContext& ctx, const Request& req);
 /// Windows shell (processes_inspect_windows.cpp).
 int run_windows(yuzu::CommandContext& ctx, const Request& req);
 
-/// Dispatch, validation and the single ABI containment. An unknown action writes one non-status
-/// line and returns 1; an invalid parameter writes one `unavailable` status row and returns 1;
-/// a leg that throws gets one `unsupported` row carrying `leg_exception_token` and returns 0
-/// (1 if that recovery throws too, rather than unwind across the ABI). Validation runs before
-/// the leg on every OS.
-inline int execute_inspect(yuzu::CommandContext& ctx, std::string_view action, std::string_view pid,
-                           std::string_view facet, std::string_view start_time, LegFn leg,
+/// Dispatch, validation and the single ABI containment. An invalid parameter writes one
+/// `unavailable` status row and returns 1; a leg that throws gets one `unsupported` row carrying
+/// `leg_exception_token` and returns 0 (1 if that recovery throws too, rather than unwind across
+/// the ABI). Validation runs before the leg on every OS.
+inline int execute_inspect(yuzu::CommandContext& ctx, std::string_view pid, std::string_view facet,
+                           std::string_view start_time, LegFn leg,
                            std::string_view leg_exception_token) {
     try {
-        if (action != "inspect") {
-            std::string a{action};
-            yuzu::shared::scrub_wire_bytes(a);
-            ctx.write_output("unknown action: " + yuzu::util::safe_output_field(a));
-            return 1;
-        }
         const auto req = parse_request(pid, facet, start_time);
         if (!req) {
             report(ctx, Inspection{StatusState::unavailable, std::string{req.error()}, {}});

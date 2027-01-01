@@ -925,8 +925,8 @@ public:
         }
         if (action == "inspect") {
             return yuzu::processes::inspect::execute_inspect(
-                ctx, action, params.get("pid"), params.get("facet"), params.get("start_time"),
-                kInspectLeg, kInspectLegExceptionToken);
+                ctx, params.get("pid"), params.get("facet"), params.get("start_time"), kInspectLeg,
+                kInspectLegExceptionToken);
         }
         if (action == "open_files") {
             return do_open_files(ctx, params);
