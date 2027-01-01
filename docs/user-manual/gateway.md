@@ -2899,10 +2899,8 @@ read "What can still be lost" below before you rely on it.
   counters, `yuzu_gw_guardian_forward_returned_total{reason}` and
   `yuzu_gw_guardian_forward_lost_total{reason}`. **Returned** means the gateway has handed the
   report back to its agent: `ttl`, `attempts`, `poison` and `crashed` end an event the gateway had accepted,
-  and `queue_full`, `bytes_full`, `agent_full` and `peer_full` refuse one at arrival. An agent build that keeps its
-  own copy of its recent Guardian reports can send a returned report again; an agent build that does
-  not (no released build does yet) cannot, and for such an agent a returned report is as gone as a
-  lost one, so read `returned` as a loss until your agents keep that copy. **Lost** means sending the
+  and `queue_full`, `bytes_full`, `agent_full` and `peer_full` refuse one at arrival. An agent keeps its own copy of its recent Guardian reports and can send a returned report again;
+  for an agent that keeps none (`no_custody`) a returned report is as gone as a lost one. **Lost** means sending the
   same report again cannot work: `rejected` (the server answered `INVALID_ARGUMENT`, its own statement that the report can never be stored, or the gateway cannot encode it; the server never answers `INVALID_ARGUMENT` on this call, so `rejected` can only be a request the gateway could not encode, see "Delivered means" below),
   `too_large` (over the 128 KiB cap), `unavailable` (the hold table does not exist: a defect), and
   `no_custody` / `no_custody_refused` (the agent answered a gateway signal with a failure, so it
@@ -2915,16 +2913,11 @@ read "What can still be lost" below before you rely on it.
   its own inference, so the agent is owed and its copy comes back by replay. A report that really is
   bad can therefore come back on every replay, so it cycles (see "Pilot residuals" below).
   The two counters share no reason, and `lost` is the one that always means a report is gone.
-  **`no_custody` is kept off a page on purpose.** While no released agent keeps a copy, every agent
-  that answers a signal answers with a failure, so `no_custody` and `no_custody_refused` rise for
-  every agent of the fleet that gives up a report. They are lost in the sense that nothing can bring
-  the report back, and they stay out of the paging alerts only for that reason (owner decision, 2026-12-17: they are
-  lost, not returned; commit `c26b58bd3d` made them so; the gateway reads no agent build's capability, only the answer).
-  The exemption ends when your fleet's agents have been upgraded to a build with the copy (#11101), not
-  when that release ships, because an agent not yet upgraded still answers with a failure: from then a
-  `no_custody` increase means an agent that should keep a copy answered that it does not, and it is to be paged on. The agent
-  half is in the development tree (#11101) and in no released build; its contract, including the `ack`
-  command that releases its copy, is design document section 7.3.
+  **Page on `no_custody`.** `no_custody` and `no_custody_refused` mean an agent answered a gateway
+  signal with a failure, so it keeps no copy and nothing can bring the report back (owner decision,
+  2026-12-17: they are lost, not returned). An agent of this build answers `hold` and `replay` with
+  `held`, `done` or `busy`, so an increase is a fault to investigate. The agent half, including the
+  `ack` command that releases its copy, is design document section 7.3.
 - **Owed agents.** When the gateway gives up on a report with a `returned` reason it records that
   the agent is owed a replay: one small row per agent, in the supervisor's table beside the held
   reports (so a restart of the upstream process keeps it), counted by `yuzu_gw_guardian_owed_agents`
@@ -2997,24 +2990,21 @@ read "What can still be lost" below before you rely on it.
   `acknowledged = true` also covers a report the server refuses for good. The agent sends no reply
   to an `ack` and ignores a ref it does not know. Nothing else is acknowledged: a frame without
   `ack1` (so every agent that does not ask), `acknowledged = false` or no answer, a returned or
-  lost report (`rejected` and `too_large` included). No released agent asks for an `ack` yet, so
-  until one does this is inactive. Refs are sent on the once-a-second Guardian tick, or at once when
+  lost report (`rejected` and `too_large` included). Refs are sent on the once-a-second Guardian tick, or at once when
   one agent reaches 256, to the agent's current session on this node. They are held in memory only
   and never persisted: at most 16384 wait on a node, and a ref past that cap, for an agent with no
   session or with a session that has no stream, is dropped
   (`yuzu_gw_guardian_acks_dropped_total{reason}`); the stream can also drop the command under
   backpressure (`yuzu_gw_commands_dropped_backpressure_total`), and a gateway restart discards the
   waiting refs. A lost `ack` loses no report, because the server has already settled it: the agent keeps its copy
-  until a later `ack`, its size cap, its resend cap or an age of 7 days releases it, and sends it
+  until a later `ack`, its size cap, its resend cap (observations and superseded verdicts only) or
+  an age of 7 days releases it, and sends it
   again only under the conditions of design document section 7.3 (on a replay; after a reconnect or
-  15 minutes only if acks have arrived; perhaps never). **Upgrade order: the server and the gateway before agents that ask for
-  an `ack`.** A server built before the Guardian hold's server contract answered
-  `acknowledged = true` on a store failure, so behind it an `ack` would release a report that was
-  never stored.
+  15 minutes only if acks have arrived; perhaps never).
 - **The hold and replay signals.** The hold is a short shock absorber: it keeps a report for at most
   10 minutes and refuses new ones when full. What brings back a report it had to give up on is the
-  agent's own copy: an agent build that keeps its recent Guardian reports (no released build does
-  yet; it is a later agent release) sends them again when the gateway asks. The gateway asks with two
+  agent's own copy: the agent keeps its recent Guardian reports and sends them again when the
+  gateway asks. The gateway asks with two
   fixed commands sent to its own connected agent, as the `__guard__` plugin's `hold` and `replay`
   actions, with no parameters. The only other command the gateway sends of its own is the `ack` (previous
   item). Nothing an upstream server or a request parameter says can choose what `hold` and `replay` say
@@ -3038,9 +3028,9 @@ read "What can still be lost" below before you rely on it.
     replay gate is shut (the server cannot be reached, which is when reports are given up) none is sent
     for as long as it stays shut. In a test with the gate shut, no signal was sent in 300 s; that is the
     length of the test, not a limit. What keeps the later reports in the agent's copy is that the
-    agent keeps one until an ack, its size cap, its resend cap or an age of 7 days removes it
-    (design document section 7.3, "What `held` covers"). No released agent keeps a copy yet: until one
-    does, treat a long outage as a risk of losing the reports given up late in it, not as covered.
+    agent keeps one until an ack, its size cap, its resend cap (observations and superseded
+    verdicts only) or an age of 7 days removes it (design document section 7.3, "What `held`
+    covers").
   - `replay` goes to an owed agent only while the gateway is able to take what comes back: the
     upstream client is running, the circuit breaker is closed (or half open with a Guardian report
     delivered in the last 30 s), a call to the server succeeded in the last 30 s (an answered
@@ -3384,8 +3374,7 @@ written by the VM, and whether it contains the held frames has not been checked.
   long outage, refused at a full store, or refused by the server after
   repeated errors (a report the server answers `INVALID_ARGUMENT` is also retired, but the server
   never sends that on this call). Those with a reason on `returned_total` can be sent again by an
-  agent that keeps its own copy (see "Returned and lost" above); no released agent does yet, so
-  until one does they are gone from the agent, and `lost_total` is the count of reports the gateway
+  agent that keeps its own copy (see "Returned and lost" above), and `lost_total` is the count of reports the gateway
   cannot get back: `no_custody` counts what an agent's own answer said (it keeps no copy), which the
   gateway does not check any further.
 - **Delivered means the server answered `acknowledged=true`, not that it stored the event.**
@@ -3535,7 +3524,7 @@ agents (16 to 54 minutes) is longer than both the hold's TTL (600 s) and the age
 age. Neither discards anything from the agent's copy: it drops a report on an `ack`, at its size cap,
 at its resend cap, or when it is 7 days old. The 900 s resend is paused from a `hold` until the
 replay round ends with `done` or the agent reconnects, and none of this has been exercised against a
-released agent yet.
+live agent yet.
 
 **So the rate is
 slots or window over the tail, not slots over a fixed slot life**: small tails go much faster than a
@@ -3571,9 +3560,7 @@ conclude that a report was delivered before step 1 has ruled out a restart**.
    `queue_full`, `bytes_full`, `agent_full`, `peer_full`, `too_large`, `unavailable`, `no_custody_refused`.
 3. **Did it end after acceptance?** Compare the same two counters for `ttl`, `attempts`, `poison`,
    `crashed` (returned) and `rejected`, `no_custody` (lost). A `lost` reason means
-   the report is gone for good. A `returned` reason hands it back to the agent: it comes back only if
-   the agent build keeps its own copy, and no released build does yet, so until one does read it as
-   a loss.
+   the report is gone for good. A `returned` reason hands it back to the agent: it comes back from the agent's own copy.
 4. **Is the device owed?** `yuzu_gw_guardian_owed_agents` counts the agents the gateway owes a
    replay, `yuzu_gw_guardian_owed_unanswered_agents` those that went three replays without
    answering, and `yuzu_gw_guardian_no_custody_agents` those that answered a signal with a failure
@@ -3609,17 +3596,18 @@ What the first deployment of the hold and replay should expect, stated plainly:
   with a backoff that climbs to 10 minutes, so it comes round about every 11 minutes (a design
   estimate, not measured) until the server refuses it as permanent (`rejected`, only once the server
   change exists), a newer report of its rule replaces it, or an operator acts. The agent half
-  drops a report after 8 resends only while acks keep arriving (its `replay_stuck` count); with no ack
-  for that agent the cycle stays visible on `yuzu_gw_guardian_owed_oldest_age_seconds`.
+  counts a report after 8 resends while acks keep arriving (its `replay_stuck` count) and drops it
+  only if it is an observation or a superseded verdict; a current verdict or a fix result keeps
+  cycling until it is 7 days old. The cycle also stays visible on `yuzu_gw_guardian_owed_oldest_age_seconds`.
 - **Agents behind one NAT address, or one IPv6 /64, share one quarter of the hold.** In an outage
   they reach `peer_full` sooner and recover about half as fast. Setting `guardian_hold_peer_divisor`
   to 1 turns the bound off at the price of letting one address take the whole hold; the key is read at
   start, so that needs a gateway restart, which discards the hold and the owed rows: do it only if the
   node's agents can take the disconnect (agents without the #5183 fix stay wedged after a gateway restart); a rise of `returned{reason="peer_full"}` with nearly all sessions at
   one address is the sign.
-- **Agents that keep no copy are `no_custody`.** Every released agent answers a signal with a failure, so every
-  give-up for them is lost (`no_custody`), and is the expected state of a fleet until an agent that
-  keeps a copy is released.
+- **Agents that keep no copy are `no_custody`.** An agent that answers a signal with a failure has
+  every later give-up counted lost (`no_custody`). This build's agents keep a copy, so treat one as
+  a fault.
 - **Mass rejection is not defended** (see "Mass rejection is not defended at the gateway yet"):
   if the server ever answered `INVALID_ARGUMENT` for valid reports, the gateway would end them one
   at a time as `lost{rejected}`. It cannot happen: the server never sends the status
