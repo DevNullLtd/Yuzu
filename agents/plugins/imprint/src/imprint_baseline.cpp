@@ -82,15 +82,9 @@ bool another_volume(const WalkedRows& rows, std::uint64_t dev) {
     return rows.root_dev != 0 && dev != 0 && rows.root_dev != dev;
 }
 
-std::size_t slice_entries(const StepCtx& ctx) {
-    return ctx.boundary.slice_entries != 0 ? ctx.boundary.slice_entries : kSliceEntries;
-}
-int64_t purge_batch_rows(const StepCtx& ctx) {
-    return ctx.boundary.purge_batch_rows != 0 ? ctx.boundary.purge_batch_rows : kPurgeBatchRows;
-}
 /// A walk that lacks more stored names than one batch ends: those are removed and the range is listed again.
 bool over_batch(const StepCtx& ctx, const WalkedRows& rows) {
-    return rows.removals.size() > static_cast<std::size_t>(purge_batch_rows(ctx));
+    return rows.removals.size() > static_cast<std::size_t>(ctx.boundary.purge_batch_rows);
 }
 
 std::vector<AbsentName> absent_names(const WalkedRows& rows) {
@@ -273,7 +267,7 @@ void walk_rows(const StepCtx& ctx, int64_t volume_id, const ImprintUnit& unit, c
         const std::string rel = relative_dir(page.dir, unit.mount_path);
         auto absent =
             ctx.db.absent_in_range(volume_id, rel, range, listed,
-                                   static_cast<std::size_t>(purge_batch_rows(ctx)), from.skip_held);
+                                   static_cast<std::size_t>(ctx.boundary.purge_batch_rows), from.skip_held);
         if (!absent) {
             spdlog::warn("Imprint: the stored names of a directory could not be read: {}", absent.error());
             out.removals_unread = true;
@@ -290,7 +284,7 @@ void walk_rows(const StepCtx& ctx, int64_t volume_id, const ImprintUnit& unit, c
     fsw::WalkLimits limits;
     limits.paged_dirs = true;
     limits.max_depth = from.max_depth;
-    limits.max_rows = slice_entries(ctx);
+    limits.max_rows = ctx.boundary.slice_entries;
     limits.pass_deeper = from.alone;
     {
         const ScopeGuard hold = ctx.boundary.fs_scope();
@@ -436,7 +430,7 @@ SliceOutcome enumerate_slice(const StepCtx& ctx, int64_t volume_id, const Imprin
         // A batch of removals and nothing else: the position stands, so the next slice lists the same range
         // again and the removed rows are not found a second time. It is no stall.
         std::vector<AbsentName> batch = absent_names(rows);
-        batch.resize(static_cast<std::size_t>(purge_batch_rows(ctx)));
+        batch.resize(static_cast<std::size_t>(ctx.boundary.purge_batch_rows));
         const auto removed = ctx.db.apply_enumeration(ctx.fence, volume_id, {}, {}, **stored, ctx.now, batch);
         if (!removed) {
             spdlog::warn("Imprint: removed names could not be stored: {}", removed.error());
@@ -1265,7 +1259,7 @@ PolicyChange purge_doomed_batch(const StepCtx& ctx) {
         if (ctx.stop())
             return PolicyChange::more;
         const auto step =
-            ctx.db.purge_doomed(ctx.fence, volume.volume_id, purge_batch_rows(ctx), ctx.now);
+            ctx.db.purge_doomed(ctx.fence, volume.volume_id, ctx.boundary.purge_batch_rows, ctx.now);
         if (!step) {
             spdlog::warn("Imprint: a removal could not be applied: {}", step.error());
             return PolicyChange::store_error;
@@ -1407,7 +1401,7 @@ Drained list_pending(const StepCtx& ctx, const SyncedUnit& volume, const Baselin
     const auto id = static_cast<int64_t>(state.pending.size()) - 1; // its place in the batch, as held_names keys it
     if (listing.drop_held) {
         const auto dropped =
-            ctx.db.drop_held(ctx.fence, volume.volume_id, purge_batch_rows(ctx), id);
+            ctx.db.drop_held(ctx.fence, volume.volume_id, ctx.boundary.purge_batch_rows, id);
         if (!dropped) {
             spdlog::warn("Imprint: held names could not be dropped: {}", dropped.error());
             return Drained::store_error;
@@ -1471,7 +1465,7 @@ Drained list_pending(const StepCtx& ctx, const SyncedUnit& volume, const Baselin
     holding.hold_for = id;
     if (over_batch(ctx, rows)) { // a batch of them is held, and the same range listed again
         std::vector<AbsentName> batch = absent_names(rows);
-        batch.resize(static_cast<std::size_t>(purge_batch_rows(ctx)));
+        batch.resize(static_cast<std::size_t>(ctx.boundary.purge_batch_rows));
         const Drained wrote = store_batch(ctx, volume.volume_id, WalkedRows{}, batch, held, holding, state);
         return wrote == Drained::idle ? Drained::busy : wrote;
     }
@@ -1517,7 +1511,7 @@ Drained list_pending(const StepCtx& ctx, const SyncedUnit& volume, const Baselin
 /// read or listed before that. Set: the volume's turn ends here, and a later one carries on.
 std::optional<Drained> drop_left_held(const StepCtx& ctx, int64_t volume_id, const fsr::SliceGovernor& governor) {
     for (;;) {
-        const auto dropped = ctx.db.drop_held(ctx.fence, volume_id, purge_batch_rows(ctx));
+        const auto dropped = ctx.db.drop_held(ctx.fence, volume_id, ctx.boundary.purge_batch_rows);
         if (!dropped) {
             spdlog::warn("Imprint: held names could not be dropped: {}", dropped.error());
             return Drained::store_error;
@@ -1616,12 +1610,12 @@ Drained drain_volume(const StepCtx& ctx, const SyncedUnit& volume, const Exclusi
         if (governor.yield_due())
             return Drained::idle; // the device is busy
         auto names = ctx.db.held_names(volume.volume_id,
-                                       static_cast<std::size_t>(purge_batch_rows(ctx)) + 1);
+                                       static_cast<std::size_t>(ctx.boundary.purge_batch_rows) + 1);
         if (!names) {
             spdlog::warn("Imprint: held names could not be read: {}", names.error());
             return Drained::store_error;
         }
-        const bool last = names->size() <= static_cast<std::size_t>(purge_batch_rows(ctx));
+        const bool last = names->size() <= static_cast<std::size_t>(ctx.boundary.purge_batch_rows);
         NotifyWrite write;
         if (last)
             write.position = state.pending_position;

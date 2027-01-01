@@ -262,6 +262,11 @@ struct TagKeyOpened {
     std::string state;
 };
 
+/// Rows one slice walks at most; the store bounds it sits under are asserted at enumerate_slice.
+inline constexpr std::size_t kSliceEntries = 400;
+/// Names one write holds or removes at most, so a stop is read between batches.
+inline constexpr int64_t kPurgeBatchRows = 500;
+
 struct Boundary {
     std::function<ImprintPlan()> plan;
     std::function<UnitFs(const ImprintUnit&, const UnitTags&)> open_unit;
@@ -284,10 +289,10 @@ struct Boundary {
     /// The directory holding imprint.db in every spelling the store is reached by, in the walk's spelling:
     /// the baseline never indexes the store's own directory.
     std::vector<std::string> store_dirs;
-    /// Rows one slice walks, and names one write holds or removes. 0 means kSliceEntries and
-    /// kPurgeBatchRows; only a test sets them, so that a few files fill a slice or a batch.
-    std::size_t slice_entries{0};
-    int64_t purge_batch_rows{0};
+    /// Rows one slice walks, and names one write holds or removes; only a test sets them, so that a few
+    /// files fill a slice or a batch.
+    std::size_t slice_entries{kSliceEntries};
+    int64_t purge_batch_rows{kPurgeBatchRows};
 };
 
 // ---- what a hash answer means ----
@@ -608,7 +613,6 @@ inline void note_stop(const StepCtx& ctx, BaselineNote note) {
 /// one transaction, so the row bound also bounds its write-ahead log, which must fit the log allowance, or an
 /// admitted slice could take the database and its log past the byte budget. kLogBytesPerEntry is what one
 /// entry with a 765-byte name wrote at most on a store of 4 million files.
-inline constexpr std::size_t kSliceEntries = 400;
 inline constexpr int64_t kSliceBytes = kMiB / 2;
 inline constexpr int64_t kLogBytesPerEntry = 34 * 1024;
 static_assert(4 * kSliceBytes <= kMaintenanceHeadroomBytes);
@@ -642,8 +646,6 @@ enum class SliceOutcome {
 
 // ---- keeping the volumes ----
 
-/// Names removed from an emptied volume per call, so a stop is read between batches.
-inline constexpr int64_t kPurgeBatchRows = 500;
 /// Child directories read per page when a list entry is matched against the stored directories.
 inline constexpr int64_t kChildPage = 256;
 
