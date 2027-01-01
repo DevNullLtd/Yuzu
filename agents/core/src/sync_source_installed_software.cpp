@@ -1137,6 +1137,12 @@ struct CollectorState {
     // published as the heartbeat tag yuzu.sync.installed_software.completeness_unknown_total.
     std::string unknown_total_key;
     std::uint64_t unknown_total{0};
+    // Component sweep slices refused before anything was walked, and slices the device's load ended,
+    // counted and published the same way (emit_sync_component_slice_tags).
+    std::string refused_slices_key;
+    std::uint64_t refused_slices{0};
+    std::string busy_slices_key;
+    std::uint64_t busy_slices{0};
     bool loaded{false};
     bool emitted{false}; // the last collect() put at least one section in the blob
     bool more{false};    // ...and left a row-bearing section for the next one
@@ -1169,6 +1175,8 @@ struct CollectorState {
         if (component.token_stored.starts_with(kTokenKnownMark))
             component.token_known = component.token_stored.substr(kTokenKnownMark.size());
         unknown_total = std::strtoull(kv_get(unknown_total_key).c_str(), nullptr, 10);
+        refused_slices = std::strtoull(kv_get(refused_slices_key).c_str(), nullptr, 10);
+        busy_slices = std::strtoull(kv_get(busy_slices_key).c_str(), nullptr, 10);
     }
 
     void set_need_full(FacetState& f, bool on) {
@@ -1349,6 +1357,10 @@ struct CollectorState {
                 spdlog::warn("sync: components.sweep declared no result completeness — never "
                              "read as full");
             }
+            if (a.refused)
+                kv_set(refused_slices_key, std::to_string(++refused_slices));
+            if (a.device_busy)
+                kv_set(busy_slices_key, std::to_string(++busy_slices));
             const bool pass_refused = a.refused && slice > 1;
             if (a.status != AdaptedRows::Status::ok && !pass_refused) {
                 c.token = std::move(a.token);
@@ -1547,6 +1559,10 @@ SyncSource make_installed_software_source(SyncPluginMap plugins, SyncScheduler::
     st->runner = std::move(tuning.runner);
     st->unknown_total_key =
         SyncScheduler::kv_key("installed_software", kCompletenessUnknownTotalKey);
+    st->refused_slices_key =
+        SyncScheduler::kv_key("installed_software", kComponentRefusedSlicesTotalKey);
+    st->busy_slices_key =
+        SyncScheduler::kv_key("installed_software", kComponentBusySlicesTotalKey);
     const auto make_facet = [](std::string source) {
         FacetState f;
         f.source = std::move(source);

@@ -8700,3 +8700,38 @@ TEST_CASE("component facet: a stop between slices keeps the gathered rows and en
     CHECK(run.comp->token == kAllPart);
     CHECK(sorted_bodies(run.comp->comps) == bodies({kJar, kPy}));
 }
+
+TEST_CASE("component facet: a refused slice and a busy slice each bump their own persisted count, published as "
+          "heartbeat tags",
+          "[sync][collector][component]") {
+    const std::string kRefused = "sync.installed_software.components_refused_slices_total";
+    const std::string kBusy = "sync.installed_software.components_busy_slices_total";
+    fake_all_supported();
+    Collector c(component_plugins(), must_complete_tuning());
+    release_hold(c);
+    // each pass runs on a rebuilt source over the same KV: a count that was not reloaded would restart
+    const auto pass = [&c](std::vector<FakeComponent::Scripted> script) {
+        c.reconnect(must_complete_tuning());
+        g_comp.calls = 0;
+        g_comp.script = std::move(script);
+        run_cycle(c, true);
+    };
+    pass({slice_step(kJar, "cc1.S1.T", 1), refused_step("walk_in_progress")});
+    CHECK(c.kv.at(kRefused) == "1");
+    CHECK(c.kv.count(kBusy) == 0);
+    pass({busy_step(kJar, "cc1.S1.T", 1)});
+    CHECK(c.kv.at(kRefused) == "1");
+    CHECK(c.kv.at(kBusy) == "1");
+    pass({refused_step("device_busy")}); // a refused first slice counts as refused, never as busy
+    CHECK(c.kv.at(kRefused) == "2");
+    CHECK(c.kv.at(kBusy) == "1");
+
+    std::map<std::string, std::string> tags;
+    yuzu::agent::emit_sync_component_slice_tags(tags, [&c](const std::string& k) -> std::optional<std::string> {
+        const auto it = c.kv.find(k);
+        return it == c.kv.end() ? std::nullopt : std::optional<std::string>(it->second);
+    });
+    CHECK(tags == std::map<std::string, std::string>{
+                      {"yuzu.sync.installed_software.components_refused_slices_total", "2"},
+                      {"yuzu.sync.installed_software.components_busy_slices_total", "1"}});
+}

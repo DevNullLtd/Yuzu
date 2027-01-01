@@ -3547,6 +3547,7 @@ public:
                                     yuzu::agent::emit_sync_skip_tags(tags, sched->source_names(),
                                                                      sync_kv);
                                     yuzu::agent::emit_sync_completeness_unknown_tag(tags, sync_kv);
+                                    yuzu::agent::emit_sync_component_slice_tags(tags, sync_kv);
                                 }
                             } catch (const std::exception& e) {
                                 spdlog::warn("Heartbeat plugin-tag bridge failed: {}", e.what());
