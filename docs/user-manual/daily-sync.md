@@ -441,7 +441,7 @@ slice, not per kind and not per day; the sync does not run four walks, one per k
 | Time | 43 seconds of walking inside a 45 second slice, one deadline taken before the roots are planned (`SweepLimits`, `kWalkWall`) | all kinds together | the slice ends at its position and hands back a cursor |
 | Directory entries | 2,000,000, one counter, counted from the call (`SweepLimits`) | all kinds together | the slice ends at its position, as for time |
 | Hard stop | 60 s (the sync thread's limit on one `sweep` call) | one slice | the section is `timeout`; nothing is deleted |
-| Slices and time of a collection | at most 8 slices and 6 minutes | the pass | the pass ends unfinished: `<kind>=part` for every kind with a reader, and `lim=1` |
+| Slices and time of a collection | at most 8 slices and 6 minutes; no slice starts with less than 60 seconds of the 6 minutes left | the pass | the pass ends unfinished: `<kind>=part` for every kind with a reader, and `lim=1` |
 | One directory listing | 50,000 names a page (`max_dir_entries`) | each directory | a larger directory is read page by page; where it cannot be paged, `dir_truncated` and the walk goes on |
 | Depth | 32 levels from each kind's own root; 8 for Python; at most 8 nested `node_modules` | per kind | `depth`; the other kinds go on |
 | Rows per application folder | 3,000 | per kind, root and folder | `anchor_rows`; the walk goes on |
@@ -465,14 +465,19 @@ slice, not per kind and not per day; the sync does not run four walks, one per k
   changed between two slices) answers `bad_cursor`, which also ends the pass unfinished. A refusal
   of the first slice is a status-only section (see "When a walk stops at a limit"); a refusal of a
   later slice ends the pass unfinished.
+- **A stopping agent ends the collection.** The agent reads its stop flag before each slice. A stop
+  before the first slice is a status-only section with the token `stopped`; a later one ends the pass
+  unfinished.
 - **An on-demand action is a separate walk of one kind.** `java`, `native`, `python` and `node`
   each have their own 43 seconds and 2,000,000 directory entries per slice, and an operator carries
   a pass with `cursor`; they do not share the collection's budget and do not change it.
 - **No oversize.** A cycle's rows are bounded by the rows above and the section's cut, so the
   component facet never answers `oversize`.
+- **Memory.** One collection reads at most 28 MiB of `sweep` text (8 slices of the 3.5 MiB capture
+  cap) and holds at most 160,008 parsed rows before it cuts them to 20,000.
 - **Not measured.** How long a cycle takes on a real host, how many entries it examines and how
   often each bound is reached are not measured. There is no pilot figure and no percentile in this
-  document. The cost of the last cycle is published per device (see "Cost, the gauge and the
+  document. The cost of the latest pass is published per device (see "Cost, the gauge and the
   alert") so the fleet can measure it.
 
 ### The row-budget floor
@@ -490,7 +495,8 @@ with `section_rows`. Fewer kinds walked leave a dense kind more: with n kinds wa
 A kind whose walk did not finish is **partial**, and the sync says so. The token of the section
 carries `<kind>=part` for it (and `cut=rows` or `cut=bytes` when the section itself was cut), and
 `lim=1` when the pass ended unfinished: it was still going at the collection's 8-slice or 6-minute
-bound, or its next slice was refused, or the plugin gave it up. A pass whose kinds all finished but
+bound, or its next slice was refused, or the device's load ended a slice, or the agent was stopping,
+or the plugin gave it up. A pass whose kinds all finished but
 whose `coverage` row says `partial`, or that named a `gap` the kind rows do not own, marks every kind
 that has a reader `=part`, because the answer does not say which kind lost the place. The rule has
 three parts and no softer form:
@@ -509,7 +515,7 @@ three parts and no softer form:
   proof for such a device**: the component may be on the host and unreached.
 
 A status-only section, in contrast, deletes nothing: a refusal of the first slice (`walk_in_progress`,
-`device_busy`; nothing was searched), a timed-out call, a non-zero exit, truncated
+`device_busy`; nothing was searched), an agent stop before the first slice (`stopped`), a timed-out call, a non-zero exit, truncated
 output, a malformed answer, an unreadable mount table (nothing was walked) or an answer that
 declares no completeness keeps the rows the server holds and they read `unconfirmed` (see the
 tokens below). Only a walk that ran and reported what it reached can remove rows.
@@ -551,7 +557,7 @@ its own, built from these words, in this order:
 | `<kind>=part` | That kind's walk did not finish, a row of it was dropped by the parser (#9130), or two of its rows shared a path (one is kept): it sends what it reached; the rows it did not reach are removed. The device reads `unconfirmed` |
 | `<kind>=off` | That kind is switched off (see "How to opt out"): it is not walked and its rows are not in the list. Not a partial marker |
 | `<kind>=na` | That kind has no reader on this OS (`python=na,node=na` on Windows). Not a partial marker |
-| `lim=1` | The pass ended unfinished: the plugin gave it up, or it was still going at the collection's 8-slice or 6-minute bound, or its next slice was refused (`walk_in_progress`, `device_busy`, `bad_cursor`) or ended by the device's load. Not a partial marker on its own; every kind that has a reader is `=part` |
+| `lim=1` | The pass ended unfinished: the plugin gave it up, or it was still going at the collection's 8-slice or 6-minute bound, or its next slice was refused (`walk_in_progress`, `device_busy`, `bad_cursor`) or ended by the device's load, or the agent was stopping. Not a partial marker on its own; every kind that has a reader is `=part` |
 | `cut=rows` | The section was cut at 20,000 rows. A partial marker |
 | `cut=bytes` | The section was cut to fit the report's byte budget. A partial marker |
 
@@ -627,14 +633,19 @@ walking the kind (see [Upgrading](upgrading.md)).
 
 ### Cost, the gauge and the alert
 
-- **Cost of the last cycle.** The plugin publishes two heartbeat tags,
+- **Cost of a pass.** The plugin publishes two heartbeat tags,
   `yuzu.plugin.components.cycle_entries` (directory entries examined) and
-  `yuzu.plugin.components.cycle_ms` (milliseconds), for the last cycle that answered.
+  `yuzu.plugin.components.cycle_ms` (milliseconds): the totals so far of the pass whose slice
+  answered last. A refused slice writes neither.
   `java` publishes six more of its own; the other actions publish none, and these are all the keys a
   plugin may publish.
+- **Refused and busy slices.** The agent publishes two counters of its own,
+  `yuzu.sync.installed_software.components_refused_slices_total` (slices refused before anything was
+  walked) and `yuzu.sync.installed_software.components_busy_slices_total` (slices the device's load
+  ended part-way). No server page, API or fleet gauge returns them.
 - **The gauge.** `yuzu_software_facet_devices_at_limit{facet}` counts the devices whose `full` or
-  `delta` section of the facet carries `lim=1`: a collection that ended unfinished, at its
-  8-slice or 6-minute limit or at a slice the device refused. It is set with the other facet gauges and is 0 for the facets that never
+  `delta` section of the facet carries `lim=1`: a collection that ended unfinished, at a
+  slice, time, entry, device-load, refusal or stop bound. It is set with the other facet gauges and is 0 for the facets that never
   carry the marker.
 - **The alert.** `YuzuInventoryComponentCycleAtLimit` (warning, 24-hour hold) fires when more than
   5% of the devices that sent component rows ended their last cycle at a limit, with at least 20
@@ -648,7 +659,7 @@ walking the kind (see [Upgrading](upgrading.md)).
 Alert `YuzuInventoryComponentCycleAtLimit` (warning).
 
 **What fired.** For the `components` facet, more than 5% of the devices whose last section was
-`full` or `delta` ended their last collection unfinished, at its 8-slice or 6-minute limit or at a slice the device refused,
+`full` or `delta` ended their last collection unfinished, at a slice, time, entry, device-load, refusal or stop bound,
 with at least 20 such devices, for 24 hours. Each replica judges the share and the 20-device floor
 on its own snapshot of the fleet.
 
@@ -928,7 +939,8 @@ Every number in this document, with the named constant it comes from, where the 
 | 60 seconds, the limit of one `protection` plugin call | `kProtectionActionLimit` | `agents/core/src/sync_source_protection.hpp` |
 | 45 seconds, one slice (43 seconds of walking, 2 seconds to build the answer) | `kSliceWall`, `kWalkWall`, `kAnswerReserve` | `agents/plugins/components/src/component_slice.hpp` |
 | 2,000,000 directory entries, one slice | `SweepLimits::max_entries` | `agents/plugins/components/src/component_sweep.hpp` |
-| 8 slices and 6 minutes, one collection | `kComponentMaxSlices`, `kComponentPassWall` | `agents/core/src/sync_source_installed_software.cpp` |
+| 8 slices and 6 minutes, one collection | `kComponentMaxSlices`, `kComponentPassWall` | `agents/core/src/sync_source_installed_software.hpp`, `sync_source_installed_software.cpp` |
+| 28 MiB of captured `sweep` text, one collection | `kComponentPassCaptureBytes` | `agents/core/src/sync_source_installed_software.hpp` |
 | 50,000 names read from one directory page | `SweepLimits::max_dir_entries`, `WalkLimits::max_dir_entries` | `agents/plugins/components/src/component_sweep.hpp`, `component_walk.hpp` |
 | 20,000 rows, one slice and per kind | `SweepLimits::max_rows`, `WalkLimits::max_rows` | `agents/plugins/components/src/component_sweep.hpp`, `component_walk.hpp` |
 | 3 MiB of row text, one slice | `SweepLimits::max_output_bytes` | `agents/plugins/components/src/component_sweep.hpp` |
@@ -941,5 +953,6 @@ Every number in this document, with the named constant it comes from, where the 
 | 5,000 rows for native | `native_limits()` | `agents/plugins/components/src/component_native_scan.hpp` |
 | `budget_time`, `budget_entries`, `lim=1` | `kComponentBudgetTime`, `kComponentBudgetEntries` | `agents/core/src/sync_source_installed_software.hpp` |
 | `cycle_entries`, `cycle_ms` | `heartbeat.cycle_entries`, `heartbeat.cycle_ms`, published as `yuzu.plugin.components.*` | `agents/plugins/components/src/component_sweep.hpp`; `agents/core/src/plugin_heartbeat_tags.hpp` |
+| `components_refused_slices_total`, `components_busy_slices_total` | `kComponentRefusedSlicesTotalKey`, `kComponentBusySlicesTotalKey` | `agents/core/src/sync_scheduler.hpp` |
 | 8 heartbeat keys a plugin may publish | `kPluginHeartbeatMaxKeys` | `agents/core/src/plugin_heartbeat_tags.hpp` |
 | 5%, 20 devices, 24 hours, the alert | `> 0.05`, `>= 20`, `for: 24h` of `YuzuInventoryComponentCycleAtLimit` | `docs/prometheus/yuzu-alerts.yml` |
