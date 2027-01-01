@@ -406,11 +406,17 @@ struct Expansion {
 /// dropped here and never reported. Anything the expansion could not answer (an unwired or
 /// degraded store, an aborted scope, no target at all) is `Aborted`, never an empty `Ok`;
 /// an invalid expression is `InvalidScope`. `caller_unfiltered` is set from `visible` on every
-/// path so the route can apply the fleet-wide rule.
+/// path so the route can apply the fleet-wide rule. `visibility_unreadable` says `visible` rests
+/// on a read that failed: that is `Aborted` before anything is expanded, never an empty `Ok`.
 [[nodiscard]] inline Resolved resolve_targets(const Selector& sel, const authz::VisibleSet& visible,
-                                              const Expansion& ex) {
+                                              const Expansion& ex,
+                                              bool visibility_unreadable = false) {
     Resolved out; // status defaults to Aborted: each early return below refuses to guess
     out.caller_unfiltered = !visible.has_value();
+    if (visibility_unreadable) {
+        out.detail = "visibility_unreadable";
+        return out;
+    }
     std::vector<std::string> ids;
     switch (sel.arm) {
     case DispatchArm::Ids:

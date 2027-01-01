@@ -784,6 +784,25 @@ TEST_CASE("sync resolve: an abort still reports the caller's filter state; with 
     CHECK(open.caller_unfiltered);
 }
 
+TEST_CASE("sync resolve: an unreadable visibility is Aborted with nothing expanded - never an "
+          "empty Ok",
+          "[server][software_sync][security]") {
+    const ss::Selector arms[] = {{DispatchArm::Ids, "h"},
+                                 {DispatchArm::Broadcast, "__all__"},
+                                 {DispatchArm::Group, "group:finance"},
+                                 {DispatchArm::Scope, R"(ostype == "windows")"}};
+    for (const auto& sel : arms) {
+        INFO(dispatch_arm_label(sel.arm));
+        Fakes f;
+        const auto r = ss::resolve_targets(sel, authz::deny_all(), f.expansion(), true);
+        CHECK(r.status == ss::Resolved::Status::Aborted);
+        CHECK(r.detail == "visibility_unreadable");
+        CHECK_FALSE(r.abort_permanent);
+        CHECK(r.ids.empty());
+        CHECK(f.reads() == 0);
+    }
+}
+
 TEST_CASE("sync resolve: no target; or an unwired store read; is Aborted - never an empty Ok",
           "[server][software_sync][security]") {
     Fakes f;
