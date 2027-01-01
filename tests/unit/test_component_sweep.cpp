@@ -45,6 +45,7 @@
 #include <cstdint>
 #include <functional>
 #include <future>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -958,6 +959,29 @@ TEST_CASE(
     CHECK(l.max_dir_entries == WalkLimits{}.max_dir_entries);
     CHECK(l.max_rows == yuzu::agent::kV3MaxComponents);
     CHECK(l.max_output_bytes == 3 * 1024 * 1024);
+}
+
+TEST_CASE("sweep: a request is read from kinds and cursor, and no other parameter, root included",
+          "[runtime][component_sweep][components]") {
+    struct Recording {
+        std::map<std::string_view, std::string_view> values{
+            {"kinds", "java"}, {"cursor", "cc1.token"}, {"root", "/elsewhere"}};
+        mutable std::set<std::string_view> asked;
+        bool has(std::string_view key) const {
+            asked.insert(key);
+            return values.contains(key);
+        }
+        std::string_view get(std::string_view key) const {
+            asked.insert(key);
+            const auto it = values.find(key);
+            return it == values.end() ? std::string_view{} : it->second;
+        }
+    } const params;
+    const SweepRequest req = read_sweep_request(params);
+    REQUIRE(req.kinds.has_value());
+    CHECK(*req.kinds == "java");
+    CHECK(req.cursor == "cc1.token");
+    CHECK(params.asked == std::set<std::string_view>{"kinds", "cursor"});
 }
 
 // ---- the sweep as slices of a pass ----

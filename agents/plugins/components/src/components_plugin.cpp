@@ -441,16 +441,12 @@ public:
             const auto log_pruned = [](std::string_view act, std::size_t pruned) {
                 spdlog::info("components: {} pruned {} package-internal directories by design", act, pruned);
             };
-            // The optional cursor (empty = the request carries none: the first slice of a pass).
-            const std::string_view cursor = params.get("cursor");
             if (action == ci::kSweepAction) {
-                std::optional<std::string_view> value;
-                if (params.has("kinds"))
-                    value = params.get("kinds");
-                const auto requested = ci::parse_kinds(value);
+                const ci::SweepRequest req = ci::read_sweep_request(params);
+                const auto requested = ci::parse_kinds(req.kinds);
                 if (!requested) {
                     // Request-supplied text, as for an unknown action: escaped, and not a row.
-                    ctx.write_output(std::string{"unknown kind: "} + yuzu::util::safe_output_field(*value));
+                    ctx.write_output(std::string{"unknown kind: "} + yuzu::util::safe_output_field(*req.kinds));
                     return 1;
                 }
                 ci::SweepLimits limits;
@@ -459,7 +455,7 @@ public:
                 std::optional<ci::SweepTargets> st; // planned inside the slice
                 bool refused = false;
                 const ci::SweepAnswer a = ci::run_slice(
-                    walk_slot(), cursor, cursor_key(), ci::request_of_sweep(kOs, *requested, limits),
+                    walk_slot(), req.cursor, cursor_key(), ci::request_of_sweep(kOs, *requested, limits),
                     kit.device_busy(), kit.yield(),
                     [&] {
                         st.emplace(ci::sweep_targets(*requested, began + limits.max_wall));
@@ -491,6 +487,8 @@ public:
             // The optional operator root (empty = the request names none). Read here, after the Windows
             // planned answer above: that one is given before any parameter is read.
             const std::string_view root = params.get("root");
+            // The optional cursor (empty = the request carries none: the first slice of a pass).
+            const std::string_view cursor = params.get("cursor");
             // One slice of `kind`'s action: its targets are planned by `make_targets` inside the slice, and the
             // answer is `answer_with(targets, limits)`, or the status row of a refused cursor, slot or device.
             // The heartbeat keys are the action's own (java's), written only for an answer that walked.
