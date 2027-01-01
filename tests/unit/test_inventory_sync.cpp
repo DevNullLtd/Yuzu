@@ -8686,19 +8686,22 @@ TEST_CASE("component facet: a stop before the first slice walks nothing and is s
     CHECK(c.kv[comp_key("acked")] == acked_before);
 }
 
-TEST_CASE("component facet: a stop between slices keeps the gathered rows and ends the pass unfinished",
+TEST_CASE("component facet: a stop between slices walks no further and is status-only, keeping the acked set",
           "[sync][collector][component]") {
     fake_all_supported();
     Collector c(component_plugins(), must_complete_tuning());
-    release_hold(c);
+    baseline(c);
+    const std::string acked_before = c.kv[comp_key("acked")];
+    g_comp.calls = 0;
     g_comp.script = {slice_step(kJar, "cc1.S1.T", 1), slice_step(kPy, "cc1.S2.T", 2), last_step(kLib, 3)};
     g_comp.on_call = [&c] { c.stopping = g_comp.calls == 2; }; // the stop arrives during the second slice
-    const auto run = run_cycle(c, true);
+    const auto run = run_cycle(c);
     CHECK(g_comp.calls == 2); // no third slice
     REQUIRE(run.comp.has_value());
-    CHECK(run.comp->status == "full");
-    CHECK(run.comp->token == kAllPart);
-    CHECK(sorted_bodies(run.comp->comps) == bodies({kJar, kPy}));
+    CHECK(run.comp->status == "constrained");
+    CHECK(run.comp->token == "stopped");
+    CHECK(run.comp->comps.empty());
+    CHECK(c.kv[comp_key("acked")] == acked_before);
 }
 
 TEST_CASE("component facet: a refused slice and a busy slice each bump their own persisted count, published as "

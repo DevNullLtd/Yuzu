@@ -1314,9 +1314,9 @@ struct CollectorState {
     // collection's. A cursor is held here between two calls only: never logged, cached or stored. A slice
     // that ended without an answer, or that is not an answer, ends the collection status-only, so the stored
     // rows are kept. A pass still going at the slice or time bound, whose next slice is refused (another
-    // walk, a busy device), whose slice the device's load ended, or that the agent's stop ends before its next
-    // slice, sends the rows it gathered with every kind that has a leg partial and `lim=1`. A refusal of the
-    // first slice, or a stop before it, walked nothing and is status-only.
+    // walk, a busy device), or whose slice the device's load ended, sends the rows it gathered with every kind
+    // that has a leg partial and `lim=1`. A refusal of the first slice walked nothing and is status-only. The
+    // agent's stop ends the collection before its next slice, status-only: a stopping agent sends nothing.
     ComponentCollected dispatch_components(const ComponentKindSet& requested) {
         ComponentCollected c;
         std::string kinds;
@@ -1335,13 +1335,9 @@ struct CollectorState {
             if (stop()) {
                 spdlog::info("sync: components pass ended, the agent is stopping ({} slice(s) run)",
                              slice - 1);
-                if (slice == 1) {
-                    c.status = V3Status::constrained;
-                    c.token = "stopped";
-                    return c;
-                }
-                c.token = unfinished_token(c.token, requested);
-                break;
+                c.status = V3Status::constrained;
+                c.token = "stopped";
+                return c;
             }
             std::vector<std::pair<std::string, std::string>> params;
             params.emplace_back("kinds", kinds);
