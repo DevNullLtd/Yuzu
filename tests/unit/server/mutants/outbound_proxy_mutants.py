@@ -199,7 +199,7 @@ MUTANTS = [
         ("    else if (fd < 0)\n        self->fail(TunnelFault::NoSocket, -1);\n    else\n", "    else\n")],
      T + "a session with memory BIOs has no socket"),
     ("40-fault-names-swapped", "outbound_tunnel.hpp", [
-        ('"refused",     "sign_in",     "second_session"};', '"sign_in",     "refused",     "second_session"};')],
+        ('"read_failed", "closed", ', '"closed", "read_failed", ')],
      T + "fault names are stable, distinct and snake_case"),
     # ---- OutboundProxy::make: HOST:PORT ---------------------------------------------------
     ("41-port-with-a-leading-zero", "outbound_proxy.cpp", [
