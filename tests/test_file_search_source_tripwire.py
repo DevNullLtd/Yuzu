@@ -58,6 +58,8 @@ prefix, so the plugin's own `write_output(` and `read_file_extents(` do not coun
   - exactly one `read_binary_version(` call in file_search_posix.cpp, one in file_search_win.cpp and none in
     any other file in scope (not the driver, not a shared file_search_ header): the one bounded header read
     is made where a leg reaches a matched file, once per OS shell;
+  - the OS side of the firmlink read (agents/core/src/macos_firmlinks_read.cpp, loaded for this check only) gives
+    the pair filter `pair_mounts`, never the list of every mount;
   - the reader's thread environment (agents/core/src/binary_version_read.cpp, loaded for this check and never
     for the forbidden list: it opens and reads by design) still holds the capability raise, the populated-cloud
     directory policy, the exposed cloud-files view and the dataless guard: the worker is a new thread with
@@ -153,9 +155,10 @@ EXTENTS_LINUX = os.path.join(PLUGIN_SRC, "file_search_extents_linux.cpp")
 POSIX_CPP = os.path.join(PLUGIN_SRC, "file_search_posix.cpp")
 CONFINED_WIN = os.path.join("agents", "core", "src", "confined_fs_win.cpp")
 READER_CPP = os.path.join("agents", "core", "src", "binary_version_read.cpp")
+FIRMLINKS_CPP = os.path.join("agents", "core", "src", "macos_firmlinks_read.cpp")
 PLACEHOLDER_VIEW = os.path.join(SHARED, "win_placeholder_view.hpp")
 # Loaded for the required-statement checks only, never scanned for the forbidden spellings.
-PIN_ONLY = frozenset({CONFINED_WIN, READER_CPP})
+PIN_ONLY = frozenset({CONFINED_WIN, READER_CPP, FIRMLINKS_CPP})
 APPROVAL_HPP = os.path.join(SERVER_SRC, "approval_manager.hpp")
 APPROVAL_CPP = os.path.join(SERVER_SRC, "approval_manager.cpp")
 MCP_CPP = os.path.join(SERVER_SRC, "mcp_server.cpp")
@@ -333,6 +336,9 @@ SRC_REQUIRED: list[tuple[str, str, str, str]] = [
      "return std::nullopt;\nauto answer =\nyuzu::agent::read_macos_firmlinks(probe->mounts, probe->pairs,",
      "the macOS firmlink read takes its mount paths from the probe question, and there is no read when the question "
      "answers none"),
+    ("firmlink-pair-filter", FIRMLINKS_CPP, "yuzu::shared::probeable_firmlinks(*pairs, pair_mounts,",
+     "the OS side of the firmlink read drops a pair by the pair list, never by the list of every mount, which "
+     "would drop a pair under a searchable local mount (no test reaches this call: the seam replaces the OS side)"),
     ("walk-environment-check", POSIX_CPP,
      "const WorkerEnvironment environment;\nif (!environment.ok()) {\n"
      "spdlog::warn(\"files: the worker read environment did not take\");\n"
@@ -355,6 +361,7 @@ SRC_SWAPS: list[tuple[str, str, str]] = [
      "spdlog::warn(\"files: {} {} slice failed: {}\", action, r.query, r.reason);"),
     ("firmlink-probe-question", "read_macos_firmlinks(probe->mounts, probe->pairs,",
      "read_macos_firmlinks(yuzu::shared::file_search::firmlink_probe_mounts(table).mounts, probe->pairs,"),
+    ("firmlink-pair-filter", "probeable_firmlinks(*pairs, pair_mounts,", "probeable_firmlinks(*pairs, mount_points,"),
     ("walk-environment-check", "if (!environment.ok()) {", "body();\nif (!environment.ok()) {"),
     ("walk-cap-read-back",
      "cap_dropped_ = yuzu::shared::thread_caps::effective_lacks(yuzu::shared::thread_caps::kCapDacReadSearch);",
