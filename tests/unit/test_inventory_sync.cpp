@@ -23,6 +23,7 @@
 #include "windows_optional_features_parsers.hpp"
 
 #include <inventory_status_row.hpp>
+#include <iso_date.hpp> // yuzu::shared::is_iso_date
 
 #include <yuzu/plugin.h>
 
@@ -1672,6 +1673,13 @@ std::size_t msi_sample_mapped_rows() {
         .entries.size();
 }
 
+// The same for the installed_apps Windows sample.
+std::size_t ia_sample_mapped_rows() {
+    return parse_installed_apps_output(
+               capture_section("installed_apps", "windows.txt", "list_inventory"))
+        .size();
+}
+
 // One installed_software source wired the way the agent wires it, with a fake `__sync__` KV, a fake
 // clock for the cooldown and its own single-flight state. Not movable: the accessors capture `this`.
 struct Collector {
@@ -1806,7 +1814,7 @@ TEST_CASE("pkg_inventory packages adapter: real macOS capture", "[sync][parse][a
         CHECK(e.source.empty()); // the collector stamps source
         // the capture is of the machine prefix, so every row fills install_location from it
         CHECK(e.install_location == "/opt/homebrew");
-        CHECK(e.install_date.size() == 10); // the receipt's install time, epoch seconds
+        CHECK(yuzu::shared::is_iso_date(e.install_date)); // the UTC day of the receipt's install time
     }
 }
 
@@ -1836,7 +1844,7 @@ TEST_CASE("pkg_inventory packages adapter: an eleven-field machine row fills ins
     CHECK(r.entries[0].name == "wget");
     CHECK(r.entries[0].kind == "pkg");
     CHECK(r.entries[0].ecosystem == "brew");
-    CHECK(r.entries[0].install_date == "1767225600");
+    CHECK(r.entries[0].install_date == "2026-01-01");
     CHECK(r.entries[0].install_location == "/opt/homebrew");
     // tap and installed_on_request have no column: nothing else carries them
     CHECK(r.entries[0].publisher.empty());
@@ -2200,7 +2208,7 @@ TEST_CASE("collector: Linux store_packages rows are collected, and a degraded ro
     const auto got = collect_with(all_plugins());
     REQUIRE(got.has_value());
     const auto recs = plus_records(got->first);
-    CHECK(recs.size() == 393 + 69 + 1 + 3);
+    CHECK(recs.size() == 419 + 69 + 1 + 3);
     std::map<std::string, std::string> eco_by_name;
     std::size_t store = 0;
     for (const auto& rec : recs) {
@@ -2627,7 +2635,7 @@ TEST_CASE("collector: Mac-shaped run merges apps, brew packages and the presence
     const auto got = collect_with(all_plugins());
     REQUIRE(got.has_value());
     const auto recs = plus_records(got->first);
-    CHECK(recs.size() == 393 + 69 + 1);
+    CHECK(recs.size() == 419 + 69 + 1);
     const std::set<std::string> sources = {"installed_apps.list_inventory",
                                            "pkg_inventory.packages", "pkg_inventory.managers"};
     std::map<std::string, std::size_t> per_source;
@@ -2638,7 +2646,7 @@ TEST_CASE("collector: Mac-shaped run merges apps, brew packages and the presence
         CHECK(sources.count(f[15]) == 1);
         ++per_source[f[15]];
     }
-    CHECK(per_source["installed_apps.list_inventory"] == 393);
+    CHECK(per_source["installed_apps.list_inventory"] == 419);
     CHECK(per_source["pkg_inventory.packages"] == 69);
     CHECK(per_source["pkg_inventory.managers"] == 1);
     // The claimed report hash is the v3 hash over the facets the call holds: one full section each
@@ -2664,7 +2672,7 @@ TEST_CASE("collector: an absent plugin is reported not_collected, the others are
     const auto got = collect_with(m);
     REQUIRE(got.has_value());
     const auto recs = plus_records(got->first);
-    CHECK(recs.size() == 393);
+    CHECK(recs.size() == 419);
     for (const auto& rec : recs)
         CHECK(fields_of(rec)[15] == "installed_apps.list_inventory");
     const auto secs = sections_of(got->first);
@@ -2783,7 +2791,7 @@ TEST_CASE("collector: successful-empty answers are honest-empty full sections",
         const auto got = collect_with(all_plugins());
         REQUIRE(got.has_value());
         const auto recs = plus_records(got->first);
-        CHECK(recs.size() == 393);
+        CHECK(recs.size() == 419);
         for (const auto& rec : recs)
             CHECK(fields_of(rec)[15] == "installed_apps.list_inventory");
         const auto secs = sections_of(got->first);
@@ -2801,7 +2809,7 @@ TEST_CASE("collector: successful-empty answers are honest-empty full sections",
         const auto got = collect_with(all_plugins());
         REQUIRE(got.has_value());
         const auto recs = plus_records(got->first);
-        CHECK(recs.size() == 241 + 137 + msi_sample_mapped_rows());
+        CHECK(recs.size() == ia_sample_mapped_rows() + 137 + msi_sample_mapped_rows());
         std::size_t disabled = 0;
         std::size_t enabled = 0;
         for (const auto& rec : recs) {
@@ -2839,7 +2847,7 @@ TEST_CASE("collector: Windows-shaped run with the real captures", "[sync][collec
     }();
     const auto got = collect_with(all_plugins());
     REQUIRE(got.has_value());
-    CHECK(plus_records(got->first).size() == 241 + 17 + msi_sample_mapped_rows());
+    CHECK(plus_records(got->first).size() == ia_sample_mapped_rows() + 17 + msi_sample_mapped_rows());
 }
 
 TEST_CASE(
@@ -2931,7 +2939,7 @@ TEST_CASE("collector: a constrained managers answer is status-only, even beside 
     CHECK(m->status == "constrained");
     CHECK(m->token == "macos:homebrew_taps:permission_denied");
     CHECK(m->adds.empty());
-    CHECK(plus_records(got->first).size() == 393 + 69); // no managers row
+    CHECK(plus_records(got->first).size() == 419 + 69); // no managers row
     // The facet is not held: it is absent from the claimed report hash.
     std::vector<std::pair<std::string, std::string>> held;
     for (const auto& sec : secs) {
@@ -3437,11 +3445,11 @@ TEST_CASE("characterisation: collector section digests are byte-pinned",
         fake_mac();
         const auto [hashes, report] = digests("mac");
         REQUIRE(hashes.size() == 6);
-        CHECK(hashes.at("installed_apps.list_inventory") == "0fd2f99dae065cffe3253f3e555bb97a2e826bfc530e8421854bd08bd32ca4a5");
-        CHECK(hashes.at("pkg_inventory.packages") == "b53f22af3e3f5021587000b03bcb68d79ce64676f8d943fb398c0fb33d8b6ec3");
+        CHECK(hashes.at("installed_apps.list_inventory") == "7f6ab928ffd3a55da28fccb937c17502b81cc0b1407e88c1b1337b9432c89e86");
+        CHECK(hashes.at("pkg_inventory.packages") == "5f2253ea65deddf2253a7ddf4ca4cce6df17b1c21baf9150da1ceeaa9b2c782a");
         CHECK(hashes.at("pkg_inventory.managers") == "e3131d004316be18633e1e86d3d625fe525ccbe1b8a78b221f0aae3f700adcae");
         check_empty_runtimes(hashes);
-        CHECK(report == "v3:a508a38f2c9263f72443d55556194a7130a7a47de7f6dd11d4e9c2231e04c1cb");
+        CHECK(report == "v3:d8a8d7cd7d8556ee447690f9410435545062cd8c2f742bbc5908e3570b183470");
     }
 #if defined(_WIN32)
     SECTION("Windows-shaped run") {
@@ -3457,11 +3465,11 @@ TEST_CASE("characterisation: collector section digests are byte-pinned",
         fake_windows();
         const auto [hashes, report] = digests("windows");
         REQUIRE(hashes.size() == 6);
-        CHECK(hashes.at("installed_apps.list_inventory") == "eb1a5ae4dcf7738cb9746fd534a72b3b0feb19f643fdd36377a4564ffb93d553");
+        CHECK(hashes.at("installed_apps.list_inventory") == "3a4d9e44e41fa7c91d2e07f2df0c687863bdc3fa42bd78d5914ac20d692cd5d0");
         CHECK(hashes.at("windows_optional_features.list") == "0087ac29fe70cd0b85a5cd15c0a9127fb03794965f04a88164d8536b30afdd23");
         CHECK(hashes.at("msi_packages.list_inventory") == "549d2fa0ebd33cf9ab881077fade8a0252ccf352d0e63c7d38760802afeed3ce");
         check_empty_runtimes(hashes);
-        CHECK(report == "v3:588eab4df5bf5157e07eb9d5df10c114111b1fa6bf33b0daf3daddc5f889de63");
+        CHECK(report == "v3:619940c261b1bc65615c6457e17158764a2d805cb48fc72dfd4ce12393ac66d1");
     }
 #endif
     SECTION("a constrained managers answer drops only the managers facet from the report") {
@@ -3603,7 +3611,7 @@ TEST_CASE("collector: runtimes.python contributes sourced rows; a constrained or
         const auto got = collect_with(all_plugins());
         REQUIRE(got.has_value());
         CHECK(python_records(got->first) == 1);
-        CHECK(plus_records(got->first).size() == 393 + 69 + 1 + 1);
+        CHECK(plus_records(got->first).size() == 419 + 69 + 1 + 1);
     }
     SECTION("escaped pipes in the free-text fields do not cost the sourced row") {
         // Built by the real producer: vendor and install_path go through safe_output_field, so a
@@ -3620,14 +3628,14 @@ TEST_CASE("collector: runtimes.python contributes sourced rows; a constrained or
         const auto got = collect_with(all_plugins());
         REQUIRE(got.has_value());
         CHECK(python_records(got->first) == 1);
-        CHECK(plus_records(got->first).size() == 393 + 69 + 1 + 1);
+        CHECK(plus_records(got->first).size() == 419 + 69 + 1 + 1);
     }
     SECTION("a clean empty read contributes nothing and does not skip the cycle") {
         fake_mac();
         const auto got = collect_with(all_plugins());
         REQUIRE(got.has_value());
         CHECK(python_records(got->first) == 0);
-        CHECK(plus_records(got->first).size() == 393 + 69 + 1);
+        CHECK(plus_records(got->first).size() == 419 + 69 + 1);
     }
     SECTION("a constrained status reports the python facet status-only, even one that carries a row") {
         fake_mac();
@@ -3640,7 +3648,7 @@ TEST_CASE("collector: runtimes.python contributes sourced rows; a constrained or
         const auto got = collect_with(all_plugins());
         REQUIRE(got.has_value());
         CHECK(python_records(got->first) == 0);
-        CHECK(plus_records(got->first).size() == 393 + 69 + 1); // every other source's rows survive
+        CHECK(plus_records(got->first).size() == 419 + 69 + 1); // every other source's rows survive
         const auto secs = sections_of(got->first);
         const V3Sec* py = find_sec(secs, "runtimes.python");
         REQUIRE(py != nullptr);

@@ -108,9 +108,19 @@ cadences.
   | `release` | ✓ | ✓ (empty for native pkgs) | ✓ (pkgrel) | ✓ | — | — | — | — | — | — | revision | commit | — | — | — | — | — | — | — | — | — |
   | `arch` | ✓ | ✓ | — | — | — | — | — | — | — | — | — | ✓ | — | — | — | — | — | — | — | ✓ | — |
   | `publisher` | VENDOR, else PACKAGER, else `via:rpm` | Maintainer, else `via:deb` | `via:apk` | `via:pacman` | Publisher, else `via:windows` | signing leaf CN, else `via:macos` | `via:macos_pkgutil` | `via:brew` | `via:brew` | `Microsoft` | `via:snap` | `via:flatpak` | `Publisher`, else `via:msi` | the `PythonCore` registry tag (Windows), else `via:python` (always on Linux and macOS) | `IBM` | `Microsoft` | the build's self-reported `IMPLEMENTOR`, else `via:jvm` | `via:chocolatey` | `via:winget` | `via:appx` | provider, else signer, else `via:windows`; Linux `via:kernel_module` |
-  | `install_date` | ✓ | — | — | — | ✓ | Last Modified | epoch seconds | epoch seconds (the receipt's install time; formulae only) | — | — | — | — | — | — | — | — | — | — | — | — | ✓ (Windows driver date) |
+  | `install_date` | ✓ | — | — | — | ✓ | — | ✓ (receipt's install time) | ✓ (receipt's install time; formulae only) | — | — | — | — | — | — | — | — | — | — | — | — | ✓ (Windows driver date, real and from 1970 on) |
   | `signature_status` | `signed`/`unsigned` (stored header tags) | — | — | — | — | `signed`/`unsigned`; empty = not read | — | — | — | — | — | — | — | — | — | — | — | — | — | — | `signed`/`unsigned`; empty = unknown |
   | `distro_id` / `distro_version` | ✓ | ✓ | ✓ | ✓ | — | — | — | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
+
+  **`install_date` is `YYYY-MM-DD` or empty.** Windows converts the Uninstall key's
+  `InstallDate` (eight digits). An rpm row, a macOS installer receipt and a Homebrew formula
+  row give the UTC date of the recorded install time, so an install near midnight can read a
+  day earlier or later than the device's local calendar. A device driver row gives the
+  driver date when it is a real date from 1970 on, otherwise empty. Every other row is empty,
+  macOS application, dpkg, apk and pacman rows among them. The agent sends a value that is not
+  such a date as empty, and the server refuses a section that carries one
+  (`bad_install_date`). A macOS application row is empty because
+  `system_profiler`'s Last Modified is a modification time, not an install time.
 
   **`publisher` is never empty.** It is the vendor the source itself declares; when a
   source declares none, it is the label `via:<ecosystem>` (`via:brew`, `via:snap`,
@@ -143,7 +153,7 @@ cadences.
   `pkg_inventory.managers` that records Homebrew itself is present — one row however many prefixes
   exist (`/opt/homebrew` and `/usr/local` on one Mac collapse to one). The formula and cask rows
   are one per prefix, so a formula under both prefixes is two rows, each with its own
-  `install_location`; a formula row's `install_date` is its receipt's install time (a claim the
+  `install_location`; a formula row's `install_date` is the UTC date of its receipt's install time (a claim the
   installing account wrote). A Homebrew a user installed in their own home (`~/homebrew`,
   `~/.homebrew`) is listed by `pkg_inventory.packages` as a `user`-scope row that the sync never
   collects: the sync is machine-scope. A user row carries the package, its version, the home
@@ -340,10 +350,7 @@ cadences.
   (Command Line Tools, XProtect payloads, vendor `.pkg` installs) that never
   appear in `system_profiler`'s GUI-app enumeration. `name` is the receipt's
   reverse-domain identifier (`com.apple.pkg.CLTools_Executables`), not a
-  display name. `install_date` is the receipt's raw **UNIX epoch seconds**,
-  the only form `pkgutil --pkg-info` reports — deliberately carried through
-  verbatim under the honest-empty contract rather than reformatted into a
-  precision the receipt never recorded. Bounded at 5000 receipts per collection,
+  display name. `install_date` is the UTC date of the receipt's install time. Bounded at 5000 receipts per collection,
   again a runaway guard rather than a routine limit.
 
   **On every OS, degraded collections are reported, not published.** If
@@ -893,7 +900,7 @@ section that broke the blob v3 grammar, and the warn-level server log line "v3 s
 refused" names the agent and the reason. The reason is one of `unknown_facet`, `duplicate_facet`,
 `unknown_status`, `rows_in_status_only`, `delete_in_full`, `wrong_record_for_facet`,
 `source_mismatch`, `unknown_record`, `bad_record`, `bad_row_hash`, `bad_version_source`,
-`bad_attributes`, `row_cap`, `nul_byte` or `unterminated`. The agent resends the same bytes, so a
+`bad_attributes`, `bad_install_date`, `row_cap`, `nul_byte` or `unterminated`. The agent resends the same bytes, so a
 refusal never clears on its own, and the refused facet keeps its previous rows and section hash (its rows go stale; nothing is
 deleted) until the agent is fixed. The one exception is a device's first v3 call that applies a section: its v2 rows were
 already replaced, so a facet refused then has no rows to keep. `facet="unknown"` on the counter means the server does not
