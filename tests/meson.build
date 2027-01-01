@@ -5954,6 +5954,15 @@ test('agent tag key custody lexical gate',
   timeout: 30,
 )
 
+# No production header includes auth.hpp, so a change to AuthManager does not
+# recompile files that only need the value types. Carries its own self-test.
+test('auth header include lexical gate',
+  _python3_test,
+  args: [files('test_auth_header_includes_lexical.py')],
+  suite: 'server',
+  timeout: 30,
+)
+
 # ADR-3008: plugin code makes no direct call to the Windows APIs agent-core bounds, never includes
 # the single-flight driver or names a win_*.hpp test seam, and its bounded_call sites are frozen
 # file by file. Lexical; carries its own mutation self-test.
