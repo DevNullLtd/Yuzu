@@ -128,6 +128,8 @@ Pipe-delimited rows, one per application, written via `write_output()`. Every fi
 
 **Parsing `list` rows.** `app|name|version|publisher|install_date|install_location|bundle_id` — seven escape-aware tokens. Split `output` on newlines first (one response can carry many rows); split each line on `|` not preceded by `\`, then decode `\|` to `|`; `\` never otherwise appears (folded to `/`, which makes a UNC path `//srv/share` and is not reversible), CR/LF are folded to a space, and the raw value is cut at 4 KiB before escaping, so an emitted field can be up to 8 KiB. `-` means empty or not applicable. A macOS `list` may lead with a `warning|bundle_id_*` row; ignore lines whose first token is not `app`. Agents older than plugin 1.2.0 emit five tokens and do not escape `|`, so a row from one can split into any count: accept a row only when it has exactly 5 or exactly 7 tokens under the escape-aware split, reject any other count, and read the sixth/seventh columns only for agents known to be on plugin >= 1.2.0. REST and MCP return this text verbatim; only the dashboard decodes `\|`, inside its merged cell.
 
+**Install dates in `list_inventory` rows.** The date is `YYYY-MM-DD` or empty. Windows converts the Uninstall key's `InstallDate` (eight digits; anything else is empty). A Linux rpm row and a macOS installer receipt give the UTC date of the recorded install time, as does a Homebrew formula row of the daily sync (collected by `pkg_inventory`). A macOS application row is empty: `system_profiler`'s Last Modified is a modification time, not an install time. dpkg, pacman and apk rows carry no date. The agent's daily-sync writer leaves a date that is not in this form empty, and the server refuses a daily-sync section that holds one (`bad_install_date`). `list` and `list_per_user` report the OS's own text: the registry `InstallDate` on Windows, rpm's formatted time on rpm-based Linux and the `system_profiler` Last Modified date on macOS.
+
 <!-- BEGIN GENERATED: plugin-doc-gen outputs -->
 **`crossplatform.software.inventory` — `name|version|publisher|install_date|install_location|bundle_id`**
 
@@ -184,135 +186,126 @@ Provenance and completeness are agent-log only (the wire carries the status enum
 - **Daily-sync typed store.** `list_inventory` is never dispatched through `execute_instruction` — it has no definition. The agent's own `SyncSource` (`make_installed_software_source` in `sync_source_installed_software.cpp`) runs it every 24 hours as one section of the sectioned (v3) installed-software report (the first report in full, then a row-hash delta, then nothing while unchanged) and pushes it to the server's typed `SoftwareInventoryStore` (ADR-0016), served fleet-wide at `GET /api/v1/inventory/software` gated on `Inventory:Read`.
 - **Publisher derivation in `list_inventory` rows.** rpm: the package's `VENDOR` tag, falling back to `PACKAGER` (a person or a build-system address) only when the vendor is unset; deb: `Maintainer`; a tab, pipe or newline inside one of these free-text fields neither truncates the value nor splits or drops the row (the separators are stripped from an `inv` row, or escaped in a `list` row, when it is formatted); Windows: the Uninstall key's `Publisher`; macOS apps: the signing certificate's leaf common name; pacman, apk and macOS installer receipts: none (`pacman -Q` and `apk info -v` list no vendor, and a receipt's reverse-domain id is an identifier, not a vendor). Where the row carries none, the daily sync writes the origin label `via:<ecosystem>` (`via:deb`, `via:pacman`, `via:apk`, `via:windows`, `via:macos`, `via:macos_pkgutil`, `via:rpm`), which the server treats as no vendor. The `list`, `query` and `list_per_user` rows carry `-` for a missing publisher. The Linux rows come from the dpkg and rpm databases directly, so no field can shift between columns whatever bytes a package carries.
 - **Not consumed by** Echo, DEX, or metrics — no reference to `installed_apps`/`crossplatform.software.*` was found in the Echo or DEX collector sources.
-- **Sensitivity.** `list_per_user`/`list_inventory` rows carry per-account software names/versions/publishers, and `list_per_user`'s `username` field is a resolved local account name (not a raw SID) — a per-person installed-software inventory; `list`/`query`/`list_inventory` alone already name specific installed software (`name`/`version`/`publisher`) even at machine scope. `list`'s `install_location` (and the raw fourteenth token of a `list_inventory` row dispatched directly as a command, which only the daily-sync writer minimises) names a user's home directory when an application is installed under it (`/Users/<account>/Applications/…`, `/Users/<account>/Library/…` — 4 of 323 rows in the macOS capture), or `C:/Users/<name>/...` on Windows; the macOS count is from an unprivileged capture — the root daemon may list every account's `~/Applications`; the committed sample redacts the account to `jsmith`.
+- **Sensitivity.** `list_per_user`/`list_inventory` rows carry per-account software names/versions/publishers, and `list_per_user`'s `username` field is a resolved local account name (not a raw SID) — a per-person installed-software inventory; `list`/`query`/`list_inventory` alone already name specific installed software (`name`/`version`/`publisher`) even at machine scope. `list`'s `install_location` (and the raw fourteenth token of a `list_inventory` row dispatched directly as a command, which only the daily-sync writer minimises) names a user's home directory when an application is installed under it (`/Users/<account>/Applications/…`, `/Users/<account>/Library/…` — 7 of 349 rows in the macOS capture), or `C:/Users/<name>/...` on Windows; the macOS count is from an unprivileged capture — the root daemon may list every account's `~/Applications`; the committed sample redacts the account to `jsmith`.
 - **Siblings:** `msi_packages.*` (Windows-only MSI package detail) and `license_scan.list` (software-licence/entitlement detection) — grouped alongside `installed_apps` in the privilege model's read-only row (`docs/agent-privilege-model.md`).
 - **MCP / REST.** Discover: `discover_plugins` (summary) → `yuzu://plugin-docs` (this page as data) → `discover_instructions` / `get_definition("crossplatform.software.inventory")`. Run: `execute_instruction {definition_id, parameters}`. Read: `/api/v1/responses/{id}` for `list`/`query`/`list_per_user`; `list_inventory`'s daily-sync output instead lands at `GET /api/v1/inventory/software`, since it carries no definition and is never dispatched through `execute_instruction`.
 
 ## Sample output
 
-> **Capture predates a row-format change.** The Windows sample below was captured before `list` stopped folding every backslash to `/`: current agents keep interior backslashes (`C:\Program Files\7-Zip/` for an install location ending in a backslash). The sample shows `/` and awaits a Windows recapture.
-
 <!-- BEGIN GENERATED: plugin-doc-gen samples -->
-**Windows** — captured: windows Windows 10.0.26200 x86_64 · bare-metal · 2026-09-21 · LocalSystem (elevated; profile name redacted to jsmith) · leg-hash 41d3c7502afe
+**Windows** — captured: windows Windows 10.0.26300 x86_64 · bare-metal · 2026-12-30 · LocalSystem (elevated; profile name redacted to jsmith) · leg-hash 41d3c7502afe
 
 ```
 == action=list
-app|7-Zip 26.02 (x64)|26.02|Igor Pavlov|-|C:/Program Files/7-Zip/|-
-app|Age of Empires II: Definitive Edition|-|Forgotten Empires|-|D:/SteamLibrary/steamapps/common/AoE2DE|-
-app|Application Verifier x64 External Package (DesktopEditions)|10.1.26100.7705|Microsoft|20260617|-|-
-app|Application Verifier x64 External Package (OnecoreUAP)|10.1.26100.7705|Microsoft|20260617|-|-
-app|BCD and Boot|10.1.22621.5337|Microsoft|20260908|-|-
-app|Baldur's Gate 3|-|Larian Studios|-|D:/SteamLibrary/steamapps/common/Baldurs Gate 3|-
-app|Battle.net|-|Blizzard Entertainment|-|C:/Program Files (x86)/Battle.net|-
-app|CCleaner 7|7.11.1522.1958|Piriform|-|C:/Program Files/Piriform/CCleaner 7|-
-app|CMake|4.3.3|Kitware|20260617|C:/Program Files/CMake/|-
-app|Cities: Skylines II|-|Colossal Order Ltd.|-|D:/SteamLibrary/steamapps/common/Cities Skylines II|-
-app|Crusader Kings III|-|Paradox Development Studio|-|D:/SteamLibrary/steamapps/common/Crusader Kings III|-
-app|DayZ|-|Bohemia Interactive|-|D:/SteamLibrary/steamapps/common/DayZ|-
-… 12 of 241 rows shown
+app|7-Zip 26.04 (x64 edition)|26.04.00.0|Igor Pavlov|20261012|-|-
+app|7-Zip 26.05 (x64)|26.05|Igor Pavlov|-|C:\Program Files\7-Zip/|-
+app|AMD Chipset Software|5.11.14.2053|Advanced Micro Devices, Inc.|-|-|-
+app|AMD DVR64|1.0.2|Advanced Micro Devices, Inc.|20250823|-|-
+app|AMD GPIO2 Driver|2.2.0.130|Advanced Micro Devices, Inc.|20250823|C:\AMD\Chipset_Software\Binaries\GPIO2 Driver/|-
+app|AMD Install Manager|26.20.26316.0352|Advanced Micro Devices, Inc.|20261113|C:\Program Files\AMD\AMDInstallManager/|-
+app|AMD Interface Driver|2.0.0.14|Advanced Micro Devices, Inc.|20250823|C:\AMD\Chipset_Software\Binaries\Interface_Driver/|-
+app|AMD MicroPEP Driver|1.0.42.0|Advanced Micro Devices, Inc.|20250823|C:\AMD\Chipset_Software\Binaries\UPEP Driver/|-
+app|AMD PSP Driver|5.25.0.0|Advanced Micro Devices, Inc.|20250823|C:\AMD\Chipset_Software\Binaries\PSP Driver/|-
+app|AMD Settings|2025.0526.0334.2068|Advanced Micro Devices, Inc.|20250823|-|-
+app|AMD Software|25.6.1|Advanced Micro Devices, Inc.|-|C:\Program Files\AMD\CIM\BIN64|-
+app|AMD WVR64|1.0.2|Advanced Micro Devices, Inc.|20250823|-|-
+… 12 of 159 rows shown
 [result_status] UNDECLARED / UNKNOWN
 
 == action=query name=Microsoft
 found|true
-app|Microsoft .NET Host - 6.0.11 (x64)|48.47.50420|Microsoft Corporation
-app|Microsoft .NET Host - 6.0.20 (x86)|48.83.63169|Microsoft Corporation
-app|Microsoft .NET Host - 8.0.28 (x64)|64.112.53549|Microsoft Corporation
-app|Microsoft .NET Host - 8.0.28 (x86)|64.112.53549|Microsoft Corporation
-app|Microsoft .NET Host FX Resolver - 6.0.11 (x64)|48.47.50420|Microsoft Corporation
-app|Microsoft .NET Host FX Resolver - 6.0.20 (x86)|48.83.63169|Microsoft Corporation
-app|Microsoft .NET Host FX Resolver - 8.0.28 (x64)|64.112.53549|Microsoft Corporation
-app|Microsoft .NET Host FX Resolver - 8.0.28 (x86)|64.112.53549|Microsoft Corporation
-app|Microsoft .NET Runtime - 6.0.11 (x64)|48.47.50420|Microsoft Corporation
-app|Microsoft .NET Runtime - 6.0.20 (x86)|48.83.63169|Microsoft Corporation
-app|Microsoft .NET Runtime - 8.0.28 (x64)|64.112.53549|Microsoft Corporation
-… 12 of 57 rows shown
+app|Microsoft .NET Host - 8.0.33 (x64)|64.132.61667|Microsoft Corporation
+app|Microsoft .NET Host - 8.0.33 (x86)|64.132.61667|Microsoft Corporation
+app|Microsoft .NET Host - 9.0.22 (x64)|72.88.61666|Microsoft Corporation
+app|Microsoft .NET Host - 9.0.22 (x86)|72.88.61666|Microsoft Corporation
+app|Microsoft .NET Host FX Resolver - 8.0.33 (x64)|64.132.61667|Microsoft Corporation
+app|Microsoft .NET Host FX Resolver - 8.0.33 (x86)|64.132.61667|Microsoft Corporation
+app|Microsoft .NET Host FX Resolver - 9.0.22 (x64)|72.88.61666|Microsoft Corporation
+app|Microsoft .NET Host FX Resolver - 9.0.22 (x86)|72.88.61666|Microsoft Corporation
+app|Microsoft .NET Runtime - 8.0.33 (x64)|64.132.61667|Microsoft Corporation
+app|Microsoft .NET Runtime - 8.0.33 (x64)|8.0.33.36622|Microsoft Corporation
+app|Microsoft .NET Runtime - 8.0.33 (x86)|64.132.61667|Microsoft Corporation
+… 12 of 33 rows shown
 [result_status] UNDECLARED / UNKNOWN
 
 == action=list_per_user
-user_app|jsmith|Signal 8.18.0|8.18.0|Signal Messenger, LLC|-
-user_app|jsmith|Discord|1.0.9255|Discord Inc.|20212118
-user_app|jsmith|NordPass|7.9.5|NordPass Team|-
-user_app|jsmith|Inno Setup version 6.7.3|6.7.3|jrsoftware.org|20260714
-user_app|jsmith|ninja|1.13.2|ninja-build|20260617
-user_app|jsmith|Node.js (LTS)|24.16.0|Node.js Foundation|20260617
-user_app|jsmith|Microsoft Visual Studio Code (User)|1.128.1|Microsoft Corporation|20260715
-user_app|jsmith|Python 3.12.10 (64-bit)|3.12.10150.0|Python Software Foundation|-
-user_app|jsmith|MSYS2|20260611|The MSYS2 Developers|Wed Jun 17 17:28:18 2026
-user_app|jsmith|Paradox Launcher v2|1.0.0.0|Paradox Interactive|-
+user_app|jsmith|Inno Setup version 6.7.3|6.7.3|jrsoftware.org|20261029
+user_app|jsmith|Photos|26.218.1108.0006|Microsoft Corporation|-
+user_app|jsmith|Microsoft OneDrive|26.218.1108.0006|Microsoft Corporation|-
+user_app|jsmith|Python 3.14.6 (64-bit)|3.14.6150.0|Python Software Foundation|-
 [result_status] UNDECLARED / UNKNOWN
 
 == action=list_inventory
-inv|7-Zip 26.02 (x64)|26.02|Igor Pavlov||app|windows||||||
-inv|Age of Empires II: Definitive Edition||Forgotten Empires||app|windows||||||
-inv|Application Verifier x64 External Package (DesktopEditions)|10.1.26100.7705|Microsoft|20260617|app|windows||||||
-inv|Application Verifier x64 External Package (OnecoreUAP)|10.1.26100.7705|Microsoft|20260617|app|windows||||||
-inv|BCD and Boot|10.1.22621.5337|Microsoft|20260908|app|windows||||||
-inv|Baldur's Gate 3||Larian Studios||app|windows||||||
-inv|Battle.net||Blizzard Entertainment||app|windows||||||
-inv|CCleaner 7|7.11.1522.1958|Piriform||app|windows||||||
-inv|CMake|4.3.3|Kitware|20260617|app|windows||||||
-inv|Cities: Skylines II||Colossal Order Ltd.||app|windows||||||
-inv|Crusader Kings III||Paradox Development Studio||app|windows||||||
-inv|DayZ||Bohemia Interactive||app|windows||||||
-… 12 of 241 rows shown
-[result_status] UNDECLARED / UNKNOWN
+inv|7-Zip 26.04 (x64 edition)|26.04.00.0|Igor Pavlov|2026-10-12|app|windows|||||||
+inv|7-Zip 26.05 (x64)|26.05|Igor Pavlov||app|windows|||||||C:\Program Files\7-Zip\
+inv|AMD Chipset Software|5.11.14.2053|Advanced Micro Devices, Inc.||app|windows|||||||
+inv|AMD DVR64|1.0.2|Advanced Micro Devices, Inc.|2025-08-23|app|windows|||||||
+inv|AMD GPIO2 Driver|2.2.0.130|Advanced Micro Devices, Inc.|2025-08-23|app|windows|||||||C:\AMD\Chipset_Software\Binaries\GPIO2 Driver\
+inv|AMD Install Manager|26.20.26316.0352|Advanced Micro Devices, Inc.|2026-11-13|app|windows|||||||C:\Program Files\AMD\AMDInstallManager\
+inv|AMD Interface Driver|2.0.0.14|Advanced Micro Devices, Inc.|2025-08-23|app|windows|||||||C:\AMD\Chipset_Software\Binaries\Interface_Driver\
+inv|AMD MicroPEP Driver|1.0.42.0|Advanced Micro Devices, Inc.|2025-08-23|app|windows|||||||C:\AMD\Chipset_Software\Binaries\UPEP Driver\
+inv|AMD PSP Driver|5.25.0.0|Advanced Micro Devices, Inc.|2025-08-23|app|windows|||||||C:\AMD\Chipset_Software\Binaries\PSP Driver\
+inv|AMD Settings|2025.0526.0334.2068|Advanced Micro Devices, Inc.|2025-08-23|app|windows|||||||
+inv|AMD Software|25.6.1|Advanced Micro Devices, Inc.||app|windows|||||||C:\Program Files\AMD\CIM\BIN64
+inv|AMD WVR64|1.0.2|Advanced Micro Devices, Inc.|2025-08-23|app|windows|||||||
+… 12 of 159 rows shown
+[result_status] OK / FULL
 ```
 
-**macOS** — captured: macos macOS 26.6.2 arm64 · bare-metal · 2026-09-21 · euid 501 (account redacted to jsmith; user-profile paths redacted) · leg-hash 41d3c7502afe
+**macOS** — captured: macos macOS 27.3.1 arm64 · bare-metal · 2026-12-29 · euid 501 (account redacted to jsmith; user-profile paths redacted) · leg-hash 41d3c7502afe
 
 ```
 == action=list
-app|50onPaletteServer|1.1.0|-|13/08/2026, 03:51|/System/Library/Input Methods/50onPaletteServer.app|com.apple.50onPaletteIM
-app|ABAssistantService|14.0|-|13/08/2026, 03:51|/System/Library/Frameworks/AddressBook.framework/Versions/A/Helpers/ABAssistantService.app|com.apple.ABAssistantService
-app|AMSEngagementViewService|1.0|-|13/08/2026, 03:51|/System/Library/PrivateFrameworks/AppleMediaServicesUI.framework/Versions/A/Resources/AMSEngagementViewService.app|com.apple.AMSEngagementViewService
-app|AOSAlertManager|1.07|-|13/08/2026, 03:51|/System/Library/PrivateFrameworks/AOSKit.framework/Versions/A/Helpers/AOSAlertManager.app|com.apple.AOSAlertManager
-app|AOSHeartbeat|1.07|-|13/08/2026, 03:51|/System/Library/PrivateFrameworks/AOSKit.framework/Versions/A/Helpers/AOSHeartbeat.app|com.apple.AOSHeartbeat
-app|AOSPushRelay|1.07|-|13/08/2026, 03:51|/System/Library/PrivateFrameworks/AOSKit.framework/Versions/A/Helpers/AOSPushRelay.app|com.apple.AOSPushRelay
-app|AOSUIPrefPaneLauncher|1.0|-|13/08/2026, 03:51|/System/Library/CoreServices/AOSUIPrefPaneLauncher.app|com.apple.AOSUIPrefPaneLauncher
-app|ARDAgent|3.9.8|-|13/08/2026, 03:51|/System/Library/CoreServices/RemoteManagement/ARDAgent.app|com.apple.RemoteDesktopAgent
-app|AVB Configuration|1440.7|-|13/08/2026, 03:51|/System/Library/CoreServices/AVB Configuration.app|com.apple.AVB-Audio-Configuration
-app|AXVisualSupportAgent|1.0|-|13/08/2026, 03:51|/System/Library/PrivateFrameworks/UniversalAccess.framework/Versions/A/Resources/AXVisualSupportAgent.app|com.apple.accessibility.AXVisualSupportAgent
-app|About This Mac|1.0|-|13/08/2026, 03:51|/System/Library/CoreServices/Applications/About This Mac.app|com.apple.AboutThisMacLauncher
-app|Accessibility Reader|1.0|-|13/08/2026, 03:51|/System/Library/CoreServices/Accessibility Reader.app|com.apple.accessibility.AccessibilityReader
-… 12 of 323 rows shown
-[result_status] UNDECLARED / UNKNOWN
+app|50onPaletteServer|1.1.0|-|18/12/2026, 23:37|/System/Library/Input Methods/50onPaletteServer.app|com.apple.50onPaletteIM
+app|ABAssistantService|14.0|-|18/12/2026, 23:37|/System/Library/Frameworks/AddressBook.framework/Versions/A/Helpers/ABAssistantService.app|com.apple.ABAssistantService
+app|AMSEngagementViewService|1.0|-|18/12/2026, 23:37|/System/Library/PrivateFrameworks/AppleMediaServicesUI.framework/Versions/A/Resources/AMSEngagementViewService.app|com.apple.AMSEngagementViewService
+app|AOSAlertManager|1.07|-|18/12/2026, 23:37|/System/Library/PrivateFrameworks/AOSKit.framework/Versions/A/Helpers/AOSAlertManager.app|com.apple.AOSAlertManager
+app|AOSHeartbeat|1.07|-|18/12/2026, 23:37|/System/Library/PrivateFrameworks/AOSKit.framework/Versions/A/Helpers/AOSHeartbeat.app|com.apple.AOSHeartbeat
+app|AOSPushRelay|1.07|-|18/12/2026, 23:37|/System/Library/PrivateFrameworks/AOSKit.framework/Versions/A/Helpers/AOSPushRelay.app|com.apple.AOSPushRelay
+app|AOSUIPrefPaneLauncher|1.0|-|18/12/2026, 23:37|/System/Library/CoreServices/AOSUIPrefPaneLauncher.app|com.apple.AOSUIPrefPaneLauncher
+app|ARDAgent|3.9.8|-|18/12/2026, 23:37|/System/Library/CoreServices/RemoteManagement/ARDAgent.app|com.apple.RemoteDesktopAgent
+app|AVB Configuration|1520.3|-|18/12/2026, 23:37|/System/Library/CoreServices/AVB Configuration.app|com.apple.AVB-Audio-Configuration
+app|AXVisualSupportAgent|1.0|-|18/12/2026, 23:37|/System/Library/PrivateFrameworks/UniversalAccess.framework/Versions/A/Resources/AXVisualSupportAgent.app|com.apple.accessibility.AXVisualSupportAgent
+app|About This Mac|1.0|-|18/12/2026, 23:37|/System/Library/CoreServices/Applications/About This Mac.app|com.apple.AboutThisMacLauncher
+app|Accessibility Reader|1.0|-|18/12/2026, 23:37|/System/Library/CoreServices/Accessibility Reader.app|com.apple.accessibility.AccessibilityReader
+… 12 of 349 rows shown
+[result_status] OK / FULL
 
 == action=query name=bash
 found|false
 [result_status] UNDECLARED / UNKNOWN
 
 == action=list_per_user
-user_app|system|50onPaletteServer|1.1.0|-|13/08/2026, 03:51
-user_app|system|ABAssistantService|14.0|-|13/08/2026, 03:51
-user_app|system|AMSEngagementViewService|1.0|-|13/08/2026, 03:51
-user_app|system|AOSAlertManager|1.07|-|13/08/2026, 03:51
-user_app|system|AOSHeartbeat|1.07|-|13/08/2026, 03:51
-user_app|system|AOSPushRelay|1.07|-|13/08/2026, 03:51
-user_app|system|AOSUIPrefPaneLauncher|1.0|-|13/08/2026, 03:51
-user_app|system|ARDAgent|3.9.8|-|13/08/2026, 03:51
-user_app|system|AVB Configuration|1440.7|-|13/08/2026, 03:51
-user_app|system|AXVisualSupportAgent|1.0|-|13/08/2026, 03:51
-user_app|system|About This Mac|1.0|-|13/08/2026, 03:51
-user_app|system|Accessibility Reader|1.0|-|13/08/2026, 03:51
-… 12 of 324 rows shown
+user_app|system|50onPaletteServer|1.1.0|-|18/12/2026, 23:37
+user_app|system|ABAssistantService|14.0|-|18/12/2026, 23:37
+user_app|system|AMSEngagementViewService|1.0|-|18/12/2026, 23:37
+user_app|system|AOSAlertManager|1.07|-|18/12/2026, 23:37
+user_app|system|AOSHeartbeat|1.07|-|18/12/2026, 23:37
+user_app|system|AOSPushRelay|1.07|-|18/12/2026, 23:37
+user_app|system|AOSUIPrefPaneLauncher|1.0|-|18/12/2026, 23:37
+user_app|system|ARDAgent|3.9.8|-|18/12/2026, 23:37
+user_app|system|AVB Configuration|1520.3|-|18/12/2026, 23:37
+user_app|system|AXVisualSupportAgent|1.0|-|18/12/2026, 23:37
+user_app|system|About This Mac|1.0|-|18/12/2026, 23:37
+user_app|system|Accessibility Reader|1.0|-|18/12/2026, 23:37
+… 12 of 349 rows shown
 [result_status] UNDECLARED / UNKNOWN
-[rc] 1
 
 == action=list_inventory
-inv|Time Machine|1.3|macOS Software Signing|13/08/2026, 03:51|app|macos||||signed||
-inv|Tips|26.6|macOS Software Signing|13/08/2026, 03:51|app|macos||||signed||
-inv|Activity Monitor|10.14|macOS Software Signing|13/08/2026, 03:51|app|macos||||signed||
-inv|AirPort Utility|6.3.9|macOS Software Signing|13/08/2026, 03:51|app|macos||||signed||
-inv|Audio MIDI Setup|3.8|macOS Software Signing|13/08/2026, 03:51|app|macos||||signed||
-inv|Bluetooth File Exchange|9.0|macOS Software Signing|13/08/2026, 03:51|app|macos||||signed||
-inv|Boot Camp Assistant|6.1.0|macOS Software Signing|13/08/2026, 03:51|app|macos||||signed||
-inv|ColorSync Utility|12.2.0|macOS Software Signing|13/08/2026, 03:51|app|macos||||signed||
-inv|Console|1.1|macOS Software Signing|13/08/2026, 03:51|app|macos||||signed||
-inv|Digital Colour Meter|6.11|macOS Software Signing|13/08/2026, 03:51|app|macos||||signed||
-inv|Disk Utility|22.7|macOS Software Signing|13/08/2026, 03:51|app|macos||||signed||
-inv|Grapher|2.8|macOS Software Signing|13/08/2026, 03:51|app|macos||||signed||
-… 12 of 393 rows shown
-[result_status] UNDECLARED / UNKNOWN
+inv|TextEdit|1.21|macOS Software Signing||app|macos||||signed|||/System/Applications/TextEdit.app
+inv|Time Machine|1.3|macOS Software Signing||app|macos||||signed|||/System/Applications/Time Machine.app
+inv|Tips|27.3|macOS Software Signing||app|macos||||signed|||/System/Applications/Tips.app
+inv|Activity Monitor|10.14|macOS Software Signing||app|macos||||signed|||/System/Applications/Utilities/Activity Monitor.app
+inv|AirPort Utility|6.3.9|macOS Software Signing||app|macos||||signed|||/System/Applications/Utilities/AirPort Utility.app
+inv|Audio MIDI Setup|3.9|macOS Software Signing||app|macos||||signed|||/System/Applications/Utilities/Audio MIDI Setup.app
+inv|Bluetooth File Exchange|9.0|macOS Software Signing||app|macos||||signed|||/System/Applications/Utilities/Bluetooth File Exchange.app
+inv|ColorSync Utility|12.2.0|macOS Software Signing||app|macos||||signed|||/System/Applications/Utilities/ColorSync Utility.app
+inv|Console|1.1|macOS Software Signing||app|macos||||signed|||/System/Applications/Utilities/Console.app
+inv|Digital Colour Meter|6.12|macOS Software Signing||app|macos||||signed|||/System/Applications/Utilities/Digital Color Meter.app
+inv|Disk Utility|22.7|macOS Software Signing||app|macos||||signed|||/System/Applications/Utilities/Disk Utility.app
+inv|Grapher|2.8|macOS Software Signing||app|macos||||signed|||/System/Applications/Utilities/Grapher.app
+… 12 of 419 rows shown
+[result_status] OK / FULL
 ```
 
 **Linux** — captured: linux Ubuntu 26.04.1 LTS x86_64 · container · 2026-11-20 · euid 0 (maintainer e-mail redacted to user@example.com) · leg-hash 41d3c7502afe

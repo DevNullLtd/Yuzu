@@ -123,6 +123,7 @@ A separate, narrower shape applies to ordinary mutation routes that audit a chan
   - [Guaranteed State](#guaranteed-state)
   - [File Search Jobs](#file-search-jobs)
   - [Outbound Connections](#outbound-connections)
+  - [Outbound Packs](#outbound-packs)
   - [Outbound Requests](#outbound-requests)
 - [Legacy API Endpoints](#legacy-api-endpoints)
   - [Commands](#commands)
@@ -7774,7 +7775,7 @@ corresponding webhook's secret via this store first.
 payload is transmitted in cleartext. Production deployments should use `https://` only. The
 store accepts `http://` for development convenience — same posture as Offload Targets below.
 
-**Destination addresses (#4816).** A URL whose host is link-local (`169.254.0.0/16`, which holds the cloud metadata address `169.254.169.254`, and `fe80::/10`), another cloud-metadata address (`168.63.129.16`, the Alibaba Cloud metadata address, `fd00:ec2::254`), unspecified (`0.0.0.0/8`, `::`), multicast or reserved (`240.0.0.0/4`) is refused with `400` at create when it is written as a literal address, **including numeric spellings the operating system accepts** (`2852039166`, `0xa9fea9fe`, `0251.0376.0251.0376`, `0`; such a spelling is refused outright, so a loopback spelling like `127.1` is refused too: write `127.0.0.1`). The refusal is audited as `webhook.create` / `offload_target.create` `denied` with detail `destination_refused`, distinct from a malformed-URL row. At delivery the host name is resolved **once**, every returned address is judged (an IPv4-mapped, NAT64 or 6to4 form by its embedded IPv4 address), and the connection is pinned to the address that was judged, so a DNS answer that changes between the check and the connect cannot reach a refused address. A delivery whose destination is in that tier, or whose name does not resolve, is not attempted and is recorded in the delivery log with `error` `destination_refused` or `destination_unresolved`, counted in `yuzu_server_webhook_delivery_refused_total{cause}` / `yuzu_server_offload_delivery_refused_total{cause}` (not in the `_failed_total` counters), and written to the audit log as `webhook.delivery.declined` / `offload_target.delivery.declined` (at most one row per target per five minutes). A host that answers both IPv4 and IPv6 is tried address by address, IPv4 first, each address judged. Loopback and private ranges (RFC 1918, carrier-grade NAT, unique-local) are **not** refused by this build; an opt-in policy for those is tracked in #4816.
+**Destination addresses (#4816).** A URL whose host is link-local (`169.254.0.0/16`, which holds the cloud metadata address `169.254.169.254`, and `fe80::/10`), another cloud-metadata address (`100.100.100.200`, `168.63.129.16`, `192.0.0.192`, all of `fd00:ec2::/32`, `fd20:ce::254`, `fd00:c1::a9fe:a9fe`), unspecified (`0.0.0.0/8`, `::`), multicast or reserved (`240.0.0.0/4`) is refused with `400` at create when it is written as a literal address, **including numeric spellings the operating system accepts** (`2852039166`, `0xa9fea9fe`, `0251.0376.0251.0376`, `0`; such a spelling is refused outright, so a loopback spelling like `127.1` is refused too: write `127.0.0.1`). The refusal is audited as `webhook.create` / `offload_target.create` `denied` with detail `destination_refused`, distinct from a malformed-URL row. At delivery the host name is resolved **once**, every returned address is judged (an IPv4-mapped, NAT64 or 6to4 form by its embedded IPv4 address), and the connection is pinned to the address that was judged, so a DNS answer that changes between the check and the connect cannot reach a refused address. A delivery whose destination is in that tier, or whose name does not resolve, is not attempted and is recorded in the delivery log with `error` `destination_refused` or `destination_unresolved`, counted in `yuzu_server_webhook_delivery_refused_total{cause}` / `yuzu_server_offload_delivery_refused_total{cause}` (not in the `_failed_total` counters), and written to the audit log as `webhook.delivery.declined` / `offload_target.delivery.declined` (at most one row per target per five minutes). A host that answers both IPv4 and IPv6 is tried address by address, IPv4 first, each address judged. Loopback and private ranges (RFC 1918, carrier-grade NAT, unique-local) are **not** refused by this build; an opt-in policy for those is tracked in #4816.
 
 **URL rules.** A URL with embedded credentials (`https://user:pass@host`) or with control bytes
 (any byte below 0x20, including tab, CR, LF and NUL, and DEL) in the URL or in `event_types` is refused with `400` and nothing is stored. The
@@ -10300,7 +10301,7 @@ Omit `name` and `agent_id` for a fleet-wide scan. A parameter that is not valid 
        "install_location": "", "instance_key": "3f1c9a0e5b7d2c48a1e6f0d9b4c7a2e5d8f1b3c6a9e2d5f8b1c4e7a0d3f6b9c2",
        "purl": "pkg:rpm/fedora/bash@5.2.21-3.fc40?arch=x86_64&distro=fedora-40", "package_id": ""},
       {"agent_id": "agent-002", "name": "bash", "version": "5.2.26", "publisher": "via:brew",
-       "install_date": "1767225600", "kind": "pkg", "ecosystem": "brew", "epoch": "",
+       "install_date": "2026-01-01", "kind": "pkg", "ecosystem": "brew", "epoch": "",
        "release": "", "arch": "", "signature_status": "", "distro_id": "", "distro_version": "",
        "source": "pkg_inventory.packages",
        "hostname": null, "last_seen": 1767139200, "status": "unconfirmed",
@@ -11189,7 +11190,7 @@ Registers a CA and its CRL URLs. `PUT` replaces a source with the same body. `PU
 - `name`: 1 to 128 bytes of UTF-8 without control characters (free text, escaped on render).
 - `ca_certificates`: 1 to 8 PEM `CERTIFICATE` blocks, one per string, nothing else in the string. Each must parse, be a CA (`basicConstraints` `cA=TRUE`) and carry `cRLSign` if it has a key usage extension. **All must share one subject Name**: a source is one CA, and several keys let a CA renewal keep verifying. The server keeps each certificate's SHA-256, subject key identifier and public-key hash, and the subject Name hash.
 - `crl_urls`: 1 to 8 objects. `url` is `http` or `https`, with a host, no userinfo, no fragment, at most 2,048 bytes, ASCII only (give an internationalised host as punycode); `file:`, LDAP, UNC and anything else is refused.
-- **The host is resolved at registration**, and every address it resolves to is classified. **Refused with no override** (also by the fetcher on every fetch): unspecified, link-local, cloud-metadata, multicast and reserved addresses, **loopback**, and **every address this server is bound to or listening on** (a wildcard bind covers every local interface address). In an HA deployment the last refusal covers only the replica that handled the request, not the other replicas' addresses; only an administrator can register a URL, so reaching another replica's listener needs an administrator to name it.
+- **The host is resolved at registration**, and every address it resolves to is classified. **Refused with no override** (also by the fetcher on every fetch): unspecified, link-local, cloud-metadata, multicast and reserved addresses, **loopback**, and **every address of this machine** (every unicast address of every local network interface, read each time, whatever the listen options say, and each numeric listen address; when the interfaces cannot be read the request is a retryable `503`). In an HA deployment the last refusal covers only the replica that handled the request, not the other replicas' addresses; only an administrator can register a URL, so reaching another replica's listener needs an administrator to name it.
 - **NAT64 prefixes:** IPv6 hosts are judged by the IPv4 address they embed (the well-known `64:ff9b::/96`, 6to4, IPv4-mapped, and the prefixes the operator declared with `--oidc-nat64-prefix`). SIIT (`::ffff:0:0:0/96`) and IPv4-compatible (`::/96`) addresses are judged by the IPv4 address they embed too, but never as more open than `non-global`, so `::ffff:0:a9fe:a9fe` is link-local and refused. An address in the local-use NAT64 prefix `64:ff9b:1::/48` is refused with no override unless a declared prefix covers it: where its IPv4 address sits depends on the network's prefix length, so declare that prefix, with its exact length, with `--oidc-nat64-prefix` (a wrong length decodes the wrong IPv4 address). Declared prefixes only at registration: no RFC 7050 (`ipv4only.arpa`) discovery is done, so an address behind a prefix the network advertises but the operator did not declare is judged here as plain IPv6 (except in `64:ff9b:1::/48`, which is refused as above). The fetcher (a later release) discovers the network's prefixes and re-judges every address at fetch time, so a class confirmed now can still be refused at the first fetch if discovery shows a different class.
 - **Any other class must be confirmed.** `confirmed_address_classes` lists the classes you accept the server fetching from: `public`, `private`, `carrier-grade-nat`, `unique-local`, `non-global`. Omit it and the request is refused `400` with the classes the host resolves to; resend with them. The classes the host resolved to are stored with the URL (a listed class it did not resolve to is not kept, and a `PUT` replaces them with the classes it resolves to then), and the fetcher refuses an address outside them (an address class that later changes is refused, not followed).
 - At most **64** sources, **one per CA**: registering a CA that is already registered is `409` and names the existing source in `error.remediation`.
@@ -14923,11 +14924,16 @@ not_after}` for our own certificate; `client_key` is the key's name, never the k
 Create a connection (`201`, `Location`). **Permission:** `OutboundConnection:Write`, MFA step-up.
 Body and errors: [Outbound connections](outbound-connections.md#rest).
 
+`host` takes public addresses only, and not one of this server's own. A host is refused (`400`) if
+any answer is not public or is one of this server's own addresses. The answer is `503`
+(`error.reason` `own_addresses_unavailable`, retryable, `retry_after_ms` 5000) when this server's own
+addresses could not be determined. See [the host check](outbound-connections.md#the-host-check).
+
 `auth_scheme` is one of `none`, `basic`, `bearer_static`, `api_key_header` and
 `oauth2_client_credentials`. The last takes a nested `oauth` object (token path, client
 authentication `basic` or `form`, and optionally token host, token port, scope and extra form
 fields) and a `credential` whose `user` is the client id; the object is required for that scheme
-and refused for every other. The token host is checked like `host`: public addresses only, looked
+and refused for every other. The token host is checked like `host`: public addresses only, not one of this server's own, looked
 up on create and when it changes. The scope, the token path and the extra field values are stored and returned in
 the clear: a scope, a token path or an extra field value that equals or contains the client secret is refused `400` (`bad_oauth`) when the request carries
 the credential (a create, a replace with a credential, a stage) and the secret is 8 bytes or longer. The
@@ -14958,7 +14964,8 @@ file](outbound-connections.md#client-certificate-and-key-file).
 #### `PUT /api/v1/outbound/connections/{id}`
 
 Replace everything but the slug and the pause flag; the body states the `revision` read.
-**Permission:** `OutboundConnection:Write`, MFA step-up. A replace that omits `credential` keeps the
+**Permission:** `OutboundConnection:Write`, MFA step-up. A replace that changes the host or the token
+host is judged as a create is, including the `503` `own_addresses_unavailable` answer. A replace that omits `credential` keeps the
 stored one, unless the host, port, path prefix, scheme or key header changed, the token host, port
 or path of an `oauth2_client_credentials` connection changed, or its client authentication moved
 to `basic`, or its CA bundle or pins changed: `400`, send the credential again (a change of the client certificate or its key name does not need it). A replace must state `tls`
@@ -15051,7 +15058,7 @@ endpoint and sends no request. Body (strict JSON, an unknown or repeated key ref
 `next_revision`, the numbers the caller read, as for a promote. A test that ran answers `200` whatever the token
 endpoint said; `data` is `{id, revision, next_revision, result, status_class}`, the numbers being the ones tested.
 `result` is `ok`, `refused` (a `4xx` other than `408`, `425` and `429`), `unavailable` (no definite answer, the
-destination refused at call time, `408`, `425`, `429` or `5xx`, a `2xx` that came with a content encoding, or an answer of any status that was cut short or was over the transport's 1 MiB body cap) or `invalid_response` (any other status, or a `200` whose body the token rules refuse). `status_class` is `2xx`, `3xx`, `4xx`, `5xx` or `none`. The reply holds no token,
+destination refused at call time, this server's own addresses could not be read, `408`, `425`, `429` or `5xx`, a `2xx` that came with a content encoding, or an answer of any status that was cut short or was over the transport's 1 MiB body cap) or `invalid_response` (any other status, or a `200` whose body the token rules refuse). `status_class` is `2xx`, `3xx`, `4xx`, `5xx` or `none`. The reply holds no token,
 lifetime, scope, client id or secret, exact status, text from the endpoint or address. A pass (`ok`) covers the sign-in only: it does not show that
 the resource accepts the token, that the new client has the same permissions, or that the connection's other
 settings let a send go out. Errors: `400`, `404`, `409`
@@ -15116,6 +15123,168 @@ number you sent, the call was not applied and sending it again is safe. A commit
   "meta": { "api_version": "v1" }
 }
 ```
+
+### Outbound Packs
+
+The request packs stored in this server's database, read only. A pack is the file that names the
+definitions a connection may allow; the list shows every stored version and one read shows the
+definitions of a version, which is how an operator finds a definition id for a connection's
+allowed list (see [Outbound connections](outbound-connections.md#finding-the-definitions-of-a-pack)).
+The server records the packs it ships; a version of an imported pack would show `source`
+`imported`, and this server records none. The reads change nothing, and no route writes, imports or
+removes a pack.
+
+| Method and path | MCP twin | Permission |
+|---|---|---|
+| `GET /api/v1/outbound/packs` | `list_outbound_packs` | `OutboundPack:Read` |
+| `GET /api/v1/outbound/packs/{id}` | `get_outbound_pack` | `OutboundPack:Read` |
+| `GET /api/v1/outbound/packs/{id}/content` | none | `OutboundPack:Read` |
+
+**Permission.** `OutboundPack:Read`, seeded to `Administrator` only and in the authorization topology
+floor, so with RBAC off the three routes need an administrator session. A service-scoped token is
+refused. A successful read writes no audit row (as the connection reads); a caller refused
+`OutboundPack:Read` gets the usual `auth.permission_required` row. The routes send
+`Cache-Control: no-store, private`.
+
+#### `GET /api/v1/outbound/packs`
+
+The stored versions, newest first, at most 1000, not paged. `data` is `{packs, total, truncated}`:
+`total` counts every stored version and `truncated` is `true` when `packs` holds fewer. Each entry has
+`id`, `source` (`shipped` or `imported`), `name`, `version`, `pack_format`, `registry_version`, `digest`
+(the digest column as stored, in hex: the list does not read the bytes, so the list does not compare it with them
+and `GET /api/v1/outbound/packs/{id}` does), `size_bytes`, `definition_count`, `source_ref` (the content
+file name the server recorded), `recorded_by` (empty for a shipped pack), `recorded_build` and
+`recorded_at` (UTC). `recorded_at` and `recorded_build` are the time and the build with which this database
+first recorded the version, not when it was first shipped. A snapshot when read. A row with a value that
+this store never writes (an id below 1, a `source` that is neither `shipped` nor `imported`, a version, pack
+format, registry version or size below 1, a digest that is not 64 hexadecimal characters, or a recording time
+that is not an ordinary date) makes the list answer `500` (`damaged`) instead of a partial list; the server log
+names the row's id and the column.
+
+```bash
+curl -sS -H "Authorization: Bearer $YUZU_TOKEN" "$YUZU_URL/api/v1/outbound/packs"
+```
+
+```json
+{
+  "data": {
+    "packs": [
+      {
+        "id": 1,
+        "source": "shipped",
+        "name": "servicenow_table",
+        "version": 3,
+        "pack_format": 1,
+        "registry_version": 6,
+        "digest": "4d8c7368ad26128de6bd6a82d2a1d6faad25e4a0b1ac2bb7b0994e68c155dc63",
+        "size_bytes": 3361,
+        "definition_count": 2,
+        "source_ref": "servicenow-table.json",
+        "recorded_by": "",
+        "recorded_build": "0.17.0",
+        "recorded_at": "2026-12-30T21:04:05Z"
+      }
+    ],
+    "total": 1,
+    "truncated": false
+  },
+  "meta": { "api_version": "v1" }
+}
+```
+
+#### `GET /api/v1/outbound/packs/{id}`
+
+One stored version, with the fields of a list entry and:
+
+| Field | Meaning |
+|---|---|
+| `readable` | `true` when the server's pack parser accepts the stored bytes |
+| `fault` | `null` when `readable`; otherwise `{code, where}`: the parser's fault name (with the JSON fault name and the definition fault name added after a colon when there is one) and the place in the pack |
+| `definitions` | one entry per definition, in pack order: `id`, `effect`, `guarantee_class` (empty when the definition declares none), `method`, `path` and `variables` (each with `name`, `type` and `data_class`) |
+
+`path` shows each segment after a `/`: a constant as written, a variable as `{name}` and the request's wire key as `{$wire_key}`. The path is text
+the pack's author wrote, so MCP does not return it. When the parser refuses the stored bytes, the answer
+is `200`: `readable` is `false`, `definitions` come from the stored definition rows, and `method`,
+`path` and `variables` are `null`. A version that states a registry version below the lowest
+one that the server accepts reads that way (`fault.code` `registry_version_too_old`); that is expected, and none of its
+name, version, pack format, registry version or definition rows is compared then (see [the runbook](../outbound-runbook.md#a-stored-pack-reads-as-damaged)).
+The answer is `500` (`damaged`) when the bytes do not match the stored digest, or when the pack parses but its name,
+version, pack format or registry version differ from the stored columns, or its definitions differ from the stored
+definition rows in count, order, id, effect or class, or when a stored value is one this store never writes (as
+for the list). `recorded_at` and `recorded_build` are the time and the build with which this
+database first recorded the version, not when it was first shipped. The stored pack is not used for any send: the sender, the connection checks
+and the replay preview use the packs in the server. An answer that is not an error is not proof that the row is
+unaltered; [the runbook](../outbound-runbook.md#a-stored-pack-reads-as-damaged) lists what the checks cover and what they do not.
+
+```json
+{
+  "data": {
+    "id": 1,
+    "source": "shipped",
+    "name": "servicenow_table",
+    "version": 3,
+    "pack_format": 1,
+    "registry_version": 6,
+    "digest": "4d8c7368ad26128de6bd6a82d2a1d6faad25e4a0b1ac2bb7b0994e68c155dc63",
+    "size_bytes": 3361,
+    "definition_count": 2,
+    "source_ref": "servicenow-table.json",
+    "recorded_by": "",
+    "recorded_build": "0.17.0",
+    "recorded_at": "2026-12-30T21:04:05Z",
+    "readable": true,
+    "fault": null,
+    "definitions": [
+      {
+        "id": "create_incident",
+        "effect": "mutation",
+        "guarantee_class": "none",
+        "method": "post",
+        "path": "/api/now/table/incident",
+        "variables": [
+          { "name": "short_description", "type": "string", "data_class": "personal" }
+        ]
+      }
+    ]
+  },
+  "meta": { "api_version": "v1" }
+}
+```
+
+(The example shows one definition and one variable; a real answer lists all of them.)
+
+#### `GET /api/v1/outbound/packs/{id}/content`
+
+The exact bytes of the stored version, as an attachment (`Content-Disposition: attachment;
+filename="outbound-pack-<id>.json"`, `Content-Type: application/octet-stream`, `X-Content-Type-Options:
+nosniff`). Their SHA-256 is the `digest` of the version. The route is REST only: the bytes carry the same
+author text that MCP leaves out, and MCP returns structured answers, not files. The server checks the bytes
+against the stored digest and, when they parse as a pack, the stored name, version, pack format, registry
+version and definition rows against the pack's, before it answers, and answers `500` (`damaged`) and no bytes
+when they disagree or a stored value is one this store never writes (see the Errors table below and
+[the runbook](../outbound-runbook.md#a-stored-pack-reads-as-damaged)). Bytes that the pack
+parser refuses are served. The content route has no MCP twin: that is an exception recorded in the ADR-1005 ledger
+(#10490, revisit 2027-03-31), with ADR-owner acceptance pending.
+
+```bash
+curl -sS -H "Authorization: Bearer $YUZU_TOKEN" -o servicenow_table-3.json \
+  "$YUZU_URL/api/v1/outbound/packs/1/content"
+sha256sum servicenow_table-3.json
+```
+
+#### Errors
+
+| Status | When |
+|---|---|
+| `401` | no valid credential |
+| `403` | no `OutboundPack:Read`, or a service-scoped token |
+| `404` | no stored version has this id (`not_found`); an `{id}` of 0, or digits that do not fit a 64-bit integer, is answered the same way |
+| `500` | `damaged`: the rows of the version do not agree: the stored bytes do not match the stored digest, or the pack's name, version, pack format or registry version differ from the stored columns, or the definition rows differ from the pack's; the list and one version answer it for a row with a value this store never writes. The answer is not retryable, and nothing returns a partial answer. It shows that the rows disagree, not why, and an answer that is not an error is not proof that a row is unaltered: see the runbook |
+| `503` | `store_unavailable`: no database connection for the read, a statement failed, an answer had the wrong shape or the server's own parser failed while it checked the bytes. `retry_after_ms` is 5000. A route that is not wired answers `503` with no reason and no retry hint |
+
+`error.reason` holds the closed token (`not_found`, `damaged` or `store_unavailable`).
+
+For a `damaged` answer see [the runbook](../outbound-runbook.md#a-stored-pack-reads-as-damaged).
 
 ### Outbound Requests
 

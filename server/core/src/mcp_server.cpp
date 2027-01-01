@@ -5831,8 +5831,9 @@ static const ToolDef kTools[] = {
      "verifying). crl_urls are 1..8 objects {url, confirmed_address_classes}: http or https, a "
      "host, no userinfo, no fragment, at most 2048 bytes, ASCII only (give an internationalised "
      "host as punycode). The host is resolved at registration. Loopback, link-local, cloud "
-     "metadata, unspecified, multicast, reserved addresses and every address this server is "
-     "bound to are refused with no override. Any other class (public, private, "
+     "metadata, unspecified, multicast, reserved addresses and every address of this machine "
+     "(each local network interface address and each numeric listen address) are refused with "
+     "no override. Any other class (public, private, "
      "carrier-grade-nat, unique-local, non-global) must be named in confirmed_address_classes: "
      "if you omit it the call is refused with invalid_params naming the classes the host "
      "resolves to; read them and call again with that list. At most 64 sources; one source per "
@@ -7523,7 +7524,9 @@ constexpr std::string_view kRbacSecurables[] = {
     // Outbound requests (PR 1.8): mirrors rbac_store.cpp's types[] addition.
     "OutboundRequest",
     // The all-submitters read of outbound requests: mirrors rbac_store.cpp's types[] addition.
-    "OutboundRequestAll"};
+    "OutboundRequestAll",
+    // The stored request packs: mirrors rbac_store.cpp's types[] addition.
+    "OutboundPack"};
 
 // Borrowed (name, input_schema_json) row for the registration validator's
 // 4th sequence (#2405). Views are valid only for the duration of the call.
@@ -8369,6 +8372,7 @@ std::span<const ToolRecord> registered_tool_records() {
         for (const auto span : {discovery_tool_records(), hardware_tool_records(),
                                 containment_tool_records(), crypto_tool_records(),
                                 dex_tool_records(), outbound_tool_records(),
+                                outbound_packs_tool_records(),
                                 guardian_baseline_tool_records()})
             all.insert(all.end(), span.begin(), span.end());
         return all;

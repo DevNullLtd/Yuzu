@@ -375,6 +375,7 @@
 #include "outbound_connection_store.hpp"
 #include "outbound_credential_trial.hpp" // the test of a staged OAuth credential
 #include "outbound_enqueue_service.hpp"
+#include "outbound_pack_routes.hpp" // /api/v1/outbound/packs
 #include "outbound_pack_store.hpp"
 #include "outbound_request_retention.hpp" // PR 1.10: row and tombstone retention
 #include "outbound_request_routes.hpp" // /api/v1/outbound/requests (PR 1.8)
@@ -9740,6 +9741,29 @@ public:
             }
         }
 
+        // The reader of this server's own addresses: the local interfaces plus the numeric
+        // listen addresses. ONE reader, given to the outbound connection rules below and to the
+        // CRL source check.
+        const auto own_addresses = net::make_own_addresses_fn(
+            {cfg_.listen_address, cfg_.management_address, cfg_.web_address,
+             cfg_.gateway_upstream_address});
+
+        // The extra destination rules of every outbound connection call: the NAT64 prefixes
+        // declared with --oidc-nat64-prefix and this server's own addresses. ONE object, given
+        // to the sender's transport, the credential test's transport and the connection routes.
+        // A prefix list that does not parse refuses the start.
+        if (!startup_failed_) {
+            if (auto prefixes = oidc::egress::parse_nat64_prefix_list(cfg_.oidc_nat64_prefixes)) {
+                outbound_address_rules_ = std::make_shared<const AddressRules>(
+                    AddressRules{.nat64_prefixes = std::move(*prefixes),
+                                 .own_addresses = own_addresses});
+            } else {
+                spdlog::error("Refusing to start: --oidc-nat64-prefix does not parse, so the "
+                              "outbound connection address check cannot apply it");
+                startup_failed_ = true;
+            }
+        }
+
         // OutboundPackStore (ADR-0082): the record of every shipped pack version. The start is
         // refused when the store cannot open or a pack cannot be recorded. A stored version with
         // other contents is logged and counted, and the start goes on: nothing sends from this
@@ -9854,8 +9878,9 @@ public:
                                         return store->open_next(id, revision, next_revision);
                                     },
                                 .transport = std::make_unique<outbound::HttplibOutboundTransport>(
-                                    outbound::TransportConfig{}, net::LookupFn{},
-                                    std::shared_ptr<net::ResolverPool>{}, nullptr),
+                                    outbound::TransportConfig{.address_rules =
+                                                                  outbound_address_rules_},
+                                    net::LookupFn{}, std::shared_ptr<net::ResolverPool>{}, nullptr),
                                 .stopping =
                                     [this] {
                                         return stop_requested_.load(std::memory_order_acquire);
@@ -9944,8 +9969,8 @@ public:
                 // queued. The lambdas read the elector, the audit store and the stop flag at call
                 // time.
                 outbound_transport_ = std::make_unique<outbound::HttplibOutboundTransport>(
-                    outbound::TransportConfig{}, net::LookupFn{},
-                    std::shared_ptr<net::ResolverPool>{}, &metrics_);
+                    outbound::TransportConfig{.address_rules = outbound_address_rules_},
+                    net::LookupFn{}, std::shared_ptr<net::ResolverPool>{}, &metrics_);
                 outbound_sender_backend_ = std::make_unique<outbound::StoreSenderBackend>(
                     *outbound_request_store_, *outbound_connection_store_);
                 // The sender's check of who submitted a request (PR 1.8): the submitter must still
@@ -10158,8 +10183,8 @@ public:
                               "not be created/opened)");
                 startup_failed_ = true;
             } else {
-                // The service owns the registration-time address check: the listener addresses
-                // are the server's own, which a registered CRL URL may never name.
+                // The service owns the registration-time address check: this server's own
+                // addresses, which a registered CRL URL may never name.
                 // NAT64 prefixes the operator declared (--oidc-nat64-prefix) are decoded, so
                 // Pref64 + 169.254.169.254 classifies as metadata, not as "public IPv6".
                 std::vector<oidc::egress::Nat64Prefix> nat64;
@@ -10172,10 +10197,8 @@ public:
                                   "CRL source address check cannot apply it");
                     startup_failed_ = true;
                 }
-                auto egress_env = revocation_source::make_system_egress_env(
-                    {cfg_.listen_address, cfg_.management_address, cfg_.web_address,
-                     cfg_.gateway_upstream_address},
-                    std::move(nat64));
+                auto egress_env =
+                    revocation_source::make_system_egress_env(own_addresses, std::move(nat64));
                 egress_env.note_degrade = [this](std::string_view reason) {
                     metrics_
                         .counter("yuzu_server_revocation_source_degrade_total",
@@ -14776,7 +14799,8 @@ public:
         if (outbound_secret_codec_)
             outbound_secret_codec_->set_audit_hook({});
         outbound_secret_codec_.reset();
-        // Borrows the pool only; its other reader is the health routes, whose listener is joined.
+        // Borrows the pool only; its other readers are the health routes and the pack reads (REST
+        // and MCP), whose listener is joined.
         outbound_pack_store_.reset();
         // CrlPublisher (HA WS-6 CRL follow-ups) borrows auth_key_provider_, audit_store_
         // AND ca_store_ by raw pointer (its Deps struct) — reset it HERE, before any of
@@ -24504,6 +24528,31 @@ private:
                 .step_up_fn = step_up_fn,
                 .service = revocation_source_service_.get()});
 
+        // The pack store's two reads: one pair of closures for the REST routes and the MCP tools,
+        // so the two cannot disagree. The store is read at call time and a store that did not
+        // open answers StoreUnavailable; stop() resets it after the web listener is joined.
+        const outbound::PackReads outbound_pack_reads{
+            .list = [this]() -> std::expected<outbound::StoredPackList, outbound::PackReadError> {
+                if (!outbound_pack_store_)
+                    return std::unexpected(outbound::PackReadError::StoreUnavailable);
+                return outbound_pack_store_->list();
+            },
+            .get = [this](std::int64_t id)
+                -> std::expected<outbound::StoredPack, outbound::PackReadError> {
+                if (!outbound_pack_store_)
+                    return std::unexpected(outbound::PackReadError::StoreUnavailable);
+                return outbound_pack_store_->get(id);
+            }};
+
+        // OutboundPackRoutes - /api/v1/outbound/packs: the stored versions of request packs.
+        // perm_fn gates the OutboundPack securable (seeded to Administrator only, Read floored
+        // under RBAC off). The MCP twins read the same closures (ToolDeps::outbound_pack_reads).
+        outbound_pack_routes_ = std::make_unique<OutboundPackRoutes>();
+        outbound_pack_routes_->register_routes(
+            *web_server_, OutboundPackRoutes::Deps{.auth_fn = auth_fn,
+                                                   .perm_fn = perm_fn,
+                                                   .reads = outbound_pack_reads});
+
         // OutboundConnectionRoutes - /api/v1/outbound/connections (PR 1.4). perm_fn gates the
         // OutboundConnection securable (seeded to Administrator only, Read floored under RBAC
         // off); there is no second administrator gate. The MCP reads are wired to the SAME store
@@ -24519,6 +24568,7 @@ private:
                 .step_up_fn = step_up_fn,
                 .store = outbound_connection_store_.get(),
                 .catalogue = outbound_catalogue_.get(),
+                .address_rules = outbound_address_rules_,
                 .health_fn = outbound_health_fn,
                 .trial = outbound_credential_trial_.get(),
                 .client_identities = outbound_client_identities_.get()});
@@ -28090,6 +28140,7 @@ private:
                 };
                 tool_deps.outbound_health_fn = outbound_health_fn;
             }
+            tool_deps.outbound_pack_reads = outbound_pack_reads;
             // The three outbound request tools (mcp_tools_outbound.cpp) and the approval gate for
             // submit_outbound_request (mcp_server.cpp): the SAME service and request store the REST
             // routes use. Every closure reads its owner at call time and answers Unavailable (or no
@@ -29968,6 +30019,9 @@ private:
     std::unique_ptr<outbound::FileClientIdentitySource> outbound_client_identities_;
     std::unique_ptr<pg::SecretCodec> outbound_secret_codec_;
     std::unique_ptr<outbound::OutboundConnectionStore> outbound_connection_store_;
+    // The address rules of the sender's transport, the credential test's transport and the
+    // connection routes (one object, made before the connection store).
+    std::shared_ptr<const AddressRules> outbound_address_rules_;
     // The test of a staged credential: borrows the connection store, owns its transport.
     std::unique_ptr<outbound::CredentialTrial> outbound_credential_trial_;
     // Outbound requests (ADR-0078). Declared after the connection store they read, so they are
@@ -30029,6 +30083,7 @@ private:
     std::unique_ptr<OutboundConnectionRoutes> outbound_connection_routes_;
     std::unique_ptr<OutboundRequestRoutes> outbound_request_routes_;
     std::unique_ptr<OutboundResolutionRoutes> outbound_resolution_routes_;
+    std::unique_ptr<OutboundPackRoutes> outbound_pack_routes_;
     // Typed per-device app-perf daily projection — born-on-Postgres (DEX
     // app-perf-over-time B1). Declared after pg_pool_ so it destructs before the pool.
     std::unique_ptr<AppPerfDailyStore> app_perf_daily_store_;

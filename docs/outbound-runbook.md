@@ -50,7 +50,7 @@ read the earlier attempts first.
 |---|---|---|
 | `pending` | queued, not yet claimed | `cancel` if it should not be sent |
 | `sending` | the sender holds it and is sending now | none. `cancel` is refused (`in_flight`); wait for the attempt to finish |
-| `retry_wait` | not sent or not delivered; the sender will try again | `cancel` if it should not be tried again. Otherwise wait, and fix the cause (a paused connection, a refused credential, a client key or certificate that cannot be used: see [A client key or certificate is held or refused](#a-client-key-or-certificate-is-held-or-refused), a token endpoint that is down or refuses the client, a vendor that keeps failing: see "When a connection's breaker is open"). A vendor throttle or a quota group hold needs no fix: see "When the vendor throttles". A `pending` or `retry_wait` request behind an open breaker keeps its state until the breaker closes |
+| `retry_wait` | not sent or not delivered; the sender will try again | `cancel` if it should not be tried again. Otherwise wait, and fix the cause (a paused connection, a refused credential, a client key or certificate that cannot be used: see [A client key or certificate is held or refused](#a-client-key-or-certificate-is-held-or-refused), a token endpoint that is down or refuses the client, a vendor that keeps failing: see "When a connection's breaker is open"). A vendor throttle or a quota group hold needs no fix: see "When the vendor throttles". A request whose server log line reads `reason destination_resolver_busy`, or `destination refused`, needs the fix in [A destination is refused](#a-destination-is-refused) or [This server's own addresses cannot be read](#this-servers-own-addresses-cannot-be-read). The reason `destination_resolver_busy` is also logged when the resolver pool was full; only the interface cause is accompanied by the warning that the network interfaces could not be read. A `pending` or `retry_wait` request behind an open breaker keeps its state until the breaker closes |
 | `needs_resolution` | the outcome is unknown: the request may or may not have reached the vendor, or the vendor answered and the pack's conditions could not be read from the answer or call it unclear | decide, then `resolve` (below). The one thing that moves it on without you is the sender's check of a class C request, which marks it `delivered` when it finds one row; every other request in this state waits for you. If it has an ordering key, the later requests of the key wait until it is resolved. A request that shows a `check` object (class C) is waiting for the sender's check: see [a request waits for its check](#a-request-waits-for-its-check). `send_again` is refused for it until the check ends |
 | `delivered` | finished: sent, or marked delivered by an operator | none, unless the single get shows `check.duplicate_found` true: see [a delivered request is flagged as a possible duplicate](#a-delivered-request-is-flagged-as-a-possible-duplicate) |
 | `dead` | finished: refused by the vendor or ended by a send-time check | `preview`, then `replay` it to send it again as the same request ([A `dead` request is to be sent again](#a-dead-request-is-to-be-sent-again)), or leave it. A `replay` is refused `409` `duplicate_found` when a check found more than one row for the request ([a request waits for its check](#a-request-waits-for-its-check)). Or submit a new request with a new caller key. Search the vendor for the record before either, unless [the request shows that nothing was sent](#when-to-search-the-vendor-first). A `dead` request that has an ordering key still holds its key: `replay` it (it is then sent in its place and holds the key until it ends), or `cancel` it to release the key and let the later requests be sent ([A key is blocked](#a-key-is-blocked)) |
@@ -249,7 +249,7 @@ What the check decides, as the reason `outcome_reason` shows:
 | `probe_found_reference_unknown` | the check found one row, but its reference could not be read: `delivered`, and the audit row is `recorded`, not `success` | none; look the record up if you need its reference |
 | `probe_found_none` | the check **did not find a record this account can see**; the request waits for you | judge it (below) |
 | `probe_found_many` | the check found more than one row for the request's key; `duplicate_found` is true and `send_again` and `replay` are refused (`409` `duplicate_found`) | read the vendor's records, then resolve as `delivered` (with the reference you choose) or `abandon`; close the extra records at the vendor |
-| `probe_timed_out` | the deadline passed with no usable answer; the request waits for you. It can also mean that no check was sent at all (no leader, a paused connection, an open circuit, a held quota group, a client key that could not be used or a client certificate that is out of date, or an audit row still owed kept it from being claimed until the deadline) | read the attempts: a check that ran has a result starting `probe_`, and a late answer is on its attempt (see "A finding that arrives late" below). Then as a request that waits for an operator, below |
+| `probe_timed_out` | the deadline passed with no usable answer; the request waits for you. It can also mean that no check was sent at all (no leader, a paused connection, an open circuit, a held quota group, a client key that could not be used or a client certificate that is out of date, or an audit row still owed kept it from being claimed, or its destination was refused or this server's own addresses could not be read, until the deadline) | read the attempts: a check that ran has a result starting `probe_`, and a late answer is on its attempt (see "A finding that arrives late" below). Then as a request that waits for an operator, below |
 | `probe_lost` | a check was lost before it ended (the server stopped or lost leadership mid-check); the check is still open and tried again | wait |
 | `probe_` and a refusal's name (for example `probe_connection_removed`) | the check was refused before it was sent (a send-time check, see [outbound sender](outbound-sender.md#what-is-checked-at-send-time)); it ended and the request waits for you. A refusal for a credential fault (unavailable, mismatch or missing) shows as the one reason `probe_credential_problem` | fix the cause, then judge it |
 
@@ -674,7 +674,7 @@ request is put off by at least 15 minutes and the request stays `delivered`.
 
 | Hold | What it means | What to do |
 |---|---|---|
-| `token_unavailable` | the token endpoint was unreachable, timed out, answered `5xx`, `408`, `425` or `429`, or answered `200` with something that is not a usable token (not JSON, no `access_token`, a `token_type` other than bearer, a bad `expires_in`), a `2xx` other than `200`, or a redirect | Check that the endpoint is up and the token host, port and path are right. Yuzu retries after a random backoff wait whose ceiling starts at 5 seconds and doubles up to 15 minutes; when the endpoint answered `5xx`, `408`, `425` or `429` with a `Retry-After`, the wait is at least that long. Nothing to resolve |
+| `token_unavailable` | the token endpoint was unreachable, timed out, answered `5xx`, `408`, `425` or `429`, or answered `200` with something that is not a usable token (not JSON, no `access_token`, a `token_type` other than bearer, a bad `expires_in`), a `2xx` other than `200`, or a redirect; or the token host was refused as a destination (see [a destination is refused](#a-destination-is-refused)) | Check that the endpoint is up and the token host, port and path are right. Yuzu retries after a random backoff wait whose ceiling starts at 5 seconds and doubles up to 15 minutes; when the endpoint answered `5xx`, `408`, `425` or `429` with a `Retry-After`, the wait is at least that long. Nothing to resolve |
 | `token_refused` | the token endpoint answered `401`, `403` or another `4xx` (except `408`, `425` and `429`) to the client, and the answer was complete | The client id, the client secret, the client authentication style (`basic` or `form`), the scope or an extra field is wrong, or the vendor's policy refuses this client. Fix the connection (replace it with the right credential or settings). Replacing the connection does not clear the hold the sender placed on it for this fault, so the fixed connection is used once that hold ends, up to 15 minutes later. A hold that a `Retry-After` set on `token_unavailable` is not cleared by a replace either. Yuzu waits 15 minutes between calls while the endpoint keeps refusing. A stored credential that the connection's `client_auth` cannot send (for example a client id or secret with a character `basic` does not allow) gives `token_refused` and the same 15-minute hold with no token call, so it adds nothing to `token_fetches_total` |
 
 **A `401` can be a policy and not a wrong password.** Some vendors answer `401` with the same body
@@ -1071,6 +1071,100 @@ the intermediates in the chain. When the date passes, the holds start and `YuzuO
 disk and backup controls you apply to the CA folder. Yuzu supports no hardware key or vault, never sends a key
 over the API, and does not encrypt the file.
 
+## A destination is refused
+
+Every call to a connection's destination (a send, a token request, the test of a staged credential, the
+check of a class C request and the duplicate look of a delivered one) judges every address the host name resolves to. A destination that is not a
+public address, or that is one of this server's own addresses, is refused. Nothing is sent, so there is no
+duplicate risk. What each call shows:
+
+- A send: the request returns to `retry_wait` with the reason `not_sent`, is tried again after a backoff, and
+  ends `expired` at its own expiry (24 hours by default) if the cause stays. There is nothing to `resolve`.
+- A token request, when the token host is refused: the token call counts as `unavailable` in
+  `yuzu_server_outbound_token_fetches_total`, and the request waits with the hold `token_unavailable` (see
+  [the token endpoint section](#the-token-endpoint-refuses-or-is-down)). There is nothing to `resolve`.
+- A credential test, when the token host is refused: the result is `unavailable`. It is not tried again:
+  repeat the test once the cause is fixed.
+- A check of a class C request: the check uses the same transport, so it is not sent. It is tried again
+  until its deadline (the pack's settle delay plus one hour after the unclear send). If the cause stays
+  until then, the check ends and the request waits for an operator: see
+  [a request waits for its check](#a-request-waits-for-its-check). This is the one case here where a
+  request waits for you.
+- The duplicate look of a delivered request: nothing is read and no duplicate is found or ruled out. The look
+  is put off by at least 15 minutes and tried again until seven days after the delivery, when it ends as
+  `not_checked`. Each try writes one `attempted` row of `outbound.request.duplicate_check`. The request stays
+  `delivered`.
+
+The server log has one warning for each host in five minutes, in the form `destination refused (<class>);
+nothing was sent`. It names the host as the log shows it, never an address. The class tells the cause:
+
+| Class in the log | What it means |
+|---|---|
+| `own-address` | the host is, or resolves to, a public address of this server: an address of one of its network interfaces, a numeric listen address, or an IPv6 address that holds one. An address of this server that is not public is logged as its own class, for example `private` |
+| `cloud-metadata` | the host is, or resolves to, a cloud metadata address other than `169.254.169.254`, which is logged as `link-local` in all its forms |
+| `loopback`, `private`, `carrier-grade-nat`, `unique-local`, `link-local`, `non-global`, `unspecified`, `multicast`, `reserved` | the host is, or resolves to, an address that is not public |
+
+What to do:
+
+1. Resolve the name from the server host, with the resolver the server uses, and compare the answer with the class in the log. A vendor name that resolves to this server or to a proxy on it is refused as `own-address` when that address is public, and as the class of the address when it is not: the vendor name must resolve to the vendor's public address from the server. A name that answers an internal address for the server only (split-horizon DNS, a hosts file entry) is refused as the class of that address.
+2. Fix the name resolution, or replace the connection with the host the vendor publishes. A replace that changes the host or the token host needs the credential again.
+3. Nothing needs resetting: the next send judges the addresses again.
+
+There is no switch and no way to approve a private network or a proxy. A vendor that can be reached only through
+a private address or a proxy cannot be used.
+
+## This server's own addresses cannot be read
+
+Every call to a connection's destination first checks that the destination is not this server itself. The
+server's own addresses are every unicast address of every local network interface, which it reads for each
+call, and each listen option (`--listen`, `--management`, `--web-address`, `--gateway-upstream`) whose host is
+a numeric address that is not the all-zero address. No name is looked up: a listen name adds nothing. The
+server reads them once for each call, after the destination has passed its class checks. If the interfaces
+cannot be read, or the read gives no address, it sends nothing. The cause is always the interface read.
+
+What you see:
+
+- A send: the request returns to `retry_wait` with the reason `not_sent`. The server log has one warning for
+  each host in five minutes: "this server's network interfaces could not be read", and the line for the
+  send reads `outcome not_sent reason destination_resolver_busy`. The vendor was not contacted, so there is no
+  duplicate risk and nothing to resolve. The next try waits the usual backoff, which can reach 15 minutes,
+  so a send can start up to 15 minutes after the cause is fixed. The request ends `expired` at its own
+  expiry (24 hours by default) if the cause stays.
+- A token request: the request waits as for `token_unavailable` (see above), and the token call counts as
+  `unavailable` in `yuzu_server_outbound_token_fetches_total`.
+- A credential test: the result is `unavailable`. It is not tried again: repeat the test.
+- A write of a connection (create, or a replace that changes the host or the token host): `503` with `reason`
+  `own_addresses_unavailable` and the text "this server's own addresses could not be determined", with
+  `retry_after_ms` 5000. The write stores nothing and writes one `failure` audit row, and the log has one
+  warning for the connection in five minutes, that this server's network interfaces could not be read. Repeat the call.
+- A check of a class C request: the check is sent through the same transport, so it is not sent. It ends at
+  its deadline (the pack's settle delay plus one hour after the unclear send) with `probe_timed_out`, and the
+  request then waits for an operator: see [a request waits for its check](#a-request-waits-for-its-check).
+- The duplicate look of a delivered request: nothing is read and no duplicate is found or ruled out. The look
+  is put off by at least 15 minutes and tried again until seven days after the delivery, when it ends as
+  `not_checked`. Each try writes one `attempted` row of `outbound.request.duplicate_check`. The request stays
+  `delivered`.
+- The circuit breaker does not count any of these, so it does not open for this cause.
+- CRL source registration uses the same reader and answers a retryable `503` (see the [server
+  administration manual](user-manual/server-admin.md#registering-a-crl-source)).
+
+No shipped alert names this cause. The signs are the log warning above, requests in `retry_wait` whose
+attempts grow while the vendor is up, and, for CRL source registration, the counter
+`yuzu_server_revocation_source_degrade_total{reason="own_addresses_unavailable"}`.
+
+What to do:
+
+1. Find the cause on the server host. A restricted container or sandbox that does not let the process list
+   its network interfaces is the usual one, as is a host whose interfaces hold no address.
+2. Fix it. Nothing needs resetting. The next call reads the addresses again.
+
+Limits. The check knows every unicast address of every local network interface and each numeric listen
+address. An address the kernel accepts only through a local route is known only if it is a numeric listen
+address. A listen name whose address is on no interface is not known; give the numeric address instead. The
+check does not know a translated public address, a load balancer in front of the server, the container host,
+another Yuzu server in a highly available deployment, the database or the gateway. A NAT64 prefix that was not
+declared with `--oidc-nat64-prefix` is not recognised either.
+
 ## A vendor secret is to be changed
 
 Change a connection's secret with a staged credential, not a replace. When the vendor accepts both secrets,
@@ -1107,7 +1201,7 @@ What to expect and what to do when it goes wrong:
 | The secret leaked | the old secret is still valid at the vendor until you revoke it | in this order: stage the new one, compare the value you sent with the new one in the vendor's console or your vault, promote, then revoke the old one at the vendor straight away. Do not wait for the first sends. For a vendor that allows one secret at a time, use the pause steps of the first row. A send on the wire at that moment can meet a `401` and be held up to 15 minutes. If the leaked secret is the staged one, discard it, then stage a new one. Tokens already issued may stay valid. The old sealed value stays in dead row versions, the write-ahead log and backups |
 | A test answers `result` `ok` | the token endpoint issued a token the sender would accept for this client id and secret | `ok` covers the sign-in only. It does not show that the resource API accepts the token, that the client has the permissions or sees the records, or that the connection's other settings let a send go out: promote, then watch the first sends. The vendor keeps the test token valid until it expires |
 | A test answers `refused` (`status_class` `4xx`) | the token endpoint refused this client id and secret, or the vendor's policy refuses the client | check the client id, the secret, the client authentication style (`basic` or `form`), the scope and the extra fields on the connection and at the vendor, then stage again. A vendor can refuse a new secret until it has spread it: wait and test again before you stage another. A wrong secret is a failed login at the vendor: repeated tests can trip a lockout that also hits live sends, so the limits (one per connection per 60 seconds) stand. Do not promote it |
-| A test answers `unavailable` (`status_class` `5xx` or `none`, a `4xx` of `408`, `425` or `429`, a `2xx` that came encoded, or any class when the answer was cut short or over 1 MiB) | the endpoint was unreachable or slow, the destination was refused at call time, the endpoint said to try later, or its answer was encoded, cut short or over the transport's 1 MiB body cap | check the endpoint, the token host, port and path, then test again after the minute. This says nothing about the secret. The reply does not say which cause it was: when `status_class` is `none`, the server's info log has one line, `OutboundTransport: send to <host>: outcome ... reason ...`, with the transport's outcome and reason. Treat a `4xx` here as a possible throttle; the vendor's sign-in log shows which it was. After a `429`, wait for the vendor's own time before you test again; the reply shows only the class, and a test inside the vendor's wait can extend the throttle |
+| A test answers `unavailable` (`status_class` `5xx` or `none`, a `4xx` of `408`, `425` or `429`, a `2xx` that came encoded, or any class when the answer was cut short or over 1 MiB) | the endpoint was unreachable or slow, the destination was refused at call time, this server's own addresses could not be read, the endpoint said to try later, or its answer was encoded, cut short or over the transport's 1 MiB body cap | check the endpoint, the token host, port and path, then test again after the minute. This says nothing about the secret. The reply does not say which cause it was: when `status_class` is `none`, the server's info log has one line, `OutboundTransport: send to <host>: outcome ... reason ...`, with the transport's outcome and reason. Treat a `4xx` here as a possible throttle; the vendor's sign-in log shows which it was. After a `429`, wait for the vendor's own time before you test again; the reply shows only the class, and a test inside the vendor's wait can extend the throttle |
 | A test answers `invalid_response` | the endpoint answered with a status the other results do not cover (a redirect, which is never followed, or a `2xx` other than `200`), or with a `200` whose body is not a token the sender accepts. A vendor that answers `200` with an error body for a refused secret reads this way too | check that the token host, port and path name the token endpoint, and the client id, the secret and the client authentication style |
 | `429 test_too_soon` or `503 test_busy` on a test | this connection was tested in the last 60 seconds or is being tested; or two tests are running in the server | wait for the time in `Retry-After`: the time left of the minute once the earlier call has started, and 10 seconds before that or for `test_busy`. A restart clears the limits |
 | `503 test_failed` on a test | an unexpected error ended the test. Nothing stored changed | wait 60 seconds (`Retry-After: 60`), because the call may have been made and the minute may be used, then test again. The server log has one warning line for it with the connection id and no error text, and the audit log has a `failure` row with `reason=test_failed` |
@@ -1649,6 +1743,13 @@ when it began.
 
   For a stored digest of `none`, find the entry that holds the bytes:
   `SELECT source, name, version FROM outbound_pack_store.pack WHERE digest = decode('<server digest>', 'hex');`
+
+  Without SQL, an account with `OutboundPack:Read` (`Administrator` by default) sees the same through the
+  server: `GET /api/v1/outbound/packs` lists every stored version with its `name`, `version`, `digest`,
+  `recorded_build` and `recorded_at`, and a digest in the list that is not the server's digest in the log line
+  is the mismatch. `GET /api/v1/outbound/packs/{id}/content` returns the stored bytes of one version; their
+  SHA-256 is its `digest`, so `sha256sum` of the file shows what the database holds. The MCP tool
+  `list_outbound_packs` shows the same list (without `source_ref` and `recorded_by`). The reads change nothing.
 - **Do.** No send needs stopping. A stored version cannot be edited or removed through the server,
   and the database refuses it; do not switch the protections off. A restore of the whole database is
   not a remedy: it returns every store in that database (requests and their dedup records, audit
@@ -1676,6 +1777,116 @@ when it began.
      start the server on it.
   Each replica clears its own value when it restarts and finds no mismatch.
 
+### A stored pack reads as damaged
+
+`GET /api/v1/outbound/packs`, `GET /api/v1/outbound/packs/{id}` or `GET /api/v1/outbound/packs/{id}/content`
+answers `500` with the reason `damaged`. The MCP tools `list_outbound_packs` and `get_outbound_pack` answer an
+internal error with the message `the stored pack does not match its record` and no retry hint; that text does not
+hold the word `damaged`, which is the `reason` of the audit row `mcp.<tool>` (outcome `failure`).
+
+- **Meaning.** The rows of a stored version do not agree with each other. That is one of these: the bytes do not
+  match the digest stored with them; the bytes parse as a pack and the pack's name, version, pack format or
+  registry version differ from the columns stored beside them; or the definition rows differ from the pack's own
+  definitions in count, order, id, effect or guarantee class. The list and one version answer `damaged` when a
+  row has a value that this store never writes (an id below 1, which only the list shows, a `source` that is neither `shipped` nor `imported`,
+  a version, pack format, registry version or size below 1, a digest that is not 64 hexadecimal characters, or a
+  recording time that is not an ordinary date); one such row makes the whole list answer `damaged`. The server writes the bytes, the digest and the definition rows in one
+  transaction from one pack, and the database refuses an UPDATE, a DELETE and a digest that is not the SHA-256 of
+  the bytes. It does not refuse an INSERT, so a definition row that someone adds to a version makes it
+  `damaged`, with no protection switched off. The answer shows that the rows disagree, not why: a change made in
+  the database outside the server is one cause, and a restore or a storage fault can leave the same state. A
+  server never gives a partial answer for such a version: it does not show the bytes, the list of definitions or
+  the digest as if they were sound. A version whose bytes do not parse as a pack is another case: its get answers
+  `200` with `readable` `false` and the parser's fault, and it is not `damaged`.
+- **Read.** The server log has one error line for what a read found. For a difference in the name, version, pack
+  format, registry version or definition rows it is `Outbound packs: pack <id>: damaged, the <part> differs from the
+  stored record`, with the part named (`name`, `version`, `pack format`, `registry version` or `definition rows`) and no
+  value. When the bytes do not match the digest it is `OutboundPackStore: pack <id>: the stored bytes have digest
+  <hex> and the stored digest is <hex>`. For a row with a value this store never writes, the line is
+  `OutboundPackStore: <list or get>: a stored row is not what this table's writer makes (id <id>, column <name>)`: the id of the
+  row as the database gave it and the name of the column (`id`, `source`, `version`, `pack_format`,
+  `registry_version`, `digest`, `size_bytes` or `recorded_at`), not the value. The log is therefore the first place to
+  look, because the list can be the thing that answers `damaged`. To open each version you need its `id`, which the
+  list cannot give then; read the ids from the
+  database, as a role that can read the schema:
+
+  ```sql
+  SELECT id, name, version FROM outbound_pack_store.pack ORDER BY id;
+  ```
+
+  Open each by `GET /api/v1/outbound/packs/{id}`: the one that answers `damaged` is the one to report. A row with an
+  id below 1 cannot be opened by its id (the route answers `404`): the log line and this query find it. A shipped
+  version that has other bytes than the server's copy is counted by
+  `yuzu_server_outbound_stored_pack_mismatch` and logged at start (see [A stored pack differs from the server's
+  copy](#a-stored-pack-differs-from-the-servers-copy)). The digest in the list is the digest as stored: the list
+  does not read the bytes, so it shows no sign of a version that `get` calls `damaged`.
+- **What no read check shows.** An answer that is not an error is not proof that a row is unaltered. This is the
+  one list of what the checks cover; the other pages link here.
+  - *Checked on every read of one version:* the row's values (as for the list, next); the bytes against the stored
+    digest; and, when the bytes parse as a pack, the pack's name, version, pack format and registry version
+    against the stored columns, and its definitions against the stored definition rows (count, order, id, effect
+    and guarantee class).
+  - *Checked on every list read:* each row's values: an id, version, pack format, registry version and size of 1 or
+    more, a `source` of `shipped` or `imported`, a digest of 64 hexadecimal characters and a recording time in the
+    ordinary form. The list does not read the bytes or the definition rows.
+  - *Checked at start:* for each pack this build ships, the stored bytes and digest against the server's copy
+    (`yuzu_server_outbound_stored_pack_mismatch`).
+  - *Not checked:* the columns `source_ref`, `recorded_by` and `recorded_build`; in `source` and `recorded_at` any
+    value inside what the reads accept (`shipped` or `imported`, an ordinary date: a value outside answers
+    `damaged`); the `position` numbers of the definition rows (only their order is compared); a version whose bytes
+    do not parse (none of its name, version, pack format, registry version or definition rows is compared, see the
+    registry bullet below); a definition row whose pack does not exist, which no read shows and the start check does
+    not look for (the query of step 1 of the foreign-key repair below finds it: run it before the first start after
+    any restore of this schema); a pack that was removed together with all of its definitions, which no read shows,
+    except sometimes as a gap in the ids that the query above lists (a removed pack does not always leave a gap, and
+    other causes leave one); a whole consistent version added by SQL INSERT, which the database does not refuse and
+    which, with `source` `shipped`, reads as sound; row-level security forced on `pack` by its owner, which
+    makes the reads show fewer rows or none (the list answers `200` with fewer packs, or `total` 0, and an id
+    answers `404`; forced on `definition` alone, one version
+    reads as `damaged` and the list shows 0 definitions; step 1 of the foreign-key repair below says how
+    to take it off); and `content` changed together with its `digest` to another valid pack with the same name,
+    version, registry version and definition rows. For changed `content` and `digest`, a version that this build
+    ships is compared at start: watch `yuzu_server_outbound_stored_pack_mismatch` and the alert
+    `YuzuOutboundStoredPackMismatch`. For an older version, or an added one that claims to be shipped, there are two ways to compare its
+    digest with the one it was shipped with: the digest that the start log of the build that shipped it showed
+    (`OutboundPackStore: pack <name> version <n> recorded, digest <hex>`), or `tests/outbound_pack_digests.json` in
+    the repository of that release (check first that it lists the name and version, then compare its `sha256`).
+    Compare it with the digest in `GET /api/v1/outbound/packs`. A version that neither source shows has no such
+    check.
+- **A version with an old registry version.** The parser accepts the registry versions from a lowest one to
+  the server's own ([which ones](outbound-pack-format.md#caps-and-versions)). When a stored version states a number below the lowest, the sound bytes are refused
+  with the fault `registry_version_too_old` and the version reads `readable` `false`. That is expected, not damage. Such a
+  version is not compared: none of its name, version, pack format, registry version or definition rows is checked
+  against the pack, so a change there shows in no read. To check it by hand, read its definition rows and compare them with the bytes of
+  `GET /api/v1/outbound/packs/{id}/content`:
+
+  ```sql
+  SELECT definition_id, position, effect, guarantee_class
+    FROM outbound_pack_store.definition WHERE pack_id = <id> ORDER BY position;
+  ```
+- **Do.** No send needs stopping: the sender, the connection checks and the replay preview use the packs in the
+  server, not the stored copy. Do not edit the row or switch a protection off, except as the foreign-key repair
+  below says. Report the `id`, the name, the version, the digest as the list shows it, the build and the time to the project, with no row content. The
+  choices to repair are those of a mismatch: a build whose pack file has a higher `version` stores the new
+  version beside the old one, and a new database holds nothing you need in an evaluation or test setup. A
+  restore of the whole database is not a remedy (see the warning in that section). A row with a value that this
+  store never writes keeps the list at `damaged` for as long as it is
+  among the newest 1000. A higher `version` does not change
+  that, so for such a row the choices are a new database in an evaluation or test setup, or the report above. The
+  other versions can be read by their id.
+
+A `503` from the same routes (`store_unavailable`) means the server has no database connection for the read, a
+read failed, an answer had a shape the server does not accept, or the server's own parser failed while it
+checked the bytes (a fault of the server, not of the pack; the log line is `Outbound packs: pack <id>: the stored
+bytes could not be checked, a fault of this server`). The row `outbound_pack_store` in `/readyz` is
+the state at start and does not change while the server runs (a store that cannot open stops the start), so it
+cannot show this. The signals that are live
+are `pg_reachable` in `/readyz` (`/readyz` answers 503 and lists `pg_reachable` in `failed_stores` when PostgreSQL is
+unreachable), the pool
+metrics `yuzu_pg_pool_in_use`, `yuzu_pg_pool_waiters` and `yuzu_pg_acquire_timeout_total`, and the `OutboundPackStore:`
+lines of the server log. The reads have no counter of their own for a failed or damaged read: the log lines are the
+signal. Repeat the read, and if it keeps failing read the log.
+
 ## The server refuses to start on the pack store
 
 The server checks the pack store at every start and records each shipped pack in it. When that
@@ -1684,7 +1895,9 @@ fails, the log has a line that begins `OutboundPackStore:` or `PgMigrationRunner
 shipped outbound pack could not be recorded`. Read the first line of the failure, not the last. Stop
 every replica before you repair a database object. A stored pack that differs from the server's copy
 does not refuse the start (see [A stored pack
-differs](#a-stored-pack-differs-from-the-servers-copy)).
+differs](#a-stored-pack-differs-from-the-servers-copy)). One start reports one kind of difference only: the check
+reads the columns, then the keys and checks, then the triggers, then the foreign-key triggers, and stops at the first
+kind that fails, so a database that was altered in several kinds needs one repaired start for each.
 
 **Triggers.** The store has four triggers that refuse changes: `pack_no_change` and `pack_no_truncate`
 on `pack`, `definition_no_change` and `definition_no_truncate` on `definition`. The log lines are
@@ -1693,7 +1906,8 @@ on `pack`, `definition_no_change` and `definition_no_truncate` on `definition`. 
 The text is `<table>:<name>:<type>:<state>:<guard>`: the type is 27 (UPDATE and DELETE) or 34
 (TRUNCATE) for the store's own, the state is `O` on, `D` switched off, `A` always or `R` replica
 sessions only, and the guard is `true` when the trigger calls the store's own, unaltered function and has no `WHEN`
-condition. Repair as the
+condition and no column list (a trigger limited to some columns, `UPDATE OF <columns>`, would let an update
+of any other column pass, so its guard is `false`). Repair as the
 role that owns the tables, with every replica stopped, and put a name with capital letters in double
 quotes:
 
@@ -1706,17 +1920,159 @@ quotes:
 - **Another name is found with the guard `false`, or while none of the four is missing:** someone added it. Find out who uses it first (it can
   belong to a database audit tool), then `DROP TRIGGER <name> ON outbound_pack_store.<table>;`. The
   server does not start while it is there. Never drop one of the four.
-- **One of the four is missing and was not renamed, or is found with state `O`:** it is missing or
-  changed. Read "a missing or changed part" in the table.
+- **One of the four is missing and was not renamed, or is found with state `O` and the guard `false`:** it is
+  missing or changed (a `WHEN` condition, a column list or another function). Read "a missing or changed
+  part" in the table. For a trigger that is limited to some columns or has a `WHEN` condition there is a
+  narrower repair than a restore: with every replica stopped, as the role that owns the tables, replace it
+  (`DROP TRIGGER <name> ON outbound_pack_store.<table>;` then, for `pack_no_change` or `definition_no_change`,
+  `CREATE TRIGGER <name> BEFORE UPDATE OR DELETE ON outbound_pack_store.<table> FOR EACH ROW EXECUTE FUNCTION outbound_pack_store.pack_store_refuse_change();`
+  and, for `pack_no_truncate` or `definition_no_truncate`, `CREATE TRIGGER <name> BEFORE TRUNCATE ON
+  outbound_pack_store.<table> FOR EACH STATEMENT EXECUTE FUNCTION outbound_pack_store.pack_store_refuse_change();`),
+  start one server, and then open every stored version (`GET /api/v1/outbound/packs/{id}`): rows that were
+  changed while the trigger was limited can read as `damaged`. Other changes show in no read check: the
+  columns `source_ref`, `recorded_by` and `recorded_build`, a `source` or `recorded_at` changed to another value
+  that the store accepts, and `content` changed together
+  with its `digest` to another valid pack of the same name, version and definition rows. [What no read check
+  shows](#a-stored-pack-reads-as-damaged) is the one list of them, with the check that works for the last. Decide, with whoever owns the
+  database, whether that is acceptable; if it is not, restore.
+
+**Foreign-key triggers.** The foreign key from `definition` to `pack` runs through four triggers that the
+database makes itself and the schema check reads: on `definition` the checks `RI_FKey_check_ins` and
+`RI_FKey_check_upd`, on `pack` the checks `RI_FKey_noaction_del` and `RI_FKey_noaction_upd`. The log lines are
+`OutboundPackStore: missing or altered (foreign key triggers): <table>:<function>:O` for one it expects and does not find in the
+ordinary state, and `OutboundPackStore: found but not expected (foreign key triggers): <table>:<function>:<state>`
+for one it finds in another state (`D` switched off, `A` always, `R` replica sessions only) or an extra one that runs
+one of the database's own foreign-key functions. With one of them switched off, a definition row could be written for a pack that does not
+exist, or a pack could be removed from under its definitions. The database lets only a superuser switch these
+triggers back on, so the repair is the table owner's: it drops the foreign key and adds it again, which makes the
+four triggers anew. To see them, find them by the constraint they belong to (read only):
+
+```sql
+SELECT g.tgname, t.relname, p.proname, g.tgenabled
+  FROM pg_trigger g JOIN pg_class t ON t.oid = g.tgrelid JOIN pg_proc p ON p.oid = g.tgfoid
+  WHERE g.tgconstraint = (SELECT oid FROM pg_constraint
+                           WHERE conname = 'definition_pack_id_fkey'
+                             AND conrelid = 'outbound_pack_store.definition'::regclass);
+```
+
+With every replica stopped, and before any start, as the role that owns the tables, in one `psql` session for
+steps 1 to 4:
+
+1. Look for definition rows whose pack does not exist (read only):
+
+   ```sql
+   SET row_security = off;
+   SELECT d.* FROM outbound_pack_store.definition d
+     LEFT JOIN outbound_pack_store.pack p ON p.id = d.pack_id WHERE p.id IS NULL;
+   ```
+
+   `SET row_security = off;` lasts for the session. With row-level security forced on `pack`, the owner's query
+   would see no pack, every definition row would look like an orphan, and the delete in step 3 would take sound
+   rows; with this setting PostgreSQL answers an error instead (`query would be affected by row-level security
+   policy`). If you get that error, row-level security is forced on a table, which the server never does: find out
+   who set it, take it off as the owner with `ALTER TABLE outbound_pack_store.<table> NO FORCE ROW LEVEL SECURITY;`
+   for the table that the error names, and run this step again. If the query returns no row, go to step 4. A row here is
+   a definition that was written while the key was not checked, or whose pack was removed. Note the number of
+   rows, `<n>`. Do not start a server first: the next pack that the server stores can take that `pack_id`, and its
+   version would then read as `damaged` for good.
+2. Keep a copy of the rows. This block is only the copy:
+
+   ```sql
+   \copy (SELECT d.* FROM outbound_pack_store.definition d LEFT JOIN outbound_pack_store.pack p ON p.id = d.pack_id WHERE p.id IS NULL ORDER BY d.pack_id, d.position) TO 'definition-orphans.csv' WITH (FORMAT csv, HEADER)
+   ```
+
+   Go on only when `psql` prints `COPY <n>`, with `<n>` the number of rows that step 1 showed. Any other answer, an
+   error such as `Permission denied` (the directory that `psql` runs in must be writable) or another number, means
+   there is no good copy: do not go on, make the cause good and run the block again. Never run it a second time
+   over a good copy: it replaces the file, and after step 3 the file would hold no row.
+3. Remove exactly those rows and repair the key in one transaction. This is the one place where a protection is
+   switched off, and the transaction switches it on again. Paste this block, which has no `COMMIT`:
+
+   ```sql
+   BEGIN;
+   SET LOCAL row_security = off;
+   ALTER TABLE outbound_pack_store.definition DISABLE TRIGGER definition_no_change;
+   DELETE FROM outbound_pack_store.definition d
+     WHERE NOT EXISTS (SELECT 1 FROM outbound_pack_store.pack p WHERE p.id = d.pack_id);
+   ALTER TABLE outbound_pack_store.definition ENABLE TRIGGER definition_no_change;
+   ALTER TABLE outbound_pack_store.definition DROP CONSTRAINT definition_pack_id_fkey,
+     ADD CONSTRAINT definition_pack_id_fkey FOREIGN KEY (pack_id) REFERENCES outbound_pack_store.pack (id);
+   ```
+
+   Read the answers. The `DELETE` must show `DELETE <n>`, the same `<n>` as in step 1, and no statement may show an
+   error. Then enter this line on its own:
+
+   ```sql
+   COMMIT;
+   ```
+
+   Otherwise enter `ROLLBACK;`: nothing is changed, and the copy of step 2 stays. After the `COMMIT` that copy is
+   the only record of the rows; go to step 5.
+4. With no such row, the key repair alone. The `ALTER TABLE` is one statement, so a failure undoes all of it and the table is
+   never left without its key:
+
+   ```sql
+   SET row_security = off;
+   ALTER TABLE outbound_pack_store.definition DROP CONSTRAINT definition_pack_id_fkey,
+     ADD CONSTRAINT definition_pack_id_fkey FOREIGN KEY (pack_id) REFERENCES outbound_pack_store.pack (id);
+   ```
+
+   When a definition row has no pack it fails, with the detail `Key (pack_id)=(<n>) is not present in table
+   "pack"`: go back to step 1.
+5. Start one server. The next start proves that `definition_no_change` and the four foreign-key triggers are on.
+   Then open every stored version (`GET /api/v1/outbound/packs/{id}`; the ids are in `SELECT id, name, version FROM
+   outbound_pack_store.pack ORDER BY id;`) and report one that reads as `damaged`. That checks the rows that are
+   there. No check shows a pack that was removed together with all of its definitions, except sometimes as a gap
+   in those ids (a removed pack does not always leave one), and the row changes that [what no read check
+   shows](#a-stored-pack-reads-as-damaged) lists.
+
+Find out who switched the triggers off: rows could be written or removed while they were off. A key trigger that
+runs a function of another schema leaves its expected row missing and is refused; the repair above makes the four
+anew. A key trigger whose row is missing from the catalogue is not repaired this way: the statement fails (`could
+not find tuple for trigger`) and changes nothing, so use the restore row of the table. The check reads only the key
+triggers whose function is the database's own (`pg_catalog`): an extra trigger on the key that runs another
+function is not seen while the four are present. A database in which the foreign key itself is gone or altered
+needs the restore described in the table.
+
+**Identity and defaults.** The check reads each column's identity and default. The log line is
+`OutboundPackStore: missing or altered (columns): <table>.<column> <type> not null ...`, and it names the text the
+column should have: `pack.id bigint not null identity always`, `pack.recorded_at timestamp with time zone not
+null default now()`, or the plain text of any other column (`pack.name text not null`), which then has an
+identity or a default that it should not have. Repair as the role that owns the tables, with every replica
+stopped (`\d outbound_pack_store.pack` in `psql` shows what the column is):
+
+- **`pack.id` is not an identity column:** read the number the identity starts with. It is the highest id in
+  `pack` or `pack_id` in `definition`, plus one, so that a definition row that has no pack cannot hold an id that the
+  next pack takes, and it is 1 when both tables are empty:
+
+  ```sql
+  SELECT GREATEST((SELECT COALESCE(MAX(id), 0) FROM outbound_pack_store.pack),
+                  (SELECT COALESCE(MAX(pack_id), 0) FROM outbound_pack_store.definition)) + 1 AS start_with;
+  ```
+
+  Then `ALTER TABLE outbound_pack_store.pack ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (START WITH
+  <start_with>);`. A column that has a default, as a serial column has, needs the default dropped first, and the
+  sequence of that default dropped with it (the column's default in `\d outbound_pack_store.pack` names it), or
+  that sequence stays beside the identity's and `pg_get_serial_sequence` can answer the old one:
+  `BEGIN; ALTER TABLE outbound_pack_store.pack ALTER COLUMN id DROP DEFAULT; DROP SEQUENCE
+  outbound_pack_store.<old sequence>; ALTER TABLE outbound_pack_store.pack ALTER COLUMN id ADD GENERATED ALWAYS AS
+  IDENTITY (START WITH <start_with>); COMMIT;`. An identity that is `by default` shows the same line:
+  `ALTER TABLE outbound_pack_store.pack ALTER COLUMN id SET GENERATED ALWAYS;`.
+- **`recorded_at` has lost its default, or has another one:** `ALTER TABLE outbound_pack_store.pack ALTER COLUMN
+  recorded_at SET DEFAULT now();`. A row stored while the default was another one holds the time that default
+  gave, not the database clock, and nothing marks it; compare `recorded_at` of the newest rows in
+  `GET /api/v1/outbound/packs` with the time you know the server started.
+- **Any other column has a default or an identity:** `ALTER TABLE outbound_pack_store.<table> ALTER COLUMN <column> DROP DEFAULT;`
+  or `... DROP IDENTITY;`.
 
 | Log line | Cause | Action |
 |---|---|---|
-| `OutboundPackStore: missing or altered (columns)` or `(keys and checks)`, or a trigger that the list above sends here | A missing or changed part. The check reads the columns, then the keys and checks, then the triggers, and stops at the first kind that fails | The server repairs nothing. This needs a restore of the database from a backup made before the damage: read [restoring the database for the pack store](#restoring-the-database-for-the-pack-store) first |
+| `OutboundPackStore: missing or altered (columns)` or `(keys and checks)`, or a trigger line that its own repair above sends to a restore (the identity and default lines and the foreign-key triggers have their own repairs above) | A missing or changed part. The check reads the columns (with their identity and default), then the keys and checks, then the triggers, then the foreign-key triggers, and stops at the first kind that fails | The server repairs nothing. This needs a restore of the database from a backup made before the damage: read [restoring the database for the pack store](#restoring-the-database-for-the-pack-store) first |
 | A `PgMigrationRunner:` line that names `outbound_pack_store` and says `is at version 0 in schema_meta but its schema already contains tables` | The migration record does not fit the tables | As the row above |
 | A `PgMigrationRunner:` line that names `outbound_pack_store` and says it `recorded migration v1` with another SHA-256, or that a recorded hash `is not a lowercase SHA-256` | The recorded migration is not the one this build has, or the record is damaged | Change nothing in the database until you have read, and then follow, [the section on a recorded migration that differs](user-manual/upgrading.md#behaviour-change-a-postgres-store-refuses-to-open-when-its-recorded-migration-differs-from-this-build-the-server-stops-except-for-three-stores) |
 | Any other `PgMigrationRunner:` line that names `outbound_pack_store` (most end in the PostgreSQL message), or `OutboundPackStore: schema migration failed` with no such line before it | The schema could not be created, or its record could not be read: a lock wait, a timeout, a lost connection, or a role that lacks a privilege (it needs `CREATE` on the database at every start) | Clear the cause the message gives. With no message, treat it as a lost connection. Then start the server |
-| An `OutboundPackStore:` line with `no database connection`, `the schema cannot be read`, `begin failed`, `isolation level failed`, `look-up failed`, `pack insert failed`, `definition insert failed` or `commit failed`; most end in the PostgreSQL message | No connection, a statement timeout (30 seconds by default), a lock wait (10 seconds by default), or another error the message names. `definition insert failed` with no message means that something in the database dropped a definition row, for example a rule | Find the session that holds the lock (`pg_stat_activity`, `pg_locks`) or end the outage, then start the server. A lock held by DDL, a restore or `VACUUM FULL` is released when that work ends. For any other error, clear the cause the message gives; remove a rule that someone added |
-| `OutboundPackStore: <pack> <version>: the insert stored no row, and no row holds this version or these bytes; check that the sequence of pack.id is not behind the stored ids` | The sequence of `pack.id` is behind the stored ids, as after a restore of the table's rows without its sequence | `SELECT setval('outbound_pack_store.pack_id_seq', (SELECT COALESCE(MAX(id), 0) + 1 FROM outbound_pack_store.pack), false);` as the role that owns the sequence, then start the server. Each refused start uses one id, so a small gap also closes by itself after some starts |
+| An `OutboundPackStore:` line with `no database connection`, `the schema cannot be read`, `begin failed`, `isolation level failed`, `look-up failed`, `pack insert failed`, `definition insert failed` or `commit failed`; most end in the PostgreSQL message | No connection, a statement timeout (30 seconds by default), a lock wait (10 seconds by default), or another error the message names. `definition insert failed` with no message means that something in the database dropped a definition row, for example a rule. `definition insert failed` with a duplicate-key message on a `definition` constraint means a definition row that has no pack and sits at the id the next pack takes | Find the session that holds the lock (`pg_stat_activity`, `pg_locks`) or end the outage, then start the server. A lock held by DDL, a restore or `VACUUM FULL` is released when that work ends. For a duplicate-key message, run the orphan query of step 1 of the foreign-key repair above, with every replica stopped. For any other error, clear the cause the message gives; remove a rule that someone added |
+| `OutboundPackStore: <pack> <version>: the insert stored no row, and no row holds this version or these bytes; check that the sequence of pack.id is not behind the stored ids` | The sequence of `pack.id` is behind the stored ids, as after a restore of the table's rows without its sequence | `SELECT setval(pg_get_serial_sequence('outbound_pack_store.pack', 'id'), GREATEST((SELECT COALESCE(MAX(id), 0) FROM outbound_pack_store.pack), (SELECT COALESCE(MAX(pack_id), 0) FROM outbound_pack_store.definition)) + 1, false);` as the role that owns the sequence (it counts the definition rows too and works on empty tables), then start the server. Each refused start uses one id, so a small gap also closes by itself after some starts |
 | `OutboundPackStore: <pack> <version>: the insert returned a bad id`, or `the stored row differs from the one just written` | The sequence of `pack.id` gives a value below 1, or something in the database changes a row as it is written | For the id, the `setval` of the row above. For the row, find what changes the row (a trigger added while the server was starting) and remove it |
 | `OutboundPackStore: <pack> <version>: <any other text>` | An unexpected error inside the server | Start the server again. If the line returns, report it to the project |
 

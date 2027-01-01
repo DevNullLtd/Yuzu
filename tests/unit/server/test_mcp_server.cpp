@@ -3733,11 +3733,13 @@ TEST_CASE("MCP 2383: RBAC catalogue mirrors have the expected cardinality", "[mc
     // + 1 ADR-0070 R1 (RevocationSource, slice 2b-1a) = 39,
     // + 1 (OutboundConnection) = 40,
     // + 1 (OutboundRequest, PR 1.8) = 41,
-    // + 1 (OutboundRequestAll) = 42.
-    CHECK(rbac_securables_for_test().size() == 42);
-    // OutboundRequestAll is in the mirror by name, and appears once.
+    // + 1 (OutboundRequestAll) = 42,
+    // + 1 (OutboundPack) = 43.
+    CHECK(rbac_securables_for_test().size() == 43);
+    // OutboundRequestAll and OutboundPack are in the mirror by name, and appear once.
     const auto securables = rbac_securables_for_test();
     CHECK(std::count(securables.begin(), securables.end(), "OutboundRequestAll") == 1);
+    CHECK(std::count(securables.begin(), securables.end(), "OutboundPack") == 1);
 }
 
 TEST_CASE("MCP 2383: three-way dispatch classifier — knownness decides first", "[mcp][2g]") {

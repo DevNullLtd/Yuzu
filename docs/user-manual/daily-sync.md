@@ -123,6 +123,9 @@ never answers `oversize`, it cuts (see "When a walk stops at a limit").
   the hash (e.g. a fresh/restored server). Unlike the other sources, the installed-software
   report has no weekly full resend: the server checks every delta against the section it holds
   and asks for the full section again when they differ.
+- **Install dates.** `install_date` is `YYYY-MM-DD` or empty. It is one of the hashed fields of a
+  row, so a changed date (a package reinstalled on another day, for example) sends that row
+  again in the next delta.
 - **Resilient.** Sync state is kept on the agent and survives reconnects and
   reboots; a failed sync simply retries on the next cycle.
 
