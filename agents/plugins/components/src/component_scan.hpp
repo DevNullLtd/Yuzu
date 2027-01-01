@@ -12,9 +12,10 @@
  * ONE DEADLINE. scan() computes (limits.clock_start, else fs.now()) + limits.max_wall once, hands it to
  * the walk, and checks the same instant before every archive, so the budget covers the walk, the archive reads, the inflate
  * and the parsing together. Expiry in either phase is Stop::budget_time. The check sits between
- * archives and once more on the final clock read, so the last archive running past the deadline is
- * seen too: one archive's reads are not interrupted (they are bounded by the 16 MiB directory cap and
- * the 64 KiB entry caps, and a hang inside a read is the OS leg's residual, stated in its banner).
+ * archives, before every read of an archive (deadline_bounded refuses one that would begin at or after
+ * it) and once more on the final clock read, so the last archive running past the deadline is seen too.
+ * A read in flight is not interrupted (reads are bounded by the 16 MiB directory cap and the 64 KiB
+ * entry caps, and a hang inside a read is the OS leg's residual, stated in its banner).
  *
  * ONE OPEN PER ARCHIVE. open_file is called once per candidate and every byte (the tail, the
  * directory, a local header, an entry) is read through that FileView, never by path again; the file
@@ -477,6 +478,8 @@ bool read_java(const Candidate& c, const FsOps& fs, Add&& add, Record&& record) 
     if (limits.pass != nullptr)
         limits.pass->state.reader_rows = quota.hooks(0); // the one kind of a scan
     using scan_detail::Added;
+    // The readers' copy: a read that would begin after the deadline answers nullopt.
+    const FsOps bounded = deadline_bounded(fs, deadline);
     scan_detail::walk_and_read(out, roots, limits, fs, deadline, policy, [&](const Candidate& c, auto& record) {
         // A full anchor takes no more rows, so its archives are not opened (the cause is still recorded).
         if (quota.full(c.root, c.anchor_app)) {
@@ -498,7 +501,9 @@ bool read_java(const Candidate& c, const FsOps& fs, Add&& add, Record&& record) 
             scan_detail::keep_row(out, std::move(r));
             return Added::ok;
         };
-        return bytes.verdict(scan_detail::read_java(c, fs, add, record));
+        // An archive left unread or half read because the deadline passed is the time bound's cause.
+        const auto cause = [&](Stop s) { record(fs.now() >= deadline ? Stop::budget_time : s); };
+        return bytes.verdict(scan_detail::read_java(c, bounded, add, cause));
     });
     if (limits.pass != nullptr)
         limits.pass->state.reader_rows = {}; // the hooks name this call's quota

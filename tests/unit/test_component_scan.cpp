@@ -687,6 +687,25 @@ TEST_CASE("scan: one deadline covers the archive phase, and no archive is opened
     }
 }
 
+TEST_CASE("scan: a read that would begin after the deadline is refused, and the answer is the time bound's",
+          "[runtime][component_scan][budget][components]") {
+    // MUTATION: handing read_java the unbounded reader reads the manifest after the deadline.
+    for (const auto step : {9s, 11s}) {
+        MemTree tree;
+        tree.add_file("/opt/a/app.jar",
+                      build_zip({stored("META-INF/MANIFEST.MF", "Implementation-Version: 9.9\r\n")}).bytes);
+        tree.open_step = step; // the open costs this much of the 10 s budget; the reads follow it
+        WalkLimits limits;
+        limits.max_wall = 10s;
+        const auto r = run(tree, {"/opt"}, limits);
+        REQUIRE(r.rows.size() == 1);
+        CHECK(r.rows[0].version == (step == 9s ? "9.9" : ""));
+        CHECK(r.stop == (step == 9s ? Stop::complete : Stop::budget_time));
+        if (step == 11s)
+            CHECK(r.rows[0].version_source == "unreadable");
+    }
+}
+
 TEST_CASE("scan: the budget counts from clock_start, so the time spent planning the roots is inside it",
           "[runtime][component_scan][budget][components]") {
     // MUTATION: starting the clock at the walk (ignoring clock_start) leaves the whole budget to the walk,

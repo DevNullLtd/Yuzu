@@ -417,18 +417,18 @@ TEST_CASE("sweep: a deadline inside one archive stops its reads and drops its ro
 }
 
 TEST_CASE("sweep: a candidate whose read the deadline refused gives no row; the on-demand scans "
-          "are unchanged",
+          "refuse the read too and list what the path gives",
           "[runtime][component_sweep][components]") {
     struct One {
         std::size_t kind;
         std::string path;
         std::string content;
-        std::string legacy_source; // version_source of the on-demand action's row
+        std::string demand_source; // version_source of the on-demand action's row
     };
     const std::vector<One> cases{
         {kJava, "/r/a-1.0.jar", jar(), "filename"},
-        {kPython, "/r/p-1.0.dist-info/METADATA", kPyMeta, "metadata"},
-        {kNode, "/r/node_modules/express/package.json", kPkgJson, "package_json"},
+        {kPython, "/r/p-1.0.dist-info/METADATA", kPyMeta, "filename"},
+        {kNode, "/r/node_modules/express/package.json", kPkgJson, "unreadable"},
         {kNative, "/r/libz.so.1", "x", "filename"},
     };
     for (const auto& c : cases) {
@@ -456,9 +456,8 @@ TEST_CASE("sweep: a candidate whose read the deadline refused gives no row; the 
                                                                    readers().native, readers().parse);
         CHECK(alone.stop == Stop::budget_time);
         REQUIRE(alone.rows.size() == 1);
-        CHECK(alone.rows[0].version_source == c.legacy_source);
-        // Only `native` bounds its reads on demand; the others still read after the deadline.
-        CHECK(tree.reads.empty() == (c.kind == kNative));
+        CHECK(alone.rows[0].version_source == c.demand_source);
+        CHECK(tree.reads.empty());
     }
 }
 
