@@ -4447,6 +4447,7 @@
     ],
     "changelog": [
       "changelog.d/10563-files-volume-plan-edge-cases.fixed.md",
+      "changelog.d/10565-files-coverage-rows-gap-accounting.fixed.md",
       "changelog.d/2026-12-01-file-search-package-files.added.md",
       "changelog.d/2026-12-13-filesystem-reserved-path-hardlink.security.md",
       "changelog.d/2026-12-15-files-one-plugin.changed.md",
