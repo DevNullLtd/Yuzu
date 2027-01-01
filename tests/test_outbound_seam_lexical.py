@@ -788,7 +788,7 @@ def check21b(store_text):
 
 def check21c(store_text):
     """Problems with how `import_pack` treats a commit whose answer may be lost: the commit is
-    called once; `commit_sent = true;` comes right before it; and the catch arm answers
+    called once; `commit_sent = true;` comes right before it; and the catch arm
     returns OutcomeUnknown when it is set. One C++ case raises after the commit. A source
     scan: it does not prove what runs."""
     code = _strip_comments(store_text)

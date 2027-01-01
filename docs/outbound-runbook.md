@@ -2042,14 +2042,14 @@ settle it either: sign in again, or read the list.
 |---|---|
 | `400` `invalid_sha256`, `invalid_origin` | The query is wrong. Give `sha256` once as 64 hex digits and `origin` once as 1 to 200 printable ASCII characters, percent-encoded (`+`, `&`, `#`, `%` and the space need it) |
 | `400` `digest_mismatch` | The SHA-256 of the body is not the one you gave. The answer and the audit row show both. The usual cause is a client that changed the bytes: send the file with `curl --data-binary`, never `-d`, and work the digest out from the same file |
-| `400` `invalid_pack` | The parser refused the file. The answer and the audit row name the parser's fault, and the place in the file when there is one (JSON that cannot be read and an unknown key at the top level have none), never a value. Correct the file and import it again |
+| `400` `invalid_pack` | The parser refused the file. The answer and the audit row name the parser's fault, and the place in the file when there is one (JSON that cannot be read, a file that is not a JSON object and an unknown key at the top level have none, for example), never a value. Correct the file and import it again |
 | `401` | No valid credential, or the MFA proof of the session is too old (the answer then names the step-up). Sign in again, or give a fresh proof |
 | `400` `name_reserved` | The name does not start with `custom_`. Rename the pack so that it does |
-| `403` `not_administrator` | The caller does not hold the `Administrator` role itself: a role held through a group, an elevated session, a custom role and, while RBAC is off, an OIDC session are refused. Import with an account that holds the grant itself. At a site that signs in with OIDC only and has RBAC off, a grant alone does not help: turn RBAC on first, or use a local administrator |
+| `403` `not_administrator` | The caller does not hold the `Administrator` role itself: a role held through a group, an elevated session, a custom role and, while RBAC is off, an OIDC session are refused. Import with an account that holds the grant itself. At a site that signs in with OIDC only and has RBAC off, a grant alone does not help. Import with a local administrator (under `--auth-mode=sso-only` that is the break-glass account, if it holds `role=admin`), or turn RBAC enforcement on by the procedure in [Enabling RBAC](user-manual/rbac.md#enabling-rbac): that needs a local administrator too and changes access for every account |
 | `403`, no `error.reason` | A service-scoped token, an MCP-tier token, an engine principal or a SAML session (the MFA step-up check refuses it), or a caller without `OutboundPack:Write`, or a cross-site cookie write. Each refusal has its own message. An engine principal is refused by the central step-up check and leaves an `mfa.step_up.required` row, not an `outbound.pack.import` row |
 | `409` `version_exists` | Another file with this name and version is stored. The answer gives its digest. Nothing was overwritten. Give your file a higher `version` |
 | `409` `pack_limit` | 200 imported versions are stored. See [The 200 limit](#the-200-limit-and-no-removal) |
-| `411` | The request gave no `Content-Length` (a chunked body). Send the file with `curl --data-binary @<file>` |
+| `411` | The request gave no `Content-Length` (a chunked body). Send the file with `curl --data-binary @<file>` and the header `Content-Type: application/octet-stream` |
 | `413`, `415` | The body is over 256 KiB or holds more than 20,000 JSON values, or its `Content-Type` is not `application/octet-stream` or `application/json` |
 | `500` `damaged` | A stored row does not agree with itself: the row just written, read back, or the row already stored for this file or for this name and version. This request stored nothing. Do not send it again until you have read the server log (the line names the digest of the file, or the id of the row when a column holds a value this store never writes) and `GET /api/v1/outbound/packs` |
 | `503` `check_failed` | This request stored nothing. A fault of the server's own digest or parser: if it repeats, read the server log. Send the request again |
@@ -2057,7 +2057,7 @@ settle it either: sign in again, or read the list.
 | `503` `administrator_unavailable` | This request stored nothing. The authorization store could not say whether the caller is an administrator. Send the same file again |
 | `503` `outcome_unknown` | The answer to the database's commit was lost, or the server failed while it built the answer after the commit, so the pack may or may not be stored. **Send the same file again.** If it was stored the answer is `200` with `already_stored` `true` and the row of the first import; if it was not, this call stores it. Nothing is stored twice |
 | `503`, no `error.reason`, the header `Sec-Audit-Failed` | The `attempted` audit row could not be written, so this request stored nothing. Send the same file again when the audit log is available. A `503` with this header and the reason `outcome_unknown` means that the result row was lost as well |
-| `503`, no `error.reason`, no `retry_after_ms` | Read the message. `service unavailable` means that the import is not wired in this server, a fault that lasts until the server restarts. Any other message is the permission gate's or the MFA step-up check's, and names its cause. This request stored nothing |
+| `503`, no `error.reason`, no `Sec-Audit-Failed` | Read the message. `service unavailable` means that the import is not wired in this server, a fault that lasts until the server restarts. Any other message comes from the check of the session or from the MFA step-up check, and names its cause; it can hold a `retry_after_ms`, and then a later try can pass. This request stored nothing |
 | `200` or `201` with the header `Sec-Audit-Failed` and `audit_persisted` `false` | The pack is stored; its result row was not written. Record the import yourself |
 
 An import whose answer never reached you (a dropped connection, a timeout) is the same case: send the same file
@@ -2078,7 +2078,7 @@ import waits at most 4 seconds for its turn, 4 seconds for a connection and 3 se
 imports of all servers share, then answers `store_unavailable`. (While a synchronous standby is missing an import can wait longer, because its `attempted` audit row
 waits for the standby too.) The server log has a line `OutboundPackStore: import <digest>:`
 that names the cause: no turn, no free connection, the lock (`import lock failed`) or a failed statement. Four failures
-are logged without `import` and the digest: `begin failed`, `lock timeout failed`, `import look-up failed` and
+are logged without the prefix `import <digest>:`: `begin failed`, `lock timeout failed`, `import look-up failed` and
 `definition insert failed`. One stuck holder of the database lock
 fails every import on every server. An import that waits for its turn holds one request thread for up to 4 seconds: stop a
 script that keeps sending imports before you look further.
@@ -2098,7 +2098,7 @@ SELECT l.pid, l.granted, a.state, a.xact_start, now()-a.xact_start AS open_for,
 
 Run it in Yuzu's own database: it shows that database only. The row with `granted` `t` is the holder. Read its state before you end it:
 
-- **No row, and one server alone answers `store_unavailable` with `another import on this server holds the turn`**: an import on
+- **No row, one server alone answers `store_unavailable`, and its log says `another import on this server holds the turn`**: an import on
   that server waits for a database host that is gone. Import through another server. In a test the wait ended after about 2
   minutes when the network to the database was cut, and had not ended after 150 seconds when the database was frozen: if it does not end, restart that server.
 
@@ -2162,7 +2162,7 @@ audit trail kept elsewhere can name one id and two digests: the digest in the ro
 A restore of a backup that holds an account name brings `recorded_by` back; run the erasure again. If a restore of the table's rows
 left the sequence of `pack.id` behind the stored ids, imports answer `store_unavailable` and the log shows a duplicate key on
 `pack_pkey`. Each try uses one id, so it ends by itself; the `setval` statement in the table of start-up lines above (the row about
-the sequence of `pack.id`) ends it at once. Run it while no import is being made.
+the sequence of `pack.id`) ends it at once. Run it with every replica stopped.
 
 ### Erasing the name of the account that imported a pack
 
@@ -2260,7 +2260,8 @@ log](user-manual/audit-log.md).
 An import of a pack writes `outbound.pack.import` rows: an `attempted` row before the pack is stored and a row for the result
 (`success`, `denied` for a refusal of the caller's credential or authority or of the file, `failure` for a fault of the server).
 The rows name the pack's name, version, digest, size, registry version, number of definitions and the origin as the importer
-stated it, and whether the version was already stored; a refusal of the file or the store names its reason, with both digests
+stated it, and whether the version was already stored. When the answer cannot be built after the `success` row was written, the
+server answers `503` `outcome_unknown` and a `failure` row with `outcome=unknown` and the same `cid` follows: the pack is stored. A refusal of the file or the store names its reason, with both digests
 of a mismatch, the stored digest of a clash, or the parser's fault code and place. They hold no free text from the file: only
 the pack's name, version and registry version, counts and digests, and the origin. The rows of a service-scoped, MCP-tier or
 administrator refusal hold a fixed text and no reason; an engine principal leaves an `mfa.step_up.required` row instead. The reads of the stored packs write no row on REST ([audit

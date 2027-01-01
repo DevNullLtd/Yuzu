@@ -2774,7 +2774,7 @@ TEST_CASE(
     {
         RaisingLog log;
         const auto r = f.store->import_pack(checked_of(bytes), "alice", "b");
-        CHECK(log.sink->raised == 1);
+        CHECK(log.sink->raised.load() == 1);
         CHECK(import_error_of(r) == Import::OutcomeUnknown);
     }
     CHECK(f.packs("source = 'imported'") == "160");

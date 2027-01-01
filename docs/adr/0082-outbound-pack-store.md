@@ -224,7 +224,7 @@ except the three below.
   rate; an MCP failure is a JSON-RPC error that is not a 5xx, so it is in no 5xx count and writes a `failure` row of the audit log
   (`mcp.<tool>`).
 - **Operators can look up definition names.** The definitions of a version give the pack name and the
-  definition id that a connection's allowed list takes, for a shipped pack (#10490). The stored list is every version this database
+  definition id that a connection's allowed list takes (#10490). The stored list is every version this database
   holds, and the start log line `OutboundPackStore: pack <name> version <n> recorded|already recorded, digest <hex>`
   names the version and digest the running server ships.
 
@@ -312,7 +312,7 @@ Holding it is not enough: the import also needs the shared administrator decisio
 sources use, which admits an active local account that holds `Administrator` directly and, while RBAC is on,
 an active OIDC account with the same direct grant. It is asked after the permission
 and again after the file's checks, before the `attempted` row and the store step. An administrator who is demoted
-after the second read, while the import waits for its turn, a connection or the lock, which can take several seconds, is not
+after the second read, while the `attempted` row is written and the import waits for its turn, a connection or the lock, which can take several seconds, is not
 seen, and the pack is stored under that account. A custom role that holds `Write` is refused. So is an administrator
 who holds the role only through a group or a temporary elevation, and so is a SAML session.
 A service-scoped token and an MCP-tier token are refused before the permission is asked, and an engine principal is

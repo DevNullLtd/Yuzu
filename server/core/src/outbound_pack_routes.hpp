@@ -60,9 +60,9 @@
 /// cannot be made, a lost `attempted` row, `check_failed`, `store_unavailable`) says the same: this
 /// request stored nothing, and if an earlier request with the same file had no clear answer, that
 /// one may have stored it, so send the same file again. A fault while the answer of a stored pack
-/// is built answers `outcome_unknown`; when that fault comes after the `success` row was written, a
-/// second row, `failure` with `outcome=unknown`, follows it with the same `cid`. The permission
-/// gate and the MFA step-up check write their own 503.
+/// is built answers `outcome_unknown`; when that fault comes after the result row was written, a
+/// second row, `failure` with `outcome=unknown`, follows it with the same `cid`. The session check
+/// and the MFA step-up check write their own 503.
 ///
 /// Imported packs are not used by any request or connection.
 

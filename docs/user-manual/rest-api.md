@@ -15298,7 +15298,7 @@ whose stored role is `Administrator`; with RBAC on, a local or OIDC account with
 `403` `not_administrator` refuses a role held only through a group, a SAML session that the step-up check let pass, an OIDC
 session while RBAC is off, an elevated session (rights that come from an elevation, not from a grant) and a custom role that holds `OutboundPack:Write`; its remediation says
 that the account needs the `Administrator` role granted to it directly, and that an OIDC account can import only while RBAC is on. The administrator decision is
-made again after the file has passed its checks and before the store step starts. The store step can then take several seconds (it waits for its
+made again after the file has passed its checks and before the store step starts. The `attempted` audit row and the store step come next and can take several seconds (the store step waits for its
 turn, a connection and the database lock, and a statement can be slow), and an account demoted in that time can store the
 pack. An administrator's own API token (not an MCP token) is not asked for MFA, as on every step-up route, so a program
 that holds one can import: protect it like an administrator credential. The route does not ask for a second person.
@@ -15445,16 +15445,18 @@ registry version, counts and digests, and the `origin` you gave.
 | `503` | `outcome_unknown` | The database's answer to the commit was lost, or the server failed while it built the answer after the commit: the pack may or may not be stored. Send the same file again: if it was stored the answer is `200` with `already_stored` `true` |
 | `503` | `administrator_unavailable` | The authorization store cannot answer whether the caller is an administrator. This request stored nothing; retry |
 | `503` | | The `attempted` audit row cannot be written (`Sec-Audit-Failed`). This request stored nothing; retry |
-| `503` | | No `error.reason` and no `retry_after_ms`: the message `service unavailable` means that the import seam is not wired, a fault that lasts until the server restarts: send the file after the restart. Any other message is the permission gate's or the step-up check's. This request stored nothing |
+| `503` | | No `error.reason` and no `Sec-Audit-Failed`: the message `service unavailable` means that the import seam is not wired, a fault that lasts until the server restarts: send the file after the restart. Any other message comes from the check of the session or from the MFA step-up check; it can hold a `retry_after_ms`. This request stored nothing |
 
-Every `503` except `outcome_unknown` carries the meaning given under **Unclear answers**, also the `503` of the permission
-gate and of the step-up check, which have their own text. A `503` with the header
+Every `503` except `outcome_unknown` carries the meaning given under **Unclear answers**, also the `503` of the
+session check and of the step-up check, which have their own text. A `503` with the header
 `Sec-Audit-Failed` and the reason `outcome_unknown` means that the result row was lost as well.
 
 **Unclear answers.** Every `503` of the import except `outcome_unknown` means: this request stored nothing. If an
 earlier request with the same file had no clear answer (a dropped connection, a timeout, `outcome_unknown`), that
-request may have stored it. Send the same file again until the answer is `200`, `201` or a
-refusal of the file or the store (`400`, `409`). A `401` or `403` on the second try says nothing about the first: sign in again, or read the list.
+request may have stored it. Send the same file again while the answer is a `503` or there is
+no answer. A `200`, a `201` or a `409` settles it: `version_exists` and `pack_limit` mean that this file is not stored. Any other refusal (`401`, `403`,
+`400`, `411`, `413`, `415`, `500`) says nothing about the first request: read the list, and do not repeat a `500` before
+you have read the server log.
 
 #### Errors of the reads
 
