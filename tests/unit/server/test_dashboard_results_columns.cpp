@@ -28,6 +28,7 @@
  */
 
 #include "dashboard_routes.hpp"
+#include <yuzu/server/auth.hpp>
 #include "instruction_store.hpp"
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"

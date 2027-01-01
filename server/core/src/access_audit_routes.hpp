@@ -18,7 +18,7 @@
 /// Honest limits, all stated in the UI: 50 rows per page, offset ceiling `kAuditMaxOffset`
 /// (a request past it is refused with a note, never clamped), no filtered total.
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include "audit_store.hpp"
 

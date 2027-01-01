@@ -2,7 +2,7 @@
 #include "gateway_peer_pinset.hpp"
 #include "outbound_http_client.hpp"
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include <csignal>
 #include <exception>

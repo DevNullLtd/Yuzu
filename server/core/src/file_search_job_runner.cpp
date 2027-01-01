@@ -11,7 +11,7 @@
 #include "sha256_hex.hpp"
 
 #include <yuzu/log_token.hpp>
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include <nlohmann/json.hpp>
 

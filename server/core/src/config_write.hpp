@@ -22,7 +22,7 @@
 ///
 /// No httplib, no audit sink, no envelope: the callers shape those.
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include <nlohmann/json.hpp>
 

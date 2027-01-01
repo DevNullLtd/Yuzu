@@ -22,7 +22,7 @@
 /// at HTTP 200 on bad input / degrade (the dashboard htmx config drops 4xx/5xx
 /// bodies — REST/MCP keep their fail-states; this is the HTML surface).
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include "verify_api.hpp"  // ADR-0031 WS-A4: the public in-process VERIFY API seam
 

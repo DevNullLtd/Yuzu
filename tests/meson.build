@@ -368,6 +368,7 @@ agent_test_exe = executable(
     'unit/test_guardian_arm_heartbeat.cpp', # rung 9c PR-3
     'unit/test_guardian_baseline_heartbeat.cpp', # #5605
     'unit/test_guardian_health_heartbeat.cpp',
+    'unit/test_guardian_resend_tail.cpp', # #11101: the agent's copy of sent reports
     'unit/test_guardian_backend_heartbeat.cpp',
     'unit/test_guardian_unsupported_heartbeat.cpp',
     'unit/test_plugin_heartbeat_tags.cpp', # #1567: plugin KV -> heartbeat tag bridge (pure, lambda-fed)
@@ -5993,6 +5994,15 @@ test('agent tag key custody lexical gate',
   timeout: 30,
 )
 
+# No production header includes auth.hpp, so no production source recompiles
+# through a header when AuthManager changes. Carries its own self-test.
+test('auth header include lexical gate',
+  _python3_test,
+  args: [files('test_auth_header_includes_lexical.py')],
+  suite: ['server', 'docs'],
+  timeout: 30,
+)
+
 # ADR-3008: plugin code makes no direct call to the Windows APIs agent-core bounds, never includes
 # the single-flight driver or names a win_*.hpp test seam, and its bounded_call sites are frozen
 # file by file. Lexical; carries its own mutation self-test.
@@ -6381,6 +6391,15 @@ test('status-tag class table completeness lexical gate (ADR-0073 D1)',
 test('agent guardian sender-refusal wiring lexical gate (#5690)',
   _python3_test,
   args: [files('test_agent_guardian_refusal_wiring_lexical.py')],
+  suite: 'agent',
+  timeout: 30,
+)
+
+# #11101: the agent's copy of sent Guardian reports is wired into AgentImpl send, signal, stream
+# and teardown paths that have no gRPC seam. Carries its own in-memory mutation self-test.
+test('agent guardian report resend wiring lexical gate (#11101)',
+  _python3_test,
+  args: [files('test_agent_guardian_resend_wiring_lexical.py')],
   suite: 'agent',
   timeout: 30,
 )

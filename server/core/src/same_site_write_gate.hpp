@@ -52,7 +52,7 @@
 #include "same_site_write_policy.hpp"
 
 #include <yuzu/metrics.hpp>
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include <httplib.h>
 #include <spdlog/spdlog.h>

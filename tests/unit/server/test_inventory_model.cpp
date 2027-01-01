@@ -8,7 +8,7 @@
 #include "inventory_model.hpp"
 #include "list_keyset.hpp" // keyset::b64url_decode (the slack-bit alternates)
 
-#include <yuzu/server/auth.hpp> // auth::kMaxAgentIdLength
+#include <yuzu/server/auth_types.hpp> // auth::kMaxAgentIdLength
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>

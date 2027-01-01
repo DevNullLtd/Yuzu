@@ -14,6 +14,7 @@
 #include <yuzu/server/auth_db.hpp>
 #include <yuzu/server/scim_json.hpp>
 #include <yuzu/server/server.hpp> // Config — scim_boot_guard_ok
+#include <yuzu/server/auth.hpp>
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
