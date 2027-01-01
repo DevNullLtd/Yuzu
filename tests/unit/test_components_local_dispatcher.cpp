@@ -526,8 +526,16 @@ TEST_CASE("components plugin: on Windows java, native and sweep answer a real st
     }
 
     // One walk for both kinds with a Windows leg; python and node answer the planned row.
-    // A sweep may write 3 MiB of row text, past the dispatcher's 2 MiB default capture.
-    const auto result = dispatcher.run(plugin->descriptor, "sweep", {}, 4u * 1024 * 1024);
+    // A sweep may write 3 MiB of row text, past the dispatcher's 2 MiB default capture. It reads no `root`: one
+    // naming a directory with a planted archive changes nothing it walks, and no row comes from under it. This is
+    // the only dispatch of `sweep` that walks, so the proof rides on it: a second walk would be another 43 s.
+    RootTree named;
+    named.write("app/lib/yuzu-sweep-root-probe-7.7.7.jar",
+                yuzu::components::fixture::build_zip({yuzu::components::fixture::stored("a.class", "x")}).bytes);
+    const std::string named_root = named.root.string();
+    const YuzuParam root{"root", named_root.c_str()};
+    const auto result = dispatcher.run(plugin->descriptor, "sweep", {&root, 1}, 4u * 1024 * 1024);
+    CHECK(result.captured.find("yuzu-sweep-root-probe") == std::string::npos);
     CHECK(result.rc == 0);
     CHECK_FALSE(result.truncated);
     const auto rows = captured_rows(result.captured);
