@@ -77144,6 +77144,13 @@ TEST_CASE("MCP file search job: the create schema's bounds equal the constants t
     CHECK(props.at("pattern").at("maxLength").get<std::size_t>() == fsj_rules::kMaxPatternBytes);
     CHECK(props.at("approval_id").at("maxLength").get<std::size_t>() ==
           fsj_rules::kMaxApprovalIdBytes);
+    namespace sync = yuzu::server::software_sync;
+    CHECK(props.at("scope").at("maxLength").get<std::size_t>() == sync::kMaxIdLen);
+    CHECK(props.at("scope_expression").at("maxLength").get<std::size_t>() ==
+          sync::kMaxExpressionLen);
+    // Exactly one of agent_ids, scope and scope_expression is the handler's rule, so none of the
+    // three is required on its own.
+    CHECK(schema.at("required") == nlohmann::json::array({"root", "pattern"}));
 }
 
 TEST_CASE("MCP file search job: a service-scoped token is refused on all four tools",

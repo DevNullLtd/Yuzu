@@ -388,6 +388,55 @@ TEST_CASE("mcp file search job: at supervised tier a create takes the job's own 
     }
 }
 
+TEST_CASE("mcp file search job: a selector is resolved first, then takes the id sequence",
+          "[mcp][file_search_job]") {
+    Rig rig;
+    const json args{{"root", "/srv"}, {"pattern", "*.log"}, {"scope", "__all__"}};
+    SECTION("at operator tier create gets the resolved ids and the selector") {
+        const auto out = rig.run(&tools::create, args);
+        REQUIRE(out.has_value());
+        CHECK(out->data == json{{"status", "started"}, {"job_id", "job-1"}});
+        CHECK(rig.calls == Calls{"caller_unfiltered", "fleet_admin", "resolve", "create"});
+        CHECK(rig.creates.at(0).ids == Calls{"b2", "a1"});
+        CHECK(rig.creates.at(0).origin.target_selector == "scope=__all__ arm=broadcast");
+    }
+    SECTION("at supervised tier the approval is minted for the resolved ids") {
+        rig.session = session_of("alice", "supervised");
+        const auto out = rig.run(&tools::create, args);
+        REQUIRE(out.has_value());
+        CHECK(out->data == json{{"status", "pending_approval"}, {"approval_id", kTicket}});
+        CHECK(rig.calls == Calls{"caller_unfiltered", "fleet_admin", "resolve", "precheck",
+                                 "pending_count_for", "mint"});
+        REQUIRE(rig.rows.size() == 2);
+        CHECK(rig.rows[0].detail == "step=approval_mint targets=2");
+        CHECK(rig.rows[1].detail.ends_with(" targets=2"));
+    }
+    SECTION("a refusal of the selector is permission denied and one row naming it") {
+        rig.fleet_admin_answer = false;
+        const auto out = rig.run(&tools::create, args);
+        REQUIRE(out.has_value());
+        CHECK_FALSE(out->ok);
+        CHECK(out->code == mcp::kPermissionDenied);
+        CHECK(out->reason == "fleet_wide_required");
+        CHECK(out->retry_after_ms == -1);
+        CHECK(rig.calls == Calls{"caller_unfiltered", "fleet_admin"});
+        REQUIRE(rig.rows.size() == 1);
+        CHECK(rig.rows[0].result == "denied");
+        CHECK(rig.rows[0].detail == "reason=fleet_wide_required scope=__all__ arm=broadcast");
+    }
+    SECTION("none, or two, of the three ways of naming devices calls no port") {
+        auto both = args;
+        both["agent_ids"] = json::array({"a1"});
+        for (const json& bad : {both, json{{"root", "/srv"}, {"pattern", "*.log"}}}) {
+            const auto out = rig.run(&tools::create, bad);
+            REQUIRE(out.has_value());
+            CHECK(out->code == mcp::kInvalidParams);
+            CHECK(out->message == "supply exactly one of agent_ids, scope or scope_expression");
+        }
+        CHECK(rig.calls.empty());
+    }
+}
+
 TEST_CASE("mcp file search job: a precheck refusal mints nothing at either tier",
           "[mcp][file_search_job]") {
     for (const char* tier : {"operator", "supervised"}) {
