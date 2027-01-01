@@ -17,6 +17,9 @@
      tests/test_issue_docs.py checks that lists and rows match. It cannot check the 14-day rule, or that a
      parked row's text is unchanged. -->
 
+**Every rule below is in force.** Parked means nobody is developing these areas right now. It does not remove
+or relax any control.
+
 ## Platform, product and data (from `.claude/routed-concerns.md`)
 
 | Concern | Doc | Loaded by |
