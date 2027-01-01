@@ -2022,3 +2022,34 @@ TEST_CASE("file search job routes: every create row of a selector request names 
                           "reason=confirmation_required targets=2 scope=__all__ arm=broadcast"});
     }
 }
+
+TEST_CASE("file search job routes: a create row that does not persist is counted",
+          "[file_search_job][routes]") {
+    const auto lost = [](Rig& rig) {
+        return rig.metrics.counter("yuzu_file_search_job_audit_failed_total").value();
+    };
+    SECTION("a denied row: the refusal is the same") {
+        Rig rig;
+        rig.audit_ok = false;
+        rig.fleet_admin_answer = false;
+        const auto res = rig.post(selector_body());
+        CHECK(res->status == 403);
+        CHECK(reason_of(*res) == "fleet_wide_required");
+        CHECK(lost(rig) == 1.0);
+    }
+    SECTION("an attempted row: nothing is spent") {
+        Rig rig;
+        rig.audit_ok = false;
+        auto body = create_body();
+        body["approval_id"] = "ticket-1";
+        CHECK(reason_of(*rig.post(body)) == "audit_unavailable");
+        CHECK(rig.spends.empty());
+        CHECK(lost(rig) == 1.0);
+    }
+    SECTION("a row that persists counts nothing") {
+        Rig rig;
+        rig.fleet_admin_answer = false;
+        CHECK(rig.post(selector_body())->status == 403);
+        CHECK(lost(rig) == 0.0);
+    }
+}

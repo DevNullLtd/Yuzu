@@ -31,6 +31,9 @@ namespace ie = instruction_execute;
 
 /// One increment per answer of the results read, at its three exits (see `handle_results`).
 constexpr const char* kResultsMetric = "yuzu_file_search_job_results_total";
+/// The job runner's counter of audit rows that did not persist; the create rows written here count
+/// on it too.
+constexpr const char* kAuditFailedMetric = "yuzu_file_search_job_audit_failed_total";
 /// The most bytes of a request's User-Agent a job's rows carry.
 constexpr std::size_t kMaxUserAgentBytes = 256;
 
@@ -349,15 +352,22 @@ resolve_selector(const Ports& p, const auth::Session& session, const software_sy
 StartOutcome start(const Ports& ports, yuzu::MetricsRegistry* metrics, ApprovalRule rule,
                    const api::CreateRequest& rq, const auth::Session& session,
                    const FileSearchJobRunner::Origin& origin, const CreateAudit& audit) {
+    // Every create row written from here is counted when it does not persist, on both surfaces.
+    const CreateAudit counted = [&](std::string_view result, const std::string& detail_text) {
+        const bool persisted = audit(result, detail_text);
+        if (!persisted && metrics != nullptr)
+            metrics->counter(kAuditFailedMetric).increment();
+        return persisted;
+    };
     if (!rq.selector)
-        return create_or_approve(ports, metrics, rule, rq, session.username, origin, audit);
+        return create_or_approve(ports, metrics, rule, rq, session.username, origin, counted);
     auto ids = resolve_selector(ports, session, *rq.selector);
     if (!ids) {
         // A refusal of the selector is the caller's and leaves one `denied` row; a fault of the
         // server leaves none. An expression the scope ladder could not evaluate also has the
         // ladder's own rows (`resolve`).
         if (ids.error() != "unavailable")
-            (void)audit("denied", "reason=" + ids.error() + " " + selector_text(*rq.selector));
+            (void)counted("denied", "reason=" + ids.error() + " " + selector_text(*rq.selector));
         return refused(ids.error());
     }
     // From here a selector request is the id request of the devices it names: the same judgment,
@@ -366,7 +376,7 @@ StartOutcome start(const Ports& ports, yuzu::MetricsRegistry* metrics, ApprovalR
     named.agent_ids = std::move(*ids);
     FileSearchJobRunner::Origin named_origin = origin;
     named_origin.target_selector = selector_text(*rq.selector);
-    return create_or_approve(ports, metrics, rule, named, session.username, named_origin, audit);
+    return create_or_approve(ports, metrics, rule, named, session.username, named_origin, counted);
 }
 
 FileSearchJobRunner::Origin make_origin(const Deps::EventForSessionFn& event_for_session,
