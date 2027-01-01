@@ -881,7 +881,9 @@ this is the agent's side.
   The watched names arrive the same way, so until a document is applied no service is read.
 - **On demand.** `POST /api/v1/hardware/{id}/sync` with `source` set to `protection` or `all` arms
   the source on one device to collect and send at once. A forced pass that
-  cannot read a plugin sends nothing, records no skip and retries on the next tick.
+  gets no answer from `antivirus` or `bitlocker`, as listed under "A status per section", sends
+  nothing, records no skip and retries on the next tick. A `services.list` call that gets no answer,
+  and a plugin that is not loaded, do not stop the report.
 - **Bounds.** The blob is capped at 16 KiB; the schema's caps keep the widest possible report
   within 80 % of it, and the server refuses a larger one. Equal sections give equal bytes, so an
   unchanged state sends a content hash only, and a full report goes at least every 7 days.
