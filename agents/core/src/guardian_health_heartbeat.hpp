@@ -171,7 +171,7 @@ inline constexpr char kGuardianFixWritesStalledTag[] = "yuzu.guardian_fix_writes
 
 /// #11101, the agent's copy of sent reports (guardian_resend_tail.hpp), all sparse and rolled up as
 /// a fleet SUM. evicted: cumulative reports the copy lost to its size cap or its 7 day age,
-/// or too large to keep. replay_stuck: cumulative reports dropped after eight resends while acks were arriving.
+/// or too large to keep. replay_stuck: cumulative reports sent eight times more while acks arrived, dropped or kept.
 /// unacked: the CURRENT number of reports held. The two loss counts move only once an ack has been
 /// received on the connection, except that an age drop counts once any ack has been received since
 /// the process started.

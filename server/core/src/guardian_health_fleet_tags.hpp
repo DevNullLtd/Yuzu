@@ -377,9 +377,9 @@ inline constexpr GuardianHealthMetric kGuardianHealthMetrics[] = {
      "MONITOR-ONLY, "
      "same posture as the rest of this family"},
     {"yuzu.guardian_replay_stuck", "yuzu_fleet_guardian_replay_stuck",
-     "Fleet sum of Guardian reports agents stopped resending and dropped after eight resends "
-     "during which acks kept arriving (#11101). MONITOR-ONLY, same posture as the rest of this "
-     "family"},
+     "Fleet sum of Guardian reports agents sent again eight times while acks kept arriving, "
+     "counted once each (#11101): observations and superseded verdicts are then dropped, current "
+     "verdicts and fix results kept. MONITOR-ONLY, same posture as the rest of this family"},
     {"yuzu.guardian_unacked", "yuzu_fleet_guardian_unacked",
      "Fleet sum of the Guardian reports agents hold now because nothing has said they are settled "
      "(#11101). A CURRENT count, not cumulative, and nonzero on healthy agents. Behind a gateway "

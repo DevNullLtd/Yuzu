@@ -11,7 +11,8 @@
 /// joined thread. The mutex is never held across a write. A caller may hold the stream write mutex
 /// when it calls keep(); nothing here takes that mutex while holding this one.
 ///
-/// WHAT RELEASES A COPY: an ack naming it, the size cap, the resend cap, or its age: a copy first
+/// WHAT RELEASES A COPY: an ack naming it, the size cap, the resend cap (observations and
+/// superseded verdicts only), or its age: a copy first
 /// kept more than 7 days ago is never sent again by any path and is dropped (the server's retention
 /// may already have removed the report, and a resend would store it as new). A `done` releases
 /// nothing. The copy is memory only, so a restart or a clean stop loses it.
@@ -24,6 +25,7 @@
 
 #include <atomic>
 #include <sha256.hpp> // agents/shared
+#include <spdlog/spdlog.h>
 
 #include <algorithm>
 #include <chrono>
@@ -65,7 +67,9 @@ inline constexpr std::chrono::milliseconds kReconnectStagger{30'000};
 inline constexpr std::chrono::milliseconds kPace{10};
 inline constexpr std::chrono::seconds kRetryAge{900};
 inline constexpr std::chrono::milliseconds kRetryJitter{90'000};
-/// A report sent again this many times while acks were arriving is dropped instead of sent again.
+/// A report sent again this many times while acks were arriving is counted. An observation or a
+/// superseded verdict is then dropped instead of sent again. A rule's latest held verdict and a fix
+/// result are never dropped for the count.
 inline constexpr std::uint32_t kResendCap = 8;
 /// A copy first kept longer ago than this is dropped, never sent again.
 inline constexpr std::chrono::hours kMaxAge{7 * 24};
@@ -139,7 +143,7 @@ template <typename Response>
 
 struct GuardianResendStats {
     std::uint64_t evicted{0}; ///< cumulative: lost to the size or age cap (or too large to copy)
-    std::uint64_t capped{0};  ///< cumulative: dropped after kResendCap resends
+    std::uint64_t capped{0};  ///< cumulative: reports that reached kResendCap, dropped or not
     std::uint64_t unacked{0}; ///< current entries held
 };
 
@@ -225,6 +229,7 @@ public:
         r.id = ++round_ids_;
         round_ = std::move(r);
         reconnect_.reset(); // the replay sends everything
+        held_ = false;      // a `hold` that arrives during the round stays set
         last_replay_ = now;
         return true;
     }
@@ -320,6 +325,7 @@ private:
         std::chrono::system_clock::time_point first_wall{};
         std::uint64_t acks_mark{0};
         std::uint32_t resends{0};
+        bool counted_capped{false};
     };
     using Iter = std::list<Entry>::iterator;
     struct Round {
@@ -357,7 +363,6 @@ private:
         if (round_->replay) {
             step.kind = Step::Kind::Done;
             step.command_id = round_->command_id;
-            held_ = false;
         }
         round_.reset();
         return step;
@@ -378,13 +383,31 @@ private:
         }
     }
 
+    /// At the resend cap a report is counted once; true when it was also dropped.
     bool drop_if_capped(Iter it) {
         if (!acks_seen_ || it->resends < guardian_resend::kResendCap ||
             acks_total_ <= it->acks_mark)
             return false;
-        ++capped_;
+        if (!it->counted_capped) {
+            it->counted_capped = true;
+            ++capped_;
+        }
+        if (!droppable_at_cap(it))
+            return false;
         erase(it);
         return true;
+    }
+
+    /// An observation, or a verdict a later held one of the same rule and family supersedes.
+    [[nodiscard]] bool droppable_at_cap(Iter it) {
+        using guardian_resend::ReportClass;
+        if (it->info.cls == ReportClass::Observation)
+            return true;
+        if (it->info.cls == ReportClass::FixResult)
+            return false;
+        return std::any_of(std::next(it), entries_.end(), [&](const Entry& e) {
+            return e.info.cls == ReportClass::Verdict && e.info.slot == it->info.slot;
+        });
     }
 
     void stamp(Entry& e, Clock::time_point now) {
@@ -575,6 +598,12 @@ public:
     /// False once connected() or disconnected() ran after the frame was chosen.
     [[nodiscard]] bool on_stream(std::uint64_t stream) const noexcept { return stream_ == stream; }
 
+    /// True once stop() has asked the thread to end, before it is joined.
+    [[nodiscard]] bool stop_requested() const {
+        std::lock_guard lock(tail_mu_);
+        return stop_;
+    }
+
     [[nodiscard]] GuardianResendStats stats() const {
         std::lock_guard lock(tail_mu_);
         return tail_.stats();
@@ -595,6 +624,19 @@ private:
         while (!stop_) {
             try {
                 const Step step = tail_.next(Clock::now());
+                const std::uint64_t stream = stream_; // taken before any unlock
+                if (const auto capped = tail_.stats().capped; capped != capped_logged_) {
+                    const auto fresh = capped - capped_logged_;
+                    capped_logged_ = capped;
+                    lock.unlock(); // never log under tail_mu_: keep() waits on it
+                    spdlog::warn("Guardian: {} report(s) sent {} times without an ack; an "
+                                 "observation or superseded verdict is dropped, a current verdict "
+                                 "or fix result is kept",
+                                 fresh, guardian_resend::kResendCap);
+                    lock.lock();
+                    if (step.kind == Step::Kind::Idle)
+                        continue; // a notify may have passed while unlocked: look again
+                }
                 if (step.kind == Step::Kind::Idle) {
                     if (const auto wake = tail_.next_wake())
                         cv_.wait_for(lock, std::max<Clock::duration>(*wake - Clock::now(),
@@ -603,21 +645,23 @@ private:
                         cv_.wait(lock);
                     continue;
                 }
-                const std::uint64_t stream = stream_;
                 lock.unlock(); // never held across a write
                 bool ok = false;
                 try {
                     ok = step.kind == Step::Kind::Send ? write_(step.payload, stream)
                                                       : done_(step.command_id, stream);
                 } catch (...) {
+                    spdlog::warn("Guardian: writing a resent report or replay reply threw");
                 }
                 lock.lock();
                 // A refusal for a stream that is gone says nothing about the report.
                 if (step.kind == Step::Kind::Send && (ok || on_stream(stream)))
                     tail_.sent(step, ok, Clock::now());
             } catch (...) { // an allocation failure: drop the round (no `done`) and wait
-                if (!lock.owns_lock())
-                    lock.lock();
+                if (lock.owns_lock())
+                    lock.unlock();
+                spdlog::warn("Guardian: the resender failed; its current round is dropped");
+                lock.lock();
                 tail_.disconnected();
                 cv_.wait_for(lock, std::chrono::seconds(1));
             }
@@ -630,6 +674,7 @@ private:
     Write write_;
     Done done_;
     std::atomic<std::uint64_t> stream_{0}; ///< written under tail_mu_
+    std::uint64_t capped_logged_{0};      ///< resender thread only
     bool stop_{false};
     bool running_{false}; ///< the thread was started and not asked to stop
     std::thread thread_;

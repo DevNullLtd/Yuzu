@@ -485,23 +485,89 @@ TEST_CASE("resend tail: a disconnect stops the round and the timer", "[guardian]
     CHECK(tail.stats().unacked == 1);
 }
 
-TEST_CASE("resend tail: dropped after 8 resends while acks arrive", "[guardian][resend]") {
-    Tail tail(draw_zero);
-    tail.keep("a", verdict(), t0);
-    auto now = t0;
+namespace {
+
+/// Eight resends of everything held, an ack for some other report arriving before each.
+void resend_to_cap(Tail& tail, Tail::Clock::time_point& now) {
     for (int i = 0; i < 8; ++i) {
         tail.ack(other_ack());
         now += 900s;
-        const auto step = tail.next(now);
-        REQUIRE(step.kind == Kind::Send);
-        tail.sent(step, true, now);
+        std::size_t sends = 0;
+        for (auto step = tail.next(now); step.kind == Kind::Send; step = tail.next(now)) {
+            tail.sent(step, true, now);
+            now += gr::kPace;
+            ++sends;
+        }
+        REQUIRE(sends == tail.stats().unacked);
     }
-    CHECK(tail.stats().capped == 0);
+    REQUIRE(tail.stats().capped == 0);
     tail.ack(other_ack());
     now += 900s;
+}
+
+std::vector<std::string> drain_timer(Tail& tail, Tail::Clock::time_point& now) {
+    std::vector<std::string> out;
+    for (auto step = tail.next(now); step.kind == Kind::Send; step = tail.next(now)) {
+        out.push_back(step.payload);
+        tail.sent(step, true, now);
+        now += gr::kPace;
+    }
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("resend tail: dropped after 8 resends while acks arrive", "[guardian][resend]") {
+    Tail tail(draw_zero);
+    tail.keep("a", observation(), t0);
+    auto now = t0;
+    resend_to_cap(tail, now);
     CHECK(tail.next(now).kind == Kind::Idle);
     CHECK(tail.stats().capped == 1);
     CHECK(tail.stats().unacked == 0);
+}
+
+TEST_CASE("resend tail: acks for other rules never drop a current verdict or a fix result",
+          "[guardian][resend]") {
+    Tail tail(draw_zero);
+    tail.keep("stale", verdict("a"), t0);
+    tail.keep("current", verdict("a"), t0);
+    tail.keep("only", verdict("b"), t0);
+    tail.keep("fixed", fix("a"), t0);
+    tail.keep("seen", observation(), t0);
+    auto now = t0;
+    resend_to_cap(tail, now);
+    CHECK(drain_timer(tail, now) == std::vector<std::string>{"current", "only", "fixed"});
+    CHECK(tail.stats().capped == 5); // each counted, the three kept ones too
+    CHECK(tail.stats().unacked == 3);
+
+    tail.ack(other_ack());
+    now += 900s;
+    CHECK(drain_timer(tail, now) == std::vector<std::string>{"current", "only", "fixed"});
+    CHECK(held_now(tail, now) == std::vector<std::string>{"current", "only", "fixed"});
+    CHECK(tail.stats().capped == 5); // once per report
+
+    tail.keep("newer", verdict("b"), now); // now "only" is superseded
+    tail.ack(other_ack());
+    now += 900s;
+    CHECK(drain_timer(tail, now) == std::vector<std::string>{"current", "fixed", "newer"});
+    CHECK(tail.stats().capped == 5);
+}
+
+TEST_CASE("resend tail: a hold during a replay round outlasts the round", "[guardian][resend]") {
+    Tail tail(draw_zero);
+    tail.keep("a", verdict("a"), t0);
+    tail.keep("b", verdict("b"), t0);
+    tail.ack(other_ack());
+    auto now = t0 + 1s;
+    REQUIRE(tail.replay("gwg-1", now));
+    const auto first = tail.next(now);
+    REQUIRE(first.kind == Kind::Send);
+    tail.sent(first, true, now);
+    tail.hold();
+    now += gr::kPace;
+    REQUIRE(run_round(tail, now).done.has_value());
+    CHECK(tail.next(now + 1000s).kind == Kind::Idle);
 }
 
 TEST_CASE("resend tail: never dropped while no ack arrives", "[guardian][resend]") {
@@ -807,9 +873,11 @@ TEST_CASE("resender: a reconnect writes the kept copy once an ack was seen", "[g
     r.connected();
     r.keep(FakeEvent{"q", "drift.detected"}, "b"); // carried by the new stream itself
     REQUIRE(wire.wait_for_size(1));
-    std::this_thread::sleep_for(100ms);
+    // A replay sends everything: its `done` is the signal that the thread has moved on.
+    (void)r.on_signal("replay", "gwg-1", "", true);
+    REQUIRE(wire.wait_for_size(4));
     r.stop();
-    CHECK(wire.log == std::vector<std::string>{"a"});
+    CHECK(wire.log == std::vector<std::string>{"a", "a", "b", "done:gwg-1"});
 }
 
 TEST_CASE("resender: a frame chosen before a reconnect is told its stream is gone",
@@ -864,7 +932,10 @@ TEST_CASE("resender: stop waits for a write in flight", "[guardian][resend]") {
         r.stop();
         stopped = true;
     });
-    std::this_thread::sleep_for(100ms);
+    const auto deadline = std::chrono::steady_clock::now() + 10s;
+    while (!r.stop_requested() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    REQUIRE(r.stop_requested());
     CHECK_FALSE(stopped.load());
     {
         std::lock_guard lock(wire.mu);
