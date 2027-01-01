@@ -553,24 +553,14 @@ TEST_CASE("inv_record_from_rpm: the same fields the old rpm line parser produced
     p.packager = "Rocky Linux Build System (Peridot) <releng@rockylinux.org>";
     p.install_time = 1700432736; // Sun Nov 19 22:25:36 2023 UTC
     p.rsaheader = true;
-    const auto utc = [](std::int64_t t) {
-        std::tm out{};
-        const std::time_t tt = static_cast<std::time_t>(t);
-#ifdef _WIN32
-        gmtime_s(&out, &tt);
-#else
-        gmtime_r(&tt, &out);
-#endif
-        return out;
-    };
-    const auto r = inv_record_from_rpm(p, utc);
+    const auto r = inv_record_from_rpm(p);
     CHECK(r.name == "libgcc");
     CHECK(r.epoch.empty());
     CHECK(r.version == "11.4.1");
     CHECK(r.release == "2.1.el9");
     CHECK(r.arch == "aarch64");
     CHECK(r.publisher == "Rocky Enterprise Software Foundation"); // VENDOR wins over PACKAGER
-    CHECK(r.install_date == "Sun Nov 19 22:25:36 2023");
+    CHECK(r.install_date == "2023-11-19"); // the UTC date of INSTALLTIME
     CHECK(r.signature_status == "signed"); // RSAHEADER alone: a header-signed package is signed
     CHECK(r.kind == "package");
     CHECK(r.ecosystem == "rpm");
@@ -579,5 +569,10 @@ TEST_CASE("inv_record_from_rpm: the same fields the old rpm line parser produced
                                         "Rocky Enterprise Software Foundation\t"
                                         "Rocky Linux Build System (Peridot) <releng@rockylinux.org>");
     REQUIRE(old.has_value());
-    CHECK(format_inv_row(r) == format_inv_row(*old));
+    auto expected = *old;
+    expected.install_date = "2023-11-19"; // the one field that differs from the line's own text
+    CHECK(format_inv_row(r) == format_inv_row(expected));
+    // Twelve fields plus the tag and the location: 14 tokens.
+    const auto row = format_inv_row(r);
+    CHECK(std::count(row.begin(), row.end(), '|') == 13);
 }
