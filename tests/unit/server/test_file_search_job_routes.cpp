@@ -497,6 +497,7 @@ struct Rig {
     std::expected<int, StoreReadError> pending_answer{0};
     std::expected<std::string, SubmitError> mint_answer{std::string("A1B2C3D4E5F6G7H8")};
     std::optional<bool> unfiltered_answer{true};
+    std::optional<std::optional<bool>> unfiltered_again; ///< from the second ask on; unset = the same
     std::optional<bool> fleet_admin_answer{true};
     software_sync::Resolved resolved_answer{.status = software_sync::Resolved::Status::Ok,
                                             .caller_unfiltered = true,
@@ -663,8 +664,9 @@ struct Rig {
             return mint_answer;
         };
         p.caller_unfiltered = [this](const auth::Session&) {
+            const bool again = std::ranges::count(calls, "caller_unfiltered") > 0;
             calls.push_back("caller_unfiltered");
-            return unfiltered_answer;
+            return again && unfiltered_again ? *unfiltered_again : unfiltered_answer;
         };
         p.fleet_admin = [this](const auth::Session&) {
             calls.push_back("fleet_admin");
@@ -1933,7 +1935,9 @@ TEST_CASE("file search job routes: a selector that cannot be answered, or may no
             CHECK(reason_of(*res) == c.reason);
             CHECK(body_of(*res).at("error").value("permission", std::string()).empty());
             CHECK(rig.selectors.size() == (c.resolves ? 1u : 0u));
-            CHECK(rig.calls.size() == (c.resolves ? 3u : 2u)); // nothing past the resolution
+            // Nothing past the resolution; a refusal of all devices asks the visibility twice.
+            const bool twice = std::string_view(c.reason) == "fleet_wide_required";
+            CHECK(rig.calls.size() == (c.resolves || twice ? 3u : 2u));
             CHECK(has_header(*res, "Retry-After") == (c.status == 503));
             // A refusal of the caller's own is one row naming the selector; a fault is none.
             if (c.status == 503) {
@@ -2051,5 +2055,35 @@ TEST_CASE("file search job routes: a create row that does not persist is counted
         rig.fleet_admin_answer = false;
         CHECK(rig.post(selector_body())->status == 403);
         CHECK(lost(rig) == 0.0);
+    }
+}
+
+TEST_CASE("file search job routes: a refusal of all devices and an empty set are believed only "
+          "while the caller's visibility answers the same",
+          "[file_search_job][routes]") {
+    const std::optional<bool> unread;
+    SECTION("all devices") {
+        for (const auto& again : {std::optional<bool>{true}, unread}) {
+            Rig rig;
+            rig.unfiltered_answer = false;
+            rig.unfiltered_again = again;
+            const auto res = rig.post(selector_body());
+            CHECK(res->status == 503);
+            CHECK(reason_of(*res) == "unavailable");
+            CHECK(rig.selectors.empty());
+            CHECK(rig.audit.empty());
+        }
+    }
+    SECTION("an empty set") {
+        for (const auto& again : {std::optional<bool>{false}, unread}) {
+            Rig rig;
+            rig.resolved_answer.ids.clear();
+            rig.unfiltered_again = again;
+            const auto res = rig.post(selector_body("scope", "group:g1"));
+            CHECK(res->status == 503);
+            CHECK(reason_of(*res) == "unavailable");
+            CHECK(rig.creates.empty());
+            CHECK(rig.audit.empty());
+        }
     }
 }

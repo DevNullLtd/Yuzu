@@ -329,9 +329,12 @@ resolve_selector(const Ports& p, const auth::Session& session, const software_sy
     const std::optional<bool> fleet_admin = p.fleet_admin(session);
     if (!unfiltered || !fleet_admin)
         return std::unexpected("unavailable");
+    // A visibility read that fails after the first answer reads as "sees no device", so a refusal
+    // of all devices, or an empty set, is believed only while the same question answers the same.
+    const auto visibility_held = [&] { return p.caller_unfiltered(session) == unfiltered; };
     // Who may name all devices is software sync's rule, decided before the fleet is read.
     if (software_sync::fleet_wide_denied(sel.arm, *unfiltered, *fleet_admin))
-        return std::unexpected("fleet_wide_required");
+        return std::unexpected(visibility_held() ? "fleet_wide_required" : "unavailable");
     software_sync::Resolved out = p.resolve(session, sel);
     using Status = software_sync::Resolved::Status;
     if (sel.arm == DispatchArm::Scope && out.status == Status::InvalidScope)
@@ -343,6 +346,8 @@ resolve_selector(const Ports& p, const auth::Session& session, const software_sy
     // A list that may be missing devices, or a resolver that disagrees about the caller's
     // visibility, is not a target set.
     if (out.status != Status::Ok || out.partial_list || out.caller_unfiltered != *unfiltered)
+        return std::unexpected("unavailable");
+    if (out.ids.empty() && !visibility_held())
         return std::unexpected("unavailable");
     return std::move(out.ids);
 }
