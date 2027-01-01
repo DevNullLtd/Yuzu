@@ -76,6 +76,7 @@ std::vector<std::string> mount_points(const VolumePlan& p) {
 }
 
 using Strs = std::vector<std::string>;
+using Rows = std::vector<std::pair<std::string, fsr::Reason>>;
 
 const Refused* refused_at(const VolumePlan& p, const std::string& mp) {
     for (const auto& r : p.refused)
@@ -711,6 +712,50 @@ TEST_CASE("file_search volumes: a case twin's bytes decide only from the compone
             CHECK(mount_points(build_plan(table, point, Os::macos)) == Strs{point});
     for (const auto& table : tables_of(up, "/VOLUMES/nas", Os::macos))
         CHECK(mount_points(build_plan(table, "/VOLUMES/nas", Os::macos)) == Strs{"/"});
+}
+
+TEST_CASE("file_search volumes: a refused mount that only the twin rule keeps from holding the root refuses it",
+          "[file_search][file_search_volumes]") {
+    Mounts m = boot_container();
+    m.add("/Volumes/A", "apfs", "9:9", "/", "/dev/disk9s1")
+        .add("/Volumes/a", "apfs", "9:8", "/", "/dev/disk8s1")
+        .add("/Volumes/A/EFI", "msdos", "9:7", "/", "/dev/disk7s1")
+        .add("/Volumes/a/EFI", "apfs", "9:6", "/", "/dev/disk6s1");
+    // on a volume that ignores case /Volumes/A/efi is the msdos mount, so it is refused as on a whole-disk search
+    const Rows efi{{"/Volumes/A/EFI", fsr::Reason::fstype_not_allowed}};
+    for (const std::string root : {"/Volumes/A/efi", "/Volumes/A/efi/", "/Volumes/A/efi/sub"}) {
+        for (const auto& table : tables_of(m, root, Os::macos)) {
+            CAPTURE(root);
+            const VolumePlan p = build_plan(table, root, Os::macos);
+            REQUIRE(p.valid);
+            CHECK(p.units.empty());
+            CHECK(rows_of(p) == efi);
+        }
+    }
+    CHECK(reason_at(build_plan(m.table(), "/", Os::macos), "/Volumes/A/EFI") == fsr::Reason::fstype_not_allowed);
+    // the other twin's side holds an APFS volume there, which the msdos mount says nothing about
+    const VolumePlan other = build_plan(m.table(), "/Volumes/a/efi", Os::macos);
+    CHECK(mount_points(other) == Strs{"/Volumes/a"});
+    CHECK(other.refused.empty());
+}
+
+TEST_CASE("file_search volumes: of two refused spellings of one length the row names the root's, else the first",
+          "[file_search][file_search_volumes]") {
+    const std::string data = "/System/Volumes/Data";
+    for (const bool upper_first : {false, true}) {
+        CAPTURE(upper_first);
+        Mounts m = boot_container();
+        m.add(upper_first ? "/mnt/X" : "/mnt/x", "exfat", "9:8", "/", "/dev/disk8s1")
+            .add(upper_first ? "/mnt/x" : "/mnt/X", "exfat", "9:9", "/", "/dev/disk9s1")
+            .add("/Volumes/T", "apfs", "9:1", "/", "/dev/disk1s1")
+            .add("/Volumes/t", "apfs", "9:2", "/", "/dev/disk2s1")
+            .add(upper_first ? "/Volumes/T/EFI" : "/Volumes/T/Efi", "msdos", "9:3", "/", "/dev/disk3s1")
+            .add(upper_first ? "/Volumes/T/Efi" : "/Volumes/T/EFI", "msdos", "9:4", "/", "/dev/disk4s1");
+        const auto row = [&m](const std::string& root) { return rows_of(build_plan(m.table(), root, Os::macos)); };
+        CHECK(row(data + "/mnt/x") == Rows{{"/mnt/x", fsr::Reason::fstype_not_allowed}});
+        CHECK(row(data + "/mnt/X/sub") == Rows{{"/mnt/X", fsr::Reason::fstype_not_allowed}});
+        CHECK(row("/Volumes/T/efi") == Rows{{"/Volumes/T/EFI", fsr::Reason::fstype_not_allowed}});
+    }
 }
 
 TEST_CASE("file_search volumes: case twins leave every comparison outside their own subtree folded",

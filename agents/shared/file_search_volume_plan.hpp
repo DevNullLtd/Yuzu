@@ -737,23 +737,38 @@ firmlink_probe_for(std::string_view root, const yuzu::shared::MountTable& table)
                !yuzu::shared::is_searchable_local_fstype(m.fstype) && !in(listed, "/System/Volumes");
     };
 
-    // A root spelled through the Data volume can lie on a volume of a type no search enters, listed under its
-    // root-relative path: refused when named as listed, so refused here too. The firmlink list is not consulted: a
-    // pair on or under a mount is never verified, so the list cannot show that the two spellings are two directories.
-    // Of nested such volumes the innermost answers.
-    const auto refused_under_data = [&](std::string_view walk_root) -> const MountEntry* {
+    // The innermost mount of a type no search enters, below `outer` byte for byte, that holds `walk_root` when its
+    // mount point is spelled under `base`. Of two of one length, the one spelled as the root is, then byte order.
+    const auto innermost_refused = [&](std::string_view walk_root, std::string_view base,
+                                       std::string_view outer) -> const MountEntry* {
         const MountEntry* inner = nullptr;
-        std::size_t inner_size = 0;
-        if (os == Os::macos && in(walk_root, detail::kMacosDataVolume))
-            for (const auto& m : table.entries) {
-                const std::string listed{yuzu::shared::detail::without_trailing_separators(m.mount_point)};
-                if (refused_local(m, listed) && fold(listed).size() > inner_size &&
-                    in(walk_root, std::string{detail::kMacosDataVolume} + listed)) {
-                    inner = &m;
-                    inner_size = fold(listed).size();
-                }
+        std::pair<std::size_t, bool> best{}; // folded length, spelled as the root is
+        std::string inner_at;
+        for (const auto& m : table.entries) {
+            const std::string listed{yuzu::shared::detail::without_trailing_separators(m.mount_point)};
+            const std::string at = std::string{base} + listed;
+            if (!refused_local(m, listed) || listed.size() <= outer.size() || !under(listed, outer) || !in(walk_root, at))
+                continue;
+            const std::pair key{fold(listed).size(), under(walk_root, at)};
+            if (inner == nullptr || key > best || (key == best && listed < inner_at)) {
+                inner = &m;
+                best = key;
+                inner_at = listed;
             }
+        }
         return inner;
+    };
+    // The mount of a type no search enters that holds the root though the containing mount `at` was chosen:
+    // - a root spelled through the Data volume can lie on one listed under its root-relative path: refused when
+    //   named as listed, so refused here too. The firmlink list is not consulted: a pair on or under a mount is
+    //   never verified, so the list cannot show that the two spellings are two directories;
+    // - a mount inside the containing one that only the case-twin rule keeps from holding the root: on a volume
+    //   that ignores case the root is on it.
+    const auto refused_holding = [&](std::string_view at) -> const MountEntry* {
+        if (os == Os::macos && in(root, detail::kMacosDataVolume))
+            if (const MountEntry* m = innermost_refused(root, detail::kMacosDataVolume, "/"))
+                return m;
+        return innermost_refused(root, {}, at);
     };
 
     std::vector<const MountEntry*> candidates; // searchable so far
@@ -799,7 +814,7 @@ firmlink_probe_for(std::string_view root, const yuzu::shared::MountTable& table)
             refuse(Reason::firmlinks_only);
         else if (behind_network(*e, is_containing ? std::string_view{root} : std::string_view{mp}))
             refuse(Reason::behind_network_mount);
-        else if (const MountEntry* other = is_containing ? refused_under_data(root) : nullptr; other != nullptr)
+        else if (const MountEntry* other = is_containing ? refused_holding(mp) : nullptr; other != nullptr)
             refused.push_back({std::string{yuzu::shared::detail::without_trailing_separators(other->mount_point)},
                                other->fstype.substr(0, kMaxFstypeBytes), Reason::fstype_not_allowed});
         else
