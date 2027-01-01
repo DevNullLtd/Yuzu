@@ -80,6 +80,11 @@ ROUTED_CONCERN_FILES = (
     ".claude/routed-concerns-software-estate.md",
 )
 
+# Rows nobody is currently working on. Deliberately NOT @-imported, so no session
+# pays for them, but /governance still walks it: held to the same structure,
+# pointer and size checks as the live tables.
+PARKED_CONCERN_FILE = ".claude/routed-concerns-parked.md"
+
 INSTRUCTION_FILES = (
     "CLAUDE.md",
     "AGENTS.md",
@@ -131,7 +136,7 @@ def main() -> int:
 
     today = datetime.date.today()
     sizes = {}
-    for rel in INSTRUCTION_FILES:
+    for rel in (*INSTRUCTION_FILES, PARKED_CONCERN_FILE):
         path = ROOT / rel
         if not path.exists():
             failures.append(f"{rel} is missing")
@@ -151,8 +156,7 @@ def main() -> int:
         elif n >= INSTRUCTION_FILE_BUDGET:
             failures.append(
                 f"{rel} is {n} characters -- over the {INSTRUCTION_FILE_BUDGET} "
-                f"budget (hard cap {CLAUDE_MD_CHAR_CAP}). This file loads into "
-                f"every agent session. Extract to a docs/ file and leave a "
+                f"budget (hard cap {CLAUDE_MD_CHAR_CAP}). Extract to a docs/ file and leave a "
                 f"pointer; see docs/instruction-file-standard.md for the "
                 f"placement ladder."
             )
@@ -203,7 +207,8 @@ def main() -> int:
     #
     # test_issue_docs.py cannot judge whether a row routes to the RIGHT agents,
     # but it can prove every row still has three distinct, populated columns.
-    for rel in ROUTED_CONCERN_FILES:
+    seen_concerns: dict[str, str] = {}
+    for rel in (*ROUTED_CONCERN_FILES, PARKED_CONCERN_FILE):
         path = ROOT / rel
         if not path.exists():
             continue
@@ -226,6 +231,12 @@ def main() -> int:
             concern, doc, loaded_by = (c.strip() for c in cells[1:4])
             if concern.lower().startswith("concern"):
                 continue  # header row
+            if concern in seen_concerns:
+                failures.append(
+                    f"{rel}:{lineno}: this row is also at {seen_concerns[concern]}. "
+                    f"Parking or unparking MOVES a row; two copies will drift."
+                )
+            seen_concerns[concern] = f"{rel}:{lineno}"
             for name, value in (
                 ("Concern", concern), ("Doc", doc), ("Loaded by", loaded_by)
             ):
@@ -252,6 +263,14 @@ def main() -> int:
             failures.append(f"CLAUDE.md does not @-import {rel}: that table would not load into any session.")
         if f"`{rel}`" not in agents_text:
             failures.append(f"AGENTS.md does not name {rel}: the Codex/Kimi leg would never open it.")
+
+    # The parked table is the reverse: never @-imported, but named by every reader that must open it,
+    # since nothing loads it for them.
+    if f"@{PARKED_CONCERN_FILE}" in claude_lines:
+        failures.append(f"CLAUDE.md @-imports {PARKED_CONCERN_FILE}: parked rows must not load into every session.")
+    for rel in ("CLAUDE.md", "AGENTS.md", ".claude/skills/governance/SKILL.md", *ROUTED_CONCERN_FILES):
+        if PARKED_CONCERN_FILE not in (ROOT / rel).read_text(encoding="utf-8"):
+            failures.append(f"{rel} does not name {PARKED_CONCERN_FILE}: its parked rows would never be opened.")
 
     # 2. do-not-close.txt parses clean
     dnc_path = ROOT / "scripts" / "tracker" / "do-not-close.txt"

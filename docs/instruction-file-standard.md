@@ -25,7 +25,12 @@ Forensics and per-user-software-data concerns. A row is the catastrophic-if-viol
 pointer and nothing else: detail goes in the routed doc. This explanation used to be a header comment in
 `routed-concerns.md`, which cost that file 811 characters of its budget on every session.
 
-Every character in them is paid on every session, whether or not the work touches that subject. A
+`.claude/routed-concerns-parked.md` is the fifth table and is **not** auto-loaded. It holds rows nobody is
+currently working on, moved there verbatim with their authority and triggers intact; `/governance` walks it
+with the other four. Its header states when a row is parked and when it comes back, and each live table ends
+with a list of its parked rows. Unlike a split, parking does lower the cost of every session.
+
+Every character in the six is paid on every session, whether or not the work touches that subject. A
 `docs/` file costs nothing until something reads it.
 
 This ceiling has been hit four times. #2147 closed the first (44.6k → 23.1k, by moving the
@@ -142,12 +147,12 @@ resolved even on the author's own machine.
 
 `tests/test_issue_docs.py`, run by `.github/workflows/docs-lint.yml` and the `docs` Meson suite:
 
-1. **Budget** — each of the five files under 40,000 characters, and the 48,000 hard cap.
+1. **Budget** — each of the six files, and the parked table, under 40,000 characters, and the 48,000 hard cap.
 2. **Expiry** — no `EXPIRES:` date in the past.
-3. **Dead pointers** — every backticked citation in the five files resolves: a path-shaped one
+3. **Dead pointers** — every backticked citation in those files resolves: a path-shaped one
    (with a directory component) must exist exactly, and a bare filename must match some tracked
    file's name. `STREAM.md` was cited for months and existed nowhere.
-4. **Routed-concern table structure** — every row has three populated columns, and no row's
+4. **Routed-concern table structure** — no row sits in two tables, and every row has three populated columns, and no row's
    `Loaded by` column is a copy of its `Doc` column. A literal `|` inside a cell must be escaped as
    `\|`: an unescaped one shifts every column to its right, which is how one CATASTROPHIC row's
    agent list was silently overwritten while the table still looked well-formed. A row that names no

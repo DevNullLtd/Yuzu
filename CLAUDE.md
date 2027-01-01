@@ -94,6 +94,11 @@ authority as this file.
 @.claude/routed-concerns-security-posture.md
 @.claude/routed-concerns-software-estate.md
 
+**Parked rows:** concerns nobody is currently working on sit in `.claude/routed-concerns-parked.md`,
+which is not auto-loaded. Parked is not retired: a parked row has the same authority and the same
+unconditional trigger. Each live table ends with a list of its parked rows; open the parked file before
+touching one of those surfaces, and always for `/governance`.
+
 ## Domain entry points
 
 Read the named doc **first** when the work touches that surface.

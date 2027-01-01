@@ -78,7 +78,7 @@ addressed → iterate.
 merely POINT at them are defined ONCE — in `.claude/skills/governance/SKILL.md`.** This file loses on
 conflict, and so does `.codex/skills/governance/SKILL.md`, which defers there for severity and the
 ledger. That runner does carry its own text for rules 1 and 4: it performs **no routed-concerns walk
-at all** (tracked as **#2684** — which is why the instruction above to open all four tables by hand is
+at all** (tracked as **#2684** — which is why the instruction above to open all five tables by hand is
 load-bearing on this leg), and its Gate 8 phrasing is the weaker "affected gates" wording that
 shipped a broken macOS leg on #2580. The skill is read from your **working tree**, so a branch predating a change to it, or to
 the routed-concern tables, silently runs the old pipeline; Step 0 opens with a per-file currency
@@ -96,12 +96,14 @@ the registered-CRL-source row, the approval read-tier row and the four-eyes chan
 per-user-software-data concerns (the third and fourth are the Wave 8 and Wave 10 splits). Same
 authority as this file.
 
-**OPEN AND READ ALL FOUR FILES — they are not auto-loaded on this leg:**
+**OPEN AND READ ALL FIVE FILES — they are not auto-loaded on this leg:**
 
 - `.claude/routed-concerns.md`
 - `.claude/routed-concerns-access-control.md`
 - `.claude/routed-concerns-security-posture.md`
 - `.claude/routed-concerns-software-estate.md`
+- `.claude/routed-concerns-parked.md` (parked: nobody is working on these now, but every row still
+  binds and still triggers)
 
 Match them row by row against the paths your change touches. **This file deliberately does NOT carry
 its own copy of the tables.** It used to, and that copy drifted badly — it still described `CaStore`
