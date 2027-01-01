@@ -41,6 +41,10 @@ namespace yuzu::server {
 
 class ProtectionStore;
 
+/// The row schema version a report's `cfg` record must carry; MUST equal the agent's
+/// kProtectionSchemaVersion.
+inline constexpr int kProtectionSchemaVersion = 2;
+
 /// The report's four sections, in the order the blob carries them.
 inline constexpr std::array<std::string_view, 4> kProtectionSectionNames = {
     "av_product", "av_status", "encryption", "service"};

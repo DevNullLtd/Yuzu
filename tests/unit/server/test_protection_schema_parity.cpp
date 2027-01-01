@@ -21,6 +21,7 @@ namespace shared = yuzu::shared;
 
 // ── constants ───────────────────────────────────────────────────────────────
 
+static_assert(server::kProtectionSchemaVersion == shared::kProtectionSchemaVersion);
 static_assert(server::kProtectionMaxBlobBytes == shared::kProtectionMaxBlobBytes);
 static_assert(server::kProtectionMaxAvProducts == shared::kProtectionMaxAvProducts);
 static_assert(server::kProtectionMaxVolumes == shared::kProtectionMaxVolumes);
@@ -29,6 +30,10 @@ static_assert(server::kProtectionMaxVolumeBytes == shared::kProtectionMaxVolumeB
 static_assert(server::kProtectionMaxMethodBytes == shared::kProtectionMaxMethodBytes);
 static_assert(server::kProtectionMaxReasonBytes == shared::kProtectionMaxReasonBytes);
 static_assert(std::ranges::equal(server::kProtectionSectionNames, shared::kProtectionSections));
+static_assert(server::collection_settings::kMaxWatchedServices ==
+              shared::kProtectionMaxWatchedServices);
+static_assert(server::collection_settings::kMaxServiceNameBytes ==
+              shared::kProtectionMaxServiceNameBytes);
 
 namespace {
 
@@ -72,6 +77,15 @@ TEST_CASE("protection parity: volume ids are judged alike", "[protection_ingest]
     CAPTURE(id);
     CHECK(server_accepts(2, {row("encryption", {id, "encrypted", "-"})}) ==
           shared::protection_volume_id_ok(id));
+}
+
+TEST_CASE("protection parity: watched names are judged alike", "[protection_ingest][parity]") {
+    const auto name = GENERATE(as<std::string>{}, "sshd", "Print Spooler", "a.b_c@d:e$f-g", " a",
+                               "a ", "a|b", "a=b", "a/b", "a\\b", "", "caf\xc3\xa9",
+                               std::string(96, 'a'), std::string(97, 'a'));
+    CAPTURE(name);
+    CHECK(server::collection_settings::service_name_ok(name) ==
+          shared::protection_service_name_ok(name));
 }
 
 TEST_CASE("protection parity: methods are judged alike", "[protection_ingest][parity]") {

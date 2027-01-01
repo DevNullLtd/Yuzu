@@ -149,7 +149,7 @@ std::expected<ProtectionReport, std::string> parse_protection_blob(std::string_v
     const auto cfg = fields_of(records[0]);
     if (cfg.size() != 3 || cfg[0] != "cfg" || cfg[1] != "schema")
         return refuse("bad_cfg");
-    if (cfg[2] != "2")
+    if (cfg[2] != std::to_string(kProtectionSchemaVersion))
         return refuse("bad_version");
 
     ProtectionReport out;
