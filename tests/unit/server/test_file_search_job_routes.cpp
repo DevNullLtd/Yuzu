@@ -333,6 +333,7 @@ TEST_CASE("file search job routes: each refusal token has its status, retry hint
         {"empty_targets", 400, false, false, ""},
         // a scope / scope_expression request
         {"invalid_scope", 400, false, false, ""},
+        {"result_set_unusable", 400, false, false, ""},
         {"fleet_wide_required", 403, false, false, ""},
         {"confirmation_required", 400, false, false, ""},
         {"file_retrieval_read_required", 403, false, false, "FileRetrieval:Read"},
@@ -1889,6 +1890,7 @@ TEST_CASE("file search job routes: a selector that cannot be answered, or may no
     const auto group = selector_body("scope", "group:g1");
     const auto all = selector_body();
     const auto expr = selector_body("scope_expression", "ostype ==");
+    const auto result_set = selector_body("scope_expression", "from_result_set:rs_1");
     const std::vector<Case> cases{
         {"visibility unknown", group, [](Rig& r) { r.unfiltered_answer.reset(); }, 503,
          "unavailable", false, ""},
@@ -1906,6 +1908,14 @@ TEST_CASE("file search job routes: a selector that cannot be answered, or may no
          [](Rig& r) { r.resolved_answer.status = Status::InvalidScope; }, 503, "unavailable", true, ""},
         {"an aborted read", group, [](Rig& r) { r.resolved_answer.status = Status::Aborted; }, 503,
          "unavailable", true, ""},
+        {"an expression whose evaluation may succeed later", result_set,
+         [](Rig& r) { r.resolved_answer.status = Status::Aborted; }, 503, "unavailable", true, ""},
+        {"a result set that cannot be used", result_set,
+         [](Rig& r) {
+             r.resolved_answer.status = Status::Aborted;
+             r.resolved_answer.abort_permanent = true;
+         },
+         400, "result_set_unusable", true, "scope=from_result_set:rs_1 arm=scope"},
         {"a list that may be missing devices", all,
          [](Rig& r) { r.resolved_answer.partial_list = true; }, 503, "unavailable", true, ""},
         {"the resolver saw other visibility", group,

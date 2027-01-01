@@ -157,10 +157,10 @@ struct Refusal {
 
 static_assert(fsj::kConfirmAbove == 100, "the confirmation_required message names 100 devices");
 
-/// Every token a route answers: the runner's create and cancel tokens, the two of a `scope` /
+/// Every token a route answers: the runner's create and cancel tokens, the three of a `scope` /
 /// `scope_expression` request, and the four of the approval mint. The closed list the docs and the
 /// OpenAPI text repeat.
-inline constexpr std::array<Refusal, 18> kRefusals{{
+inline constexpr std::array<Refusal, 19> kRefusals{{
     {"invalid_root", 400, false, false, "",
      "root must be 1 to 4096 bytes with no control character"},
     {"invalid_pattern", 400, false, false, "",
@@ -169,6 +169,8 @@ inline constexpr std::array<Refusal, 18> kRefusals{{
     {"invalid_targets", 400, false, false, "", "an id in agent_ids cannot be recorded safely"},
     {"empty_targets", 400, false, false, "", "the request names no device"},
     {"invalid_scope", 400, false, false, "", "scope_expression is not a valid scope expression"},
+    {"result_set_unusable", 400, false, false, "",
+     "a result set named in scope_expression cannot be used"},
     {"fleet_wide_required", 403, false, false, "",
      "searching all devices needs a fleet-wide Execution:Execute grant and the global "
      "ManagementGroup:Write grant"},

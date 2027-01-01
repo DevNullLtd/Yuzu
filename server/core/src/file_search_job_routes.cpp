@@ -326,6 +326,10 @@ resolve_selector(const Ports& p, const auth::Session& session, const software_sy
     using Status = software_sync::Resolved::Status;
     if (sel.arm == DispatchArm::Scope && out.status == Status::InvalidScope)
         return std::unexpected("invalid_scope"); // the parser's own text is not echoed
+    // One answer for a result set that is absent, another account's, failed or incomplete, so it
+    // does not say whether the set exists.
+    if (sel.arm == DispatchArm::Scope && out.status == Status::Aborted && out.abort_permanent)
+        return std::unexpected("result_set_unusable");
     // A list that may be missing devices, or a resolver that disagrees about the caller's
     // visibility, is not a target set.
     if (out.status != Status::Ok || out.partial_list || out.caller_unfiltered != *unfiltered)
@@ -342,8 +346,9 @@ StartOutcome start(const Ports& ports, yuzu::MetricsRegistry* metrics, ApprovalR
         return create_or_approve(ports, metrics, rule, rq, session.username, origin, audit);
     auto ids = resolve_selector(ports, session, *rq.selector);
     if (!ids) {
-        // A refusal of the selector is the caller's and leaves one row; a fault of the server
-        // leaves none.
+        // A refusal of the selector is the caller's and leaves one `denied` row; a fault of the
+        // server leaves none. An expression the scope ladder could not evaluate also has the
+        // ladder's own rows (`resolve`).
         if (ids.error() != "unavailable")
             (void)audit("denied", "reason=" + ids.error() + " " + selector_text(*rq.selector));
         return refused(ids.error());

@@ -370,6 +370,7 @@ struct Resolved {
     bool caller_unfiltered{false};
     std::vector<std::string> ids;
     bool partial_list{false}; ///< a fleet list read that may be missing devices (#2673)
+    bool abort_permanent{false}; ///< `ScopeExpansion::abort_permanent`
 };
 
 struct DispatchResult {
@@ -384,6 +385,9 @@ struct ScopeExpansion {
     std::optional<std::vector<std::string>> matched;
     std::optional<std::string> parse_error;
     std::string abort_detail;
+    /// The abort is one no retry changes: a referenced result set is absent, not the caller's,
+    /// failed or incomplete.
+    bool abort_permanent{false};
 };
 
 /// The store reads `resolve_targets` needs, injected so the confinement rules around them are
@@ -458,6 +462,7 @@ struct Expansion {
         }
         if (!r.matched) {
             out.detail = r.abort_detail.empty() ? std::string("unknown") : std::move(r.abort_detail);
+            out.abort_permanent = r.abort_permanent;
             return out;
         }
         ids = std::move(*r.matched);

@@ -759,6 +759,12 @@ TEST_CASE("sync resolve: a scope is invalid; aborted; or matched - and only matc
     CHECK(aborted.status == ss::Resolved::Status::Aborted); // NOT an empty Ok
     CHECK(aborted.detail == "owner_check_failed");
     CHECK(aborted.ids.empty());
+    CHECK_FALSE(aborted.abort_permanent);
+
+    f.scope = {.abort_detail = "result_set_unusable", .abort_permanent = true};
+    const auto permanent = ss::resolve_targets(sel, authz::VisibleSet{}, f.expansion());
+    CHECK(permanent.status == ss::Resolved::Status::Aborted);
+    CHECK(permanent.abort_permanent);
 
     f.scope = {}; // aborted with no reason given
     const auto unknown = ss::resolve_targets(sel, authz::VisibleSet{}, f.expansion());

@@ -16521,6 +16521,9 @@ private:
                 out.abort_detail = ladder.abort_reason
                                        ? to_string(*ladder.abort_reason)
                                        : "unknown";
+            out.abort_permanent =
+                ladder.abort_reason == yuzu::server::ScopeAbortReason::OwnerCheckFailed ||
+                ladder.abort_reason == yuzu::server::ScopeAbortReason::ResultSetUnusablePermanent;
             return out;
         };
         auto resolved = software_sync::resolve_targets(sel, derive_exec_visible(sess), ex);
