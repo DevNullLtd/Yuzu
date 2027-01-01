@@ -895,7 +895,7 @@ Judged judged(const MountEntry& overlay, const MountTable& table, std::uint64_t 
 
 } // namespace
 
-TEST_CASE("overlay_backing: the judgement costs one step per mount point a scan looks at and one per layer",
+TEST_CASE("overlay_backing: the judgement costs one step per mount point a scan looks at, per layer and per option read",
           "[network_fstype][overlay]") {
     static_assert(kMaxOverlayJudgeSteps == 4'294'967'296ULL);
     CHECK(OverlayJudgeBudget{}.steps_left == kMaxOverlayJudgeSteps);
@@ -910,7 +910,8 @@ TEST_CASE("overlay_backing: the judgement costs one step per mount point a scan 
     REQUIRE(table.entries.size() == 3);
     MountEntry& o = table.entries[0];
     REQUIRE(o.mount_point == "/o");
-    constexpr std::uint64_t kCost = (3 + 1) + 4 + 3 * 2 + 3 * 3; // (E + C) + P + L*N + L*E
+    constexpr std::uint64_t kScans = 4; // the lowerdir check and one read per key, each of under 1,024 bytes
+    constexpr std::uint64_t kCost = kScans + (3 + 1) + 4 + 3 * 2 + 3 * 3; // S + (E + C) + P + L*N + L*E
     const Judged exact = judged(o, table, kCost);
     CHECK(exact.backing == OverlayBacking::unjudged); // the empty layer cannot be placed
     CHECK_FALSE(exact.cut);
@@ -921,7 +922,7 @@ TEST_CASE("overlay_backing: the judgement costs one step per mount point a scan 
 
     // plain layers only: local at the exact figure, unjudged and cut one step short
     o.super_options = "rw,lowerdir=/a:/c:/b,upperdir=/u";
-    constexpr std::uint64_t kPlain = (3 + 1) + 4 + 4 * 2 + 4 * 3;
+    constexpr std::uint64_t kPlain = kScans + (3 + 1) + 4 + 4 * 2 + 4 * 3;
     const Judged local = judged(o, table, kPlain);
     CHECK(local.backing == OverlayBacking::local);
     CHECK_FALSE(local.cut);
@@ -932,9 +933,18 @@ TEST_CASE("overlay_backing: the judgement costs one step per mount point a scan 
 
     // a layer on a share found inside the budget still answers network
     o.super_options = "rw,lowerdir=/mnt/nfs/l,upperdir=/u";
-    const Judged network = judged(o, table, (3 + 1) + 2 + 2);
+    const Judged network = judged(o, table, kScans + (3 + 1) + 2 + 2);
     CHECK(network.backing == OverlayBacking::network);
     CHECK_FALSE(network.cut);
+
+    // a long option text is charged by its length: what judges the short one local is cut, and never answers local
+    o.super_options = "rw,lowerdir=/a:/c:/b,upperdir=/u,x=" + std::string(4096, 'x');
+    const Judged long_text = judged(o, table, kPlain);
+    CHECK(long_text.backing == OverlayBacking::unjudged);
+    CHECK(long_text.cut);
+    constexpr std::uint64_t kLong = kPlain - kScans + kScans * 5; // five started 1,024-byte units a read
+    CHECK(judged(o, table, kLong).backing == OverlayBacking::local);
+    CHECK(judged(o, table, kLong - 1).cut);
 }
 
 TEST_CASE("overlay_backing: an overlay under a layer is charged to the same budget, and a budget is shared",
@@ -943,7 +953,7 @@ TEST_CASE("overlay_backing: an overlay under a layer is charged to the same budg
     const MountTable table = mount_entries("40 22 0:31 / /o rw - overlay overlay rw,lowerdir=/s/l\n"
                                            "50 22 0:40 / /s rw - overlay overlay rw,lowerdir=/x\n");
     const MountEntry& o = entry_at(table, "/o");
-    constexpr std::uint64_t kOne = 2 + 1 + 0 + 2; // (E + C) + P + L*N + L*E
+    constexpr std::uint64_t kOne = 4 + 2 + 1 + 0 + 2; // S + (E + C) + P + L*N + L*E
     const Judged both = judged(o, table, 2 * kOne);
     CHECK(both.backing == OverlayBacking::local);
     CHECK_FALSE(both.cut);
@@ -965,8 +975,9 @@ TEST_CASE("overlay_backing: stop is asked inside both scans, and a cut budget do
     const MountTable table = mount_entries("40 22 0:31 / /o rw - overlay overlay rw,lowerdir=/a:/b,upperdir=/u\n" + kNfs);
     const MountEntry& o = entry_at(table, "/o");
     constexpr int kLayers = 3;
-    for (const int at : {1 + kLayers + 1,              // the first scan of the network points
-                         1 + kLayers + kLayers + 1}) { // the first scan for a layer's holder
+    constexpr int kScans = 4;                                   // one charge per option read
+    for (const int at : {kScans + 1 + kLayers + 1,              // the first scan of the network points
+                         kScans + 1 + kLayers + kLayers + 1}) { // the first scan for a layer's holder
         int polls = 0;
         OverlayJudgeBudget budget{.stop = [&polls, at] { return ++polls >= at; }};
         CHECK(overlay_backing(o, table, budget) == OverlayBacking::unjudged);
@@ -981,7 +992,7 @@ TEST_CASE("overlay_backing: stop is asked inside both scans, and a cut budget do
         return false;
     }};
     CHECK(overlay_backing(o, table, running) == OverlayBacking::local);
-    CHECK(polls == 1 + kLayers + kLayers + kLayers);
+    CHECK(polls == kScans + 1 + kLayers + kLayers + kLayers);
 }
 
 TEST_CASE("overlay_backing: a layer under the overlay's own mount point is local, two overlays on each other are never local",

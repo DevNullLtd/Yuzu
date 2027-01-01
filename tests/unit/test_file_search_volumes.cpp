@@ -971,8 +971,9 @@ TEST_CASE("file_search volumes: the plan judges an overlay once and is invalid o
     Mounts m;
     add_overlay(m, "/", "rw,lowerdir=/a:/b,upperdir=/u,workdir=/w");
     m.add("/data", "ext4", "8:2");
-    // E = 2 entries, no covered or network point, P = L = 4 plain layers: (E + C) + P + L*N + L*E
-    constexpr std::uint64_t kOne = 2 + 4 + 0 + 4 * 2;
+    // S = 4 option reads of under 1,024 bytes, E = 2 entries, no covered or network point, P = L = 4 plain layers:
+    // S + (E + C) + P + L*N + L*E
+    constexpr std::uint64_t kOne = 4 + 2 + 4 + 0 + 4 * 2;
     OverlayJudgeBudget exact{.steps_left = kOne};
     const VolumePlan p = build_plan(m.table(), "/", Os::linux_os, exact);
     REQUIRE(p.valid);
