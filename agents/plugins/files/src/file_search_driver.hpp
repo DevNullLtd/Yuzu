@@ -197,6 +197,7 @@ struct SliceResult {
     fsr::LoadReport load;
     std::optional<fsr::UnitSource> source; // how the slice's unit is searched; unset when the slice chose none
     bool read_given_up{false};             // NtfsEnumResult::read_given_up, from a worker that returned a result
+    bool plan_budget_cut{false};           // the volume plan passed its overlay step budget: the table itself was read
 };
 
 /// The token a log line names a slice's source by: `walk`, `ntfs_enum`, or `none` when the slice chose no unit.
@@ -207,11 +208,13 @@ struct SliceResult {
 }
 
 /// The agent log's text for a failed slice: the action, the query prefix, the reason and the source of its unit (never
-/// a path or a pattern). Empty when the slice did not fail.
+/// a path or a pattern). A plan that passed its step budget is named as that, apart from an unread mount table. Empty
+/// when the slice did not fail.
 [[nodiscard]] inline std::string failed_slice_log_text(std::string_view action, const SliceResult& r) {
     if (r.status != Status::failed)
         return {};
-    return std::format("files: {} {} slice failed: {}, source={}", action, r.query, r.reason,
+    return std::format("files: {} {} slice failed: {}{}, source={}", action, r.query, r.reason,
+                       r.plan_budget_cut ? " (the volume plan passed its overlay step budget)" : "",
                        log_source_token(r.source));
 }
 
@@ -765,9 +768,11 @@ inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, s
     if (!table || table->malformed > 0)
         return conclude(seed_envelope(inner, VolumePlan{}), {}, Status::failed,
                         fsr::to_token(fsr::Reason::mount_table_unreadable), {}, 0);
-    const VolumePlan plan = build_plan(*table, req.query.root, b.os, b.stop_requested);
+    yuzu::shared::OverlayJudgeBudget budget{.stop = b.stop_requested};
+    const VolumePlan plan = build_plan(*table, req.query.root, b.os, budget);
     if (!plan.valid) {
         const bool stopped = b.stop_requested && b.stop_requested();
+        out.plan_budget_cut = budget.cut && !stopped;
         return conclude(seed_envelope(inner, plan), {}, Status::failed,
                         fsr::to_token(stopped ? fsr::Reason::cancelled : fsr::Reason::mount_table_unreadable), {}, 0);
     }

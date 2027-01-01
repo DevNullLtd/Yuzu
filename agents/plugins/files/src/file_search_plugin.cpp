@@ -392,7 +392,8 @@ public:
         fs_plugin::request_stop(); // a running walk ends at its next entry
         const auto give_up = std::chrono::steady_clock::now() + kShutdownQuiesce;
         // A false answer leaves at most one admitted store call running: see SHUTDOWN above.
-        (void)g_heartbeat.quiesce(give_up);
+        if (!g_heartbeat.quiesce(give_up))
+            spdlog::warn("files: shutdown stopped waiting for a heartbeat store call that is still running");
         while (g_in_flight.load(std::memory_order_acquire) != 0 && std::chrono::steady_clock::now() < give_up)
             std::this_thread::sleep_for(std::chrono::milliseconds{10});
     }

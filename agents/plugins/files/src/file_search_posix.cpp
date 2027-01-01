@@ -44,6 +44,8 @@
 #include <macos_name_fold.hpp>
 #include <posix_secure_read.hpp>
 
+#include <spdlog/spdlog.h>
+
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -417,8 +419,10 @@ void set_worker_environment_failure_for_test(bool fail) {
 
 void os_in_worker_environment(const std::function<void()>& body) {
     const WorkerEnvironment environment;
-    if (!environment.ok())
+    if (!environment.ok()) { // the worker's catch drops the message, so it is logged here
+        spdlog::warn("files: the worker read environment did not take");
         throw std::runtime_error("files: the worker read environment did not take");
+    }
     body();
 }
 

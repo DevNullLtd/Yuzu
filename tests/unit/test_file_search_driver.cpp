@@ -4479,6 +4479,16 @@ TEST_CASE("file_search driver: the failed-slice and given-up log lines name the 
     CHECK(failed_slice_log_text("search", r) == "files: search 0a1b2c3d slice failed: stalled, source=walk");
     r.source = UnitSource::ntfs_enum;
     CHECK(failed_slice_log_text("search", r) == "files: search 0a1b2c3d slice failed: stalled, source=ntfs_enum");
+    // a plan past its step budget answers the token of an unread table, and the log tells the two apart
+    SliceResult cut;
+    cut.status = Status::failed;
+    cut.reason = "mount_table_unreadable";
+    cut.query = "0a1b2c3d";
+    CHECK(failed_slice_log_text("search", cut) ==
+          "files: search 0a1b2c3d slice failed: mount_table_unreadable, source=none");
+    cut.plan_budget_cut = true;
+    CHECK(failed_slice_log_text("search", cut) == "files: search 0a1b2c3d slice failed: mount_table_unreadable (the "
+                                                  "volume plan passed its overlay step budget), source=none");
     r.status = Status::ok;
     r.read_given_up = true;
     CHECK(failed_slice_log_text("search", r).empty());

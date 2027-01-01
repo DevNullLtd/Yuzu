@@ -746,7 +746,7 @@ SyncResult sync_volumes(const StepCtx& ctx, const ImprintPlan& plan, const std::
                         const FoldFn& fold) {
     SyncResult out;
     if (!plan.ok) {
-        spdlog::warn("Imprint: the device's volumes could not be read; no volume was changed");
+        spdlog::warn("Imprint: the volume plan was not valid; no volume was changed");
         return out;
     }
     const auto stored = ctx.db.volumes();

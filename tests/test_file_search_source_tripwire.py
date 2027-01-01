@@ -334,8 +334,9 @@ SRC_REQUIRED: list[tuple[str, str, str, str]] = [
      "the macOS firmlink read takes its mount paths from the probe question, and there is no read when the question "
      "answers none"),
     ("walk-environment-check", POSIX_CPP,
-     "const WorkerEnvironment environment;\nif (!environment.ok())\n"
-     "throw std::runtime_error(\"files: the worker read environment did not take\");\nbody();",
+     "const WorkerEnvironment environment;\nif (!environment.ok()) {\n"
+     "spdlog::warn(\"files: the worker read environment did not take\");\n"
+     "throw std::runtime_error(\"files: the worker read environment did not take\");\n}\nbody();",
      "the walk does not run on a worker whose capability drop or dataless policy did not take"),
     # What ok() answers from: the pin above holds the refusal, these two hold what it reads.
     ("walk-cap-read-back", POSIX_CPP,
@@ -354,7 +355,7 @@ SRC_SWAPS: list[tuple[str, str, str]] = [
      "spdlog::warn(\"files: {} {} slice failed: {}\", action, r.query, r.reason);"),
     ("firmlink-probe-question", "read_macos_firmlinks(std::move(*mounts),",
      "read_macos_firmlinks(yuzu::shared::file_search::firmlink_probe_mounts(table),"),
-    ("walk-environment-check", "if (!environment.ok())\nthrow", "body();\nif (!environment.ok())\nthrow"),
+    ("walk-environment-check", "if (!environment.ok()) {", "body();\nif (!environment.ok()) {"),
     ("walk-cap-read-back",
      "cap_dropped_ = yuzu::shared::thread_caps::effective_lacks(yuzu::shared::thread_caps::kCapDacReadSearch);",
      "cap_dropped_ = true;"),

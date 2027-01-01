@@ -781,6 +781,11 @@ TEST_CASE("the kept-mount bound counts covered points: 16,384 covered shares are
     CHECK(at->entries.size() == 0);
     CHECK(at->covered_network.size() == kMaxKeptMounts);
     CHECK_FALSE(read_mount_entries_stream(serve(covered(kMaxKeptMounts + 1), 65536), keeps_network_mount).has_value());
+    // the network-mount read records no covered point, as its answer holds none: they take no room in the bound
+    const auto dropped = read_network_mounts_stream(serve(covered(1) + yuzu::test::network_mount_lines(kMaxKeptMounts, 1),
+                                                          65536));
+    CHECK(dropped.complete);
+    CHECK(dropped.mounts.size() == kMaxKeptMounts);
 
     // a point that is both kept and covered counts twice: one fills a bound of two
     const std::string twice = kNfs + "22 1 8:1 / /mnt/nfs rw - ext4 /dev/sda1 rw\n";
