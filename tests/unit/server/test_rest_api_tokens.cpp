@@ -300,6 +300,30 @@ TEST_CASE("REST POST /api/v1/tokens: issuance is checked against the calling tok
     }
 }
 
+TEST_CASE("REST POST /api/v1/tokens: a bearer that may not carry administrator authority cannot "
+          "create a token that may",
+          "[pg][rest][token][issuance][audit]") {
+    RestTokensHarness h;
+    h.session_user = "oidc:alice";
+    h.session_role = auth::Role::user;
+    REQUIRE(h.token_store()->create_token("bearer", "oidc:alice", 0).has_value()); // never expires
+    h.session_auth_source = "api_token";
+    h.session_api_token_id = h.token_store()->list_tokens("oidc:alice")->front().token_id;
+
+    const auto exp = static_cast<int64_t>(std::time(nullptr)) + 86400;
+    auto res = h.sink.Post("/api/v1/tokens",
+                           R"({"name":"child","expires_at":)" + std::to_string(exp) + "}");
+    REQUIRE(res);
+    CHECK(res->status == 403);
+    const auto body = nlohmann::json::parse(res->body, nullptr, false);
+    REQUIRE_FALSE(body.is_discarded());
+    CHECK(body["error"]["message"] == kIssuanceBearerIneligibleMsg);
+    REQUIRE(h.audit_log.size() == 1);
+    CHECK(h.audit_log[0].result == "denied");
+    CHECK(h.audit_log[0].detail == "bearer_not_admin_eligible");
+    CHECK(h.token_store()->list_tokens("oidc:alice")->size() == 1);
+}
+
 namespace {
 // The audit row for `api_token.create`, or a null pointer when none was written.
 const AuditRecord* create_audit_row(const RestTokensHarness& h) {

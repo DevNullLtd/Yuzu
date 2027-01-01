@@ -34,11 +34,13 @@ Three checks over server/core/src/*.{cpp,hpp}, comments removed:
      order is kept so the tab never depends on state the REST setter changed;
      (e) `settings_routes_->set_dex_apps_fn(` is one active line under exactly `if (dex_api)`
      (the scorer exists only where the signals store does) and inside that same provider block;
-     (f) #6087: the MCP twins' four ToolDeps assignments, `tool_deps.dex_score_policy_read_fn`,
-     `tool_deps.dex_score_policy_apply_fn`, `tool_deps.session_fn` and
-     `tool_deps.audit_as_session_fn`, are each one active line under exactly
+     (f) #6087: the MCP twins' ToolDeps assignments. `tool_deps.dex_score_policy_read_fn` and
+     `tool_deps.dex_score_policy_apply_fn` are each one active line under exactly
      `if (dex_score_policy_deps) {` (the tools answer an internal error wherever the deps are
-     absent, and a write tool missing its session binding would refuse every call).
+     absent). `tool_deps.session_fn` and `tool_deps.audit_as_session_fn` are each one active line
+     placed BEFORE that block, so they are wired whether or not the score policy deps exist: the
+     Guardian Baseline write tools bind their audit rows to the same session pair, and a write
+     tool missing its session binding would refuse every call.
 
 LIMITS. A lexical scan, not a proof: it cannot see a key held in a variable and passed to a
 write call, a write through a helper that takes the key as a parameter, or a spelling built at
@@ -57,8 +59,12 @@ WRITER_FILE = "dex_api.cpp"
 SERVER_FILE = "server.cpp"
 LITERAL_FILES = {"dex_score_policy_json.hpp", "runtime_config_store.cpp", "body_cap_policy.hpp"}
 
-MCP_MEMBERS = ("dex_score_policy_read_fn", "dex_score_policy_apply_fn", "session_fn",
-               "audit_as_session_fn")
+# Wired only where the score policy deps exist (nested under `if (dex_score_policy_deps) {`).
+MCP_GUARDED = ("dex_score_policy_read_fn", "dex_score_policy_apply_fn")
+# Wired unconditionally, ahead of that block: the Guardian Baseline write tools use them too.
+MCP_UNCONDITIONAL = ("session_fn", "audit_as_session_fn")
+MCP_MEMBERS = MCP_GUARDED + MCP_UNCONDITIONAL
+MCP_GUARD = "if (dex_score_policy_deps) {"
 
 WRITE_CALL = re.compile(r"\b(compare_and_set|compare_and_remove|set|remove)\s*\(")
 KEY_NAMED = re.compile(r'kDexScorePolicyKey|"dex_score_policy"')
@@ -147,10 +153,16 @@ def wiring_problems(text):
     if tab_guard_at < 0 or tab_apps[0] < tab_guard_at or between.count("{") <= between.count("}"):
         out.append("the Scoring tab's Apps scorer must be set inside the "
                    "`if (dex_score_policy_provider_) {` block that sets its writer deps")
-    for m, found in mcp.items():
-        if nearest_if(found[0])[1] != "if (dex_score_policy_deps) {":
-            out.append(f"tool_deps.{m} must be assigned under exactly `if (dex_score_policy_deps) {{`: "
-                       "the MCP score policy tools need all four members wired together")
+    for m in MCP_GUARDED:
+        if nearest_if(mcp[m][0])[1] != MCP_GUARD:
+            out.append(f"tool_deps.{m} must be assigned under exactly `{MCP_GUARD}`: "
+                       "the MCP score policy tools answer an internal error where the deps are absent")
+    guard_at = at(MCP_GUARD)
+    for m in MCP_UNCONDITIONAL:
+        if not guard_at or mcp[m][0] > guard_at[0]:
+            out.append(f"tool_deps.{m} must be assigned BEFORE `{MCP_GUARD}`, outside it: the "
+                       "Guardian Baseline write tools need it whether or not the score policy "
+                       "deps exist")
     return out
 
 
@@ -169,9 +181,9 @@ if (dex_score_policy_provider_) {
         settings_routes_->set_dex_apps_fn([dex_api](const auto& p) { return dex_api->apps(p); });
 }
 rest_api_v1_->register_routes(*web_server_);
+tool_deps.session_fn = [this](const auto& req) { return resolve(req); };
+tool_deps.audit_as_session_fn = auth_routes_->audit_as_session_fn();
 if (dex_score_policy_deps) {
-    tool_deps.session_fn = [this](const auto& req) { return resolve(req); };
-    tool_deps.audit_as_session_fn = auth_routes_->audit_as_session_fn();
     tool_deps.dex_score_policy_read_fn = deps->read_stored;
     tool_deps.dex_score_policy_apply_fn = [deps = *dex_score_policy_deps](auto rq, auto audit) {
         return apply_dex_score_policy(rq, deps);
@@ -230,8 +242,14 @@ def self_test():
         line = next(ln for ln in GOOD_WIRING.split("\n") if ln.strip().startswith(f"tool_deps.{m} ="))
         assert any(m in p for p in wiring_problems(GOOD_WIRING.replace(line + "\n", ""))), \
             f"missing tool_deps.{m}"
+    for m in MCP_GUARDED:
         assert any(m in p for p in wiring_problems(GOOD_WIRING.replace(
             "if (dex_score_policy_deps) {", "if (other_deps) {"))), f"tool_deps.{m} under wrong guard"
+    for m in MCP_UNCONDITIONAL:
+        line = next(ln for ln in GOOD_WIRING.split("\n") if ln.strip().startswith(f"tool_deps.{m} ="))
+        inside = GOOD_WIRING.replace(line + "\n", "").replace(
+            MCP_GUARD + "\n", MCP_GUARD + "\n" + line + "\n")
+        assert any(m in p for p in wiring_problems(inside)), f"tool_deps.{m} moved under the guard"
     nested = """\
 std::shared_ptr<yuzu::server::DexApi> dex_api;
 if (guaranteed_state_store_) {
@@ -239,7 +257,7 @@ if (guaranteed_state_store_) {
         dex_score_policy_provider_ = std::make_shared<DexScorePolicyProvider>(reader, clock);
     dex_api = make_local_dex_api();
 }
-""" + setter + register + GOOD_WIRING[GOOD_WIRING.index("if (dex_score_policy_deps) {"):]
+""" + setter + register + GOOD_WIRING[GOOD_WIRING.index("tool_deps.session_fn ="):]
     assert any("scope that declares dex_api" in p for p in wiring_problems(nested)), "nested provider"
 
 

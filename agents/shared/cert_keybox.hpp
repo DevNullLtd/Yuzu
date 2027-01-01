@@ -42,7 +42,8 @@
  * X.509 blob whatever its version, and K8 to the keyblock of every OpenPGP blob whatever its version (an X.509 blob's
  * keyblock is not an OpenPGP packet stream), so a blob of another version cannot hide a secret flag by being skipped.
  * An X.509 blob (written by gpgsm into the same file), a blob of another type and an OpenPGP blob of a version other
- * than 1 are counted as unsupported and never decoded. Nothing here verifies the checksum.
+ * than 1 are counted as unsupported and never decoded; an OpenPGP certificate of a version or algorithm the decoder
+ * does not read is delivered with its bytes, as from a keyring. Nothing here verifies the checksum.
  */
 #pragma once
 
@@ -169,7 +170,7 @@ namespace detail {
 }
 
 struct KeyboxCert {
-    std::string bytes;
+    SecretBytes bytes; ///< wiped when the split is destroyed
     std::size_t offset{0}; ///< in the file: where the certificate's first packet starts
     std::size_t blob{0};   ///< the index of the blob in the file's blob order, the header being 0
 };
@@ -177,7 +178,7 @@ struct KeyboxCert {
 struct KeyboxSplit {
     std::vector<KeyboxCert> certs;
     std::size_t refused{0};          ///< a file that does not frame, or a certificate that is malformed
-    std::size_t unsupported{0};      ///< an OpenPGP certificate or a blob of a kind this decoder does not read (an X.509 blob too)
+    std::size_t unsupported{0};      ///< a blob of a kind this decoder does not read (an X.509 blob), or an OpenPGP blob that holds no public key
     bool secret_seen{false};         ///< no certificate is delivered from the file
     bool capped{false};              ///< blobs were not emitted, or the budget refused (`budget.stopped()` says why)
 };
@@ -207,9 +208,9 @@ struct KeyboxSplit {
             ++out.unsupported;
             continue;
         }
-        const auto split = split_openpgp_keyring(in.subspan(b.offset + b.keyblock_off, b.keyblock_len), budget);
-        for (const auto& c : split.certs)
-            out.certs.push_back({c.bytes, b.offset + b.keyblock_off + c.offset, i});
+        auto split = split_openpgp_keyring(in.subspan(b.offset + b.keyblock_off, b.keyblock_len), budget);
+        for (auto& c : split.certs)
+            out.certs.push_back({std::move(c.bytes), b.offset + b.keyblock_off + c.offset, i});
         out.refused += split.refused;
         out.unsupported += split.unsupported;
         if (split.capped) {

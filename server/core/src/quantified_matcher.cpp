@@ -253,6 +253,7 @@ RowMatch QuantifiedMatcher::evaluate(std::string_view output, bool complete, Ans
         }
     } else {
         const bool bound = matcher_.contains("declared_columns");
+        const bool discriminator = matcher_.value("row_discriminator", false);
         std::vector<std::string> columns;
         if (bound)
             columns = matcher_.at("declared_columns").get<std::vector<std::string>>();
@@ -301,7 +302,7 @@ RowMatch QuantifiedMatcher::evaluate(std::string_view output, bool complete, Ans
             }
             auto cells =
                 echo ? split_echo_cells(line)
-                : matcher_.value("row_discriminator", false)
+                : discriminator
                     ? split_all_pipes(std::string(line))
                     : split_fields(matcher_.value("plugin", std::string{}), std::string(line));
             if (!echo && cells == columns)
@@ -310,8 +311,12 @@ RowMatch QuantifiedMatcher::evaluate(std::string_view output, bool complete, Ans
                 counts.add(RowMatch::MalformedValue);
                 continue;
             }
+            // A typed status line can be as wide as a data row. Only its discriminator
+            // is evidence. Leave other fields absent so even negation preserves Unknown.
+            if (!echo && discriminator && is_typed_status_row(cells))
+                cells.resize(1);
             auto row = Json::object();
-            for (std::size_t i = 0; i < std::min(cells.size(), columns.size()); ++i)
+            for (std::size_t i = 0; i < cells.size(); ++i)
                 if (!echo || !cells[i].empty())
                     row.emplace(columns[i], std::move(cells[i]));
             counts.add(where_.evaluate(row));

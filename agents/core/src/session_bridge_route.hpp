@@ -88,6 +88,29 @@ find_session_action(const SessionDeclarations& d, std::string_view action, std::
     return nullptr;
 }
 
+/// A collector no session action names as its `deferred_collector` is a standing collector: it is
+/// not started by a command but switched on and off by its cancel action, and its result action
+/// reads what its slices stored.
+[[nodiscard]] inline bool is_standing_collector(const SessionDeclarations& d,
+                                                const YuzuSessionCollector& collector) {
+    return !std::ranges::any_of(d.actions, [&collector](const auto& a) {
+        return a.deferred_collector != nullptr &&
+               std::string_view{a.deferred_collector} == collector.name;
+    });
+}
+
+/// The collector of this OS whose result or cancel action is `action`, or nullptr.
+[[nodiscard]] inline const YuzuSessionCollector*
+find_collector_for_action(const SessionDeclarations& d, std::string_view action,
+                          std::uint32_t os_bit) {
+    for (const auto& c : d.collectors)
+        if ((c.os_mask & os_bit) != 0 &&
+            ((c.result_action != nullptr && action == c.result_action) ||
+             (c.cancel_action != nullptr && action == c.cancel_action)))
+            return &c;
+    return nullptr;
+}
+
 /// Why a descriptor's session tables are not acceptable, or nullopt. Names are unique and no action
 /// has two roles on one OS, so decide_route() never depends on table order. The text is fixed: it
 /// echoes nothing the plugin supplied.
@@ -171,6 +194,10 @@ validate_session_declarations(const YuzuPluginDescriptor* desc) {
                 return "two collectors on one OS share a result or cancel action";
         }
     }
+
+    for (const auto& c : d.collectors)
+        if (c.cancel_action == nullptr && is_standing_collector(d, c))
+            return "a standing collector needs a switch action";
 
     for (const auto& a : d.actions) {
         if (a.deferred_collector == nullptr)
@@ -270,13 +297,25 @@ struct SessionTarget {
 
 enum class ListingState { usable, unavailable, too_many };
 
+struct SessionListing;
+
+/// Signed-in sessions that are not the ones `SessionListing::targets` names (macOS: a user who is not on the
+/// console). A call reaches one only when it names that account, so a listing can be filled but not walked:
+/// select_targets is the one reader, and a survey or a relist has no way to reach them.
+class BackgroundTargets {
+public:
+    void add(SessionTarget target) { items_.push_back(std::move(target)); }
+
+private:
+    std::vector<SessionTarget> items_;
+    friend std::expected<std::vector<SessionTarget>, std::string>
+    select_targets(const SessionListing& listing, std::string_view session_user, bool allow_background);
+};
+
 struct SessionListing {
     ListingState state{ListingState::unavailable};
     std::vector<SessionTarget> targets;
-    /// Signed-in sessions that are not the ones `targets` names (macOS: a user who is not on the console).
-    /// A call reaches one only when it names that account; an unnamed call and a survey read `targets`
-    /// alone. Windows and Linux leave it empty.
-    std::vector<SessionTarget> background;
+    BackgroundTargets background; ///< Windows and Linux leave it empty
 };
 
 // ── The uid account key (macOS and Linux) ────────────────────────────────────
@@ -286,7 +325,8 @@ struct SessionListing {
 }
 
 /// The uid a key names: `uid:` and then decimal digits only (no sign, no leading zero, no trailing
-/// byte) that fit in 32 bits. Anything else, a stored or hostile text included, names no uid.
+/// byte) that fit in 32 bits. Anything else, a stored or hostile text included, names no uid. Root
+/// (`uid:0`) is spelled by user_key_of_uid but names no session, so it is refused here too.
 [[nodiscard]] inline std::optional<std::uint32_t> uid_of_user_key(std::string_view key) {
     constexpr std::string_view prefix = "uid:";
     if (!key.starts_with(prefix))
@@ -297,7 +337,7 @@ struct SessionListing {
         return std::nullopt;
     std::uint32_t uid = 0;
     const auto [end, ec] = std::from_chars(digits.data(), digits.data() + digits.size(), uid);
-    if (ec != std::errc{} || end != digits.data() + digits.size())
+    if (ec != std::errc{} || end != digits.data() + digits.size() || uid == 0)
         return std::nullopt;
     return uid;
 }
@@ -324,7 +364,7 @@ select_targets(const SessionListing& listing, std::string_view session_user,
         if (session_user.empty() || same_account(t.account, session_user))
             out.push_back(t);
     if (allow_background && !session_user.empty() && listing.state == ListingState::usable)
-        for (const auto& t : listing.background)
+        for (const auto& t : listing.background.items_)
             if (same_account(t.account, session_user))
                 out.push_back(t);
     if (listing.state == ListingState::too_many || out.size() > kMaxCallSessions)

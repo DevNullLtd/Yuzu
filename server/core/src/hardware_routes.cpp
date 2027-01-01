@@ -278,7 +278,9 @@ void HardwareRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             HardwareListPage degraded;
             degraded.query = *normalised;
             degraded.containment_ui = deps_.containment_ui;
-            send_html(res, render_hardware_list_fragment(degraded, false, /*roster_unavailable=*/true, results_only));
+            send_html(res, render_hardware_list_fragment(
+                               degraded, false, /*roster_unavailable=*/true, results_only,
+                               /*tags_degraded=*/false, now_secs() * 1000));
             return;
         }
         HardwareListPage page = build_hardware_list_page(std::move(scoped), *normalised);
@@ -330,7 +332,8 @@ void HardwareRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 (page.roster_truncated ? " roster_truncated=1" : ""));
         (void)persisted; // HTML fragment: set-and-proceed — the header is the signal
 
-        send_html(res, render_hardware_list_fragment(page, all.ci_degraded, false, results_only, all.tags_degraded));
+        send_html(res, render_hardware_list_fragment(page, all.ci_degraded, false, results_only,
+                                                     all.tags_degraded, now_secs() * 1000));
     });
 
     // -- Fragment: CI record (overview / installed software / tags lenses) --
@@ -524,13 +527,13 @@ void HardwareRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             source = (it != body.end()) ? it->get<std::string>() : "all";
         }
         static constexpr std::string_view kSources[] = {"installed_software", "app_perf", "device_ci",
-                                                        "software_licensing", "all"};
+                                                        "software_licensing", "protection", "all"};
         if (std::find(std::begin(kSources), std::end(kSources), source) == std::end(kSources)) {
             (void)detail::try_persist_audit(deps_.audit_fn, req, "inventory.sync.request", "denied",
                                             "Agent", id, "bad source=" + source);
             res.status = 400;
             res.set_content(detail::a4_error(res, "source must be one of installed_software, app_perf, "
-                                                  "device_ci, software_licensing, all"),
+                                                  "device_ci, software_licensing, protection, all"),
                             "application/json");
             return;
         }
@@ -836,7 +839,8 @@ void HardwareRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
             return;
         }
 
-        nlohmann::json body = hardware_list_json(page, all.ci_degraded, omitted, all.tags_degraded);
+        nlohmann::json body = hardware_list_json(page, all.ci_degraded, omitted, all.tags_degraded,
+                                                 now_secs() * 1000);
         nlohmann::json out = {
             {"data", body},
             {"pagination", {{"total", page.total_matching}, {"start", page.query.offset},

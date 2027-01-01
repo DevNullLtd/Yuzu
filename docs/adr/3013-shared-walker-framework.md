@@ -108,11 +108,13 @@ surface, including the answer an automated colleague reads.
 ### D4. A call is one bounded slice; a search is a sequence of slices
 
 A call does a bounded amount of work and stops at a budget of entries or time. It returns a position that
-continues the same search. The position is tied to the plan it came from, so it cannot be replayed against a
+continues the same search. The position is tied to the request it came from, so it cannot be replayed against a
 different question, root or volume set. A position is authenticated under a key that only the issuing agent
 process holds, and its body is sealed, so a copy of a request that carries it discloses no name the search
-found. It is bound to the plan and the source that issued it, is refused before any work is done, and does
-not outlive the agent process that issued it. The server never keeps a position in an execution record or
+found. It is bound to the request and the source that issued it, is refused before any work is done, and does
+not outlive the agent process that issued it. A position names the source it stands in, not the whole list of
+sources: a plugin whose list can change between two slices reports the change as a gap and goes on at the next
+source, as the certificates plugin does with `plan_changed` (ADR-3010 D8). The server never keeps a position in an execution record or
 in the arguments of an approval. Whoever drives the search, an operator by hand or the server on a
 timer, continues it with the position until a slice returns none. A slice that stops early for any reason
 says so; it does not look finished.
@@ -269,9 +271,11 @@ The framework is layered, so that most of it can be tested without a disk.
   virtualization plugin's `runtime_posture` (their network mounts, through `read_network_mounts`; each of them takes
   a table it cannot have in full, or has a row it cannot parse, as unreadable, never "no network mounts"). The path guard and the Linux certificates `discover`, `scan` and
   `protocols` reads take its strict form, `read_strict_network_mounts` (a table they cannot take in full or a row
-  they cannot parse is a refusal, never "no network mounts"). The runtimes, middleware, files,
-  remote_access_audit, pkg_inventory and privacy_permissions plugins judge a path against the table with the
+  they cannot parse is a refusal, never "no network mounts"). The runtimes, middleware,
+  remote_access_audit, pkg_inventory, privacy_permissions and virtualization plugins judge a path against the table with the
   matcher of `network_fstype.hpp` (`under_network_mount`, `touches_network_mount`) and keep none of their own.
+  ADR-3020 states the reader's forms, bounds and refusals and lists the readers that still read the table themselves
+  and the path tests that are not on this matcher.
 - **A walk is planned before it starts.** The plan fixes the volumes and the order; the position names its
   place in that plan, which is how a continuation is refused if the question changed.
 - **A plugin is a thin consumer.** Its code is a matcher, an optional reader and the shape of its rows.
@@ -286,7 +290,7 @@ code that does not meet one is listed under Migration debt, and that list only s
 
 1. Nothing that hides rows reads as complete; every omission is accounted for, named up to a bound and counted beyond it.
 2. "Not found" is said only within complete coverage; a search that searched nothing says so.
-3. A call is bounded and ends with a position or none. A position is authenticated, sealed, bound to its plan and its source, refused before any work, valid only in the agent process that issued it, and never kept by the server in an execution record or an approval's arguments.
+3. A call is bounded and ends with a position or none. A position is authenticated, sealed, bound to its request and its source (a change in the list of sources is reported as a gap, never read as the same list), refused before any work, valid only in the agent process that issued it, and never kept by the server in an execution record or an approval's arguments.
 4. The device's load is judged before and during a slice; there is no override.
 5. The walk never opens a file; a reader cannot be redirected by a link swapped in during the walk.
 6. Links and network mounts are never followed or entered.

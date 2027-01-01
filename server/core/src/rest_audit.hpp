@@ -28,12 +28,17 @@
 ///   * HTTP routes wrap it with `emit_behavioral_audit`, which sets the
 ///     `Sec-Audit-Failed: true` response header on failure. The caller then
 ///     picks its posture from the returned bool — HTML dashboard fragments
-///     PROCEED and render (a transient audit hiccup must not blank the
-///     operator's lens; the header carries the signal), REST JSON
-///     integrations FAIL CLOSED (503) so a downstream CMDB never records
-///     evidence-less PII as audited.
+///     that render a lens PROCEED and render (a transient audit hiccup must
+///     not blank the operator's lens; the header carries the signal), REST
+///     JSON integrations FAIL CLOSED (503) so a downstream CMDB never records
+///     evidence-less PII as audited. A fragment that carries a REST route's
+///     whole JSON document in a script tag, rather than rendered HTML, takes
+///     the REST posture: the two viz topology fragments FAIL CLOSED (503, the
+///     same envelope as their REST routes).
 ///   * MCP wraps the kernel itself (JSON-RPC has no response-header channel)
-///     and surfaces the gap through its own body field.
+///     and surfaces the gap through its own body field, or, for the tools that
+///     take the fail-closed posture (the viz topology tools among them),
+///     answers a retryable error with no data.
 ///
 /// A null / empty `audit_fn` means the deployment runs audit-off; that is NOT
 /// a persistence failure, so the kernel returns `true` and sets no header —
@@ -208,7 +213,8 @@ try_persist_audit_for_principal(const PrincipalAuditFn& audit_fn, const httplib:
 
 /// HTTP wrapper: `try_persist_audit` + set the `Sec-Audit-Failed: true`
 /// response header on failure. Returns the persist outcome so the caller picks
-/// its posture (HTML fragments PROCEED and render; REST JSON FAIL CLOSED 503).
+/// its posture (HTML fragments that render a lens PROCEED and render; REST JSON, and a fragment
+/// that carries a REST route's whole JSON document, FAIL CLOSED 503).
 /// `[[nodiscard]]` so a future REST route can't silently drop the bool and serve
 /// PII after a known audit-persist failure (#1651 review K4) — the HTML
 /// set-and-proceed callers, which legitimately ignore it (the header side effect

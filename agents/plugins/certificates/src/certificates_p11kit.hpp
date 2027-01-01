@@ -23,9 +23,11 @@
 
 #include <cert_budget.hpp>
 #include <cert_object.hpp>
+#include <cert_rows.hpp>
 #include <secret_bytes.hpp>
 
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -68,13 +70,11 @@ namespace detail {
     return v;
 }
 
-/// A text property. The size is judged on the view, before any copy: an over-bound value is reported with its
-/// real length and no value.
-[[nodiscard]] inline sc::Prop text_prop(std::string key, std::string_view value) {
-    const std::size_t n = value.size();
-    if (n > 64u * 1024)
-        return {std::move(key), sc::FieldType::text, {}, n, true};
-    return {std::move(key), sc::FieldType::text, std::string(value), n, false};
+/// A text property under the one property rule (sc::fitted_prop): the size is judged on the view, before any copy, with
+/// `kept` the bytes of long values the object already holds; a value past the ceiling is reported with its real length and
+/// no value.
+[[nodiscard]] inline sc::Prop text_prop(std::string key, std::string_view value, std::uint64_t& kept) {
+    return sc::fitted_prop(std::move(key), sc::FieldType::text, value, kept);
 }
 
 [[nodiscard]] inline sc::Prop bool_prop(std::string key, bool v) {
@@ -82,13 +82,13 @@ namespace detail {
 }
 
 /// A distrust-after value: a GeneralizedTime `YYYYMMDDHHMMSSZ` as RFC 3339, else the text as written.
-[[nodiscard]] inline sc::Prop distrust_after_prop(std::string key, std::string_view text) {
+[[nodiscard]] inline sc::Prop distrust_after_prop(std::string key, std::string_view text, std::uint64_t& kept) {
     if (text.size() == 15) { // a GeneralizedTime is YYYYMMDDHHMMSSZ: no other length is built into a buffer
         const std::vector<unsigned char> raw(text.begin(), text.end());
         if (const auto t = sc::der::parse_time(sc::der::kGenTime, raw))
             return {std::move(key), sc::FieldType::time, t->rfc3339, t->rfc3339.size(), false};
     }
-    return text_prop(std::move(key), text);
+    return text_prop(std::move(key), text, kept);
 }
 
 } // namespace detail
@@ -112,6 +112,7 @@ namespace detail {
             break;
         }
         Object obj;
+        std::uint64_t kept = 0; // bytes of the long values of this object kept so far
         bool trusted = false, distrusted = false, have_trusted = false, have_distrusted = false;
         std::size_t pos = 0;
         while (pos < stanza.size()) {
@@ -126,7 +127,7 @@ namespace detail {
             const std::string_view key = detail::trim(line.substr(0, colon));
             const std::string_view value = detail::unquote(line.substr(colon + 1));
             if (key == "label") {
-                obj.props.push_back(detail::text_prop("p11kit.label", value));
+                obj.props.push_back(detail::text_prop("p11kit.label", value, kept));
             } else if (key == "trusted") {
                 trusted = value == "true";
                 have_trusted = true;
@@ -134,9 +135,9 @@ namespace detail {
                 distrusted = distrusted || value == "true";
                 have_distrusted = true;
             } else if (key == "nss-server-distrust-after") {
-                obj.props.push_back(detail::distrust_after_prop("p11kit.distrust_after.server", value));
+                obj.props.push_back(detail::distrust_after_prop("p11kit.distrust_after.server", value, kept));
             } else if (key == "nss-email-distrust-after") {
-                obj.props.push_back(detail::distrust_after_prop("p11kit.distrust_after.email", value));
+                obj.props.push_back(detail::distrust_after_prop("p11kit.distrust_after.email", value, kept));
             }
         }
         if (have_trusted)

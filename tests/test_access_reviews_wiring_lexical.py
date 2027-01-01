@@ -33,6 +33,7 @@ block comments). Lexical only.
 
 Usage: python3 tests/test_access_reviews_wiring_lexical.py
 """
+import functools
 import re
 import sys
 import unittest
@@ -93,6 +94,7 @@ HANDLER_START = re.compile(r"sink\.(?:Get|Post|Put|Delete)\(|if \(tool_name == "
 CALL = re.compile(r"(?:->|\.)\s*record_attestation\s*\(")
 
 
+@functools.lru_cache(maxsize=None)  # pure; the same large sources are stripped thousands of times
 def strip_block_comments(src):
     """A gate named only inside a /* */ comment must not satisfy the check. Local to the gate
     check: the shared `normalise` keeps block comments because other pins match text such as

@@ -1,5 +1,5 @@
 /**
- * hardware_estate_linux.cpp -- the Linux leg of chassis / baseboard / swap / machine_id.
+ * hardware_estate_linux.cpp -- the Linux leg of chassis / baseboard / swap / machine_id / model_name.
  *
  * Thin I/O only: every decision (the sysfs-then-table ladder, field hygiene, the machine-id and swap
  * mappings, the outcome and its token) is in hardware_linux_estate.hpp and is unit-tested on every
@@ -7,6 +7,8 @@
  *
  *   chassis, baseboard  /sys/class/dmi/id attributes; the SMBIOS table only when a serial read is
  *                       refused (see hardware_linux_estate.hpp for the ladder).
+ *   model_name          the sys_vendor, product_name and product_version attributes of the same
+ *                       directory.
  *   machine_id          /etc/machine-id, hashed with the fixed-label HMAC (machine_id_hash.hpp).
  *   swap                /proc/swaps.
  *
@@ -19,6 +21,7 @@
  * the calling thread when it is permitted and drops it again afterwards, and is a no-op when the bit
  * is already effective or not held (docs/agent-privilege-model.md). Without the capability the serial
  * read is refused and the ladder falls to the table snapshot, then to a `constrained` row.
+ * `model_name` reads three world-readable (0444) attributes and raises nothing.
  */
 #ifdef __linux__
 
@@ -59,7 +62,10 @@ SysRead read_attr(int dir_fd, const char* name, bool privileged) {
     return sys_read(yuzu::shared::read_file_no_follow_at(dir_fd, name, kAttrCap));
 }
 
-SysfsDmi read_sysfs_dmi() {
+/// Reads the attributes `kind` needs and nothing else: `model_name` the three world-readable system
+/// attributes, chassis and baseboard their six (two of them 0400). A field a kind does not read stays
+/// `absent` and is never consulted by that kind's report.
+SysfsDmi read_sysfs_dmi(est::Kind kind) {
     SysfsDmi d;
     // The directory is a link into /sys/devices (root-owned), so the leaf is followed; every attribute
     // below is read relative to the opened descriptor and is not followed.
@@ -71,10 +77,17 @@ SysfsDmi read_sysfs_dmi() {
         const SysRead why{yuzu::hardware::drivers_inventory::detail::status_from_errno(dir.err), {}};
         d.chassis_type = d.chassis_serial = d.chassis_asset_tag = why;
         d.board_vendor = d.board_name = d.board_serial = why;
+        d.sys_vendor = d.product_name = d.product_version = why;
         return d;
     }
     d.present = true;
     const int fd = dir.dir.fd();
+    if (kind == est::Kind::model_name) {
+        d.sys_vendor = read_attr(fd, "sys_vendor", false);
+        d.product_name = read_attr(fd, "product_name", false);
+        d.product_version = read_attr(fd, "product_version", false);
+        return d;
+    }
     d.chassis_type = read_attr(fd, "chassis_type", false);
     d.chassis_serial = read_attr(fd, "chassis_serial", true);
     d.chassis_asset_tag = read_attr(fd, "chassis_asset_tag", false);
@@ -96,7 +109,7 @@ est::Report build(est::Kind kind, std::string_view data_dir) {
     switch (kind) {
     case est::Kind::chassis:
     case est::Kind::baseboard: {
-        const SysfsDmi d = read_sysfs_dmi();
+        const SysfsDmi d = read_sysfs_dmi(kind);
         const bool chassis = kind == est::Kind::chassis;
         // The table is read only when the serial was refused: rung 2 of the ladder.
         std::optional<TableRead> table;
@@ -104,6 +117,8 @@ est::Report build(est::Kind kind, std::string_view data_dir) {
             table = read_system_dmi_table(data_dir);
         return chassis ? chassis_report_linux(d, table) : baseboard_report_linux(d, table);
     }
+    case est::Kind::model_name:
+        return model_name_report_linux(read_sysfs_dmi(kind));
     case est::Kind::machine_id:
         return machine_id_report_linux(sys_read(yuzu::shared::read_file_no_follow("/etc/machine-id", kAttrCap)));
     case est::Kind::swap:

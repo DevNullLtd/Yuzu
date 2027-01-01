@@ -1460,13 +1460,13 @@ ExecutionTracker::get_children_checked(const std::string& parent_id,
     return out;
 }
 
-std::optional<ExecutionTargetPage>
+std::expected<ExecutionTargetPage, ExecutionTargetReadFault>
 ExecutionTracker::get_targets_checked(const std::string& execution_id,
                                       const ExecutionTargetQuery& q,
                                       const ExecutionScope& scope) const {
     if (!open_) {
         note_read_degrade(metrics_, kMethodGetTargets, kReasonStoreNotOpen);
-        return std::nullopt;
+        return std::unexpected(ExecutionTargetReadFault::kUnavailable);
     }
     const int limit = std::clamp(q.limit, 1, kExecutionTargetPageMax);
     // Every value is bound; only the column names and placeholder numbers are spelled here. The
@@ -1500,10 +1500,17 @@ ExecutionTracker::get_targets_checked(const std::string& execution_id,
     if (!lease) {
         spdlog::warn("ExecutionTracker::get_targets_checked degraded: pool exhausted");
         note_read_degrade(metrics_, kMethodGetTargets, kReasonPoolTimeout);
-        return std::nullopt;
+        return std::unexpected(ExecutionTargetReadFault::kUnavailable);
     }
     std::optional<ExecutionTargetPage> out;
+    ExecutionTargetReadFault fault = ExecutionTargetReadFault::kUnavailable;
+    // The fault a failed statement's own SQLSTATE names, read while its result is alive.
+    const auto fault_of = [](const pg::PgResult& r) {
+        const char* state = PQresultErrorField(r.get(), PG_DIAG_SQLSTATE);
+        return execution_target_read_fault(state != nullptr ? state : "");
+    };
     const bool committed = pool_.with_txn_on(std::move(lease), [&](PGconn* c) -> bool {
+        fault = ExecutionTargetReadFault::kUnavailable; // the callback may run more than once
         // Must be the first statement of the transaction: the page and the run's list fields
         // below then read ONE snapshot, so a record that commits between them cannot show as
         // "recorded, complete, no rows".
@@ -1517,8 +1524,10 @@ ExecutionTracker::get_targets_checked(const std::string& execution_id,
         if (t.status() != PGRES_COMMAND_OK)
             return false;
         pg::PgResult res = pg::exec_params(c, sql.c_str(), params);
-        if (res.status() != PGRES_TUPLES_OK)
+        if (res.status() != PGRES_TUPLES_OK) {
+            fault = fault_of(res);
             return false;
+        }
         ExecutionTargetPage page;
         const int rows = PQntuples(res.get());
         page.has_more = rows > limit;
@@ -1546,8 +1555,10 @@ ExecutionTracker::get_targets_checked(const std::string& execution_id,
         }
         meta_sql += ") FROM execution_tracker.executions e WHERE e.id = $1";
         pg::PgResult meta = pg::exec_params(c, meta_sql.c_str(), meta_params);
-        if (meta.status() != PGRES_TUPLES_OK)
+        if (meta.status() != PGRES_TUPLES_OK) {
+            fault = fault_of(meta);
             return false;
+        }
         page.visible_any = !scope;
         if (PQntuples(meta.get()) == 1) {
             page.population = col_str(meta.get(), 0, 0);
@@ -1559,12 +1570,13 @@ ExecutionTracker::get_targets_checked(const std::string& execution_id,
         return true;
     });
     if (!committed) {
-        spdlog::warn("ExecutionTracker::get_targets_checked degraded: statement-timeout/"
-                     "query failure");
+        spdlog::warn("ExecutionTracker::get_targets_checked degraded: {}",
+                     fault == ExecutionTargetReadFault::kStatementTimeout ? "statement time limit"
+                                                                          : "query failure");
         note_read_degrade(metrics_, kMethodGetTargets, kReasonQueryError);
-        return std::nullopt;
+        return std::unexpected(fault);
     }
-    return out;
+    return std::move(*out);
 }
 
 // ---------------------------------------------------------------------------
@@ -2726,11 +2738,19 @@ int ExecutionTracker::reconcile_stale_concurrency_claims(int64_t now) {
         // Part 5 — cap unconditionally. Postgres has no UPDATE ... LIMIT; the
         // ctid-subselect is the standard idiom for a capped, RETURNING-visible
         // bulk update.
+        //
+        // The outer statement repeats the selection condition. Under READ
+        // COMMITTED an UPDATE that had to wait for a row's lock re-checks only
+        // its own WHERE clause on the new row version, so a renewal or a normal
+        // release that committed in the meantime could otherwise be overwritten
+        // by this pass's release. `IS TRUE` keeps the repeat a row filter rather
+        // than an index condition.
         pg::PgResult res = pg::exec_params(
             conn,
             "UPDATE execution_tracker.concurrency_claims SET released_at=$1 "
             "WHERE ctid IN (SELECT ctid FROM execution_tracker.concurrency_claims "
             "  WHERE released_at IS NULL AND expires_at < $1 LIMIT $2::integer) "
+            "AND (released_at IS NULL AND expires_at < $1) IS TRUE "
             "RETURNING definition_id, agent_id, execution_id",
             std::vector<std::string>{std::to_string(now),
                                      std::to_string(kConcurrencyReconcileCapPerPass)});
@@ -3432,8 +3452,8 @@ ExecutionTracker::reap_command_execution_mappings() {
         // created_at feeds the subselect, so the work follows the cap, not the table). The outer
         // `created_at < cutoff` re-tests the age on the row version actually deleted: a row that
         // `record_command_dispatch` refreshed between the subselect and the delete is a live
-        // dispatch, and must not be taken from under it (a refreshed row also changes ctid, which
-        // is skipped by the ctid match; the re-test is the explicit statement of the same rule).
+        // dispatch, and must not be taken from under it. The ctid match alone does not keep a
+        // refreshed row on every supported PostgreSQL version, so the re-test holds the rule.
         pg::PgResult dr = pg::exec_params(
             c,
             "WITH d AS (DELETE FROM execution_tracker.command_execution "

@@ -223,6 +223,8 @@
       var excluded = d.excluded === '1';
       var list = $('.ops-list', host);
       var canDecide = !!list && list.getAttribute('data-can-decide') === '1';
+      // A row whose ticket needs a permission the viewer lacks carries data-can-decide="0".
+      canDecide = canDecide && d.canDecide !== '0';
       field(detail, 'self').hidden = !(pending && mine);
       field(detail, 'excluded').hidden = !(pending && !mine && excluded && canDecide);
       // The decision container serves every non-own pending row the viewer may decide.

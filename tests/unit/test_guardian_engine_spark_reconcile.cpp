@@ -22,6 +22,7 @@
 #include "guardian_health_heartbeat.hpp" // #5403: the pending-Disarm age / deadline-count emitters
 #include "guardian_detached_worker_role.hpp" // on_guardian_detached_worker_thread (#5766 E1: the send executor's role marker)
 #include "guardian_joined_thread_role.hpp" // GuardianJoinedThreadRole (death test below)
+#include "guardian_io_ceiling_heartbeat.hpp" // #10874: the dormancy check of its tags
 #include "guardian_io_executor.hpp" // GuardianIoExecutor::submit() (rung 9c R5.1 death test)
 #include "guardian_journal_heartbeat.hpp" // emit_guardian_journal_heartbeat_tags (aggregate inertness)
 #include "guardian_lifecycle_journal.hpp" // GuardianLifecycleJournal (for the _for_test fault seam)
@@ -37,6 +38,7 @@
 #include "test_bounded_return.hpp" // must_return_within (#5551: the stop() under test must RETURN)
 #include "test_helpers.hpp"
 #include "test_log_capture.hpp" // LogCapture (#5551: the tick's persist-failure warning)
+#include "test_getenv.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
@@ -231,7 +233,7 @@ void allow_generation_writes_for_test(const std::filesystem::path& db_path) {
 
 std::string uid_suffix() {
 #ifdef _WIN32
-    if (const char* u = std::getenv("USERNAME")) return std::string("_") + u;
+    if (const char* u = yuzu::test::get_env("USERNAME")) return std::string("_") + u;
     return "_unknown";
 #else
     return "_" + std::to_string(static_cast<unsigned long>(::geteuid()));
@@ -6844,6 +6846,160 @@ TEST_CASE("#5459 valve spent, then the late success is adopted: the next identic
     CHECK(*r.persisted_generation() == kHeldGeneration5459);
 }
 
+TEST_CASE("#10432/#10476/#10475 valve spent by AGE through the engine: the push 270 s after the "
+          "application opened is a Reapply (a fresh application) and is counted as an age force",
+          "[spark][guardian][reconcile][5459][5459valve][10475]") {
+    using namespace std::chrono;
+    // Declared BEFORE `r` so they outlive the engine's own threads, which read the clock.
+    steady_clock::time_point now{hours{1}};
+    std::mutex now_mu;
+    LateFailureRig5459 r;
+    r.f.engine->set_ack_clock_for_test([&] {
+        std::lock_guard lk(now_mu);
+        return now;
+    });
+    auto advance = [&](seconds d) {
+        std::lock_guard lk(now_mu);
+        now += d;
+    };
+    r.park_and_wedge();
+    r.suppressed_repushes(2); // a few Suppresses, nowhere near the count bound
+    CHECK(r.f.engine->valve_forced_reapplies() == 0); // Suppresses are not counted
+
+    advance(yuzu::agent::kWedgeSuppressMaxAge - seconds{1});
+    r.suppressed_repush(); // one second young: still a Suppress
+    const auto epoch_before = r.runtime().application_fence_for_test();
+
+    advance(seconds{1});
+    r.push(); // at the bound: a forced Reapply
+    CHECK(r.runtime().application_fence_for_test().first == epoch_before.first + 1);
+    r.require_generation_held(); // forced, never acknowledged
+    CHECK(r.f.engine->valve_forced_reapplies() == 1); // the heartbeat-tag source (#10475)
+    // ... and it reaches the heartbeat stats the agent actually emits from.
+    CHECK(r.f.engine->spark_claim_health_stats().valve_forced_reapplies == 1);
+    // ... and the tag the heartbeat writes from the REAL engine carries it on the wire.
+    std::map<std::string, std::string> wire;
+    yuzu::agent::collect_guardian_spark_health_tags(*r.f.engine, wire, std::chrono::steady_clock::now());
+    REQUIRE(wire.count("yuzu.guardian_valve_forced_reapplies") == 1);
+    CHECK(wire.at("yuzu.guardian_valve_forced_reapplies") == "1");
+}
+
+// #10476: the same age bound through the engine in the two other held states the ledger tests
+// name - a compensating wedge and a Recovered entry. (The retained hung wedge is the `[10475]`
+// test above.)
+TEST_CASE("#10476 valve spent by AGE through the engine while a compensating teardown is "
+          "outstanding: a push 300 s after the application opened (the server's capped cadence, "
+          "strictly past the bound) is a Reapply and an age force; the generation stays held",
+          "[spark][guardian][reconcile][5459][5459valve][10476]") {
+    using namespace std::chrono_literals;
+    using std::chrono::seconds;
+    // Declared BEFORE `r` so they outlive the engine's own threads, which read the clock.
+    std::chrono::steady_clock::time_point now{std::chrono::hours{1}};
+    std::mutex now_mu;
+    LateFailureRig5459 r;
+    r.f.engine->set_ack_clock_for_test([&] {
+        std::lock_guard lk(now_mu);
+        return now;
+    });
+    auto advance = [&](seconds d) {
+        std::lock_guard lk(now_mu);
+        now += d;
+    };
+    r.park_and_wedge();
+    r.suppressed_repushes(2); // nowhere near the count bound
+
+    // The late arm will SUCCEED but its adoption fails: the compensating disarm is parked.
+    r.runtime().set_drain_fault_point_for_test(12); // one-shot, self-clearing
+    r.f.mechanism->hang_next_unwatch_isolated();
+    r.f.mechanism->release_hang();
+    REQUIRE(r.f.mechanism->wait_entered_isolated_unwatch(30s));
+    REQUIRE(r.f.engine->oldest_outstanding_compensation_age_seconds().has_value());
+    r.require_generation_held();
+    CHECK(r.f.engine->valve_forced_reapplies() == 0);
+
+    advance(yuzu::agent::kWedgeSuppressMaxAge - seconds{1});
+    r.suppressed_repush(); // one second young: still a Suppress
+    CHECK(r.f.engine->valve_forced_reapplies() == 0);
+    const auto epoch_before = r.runtime().application_fence_for_test();
+
+    // STRICTLY past the bound (300 s is the server's capped push cadence): an age check narrowed
+    // to equality would Suppress here while still passing every exact-bound probe (#10476 review).
+    advance(seconds{31});
+    r.push(); // 300 s old: a forced Reapply
+    CHECK(r.runtime().application_fence_for_test().first == epoch_before.first + 1);
+    r.require_generation_held(); // forced, never acknowledged
+    CHECK(r.f.engine->valve_forced_reapplies() == 1);
+
+    r.f.mechanism->release_isolated_unwatch_hang(); // let the rig shut down cleanly
+}
+
+TEST_CASE("#10476 valve spent by AGE through the engine while a late success is Recovered "
+          "(adopted, no tick since): the push at and the push past the 270 s bound is a Reapply "
+          "and an age force (and acknowledges inline, #4415 skip, when the Service verdict is "
+          "known)",
+          "[spark][guardian][reconcile][5459][5459valve][10476]") {
+    using std::chrono::seconds;
+    // 0 s: the decisive push lands ON the bound. 30 s: strictly past it (300 s, the server's
+    // capped cadence). Each value re-runs the whole case with a fresh rig.
+    const auto over = GENERATE(seconds{0}, seconds{30});
+    std::chrono::steady_clock::time_point now{std::chrono::hours{1}};
+    std::mutex now_mu;
+    LateFailureRig5459 r;
+    r.f.engine->set_ack_clock_for_test([&] {
+        std::lock_guard lk(now_mu);
+        return now;
+    });
+    auto advance = [&](seconds d) {
+        std::lock_guard lk(now_mu);
+        now += d;
+    };
+    r.park_and_wedge();
+    r.suppressed_repushes(2); // the count budget is NOT spent: age is the binding bound
+
+    r.f.mechanism->release_hang();
+    r.await_late_result_landed();
+    REQUIRE(r.f.engine->spark_armed_rule_count() == 1);
+    r.require_generation_held();
+    CHECK(r.f.engine->valve_forced_reapplies() == 0);
+
+    advance(yuzu::agent::kWedgeSuppressMaxAge - seconds{1});
+    const auto epoch_before = r.runtime().application_fence_for_test();
+    // Recovered, one second young: still a Suppress. Not suppressed_repush(): that helper
+    // expects the hung claim and runs a tick, and a tick would record the recovery and ack.
+    r.push();
+    CHECK(r.runtime().application_fence_for_test() == epoch_before); // no new application
+    CHECK(r.f.engine->valve_forced_reapplies() == 0);
+    r.require_generation_held();
+
+    advance(seconds{1} + over);
+    // The age force itself does not depend on the host; only the inline acknowledgement does
+    // (#4415 skips a HEALTHY rule, and this Service rule reads Unknown on a host with no system
+    // bus, where it is rebuilt instead). So the host-independent assertions always run and the
+    // skip-dependent ones run only when the verdict is known. Never SKIP the whole case.
+    auto& rt = r.runtime();     // once, outside the poll
+    bool verdict_known = false; // read ONCE, from the status the poll accepted
+    REQUIRE(yuzu::test::spin_until(
+        [&] {
+            const auto st = rt.status_for_rule("r1");
+            if (!st.has_value() || !(st->last_compliant.has_value() || st->in_unknown))
+                return false;
+            verdict_known = !st->in_unknown;
+            return true;
+        },
+        std::chrono::seconds(30)));
+    r.push(); // at (or past) the bound: a forced Reapply, a fresh application
+    CHECK(r.runtime().application_fence_for_test().first == epoch_before.first + 1);
+    CHECK(r.f.engine->valve_forced_reapplies() == 1);
+    if (verdict_known) {
+        const auto s = r.f.engine->arm_stats();
+        REQUIRE(s.has_value());
+        CHECK(s->failed == 0);
+        CHECK(s->pending == 0);
+        CHECK(r.f.engine->policy_generation() == kHeldGeneration5459); // acknowledged on the push
+        r.check_live_correct_subscription(/*expected_watch_calls=*/1); // the ORIGINAL arm, kept
+    }
+}
+
 // FU-10 (AC-16, a flip precondition). The per-type mechanism lock is why a Service-type sibling
 // cannot arm while one Service watch() is parked, and it is why the forced Reapply the safety
 // valve buys used to cost a healthy same-type sibling: its teardown and its re-arm queued behind
@@ -11443,7 +11599,7 @@ TEST_CASE("#4045 E48b: metrics.md names the stop-time lines an operator is told 
     // none of them and SKIPS (a loud message, not a failure of the code under test).
     const fs::path rel{"docs/user-manual/metrics.md"};
     std::vector<fs::path> starts;
-    if (const char* root = std::getenv("MESON_SOURCE_ROOT"))
+    if (const char* root = yuzu::test::get_env("MESON_SOURCE_ROOT"))
         starts.emplace_back(root);
     std::error_code ec;
     starts.emplace_back(fs::current_path(ec));
@@ -12470,6 +12626,279 @@ TEST_CASE("#5641 stop(): a capture that fails every time does not starve the oth
     CHECK(baseline_record_4045(*f.kv, "r1").has_value());
     CHECK(baseline_record_4045(*f.kv, "r2").has_value());
     CHECK(persister->persist_failures() == 2);
+    heal_baseline_writes_4045(f.db_.path);
+}
+
+// ---------------------------------------------------------------------------------------------
+// #10553: a refused re-check read (#9077: the guard reads the existing record before it writes
+// and, when that read fails, writes nothing and returns a failed outcome) has its own budget in
+// a pass (max_read_refusals) and no longer spends the Stop pass's single write-failure budget.
+// The key-specific read refusal needs no production seam: the kv_store table is dropped, so the
+// first tuple's re-check read fails, and recreated from the post-write hook (which runs after
+// each tuple, persist_mu_ held), so the tuples behind it read Absent and write.
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+/// Drop the KV table now and recreate it after the FIRST tuple of the pass, so exactly one
+/// re-check read is refused and the rest of the pass finds a working store.
+void refuse_first_recheck_read_10553(SparkReconcileFixture& f, GuardianBaselinePersister& persister,
+                                     bool& healed) {
+    healed = false;
+    drop_kv_store_table_for_test(f.db_.path);
+    persister.set_post_write_hook_for_test([&f, &healed] {
+        if (healed)
+            return;
+        healed = true;
+        recreate_kv_store_table_for_test(f.db_.path);
+    });
+}
+} // namespace
+
+TEST_CASE("#10553 T1: a refused re-check read does not end the Stop pass: the healthy captures "
+          "behind it are written in ONE pass",
+          "[spark][guardian][baseline][reconcile]") {
+    using Trig = GuardianBaselinePersister::Trigger;
+    SparkReconcileFixture f{3'600'000, std::nullopt, SparkType::File};
+    f.engine->drain_worker_for_test()->stop();
+    auto* persister = f.engine->baseline_persister_for_test();
+    auto* rt = f.engine->spark_runtime_for_test();
+    REQUIRE(persister != nullptr);
+    REQUIRE(rt != nullptr);
+    FakeClock4045 clock{*persister};
+    bool healed = false; // declared BEFORE hooks: the hook captures it, so hooks must die first
+    HookGuard4045 hooks{*f.engine};
+    stage_n_4045(*rt, 4, "10553t1");
+    refuse_first_recheck_read_10553(f, *persister, healed);
+
+    const auto out = persister->persist_staged(*rt, Trig::Stop);
+    CHECK(healed);
+    CHECK(out.written == 3);
+    CHECK(out.failed == 1);
+    CHECK(rt->staged_baseline_count_for_test() == 1); // only the refused r0 stays staged
+    CHECK_FALSE(baseline_record_4045(*f.kv, "r0").has_value());
+    for (const char* id : {"r1", "r2", "r3"})
+        CHECK(baseline_record_4045(*f.kv, id).has_value());
+    CHECK(persister->persist_failures() == 1); // still a failed pass, counted once
+}
+
+TEST_CASE("#10553 T2: a store-wide read fault ends a pass after max_read_refusals attempts, not "
+          "after every staged capture",
+          "[spark][guardian][baseline][reconcile]") {
+    using Trig = GuardianBaselinePersister::Trigger;
+    SparkReconcileFixture f{3'600'000, std::nullopt, SparkType::File};
+    f.engine->drain_worker_for_test()->stop();
+    auto* persister = f.engine->baseline_persister_for_test();
+    auto* rt = f.engine->spark_runtime_for_test();
+    REQUIRE(persister != nullptr);
+    REQUIRE(rt != nullptr);
+    FakeClock4045 clock{*persister};
+    HookGuard4045 hooks{*f.engine};
+    stage_n_4045(*rt, 5, "10553t2");
+    drop_kv_store_table_for_test(f.db_.path); // never recreated: every read is refused
+
+    CHECK(yuzu::agent::kBaselineStopBudget.max_read_refusals == 3);
+    CHECK(yuzu::agent::kBaselinePassBudget.max_read_refusals == 3);
+    const auto stop = persister->persist_staged(*rt, Trig::Stop);
+    CHECK(stop.written == 0);
+    CHECK(stop.failed == 3); // the cap, not 1 (the old Stop budget) and not 5 (every tuple)
+    CHECK(rt->staged_baseline_count_for_test() == 5);
+    CHECK(persister->persist_failures() == 1);
+    // A Forced pass (same pass budget as the Worker) ends on its third refused read too.
+    const auto forced = persister->persist_staged(*rt, Trig::Forced);
+    CHECK(forced.failed == 3);
+    CHECK(persister->persist_failures() == 2);
+    recreate_kv_store_table_for_test(f.db_.path);
+}
+
+TEST_CASE("#10553 T3: a pass that skipped a refused read is still a FAILED pass (back-off, "
+          "failure count, the stop incomplete line)",
+          "[spark][guardian][baseline][reconcile]") {
+    using namespace std::chrono_literals;
+    using Trig = GuardianBaselinePersister::Trigger;
+    SparkReconcileFixture f{3'600'000, std::nullopt, SparkType::File};
+    f.engine->drain_worker_for_test()->stop();
+    auto* persister = f.engine->baseline_persister_for_test();
+    auto* rt = f.engine->spark_runtime_for_test();
+    REQUIRE(persister != nullptr);
+    REQUIRE(rt != nullptr);
+    FakeClock4045 clock{*persister};
+    bool healed = false; // declared BEFORE hooks: the hook captures it, so hooks must die first
+    HookGuard4045 hooks{*f.engine};
+
+    SECTION("the worker back-off and the failure count") {
+        stage_n_4045(*rt, 3, "10553t3a");
+        refuse_first_recheck_read_10553(f, *persister, healed);
+        const auto out = persister->persist_staged(*rt, Trig::Stop);
+        CHECK(out.written == 2);
+        CHECK(out.failed == 1);
+        CHECK(persister->persist_failures() == 1);
+        CHECK(persister->backoff_for_test() == 5s);
+        const auto worker = persister->persist_staged(*rt, Trig::Worker);
+        CHECK(worker.backoff_deferred); // the worker waits out the back-off the refusal set
+    }
+    SECTION("the engine's stop() logs the incomplete line once") {
+        stage_n_4045(*rt, 3, "10553t3b");
+        refuse_first_recheck_read_10553(f, *persister, healed);
+        REQUIRE(f.engine->baseline_stop_incomplete_logs_for_test() == 0);
+        f.engine->stop();
+        CHECK(healed);
+        CHECK(f.engine->baseline_stop_incomplete_logs_for_test() == 1);
+        CHECK(persister->persist_failures() >= 1);
+    }
+}
+
+TEST_CASE("#10553 T4: the refused tuple stays staged and the next Stop pass writes it once the "
+          "store reads again",
+          "[spark][guardian][baseline][reconcile]") {
+    using Trig = GuardianBaselinePersister::Trigger;
+    SparkReconcileFixture f{3'600'000, std::nullopt, SparkType::File};
+    f.engine->drain_worker_for_test()->stop();
+    auto* persister = f.engine->baseline_persister_for_test();
+    auto* rt = f.engine->spark_runtime_for_test();
+    REQUIRE(persister != nullptr);
+    REQUIRE(rt != nullptr);
+    FakeClock4045 clock{*persister};
+    bool healed = false; // declared BEFORE hooks: the hook captures it, so hooks must die first
+    HookGuard4045 hooks{*f.engine};
+    stage_n_4045(*rt, 3, "10553t4");
+    refuse_first_recheck_read_10553(f, *persister, healed);
+
+    const auto first = persister->persist_staged(*rt, Trig::Stop);
+    CHECK(first.written == 2);
+    CHECK(first.failed == 1);
+    REQUIRE(rt->staged_baseline_count_for_test() == 1);
+    const auto second = persister->persist_staged(*rt, Trig::Stop); // the table reads now
+    CHECK(second.written == 1);
+    CHECK(second.failed == 0);
+    CHECK(rt->staged_baseline_count_for_test() == 0);
+    CHECK(baseline_record_4045(*f.kv, "r0").has_value());
+}
+
+TEST_CASE("#10553 T5: the wall still ends a Stop pass whose refused read was slow",
+          "[spark][guardian][baseline][reconcile][busy]") {
+    using Trig = GuardianBaselinePersister::Trigger;
+    SparkReconcileFixture f{3'600'000, std::nullopt, SparkType::File};
+    f.engine->drain_worker_for_test()->stop();
+    auto* persister = f.engine->baseline_persister_for_test();
+    auto* rt = f.engine->spark_runtime_for_test();
+    REQUIRE(persister != nullptr);
+    REQUIRE(rt != nullptr);
+    FakeClock4045 clock{*persister};
+    HookGuard4045 hooks{*f.engine};
+    stage_n_4045(*rt, 5, "10553t5");
+    drop_kv_store_table_for_test(f.db_.path);
+    // A BUSY read burns the whole stop busy budget (1 s), which is the whole pass wall.
+    persister->set_post_write_hook_for_test(
+        [&] { clock.advance(yuzu::agent::kBaselineStopBudget.max_wall.count()); });
+
+    const auto stop = persister->persist_staged(*rt, Trig::Stop);
+    CHECK(stop.failed == 1); // ended by the wall after ONE refusal, although the cap is 3
+    CHECK(rt->staged_baseline_count_for_test() == 5);
+    recreate_kv_store_table_for_test(f.db_.path);
+}
+
+TEST_CASE("#10553 T6: a slow refused read is still stall evidence for a late Stop pass",
+          "[spark][guardian][baseline][reconcile][busy]") {
+    using Trig = GuardianBaselinePersister::Trigger;
+    SparkReconcileFixture f{3'600'000, std::nullopt, SparkType::File};
+    f.engine->drain_worker_for_test()->stop();
+    auto* persister = f.engine->baseline_persister_for_test();
+    auto* rt = f.engine->spark_runtime_for_test();
+    REQUIRE(persister != nullptr);
+    REQUIRE(rt != nullptr);
+    FakeClock4045 clock{*persister};
+    const auto threshold = yuzu::agent::kBaselineStopTroubleThreshold.count();
+    HookGuard4045 hooks{*f.engine}; // after the locals its hooks capture
+    stage_n_4045(*rt, 2, "10553t6");
+    drop_kv_store_table_for_test(f.db_.path);
+    persister->begin_stop();
+
+    SECTION("one millisecond under the threshold is not a stall") {
+        persister->set_post_write_hook_for_test([&] { clock.advance(threshold - 1); });
+        CHECK(persister->persist_staged(*rt, Trig::Forced).failed == 2);
+        persister->set_post_write_hook_for_test(nullptr);
+        clock.advance(yuzu::agent::kBaselineStopLatestStart.count());
+        CHECK_FALSE(persister->persist_staged(*rt, Trig::Stop).skipped_after_stall);
+    }
+    SECTION("a refused read that took the threshold is a stall: a late Stop pass skips") {
+        persister->set_post_write_hook_for_test([&] { clock.advance(threshold); });
+        CHECK(persister->persist_staged(*rt, Trig::Forced).failed == 2);
+        persister->set_post_write_hook_for_test(nullptr);
+        clock.advance(yuzu::agent::kBaselineStopLatestStart.count());
+        CHECK(persister->persist_staged(*rt, Trig::Stop).skipped_after_stall);
+    }
+    recreate_kv_store_table_for_test(f.db_.path);
+}
+
+// (There is no T7: the kickoff's T7 is the existing write-fault cases E28, E39 and #5641, unchanged.)
+TEST_CASE("#10553 T8: a refused read and a failed write have SEPARATE budgets: the Stop pass "
+          "skips the read and ends on the write",
+          "[spark][guardian][baseline][reconcile]") {
+    using Trig = GuardianBaselinePersister::Trigger;
+    SparkReconcileFixture f{3'600'000, std::nullopt, SparkType::File};
+    f.engine->drain_worker_for_test()->stop();
+    auto* persister = f.engine->baseline_persister_for_test();
+    auto* rt = f.engine->spark_runtime_for_test();
+    REQUIRE(persister != nullptr);
+    REQUIRE(rt != nullptr);
+    FakeClock4045 clock{*persister};
+    bool healed = false; // declared BEFORE hooks: the hook captures it, so hooks must die first
+    HookGuard4045 hooks{*f.engine};
+    stage_n_4045(*rt, 5, "10553t8");
+    drop_kv_store_table_for_test(f.db_.path);
+    // r0's re-check read is refused; the table then returns with r1's write failing for real.
+    persister->set_post_write_hook_for_test([&] {
+        if (healed)
+            return;
+        healed = true;
+        recreate_kv_store_table_for_test(f.db_.path);
+        fail_baseline_writes_4045(f.db_.path, "baseline:r1");
+    });
+
+    const auto out = persister->persist_staged(*rt, Trig::Stop);
+    CHECK(out.written == 0);
+    CHECK(out.failed == 2); // r0 (read, skipped) then r1 (write: the Stop budget's ONE failure)
+    CHECK(rt->staged_baseline_count_for_test() == 5);
+    heal_baseline_writes_4045(f.db_.path);
+}
+
+TEST_CASE("#10553 T9: a normal pass keeps the two ceilings separate: two refused reads plus two "
+          "failed writes do not end it before the healthy capture behind them",
+          "[spark][guardian][baseline][reconcile]") {
+    using Trig = GuardianBaselinePersister::Trigger;
+    SparkReconcileFixture f{3'600'000, std::nullopt, SparkType::File};
+    f.engine->drain_worker_for_test()->stop();
+    auto* persister = f.engine->baseline_persister_for_test();
+    auto* rt = f.engine->spark_runtime_for_test();
+    REQUIRE(persister != nullptr);
+    REQUIRE(rt != nullptr);
+    FakeClock4045 clock{*persister};
+    int tuples_done = 0; // declared BEFORE hooks: the hook captures it, so hooks must die first
+    HookGuard4045 hooks{*f.engine};
+    stage_n_4045(*rt, 5, "10553t9");
+    drop_kv_store_table_for_test(f.db_.path);
+    // r0 and r1 find no table (two refused reads); it returns after r1 with r2 and r3 failing
+    // for real (two failed writes); r4 is healthy. Each ceiling (3) is reached by neither kind.
+    persister->set_post_write_hook_for_test([&] {
+        if (++tuples_done != 2)
+            return;
+        recreate_kv_store_table_for_test(f.db_.path);
+        exec_sql_4045(f.db_.path,
+                      "CREATE TRIGGER yuzu_test_4045_fail BEFORE INSERT ON kv_store WHEN NEW.key IN "
+                      "('baseline:r2','baseline:r3') BEGIN SELECT RAISE(ABORT,'injected baseline "
+                      "write failure'); END;");
+    });
+
+    // A single failed-error ceiling of 3 over both kinds would stop this pass at r2 and leave r4.
+    const auto out = persister->persist_staged(*rt, Trig::Forced);
+    CHECK(tuples_done == 5);
+    CHECK(out.written == 1);
+    CHECK(out.failed == 4);
+    CHECK(rt->staged_baseline_count_for_test() == 4); // r0..r3 stay staged
+    CHECK(baseline_record_4045(*f.kv, "r4").has_value());
+    for (const char* id : {"r0", "r1", "r2", "r3"})
+        CHECK_FALSE(baseline_record_4045(*f.kv, id).has_value());
+    CHECK(persister->persist_failures() == 1); // four failed tuples, ONE failed pass
     heal_baseline_writes_4045(f.db_.path);
 }
 
@@ -13713,4 +14142,1077 @@ TEST_CASE("#5766 E1: the production journaled_send runs on the role-marked worke
 
     engine.stop();
     spark_engine.stop();
+}
+
+TEST_CASE("#10874 live (prefer_spark=false, spark wired): a legacy apply ships none of the "
+          "disarm or capacity-refusal tags",
+          "[spark][guardian][reconcile][claim][10874]") {
+    BootRig5513 r;
+    r.construct(/*prefer_spark=*/false, /*with_spark=*/true);
+    r.wire();
+    REQUIRE(r.engine->start_local().has_value());
+    r.push_ok({make_service_rule("r1")}, 1);
+    r.push_ok({make_service_rule("r2")}, 2); // a full_sync that drops r1 (a disarm, in legacy)
+    r.quiesce(); // a spark arm would be admitted, watched and committed by now
+    CHECK(r.mechanism->watch_call_count() == 0); // spark never claimed either rule
+    CHECK(r.engine->spark_armed_rule_count() == 0);
+    std::map<std::string, std::string> tags;
+    yuzu::agent::emit_guardian_health_heartbeat_tags(tags, r.engine->spark_claim_health_stats());
+    yuzu::agent::emit_guardian_io_ceiling_heartbeat_tags(
+        tags, r.engine->io_ceiling_rejections(), r.engine->io_arm_capacity_refusals(),
+        r.engine->io_disarm_capacity_refusals());
+    CHECK(tags.count("yuzu.guardian_disarms_retained") == 0);
+    CHECK(tags.count("yuzu.guardian_arms_expired_behind_retained_disarm") == 0);
+    for (const auto& [key, value] : tags)
+        CHECK(key.find("_rejected_capacity") == std::string::npos);
+}
+
+// ---------------------------------------------------------------------------
+// #10874 Part B: a rule whose arm EXPIRED BEHIND CONGESTION at an already-held policy
+// generation must be re-armed by the agent itself, from the maintenance tick, with no
+// further push. Nothing else repairs it: the server sends nothing to an agent that is at
+// or above the current generation.
+namespace {
+
+std::size_t count_of_10874(const std::string& text, std::string_view needle) {
+    std::size_t n = 0;
+    for (auto at = text.find(needle); at != std::string::npos; at = text.find(needle, at + 1))
+        ++n;
+    return n;
+}
+
+// A LogCapture swap does not reach code in a separate shared library on every toolchain
+// (test_log_capture.hpp, #3355). KvStore::open logs from the same library as the lines under
+// test: false means the capture cannot see them.
+bool sees_agent_core_logs_10874(const yuzu::test::LogCapture& cap) {
+    yuzu::test::TempDbFile probe;
+    REQUIRE(KvStore::open(probe.path).has_value());
+    return cap.text().find("KvStore opened") != std::string::npos;
+}
+
+/// Holds generation 5 with a clean seed rule, then pushes two rules on ONE watch key whose
+/// first watch() hangs, and expires both claims on a synthetic deadline: the head ends
+/// Wedged (retained, its backend call still running) and the follower, which never left
+/// the key's queue, ends CongestionExpired.
+struct CongestedFollowerRig10874 {
+    static constexpr std::uint64_t kHeld = 5;
+    std::shared_ptr<std::chrono::steady_clock::time_point> ack_now =
+        std::make_shared<std::chrono::steady_clock::time_point>(std::chrono::steady_clock::now());
+    SparkReconcileFixture f; // its destructor opens every gate before tearing down
+    std::string key;         // the key shared by r1 and r2
+    int hung_workers = 0;    // backend calls a test is deliberately holding
+    int followers = 1;       // rules r2.. queued behind r1 on its key
+    // Set for a file-hash rig: r0 watches seed_path, every other rule watches pair_path.
+    std::string seed_path;
+    std::string pair_path;
+
+    // A long claim deadline by default: a case that parks an arm must not depend on the
+    // production 5 s. congest() expires claims on a synthetic deadline far past it.
+    explicit CongestedFollowerRig10874(
+        std::optional<std::chrono::milliseconds> backend_op_deadline =
+            std::chrono::milliseconds{60'000},
+        SparkType mechanism_type = SparkType::Service)
+        : f(0, backend_op_deadline, mechanism_type) {}
+
+    gpb::GuaranteedStateRule rule(const std::string& id, const char* service = "Spooler") const {
+        if (pair_path.empty())
+            return make_service_rule(id, true, service);
+        return make_file_hash_rule(id, id == "r0" ? seed_path : pair_path);
+    }
+
+    /// Freezes the ack clock (the retry time floor reads it) until a step moves it.
+    void use_fake_clock() {
+        f.engine->set_ack_clock_for_test([now = ack_now] { return *now; });
+    }
+    /// `n` ticks, each past the retry time floor, settling backend calls after each.
+    void step(int n) {
+        for (int i = 0; i < n; ++i) {
+            *ack_now += std::chrono::seconds{60};
+            tick_and_settle();
+        }
+    }
+    std::optional<std::size_t> attempts(const std::string& id) const {
+        return f.engine->ack_retry_attempts_for_test(id);
+    }
+    /// The hung head is refused late: its key is free again and its failure stays.
+    void refuse_head() {
+        hung_workers = 0;
+        f.mechanism->set_late_watch_outcome(FakeServiceMechanism::LateWatchOutcome::Refuse);
+        f.mechanism->release_hang();
+        auto& rt = runtime();
+        REQUIRE(yuzu::test::spin_until(
+            [&] {
+                return f.engine->active_io_workers() == 0 && rt.claim_queue_depth_for_test(key) == 0;
+            },
+            std::chrono::seconds{10}));
+    }
+
+    yuzu::agent::GuardianSparkRuntime& runtime() {
+        auto* rt = f.engine->spark_runtime_for_test();
+        REQUIRE(rt != nullptr);
+        return *rt;
+    }
+    void push(std::uint64_t generation, bool with_pair, bool full_sync = true) {
+        gpb::GuaranteedStatePush p;
+        p.set_full_sync(full_sync);
+        p.set_policy_generation(generation);
+        if (full_sync)
+            *p.add_rules() = rule("r0", "SvcSeed");
+        if (with_pair) {
+            for (int i = 1; i <= followers + 1; ++i)
+                *p.add_rules() = rule("r" + std::to_string(i));
+        }
+        const auto dr =
+            yuzu::agent::guardian_dispatch_push_bytes_for_test(*f.engine, p.SerializeAsString());
+        REQUIRE(dr.exit_code == 0);
+    }
+    /// One maintenance tick, then wait for any backend call it started to finish.
+    void tick_and_settle() {
+        f.engine->journal_maintenance_tick();
+        REQUIRE(yuzu::test::spin_until(
+            [&] { return f.engine->active_io_workers() <= hung_workers; },
+            std::chrono::seconds{10}));
+    }
+    std::size_t failed() const {
+        const auto s = f.engine->arm_stats();
+        REQUIRE(s.has_value());
+        return s->failed;
+    }
+
+    /// `second_generation` is the label of the push that carries r1 and r2.
+    void congest(std::uint64_t second_generation) {
+        using namespace std::chrono_literals;
+        push(kHeld, /*with_pair=*/false);
+        REQUIRE(yuzu::test::spin_until(
+            [&] {
+                f.engine->journal_maintenance_tick();
+                return f.engine->policy_generation() == kHeld;
+            },
+            10s));
+        REQUIRE(yuzu::test::spin_until([&] { return f.engine->active_io_workers() == 0; }, 10s));
+        REQUIRE(f.engine->spark_armed_rule_count() == 1);
+
+        // A delta, so the seed is not armed again: the hang must fall on the pair's key, and
+        // a re-carried seed can reach watch() again (seen on a host with no system D-Bus).
+        f.mechanism->hang_next_watch();
+        push(second_generation, /*with_pair=*/true, /*full_sync=*/false);
+        REQUIRE(f.mechanism->wait_entered_hang(30s));
+        key = f.mechanism->hung_watch_key();
+        hung_workers = 1;
+        auto& rt = runtime();
+        REQUIRE(rt.claim_queue_depth_for_test(key) ==
+                static_cast<std::size_t>(followers) + 1); // head dispatched, the rest queued
+        REQUIRE(f.mechanism->watch_call_count() == 2);    // r0 and the head, never the follower
+
+        REQUIRE(rt.expire_overdue_claims_at_for_test(std::chrono::steady_clock::now() + 600s) ==
+                static_cast<std::size_t>(followers) + 1);
+        // Only a never-dispatched claim is erased at its deadline, and that end is
+        // CongestionExpired; the dispatched head stays, retained.
+        REQUIRE(rt.claim_queue_depth_for_test(key) == 1);
+        REQUIRE(yuzu::test::spin_until(
+            [&] {
+                f.engine->journal_maintenance_tick();
+                return f.engine->ack_pending_count_for_test() == 0;
+            },
+            10s));
+        REQUIRE(failed() == static_cast<std::size_t>(followers) + 1);
+        REQUIRE(f.engine->ack_failed_receipt_count_for_test() == 1); // the head's wedge only
+        REQUIRE(f.engine->policy_generation() == kHeld);
+        REQUIRE(f.engine->generation_report().reported == kHeld);
+    }
+
+    /// Bounded number of ticks, each with the ack clock stepped past any retry time floor.
+    void run_ticks() {
+        use_fake_clock();
+        step(40);
+        tick_and_settle(); // drain anything the last iteration started
+    }
+};
+
+} // namespace
+
+TEST_CASE("#10874 dormant (prefer_spark=true): a rule whose arm expired behind congestion at a "
+          "held generation is "
+          "re-armed by the maintenance tick, and the refused head is not",
+          "[spark][guardian][reconcile][claim][10874]") {
+    using namespace std::chrono_literals;
+    CongestedFollowerRig10874 r;
+    r.use_fake_clock();
+    r.congest(CongestedFollowerRig10874::kHeld); // the same generation the agent already holds
+
+    r.refuse_head();
+    // Read before the next tick, which is free to retry the follower.
+    REQUIRE(r.f.engine->spark_armed_rule_count() == 1); // only the seed
+    REQUIRE(r.f.mechanism->watch_call_count() == 2);
+    r.tick_and_settle();
+    REQUIRE(r.failed() == 2);
+    REQUIRE(r.f.engine->ack_failed_receipt_count_for_test() == 0);
+    REQUIRE(r.f.engine->policy_generation() == CongestedFollowerRig10874::kHeld);
+
+    r.run_ticks();
+
+    // Exactly one new watch(): the follower's. The wedged rule gets none.
+    CHECK(r.f.mechanism->watch_call_count() == 3);
+    CHECK(r.f.mechanism->is_watching(r.key));
+    CHECK(r.f.engine->spark_armed_rule_count() == 2);
+    CHECK(r.failed() == 1); // the refused head only
+}
+
+TEST_CASE("#10874 dormant (prefer_spark=true): a generation held only by an arm that expired "
+          "behind congestion advances "
+          "once the agent re-arms it",
+          "[spark][guardian][reconcile][claim][10874]") {
+    using namespace std::chrono_literals;
+    constexpr auto kHeld = CongestedFollowerRig10874::kHeld;
+    CongestedFollowerRig10874 r;
+    r.use_fake_clock();
+    r.congest(kHeld + 1); // held: two failures
+
+    // The hung head succeeds late and is adopted, so only the follower holds the generation.
+    // Adoption is awaited WITHOUT ticking: a tick before it would be free to retry the
+    // follower behind the still-wedged head.
+    r.f.mechanism->release_hang();
+    r.hung_workers = 0;
+    auto& rt = r.runtime();
+    REQUIRE(yuzu::test::spin_until(
+        [&] {
+            return r.f.engine->active_io_workers() == 0 &&
+                   rt.claim_queue_depth_for_test(r.key) == 0;
+        },
+        10s));
+    r.tick_and_settle(); // the recovery scan clears the adopted head's failure
+    REQUIRE(r.failed() == 1);
+    REQUIRE(r.f.engine->ack_failed_receipt_count_for_test() == 0);
+    REQUIRE(r.f.engine->spark_armed_rule_count() == 2); // the seed and the adopted head
+
+    r.run_ticks();
+
+    CHECK(r.failed() == 0);
+    CHECK(r.f.engine->spark_armed_rule_count() == 3);
+    CHECK(r.f.engine->policy_generation() == kHeld + 1);
+    CHECK(r.f.engine->generation_report().reported == kHeld + 1);
+}
+
+TEST_CASE("#10874 dormant (prefer_spark=true): a retry behind another rule's retained wedge is "
+          "refused without a watch(), consumes an attempt and recovers once the key is free",
+          "[spark][guardian][reconcile][claim][10874]") {
+    CongestedFollowerRig10874 r;
+    r.use_fake_clock();
+    r.congest(CongestedFollowerRig10874::kHeld);
+    REQUIRE(r.attempts("r2") == std::size_t{0});
+    REQUIRE_FALSE(r.attempts("r1").has_value()); // the retained wedge is out of scope
+    auto& rt = r.runtime();
+    const auto refused_before = rt.wedged_refusals();
+    const auto failures_before = r.f.engine->arm_failure_count();
+    const auto skipped_before = r.f.engine->rules_skipped();
+    const auto unhealthy_before = r.f.engine->rules_rebuilt_unhealthy();
+
+    r.step(2); // the attempts due one and two ticks after the observation
+    CHECK(r.attempts("r2") == std::size_t{2});
+    CHECK(rt.wedged_refusals() == refused_before + 2);
+    CHECK(r.f.engine->arm_retries() == 2);
+    CHECK(r.f.mechanism->watch_call_count() == 2);
+    CHECK(r.failed() == 2);
+    CHECK(r.f.engine->ack_sync_failed_count_for_test() == 0);
+    CHECK(r.f.engine->arm_failure_count() == failures_before);
+
+    r.refuse_head();
+    r.step(6);
+    CHECK(r.f.mechanism->watch_call_count() == 3);
+    CHECK(r.f.mechanism->is_watching(r.key));
+    CHECK(r.failed() == 1); // the refused head only
+    CHECK_FALSE(r.attempts("r2").has_value());
+    CHECK(r.f.engine->rules_skipped() == skipped_before);
+    CHECK(r.f.engine->rules_rebuilt_unhealthy() == unhealthy_before);
+    std::map<std::string, std::string> tags;
+    yuzu::agent::emit_guardian_health_heartbeat_tags(tags,
+                                                     r.f.engine->spark_claim_health_stats());
+    CHECK(tags.at("yuzu.guardian_arm_retries") == std::to_string(r.f.engine->arm_retries()));
+}
+
+TEST_CASE("#10874 dormant (prefer_spark=true): five attempts, then none",
+          "[spark][guardian][reconcile][claim][10874]") {
+    CongestedFollowerRig10874 r;
+    r.use_fake_clock();
+    r.congest(CongestedFollowerRig10874::kHeld);
+    auto& rt = r.runtime();
+    const auto refused_before = rt.wedged_refusals();
+    r.step(40); // the wedge is retained throughout
+    CHECK(r.attempts("r2") == std::size_t{5});
+    CHECK(r.f.engine->arm_retries() == 5);
+    CHECK(rt.wedged_refusals() == refused_before + 5);
+    r.refuse_head();
+    r.step(40);
+    CHECK(r.f.engine->arm_retries() == 5);
+    CHECK(r.f.mechanism->watch_call_count() == 2);
+    CHECK(r.failed() == 2);
+}
+
+TEST_CASE("#10874 dormant (prefer_spark=true): a rule that is not stored, or is stored "
+          "disabled, is not retried",
+          "[spark][guardian][reconcile][claim][10874]") {
+    CongestedFollowerRig10874 r;
+    r.use_fake_clock();
+    r.congest(CongestedFollowerRig10874::kHeld);
+    r.refuse_head();
+    SECTION("deleted") {
+        r.f.kv->del("__guardian__", "rule:r2");
+    }
+    SECTION("disabled") {
+        const auto raw = r.f.kv->get("__guardian__", "rule:r2");
+        REQUIRE(raw.has_value());
+        auto j = nlohmann::json::parse(*raw);
+        j["enabled"] = false;
+        REQUIRE(r.f.kv->set("__guardian__", "rule:r2", j.dump()));
+    }
+    r.step(10);
+    CHECK(r.f.mechanism->watch_call_count() == 2);
+    CHECK_FALSE(r.attempts("r2").has_value());
+    CHECK(r.f.engine->arm_retries() == 0);
+    CHECK(r.failed() == 2); // still counted
+}
+
+TEST_CASE("#10874 dormant (prefer_spark=true): a rule store that cannot be read does not end "
+          "retrying",
+          "[spark][guardian][reconcile][claim][10874]") {
+    CongestedFollowerRig10874 r;
+    r.use_fake_clock();
+    r.congest(CongestedFollowerRig10874::kHeld);
+    r.refuse_head();
+    // The read now fails for real; the row itself is kept.
+    exec_trigger_ddl_for_test(r.f.db_.path, "ALTER TABLE kv_store RENAME TO kv_store_away");
+    r.step(1);
+    CHECK(r.attempts("r2") == std::size_t{1}); // the attempt is used, the rule stays eligible
+    CHECK(r.f.engine->arm_retries() == 0);     // no arm was attempted
+    CHECK(r.failed() == 2);
+    exec_trigger_ddl_for_test(r.f.db_.path, "ALTER TABLE kv_store_away RENAME TO kv_store");
+    r.step(4);
+    CHECK(r.f.mechanism->is_watching(r.key));
+    CHECK(r.failed() == 1); // the refused head only
+}
+
+TEST_CASE("#10874 dormant (prefer_spark=true): no retry while the retried arm is outstanding",
+          "[spark][guardian][reconcile][claim][10874]") {
+    CongestedFollowerRig10874 r;
+    r.use_fake_clock();
+    r.congest(CongestedFollowerRig10874::kHeld);
+    r.refuse_head();
+    r.f.mechanism->set_park_all_watches();
+    for (int i = 0; i < 6; ++i) { // no settling: the retried arm stays parked in watch()
+        *r.ack_now += std::chrono::seconds{60};
+        r.f.engine->journal_maintenance_tick();
+    }
+    REQUIRE(yuzu::test::spin_until([&] { return r.f.mechanism->parked_watch_count() == 1; },
+                                   std::chrono::seconds{10}));
+    CHECK(r.f.mechanism->watch_call_count() == 3);
+    CHECK(r.attempts("r2") == std::size_t{1});
+    CHECK(r.f.engine->ack_pending_count_for_test() == 1);
+    r.f.mechanism->release_park_all();
+    REQUIRE(yuzu::test::spin_until([&] { return r.f.engine->active_io_workers() == 0; },
+                                   std::chrono::seconds{10}));
+    r.step(2);
+    CHECK(r.failed() == 1);
+    CHECK_FALSE(r.attempts("r2").has_value());
+}
+
+TEST_CASE("#10874 dormant (prefer_spark=true): a retried arm that the backend refuses stops "
+          "being retried",
+          "[spark][guardian][reconcile][claim][10874]") {
+    CongestedFollowerRig10874 r;
+    r.use_fake_clock();
+    r.congest(CongestedFollowerRig10874::kHeld);
+    r.refuse_head();
+    const auto failures_before = r.f.engine->arm_failure_count();
+    r.f.mechanism->set_fail_next_watch();
+    r.step(10);
+    CHECK(r.f.mechanism->watch_call_count() == 3);
+    CHECK_FALSE(r.attempts("r2").has_value());
+    CHECK(r.f.engine->arm_retries() == 1);
+    CHECK(r.failed() == 2);
+    CHECK(r.f.engine->arm_failure_count() == failures_before);
+    CHECK(r.f.engine->ack_sync_failed_count_for_test() == 0);
+}
+
+TEST_CASE("#10874 dormant (prefer_spark=true): an arm that failed outright is never retried",
+          "[spark][guardian][reconcile][claim][10874]") {
+    SparkReconcileFixture f;
+    auto now = std::make_shared<std::chrono::steady_clock::time_point>(
+        std::chrono::steady_clock::now());
+    f.engine->set_ack_clock_for_test([now] { return *now; });
+    f.mechanism->set_fail_next_watch();
+    REQUIRE(f.dispatch_raw(make_service_rule("r1")).exit_code == 0);
+    REQUIRE(yuzu::test::spin_until(
+        [&] {
+            f.engine->journal_maintenance_tick();
+            return f.engine->ack_pending_count_for_test() == 0 &&
+                   f.engine->active_io_workers() == 0;
+        },
+        std::chrono::seconds{10}));
+    for (int i = 0; i < 20; ++i) {
+        *now += std::chrono::seconds{60};
+        f.engine->journal_maintenance_tick();
+    }
+    CHECK_FALSE(f.engine->ack_retry_attempts_for_test("r1").has_value());
+    CHECK(f.engine->arm_retries() == 0);
+    CHECK(f.mechanism->watch_call_count() == 1);
+}
+
+TEST_CASE("#10874 dormant (prefer_spark=true): a retry carries no forced rebuild cause of an "
+          "earlier push",
+          "[spark][guardian][reconcile][claim][10874]") {
+    CongestedFollowerRig10874 r;
+    r.use_fake_clock();
+    r.congest(CongestedFollowerRig10874::kHeld);
+    r.refuse_head();
+    const auto before = r.f.engine->rules_rebuilt_unhealthy();
+    r.f.engine->force_rebuild_reason_unlocked_for_test(
+        "r2", yuzu::agent::GuardianRebuildReason::KeyFaulted, r.key);
+    r.step(3);
+    REQUIRE(r.failed() == 1);
+    CHECK(r.f.engine->rules_rebuilt_unhealthy() == before);
+}
+
+TEST_CASE("#10874 dormant (prefer_spark=true): stop() with a retried arm parked returns and "
+          "leaves no worker",
+          "[spark][guardian][reconcile][claim][10874]") {
+    CongestedFollowerRig10874 r;
+    r.use_fake_clock();
+    r.congest(CongestedFollowerRig10874::kHeld);
+    r.refuse_head();
+    r.f.mechanism->set_park_all_watches();
+    for (int i = 0; i < 3; ++i) {
+        *r.ack_now += std::chrono::seconds{60};
+        r.f.engine->journal_maintenance_tick();
+    }
+    REQUIRE(yuzu::test::spin_until([&] { return r.f.mechanism->parked_watch_count() == 1; },
+                                   std::chrono::seconds{10}));
+    r.f.engine->stop();
+    r.f.engine->journal_maintenance_tick(); // a tick after stop() is a no-op
+    CHECK(r.f.engine->arm_retries() == 1);
+    r.f.mechanism->release_park_all();
+    CHECK(yuzu::test::spin_until([&] { return r.f.engine->active_io_workers() == 0; },
+                                 std::chrono::seconds{10}));
+}
+
+TEST_CASE("#10874 dormant (prefer_spark=true): ticks racing pushes",
+          "[spark][guardian][reconcile][claim][10874]") {
+    using namespace std::chrono_literals;
+    constexpr auto kHeld = CongestedFollowerRig10874::kHeld;
+    CongestedFollowerRig10874 r;
+    r.use_fake_clock();
+    r.congest(kHeld);
+    // A clock the ticker can move while the engine reads it: an offset in seconds.
+    const auto base = *r.ack_now;
+    auto offset = std::make_shared<std::atomic<std::int64_t>>(0);
+    r.f.engine->set_ack_clock_for_test(
+        [base, offset] { return base + std::chrono::seconds{offset->load()}; });
+    REQUIRE(r.f.engine->arm_retries() == 0); // every retry below runs beside the pushes
+    std::atomic<bool> done{false};
+    std::thread ticker([&] {
+        // Each tick is past the retry time floor, so retries run while the pushes do.
+        while (!done.load()) {
+            offset->fetch_add(11);
+            r.f.engine->journal_maintenance_tick();
+        }
+    });
+    yuzu::test::ScopeExit join_ticker{[&] {
+        done.store(true);
+        if (ticker.joinable())
+            ticker.join();
+    }};
+    std::uint64_t generation = kHeld;
+    // First, deltas that omit both rules, so their failures and retry state are carried: the
+    // head stays wedged, so each attempt is refused. Pushed until the attempts are spent.
+    for (int i = 0; i < 2000 && (i < 25 || r.attempts("r2") < std::size_t{5}); ++i)
+        r.push(++generation, /*with_pair=*/false, /*full_sync=*/false);
+    CHECK(r.attempts("r2") == std::size_t{5});
+    CHECK(r.f.engine->arm_retries() == 5);
+    // Then full pushes that replace the application under the running ticks.
+    r.refuse_head();
+    for (int i = 0; i < 25; ++i)
+        r.push(++generation, /*with_pair=*/true);
+    done.store(true);
+    ticker.join();
+    *r.ack_now = base + std::chrono::seconds{offset->load()};
+    r.use_fake_clock();
+    r.step(3);
+    CHECK(r.f.mechanism->is_watching(r.key));
+    CHECK(r.f.engine->spark_armed_rule_count() == 3);
+}
+
+TEST_CASE("#10874 dormant (prefer_spark=true): a retry onto a key whose disarm is retained "
+          "queues behind it and arms once",
+          "[spark][guardian][reconcile][claim][10874]") {
+    using namespace std::chrono_literals;
+    CongestedFollowerRig10874 r{std::chrono::milliseconds{60'000}};
+    r.use_fake_clock();
+    r.congest(CongestedFollowerRig10874::kHeld);
+    r.f.mechanism->release_hang(); // the head is adopted: r1 holds the key
+    r.hung_workers = 0;
+    auto& rt = r.runtime();
+    REQUIRE(yuzu::test::spin_until(
+        [&] {
+            return r.f.engine->active_io_workers() == 0 &&
+                   rt.claim_queue_depth_for_test(r.key) == 0;
+        },
+        10s));
+    r.tick_and_settle();
+    REQUIRE(r.failed() == 1);
+
+    // Fill the Service class's quota (3) with parked arms, then withdraw r1: its disarm is
+    // refused and retained at the head of the key.
+    r.f.mechanism->set_park_all_watches();
+    gpb::GuaranteedStatePush delta;
+    delta.set_full_sync(false);
+    delta.set_policy_generation(CongestedFollowerRig10874::kHeld);
+    for (const char* id : {"x1", "x2", "x3"})
+        *delta.add_rules() = make_service_rule(id, true, std::string("Svc-") + id);
+    REQUIRE(yuzu::agent::guardian_dispatch_push_bytes_for_test(*r.f.engine,
+                                                               delta.SerializeAsString())
+                .exit_code == 0);
+    // The mechanism takes one call of a type at a time, so one parks and two wait; all
+    // three hold a worker.
+    REQUIRE(yuzu::test::spin_until(
+        [&] {
+            return r.f.mechanism->parked_watch_count() >= 1 &&
+                   r.f.engine->active_io_workers() == 3;
+        },
+        10s));
+    gpb::GuaranteedStatePush disable;
+    disable.set_full_sync(false);
+    disable.set_policy_generation(CongestedFollowerRig10874::kHeld);
+    *disable.add_rules() = make_service_rule("r1", false);
+    REQUIRE(yuzu::agent::guardian_dispatch_push_bytes_for_test(*r.f.engine,
+                                                               disable.SerializeAsString())
+                .exit_code == 0);
+    REQUIRE(r.f.engine->spark_claim_health_stats().disarms_retained == 1);
+    const auto watches_before = r.f.mechanism->watch_call_count();
+
+    for (int i = 0; i < 4; ++i) {
+        *r.ack_now += std::chrono::seconds{60};
+        r.f.engine->journal_maintenance_tick();
+    }
+    CHECK(r.f.engine->arm_retries() == 1);
+    CHECK(r.f.mechanism->watch_call_count() == watches_before); // queued behind the disarm
+
+    r.f.mechanism->release_park_all(); // the freed slot redrives the disarm, then the arm
+    REQUIRE(yuzu::test::spin_until(
+        [&] {
+            r.f.engine->journal_maintenance_tick();
+            return r.f.engine->active_io_workers() == 0 &&
+                   r.f.engine->ack_pending_count_for_test() == 0;
+        },
+        10s));
+    // x2 and x3 (they were waiting behind x1 in the mechanism) and r2's one arm.
+    CHECK(r.f.mechanism->watch_call_count() == watches_before + 3);
+    CHECK(r.f.mechanism->is_watching(r.key));
+    CHECK(r.f.engine->spark_claim_health_stats().disarms_retained == 0);
+    CHECK(r.failed() == 0);
+}
+
+TEST_CASE("#10874 dormant (prefer_spark=true): a retry that is refused outright is not recorded "
+          "as a new failure and ends retrying",
+          "[spark][guardian][reconcile][claim][10874]") {
+    CongestedFollowerRig10874 r;
+    r.use_fake_clock();
+    r.congest(CongestedFollowerRig10874::kHeld);
+    r.refuse_head();
+    const auto failures_before = r.f.engine->arm_failure_count();
+    r.runtime().set_io_executor_fail_launch_for_test(true); // refused before attach returns
+    r.step(10);
+    r.runtime().set_io_executor_fail_launch_for_test(false);
+    CHECK(r.f.engine->arm_retries() == 1);
+    CHECK_FALSE(r.attempts("r2").has_value());
+    CHECK(r.f.engine->ack_sync_failed_count_for_test() == 0);
+    CHECK(r.f.engine->arm_failure_count() == failures_before);
+    CHECK(r.failed() == 2);
+}
+
+TEST_CASE("#10874 dormant (prefer_spark=true): a delta while a retried arm is outstanding keeps "
+          "watching it: no second attempt, and it commits",
+          "[spark][guardian][reconcile][claim][10874]") {
+    CongestedFollowerRig10874 r;
+    r.use_fake_clock();
+    r.congest(CongestedFollowerRig10874::kHeld);
+    r.refuse_head();
+    r.f.mechanism->set_park_all_watches();
+    for (int i = 0; i < 2; ++i) {
+        *r.ack_now += std::chrono::seconds{60};
+        r.f.engine->journal_maintenance_tick();
+    }
+    REQUIRE(yuzu::test::spin_until([&] { return r.f.mechanism->parked_watch_count() == 1; },
+                                   std::chrono::seconds{10}));
+    gpb::GuaranteedStatePush delta; // omits the retried rule
+    delta.set_full_sync(false);
+    delta.set_policy_generation(CongestedFollowerRig10874::kHeld);
+    REQUIRE(yuzu::agent::guardian_dispatch_push_bytes_for_test(*r.f.engine,
+                                                               delta.SerializeAsString())
+                .exit_code == 0);
+    for (int i = 0; i < 2; ++i) {
+        *r.ack_now += std::chrono::seconds{60};
+        r.f.engine->journal_maintenance_tick();
+    }
+    CHECK(r.f.engine->arm_retries() == 1);
+    CHECK(r.f.engine->ack_pending_count_for_test() == 1);
+    r.f.mechanism->release_park_all();
+    REQUIRE(yuzu::test::spin_until([&] { return r.f.engine->active_io_workers() == 0; },
+                                   std::chrono::seconds{10}));
+    r.step(2);
+    CHECK(r.f.mechanism->watch_call_count() == 3); // one arm, not one per retry
+    CHECK(r.failed() == 1);
+    CHECK_FALSE(r.attempts("r2").has_value());
+}
+
+TEST_CASE("#10874 dormant (prefer_spark=true): a push that replaces the application while any "
+          "of the five retried arms is outstanding still sees that arm commit",
+          "[spark][guardian][reconcile][claim][10874]") {
+    const int k = GENERATE(1, 2, 3, 4, 5); // which attempt is in flight
+    const bool full = GENERATE(false, true);
+    CAPTURE(k, full);
+    CongestedFollowerRig10874 r;
+    r.use_fake_clock();
+    r.congest(CongestedFollowerRig10874::kHeld);
+    // The first k-1 attempts are refused behind the retained wedge (no watch()).
+    for (int i = 0; i < 40 && r.attempts("r2") < static_cast<std::size_t>(k - 1); ++i)
+        r.step(1);
+    REQUIRE(r.attempts("r2") == static_cast<std::size_t>(k - 1));
+    r.refuse_head();
+    r.f.mechanism->set_park_all_watches();
+    for (int i = 0; i < 40 && r.attempts("r2") < static_cast<std::size_t>(k); ++i) {
+        *r.ack_now += std::chrono::seconds{60};
+        r.f.engine->journal_maintenance_tick();
+    }
+    REQUIRE(r.attempts("r2") == static_cast<std::size_t>(k));
+    REQUIRE(yuzu::test::spin_until([&] { return r.f.mechanism->parked_watch_count() == 1; },
+                                   std::chrono::seconds{10}));
+
+    if (full) {
+        r.push(CongestedFollowerRig10874::kHeld, /*with_pair=*/true);
+    } else {
+        gpb::GuaranteedStatePush delta;
+        delta.set_full_sync(false);
+        delta.set_policy_generation(CongestedFollowerRig10874::kHeld);
+        REQUIRE(yuzu::agent::guardian_dispatch_push_bytes_for_test(*r.f.engine,
+                                                                   delta.SerializeAsString())
+                    .exit_code == 0);
+    }
+    r.f.mechanism->release_park_all();
+    REQUIRE(yuzu::test::spin_until([&] { return r.f.engine->active_io_workers() == 0; },
+                                   std::chrono::seconds{10}));
+    r.step(20);
+    REQUIRE(r.f.mechanism->is_watching(r.key));
+    REQUIRE(r.f.engine->spark_armed_rule_count() == (full ? 3u : 2u));
+    CHECK(r.failed() == (full ? 0u : 1u)); // the delta still carries the refused head
+    CHECK_FALSE(r.attempts("r2").has_value());
+}
+
+TEST_CASE("#10874 dormant (prefer_spark=true): one tick retries at most 32 rules",
+          "[spark][guardian][reconcile][claim][10874]") {
+    CongestedFollowerRig10874 r;
+    r.followers = 40;
+    r.use_fake_clock();
+    r.congest(CongestedFollowerRig10874::kHeld);
+    // The head stays wedged, so each attempt is refused on the spot: no worker, no delay.
+    r.step(1);
+    CHECK(r.f.engine->arm_retries() == 32);
+    r.step(1);
+    for (int i = 2; i <= 41; ++i) {
+        const auto id = "r" + std::to_string(i);
+        CAPTURE(id);
+        CHECK(r.attempts(id).value_or(0) >= 1); // the deferred eight had their turn
+    }
+}
+
+TEST_CASE("#10874 dormant (prefer_spark=true): a tick stops retrying after one unreadable rule",
+          "[spark][guardian][reconcile][claim][10874]") {
+    CongestedFollowerRig10874 r;
+    r.followers = 2;
+    r.use_fake_clock();
+    r.congest(CongestedFollowerRig10874::kHeld);
+    r.refuse_head();
+    exec_trigger_ddl_for_test(r.f.db_.path, "ALTER TABLE kv_store RENAME TO kv_store_away");
+    r.step(1);
+    CHECK(r.attempts("r2") == std::size_t{1});
+    CHECK(r.attempts("r3") == std::size_t{0}); // not tried, so not charged
+    exec_trigger_ddl_for_test(r.f.db_.path, "ALTER TABLE kv_store_away RENAME TO kv_store");
+    r.step(4);
+    CHECK(r.f.engine->spark_armed_rule_count() == 3); // the seed, r2 and r3
+    CHECK(r.failed() == 1);                           // the refused head only
+}
+
+TEST_CASE("#10874 dormant (prefer_spark=true): a tick stops retrying after one second and leaves "
+          "the rest untried",
+          "[spark][guardian][reconcile][claim][10874]") {
+    CongestedFollowerRig10874 r;
+    r.followers = 3;
+    r.use_fake_clock();
+    r.congest(CongestedFollowerRig10874::kHeld); // the head stays wedged
+    // Each attempt takes two seconds on the ack clock.
+    r.f.engine->set_post_attach_hook_for_test(
+        [now = r.ack_now](const std::string&) { *now += std::chrono::seconds{2}; });
+    r.step(1);
+    CHECK(r.f.engine->arm_retries() == 1);
+    CHECK(r.attempts("r3") == std::size_t{0});
+    CHECK(r.attempts("r4") == std::size_t{0});
+    r.step(1);
+    CHECK(r.f.engine->arm_retries() == 2); // the next tick takes the earliest due one
+    CHECK(r.attempts("r3") == std::size_t{1});
+    r.f.engine->set_post_attach_hook_for_test({});
+}
+
+TEST_CASE("#10874 dormant (prefer_spark=true): stop() requested during a batch ends it",
+          "[spark][guardian][reconcile][claim][10874]") {
+    using namespace std::chrono_literals;
+    CongestedFollowerRig10874 r;
+    r.followers = 3;
+    r.use_fake_clock();
+    r.congest(CongestedFollowerRig10874::kHeld);
+    auto* persister = r.f.engine->baseline_persister_for_test();
+    REQUIRE(persister != nullptr);
+    std::thread stopper;
+    yuzu::test::ScopeExit join_stopper{[&] {
+        if (stopper.joinable())
+            stopper.join();
+    }};
+    bool marked = false;
+    r.f.engine->set_post_attach_hook_for_test([&](const std::string&) {
+        if (stopper.joinable())
+            return;
+        stopper = std::thread([&] { r.f.engine->stop(); }); // waits for the lock held here
+        marked = yuzu::test::spin_until([&] { return persister->stop_begun_for_test(); }, 10s);
+    });
+    *r.ack_now += std::chrono::seconds{60};
+    r.f.engine->journal_maintenance_tick();
+    REQUIRE(stopper.joinable());
+    stopper.join();
+    CHECK(marked);
+    CHECK(r.f.engine->arm_retries() == 1);
+}
+
+TEST_CASE("#10874 dormant (prefer_spark=true): a stored rule that cannot be parsed is reported "
+          "once and not retried",
+          "[spark][guardian][reconcile][claim][10874]") {
+    std::optional<yuzu::test::LogCapture> cap; // outlives the rig's threads
+    CongestedFollowerRig10874 r;
+    r.use_fake_clock();
+    r.congest(CongestedFollowerRig10874::kHeld);
+    r.refuse_head();
+    REQUIRE(r.f.kv->set("__guardian__", "rule:r2", "{not json"));
+    cap.emplace();
+    r.step(10);
+    CHECK(r.f.mechanism->watch_call_count() == 2);
+    CHECK(r.f.engine->arm_retries() == 0);
+    CHECK_FALSE(r.attempts("r2").has_value());
+    CHECK(r.failed() == 2);
+    if (!sees_agent_core_logs_10874(*cap))
+        SKIP("the log capture cannot see the agent library");
+    cap->stop();
+    CHECK(count_of_10874(cap->text(), "cannot be parsed") == 1);
+}
+
+TEST_CASE("#10874 dormant (prefer_spark=true): a retried arm that fails again, and attempts "
+          "running out, are logged once",
+          "[spark][guardian][reconcile][claim][10874]") {
+    std::optional<yuzu::test::LogCapture> cap; // outlives the rig's threads
+    CongestedFollowerRig10874 r;
+    r.use_fake_clock();
+    r.congest(CongestedFollowerRig10874::kHeld);
+    SECTION("the backend refuses the retried arm") {
+        r.refuse_head();
+        r.f.mechanism->set_fail_next_watch();
+        cap.emplace();
+        r.step(10);
+        if (!sees_agent_core_logs_10874(*cap))
+            SKIP("the log capture cannot see the agent library");
+        cap->stop();
+        // The refusal can land before the attach returns (a synchronous refusal, logged by
+        // the reconcile) or after it (logged by the drain). Exactly one of the two lines.
+        CHECK(count_of_10874(cap->text(),
+                             "retried spark arm of rule 'r2' failed again (status=Failed)") +
+                  count_of_10874(cap->text(), "spark arm failed for rule 'r2': ") ==
+              1);
+        CHECK(count_of_10874(cap->text(), "no retry attempts left") == 0);
+    }
+    SECTION("every attempt is refused behind the wedge") {
+        cap.emplace();
+        r.step(40);
+        CHECK(r.attempts("r2") == std::size_t{5});
+        if (!sees_agent_core_logs_10874(*cap))
+            SKIP("the log capture cannot see the agent library");
+        cap->stop();
+        CHECK(count_of_10874(cap->text(), "no retry attempts left for rule 'r2'") == 1);
+    }
+    SECTION("the last attempt cannot read the store") {
+        for (int i = 0; i < 40 && r.attempts("r2") < std::size_t{4}; ++i)
+            r.step(1);
+        REQUIRE(r.attempts("r2") == std::size_t{4});
+        exec_trigger_ddl_for_test(r.f.db_.path, "ALTER TABLE kv_store RENAME TO kv_store_away");
+        cap.emplace();
+        r.step(20);
+        exec_trigger_ddl_for_test(r.f.db_.path, "ALTER TABLE kv_store_away RENAME TO kv_store");
+        CHECK(r.attempts("r2") == std::size_t{5});
+        if (!sees_agent_core_logs_10874(*cap))
+            SKIP("the log capture cannot see the agent library");
+        cap->stop();
+        CHECK(count_of_10874(cap->text(), "no retry attempts left for rule 'r2'") == 1);
+    }
+}
+
+TEST_CASE("#10874 dormant (prefer_spark=true): a retry does not arm a file rule whose stored "
+          "baseline cannot be read",
+          "[spark][guardian][reconcile][claim][baseline][10874]") {
+    Spark4045Target t;
+    CongestedFollowerRig10874 r{std::chrono::milliseconds{60'000}, SparkType::File};
+    r.seed_path = t.file("seed.txt").string();
+    r.pair_path = t.file("pair.txt").string();
+    r.followers = 2;
+    r.use_fake_clock();
+    r.congest(CongestedFollowerRig10874::kHeld);
+    r.refuse_head();
+    REQUIRE(r.f.kv->set("__guardian__", "baseline:r2", "x"));
+    // Every row reads as before except r2's baseline, whose read now fails for real.
+    exec_trigger_ddl_for_test(r.f.db_.path, "ALTER TABLE kv_store RENAME TO kv_store_away");
+    exec_trigger_ddl_for_test(
+        r.f.db_.path,
+        "CREATE VIEW IF NOT EXISTS kv_store AS SELECT plugin, key, CASE WHEN key = "
+        "'baseline:r2' THEN abs(-9223372036854775807 - 1) ELSE value END AS value, updated_at "
+        "FROM kv_store_away");
+    REQUIRE(r.f.kv->get_entry("__guardian__", "rule:r2").has_value());
+    REQUIRE_FALSE(r.f.kv->get_entry("__guardian__", "baseline:r2").has_value());
+    r.step(1);
+    CHECK(r.f.mechanism->watch_call_count() == 2);
+    CHECK(r.attempts("r2") == std::size_t{1});
+    CHECK(r.attempts("r3") == std::size_t{0}); // the batch ended, so r3 was not charged
+    CHECK(r.f.engine->arm_retries() == 0);
+    CHECK(r.failed() == 3);
+    exec_trigger_ddl_for_test(r.f.db_.path, "DROP VIEW IF EXISTS kv_store");
+    exec_trigger_ddl_for_test(r.f.db_.path, "ALTER TABLE kv_store_away RENAME TO kv_store");
+    r.step(4);
+    CHECK(r.f.mechanism->is_watching(r.key));
+    CHECK(r.failed() == 1); // the refused head only
+}
+
+TEST_CASE("#10874 dormant (prefer_spark=true): a throw from a retry is counted and contained",
+          "[spark][guardian][reconcile][claim][10874]") {
+    CongestedFollowerRig10874 r;
+    r.followers = 2;
+    r.use_fake_clock();
+    r.congest(CongestedFollowerRig10874::kHeld); // the head stays wedged
+    const auto before = r.f.engine->ack_maint_exceptions();
+    SECTION("one rule's attempt throws: the others are still tried") {
+        r.f.engine->set_post_attach_hook_for_test([](const std::string& id) {
+            if (id == "r2")
+                throw std::runtime_error("injected");
+        });
+        r.step(1);
+        CHECK(r.f.engine->ack_maint_exceptions() == before + 1);
+        CHECK(r.attempts("r3") == std::size_t{1});
+        CHECK(r.f.engine->arm_retries() == 2);
+        r.f.engine->set_post_attach_hook_for_test({});
+    }
+    SECTION("selecting the due rules throws: nothing is charged") {
+        r.f.engine->set_ack_clock_for_test(
+            []() -> std::chrono::steady_clock::time_point { throw std::runtime_error("clock"); });
+        r.f.engine->journal_maintenance_tick();
+        CHECK(r.f.engine->ack_maint_exceptions() == before + 1);
+        CHECK(r.attempts("r2") == std::size_t{0});
+        r.use_fake_clock();
+    }
+}
+
+TEST_CASE("#10874 dormant (prefer_spark=true): after a retry tick, a push still arms a file rule "
+          "whose stored baseline cannot be read",
+          "[spark][guardian][reconcile][claim][baseline][10874]") {
+    Spark4045Target t;
+    CongestedFollowerRig10874 r{std::chrono::milliseconds{60'000}, SparkType::File};
+    r.seed_path = t.file("seed.txt").string();
+    r.pair_path = t.file("pair.txt").string();
+    r.use_fake_clock();
+    r.congest(CongestedFollowerRig10874::kHeld);
+    r.refuse_head();
+    gpb::GuaranteedStatePush p;
+    p.set_full_sync(false);
+    p.set_policy_generation(CongestedFollowerRig10874::kHeld);
+    *p.add_rules() = make_file_hash_rule("r9", t.file("other.txt").string());
+    const auto push_r9 = [&] {
+        REQUIRE(yuzu::agent::guardian_dispatch_push_bytes_for_test(*r.f.engine,
+                                                                   p.SerializeAsString())
+                    .exit_code == 0);
+    };
+    push_r9(); // stores the rule, so the same push again writes no rule row
+    r.step(1);
+    REQUIRE(r.f.engine->arm_retries() == 1); // a tick retry has run
+    r.runtime().detach_rule("r9");
+    r.tick_and_settle();
+    const auto armed = r.f.engine->spark_armed_rule_count();
+    REQUIRE(r.f.kv->set("__guardian__", "baseline:r9", "x"));
+    exec_trigger_ddl_for_test(r.f.db_.path, "ALTER TABLE kv_store RENAME TO kv_store_away");
+    exec_trigger_ddl_for_test(
+        r.f.db_.path,
+        "CREATE VIEW IF NOT EXISTS kv_store AS SELECT plugin, key, CASE WHEN key = "
+        "'baseline:r9' THEN abs(-9223372036854775807 - 1) ELSE value END AS value, updated_at "
+        "FROM kv_store_away");
+    REQUIRE_FALSE(r.f.kv->get_entry("__guardian__", "baseline:r9").has_value());
+    push_r9();
+    r.tick_and_settle();
+    CHECK(r.f.engine->spark_armed_rule_count() == armed + 1);
+    exec_trigger_ddl_for_test(r.f.db_.path, "DROP VIEW IF EXISTS kv_store");
+    exec_trigger_ddl_for_test(r.f.db_.path, "ALTER TABLE kv_store_away RENAME TO kv_store");
+}
+
+TEST_CASE("#10874 dormant (prefer_spark=true): a last retried arm that expires behind "
+          "congestion reports that no attempts are left",
+          "[spark][guardian][reconcile][claim][10874]") {
+    using namespace std::chrono_literals;
+    std::optional<yuzu::test::LogCapture> cap; // outlives the rig's threads
+    CongestedFollowerRig10874 r;
+    r.use_fake_clock();
+    r.congest(CongestedFollowerRig10874::kHeld);
+    for (int i = 0; i < 40 && r.attempts("r2") < std::size_t{4}; ++i)
+        r.step(1);
+    REQUIRE(r.attempts("r2") == std::size_t{4});
+    r.refuse_head();
+    // Installed before the workers below start: they log through it when released.
+    cap.emplace();
+    // Fill the Service class's quota (3) with parked arms, so the fifth arm waits for a slot.
+    r.f.mechanism->set_park_all_watches();
+    gpb::GuaranteedStatePush delta;
+    delta.set_full_sync(false);
+    delta.set_policy_generation(CongestedFollowerRig10874::kHeld);
+    for (const char* id : {"x1", "x2", "x3"})
+        *delta.add_rules() = make_service_rule(id, true, std::string("Svc-") + id);
+    REQUIRE(yuzu::agent::guardian_dispatch_push_bytes_for_test(*r.f.engine,
+                                                               delta.SerializeAsString())
+                .exit_code == 0);
+    REQUIRE(yuzu::test::spin_until(
+        [&] {
+            return r.f.mechanism->parked_watch_count() >= 1 &&
+                   r.f.engine->active_io_workers() == 3;
+        },
+        10s));
+    // The give-up line is the same when the attempt also throws after its arm was accepted:
+    // the drain says it, once.
+    SECTION("the attempt returns normally") {}
+    SECTION("the attempt throws after its arm was accepted") {
+        r.f.engine->set_post_attach_hook_for_test([](const std::string& id) {
+            if (id == "r2")
+                throw std::runtime_error("injected");
+        });
+    }
+    const auto watches = r.f.mechanism->watch_call_count();
+    for (int i = 0; i < 40 && r.attempts("r2") < std::size_t{5}; ++i) {
+        *r.ack_now += std::chrono::seconds{60};
+        r.f.engine->journal_maintenance_tick();
+    }
+    REQUIRE(r.attempts("r2") == std::size_t{5});
+    REQUIRE(r.f.mechanism->watch_call_count() == watches); // waiting, never dispatched
+    r.runtime().expire_overdue_claims_at_for_test(std::chrono::steady_clock::now() + 600s);
+    REQUIRE(yuzu::test::spin_until(
+        [&] {
+            r.f.engine->journal_maintenance_tick();
+            return r.f.engine->ack_pending_count_for_test() == 0;
+        },
+        10s));
+    r.f.mechanism->release_park_all();
+    REQUIRE(yuzu::test::spin_until([&] { return r.f.engine->active_io_workers() == 0; }, 10s));
+    if (!sees_agent_core_logs_10874(*cap))
+        SKIP("the log capture cannot see the agent library");
+    cap->stop();
+    CHECK(count_of_10874(cap->text(), "failed again (status=CongestionExpired)") == 1);
+    CHECK(count_of_10874(cap->text(), "no retry attempts left for rule 'r2'") == 1);
+}
+
+TEST_CASE("#10874 dormant (prefer_spark=true): a throw on the last attempt still reports that "
+          "no attempts are left",
+          "[spark][guardian][reconcile][claim][10874]") {
+    std::optional<yuzu::test::LogCapture> cap; // outlives the rig's threads
+    CongestedFollowerRig10874 r;
+    r.use_fake_clock();
+    r.congest(CongestedFollowerRig10874::kHeld); // the head stays wedged
+    for (int i = 0; i < 40 && r.attempts("r2") < std::size_t{4}; ++i)
+        r.step(1);
+    REQUIRE(r.attempts("r2") == std::size_t{4});
+    r.f.engine->set_post_attach_hook_for_test(
+        [](const std::string&) { throw std::runtime_error("injected"); });
+    cap.emplace();
+    r.step(20);
+    r.f.engine->set_post_attach_hook_for_test({});
+    REQUIRE(r.attempts("r2") == std::size_t{5});
+    if (!sees_agent_core_logs_10874(*cap))
+        SKIP("the log capture cannot see the agent library");
+    cap->stop();
+    CHECK(count_of_10874(cap->text(), "no retry attempts left for rule 'r2'") == 1);
+}
+
+// A throw after attach_rule() returned on the LAST attempt: no further attempt exists to
+// observe the arm, so what the attach returned must survive the throw.
+TEST_CASE("#10874 dormant (prefer_spark=true): a throw after the last retry armed inline "
+          "still clears the failure",
+          "[spark][guardian][reconcile][claim][10874]") {
+    using namespace std::chrono_literals;
+    constexpr auto kHeld = CongestedFollowerRig10874::kHeld;
+    CongestedFollowerRig10874 r;
+    r.use_fake_clock();
+    r.congest(kHeld + 1);
+    for (int i = 0; i < 40 && r.attempts("r2") != std::size_t{4}; ++i)
+        r.step(1);
+    REQUIRE(r.attempts("r2") == std::size_t{4});
+    // The hung head arms late, so the 5th attempt joins its committed key inline.
+    r.hung_workers = 0;
+    r.f.mechanism->release_hang();
+    REQUIRE(yuzu::test::spin_until(
+        [&] {
+            return r.f.engine->active_io_workers() == 0 &&
+                   r.runtime().claim_queue_depth_for_test(r.key) == 0;
+        },
+        10s));
+    r.f.engine->set_post_attach_hook_for_test([](const std::string& id) {
+        if (id == "r2")
+            throw std::runtime_error("injected"); // every time, never cleared
+    });
+    r.step(40);
+    REQUIRE(r.f.engine->spark_armed_rule_count() == 3);
+    CHECK(r.failed() == 0);
+    CHECK(r.f.engine->policy_generation() == kHeld + 1);
+    CHECK_FALSE(r.attempts("r2").has_value());
+    CHECK(r.f.engine->arm_retries() == 5);
+    CHECK(r.f.mechanism->watch_call_count() == 2);
+}
+
+TEST_CASE("#10874 dormant (prefer_spark=true): a throw after the last retry dispatched its "
+          "arm still observes the commit",
+          "[spark][guardian][reconcile][claim][10874]") {
+    using namespace std::chrono_literals;
+    std::optional<yuzu::test::LogCapture> cap; // outlives the rig's threads
+    CongestedFollowerRig10874 r;
+    r.use_fake_clock();
+    r.congest(CongestedFollowerRig10874::kHeld);
+    for (int i = 0; i < 40 && r.attempts("r2") != std::size_t{4}; ++i)
+        r.step(1);
+    REQUIRE(r.attempts("r2") == std::size_t{4});
+    r.refuse_head(); // r1's failure stays; the key is free, so r2 needs its own watch()
+    r.f.mechanism->set_park_all_watches();
+    r.hung_workers = 1;
+    r.f.engine->set_post_attach_hook_for_test([](const std::string& id) {
+        if (id == "r2")
+            throw std::runtime_error("injected");
+    });
+    cap.emplace();
+    r.step(40);
+    REQUIRE(yuzu::test::spin_until([&] { return r.f.mechanism->parked_watch_count() == 1; }, 10s));
+    CHECK(r.attempts("r2") == std::size_t{5});
+    CHECK(r.failed() == 2);
+    r.hung_workers = 0;
+    r.f.mechanism->release_park_all();
+    REQUIRE(yuzu::test::spin_until([&] { return r.f.engine->active_io_workers() == 0; }, 10s));
+    r.step(40);
+    REQUIRE(r.f.engine->spark_armed_rule_count() == 2);
+    CHECK(r.failed() == 1); // r1 only
+    CHECK_FALSE(r.attempts("r2").has_value());
+    CHECK(r.f.engine->arm_retries() == 5);
+    CHECK(r.f.mechanism->watch_call_count() == 3);
+    if (!sees_agent_core_logs_10874(*cap))
+        SKIP("the log capture cannot see the agent library");
+    cap->stop();
+    CHECK(count_of_10874(cap->text(), "no retry attempts left for rule 'r2'") == 0);
 }

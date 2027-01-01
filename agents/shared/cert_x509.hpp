@@ -3,22 +3,16 @@
 // cert_x509.hpp -- pure, in-process X.509 certificate parsing via
 // libcrypto (OpenSSL). No filesystem access, no subprocess execution: every
 // function here operates only on already-in-memory PEM/DER bytes handed in
-// by the caller. certificates_plugin.cpp owns all the I/O (the Linux PEM
-// file read, the macOS SecItem DER fetch) and hands this header the raw
-// bytes; that split is what makes this header directly unit-testable
-// (tests/unit/test_cert_x509.cpp) without a filesystem or a
+// by the caller. The certificates plugin's readers own all the I/O (the file
+// legs, the macOS SecItem DER fetch, the Windows store walk) and hand this
+// header the raw bytes; that split is what makes this header directly
+// unit-testable (tests/unit/test_cert_x509.cpp) without a filesystem or a
 // keychain.
 //
-// This replaces the `openssl x509 ...` subprocess call on Linux and backs
-// the macOS SecItem DER decode path (certificates_plugin.cpp's list/details
-// for System.keychain and SystemRootCertificates.keychain -- see the plugin
-// file's own comments). It deliberately does NOT touch the macOS
-// login-keychain path, which stays on its existing `security
-// find-certificate` + certificates_macos_parsers.hpp combined-output parse
-// (a rung-2 pre-split argv through the bounded subprocess runner since
-// #3406 -- no shell; registered as Decision-1 sinks
-// `certificates/list_certs_macos#1` / `certificates/details_cert_macos#1` in
-// docs/agent-spawn-sink-manifest.md).
+// Every certificate the plugin reads is decoded through this header, and `delete`
+// takes the SHA-1 it hands to `security delete-certificate` from it
+// (`digest_hex`). Every macOS keychain, the login keychain included, is read
+// in-process through agent-core's keychain page read.
 //
 // Every field-extraction recipe below is EMPIRICALLY PINNED against the
 // verified host OpenSSL 3.6.2 at /opt/homebrew/opt/openssl@3/bin/openssl
@@ -294,10 +288,7 @@ inline CertFields extract_all(X509* x) {
 /// empty string all yield an empty vector -- PEM_read_bio_X509 failing on
 /// its FIRST call ends the loop before anything is pushed -- never a thrown
 /// exception. Whether a caller must restrict itself to only the first
-/// returned certificate (cardinality parity with the replaced
-/// `openssl x509 -in <file>`, which reads only the first PEM block in a
-/// file) is the CALLER's decision, not this function's -- see
-/// certificates_plugin.cpp's first_cert_of_file() helper.
+/// returned certificate is the CALLER's decision, not this function's.
 inline std::vector<CertFields> parse_pem_certs(std::string_view pem) {
     std::vector<CertFields> out;
     if (pem.empty() || pem.size() > static_cast<std::size_t>(INT_MAX))
@@ -356,17 +347,18 @@ inline std::optional<CertFields> parse_der_cert(std::span<const unsigned char> d
     return detail::extract_all(cert.get());
 }
 
-namespace detail {
-
+/// The lowercase hex of `md` over `der`; nullopt when the digest is not available (MD5 is absent under a FIPS provider).
 [[nodiscard]] inline std::optional<std::string> digest_hex(const EVP_MD* md, std::span<const unsigned char> der) {
     unsigned char out[EVP_MAX_MD_SIZE];
     unsigned len = 0;
     if (md == nullptr || EVP_Digest(der.data(), der.size(), out, &len, md, nullptr) != 1) {
-        ERR_clear_error(); // MD5 is absent under a FIPS provider
+        ERR_clear_error();
         return std::nullopt;
     }
     return yuzu::shared::cert::der::hex({out, len});
 }
+
+namespace detail {
 
 [[nodiscard]] inline std::int64_t floor_div(std::int64_t a, std::int64_t b) noexcept {
     const std::int64_t q = a / b;
@@ -491,7 +483,7 @@ namespace detail {
     rec.decode = (accepted && agrees && w.framed && w.complete) ? sc::DecodeStatus::ok : sc::DecodeStatus::failed;
     // a BER certificate the definite-length reader cannot frame is still one when libcrypto parses it as X.509;
     // d2i_X509 accepts no key structure
-    rec.walked_as_certificate = w.certificate_shaped() || accepted;
+    rec.walked_as_object = w.certificate_shaped() || accepted;
 
     // the common columns
     rec.subject = w.subject;
@@ -511,9 +503,9 @@ namespace detail {
         rec.fields.push_back({std::move(key), t, std::move(value), std::nullopt});
     };
     add("x509.sha256", sc::FieldType::text, rec.id);
-    if (auto h = detail::digest_hex(EVP_sha1(), der))
+    if (auto h = digest_hex(EVP_sha1(), der))
         add("x509.sha1", sc::FieldType::text, *h);
-    if (auto h = detail::digest_hex(EVP_md5(), der))
+    if (auto h = digest_hex(EVP_md5(), der))
         add("x509.md5", sc::FieldType::text, *h);
     else
         note("md5_unavailable");

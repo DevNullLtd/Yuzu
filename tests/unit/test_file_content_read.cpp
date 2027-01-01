@@ -29,6 +29,7 @@
 
 #include "secret_wipe_probe.hpp"
 #include "test_helpers.hpp"
+#include "test_getenv.hpp"
 
 #include <yuzu/agent/file_content_read.hpp>
 
@@ -387,6 +388,32 @@ TEST_CASE("file content read: a refused mount is refused on any spelling, and \"
     CHECK(status_of("/" + deep, {mount}) == fr::ReadStatus::mount_refused);
 }
 
+TEST_CASE("file content read: one prepared list of 10000 mounts serves 200 reads and refuses what the vector form refuses",
+          "[fs_read][file_content_read]") {
+    Tree t;
+    REQUIRE(fs::create_directories(t.root / "dir" / "inner"));
+    write_file(t.root / "dir" / "inner" / "deep.txt", "d");
+    write_file(t.root / "dir" / "outer.txt", "o");
+    const std::string inside = walk_of(t.root / "dir" / "inner" / "deep.txt");
+    const std::string outside = walk_of(t.root / "dir" / "outer.txt");
+    std::vector<std::string> mounts;
+    for (int i = 0; i < 10000; ++i)
+        mounts.push_back("/mnt/m" + std::to_string(i));
+    mounts.push_back(walk_of(t.root / "dir" / "inner"));
+
+    const std::size_t before = agent::detail::refused_mounts_prepared_for_test();
+    const auto prepared = agent::prepare_refused_mounts(mounts);
+    for (int i = 0; i < 100; ++i) {
+        CHECK(agent::read_file_content_chunk(prepared, outside, 0, 16, kPatient).chunk.status == fr::ReadStatus::ok);
+        CHECK(agent::read_file_content_chunk(prepared, inside, 0, 16, kPatient).chunk.status ==
+              fr::ReadStatus::mount_refused);
+    }
+    CHECK(agent::detail::refused_mounts_prepared_for_test() - before == 1);
+    CHECK(agent::read_file_content_chunk(outside, mounts, 0, 16, kPatient).chunk.status == fr::ReadStatus::ok);
+    CHECK(agent::read_file_content_chunk(inside, mounts, 0, 16, kPatient).chunk.status == fr::ReadStatus::mount_refused);
+    CHECK(agent::read_file_content_chunk(nullptr, outside, 0, 16, kPatient).chunk.status == fr::ReadStatus::invalid);
+}
+
 #if defined(__linux__)
 TEST_CASE("file content read: a pseudo-filesystem file is refused by the opened descriptor, whatever the list says",
           "[fs_read][file_content_read]") {
@@ -519,7 +546,7 @@ TEST_CASE("file content read: an unhydrated cloud file is a placeholder and is n
     // The real-host run (not run by CI): YUZU_TEST_CLOUD_PLACEHOLDER names an unhydrated file of a cloud sync
     // root, YUZU_TEST_CLOUD_HYDRATED optionally a hydrated one. The lab run reads the provider's data-fetch and
     // placeholder-fetch counters before and after this case.
-    const char* placeholder = std::getenv("YUZU_TEST_CLOUD_PLACEHOLDER");
+    const char* placeholder = yuzu::test::get_env("YUZU_TEST_CLOUD_PLACEHOLDER");
     if (placeholder == nullptr || *placeholder == '\0')
         SKIP("YUZU_TEST_CLOUD_PLACEHOLDER is not set");
     const fs::path p{placeholder};
@@ -537,7 +564,7 @@ TEST_CASE("file content read: an unhydrated cloud file is a placeholder and is n
     CHECK(r.chunk.bytes.empty());
     CHECK(recall_bits() != 0); // still unhydrated afterwards
 
-    if (const char* hydrated = std::getenv("YUZU_TEST_CLOUD_HYDRATED"); hydrated != nullptr && *hydrated != '\0') {
+    if (const char* hydrated = yuzu::test::get_env("YUZU_TEST_CLOUD_HYDRATED"); hydrated != nullptr && *hydrated != '\0') {
         const agent::FileContentRead h = read_chunk(fs::path{hydrated}, 0, 16);
         WARN("a hydrated cloud file reads as: " << fr::to_token(h.chunk.status));
     }

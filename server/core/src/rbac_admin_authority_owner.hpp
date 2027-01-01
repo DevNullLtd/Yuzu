@@ -27,6 +27,9 @@
 /// `would_strand_last_administrator` delegate here; `AuthManager` reaches them through an
 /// injected `RbacStore*`, never through this class directly.
 ///
+/// #5182 adds `sso_principal_admin_authority`, a read of the grant joined with the OIDC
+/// administrator-group fact on `auth.users`. It takes no lock and is outside the lock order below.
+///
 /// Lock order (a change that inverts it can deadlock): the `rbac_store.rbac_meta`
 /// rbac_enabled row (`set_enforcement`'s explicit `FOR UPDATE` read takes it
 /// first, as do `deactivate_account` and `set_local_role`;
@@ -287,8 +290,9 @@ public:
     /// statement, not one snapshot). Reuses the same population readers the guard and
     /// `regime_authority` use, and the same regime split: the grant floor is evaluated under
     /// RBAC ON only, the column floor in both. The argument may be an SSO principal id
-    /// (`is_valid_principal`: an `oidc:`/`saml:` id): a provisioned, active SSO row holding the
-    /// only `Administrator` grant is a counted member of the grant floor, so the answer is true
+    /// (`is_valid_principal`: an `oidc:`/`saml:` id): a provisioned, active `oidc:` row holding
+    /// the only `Administrator` grant is a counted member (a `saml:` row never is: the population
+    /// excludes `identity_source = 'saml'`) of the grant floor, so the answer is true
     /// for it under RBAC ON. An id `is_valid_principal` rejects can never be a stored account and
     /// answers `ok` with `would_strand` false. It reuses `kAuthenticatableAdminGrantsFrom`; no
     /// second copy of that join exists.
@@ -299,6 +303,27 @@ public:
     /// same answer. An SSO row stays active, and so counted, until something deactivates it:
     /// no product path does, and deprovisioning revokes credentials only.
     [[nodiscard]] WouldStrandResult would_strand_last_administrator(const std::string& username) const;
+
+    /// #5182: does the SSO principal `principal_id` hold administrator authority right now?
+    /// `kHeld` needs all of: a user-type `Administrator` grant on an active `identity_source =
+    /// 'oidc'` account (`kAuthenticatableAdminGrantsFrom`), and a stored administrator-group fact
+    /// that was asserted within `max_fact_age` of the DATABASE clock, under `configured_issuer`,
+    /// naming `configured_admin_group` by the same exact-byte rule as
+    /// `auth::resolve_role_from_groups` (compared in C++, never by SQL collation).
+    ///
+    /// `kNoGrant`: the grant or account condition fails, including an id that is not a valid
+    /// `oidc:` principal. `kNoGroupFact`: those hold but the fact does not (absent, another
+    /// group, another issuer, too old), or `configured_admin_group` / `configured_issuer` is
+    /// empty or holds a NUL, or `max_fact_age` is not positive. This method applies no default
+    /// age: the caller passes the effective limit. `kUnavailable`: no connection or a failed
+    /// query. One autocommit statement on one lease, no lock and no cache. The configuration
+    /// checks run before the read, so they answer `kNoGroupFact` even for a principal with no
+    /// grant.
+    [[nodiscard]] SsoAdminAuthority
+    sso_principal_admin_authority(const std::string& principal_id,
+                                  const std::string& configured_admin_group,
+                                  const std::string& configured_issuer,
+                                  std::chrono::seconds max_fact_age) const;
 
 private:
     friend class RbacStore;

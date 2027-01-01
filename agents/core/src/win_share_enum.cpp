@@ -3,7 +3,7 @@
 
 #include <yuzu/agent/win_share_enum.hpp>
 
-#include "win_bounded_run.hpp"
+#include "bounded_run.hpp"
 
 #ifdef _WIN32
 
@@ -29,7 +29,7 @@ namespace yuzu::agent::win {
 namespace {
 
 // Process-wide: one read in flight.
-SingleFlightSlot& g_share_slot = detail::new_slot();
+SingleFlightSlot& g_share_slot = bounded_run::new_slot();
 
 #ifdef _WIN32
 
@@ -104,7 +104,7 @@ SharePage read_raw(int, std::uint32_t) {
 // The driver is instantiated here so every byte the detached thread runs is agent-core text.
 
 SharePage read_share_page(int level, std::uint32_t resume, std::chrono::milliseconds deadline) {
-    return detail::run_bounded_read<SharePage>(g_share_slot, deadline, "share_enum",
+    return bounded_run::run_bounded_read<SharePage>(g_share_slot, deadline, "share_enum",
                                                [level, resume] { return read_raw(level, resume); });
 }
 
@@ -112,7 +112,7 @@ SharePage read_share_page_for_test(int level, std::uint32_t resume,
                                    std::chrono::milliseconds deadline,
                                    const std::function<SharePage(int, std::uint32_t)>& reader) {
     // An init-capture, so the copy the worker owns is not const (the lambda stays nothrow movable).
-    return detail::run_bounded_read<SharePage>(
+    return bounded_run::run_bounded_read<SharePage>(
         g_share_slot, deadline, "share_enum",
         [owned = reader, level, resume] { return owned(level, resume); });
 }

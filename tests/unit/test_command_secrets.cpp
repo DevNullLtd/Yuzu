@@ -19,6 +19,7 @@
 
 #include "command_secrets.hpp"
 #include "local_dispatcher.hpp"
+#include "test_getenv.hpp"
 
 using yuzu::agent::CommandSecrets;
 using yuzu::agent::ScopedCommandSecrets;
@@ -313,7 +314,7 @@ std::filesystem::path example_plugin_path() {
     namespace fs = std::filesystem;
     const std::string lib = std::string{"example"} + ext;
     std::vector<fs::path> candidates;
-    if (const auto* root = std::getenv("MESON_BUILD_ROOT"))
+    if (const auto* root = yuzu::test::get_env("MESON_BUILD_ROOT"))
         candidates.emplace_back(fs::path{root} / "agents" / "plugins" / "example" / lib);
     for (const char* base : {".", "..", "build-macos", "build-windows", "build-linux"})
         candidates.emplace_back(fs::path{base} / "agents" / "plugins" / "example" / lib);

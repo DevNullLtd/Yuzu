@@ -23,6 +23,7 @@
 #include "acquire_retry.hpp"
 #include "auth_lock_bounds.hpp" // kAuthRecheckLockTimeout: the write budget the owners stay below
 #include "auth_db_sql_helpers.hpp" // one copy of the soft-delete / role-write statements (#4966)
+#include "client_key.hpp"           // kUnattributed: never a recognised source (#10879)
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
 #include "pg/secret_codec.hpp"
@@ -219,19 +220,16 @@ constexpr std::chrono::milliseconds kWriteTimeout{kAuthRecheckLockTimeout};
 //
 // SCOPE (deliberately narrow — governance Gate 4, worker-pool starvation).
 // Applied ONLY to the login-DECISION reads `mfa_status` and `load_mfa_row`,
-// which run AFTER the /login handler releases its per-username stripe mutex
-// (and, on the elevate / enrollment paths, outside that mutex entirely). It is
-// deliberately NOT applied to the stripe-held lockout-section acquires
-// (`lockout_status`, `record_failed_login`, `clear_failed_logins`), which keep
-// their plain single `try_acquire_for`: sleeping under the stripe would extend
-// the per-username hold from ~PBKDF2-time to ~PBKDF2+budget during an outage,
-// so a same-username login pile-up would pin one httplib worker per attempt and
-// starve unrelated routes (/metrics, SSE). `mfa_status` is also the exact call
-// #2396 names as denying ALL logins — it 503s a legitimate, correct-password
-// login on a blip — whereas the lockout-section reads either fail OPEN
-// (`lockout_status` / `clear_failed_logins`) or only gate a wrong-password
-// attempt (`record_failed_login`), so they lose nothing by not retrying. NO
-// `acquire_with_retry` call therefore ever sleeps under the login stripe.
+// which run after the password step has released its PBKDF2 slot. It is
+// deliberately NOT applied to the lockout reserve / refund
+// (`reserve_password_attempt`, `refund_password_attempt`), which keep their
+// plain single bounded acquire and run while the request holds a PBKDF2 slot:
+// sleeping there would hold the slot and an httplib worker through an outage,
+// so a login pile-up would starve unrelated routes (/metrics, SSE). `mfa_status`
+// is also the exact call #2396 names as denying ALL logins - it 503s a
+// legitimate, correct-password login on a blip. A failed reserve is itself a
+// fail-CLOSED 503 and the client retries. NO `acquire_with_retry` call
+// therefore ever sleeps while a PBKDF2 slot is held.
 // Worst-case added latency past the first attempt:
 // kAcquireRetries * (kAcquireRetryBackoff + kAcquireRetryTimeout) =
 // 2 * (150 + 150) = 600ms.
@@ -346,8 +344,9 @@ const std::vector<pg::PgMigration>& migrations() {
     //
     // The guard (`RbacAdminAuthorityOwner`, rbac_admin_authority_owner.cpp) also TAKES
     // A ROW LOCK on one `auth.users` row: for an Administrator unassign whose removed
-    // grant was not already among the rows it counted, it runs `SELECT is_active FROM
-    // auth.users WHERE username = $1 FOR UPDATE` for the deleted principal after its
+    // grant was not already among the rows it counted, it runs `SELECT <the account
+    // predicate> FROM auth.users WHERE username = $1 FOR UPDATE` (the same predicate as the
+    // count: active and not a `saml` row) for the deleted principal after its
     // DELETE, so a concurrent reactivation (`reactivate_user`, a single autocommit
     // UPDATE that just blocks on this lock) cannot commit between that read and the
     // guard's own COMMIT. The lock order is documented in
@@ -515,17 +514,36 @@ const std::vector<pg::PgMigration>& migrations() {
         {3, migration_v3_sql()},
         // v4 (WP03 F8/F15): durable per-account MFA failure budget, separate from the password
         // lockout columns so a password success cannot reset it. Additive; defaults are inert.
-        {4,
-         "SET LOCAL lock_timeout = '3s'; "
-         "ALTER TABLE users ADD COLUMN mfa_failed_count INTEGER NOT NULL DEFAULT 0, "
-         "ADD COLUMN mfa_locked_until TIMESTAMPTZ, ADD COLUMN mfa_last_attempt_at TIMESTAMPTZ;"},
+        {4, "SET LOCAL lock_timeout = '3s'; "
+            "ALTER TABLE users ADD COLUMN mfa_failed_count INTEGER NOT NULL DEFAULT 0, "
+            "ADD COLUMN mfa_locked_until TIMESTAMPTZ, ADD COLUMN mfa_last_attempt_at TIMESTAMPTZ;"},
         // v5 (#5182): the administrator-group fact written by each OIDC sign-in's identity
         // write. NULL on every existing row (NULL = no sign-in has attested admin); only
         // upsert_sso_identity writes it. Additive, same lock_timeout shape as v4.
-        {5,
+        {5, "SET LOCAL lock_timeout = '3s'; "
+            "ALTER TABLE users ADD COLUMN idp_admin_group TEXT, "
+            "ADD COLUMN idp_admin_asserted_at TIMESTAMPTZ;"},
+        // v6 (#10879): the per-(user, source) password-attempt tier. `source` is the resolved
+        // login client key. `known_at` is the last completed password sign-in from it. The
+        // account-wide columns on `users` are the account threshold, counted in a window that
+        // starts at `failed_login_window_started_at`.
+        {6,
          "SET LOCAL lock_timeout = '3s'; "
-         "ALTER TABLE users ADD COLUMN idp_admin_group TEXT, "
-         "ADD COLUMN idp_admin_asserted_at TIMESTAMPTZ;"},
+         "ALTER TABLE users ADD COLUMN IF NOT EXISTS failed_login_window_started_at TIMESTAMPTZ; "
+         "CREATE TABLE IF NOT EXISTS login_source_attempts ("
+         "  user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,"
+         "  source TEXT NOT NULL,"
+         "  failed_count INTEGER NOT NULL DEFAULT 0,"
+         "  last_attempt_at TIMESTAMPTZ NOT NULL DEFAULT now(),"
+         "  locked_until TIMESTAMPTZ,"
+         "  known_at TIMESTAMPTZ,"
+         "  PRIMARY KEY (user_id, source));"},
+        // v7 (#8307): the known-device cookie key. `secret` is a SecretCodec envelope
+        // (ADR-0010), never the key itself; `id` is the key id carried in the cookie.
+        {7, "CREATE TABLE IF NOT EXISTS device_cookie_keys ("
+            "  id BIGINT PRIMARY KEY CHECK (id = 1),"
+            "  secret BYTEA NOT NULL,"
+            "  created_at TIMESTAMPTZ NOT NULL DEFAULT now());"},
     };
     return kMigrations;
 }
@@ -860,17 +878,22 @@ AuthDB::AuthDB(pg::PgPool& pool, pg::SecretCodec& secret_codec, int cleanup_inte
                                        impl_->binding_memo_ns.load());
     lease.reset(); // release before touching the codec (never hold a lease across other work)
 
-    // ADR-0010: register the sole secret-bearing column. This ctor never
-    // calls `secret_codec.init()` — the codec is only CONSTRUCTED by the
-    // caller at this point; `init()` (substrate-level boot init) runs AFTER
-    // this ctor returns, once `mfa_totp_secret` has been registered and
-    // `auth.users` has been migrated, so the column it validates already
-    // exists (authdb MEDIUM, governance hardening round — this comment
-    // previously had the order backwards: register-then-init, not
-    // init-then-register).
+    // ADR-0010: register the secret-bearing columns (rotation and retirement walk them). This ctor
+    // never calls `secret_codec.init()` — the codec is only CONSTRUCTED by the caller at this
+    // point; `init()` (substrate-level boot init) runs AFTER this ctor returns, once
+    // `mfa_totp_secret` has been registered and `auth.users` has been migrated, so the column it
+    // validates already exists (authdb MEDIUM, governance hardening round — this comment previously
+    // had the order backwards: register-then-init, not init-then-register).
     if (!impl_->secret_codec.register_secret_column({"auth", "users", "mfa_totp_secret", "id"})) {
         spdlog::error(
             "AuthDB: failed to register mfa_totp_secret as a secret column — auth store disabled");
+        return;
+    }
+
+    if (!impl_->secret_codec.register_secret_column(
+            {"auth", "device_cookie_keys", "secret", "id"})) {
+        spdlog::error("AuthDB: failed to register device_cookie_keys.secret as a secret column — "
+                      "auth store disabled");
         return;
     }
 
@@ -1044,12 +1067,10 @@ std::expected<bool, AuthDBError> AuthDB::seed_admin_if_empty(const std::string& 
     return seeded;
 }
 
-std::expected<void, AuthDBError> AuthDB::upsert_sso_identity(const std::string& principal,
-                                                              const std::string& iss,
-                                                              const std::string& sub,
-                                                              const std::string& display_name,
-                                                              const std::string& source,
-                                                              const std::string& idp_admin_group) {
+std::expected<auth::SsoAdminFactChange, AuthDBError>
+AuthDB::upsert_sso_identity(const std::string& principal, const std::string& iss,
+                            const std::string& sub, const std::string& display_name,
+                            const std::string& source, const std::string& idp_admin_group) {
     if (principal.starts_with(kEngineReservedPrefix)) {
         spdlog::warn("upsert_sso_identity rejected reserved 'engine:' principal: '{}'",
                      ::yuzu::log_key_token(principal));
@@ -1084,8 +1105,18 @@ std::expected<void, AuthDBError> AuthDB::upsert_sso_identity(const std::string& 
     // The administrator-group fact (#5182) is written on EVERY sign-in, in both arms, from the
     // one decision the session was minted with: a non-empty `idp_admin_group` records it with
     // the database clock, an empty one stores NULL (a sign-in that did not resolve admin, for
-    // any reason, leaves nothing attested). The ON CONFLICT arm takes the new value as is, so a
-    // demoting sign-in clears an earlier assertion.
+    // any reason, leaves nothing attested), so a demoting sign-in clears an earlier assertion.
+    // Two cases in the ON CONFLICT arm do not take a new assertion:
+    //   - an inactive row holds no fact: both columns are NULL, so a deactivated account that
+    //     retries sign-in cannot refresh the timestamp;
+    //   - an ASSERTING sign-in whose transaction began before the one that last wrote the row
+    //     (`last_seen_at > now()`) keeps the newer sign-in's fact. A clearing sign-in is not
+    //     subject to this: removing the fact always applies, so a database clock that steps
+    //     back cannot hold off a demotion. `last_seen_at` never moves back (GREATEST), or a
+    //     third sign-in could overtake the newest one.
+    //
+    // The transaction first takes a per-principal advisory lock, so the pre-image read below is
+    // the value this write replaces, including when two first sign-ins race to INSERT the row.
     //
     // The upsert runs in one short transaction whose lock wait is bounded by `SET LOCAL
     // lock_timeout` (set_config(..., true), a bound parameter, as recheck_role_locked does) at
@@ -1095,6 +1126,7 @@ std::expected<void, AuthDBError> AuthDB::upsert_sso_identity(const std::string& 
     // an ordinary failed statement: the txn rolls back and the caller counts WriteFailed. A
     // lost COMMIT acknowledgement is indeterminate and also reads WriteFailed.
     std::string sqlstate; // of the failed statement; empty when none (zero rows, BEGIN, COMMIT)
+    auth::SsoAdminFactChange change;
     const bool committed = impl_->pool.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
         pg::PgResult set_lt = pg::exec_params(
             conn, "SELECT set_config('lock_timeout', $1, true)",
@@ -1103,6 +1135,25 @@ std::expected<void, AuthDBError> AuthDB::upsert_sso_identity(const std::string& 
             sqlstate = sqlstate_of(set_lt);
             return false;
         }
+        pg::PgResult serial = pg::exec_params(
+            conn,
+            "SELECT pg_advisory_xact_lock(hashtextextended('auth.sso_identity:' || $1::text, 0))",
+            std::vector<std::string>{principal});
+        if (serial.status() != PGRES_TUPLES_OK) {
+            sqlstate = sqlstate_of(serial);
+            return false;
+        }
+        pg::PgResult prior = pg::exec_params(
+            conn,
+            "SELECT COALESCE(idp_admin_group, '') FROM auth.users WHERE username = $1 "
+            "FOR NO KEY UPDATE",
+            std::vector<std::string>{principal});
+        if (prior.status() != PGRES_TUPLES_OK) {
+            sqlstate = sqlstate_of(prior);
+            return false;
+        }
+        if (PQntuples(prior.get()) != 0)
+            change.previous_group = col_str(prior.get(), 0, 0);
         pg::PgResult res = pg::exec_params(
             conn,
             "INSERT INTO auth.users(username, password_hash, salt_hex, role, identity_source, "
@@ -1111,16 +1162,26 @@ std::expected<void, AuthDBError> AuthDB::upsert_sso_identity(const std::string& 
             "VALUES ($1, '', '', 'user', $2, $3, $4, $5, now(), NULLIF($6::text, ''), "
             "        CASE WHEN $6::text <> '' THEN now() END) "
             "ON CONFLICT (username) DO UPDATE SET "
-            "  display_name = excluded.display_name, last_seen_at = now(), "
-            "  idp_admin_group = excluded.idp_admin_group, "
-            "  idp_admin_asserted_at = excluded.idp_admin_asserted_at "
-            "RETURNING id",
+            "  display_name = excluded.display_name, "
+            "  last_seen_at = GREATEST(users.last_seen_at, now()), "
+            "  idp_admin_group = CASE WHEN NOT users.is_active THEN NULL "
+            "       WHEN excluded.idp_admin_group IS NULL THEN NULL "
+            "       WHEN users.last_seen_at > now() THEN users.idp_admin_group "
+            "       ELSE excluded.idp_admin_group END, "
+            "  idp_admin_asserted_at = CASE WHEN NOT users.is_active THEN NULL "
+            "       WHEN excluded.idp_admin_asserted_at IS NULL THEN NULL "
+            "       WHEN users.last_seen_at > now() THEN users.idp_admin_asserted_at "
+            "       ELSE excluded.idp_admin_asserted_at END "
+            "RETURNING COALESCE(idp_admin_group, '')",
             std::vector<std::string>{principal, source, iss, sub, display, idp_admin_group});
         if (res.status() != PGRES_TUPLES_OK) {
             sqlstate = sqlstate_of(res);
             return false;
         }
-        return PQntuples(res.get()) != 0;
+        if (PQntuples(res.get()) == 0)
+            return false;
+        change.stored_group = col_str(res.get(), 0, 0);
+        return true;
     });
     if (!committed) {
         spdlog::error("upsert_sso_identity failed for '{}' (sqlstate {})",
@@ -1128,7 +1189,64 @@ std::expected<void, AuthDBError> AuthDB::upsert_sso_identity(const std::string& 
                       sqlstate.empty() ? std::string_view{"none"} : std::string_view{sqlstate});
         return std::unexpected(AuthDBError::WriteFailed);
     }
-    return {};
+    return change;
+}
+
+std::expected<auth::SsoAdminFactChange, AuthDBError>
+AuthDB::clear_sso_admin_fact(const std::string& principal) {
+    if (!is_valid_principal(principal) || has_embedded_nul(principal))
+        return std::unexpected(AuthDBError::InvalidUsername);
+    std::string sqlstate;
+    auth::SsoAdminFactChange change;
+    const bool committed = impl_->pool.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
+        pg::PgResult set_lt = pg::exec_params(
+            conn, "SELECT set_config('lock_timeout', $1, true)",
+            std::vector<std::string>{std::to_string(kWriteTimeout.count()) + "ms"});
+        if (set_lt.status() != PGRES_TUPLES_OK) {
+            sqlstate = sqlstate_of(set_lt);
+            return false;
+        }
+        pg::PgResult serial = pg::exec_params(
+            conn,
+            "SELECT pg_advisory_xact_lock(hashtextextended('auth.sso_identity:' || $1::text, 0))",
+            std::vector<std::string>{principal});
+        if (serial.status() != PGRES_TUPLES_OK) {
+            sqlstate = sqlstate_of(serial);
+            return false;
+        }
+        pg::PgResult prior = pg::exec_params(
+            conn,
+            "SELECT COALESCE(idp_admin_group, '') FROM auth.users "
+            "WHERE username = $1 AND identity_source = 'oidc' FOR NO KEY UPDATE",
+            std::vector<std::string>{principal});
+        if (prior.status() != PGRES_TUPLES_OK) {
+            sqlstate = sqlstate_of(prior);
+            return false;
+        }
+        if (PQntuples(prior.get()) == 0)
+            return true;
+        change.previous_group = col_str(prior.get(), 0, 0);
+        if (change.previous_group.empty())
+            return true;
+        pg::PgResult res = pg::exec_params(
+            conn,
+            "UPDATE auth.users SET idp_admin_group = NULL, idp_admin_asserted_at = NULL, "
+            "  last_seen_at = GREATEST(last_seen_at, now()) "
+            "WHERE username = $1 AND identity_source = 'oidc'",
+            std::vector<std::string>{principal});
+        if (res.status() != PGRES_COMMAND_OK) {
+            sqlstate = sqlstate_of(res);
+            return false;
+        }
+        return true;
+    });
+    if (!committed) {
+        spdlog::error("clear_sso_admin_fact failed for '{}' (sqlstate {})",
+                      ::yuzu::log_key_token(principal),
+                      sqlstate.empty() ? std::string_view{"none"} : std::string_view{sqlstate});
+        return std::unexpected(AuthDBError::WriteFailed);
+    }
+    return change;
 }
 
 std::expected<auth::UserEntry, AuthDBError> AuthDB::get_user(const std::string& username) {
@@ -1376,21 +1494,17 @@ AuthDB::recheck_role_locked(const std::string& username,
     // mfa_verify_login_code's replay guard above. kWriteTimeout (not
     // kReadTimeout) because FOR UPDATE takes a write-class lock, matching
     // that precedent. with_txn_for does a SINGLE bounded try_acquire_for (no
-    // #2396 retry loop), matching the acquire-shape discipline this file's
-    // stripe-held call sites already use.
+    // #2396 retry loop), matching the acquire-shape discipline of this
+    // file's lockout reserve / refund.
     //
-    // Safety argument (security-guardian Gate 8 re-review correction: an
-    // earlier draft of this comment leaned on the /login stripe mutex -
-    // auth_routes.cpp's login_lock_for - as if it universally guarded this
-    // call; it doesn't, since the stripe is only taken when
-    // `auth_lockout_threshold > 0`, an operator-configurable setting that
-    // can be 0). The actual safety argument doesn't need the stripe: this
-    // critical section (one SELECT, one fast/uncontended mu_ map write, one
-    // COMMIT) is microseconds, not anywhere near kWriteTimeout's ceiling, so
-    // N concurrent same-username rechecks drain in roughly N x low-single-
-    // digit-ms regardless of whether the stripe happens to be serializing
-    // them too - the row lock's own bounded hold time is what keeps this
-    // safe on the shared connection pool, with or without the stripe.
+    // Safety argument: this critical section (one SELECT, one fast/uncontended
+    // mu_ map write, one COMMIT) is microseconds, not anywhere near
+    // kWriteTimeout's ceiling, so N concurrent same-username rechecks drain in
+    // roughly N x low-single-digit-ms. The row lock's own bounded hold time is
+    // what keeps this safe on the shared connection pool. The password
+    // lockout's reserve (`reserve_password_attempt`) takes the same row lock
+    // for one statement, so a same-name flood queues behind these short
+    // holds, each wait bounded by that statement's own lock_timeout.
     //
     // authdb Gate 8 finding: kWriteTimeout only bounds the connection
     // ACQUIRE (with_txn_for's try_acquire_for). Once inside the txn, the
@@ -1575,6 +1689,48 @@ std::expected<void, AuthDBError> AuthDB::set_identity_source(const std::string& 
     return {};
 }
 
+// ── The users row lock of the password-attempt writes (#8215, #10879) ────────
+
+namespace {
+/// The row-lock wait of the password reserve / refund. SHORT on purpose: the pool's per-connection
+/// `lock_timeout` is 10 s, and a long wait on a contended `auth.users` row pins a PBKDF2 slot AND
+/// an httplib worker for that long. Healthy holders keep the row for a few short statements; a
+/// stalled writer, or enough concurrent attempts on one name queueing behind each other, can
+/// reach 150 ms. It is transaction-local (set_config, true).
+constexpr std::chrono::milliseconds kPasswordAttemptLockWait{150};
+
+bool set_password_lock_wait(PGconn* conn) {
+    pg::PgResult r = pg::exec_params(
+        conn, "SELECT set_config('lock_timeout', $1, true)",
+        std::vector<std::string>{std::to_string(kPasswordAttemptLockWait.count()) + "ms"});
+    return r.status() == PGRES_TUPLES_OK;
+}
+
+AuthDBError lock_wait_error(const pg::PgResult& res) {
+    return sqlstate_of(res) == "55P03" ? AuthDBError::RowLockTimeout : AuthDBError::WriteFailed;
+}
+
+/// Bound the lock wait and lock the account's row. `nullopt`: failed (`err` set). An empty
+/// string: no such active account, or `pinned_hash` is no longer its password hash.
+std::optional<std::string> lock_user_row(PGconn* conn, const std::string& username,
+                                         AuthDBError& err, const std::string* pinned_hash = nullptr) {
+    if (!set_password_lock_wait(conn)) {
+        err = AuthDBError::WriteFailed;
+        return std::nullopt;
+    }
+    pg::PgResult res =
+        pinned_hash ? pg::exec_params(conn, auth_sql::kLockUserRowByHashSql,
+                                      std::vector<std::string>{username, *pinned_hash})
+                    : pg::exec_params(conn, auth_sql::kLockUserRowSql,
+                                      std::vector<std::string>{username});
+    if (res.status() != PGRES_TUPLES_OK) {
+        err = lock_wait_error(res);
+        return std::nullopt;
+    }
+    return PQntuples(res.get()) > 0 ? col_str(res.get(), 0, 0) : std::string{};
+}
+} // namespace
+
 std::expected<void, AuthDBError> AuthDB::reactivate_user(const std::string& username) {
     if (!is_valid_username(username)) {
         return std::unexpected(AuthDBError::InvalidUsername);
@@ -1583,18 +1739,26 @@ std::expected<void, AuthDBError> AuthDB::reactivate_user(const std::string& user
     // soft-deleted row. See the .hpp doc comment for the full semantics
     // contract (clears lockout state; leaves MFA/provisioning_source/role
     // untouched).
-    auto lease = impl_->pool.try_acquire_for(kWriteTimeout);
-    if (!lease)
-        return std::unexpected(AuthDBError::WriteFailed);
-    pg::PgResult res = pg::exec_params(
-        lease.get(),
-        "UPDATE auth.users SET is_active = TRUE, updated_at = now(), failed_login_count = 0, "
-        "last_failed_login_at = NULL, locked_until = NULL, mfa_failed_count = 0, mfa_locked_until = NULL, mfa_last_attempt_at = NULL WHERE username = $1 RETURNING id",
-        std::vector<std::string>{username});
-    if (res.status() != PGRES_TUPLES_OK)
-        return std::unexpected(AuthDBError::WriteFailed);
-    if (PQntuples(res.get()) == 0)
-        return std::unexpected(AuthDBError::UserNotFound);
+    AuthDBError err = AuthDBError::WriteFailed;
+    const bool committed = impl_->pool.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
+        // The UPDATE takes the users row lock the source-row delete needs.
+        pg::PgResult res = pg::exec_params(
+            conn,
+            "UPDATE auth.users SET is_active = TRUE, updated_at = now(), failed_login_count = 0, "
+            "last_failed_login_at = NULL, locked_until = NULL, mfa_failed_count = 0, "
+            "mfa_locked_until = NULL, mfa_last_attempt_at = NULL WHERE username = $1 RETURNING id",
+            std::vector<std::string>{username});
+        if (res.status() != PGRES_TUPLES_OK)
+            return false;
+        if (PQntuples(res.get()) == 0) {
+            err = AuthDBError::UserNotFound;
+            return false;
+        }
+        std::string msg;
+        return auth_sql::delete_source_rows_in_txn(conn, username, msg).has_value();
+    });
+    if (!committed)
+        return std::unexpected(err);
     spdlog::info("User reactivated: {}", username);
     return {};
 }
@@ -1626,10 +1790,10 @@ AuthDB::lockout_status(const std::string& username) {
         return std::unexpected(AuthDBError::InvalidUsername);
     }
     // Plain single acquire: #2396's bounded RETRY is deliberately NOT applied
-    // here (nor in record_failed_login / clear_failed_logins) — this read runs
-    // under the /login per-username stripe mutex, and retrying (sleeping) under
-    // it would amplify an outage into worker-pool starvation (see
-    // acquire_with_retry). An empty lease still reports StoreBusy (empty lease
+    // here (nor in the lockout reserve / refund): a retry would sleep while the
+    // request holds a PBKDF2 slot and a worker, amplifying an outage into
+    // worker-pool starvation (see acquire_with_retry). This read has no route
+    // caller since #8215 (the reserve replaced it); it remains for tests. An empty lease still reports StoreBusy (empty lease
     // == StoreBusy, retry or not), so a pool-acquire timeout stays correctly
     // labelled; lockout_status fails OPEN at the caller regardless.
     auto lease = impl_->pool.try_acquire_for(kReadTimeout);
@@ -1648,6 +1812,16 @@ AuthDB::lockout_status(const std::string& username) {
         out.failed_count = static_cast<int>(to_i64(col(res.get(), 0, 0)));
         out.locked_until = col_str(res.get(), 0, 1);
         out.locked = to_bool(col(res.get(), 0, 2));
+        pg::PgResult src = pg::exec_params(
+            lease.get(),
+            "SELECT s.source FROM auth.login_source_attempts s JOIN auth.users u "
+            "ON u.id = s.user_id WHERE u.username = $1 AND u.is_active = TRUE "
+            "AND s.locked_until > now() ORDER BY s.source",
+            std::vector<std::string>{username});
+        if (src.status() != PGRES_TUPLES_OK)
+            return std::unexpected(AuthDBError::QueryFailed);
+        for (int i = 0; i < PQntuples(src.get()); ++i)
+            out.locked_sources.push_back(col_str(src.get(), i, 0));
     }
     // No active row → zero-initialised (not-locked) status; anti-enumeration.
     return out;
@@ -1669,9 +1843,10 @@ AuthDB::record_failed_login(const std::string& username, int threshold, int wind
     // correctly (a past `locked_until`). Production callers always pass a
     // positive operator-configured window; there is nothing to defend here.
 
-    // Plain single acquire: stripe-held write, no #2396 retry (see
-    // acquire_with_retry SCOPE). A blip here only 503s a wrong-password
-    // attempt, and retrying under the login stripe is the starvation vector.
+    // Plain single acquire: no #2396 retry (see acquire_with_retry SCOPE).
+    // No route calls this since #8215 (`reserve_password_attempt` counts the
+    // attempt BEFORE the verify); it remains as the pre-reservation recorder
+    // the lockout tests drive directly.
     // An empty lease reports StoreBusy so this fail-closed 503's degrade metric
     // labels a pool-acquire timeout as pool_acquire_timeout, not query_error.
     auto lease = impl_->pool.try_acquire_for(kWriteTimeout);
@@ -1707,24 +1882,216 @@ AuthDB::record_failed_login(const std::string& username, int threshold, int wind
     return out;
 }
 
+// ── Known-device cookie key (#8307) ──────────────────────────────────────────
+
+std::expected<AuthDB::DeviceCookieKey, AuthDBError> AuthDB::load_or_create_device_cookie_key() {
+    if (!is_ready())
+        return std::unexpected(AuthDBError::QueryFailed);
+    const auto secret_id = [](std::int64_t id) {
+        return pg::SecretCodec::SecretId{"auth", "device_cookie_keys", "secret",
+                                         pg::SecretCodec::encode_bigint_pk(id)};
+    };
+    const char* const kRead = "SELECT id, encode(secret, 'hex') FROM auth.device_cookie_keys "
+                              "ORDER BY id DESC LIMIT 1";
+    auto lease = impl_->pool.try_acquire_for(kReadTimeout);
+    if (!lease)
+        return std::unexpected(AuthDBError::StoreBusy);
+    pg::PgResult row = pg::exec_params(lease.get(), kRead, std::vector<std::string>{});
+    if (row.status() != PGRES_TUPLES_OK)
+        return std::unexpected(AuthDBError::QueryFailed);
+    if (PQntuples(row.get()) == 0) {
+        SecureBuffer fresh(32);
+        try {
+            auth::AuthManager::random_fill(fresh.span());
+        } catch (const std::exception& e) {
+            spdlog::warn("known-device cookie key: CSPRNG failure ({})", e.what());
+            return std::unexpected(AuthDBError::EntropyUnavailable);
+        }
+        auto blob = impl_->secret_codec.encrypt(secret_id(1), fresh.span());
+        if (!blob)
+            return std::unexpected(AuthDBError::SecretUnavailable);
+        // Another replica may win the insert: the read below returns whichever row is stored.
+        pg::PgResult ins = pg::exec_params(
+            lease.get(),
+            "INSERT INTO auth.device_cookie_keys (id, secret) VALUES (1, decode($1, 'hex')) "
+            "ON CONFLICT (id) DO NOTHING",
+            std::vector<std::string>{auth::AuthManager::bytes_to_hex(*blob)});
+        if (ins.status() != PGRES_COMMAND_OK)
+            return std::unexpected(AuthDBError::WriteFailed);
+        if (std::string_view(PQcmdTuples(ins.get())) == "1")
+            spdlog::info("known-device cookie key created");
+        row = pg::exec_params(lease.get(), kRead, std::vector<std::string>{});
+        if (row.status() != PGRES_TUPLES_OK || PQntuples(row.get()) != 1)
+            return std::unexpected(AuthDBError::QueryFailed);
+    }
+    DeviceCookieKey key;
+    key.id = to_i64(col(row.get(), 0, 0));
+    const auto blob = auth::AuthManager::hex_to_bytes(col_str(row.get(), 0, 1));
+    lease.reset();
+    auto plain = impl_->secret_codec.decrypt(secret_id(key.id), blob);
+    if (!plain || plain->size() != 32)
+        return std::unexpected(AuthDBError::SecretUnavailable);
+    key.secret = std::move(*plain);
+    return key;
+}
+
+std::expected<std::optional<AuthDB::DeviceAccount>, AuthDBError>
+AuthDB::device_account(const std::string& username) {
+    if (!is_valid_username(username))
+        return std::optional<DeviceAccount>{};
+    if (!is_ready())
+        return std::unexpected(AuthDBError::QueryFailed);
+    auto lease = impl_->pool.try_acquire_for(kReadTimeout);
+    if (!lease)
+        return std::unexpected(AuthDBError::StoreBusy);
+    pg::PgResult res = pg::exec_params(lease.get(),
+                                       "SELECT id, password_hash FROM auth.users "
+                                       "WHERE username = $1 AND is_active AND password_hash <> ''",
+                                       std::vector<std::string>{username});
+    if (res.status() != PGRES_TUPLES_OK)
+        return std::unexpected(AuthDBError::QueryFailed);
+    if (PQntuples(res.get()) == 0)
+        return std::optional<DeviceAccount>{};
+    return std::optional<DeviceAccount>{
+        DeviceAccount{to_i64(col(res.get(), 0, 0)), col_str(res.get(), 0, 1)}};
+}
+
+// ── Password attempt reservation (#8215, #10879) ─────────────────────────────
+
+std::expected<AuthDB::PasswordReservation, AuthDBError>
+AuthDB::reserve_password_attempt(const std::string& username, const std::string& source,
+                                 const PasswordLockoutPolicy& policy) {
+    if (policy.source_threshold <= 0 || policy.window_secs <= 0 ||
+        policy.account_threshold < policy.source_threshold || source.empty())
+        return std::unexpected(AuthDBError::WriteFailed); // misconfigured: refuse, never fail open
+    if (!is_valid_username(username))
+        return std::unexpected(AuthDBError::InvalidUsername);
+    // The users row lock serialises every reservation for one account (across replicas too), and
+    // the one statement that follows it decides from the state read under that lock. A single
+    // un-retried bounded acquire, so nothing here retries. An empty lease is StoreBusy; a
+    // lock_timeout expiry (SQLSTATE 55P03) is RowLockTimeout, so the 503's degrade label tells a
+    // stalled row from an exhausted pool. Both fail the login CLOSED.
+    AuthDBError err = AuthDBError::StoreBusy;
+    std::optional<PasswordReservation> got;
+    const bool committed = impl_->pool.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
+        const auto user_id = lock_user_row(conn, username, err);
+        if (!user_id)
+            return false;
+        PasswordReservation r;
+        if (!user_id->empty()) { // no such active user: nothing to spend, nothing written
+            pg::PgResult res = pg::exec_params(
+                conn, auth_sql::kReservePasswordAttemptSql,
+                std::vector<std::string>{*user_id, source,
+                                         std::to_string(policy.source_threshold),
+                                         std::to_string(policy.account_threshold),
+                                         std::to_string(policy.window_secs),
+                                         std::to_string(kKnownSourceLifeDays)});
+            if (res.status() != PGRES_TUPLES_OK || PQntuples(res.get()) != 1) {
+                err = lock_wait_error(res);
+                return false;
+            }
+            r.failed_count = static_cast<int>(to_i64(col(res.get(), 0, 0)));
+            r.account_count = static_cast<int>(to_i64(col(res.get(), 0, 1)));
+            r.reserved = to_bool(col(res.get(), 0, 2));
+            if (!r.reserved)
+                r.refused = to_bool(col(res.get(), 0, 3)) ? LockScope::kSource : LockScope::kAccount;
+            r.source_armed = to_bool(col(res.get(), 0, 4));
+            r.account_armed = to_bool(col(res.get(), 0, 5));
+        }
+        got = r;
+        return true;
+    });
+    if (!committed || !got) {
+        // A lost COMMIT acknowledgement is indeterminate: the count may or may not have been
+        // taken. The caller fails closed either way.
+        return std::unexpected(committed ? AuthDBError::WriteFailed : err);
+    }
+    return *got;
+}
+
+std::expected<AuthDB::PasswordRefund, AuthDBError>
+AuthDB::refund_password_attempt(const std::string& username, const std::string& source, int count,
+                                const PasswordLockoutPolicy& policy) {
+    if (!is_valid_username(username))
+        return std::unexpected(AuthDBError::InvalidUsername);
+    PasswordRefund out;
+    if (count <= 0 || policy.source_threshold <= 0)
+        return out; // nothing was reserved (unknown name) or lockout is off
+    AuthDBError err = AuthDBError::StoreBusy;
+    const bool committed = impl_->pool.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
+        const auto user_id = lock_user_row(conn, username, err);
+        if (!user_id)
+            return false;
+        if (user_id->empty())
+            return true;
+        pg::PgResult res = pg::exec_params(
+            conn, auth_sql::kRefundPasswordAttemptSql,
+            std::vector<std::string>{*user_id, source, std::to_string(count),
+                                     std::to_string(policy.source_threshold),
+                                     std::to_string(policy.account_threshold)});
+        if (res.status() != PGRES_TUPLES_OK || PQntuples(res.get()) != 1) {
+            err = lock_wait_error(res);
+            return false;
+        }
+        out.source_locked = to_bool(col(res.get(), 0, 0));
+        out.account_locked = to_bool(col(res.get(), 0, 1));
+        return true;
+    });
+    if (!committed)
+        return std::unexpected(err);
+    return out;
+}
+
+std::expected<void, AuthDBError> AuthDB::mark_source_known(const std::string& username,
+                                                           const std::string& source,
+                                                           const std::string& verified_hash_hex) {
+    if (!is_valid_username(username))
+        return std::unexpected(AuthDBError::InvalidUsername);
+    // `unattributed` is one key shared by every request whose address could not be resolved.
+    if (source.empty() || source == client_key::kUnattributed)
+        return {};
+    AuthDBError err = AuthDBError::StoreBusy;
+    const bool committed = impl_->pool.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
+        const auto user_id = lock_user_row(conn, username, err, &verified_hash_hex);
+        if (!user_id)
+            return false;
+        if (user_id->empty())
+            return true;
+        err = AuthDBError::WriteFailed;
+        pg::PgResult mark = pg::exec_params(conn, auth_sql::kMarkKnownSourceSql,
+                                            std::vector<std::string>{*user_id, source});
+        if (mark.status() != PGRES_COMMAND_OK)
+            return false;
+        pg::PgResult trim = pg::exec_params(
+            conn, auth_sql::kTrimKnownSourcesSql,
+            std::vector<std::string>{*user_id, std::to_string(kKnownSourcesPerUser)});
+        return trim.status() == PGRES_COMMAND_OK;
+    });
+    if (!committed)
+        return std::unexpected(err);
+    return {};
+}
+
 std::expected<void, AuthDBError> AuthDB::clear_failed_logins(const std::string& username) {
     if (!is_valid_username(username)) {
         return std::unexpected(AuthDBError::InvalidUsername);
     }
-    // Plain single acquire: stripe-held write, no #2396 retry (see
-    // acquire_with_retry SCOPE). clear_failed_logins fails OPEN at the caller,
-    // so a blip here is logged and the login proceeds — nothing to ride out.
-    // An empty lease still reports StoreBusy (empty lease == StoreBusy).
-    auto lease = impl_->pool.try_acquire_for(kWriteTimeout);
-    if (!lease)
-        return std::unexpected(AuthDBError::StoreBusy);
-    pg::PgResult res = pg::exec_params(
-        lease.get(),
-        "UPDATE auth.users SET failed_login_count = 0, last_failed_login_at = NULL, locked_until = NULL "
-        "WHERE username = $1 AND is_active = TRUE",
-        std::vector<std::string>{username});
-    if (res.status() != PGRES_COMMAND_OK)
-        return std::unexpected(AuthDBError::WriteFailed);
+    // Plain single acquire: no #2396 retry (see
+    // acquire_with_retry SCOPE).
+    AuthDBError err = AuthDBError::StoreBusy;
+    const bool committed = impl_->pool.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
+        err = AuthDBError::WriteFailed;
+        pg::PgResult res = pg::exec_params(
+            conn,
+            "UPDATE auth.users SET failed_login_count = 0, last_failed_login_at = NULL, "
+            "locked_until = NULL WHERE username = $1 AND is_active = TRUE",
+            std::vector<std::string>{username});
+        std::string msg;
+        return res.status() == PGRES_COMMAND_OK &&
+               auth_sql::unlock_source_rows_in_txn(conn, username, msg);
+    });
+    if (!committed)
+        return std::unexpected(err);
     return {};
 }
 
@@ -1777,7 +2144,7 @@ AuthDB::reserve_mfa_attempt(const std::string& username, int threshold, int wind
     out.failed_count = static_cast<int>(to_i64(col(res.get(), 0, 0)));
     out.reserved = to_bool(col(res.get(), 0, 1));
     out.locked = to_bool(col(res.get(), 0, 2));
-    out.just_locked = out.reserved && out.locked && out.failed_count == threshold;
+    out.just_locked = out.reserved && out.locked; // armed by THIS statement; the SQL arms on >=
     return out;
 }
 
@@ -1805,17 +2172,23 @@ std::expected<void, AuthDBError> AuthDB::refund_mfa_attempt(const std::string& u
 std::expected<void, AuthDBError> AuthDB::clear_account_lockouts(const std::string& username) {
     if (!is_valid_username(username))
         return std::unexpected(AuthDBError::InvalidUsername);
-    auto lease = impl_->pool.try_acquire_for(kWriteTimeout);
-    if (!lease)
-        return std::unexpected(AuthDBError::StoreBusy);
-    pg::PgResult res = pg::exec_params(
-        lease.get(),
-        "UPDATE auth.users SET failed_login_count = 0, last_failed_login_at = NULL, "
-        "locked_until = NULL, mfa_failed_count = 0, mfa_locked_until = NULL, "
-        "mfa_last_attempt_at = NULL WHERE username = $1 AND is_active = TRUE",
-        std::vector<std::string>{username});
-    if (res.status() != PGRES_COMMAND_OK)
-        return std::unexpected(AuthDBError::WriteFailed);
+    AuthDBError err = AuthDBError::StoreBusy;
+    const bool committed = impl_->pool.with_txn_for(kWriteTimeout, [&](PGconn* conn) -> bool {
+        err = AuthDBError::WriteFailed;
+        // The users UPDATE takes the row lock the source-row write needs. Recognised addresses
+        // are kept: an unlock is not a credential change.
+        pg::PgResult res = pg::exec_params(
+            conn,
+            "UPDATE auth.users SET failed_login_count = 0, last_failed_login_at = NULL, "
+            "locked_until = NULL, mfa_failed_count = 0, mfa_locked_until = NULL, "
+            "mfa_last_attempt_at = NULL WHERE username = $1 AND is_active = TRUE",
+            std::vector<std::string>{username});
+        std::string msg;
+        return res.status() == PGRES_COMMAND_OK &&
+               auth_sql::unlock_source_rows_in_txn(conn, username, msg);
+    });
+    if (!committed)
+        return std::unexpected(err);
     return {};
 }
 
@@ -1842,10 +2215,13 @@ AuthDB::break_glass_status(const std::string& username) {
     if (!is_valid_username(username)) {
         return std::unexpected(AuthDBError::InvalidUsername);
     }
-    // Bounded in time on every axis (the caller is the sso-only login gate, run for every request
-    // naming the break-glass user): the pool acquire, the table-lock wait and the statement are
-    // each capped, so a stuck read surfaces as a failed statement (QueryFailed -> the gate fails
-    // CLOSED), never a parked refresher.
+    // Bounded in time on every axis a reachable database can stall (the caller is the sso-only
+    // login gate, run for EVERY sso-only /login request whatever name it submits): the pool
+    // acquire (1.5 s), the table-lock wait (1 s) and the statement (1 s) are each capped, so a
+    // stuck read surfaces as a failed statement (QueryFailed -> the gate fails CLOSED). The libpq
+    // calls themselves have no client-side timeout: on a dark network path the thread waits at
+    // most the pool's tcp_user_timeout (10 s default, Linux; a no-op on macOS), and a backend that
+    // ACKs but never answers is bounded by nothing here (pool-wide, shared by every store).
     std::optional<BreakGlassStatus> out;
     const bool ok = impl_->pool.with_txn_for(kReadTimeout, [&](PGconn* conn) -> bool {
         for (const char* guc : {"lock_timeout", "statement_timeout"}) {

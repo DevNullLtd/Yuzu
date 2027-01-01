@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <limits>
 
+#include "outbound_encoders.hpp" // is_wire_key: the wire key charset
 #include "outbound_strict_json.hpp"
 #include "outbound_url_policy.hpp" // url_has_control_bytes: the one C0/DEL rule
 
@@ -86,12 +87,23 @@ bool pointer_matches(const OutcomeRule& rule, const Json& doc) {
     return literal_equals(*v, *rule.literal);
 }
 
-/// A rule needed the body and it was unusable: a mutation with a success status is an assumed
-/// effect, any other mutation status is ambiguous, a read failed.
-void set_undecidable(Evaluation& e, bool mutation, int status) {
-    e.outcome = !mutation                    ? Out::ReadFailed
-                : in_range(status, 200, 299) ? Out::EffectAssumed
-                                             : Out::Ambiguous;
+/// Does `rule` match `doc`? Its pointer first, then its conditions.
+Truth rule_matches(const OutcomeRule& rule, const Json& doc, VisitBudget& budget) {
+    if (rule.pointer.has_value() && !pointer_matches(rule, doc))
+        return Truth::False;
+    return conditions_hold(rule.when, doc, budget);
+}
+
+/// A rule needed the body and it was unusable, or one of its conditions was in doubt: a read failed
+/// and a mutation is ambiguous. The one exception is a mutation's success status that no rule with
+/// conditions covers, which is an assumed effect: conditions are there because the status alone
+/// does not say what the vendor did, whichever rule was reached first.
+void set_undecidable(Evaluation& e, const RequestDefinition& def, bool mutation, int status) {
+    const bool conditional = std::ranges::any_of(def.rules, [&](const OutcomeRule& rule) {
+        return !rule.when.empty() && in_range(status, rule.status_lo, rule.status_hi);
+    });
+    const bool assumed = !conditional && in_range(status, 200, 299);
+    e.outcome = !mutation ? Out::ReadFailed : assumed ? Out::EffectAssumed : Out::Ambiguous;
     e.undecidable = true;
 }
 
@@ -141,18 +153,19 @@ Out unmatched_read(int status) {
 
 /// Steps 1 to 3 of the evaluation.
 void decide(const RequestDefinition& def, const CompleteResponse& response, LazyBody& body,
-            bool mutation, Evaluation& e) {
+            VisitBudget& budget, bool mutation, Evaluation& e) {
     for (std::size_t i = 0; i < def.rules.size(); ++i) {
         const auto& rule = def.rules[i];
         if (!in_range(response.status, rule.status_lo, rule.status_hi))
             continue;
-        if (rule.pointer.has_value()) {
+        if (rule.pointer.has_value() || !rule.when.empty()) {
             const Json* doc = body.get();
-            if (doc == nullptr) {
-                set_undecidable(e, mutation, response.status);
+            const Truth matches = doc != nullptr ? rule_matches(rule, *doc, budget) : Truth::Doubt;
+            if (matches == Truth::Doubt) {
+                set_undecidable(e, def, mutation, response.status);
                 return;
             }
-            if (!pointer_matches(rule, *doc))
+            if (matches == Truth::False)
                 continue;
         }
         apply_rule(e, rule, i, mutation);
@@ -222,16 +235,17 @@ std::optional<ExtractFault> refuse_value(std::string_view s) noexcept {
 }
 
 /// Step 4. Returns true when a reference spec could not be read.
-bool extract_all(const RequestDefinition& def, LazyBody& body, HeaderView headers, Extracted& out) {
-    // The body is parsed here only when a JSON pointer spec exists. An unusable body is a null
-    // scope: every pointer spec is then Absent, a header spec reads its header as usual.
+bool extract_all(const RequestDefinition& def, LazyBody& body, VisitBudget& budget,
+                 HeaderView headers, Extracted& out) {
+    // The body is parsed here only when a spec reads it. An unusable body is a null scope: every
+    // such spec is then Absent, a header spec reads its header as usual.
     const bool needs_body = std::ranges::any_of(def.extraction, [](const ExtractionSpec& e) {
-        return e.source == ExtractionSource::JsonPointer;
+        return e.source != ExtractionSource::ResponseHeader;
     });
     const Json* scope = needs_body ? body.get() : nullptr;
     bool reference_failed = false;
     for (const auto& spec : def.extraction) {
-        auto value = extract_one(spec, scope, headers);
+        auto value = extract_one(spec, scope, headers, budget);
         if (!value.has_value()) {
             out.faults.emplace_back(spec.name, value.error());
             reference_failed = reference_failed || spec.is_reference;
@@ -244,10 +258,53 @@ bool extract_all(const RequestDefinition& def, LazyBody& body, HeaderView header
     return reference_failed;
 }
 
+// --- probe --------------------------------------------------------------------------------------
+
+/// A 2xx answer that is not a complete, checked list, or a refused definition or wire key at any
+/// status: a read that failed, undecidable. No rule decided the verdict, so no rule is named.
+void probe_unreadable(Evaluation& e) {
+    e.outcome = Out::ReadFailed;
+    e.by_rule = false;
+    e.rule_index.reset();
+    e.undecidable = true;
+}
+
+/// How many rows `list` holds, when it is an array and every element is an object whose `key`
+/// pointer is a string equal to `wire_key`; nullopt otherwise.
+std::optional<std::size_t> count_our_rows(const Json& list, const ProbeMatch& m,
+                                          std::string_view wire_key) {
+    if (!list.is_array())
+        return std::nullopt;
+    for (const auto& row : list) {
+        if (!row.is_object())
+            return std::nullopt;
+        const Json* key = pointer_get(row, m.key_pointer.ptr);
+        if (key == nullptr || !key->is_string() || key->get_ref<const std::string&>() != wire_key)
+            return std::nullopt;
+    }
+    return list.size();
+}
+
+/// The reference of the one matching row, by extract_one's rules for a reference.
+void read_probe_reference(const PackPointer& pointer, const Json& row, HeaderView headers,
+                          ProbeVerdict& out) {
+    ExtractionSpec spec;
+    spec.name = "reference";
+    spec.source = ExtractionSource::JsonPointer;
+    spec.pointer = pointer;
+    spec.is_reference = true;
+    auto value = extract_one(spec, &row, headers);
+    if (value.has_value())
+        out.reference = std::move(*value);
+    else
+        out.reference_fault = value.error();
+}
+
 } // namespace
 
-std::expected<std::string, ExtractFault>
-extract_one(const ExtractionSpec& spec, const nlohmann::json* scope, HeaderView headers) {
+std::expected<std::string, ExtractFault> extract_one(const ExtractionSpec& spec,
+                                                     const nlohmann::json* scope,
+                                                     HeaderView headers, VisitBudget& budget) {
     std::expected<std::string, ExtractFault> raw = std::unexpected(ExtractFault::Absent);
     switch (spec.source) {
     case ExtractionSource::JsonPointer:
@@ -255,6 +312,10 @@ extract_one(const ExtractionSpec& spec, const nlohmann::json* scope, HeaderView 
         break;
     case ExtractionSource::ResponseHeader:
         raw = read_header_value(spec, headers);
+        break;
+    case ExtractionSource::FirstElement:
+        if (scope != nullptr && spec.first.has_value())
+            raw = read_pointer_value(spec, first_match(*spec.first, *scope, budget).element);
         break;
     case ExtractionSource::kCount:
         break;
@@ -289,12 +350,58 @@ ResponseVerdict evaluate_response(const RequestDefinition& def, const CompleteRe
 
     const bool mutation = def.effect == Effect::Mutation;
     LazyBody body{response};
-    decide(def, response, body, mutation, e);
+    VisitBudget budget; // one for the response: its rules and its extractions share it
+    decide(def, response, body, budget, mutation, e);
+
+    // A read with `matches` is answered by evaluate_probe; a plain verdict of Delivered for it
+    // would read an unchecked list as a finding.
+    if (def.matches.has_value() && e.outcome == Out::Delivered) {
+        probe_unreadable(e);
+        return verdict;
+    }
 
     if (mutation && e.outcome == Out::Delivered &&
-        extract_all(def, body, response.headers, verdict.extracted)) {
+        extract_all(def, body, budget, response.headers, verdict.extracted)) {
         e.outcome = Out::EffectAssumed;
     }
+    return verdict;
+}
+
+ProbeVerdict evaluate_probe(const RequestDefinition& def, std::string_view wire_key,
+                            const CompleteResponse& response, const EvalContext& ctx) {
+    ProbeVerdict verdict;
+    Evaluation& e = verdict.evaluation;
+    e.retry_after = read_throttle(ThrottleSource::RetryAfter, response.headers, ctx);
+
+    // Fail closed, as evaluate_response does: no finding without a valid definition that declares
+    // `matches` and a valid wire key.
+    if (validate_definition(def).has_value() || !def.matches.has_value() ||
+        !is_wire_key(wire_key)) {
+        probe_unreadable(e);
+        return verdict;
+    }
+
+    LazyBody body{response};
+    VisitBudget budget;
+    decide(def, response, body, budget, /*mutation=*/false, e);
+    if (e.outcome != Out::Delivered)
+        return verdict; // the rules or the table said something else (or the body was unusable)
+
+    // Only a 200 is a complete list; the body must be usable and hold our answer.
+    const Json* doc = response.status == 200 ? body.get() : nullptr;
+    const ProbeMatch& m = *def.matches;
+    const Json* list = doc != nullptr ? pointer_get(*doc, m.result_pointer.ptr) : nullptr;
+    const auto count = list != nullptr ? count_our_rows(*list, m, wire_key) : std::nullopt;
+    if (!count.has_value()) {
+        probe_unreadable(e);
+        return verdict;
+    }
+
+    verdict.finding = *count == 0   ? ProbeFinding::None
+                      : *count == 1 ? ProbeFinding::One
+                                    : ProbeFinding::Many;
+    if (*verdict.finding == ProbeFinding::One && m.reference_pointer.has_value())
+        read_probe_reference(*m.reference_pointer, list->front(), response.headers, verdict);
     return verdict;
 }
 

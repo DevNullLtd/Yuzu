@@ -10,6 +10,7 @@
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -131,7 +132,7 @@ enum class CredentialCheck : int {
 ///
 /// Pinned `: int` like `CredentialCheck`, so a forward declaration elsewhere names the same type.
 enum class CredentialReadMode : int {
-    /// The held-open stream pump's tick: the process-local API-token cache (60 s) and the
+    /// The MCP stream pumps' tick: the process-local API-token cache (60 s) and the
     /// engine-principal liveness cache (15 s) may answer, and a revoke handled by another
     /// replica is seen only when they age out (#4766, #2367).
     kCached,
@@ -154,8 +155,8 @@ inline constexpr std::chrono::milliseconds kSessionConfirmationFreshness{5000};
 /// window.
 ///
 /// `kNone` runs the identical adjudication as `kSlide` (the absolute expiry, the idle verdict
-/// including the authoritative re-read, the account gate and the cache-epoch guarded insert) and
-/// skips ONLY the two writes that record activity: the in-memory slide of `last_activity_at` /
+/// including the authoritative re-read and the account gate). It fills a cold cache entry and never
+/// replaces one, and it skips the two writes that record activity: the in-memory slide of `last_activity_at` /
 /// `steady_last_activity`, and the durable `SessionStore::touch_activity` mirror. A held-open
 /// stream that rechecks its cookie every tick uses it, so an open page cannot keep an idle
 /// session alive (#7815).
@@ -278,6 +279,16 @@ struct Session {
     /// field to decide whether a session is an engine: use `is_engine()` below.
     /// Never infer principal kind from the shape of `username`.
     std::string principal_kind{"human"};
+
+    /// True when `role` is the user floor because the account's role could not be read (the auth
+    /// store failed), not because the account holds that role. Set only by
+    /// `AuthRoutes::synthesize_token_session`, only for a human token session whose
+    /// `AuthManager::get_user_role` answered `DbError`; never set for a missing or invalid
+    /// account, and never persisted (token sessions are synthesized per request). The floor stays
+    /// in force. Its one reader is the legacy branch of `AuthRoutes::require_permission_impl`,
+    /// which answers a retryable 503 instead of a 403 when this is set and the admin role it
+    /// would have refused for was the thing that could not be read.
+    bool role_unread{false};
 
     /// True iff this session authenticates as an ADR-0031 engine principal.
     /// The canonical engine-session discriminator (#2343): every decision, gate
@@ -804,6 +815,14 @@ enum class SsoProvisionOutcome : std::uint8_t {
     kWriteFailed,      ///< any other store failure (pool, SQL, embedded NUL)
 };
 
+/// What one SSO sign-in's write did to the account's administrator-group record (#5182): the
+/// recorded group before and after, empty when nothing is recorded. Equal values are not a
+/// transition (a re-assertion of the same group only refreshes the time).
+struct SsoAdminFactChange {
+    std::string previous_group;
+    std::string stored_group;
+};
+
 /// Outcome of `AuthManager::update_role_checked` (#4966), the demotion twin of `RemoveUserOutcome`.
 enum class UpdateRoleOutcome : std::uint8_t {
     Updated,                  ///< the role now equals the requested one (written, or already so)
@@ -1096,6 +1115,18 @@ public:
     /// call this.
     void age_session_generation_refresh_for_test(std::chrono::milliseconds age);
 
+    /// TEST-ONLY: shrink the ledger of admitted sessions (see `session_ledger_max_`).
+    void set_session_ledger_max_for_test(std::size_t max);
+
+    /// TEST-ONLY: shrink `signed_out_unadmitted_max_`.
+    void set_unadmitted_sign_out_max_for_test(std::size_t max);
+
+    /// TEST-ONLY: installs a callback fired in `persist_new_session` after the durable row is
+    /// written and before the cache insert, with NO lock held.
+    void set_mint_pre_cache_hook_for_test(std::function<void()> hook) {
+        mint_pre_cache_hook_for_test_ = std::move(hook);
+    }
+
     /// TEST-ONLY: run `fn` (no lock held) when a generation poll has found a change, before the
     /// cache is cleared, so a test can read in that span (#7815). Production code MUST NOT call
     /// this.
@@ -1222,17 +1253,24 @@ public:
     /// never match; both return nullopt before any cache or store access. `touch` says whether
     /// a valid answer counts as activity (`SessionTouch`); the verdict is the same either way.
     ///
-    /// `unreadable`, when non-null, is set to true if the nullopt came from a session or account
-    /// store read that could not be completed, and to false otherwise. The return value does not
-    /// change: an unreadable store never yields a session.
+    /// `unreadable`, when non-null, is set to true if the nullopt says nothing about the session
+    /// (its row, or its account's state, could not be read), and to false otherwise: a definite
+    /// "no" is absent, expired, idled out on a row that was read, an inactive account, or a
+    /// session this server was told to end (see `session_ledger_`), readable store or not. An
+    /// unreadable store never yields a session.
     ///
     /// `confirmation_age`, when non-null, is set to how long ago the database confirmed the
     /// answer: zero for a session just read from the store (and for the store-less deployment),
     /// otherwise the age of the last successful session-generation poll, which is what a cache
     /// hit or an unreadable answer rests on. Reading it costs no database round trip.
-    std::optional<Session>
-    validate_session(const std::string& token, SessionTouch touch, bool* unreadable = nullptr,
-                     std::chrono::milliseconds* confirmation_age = nullptr) const;
+    ///
+    /// `unnarrowed` is the sign-out's own read (`POST /logout`): it leaves every unanswered read
+    /// unreadable (the sign-out must not answer as signed out for a session the full record could
+    /// not take), and it alone may still admit a session in `signed_out_unadmitted_`.
+    std::optional<Session> validate_session(const std::string& token, SessionTouch touch,
+                                            bool* unreadable = nullptr,
+                                            std::chrono::milliseconds* confirmation_age = nullptr,
+                                            bool unnarrowed = false) const;
 
     /// Authoritative read of `token`'s durable MFA proof for the approver freshness gate
     /// (#6079). Always goes to `SessionStore::find` (never the validate cache), so a cached
@@ -1266,7 +1304,8 @@ private:
     /// silent grant.
     std::optional<Session>
     validate_session_durable(const std::string& token, bool idle_enabled, SessionTouch touch,
-                             bool* unreadable, std::chrono::milliseconds* confirmation_age) const;
+                             bool* unreadable, std::chrono::milliseconds* confirmation_age,
+                             bool sign_out_read) const;
 
     /// Account gate for a session built from a store row (the only way a session reaches the
     /// `validate_session_durable` cache). Closed three-way on `auth_source`: `local` is
@@ -1274,7 +1313,8 @@ private:
     /// test wiring only); `oidc` and `saml` pass (their principal need not be a local
     /// account); ANY other value, empty included, is refused. On every refusal the cache entry
     /// for `key` is also erased, so a copy cached before a stale-distrust window cannot flip
-    /// a refusal back to a grant when trust returns. Called with no lock held.
+    /// a refusal back to a grant when trust returns. `unreadable` as on `validate_session`: set
+    /// when the refusal is only that the account store could not be read. Called with no lock held.
     [[nodiscard]] bool session_account_admits(const std::string& key, const Session& session,
                                               bool* unreadable) const;
 
@@ -1288,6 +1328,41 @@ public:
     /// another replica / from a copied cookie, so the caller MUST NOT report a
     /// clean logout — adversarial-round blocker #3).
     [[nodiscard]] bool invalidate_session(const std::string& token);
+
+    /// What an explicit sign-out achieved.
+    enum class SignOut {
+        kDone,        ///< gone: deleted, or absent and the existence read failed or was skipped
+        kNoSession,   ///< the store answered that there is no such session: nothing to delete
+        kRefusedHere, ///< the delete failed: this server refuses the session from now on
+        kNotDone,     ///< the delete failed and this server has no record of the session to mark
+    };
+    /// The explicit sign-out (`POST /logout`), and only that: `invalidate_session`, plus, when
+    /// the durable delete fails and this server has a record of the session, it refuses the
+    /// session until its absolute expiry or a restart, readable store or not; with no record it
+    /// returns kNotDone and refuses nothing. Calling it again retries the delete. No other way
+    /// of ending a session refuses one like this.
+    ///
+    /// `store_unreadable_this_request` is true when the caller has already found the session or
+    /// its account unreadable for this very request. The "does this row exist" read is then
+    /// skipped and the delete is attempted at once: the read would most likely fail again, and
+    /// each repeat holds a web worker for a further store timeout. When the delete succeeds the
+    /// outcome is kDone, never kNoSession, even if the row was already absent (the store has
+    /// answered again, or another server deleted it): that delete advances the store generation,
+    /// so every server drops its cache, and the caller writes an `auth.logout` row for it.
+    [[nodiscard]] SignOut sign_out_session(const std::string& token,
+                                           bool store_unreadable_this_request);
+    /// True when this server has admitted this cookie and still has its record (see
+    /// `session_ledger_`), ended sessions included. Never asks the store.
+    [[nodiscard]] bool session_admitted_here(const std::string& token) const;
+    /// The account this server admitted this cookie as, from the same record; empty when there is
+    /// none. Never asks the store. A sign-out retry that finds the session already refused here
+    /// has nothing to resolve, so this is how its audit row still names the account.
+    [[nodiscard]] std::string session_admitted_username(const std::string& token) const;
+    /// A sign-out of a cookie this server never admitted, taken while the store could not be
+    /// read for it. The caller has already applied the same-site rule. Memory only: this server
+    /// then refuses the cookie on every read but the sign-out's own, so a retry deletes the row.
+    /// At most `signed_out_unadmitted_max_` entries; when full, nothing changes.
+    void record_unadmitted_sign_out(const std::string& token);
 
     /// Outcome of `invalidate_user_sessions`. The in-memory `count` is the
     /// number of session cookies erased; `db_persisted` is true iff the
@@ -1441,6 +1516,19 @@ public:
     [[nodiscard]] std::optional<bool>
     holds_active_administrator_grant(const std::string& username) const;
 
+    /// Is the local account `username` ACTIVE (the same active-only predicate session admission
+    /// uses)? `nullopt` = could not be answered (no AuthDB, or the read failed): a hold, never a
+    /// yes.
+    [[nodiscard]] std::optional<bool> account_is_active(const std::string& username) const;
+
+    /// Is the local account `username`'s role column `admin`? The record submit admission reads
+    /// under RBAC-off (`get_user_role`), not the `Administrator` grant row. Same answer as
+    /// `get_user_role`: with an AuthDB it is read from the database on every call; without one
+    /// (config-file mode) from the in-memory user table. `Role::admin` is true, any other role and
+    /// an unknown or removed account (`NotFound`) are false, and a store error (`DbError`) is
+    /// `nullopt`: a hold, never a yes.
+    [[nodiscard]] std::optional<bool> holds_local_admin_role(const std::string& username) const;
+
     /// Bool wrapper over `remove_user_checked` (GUARDED: it delegates). It has no production
     /// caller (production uses the checked form); it exists for tests. True iff `Removed`. Every refusal, absence and
     /// failure (including `RemovedSessionWipeFailed`, which was `false` before this wrapper
@@ -1502,6 +1590,9 @@ public:
     /// If set, user operations go through the DB instead of config file.
     /// If not set, falls back to config file I/O (backwards compatible).
     void set_auth_db(yuzu::server::AuthDB* db) { auth_db_ = db; }
+    /// Is a durable account store (AuthDB) attached? False only for a bare manager in a unit test
+    /// or config-file mode; the server refuses to boot without one.
+    [[nodiscard]] bool has_auth_db() const noexcept { return auth_db_ != nullptr; }
 
     /// Set the durable session store (HA WS-1/1a, ADR-2002 §4). When set,
     /// operator sessions are written-through to Postgres and validated
@@ -1586,11 +1677,14 @@ public:
     /// specific SSO audit row's `display=`/`email=` detail field instead (see
     /// /auth/callback's `audit_log_for_principal` calls). A durable directory
     /// is tracked in #1852.
+    /// `resolved_admin_group`, when non-null, receives the group this session was minted
+    /// `admin` through, or empty for `user`: the one admin decision of the sign-in (#5182).
     std::string create_oidc_session(const std::string& display_name, const std::string& email,
                                     const std::string& oidc_sub, const std::string& iss,
                                     const std::vector<std::string>& groups = {},
                                     const std::string& admin_group_id = {},
-                                    std::chrono::system_clock::time_point mfa_verified_at = {});
+                                    std::chrono::system_clock::time_point mfa_verified_at = {},
+                                    std::string* resolved_admin_group = nullptr);
 
     /// Create an ephemeral session for a verified SAML assertion's NameID.
     /// Role: admin if `groups` contains `admin_group` (exact match), user
@@ -1618,13 +1712,20 @@ public:
     /// values parsed from the same XSW-verified assertion (empty when the
     /// `--saml-name-attribute`/`--saml-email-attribute` flags are unset). They
     /// only derive `Session::display_name` (name -> email -> raw NameID,
-    /// mirroring `create_oidc_session`); email is never stored durably, and
-    /// neither is ever an identity/authz/SCIM-linkage input.
+    /// mirroring `create_oidc_session`). The name also seeds the SAML account row's display
+    /// name; the email is never written to the account row (it can be the session's display
+    /// name for the life of the session). Neither is ever an identity/authz/SCIM-linkage input.
     std::string create_saml_session(const std::string& name_id, const std::string& entity_id,
                                     const std::vector<std::string>& groups = {},
                                     const std::string& admin_group = {},
                                     const std::string& saml_display_name = {},
                                     const std::string& saml_email = {});
+
+    /// Forwards to `AuthDB::clear_sso_admin_fact`; true with no AuthDB or on success. A false
+    /// answer means the record may still stand. Same lock-ordering contract as
+    /// `provision_sso_identity`.
+    [[nodiscard]] bool clear_sso_admin_fact(const std::string& principal,
+                                            SsoAdminFactChange* fact_change);
 
     /// #1852 — auto-provision (or refresh) a durable `users` row for an
     /// OIDC-authenticated principal, so JIT admin elevation (which reads
@@ -1641,24 +1742,44 @@ public:
     ///
     /// `idp_admin_group` is the administrator group the sign-in resolved admin
     /// through, or empty when it resolved `user` for any reason. The caller
-    /// derives it from the SAME decision the session was minted with, never a
-    /// second one. A non-empty value is recorded with the database clock, an
-    /// empty one clears the record (see `AuthDB::upsert_sso_identity`).
+    /// passes what `create_oidc_session` reported in `resolved_admin_group`,
+    /// never a second derivation. A non-empty value is recorded with the
+    /// database clock, an empty one clears the record; an inactive row, or one
+    /// written by a newer sign-in, does not take an assertion (see
+    /// `AuthDB::upsert_sso_identity`). `fact_change`, when non-null, is filled on
+    /// a successful durable write, for the caller's transition audit row.
     ///
     /// Outcome: `kOk` (written, or no durable store), `kInvalidPrincipal` (the
     /// store refused the id shape: no row can exist, the sign-in proceeds) or
     /// `kWriteFailed` (any other store failure: the caller MUST refuse the
     /// sign-in and invalidate the session it just minted, because a demoting
     /// sign-in whose write failed would leave an earlier administrator record
-    /// in place). SAML is NOT wired to this method yet: it has no durable
-    /// `users` row, so a SAML session cannot elevate (JIT elevation's
-    /// identity-source guard, auth_routes.cpp, fails closed on the absent
-    /// row), a separate follow-up (docs/auth-architecture.md).
-    [[nodiscard]] SsoProvisionOutcome provision_sso_identity(const std::string& principal,
-                                                             const std::string& iss,
-                                                             const std::string& sub,
-                                                             const std::string& display_name,
-                                                             const std::string& idp_admin_group);
+    /// in place). This method is OIDC only; a SAML sign-in writes its row through
+    /// `provision_saml_identity` below.
+    [[nodiscard]] SsoProvisionOutcome
+    provision_sso_identity(const std::string& principal, const std::string& iss,
+                           const std::string& sub, const std::string& display_name,
+                           const std::string& idp_admin_group,
+                           SsoAdminFactChange* fact_change = nullptr);
+
+    /// The SAML twin: write (or refresh) the durable `users` row of a SAML-authenticated
+    /// principal, so the row an account's state is read from exists for every SSO identity (the
+    /// service-token creator check judges a `saml:` creator by it, as it does an `oidc:` one).
+    /// Forwards to `AuthDB::upsert_sso_identity(..., "saml", "")`: `iss` is the SAML entity id,
+    /// `sub` the NameID, and no administrator-group fact is recorded (SAML records none: the
+    /// empty value is the "not attested" direction). First sign-in INSERTs `role='user'`,
+    /// `elevation_eligible=false`; later sign-ins refresh only the display name and last-seen
+    /// time and never touch role, eligibility or `is_active`, as for OIDC. The row grants no
+    /// elevation: the `/api/v1/elevate` handler refuses a SAML session outright.
+    ///
+    /// Same lock-ordering contract as `provision_sso_identity` (call it after
+    /// `create_saml_session` returns, never from inside it) and the same outcome contract: `kOk`
+    /// (written, or no durable store) and `kInvalidPrincipal` let the sign-in proceed, anything
+    /// else refuses it and the caller invalidates the session it just minted.
+    [[nodiscard]] SsoProvisionOutcome provision_saml_identity(const std::string& principal,
+                                                              const std::string& entity_id,
+                                                              const std::string& name_id,
+                                                              const std::string& display_name);
 
     const std::filesystem::path& config_path() const { return cfg_path_; }
 
@@ -1762,6 +1883,9 @@ public:
     // -- Crypto primitives (platform-abstracted) --------------------------
 
     static std::vector<uint8_t> random_bytes(std::size_t n);
+    /// `random_bytes` into a buffer the caller owns (so a secret is never in an unwiped copy).
+    /// Throws on CSPRNG failure.
+    static void random_fill(std::span<uint8_t> out);
     static std::string bytes_to_hex(const std::vector<uint8_t>& v);
     static std::vector<uint8_t> hex_to_bytes(const std::string& hex);
     static std::string pbkdf2_sha256(const std::string& password, const std::vector<uint8_t>& salt,
@@ -2226,6 +2350,76 @@ private:
     /// As `drop_cached_session_locked`, for every cached session of `username`. Returns
     /// how many entries were erased. The epoch advances even when none were.
     std::size_t drop_cached_user_sessions_locked(const std::string& username) const;
+
+    // ── Which sessions still get the unreadable-store grace ─────────────────────────────────
+    //
+    // `validate_session` reports `unreadable` when the store cannot say whether a session is
+    // live, and an open event stream then keeps running for a grace window. A session this
+    // replica was TOLD to end, or has itself read as gone, must not get that window, and the
+    // validate cache cannot remember it (a revoke erases the entry, and the generation poll
+    // clears the whole map). So every admission records token key -> account here. An entry
+    // turns clean only on an admission that asked the store (a mint or a store read) with no
+    // invalidation during it, never on a cache hit. A key this replica never admitted has no
+    // entry and stays "unknown": no stream of it is open here. Guarded by `mu_`.
+    //
+    // A sign-out whose durable delete failed (`sign_out_session`) is stronger: the session is
+    // refused outright (kSignedOut). A cookie with no entry gets no entry here for that; its
+    // sign-out goes to `signed_out_unadmitted_`, so that junk cookies cannot take the place of
+    // admitted sessions.
+    //
+    // Bound: an entry is kept until its session's absolute expiry (pruned every
+    // kSessionLedgerPruneEvery inserts) and there are at most kSessionLedgerMax. A session that
+    // does not fit is logged, and until it would have expired every key WITHOUT an entry is
+    // refused the grace (fail closed: a revoke of an unrecorded session could not be told apart).
+    enum class GraceState : std::uint8_t {
+        kClean,     ///< admitted, and no revocation seen since
+        kDoubtful,  ///< not confirmed since a cache invalidation: no grace until a later
+                    ///< uncontested admission that asks the store
+        kEnded,     ///< signed out, revoked, idled out or read as gone: never grace again
+        kSignedOut, ///< signed out here and the delete failed: refused outright
+    };
+    struct SessionLedgerEntry {
+        std::string username;
+        std::chrono::steady_clock::time_point expires;
+        GraceState state{GraceState::kDoubtful};
+    };
+    static constexpr std::size_t kSessionLedgerMax = 100'000;
+    static constexpr std::size_t kSessionLedgerPruneEvery = 1024;
+
+    /// Record that `key` was admitted as `s`. `confirmed`: this admission asked the store and no
+    /// cache invalidation ran since it started (`session_cache_epoch_` unchanged). Caller holds
+    /// `mu_` exclusively.
+    void note_session_admitted_locked(const std::string& key, const Session& s,
+                                      bool confirmed) const;
+    /// `key` is gone for good. No-op without an entry. Caller holds `mu_` exclusively.
+    void mark_session_ended_locked(const std::string& key) const;
+    /// A sign-out or revoke of one session: mark it ended and drop it from the cache. Called
+    /// whether or not the durable delete succeeded. Caller holds `mu_` exclusively.
+    void end_session_locked(const std::string& key) const;
+    /// The revoke-all form, by account. Every path that ENDS an account's sessions calls this,
+    /// never `drop_cached_user_sessions_locked` alone (that one is for changes the sessions
+    /// survive, such as an elevation clear). Returns the number of cache entries erased.
+    std::size_t end_user_sessions_locked(const std::string& username) const;
+    /// False when an unreadable answer for `key` must be reported as a definite refusal.
+    /// Takes `mu_` (shared); caller must NOT hold it.
+    [[nodiscard]] bool session_grace_allowed(const std::string& key) const;
+
+    mutable std::unordered_map<std::string, SessionLedgerEntry> session_ledger_;
+    mutable std::size_t session_ledger_inserts_ = 0;
+    mutable std::chrono::steady_clock::time_point session_ledger_untracked_until_{};
+    std::size_t session_ledger_max_ = kSessionLedgerMax;
+
+    // Token hash (fixed size) -> the time no session can outlive (`record_unadmitted_sign_out`).
+    // An entry leaves when the sign-out completes or, once expired, to make room; a live one is
+    // never evicted. Guarded by `mu_`.
+    static constexpr std::size_t kSignedOutUnadmittedMax = 10'000;
+    mutable std::unordered_map<std::string, std::chrono::steady_clock::time_point>
+        signed_out_unadmitted_;
+    std::size_t signed_out_unadmitted_max_ = kSignedOutUnadmittedMax;
+    std::chrono::steady_clock::time_point signed_out_unadmitted_prune_at_{};
+    bool signed_out_unadmitted_full_logged_ = false;
+
+    std::function<void()> mint_pre_cache_hook_for_test_;
 
     // Non-owning pointer to AuthDB; if set, persistence goes through DB.
     yuzu::server::AuthDB* auth_db_ = nullptr;

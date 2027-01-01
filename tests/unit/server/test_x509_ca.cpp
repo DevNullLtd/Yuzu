@@ -29,11 +29,14 @@
 #include <openssl/x509_vfy.h>
 
 #include <algorithm>
+#include <array>
+#include <barrier>
 #include <chrono>
 #include <cstddef>
 #include <cstdlib>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace yuzu::server::pki;
@@ -765,6 +768,58 @@ TEST_CASE("x509_ca: build CRL over revoked serials", "[pki][crl]") {
     REQUIRE_FALSE(empty->empty());
 }
 
+// #11194. Coverage of concurrent issuance, NOT the guard against a call to
+// X509V3_EXT_conf_nid: TSan sees that race only when the first use in the process is
+// concurrent, and earlier cases here run first. tests/test_no_openssl_classic_conf_lexical.py
+// is the guard.
+TEST_CASE("x509_ca: CA, leaf and CRL can be built on several threads at once (#11194)",
+          "[pki][ca][leaf][crl][concurrency]") {
+    constexpr std::size_t kThreads = 6;
+    struct Result {
+        bool ca = false;
+        bool leaf_chains = false;
+        bool crl = false;
+    };
+    std::array<Result, kThreads> results{};
+    std::barrier gate{static_cast<std::ptrdiff_t>(kThreads)};
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (auto& r : results) {
+        threads.emplace_back([&r, &gate] {
+            // No Catch2 macro on these threads: a throw here would terminate the shard.
+            gate.arrive_and_wait();
+            try {
+                const auto key = generate_private_key(KeyAlgo::EcP256);
+                if (!key)
+                    return;
+                CaParams p;
+                p.subject = {"Concurrent CA", "Yuzu"};
+                p.validity = validity_years_from_now(1);
+                const auto cert = self_sign_ca(*key, p);
+                r.ca = cert.has_value();
+                if (!cert)
+                    return;
+                LeafParams lp;
+                lp.subject = {"leaf", "Yuzu"};
+                lp.validity = validity_days_from_now(30);
+                lp.usage.client_auth = true;
+                const auto leaf = issue_leaf(*cert, *key, KeyAlgo::EcP256, lp);
+                r.leaf_chains = leaf && verify_chain(leaf->cert_pem, *cert);
+                r.crl = build_crl(*cert, *key, {}, validity_days_from_now(7), 1).has_value();
+            } catch (...) {
+                // The slot keeps its false fields, which fail below.
+            }
+        });
+    }
+    for (auto& t : threads)
+        t.join();
+    for (const auto& r : results) {
+        CHECK(r.ca);
+        CHECK(r.leaf_chains);
+        CHECK(r.crl);
+    }
+}
+
 TEST_CASE("x509_ca: build_crl fails closed on a bad serial", "[pki][crl][security]") {
     auto ca = make_test_ca();
     // A non-hex serial must abort CRL generation, never be silently dropped
@@ -853,6 +908,63 @@ TEST_CASE("x509_ca: cert_matches_key pairs a cert with its private key",
     // Garbage in → false (fail closed), never a throw/crash.
     REQUIRE_FALSE(cert_matches_key("not a cert", ca.key));
     REQUIRE_FALSE(cert_matches_key(ca.cert, "not a key"));
+}
+
+TEST_CASE("x509_ca: csr_proves_cert_key accepts only a genuine CSR made with the certificate's key",
+          "[pki][security][wp01]") {
+    auto ca = make_test_ca();
+    const auto csr_for = [](const std::string& key) {
+        CsrParams cp;
+        cp.subject = {"agent-1", "Yuzu"};
+        auto csr = make_csr(key, cp);
+        REQUIRE(csr);
+        return *csr;
+    };
+    auto key = generate_private_key(KeyAlgo::EcP256);
+    auto other = generate_private_key(KeyAlgo::EcP256);
+    REQUIRE((key && other));
+    const std::string csr = csr_for(std::string(*key));
+    LeafParams lp;
+    lp.subject = {"agent-1", "Yuzu"};
+    lp.validity = validity_days_from_now(30);
+    lp.usage = LeafUsage{.client_auth = true};
+    auto leaf = sign_csr(csr, ca.cert, ca.key, lp);
+    REQUIRE(leaf);
+
+    CHECK(csr_proves_cert_key(csr, leaf->cert_pem));
+    CHECK(csr_proves_cert_key(csr_for(std::string(*key)), leaf->cert_pem)); // a new CSR, same key
+    CHECK_FALSE(csr_proves_cert_key(csr_for(std::string(*other)), leaf->cert_pem));
+
+    // The right public key under a broken signature: what somebody who knows only the (public)
+    // certificate could assemble. The last DER byte belongs to the signature.
+    const auto broken = [&] {
+        BIO* in = BIO_new_mem_buf(csr.data(), static_cast<int>(csr.size()));
+        X509_REQ* req = PEM_read_bio_X509_REQ(in, nullptr, nullptr, nullptr);
+        BIO_free(in);
+        REQUIRE(req != nullptr);
+        unsigned char* der = nullptr;
+        const int len = i2d_X509_REQ(req, &der);
+        X509_REQ_free(req);
+        REQUIRE(len > 0);
+        der[len - 1] ^= 0x01;
+        BIO* out = BIO_new(BIO_s_mem());
+        PEM_write_bio(out, "CERTIFICATE REQUEST", "", der, len);
+        OPENSSL_free(der);
+        char* p = nullptr;
+        const long n = BIO_get_mem_data(out, &p);
+        std::string pem(p, static_cast<std::size_t>(n));
+        BIO_free(out);
+        return pem;
+    }();
+    REQUIRE(broken.starts_with("-----BEGIN CERTIFICATE REQUEST-----"));
+    REQUIRE(broken.size() == csr.size()); // only the signature differs, so it is the signature check
+    CHECK_FALSE(csr_proves_cert_key(broken, leaf->cert_pem));
+
+    CHECK_FALSE(csr_proves_cert_key("", leaf->cert_pem));
+    CHECK_FALSE(csr_proves_cert_key("garbage", leaf->cert_pem));
+    CHECK_FALSE(csr_proves_cert_key(csr, ""));
+    CHECK_FALSE(csr_proves_cert_key(csr, "garbage"));
+    CHECK_FALSE(csr_proves_cert_key(csr + std::string(kMaxCsrPemBytes, ' '), leaf->cert_pem));
 }
 
 TEST_CASE("x509_ca: cert_is_ca distinguishes CA certs from leaves",

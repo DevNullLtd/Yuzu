@@ -105,10 +105,14 @@ class ContractShapedParameters(unittest.TestCase):
         params = ir.synthesise_params(self.real("security.certificates.protocols").parameters,
                                       def_id="security.certificates.protocols")
         self.assertEqual(params, {"family": "all"})
-        action = (ROOT / "agents" / "plugins" / "certificates" / "src" / "protocols_action.hpp").read_text(encoding="utf-8")
-        # every spelling the parser compares against, read from the source with no seed: removing `all` from
-        # parse_protocols_request (the `family == "all"` line) turns this red
-        accepted = set(re.findall(r'family (?:==|!=) "(\w+)"', action))
+        src = ROOT / "agents" / "plugins" / "certificates" / "src"
+        action = (src / "protocols_action.hpp").read_text(encoding="utf-8")
+        model = (src / "protocols_model.hpp").read_text(encoding="utf-8")
+        # every spelling the parser takes, read from the source with no seed: `all` from parse_protocols_request
+        # (the `family == "all"` line, removing it turns this red) and the rest from the one token(Family) table
+        table = re.search(r"constexpr std::string_view token\(Family \w+\) \{(.*?)\n\}", model, re.S)
+        self.assertIsNotNone(table)
+        accepted = set(re.findall(r'family == "(\w+)"', action)) | set(re.findall(r'case Family::\w+:\s*return "(\w+)";', table.group(1)))
         self.assertEqual(accepted, {"all", "tls", "ssh", "ipsec"})
         self.assertIn(params["family"], accepted)
 
@@ -131,6 +135,15 @@ class ContractShapedParameters(unittest.TestCase):
         self.assertEqual(walk, {"source_kinds": "trust"})
         self.assertIn(walk["source_kinds"], accepted)
         self.assertNotIn(walk["source_kinds"], ("disk", ""))
+
+    def test_imprint_find_gets_one_valid_sha256_digest(self):
+        # parse_find_request refuses any non-hex character with bad_digests, so the real definition's `digests`
+        # is one 64-hex digest, the seeded file's when there is a seed.
+        d = self.real("crossplatform.imprint.find")
+        params = ir.synthesise_params(d.parameters, def_id=d.id)
+        self.assertEqual(params, {"digests": "0" * 64})
+        with mock.patch.dict(ir._SEED, {"sha256": "ab" * 32}):
+            self.assertEqual(ir.synthesise_params(d.parameters, def_id=d.id), {"digests": "ab" * 32})
 
     def test_no_rule_synthesises_a_budget_value_for_echo_configure(self):
         # Any db_budget_bytes value is a real write of the agent's Echo budget (the documented

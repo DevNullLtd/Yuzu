@@ -31,24 +31,34 @@
 ///
 /// What render() builds:
 ///   - path: each segment is a pack constant used as is, a variable encoded as one path segment,
-///     or the wire key; then joined under `path_prefix` (join_and_canonicalise). A constant that
-///     is "." or holds ".." is refused (Path): the join alone would accept "..." and "a..b".
+///     or the wire key (a body-carried class A key or a class C key only); then joined under
+///     `path_prefix` (join_and_canonicalise). A constant that is "." or holds ".." is refused
+///     (Path): the join alone would accept "..." and "a..b".
 ///   - query: `name=value` joined by "&" after a "?", in definition order, values percent-encoded;
-///     no query, no "?". The path and query together are at most kMaxPathAndQueryBytes.
+///     no query, no "?". A key filter value (KeyFilter) is built as `field=<wire key>`
+///     (build_equality_filter) and percent-encoded as one value, so the check request of a class C
+///     mutation holds `name=field%3Dkey`. A key filter renders only in a query value of a read
+///     with `matches`, and anywhere else it is BadDefinition. The path and query together are at
+///     most kMaxPathAndQueryBytes.
 ///   - headers: in definition order, each value the concatenation of its parts. A variable part is
 ///     checked for control and non-ASCII bytes, then the WHOLE value is checked (control bytes,
 ///     non-ASCII bytes, a leading or trailing space) and held to kMaxHeaderValueBytes. An empty
-///     value is allowed. A wire-key header carrier is added after them, once.
+///     value is allowed. A class A header carrier adds the wire key as one more header after them,
+///     once; a class C mutation and a read with `matches` add no header.
 ///   - body: present exactly when the definition has a body template. A placeholder
 ///     {"$var":"<name>"} becomes a JSON string, number or boolean by the variable's type, and
-///     {"$wire_key":true} becomes the wire key as a string; every other part of the template is
-///     copied, except that a number is written in the canonical form of the JSON library (1.10
-///     becomes 1.1, 1e2 becomes 100.0). Keys are sorted and the text is compact, so equal input
-///     gives equal bytes. The bound kMaxRequestBodyBytes is on the RENDERED bytes: the writer
-///     counts as it goes and stops as soon as the count passes it. `content_type` is set exactly
-///     when there is a body, and the headers never hold a Content-Type.
-///   - the wire key is used only by a definition with a receiver-dedup guarantee, which needs a
-///     valid key (is_wire_key); any other definition ignores `wire_key` and never writes it.
+///     {"$wire_key":true} becomes the wire key as a string, and {"$request_id":true} becomes
+///     `RenderInput::request_id` as a string (BadServerValue when it is not a valid id); every
+///     other part of the template is copied, except that a number is written in the canonical form
+///     of the JSON library (1.10 becomes 1.1, 1e2 becomes 100.0). Keys are sorted and the text is
+///     compact, so equal input gives equal bytes. The bound kMaxRequestBodyBytes is on the RENDERED
+///     bytes: the writer counts as it goes and stops as soon as the count passes it. `content_type`
+///     is set exactly when there is a body, and the headers never hold a Content-Type.
+///   - the wire key is used only by a keyed definition: a class A or class C mutation, or a read
+///     with `matches` (a GET read). It needs a valid key (is_wire_key), else BadWireKey. A class
+///     C mutation carries the key in the body and may also carry it as one path segment, as a
+///     body-carried class A key does; neither adds a header. A read with `matches` carries it in
+///     its key filter only. Any other definition ignores `wire_key` and never writes it.
 ///   - the auth check never applies a credential: see AuthInjection.
 ///
 /// Which fault wins when several apply: render runs these phases in order and returns the first
@@ -110,7 +120,11 @@ struct RenderInput {
     std::string_view path_prefix; ///< the connection's path prefix ("" or "/" is the root)
     AuthInjection auth;
     const VariableValues& variables;
-    std::string_view wire_key; ///< used only by a definition with a receiver-dedup guarantee
+    std::string_view wire_key; ///< used only by a keyed definition (see the file comment)
+    /// The id of the request being sent: the value of a {"$request_id":true} body leaf. Empty by
+    /// default. A definition without that placeholder ignores it; one with it needs a valid
+    /// wire-key-shaped value (is_wire_key) or render refuses with BadServerValue.
+    std::string_view request_id{};
 };
 
 /// Why a request was not rendered. `kCount` is the number of codes, not a code.
@@ -121,13 +135,14 @@ enum class RenderFault : std::uint8_t {
     Encode,              ///< a value is refused by the path, query or JSON encoder
     Path,                ///< the path is not a canonical path under the prefix
     PathAndQueryTooLong, ///< more than kMaxPathAndQueryBytes
-    BadWireKey,          ///< a keyed definition was given no valid wire key
+    BadWireKey,          ///< a keyed definition (class A, class C, a probe read) has no valid key
     BodyTooLarge,        ///< the rendered body is over kMaxRequestBodyBytes
     HeaderValue,         ///< a header value is refused, or is over kMaxHeaderValueBytes
     AuthHeaderClash,     ///< the auth header is also a header of the request
-    BadAuthHeader, ///< auth header name: scheme takes none, or connection_header_allowed fails
-    BadDefinition, ///< the definition cannot be rendered as written (not validated)
-    Unimplemented, ///< an enumerator with no case (the sweep tests catch this)
+    BadAuthHeader,  ///< auth header name: scheme takes none, or connection_header_allowed fails
+    BadServerValue, ///< a value the server supplies (the request id) is empty or not a valid id
+    BadDefinition,  ///< the definition cannot be rendered as written (not validated)
+    Unimplemented,  ///< an enumerator with no case (the sweep tests catch this)
     kCount,
 };
 
@@ -157,6 +172,8 @@ enum class RenderFault : std::uint8_t {
         return "auth_header_clash";
     case RenderFault::BadAuthHeader:
         return "bad_auth_header";
+    case RenderFault::BadServerValue:
+        return "bad_server_value";
     case RenderFault::BadDefinition:
         return "bad_definition";
     case RenderFault::Unimplemented:

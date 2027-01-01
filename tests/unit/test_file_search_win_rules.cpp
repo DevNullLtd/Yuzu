@@ -160,6 +160,7 @@ TEST_CASE("windows root: label split, volume root path and profile root labels",
     CHECK(volume_root_path(std::string("Volume{") + kGuidLower + "}") ==
           std::string("\\\\?\\Volume{") + kGuidLower + "}\\");
     CHECK(volume_root_path("nonsense").empty());
+    CHECK(volume_root_path("\xC3:").empty()); // a non-ASCII byte before the colon is no drive letter
 
     CHECK(profile_root_label("/C:", "C:\\", "C:\\Users\\alice") == "/C:/Users/alice");
     CHECK(profile_root_label("/C:", "C:\\", "C:\\Users/alice\\") == "/C:/Users/alice");
@@ -935,6 +936,44 @@ TEST_CASE("windows_mount_table: a blocked query keeps its own outcome when it en
     REQUIRE(table.has_value()); // 6 s is over the 5 s bound but the budget is not spent: the volume is unreadable
     CHECK(table->entries.at(0).fstype == std::string(fsr::kUnreadableVolume));
     CHECK(inside.allowances == std::vector<std::chrono::milliseconds>{5s});
+}
+
+TEST_CASE("named_root_mount_table: one entry, and the stop flag is asked before and after the volume query",
+          "[file_search][win_rules]") {
+    FakeVolumes world;
+    const auto ask = [inner = world.ask()](const Label& label) { return inner(label.volume, 5s); };
+    const auto table = named_root_mount_table("/C:", ask, [] { return false; });
+    REQUIRE(table.has_value());
+    REQUIRE(table->entries.size() == 1);
+    VolumeFacts facts;
+    facts.has_guid = true;
+    facts.guid_path = "\\\\?\\Volume{C:}\\";
+    const auto want = mount_entry_of("C:", facts);
+    CHECK(table->entries[0].mount_point == want.mount_point);
+    CHECK(table->entries[0].root == want.root);
+    CHECK(table->entries[0].fstype == "NTFS");
+    CHECK(world.asked == std::vector<std::string>{"C:"});
+
+    world.asked.clear();
+    CHECK_FALSE(named_root_mount_table("/C:", ask, [] { return true; }).has_value());
+    CHECK(world.asked.empty());
+
+    // the flag is set while the query runs: the answer is not used
+    CHECK_FALSE(named_root_mount_table("/C:", ask, [&world] { return !world.asked.empty(); }).has_value());
+    CHECK(world.asked.size() == 1);
+
+    CHECK_FALSE(named_root_mount_table("C:", ask, [] { return false; }).has_value()); // malformed: no ask
+    CHECK(world.asked.size() == 1);
+
+    for (const bool refused : {false, true}) {
+        FakeVolumes silent;
+        silent.blocked = {"C:"};
+        silent.not_asked = refused;
+        CHECK_FALSE(named_root_mount_table(
+                        "/C:", [inner = silent.ask()](const Label& label) { return inner(label.volume, 5s); },
+                        [] { return false; })
+                        .has_value());
+    }
 }
 
 // ---- the refusal maps ----

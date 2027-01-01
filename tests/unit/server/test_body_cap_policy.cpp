@@ -20,6 +20,8 @@
 
 #include "body_cap_httplib.hpp"
 #include "body_cap_policy.hpp"
+#include "guardian_baseline_ops_types.hpp"
+#include "outbound_connection_admin.hpp"
 #include "dex_score_policy_form.hpp"
 #include "post_read_stage_test_support.hpp"
 #include "data_export.hpp"
@@ -34,6 +36,7 @@
 #include <httplib.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <array>
@@ -47,6 +50,7 @@
 #include <format>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <optional>
 #include <set>
 #include <string>
@@ -228,6 +232,15 @@ constexpr ExpectedResolution kExpected[] = {
     // lookalike sibling nor the guardian_rule_authoring prefix swallows it.
     {"POST",   "/api/v1/guaranteed-state/policy-generation/raise",     1u * 1024, false, "guardian_policy_generation"},
     {"POST",   "/api/v1/guaranteed-state/policy-generation-evil/raise", 4u * 1024 * 1024, false, "default"},
+    // body_cap_policy.hpp guardian_baseline row: the Guardian Baseline create, update, deploy and
+    // delete routes (rest_api_v1.cpp). ANY method. A name, a description and up to 500 rule ids: 256 KiB. A
+    // segment-boundary probe proves a lookalike sibling does not inherit it.
+    {"POST",   "/api/v1/guaranteed-state/baselines",                   256u * 1024, false, "guardian_baseline"},
+    {"PUT",    "/api/v1/guaranteed-state/baselines/0123456789ab",      256u * 1024, false, "guardian_baseline"},
+    {"GET",    "/api/v1/guaranteed-state/baselines/0123456789ab",      256u * 1024, false, "guardian_baseline"},
+    {"POST",   "/api/v1/guaranteed-state/baselines/0123456789ab/deploy", 256u * 1024, false, "guardian_baseline"},
+    {"DELETE", "/api/v1/guaranteed-state/baselines/0123456789ab",      256u * 1024, false, "guardian_baseline"},
+    {"POST",   "/api/v1/guaranteed-state/baselines-evil",              4u * 1024 * 1024, false, "default"},
     // body_cap_policy.hpp users row — the /api/v1/users REST v1 subtree
     // (#5342 password routes + unlock + elevation-eligibility). ANY method;
     // a segment-boundary probe proves "/api/v1/usersevil" does NOT inherit it.
@@ -307,7 +320,23 @@ constexpr ExpectedResolution kExpected[] = {
     {"POST",   "/api/v1/outbound/connections",                         96u * 1024, true, "outbound_connections"},
     {"PUT",    "/api/v1/outbound/connections/7",                       96u * 1024, true, "outbound_connections"},
     {"POST",   "/api/v1/outbound/connections/7/pause",                 96u * 1024, true, "outbound_connections"},
+    // The stage, promote and discard of a next credential fall under the same row by segment
+    // match: the stage body carries a secret, so each must be measurable too.
+    {"POST",   "/api/v1/outbound/connections/7/credential/stage",      96u * 1024, true, "outbound_connections"},
+    {"POST",   "/api/v1/outbound/connections/7/credential/promote",    96u * 1024, true, "outbound_connections"},
+    {"POST",   "/api/v1/outbound/connections/7/credential/discard",    96u * 1024, true, "outbound_connections"},
+    {"POST",   "/api/v1/outbound/connections/7/credential/test",       96u * 1024, true, "outbound_connections"},
     {"POST",   "/api/v1/outbound/connectionsevil",                     4u * 1024 * 1024, false, "default"},
+    // Outbound requests: a submit body carries the variables of one definition; the same row
+    // covers the list and the get (no body).
+    {"POST",   "/api/v1/outbound/requests",                            1024u * 1024, true, "outbound_requests"},
+    {"GET",    "/api/v1/outbound/requests",                            1024u * 1024, true, "outbound_requests"},
+    {"GET",    "/api/v1/outbound/requests/0b9b1f0e-6f0a-4c36-9f55-0f2f6f3a1111", 1024u * 1024, true, "outbound_requests"},
+    {"POST",   "/api/v1/outbound/requests/0b9b1f0e-6f0a/cancel",       1024u * 1024, true, "outbound_requests"},
+    // The batch submit has its own row (same size, a larger value budget), by segment match.
+    {"POST",   "/api/v1/outbound/requests/batch",                      1024u * 1024, true, "outbound_requests_batch"},
+    {"POST",   "/api/v1/outbound/requests/batchevil",                  1024u * 1024, true, "outbound_requests"},
+    {"POST",   "/api/v1/outbound/requestsevil",                        4u * 1024 * 1024, false, "default"},
     // Catch-all default — ordinary JSON/form traffic.
     {"POST",   "/api/v1/some-ordinary-mutation-route",    4u * 1024 * 1024,   false, "default"},
     {"GET",    "/api/v1/devices",                         4u * 1024 * 1024,   false, "default"},
@@ -349,6 +378,7 @@ constexpr std::string_view kExpectedPathClasses[] = {
     "rbac_role_assignment",
     "rbac_enforcement",
     "guardian_policy_generation",
+    "guardian_baseline",
     "users",
     "dex_score_policy",
     "dex_score_policy_form",
@@ -356,6 +386,8 @@ constexpr std::string_view kExpectedPathClasses[] = {
     "config",
     "crypto_revocation_sources",
     "outbound_connections",
+    "outbound_requests",
+    "outbound_requests_batch",
     "software_curation",
     "software_alias_pack",
     "software_collection_settings",
@@ -514,6 +546,7 @@ TEST_CASE("kBodyCapTable: the row count is locked", "[body_cap]") {
     // role assignment, .claude/plans/rbac-industry-leading-DELIVERY-PLAN.md
     // §2) + rbac_enforcement(1: A1 enforcement enable/disable toggle) +
     // guardian_policy_generation(1: the Guardian policy-generation raise) +
+    // guardian_baseline(1: the Guardian Baseline create and update routes, 256 KiB) +
     // users(1: the /api/v1/users subtree, #5342 password routes) +
     // dex_score_policy(1: the DEX score policy document) +
     // dex_score_policy_form(1: the DEX Scoring tab's form POSTs) +
@@ -522,14 +555,41 @@ TEST_CASE("kBodyCapTable: the row count is locked", "[body_cap]") {
     // crypto_revocation_sources(1: ADR-0070 R1 registered CRL sources, 192 KiB) +
     // software_curation(1: the curation subtree) + software_alias_pack(1: the pack CSV) +
     // software_collection_settings(1: the collection settings subtree) +
-    // software_lifecycle_rules(1: the lifecycle rule import) + removals_epoch_bump(1: the removals feed
-    // epoch bump, 1 KiB) + default(1).
+    // software_lifecycle_rules(1: the lifecycle rule import) + removals_epoch_bump(1: the removals
+    // feed epoch bump, 1 KiB) + default(1).
     // + result_sets(1: POST /api/v1/result-sets, the 200000-value budget of device_ids).
-    // + workflow_execute(1: POST under /api/workflows/, the execute subtree, 4 MiB and 30000 values).
+    // + workflow_execute(1: POST under /api/workflows/, the execute subtree, 4 MiB and 30000
+    // values).
     // + upload_commit(1: POST under /api/v1/uploads/, the commit's small JSON body, 4 KiB).
     // + file_search_jobs(1: the file search job routes, 4 MiB and 12000 values).
     // + outbound_connections(1: the outbound connection routes, 96 KiB and 2000 values).
-    CHECK(std::size(kBodyCapTable) == 49);
+    // + outbound_requests(1: the outbound request routes, 1 MiB and 1000 values).
+    // + outbound_requests_batch(1: the batch submit, 1 MiB and 5000 values).
+    CHECK(std::size(kBodyCapTable) == 52);
+}
+
+// The guardian_baseline row is derived from the write bounds (guardian_baseline_ops_types.hpp),
+// not guessed: rebuild the largest legitimate body, with every string at its limit and every byte
+// one that escapes to six, and pin it under the cap.
+TEST_CASE("resolve_body_cap: the largest legitimate Baseline write fits under its row",
+          "[body_cap][baseline_write]") {
+    using namespace yuzu::server;
+    using namespace yuzu::server::guardian;
+    // Worst case for the two free-text fields: every byte a JSON control escape (\u00XX, 6 bytes).
+    const std::size_t escaped_text = (kBaselineNameMaxBytes + kBaselineDescriptionMaxBytes) * 6;
+    // Each member id is a quoted string of the id bytes plus a comma.
+    const std::size_t members = kBaselineMemberIdsMax * (kBaselineMemberIdMaxBytes + 3);
+    const std::size_t framing = 256; // keys, braces, whitespace
+    const std::size_t largest = escaped_text + members + framing;
+    for (const auto* probe : {"POST", "PUT"}) {
+        const auto row = resolve_body_cap(
+            probe, std::string_view(probe) == "PUT" ? "/api/v1/guaranteed-state/baselines/0123456789ab"
+                                                   : "/api/v1/guaranteed-state/baselines");
+        CHECK(row.path_class == std::string_view{"guardian_baseline"});
+        CHECK(row.max_body_bytes == 256u * 1024);
+        CHECK(largest < row.max_body_bytes);
+        CHECK(row.max_body_bytes <= largest * 3); // a real bound, not the catch-all
+    }
 }
 
 // The dex_score_policy_form row is derived from the document's own limits (body_cap_policy.hpp),
@@ -645,6 +705,18 @@ TEST_CASE("resolve_body_cap: requires_measurable is ON for /mcp/ and upload_sess
     CHECK(resolve_body_cap("POST", "/api/v1/file-search/jobs").requires_measurable);
     CHECK(resolve_body_cap("POST", "/api/v1/outbound/connections").requires_measurable);
     CHECK(resolve_body_cap("POST", "/api/v1/outbound/connections/7/pause").requires_measurable);
+    CHECK(resolve_body_cap("POST", "/api/v1/outbound/connections/7/credential/stage").requires_measurable);
+    CHECK(resolve_body_cap("POST", "/api/v1/outbound/connections/7/credential/promote").requires_measurable);
+    CHECK(resolve_body_cap("POST", "/api/v1/outbound/connections/7/credential/discard").requires_measurable);
+    CHECK(resolve_body_cap("POST", "/api/v1/outbound/connections/7/credential/test")
+              .requires_measurable);
+    CHECK(resolve_body_cap("POST", "/api/v1/outbound/requests").requires_measurable);
+    CHECK(resolve_body_cap("POST", "/api/v1/outbound/requests").max_json_values == 1'000);
+    CHECK(resolve_body_cap("POST", "/api/v1/outbound/requests/batch").requires_measurable);
+    CHECK(resolve_body_cap("POST", "/api/v1/outbound/requests/batch").max_json_values == 5'000);
+    // The longer row outranks the shorter one for the batch path only.
+    CHECK(resolve_body_cap("POST", "/api/v1/outbound/requests/0b9b1f0e-6f0a/cancel")
+              .max_json_values == 1'000);
     CHECK(resolve_body_cap("GET", "/api/v1/file-search/jobs/abc123").requires_measurable);
     CHECK(resolve_body_cap("POST", "/api/v1/file-search/jobs/abc123/cancel").requires_measurable);
     // The bodyless feed read stays on the catch-all, which does not require one.
@@ -2419,4 +2491,101 @@ TEST_CASE("pre-request handler scan: negative controls", "[body_cap][httplib_ver
     CHECK(uses("auto s = R\"x(set_pre_request_handler)x\";") == 0);
     CHECK(uses("my_set_pre_request_handler(f); set_pre_request_handler_2(f);") == 0);
     CHECK_FALSE(code_only("int a; /* open").clean);
+}
+
+// The 96 KiB cap of the outbound connection routes holds the largest body a create or a replace
+// may legally carry, with every member at its longest, including the TLS settings.
+TEST_CASE("body cap: the largest legal outbound connection write is under the cap and the value "
+          "budget",
+          "[body_cap][outbound_connection_routes][outbound_tls]") {
+    using namespace yuzu::server::outbound;
+    // Strings are counted as the JSON text writes them. The secret, the client id and the extra
+    // field values may hold quotes and backslashes, so those three are filled with them and each
+    // byte costs two. Names, hosts and paths hold nothing to escape (an identifier, a DNS name and
+    // canonical paths).
+    nlohmann::json body = nlohmann::json::object();
+    body["slug"] = std::string(64, 'a');
+    body["host"] = std::string(kMaxHostBytes, 'a');
+    body["port"] = 65535;
+    body["path_prefix"] = "/" + std::string(kMaxPathPrefixBytes - 1, 'a');
+    body["auth_scheme"] = "oauth2_client_credentials";
+    body["quota_group"] = std::string(64, 'a');
+    nlohmann::json extra = nlohmann::json::array();
+    for (std::size_t i = 0; i < kMaxOAuthExtraFields; ++i) {
+        nlohmann::json field = nlohmann::json::object();
+        field["name"] = std::string(kMaxOAuthFieldNameBytes, 'a');
+        field["value"] = std::string(kMaxOAuthFieldValueBytes, '"');
+        extra.push_back(std::move(field));
+    }
+    nlohmann::json oauth = nlohmann::json::object();
+    oauth["token_host"] = std::string(kMaxHostBytes, 'a');
+    oauth["token_port"] = 65535;
+    oauth["token_path"] = "/" + std::string(kMaxTokenPathBytes - 1, 'a');
+    oauth["client_auth"] = "form";
+    oauth["scope"] = std::string(kMaxOAuthScopeBytes, 'a');
+    oauth["extra_fields"] = std::move(extra);
+    body["oauth"] = std::move(oauth);
+    nlohmann::json allowed = nlohmann::json::array();
+    for (std::size_t i = 0; i < kMaxAllowedDefinitions; ++i) {
+        nlohmann::json ref = nlohmann::json::object();
+        ref["pack"] = std::string(64, 'a');
+        ref["definition_id"] = std::string(64, 'a');
+        allowed.push_back(std::move(ref));
+    }
+    body["allowed_definitions"] = std::move(allowed);
+    nlohmann::json credential = nlohmann::json::object();
+    credential["user"] = std::string(kMaxCredentialUserBytes, '\\');
+    credential["secret"] = std::string(kMaxCredentialSecretBytes, '\\');
+    body["credential"] = std::move(credential);
+    body["revision"] = std::numeric_limits<std::int64_t>::max();
+
+    // The CA bundle at its size limit, in canonical shape: certificate blocks of 64-column lines,
+    // the last block padded with lines up to the limit. The newlines are the only bytes of it that
+    // the JSON text escapes.
+    std::string bundle;
+    for (std::size_t block = 0; block < kMaxCaCertificates; ++block) {
+        bundle += "-----BEGIN CERTIFICATE-----\n";
+        for (int line = 0; line < 30; ++line)
+            bundle += std::string(64, 'A') + "\n";
+        bundle += "-----END CERTIFICATE-----\n";
+    }
+    REQUIRE(bundle.size() <= kMaxCaBundleBytes);
+    const std::string last_block_tail = "-----END CERTIFICATE-----\n";
+    bundle.resize(bundle.size() - last_block_tail.size());
+    while (bundle.size() + 65 + last_block_tail.size() <= kMaxCaBundleBytes)
+        bundle += std::string(64, 'A') + "\n";
+    bundle += last_block_tail;
+    REQUIRE(bundle.size() <= kMaxCaBundleBytes);
+    REQUIRE(bundle.size() + 65 > kMaxCaBundleBytes); // within one line of the limit
+    // A bundle of the same size with more lines is not possible: every line is at least 26 bytes
+    // with its newline, except the last line of each block, so there are at most this many. Each
+    // newline the built bundle lacks is added as one more byte.
+    const auto newlines = static_cast<std::size_t>(std::ranges::count(bundle, '\n'));
+    const std::size_t most_newlines = kMaxCaBundleBytes / 26 + kMaxCaCertificates;
+    REQUIRE(most_newlines >= newlines);
+
+    nlohmann::json pins = nlohmann::json::array();
+    for (std::size_t i = 0; i < kMaxSpkiPins; ++i)
+        pins.push_back(std::string(kSpkiPinChars - 1, 'A') + "=");
+    nlohmann::json tls = nlohmann::json::object();
+    tls["ca_pem"] = bundle;
+    tls["spki_pins"] = std::move(pins);
+    tls["min_version"] = "1.3";
+    body["tls"] = std::move(tls);
+
+    const std::string text = body.dump();
+    const std::size_t total = text.size() + (most_newlines - newlines);
+    INFO("largest legal body: " << total << " bytes of " << kConnectionBodyMaxBytes);
+    CHECK(total < kConnectionBodyMaxBytes);
+    CHECK(kConnectionBodyMaxBytes - total > 8u * 1024); // room left for a member added later
+
+    // The rows that a create and a replace resolve to hold this body, in bytes and in structural
+    // values.
+    for (const char* method : {"POST", "PUT"}) {
+        const auto row = resolve_body_cap(method, method == std::string_view{"POST"}
+                                                      ? "/api/v1/outbound/connections"
+                                                      : "/api/v1/outbound/connections/7");
+        CHECK(total < row.max_body_bytes);
+        CHECK_FALSE(json_exceeds_value_count(text, row.max_json_values));
+    }
 }

@@ -21,6 +21,7 @@
 
 #include <yuzu/plugin.h>
 
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -329,6 +330,11 @@ public:
     /// when prefer_spark is off / no runtime, matching
     /// outbox_backpressure_drops()'s own shape.
     [[nodiscard]] std::uint64_t io_ceiling_rejections() const;
+    /// #10874: the arm/disarm executor's capacity refusals (attempts) by I/O class,
+    /// indexed File, Registry, Service; all zero when no runtime is wired. Surfaced as
+    /// the yuzu.guardian_io_<class>_{arm,disarm}_rejected_capacity tags.
+    [[nodiscard]] std::array<std::uint64_t, 3> io_arm_capacity_refusals() const;
+    [[nodiscard]] std::array<std::uint64_t, 3> io_disarm_capacity_refusals() const;
 
     /// #4045: cumulative-since-boot count of the channels by which a Spark baseline capture
     /// failed to reach (or may not reach) the #4021 KV record: failed persist passes (one per
@@ -561,10 +567,25 @@ public:
     [[nodiscard]] std::uint64_t rules_rebuilt_unhealthy() const noexcept {
         return rules_rebuilt_unhealthy_.load(std::memory_order_relaxed);
     }
+    /// #10475: pushes the retry-suppression valve turned into a full Reapply (by count or by age),
+    /// counted in apply_rules under mtx_ at the one decide_retry call. Cumulative since process
+    /// start, never reset by a push. Zero while prefer_spark_ is false. Lock-free.
+    [[nodiscard]] std::uint64_t valve_forced_reapplies() const noexcept {
+        return valve_forced_reapplies_.load(std::memory_order_relaxed);
+    }
+    /// #10874: re-arm attempts the agent made itself for rules whose arm expired behind
+    /// congestion (one per reconcile call made by the maintenance tick), whatever the
+    /// outcome; a call that left the rule unarmed because its baseline could not be read is
+    /// not counted. Cumulative since process start. Zero while prefer_spark_ is false. Lock-free.
+    [[nodiscard]] std::uint64_t arm_retries() const noexcept {
+        return arm_retries_.load(std::memory_order_relaxed);
+    }
     /// #5404 (P2): throws caught by the ack-bookkeeping maintenance firewall - the heartbeat
     /// thread's ack drain / generation advance in journal_maintenance_tick, and in apply_rules the
     /// content-id hash, the push-rule id indexing (the duplicate-id pre-scan) and the
-    /// begin_*_application preamble. A throw that recurs every tick
+    /// begin_*_application preamble, plus a throw from the tick's arm retry (#10874): one
+    /// rule's attempt is skipped, or, if choosing the next rule threw, the rest of that
+    /// tick's retries. A drain throw that recurs every tick
     /// repeats the skip of that tick's remaining ack drain. Lock-free; zero is steady state.
     [[nodiscard]] std::uint64_t ack_maint_exceptions() const noexcept {
         return ack_maint_exceptions_.load(std::memory_order_relaxed);
@@ -813,6 +834,12 @@ public:
     /// Defined out-of-line like ack_pending_count_for_test(); takes mtx_. No production caller.
     [[nodiscard]] std::size_t ack_failed_receipt_count_for_test() const;
 
+    /// TEST-ONLY (#10874): retry attempts taken for `rule_id` (nullopt when it has no retry
+    /// state), and the current application's synchronous-failure count. Both take mtx_.
+    [[nodiscard]] std::optional<std::size_t>
+    ack_retry_attempts_for_test(const std::string& rule_id) const;
+    [[nodiscard]] std::size_t ack_sync_failed_count_for_test() const;
+
     /// TEST-ONLY: the #5513 back-off state, read WITHOUT consuming holdoff (generation_report()
     /// consumes it, so it cannot be used to observe it). boot_catchup_failures_for_test() is
     /// the saturating count of failed catch-up applications; boot_report_holdoff_for_test() is
@@ -981,6 +1008,11 @@ public:
     /// tick drains under it); must not re-enter the engine. Null clears it. No production caller.
     void set_ack_drain_after_accounting_hook_for_test(std::function<void(std::string_view)> hook);
 
+    /// TEST-ONLY (#10475, shared with #10476): replaces the clock behind the ack ledger's
+    /// kWedgeSuppressMaxAge, so an engine-level test can spend the safety valve by AGE. Takes
+    /// mtx_. Call before the first push. No production caller.
+    void set_ack_clock_for_test(std::function<std::chrono::steady_clock::time_point()> clock);
+
     /// TEST-ONLY (#5547): whether the CURRENT ack application holds an application-wide latched
     /// failure (this application's own, not the inherited debt). Defined out-of-line like
     /// ack_pending_count_for_test(); takes mtx_. No production caller.
@@ -1031,7 +1063,7 @@ public:
 
     /// TEST-ONLY (#5719): records `why` as the cause a full_sync's scoped detach forced for
     /// `rule_id`, exactly as apply_rules does from detach_rules_except's return. Takes NO lock:
-    /// call it only from a hook that already runs under mtx_ on the apply thread
+    /// call it only from a hook that already runs under mtx_ inside a reconcile
     /// (set_post_attach_hook_for_test). It exists to reach the engine's decision to consult that
     /// record only when attach_rule reported a reason, which no runtime state a Rig can build
     /// pairs with a forced entry. No production caller.
@@ -1426,6 +1458,8 @@ private:
     /// ack_ledger_ (guardian_arm_ack.hpp), which the heartbeat's
     /// journal_maintenance_tick() drains and, once every accepted episode this
     /// generation resolves, advances policy_generation_ from.
+    /// A tick retry (#10874) also answers Inert, with retry_seed_unread_ set, when the
+    /// stored baseline cannot be read.
     enum class ReconcileOutcome { Armed, Accepted, Failed, Inert };
 
     /// THE reconcile op (rung 7): the SOLE per-rule arm/disarm decision point,
@@ -1440,10 +1474,20 @@ private:
     ///
     /// #5718: `emit_verdicts` is the push's census-resync flag. It reaches only the Spark attach (as
     /// GuardianSparkRuntime::VerdictResync); the legacy path ignores it. apply_rules passes the push's
-    /// own flag, the boot re-arm walk always passes false (it replays cached rules, never a server
-    /// request). It is the only bool parameter, so there is no argument-swap hazard.
+    /// own flag; the boot re-arm walk and the tick's arm retry (#10874) always pass false (they
+    /// replay cached rules, never a server request). It is the only bool parameter, so there is no argument-swap hazard.
     ReconcileOutcome reconcile_rule_locked(const yuzu::guardian::v1::GuaranteedStateRule& rule,
                                            bool emit_verdicts);
+
+    /// #10874: the maintenance tick's own re-arm of the rules the ack ledger reports due
+    /// (GuardianArmAckLedger::take_due_retries), through reconcile_rule_locked. mtx_ held.
+    /// One rule at a time, at most kArmRetryMaxPerTick; the batch ends early after
+    /// kArmRetryMaxTickTime, after a rule or baseline read that fails, and once stop() has
+    /// been called. A rule it does not reach is not charged an attempt. It runs on the bare
+    /// heartbeat thread, so nothing is thrown out of it.
+    void retry_expired_arms_locked();
+    /// False when the store could not be read, which ends the batch.
+    bool retry_one_arm_locked(const std::string& rule_id);
 
     /// Unwind a partially-completed wire_spark_engine() attempt, in the
     /// reverse order construction attempted the steps (each step is
@@ -1772,6 +1816,15 @@ private:
     /// rebuild_tally_, which reset at the top of every apply_rules.
     std::atomic<std::uint64_t> rules_skipped_{0};
     std::atomic<std::uint64_t> rules_rebuilt_unhealthy_{0};
+    std::atomic<std::uint64_t> valve_forced_reapplies_{0}; // #10475: see valve_forced_reapplies()
+    std::atomic<std::uint64_t> arm_retries_{0};               // #10874: see arm_retries()
+    /// #10874: set first thing by stop(), before it waits for mtx_, so that a retry batch
+    /// holding the lock ends. Never cleared (stop() is terminal).
+    std::atomic<bool> stop_requested_{false};
+    /// #10874, both under mtx_: a tick retry is in progress, and its baseline read failed (the
+    /// rule was left unarmed).
+    bool tick_retry_{false};
+    bool retry_seed_unread_{false};
     std::atomic<std::uint64_t> lower_generation_refusals_{0}; // #5611: refused lower-label full_sync
     /// Durable lifecycle-audit journal (item 7 PR-Ag). Engine-owned (NOT the runtime: the runtime
     /// must borrow no KvStore); borrows kv_ (the agent owns it and destroys it AFTER the engine).

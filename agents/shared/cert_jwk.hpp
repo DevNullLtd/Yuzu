@@ -18,8 +18,10 @@
  * kty, x), in lexicographic order, no whitespace, the member values exactly as the file spells them. The object
  * id is therefore the SHA-256 of the key's RFC 7638 thumbprint input. Two entries with the same canonical bytes
  * are two results. A member that is not part of the canonical form is not in the bytes: `kid`, `use` and
- * `alg` are copied when they are printable ASCII strings of at most kMaxPropBytes; a string over kMaxPropBytes
- * is not copied and `kid_over`, `use_over` or `alg_over` carries its real length; any other value is empty;
+ * `alg` are copied when they are printable ASCII strings of at most kMaxPiecedPropBytes (the row layer then keeps
+ * one over kMaxPropBytes whole, as a long property, while the long values of the key hold at most that in total); a
+ * string over kMaxPiecedPropBytes is not copied and `kid_over`, `use_over` or `alg_over` carries its real length; any
+ * other value is empty;
  * `x5u` is never read and nothing is fetched. Each `x5c` entry (standard base64 of one certificate) is returned
  * decoded, as certificate DER for the X.509 path, in the `x5c` of its own key.
  *
@@ -32,10 +34,11 @@
  * large, too many values, a `keys` that is not an array or holds too many entries) is not ok and yields nothing. A
  * key member is bounded at kMaxMemberChars and an `x5c` entry at kMaxObjectBytes decoded. An entry of kty `oct` that
  * holds the member `k` refuses the file (the name is a private member, above). An `oct` entry without it and an entry
- * of an unknown kty are no public key this build reads: they yield no key and leave the rest of the file as it is.
- * An entry that is not an object or names no kty, an RSA, EC or OKP entry with a missing or malformed member, and an
- * `x5c` that is not an array or holds an entry that is malformed or over its bound, are left out and set `dropped`:
- * the keys and certificates that did read are still yielded, and the caller reports the file as partial.
+ * of an unknown kty are no public key this build reads: they yield no key and set `dropped`, and the rest of the file is
+ * read. An entry that is not an object or names no kty, an RSA, EC or OKP entry with a missing or malformed member, and an
+ * `x5c` that is not an array or holds an entry that is malformed or over its bound, are left out and set `dropped` too:
+ * the keys and certificates that did read are still yielded, and the caller reports the file as partial. The `x5c` of an
+ * entry whose key is left out is read all the same (its certificates are public): it is a JwkKey with an empty `canonical`.
  *
  * THE BUDGET. `parse_jwk_file` spends the caller's Budget (cert_budget.hpp): one step per value of the scan, per key and
  * per `x5c` entry. The scan is the check for a private member, so a budget that ends it leaves the file unchecked and
@@ -81,9 +84,9 @@ inline constexpr std::size_t kMaxMemberChars = 8192;
 
 /// One accepted public key with what the file says of it.
 struct JwkKey {
-    std::string canonical;          ///< the RFC 7638 canonical bytes
-    std::string kid, use, alg;      ///< the members of that name; empty when absent, not text, not printable or over kMaxPropBytes
-    std::size_t kid_over{0}, use_over{0}, alg_over{0}; ///< the real length of that member when over kMaxPropBytes (its bytes are never copied), else 0
+    yuzu::shared::SecretBytes canonical; ///< the RFC 7638 canonical bytes; empty for an entry whose key was left out (only its x5c is here)
+    std::string kid, use, alg;      ///< the members of that name; empty when absent, not text, not printable or over kMaxPiecedPropBytes
+    std::size_t kid_over{0}, use_over{0}, alg_over{0}; ///< the real length of that member when over kMaxPiecedPropBytes (its bytes are never copied), else 0
     std::vector<yuzu::shared::SecretBytes> x5c; ///< certificate DER of each `x5c` entry of this key that decodes within its bound
 };
 
@@ -195,7 +198,7 @@ class Preflight final : public nlohmann::json_sax<json> {
         return false;
     }
 
-    // a value: the file's own value must be an object, every value below it counts against kMaxValues, and an entry
+    // a value below the file's own object: it counts against kMaxValues (of which that object is the first), and an entry
     // of a `keys` array counts against kMaxKeys
     bool element() {
         if (depth_ == 0)
@@ -259,7 +262,8 @@ class Preflight final : public nlohmann::json_sax<json> {
 
 /// What a key that passed the structural checks is.
 struct KeyFacts {
-    std::string canonical, kty, crv;
+    yuzu::shared::SecretBytes canonical;
+    std::string kty, crv;
     std::size_t bits{0};
 };
 
@@ -294,8 +298,17 @@ struct KeyFacts {
         return std::nullopt;
     KeyFacts f;
     f.kty = *kty;
-    json canon = json::object(); // std::map: members in lexicographic order, dumped without whitespace
-    canon["kty"] = *kty;
+    // The canonical form (members in lexicographic order, no whitespace) is appended into the wiping buffer itself,
+    // never built as a plain string first. Every value in it has passed the base64url decode or is a name of a closed
+    // table, so none needs an escape.
+    const auto write = [&f](std::initializer_list<std::string_view> parts) {
+        std::size_t size = 0;
+        for (const auto part : parts)
+            size += part.size();
+        f.canonical.reserve(size);
+        for (const auto part : parts)
+            f.canonical.append(part);
+    };
     if (*kty == "RSA") {
         const std::string* n = string_member(key, "n");
         const std::string* e = string_member(key, "e");
@@ -308,8 +321,7 @@ struct KeyFacts {
         f.bits = bit_length(nb->view());
         if (f.bits == 0 || bit_length(eb->view()) == 0)
             return std::nullopt;
-        canon["n"] = *n;
-        canon["e"] = *e;
+        write({R"({"e":")", *e, R"(","kty":"RSA","n":")", *n, R"("})"});
     } else {
         const std::string* crv = string_member(key, "crv");
         const std::string* x = string_member(key, "x");
@@ -322,31 +334,30 @@ struct KeyFacts {
         const auto xb = b64url_decode(*x);
         if (!xb || xb->size() != curve->coord_bytes)
             return std::nullopt;
-        canon["crv"] = *crv;
-        canon["x"] = *x;
+        const std::string* y = nullptr;
         if (*kty == "EC") {
-            const std::string* y = string_member(key, "y");
+            y = string_member(key, "y");
             const auto yb = y ? b64url_decode(*y) : std::nullopt;
             if (!yb || yb->size() != curve->coord_bytes)
                 return std::nullopt;
-            canon["y"] = *y;
         }
+        write({R"({"crv":")", *crv, R"(","kty":")", *kty, R"(","x":")", *x, y ? R"(","y":")" : "",
+               y ? std::string_view(*y) : std::string_view{}, R"("})"});
         f.crv = *crv;
         f.bits = curve->bits;
     }
-    f.canonical = canon.dump();
     return f;
 }
 
-/// A `kid`, `use` or `alg` of one key: the member's text when it is a string of at most kMaxPropBytes that is printable
-/// ASCII, and empty otherwise. A string over kMaxPropBytes is empty and its real length is set in `over`, whatever its
+/// A `kid`, `use` or `alg` of one key: the member's text when it is a string of at most kMaxPiecedPropBytes that is printable
+/// ASCII, and empty otherwise. A string over kMaxPiecedPropBytes is empty and its real length is set in `over`, whatever its
 /// bytes (none is copied). The rule is by byte, so no control character of any width (C0, DEL, or C1 as UTF-8)
 /// reaches a row.
 [[nodiscard]] inline std::string bounded_text(const json& key, const char* member, std::size_t& over) {
     const std::string* v = string_member(key, member);
-    if (v && v->size() > kMaxPropBytes)
+    if (v && v->size() > kMaxPiecedPropBytes)
         over = v->size();
-    if (!v || v->size() > kMaxPropBytes ||
+    if (!v || v->size() > kMaxPiecedPropBytes ||
         !std::ranges::all_of(*v, [](unsigned char c) { return c >= 0x20 && c < 0x7f; }))
         return {};
     return *v;
@@ -382,24 +393,23 @@ struct KeyFacts {
                 out.stopped = true;
                 break;
             }
-            const auto facts = detail::check_key(*key);
+            auto facts = detail::check_key(*key);
+            const auto chain = key->find("x5c"); // end() for an entry that is no object
             if (!facts) {
-                // kty `oct` and an unknown kty are the documented skip; every other failed entry is a key that did not read
-                const std::string* kty = key->is_object() ? detail::string_member(*key, "kty") : nullptr;
-                out.dropped = out.dropped || !kty || *kty == "RSA" || *kty == "EC" || *kty == "OKP";
-                continue;
-            }
-            if (!budget.admit_object(facts->canonical.size())) {
+                out.dropped = true; // the key is left out (an oct entry, an unknown kty, a member that did not read)
+                if (chain == key->end())
+                    continue;
+            } else if (!budget.admit_object(facts->canonical.size())) {
                 out.stopped = true;
                 break;
             }
-            JwkKey& out_key = out.keys.emplace_back();
-            out_key.canonical = facts->canonical;
-            out_key.kid = detail::bounded_text(*key, "kid", out_key.kid_over);
-            out_key.use = detail::bounded_text(*key, "use", out_key.use_over);
-            out_key.alg = detail::bounded_text(*key, "alg", out_key.alg_over);
-
-            const auto chain = key->find("x5c");
+            JwkKey& out_key = out.keys.emplace_back(); // an entry without a key still holds its certificates
+            if (facts) {
+                out_key.canonical = std::move(facts->canonical);
+                out_key.kid = detail::bounded_text(*key, "kid", out_key.kid_over);
+                out_key.use = detail::bounded_text(*key, "use", out_key.use_over);
+                out_key.alg = detail::bounded_text(*key, "alg", out_key.alg_over);
+            }
             if (chain == key->end())
                 continue;
             if (!chain->is_array()) {
@@ -451,7 +461,7 @@ struct KeyFacts {
         if (!facts || facts->canonical != text)
             return rec;
         rec.decode = DecodeStatus::ok;
-        rec.walked_as_certificate = true;
+        rec.walked_as_object = true;
         rec.key_alg = facts->kty == "RSA" ? "rsaEncryption" : facts->kty == "EC" ? "ecPublicKey" : facts->crv;
         rec.key_bits = facts->bits;
         rec.fields.push_back(Field{"jwk.kty", FieldType::text, facts->kty, std::nullopt});

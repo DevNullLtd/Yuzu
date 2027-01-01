@@ -439,24 +439,19 @@ std::vector<std::string> enumerate_user_homes(std::vector<PermissionRow>& rows,
     return names;
 }
 
-/// getmntinfo_r_np's shape: a caller-owned array, so no process-wide buffer is shared with the
-/// other getmntinfo callers on the dispatch pool (disk_actions, filesystem_posture). A parameter
-/// so a unit test can supply the table and observe the call.
-using MountFetch = int (*)(struct statfs**, int);
+/// The network mounts of the kernel's table (the shared read_macos_network_mounts: one getmntinfo_r_np(MNT_NOWAIT) call,
+/// the kernel's cache, never a call into a wedged remote server); nullopt when the table cannot be read. A parameter so a
+/// unit test can supply the list and count the calls.
+using MountFetch = std::optional<std::vector<std::string>> (*)();
 
-/// The mount table, once per run, from the kernel's cache: MNT_NOWAIT never calls into a wedged
-/// remote server. If it cannot be read the sources are still read, unguarded, and the run says so
-/// (`mounts:getmntinfo_failed`, CONSTRAINED) rather than claiming a guard it did not have.
-std::vector<std::string> snapshot_mounts(std::vector<PermissionRow>& rows,
-                                         yuzu::shared::ConstraintAccumulator& acc, MountFetch fetch) {
-    struct statfs* raw = nullptr;
-    const int n = fetch(&raw, MNT_NOWAIT);
-    const std::unique_ptr<struct statfs, decltype(&::free)> mnt{raw, &::free};
-    if (n <= 0 || raw == nullptr) {
+/// The mount snapshot, once per run. A table that cannot be read pushes the `mounts:getmntinfo_failed` row
+/// (CONSTRAINED) and answers nullopt: no source is read without the guard.
+std::optional<std::vector<std::string>> snapshot_mounts(std::vector<PermissionRow>& rows,
+                                                        yuzu::shared::ConstraintAccumulator& acc, MountFetch fetch) {
+    auto mounts = fetch();
+    if (!mounts)
         rows.push_back(failure_row("macos", "-", "-", false, "mounts:getmntinfo_failed", acc));
-        return {};
-    }
-    return yuzu::shared::macos_network_mount_points(mnt.get(), n);
+    return mounts;
 }
 
 /// The system db, then each home's db until the run-wide output budget is spent.
@@ -484,15 +479,22 @@ void read_all_sources(std::vector<PermissionRow>& rows, yuzu::shared::Constraint
     }
 }
 
-/// One whole collection: the mount snapshot, then every source. The seam that pins the wiring
-/// (snapshot -> guard -> reads); collect_macos_permissions only supplies the real paths and fetch.
+/// One whole collection: the mount snapshot, then every source when it was read, then the location row. The seam that
+/// pins the wiring (snapshot -> guard -> reads) and holds the whole answer; collect_macos_permissions only supplies the
+/// real paths and fetch.
 void run_collection(std::vector<PermissionRow>& rows, yuzu::shared::ConstraintAccumulator& acc,
                     const std::string& system_db, const std::string& users_dir, MountFetch fetch,
                     macos::ReadBounds bounds = {}) {
     OutputBudget output;
-    bounds.mounts = snapshot_mounts(rows, acc, fetch);
-    output.charge(rows); // the snapshot's failure row, if any
-    read_all_sources(rows, acc, system_db, users_dir, bounds, output);
+    if (auto mounts = snapshot_mounts(rows, acc, fetch)) {
+        bounds.mounts = std::move(*mounts);
+        read_all_sources(rows, acc, system_db, users_dir, bounds, output);
+    }
+
+    // Fixed four-category vocabulary: location has no TCC service at all, so it
+    // ships its own explicit `unsupported` row on EVERY collection -- including when every
+    // TCC.db read above failed -- never silently omitted.
+    rows.push_back({"macos", "-", "location", PermissionState::unsupported, "-", "-", "-", false});
 }
 
 } // namespace
@@ -505,12 +507,8 @@ void run_collection(std::vector<PermissionRow>& rows, yuzu::shared::ConstraintAc
 int collect_macos_permissions(yuzu::CommandContext& ctx) {
     yuzu::shared::ConstraintAccumulator acc;
     std::vector<PermissionRow> rows;
-    run_collection(rows, acc, std::string{kTccDbPath}, std::string{kUsersDir}, ::getmntinfo_r_np);
-
-    // Fixed four-category vocabulary: location has no TCC service at all, so it
-    // ships its own explicit `unsupported` row on EVERY collection -- including when every
-    // TCC.db read above failed -- never silently omitted.
-    rows.push_back({"macos", "-", "location", PermissionState::unsupported, "-", "-", "-", false});
+    run_collection(rows, acc, std::string{kTccDbPath}, std::string{kUsersDir},
+                   &yuzu::shared::read_macos_network_mounts);
     return emit_rows(ctx, rows, acc, false);
 }
 

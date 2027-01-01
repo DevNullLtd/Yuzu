@@ -191,6 +191,21 @@ yuzu_integrations_sync_js_embed = custom_target(
   ],
 )
 
+# Outbound REST engine (PR 2.7): controller for the Integrations "Outbound connections" panel.
+# Symbol: kYuzuIntegrationsOutboundJs (std::string).
+yuzu_integrations_outbound_js_embed = custom_target(
+  'yuzu_integrations_outbound_js_bundle',
+  input: 'static/yuzu-integrations-outbound.js',
+  output: 'yuzu_integrations_outbound_js_bundle.cpp',
+  command: [
+    yuzu_python,
+    files('scripts/embed_js.py'),
+    '@INPUT@',
+    '@OUTPUT@',
+    'YuzuIntegrationsOutboundJs',
+  ],
+)
+
 # PR 9-pre: per-host renderer module + vendored Cytoscape.js 3.33.3 (MIT).
 # Cytoscape ships as ESM minified (cytoscape.esm.min.mjs from the npm
 # tarball) so the importmap entry in viz_host_page_ui.cpp can resolve
@@ -699,7 +714,8 @@ yuzu_server_core_lib = static_library(
    yuzu_tokens_actions_js_embed, yuzu_audit_js_embed,
    cytoscape_js_embed, yuzu_operate_js_embed,
    yuzu_dialog_js_embed, yuzu_integrations_js_embed,
-   yuzu_integrations_sync_js_embed, yuzu_operate_extras_js_embed,
+   yuzu_integrations_sync_js_embed, yuzu_integrations_outbound_js_embed,
+   yuzu_operate_extras_js_embed,
    yuzu_estate_js_embed, yuzu_device_data_js_embed,
    yuzu_groups_js_embed,
    yuzu_system_js_embed,
@@ -716,6 +732,7 @@ yuzu_server_core_lib = static_library(
     'src/agent_registry.cpp',
     'src/agent_service_impl.cpp',
     'src/gateway_service_impl.cpp',
+    'src/gateway_forward_executor.cpp', # batched, bounded, joined gateway command forwarding (one SendCommand per batch)
     'src/gateway_peer_cert.cpp', # gateway-upstream peer authorization: SPKI pin + EKU + validity facts
     'src/gateway_peer_pinset.cpp', # gateway-upstream peer authorization: boot-fixed pin set + loader
     'src/gateway_peer_guard.cpp', # gateway-upstream peer authorization: the guarded service wrapper
@@ -739,11 +756,20 @@ yuzu_server_core_lib = static_library(
     'src/outbound_request_definition.cpp', # outbound REST engine (PR 1.1b): request definition validation (pure leaf; callers: response evaluator, pack loader, request renderer, credential injector)
     'src/outbound_render.cpp', # outbound REST engine (PR 1.1c-1): request renderer and variable digest bytes (pure leaf, no caller yet)
     'src/outbound_retry_after.cpp', # outbound REST engine (PR 1.1c-1): Retry-After delta and HTTP-date reading, horizon (pure leaf, no caller yet)
+    'src/outbound_conditions.cpp', # outbound REST engine: response conditions, true, false or doubt (pure leaf)
     'src/outbound_outcome_rules.cpp', # outbound REST engine (PR 1.1c-2): response evaluator and extraction (pure leaf, no caller yet)
     'src/outbound_pack.cpp', # outbound REST engine (PR 1.2): pack format v1 parser and loader (pure; server.cpp calls it at boot)
     'src/outbound_connection.cpp', # outbound REST engine (PR 1.3): connection types and write validation (pure; caller: the connection store)
     'src/outbound_request.cpp', # outbound REST engine (PR 1.5): request state table, refusals, digests (pure; callers: the request store and the enqueue service)
     'src/outbound_connection_admin.cpp', # outbound REST engine (PR 1.4): connection administration shared by REST and MCP (body, views, destination check, audit detail)
+    'src/outbound_backoff.cpp', # outbound REST engine (PR 1.7): retry delay, capped exponential with full jitter (pure; caller: the sender)
+    'src/outbound_connection_health.cpp', # outbound REST engine (PR 2.7): per-connection health view (pure; callers: the REST read, the MCP read, the panel)
+    'src/outbound_circuit_breaker.cpp', # outbound REST engine (PR 2.2): per-connection circuit breaker (in memory, no I/O; caller: the sender)
+    'src/outbound_submitter_authority.cpp', # outbound REST engine (PR 1.8): the send-time submitter check (caller: the sender wiring)
+    'src/outbound_submitter_authority_reads.cpp', # outbound REST engine (PR 1.8): the production reads behind that check (caller: server.cpp)
+    'src/outbound_submit_batch.cpp', # outbound REST engine: many submits in one call, shape, runner and answer (callers: outbound_request_routes.cpp, mcp_tools_outbound.cpp)
+    'src/outbound_submit_batch_ticket.cpp', # outbound REST engine: the approval ticket of a batch (caller: mcp_server.cpp)
+    'src/outbound_submit_ticket.cpp', # outbound REST engine (PR 1.8): MCP submit arguments, approval ticket subject and gate checks (callers: mcp_server.cpp, mcp_tools_outbound.cpp)
     'src/app_shell.cpp',
     'src/enrolment_render.cpp', # Groups and enrolment page: pure enrolment fragment renderers
     'src/groups_render.cpp', # Groups and enrolment page: pure group tree / detail / members renderers
@@ -826,6 +852,8 @@ yuzu_server_core_lib = static_library(
     'src/management_group_store.cpp',
     'src/api_token_store.cpp',
     'src/token_issuance_gate.cpp', # pre-lock principal-state gate for API-token issuance
+    'src/service_minter_authority.cpp', # what a service-scoped token's minting account can do now
+    'src/exec_visible_facts.cpp', # the store reads behind a session's Execution:Execute visible set
     'src/engine_principal_store.cpp',
     'src/access_review_grant_owner.cpp',
     'src/collection_settings_orphan_owner.cpp', # #7274: ADR-0012 s3 owner reaping a deleted group's collection settings + history
@@ -860,6 +888,7 @@ yuzu_server_core_lib = static_library(
     'src/guardian_form_render.cpp',
     'src/guardian_model.cpp',
     'src/guardian_baseline_model.cpp', # pure shared Baseline read model (GuardianApi baseline reads)
+    'src/guardian_baseline_ops.cpp', # shared Baseline write sequences (create/update/deploy/delete); core only
     'src/guardian_api.cpp', # ADR-0031 WS-A4: the ninth per-family in-process API seam
     'src/dex_alert_router.cpp',
     'src/dex_blast_radius.cpp',
@@ -878,6 +907,8 @@ yuzu_server_core_lib = static_library(
     'src/mcp_tools_crypto.cpp',
     'src/mcp_tools_dex.cpp',
     'src/mcp_tools_outbound.cpp',
+    'src/mcp_tools_outbound_packs.cpp',
+    'src/mcp_tools_guardian_baseline.cpp',
     'src/mcp_transport.cpp',
     'src/compliance_model.cpp',
     'src/compliance_api.cpp', # ADR-0031 WS-A4: the third per-family in-process API seam
@@ -945,6 +976,7 @@ yuzu_server_core_lib = static_library(
     'src/config_write.cpp', # the transport-free core shared by the config routes (legacy + v1) and the MCP get/set_runtime_config tools
     'src/instruction_extras_render.cpp', # Instructions extras: YAML-save merge + library fragment helpers
     'src/integrations_sync_render.cpp', # SYS-5: pure webhook / offload / directory-sync panel renderers
+    'src/outbound_panel_render.cpp', # outbound REST engine (PR 2.7): pure renderer of the Integrations outbound panel
     'src/developer_render.cpp', # System > Developer and API: pure renderers (SYS-4)
     'src/enrollment_directory_model.cpp', # #4031: shared row builders — directory/enrollment/OIDC-config read twins
     'src/cel_eval.cpp',
@@ -982,9 +1014,11 @@ yuzu_server_core_lib = static_library(
     'src/software_licensing_store.cpp',
     'src/software_licensing_ingestion.cpp',
     'src/app_usage_store.cpp',           # Wave 7b PR7b.2
+    'src/protection_store.cpp',          # protection daily-sync source: Postgres store
     'src/certificate_inventory_store.cpp',      # slice-2 PR 2a-2a
     'src/certificate_inventory_ingestion.cpp',  # slice-2 PR 2a-2a
     'src/app_usage_ingestion.cpp',       # Wave 7b PR7b.2
+    'src/protection_ingestion.cpp',      # protection daily-sync source: trust-boundary parser
     'src/app_usage_read_model.cpp',      # Wave 7b PR7b.2 (Rule 1 shared builder)
     'src/device_ci_ingestion.cpp',
     'src/device_inventory_store.cpp',
@@ -993,11 +1027,25 @@ yuzu_server_core_lib = static_library(
     'src/notification_store.cpp',
     'src/webhook_store.cpp',
     'src/outbound_transport.cpp',   # #9380: outbound HTTP transport (no caller yet; the sender lands later)
+    'src/outbound_tunnel.cpp', # outbound REST engine: the CONNECT exchange with a forward proxy (OpenSSL)
+    'src/outbound_proxy.cpp', # outbound REST engine: the forward proxy setting (address, credential header, sign-in address rule; no caller)
+    'src/outbound_tls.cpp', # outbound REST engine: TLS trust settings of a connection (OpenSSL; callers: the connection rules, the connection administration, the store, the transport)
+    'src/outbound_client_identity.cpp', # outbound REST engine: our client certificate and its key file, built for one send (OpenSSL; callers: the transport, the sender, the token source, the credential test, the administration)
     'src/offload_target_store.cpp',
     'src/outbound_request_store.cpp', # outbound REST engine (PR 1.5): request store (Postgres)
-    'src/outbound_sender.cpp', # outbound REST engine (PR 1.6): claim, send intent, settle, recovery, send-time checks
+    'src/outbound_request_retention.cpp', # outbound REST engine (PR 1.10): clock-guarded prune of ended requests and dedup tombstones
+    'src/outbound_sender.cpp', # outbound REST engine (PR 1.6): claim, send intent, settle, recovery, send-time checks; PR 1.7: result table, worker pool
+    'src/outbound_send_pacer.cpp', # outbound REST engine (PR 1.7): in-memory spacing of sends per connection
+    'src/outbound_quota_groups.cpp', # outbound REST engine (PR 2.1): quota group holds and budgets learned from declared response headers (in memory; caller: the sender)
+    'src/outbound_audit_reconciler.cpp', # outbound REST engine (PR 1.7): writes the outcome audit rows that are still owed
+    'src/outbound_replay_preview.cpp', # outbound REST engine (PR 2.4): the next send of a request, rendered without a credential or a send (pure; callers: the resolution service)
+    'src/outbound_resolution_service.cpp', # outbound REST engine (PR 1.9): operator cancel and resolve (service over the request store)
     'src/outbound_enqueue_service.cpp', # outbound REST engine (PR 1.5): enqueue service (no production caller until PR 1.8)
+    'src/outbound_pack_store.cpp', # outbound REST engine: record of every shipped pack version (Postgres; callers: server.cpp at boot and in the closures behind the pack routes and MCP tools, the health routes)
+    'src/outbound_pack_admin.cpp', # outbound REST engine: what the pack store shows, the list and the one version as JSON for REST and MCP (logs a damaged version; callers: outbound_pack_routes.cpp, mcp_tools_outbound_packs.cpp)
     'src/outbound_connection_store.cpp', # outbound REST engine (PR 1.3): connection store (Postgres, SecretCodec)
+    'src/outbound_credential_trial.cpp', # outbound REST engine: the test of a staged OAuth credential (one token call, limits; caller: the connection routes)
+    'src/outbound_token.cpp', # outbound REST engine (PR 3.1): OAuth2 client credentials token source (fetch, cache, single flight; caller: the sender)
     'src/directory_sync.cpp',
     'src/patch_manager.cpp',
     'src/deployment_store.cpp',
@@ -1129,6 +1177,10 @@ yuzu_server_routes_lib = static_library(
     'src/crypto_ui.cpp',      # /crypto slice 1: pure HTML renderers
     'src/revocation_source_routes.cpp',  # R1: /api/v1/crypto/revocation-sources REST twins
     'src/outbound_connection_routes.cpp', # outbound REST engine (PR 1.4): /api/v1/outbound/connections
+    'src/outbound_pack_routes.cpp', # outbound REST engine: /api/v1/outbound/packs, the stored pack versions
+    'src/outbound_request_routes.cpp', # outbound REST engine (PR 1.8): /api/v1/outbound/requests
+    'src/outbound_request_visibility.cpp', # outbound request reads: the one read-scope resolver
+    'src/outbound_resolution_routes.cpp', # outbound REST engine (PR 1.9): /api/v1/outbound/requests/{id}/cancel and /resolve
     'src/preflight_routes.cpp',
     'src/preflight_ui.cpp',
     'src/verify_routes.cpp',
@@ -1153,6 +1205,7 @@ yuzu_server_routes_lib = static_library(
     'src/webhook_routes.cpp',
     'src/offload_routes.cpp',
     'src/integrations_sync_routes.cpp', # SYS-5: the six Integrations read fragments + controller JS route
+    'src/outbound_panel_routes.cpp', # outbound REST engine (PR 2.7): the Integrations outbound panel fragment + controller JS route
     'src/discovery_routes.cpp',
     'src/discover_routes.cpp', # A2 discovery surface: /api/v1/discover/* (Issue 17.1)
     'src/settings_data_ui.cpp', # System > Data and retention page template (SYS-4)
@@ -1315,16 +1368,14 @@ yuzu_drogon_canary_exe = executable(
 # catch) that a pure link step would miss. Suite 'server-checks' because this is
 # a build/link/load structural assertion, not a functional server test — the
 # same suite as the sibling structural checks in tests/meson.build (the pg
-# shard-partition invariant, the mcp-bridge alloc-budget probe). CI executes it
-# on the Windows leg via `--suite server-checks` (ci.yml, where dynamic DLL
-# resolution actually matters) and on the unfiltered nightly ASan/TSan legs;
-# the self-hosted Linux PR/push leg selects server-checks members by name, so
-# there it still builds+links (its primary Linux value) but is not run.
+# shard-partition invariant, the mcp-bridge alloc-budget probe). The Windows leg
+# no longer builds the server (ADR-0035). CI executes it in ci.yml's Linux
+# non-pg half (selected by suite exclusion, and named in that step's
+# `meson test --list` preflight) and on the unfiltered nightly legs.
 # Gated on build_tests for consistency with every other registered test
 # (tests/meson.build is only walked under build_tests); the executable itself
 # still builds whenever build_server is set (its Linux link-check value, like
-# the sibling yuzu_pg_canary). CI legs that RUN this (Windows server-checks,
-# nightly ASan/TSan) enable build_tests to invoke `meson test`.
+# the sibling yuzu_pg_canary).
 if build_tests
   test(
     'drogon build canary',

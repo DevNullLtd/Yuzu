@@ -78,6 +78,9 @@ tus=(
     agents/core/src/process_detail_read.cpp # the Windows process listing: snapshot walk and the limited-handle facts
     agents/core/src/open_descriptor_read.cpp # the bounded read that forwards to the Windows listing, and the portable descriptor model
     agents/core/src/open_descriptor_read_win.cpp # the Windows handle listing: the snapshot, the process open and the probe job
+    agents/core/src/mapped_file_hash.cpp # the digest of a mapped row: its Windows refusals, the NT-name open and the handle tail
+    agents/core/src/mapped_file_read.cpp # the bounded mapped-file listing that forwards to the Windows walk
+    agents/core/src/mapped_file_read_win.cpp # the Windows image-mapping walk: the process open, the regions, names and identities
     agents/plugins/files/src/file_search_plugin.cpp # the Windows descriptor and pin; checks the portable driver, plan and row headers
     agents/plugins/files/src/file_search_shell.cpp # the OS-neutral shell (slot, worker runner, live slice), compiled on every OS
     agents/plugins/certificates/src/protocols_win.cpp # the Windows shell of the protocols report

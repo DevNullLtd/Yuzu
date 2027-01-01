@@ -18,6 +18,7 @@
 #include "local_dispatcher.hpp"
 
 #include "autoruns_catalog.hpp"
+#include "test_getenv.hpp"
 
 #include <cstdlib>
 #include <filesystem>
@@ -59,7 +60,7 @@ std::vector<std::string> fields_of(const std::string& row) {
 }
 
 void require_plugin_or_skip() {
-    if (std::getenv("MESON_BUILD_ROOT") != nullptr) {
+    if (yuzu::test::get_env("MESON_BUILD_ROOT") != nullptr) {
         FAIL("autoruns plugin library not found under meson test -- the plugin did not build, "
              "or link_depends is not forcing it to build before this test runs");
     }
@@ -77,7 +78,7 @@ constexpr const char* kPluginExt = ".so";
 fs::path find_autoruns_plugin() {
     const std::string lib_name = std::string{"autoruns"} + kPluginExt;
     std::vector<fs::path> candidates;
-    if (auto* build_root = std::getenv("MESON_BUILD_ROOT"))
+    if (auto* build_root = yuzu::test::get_env("MESON_BUILD_ROOT"))
         candidates.emplace_back(fs::path{build_root} / "agents" / "plugins" / "autoruns" / lib_name);
     candidates.emplace_back(fs::path{"agents"} / "plugins" / "autoruns" / lib_name);
     candidates.emplace_back(fs::path{".."} / "agents" / "plugins" / "autoruns" / lib_name);
@@ -177,6 +178,17 @@ TEST_CASE("autoruns plugin: list emits a source status per catalog source, every
     const std::string native_id = "mac_system_launchdaemons";
 #else
     const std::string native_id = "lnx_systemd_timers_system";
+#endif
+#if defined(__linux__)
+    // lnx_systemd_timers_system is unsupported by design when systemd is not the running init
+    // (the plugin's own /run/systemd/system test): a container or a non-systemd host has no
+    // native timer source to read, so this check cannot run there.
+    if (std::error_code sd_ec; !std::filesystem::is_directory("/run/systemd/system", sd_ec)) {
+        CHECK(autorun_row_count > 0);
+        SKIP("systemd is not running on this host (/run/systemd/system absent), so the native "
+             "source lnx_systemd_timers_system is correctly unsupported; the host-native check "
+             "runs on a systemd host");
+    }
 #endif
     bool native_supported_with_rows = false;
     for (const auto& r : rows) {

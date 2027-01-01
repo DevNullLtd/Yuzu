@@ -599,7 +599,7 @@ Examined examine_path_impl(const yuzu::shared::local_path::LocalPathGuard& guard
     }
     const std::string resolved = j.resolved.empty() ? path : j.resolved;
     // Existence and size through a descriptor opened with no symlink followed and no read needed.
-    const yuzu::shared::fs_walk::PosixFs fs;
+    const yuzu::shared::fs_walk::PosixFs fs{guard.refused_mounts()};
     const auto st = fs.open_checked_detail(resolved, {.path_only = true, .refuse_pseudo_paths = true});
     if (!st) {
         const auto why = yuzu::ioc::answer_of_open_failure(st.error().status, st.error().refusal, st.error().err);

@@ -2,7 +2,8 @@
 /// Validation of a request definition (PR 1.1b). See outbound_request_definition.hpp for what it
 /// guarantees. Checks run in a fixed order, so the first fault is deterministic: identity and
 /// shape, variables, path, query, headers, body template, unused variables, outcome rules,
-/// extraction, guarantee.
+/// extraction, probe match, guarantee. The one rule that needs the whole set (a class
+/// ProbeReconcile mutation names a probe read of the set) runs in validate_definitions.
 
 #include "outbound_request_definition.hpp"
 
@@ -26,8 +27,9 @@ namespace {
 using Code = DefinitionFaultCode;
 using Json = nlohmann::json;
 
-static_assert(std::variant_size_v<TemplatePart> == 3,
-              "check_part and check_path name every kind of template part");
+static_assert(std::variant_size_v<TemplatePart> == 4,
+              "check_part, check_query and check_headers refuse a kind they do not accept: review "
+              "them when a kind is added");
 
 struct Fail {
     Code code;
@@ -66,17 +68,20 @@ using VarTable = std::unordered_map<std::string_view, const VariableSpec*>;
 /// What validation knows about the definition while it checks one part of it.
 struct Ctx {
     Ctx(const RequestDefinition& d, VarTable v) : def(d), vars(std::move(v)) {
-        if (d.guarantee.has_value() && std::holds_alternative<ReceiverDedupDecl>(*d.guarantee)) {
-            key_in_body =
-                std::get<ReceiverDedupDecl>(*d.guarantee).carrier == KeyCarrier::BodyPointer;
+        if (d.guarantee.has_value()) {
+            if (const auto* dedup = std::get_if<ReceiverDedupDecl>(&*d.guarantee))
+                key_in_body = dedup->carrier == KeyCarrier::BodyPointer;
+            else
+                key_in_body = std::holds_alternative<ProbeReconcileDecl>(*d.guarantee);
         }
     }
 
     const RequestDefinition& def;
     VarTable vars;
-    /// A receiver-dedup mutation whose key is carried in the body: the only kind that may hold a
-    /// wire key, as a whole path segment or at the declared body pointer. A header-carrier
-    /// mutation may not (refused until a pack needs it).
+    /// A receiver-dedup mutation whose key is carried in the body, or a probe-and-reconcile
+    /// mutation (its key is always in the body): the only kinds that may hold a wire key, as a
+    /// whole path segment or at the declared body pointer. A header-carrier mutation may not
+    /// (refused until a pack needs it).
     bool key_in_body = false;
     /// The variables a path, query, header or body placeholder names, noted as they are checked.
     mutable std::unordered_set<std::string_view> used;
@@ -137,10 +142,17 @@ Check check_part(const TemplatePart& part, Pos pos, const Ctx& ctx, const std::s
         return std::nullopt;
     }
     if (std::holds_alternative<WireKeyRef>(part)) {
-        // Only as a whole path segment of a receiver-dedup mutation whose key is carried in the
-        // body. Deliberately refused for the header carrier until a pack needs it.
+        // Only as a whole path segment of a mutation whose key is carried in the body
+        // (receiver-dedup or probe-and-reconcile). Deliberately refused for the header carrier
+        // until a pack needs it.
         return (pos == Pos::Path && ctx.key_in_body) ? std::nullopt
                                                      : fail(Code::WireKeyWithoutClass, where);
+    }
+    if (const auto* k = std::get_if<KeyFilter>(&part)) {
+        // Only the whole value of a query parameter of a probe read, and only a plain column name.
+        return (pos == Pos::Query && ctx.def.matches.has_value() && is_key_filter_field(k->field))
+                   ? std::nullopt
+                   : fail(Code::KeyFilterFault, where);
     }
     return fail(Code::BadPlaceholder, where); // a variant with no value
 }
@@ -160,6 +172,9 @@ Check check_shape(const RequestDefinition& d) {
                             d.method == HttpMethod::Patch;
     if (d.body_template.has_value() && !takes_body)
         return fail(Code::BodyNotAllowed, "body_template");
+    // A probe read is a GET with no variables: nothing a submitter supplied can reach it.
+    if (d.matches.has_value() && (d.method != HttpMethod::Get || !d.variables.empty()))
+        return fail(Code::ProbeMatchFault, "matches");
     if (!mutation) {
         if (d.guarantee.has_value())
             return fail(Code::ReadWithClass, "guarantee");
@@ -262,6 +277,14 @@ Check check_query(const Ctx& ctx) {
         if (auto f = check_part(p.value, Pos::Query, ctx, where + ".value"))
             return f;
     }
+    if (ctx.def.matches.has_value()) {
+        // Exactly one key filter: none finds nothing, two name two keys. A key filter on a
+        // definition without `matches` was refused above.
+        const auto filters = std::ranges::count_if(
+            params, [](const QueryParam& p) { return std::holds_alternative<KeyFilter>(p.value); });
+        if (filters != 1)
+            return fail(Code::KeyFilterFault, "query");
+    }
     return std::nullopt;
 }
 
@@ -289,8 +312,10 @@ Check check_headers(const Ctx& ctx) {
                 return f;
             if (const auto* c = std::get_if<Constant>(&h.value[j]))
                 worst += c->text.size();
+            else if (const auto* v = std::get_if<VariableRef>(&h.value[j]))
+                worst += worst_case_bytes(*ctx.vars.at(v->name));
             else
-                worst += worst_case_bytes(*ctx.vars.at(std::get<VariableRef>(h.value[j]).name));
+                return fail(Code::BadPlaceholder, part_where); // check_part refused it already
         }
         // The value as concatenated may not start or end with a space. The first and last parts
         // that are not an empty constant decide: a constant there is checked here, a variable
@@ -420,6 +445,11 @@ Check BodyWalker::walk(const Json& j, std::size_t depth) {
                 facts.first_wire_key = pointer_of(at);
             return grow(it.key().size() + 3 + 4);
         }
+        if (it.key() == "$request_id") {
+            if (!it->is_boolean() || !it->get<bool>())
+                return fail(Code::BadPlaceholder, kWhere);
+            return grow(it.key().size() + 3 + 4);
+        }
         return fail(Code::BadPlaceholder, kWhere);
     }
     for (const auto& kv : j.items()) {
@@ -463,6 +493,74 @@ Check check_variables_used(const Ctx& ctx) {
     return std::nullopt;
 }
 
+// --- response conditions ----------------------------------------------------------------------
+
+/// A string literal is at most kMaxConstantBytes of clean text; every other literal is as it is.
+bool literal_ok(const RuleLiteral& v) {
+    const auto* text = std::get_if<std::string>(&v);
+    return text == nullptr || (text->size() <= kMaxConstantBytes && is_clean_text(*text));
+}
+
+/// The list may be the root (a body that is an array); the field may not (an element is an object).
+bool element_match_ok(const ElementMatch& m) {
+    return pointer_ok(m.list) && pointer_ok(m.field) && !m.field.text.empty() &&
+           literal_ok(m.equals);
+}
+
+/// The literals `op` takes: one integer for an ordered comparison and for any count, one literal of
+/// any type for `eq` and `ne`, and 1 to kMaxConditionSetLiterals of one type, null excluded, for
+/// `in`, which a count does not take.
+bool literals_ok(ConditionOp op, bool count, const std::vector<RuleLiteral>& values) {
+    if (values.empty() || !std::ranges::all_of(values, literal_ok))
+        return false;
+    const auto& first = values.front();
+    switch (op) {
+    case ConditionOp::Equal:
+    case ConditionOp::NotEqual:
+        return values.size() == 1 && (!count || std::holds_alternative<std::int64_t>(first));
+    case ConditionOp::Less:
+    case ConditionOp::LessOrEqual:
+    case ConditionOp::Greater:
+    case ConditionOp::GreaterOrEqual:
+        return values.size() == 1 && std::holds_alternative<std::int64_t>(first);
+    case ConditionOp::InSet:
+        return !count && values.size() <= kMaxConditionSetLiterals &&
+               !std::holds_alternative<std::monostate>(first) &&
+               std::ranges::all_of(
+                   values, [&](const RuleLiteral& v) { return v.index() == first.index(); });
+    case ConditionOp::kCount:
+        break;
+    }
+    return false;
+}
+
+bool condition_ok(const Condition& c) {
+    if (c.pointer.has_value() == c.count.has_value())
+        return false;
+    if (c.pointer.has_value() ? !pointer_ok(*c.pointer) : !element_match_ok(*c.count))
+        return false;
+    return literals_ok(c.op, c.count.has_value(), c.values);
+}
+
+/// Does `c` name a value the vendor sent, as a rejection of a success status needs?
+bool pins_a_value(const Condition& c) noexcept {
+    return c.pointer.has_value() && (c.op == ConditionOp::Equal || c.op == ConditionOp::InSet);
+}
+
+/// The lists the conditions and the extractions of `d` read, together: see
+/// kMaxConditionListsPerDefinition. The fault names the rules when they alone are over it.
+Check check_list_reads(const RequestDefinition& d) {
+    std::size_t lists = 0;
+    for (const auto& r : d.rules)
+        lists += static_cast<std::size_t>(
+            std::ranges::count_if(r.when, [](const Condition& c) { return c.count.has_value(); }));
+    const char* where = lists > kMaxConditionListsPerDefinition ? "rules" : "extraction";
+    lists += static_cast<std::size_t>(std::ranges::count_if(
+        d.extraction, [](const ExtractionSpec& e) { return e.first.has_value(); }));
+    return lists > kMaxConditionListsPerDefinition ? fail(Code::ConditionFault, where)
+                                                   : std::nullopt;
+}
+
 // --- outcome rules, not-processed statuses, extraction ---------------------------------------
 
 Check check_rule(const OutcomeRule& r, bool mutation, const std::string& where) {
@@ -472,10 +570,13 @@ Check check_rule(const OutcomeRule& r, bool mutation, const std::string& where) 
         return fail(Code::LiteralWithoutPointer, where);
     if (r.pointer.has_value() && !pointer_ok(*r.pointer))
         return fail(Code::BadPointer, where + ".pointer");
-    if (r.literal.has_value()) {
-        const auto* text = std::get_if<std::string>(&*r.literal);
-        if (text != nullptr && (text->size() > kMaxConstantBytes || !is_clean_text(*text)))
-            return fail(Code::BadConstant, where + ".literal");
+    if (r.literal.has_value() && !literal_ok(*r.literal))
+        return fail(Code::BadConstant, where + ".literal");
+    if (r.when.size() > kMaxConditionsPerRule)
+        return fail(Code::ConditionFault, where + ".when");
+    for (std::size_t i = 0; i < r.when.size(); ++i) {
+        if (!condition_ok(r.when[i]))
+            return fail(Code::ConditionFault, std::format("{}.when[{}]", where, i));
     }
     if (r.outcome >= RuleOutcome::kCount)
         return fail(Code::RuleOutcomeNotAllowed, where);
@@ -487,7 +588,8 @@ Check check_rule(const OutcomeRule& r, bool mutation, const std::string& where) 
         break;
     case RuleOutcome::Rejected:
         // The root pointer ("") with no literal matches every JSON body, so it justifies nothing.
-        if (meets_2xx &&
+        // So does a condition that only says what the value is not, or how many there are.
+        if (meets_2xx && std::ranges::none_of(r.when, pins_a_value) &&
             (!r.pointer.has_value() || (r.pointer->text.empty() && !r.literal.has_value())))
             return fail(Code::RejectedOn2xxNeedsPointer, where);
         break;
@@ -497,7 +599,8 @@ Check check_rule(const OutcomeRule& r, bool mutation, const std::string& where) 
             return fail(Code::RuleOutcomeNotAllowed, where);
         break;
     case RuleOutcome::Ambiguous:
-        if (!mutation || meets_2xx)
+        // A success status alone is never unclear; what the body says under it can be.
+        if (!mutation || (meets_2xx && r.when.empty()))
             return fail(Code::RuleOutcomeNotAllowed, where);
         break;
     case RuleOutcome::EffectAssumed:
@@ -582,11 +685,16 @@ Check check_extraction(const Ctx& ctx) {
         case ExtractionSource::JsonPointer:
             // The empty root pointer would read the whole body.
             if (!e.pointer.has_value() || !pointer_ok(*e.pointer) || e.pointer->text.empty() ||
-                !e.header.empty())
+                !e.header.empty() || e.first.has_value())
+                return fail(Code::ExtractionFault, where);
+            break;
+        case ExtractionSource::FirstElement:
+            if (!e.pointer.has_value() || !pointer_ok(*e.pointer) || e.pointer->text.empty() ||
+                !e.header.empty() || !e.first.has_value() || !element_match_ok(*e.first))
                 return fail(Code::ExtractionFault, where);
             break;
         case ExtractionSource::ResponseHeader:
-            if (e.pointer.has_value() || !is_token(e.header) ||
+            if (e.pointer.has_value() || e.first.has_value() || !is_token(e.header) ||
                 is_credential_response_header(e.header))
                 return fail(Code::ExtractionFault, where);
             break;
@@ -595,6 +703,24 @@ Check check_extraction(const Ctx& ctx) {
         }
     }
     return references > 1 ? fail(Code::ExtractionFault, "extraction") : std::nullopt;
+}
+
+// --- probe match -----------------------------------------------------------------------------
+
+/// A probe read's match declaration: the array pointer may be the root, the key and reference
+/// pointers may not (an element holding the key at its own root has no field to read).
+Check check_matches(const Ctx& ctx) {
+    const auto& m = ctx.def.matches;
+    if (!m.has_value())
+        return std::nullopt;
+    if (!pointer_ok(m->result_pointer))
+        return fail(Code::ProbeMatchFault, "matches.result_pointer");
+    if (!pointer_ok(m->key_pointer) || m->key_pointer.text.empty())
+        return fail(Code::ProbeMatchFault, "matches.key_pointer");
+    if (m->reference_pointer.has_value() &&
+        (!pointer_ok(*m->reference_pointer) || m->reference_pointer->text.empty()))
+        return fail(Code::ProbeMatchFault, "matches.reference_pointer");
+    return std::nullopt;
 }
 
 // --- guarantee -------------------------------------------------------------------------------
@@ -634,8 +760,25 @@ Check check_receiver_dedup(const Ctx& ctx, const ReceiverDedupDecl& a, const Bod
         a.same_key_diff >= SameKeyDifferentPayload::kCount)
         return fail(Code::CarrierFault, "guarantee");
     if (a.window < kMinDedupWindow || a.window > kMaxDedupWindow)
-        return fail(Code::BoundOutOfRange, "guarantee.window");
+        return fail(Code::BoundOutOfRange, "guarantee.window_seconds");
     return check_carrier(ctx, a, facts);
+}
+
+/// Class ProbeReconcile: the key is in the body once at the declared pointer, the wait is within
+/// bounds, and the probe is named by a valid id (that the set holds such a read is checked by
+/// validate_definitions).
+Check check_probe_reconcile(const ProbeReconcileDecl& a, const BodyFacts& facts) {
+    if (a.on_absent >= OnAbsent::kCount)
+        return fail(Code::BoundOutOfRange, "guarantee.on_absent");
+    if (a.settle_delay < kMinProbeSettleDelay || a.settle_delay > kMaxProbeSettleDelay)
+        return fail(Code::BoundOutOfRange, "guarantee.settle_delay_seconds");
+    if (!pointer_ok(a.body_pointer))
+        return fail(Code::CarrierFault, "guarantee.body_pointer");
+    if (facts.wire_keys != 1 || !(*facts.first_wire_key == a.body_pointer.ptr))
+        return fail(Code::KeyPointerFault, "guarantee.body_pointer");
+    if (!is_identifier(a.probe))
+        return fail(Code::ProbeReferenceFault, "guarantee.probe");
+    return std::nullopt;
 }
 
 /// The dispatch over GuaranteeClass.
@@ -647,6 +790,8 @@ Check check_guarantee(const Ctx& ctx, const BodyFacts& facts) {
         return check_receiver_dedup(ctx, std::get<ReceiverDedupDecl>(*ctx.def.guarantee), facts);
     case GuaranteeClass::None:
         return std::nullopt;
+    case GuaranteeClass::ProbeReconcile:
+        return check_probe_reconcile(std::get<ProbeReconcileDecl>(*ctx.def.guarantee), facts);
     case GuaranteeClass::kCount:
         break;
     }
@@ -674,6 +819,10 @@ Check check_all(const RequestDefinition& d) {
     if (auto f = check_rules(d))
         return f;
     if (auto f = check_extraction(ctx))
+        return f;
+    if (auto f = check_list_reads(d))
+        return f;
+    if (auto f = check_matches(ctx))
         return f;
     return check_guarantee(ctx, *facts);
 }
@@ -729,6 +878,20 @@ std::optional<DefinitionFault> validate_definitions(std::span<const RequestDefin
         if (!ids.insert(defs[i].id).second)
             return DefinitionFault{defs[i].id, Code::DuplicateId,
                                    std::format("definitions[{}].id", i), i};
+    }
+    // Every member is valid on its own, so a class ProbeReconcile `probe` is a valid id: it must
+    // name a member that is a read with `matches`.
+    std::set<std::string_view> probes;
+    for (const auto& d : defs) {
+        if (d.matches.has_value())
+            probes.insert(d.id);
+    }
+    for (std::size_t i = 0; i < defs.size(); ++i) {
+        if (!defs[i].guarantee.has_value())
+            continue;
+        const auto* decl = std::get_if<ProbeReconcileDecl>(&*defs[i].guarantee);
+        if (decl != nullptr && !probes.contains(decl->probe))
+            return DefinitionFault{defs[i].id, Code::ProbeReferenceFault, "guarantee.probe", i};
     }
     return std::nullopt;
 }

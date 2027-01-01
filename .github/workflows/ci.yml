@@ -818,8 +818,10 @@ jobs:
           bash tests/shell/test_trusted_inputs_validate.sh    # the step that picks the BUILD COMMIT (#2832)
           bash tests/shell/test_release_legs_issue.sh         # release-legs-broken open/comment/close decision (Tier 2b)
           bash tests/shell/test_linux_concurrent_step.sh      # Linux test step: both halves' verdicts, kill switch, cancel/EXIT traps (~45 s)
+          bash tests/shell/test_ghcr_auth.sh                  # /test Phase 2 throwaway DOCKER_CONFIG + GHCR_TOKEN: token never in argv/output, dir removed on signals
           bash tests/shell/test_fork_dynamic_review_validate.sh  # quarantine-ref guard on the hosted fork review (#4471)
           bash tests/shell/test_trusted_fork_purge.sh            # trusted-fork cache-scope purge job (#4471)
+          python3 tests/test_cflite_fetch_corpora.py             # cflite corpora fetched by name; batch stops rather than overwrite one (#10137)
           bash tests/shell/test_vcpkg_baseline_bump.sh           # vcpkg bump PR: self-hosted approval gate + bump inventory
           bash tests/shell/test_cla_environment.sh               # CLA_REPO_ACCESS_TOKEN read only by cla.yml's job in the cla environment
           bash tests/shell/test_check_elf_floor.sh               # Linux ELF floor gate, ADR-2003 S0 (builds fixtures with gcc)
@@ -1297,7 +1299,7 @@ jobs:
       # line further down. Issue #569.
 
       - name: Setup vcpkg
-        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11.6
+        uses: lukka/run-vcpkg@c44e6faf1a63061f4191a7cca2814d3873963165 # v11.7
         with:
           vcpkgDirectory: '${{ github.workspace }}/vcpkg'
           vcpkgGitCommitId: '${{ env.VCPKG_COMMIT }}'
@@ -1534,12 +1536,9 @@ jobs:
           echo "PGCONNECT_TIMEOUT=30" >> "$GITHUB_ENV"
           echo "PGCONNECT_TIMEOUT=30 appended to GITHUB_ENV for the later steps"
 
-      # Verified NOT to select the #3443 Phase 2 'server pg smoke' entry in the
-      # NON-PG half: its --suite list omits server-pg-smoke, and the by-name
-      # line matches none of its six names against it — meson's positional
-      # test-name matching is an EXACT match (fnmatch with no glob characters
-      # in a literal name, mtest.py's tests_from_args), not a substring one.
-      # The pg half (below, in the same step) selects it by name on smoke legs.
+      # The NON-PG half does not select the #3443 Phase 2 'server pg smoke' entry:
+      # `--no-suite server-pg-smoke` excludes it. The pg half (below, in the same
+      # step) selects it by name on smoke legs.
       - name: Test (non-pg + pg halves, concurrent)
         # ═══ CONCURRENCY (this step's shape) ═══
         # Until this change the Linux leg ran three steps back to back:
@@ -1547,8 +1546,8 @@ jobs:
         # min, gcc-15/debug only) or 'Test (pg smoke)' (the other push legs).
         # They share no state but the build dir, so they now run as two
         # background halves of ONE step and the step `wait`s on both:
-        #   - NON-PG half: the two cheap-first flake-retry.py invocations,
-        #     unchanged in selection and width, still OUTSIDE with-test-slot.sh;
+        #   - NON-PG half: one flake-retry.py invocation, 6 wide, over everything
+        #     but the server-pg suites, OUTSIDE with-test-slot.sh;
         #   - PG half: pg_mode=full -> with-test-slot.sh 3 + --suite server-pg at
         #     --num-processes 4 (unchanged); pg_mode=smoke -> 'server pg smoke' by
         #     name, ungated (unchanged). pg_mode was asserted by 'Resolve pg_mode
@@ -1557,9 +1556,8 @@ jobs:
         # (smoke legs' pg half takes seconds) — an estimate, not yet measured; the
         # measurement plan and the revert triggers are in docs/ci-architecture.md
         # "Linux test step: concurrent non-pg and pg halves". Both halves now
-        # share the job's 16 CPUs: up to 4 non-pg workers (the cheap suites; the
-        # server-shard invocation runs 2) alongside up to 4 pg shards, where it
-        # used to be one or the other — watch the #2093 per-shard watchdog and
+        # share the job's 16 CPUs: up to 6 non-pg workers alongside up to 4 pg
+        # shards, where it used to be one or the other — watch the #2093 per-shard watchdog and
         # the spin_until timing flakes.
         #
         # Kill switch: repository variable YUZU_CI_SEQUENTIAL_HALVES=1 runs the
@@ -1570,9 +1568,8 @@ jobs:
         #
         # Failure semantics (concurrent mode): BOTH halves always run to
         # completion (a red non-pg half does not cancel the pg half — the extra
-        # signal is worth the minutes on a run that is red anyway). Within the
-        # non-pg half the cheap-first fail-fast still holds (each half runs under
-        # bash -e). Each half's output is printed, in its own ::group::, the
+        # signal is worth the minutes on a run that is red anyway). Each half
+        # runs under bash -e. Each half's output is printed, in its own ::group::, the
         # moment that half ends (a failing half gets an ::error:: line naming it
         # first), so a red half is visible while the other is still running. The
         # step fails if EITHER half exits non-zero; both exit codes and wall
@@ -1593,17 +1590,17 @@ jobs:
         # Isolation of the two halves inside one build dir (each is load-bearing):
         #   1. meson-logs/testlog.* — two concurrent `meson test` runs would
         #      overwrite each other's testlog.{txt,json,junit.xml}; each
-        #      invocation passes its own --logbase (testlog-nonpg-cheap,
-        #      testlog-nonpg-server, testlog-pg). flake-retry.py reads --logbase
+        #      invocation passes its own --logbase (testlog-nonpg,
+        #      testlog-pg). flake-retry.py reads --logbase
         #      back from its passthrough args and keys its junit classification,
         #      its retry report (<logbase>-flake-retry.json) and its preserved
         #      enumeration junit + stale-file sweep (<logbase>-flake-retry-enum-*)
         #      on it; the duration summary and the 'Finish persistent CI telemetry'
-        #      import take the same names (--logbase). Giving the two non-pg
-        #      invocations distinct bases also ends the old loss where only the
-        #      LAST invocation's junit/flake report reached the telemetry DB.
-        #      All three bases' files (and the legacy default testlog.*) from an
-        #      earlier run in this persistent build dir are removed first thing in
+        #      import take the same names (--logbase). Distinct bases also end
+        #      the old loss where only the LAST invocation's junit/flake report
+        #      reached the telemetry DB. Both bases' files (plus the retired
+        #      testlog-nonpg-cheap and testlog-nonpg-server names and the legacy
+        #      default testlog.*) from an earlier run in this persistent build dir are removed first thing in
         #      the step, so a half (or an invocation) that never ran cannot
         #      upload or import stale ones.
         #   2. ninja — `meson test` runs `ninja` (regen check + meson-test-prereq)
@@ -1620,6 +1617,18 @@ jobs:
         #      print time, not when a test line was written. On a job
         #      timeout/cancel those logs are NOT printed, but they ride the
         #      'Upload meson-logs on test failure or cancel' artifact.
+        #
+        # ═══ NON-PG half ═══
+        # 2026-12-29: ONE invocation at --num-processes 6, replacing two run back
+        # to back (cheap suites 4 wide, then server shards 2 wide), which made
+        # this half the longer one (about 1,150 s against 730 s for the pg half,
+        # gcc-15/debug jobs from 2026-12-22). --no-suite selection also runs two
+        # entries the old name lists omitted ('drogon build canary',
+        # 'reregistration audit budget allocation failure'). Watch the revert
+        # triggers in docs/ci-architecture.md; the width is this one number, plus its pins in
+        # scripts/ci/test_runner_health_check.py and
+        # tests/shell/test_linux_concurrent_step.sh.
+        # The history below describes the two-invocation shape.
         #
         # ═══ NON-PG half: history (carried over from 'Test (non-pg suites)') ═══
         # Split into 2 invocations, cheap-first (fail-fast — bash -e aborts
@@ -1667,8 +1676,8 @@ jobs:
         # above; do not read it as a fix for the classifier cascade.
         #
         # Width history (the Linux push ladder in docs/ci-architecture.md): the
-        # FIRST invocation below (cheap suites) runs --num-processes 4; the second
-        # (server shards) stays at 2. The cap of 2 was set against an UNCAPPED
+        # first invocation (cheap suites) ran --num-processes 4 and the second
+        # (server shards) 2, until 2026-12-29. The cap of 2 was set against an UNCAPPED
         # meson pool sized from cpu_count() on a job confined to 16 logical CPUs;
         # 4 workers is not that oversubscription, but the timing-assertion flakes
         # that cap was meant to stop were never isolated, so watch for them.
@@ -1860,7 +1869,7 @@ jobs:
         #
         # Telemetry note — SUPERSEDED by the concurrency change: every
         # invocation now has its own --logbase, so each one's junit AND its
-        # flake-retry report survive and all three are imported by 'Finish
+        # flake-retry report survive and every one is imported by 'Finish
         # persistent CI telemetry' (--logbase, once per base). Kept for the record
         # (Linux, before this change) — each invocation overwrote meson's single
         # testlog.junit.xml, so only the LAST one's per-suite ci_test_suites
@@ -1985,6 +1994,9 @@ jobs:
           YUZU_TEST_SLOT_TIMEOUT_MIN: "30"
           # Kill switch (repository variable): exactly "1" runs the halves back to back.
           YUZU_CI_SEQUENTIAL_HALVES: ${{ vars.YUZU_CI_SEQUENTIAL_HALVES }}
+          # An oversize-image case (a sparse executable over the 512 MiB cap) that cannot make or run its
+          # fixture FAILs instead of SKIPping (tests/unit/test_helpers.hpp).
+          YUZU_REQUIRE_OVERSIZE_IMAGE_TESTS: "1"
         run: |
           LOGS="$BUILDDIR/meson-logs"
           mkdir -p "$LOGS"
@@ -1994,7 +2006,7 @@ jobs:
           # here can fail. The default-base testlog.* (written by this leg before
           # the per-invocation --logbase names existed) goes too, so the uploaded
           # meson-logs artifact never carries a months-old run's log.
-          for base in testlog-nonpg-cheap testlog-nonpg-server testlog-pg testlog; do
+          for base in testlog-nonpg testlog-nonpg-cheap testlog-nonpg-server testlog-pg testlog; do
             rm -f "$LOGS/$base.txt" "$LOGS/$base.json" "$LOGS/$base.junit.xml" "$LOGS/$base"-flake-retry*
           done
           case "$PG_MODE" in
@@ -2024,16 +2036,24 @@ jobs:
             # and are not captured. Remove once #7872 is root-caused.
             export YUZU_TEST_CRASH_BACKTRACE=1
             rm -f "$YUZU_TEST_PROGRESS_FILE"
-            # docs suite is OS-independent and runs on the Linux leg only; OS-contract
-            # entries carry suite platform (tests/meson.build) and run on every leg.
-            # Duration summary per invocation, not end-of-job (its <logbase>.json was
-            # removed above, so a run that selects no tests warns and skips instead of
-            # re-reporting a stale log). On a red invocation bash -e stops before its
-            # summary; use the uploaded meson-logs artifact locally (#4884).
-            python3 scripts/ci/flake-retry.py --builddir "$BUILDDIR" -- --no-rebuild --logbase testlog-nonpg-cheap --print-errorlogs --num-processes 4 --suite agent --suite docs --suite proto --suite echo --suite gateway --suite platform
-            python3 scripts/ci/test-durations-summary.py --builddir "$BUILDDIR" --label "Linux non-pg (cheap suites)" --logbase testlog-nonpg-cheap
-            python3 scripts/ci/flake-retry.py --builddir "$BUILDDIR" -- --no-rebuild --logbase testlog-nonpg-server --print-errorlogs --num-processes 2 "server unit tests shard A" "server unit tests shard B" "server unit tests shard C" "server unit tests shard D" "mcp bridge teardown allocation budget" "guardian cache allocation-failure sweep" "outbound credential injection freed blocks" "server pg shard partition invariant" "dex link no presentation symbols"
-            python3 scripts/ci/test-durations-summary.py --builddir "$BUILDDIR" --label "Linux non-pg (server shards)" --logbase testlog-nonpg-server
+            # One invocation for everything that is not a [pg] half entry, 6 wide,
+            # so long entries share the workers with short ones; start order comes
+            # from the meson `priority:` values (tests/meson.build). docs suite is
+            # OS-independent and runs on the Linux leg only; OS-contract entries
+            # carry suite platform and run on every leg. There is no cheap-first
+            # fail-fast any more: the whole half runs to the end.
+            # The duration summary reads this invocation's <logbase>.json (removed
+            # above, so a run that selects no tests warns and skips). On a red
+            # invocation bash -e stops before it; use the uploaded meson-logs
+            # artifact locally (#4884).
+            # Selection is by exclusion, so an entry that stops being registered
+            # would just not run. `meson test --list <name>` fails on an unknown
+            # name, so list these first: the server-suite entries this run
+            # selects that carry no docs or platform suite label. Server entries also
+            # labelled docs or platform are not listed.
+            meson test -C "$BUILDDIR" --no-rebuild --list "server unit tests shard A" "server unit tests shard B" "server unit tests shard C" "server unit tests shard D" "mcp bridge teardown allocation budget" "guardian cache allocation-failure sweep" "outbound credential injection freed blocks" "server pg shard partition invariant" "dex link no presentation symbols" "drogon build canary" "reregistration audit budget allocation failure"
+            python3 scripts/ci/flake-retry.py --builddir "$BUILDDIR" -- --no-rebuild --logbase testlog-nonpg --print-errorlogs --num-processes 6 --no-suite server-pg --no-suite server-pg-smoke
+            python3 scripts/ci/test-durations-summary.py --builddir "$BUILDDIR" --label "Linux non-pg" --logbase testlog-nonpg
           }
 
           pg_half() {
@@ -2489,7 +2509,7 @@ jobs:
       # the failing test name when an Erlang eunit run reports
       # `Failed: 1. Passed: 144.` with no surviving `*failed*` marker.
       # Without this artifact we cannot identify which gateway test failed.
-      # Carries the per-invocation testlog-{nonpg-cheap,nonpg-server,pg}.* files
+      # Carries the per-invocation testlog-{nonpg,pg}.* files
       # and each concurrent half's full output (ci-half-{nonpg,pg}.log), which
       # is the only copy of that output when the job is cancelled or times out.
       - name: Upload meson-logs on test failure or cancel
@@ -2535,7 +2555,7 @@ jobs:
           fi
           exit 0
 
-      # --logbase, once per base: the Linux test step's three meson test
+      # --logbase, once per base: the Linux test step's two meson test
       # invocations each run under their own --logbase (see 'Test (non-pg + pg
       # halves, concurrent)'); each base's junit + flake-retry report is imported.
       - name: Finish persistent CI telemetry
@@ -2549,8 +2569,7 @@ jobs:
           --job-name "Linux ${{ matrix.compiler }} ${{ matrix.build_type }}"
           --triplet x64-linux
           --builddir build-linux-${{ matrix.compiler }}-${{ matrix.build_type }}
-          --logbase testlog-nonpg-cheap
-          --logbase testlog-nonpg-server
+          --logbase testlog-nonpg
           --logbase testlog-pg
           --conclusion "$YUZU_CI_CONCLUSION"
 
@@ -2770,7 +2789,7 @@ jobs:
       # writes to the runner's HOME), so the export was dead wiring. Issue #569.
 
       - name: Setup vcpkg
-        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11.6
+        uses: lukka/run-vcpkg@c44e6faf1a63061f4191a7cca2814d3873963165 # v11.7
         with:
           vcpkgDirectory: '${{ github.workspace }}/vcpkg'
           vcpkgGitCommitId: '${{ env.VCPKG_COMMIT }}'
@@ -2981,6 +3000,9 @@ jobs:
           # bam\State\UserSettings, CI run 43294719354, #7637), which SKIPs even with "1"; a refusal to open bam\State
           # for reading has not been measured and still FAILs.
           YUZU_REQUIRE_WINDOWS_REGISTRY_TESTS: "1"
+          # A case whose fixture needs a volume this runner may not give (a stamp the descriptor hash trusts, alternate
+          # data streams) FAILs instead of SKIPping (tests/unit/test_helpers.hpp).
+          YUZU_REQUIRE_OVERSIZE_IMAGE_TESTS: "1"
           # The fixtures' key-name scope (YUZU_TEST_REGISTRY_SCOPE) is the job-level env above.
         run: |
           if [[ "${{ matrix.build_type }}" == "debug" ]]; then
@@ -3001,6 +3023,17 @@ jobs:
           # prior run in this reused (clean:false) build dir, so the "Surface MI-1b..."
           # step below can't present a stale previous run's verdict as this run's own.
           rm -f "build-windows-agent-${{ matrix.build_type }}/log_handoff_multi_image_topology."*.txt
+          # #9604 governance (qe-F4): each test process that runs a Registry chain case
+          # ([r3chain], shard F), or records an inconclusive run (the [9604] held-check
+          # cases, shard B), writes its inconclusive count here at the end of its run
+          # (tests/unit/test_spark_mechanism.cpp, the r3chain report listener), read by the
+          # "Surface the r3chain inconclusive rate" step below. Cleared first: the build dir
+          # is reused, so a stale report would read as this run's. The four runner agents
+          # share one workspace, so a concurrent run of the same build type can still clear
+          # or add files here (accepted, as for MI-1b above: the step is display-only).
+          export YUZU_R3CHAIN_REPORT_DIR="$GITHUB_WORKSPACE/build-windows-agent-${{ matrix.build_type }}/meson-logs"
+          mkdir -p "build-windows-agent-${{ matrix.build_type }}/meson-logs"
+          rm -f "build-windows-agent-${{ matrix.build_type }}/meson-logs/r3chain-inconclusive."*.txt
           # Single-sourced: the guard and the real invocation must select the
           # SAME suites, or the guard certifies a list the real run doesn't
           # actually use (sre Gate 6 finding, governance 2026-08-28) — a
@@ -3103,6 +3136,46 @@ jobs:
             echo '```' >> "$GITHUB_STEP_SUMMARY"
             cat "$newest" >> "$GITHUB_STEP_SUMMARY"
             echo '```' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      # #9604 governance (qe-F4): the Registry chain cases record a run inconclusive (a
+      # SKIP, or a WARN for skipped exact counts) when another job changes HKCU\Software
+      # during the case; CI leaves YUZU_R3_REQUIRE_QUIET unset, so that is never a red.
+      # This step makes the rate visible on every run and notes a high one in the summary
+      # only (no annotation). It never fails the job (continue-on-error, informational):
+      # the 25% line is NOT calibrated against CI history yet, and a hard ceiling waits for
+      # that data.
+      # Retries: flake-retry re-runs a failed shard in a new process, which writes its
+      # own pid-suffixed file, so every file is listed.
+      - name: Surface the r3chain inconclusive rate
+        if: always()
+        continue-on-error: true
+        run: |
+          shopt -s nullglob
+          files=(build-windows-agent-${{ matrix.build_type }}/meson-logs/r3chain-inconclusive.*.txt)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "r3chain: no inconclusive report found (shards B and F may not have run)." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "### Registry chain and held-check cases: inconclusive runs" >> "$GITHUB_STEP_SUMMARY"
+          # Summed over every file before the 25% test: a flake-retry rerun of one case is
+          # its own process and file (cases=1), which alone would read as 100%.
+          tm=0; tn=0
+          for f in "${files[@]}"; do
+            line="$(head -1 "$f")"
+            echo "- $(basename "$f"): $line" >> "$GITHUB_STEP_SUMMARY"
+            # The line is "cases=<M> inconclusive=<N>" (the listener writes nothing else).
+            m="$(sed -n 's/.*cases=\([0-9]*\).*/\1/p' <<<"$line")"
+            n="$(sed -n 's/.*inconclusive=\([0-9]*\).*/\1/p' <<<"$line")"
+            if [ -n "$m" ] && [ -n "$n" ]; then
+              tm=$(( tm + m )); tn=$(( tn + n ))
+            fi
+          done
+          echo "- total: cases=$tm inconclusive=$tn" >> "$GITHUB_STEP_SUMMARY"
+          # Summary only, no annotation, until the rate is calibrated against dev history: light
+          # churn on the rig already gives about 35%, so a warning would fire on most runs.
+          if [ "$tm" -gt 0 ] && [ $(( 4 * tn )) -gt "$tm" ]; then
+            echo "- above 25% (uncalibrated): many Registry chain proofs were inconclusive on this runner" >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: ccache stats + build observability
@@ -3395,7 +3468,7 @@ jobs:
       # Full clean:false incrementality on macOS is a deferred follow-up.
 
       - name: Setup vcpkg
-        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11.6
+        uses: lukka/run-vcpkg@c44e6faf1a63061f4191a7cca2814d3873963165 # v11.7
         with:
           vcpkgDirectory: '${{ github.workspace }}/vcpkg'
           vcpkgGitCommitId: '${{ env.VCPKG_COMMIT }}'
@@ -3465,6 +3538,10 @@ jobs:
         # the Linux/Windows Test steps above. $GITHUB_WORKSPACE is set by the runner
         # agent itself on self-hosted BigMags too, so this absolute path resolves the
         # same way as on the GHA-hosted legs.
+        env:
+          # An oversize-image case (a sparse file over the 512 MiB cap) that cannot make its fixture FAILs
+          # instead of SKIPping (tests/unit/test_helpers.hpp).
+          YUZU_REQUIRE_OVERSIZE_IMAGE_TESTS: "1"
         run: |
           export YUZU_TEST_PROGRESS=1
           export YUZU_TEST_PROGRESS_FILE="$GITHUB_WORKSPACE/build-macos/meson-logs/progress.log"
@@ -3472,9 +3549,11 @@ jobs:
           rm -f "$YUZU_TEST_PROGRESS_FILE"
           # docs suite is OS-independent and runs on the Linux leg only; OS-contract
           # entries carry suite platform (tests/meson.build) and keep running here.
-          # No server suite is registered (no server off Linux, ADR-0035), so
-          # this runs the agent, proto, echo, gateway and platform suites; the
-          # server and its Postgres suites run on Linux only.
+          # No server is built off Linux (ADR-0035). The server-suite entry
+          # 'reregistration audit budget allocation failure' is still registered
+          # here (its guard in tests/meson.build is not under build_server), so
+          # this runs it as well as the agent, proto, echo, gateway and platform
+          # suites; the Postgres suites run on Linux only.
           rm -f build-macos/meson-logs/testlog.json
           python3 scripts/ci/flake-retry.py --builddir build-macos -- --print-errorlogs --timeout-multiplier 2 --no-suite docs
           python3 scripts/ci/test-durations-summary.py --builddir build-macos --label "macOS"
@@ -3931,7 +4010,7 @@ jobs:
             ccache-canary-x64-linux-${{ env.CCACHE_PREV_BUCKET }}
 
       - name: Setup vcpkg
-        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11.6
+        uses: lukka/run-vcpkg@c44e6faf1a63061f4191a7cca2814d3873963165 # v11.7
         with:
           vcpkgDirectory: '${{ github.workspace }}/vcpkg'
           vcpkgGitCommitId: '${{ env.VCPKG_COMMIT }}'

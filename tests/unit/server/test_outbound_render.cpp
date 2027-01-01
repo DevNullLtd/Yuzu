@@ -139,20 +139,50 @@ RequestDefinition mutation_a_header() {
     return d;
 }
 
+/// A class C mutation: the key rides in the body at /ref and is also the last path segment. The
+/// check request is `probe_read()`.
+RequestDefinition probe_mutation() {
+    RequestDefinition d = mutation_d();
+    d.id = "create_probed";
+    d.path_segments = {Constant{"records"}, VariableRef{"item"}, WireKeyRef{}};
+    d.body_template = json::parse(R"({"ref":{"$wire_key":true},"name":{"$var":"item"}})");
+    ProbeReconcileDecl c;
+    c.body_pointer = ptr("/ref");
+    c.probe = "find_record";
+    c.settle_delay = std::chrono::seconds{30};
+    c.on_absent = OnAbsent::Hold;
+    d.guarantee = c;
+    return d;
+}
+
+/// The check request of a class C mutation: GET /records?filter=ref%3D<key>&limit=2, no variables.
+RequestDefinition probe_read() {
+    RequestDefinition d = bare();
+    d.id = "find_record";
+    d.effect = Effect::Read;
+    d.method = HttpMethod::Get;
+    d.guarantee.reset();
+    d.path_segments = {Constant{"records"}};
+    d.query = {QueryParam{"filter", KeyFilter{"ref"}}, QueryParam{"limit", Constant{"2"}}};
+    d.rules = {OutcomeRule{200, 299, std::nullopt, std::nullopt, RuleOutcome::Delivered}};
+    d.matches = ProbeMatch{ptr("/result"), ptr("/ref"), ptr("/id")};
+    return d;
+}
+
 using Vals = VariableValues;
 
 /// render() with the inputs spelled out one by one.
-std::expected<RenderedRequest, RenderFault> go(const RequestDefinition& d, const Vals& v,
-                                               std::string_view prefix = "",
-                                               std::string_view key = "",
-                                               const AuthInjection& auth = {}) {
-    return render(d, RenderInput{prefix, auth, v, key});
+std::expected<RenderedRequest, RenderFault>
+go(const RequestDefinition& d, const Vals& v, std::string_view prefix = "",
+   std::string_view key = "", const AuthInjection& auth = {}, std::string_view request_id = "") {
+    return render(d, RenderInput{prefix, auth, v, key, request_id});
 }
 
 std::optional<RenderFault> fault_of(const RequestDefinition& d, const Vals& v,
                                     std::string_view prefix = "", std::string_view key = "",
-                                    const AuthInjection& auth = {}) {
-    const auto r = go(d, v, prefix, key, auth);
+                                    const AuthInjection& auth = {},
+                                    std::string_view request_id = "") {
+    const auto r = go(d, v, prefix, key, auth, request_id);
     return r ? std::nullopt : std::optional<RenderFault>{r.error()};
 }
 
@@ -735,6 +765,350 @@ TEST_CASE("T33r render wire key: path, body pointer, header carrier", "[outbound
     }
 }
 
+TEST_CASE("T33r render class C: the key rides in the body and the path, no carrier header",
+          "[outbound_render]") {
+    const RequestDefinition c = probe_mutation();
+    REQUIRE_FALSE(validate_definition(c).has_value());
+    // Rendered like a body-carried class A key, and with no extra header.
+    const auto r = go(c, kHello, "/api", "abc-123_X");
+    REQUIRE(r.has_value());
+    CHECK(r->path_and_query == "/api/records/hello/abc-123_X?mode=strict");
+    CHECK(r->body == R"({"name":"hello","ref":"abc-123_X"})");
+    CHECK(r->headers == HeaderList{{"X-Request-Id", "req-hello"}});
+    CHECK(r->content_type == "application/json");
+    // No definition header: no header at all.
+    RequestDefinition bare_c = c;
+    bare_c.headers.clear();
+    const auto rb = go(bare_c, kHello, "", "key_0-9");
+    REQUIRE(rb.has_value());
+    CHECK(rb->headers.empty());
+    // The key in the body only (no path segment) renders too.
+    RequestDefinition body_only = c;
+    body_only.path_segments = {Constant{"records"}};
+    REQUIRE_FALSE(validate_definition(body_only).has_value());
+    CHECK(go(body_only, kHello, "", "k")->path_and_query == "/records?mode=strict");
+    CHECK(go(body_only, kHello, "", "k")->body == R"({"name":"hello","ref":"k"})");
+    // A 1-byte and a 64-byte key.
+    CHECK(go(c, kHello, "", std::string(64, 'K'))->body ==
+          R"({"name":"hello","ref":")" + std::string(64, 'K') + R"("})");
+    // The key is needed whether or not the template holds it.
+    for (const std::string& bad : {""s, std::string(65, 'a'), "a^b"s, "a b"s, "a/b"s, "a.b"s,
+                                   "a\n"s, "caf\xC3\xA9"s, "a\0b"s}) {
+        INFO("key of " << bad.size() << " bytes");
+        CHECK(fault_of(c, kHello, "", bad) == Fault::BadWireKey);
+        CHECK(fault_of(body_only, kHello, "", bad) == Fault::BadWireKey);
+    }
+    RequestDefinition no_template = bare_c;
+    no_template.path_segments = {Constant{"records"}};
+    no_template.body_template.reset();
+    no_template.variables.clear();
+    CHECK(fault_of(no_template, {}, "", "") == Fault::BadWireKey);
+    CHECK_FALSE(fault_of(no_template, {}, "", "good").has_value());
+
+    // Auth: a class C definition has no carrier header, so no auth header name can clash with one;
+    // a clash with one of its own definition headers is still refused.
+    const AuthInjection own{AuthScheme::ApiKeyHeader, "Idempotency-Key"};
+    CHECK_FALSE(fault_of(c, kHello, "", "abc", own).has_value());
+    CHECK(fault_of(c, kHello, "", "abc", {AuthScheme::ApiKeyHeader, "X-Request-Id"}) ==
+          Fault::AuthHeaderClash);
+    // A class A header carrier does clash with the same name.
+    CHECK(fault_of(mutation_a_header(), kHello, "", "abc", own) == Fault::AuthHeaderClash);
+
+    // The key is not echoed where a body-carried key may not go.
+    RequestDefinition in_header = c;
+    in_header.headers = {HeaderTemplate{"X-K", {WireKeyRef{}}}};
+    CHECK(fault_of(in_header, kHello, "", "abc") == Fault::BadDefinition);
+    RequestDefinition in_query = c;
+    in_query.query = {QueryParam{"k", WireKeyRef{}}};
+    CHECK(fault_of(in_query, kHello, "", "abc") == Fault::BadDefinition);
+    RequestDefinition off = c;
+    off.body_template = json::parse(R"({"ref":{"$wire_key":false},"name":{"$var":"item"}})");
+    CHECK(fault_of(off, kHello, "", "abc") == Fault::BadDefinition);
+}
+
+TEST_CASE("T33r render probe read: the key filter is one encoded query value",
+          "[outbound_render]") {
+    const RequestDefinition d = probe_read();
+    REQUIRE_FALSE(validate_definition(d).has_value());
+    const auto r = go(d, {}, "/api", "abc-123_X");
+    REQUIRE(r.has_value());
+    CHECK(r->method == HttpMethod::Get);
+    CHECK(r->path_and_query == "/api/records?filter=ref%3Dabc-123_X&limit=2");
+    CHECK(r->headers.empty());
+    CHECK(r->body.empty());
+    CHECK(r->content_type.empty());
+    // Byte-identical on repeat; a different key changes only the filter.
+    CHECK(go(d, {}, "/api", "abc-123_X")->path_and_query == r->path_and_query);
+    CHECK(go(d, {}, "", "other")->path_and_query == "/records?filter=ref%3Dother&limit=2");
+    // The first and the last query parameter, a 1-byte key and a 64-byte key.
+    RequestDefinition last = d;
+    std::swap(last.query[0], last.query[1]);
+    CHECK(go(last, {}, "", "k")->path_and_query == "/records?limit=2&filter=ref%3Dk");
+    CHECK(go(d, {}, "", std::string(64, 'K'))->path_and_query ==
+          "/records?filter=ref%3D" + std::string(64, 'K') + "&limit=2");
+    // The field name is the pack's, as written.
+    RequestDefinition other = d;
+    other.query[0].value = KeyFilter{"u_Ref2"};
+    CHECK(go(other, {}, "", "k")->path_and_query == "/records?filter=u_Ref2%3Dk&limit=2");
+    // A key breakout never reaches the wire: a bad key is BadWireKey before anything is built.
+    for (const std::string& bad : {""s, std::string(65, 'a'), "a&b=c"s, "a b"s, "a%3Db"s, "a#b"s,
+                                   "a\n"s, "caf\xC3\xA9"s, "a\0b"s}) {
+        INFO("key of " << bad.size() << " bytes");
+        CHECK(fault_of(d, {}, "", bad) == Fault::BadWireKey);
+    }
+    // The key is needed even when the filter is missing from the template.
+    RequestDefinition no_filter = d;
+    no_filter.query = {QueryParam{"limit", Constant{"2"}}};
+    CHECK(fault_of(no_filter, {}, "", "") == Fault::BadWireKey);
+    // The auth header is applied by the transport, as for any read.
+    CHECK_FALSE(fault_of(d, {}, "", "abc", {AuthScheme::ApiKeyHeader, "X-Token"}).has_value());
+    // A read with no `matches` takes no key: the same definition without it ignores the key.
+    RequestDefinition plain = d;
+    plain.matches.reset();
+    plain.query = {QueryParam{"limit", Constant{"2"}}};
+    CHECK(go(plain, {}, "", "")->path_and_query == "/records?limit=2");
+}
+
+TEST_CASE("T33r render key filter: only in a query value of a read with matches",
+          "[outbound_render]") {
+    struct Row {
+        const char* label;
+        std::function<void(RequestDefinition&)> edit;
+        bool validator_refuses = true;
+    };
+    const auto filter_in_query = [](RequestDefinition& d) {
+        d.query = {QueryParam{"filter", KeyFilter{"ref"}}};
+    };
+    const std::vector<Row> rows = {
+        {"a read with no matches",
+         [](RequestDefinition& d) {
+             d.matches.reset();
+         }},
+        {"a bad field: an equals sign",
+         [](RequestDefinition& d) {
+             d.query[0].value = KeyFilter{"a=b"};
+         }},
+        {"a bad field: empty",
+         [](RequestDefinition& d) {
+             d.query[0].value = KeyFilter{""};
+         }},
+        {"a bad field: a digit first",
+         [](RequestDefinition& d) {
+             d.query[0].value = KeyFilter{"1ref"};
+         }},
+        {"a bad field: too long",
+         [](RequestDefinition& d) {
+             d.query[0].value = KeyFilter{std::string(65, 'a')};
+         }},
+        {"a bad field: a percent triplet",
+         [](RequestDefinition& d) {
+             d.query[0].value = KeyFilter{"a%3D"};
+         }},
+        {"matches on a read that is not a GET",
+         [](RequestDefinition& d) {
+             d.method = HttpMethod::Post;
+         }},
+        {"matches on a mutation",
+         [](RequestDefinition& d) {
+             d.effect = Effect::Mutation;
+             d.guarantee = NoGuaranteeDecl{};
+         }},
+        {"a path segment",
+         [](RequestDefinition& d) {
+             d.path_segments.emplace_back(KeyFilter{"ref"});
+         }},
+        {"a header value",
+         [](RequestDefinition& d) {
+             d.headers = {HeaderTemplate{"X-K", {KeyFilter{"ref"}}}};
+         }},
+        {"a header value beside a constant",
+         [](RequestDefinition& d) {
+             d.headers = {HeaderTemplate{"X-K", {Constant{"a"}, KeyFilter{"ref"}}}};
+         }},
+        {"a wire key as a query value",
+         [](RequestDefinition& d) {
+             d.query[0].value = WireKeyRef{};
+         }},
+        {"a wire key as a path segment",
+         [](RequestDefinition& d) {
+             d.path_segments.emplace_back(WireKeyRef{});
+         }},
+        {"a class A mutation",
+         [&](RequestDefinition& d) {
+             d = mutation_a_body();
+             filter_in_query(d);
+         }},
+        {"a class A mutation with a header carrier",
+         [&](RequestDefinition& d) {
+             d = mutation_a_header();
+             filter_in_query(d);
+         }},
+        {"a class C mutation",
+         [&](RequestDefinition& d) {
+             d = probe_mutation();
+             filter_in_query(d);
+         }},
+        {"a mutation with no class",
+         [&](RequestDefinition& d) {
+             d = mutation_d();
+             filter_in_query(d);
+         }},
+        {"a plain read",
+         [&](RequestDefinition& d) {
+             d = read_plain();
+             filter_in_query(d);
+         }},
+    };
+    for (const auto& row : rows) {
+        RequestDefinition d = probe_read();
+        row.edit(d);
+        INFO(row.label);
+        const Vals values = d.variables.empty() ? Vals{} : kHello;
+        std::expected<RenderedRequest, RenderFault> r;
+        REQUIRE_NOTHROW(r = go(d, values, "/api", "abc"));
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error() == Fault::BadDefinition);
+    }
+    // The bad key comes first: phase 2 runs before the query.
+    RequestDefinition bad_field = probe_read();
+    bad_field.query[0].value = KeyFilter{"a=b"};
+    CHECK(fault_of(bad_field, {}, "", "bad key") == Fault::BadWireKey);
+    // The definition is refused by the validator too, so a pack never reaches render with it.
+    CHECK(validate_definition(bad_field).has_value());
+}
+
+TEST_CASE("T33r render keyed: a class C or probe definition never reads a dedup declaration",
+          "[outbound_render]") {
+    // The wire key text appears only where the definition places it.
+    const auto c = go(probe_mutation(), kHello, "", "ZZ-sentinel-key");
+    REQUIRE(c.has_value());
+    CHECK(c->path_and_query == "/records/hello/ZZ-sentinel-key?mode=strict");
+    CHECK(c->body == R"({"name":"hello","ref":"ZZ-sentinel-key"})");
+    CHECK(c->headers == HeaderList{{"X-Request-Id", "req-hello"}});
+    const auto p = go(probe_read(), {}, "", "ZZ-sentinel-key");
+    REQUIRE(p.has_value());
+    CHECK(p->path_and_query == "/records?filter=ref%3DZZ-sentinel-key&limit=2");
+    CHECK(p->headers.empty());
+    CHECK(p->body.empty());
+    // A class C declaration with every other field at its default still renders.
+    RequestDefinition minimal = probe_mutation();
+    ProbeReconcileDecl defaults;
+    minimal.guarantee = defaults;
+    CHECK(go(minimal, kHello, "", "abc").has_value());
+    CHECK(fault_of(minimal, kHello, "", "") == Fault::BadWireKey);
+}
+
+TEST_CASE("T33r render key filter: a path segment of a body-carried key is BadDefinition",
+          "[outbound_render]") {
+    // The key of these definitions is allowed in the path, so only the part's kind keeps a key
+    // filter out of it: it is never read as the wire key.
+    for (RequestDefinition d : {probe_mutation(), mutation_a_body()}) {
+        INFO(d.id);
+        REQUIRE(go(d, kHello, "", "ZZ-sentinel-key").has_value());
+        d.path_segments.emplace_back(KeyFilter{"ref"});
+        const auto r = go(d, kHello, "", "ZZ-sentinel-key");
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error() == Fault::BadDefinition);
+    }
+}
+
+TEST_CASE("T33r render request id: a body leaf the server fills", "[outbound_render]") {
+    const std::string id = "11111111-2222-3333-4444-555555555555"; // 36 bytes, a canonical id
+    const auto with_trace = [] {
+        RequestDefinition d = mutation_d();
+        d.body_template =
+            json::parse(R"({"name":{"$var":"item"},"trace":{"$request_id":true},"kind":"fixed"})");
+        return d;
+    };
+
+    // The value is written as a JSON string at the declared leaf; keys are sorted.
+    const RequestDefinition d = with_trace();
+    REQUIRE_FALSE(validate_definition(d).has_value());
+    const auto r = go(d, kHello, "", "", {}, id);
+    REQUIRE(r.has_value());
+    CHECK(r->body ==
+          R"({"kind":"fixed","name":"hello","trace":"11111111-2222-3333-4444-555555555555"})");
+    // Nowhere else: not the path, the query or a header.
+    CHECK(r->path_and_query == "/records/hello?mode=strict");
+    CHECK(r->headers == HeaderList{{"X-Request-Id", "req-hello"}});
+    // Byte-identical on repeat.
+    CHECK(go(d, kHello, "", "", {}, id)->body == r->body);
+
+    // A whole body that is the placeholder alone.
+    RequestDefinition root = bare();
+    root.body_template = json::parse(R"({"$request_id":true})");
+    CHECK(go(root, {}, "", "", {}, id)->body == R"("11111111-2222-3333-4444-555555555555")");
+
+    // Twice: both leaves hold the same value.
+    RequestDefinition twice = bare();
+    twice.body_template = json::parse(R"({"a":{"$request_id":true},"b":{"$request_id":true}})");
+    CHECK(go(twice, {}, "", "", {}, "abc")->body == R"({"a":"abc","b":"abc"})");
+
+    // The accepted shapes: 1 to 64 bytes of A-Za-z0-9-_ (a wire key shape).
+    for (const std::string& ok : {"a"s, std::string(64, 'Z'), "A-z_0-9"s, id}) {
+        INFO("id of " << ok.size() << " bytes");
+        const auto g = go(d, kHello, "", "", {}, ok);
+        REQUIRE(g.has_value());
+        CHECK(g->body.find("\"trace\":\"" + ok + "\"") != std::string::npos);
+    }
+    // Refused: empty (never an empty string written), too long, and any other byte.
+    for (const std::string& bad : {""s, std::string(65, 'a'), "a/b"s, "a b"s, "a.b"s, "a\"b"s,
+                                   "a\\b"s, "a\n"s, "caf\xC3\xA9"s, "a\0b"s}) {
+        INFO("id of " << bad.size() << " bytes");
+        CHECK(fault_of(d, kHello, "", "", {}, bad) == Fault::BadServerValue);
+    }
+    // The default input holds no id: a definition that uses the placeholder is refused, not
+    // rendered with an empty value.
+    CHECK(fault_of(d, kHello) == Fault::BadServerValue);
+
+    // A definition without the placeholder ignores the id, valid or not, and never writes it.
+    const RequestDefinition plain = mutation_d();
+    for (const std::string& any : {""s, id, "not a valid id!"s}) {
+        const auto g = go(plain, kHello, "", "", {}, any);
+        REQUIRE(g.has_value());
+        CHECK(g->body == R"({"kind":"fixed","n":3,"name":"hello"})");
+        CHECK(g->path_and_query == "/records/hello?mode=strict");
+        CHECK(g->headers == HeaderList{{"X-Request-Id", "req-hello"}});
+    }
+
+    // Beside a wire key: the two are separate values. A new wire key (a send again) leaves the
+    // request id as it was.
+    RequestDefinition keyed = mutation_a_body();
+    keyed.body_template = json::parse(
+        R"({"ref":{"$wire_key":true},"name":{"$var":"item"},"trace":{"$request_id":true}})");
+    REQUIRE_FALSE(validate_definition(keyed).has_value());
+    const auto first = go(keyed, kHello, "", "key-one", {}, id);
+    const auto second = go(keyed, kHello, "", "key-two", {}, id);
+    REQUIRE(first.has_value());
+    REQUIRE(second.has_value());
+    CHECK(first->body ==
+          R"({"name":"hello","ref":"key-one","trace":"11111111-2222-3333-4444-555555555555"})");
+    CHECK(second->body ==
+          R"({"name":"hello","ref":"key-two","trace":"11111111-2222-3333-4444-555555555555"})");
+    // A keyed definition still needs a valid wire key, and a valid wire key does not stand in for
+    // the id.
+    CHECK(fault_of(keyed, kHello, "", "bad key!", {}, id) == Fault::BadWireKey);
+    CHECK(fault_of(keyed, kHello, "", "key-one", {}, "") == Fault::BadServerValue);
+
+    // The id is not a variable: it is not part of the canonical variable bytes.
+    CHECK(canonical_variable_bytes(d, kHello) == canonical_variable_bytes(plain, kHello));
+
+    // The fault comes with the body phase: an earlier phase's fault wins.
+    RequestDefinition bad_header = with_trace();
+    bad_header.headers[0].value = {Constant{"bad "}};
+    CHECK(fault_of(bad_header, kHello, "", "", {}, "") == Fault::HeaderValue);
+    CHECK(fault_of(d, Vals{{"item", std::string(65, 'x')}}, "", "", {}, "") == Fault::BadValue);
+
+    // An unvalidated definition: the placeholder with a value other than true is not rendered.
+    for (const char* text : {R"({"a":{"$request_id":false}})", R"({"a":{"$request_id":"x"}})",
+                             R"({"a":{"$request_id":true,"b":1}})"}) {
+        RequestDefinition h = with_trace();
+        h.body_template = json::parse(text);
+        INFO(text);
+        CHECK(fault_of(h, kHello, "", "", {}, id) == Fault::BadDefinition);
+    }
+}
+
 TEST_CASE("T33r render wire key: refusals", "[outbound_render]") {
     // A keyed definition needs a well-formed key: 1 to 64 bytes of A-Za-z0-9-_.
     for (const RequestDefinition& d : {mutation_a_body(), mutation_a_header()}) {
@@ -990,18 +1364,29 @@ TEST_CASE("T12r render auth: checked, never applied", "[outbound_render]") {
     CHECK(go_auth(AuthScheme::ApiKeyHeader, "X-Request-Id2").has_value());
     // The other schemes carry no header name here: they use the reserved Authorization header,
     // which a later step sets.
-    for (const AuthScheme s : {AuthScheme::None, AuthScheme::Basic, AuthScheme::BearerStatic}) {
+    for (const AuthScheme s : {AuthScheme::None, AuthScheme::Basic, AuthScheme::BearerStatic,
+                               AuthScheme::OAuth2ClientCredentials}) {
         const auto r = go_auth(s, "");
         REQUIRE(r.has_value());
         CHECK(r->auth.scheme == s);
         CHECK(r->auth.header_name.empty());
         CHECK(r->headers == HeaderList{{"X-Request-Id", "req-hello"}, {"Idempotency-Key", "kk"}});
-        CHECK(go_auth(s, "X-Vendor-Key").error() == Fault::BadAuthHeader);
-        CHECK(go_auth(s, "Authorization").error() == Fault::BadAuthHeader);
+        // A value result is an empty optional here, so it fails the check instead of reading
+        // `.error()` of a value.
+        const auto auth_fault = [&](std::string name) -> std::optional<Fault> {
+            const auto a = go_auth(s, std::move(name));
+            return a ? std::nullopt : std::optional<Fault>{a.error()};
+        };
+        CHECK(auth_fault("X-Vendor-Key") == Fault::BadAuthHeader);
+        CHECK(auth_fault("Authorization") == Fault::BadAuthHeader);
     }
     // A scheme outside the enum.
-    CHECK(go_auth(AuthScheme::kCount, "").error() == Fault::Unimplemented);
-    CHECK(go_auth(static_cast<AuthScheme>(200), "X-Vendor-Key").error() == Fault::Unimplemented);
+    const auto count = go_auth(AuthScheme::kCount, "");
+    REQUIRE_FALSE(count.has_value());
+    CHECK(count.error() == Fault::Unimplemented);
+    const auto unknown = go_auth(static_cast<AuthScheme>(200), "X-Vendor-Key");
+    REQUIRE_FALSE(unknown.has_value());
+    CHECK(unknown.error() == Fault::Unimplemented);
     // The default is no auth.
     const auto def = go(d, kHello, "", "kk");
     REQUIRE(def.has_value());
@@ -1122,6 +1507,7 @@ TEST_CASE("T19 render faults carry no input", "[outbound_render]") {
         {Fault::HeaderValue, "header_value"},
         {Fault::AuthHeaderClash, "auth_header_clash"},
         {Fault::BadAuthHeader, "bad_auth_header"},
+        {Fault::BadServerValue, "bad_server_value"},
         {Fault::BadDefinition, "bad_definition"},
         {Fault::Unimplemented, "unimplemented"},
     };
@@ -1349,6 +1735,18 @@ TEST_CASE("render is total: hostile unvalidated definitions", "[outbound_render]
          [](RequestDefinition& d) {
              d.path_segments.emplace_back(WireKeyRef{});
          }},
+        {"key filter in a path segment",
+         [](RequestDefinition& d) {
+             d.path_segments.emplace_back(KeyFilter{"ref"});
+         }},
+        {"key filter in a query value of a mutation",
+         [](RequestDefinition& d) {
+             d.query[0].value = KeyFilter{"ref"};
+         }},
+        {"key filter in a header value",
+         [](RequestDefinition& d) {
+             d.headers[0].value = {KeyFilter{"ref"}};
+         }},
         {"body on a read",
          [](RequestDefinition& d) {
              d.effect = Effect::Read;
@@ -1361,6 +1759,18 @@ TEST_CASE("render is total: hostile unvalidated definitions", "[outbound_render]
         {"body with an undeclared $var",
          [](RequestDefinition& d) {
              d.body_template = json::parse(R"({"a":{"$var":"zzz"}})");
+         }},
+        {"body with a $request_id that is false",
+         [](RequestDefinition& d) {
+             d.body_template = json::parse(R"({"a":{"$request_id":false}})");
+         }},
+        {"body with a $request_id that is a string",
+         [](RequestDefinition& d) {
+             d.body_template = json::parse(R"({"a":{"$request_id":"x"}})");
+         }},
+        {"body with a $request_id beside another key",
+         [](RequestDefinition& d) {
+             d.body_template = json::parse(R"({"a":{"$request_id":true,"b":1}})");
          }},
         {"body with an unknown $ key",
          [](RequestDefinition& d) {

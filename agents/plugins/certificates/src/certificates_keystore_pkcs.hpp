@@ -49,7 +49,9 @@
 // certificate one delivered object (sc::kMaxCertsPerSource in all), so a certificate or a read the budget refuses ends
 // the file's walk as `partial` with the budget's reason (`resource_exhausted` at the cap, `deadline_exceeded` at the
 // action's stop), the certificates before it kept, and exactly the cap is complete. Every length is judged by the DER
-// reader against the bytes that remain, so nothing is allocated from a length a file claims.
+// reader against the bytes that remain, so nothing is allocated from a length a file claims. A PKCS#7 set is counted
+// before OpenSSL decodes any certificate of it: a DER one is framed (parse_pkcs7_der), and one the framing cannot read is
+// handed over only up to kPkcs7UnframedBytes.
 //
 // THE KEY ANSWER (`key.association`) is `none` only when every safe was read and every key bag could be matched: a
 // key bag with no localKeyID, a safe of another type, a certificate of another type, a nested safe, a refusal and
@@ -75,6 +77,7 @@
 #include <algorithm>
 #include <array>
 #include <climits>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <iterator>
@@ -134,19 +137,96 @@ inline constexpr std::array<OpenedWith, 4> kCandidates = {OpenedWith::operator_p
     return nullptr;
 }
 
-/// A text property, its size judged before any copy (certificates_p11kit.hpp).
+/// A text property, its size judged before any copy (certificates_p11kit.hpp). One object has at most one long text (its
+/// other properties are tokens), so each call starts from nothing kept.
 [[nodiscard]] inline ::yuzu::shared::cert::Prop text_prop(std::string key, std::string_view value) {
-    return ::yuzu::certificates_p11kit::detail::text_prop(std::move(key), value);
+    std::uint64_t kept = 0;
+    return ::yuzu::certificates_p11kit::detail::text_prop(std::move(key), value, kept);
 }
 
 
 // ---- PKCS#7 ----
+
+/// The most octets of a SignedData that framing cannot read (a BER length form, a shape the framing does not take) that
+/// OpenSSL is handed: it decodes every certificate of the set before the count is known, so its input is bounded instead.
+/// A larger one is cut as a refused allocation is, with the budget's own reason. A DER set is counted by framing and needs
+/// no such bound.
+inline constexpr std::size_t kPkcs7UnframedBytes = 1u << 20;
 
 namespace detail {
 
 struct Pkcs7Deleter {
     void operator()(PKCS7* p) const noexcept { PKCS7_free(p); }
 };
+
+/// What framing alone says of a PKCS#7: `other`, the bytes are shown not to be a ContentInfo that carries SignedData (the
+/// first octet is not a SEQUENCE's, or the contentType was read and is not signedData); `unframed`, any other bytes the
+/// framing cannot take down to the end of the certificate set (a length it cannot read, a field it does not expect), which
+/// reach OpenSSL only up to kPkcs7UnframedBytes; `framed`, a DER one whose certificate set was read whole (or has none) and
+/// `certs` holds the elements of the set, each the exact bytes of its own SEQUENCE, at most the number asked for.
+struct Pkcs7Framing {
+    enum class Kind { other, unframed, framed } kind = Kind::other;
+    std::vector<std::span<const unsigned char>> certs;
+};
+
+/// The content octets of the signedData object identifier (1.2.840.113549.1.7.2).
+inline constexpr std::array<unsigned char, 9> kSignedDataOid = {0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x02};
+
+/// Frames a PKCS#7 without OpenSSL: ContentInfo, signedData, [0] SignedData, then the version, the digest algorithms, the
+/// encapsulated content and the optional [0] certificate set, definite lengths only, every read bounded by its parent
+/// (cert_der.hpp). At most `take` certificates are returned, so a set of any size costs that many spans and no allocation of
+/// what the set holds. Only a read that shows the bytes are no SignedData gives `other`; a field that is there and cannot
+/// be read, and a set entry that is not a SEQUENCE, give `unframed`.
+[[nodiscard]] inline Pkcs7Framing frame_pkcs7(std::span<const unsigned char> b, std::size_t take) {
+    Pkcs7Framing out;
+    if (b.empty() || b[0] != 0x30)
+        return out;
+    out.kind = Pkcs7Framing::Kind::unframed;
+    const bool indefinite = b.size() > 1 && b[1] == 0x80;
+    const auto ci = indefinite ? std::nullopt : der::read(b, 0, b.size());
+    if (!ci && !indefinite)
+        return out;
+    const auto type = der::read(b, indefinite ? 2 : ci->content_off, indefinite ? b.size() : ci->end());
+    if (!type)
+        return out;
+    if (type->constructed || !type->is_universal(der::kOid) || !std::ranges::equal(b.subspan(type->content_off, type->content_len), kSignedDataOid)) {
+        out.kind = Pkcs7Framing::Kind::other;
+        return out;
+    }
+    if (!ci)
+        return out;
+    const auto content = der::read(b, type->end(), ci->end());
+    if (!content || !content->constructed || !content->is(der::kContext, 0))
+        return out;
+    const auto sd = der::read(b, content->content_off, content->end());
+    if (!sd || !sd->constructed || !sd->is_universal(der::kSequence))
+        return out;
+    std::size_t at = sd->content_off;
+    for (const std::uint32_t tag : {der::kInteger, der::kSet, der::kSequence}) { // version, digestAlgorithms, encapContentInfo
+        const auto part = der::read(b, at, sd->end());
+        if (!part || !part->is_universal(tag))
+            return out;
+        at = part->end();
+    }
+    if (at < sd->end()) { // the field after them: the certificate set, or the one that follows it
+        const auto set = der::read(b, at, sd->end());
+        if (!set)
+            return out;
+        if (set->constructed && set->is(der::kContext, 0)) {
+            for (std::size_t p = set->content_off; p < set->end() && out.certs.size() < take;) {
+                const auto cert = der::read(b, p, set->end());
+                if (!cert || !cert->constructed || !cert->is_universal(der::kSequence)) {
+                    out.certs.clear();
+                    return out;
+                }
+                out.certs.push_back(b.subspan(cert->off, cert->end() - cert->off));
+                p = cert->end();
+            }
+        }
+    }
+    out.kind = Pkcs7Framing::Kind::framed;
+    return out;
+}
 
 } // namespace detail
 
@@ -156,46 +236,77 @@ struct Pkcs7Deleter {
 /// before it kept. A certificate the caller admitted on `budget` already is listed without a second charge, a refusal
 /// notwithstanding. `admitted` names such certificates by their bytes, one entry per admission (signed_data_objects,
 /// whose walker passes over some entries of a set). `charged` counts them as the first entries of the set (the signed
-/// sniff of a DER file, parse_scan_file: its strict reader admits the outer set first and stops at the first entry it
-/// does not take).
+/// sniff of a DER file, parse_scan_file: its strict reader admits the certificates of the outer set first and in order;
+/// it passes over a choice that is not a certificate, and OpenSSL reads no set that holds one).
+/// EACH CERTIFICATE IS LISTED BY THE BYTES THE SignedData HOLDS for it, a non-canonical encoding included, so its
+/// digest is the file's own. Only a SignedData the framing cannot read (an indefinite length) has no such bytes, and
+/// its certificates are OpenSSL's re-encoding.
+/// THE SET IS COUNTED BEFORE OPENSSL SEES IT. A DER SignedData is framed first (detail::frame_pkcs7): over the budget's
+/// cap of certificates, the first kMaxCertsPerSource + 1 elements are listed by their framed bytes and the refusal of the
+/// budget is the file's gap; OpenSSL is never given the blob. A SignedData the framing cannot read is handed to OpenSSL only
+/// up to kPkcs7UnframedBytes; a larger one ends the read as a refused allocation does. A blob the framing shows is no
+/// SignedData (its first octet is no SEQUENCE's, or its contentType is another) goes to OpenSSL as it is: it fails at its
+/// first element.
 [[nodiscard]] inline std::optional<cd::ParsedFile>
 parse_pkcs7_der(std::string_view bytes, std::uint64_t offset, sc::Budget& budget, std::size_t charged = 0,
                 std::unordered_multiset<std::string_view> admitted = {}) {
     if (bytes.empty() || bytes.size() > static_cast<std::size_t>(LONG_MAX))
         return std::nullopt;
+    cd::ParsedFile out;
+    // one certificate of the set, `len` octets long: listed when the budget has it admitted, or admits it now
+    const auto admit = [&](cd::FileObject& o, std::size_t i, bool encoded, std::size_t len) {
+        const auto paid = encoded ? admitted.find({reinterpret_cast<const char*>(o.der.data()), o.der.size()}) : admitted.end();
+        if (paid != admitted.end()) {
+            admitted.erase(paid);
+        } else if (i >= charged && !budget.admit_object(len)) {
+            cd::detail::push_unique(out.gaps, cd::budget_gap(budget));
+            return; // an admitted certificate can follow
+        }
+        if (!encoded) {
+            cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "unreadable_file"});
+            return;
+        }
+        o.offset = offset;
+        o.index = i;
+        out.objects.push_back(std::move(o));
+    };
+    const auto framing = detail::frame_pkcs7({reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size()}, sc::kMaxCertsPerSource + 1);
+    if (framing.kind == detail::Pkcs7Framing::Kind::framed && framing.certs.size() > sc::kMaxCertsPerSource) {
+        for (std::size_t i = 0; i < framing.certs.size(); ++i) {
+            cd::FileObject o;
+            o.der.assign(framing.certs[i]);
+            admit(o, i, true, o.der.size());
+        }
+        return out;
+    }
+    if (framing.kind == detail::Pkcs7Framing::Kind::unframed && bytes.size() > kPkcs7UnframedBytes) {
+        budget.note_memory();
+        cd::detail::push_unique(out.gaps, cd::budget_gap(budget));
+        return out;
+    }
     const unsigned char* p = reinterpret_cast<const unsigned char*>(bytes.data());
     const std::unique_ptr<PKCS7, detail::Pkcs7Deleter> p7(d2i_PKCS7(nullptr, &p, static_cast<long>(bytes.size())));
     ERR_clear_error(); // the failed decode leaves its error on this thread's queue
     if (!p7 || OBJ_obj2nid(p7->type) != NID_pkcs7_signed || p7->d.sign == nullptr)
         return std::nullopt;
-    cd::ParsedFile out;
     STACK_OF(X509)* certs = p7->d.sign->cert;
     const int n = certs ? sk_X509_num(certs) : 0;
+    const bool own = framing.kind == detail::Pkcs7Framing::Kind::framed && framing.certs.size() == static_cast<std::size_t>(n);
     for (int i = 0; i < n; ++i) {
+        cd::FileObject o;
+        if (own) {
+            o.der.assign(framing.certs[static_cast<std::size_t>(i)]);
+            admit(o, static_cast<std::size_t>(i), true, o.der.size());
+            continue;
+        }
         // sized first and encoded into the object's own buffer: no OpenSSL allocation is ever left to free by hand
         const X509* x = sk_X509_value(certs, i);
         const int len = i2d_X509(x, nullptr);
-        cd::FileObject o;
         if (len > 0)
             o.der.resize(static_cast<std::size_t>(len));
         unsigned char* at = o.der.data();
         const bool encoded = len > 0 && i2d_X509(x, &at) == len;
-        const auto paid = encoded ? admitted.find({reinterpret_cast<const char*>(o.der.data()), o.der.size()})
-                                  : admitted.end();
-        if (paid != admitted.end()) {
-            admitted.erase(paid);
-        } else if (static_cast<std::size_t>(i) >= charged &&
-                   !budget.admit_object(len > 0 ? static_cast<std::uint64_t>(len) : 0)) {
-            cd::detail::push_unique(out.gaps, {"partial", std::string(sc::budget_reason(budget.stopped()))});
-            continue; // an admitted certificate can follow
-        }
-        if (!encoded) {
-            cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"});
-            continue;
-        }
-        o.offset = offset;
-        o.index = static_cast<std::size_t>(i);
-        out.objects.push_back(std::move(o));
+        admit(o, static_cast<std::size_t>(i), encoded, len > 0 ? static_cast<std::size_t>(len) : 0);
     }
     return out;
 }
@@ -209,13 +320,13 @@ parse_pkcs7_der(std::string_view bytes, std::uint64_t offset, sc::Budget& budget
     cd::ParsedFile out;
     for (std::size_t at = text.find(kBegin); at != std::string_view::npos; at = text.find(kBegin, at + kBegin.size())) {
         if (!budget.step()) {
-            cd::detail::push_unique(out.gaps, {"partial", std::string(sc::budget_reason(budget.stopped()))});
+            cd::detail::push_unique(out.gaps, cd::budget_gap(budget));
             break;
         }
         const std::size_t body = at + kBegin.size();
         const std::size_t end = text.find(kEnd, body);
         if (end == std::string_view::npos) {
-            cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"});
+            cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "unreadable_file"});
             break;
         }
         yuzu::shared::SecretBytes stripped; // the body's base64 text
@@ -226,7 +337,7 @@ parse_pkcs7_der(std::string_view bytes, std::uint64_t offset, sc::Budget& budget
         const auto der = ::yuzu::shared::base64_decode<yuzu::shared::SecretBytes>(stripped.view());
         auto parsed = der && !der->empty() ? parse_pkcs7_der(der->view(), at, budget) : std::nullopt;
         if (!parsed) {
-            cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"});
+            cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "unreadable_file"});
             continue;
         }
         for (cd::FileObject& o : parsed->objects)
@@ -390,6 +501,10 @@ inline constexpr std::string_view kOidX509Cert = "1.2.840.113549.1.9.22.1";
 inline constexpr std::string_view kOidFriendlyName = "1.2.840.113549.1.9.20";
 inline constexpr std::string_view kOidLocalKeyId = "1.2.840.113549.1.9.21";
 inline constexpr std::string_view kOidPbkdf2 = "1.2.840.113549.1.5.12";
+// the message authentication schemes of a PBMAC1 MAC: HMAC with SHA-1, SHA-224, SHA-256, SHA-384 and SHA-512
+inline constexpr std::array<std::string_view, 5> kOidHmacSha = {"1.2.840.113549.2.7", "1.2.840.113549.2.8",
+                                                                "1.2.840.113549.2.9", "1.2.840.113549.2.10",
+                                                                "1.2.840.113549.2.11"};
 // PBES2 encryption schemes (the second element of its parameters): the ciphers the default provider runs ...
 inline constexpr std::array<std::string_view, 4> kOidPbes2Supported = {
     "2.16.840.1.101.3.4.1.2",  // aes-128-cbc
@@ -435,9 +550,15 @@ struct SafeWalk {
     return der::oid_to_string(der::content_of(b, t)).value_or(std::string{});
 }
 
-/// The two attributes of a bag that matter, from its attribute SET.
-inline void read_attributes(std::span<const unsigned char> b, const der::Tlv& set, std::optional<std::string>& friendly,
-                            std::optional<std::string>& key_id) {
+/// The two attributes of a bag that matter.
+struct BagAttributes {
+    std::optional<std::string> friendly_name;
+    std::optional<std::string> local_key_id; ///< hex
+};
+
+/// The attributes of a bag, from its attribute SET.
+[[nodiscard]] inline BagAttributes read_attributes(std::span<const unsigned char> b, const der::Tlv& set) {
+    BagAttributes out;
     der::Reader attrs = der::Reader::children(b, set);
     while (const auto attr = attrs.next()) {
         der::Reader f = der::Reader::children(b, *attr);
@@ -452,12 +573,19 @@ inline void read_attributes(std::span<const unsigned char> b, const der::Tlv& se
         const std::string oid = oid_text(b, *id);
         if (oid == kOidFriendlyName && value->is_universal(der::kBmp)) {
             if (auto text = der::to_utf8(der::kBmp, der::content_of(b, *value)))
-                friendly = std::move(*text);
+                out.friendly_name = std::move(*text);
         } else if (oid == kOidLocalKeyId && value->is_universal(der::kOctetString)) {
-            key_id = der::hex(der::content_of(b, *value));
+            out.local_key_id = der::hex(der::content_of(b, *value));
         }
     }
+    return out;
 }
+
+/// What the walk of one SafeContents gave. `walk` holds what was read before a failure too.
+struct SafeContents {
+    SafeWalk walk;
+    bool well_formed = false;
+};
 
 /// Walks one SafeContents (a SEQUENCE OF SafeBag) under the file's `budget`: each bag is one nested read and each
 /// certificate one delivered object, charged with its octets. A refusal ends the walk with what it took kept and the
@@ -465,25 +593,32 @@ inline void read_attributes(std::span<const unsigned char> b, const der::Tlv& se
 /// malformed. A certificate bag gives its certificate; a key bag is counted, and one with no localKeyID makes the key
 /// answer unknown; every other bag is skipped. False when the structure is not a SafeContents (also how a wrong
 /// password on a safe that has no MAC shows itself: the decrypt "succeeds" into noise).
-[[nodiscard]] inline bool walk_safe_contents(std::span<const unsigned char> b, SafeWalk& w, sc::Budget& budget) {
+[[nodiscard]] inline SafeContents walk_safe_contents(std::span<const unsigned char> b, sc::Budget& budget) {
+    SafeContents out;
+    SafeWalk& w = out.walk;
+    const auto done = [&out] {
+        out.well_formed = true;
+        return std::move(out);
+    };
     const auto root = der::read(b, 0, b.size());
     if (!root || !root->is_universal(der::kSequence) || root->end() != b.size())
-        return false;
+        return out;
     der::Reader bags = der::Reader::children(b, *root);
     while (!bags.empty()) {
         if (!budget.step())
-            return true;
+            return done();
         const auto bag = bags.next();
         if (!bag || !bag->is_universal(der::kSequence))
-            return false;
+            return out;
         der::Reader f = der::Reader::children(b, *bag);
         const auto id = f.next();
         const auto value = f.next();
         if (!id || !value || !id->is_universal(der::kOid) || !value->is(der::kContext, 0))
-            return false;
-        std::optional<std::string> friendly, key_id;
+            return out;
+        BagAttributes bag_attrs;
         if (const auto attrs = f.next(); attrs && attrs->is_universal(der::kSet))
-            read_attributes(b, *attrs, friendly, key_id);
+            bag_attrs = read_attributes(b, *attrs);
+        auto& [friendly, key_id] = bag_attrs;
         const std::string oid = oid_text(b, *id);
         if (oid == kOidKeyBag || oid == kOidShroudedKeyBag) { // counted, never parsed
             if (key_id && w.key_ids.size() < sc::kMaxCertsPerSource)
@@ -496,12 +631,12 @@ inline void read_attributes(std::span<const unsigned char> b, const der::Tlv& se
             der::Reader cb = der::Reader::children(b, *value);
             const auto bag_value = cb.next();
             if (!bag_value || !bag_value->is_universal(der::kSequence))
-                return false;
+                return out;
             der::Reader c = der::Reader::children(b, *bag_value);
             const auto cert_id = c.next();
             const auto cert_val = c.next();
             if (!cert_id || !cert_val || !cert_id->is_universal(der::kOid) || !cert_val->is(der::kContext, 0))
-                return false;
+                return out;
             if (oid_text(b, *cert_id) != kOidX509Cert) {
                 w.foreign = true; // an sdsi certificate: not an X.509 one, and said so
                 continue;
@@ -509,14 +644,14 @@ inline void read_attributes(std::span<const unsigned char> b, const der::Tlv& se
             der::Reader o = der::Reader::children(b, *cert_val);
             const auto octets = o.next();
             if (!octets || !octets->is_universal(der::kOctetString))
-                return false;
+                return out;
             const auto der_bytes = der::content_of(b, *octets);
             if (!budget.admit_object(der_bytes.size()))
-                return true;
+                return done();
             w.certs.push_back({yuzu::shared::SecretOctets(der_bytes), std::move(friendly), std::move(key_id)});
         }
     }
-    return true;
+    return done();
 }
 
 /// How the cipher of a safe is reached.
@@ -640,10 +775,34 @@ struct PbeInfo {
     return info;
 }
 
+/// Whether an algorithm identifier names HMAC with SHA-1, SHA-224, SHA-256, SHA-384 or SHA-512 (kOidHmacSha).
+[[nodiscard]] inline bool is_hmac_sha(std::span<const unsigned char> b, const std::optional<der::Tlv>& alg) {
+    if (!alg || !alg->is_universal(der::kSequence))
+        return false;
+    const auto id = der::Reader::children(b, *alg).next();
+    if (!id || !id->is_universal(der::kOid))
+        return false;
+    const std::string oid = oid_text(b, *id);
+    return std::ranges::find(kOidHmacSha, oid) != kOidHmacSha.end();
+}
+
+/// Whether the salt of a key function (the first element of its parameters) is an OCTET STRING.
+[[nodiscard]] inline bool has_octet_salt(std::span<const unsigned char> b, const std::optional<der::Tlv>& keyfunc) {
+    if (!keyfunc || !keyfunc->is_universal(der::kSequence))
+        return false;
+    der::Reader k = der::Reader::children(b, *keyfunc);
+    (void)k.next(); // the key function's OID
+    const auto params = k.next();
+    if (!params || !params->is_universal(der::kSequence))
+        return false;
+    const auto salt = der::Reader::children(b, *params).next();
+    return salt && salt->is_universal(der::kOctetString);
+}
+
 /// How a PKCS#12 MAC is derived and how many iterations that runs, read before the check. A PBMAC1 MAC (OpenSSL 3.4
 /// and later) ignores MacData's own iteration field and derives with the PBKDF2 count inside its parameters, so that
-/// count is the one admitted; a PBMAC1 key function that is not PBKDF2, or parameters that do not parse, is
-/// never run. Every other MAC is the PKCS#12 key derivation, which runs MacData's count (1 when absent).
+/// count is the one admitted; a PBMAC1 key function that is not PBKDF2, a message scheme that is not HMAC-SHA, a salt
+/// that is not an OCTET STRING, or parameters that do not parse, is never run. Every other MAC is the PKCS#12 key derivation, which runs MacData's count (1 when absent).
 [[nodiscard]] inline PbeInfo mac_info(const PKCS12* p12) {
     const X509_ALGOR* alg = nullptr;
     const ASN1_INTEGER* iter = nullptr;
@@ -656,7 +815,11 @@ struct PbeInfo {
         if (!params || !params->is_universal(der::kSequence))
             return info;
         der::Reader p = der::Reader::children(b, *params);
-        return keyfunc_info(b, p.next());
+        const auto keyfunc = p.next();
+        const auto scheme = p.next();
+        if (!is_hmac_sha(b, scheme) || !has_octet_salt(b, keyfunc))
+            return info;
+        return keyfunc_info(b, keyfunc);
     }
     info.kind = PbeKind::supported;
     if (iter == nullptr) {
@@ -668,30 +831,42 @@ struct PbeInfo {
     return info;
 }
 
+/// What one MAC check gave: whether the budget admitted its derivation, and whether the password matched.
+struct MacCheck {
+    bool admitted = false;
+    bool matched = false;
+};
+
 /// THE one PKCS#12 MAC derivation: budget first.
-[[nodiscard]] inline bool budgeted_verify_mac(sc::Budget& budget, PKCS12* p12, const char* pw, std::uint64_t iterations,
-                                              bool& matched) {
-    matched = false;
+[[nodiscard]] inline MacCheck budgeted_verify_mac(sc::Budget& budget, PKCS12* p12, const char* pw,
+                                                  std::uint64_t iterations) {
     if (!budget.admit_kdf(iterations))
-        return false;
-    matched = PKCS12_verify_mac(p12, pw, pw ? -1 : 0) == 1;
+        return {};
+    const bool matched = PKCS12_verify_mac(p12, pw, pw ? -1 : 0) == 1;
     ERR_clear_error();
-    return true;
+    return {true, matched};
 }
+
+/// What one safe decrypt gave: whether the budget admitted its derivation, and whether there is plaintext.
+struct Decryption {
+    bool admitted = false;
+    bool decrypted = false;
+};
 
 /// THE one PKCS#12 safe decrypt: budget first, then the private context's `PKCS12_pbe_crypt_ex`. The plaintext is
 /// copied into `scratch` and OpenSSL's copy is cleansed and freed at once. `decrypted` is false when OpenSSL could
 /// not decrypt (a wrong password, a cipher it lacks).
-[[nodiscard]] inline bool budgeted_decrypt(sc::Budget& budget, OSSL_LIB_CTX* ctx, const PKCS7* safe,
-                                          std::uint64_t iterations, sc::KdfUse use, const char* pw,
-                                          yuzu::shared::SecretBytes& scratch, bool& decrypted) {
-    decrypted = false;
+[[nodiscard]] inline Decryption budgeted_decrypt(sc::Budget& budget, OSSL_LIB_CTX* ctx, const PKCS7* safe,
+                                                 std::uint64_t iterations, sc::KdfUse use, const char* pw,
+                                                 yuzu::shared::SecretBytes& scratch) {
+    Decryption out;
     if (!budget.admit_kdf(iterations, use))
-        return false;
+        return out;
+    out.admitted = true;
     const PKCS7_ENC_CONTENT* enc = safe->d.encrypted->enc_data;
     const ASN1_OCTET_STRING* cipher = enc->enc_data;
     if (cipher == nullptr || cipher->length <= 0)
-        return true;
+        return out;
     unsigned char* raw = nullptr;
     int plain_len = 0;
     const bool crypted = PKCS12_pbe_crypt_ex(enc->algorithm, pw, pw ? -1 : 0, cipher->data, cipher->length, &raw, &plain_len,
@@ -700,10 +875,10 @@ struct PbeInfo {
     const std::unique_ptr<unsigned char, PlainDeleter> plain(raw, PlainDeleter{plain_len > 0 ? static_cast<std::size_t>(plain_len) : 0});
     if (crypted && plain && plain_len > 0) {
         scratch.assign(std::string_view(reinterpret_cast<const char*>(plain.get()), static_cast<std::size_t>(plain_len)));
-        decrypted = true;
+        out.decrypted = true;
     }
     ERR_clear_error();
-    return true;
+    return out;
 }
 
 } // namespace detail
@@ -735,11 +910,11 @@ struct PbeInfo {
     const std::unique_ptr<STACK_OF(PKCS7), detail::SafesDeleter> safes(PKCS12_unpack_authsafes(p12.get()));
     ERR_clear_error();
     cd::ParsedFile out;
-    const auto gap = [&](std::string_view state, std::string_view reason) {
-        cd::detail::push_unique(out.gaps, {std::string(state), std::string(reason)});
+    const auto gap = [&](cd::CoverageState state, cd::Reason reason) {
+        cd::detail::push_unique(out.gaps, {state, reason});
     };
     if (!safes) {
-        gap("partial", "unreadable_file");
+        gap(cd::CoverageState::partial, "unreadable_file");
         return out;
     }
 
@@ -747,7 +922,7 @@ struct PbeInfo {
     bool refused = false;
     const auto note_refusal = [&] {
         refused = true;
-        gap("partial", sc::budget_reason(budget.stopped()));
+        gap(cd::CoverageState::partial, cd::reason_of(budget.stopped()));
     };
     const bool has_mac = PKCS12_mac_present(p12.get()) == 1;
     std::optional<OpenedWith> password; // the candidate that opens the safes, once known
@@ -756,17 +931,17 @@ struct PbeInfo {
         const detail::PbeInfo mac = detail::mac_info(p12.get());
         mac_unreadable = mac.kind != detail::PbeKind::supported;
         if (mac_unreadable)
-            gap("partial", "format_unsupported");
+            gap(cd::CoverageState::partial, "format_unsupported");
         for (const OpenedWith candidate : candidates(operator_password)) {
             if (mac_unreadable)
                 break;
-            bool matched = false;
-            if (!detail::budgeted_verify_mac(budget, p12.get(), password_of(candidate, operator_password), mac.iterations,
-                                             matched)) {
+            const detail::MacCheck check = detail::budgeted_verify_mac(
+                budget, p12.get(), password_of(candidate, operator_password), mac.iterations);
+            if (!check.admitted) {
                 note_refusal();
                 break;
             }
-            if (matched) {
+            if (check.matched) {
                 password = candidate;
                 break;
             }
@@ -779,20 +954,22 @@ struct PbeInfo {
         PKCS7* safe = sk_PKCS7_value(safes.get(), i);
         const int type = OBJ_obj2nid(safe->type);
         if (type == NID_pkcs7_data && safe->d.data != nullptr) {
-            if (!detail::walk_safe_contents({safe->d.data->data, static_cast<std::size_t>(safe->d.data->length)}, walk,
-                                            budget)) {
-                gap("partial", "unreadable_file");
+            detail::SafeContents read =
+                detail::walk_safe_contents({safe->d.data->data, static_cast<std::size_t>(safe->d.data->length)}, budget);
+            walk.absorb(std::move(read.walk));
+            if (!read.well_formed) {
+                gap(cd::CoverageState::partial, "unreadable_file");
                 all_read = false;
             }
         } else if (type == NID_pkcs7_encrypted && safe->d.encrypted != nullptr && safe->d.encrypted->enc_data != nullptr) {
             const detail::PbeInfo info = detail::pbe_info(safe->d.encrypted->enc_data->algorithm);
             if (info.kind != detail::PbeKind::supported) {
-                gap("partial", info.kind == detail::PbeKind::legacy_cipher ? "legacy_cipher_unavailable" : "format_unsupported");
+                gap(cd::CoverageState::partial, info.kind == detail::PbeKind::legacy_cipher ? cd::Reason{"legacy_cipher_unavailable"} : cd::Reason{"format_unsupported"});
                 all_read = false;
                 continue;
             }
             if (!password && (has_mac || guessed)) { // no candidate opens this file's safes
-                gap("partial", mac_unreadable ? "format_unsupported" : "keystore_locked");
+                gap(cd::CoverageState::partial, mac_unreadable ? cd::Reason{"format_unsupported"} : cd::Reason{"keystore_locked"});
                 all_read = false;
                 continue;
             }
@@ -800,32 +977,34 @@ struct PbeInfo {
             const std::span<const OpenedWith> tries = password ? std::span<const OpenedWith>(&*password, 1)
                                                                : candidates(operator_password);
             for (std::size_t t = 0; t < tries.size() && !opened; ++t) {
-                bool decrypted = false;
-                if (!detail::budgeted_decrypt(budget, ctx.get(), safe, info.iterations,
-                                              t == 0 ? sc::KdfUse::safe : sc::KdfUse::check,
-                                              password_of(tries[t], operator_password), scratch, decrypted)) {
+                const detail::Decryption got = detail::budgeted_decrypt(
+                    budget, ctx.get(), safe, info.iterations, t == 0 ? sc::KdfUse::safe : sc::KdfUse::check,
+                    password_of(tries[t], operator_password), scratch);
+                if (!got.admitted) {
                     note_refusal();
                     all_read = false;
                     break;
                 }
                 // a fresh walk per attempt (a wrong password that half-parses never pollutes the file's walk), under
                 // the file's one budget
-                detail::SafeWalk probe;
-                if (decrypted && detail::walk_safe_contents({reinterpret_cast<const unsigned char*>(scratch.data()), scratch.size()},
-                                                            probe, budget)) {
+                if (!got.decrypted)
+                    continue;
+                detail::SafeContents probe = detail::walk_safe_contents(
+                    {reinterpret_cast<const unsigned char*>(scratch.data()), scratch.size()}, budget);
+                if (probe.well_formed) {
                     opened = true;
                     if (!password)
                         password = tries[t];
-                    walk.absorb(std::move(probe));
+                    walk.absorb(std::move(probe.walk));
                 }
             }
             guessed = guessed || !has_mac;
             if (!opened && !refused) {
-                gap("partial", has_mac ? "unreadable_file" : "keystore_locked");
+                gap(cd::CoverageState::partial, has_mac ? cd::Reason{"unreadable_file"} : cd::Reason{"keystore_locked"});
                 all_read = false;
             }
         } else { // a safe of any other type (enveloped, signed, ...) is not read: the walk is not whole
-            gap("partial", "format_unsupported");
+            gap(cd::CoverageState::partial, "format_unsupported");
             all_read = false;
         }
         if (!budget.ok() && !refused) { // a certificate or a read the budget refused, and so was whatever follows: nothing after it is known
@@ -834,7 +1013,7 @@ struct PbeInfo {
         }
     }
     if (walk.nested || walk.foreign) {
-        gap("partial", "format_unsupported");
+        gap(cd::CoverageState::partial, "format_unsupported");
         all_read = false;
     }
 

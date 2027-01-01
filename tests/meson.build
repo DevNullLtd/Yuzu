@@ -447,6 +447,7 @@ agent_test_exe = executable(
     'unit/test_netprobe_destination.cpp',      # #8277: netprobe icmp/tcp destination guard via the real plugin (POSIX-only TU guard)
     'unit/test_outbound_sinks_dispatch.cpp',   # #8277: network_actions.ping / wol.check / discovery.scan_subnet guard via the real plugins (POSIX-only)
     'unit/test_antivirus_parsers.cpp',
+    'unit/test_antivirus_legs.cpp',        # antivirus: POSIX leg decisions over an injected runner and file probe; portable
     'unit/test_firewall_parsers.cpp',
     'unit/test_ioc_parsers.cpp',  # #7710: exact hostname-column match of /etc/hosts (pure)
     'unit/test_disk_actions_local_dispatcher.cpp', # Wave 6 PR6.1-a-1: real disk_actions dylib/.so/.dll
@@ -463,6 +464,8 @@ agent_test_exe = executable(
     'unit/test_tls_policy.cpp', # #4722: shared TLS cipher policy (common/include/yuzu/tls_policy.hpp), pure
     'unit/test_enrollment_token_file.cpp', # --enrollment-token-file: shared token shape + text parser (common/include/yuzu/enrollment_token_shape.hpp), the no-follow reader and source precedence (agents/core/include/yuzu/agent/enrollment_token_file.hpp)
     'unit/test_protective_actions.cpp', # shared protective-action predicate (common/include/yuzu/protective_actions.hpp), pure
+    'unit/test_status_tag_digest.cpp', # ADR-0073 D1/D3: shared tag classes, caps and v1 state digest (common/include/yuzu/status_tag_{classes,digest}.hpp), pure; ALSO compiled into yuzu_server_tests so both suites read the same golden vectors (tests/unit/fixtures/status-tags/)
+    'unit/test_status_tag_cost.cpp', # ADR-0073 U2: would-be tag cost per wire policy (agents/core/src/status_tag_cost.hpp), proto3 size arithmetic checked against the generated encoder
     'unit/test_cert_discovery.cpp',
     'unit/test_env_util.cpp',
     'unit/test_inventory_sync.cpp',
@@ -491,6 +494,7 @@ agent_test_exe = executable(
     'unit/test_wifi_corewlan.cpp',
     'unit/test_wifi_parsers.cpp',           # PKG-WIFI: pure nmcli/iw/iwlist/iwconfig/airport/
                                               # system_profiler text parsers + NM D-Bus AP-tuple helpers
+    'unit/test_wifi_win.cpp',               # PR14.6: pure Windows list_networks / connected decisions over an injected WLAN read
     'unit/test_wifi_local_dispatcher.cpp',  # PKG-WIFI remediation: real wifi.dylib/.so driven
                                               # end to end via LocalDispatcher (POSIX-only; a no-op
                                               # TU on Windows via the file's own #ifndef _WIN32 guard),
@@ -502,6 +506,7 @@ agent_test_exe = executable(
     'unit/test_session_bridge_route.cpp',  # user-session bridge: pure declaration, routing, targeting and aggregation decisions
     'unit/test_session_bridge.cpp',        # user-session bridge: the daemon side over a scripted backend and pipe (no process, pipe or file)
     'unit/test_session_stream_state.cpp',  # user-session bridge: surveys, the pure reducer, budgets, admission, purge and rendering
+    'unit/test_session_standing_state.cpp',  # user-session bridge: standing collectors, the slice grammar, day records, markers, caps, plan and rendering (pure)
     'unit/test_session_helper.cpp',        # user-session bridge: the helper loop over an in-memory channel with the real fixture plugins
     'unit/test_session_bridge_win_rules.cpp',  # user-session bridge, Windows: SID and SDDL rules, pipe suffix and owner, service SID, session resolution (pure, every OS)
     'unit/test_session_bridge_mac_rules.cpp',  # user-session bridge, macOS: uid key, session resolution, peer requirement, XPC message and reply classes, launchctl trigger plan, provenance (pure, every OS)
@@ -514,11 +519,7 @@ agent_test_exe = executable(
     'unit/test_certificates_macos.cpp',  # A-1.11 (INT-2 handoff): existed unregistered on the branch;
                                           # macos_console_user.hpp already reachable via the agents/shared
                                           # include_directories entry below.
-    'unit/test_certificates_store_honesty.cpp',  # WS-A: pure Windows/Linux store-honesty + #3245 delete-recheck decision vectors (certificates_macos_parsers.hpp)
-    'unit/test_certificates_linux_store.cpp',  # WS-A a1: real syscall-level delete against a TempDir (certificates_linux_store.hpp; POSIX-guarded, runs on macOS too)
-    'unit/test_certificates_macos_actions.cpp',  # WS-B: action-level LocalDispatcher tests for the SecItem
-                                                  # sentinel + console-owner recheck orchestration (#4374 fix
-                                                  # shape 2 + 3); __APPLE__-guarded, empty TU elsewhere.
+    'unit/test_certificates_login_keychain.cpp',  # certificates.login_keychain: the pure keychain page mapping (certificates_keychain_page.hpp)
     'unit/test_passwd_lookup.cpp',       # #3406: bounded passwd resolution (agent-core seam). The
                                           # load-bearing case injects a NEVER-RETURNING lookup and asserts
                                           # the caller is released inside its budget -- the regression that
@@ -596,11 +597,13 @@ agent_test_exe = executable(
     'unit/test_cert_ssh.cpp',                 # cert discover: SSH key and certificate decode, the three line grammars and the sniff (agents/shared/cert_ssh.hpp), ssh-keygen fixtures
     'unit/test_cert_openpgp.cpp',              # cert discover: OpenPGP armor, packet framing, keyring split and certificate decode (agents/shared/cert_openpgp.hpp), gpg fixtures
     'unit/test_cert_keybox.cpp',               # cert discover: the GnuPG keybox framing (bounds K1-K8) and split into OpenPGP certificates (agents/shared/cert_keybox.hpp), gpg and gpgsm fixtures
+    'unit/test_cert_coverage.cpp',             # cert discover: the typed coverage model (agents/shared/cert_coverage.hpp), states, the one is_gap, the reason table and the tally, pure
     'unit/test_cert_cms_signers.cpp',          # cert discover: CMS SignedData reader and signer roles (agents/shared/cert_cms.hpp), signed and timestamped fixtures, hostile set
     'unit/test_cert_jwk.cpp',                  # cert discover: JWK and JWKS reader, RFC 7638 canonical form and decode_jwk (agents/shared/cert_jwk.hpp), private members refuse the file
     'unit/test_certificates_profiles.cpp',     # cert discover: configuration and provisioning profile reader (certificates_profiles.hpp), certificate payloads only, pure
     'unit/test_certificates_container_layers.cpp',  # cert discover: container store layer roots from store metadata (certificates_container_layers.hpp), over an in-memory fake store, no temp tree
     'unit/test_win_cert_store_read.cpp',      # cert discover: the Windows system-store reads (agent-core), the property rule and the two-pass paging over an injected store walk
+    'unit/test_win_cert_store_delete.cpp',    # cert delete: the Windows system-store delete (agent-core), the walk over an injected store, the driver and the refused name or location
     'unit/test_win_profile_list_read.cpp',    # cert discover and scan: the bounded read of the ProfileList and the loaded user hive names (agent-core), over an injected reader on every OS
     'unit/test_certificates_discover.cpp',    # cert discover: the pure driver (request, keyed adapter, slices, paging inside a row group, sealed cursor) over fake sources
     'unit/test_cert_revocation.cpp',  # cert discover: CRL and OCSP response decode (agents/shared/cert_revocation.hpp), pure
@@ -620,7 +623,11 @@ agent_test_exe = executable(
     'unit/test_certificates_scan.cpp',        # cert scan: source-kind vocabulary, the file source's admit rule, the #9364 integrity control, candidate tiers, the sniff read and the key-derivation work budget (injected tree and reader, no OS call)
     'unit/test_certificates_walk.cpp',        # cert walk: the pure plan (mount and drive rules, user directories, the Windows profile list), the leg wrappers, stages, slot and busy answers, and the acceptance cases over an in-memory tree
     'unit/test_certificates_governor.cpp',    # cert actions: the one admission rule (the family slot first, the device-load check second), pure
+    'unit/test_certificates_pipeline_table.cpp', # cert actions: every source state through discover, scan, walk and protocols, one verdict column, pure
+    'unit/test_certificates_delete.cpp',       # cert delete: the request, the lookup of an occurrence, every refusal and answer of the acts over injected boundaries
     'unit/test_sealed_token.cpp',             # cert discover: the keyed mac, keystream and whole-token seal (agents/shared/sealed_token.hpp), pure
+    'unit/test_certificates_cursor.cpp',      # cert actions: the sealed cursor (certificates_cursor.hpp), the body codec apart from the seal, pure
+    'unit/test_certificates_resume_counting.cpp', # cert actions: what a resumed read does not pay again, counted at the listing, file, page and row boundaries (exact counts, pure)
     'unit/test_tag_key_store.cpp',            # Imprint tag key custody: the key file format (agents/shared/tag_key_format.hpp) and the key store (agents/core) over injected and real file operations
     'unit/test_file_tag_codec.cpp',           # Imprint file tag: the 50-byte tag layout and the keyed MAC binding (agents/shared/file_tag_codec.hpp), pure
     'unit/test_ntfs_ea_parsers.cpp',          # NTFS extended attribute record encode and decode, the returned-count rule and the status table (agents/shared/ntfs_ea_parsers.hpp), pure
@@ -655,6 +662,7 @@ agent_test_exe = executable(
                                                 # (netstat_parsers.hpp, portable, every host)
     'unit/test_proc_net_sockets.cpp',         # /proc/net address, port and TCP-state helpers (agents/shared/proc_net_sockets.hpp), [open_descriptors][agent], POSIX (no-op TU on Windows)
     'unit/test_os_info_macos.cpp',            # Wave 3 PR3.1: os_info_macos.hpp SystemVersion.plist extractor (pure, every host)
+    'unit/test_os_info_parsers.cpp',          # os_info_parsers.hpp: registry field states, zone/btime/FILETIME parsers, fact rows (pure, every host)
     'unit/agent/test_wave3_pr31_macos_actions.cpp', # Wave 3 PR3.1 remediation: real os_info/processes/
                                                 # network_diag/ioc .dylib driven end to end via
                                                 # LocalDispatcher (Darwin-only, self-gated) -- same
@@ -663,6 +671,7 @@ agent_test_exe = executable(
     'unit/test_hardware_linux_parsers.cpp',   # Wave 3 PR3.2: pure dmidecode memory parser + injected /sys/block disk-row builder
     'unit/test_hardware_linux_estate.cpp',    # H.11: pure Linux chassis/baseboard/swap/machine_id builders, SMBIOS table ladder, type 17/4 joins, read_dmi_snapshot refusals
     'unit/test_device_identity_macos.cpp',    # Wave 3 PR3.2: pure dsconfigad -show parser (device_identity's first tests)
+    'unit/test_device_identity_linux.cpp',    # device_identity: pure Linux domain parsers (InfoPipe object path, realm list, sssd.conf) and the domain ladder
     'unit/test_hardware_device_identity_posix_actions.cpp', # Wave 3 PR3.2 gate-1 remediation: real
                                                 # hardware.dylib/device_identity.dylib driven end to end
                                                 # via LocalDispatcher (macOS-only; a no-op TU elsewhere
@@ -673,7 +682,8 @@ agent_test_exe = executable(
     'unit/test_sccm_parsers.cpp',             # Wave 3 PR33d: pure SCM-status mirror + real authority-key/IDispatch decision logic
     'unit/test_sccm_win_actions.cpp',         # Wave 3 PR33d remediation: real sccm.dll driven (Windows SCM/COM)
     'unit/test_bitlocker_windows_wmi.cpp',    # Wave 3: pure WMI-row -> BitLocker output-row mapping
-    'unit/test_bitlocker_linux_parsers.cpp',  # Wave 3: pure dm-crypt uuid / LUKS state parser
+    'unit/test_bitlocker_linux_parsers.cpp',  # Wave 3: pure LUKS device rows and scan-answer rules
+    'unit/test_luks_scan_read.cpp',           # read_luks_devices_bounded over its _for_test seam (agents/core/include/yuzu/agent/luks_scan_read.hpp)
     'unit/test_antivirus_local_dispatcher.cpp', # Wave 3 gate remediation: real antivirus.dll driven
                                                 # end to end via LocalDispatcher (Windows-only; a no-op
                                                 # TU elsewhere via the file's own #ifdef _WIN32 guard)
@@ -688,6 +698,8 @@ agent_test_exe = executable(
     'unit/test_installed_apps_pkgdb.cpp',     # SAM-45: installed_apps package-database shell, detection, limits, status.d, row-set parity with the old path, [installed_apps][pkgdb] (POSIX; no-op TU on Windows)
     'unit/test_pkgdb_file_list.cpp',          # read_package_files over scratch roots + the dpkg before-and-after consistency check (agents/core/include/yuzu/agent/pkgdb_read.hpp), [pkgdb][file_list] (POSIX; no-op TU on Windows)
     'unit/test_pkgdb_files_read.cpp',         # read_package_files_bounded over its _for_test seam: the single-flight bound around read_package_files (agents/core/include/yuzu/agent/pkgdb_files_read.hpp)
+    'unit/test_pkgdb_changes_read.cpp',       # read_package_changes_bounded over its _for_test seam: the single-flight bound around read_package_changes (agents/core/include/yuzu/agent/pkgdb_changes_read.hpp)
+    'unit/test_pkgdb_changes.cpp',            # read_package_changes over scratch roots: rpm install time, dpkg list-file time (agents/core/include/yuzu/agent/pkgdb_read.hpp), [pkgdb][changes] (POSIX; no-op TU on Windows)
     'unit/test_installed_apps_actions.cpp',   # Wave 4 PR4.3a remediation: real installed_apps.dylib/.so
                                                 # driven end to end via LocalDispatcher (POSIX-only; a
                                                 # no-op TU on Windows via the file's own #ifndef _WIN32 guard)
@@ -697,6 +709,7 @@ agent_test_exe = executable(
     'unit/test_bundle_id_read.cpp',            # #4710: agent-core bounded bundle-id pass driver (portable; the CF reader is injected)
     'unit/test_proc_snapshot_read.cpp',        # SRE-1: agent-core bounded process snapshot driver (portable; the reader is injected; one real-API case on Windows)
     'unit/test_macos_firmlinks_read.cpp',      # agent-core bounded read of the verified macOS firmlinks (portable; the reader is injected)
+    'unit/test_path_stat_read.cpp',           # agent-core bounded stat() of one path (portable; the reader is injected)
     'unit/test_process_detail_linux.cpp',      # process detail read: /proc parsers, row assembly over an injected source, pid list (agents/shared/process_detail.hpp), fixtures; [process_detail][agent]
     'unit/test_process_detail_win.cpp',        # process detail read: Windows snapshot walk, handle-facts settle and list over fixture buffers (agents/shared/process_detail_win.hpp), portable; [process_detail][agent]
     'unit/test_process_detail_macos.cpp',      # process detail read: libproc record mapping, rusage bracket, descriptor count and pid list over plain mirrors (agents/shared/process_detail.hpp), portable; [process_detail][agent]
@@ -706,19 +719,32 @@ agent_test_exe = executable(
     'unit/test_processes_filters.cpp',         # processes plugin: listing filters, parse and match, and the hashed row's read order (processes_filters.hpp), portable; [processes][agent]
     'unit/test_processes_detail_rows.cpp',     # processes plugin: detail row text, one schema for both row kinds (processes_detail_rows.hpp), portable; [processes][agent]
     'unit/test_processes_detail_answer.cpp',   # processes plugin: the detail answer from a listing and a name read, causes and verdict (processes_detail_answer.hpp), portable; [processes][agent]
-    'unit/test_open_descriptors_linux.cpp',    # open descriptors: one Linux process over an injected /proc source, the socket endpoint join, the list (agents/shared/open_descriptors.hpp), portable; [open_descriptors][agent]
-    'unit/test_open_descriptors_macos.cpp',    # open descriptors: one macOS process over plain mirrors of the libproc answers, the two rusage samples, socket endpoints (agents/shared/open_descriptors.hpp), portable; [open_descriptors][agent]
+    'unit/test_processes_open_files_rows.cpp', # processes plugin: open_files row text, one schema for both row kinds (processes_open_files_rows.hpp), portable; [processes][agent]
+    'unit/test_processes_open_files_answer.cpp', # processes plugin: the open_files answer, hash budget, verdict and causes (processes_open_files_answer.hpp), portable; [processes][agent]
+    'unit/test_open_descriptors_linux.cpp',    # open descriptors: one Linux process over an injected /proc source, the socket endpoint join, the list (agents/shared/open_descriptors_linux.hpp, open_descriptors.hpp), portable; [open_descriptors][agent]
+    'unit/test_mapped_files.cpp',              # mapped files: the distinct-file account and caps (agents/shared/mapped_files.hpp), portable; [mapped_files][agent]
+    'unit/test_mapped_files_linux.cpp',        # mapped files: a /proc maps line and one Linux process over an injected source (agents/shared/mapped_files_linux.hpp), portable; [mapped_files][agent]
+    'unit/test_open_descriptors_macos.cpp',    # open descriptors: one macOS process over plain mirrors of the libproc answers, the two rusage samples, socket endpoints (agents/shared/open_descriptors_macos.hpp), portable; [open_descriptors][agent]
+    'unit/test_mapped_files_macos.cpp',        # mapped files: one macOS process over mirrors of the libproc region answers (agents/shared/mapped_files_macos.hpp), portable; [mapped_files][agent]
     'unit/test_open_descriptor_read.cpp',      # open descriptors: the bounded call (agents/core open_descriptor_read.hpp), a stalled reader through the test seam, and one real listing of this process, a held-unreaped child and a pid that cannot exist; [open_descriptors][bounded_os_call][agent]
+    'unit/test_mapped_file_read.cpp',          # mapped files: the bounded call (agents/core mapped_file_read.hpp), a stalled reader through the test seam, and one real listing of this process; [mapped_files][bounded_os_call][agent]
+    'unit/test_open_descriptor_hash.cpp',      # open descriptors: the bounded hash call (agents/core open_descriptor_hash.hpp): deadline and byte clamps, a stalled body through the test seam, the field mapping and the deadline function; [open_descriptors][bounded_os_call][agent]
+    'unit/test_mapped_file_hash.cpp',          # mapped files: the digest of the file at a listed path while it is still the listed one, and the stalled body through the seam; [mapped_files][bounded_os_call][agent]
     'unit/test_open_descriptors_win.cpp',      # open descriptors: the Windows handle snapshot, per-handle facts, owner-pid tables and one process's assembly over fixtures (agents/shared/open_descriptors_win.hpp), portable; [open_descriptors][agent]
+    'unit/test_mapped_files_win.cpp',          # mapped files: the Windows image walk, the name bracket around the identity read, the name predicate and decode (agents/shared/mapped_files_win.hpp), portable; [mapped_files][agent]
+    'unit/test_open_descriptors_hash.cpp',     # open descriptors: the decisions of hashing the file behind a descriptor over fixtures (agents/shared/open_descriptors_hash.hpp), portable; [open_descriptors][open_descriptors_hash][agent]
     'unit/test_open_descriptor_probe_lane.cpp', # open descriptors: the probe lane (agents/core/src/open_descriptor_probe_lane.hpp) over an injected job: ownership, release order, thread lifetime; portable; [open_descriptors][bounded_os_call][agent]
     'unit/test_bounded_single_flight.cpp',      # the shared single-flight slot, bounded driver and status mapping (portable; the call is injected)
     'unit/test_action_slot.cpp',                # the certificates action slots: one hold per family, released by its destructor (portable, in memory)
     'unit/test_binary_version_read.cpp',        # agent-core bounded binary version read: the driver over an injected reader, and real files under a temp tree (POSIX; Windows drive and Volume GUID roots); [bounded_os_call][agent]
     'unit/test_walk_read.cpp',                 # agent-core bounded walk reads: a stalled worker and the stop flag; [walk_read][bounded_os_call][agent]
+    'unit/test_walk_tag.cpp',                  # the pure rules of a walk's file tag: binding, lead, write kind, confirming hash; [walk_tag][agent]
+    'unit/test_mac_file_tag.cpp',              # the macOS tag attribute unit (agents/core/src/mac_file_tag.hpp): verdict, errno table, read and write flows over fake calls; [mac_file_tag][agent]
     'unit/test_win_wts_sessions.cpp',           # agent-core bounded WTS session read (injected reader on every OS; one real-API case on Windows)
     'unit/test_win_account_sid.cpp',            # agent-core bounded account-name to SID lookup (injected reader on every OS; one real-API case on Windows)
     'unit/test_win_session_task.cpp',           # agent-core bounded Task Scheduler calls for the session helper (injected runner on every OS; one real-API case on a task nobody registered)
     'unit/test_mac_gui_sessions.cpp',           # agent-core bounded macOS graphical-session read for the session bridge (injected reader on every OS; the real read answers Rejected off macOS)
+    'unit/test_mac_session_watch.cpp',          # macOS console-user watch: the portable gate (fire only while live, close waits for a fire in flight) on every OS; the system subscription on macOS
     'unit/test_linux_login_sessions.cpp',       # agent-core bounded Linux login-session read for the session bridge (injected reader on every OS; the real read answers Rejected off Linux and is skipped by name without logind or libsystemd)
     'unit/test_win_share_enum.cpp',             # agent-core bounded share enumeration
     'unit/test_win_ntfs_enum.cpp',              # agent-core bounded NTFS enumeration (injected readers and the names loop on every OS; real-API cases on Windows)
@@ -728,9 +754,12 @@ agent_test_exe = executable(
     'unit/test_users_win_rows.cpp',             # users plugin Windows row formatters
     'unit/test_users_tool_budget.cpp',          # users plugin per-account tool budget
     'unit/test_win_vss_snapshots.cpp',          # agent-core bounded VSS snapshot enumeration
+    'unit/test_win_update_history.cpp',         # agent-core bounded Windows Update Agent install-history read (injected reader on every OS; the production read where it is the stub)
     'unit/test_win_join_registry.cpp',          # agent-core bounded join-information and registry reads
+    'unit/test_win_directory_read.cpp',         # agent-core bounded computer-DN and directory-site reads (injected readers, own test slots)
     'unit/test_device_identity_win.cpp',        # device_identity Windows decisions
     'unit/test_win_adapter_list.cpp',           # agent-core bounded network adapter list
+    'unit/test_win_wlan.cpp',                   # agent-core bounded WLAN network and connection reads
     'unit/test_win_etw_sessions.cpp',           # agent-core bounded ETW session read
     'unit/test_win_physical_drives.cpp',        # agent-core bounded physical-drive bus and seek-penalty read
     'unit/test_win_file_hash.cpp',              # agent-core bounded, cancellable SHA-256 of a held file handle
@@ -792,9 +821,12 @@ agent_test_exe = executable(
     'unit/test_peripherals_macos_parsers.cpp',     # Wave 9 PR9.1a: pure IOKit OSData decoders over this-Mac REAL CAPTURE fixtures
     'unit/test_peripherals_win_parsers.cpp',       # Wave 9 PR9.1a2: pure SetupAPI hardware-id parsers over the-rig REAL CAPTURE fixtures
     'unit/test_app_usage_parsers.cpp',           # Wave 7b PR7b.3: pure sqlite seam, :memory: db seeded from the REAL CAPTURE export
+    'unit/test_app_usage_foreground.cpp',        # app_usage foreground collector: pure timeline, slice bounds and row grammar
     'unit/test_app_usage_local_dispatcher.cpp',  # Wave 7b PR7b.3: real plugin via LocalDispatcher, unguarded on every OS; seeded via StandalonePluginContext
+    'unit/test_agent_logging_local_dispatcher.cpp',  # agent_logging plugin: a UTF-8 agent.data_dir is read and named as UTF-8 text
     'unit/test_echo_local_dispatcher.cpp',        # #1567/#1846: real echo plugin via LocalDispatcher + KvStore-backed StandalonePluginContext, unguarded on every OS
     'unit/test_sync_source_app_usage.cpp',       # Wave 7b PR7b.3: app_usage daily-sync source
+    'unit/test_sync_source_protection.cpp',      # protection daily-sync source: row schema, parser, report, bounded collection
     'unit/test_execution_artifacts_parsers.cpp',   # Wave 7b PR7b.1: pure binary parsers over REAL CAPTURE fixtures + mutation fuzz
     'unit/test_execution_artifacts_local_dispatcher.cpp',  # Wave 7b PR7b.1: real plugin via LocalDispatcher, unguarded on every OS
     'unit/test_execution_artifacts_win_local.cpp',  # Wave 7b PR7b.1: Windows leg shape assertions, unguarded TU
@@ -844,10 +876,14 @@ agent_test_exe = executable(
     'unit/test_imprint_local_dispatcher.cpp',   # imprint: real plugin via LocalDispatcher, configure + containment seam, unguarded on every OS
     'unit/test_san_inventory_local_dispatcher.cpp',   # san_inventory: real plugin via LocalDispatcher + execute seam, unguarded on every OS
     'unit/test_imprint_budget.cpp',                   # imprint: the pure byte-budget decisions (ceilings, admission target, floor, coalescing choice); portable
-    'unit/test_imprint_db.cpp',                       # imprint: the store (open path, quarantine, schema v1, budget, eviction, coalescing, trim) over real temp files
+    'unit/test_imprint_db.cpp',                       # imprint: the store (open path, quarantine, schema, budget, eviction, coalescing, trim) over real temp files
     'unit/test_imprint_exclusions.cpp',               # imprint: the baseline's exclusion rules (operator list, wire spelling, component-boundary match, own store directory); pure, portable
     'unit/test_imprint_volumes.cpp',                  # imprint: the volume plan (POSIX mount table, device-independent key, unsupported volumes, incomplete reads); pure, portable
     'unit/test_imprint_baseline.cpp',                 # imprint: the baseline's mappings (walk gap to coverage, stamp to row, hash answer to verdict) and its slice and batch steps over a fake tree, clock and temp store
+    'unit/test_imprint_evidence.cpp',                 # imprint: judge_unchanged, the one unchanged-since-last-seen decision (hash time and walk time); pure, portable
+    'unit/test_imprint_verdict.cpp',                  # imprint: reconcile_due and the coverage verdict decisions; pure, portable
+    'unit/test_imprint_find.cpp',                     # imprint: imprint.find and imprint.status, the pure core (request, rows, bounds, remainder, reading rule, lookup deadline and queue); portable
+    'unit/test_utf8_path.cpp',                        # utf8_path.hpp: the one path <-> UTF-8 text conversion (agent.data_dir, the walk's paths); Windows-only cases are _WIN32-gated
     'unit/test_imprint_fs_posix.cpp',                 # imprint: the POSIX shell over a real temp directory (stamps, pruned mounts, the disk-priority scope); body POSIX-only
     'unit/test_imprint_fs_win.cpp',                   # imprint: the Windows shell over a real temp directory (stamps, links, placeholders, the thread scope); body Windows-only
     'unit/test_virtualization_runtime_parsers.cpp',  # virtualization runtime_posture: pure verb table/endpoint decision/JSON readers/field allow-lists/row formatters over labelled fixtures; portable
@@ -1192,6 +1228,7 @@ agent_test_exe = executable(
                 power_health_plugin_lib,
                 autoruns_plugin_lib,  # Wave 7 PR7.1
                 app_usage_plugin_lib,  # Wave 7b PR7b.3
+                agent_logging_plugin_lib,  # test_agent_logging_local_dispatcher.cpp loads the real plugin by path
                 example_test_dep,  # ADR-3011: test_command_secrets.cpp loads the real reference plugin by path
                 echo_plugin_lib,  # #1567/#1846 real-plugin test
                 execution_artifacts_plugin_lib,  # Wave 7b PR7b.1
@@ -1296,6 +1333,27 @@ if host_machine.system() == 'linux' and get_option('b_sanitize') == 'none'
   )
 endif
 
+# ── #10874 disarm dispatch under allocation failure (separate binary, deliberately) ──
+# test_guardian_spark_disarm_alloc.cpp replaces the global operator new to inject
+# std::bad_alloc (see its header): same Linux, unsanitised condition as the probe above.
+if host_machine.system() == 'linux' and get_option('b_sanitize') == 'none'
+  guardian_disarm_alloc_exe = executable(
+    'yuzu_guardian_disarm_alloc_tests',
+    files('unit/test_guardian_spark_disarm_alloc.cpp'),
+    include_directories: [include_directories('../agents/core/src')],
+    cpp_args: test_partial_init_args + agent_platform_args,
+    dependencies: [yuzu_agent_core_dep, yuzu_sdk_dep, agent_test_proto_dep, catch2_dep,
+                   spdlog_dep],
+  )
+  test(
+    'guardian disarm allocation failure',
+    guardian_disarm_alloc_exe,
+    args: ['--allow-running-no-tests', '--durations=yes'],
+    suite: 'agent',
+    timeout: 300,
+  )
+endif
+
 # ── WP01 re-registration audit budget under allocation failure (separate binary, deliberately) ──
 # test_reregistration_audit_budget_alloc.cpp replaces the global operator new to inject
 # std::bad_alloc at every allocation point (see its header): absent under sanitizers and on Windows.
@@ -1312,6 +1370,7 @@ if host_machine.system() != 'windows' and get_option('b_sanitize') == 'none'
     args: ['--allow-running-no-tests', '--durations=yes'],
     suite: 'server',
     timeout: 300,
+    priority: 80,
   )
 endif
 
@@ -1328,6 +1387,24 @@ if host_machine.system() != 'windows' and get_option('b_sanitize') == 'none'
   test(
     'smbios allocation budget',
     smbios_alloc_budget_exe,
+    args: ['--allow-running-no-tests', '--durations=yes'],
+    suite: 'agent',
+    timeout: 30,
+  )
+endif
+
+# ── Certificate walks under allocation failure (separate binary, deliberately) ──
+# test_cert_alloc.cpp replaces the global operator new/delete, as the SMBIOS budget binary above does.
+if host_machine.system() != 'windows' and get_option('b_sanitize') == 'none'
+  cert_alloc_exe = executable(
+    'yuzu_cert_alloc_tests',
+    files('unit/test_cert_alloc.cpp'),
+    include_directories: [include_directories('../agents/shared', '../agents/core/include', '../agents/plugins/certificates/src')],
+    dependencies: [yuzu_sdk_dep, catch2_dep, nlohmann_dep, agent_test_openssl_dep, libxml2_dep, spdlog_dep],
+  )
+  test(
+    'certificate allocation failure',
+    cert_alloc_exe,
     args: ['--allow-running-no-tests', '--durations=yes'],
     suite: 'agent',
     timeout: 30,
@@ -1480,9 +1557,10 @@ endif
 # it. The budget is a trigger of 120 s standalone for D, which is the 50% rule
 # (docs/testing/unit-test-conventions.md) applied to D's 240 s timeout: past it D is split, never
 # given a longer timeout. A NEW REGISTRY CHAIN CASE MUST CARRY [r3chain]: a case without the tag
-# runs in D, which has almost no headroom. F holds the 62 Windows chain cases of
+# runs in D, which has almost no headroom (the #9604 held-check cases are the deliberate
+# exception: they carry [9604] and run in shard B). F holds the 71 Windows chain cases of
 # test_spark_mechanism.cpp ("Registry chain (real mechanism)", all
-# under #ifdef _WIN32) and the 43 cross-platform pure model cases of test_spark_registry_chain.cpp,
+# under #ifdef _WIN32) and the 59 cross-platform pure model cases of test_spark_registry_chain.cpp,
 # so F is non-empty on Linux and macOS (the model cases) and the checker's 'matched ZERO cases'
 # guard holds there; the chain cases keep their [7877] tag and every other tag, and D, A, B and C
 # carry ~[r3chain], so a [r3chain] case runs in F only. The wall times of D and F standalone on
@@ -1507,6 +1585,49 @@ endif
 # docs/ci-architecture.md, in the paragraph on shard E under "agent-shard" entries, because it
 # rots; it is re-measured whenever a case is added to E. Budget: at most 100s standalone on the
 # rig; past that, split E, never raise its timeout.
+#
+# SHARD G (the Imprint cases): tag [imprint], a DEDICATED shard (agent_shard_g_tags), carved ahead of
+# E, F, D, A and B, which all carry ~[imprint], so an [imprint] case runs in G only, whatever else it
+# is tagged (the plugin dispatcher cases also carry [actions]). Shard C is the AND-NOT complement and
+# holds every other case; on the Windows MSVC debug leg it sat at 444 s to 480 s of its 480 s, so the
+# Imprint cases, a set that opens a SQLite file per case and pays most for that on Windows, do not
+# join it. G is non-empty on every platform. The Windows figure, with its case count and the commit
+# it was measured at, belongs in docs/ci-architecture.md (paragraph on shard G) because it rots.
+# Budget: at most 120 s standalone on the rig (50% of 240 s); past that, split G, never raise its timeout.
+#
+# SHARD H (the Echo plugin dispatcher cases): tag [echo], a DEDICATED shard (agent_shard_h_tags),
+# carved ahead of G, E, F, D, A and B, which all carry ~[echo], so an [echo] case runs in H only. In
+# yuzu_agent_tests the one source carrying [echo] is tests/unit/test_echo_local_dispatcher.cpp (15 cases,
+# each starting the real Echo plugin over its own SQLite store); the other Echo sources are in the
+# separate yuzu_echo_tests binary, suite 'echo'. Shard C is the AND-NOT complement and sat at its 480 s
+# limit on the Windows MSVC debug leg with them, so they do not join it.
+# H holds no machine-wide name another shard uses: stores are under TempDir, the Echo ETW sessions carry
+# the process id, sockets bind a kernel-chosen port. H is non-empty on every platform. The Windows figure,
+# with its case count and the commit it was measured at, belongs in docs/ci-architecture.md (paragraph on
+# shard H) because it rots. Shard C keeps its 480 s (#7177 stays open).
+#
+# SHARD I (the certificates plugin's pieces cases): tag [pieces], a DEDICATED shard
+# (agent_shard_i_tags), carved after H and J and ahead of G, E, F, D, A and B, which all carry ~[pieces], so a
+# [pieces] case runs in I only, whatever else it is tagged (one carries [agent] and would otherwise run in
+# B), unless it also carries [pieces_heavy], which is J's. Every case in it reads a certificate or a
+# revocation list of 4 MiB or more, in pieces, or builds one to ask whether its opening is admitted (the four
+# [cert_der][head] cases), and every object in it is the smallest that crosses its bound. Shard C is the
+# AND-NOT complement and would carry all of it. I is non-empty on every platform (the cases compile on all
+# three). The Windows MSVC debug figure, with its case count and the commit it was measured at, belongs in
+# docs/ci-architecture.md (paragraph on shard I) because it rots. Budget: at most 120 s standalone on the
+# slowest leg (50% of 240 s); past that, split I, never raise its timeout.
+#
+# SHARD J (the certificates plugin's heaviest pieces cases): tag [pieces_heavy], a DEDICATED shard
+# (agent_shard_j_tags), carved after H and ahead of I, G, E, F, D, A and B, which all carry ~[pieces_heavy], so
+# a [pieces_heavy] case runs in J only, whatever else it is tagged (each also carries [pieces], which I would
+# otherwise take). It holds the five cases that each read an object of exactly 16 MiB, one per ceiling (the file
+# leg, the scan, the keyed store, the Windows store page and the row rule), and the cases that
+# read a file through the file leg (tests/unit/test_certificates_discover_legs.cpp and the [file] cases of
+# tests/unit/test_certificates_discover.cpp): 23 cases. A new case that reads an object of 16 MiB, or that
+# reads a file in pieces, MUST carry [pieces_heavy] beside [pieces]. J is non-empty on every platform. The
+# per-leg figures, with their case counts and the commit they were measured at, belong in
+# docs/ci-architecture.md (paragraph on shard J) because they rot. Budget: at most 120 s standalone on the
+# slowest leg (50% of 240 s); past that, split J, never raise its timeout.
 #
 # [cert_bounds]: the certificates plugin's costliest bound and hostile-input cases (large store
 # reads and joins, mutation and prefix sweeps), about 20 s on the Windows MSVC debug leg. They run
@@ -1569,43 +1690,75 @@ agent_shard_b_tags = ['agent', 'liveness', 'mechanism', 'trigger_engine', 'log_h
 agent_shard_d_tags = ['7877']
 agent_shard_e_tags = ['f2sentinel', 'cert_bounds']
 agent_shard_f_tags = ['r3chain']
+agent_shard_g_tags = ['imprint']
+agent_shard_h_tags = ['echo']
+agent_shard_i_tags = ['pieces']
+agent_shard_j_tags = ['pieces_heavy']
+_agent_h_terms = []
+_agent_h_excl = ''
+foreach t : agent_shard_h_tags
+  _agent_h_terms += ['[' + t + ']' + agent_shard_suffix]
+  _agent_h_excl += '~[' + t + ']'
+endforeach
+_agent_j_terms = []
+_agent_j_excl = ''
+foreach t : agent_shard_j_tags
+  _agent_j_terms += ['[' + t + ']' + _agent_h_excl + agent_shard_suffix]
+  _agent_j_excl += '~[' + t + ']'
+endforeach
+_agent_i_terms = []
+_agent_i_excl = ''
+foreach t : agent_shard_i_tags
+  _agent_i_terms += ['[' + t + ']' + _agent_h_excl + _agent_j_excl + agent_shard_suffix]
+  _agent_i_excl += '~[' + t + ']'
+endforeach
+_agent_g_terms = []
+_agent_g_excl = ''
+foreach t : agent_shard_g_tags
+  _agent_g_terms += ['[' + t + ']' + _agent_h_excl + _agent_j_excl + _agent_i_excl + agent_shard_suffix]
+  _agent_g_excl += '~[' + t + ']'
+endforeach
 _agent_e_terms = []
 _agent_e_excl = ''
 foreach t : agent_shard_e_tags
-  _agent_e_terms += ['[' + t + ']' + agent_shard_suffix]
+  _agent_e_terms += ['[' + t + ']' + _agent_h_excl + _agent_j_excl + _agent_i_excl + _agent_g_excl + agent_shard_suffix]
   _agent_e_excl += '~[' + t + ']'
 endforeach
 _agent_f_terms = []
 _agent_f_excl = ''
 foreach t : agent_shard_f_tags
-  _agent_f_terms += ['[' + t + ']' + _agent_e_excl + agent_shard_suffix]
+  _agent_f_terms += ['[' + t + ']' + _agent_h_excl + _agent_j_excl + _agent_i_excl + _agent_g_excl + _agent_e_excl + agent_shard_suffix]
   _agent_f_excl += '~[' + t + ']'
 endforeach
 _agent_d_terms = []
 _agent_d_excl = ''
 foreach t : agent_shard_d_tags
-  _agent_d_terms += ['[' + t + ']' + _agent_e_excl + _agent_f_excl + agent_shard_suffix]
+  _agent_d_terms += ['[' + t + ']' + _agent_h_excl + _agent_j_excl + _agent_i_excl + _agent_g_excl + _agent_e_excl + _agent_f_excl + agent_shard_suffix]
   _agent_d_excl += '~[' + t + ']'
 endforeach
 _agent_a_terms = []
 _agent_a_excl = ''
 foreach t : agent_shard_a_tags
-  _agent_a_terms += ['[' + t + ']' + _agent_d_excl + _agent_e_excl + _agent_f_excl + agent_shard_suffix]
+  _agent_a_terms += ['[' + t + ']' + _agent_h_excl + _agent_j_excl + _agent_i_excl + _agent_g_excl + _agent_d_excl + _agent_e_excl + _agent_f_excl + agent_shard_suffix]
   _agent_a_excl += '~[' + t + ']'
 endforeach
 _agent_b_terms = []
 _agent_b_excl = ''
 foreach t : agent_shard_b_tags
-  _agent_b_terms += ['[' + t + ']' + _agent_a_excl + _agent_d_excl + _agent_e_excl + _agent_f_excl + agent_shard_suffix]
+  _agent_b_terms += ['[' + t + ']' + _agent_h_excl + _agent_j_excl + _agent_i_excl + _agent_g_excl + _agent_a_excl + _agent_d_excl + _agent_e_excl + _agent_f_excl + agent_shard_suffix]
   _agent_b_excl += '~[' + t + ']'
 endforeach
 agent_shard_specs = {
   'A': ','.join(_agent_a_terms),
   'B': ','.join(_agent_b_terms),
-  'C': _agent_a_excl + _agent_b_excl + _agent_d_excl + _agent_e_excl + _agent_f_excl + agent_shard_suffix,
+  'C': _agent_h_excl + _agent_j_excl + _agent_i_excl + _agent_g_excl + _agent_a_excl + _agent_b_excl + _agent_d_excl + _agent_e_excl + _agent_f_excl + agent_shard_suffix,
   'D': ','.join(_agent_d_terms),
   'E': ','.join(_agent_e_terms),
   'F': ','.join(_agent_f_terms),
+  'G': ','.join(_agent_g_terms),
+  'H': ','.join(_agent_h_terms),
+  'I': ','.join(_agent_i_terms),
+  'J': ','.join(_agent_j_terms),
 }
 # firewall_plugin_lib (agents/plugins/firewall/meson.build): the [firewall_quarantine]
 # action-boundary cases load the real plugin by path and FAIL when it is missing under
@@ -1640,7 +1793,7 @@ agent_shard_deps = [reserved_name_fixture_plugin, invalid_name_fixture_plugin, r
 # one other measured contention figure is for SERVER `~[pg]` (c0 289s -> c4 603s, ~2.1x,
 # across jobs, on the pre-#3443 combined step; docs/ci-architecture.md "Windows test-phase
 # concurrency gate"). A real hang is also bounded by the job-level timeouts.
-agent_shard_timeouts = {'A': 240, 'B': 240, 'C': 480, 'D': 240, 'E': 240, 'F': 240}
+agent_shard_timeouts = {'A': 240, 'B': 240, 'C': 480, 'D': 240, 'E': 240, 'F': 240, 'G': 240, 'H': 240, 'I': 240, 'J': 240}
 foreach shard, spec : agent_shard_specs
   test(
     'agent unit tests shard ' + shard,
@@ -1666,6 +1819,48 @@ if host_machine.system() == 'windows'
     args: ['[components_host_walk]', '--durations=yes'],
     suite: 'agent',
     timeout: 300,
+    depends: agent_shard_deps,
+  )
+endif
+
+# The process-detail handle-count case (#10690), hidden from every shard by its [.] tag. It opens
+# eight descriptors and reads this process's count before, during and after, and asserts the exact
+# figures; another test thread of the same process opening or closing one between those reads would
+# move the count, so the case runs alone in its own process. Not on Windows: the case does not exist
+# there. No --allow-running-no-tests, so a renamed tag fails loudly.
+if host_machine.system() != 'windows'
+  test(
+    'process detail handle count',
+    agent_test_exe,
+    args: ['[process_detail_fd]', '--durations=yes'],
+    suite: 'agent',
+    timeout: 60,
+    depends: agent_shard_deps,
+  )
+endif
+
+# The open_files descriptor-count case, hidden by its [.] tag for the same reason: it counts this
+# process's descriptors around a second open_files call and asserts them equal, which only holds
+# while no other test thread opens or closes one. Not on Windows. No --allow-running-no-tests.
+if host_machine.system() != 'windows'
+  test(
+    'processes open_files descriptor count',
+    agent_test_exe,
+    args: ['[open_files_fd]', '--durations=yes'],
+    suite: 'agent',
+    timeout: 60,
+    depends: agent_shard_deps,
+  )
+endif
+
+# Its Windows twin, over the handle count: the same reason to run alone. Windows only.
+if host_machine.system() == 'windows'
+  test(
+    'processes open_files handle count',
+    agent_test_exe,
+    args: ['[open_files_handles]', '--durations=yes'],
+    suite: 'agent',
+    timeout: 60,
     depends: agent_shard_deps,
   )
 endif
@@ -2043,7 +2238,13 @@ if build_server
       'unit/server/fake_vendor/fake_vendor.cpp', # #9380: loopback fake vendor fixture (raw sockets + OpenSSL server) for the outbound transport tests
       'unit/server/fake_vendor/test_fake_vendor.cpp', # #9380: [fake_vendor] fixture self-tests (no PG)
       'unit/server/test_outbound_transport.cpp', # #9380: outbound transport over the fake vendor, [outbound_transport] (no PG)
+      'unit/server/test_outbound_tunnel.cpp', # outbound REST engine: the proxy CONNECT exchange over a socketpair, [outbound_tunnel] (no PG)
+      'unit/server/test_outbound_proxy.cpp', # outbound REST engine: the proxy setting, its credential header and the sign-in address rule, [outbound_proxy] (pure, no PG)
+      'unit/server/test_outbound_tls.cpp', # outbound REST engine: TLS trust settings, [outbound_tls] (pure, no PG)
+      'unit/server/test_outbound_client_identity.cpp', # outbound REST engine: client certificate and key file identity, [outbound_client_identity] (temp files, no PG)
       'unit/server/test_outbound_transport_partb.cpp', # #9380: outbound transport Part B (N-run timing and fault runs), hidden tag [outbound_transport_partb][.] (no PG)
+      'unit/server/test_outbound_token.cpp', # outbound REST engine (PR 3.1): OAuth2 client credentials token source over the fake vendor (no PG)
+      'unit/server/test_outbound_credential_trial.cpp', # outbound REST engine: the test of a staged OAuth credential over the fake vendor (no PG)
       'unit/server/test_outbound_prepare.cpp', # outbound REST engine (PR 1.1c-2): 0.2 adapter and result mapping, fake vendor round trip (no PG)
       'unit/server/test_outbound_injection.cpp', # outbound REST engine (PR 1.1c-2): credential injection (pure, no PG)
       'unit/server/test_http_response_policy.cpp', # HEAD refusal + measured-quality brotli composed into HttplibRouteSink (pure, no socket, no PG)
@@ -2060,6 +2261,8 @@ if build_server
       'unit/server/test_mfa_disable_owner.cpp', # #6079 PR 2c: MfaDisableOwner one-transaction factor clear + session end + outcome audit row
       'unit/server/test_auto_approve.cpp',
       'unit/server/test_cidr_match.cpp',
+      'unit/server/test_device_cookie.cpp',    # #8307: what a known-device cookie verify refuses (pure, no PG)
+      'unit/server/test_client_key.cpp',       # #8307 part A: login client-key resolver + boot validation + real Pbkdf2Budget/RateLimiter occupancy (no PG)
       'unit/server/test_runtime_config_secret_redaction.cpp',
       'unit/server/test_runtime_config_store.cpp',
       'unit/server/test_nvd.cpp',
@@ -2070,6 +2273,7 @@ if build_server
       'unit/server/test_https_config.cpp',
       'unit/server/test_healthcheck_probe.cpp', # #5906: --healthcheck target/verdict rules + loopback TLS probe
       'unit/server/test_response_store.cpp',
+      'unit/server/test_response_rows_floor.cpp', # #9407: the startup warning for a row cap below one certificate slice (pure)
       'unit/server/test_response_tier_filter.cpp', # #4990: the Forensics tier on response reads (filter type + catalogue-derived plugin set)
       'unit/server/test_forensics_ingest_leaks.cpp', # #4990: Forensics output outside the ResponseStore seam (live bus, tracker error_detail, policy evaluator, bundle collate, result-set materializer)
       'unit/server/test_response_provenance.cpp', # #4990 (UP-7): server-authored response provenance (the pure decision; both ingest paths against the real record, stores and sinks)
@@ -2191,12 +2395,16 @@ if build_server
       'unit/server/test_command_outbox_store.cpp', # WS-3 3.3: transactional command outbox
       'unit/server/test_command_outbox_delivery.cpp', # WS-3 3.3: leader-gated delivery loop
       'unit/server/test_command_replay_horizon.cpp', # #3678: outbox redelivery horizon < agent dedup ring (compile-time cross-component pin)
+      'unit/test_status_tag_digest.cpp', # ADR-0073 D1/D3: the agent suite's file, compiled here too so the server checks the same golden vectors
+      'unit/server/test_status_tag_classes_server_pins.cpp', # ADR-0073 D1: interval keys == kPerfTag*/kNetTag* (compile-time pin)
       'unit/server/test_gateway_route_store.cpp', # HA WS-4 4.1: fenced agent->cluster routing directory
       'unit/server/test_gateway_route_reap_rules.cpp', # HA WS-4 4.2a: PURE decide_reap decision set (PR #4299 round-3 decide/apply split)
       'unit/server/test_guardian_directory_route.cpp', # HA WS-5 #5685: the route-directory decision behind the Guardian reconcile send (real registry + real GatewayRouteStore)
       'unit/server/test_gateway_route_wiring.cpp', # HA WS-4 4.1: GatewayUpstreamServiceImpl wiring onto GatewayRouteStore (re-announce-vs-fresh, connect/disconnect/heartbeat, fail-open)
       'unit/server/test_gateway_mgmt_stub_pool.cpp', # HA WS-4 4.3: parse_gateway_cluster_addrs + GatewayMgmtStubPool resolution (cross-cluster fan-out)
       'unit/server/test_gateway_forward_guard.cpp', # #2146 D7: forward_gateway_pending spawn/setup guard seam (resolve-once, flag ordering, loop continues)
+      'unit/server/test_response_frame_budget.cpp', # per-agent response frame budget before the ingest gate (pure)
+      'unit/server/test_gateway_forward_batch.cpp', # batched gateway forwarding: planner, per-batch tally, executor against an in-process fake gateway
       'unit/server/test_checked_pending_count.cpp', # #2146 D7: MCP approval mint pending-count throw-folding wrapper
 
       'unit/server/test_execution_event_bus.cpp',
@@ -2218,6 +2426,7 @@ if build_server
       'unit/server/test_rbac_enforcement_read.cpp', # #6033: GET /api/v1/rbac/enforcement (REST twin of the enforcement fragment)
       'unit/server/test_rbac_enforcement_read_mcp.cpp', # #6033: MCP get_rbac_enforcement
       'unit/server/test_guardian_generation_raise.cpp', # POST .../guaranteed-state/policy-generation/raise + MCP twin raise_guardian_policy_generation
+      'unit/server/test_guardian_baseline_lifecycle_metric.cpp', # yuzu_server_guardian_baseline_lifecycle_total: 30 seeded series + per-surface hook
       'unit/server/test_revocation_source_surface.cpp', # ADR-0070 R1: /api/v1/crypto/revocation-sources + MCP twins + service validation
       'unit/server/test_rbac_account_lifecycle_guard.cpp', # #4966: last-Administrator guard for account lifecycle (deactivate_account / set_local_role / would_strand)
       'unit/server/test_list_read_confinement.cpp',
@@ -2228,6 +2437,7 @@ if build_server
       'unit/server/test_execution_owner_legacy.cpp', # #5557: legacy /api/executions* exact-set cases under service-scoped credentials
       'unit/server/test_execution_owner_rest_v1.cpp', # #5557: REST v1 execution reads and /api/v1/events exact-set cases under service-scoped credentials
       'unit/server/test_execution_owner_dashboard.cpp', # #5557: dashboard execution fragments and /sse/executions exact-set cases under service-scoped credentials
+      'unit/server/test_session_sign_out_activity.cpp', # sign-out, idle timeout and ended sessions, as the event-stream recheck and /logout see them
       'unit/server/test_service_scope_refusal.cpp', # #5557: service-scoped refusal counter seed + plugin-config list-read consumer (corrupted engine row)
       'unit/server/test_stream_authority_watch.cpp', # #7815: StreamAuthorityWatch state machine (injected clock, no store, no sleeps)
       'unit/server/test_stream_authority.cpp', # #7815: AuthRoutes::stream_authority (credential + fleet-read scope of a held-open stream), no idle slide, no audit row, injection cannot leak
@@ -2255,19 +2465,52 @@ if build_server
       'unit/server/test_outbound_definition_validate.cpp', # outbound REST engine (PR 1.1b): request definition model and load-time validation (pure, no PG)
       'unit/server/test_outbound_render.cpp', # outbound REST engine (PR 1.1c-1): request renderer, digest bytes, sweeps (pure, no PG)
       'unit/server/test_outbound_retry_after.cpp', # outbound REST engine (PR 1.1c-1): Retry-After delta and HTTP-date forms, horizon (pure, no PG)
+      'unit/server/test_outbound_conditions.cpp', # outbound REST engine: response conditions, true, false or doubt (pure, no PG)
       'unit/server/test_outbound_outcome_rules.cpp', # outbound REST engine (PR 1.1c-2): response rules, unmatched tables, A3 (pure, no PG)
       'unit/server/test_outbound_extraction.cpp', # outbound REST engine (PR 1.1c-2): value and header extraction (pure, no PG)
       'unit/server/test_outbound_pack.cpp', # outbound REST engine (PR 1.2): pack format v1, caps, evidence, boot-load refusal (pure, no PG)
+      'unit/server/outbound_contract/test_outbound_contract.cpp', # outbound REST engine (PR 1.11): vendor contract suite, pure layer and loopback wire layer (no PG)
       'unit/server/test_outbound_connection.cpp', # outbound REST engine (PR 1.3): connection types and write rules (pure, no PG)
+      'unit/server/test_outbound_pack_store.cpp', # outbound REST engine: pack store, [pg][outbound_pack_store] (some cases need no PG)
+      'unit/server/test_outbound_pack_admin.cpp', # outbound REST engine: the stored pack views, error names and refusals (pure, no PG)
+      'unit/server/test_outbound_pack_routes.cpp', # outbound REST engine: /api/v1/outbound/packs, [pg] for the real-gate cases
+      'unit/server/test_mcp_tools_outbound_packs.cpp', # outbound REST engine: list/get_outbound_pack MCP tools (no PG)
       'unit/server/test_outbound_connection_store.cpp', # outbound REST engine (PR 1.3): connection store, [pg][outbound_connection] (one case needs no PG)
       'unit/server/test_outbound_request.cpp', # outbound REST engine (PR 1.5): request state table, refusals, digests (pure, no PG)
       'unit/server/test_outbound_enqueue_service.cpp', # outbound REST engine (PR 1.5): enqueue service over a fake backend (no PG)
       'unit/server/test_outbound_sender.cpp', # outbound REST engine (PR 1.6): the sender over fakes (no PG)
+      'unit/server/test_outbound_sender_duplicate.cpp', # outbound REST engine: the sender's duplicate look over fakes (no PG)
+      'unit/server/test_outbound_sender_token.cpp', # outbound REST engine (PR 3.1): the sender with an OAuth2 token source over fakes (no PG)
+      'unit/server/test_outbound_credential_rotation.cpp', # outbound REST engine: a credential switched while requests are sent
+      'unit/server/test_outbound_submitter_authority.cpp', # outbound REST engine (PR 1.8): the send-time submitter check over fakes (no PG)
+      'unit/server/test_outbound_submitter_authority_reads.cpp', # outbound REST engine (PR 1.8): the production reads behind that check over a real AuthDB + RbacStore, [pg][auth_db][outbound_authority_reads]
+      'unit/server/test_outbound_backoff.cpp', # outbound REST engine (PR 1.7): retry delay (pure, no PG)
+      'unit/server/test_outbound_connection_health.cpp', # outbound REST engine (PR 2.7): per-connection health view (pure, no PG)
+      'unit/server/test_outbound_circuit_breaker.cpp', # outbound REST engine (PR 2.2): circuit breaker (pure, no PG)
+      'unit/server/test_outbound_send_pacer.cpp', # outbound REST engine (PR 1.7): per-connection spacing (pure, no PG)
+      'unit/server/test_outbound_quota_groups.cpp', # outbound REST engine (PR 2.1): quota group holds, learned budgets, tickets, bounds (pure, no PG)
+      'unit/server/test_outbound_audit_reconciler.cpp', # outbound REST engine (PR 1.7): audit_owed reconciler over a fake store (no PG)
+      'unit/server/test_outbound_resolution_service.cpp', # outbound REST engine (PR 1.9): operator cancel and resolve service over a fake store (no PG)
+      'unit/server/test_outbound_replay_preview.cpp', # outbound REST engine (PR 2.4): the preview of a request's next send over a fixture catalogue (pure, no PG)
+      'unit/server/test_outbound_request_store_resolution.cpp', # outbound REST engine (PR 1.9): cancel, resolve, attempts, gauges, [pg][outbound_resolution]
       'unit/server/test_outbound_request_store_claim.cpp', # outbound REST engine (PR 1.6): claim, intent, settle, reclaim, [pg][outbound_claim]
+      'unit/server/test_outbound_request_store_probe.cpp', # outbound REST engine: the check of an unclear send, [pg][outbound_request][outbound_probe]
+      'unit/server/test_outbound_request_store_duplicate.cpp', # outbound REST engine: the duplicate look, [pg][outbound_request][outbound_duplicate]
+      'unit/server/test_outbound_request_store_ordering.cpp', # outbound REST engine (PR 2.3): ordering key claim rule, release, caps, [pg][outbound_ordering]
+      'unit/server/test_outbound_ordering_property.cpp', # outbound REST engine (PR 2.3): ordering rule under random fault schedules, [pg][outbound_ordering_property]
       'unit/server/test_outbound_request_store.cpp', # outbound REST engine (PR 1.5): request store, [pg][outbound_request] (some cases need no PG)
+      'unit/server/test_outbound_request_retention.cpp', # outbound REST engine (PR 1.10): row and tombstone retention, [pg][outbound_retention] (some cases need no PG)
       'unit/server/test_outbound_connection_admin.cpp', # outbound REST engine (PR 1.4): body reading, views, destination check, audit detail (pure, no PG)
       'unit/server/test_outbound_connection_routes.cpp', # outbound REST engine (PR 1.4): /api/v1/outbound/connections, [pg][outbound_connection_routes]
+      'unit/server/test_outbound_request_routes.cpp', # outbound REST engine (PR 1.8): /api/v1/outbound/requests over fakes (no PG)
+      'unit/server/test_outbound_request_visibility.cpp', # outbound request reads: the read-scope resolver, own or every submitter's
+      'unit/server/test_outbound_resolution_routes.cpp', # outbound REST engine (PR 1.9): cancel and resolve routes over a fake service (no PG)
+      'unit/server/test_outbound_panel_render.cpp', # outbound REST engine (PR 2.7): the panel renderer (pure, no PG)
+      'unit/server/test_outbound_panel_routes.cpp', # outbound REST engine (PR 2.7): the panel fragment, script route and script pins (TestRouteSink, no PG)
       'unit/server/test_mcp_tools_outbound.cpp', # outbound REST engine (PR 1.4): list/get_outbound_connection MCP tools
+      'unit/server/test_outbound_submit_batch.cpp', # outbound REST engine: batch shape and runner over fakes; repeat, order and caps on PG
+      'unit/server/test_outbound_submit_batch_ticket.cpp', # outbound REST engine: batch ticket subject and gate checks (pure, no PG)
+      'unit/server/test_outbound_submit_ticket.cpp', # outbound REST engine (PR 1.8): MCP submit arguments, ticket subject, gate checks (pure, no PG)
       'unit/server/test_oidc_egress_policy.cpp', # #5692: pure address-class policy for OIDC fetches
       'unit/server/test_oidc_egress.cpp', # #5692: the policy applied to real fetches (pin, refusal, cross-host)
       'unit/server/test_bounded_resolver.cpp', # bounded resolver + resolver error classifier
@@ -2294,7 +2537,10 @@ if build_server
       'unit/server/test_api_token_store.cpp',
       'unit/server/test_token_issuance_hardening.cpp', # token issuance hardening: cross-replica recheck under the principal lock, lineage lifetime, degraded paths, v5 migration
       'unit/server/test_token_issuance_gate.cpp', # pre-lock principal-state gate + IssuanceCaller (pure + [pg][scim])
+      'unit/server/test_service_minter_authority.cpp', # a service-scoped token's minting account: active and holding the pair (pure + [pg][authz])
+      'unit/server/test_exec_visible_facts.cpp', # the reads behind a session's Execution:Execute visible set ([pg][authz])
       'unit/server/test_token_lifetime_policy.cpp', # pure lineage-lifetime decision code
+      'unit/server/test_token_admin_eligibility.cpp', # pure: which tokens may carry SSO administrator authority
       'unit/server/test_rotation_sweep_naming.cpp', # P2 #11: sweep-driver metric/audit family discrimination by principal_kind
       'unit/server/test_rotation_warn_dedup.cpp', # P2 #11: successor-unused log/count/audit cadence (audit is once per state, never per tick)
       'unit/server/test_engine_principal_store.cpp',
@@ -2317,6 +2563,8 @@ if build_server
       'unit/server/test_access_review_model.cpp',
       'unit/server/test_access_review_store.cpp',
       'unit/server/test_access_review_grant_owner.cpp',
+      'unit/server/test_rbac_admin_authority_owner_read.cpp', # SSO principal admin authority owner read ([pg][auth_db])
+      'unit/server/test_token_admin_authority.cpp', # synthesis: an SSO administrator's token is admin ([pg])
       'unit/server/test_session_store.cpp',
       'unit/server/test_session_dbclock.cpp',
       'unit/server/test_auth_session_store.cpp',
@@ -2325,6 +2573,7 @@ if build_server
       'unit/server/test_dispatch_chokepoint.cpp',
       'unit/server/test_four_eyes_gate.cpp', # four-eyes P1: the chokepoint matrix while enforcing (pure)
       'unit/server/test_four_eyes_state.cpp', # four-eyes P1: durable flag state (PG-executed) + boot/stale rules
+      'unit/server/test_four_eyes_automation.cpp', # four-eyes P2: the automation refusal header (pure)
       'unit/server/test_dispatch_secrets.cpp', # ADR-3011: the server seam of per-command secret delivery (pure)
       'unit/server/test_capability_catalogue.cpp',
       'unit/server/test_operator_surface_twins.cpp',
@@ -2376,6 +2625,8 @@ if build_server
       'unit/server/test_census_pair_order.cpp', # #5690 UP-14 PR B: census order decision on the agent's (boot_epoch, emit_seq) pair
       'unit/server/test_census_pair_harness.cpp', # #5690 UP-14 PR B (B4): randomised schedule exploration of that decision against the plan model
       'unit/server/test_guardian_ingest.cpp',
+      'unit/server/test_gateway_guardian_forward.cpp', # what ForwardGuardianMessage answers per class of frame (gateway store-error fix)
+      'unit/server/test_guardian_insert_permanent.cpp', # store `permanent` flag + SQLSTATE classifier (gateway store-error fix)
       'unit/server/test_baseline_store.cpp',
       'unit/server/test_guardian_push_builder.cpp',
       'unit/server/test_guardian_resilience_schema.cpp',
@@ -2387,12 +2638,14 @@ if build_server
       'unit/server/test_device_routes.cpp',
       'unit/server/test_device_lens_routes.cpp', # ADR-0031 WS-A4 wave 2: DEX/Guardian device lenses (no public twin — outside the seam)
       'unit/server/test_hardware_list_model.cpp', # round-3: Hardware CI list/record pure model
+      'unit/server/test_hardware_derived_facts.cpp', # pure device type / CPU lineage / marketing name derivation
       'unit/server/test_hardware_actions_model.cpp', # the action catalogue shared by the lens and its twins
       'unit/server/test_bulk_ci_page_model.cpp', # bulk device-CI keyset page: params, cursor, scope walk, JSON
       'unit/server/test_device_removals_page_model.cpp', # device removals feed page model: params, cursor, page walk, refusals, JSON
       'unit/server/test_device_removals_feed_pg.cpp', # [pg] the removals feed over a real store: decommission, then read it back
       'unit/server/test_removals_epoch_bump.cpp', # [pg] the removals feed's operator epoch bump: store method, REST route, MCP twin
       'unit/server/test_hardware_ci_read_cap_pg.cpp', # #7949: [pg] the cap keeps pool connections free for authz + audit
+      'unit/server/test_response_ingest_gate.cpp', # response ingest admission bound (no drop, re-entrant, half the pool)
       'unit/server/test_bulk_read_slots.cpp', # #7949/#7951: bulk device-CI read concurrency cap (slots, boot arithmetic, read_page)
       'unit/server/test_quarantine_read_model.cpp', # Seam PR2: shared quarantine list JSON builder (key order, escaping)
       'unit/server/test_hardware_ui.cpp',         # round-3: Hardware CI list/record HTML fragment
@@ -2474,6 +2727,7 @@ if build_server
       'unit/server/test_workflow_execution_list_routes.cpp', # GET /api/v1/workflow-executions via TestRouteSink (no PG)
       'unit/server/test_workflow_execute_twins.cpp', # #2146 batch B: POST /api/v1/workflows/{id}/execute + the shared sequence (no PG)
       'unit/server/test_guardian_baseline_model.cpp', # pure shared Baseline read model
+      'unit/server/test_guardian_baseline_ops.cpp', # shared Baseline write sequences (create, update, deploy, delete): pure parse + Postgres-backed statuses, hook order, the lifecycle failure map and the policy-generation raise
       'unit/server/test_guardian_api.cpp', # ADR-0031 WS-A4: the ninth per-family in-process API seam (Guardian read)
       'unit/server/test_spark_fleet_tags.cpp',
       'unit/server/test_guardian_journal_fleet_tags.cpp',
@@ -2482,6 +2736,7 @@ if build_server
       'unit/server/test_guardian_reconcile_budget.cpp', # #5513: reconcile admission budget (leaky bucket)
       'unit/server/test_guardian_reconcile_gate.cpp', # #5513: reconcile claim map + admit-before-claim ordering
       'unit/server/test_server_guardian_reconcile_options.cpp', # #5513: reconcile budget flags: names, defaults, env, validation
+      'unit/server/test_server_token_authority_options.cpp', # --sso-admin-token-max-lifetime-days: name, default, env, range
       'unit/server/test_guardian_generation_cache.cpp', # #5513: TTL-cached policy-generation read
       'unit/server/test_guardian_rule_bundle.cpp', # #5513: per-generation rule-bundle memo
       'unit/server/test_guardian_reconcile_flow.cpp', # #5513: the heartbeat reconcile control flow (GuardianReconcileFlow::run)
@@ -2533,6 +2788,8 @@ if build_server
       'unit/server/test_rest_mgmt_group_audit_first.cpp', # #7074: REST group create, add member and remove member store their `attempted` audit row first
       'unit/server/test_rest_mgmt_group_audit_real_auth.cpp', # #7074: the same routes through the production AuthRoutes + AuditStore wiring (no stub in the identity path)
       'unit/server/test_mgmt_group_agent_known.cpp', # #6967/#7074: add member flags an unknown agent id (pure classification, no PG)
+      'unit/server/test_rest_guardian_baseline_writes.cpp', # POST/PUT/DELETE /api/v1/guaranteed-state/baselines and POST .../deploy over stub gates: statuses, bodies, attempted/closing audit rows, version tokens, bounds, step-up, same-site
+      'unit/server/test_rest_guardian_baseline_writes_real_gate_authz.cpp', # the create/update routes and the deploy/delete routes over the real gates: global-only Write, Push and Delete, service-scoped refusal, MCP-tier refusal, tiers, engine principal
       'unit/server/test_rest_guardian_baselines_real_gate_authz.cpp', # GET /api/v1/guaranteed-state/baselines[/{id}] over the real gates: global-only Read, service-scoped refusal, fail-closed detail audit
       'unit/server/test_rest_rbac_role_reads.cpp', # PR-0b: GET /rbac/roles + /rbac/roles/{role}/permissions fail closed (503) and 404 an unknown role
       'unit/server/test_rest_management_group_detail_degrade.cpp', # #1762 governance round-1: GET /management-groups/{id} fails closed on a degraded member read
@@ -2554,6 +2811,7 @@ if build_server
       'unit/server/test_mcp_tools_containment.cpp', # Seam PR2: list_quarantined_devices registry tool (gate, scope, degrade, audit, byte identity with the REST body)
       'unit/server/test_mcp_tools_crypto.cpp',     # #6558 PR2: the seven /crypto MCP tools (gate, confinement, audit-first layout write, retry hints, unwired providers)
       'unit/server/test_mcp_tools_dex.cpp',        # #6087: get/set/reset_dex_score_policy registry tools (gates, tiers, approval, If-Match/dry_run, audit-first, audit_persisted, retry hints, unwired providers)
+      'unit/server/test_mcp_tools_guardian_baseline.cpp', # create/update/deploy/delete_guardian_baseline registry tools (tier, service scope, RBAC, bounds, rule ids, conflict, approval gate and tickets, attempted-first audit, audit_persisted, retry hints, unwired closures)
       'unit/server/test_revocation_source_degrade_wiring_lexical.cpp', # #7153: LEXICAL check (not behaviour) that server.cpp pre-seeds the CRL source degrade reasons (dns_busy included) and increments the counter under the reason it is handed, and that the service spells dns_busy for both lookup refusals, scanned from the sources at test run time
       'unit/server/test_delivery_pool_metrics_wiring_lexical.cpp', # #7153: LEXICAL pin (not behaviour) that server.cpp registers the delivery pool metrics once and publishes each store under its own label from its own accessors, and that the OIDC resolver pool publisher is registered once and published once on the same tick and `bounded_resolve` counts through `note_outcome` once, scanned from server.cpp and bounded_resolver.hpp at test run time
       'unit/server/test_hw_ci_detail_wiring_lexical.cpp', # #7163: LEXICAL pin (not behaviour) that the hw_ci_detail_fn closure in server.cpp is the one handed to the REST routes and the MCP tools, and that CiRead::WithSections selects get_device_ci_with_sections, scanned from server.cpp at test run time
@@ -2577,11 +2835,13 @@ if build_server
       'unit/server/test_default_certs.cpp',
       'unit/server/test_mcp_route_registration.cpp', # #2542 PR-6: McpServer register_routes(HttpRouteSink&, ...) seam — registration shape + kill-switch-before-auth ordering + server.cpp wiring tripwire
       'unit/server/test_mcp_admission.cpp', # #4309: /mcp/v1/ refuses an empty-tier credential - predicate matrix, admit() effects, and the real routes behind make_admission_auth_fn on all three verbs
+      'unit/server/test_mcp_gate_refusal.cpp', # #10831: the pure rewrite of a REST gate refusal into a JSON-RPC error on /mcp/v1/ - id, status to code, carried fields, answers left alone
       'unit/server/test_mcp_server.cpp',
       'unit/server/test_mcp_session.cpp',
       'unit/server/test_mcp_stream.cpp',
       'unit/server/test_mcp_stream_bridge.cpp',
       'unit/server/test_sse_saturation.cpp',
+      'unit/server/test_stream_budget.cpp',
       'unit/server/test_mcp_transport.cpp',
       'unit/server/test_process_health.cpp',
       'unit/server/test_patch_manager.cpp',
@@ -2758,8 +3018,11 @@ if build_server
       'unit/server/test_software_licensing_store.cpp',
       'unit/server/test_software_licensing_ingestion.cpp',
       'unit/server/test_app_usage_store.cpp',       # Wave 7b PR7b.2
+      'unit/server/test_protection_store.cpp',      # protection daily-sync source: Postgres store
       'unit/server/test_certificate_inventory.cpp',  # slice-2 PR 2a-2a: store, ingest seam, lint
       'unit/server/test_app_usage_ingestion.cpp',   # Wave 7b PR7b.2
+      'unit/server/test_protection_ingestion.cpp',  # protection daily-sync source: parser and ingest seam
+      'unit/server/test_protection_schema_parity.cpp',  # #11013: agents/shared/protection_row_schema.hpp against the server parser's caps, grammars and vocabularies
       'unit/server/test_app_usage_routes.cpp',      # Wave 7b PR7b.2
       'unit/server/test_device_inventory_store.cpp',
       'unit/server/test_device_ci_write_pause.cpp', # #7730: write pause + ingest-seam gate
@@ -3009,18 +3272,15 @@ if build_server
   #     selected structurally via `--suite server-pg` — adding/splitting/
   #     rebalancing a shard needs only the right suite: kwarg here, ci.yml
   #     is untouched, and the partition invariant below proves the property.
-  #     ci.yml DOES still hardcode BY NAME: the 3 non-pg server test names
-  #     (A/B/C), 'mcp bridge teardown allocation budget', 'guardian cache
-  #     allocation-failure sweep', 'outbound credential injection freed blocks',
-  #     'server pg shard
-  #     partition invariant', and (Phase 2) 'server pg smoke' — renaming any
-  #     of those, or adding a new top-level `suite:`
-  #     anywhere in the build (tests/meson.build or the root meson.build —
-  #     see the 'gateway' suite, registered there, not here), still needs a
-  #     matching ci.yml update, and by-name selection fails LOUD on a
-  #     mismatch (meson errors on an unmatched positional test name) rather
-  #     than silently dropping coverage — verify with meson test --list
-  #     against each ci.yml invocation before trusting a change to either side.
+  #     ci.yml's Linux non-pg half selects by exclusion (--no-suite server-pg,
+  #     --no-suite server-pg-smoke), so a new entry or suite runs there with no
+  #     ci.yml edit. It still names 11 server entries in a `meson test --list`
+  #     preflight, and the pg smoke branch selects 'server pg smoke' by name:
+  #     renaming any of those needs a matching ci.yml edit (and, for the
+  #     preflight names, tests/shell/test_linux_concurrent_step.sh), and fails
+  #     loud otherwise (meson errors on an unmatched test name). The Windows leg
+  #     still selects by --suite, so a new top-level `suite:` label matters
+  #     there.
   # If a quiet leg pushes a shard past the #2093 80%-of-budget warning, the first
   # move is the concurrency gate / per-op cost (Defender TEMP exclusion, RAM disk),
   # then split or rebalance — raising the number is the last resort, not the first.
@@ -3101,6 +3361,7 @@ if build_server
   # filter edit: B 4783 -> 4493, C 1139 -> 1429 (+290 = the four tags), D 24, A
   # 786; the non-pg total (6732) is unchanged, no case lost or duplicated.
   # D's priority drops 48 -> 10 (now the lightest; A 20, C 45, B 50 stay distinct).
+  # (A and B have since moved to 140 and 150.)
   # 2026-10-23 (dev merge): dev's step-up route-inventory test brought one case that still ran
   # two std::regex passes over the source tree ('kRequired labels equal the in-handler
   # step_up_fn labels', test_step_up_route_inventory.cpp): 19.7 s of D's 25.2 s on braga (macOS
@@ -3118,10 +3379,10 @@ if build_server
   # quarter to be worth its churn), so the tag set stays.
   test('server unit tests shard A', server_test_exe,
        args: ['~[pg][auth],~[pg][mcp]', '--durations=yes'], suite: ['server', 'server-nonpg'], timeout: 600,
-       priority: 20)
+       priority: 140)
   test('server unit tests shard B', server_test_exe,
        args: ['~[pg]~[auth]~[mcp]~[cel]~[viz]~[scope]~[dispatch]~[nvd]~[dex]~[body_cap]~[oidc]~[retention]~[readyz]~[tls]', '--durations=yes'],
-       suite: ['server', 'server-nonpg'], timeout: 600, priority: 50)
+       suite: ['server', 'server-nonpg'], timeout: 600, priority: 150)
   # server unit tests shard C — carved from shard B 2026-08-28 (Windows CI
   # test-phase restructuring, #3443): six tags whose combined case count
   # (820 of B's 3150) made B the floor of the Windows non-pg step. Case-count
@@ -3313,28 +3574,14 @@ if build_server
   # between any other shards (proven with --list-tests on the built binary:
   # 4729 [pg] cases before and after, zero duplicates, merged M = old M + old
   # P = 278 cases, merged I = old I + old J = 550, every other shard identical).
-  # Ranking basis: the MEASURED Windows per-shard times of the 16-SHARD
-  # layout (weecolin, 4-wide, 2026-10-11, 23/23 OK; measured BEFORE the merge,
-  # not on the merged layout): A 393s, F 347s, E 335s, D 287s, G 256s, O 247s,
-  # H 246s, L 236s, N 228s, C 185s, K 176s, J 173s, I 169s, P 148s, B 140s,
-  # M 83s. ESTIMATES for the merged shards (sums of those measured times;
-  # they slightly overstate because process startup is shared): merged M
-  # (M + P) 83 + 148 = 231s on Windows (Linux 135 + 100 = 235s, 16-shard Linux run), merged I
-  # (I + J) 169 + 173 = 342s on Windows (Linux 119 + 119 = 238s); both below
-  # shard A's measured 393s on Windows (estimates; MEASURED on the merged layout, Windows
-  # 4-wide: I 398s, A 393s, M 239s; Linux: I 307s, A 284s, M 264s, so merged I is the
-  # longest pole by a small margin and the top shards are within noise of each other). Linux ordering of the
-  # 16-shard layout is similar (15-shard Linux times: A 258s, C 254s, E 243s,
-  # F 234s, G 200s, D 194s, O 194s, L 170s, N 168s, H 165s, M 148s, I 136s,
-  # J 133s, K 115s, B 113s; P 100s in the final run). Merged priorities
-  # (all distinct): A 260, F 250, I 245, E 240, D 230, G 220, O 210, H 200,
-  # L 190, B 186, M 185, N 180, C 170, K 160; the old values 150 (J), 140 (I),
-  # 130 (P) and 110 (M) are gone (B moved from 120 to 186 on 2026-10-22, see below). Sparse scale, above the non-pg shards'
-  # 20-50. Re-rank from fresh measurements of the merged layout when a shard
-  # is rebalanced; priority only orders starts, it moves no case.
+  # Ranking basis (2026-12-29): median per-shard seconds on the Linux gcc-15
+  # debug leg over 159 full-suite jobs from 2026-12-22: F 436, C 311, I 205,
+  # A 180, M 152, H 150, D 137, E 119, O 114, G 108, B 94, N 88, L 63, K 42.
+  # Sparse scale. Re-rank from fresh measurements when
+  # a shard is rebalanced; priority only orders starts, it moves no case.
   test('server pg unit tests shard A', server_test_exe,
        args: ['[pg][routes]~[scim]~[dex]~[mfa],[pg][store],[pg][token]~[rotation]', '--durations=yes'],
-       suite: ['server', 'server-pg'], timeout: 700, priority: 260)
+       suite: ['server', 'server-pg'], timeout: 700, priority: 230)
   # H's four clauses each add `~[store]` (fable review, structural hardening):
   # A's own `[pg][store]` clause carries NO exclusions, so any [pg][store]
   # case is unconditionally claimed by A regardless of what else it carries —
@@ -3358,7 +3605,7 @@ if build_server
   test('server pg unit tests shard H', server_test_exe,
        args: ['[pg][routes][scim]~[store],[pg][routes][dex]~[store],[pg][routes][mfa]~[store],[pg][token][rotation]~[store]',
               '--allow-running-no-tests', '--durations=yes'],
-       suite: ['server', 'server-pg'], timeout: 700, priority: 200)
+       suite: ['server', 'server-pg'], timeout: 700, priority: 210)
   # shard B SPLIT into B+D on 2026-08-16 (#2092/#2093): the store-tag half had
   # reached 600/600s (100%) and flaked. BALANCED BY TIME, NOT COUNT — case count
   # is not proportional to wall-time (shard C carries ~1082 cases comfortably;
@@ -3417,7 +3664,7 @@ if build_server
   # what to re-cut from next.
   test('server pg unit tests shard B', server_test_exe,
        args: ['[pg][rbac_store]~[routes]~[store]~[token],[pg][readyz]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo]~[policy_store]~[instruction_store]~[ca_store]~[device_token]~[tag_store]~[bundle]~[pki]~[offload_store]~[webhook_store]~[baseline_store]~[approval_manager]~[execution_tracker]~[execution_statistics]~[schedule_engine]~[schedule]~[events]~[rest_api_t2]~[password]', '--durations=yes'],
-       suite: ['server', 'server-pg'], timeout: 700, priority: 186)
+       suite: ['server', 'server-pg'], timeout: 700, priority: 160)
   # --allow-running-no-tests: shard D's tags are ALL DSN-gated store
   # behaviour tests, so on a DSN-less platform (macOS, ADR-0035) every case
   # SKIPs and Catch2 exits 4 on an all-skipped run — reddening the leg (#2092,
@@ -3434,7 +3681,7 @@ if build_server
   test('server pg unit tests shard D', server_test_exe,
        args: ['[pg][audit_store]~[routes]~[store]~[token],[pg][response_store]~[routes]~[store]~[token],[pg][operator_surface]~[routes]~[store]~[token],[pg][guaranteed_state_store]~[routes]~[store]~[token],[pg][workflow]~[routes]~[store]~[token],[pg][license_store]~[routes]~[store]~[token],[pg][deployment_store]~[routes]~[store]~[token],[pg][guardian_routes]~[routes]~[store]~[token],[pg][software_deployment]~[routes]~[store]~[token]',
               '--allow-running-no-tests', '--durations=yes'],
-       suite: ['server', 'server-pg'], timeout: 700, priority: 230)
+       suite: ['server', 'server-pg'], timeout: 700, priority: 200)
   # 2026-08-17 (PR #3174 CI, run 32004956605): shard C STILL TIMEOUT-ed at
   # 600.07/600s on the real contended Big Tam pool after the [software_deployment]
   # move above — the local-measurement projection (sre's own Gate 6 finding on
@@ -3573,7 +3820,7 @@ if build_server
   # record of being forgotten until the next stale-pin incident forces it.
   test('server pg unit tests shard E', server_test_exe,
        args: ['[pg][scim]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[dex]~[mcp],[pg][guaranteed_state]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[dex]~[mcp],[pg][oidc]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[dex]~[mcp],[pg][software_inventory]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[dex]~[mcp]', '--durations=yes'],
-       suite: ['server', 'server-pg'], timeout: 700, priority: 240)
+       suite: ['server', 'server-pg'], timeout: 700, priority: 190)
   # 2026-08-26 (#3626): shard I's one non-DSN survivor noted above --
   # NotificationStore's "migrate_from_sqlite returns false on an unopened
   # store" ([notification_store][pg], asserts against a deliberately
@@ -3600,7 +3847,7 @@ if build_server
   test('server pg unit tests shard I', server_test_exe,
        args: ['[pg][engine_principal]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[dex]~[mcp]~[scim]~[guaranteed_state]~[oidc]~[software_inventory],[pg][rbac]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[dex]~[mcp]~[scim]~[guaranteed_state]~[oidc]~[software_inventory],[pg][custom_props]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[dex]~[mcp]~[scim]~[guaranteed_state]~[oidc]~[software_inventory],[pg][quarantine]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[dex]~[mcp]~[scim]~[guaranteed_state]~[oidc]~[software_inventory],[pg][management_group]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[dex]~[mcp]~[scim]~[guaranteed_state]~[oidc]~[software_inventory],[pg][notification_store]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[dex]~[mcp]~[scim]~[guaranteed_state]~[oidc]~[software_inventory],[pg][saml]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[dex]~[mcp]~[scim]~[custom_props]~[engine_principal]~[guaranteed_state]~[rbac]~[oidc]~[management_group]~[software_inventory]~[notification_store]~[quarantine]~[auth_routes]~[agent_service]~[authz]~[echo],[pg][result_set]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[dex]~[mcp]~[scim]~[custom_props]~[engine_principal]~[guaranteed_state]~[rbac]~[oidc]~[management_group]~[software_inventory]~[notification_store]~[quarantine]~[auth_routes]~[agent_service]~[authz]~[echo],[pg][audit]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[dex]~[mcp]~[scim]~[custom_props]~[engine_principal]~[guaranteed_state]~[rbac]~[oidc]~[management_group]~[software_inventory]~[notification_store]~[quarantine]~[auth_routes]~[agent_service]~[authz]~[echo],[pg][access_review]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[dex]~[mcp]~[scim]~[custom_props]~[engine_principal]~[guaranteed_state]~[rbac]~[oidc]~[management_group]~[software_inventory]~[notification_store]~[quarantine]~[auth_routes]~[agent_service]~[authz]~[echo],[pg][secrets]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[dex]~[mcp]~[scim]~[custom_props]~[engine_principal]~[guaranteed_state]~[rbac]~[oidc]~[management_group]~[software_inventory]~[notification_store]~[quarantine]~[auth_routes]~[agent_service]~[authz]~[echo],[pg][discovery]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[dex]~[mcp]~[scim]~[custom_props]~[engine_principal]~[guaranteed_state]~[rbac]~[oidc]~[management_group]~[software_inventory]~[notification_store]~[quarantine]~[auth_routes]~[agent_service]~[authz]~[echo]',
               '--allow-running-no-tests', '--durations=yes'],
-       suite: ['server', 'server-pg'], timeout: 700, priority: 245)
+       suite: ['server', 'server-pg'], timeout: 700, priority: 240)
   # G DEFERS TO E's original ten tags (unchanged from the 2026-08-19 split);
   # J additionally DEFERS TO G — see the shard-E comment block above for the
   # 2026-08-25 split rationale, measurements, and verification shared by all
@@ -3608,7 +3855,7 @@ if build_server
   test('server pg unit tests shard G', server_test_exe,
        args: ['[pg][auth_routes]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[dex]~[mcp]~[scim]~[custom_props]~[engine_principal]~[guaranteed_state]~[rbac]~[oidc]~[management_group]~[software_inventory]~[notification_store]~[quarantine],[pg][agent_service]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[dex]~[mcp]~[scim]~[custom_props]~[engine_principal]~[guaranteed_state]~[rbac]~[oidc]~[management_group]~[software_inventory]~[notification_store]~[quarantine],[pg][authz]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[dex]~[mcp]~[scim]~[custom_props]~[engine_principal]~[guaranteed_state]~[rbac]~[oidc]~[management_group]~[software_inventory]~[notification_store]~[quarantine],[pg][echo]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[dex]~[mcp]~[scim]~[custom_props]~[engine_principal]~[guaranteed_state]~[rbac]~[oidc]~[management_group]~[software_inventory]~[notification_store]~[quarantine]',
               '--allow-running-no-tests', '--durations=yes'],
-       suite: ['server', 'server-pg'], timeout: 700, priority: 220)
+       suite: ['server', 'server-pg'], timeout: 700, priority: 170)
   # WS-A4 PR-1 Gate 7 fix round build-ci review (ci-2, 2026-09-28): shard F
   # (dex+mcp) landed at 620/700s (89%) on the Windows MSVC debug leg (run
   # 36455943295) BEFORE this PR's own ~28 new [golden]/[catalogue] PG cases
@@ -3645,7 +3892,7 @@ if build_server
   test('server pg unit tests shard F', server_test_exe,
        args: ['[pg][mcp]~[dex]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[golden]~[catalogue]',
               '--allow-running-no-tests', '--durations=yes'],
-       suite: ['server', 'server-pg'], timeout: 700, priority: 250)
+       suite: ['server', 'server-pg'], timeout: 700, priority: 260)
   # server pg unit tests shard K — carved from shard C 2026-08-28 (Windows CI
   # test-phase restructuring, #3443): ten named store tags, none claimed by
   # any other shard's filter (grepped against every shard entry before this
@@ -3660,7 +3907,7 @@ if build_server
   # partitioned 640 = 320 + 320 for the filters below.)
   test('server pg unit tests shard K', server_test_exe,
        args: ['[pg][policy_store]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo],[pg][instruction_store]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo],[pg][ca_store]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo],[pg][device_token]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo],[pg][tag_store]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo],[pg][bundle]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo],[pg][pki]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo],[pg][offload_store]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo],[pg][webhook_store]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo],[pg][baseline_store]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo]', '--durations=yes'],
-       suite: ['server', 'server-pg'], timeout: 700, priority: 160)
+       suite: ['server', 'server-pg'], timeout: 700, priority: 130)
   # server pg unit tests shard L — carved from shard C 2026-08-30 (ADR-0065
   # instruction-cluster migration, PR 5): seven tags newly heavy after
   # ExecutionTracker/ApprovalManager/ScheduleEngine moved to Postgres and
@@ -3713,7 +3960,7 @@ if build_server
   # + the 5 moved [secret] cases; L +12; A set-identical.
   test('server pg unit tests shard L', server_test_exe,
        args: ['[pg][approval_manager]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo]~[policy_store]~[instruction_store]~[ca_store]~[device_token]~[tag_store]~[bundle]~[pki]~[offload_store]~[webhook_store]~[baseline_store],[pg][execution_tracker]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo]~[policy_store]~[instruction_store]~[ca_store]~[device_token]~[tag_store]~[bundle]~[pki]~[offload_store]~[webhook_store]~[baseline_store],[pg][execution_statistics]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo]~[policy_store]~[instruction_store]~[ca_store]~[device_token]~[tag_store]~[bundle]~[pki]~[offload_store]~[webhook_store]~[baseline_store],[pg][schedule_engine]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo]~[policy_store]~[instruction_store]~[ca_store]~[device_token]~[tag_store]~[bundle]~[pki]~[offload_store]~[webhook_store]~[baseline_store],[pg][schedule]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo]~[policy_store]~[instruction_store]~[ca_store]~[device_token]~[tag_store]~[bundle]~[pki]~[offload_store]~[webhook_store]~[baseline_store],[pg][events]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo]~[policy_store]~[instruction_store]~[ca_store]~[device_token]~[tag_store]~[bundle]~[pki]~[offload_store]~[webhook_store]~[baseline_store],[pg][rest_api_t2]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo]~[policy_store]~[instruction_store]~[ca_store]~[device_token]~[tag_store]~[bundle]~[pki]~[offload_store]~[webhook_store]~[baseline_store],[pg][golden]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo]~[policy_store]~[instruction_store]~[ca_store]~[device_token]~[tag_store]~[bundle]~[pki]~[offload_store]~[webhook_store]~[baseline_store],[pg][catalogue]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo]~[policy_store]~[instruction_store]~[ca_store]~[device_token]~[tag_store]~[bundle]~[pki]~[offload_store]~[webhook_store]~[baseline_store],[pg][password]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo]~[policy_store]~[instruction_store]~[ca_store]~[device_token]~[tag_store]~[bundle]~[pki]~[offload_store]~[webhook_store]~[baseline_store],[pg][runtime_config]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo]~[policy_store]~[instruction_store]~[ca_store]~[device_token]~[tag_store]~[bundle]~[pki]~[offload_store]~[webhook_store]~[baseline_store]', '--durations=yes'],
-       suite: ['server', 'server-pg'], timeout: 700, priority: 190)
+       suite: ['server', 'server-pg'], timeout: 700, priority: 140)
   # 2026-10-11 (Windows pg-shard timeout pressure): shards M and N carved from
   # shard C, shard O carved from shard F. The weecolin Windows runner's old
   # 895s (C) and 765s (F) came from re-running C and F alone with
@@ -3781,15 +4028,15 @@ if build_server
   test('server pg unit tests shard M', server_test_exe,
        args: ['[pg][auth_db]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo]~[policy_store]~[instruction_store]~[ca_store]~[device_token]~[tag_store]~[bundle]~[pki]~[offload_store]~[webhook_store]~[baseline_store]~[approval_manager]~[execution_tracker]~[execution_statistics]~[schedule_engine]~[schedule]~[events]~[rest_api_t2]~[password],[pg][analytics_store]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo]~[policy_store]~[instruction_store]~[ca_store]~[device_token]~[tag_store]~[bundle]~[pki]~[offload_store]~[webhook_store]~[baseline_store]~[approval_manager]~[execution_tracker]~[execution_statistics]~[schedule_engine]~[schedule]~[events]~[rest_api_t2]~[password],[pg][directory_sync]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo]~[policy_store]~[instruction_store]~[ca_store]~[device_token]~[tag_store]~[bundle]~[pki]~[offload_store]~[webhook_store]~[baseline_store]~[approval_manager]~[execution_tracker]~[execution_statistics]~[schedule_engine]~[schedule]~[events]~[rest_api_t2]~[password],[pg][rest]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo]~[policy_store]~[instruction_store]~[ca_store]~[device_token]~[tag_store]~[bundle]~[pki]~[offload_store]~[webhook_store]~[baseline_store]~[approval_manager]~[execution_tracker]~[execution_statistics]~[schedule_engine]~[schedule]~[events]~[rest_api_t2]~[password]~[readyz]~[auth_db]~[analytics_store]~[directory_sync]~[v1]~[policy]~[product_pack_store]~[rbac_admin_predicate]~[cold_cache]~[ha]~[gateway_route_wiring]~[workflow_engine],[pg][auth]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo]~[policy_store]~[instruction_store]~[ca_store]~[device_token]~[tag_store]~[bundle]~[pki]~[offload_store]~[webhook_store]~[baseline_store]~[approval_manager]~[execution_tracker]~[execution_statistics]~[schedule_engine]~[schedule]~[events]~[rest_api_t2]~[password]~[readyz]~[auth_db]~[analytics_store]~[directory_sync]~[v1]~[policy]~[product_pack_store]~[rbac_admin_predicate]~[cold_cache]~[ha]~[gateway_route_wiring]~[workflow_engine],[pg][dashboard]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo]~[policy_store]~[instruction_store]~[ca_store]~[device_token]~[tag_store]~[bundle]~[pki]~[offload_store]~[webhook_store]~[baseline_store]~[approval_manager]~[execution_tracker]~[execution_statistics]~[schedule_engine]~[schedule]~[events]~[rest_api_t2]~[password]~[readyz]~[auth_db]~[analytics_store]~[directory_sync]~[v1]~[policy]~[product_pack_store]~[rbac_admin_predicate]~[cold_cache]~[ha]~[gateway_route_wiring]~[workflow_engine],[pg][adversarial]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo]~[policy_store]~[instruction_store]~[ca_store]~[device_token]~[tag_store]~[bundle]~[pki]~[offload_store]~[webhook_store]~[baseline_store]~[approval_manager]~[execution_tracker]~[execution_statistics]~[schedule_engine]~[schedule]~[events]~[rest_api_t2]~[password]~[readyz]~[auth_db]~[analytics_store]~[directory_sync]~[v1]~[policy]~[product_pack_store]~[rbac_admin_predicate]~[cold_cache]~[ha]~[gateway_route_wiring]~[workflow_engine],[pg][authz_model]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo]~[policy_store]~[instruction_store]~[ca_store]~[device_token]~[tag_store]~[bundle]~[pki]~[offload_store]~[webhook_store]~[baseline_store]~[approval_manager]~[execution_tracker]~[execution_statistics]~[schedule_engine]~[schedule]~[events]~[rest_api_t2]~[password]~[readyz]~[auth_db]~[analytics_store]~[directory_sync]~[v1]~[policy]~[product_pack_store]~[rbac_admin_predicate]~[cold_cache]~[ha]~[gateway_route_wiring]~[workflow_engine],[pg][app_perf]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo]~[policy_store]~[instruction_store]~[ca_store]~[device_token]~[tag_store]~[bundle]~[pki]~[offload_store]~[webhook_store]~[baseline_store]~[approval_manager]~[execution_tracker]~[execution_statistics]~[schedule_engine]~[schedule]~[events]~[rest_api_t2]~[password]~[readyz]~[auth_db]~[analytics_store]~[directory_sync]~[v1]~[policy]~[product_pack_store]~[rbac_admin_predicate]~[cold_cache]~[ha]~[gateway_route_wiring]~[workflow_engine]',
               '--allow-running-no-tests', '--durations=yes'],
-       suite: ['server', 'server-pg'], timeout: 700, priority: 185)
+       suite: ['server', 'server-pg'], timeout: 700, priority: 220)
   test('server pg unit tests shard N', server_test_exe,
        args: ['[pg][v1]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo]~[policy_store]~[instruction_store]~[ca_store]~[device_token]~[tag_store]~[bundle]~[pki]~[offload_store]~[webhook_store]~[baseline_store]~[approval_manager]~[execution_tracker]~[execution_statistics]~[schedule_engine]~[schedule]~[events]~[rest_api_t2]~[password]~[readyz]~[auth_db]~[analytics_store]~[directory_sync],[pg][policy]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo]~[policy_store]~[instruction_store]~[ca_store]~[device_token]~[tag_store]~[bundle]~[pki]~[offload_store]~[webhook_store]~[baseline_store]~[approval_manager]~[execution_tracker]~[execution_statistics]~[schedule_engine]~[schedule]~[events]~[rest_api_t2]~[password]~[readyz]~[auth_db]~[analytics_store]~[directory_sync],[pg][product_pack_store]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo]~[policy_store]~[instruction_store]~[ca_store]~[device_token]~[tag_store]~[bundle]~[pki]~[offload_store]~[webhook_store]~[baseline_store]~[approval_manager]~[execution_tracker]~[execution_statistics]~[schedule_engine]~[schedule]~[events]~[rest_api_t2]~[password]~[readyz]~[auth_db]~[analytics_store]~[directory_sync],[pg][rbac_admin_predicate]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo]~[policy_store]~[instruction_store]~[ca_store]~[device_token]~[tag_store]~[bundle]~[pki]~[offload_store]~[webhook_store]~[baseline_store]~[approval_manager]~[execution_tracker]~[execution_statistics]~[schedule_engine]~[schedule]~[events]~[rest_api_t2]~[password]~[readyz]~[auth_db]~[analytics_store]~[directory_sync],[pg][cold_cache]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo]~[policy_store]~[instruction_store]~[ca_store]~[device_token]~[tag_store]~[bundle]~[pki]~[offload_store]~[webhook_store]~[baseline_store]~[approval_manager]~[execution_tracker]~[execution_statistics]~[schedule_engine]~[schedule]~[events]~[rest_api_t2]~[password]~[readyz]~[auth_db]~[analytics_store]~[directory_sync],[pg][ha]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo]~[policy_store]~[instruction_store]~[ca_store]~[device_token]~[tag_store]~[bundle]~[pki]~[offload_store]~[webhook_store]~[baseline_store]~[approval_manager]~[execution_tracker]~[execution_statistics]~[schedule_engine]~[schedule]~[events]~[rest_api_t2]~[password]~[readyz]~[auth_db]~[analytics_store]~[directory_sync],[pg][gateway_route_wiring]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo]~[policy_store]~[instruction_store]~[ca_store]~[device_token]~[tag_store]~[bundle]~[pki]~[offload_store]~[webhook_store]~[baseline_store]~[approval_manager]~[execution_tracker]~[execution_statistics]~[schedule_engine]~[schedule]~[events]~[rest_api_t2]~[password]~[readyz]~[auth_db]~[analytics_store]~[directory_sync],[pg][workflow_engine]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo]~[policy_store]~[instruction_store]~[ca_store]~[device_token]~[tag_store]~[bundle]~[pki]~[offload_store]~[webhook_store]~[baseline_store]~[approval_manager]~[execution_tracker]~[execution_statistics]~[schedule_engine]~[schedule]~[events]~[rest_api_t2]~[password]~[readyz]~[auth_db]~[analytics_store]~[directory_sync]',
               '--allow-running-no-tests', '--durations=yes'],
-       suite: ['server', 'server-pg'], timeout: 700, priority: 180)
+       suite: ['server', 'server-pg'], timeout: 700, priority: 150)
   test('server pg unit tests shard O', server_test_exe,
        args: ['[pg][dex]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[golden]~[catalogue]',
               '--allow-running-no-tests', '--durations=yes'],
-       suite: ['server', 'server-pg'], timeout: 700, priority: 210)
+       suite: ['server', 'server-pg'], timeout: 700, priority: 180)
   # HISTORY: shard P was carved from C in the second Windows rebalance and then
   # MERGED INTO shard M the same day (14-pg-shard limit; see shard M above).
   # The text below describes P as carved and is kept as history; the P and
@@ -3841,7 +4088,7 @@ if build_server
   test('server pg unit tests shard C', server_test_exe,
        args: ['[pg]~[routes]~[store]~[token]~[audit_store]~[rbac_store]~[guaranteed_state_store]~[response_store]~[operator_surface]~[guardian_routes]~[workflow]~[deployment_store]~[license_store]~[software_deployment]~[engine_principal]~[auth_routes]~[scim]~[saml]~[oidc]~[access_review]~[management_group]~[rbac]~[audit]~[authz]~[mcp]~[dex]~[secrets]~[quarantine]~[agent_service]~[custom_props]~[guaranteed_state]~[notification_store]~[discovery]~[software_inventory]~[result_set]~[echo]~[policy_store]~[instruction_store]~[ca_store]~[device_token]~[tag_store]~[bundle]~[pki]~[offload_store]~[webhook_store]~[baseline_store]~[approval_manager]~[execution_tracker]~[execution_statistics]~[schedule_engine]~[schedule]~[events]~[rest_api_t2]~[password]~[readyz]~[auth_db]~[analytics_store]~[directory_sync]~[v1]~[policy]~[product_pack_store]~[rbac_admin_predicate]~[cold_cache]~[ha]~[gateway_route_wiring]~[workflow_engine]~[rest]~[auth]~[dashboard]~[adversarial]~[authz_model]~[app_perf]~[runtime_config]',
               '--allow-running-no-tests', '--durations=yes'],
-       suite: ['server', 'server-pg'], timeout: 700, priority: 170)
+       suite: ['server', 'server-pg'], timeout: 700, priority: 250)
 
   # #3443 Phase 2: PG portability smoke subset - runs INSTEAD of the 14 shards
   # above on the 3 non-primary Linux push legs (ci.yml pg_mode=smoke); the
@@ -3942,11 +4189,12 @@ if build_server
   # `.obj` files and its runners ship no `nm`, so this test() entry does not
   # exist at all on that toolchain — the Windows leg adds nothing here. The
   # macOS leg ran it (no by-name filter, full `meson test`) until ADR-0035
-  # made that leg agent-only (it no longer builds the server); the Linux
-  # leg's own non-pg Test step selects `server-checks`-suite tests by an
+  # made that leg agent-only (it no longer builds the server). The Linux
+  # leg's non-pg Test step used to select `server-checks`-suite tests by an
   # explicit NAME list, which had never named this one (CI-2, 2026-09-28,
-  # WS-A4 PR-1 Gate 7 fix round build-ci review) — this test silently never
-  # ran on Linux despite existing in the build; fixed in ci.yml.
+  # WS-A4 PR-1 Gate 7 fix round build-ci review), so it silently never ran on
+  # Linux. It now selects by suite exclusion and lists this name in its
+  # preflight.
   if cxx.get_id() != 'msvc'
     test('dex link no presentation symbols',
       _pg_shard_python3,
@@ -4038,9 +4286,10 @@ if build_server
 
     # ── outbound credential injection freed-block scan (PR 1.1c-2) ───────────
     # Replaces the global operator new/delete and scans every block released during
-    # inject_credential for the credential bytes (a hidden copy or a regrown block that is freed
-    # unzeroed). Same reasons as the probes above: its own binary, absent from sanitizer builds,
-    # Linux-only (malloc_usable_size). Pure: no socket, no PG.
+    # inject_credential, during the token answer parser and during the token call
+    # (call_token_endpoint) for the credential and token bytes (a hidden copy or a regrown block
+    # that is freed unzeroed). Same reasons as the probes above: its own binary, absent from
+    # sanitizer builds, Linux-only (malloc_usable_size). Pure: no socket, no PG.
     outbound_injection_freed_exe = executable(
       'yuzu_outbound_injection_freed_tests',
       files('unit/server/test_outbound_injection_freed.cpp'),
@@ -4067,25 +4316,28 @@ test('macOS Endpoint Security app packaging',
   _python3_test,
   args: [files('test_macos_app_packaging.py')],
   suite: 'agent',
-  # ~25 s on the macOS CI runner with 81 cases; more since (governance bci-2).
-  timeout: 90,
+  # 45 s measured on a Mac at load average 6 with 159 cases, and 86 s with 157 cases at load average 22.
+  # #10962 added 14 cases, harness self-tests that spend about 15 s in deliberate timeouts. The bound
+  # leaves room for a loaded CI runner.
+  timeout: 240,
 )
 # The user-session bridge's Objective-C++ targets must carry the project's deployment target (their
 # link needs apple_objcpp_link_args, which the loose-lane package builder does not check): agent-core,
-# the session helper and the interaction plugin. No binary named is an error, never a pass (the second
+# the session helper and the interaction plugin, checked by build-app.py's own
+# --check-deployment-target mode. No binary named is an error, never a pass (the second
 # case must fail).
 if host_machine.system() == 'darwin' and build_agent
   test('macOS deployment target of the session bridge binaries',
     _python3_test,
-    args: [files('test_macos_deployment_target.py'), yuzu_agent_core_lib, yuzu_session_helper_exe,
-           interaction_plugin_lib],
+    args: [files('../deploy/packaging/macos/build-app.py'), '--check-deployment-target', yuzu_agent_core_lib,
+           yuzu_session_helper_exe, interaction_plugin_lib],
     depends: [yuzu_agent_core_lib, yuzu_session_helper_exe, interaction_plugin_lib],
     suite: 'agent',
     timeout: 30,
   )
   test('macOS deployment target check refuses an empty list',
     _python3_test,
-    args: [files('test_macos_deployment_target.py')],
+    args: [files('../deploy/packaging/macos/build-app.py'), '--check-deployment-target'],
     should_fail: true,
     suite: 'agent',
     timeout: 30,
@@ -4135,8 +4387,9 @@ test('gateway OTP pin resolution',
 # leg; see docs/testing/unit-test-conventions.md.
 #
 # scripts/ensure-erlang.sh sourced under `set -euo pipefail`, as
-# release-preflight.sh and integration-test.sh do. POSIX bash; skips itself on
-# Windows.
+# release-preflight.sh and integration-test.sh do, from bash and (where zsh is
+# installed) from zsh. Skips itself on Windows. The Linux CI pool has no zsh,
+# so the zsh cases skip there; YUZU_REQUIRE_ZSH_TESTS=1 makes that a failure.
 test('ensure-erlang strict-mode callers',
   _python3_test,
   args: [files('test_ensure_erlang.py')],
@@ -4221,7 +4474,7 @@ test('image vulnerability gate',
   # loaded runner can need about 370 s. Started early so the long serial run
   # overlaps the shorter tests of the suite.
   timeout: 720,
-  priority: 10,
+  priority: 130,
 )
 
 # WP15: deploy/docker/chisel-emit-status.py records a chiselled image's packages
@@ -4245,6 +4498,7 @@ test('image publish journal',
   args: [files('test_image_publish.py')],
   suite: 'docs',
   timeout: 600,
+  priority: 90,
 )
 
 # WP15/S9 (K14): scripts/ci/prune-buildcache.py, run by cache-prune.yml on the
@@ -4515,6 +4769,26 @@ test('shell bell script behaviour',
   _python3_test,
   args: [files('test_bell_script_behaviour.py')],
   suite: ['server', 'docs'],
+  timeout: 60,
+)
+
+# Requests the dashboard makes by itself must not extend an idle session: the lexical tripwire
+# over server/core plus the shell's marking script run under node; skips (77) without node.
+test('session activity marker',
+  _python3_test,
+  args: [files('test_session_activity_marker.py')],
+  suite: ['server', 'docs'],
+  timeout: 60,
+)
+
+# Gateway kTLS fuzz script: no log it leaves carries a crashing input (redact()
+# cut out of scripts/ci/gateway-ktls-fuzz.sh and run against a synthetic
+# libFuzzer log, including the fail-closed path), plus lexical pins on the EXIT
+# trap and the workflow's unconditional redaction.
+test('gateway ktls fuzz redaction',
+  _python3_test,
+  args: [files('test_gateway_ktls_fuzz_redaction.py')],
+  suite: ['docs'],
   timeout: 60,
 )
 
@@ -4832,6 +5106,42 @@ test('middleware definition columns',
   timeout: 30,
 )
 
+# security.encryption.state (content/definitions/bitlocker.yaml): row_kind first with the discriminator, then the
+# three cells the plugin writes after it.
+test('bitlocker definition columns',
+  _python3_test,
+  args: [files('test_bitlocker_definition.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
+# device.wifi.connected (content/definitions/wifi.yaml): row_kind first with the discriminator, then the seven cells
+# format_connected_row writes.
+test('wifi definition columns',
+  _python3_test,
+  args: [files('test_wifi_definition.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
+# The antivirus products and status definitions (content/definitions/antivirus.yaml): the columns a
+# result-set matcher binds, pinned to the av_product and av_status rows the plugin writes.
+test('antivirus definition columns',
+  _python3_test,
+  args: [files('test_antivirus_definition.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
+# device.windows_updates.installed (content/definitions/windows_updates.yaml): row_kind first with the discriminator,
+# then the four cells format_installed_row writes after it.
+test('windows_updates definition columns',
+  _python3_test,
+  args: [files('test_windows_updates_definition.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
 # The files definitions (content/definitions/files.yaml and search_dir in t2_capabilities.yaml):
 # the search and package_files columns pinned to the wire rows the plugin and the shared coverage
 # header emit (ten row kinds), the parameter grammar and its bounds, the approval modes against the
@@ -4925,6 +5235,15 @@ test('hardware definition columns',
 test('disk_actions definition columns',
   _python3_test,
   args: [files('test_disk_actions_definition.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
+# The gateway registry-cost EUnit suite registers an agent with every plugin directory of
+# agents/plugins: its plugin list and the directories must agree.
+test('gateway registry-cost plugin list',
+  _python3_test,
+  args: [files('test_gateway_registry_cost_plugins.py')],
   suite: 'docs',
   timeout: 30,
 )
@@ -5105,6 +5424,15 @@ test('workflow step extractor selftest',
   args: [files('test_extract_run_block.py')],
   suite: 'docs',
   timeout: 30,
+)
+
+# #10137: the cflite workflows fetch corpora by name, and batch stops rather than
+# overwrite a good one. Runs the real script against a local fake GitHub.
+test('cflite corpus fetch',
+  _python3_test,
+  args: [files('test_cflite_fetch_corpora.py')],
+  suite: 'docs',
+  timeout: 60,
 )
 
 # #4800: pins scripts/test_gateway.py's summary/deadline guards and CT directory.
@@ -5496,8 +5824,9 @@ test('server outbound destination guard wiring lexical gate (#8277)',
 
 # #9380: the outbound transport (outbound_transport.{hpp,cpp}) keeps httplib out of its header,
 # lets only outbound_transport.cpp and the outcome unit test include outbound_send_classify.hpp,
-# lets no other file under server/core/src include the transport header except the two engine
-# headers outbound_prepare.hpp and outbound_credential_injection.hpp (unit tests include it too),
+# lets no other file under server/core/src include the transport header except the engine files
+# outbound_prepare.hpp, outbound_credential_injection.hpp, outbound_sender.{hpp,cpp} and
+# outbound_token.hpp (unit tests include it too),
 # has one hardened client site with set_path_encode(false), cuts only through the close
 # guard and never follows a redirect. Lexical; carries its own mutation self-test.
 test('outbound transport lexical gate (#9380)',
@@ -5525,11 +5854,129 @@ test('agent outbound destination guard wiring lexical gate (#8277)',
 # file may), or has a spdlog include or `spdlog::`; if an outbound_* file or test under the scopes
 # in the gate names a listed vendor word; if the routed-concerns row for the engine is missing or
 # does not cite its contract doc; if a contract-row test title in a 1.1 header is not a TEST_CASE
-# title; or if a header name the transport refuses is not reserved by the registry. Lexical;
-# carries its own mutation self-tests.
+# title; if a header name the transport refuses is not reserved by the registry; or if the wiring of
+# the staged-credential test in server.cpp or the test module itself breaks its rules (its seams,
+# stop flag, teardown order, token call, thread use and log line). Lexical; carries its own
+# mutation self-tests.
 test('outbound REST engine seam lexical gate (PR 1.1a)',
   _python3_test,
   args: [files('test_outbound_seam_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+
+# Outbound REST engine (PR 3.1): the token module gate. outbound_token.{hpp,cpp} logs nothing,
+# has no HTTP client of its own (the one call is OutboundTransport::send), reads one JSON document
+# through the strict parser and names only access_token, token_type and expires_in, keeps its one
+# send and one credential open outside the cache lock, has no unbounded wait or thread, wipes the
+# request and the response body, builds the Authorization header only through the injector, never
+# puts the token in a URL and keeps every literal ASCII. Lexical; carries its own mutation
+# self-tests.
+test('outbound REST engine token lexical gate (PR 3.1)',
+  _python3_test,
+  args: [files('test_outbound_token_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+
+# Outbound REST engine (PR 1.10): the retention gate. Rows of the request, attempt and dedup tombstone
+# tables leave only through the two shared clock-guarded passes, the attempt cascade and the store's
+# tombstone trigger (no hand-written DELETE); both passes keep the pinned windows, caps, Decline policy,
+# distinct advisory and meta keys and no process clock; the prunable-at expression and the migration
+# index share one text and list exactly the five ended states and both audit flags; the tombstone
+# window covers the longest dedup window a pack may declare; the key lookup is one statement; and
+# server.cpp runs the passes only under the background-job assertion with a stop check, and resets
+# the retention object after the preflight thread is joined and before the request store. Lexical;
+# carries its own mutation self-tests.
+test('outbound REST engine retention lexical gate (PR 1.10)',
+  _python3_test,
+  args: [files('test_outbound_retention_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+
+# Outbound REST engine (PR 2.3): the ordering key gate. The blocking states have one live spelling
+# (the constant the claim and the read of `blocked_by` use; migration 5 keeps its own frozen copy,
+# equal to it today); the claim holds the ordering predicate over the same connection, submitter and
+# key with a strictly earlier position; the prune and payload-drop expressions let no keyed `dead`
+# request through while the texts migrations 3 and 4 applied are unchanged; the key's value reaches
+# no log line or audit detail; and the ordering sequence is created with CACHE 1 and probed for it
+# at open. Lexical; carries its own mutation self-tests.
+test('outbound REST engine ordering key lexical gate (PR 2.3)',
+  _python3_test,
+  args: [files('test_outbound_ordering_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+
+# Outbound REST engine (PR 2.4): the replay gate. The preview includes no transport, credential or
+# store header and names no `open_credential`, `inject_credential` or `send(`; the replay UPDATE
+# moves only a `dead` request that still holds its payload, raises the generation and never assigns
+# the ordering position; the replay route has a fresh-MFA step-up row; the credential header of a
+# preview carries only the fixed `[credential]` text; and the replay audit action has one spelling.
+# Lexical; carries its own mutation self-tests.
+test('outbound REST engine replay lexical gate (PR 2.4)',
+  _python3_test,
+  args: [files('test_outbound_replay_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+
+# The outbound circuit breaker (PR 2.2): the breaker files are a pure leaf (no I/O, no clock read,
+# no thread), its defaults and names are pinned, and the sender admits each send through it before
+# the send intent and leaves open connections out of the claim. Lexical; carries its own mutation
+# self-tests.
+test('outbound REST engine circuit breaker lexical gate (PR 2.2)',
+  _python3_test,
+  args: [files('test_outbound_circuit_breaker_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+# The Outbound connections panel (PR 2.7): includes, escaping, script, gate order, securables, docs.
+# Lexical; carries its own self-tests.
+test('outbound REST engine connections panel lexical gate (PR 2.7)',
+  _python3_test,
+  args: [files('test_outbound_panel_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+# Whose outbound requests a read returns: the `RequestReadScope::all(` sites are frozen by file and
+# count, the scope has no default, the store applies it in SQL before the order and the limit, one
+# resolver is wired once for REST and MCP, and the health, panel and securable lists name
+# OutboundRequestAll. Lexical; carries its own self-tests.
+test('outbound REST engine request read scope lexical gate',
+  _python3_test,
+  args: [files('test_outbound_read_scope_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+
+# The shipped outbound packs' content rules (PR 1.11): strict JSON, every mutation declares class
+# none with no repeat_safe, no credential-named key or URL in a pack, plain path segments. Lexical;
+# carries its own self-tests.
+test('outbound REST engine pack content lexical gate (PR 1.11)',
+  _python3_test,
+  args: [files('test_outbound_pack_content_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+
+# The shipped outbound packs' digest list: every content/packs file is listed with its name, version
+# and SHA-256. The comparison with the base branch runs in docs-lint. Carries its own self-tests.
+test('outbound REST engine pack digest list',
+  _python3_test,
+  args: [files('test_outbound_pack_digests.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+
+# Outbound REST engine (PR 2.1): the quota engine stays pure of I/O, clock and threads, calls nothing
+# out under its one lock, names no vendor rate-limit header (the sender included), keeps its three
+# counters label-safe and documented, and holds the table bounds and the 72 hour cap. Lexical;
+# carries its own mutation self-tests.
+test('outbound REST engine quota lexical gate (PR 2.1)',
+  _python3_test,
+  args: [files('test_outbound_quota_lexical.py')],
   suite: 'docs',
   timeout: 60,
 )
@@ -5552,6 +5999,16 @@ test('agent tag key custody lexical gate',
 test('plugin bounded OS call lexical gate (ADR-3008)',
   _python3_test,
   args: [files('test_bounded_os_call_lexical.py')],
+  suite: 'agent',
+  timeout: 30,
+)
+
+# ADR-3020: the app_usage foreground collector reads no window text or class name, sends no message
+# to another window, starts no thread of its own, and builds every row in one function. Lexical;
+# carries its own mutation self-test.
+test('app_usage foreground no-window-text lexical gate (ADR-3020)',
+  _python3_test,
+  args: [files('test_app_usage_no_window_text_lexical.py')],
   suite: 'agent',
   timeout: 30,
 )
@@ -5597,7 +6054,17 @@ test('open descriptor reader lexical gate',
   _python3_test,
   args: [files('test_open_descriptors_lexical.py')],
   suite: 'agent',
-  timeout: 30,
+  timeout: 120,
+)
+
+# The mapped-file units (agent core) name what a process has mapped and read no memory of it: the one
+# libproc flavour, the one Windows process right, one checked open per hash leg, pure headers with no
+# OS call and no plugin naming a seam are pinned in source text. Carries its own mutation self-test.
+test('mapped files lexical gate',
+  _python3_test,
+  args: [files('test_mapped_files_lexical.py')],
+  suite: 'agent',
+  timeout: 120,
 )
 
 # #8985: the Spark mechanism test-control exports (`*_for_test` in spark_mechanism.hpp) are
@@ -5636,9 +6103,14 @@ test('HKEY_USERS listing callers refuse a failed listing lexical gate (#7035)',
   timeout: 30,
 )
 
-# Row-12 mount-table consumers: source-text gate that remote_access_audit, virtualization and
-# filesystem each read the mount table through the shared reader composition and hold no reader of
-# their own (the unit tests rebuild the composition, so only this gate fails when a binding changes).
+# Mount-table consumers: source-text gate that remote_access_audit, virtualization, runtimes,
+# middleware and files each read the mount table through the shared reader composition and hold no
+# reader of their own, and that the three Linux certificates shells bind the strict read and hand its
+# optional on unchanged (the unit tests rebuild the composition, so only this gate fails when a binding changes).
+# It also pins the direct calls of the shared reader and matchers (agent core's own_proc_visibility,
+# disk_actions, the virtualization matchers, the ioc and procfetch checked opens built from the guard's
+# refused mounts), the macOS reader (privacy_permissions' seam, and the one getmntinfo_r_np call), and scans
+# agents/, server/, sdk/ and common/ for any other direct mount-table read against a frozen, shrink-only list.
 test('mount-table consumers read through the shared reader lexical gate (ADR-3013)',
   _python3_test,
   args: [files('test_mount_guard_sibling_pin_lexical.py')],
@@ -5891,6 +6363,17 @@ test('agent kv_store owner test wiring lexical gate',
   timeout: 30,
 )
 
+# ADR-0073 D1 completeness: every `"yuzu.` key literal in agents/core is listed in
+# common/include/yuzu/status_tag_classes.hpp (exactly, or as a declared dynamic prefix), so the
+# STATE default never hides a core key. Carries its own in-memory mutation self-test. No build
+# required.
+test('status-tag class table completeness lexical gate (ADR-0073 D1)',
+  _python3_test,
+  args: [files('test_status_tag_classes_complete.py')],
+  suite: 'agent',
+  timeout: 30,
+)
+
 # Guardian empty-rule_id sender refusal: the helper sits on two private AgentImpl send paths with
 # no gRPC seam (#1492); this pins that both still call it before the Write, return the
 # disposed-by-design outcome, tokenise the logged id and keep T_wire honest. Carries its own
@@ -5899,6 +6382,18 @@ test('agent guardian sender-refusal wiring lexical gate (#5690)',
   _python3_test,
   args: [files('test_agent_guardian_refusal_wiring_lexical.py')],
   suite: 'agent',
+  timeout: 30,
+)
+
+# Guardian forward wire answer (docs/yuzu-guardian-design-v1.1.md 7.4, ruling 119): the server's
+# ForwardGuardianMessage handler never answers INVALID_ARGUMENT, answers in one place, asks for a
+# retry (acknowledged=false) at exactly the two ruled sites, and guardian_ingest.* names no gRPC
+# status. Lexical over gateway_service_impl.cpp and guardian_ingest.*; carries its own in-memory
+# mutation self-test. No build required.
+test('guardian forward never answers INVALID_ARGUMENT lexical gate',
+  _python3_test,
+  args: [files('test_guardian_forward_no_invalid_argument_lexical.py')],
+  suite: 'docs',
   timeout: 30,
 )
 
@@ -6014,6 +6509,19 @@ test('guardian baseline fleet signal drift gate (#5605)',
   timeout: 30,
 )
 
+# #10620: drift gate for the YuzuGuardianFixWritesStalled alert. promtool feeds a rule a hand-typed
+# series name, so a server-side rename of yuzu_fleet_guardian_fix_writes_stalled (or its heartbeat
+# tag) leaves every promtool case green while the alert can never fire. This gate binds the alert's
+# expr to the table row's gauge, pins "no for:", the severity, the runbook anchor and heading, the
+# metrics.md mention and a minimum promtool case count. Carries its own in-memory mutation
+# self-test. No build required.
+test('guardian fix writes stalled alert drift gate (#10620)',
+  _python3_test,
+  args: [files('test_guardian_fix_writes_stalled_alert_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
 # #7658: drift gate for the Guardian Spark fault-counter fleet signal. The agent's three catch-counter
 # tags (written by emit_guardian_spark_fault_tags) must equal the server's count-of-agents table in
 # both directions, the two routine tags must be SUM-table rows, server.cpp must register HELP by
@@ -6093,6 +6601,19 @@ test('DEX Apps wiring lexical gate (#7520, #7519)',
 test('agent decommission cascade wiring lexical gate (#5675)',
   _python3_test,
   args: [files('test_decommission_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+
+# AM-12 wiring pin for the `protection` daily-sync source: both ReportInventory handlers call the
+# ingest helper behind an open-store guard and nack a throw, the store's replace and delete take the
+# per-agent advisory lock once each (the touch never), boot refuses a store that does not open and
+# readiness reports it, and the agent looks the antivirus and bitlocker plugins up and registers
+# the source once. Every unit test builds its own seam, so none sees a production seam left
+# unconnected. Carries its own in-memory mutation self-test. No build required. Suite 'docs'.
+test('protection source wiring lexical gate (AM-12)',
+  _python3_test,
+  args: [files('test_protection_wiring_lexical.py')],
   suite: 'docs',
   timeout: 60,
 )
@@ -6225,9 +6746,31 @@ test('agent reserved path keys lexical gate',
 )
 # WP03: both second-factor code verifiers are called only from the two budgeted handlers
 # (source-text only, so Python; suite 'docs').
-test('mfa failure budget wiring lexical gate',
+# Three entries: each runs the real check plus a third of the mutation selftest (the script fails if
+# a shard is missing here).
+test('mfa failure budget wiring lexical gate 1 of 3',
   _python3_test,
-  args: [files('test_mfa_budget_wiring_lexical.py')],
+  args: [files('test_mfa_budget_wiring_lexical.py'), '--selftest-shard', '1/3'],
+  suite: 'docs',
+  timeout: 30,
+)
+test('mfa failure budget wiring lexical gate 2 of 3',
+  _python3_test,
+  args: [files('test_mfa_budget_wiring_lexical.py'), '--selftest-shard', '2/3'],
+  suite: 'docs',
+  timeout: 30,
+)
+test('mfa failure budget wiring lexical gate 3 of 3',
+  _python3_test,
+  args: [files('test_mfa_budget_wiring_lexical.py'), '--selftest-shard', '3/3'],
+  suite: 'docs',
+  timeout: 30,
+)
+# #8307: ONE login client-key resolver, two call sites (limiter + PBKDF2 budget), never req.remote_addr
+# for the budget (source-text only, so Python; suite 'docs').
+test('login client key wiring lexical gate',
+  _python3_test,
+  args: [files('test_client_key_wiring_lexical.py')],
   suite: 'docs',
   timeout: 30,
 )
@@ -6399,6 +6942,15 @@ test('leader alert metric names match the exporter',
   timeout: 30,
 )
 
+# Outbound request alert rules: every metric an outbound alert references must be an exported name.
+# Source-text only, so Python.
+test('outbound alert metric names match the exporter',
+  _python3_test,
+  args: [files('test_outbound_alert_metric_names.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
 # Access reviews: pins the production wiring in server.cpp (the loud perm_fn gate, the scratch-response
 # Attest probe, the fail-closed store reads, the grant-table read). Source-text only, so Python.
 test('access reviews production wiring lexical gate',
@@ -6417,6 +6969,25 @@ test('access reviews production wiring lexical gate',
 test('presence departure wiring lexical gate (#5678)',
   _python3_test,
   args: [files('test_presence_departure_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
+# Response ingest admission (response_ingest_gate.hpp): both ingest paths in agent_service_impl.cpp
+# take a permit before their store/tracker writes; the direct Subscribe loop has no unit harness, so
+# this pin is its coverage. Self-testing, no build required. Suite 'docs' for the reason above.
+test('response ingest gate wiring lexical gate',
+  _python3_test,
+  args: [files('test_response_ingest_gate_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
+# ServerImpl::stop() stops the gateway forwarder (its workers reach the tracker and the stores)
+# before any of them is nulled or released; ServerImpl's teardown has no unit harness. Self-testing.
+test('gateway forward stop order lexical gate',
+  _python3_test,
+  args: [files('test_gateway_forward_stop_order_lexical.py')],
   suite: 'docs',
   timeout: 30,
 )
@@ -6932,6 +7503,19 @@ test('certificates no key material lexical gate selftest',
   timeout: 60,
 )
 
+# The six certificate actions (discover, login_keychain, protocols, scan, walk, delete) run through one pipeline: no run_protocols_slice,
+# ProtoCursor, protocols_trailer_row or cp1 spelling and no name of a reader outside the driver's legs exists under agents/,
+# and is_gap, trailer_row and status_source each have one definition in the certificate sources. `delete` has one act per
+# place (one store delete call in agent core, one delete-certificate argv, one unlink_at call), never names discover_carry,
+# and actions() lists exactly the six. The self-test plants each forbidden spelling, each second definition and each
+# second act and requires it be named.
+test('certificates one pipeline lexical gate',
+  _python3_test,
+  args: [files('test_certificates_one_pipeline_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
 # The files search sources spell no call that reads a matched file's bytes, writes, syncs or creates
 # a file (the pinned spellings are listed in the script's docstring: the FIEMAP sync flag, the write,
 # create, truncate and append open flags, write, sync, stdio, stream, vectored, receive, pread and mmap
@@ -6962,6 +7546,12 @@ test('file_search source tripwire selftest',
 test('forensics tier wiring lexical',
   _python3_test,
   args: [files('test_forensics_tier_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+test('mint reenrolment tokens',
+  _python3_test,
+  args: [files('test_mint_reenrolment_tokens.py')],
   suite: 'docs',
   timeout: 30,
 )
@@ -7040,11 +7630,43 @@ test('software read wiring lexical',
   suite: 'docs',
   timeout: 30,
 )
+# #10137: every workflow upload sets a short retention-days, the PR fuzz job runs with the no-op
+# ClusterFuzz deployment, and no script lists repository artifacts without name=. Both also run in
+# .github/workflows/docs-lint.yml.
+test('workflow artifact bounds',
+  _python3_test,
+  args: [files('test_workflow_artifact_bounds.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+test('workflow artifact bounds selftest',
+  _python3_test,
+  args: [files('test_workflow_artifact_bounds_selftest.py')],
+  suite: 'docs',
+  timeout: 30,
+)
 test('forensics tier wiring lexical selftest',
   _python3_test,
   args: [files('test_forensics_tier_wiring_lexical_selftest.py')],
   suite: 'docs',
   timeout: 30,
+)
+# A service-scoped token stays bounded by the account that minted it: the admit gates and the
+# dispatch-reach code keep asking the one minter check. The ServerImpl half has no behavioural unit
+# test. Lexical gate + a selftest that mutates the sources in memory and requires every requirement
+# id to go red; both also run in .github/workflows/docs-lint.yml.
+test('service minter authority wiring lexical',
+  _python3_test,
+  args: [files('test_service_minter_authority_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+test('service minter authority wiring lexical selftest',
+  _python3_test,
+  args: [files('test_service_minter_authority_wiring_lexical_selftest.py')],
+  suite: 'docs',
+  # About eighty mutations, each re-reading only the file it changed.
+  timeout: 180,
 )
 # G01: policy evaluation keeps applying the execute gate before it dispatches. server.cpp must hand
 # the PolicyEvaluator its capability registry (an evaluator without one refuses every dispatch, so a
@@ -7060,6 +7682,23 @@ test('policy dispatch wiring lexical',
 test('policy dispatch wiring lexical selftest',
   _python3_test,
   args: [files('test_policy_dispatch_wiring_lexical_selftest.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
+# Four-eyes P2: server.cpp keeps handing the five automations their four-eyes refusal seam (an
+# automation built without one loses its early, typed refusal and is refused only at send, and
+# every unit test builds its own seam). The --selftest run removes each required statement in
+# memory; both also run in docs-lint.yml.
+test('four-eyes automation wiring lexical',
+  _python3_test,
+  args: [files('test_four_eyes_automation_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+test('four-eyes automation wiring lexical selftest',
+  _python3_test,
+  args: [files('test_four_eyes_automation_wiring_lexical.py'), '--selftest'],
   suite: 'docs',
   timeout: 30,
 )
@@ -7127,6 +7766,22 @@ test('token issuance tripwire selftest',
   # One scan of the tree plus a re-scan of just the pinned files per mutation: about 25 seconds on
   # an idle machine. It keeps the same generous bound as the owner-key selftest for a loaded runner.
   timeout: 300,
+)
+
+# SSO administrator token authority (#5182): one call site for each of the two added reads, one
+# eligibility predicate, one setting wired and asserted. Best-effort lexical tripwire with an
+# in-memory mutation selftest (--selftest).
+test('token admin authority tripwire',
+  _python3_test,
+  args: [files('test_token_admin_authority_tripwire.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+test('token admin authority tripwire selftest',
+  _python3_test,
+  args: [files('test_token_admin_authority_tripwire.py'), '--selftest'],
+  suite: 'docs',
+  timeout: 120,
 )
 
 # yuzu_fleet_plugin_init_failed label catalogue: the one production set_known_plugins(...) line must
@@ -7241,6 +7896,15 @@ test('no conn-less libpq escape references',
   timeout: 30,
 )
 
+# #11194: shipped code never calls OpenSSL's classic CONF API, which sets an unsynchronised
+# static on first use. Also runs in .github/workflows/docs-lint.yml on every PR.
+test('no OpenSSL classic CONF calls',
+  _python3_test,
+  args: [files('test_no_openssl_classic_conf_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
 # ADR-0012 s3: the RBAC last-Administrator guard's cross-schema SQL lives only in the
 # query owner, and its one shared SQL fragment has exactly one definition (PR #4985).
 test('rbac cross-schema query-owner seam',
@@ -7297,6 +7961,22 @@ test('stream wiring lexical (#7815)',
 test('stream wiring lexical selftest (#7815)',
   _python3_test,
   args: [files('test_stream_wiring_lexical.py'), '--selftest'],
+  suite: 'docs',
+  timeout: 120,
+)
+
+# #11004: the result-set sweep and the stale-claim release repeat their selection condition in the
+# outer statement, so a row changed while the statement waited for its lock is left alone. Best-effort
+# lexical check plus a selftest that mutates the sources in memory.
+test('sweep recheck lexical (#11004)',
+  _python3_test,
+  args: [files('test_sweep_recheck_lexical.py')],
+  suite: 'docs',
+  timeout: 60,
+)
+test('sweep recheck lexical selftest (#11004)',
+  _python3_test,
+  args: [files('test_sweep_recheck_lexical.py'), '--selftest'],
   suite: 'docs',
   timeout: 120,
 )
@@ -7359,6 +8039,39 @@ test('guardian/spark log-injection tripwire (#4665)',
 test('dex score-policy single-writer tripwire (#6086)',
   _python3_test,
   args: [files('test_dex_score_policy_key_writer_tripwire.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
+# BaselineStore::update_baseline writes every scalar column from the caller's copy of the row:
+# it is for the store's own tests and fixtures, and no production source may call it.
+test('baseline store update_baseline test-only lexical gate',
+  _python3_test,
+  args: [files('test_baseline_store_update_baseline_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
+# A members-replacing Baseline update must carry the version token on the REST and MCP twins.
+test('baseline member precondition wiring lexical gate',
+  _python3_test,
+  args: [files('test_baseline_member_precondition_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
+# Every production write of a Baseline row (deploy, delete, update) passes the version token.
+test('baseline write precondition wiring lexical gate',
+  _python3_test,
+  args: [files('test_baseline_write_precondition_wiring_lexical.py')],
+  suite: 'docs',
+  timeout: 30,
+)
+
+# Every surface that runs a Baseline deploy or delete counts its attempts (the lifecycle counter).
+test('baseline lifecycle counter wiring lexical gate',
+  _python3_test,
+  args: [files('test_baseline_lifecycle_counter_wiring_lexical.py')],
   suite: 'docs',
   timeout: 30,
 )

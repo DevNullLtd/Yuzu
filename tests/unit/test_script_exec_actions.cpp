@@ -17,6 +17,7 @@
  * init-call step here at all.
  */
 #include <catch2/catch_test_macros.hpp>
+#include "test_getenv.hpp"
 
 #ifndef _WIN32
 
@@ -52,7 +53,7 @@ fs::path find_script_exec_plugin() {
     const std::string lib_name = std::string{"script_exec"} + kPluginExt;
 
     std::vector<fs::path> candidates;
-    if (auto* build_root = std::getenv("MESON_BUILD_ROOT")) {
+    if (auto* build_root = yuzu::test::get_env("MESON_BUILD_ROOT")) {
         candidates.emplace_back(fs::path{build_root} / "agents" / "plugins" / "script_exec" /
                                 lib_name);
     }
@@ -261,7 +262,7 @@ struct EnvRestore {
     std::optional<std::string> saved;
 
     explicit EnvRestore(std::string env_name) : name(std::move(env_name)) {
-        if (const char* v = std::getenv(name.c_str()))
+        if (const char* v = yuzu::test::get_env(name.c_str()))
             saved = std::string{v};
     }
     ~EnvRestore() {

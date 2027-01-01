@@ -426,17 +426,29 @@ _DEFINITION_PARAM_SEEDS: dict[tuple[str, str], str] = {
 # OS answers. certificates.scan has its own one-kind vocabulary (`file`) and refuses discover's kinds the same way.
 # certificates.walk reads the six of discover, `file` and `disk`; it gets `trust` too, so a runner pass never starts a
 # disk stage (the disk stage walks every local mount: only a source_kinds of `disk` or an empty one reaches it).
+# `digests` (imprint.find) is a run of SHA-256 digests, 64 hex digits each: the plugin refuses any other character
+# with `bad_digests`, so the value is one valid digest, the seeded file's when there is a seed.
+
+
+# The same parameter name with another contract in one definition: `scan`'s only source kind is `file`.
+_DEFINITION_CONTRACT_STRINGS: dict[tuple[str, str], str] = {
+    ("security.certificates.scan", "source_kinds"): "file",
+}
 
 
 def _contract_string(name: str, def_id: str = "") -> str | None:
+    if (def_id, name) in _DEFINITION_CONTRACT_STRINGS:
+        return _DEFINITION_CONTRACT_STRINGS[(def_id, name)]
     if name == "from":
         return "0"
     if name == "to":
         return str(int(time.time()))
     if name == "source_kinds":
-        return "file" if def_id == "security.certificates.scan" else "trust"
+        return "trust"
     if name == "excluded_dirs":
         return "[]"
+    if name == "digests":
+        return _SEED.get("sha256") or "0" * 64
     return None
 
 
@@ -506,6 +518,7 @@ _PATTERN_FALLBACKS = (
     "00000000-0000-0000-0000-000000000000",  # UUID
     "00:00:00:00:00:00",                     # MAC
     "00000000.1",                            # process start-time token
+    "0" * 32,                                # certificate occurrence id: names no certificate
 )
 
 

@@ -587,6 +587,11 @@ template <typename F> struct ScopeExit {
 };
 template <typename F> ScopeExit(F) -> ScopeExit<F>;
 
+/// Whether expiry `a` is later than expiry `b`; 0 means never.
+bool expires_after(int64_t a, int64_t b) noexcept {
+    return b != 0 && (a == 0 || a > b);
+}
+
 // #2963: the authority-inheritance guard used by rotate_token/
 // confirm_token_rotation (three call sites — the pre-txn mirror and the
 // authoritative check in rotate_token, plus confirm_token_rotation's own
@@ -874,6 +879,11 @@ void ApiTokenStore::set_issuance_gate(IssuanceGateFn fn) {
     issuance_gate_ = std::move(fn);
 }
 
+void ApiTokenStore::set_sso_admin_token_policy(TokenAdminPolicy policy) {
+    sso_admin_token_policy_ = policy;
+    sso_admin_token_policy_wired_ = true;
+}
+
 std::optional<std::string> ApiTokenStore::run_issuance_gate(const std::string& principal_id) {
     if (!issuance_gate_)
         return std::nullopt; // unwired = admit; server.cpp asserts the wiring at boot
@@ -1045,6 +1055,25 @@ ApiTokenStore::create_token_impl(const IssuanceCaller& caller, const std::string
         std::optional<ApiToken> caller_row;
         if (auto refusal = recheck_bearer_caller(conn, caller, principal_id, now, caller_row)) {
             error_msg = *refusal;
+            return false;
+        }
+        // A bearer may not create a token of a higher class than its own: one that may carry
+        // administrator authority needs a caller that may too, and may not expire later than
+        // that caller, so a chain of tokens ends when its first one would have. Judged on the
+        // caller's row as just read under the lock, so no further read is made here.
+        if (caller_row &&
+            token_admin_eligibility(principal_kind, principal_id, scope_service, mcp_tier, now,
+                                    expires_at,
+                                    target_class_policy(sso_admin_token_policy_)) ==
+                TokenAdminEligibility::kEligible &&
+            (token_admin_eligibility(caller_row->principal_kind, caller_row->principal_id,
+                                     caller_row->scope_service, caller_row->mcp_tier,
+                                     caller_row->lifetime_origin(), caller_row->expires_at,
+                                     sso_admin_token_policy_) !=
+                 TokenAdminEligibility::kEligible ||
+             expires_after(expires_at, caller_row->expires_at))) {
+            issuance_bearer_admin_ineligible_.fetch_add(1, std::memory_order_relaxed);
+            error_msg = kIssuanceBearerIneligibleMsg;
             return false;
         }
         pg::PgResult res = pg::exec_params(
@@ -1274,6 +1303,27 @@ ApiTokenStore::CheckedToken ApiTokenStore::validate_token_checked(const std::str
         }
     }
     return {TokenCheck::kValid, std::move(t)};
+}
+
+ApiTokenStore::AuthoritativeRow
+ApiTokenStore::token_row_authoritative(const std::string& token_id) {
+    using State = AuthoritativeRow::State;
+    if (token_id.empty())
+        return {State::kNotLive, std::nullopt};
+    if (!open_)
+        return {State::kUnavailable, std::nullopt};
+
+    auto lease = pool_.try_acquire_for(kReadTimeout);
+    if (!lease)
+        return {State::kUnavailable, std::nullopt};
+
+    auto lookup = read_token_by_id_on_conn(lease.get(), token_id);
+    if (!lookup.ok)
+        return {State::kUnavailable, std::nullopt};
+    if (!lookup.token || lookup.token->revoked ||
+        (lookup.token->expires_at > 0 && now_epoch() > lookup.token->expires_at))
+        return {State::kNotLive, std::nullopt};
+    return {State::kLive, std::move(lookup.token)};
 }
 
 void ApiTokenStore::invalidate_cache(const std::string& token_hash) {
@@ -2554,6 +2604,28 @@ ApiTokenStore::rotate_token_impl(const IssuanceCaller& caller,
             }
         }
 
+        // The create rule, for rotation: a successor that may carry administrator authority
+        // may not expire later than the bearer asking for it. That covers a sibling that
+        // expires later and a self-rotation that asks for a later expiry. The class half of the
+        // create rule holds on the routes (the tier guard and the lifetime rule above; none
+        // passes a successor expiry).
+        const auto outlives_bearer = [&](int64_t successor_expires) {
+            if (!caller_row || !expires_after(successor_expires, caller_row->expires_at) ||
+                token_admin_eligibility(predecessor.principal_kind, predecessor.principal_id,
+                                        predecessor.scope_service, predecessor.mcp_tier,
+                                        predecessor.lifetime_origin(), successor_expires,
+                                        target_class_policy(sso_admin_token_policy_)) !=
+                    TokenAdminEligibility::kEligible)
+                return false;
+            issuance_bearer_lifetime_refused_.fetch_add(1, std::memory_order_relaxed);
+            if (bearer_lifetime_refused)
+                *bearer_lifetime_refused = true;
+            error_msg = "no such token to rotate";
+            return true;
+        };
+        if (outlives_bearer(candidate_expires_at))
+            return false;
+
         if (predecessor.rotation_group.empty()) {
             // ── Mint arm: no rotation in flight for THIS token yet ────────
             const int64_t window_end = now + overlap_secs;
@@ -2687,6 +2759,10 @@ ApiTokenStore::rotate_token_impl(const IssuanceCaller& caller,
                        "resolve via revoke, not rotate";
             return false;
         }
+
+        // The successor being re-served keeps its own expiry, whatever this call asked for.
+        if (outlives_bearer(succ_row->expires_at))
+            return false;
 
         if (now - succ_row->created_at > kRotationGraceSecs.count()) {
             error_msg = "rotation grace window elapsed; confirm or revoke";

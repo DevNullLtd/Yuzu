@@ -43,7 +43,7 @@ Companion docs:
 **Triage:**
 
 ```bash
-gh api repos/Tr3kkR/Yuzu/actions/runners \
+gh api repos/DevNullLtd/Yuzu/actions/runners \
   --jq '.runners[] | [.name, .status, (.labels | map(.name) | join(","))] | @tsv'
 gh run view <run-id> --log-failed
 ```
@@ -60,8 +60,11 @@ not be remediated by creating a new PAT; wait for the limit to clear and check
 the failing run again.
 
 For an authentication failure, verify that the repository secret exists and
-that `RUNNER_INVENTORY_TOKEN` is a fine-grained token scoped to `Tr3kkR/Yuzu`
-with `Administration: read`. Do not put that token in a self-hosted job.
+that `RUNNER_INVENTORY_TOKEN` is a fine-grained token scoped to
+`DevNullLtd/Yuzu` with `Administration: read`, and that it has not expired
+(§9 below). A Dependabot pull request reads the Dependabot copy of the secret,
+not the Actions copy, so a failure on Dependabot pull requests alone points at
+that copy. Do not put that token in a self-hosted job.
 
 For a pool outage, inspect the runner service and host directly using the
 platform-specific sections below. Required-pool outages are intentionally red
@@ -161,7 +164,7 @@ error names the cause:
 
 **Symptom:**
 
-- GitHub Actions runners page (`gh api repos/Tr3kkR/Yuzu/actions/runners`)
+- GitHub Actions runners page (`gh api repos/DevNullLtd/Yuzu/actions/runners`)
   shows `yuzu-wsl2-linux` as `{"status":"offline"}`.
 - A scheduled or push CI run is stuck with one or more Linux jobs in
   `in_progress` for far longer than the job's normal duration.
@@ -258,12 +261,12 @@ the fix landed:**
 
 ```bash
 gh run view <run-id> --json jobs --jq '.jobs[] | select(.status=="in_progress")'
-gh api -X POST repos/Tr3kkR/Yuzu/actions/runs/<run-id>/force-cancel
+gh api -X POST repos/DevNullLtd/Yuzu/actions/runs/<run-id>/force-cancel
 # Force-cancel takes ~30-60 s to propagate; re-poll until status==completed
 ```
 
 After force-cancel, the runner state should free up:
-`gh api repos/Tr3kkR/Yuzu/actions/runners` should show
+`gh api repos/DevNullLtd/Yuzu/actions/runners` should show
 `{"status":"online", "busy": false}`. Note that the orphaned job's logs
 will return `BlobNotFound` because the dead runner never finalized them.
 
@@ -409,7 +412,7 @@ Use the **force-cancel** API endpoint, which is documented for exactly
 this case:
 
 ```bash
-gh api -X POST repos/Tr3kkR/Yuzu/actions/runs/<run-id>/force-cancel
+gh api -X POST repos/DevNullLtd/Yuzu/actions/runs/<run-id>/force-cancel
 # Returns 202 with {} on success.
 # Wait ~30-60 s and re-poll status:
 gh run view <run-id> --json status,conclusion
@@ -429,11 +432,11 @@ or just runner death.
 
 ```bash
 # Before force-cancel:
-gh api repos/Tr3kkR/Yuzu/actions/runners --jq '.runners[] | {name, status, busy}'
+gh api repos/DevNullLtd/Yuzu/actions/runners --jq '.runners[] | {name, status, busy}'
 # {"busy":true, "name":"yuzu-wsl2-linux", "status":"offline"}
 
 # After force-cancel propagates:
-gh api repos/Tr3kkR/Yuzu/actions/runners --jq '.runners[] | {name, status, busy}'
+gh api repos/DevNullLtd/Yuzu/actions/runners --jq '.runners[] | {name, status, busy}'
 # {"busy":false, "name":"yuzu-wsl2-linux", "status":"online"}
 ```
 
@@ -684,6 +687,113 @@ selects server suites against an agent-only build dir. That cannot happen
 with the renamed dirs; if it does, a build dir was copied or a
 `-Dbuild_server` or `-Dserver` value was set by hand — delete that build dir
 (`rm -rf`; `--wipe` replays the stored options and does not clear it) and configure again.
+
+---
+
+## 9. Rotating the CI tokens
+
+**Symptom:** GitHub e-mails that a personal access token expires soon, or a
+job that logs in with one starts failing on authentication.
+
+GitHub never shows a stored secret's value, so a secret cannot tell you when
+its token expires. The token's owner sees the expiry on their token list
+(Settings → Developer settings → Personal access tokens). `gh secret list
+--repo DevNullLtd/Yuzu` shows only when each secret was last set. Only a
+token's owner can replace it, so the table says who that is.
+
+| Secret | Token and owner | Where it is stored | Read by | When it expires |
+|---|---|---|---|---|
+| `RUNNER_INVENTORY_TOKEN` | Fine-grained, resource owner `DevNullLtd`, repository access `DevNullLtd/Yuzu` only, `Administration: Read-only`. Held by fjarvis (2026-12-21) | Actions secret **and** Dependabot secret (a Dependabot pull request's run reads only Dependabot secrets) | the runner query of `ci.yml`'s `preflight-gate` job, and the runner checks of `nightly.yml`, `sanitizer-tests.yml`, `trusted-fork-ci.yml` and `runner-inventory-sentinel.yml` (§1.1) | in `ci.yml`, `preflight-gate` fails and with it the required `Preflight (runner health)` check (a docs-only run skips the query); the nightly and the sentinel fail and open their issues |
+| `GHCR_PAT` | Classic, `write:packages` only (GitHub Packages accepts only classic tokens), owned by the account in the variable `GHCR_USERNAME` | Actions secret | image logins in `release.yml`, `pre-release.yml` and `ci-runner-image.yml` | `docker login ghcr.io` fails, so a release or runner-image run publishes nothing and a pre-release check cannot pull. The `\|\| secrets.GITHUB_TOKEN` fallback applies only when the secret is empty |
+| `SCORECARD_READ_TOKEN` | Fine-grained, see `docs/security/scorecard-token.md` | Actions secret | `scorecard.yml` | the Scorecard `analysis` job fails; the `\|\| github.token` fallback applies only when the secret is empty |
+| `CLA_REPO_ACCESS_TOKEN` | Writes the signatures store `Tr3kkR/Yuzu-cla-signatures`, a private repository on that personal account. A fine-grained token can reach it only when created by that account, with resource owner `Tr3kkR`, repository access `Yuzu-cla-signatures` only and `Contents: Read and write`. Only that account can create it, and it has no delegate. `cla.yml`'s comment describes a classic `repo`-scoped token; replace that with a fine-grained one. The token's current state is on #9390 and #10769 | an Actions secret until the `cla` environment holds it, then the environment (`docs/dependency-updates.md`, "The cla environment") | `cla.yml` | the CLA check fails inside its job on every pull request |
+
+`TRUSTED_FORK_CI_GATE` is a shared guard value, not a token, and does not
+expire (§1.2). The bump App's private key, `VCPKG_BASELINE_APP_PRIVATE_KEY`,
+does not expire either; its rotation is in `docs/dependency-updates.md`, "The
+bump App".
+
+The Windows Authenticode and Apple signing and notarization secrets that
+`release.yml` reads are not set, so release binaries carry neither signature
+and there is no certificate to rotate. The keyless cosign signatures and
+attestations use no stored secret.
+
+**Rotate.** Replace the token rather than regenerate it, so that everything
+that reads it has a working value throughout.
+
+1. The owner creates a new token with the permissions in the table and an
+   expiry, and puts the full date in its name (for example `Yuzu runner
+   inventory 2026-12-21`), so the old and new tokens can be told apart.
+2. Test it before storing it. Each command prompts for the token, so it stays
+   out of the shell history:
+
+   ```bash
+   read -rs T; [ -n "$T" ] || echo "empty: gh would use your own login, not the token"
+   # RUNNER_INVENTORY_TOKEN and SCORECARD_READ_TOKEN (both need Administration: read):
+   GH_TOKEN="$T" gh api repos/DevNullLtd/Yuzu/actions/runners --jq .total_count
+   # CLA_REPO_ACCESS_TOKEN (proves it can read the store; writing is proven
+   # only when the next contributor signs):
+   GH_TOKEN="$T" gh api repos/Tr3kkR/Yuzu-cla-signatures/contents/signatures/cla.json --jq .sha
+   # GHCR_PAT:
+   printf '%s' "$T" | docker login ghcr.io -u <GHCR_USERNAME> --password-stdin && docker logout ghcr.io
+   unset T
+   ```
+
+   A token that fails here is fixed or created again; nothing reads it yet.
+3. Store it in **every** place the table lists. `gh secret set` prompts for
+   the value:
+
+   ```bash
+   gh secret set <NAME> --repo DevNullLtd/Yuzu
+   # RUNNER_INVENTORY_TOKEN, the Dependabot copy too:
+   gh secret set RUNNER_INVENTORY_TOKEN --repo DevNullLtd/Yuzu --app dependabot
+   # CLA_REPO_ACCESS_TOKEN: first `gh secret list --env cla --repo DevNullLtd/Yuzu`.
+   # If the environment lists it, store it there and never re-create the
+   # repository copy (an environment secret wins over a repository secret of
+   # the same name, so that copy would not be read, and it would be a second
+   # route to the token):
+   gh secret set CLA_REPO_ACCESS_TOKEN --env cla --repo DevNullLtd/Yuzu
+   # Otherwise (environment empty), instead:
+   #   gh secret set CLA_REPO_ACCESS_TOKEN --repo DevNullLtd/Yuzu
+   ```
+
+   Check with `gh secret list` (with `--app dependabot` or `--env cla`) that
+   every place shows today's date.
+4. Watch it work: `gh workflow run runner-inventory-sentinel.yml --ref main`
+   for `RUNNER_INVENTORY_TOKEN` (the Dependabot copy is used only by the next
+   Dependabot pull request; until then step 2 proves the value and step 3's
+   date shows it was stored, nothing more);
+   `gh workflow run scorecard.yml --ref main`; the next pull request's CLA run.
+   `GHCR_PAT` is next used at a release or runner-image push; step 2 is its
+   proof until then. On the owner's token list the new token's "Last used"
+   should start moving.
+   If the old token has already expired or been revoked, steps 1 to 4 are
+   the recovery: there is nothing to wait for in step 5 but deleting it.
+5. Delete the old token (the one with the old date) once every reader has
+   run with the new one, or at the old token's expiry, whichever comes first.
+   Before deleting, check that its "Last used" has stopped moving: if it
+   still moves after every place in step 3 holds the new token, something
+   outside this repository reads it, so find that first. If a reader fails
+   after the delete, step 3 missed a place: store the new token there.
+6. Record it in the CI token expiry tracker, #10769: update the token's row
+   (name, expiry, date rotated) and comment when the old token was deleted.
+   Keep a reminder for a week before the earliest expiry in that table.
+
+If a token's owner changes, the new owner creates the token on their own
+account. That does not apply to `CLA_REPO_ACCESS_TOKEN`, which only the
+signatures store's owner can create. For `GHCR_PAT`, the new account also
+needs write access to each `ghcr.io/devnullltd` package the workflows push,
+and the variable must name it: `gh variable set GHCR_USERNAME --repo
+DevNullLtd/Yuzu`.
+
+**Regenerate token** on a token's page keeps its permissions, but the old
+value stops working at once, so everything that reads it fails until every
+place in step 3 holds the new one. Use it only if you can do step 3 straight
+away.
+
+On the token list, "Last used" shows only that something used a token: a
+token read only at release time can go weeks unused and still be needed, so
+match a token to a row of the table before deleting it.
 
 ---
 

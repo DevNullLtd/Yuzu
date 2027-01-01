@@ -16,6 +16,7 @@
 #include <yuzu/agent/spark.hpp>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -42,6 +43,10 @@ struct World {
     std::atomic<bool> hold_read{false};
     std::atomic<bool> hold_write{false};
     std::atomic<bool> write_held{false};
+    /// The gate is asked a second time, after `hold_write` is released.
+    std::atomic<bool> ask_twice{false};
+    std::atomic<int> repeat_yes{0};
+    std::atomic<int> repeat_no{0};
 };
 
 struct Reader : IStateReader {
@@ -112,6 +117,12 @@ struct Actions : IFixActions {
             w->write_held.store(true);
             std::this_thread::sleep_for(1ms);
         }
+        if (may_write && w->ask_twice.load()) {
+            const bool again = may_write({ComplianceVerdict::Drifted, seen});
+            ++(again ? w->repeat_yes : w->repeat_no);
+            if (!again)
+                return out;
+        }
         {
             std::lock_guard<std::mutex> lk{w->mu};
             w->value = a.expected_value;
@@ -153,13 +164,14 @@ std::vector<OutboxEntry> drain_all(GuardianSparkRuntime& rt) {
 /// The wiring GuardianEngine builds, without the engine.
 struct Joined {
     std::shared_ptr<World> world{std::make_shared<World>()};
-    std::shared_ptr<GuardianSparkRuntime> rt{std::make_shared<GuardianSparkRuntime>(
-        std::make_shared<Reader>(world), std::make_shared<Backend>())};
+    std::shared_ptr<GuardianSparkRuntime> rt;
     GuardianFixCoordinator co{std::make_shared<Actions>(world),
                               std::make_shared<RuntimeFixPort>(rt)};
     std::string key{spark_key(reg_spec())};
 
-    Joined() {
+    explicit Joined(GuardianSparkRuntime::Config cfg = {})
+        : rt(std::make_shared<GuardianSparkRuntime>(std::make_shared<Reader>(world),
+                                                    std::make_shared<Backend>(), cfg)) {
         rt->set_fix_observer(co.observer());
         REQUIRE(rt->attach_rule("r1", reg_spec(), reg_rule(), true).has_value());
     }
@@ -480,6 +492,56 @@ TEST_CASE("fix wiring: a rule edited during an event's write is judged on a live
     j.rt->set_outbox_enqueue_waker({});
 }
 
+TEST_CASE(
+    "fix wiring: a rule withdrawn or edited before a second write gets neither write nor record",
+    "[guardian][fix]") {
+    const bool edit = GENERATE(false, true);
+    CAPTURE(edit);
+    std::mutex sent_mu;
+    std::vector<OutboxEntry> sent; // before `j`: the waker writes here until the threads stop
+    Joined j;
+    j.rt->set_fix_dispatcher(j.co.dispatcher());
+    j.co.set_enabled(false);
+    j.rt->evaluate_key(j.key, EvalReason::Initial); // the key gets its thread
+    j.settle();
+    (void)drain_all(*j.rt);
+    j.co.set_enabled(true);
+    j.world->ask_twice.store(true);
+    j.world->hold_write.store(true);
+    GuardianSparkRuntime::make_handler(j.rt)(fired(j.key));
+    const bool held = yuzu::test::spin_until([&] { return j.world->write_held.load(); });
+    j.rt->set_outbox_enqueue_waker([&sent, &sent_mu, rt = j.rt.get()] {
+        auto got = drain_all(*rt);
+        const std::lock_guard<std::mutex> lk{sent_mu};
+        for (auto& e : got)
+            sent.push_back(std::move(e));
+    });
+    bool changed = true;
+    if (edit) {
+        auto edited = reg_rule();
+        edited.expected_value = "bad";
+        edited.enforce = false;
+        changed = j.rt->attach_rule("r1", reg_spec(), edited, true).has_value();
+    } else {
+        j.rt->detach_rule("r1");
+    }
+    j.world->hold_write.store(false);
+    REQUIRE(held);
+    REQUIRE(changed);
+    REQUIRE(yuzu::test::spin_until([&] { return j.world->repeat_no.load() == 1; }));
+    j.settle();
+    CHECK(j.world->repeat_yes.load() == 0);
+    CHECK(j.world->writes.load() == 0);
+    {
+        const std::lock_guard<std::mutex> lk{sent_mu};
+        CHECK(std::none_of(sent.begin(), sent.end(), [](const OutboxEntry& e) {
+            return e.domain == OutboxDomain::Compliance && e.drift.remediation_attempted;
+        }));
+    }
+    j.rt->set_fix_dispatcher({});
+    j.rt->set_outbox_enqueue_waker({});
+}
+
 TEST_CASE("fix wiring: a stale drift is dropped, a write already made is still reported",
           "[guardian][fix]") {
     Joined j;
@@ -505,6 +567,54 @@ TEST_CASE("fix wiring: a stale drift is dropped, a write already made is still r
     j.rt->begin_stop();
     CHECK(j.rt->report_fix("r1", held[0].generation, d, 1));
     CHECK(drain_all(*j.rt).empty());
+    j.rt->set_fix_observer({});
+}
+
+TEST_CASE("fix wiring: a result a full outbox refuses changes nothing and is stored once on retry",
+          "[guardian][fix]") {
+    GuardianSparkRuntime::Config cfg;
+    cfg.outbox_capacity = 2; // the floor
+    Joined j{cfg};
+    std::vector<FixSignal> held;
+    j.rt->set_fix_observer([&held](const std::vector<FixSignal>& batch) {
+        held.insert(held.end(), batch.begin(), batch.end());
+    });
+    j.rt->evaluate_key(j.key, EvalReason::Initial); // drifted, left to the observer
+    REQUIRE(held.size() == 1);
+    GuardDrift other; // results of a rule that is gone: they fill both slots
+    other.rule_id = "gone";
+    other.remediation_attempted = true;
+    REQUIRE(j.rt->report_fix("gone", 1, other, 1));
+    REQUIRE(j.rt->report_fix("gone", 1, other, 2));
+    REQUIRE(j.rt->outbox_size() == 2);
+
+    GuardDrift done = held[0].drift;
+    done.remediation_attempted = true;
+    done.remediation_success = true;
+    CHECK_FALSE(j.rt->report_fix("r1", held[0].generation, done, 3));
+    CHECK(j.rt->outbox_size() == 2);
+    CHECK(j.rt->outbox_backpressure_drops() == 1);
+    REQUIRE(drain_all(*j.rt).size() == 2);
+
+    SECTION("the retry stores the record once") {
+        REQUIRE(j.rt->report_fix("r1", held[0].generation, done, 3));
+        const auto sent = drain_all(*j.rt);
+        REQUIRE(sent.size() == 1);
+        CHECK(sent[0].rule_id == "r1");
+        CHECK(sent[0].drift.remediation_success);
+        CHECK(drain_all(*j.rt).empty());
+    }
+    SECTION("the rule was not told compliant") {
+        {
+            std::lock_guard<std::mutex> lk{j.world->mu};
+            j.world->value = "good";
+        }
+        j.rt->evaluate_key(j.key, EvalReason::Event);
+        const auto sent = drain_all(*j.rt);
+        REQUIRE(sent.size() == 1); // the compliant edge is still owed
+        CHECK(sent[0].drift.compliant);
+        CHECK_FALSE(sent[0].drift.remediation_attempted);
+    }
     j.rt->set_fix_observer({});
 }
 
@@ -707,16 +817,18 @@ TEST_CASE("fix outbox: results keep their own slots and outlive the rule", "[gua
     REQUIRE(box.enqueue(entry("latest-drift", false, false)));
     CHECK(box.size() == 3); // the failure, the success, and the latest verdict
     REQUIRE(box.enqueue(entry("failed-2", true, false)));
-    CHECK(box.size() == 3);
-    CHECK(box.front_copy()->event_id == "latest-drift");
+    CHECK(box.size() == 4); // the second failure does not replace the first
+    CHECK(box.front_copy()->event_id == "failed-1");
     box.drop_rule("r1"); // the verdict goes; what was written stays
-    CHECK(box.size() == 2);
-    CHECK(box.front_copy()->event_id == "succeeded");
-    REQUIRE(box.pop_front_if("succeeded"));
-    const auto last = box.front_copy();
-    REQUIRE(last.has_value());
-    CHECK(last->event_id == "failed-2"); // moved to the tail: sends stay in emit order
-    CHECK(last->drift.collapsed_count == 1); // counts the failure it replaced
+    CHECK(box.size() == 3);
+    for (const char* id : {"failed-1", "succeeded", "failed-2"}) { // emit order
+        const auto head = box.front_copy();
+        REQUIRE(head.has_value());
+        CHECK(head->event_id == id);
+        CHECK(head->drift.collapsed_count == 0);
+        REQUIRE(box.pop_front_if(id));
+    }
+    CHECK(box.empty());
 }
 
 TEST_CASE("fix wiring: the engine builds the fix path only for an active spark path with actions",

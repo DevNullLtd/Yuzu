@@ -10,15 +10,17 @@
 /// Closed means closed. Each enum below has a fixed number of enumerators, ending in `kCount`
 /// (the count, not a value), and `name()` is the spelling a pack uses for each. The rule for
 /// change: adding an enumerator raises `kOutboundRegistryVersion`, and the same change gives it
-/// an implementation (and a contract row where the enum has a kRows table). Other files include
+/// an implementation (and a contract row where the enum has a kRows table) and makes the pack
+/// parser refuse it in a pack that states a lower version (outbound_pack.cpp). Other files include
 /// this one; none defines another spelling of an enumerator or another copy of a bound listed
 /// below.
 ///
-/// What this registry leaves out on purpose: a lookup or probe read role, an equality filter
-/// dialect, a response-cardinality check and the two guarantee classes that need a lookup or a
-/// probe to resolve an uncertain send (a unique-key class and a probe-and-reconcile class). None
-/// has a caller yet; each would arrive with its caller, as new enumerators, under a new registry
-/// version.
+/// What this registry leaves out on purpose: a general lookup read role, a general equality filter
+/// dialect and the guarantee class that needs a lookup to resolve an uncertain send (a unique-key
+/// class). None has a caller yet; each would arrive with its caller, as new enumerators, under a
+/// new registry version. The probe-and-reconcile class is here: its check is a read that declares
+/// how to match its answer to the key (`ProbeMatch`, outbound_request_definition.hpp) and holds one
+/// key filter, and nothing else in this registry is a lookup.
 ///
 /// Used by the pack parser (outbound_pack.hpp), the definition model
 /// (outbound_request_definition.hpp), the renderer
@@ -26,8 +28,9 @@
 /// evaluator (outbound_outcome_rules.hpp) and the credential injector
 /// (outbound_credential_injection.hpp). The renderer acts on `EncoderPosition` and
 /// `BodyEncoding`, and checks the auth header name for `AuthScheme`; the injector acts on
-/// `AuthScheme`; the Retry-After reader acts on `ThrottleSource`; the evaluator acts on
-/// `RuleOutcome` and `ExtractionSource`.
+/// `AuthScheme`; the Retry-After reader acts on `ThrottleSource` and `ResetForm`; the evaluator
+/// acts on `RuleOutcome` and `ExtractionSource`, and the condition evaluator
+/// (outbound_conditions.hpp) on `ConditionOp`.
 
 #include <array>
 #include <chrono>
@@ -40,12 +43,26 @@
 
 namespace yuzu::server::outbound {
 
-/// Version of this vocabulary. A change to any enum below or to a bound raises it. Version 2 (PR
+/// Version of this vocabulary. A change to any enum below or to a bound raises it, except an
+/// `AuthScheme` enumerator: no pack can name one, so adding one does not raise it. Version 2 (PR
 /// 1.1c-1) added the three bounds that follow kMaxTemplateEntries and widened what
 /// kMaxRequestBodyBytes bounds. Version 3 (PR 1.1c-2) added kMaxResponseBodyBytes and
 /// kMaxExtractedBytes. Version 4 (PR 1.2) added the pack bounds, EvidenceSource and more reserved
 /// headers, and tightened what a definition may hold (see outbound_request_definition.hpp).
-inline constexpr std::uint32_t kOutboundRegistryVersion = 4;
+/// Version 5 includes the throttle declaration: ResetForm, ThrottleScope and the two bounds that
+/// follow kMaxEvidenceNoteBytes. Version 6 includes the probe-and-reconcile guarantee class, its
+/// `OnAbsent` enum and the two settle-delay bounds that follow kMaxDedupWindow. Version 7 includes
+/// response conditions: `ConditionOp`, the extraction source `FirstElement` and the condition
+/// bounds that follow kMaxExtractionsPerDefinition.
+inline constexpr std::uint32_t kOutboundRegistryVersion = 7;
+/// The lowest registry version a pack may state. A pack that states a version from this one up to
+/// kOutboundRegistryVersion is read, and may use only what its own version has. This holds while a
+/// new version only adds: a change that refuses, renders or judges differently something an
+/// accepted version allows must raise this constant to the version that makes the change.
+inline constexpr std::uint32_t kMinOutboundRegistryVersion = 6;
+static_assert(kMinOutboundRegistryVersion <= kOutboundRegistryVersion);
+/// The registry version that has response conditions. A pack that states a lower one may use none.
+inline constexpr std::uint32_t kConditionsRegistryVersion = 7;
 
 /// Whether a request may change the vendor's state.
 enum class Effect : std::uint8_t { Read, Mutation, kCount };
@@ -53,8 +70,17 @@ enum class Effect : std::uint8_t { Read, Mutation, kCount };
 enum class HttpMethod : std::uint8_t { Get, Post, Put, Patch, Delete, Head, kCount };
 
 /// How the connection's credential is attached. `None` is no auth. A definition never names a
-/// credential: the connection supplies it.
-enum class AuthScheme : std::uint8_t { None, Basic, BearerStatic, ApiKeyHeader, kCount };
+/// credential: the connection supplies it. `OAuth2ClientCredentials` sends a short-lived bearer
+/// token that the engine fetches from a token endpoint named on the connection, with the
+/// connection's client id and client secret. No pack names a scheme.
+enum class AuthScheme : std::uint8_t {
+    None,
+    Basic,
+    BearerStatic,
+    ApiKeyHeader,
+    OAuth2ClientCredentials,
+    kCount
+};
 
 /// The body encoding. Only JSON, content type application/json.
 enum class BodyEncoding : std::uint8_t { Json, kCount };
@@ -62,7 +88,14 @@ enum class BodyEncoding : std::uint8_t { Json, kCount };
 /// What protects a mutation from being applied twice after an uncertain send.
 ///   ReceiverDedup: the vendor deduplicates on a key we send (the wire key).
 ///   None: nothing; an uncertain send waits for an operator.
-enum class GuaranteeClass : std::uint8_t { ReceiverDedup, None, kCount };
+///   ProbeReconcile: the vendor has no dedup key, but the mutation carries the wire key in its
+///   body and the pack names a read (the check) that finds the record by it. The sender sends no
+///   check: an uncertain send waits for an operator, as for None.
+enum class GuaranteeClass : std::uint8_t { ReceiverDedup, None, ProbeReconcile, kCount };
+
+/// What a probe-and-reconcile request does when its check finds no record.
+///   Hold: wait for an operator; the request is never sent again by itself.
+enum class OnAbsent : std::uint8_t { Hold, kCount };
 
 /// Where a receiver-dedup mutation carries its wire key.
 enum class KeyCarrier : std::uint8_t { Header, BodyPointer, kCount };
@@ -95,11 +128,34 @@ enum class RuleOutcome : std::uint8_t {
     kCount
 };
 
-/// Where a value is read from in a response.
-enum class ExtractionSource : std::uint8_t { JsonPointer, ResponseHeader, kCount };
+/// Where a value is read from in a response. FirstElement reads it from the first element of a
+/// list whose field equals a literal.
+enum class ExtractionSource : std::uint8_t { JsonPointer, ResponseHeader, FirstElement, kCount };
+
+/// How a response condition compares. The four ordered ones take an integer; InSet takes a set.
+enum class ConditionOp : std::uint8_t {
+    Equal,
+    NotEqual,
+    Less,
+    LessOrEqual,
+    Greater,
+    GreaterOrEqual,
+    InSet,
+    kCount
+};
 
 /// Where a vendor's request to slow down is read from.
 enum class ThrottleSource : std::uint8_t { RetryAfter, kCount };
+
+/// How a pack's declared reset header states the end of a budget window:
+///   EpochSeconds: a Unix time in whole seconds.
+///   DeltaSeconds: whole seconds from now.
+///   HttpDate: one of the three HTTP date forms a Retry-After value may take.
+enum class ResetForm : std::uint8_t { EpochSeconds, DeltaSeconds, HttpDate, kCount };
+
+/// What a declared budget is kept for: the whole quota group, or each request definition within
+/// the group.
+enum class ThrottleScope : std::uint8_t { Group, Definition, kCount };
 
 /// The place in a request a variable lands; each position has its own encoder.
 enum class EncoderPosition : std::uint8_t {
@@ -138,13 +194,17 @@ template <class E, std::size_t N> struct NameTable {
     return NameTable<HttpMethod, 6>{{"get", "post", "put", "patch", "delete", "head"}}(v);
 }
 [[nodiscard]] constexpr std::string_view name(AuthScheme v) noexcept {
-    return NameTable<AuthScheme, 4>{{"none", "basic", "bearer_static", "api_key_header"}}(v);
+    return NameTable<AuthScheme, 5>{
+        {"none", "basic", "bearer_static", "api_key_header", "oauth2_client_credentials"}}(v);
 }
 [[nodiscard]] constexpr std::string_view name(BodyEncoding v) noexcept {
     return NameTable<BodyEncoding, 1>{{"json"}}(v);
 }
 [[nodiscard]] constexpr std::string_view name(GuaranteeClass v) noexcept {
-    return NameTable<GuaranteeClass, 2>{{"receiver_dedup", "none"}}(v);
+    return NameTable<GuaranteeClass, 3>{{"receiver_dedup", "none", "probe_reconcile"}}(v);
+}
+[[nodiscard]] constexpr std::string_view name(OnAbsent v) noexcept {
+    return NameTable<OnAbsent, 1>{{"hold"}}(v);
 }
 [[nodiscard]] constexpr std::string_view name(KeyCarrier v) noexcept {
     return NameTable<KeyCarrier, 2>{{"header", "body_pointer"}}(v);
@@ -161,10 +221,19 @@ template <class E, std::size_t N> struct NameTable {
         {"delivered", "rejected", "auth_failed", "throttled", "ambiguous", "effect_assumed"}}(v);
 }
 [[nodiscard]] constexpr std::string_view name(ExtractionSource v) noexcept {
-    return NameTable<ExtractionSource, 2>{{"json_pointer", "response_header"}}(v);
+    return NameTable<ExtractionSource, 3>{{"json_pointer", "response_header", "first_element"}}(v);
+}
+[[nodiscard]] constexpr std::string_view name(ConditionOp v) noexcept {
+    return NameTable<ConditionOp, 7>{{"eq", "ne", "lt", "le", "gt", "ge", "in"}}(v);
 }
 [[nodiscard]] constexpr std::string_view name(ThrottleSource v) noexcept {
     return NameTable<ThrottleSource, 1>{{"retry_after"}}(v);
+}
+[[nodiscard]] constexpr std::string_view name(ResetForm v) noexcept {
+    return NameTable<ResetForm, 3>{{"epoch_seconds", "delta_seconds", "http_date"}}(v);
+}
+[[nodiscard]] constexpr std::string_view name(ThrottleScope v) noexcept {
+    return NameTable<ThrottleScope, 2>{{"group", "definition"}}(v);
 }
 [[nodiscard]] constexpr std::string_view name(EncoderPosition v) noexcept {
     return NameTable<EncoderPosition, 4>{
@@ -227,6 +296,16 @@ inline constexpr std::size_t kMaxVariablesPerDefinition = 32;
 /// Most status codes in a definition's list of "the vendor did not process this" statuses.
 inline constexpr std::size_t kMaxNotProcessed = 16;
 inline constexpr std::size_t kMaxExtractionsPerDefinition = 16;
+/// Most conditions in one rule's `when`, and most literals in one `in` set.
+inline constexpr std::size_t kMaxConditionsPerRule = 4;
+inline constexpr std::size_t kMaxConditionSetLiterals = 32;
+/// Longest response list a condition or a first-element extraction reads, in elements.
+inline constexpr std::size_t kMaxConditionListElements = 1000;
+/// Most list elements visited for one response, by all its conditions and extractions together.
+inline constexpr std::size_t kMaxConditionVisits = 10'000;
+/// Most lists one definition may read: with more, its longest lists could pass the visit budget.
+inline constexpr std::size_t kMaxConditionListsPerDefinition =
+    kMaxConditionVisits / kMaxConditionListElements;
 /// Most path segments, query parameters or headers in one definition.
 inline constexpr std::size_t kMaxTemplateEntries = 32;
 /// Longest rendered request target (path, then "?" and the query when there is one), in bytes.
@@ -243,6 +322,9 @@ inline constexpr std::size_t kMaxExtractedBytes = 1024;
 /// Shortest and longest window in which a vendor treats a repeated key as a repeat.
 inline constexpr std::chrono::seconds kMinDedupWindow{1};
 inline constexpr std::chrono::seconds kMaxDedupWindow{30 * 24 * 3600};
+/// Shortest and longest wait between an uncertain send and the check that looks for its record.
+inline constexpr std::chrono::seconds kMinProbeSettleDelay{1};
+inline constexpr std::chrono::seconds kMaxProbeSettleDelay{3600};
 
 // Pack bounds (outbound_pack.hpp).
 /// Largest pack document, in bytes.
@@ -255,6 +337,12 @@ inline constexpr std::size_t kMaxHeaderValueParts = 16;
 inline constexpr std::size_t kMaxEvidenceReferenceBytes = 256;
 /// Longest evidence note, in bytes.
 inline constexpr std::size_t kMaxEvidenceNoteBytes = 1024;
+
+// Throttle declaration bounds (outbound_pack.hpp, outbound_retry_after.hpp).
+/// Longest response header name a pack's throttle declaration may name, in bytes.
+inline constexpr std::size_t kMaxThrottleHeaderNameBytes = 64;
+/// A declared limit or remaining count above this is held at it.
+inline constexpr std::int64_t kMaxBudgetCount = 1'000'000'000;
 
 // --- reserved headers --------------------------------------------------------------------------
 

@@ -141,7 +141,8 @@ std::string sample_blob() { return build_blob(clean_fields()); }
 // (tests/unit/test_device_ci_sync.cpp) assembles the SAME bytes from the SAME literal
 // fields — the forward contract the agent-side device_ci_canonical_blob_v2 must reproduce.
 // Placeholder serials only; the DIMM serial is '-'.
-constexpr const char* kCrossPinHashV2 = "603edbf62e2da09e5c5fa15a00a869a39e3e779dcaed3059ddfd3e6639e0f3ee";
+constexpr const char* kCrossPinHashV2 =
+    "af2ca9feac8d50cf653f279f51acffa3f56acf894232a2a9a500a8852513b913";
 
 // One 0x1F-joined, 0x1E-terminated record.
 std::string join_rec(const std::vector<std::string>& f) {
@@ -155,19 +156,21 @@ std::string join_rec(const std::vector<std::string>& f) {
     return b;
 }
 
-// 33 scalar positions: the 22 clean v1 fields + the 11 appended identity scalars.
+// 43 scalar positions: the 22 clean v1 fields + the 21 appended identity, OS and posture scalars.
 std::vector<std::string> v2_scalars() {
     auto base = clean_fields();
     std::vector<std::string> f(base.begin(), base.end());
     for (const char* v : {"laptop", "CHS-0001", "AT-0001", "dmi", "Dell Inc.", "0K3CM7",
                           "BRD-0001", "dmi",
                           "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899",
-                          "sha256-hmac", "etc_machine_id"})
+                          "sha256-hmac", "etc_machine_id", "23H2", "GMT Standard Time",
+                          "1700000040", "1650000000", "HQ", "full", "true", "MS DM Server", "yes",
+                          "hyperv"})
         f.emplace_back(v);
     return f;
 }
 
-// Status records for the three scalar sections + every list kind, and one row per list
+// Status records for every status-only section + every list kind, and one row per list
 // kind (the swap row has exactly 3 fields — no used_mb).
 std::vector<std::vector<std::string>> v2_records() {
     return {
@@ -194,6 +197,14 @@ std::vector<std::vector<std::string>> v2_records() {
         {"status", "iscsi", "ok", ""},
         {"iscsi", "iqn.2001-04.com.example:host1", "iqn.2001-04.com.example:storage.disk1",
          "192.0.2.10:3260", "sysfs"},
+        {"status", "os_display_version", "ok", ""},
+        {"status", "timezone", "ok", ""},
+        {"status", "last_boot", "ok", ""},
+        {"status", "install_date", "ok", ""},
+        {"status", "site", "ok", ""},
+        {"status", "encryption", "ok", ""},
+        {"status", "mgmt", "ok", ""},
+        {"status", "virt", "ok", ""},
     };
 }
 
@@ -267,11 +278,11 @@ void exec_stmt(PgPool& pool, const std::string& sql) {
     REQUIRE(res.status() == PGRES_COMMAND_OK);
 }
 
-// The server blob ceiling (ADR-0016 update "device_ci blob v2"): 96 KiB. An INDEPENDENT literal,
+// The server blob ceiling (ADR-0016 update "device_ci blob v2"): 100 KiB. An INDEPENDENT literal,
 // deliberately not read from device_ci_kinds.hpp (the kCrossPinHash pattern): the agent's
-// equal constant is pinned to the same 98304 in tests/unit/test_device_ci_sync.cpp, so a
+// equal constant is pinned to the same 102400 in tests/unit/test_device_ci_sync.cpp, so a
 // one-sided change to either ceiling fails one of the two tests.
-constexpr std::size_t kBlobCap = 98304;
+constexpr std::size_t kBlobCap = 102400;
 
 // The registry, restated as an independent literal table: per list kind the row cap, the wire
 // width (columns per row), the declared row budget (p99.9 row width in wire bytes) and the
@@ -291,15 +302,15 @@ constexpr KindExpect kKindExpect[] = {{"cpu", 32, 7, 96, 54},       {"dimm", 64,
                                       {"topology", 96, 5, 144, 110}, {"fc_hba", 8, 5, 96, 56},
                                       {"iscsi", 6, 4, 200, 65}};
 // The declared scalar record + status records budget, and the registry-derived total:
-// sum(cap x budget) = 75,568, plus 3,072 = 78,640 (just under 80% of the ceiling; the build holds
+// sum(cap x budget) = 75,568, plus 4,096 = 79,664 (under 80% of the ceiling; the build holds
 // <= 80%).
-constexpr std::size_t kScalarStatusBudget = 3072;
-constexpr std::size_t kRegistryTotal = 78640;
+constexpr std::size_t kScalarStatusBudget = 4096;
+constexpr std::size_t kRegistryTotal = 79664;
 // The clamp-bound worst case of the part a sender never trims: the version byte, a scalar record
-// of 33 fields at the 1,024-byte field clamp (33 x 1024 + 32 separators + 1E), and one status
-// record per section at the clamp (12 x ("status" 1F section 1F 1024 1F 1024 1E) + the 75 bytes
-// of section names): 1 + 33,825 + 24,771 = 58,597, comfortably under the ceiling.
-constexpr std::size_t kUntrimmedWorstCase = 58597;
+// of 43 fields at the 1,024-byte field clamp (43 x 1024 + 42 separators + 1E), and one status
+// record per section at the clamp (20 x ("status" 1F section 1F 1024 1F 1024 1E) + the 144 bytes
+// of section names): 1 + 44,075 + 41,304 = 85,380, under the ceiling.
+constexpr std::size_t kUntrimmedWorstCase = 85380;
 
 // Comma-separated registry column list -> names.
 std::vector<std::string> column_names(const char* columns) {
@@ -334,6 +345,16 @@ DeviceCiRecord distinct_v2_record(const std::string& g) {
     r.machine_id_hash = "machine-id-hash-" + g;
     r.machine_id_algorithm = "machine-id-algo-" + g;
     r.machine_id_source = "machine-id-source-" + g;
+    r.os_display_version = "os-display-version-" + g;
+    r.timezone = "timezone-" + g;
+    r.last_boot = "last-boot-" + g;
+    r.os_install_date = "os-install-date-" + g;
+    r.directory_site = "directory-site-" + g;
+    r.encryption_summary = "encryption-summary-" + g;
+    r.mdm_enrolled = "mdm-enrolled-" + g;
+    r.mdm_provider = "mdm-provider-" + g;
+    r.vm_flag = "vm-flag-" + g;
+    r.hypervisor = "hypervisor-" + g;
     for (const auto& d : yuzu::server::kDeviceCiSections) {
         DeviceCiSection s;
         s.kind = d.section;
@@ -356,7 +377,7 @@ DeviceCiRecord distinct_v2_record(const std::string& g) {
 }
 
 // Every persisted scalar of a record by name (the 22 frozen v1 fields, blob_version and the
-// 11 appended ones).
+// appended ones).
 std::vector<std::pair<const char*, std::string>> scalar_fields(const DeviceCiRecord& r) {
     return {{"manufacturer", r.manufacturer},
             {"model", r.model},
@@ -391,7 +412,17 @@ std::vector<std::pair<const char*, std::string>> scalar_fields(const DeviceCiRec
             {"board_source", r.board_source},
             {"machine_id_hash", r.machine_id_hash},
             {"machine_id_algorithm", r.machine_id_algorithm},
-            {"machine_id_source", r.machine_id_source}};
+            {"machine_id_source", r.machine_id_source},
+            {"os_display_version", r.os_display_version},
+            {"timezone", r.timezone},
+            {"last_boot", r.last_boot},
+            {"os_install_date", r.os_install_date},
+            {"directory_site", r.directory_site},
+            {"encryption_summary", r.encryption_summary},
+            {"mdm_enrolled", r.mdm_enrolled},
+            {"mdm_provider", r.mdm_provider},
+            {"vm_flag", r.vm_flag},
+            {"hypervisor", r.hypervisor}};
 }
 
 void check_scalars_equal(const DeviceCiRecord& got, const DeviceCiRecord& want) {
@@ -457,7 +488,7 @@ TEST_CASE("parse_device_ci_blob round-trips fields positionally", "[device_ci][p
         DeviceCiRecord p = parse_device_ci_blob(std::string(kBlobCap + 1, 'x'));
         CHECK(p.manufacturer.empty());
     }
-    SECTION("a blob exactly at the 96 KiB ceiling still parses") {
+    SECTION("a blob exactly at the 100 KiB ceiling still parses") {
         DeviceCiRecord p = parse_device_ci_blob(std::string(kBlobCap, 'x'));
         CHECK(p.manufacturer.size() == 1024); // one clamped field, not rejected
     }
@@ -495,7 +526,7 @@ TEST_CASE("v2 canonical hash is the sha256 of the received blob (kCrossPinHashV2
     }
 }
 
-TEST_CASE("v2 scalars land positionally in the 33 fields", "[device_ci][parse][v2]") {
+TEST_CASE("v2 scalars land positionally in the 43 fields", "[device_ci][parse][v2]") {
     DeviceCiRecord r = parse_device_ci_blob(fixture_blob_v2());
     CHECK(r.blob_version == 2);
     CHECK(r.manufacturer == "Dell Inc.");
@@ -511,7 +542,38 @@ TEST_CASE("v2 scalars land positionally in the 33 fields", "[device_ci][parse][v
     CHECK(r.machine_id_hash.size() == 64);
     CHECK(r.machine_id_algorithm == "sha256-hmac");
     CHECK(r.machine_id_source == "etc_machine_id");
+    CHECK(r.os_display_version == "23H2");
+    CHECK(r.timezone == "GMT Standard Time");
+    CHECK(r.last_boot == "1700000040");
+    CHECK(r.os_install_date == "1650000000");
+    CHECK(r.directory_site == "HQ");
+    CHECK(r.encryption_summary == "full");
+    CHECK(r.mdm_enrolled == "true");
+    CHECK(r.mdm_provider == "MS DM Server");
+    CHECK(r.vm_flag == "yes");
+    CHECK(r.hypervisor == "hyperv");
 
+    SECTION("a 33-field scalar record leaves the OS and posture scalars blank") {
+        auto f = v2_scalars();
+        f.resize(33);
+        DeviceCiRecord p = parse_device_ci_blob(build_blob_v2(f, {}));
+        CHECK(p.machine_id_source == "etc_machine_id");
+        for (const std::string* v :
+             {&p.os_display_version, &p.timezone, &p.last_boot, &p.os_install_date,
+              &p.directory_site, &p.encryption_summary, &p.mdm_enrolled, &p.mdm_provider,
+              &p.vm_flag, &p.hypervisor})
+            CHECK(v->empty());
+    }
+    SECTION("an OS value is scrubbed and clamped like every other field") {
+        auto f = v2_scalars();
+        f[34] = "a|b\\c\xFF"
+                "d";                    // timezone: the agent has already unescaped the pipe
+        f[37] = std::string(1100, 'Z'); // directory_site
+        DeviceCiRecord p = parse_device_ci_blob(build_blob_v2(f, v2_records()));
+        CHECK(p.timezone == "a|b\\c\xEF\xBF\xBD"
+                            "d");
+        CHECK(p.directory_site == std::string(1024, 'Z'));
+    }
     SECTION("a v2 blob with only the 22 base fields leaves the appended scalars blank") {
         auto base = clean_fields();
         DeviceCiRecord p = parse_device_ci_blob(
@@ -532,8 +594,9 @@ TEST_CASE("v2 scalars land positionally in the 33 fields", "[device_ci][parse][v
     SECTION("extra scalar positions are ignored") {
         auto f = v2_scalars();
         f.emplace_back("extra");
-        DeviceCiRecord p = parse_device_ci_blob(build_blob_v2(f, {}));
+        DeviceCiRecord p = parse_device_ci_blob(build_blob_v2(f, v2_records()));
         CHECK(p.machine_id_source == "etc_machine_id");
+        CHECK(p.hypervisor == "hyperv");
     }
 }
 
@@ -565,7 +628,7 @@ TEST_CASE("v2 scalar-section statuses round-trip independently of any list kind"
 TEST_CASE("v2 list rows attach by kind; short rows pad; long rows truncate; unknown kinds drop",
           "[device_ci][parse][v2]") {
     DeviceCiRecord r = parse_device_ci_blob(fixture_blob_v2());
-    REQUIRE(r.sections.size() == 12);
+    REQUIRE(r.sections.size() == 20);
     // Registry order, deterministic.
     for (std::size_t i = 0; i < r.sections.size(); ++i)
         CHECK(r.sections[i].kind == yuzu::server::kDeviceCiSections[i].section);
@@ -680,8 +743,8 @@ TEST_CASE("v2 row caps hold for every list kind (independent literal table)",
 TEST_CASE("v2 registry budgets and the blob ceiling agree with the independent literal table",
           "[device_ci][parse][v2]") {
     using yuzu::server::kDeviceCiSections;
-    // The server ceiling is the literal 98304 (the agent twin pins the same number).
-    CHECK(yuzu::server::kDeviceCiMaxBlobBytes == 98304u);
+    // The server ceiling is the literal 102400 (the agent twin pins the same number).
+    CHECK(yuzu::server::kDeviceCiMaxBlobBytes == 102400u);
     CHECK(yuzu::server::kDeviceCiMaxBlobBytes == kBlobCap);
     CHECK(yuzu::server::kDeviceCiScalarStatusBudget == kScalarStatusBudget);
 
@@ -733,8 +796,8 @@ std::vector<std::string> row_at_budget(const char* kind, int width, int budget) 
 TEST_CASE("v2 blob at the registry-derived maximum fits the ceiling and parses in full",
           "[device_ci][parse][v2]") {
     // Every list kind at its cap, every row exactly its declared budget wide: the heaviest blob
-    // the registry plans for. It is past the old 64 KiB bound, under the 96 KiB ceiling, and
-    // nothing is dropped or disclosed. Expectations come from kKindExpect, not the registry.
+    // the registry plans for. It is under the 100 KiB ceiling, and nothing is dropped or disclosed.
+    // Expectations come from kKindExpect, not the registry.
     std::vector<std::vector<std::string>> recs = {
         {"status", "chassis", "ok", ""}, {"status", "baseboard", "ok", ""},
         {"status", "machine_id", "ok", ""}};
@@ -748,7 +811,7 @@ TEST_CASE("v2 blob at the registry-derived maximum fits the ceiling and parses i
     }
     REQUIRE(rows_bytes == 75568);
     const std::string blob = build_blob_v2(v2_scalars(), recs);
-    // The scalar record and the status records are far under their declared 3 KiB budget.
+    // The scalar record and the status records are far under their declared 4 KiB budget.
     REQUIRE(blob.size() > 64u * 1024);
     REQUIRE(blob.size() <= kRegistryTotal + 1); // +1: the version byte
     REQUIRE(blob.size() <= kBlobCap);
@@ -798,6 +861,78 @@ TEST_CASE("v2 duplicate status records: the last wins; a server disclosure still
         CHECK(c->level == "constrained");
         CHECK(c->reason == "server_cap:32");
     }
+}
+
+TEST_CASE("v2 OS and posture values are checked against their section and vocabulary",
+          "[device_ci][parse][v2]") {
+    struct Position {
+        std::size_t at;
+        const char* section;
+        std::string DeviceCiRecord::* field;
+        const char* refused; // outside the vocabulary; nullptr = free text
+    };
+    const Position positions[] = {
+        {33, "os_display_version", &DeviceCiRecord::os_display_version, nullptr},
+        {34, "timezone", &DeviceCiRecord::timezone, nullptr},
+        {35, "last_boot", &DeviceCiRecord::last_boot, "yesterday"},
+        {36, "install_date", &DeviceCiRecord::os_install_date, "-1"},
+        {37, "site", &DeviceCiRecord::directory_site, nullptr},
+        {38, "encryption", &DeviceCiRecord::encryption_summary, "encrypted"},
+        {39, "mgmt", &DeviceCiRecord::mdm_enrolled, "yes"},
+        {40, "mgmt", &DeviceCiRecord::mdm_provider, nullptr},
+        {41, "virt", &DeviceCiRecord::vm_flag, "true"},
+        {42, "virt", &DeviceCiRecord::hypervisor, nullptr},
+    };
+    for (const auto& p : positions) {
+        CAPTURE(p.at, p.section);
+        const std::string sent = v2_scalars()[p.at];
+        const auto parse = [&](const std::string& value, const char* level) {
+            auto f = v2_scalars();
+            f[p.at] = value;
+            std::vector<std::vector<std::string>> recs;
+            if (level)
+                recs.push_back({"status", p.section, level, "agent:x"});
+            return parse_device_ci_blob(build_blob_v2(f, recs));
+        };
+        for (const char* readable : {"ok", "constrained"})
+            CHECK(parse(sent, readable).*p.field == sent);
+        for (const char* unreadable : {"unavailable", "permission_denied", "disabled", ""}) {
+            DeviceCiRecord r = parse(sent, unreadable);
+            CHECK((r.*p.field).empty());
+            const auto* s = find_section(r, p.section);
+            REQUIRE(s != nullptr);
+            CHECK(s->level == unreadable); // the sender's status stands
+            CHECK(s->reason == "agent:x");
+        }
+        CHECK((parse(sent, nullptr).*p.field).empty()); // no status record for the section
+        if (p.refused) {
+            DeviceCiRecord r = parse(p.refused, "ok");
+            CHECK((r.*p.field).empty());
+            const auto* s = find_section(r, p.section);
+            REQUIRE(s != nullptr);
+            CHECK(s->level == "constrained");
+            CHECK(s->reason == "agent:x;server:value_shape");
+        }
+    }
+    // The remaining vocabulary words are kept too.
+    const std::pair<std::size_t, const char*> words[] = {
+        {38, "partial"}, {38, "none"}, {39, "false"}, {41, "no"}};
+    for (const auto& [at, word] : words) {
+        CAPTURE(at, word);
+        const auto& p = positions[at - 33];
+        auto f = v2_scalars();
+        f[at] = word;
+        CHECK(parse_device_ci_blob(build_blob_v2(f, {{"status", p.section, "ok", ""}})).*p.field ==
+              word);
+    }
+    const auto last_boot_of = [](const std::string& value) {
+        auto f = v2_scalars();
+        f[35] = value;
+        return parse_device_ci_blob(build_blob_v2(f, {{"status", "last_boot", "ok", ""}}))
+            .last_boot;
+    };
+    CHECK(last_boot_of(std::string(19, '1')) == std::string(19, '1'));
+    CHECK(last_boot_of(std::string(20, '1')).empty());
 }
 
 TEST_CASE("v2 machine_id_hash must be hex or '-': anything else is blanked and disclosed",
@@ -937,9 +1072,9 @@ TEST_CASE("v2 parse names what it ignored in ONE debug line per blob, bounded an
         CHECK(count_of(logs, kLine) == 1);
         CHECK(logs.find("unregistered tokens [] and extra columns on kinds [scalar]") !=
               std::string::npos);
-        CHECK(r.machine_id_source == "etc_machine_id"); // position 32 is the last one kept
+        CHECK(r.hypervisor == "hyperv"); // position 42 is the last one kept
         CHECK(r.arch == "x86_64");
-        REQUIRE(r.sections.size() == 12);
+        REQUIRE(r.sections.size() == 20);
         CHECK(find_section(r, "chassis")->level == "ok");
     }
     SECTION("extra fields on a status record alone are named, values unchanged") {
@@ -1005,7 +1140,7 @@ TEST_CASE("v2 parse names what it ignored in ONE debug line per blob, bounded an
 TEST_CASE("device_ci section registry self-check", "[device_ci][v2]") {
     using yuzu::server::kDeviceCiSectionCount;
     using yuzu::server::kDeviceCiSections;
-    CHECK(kDeviceCiSectionCount == 12);
+    CHECK(kDeviceCiSectionCount == 20);
     int status_only = 0;
     for (const auto& d : kDeviceCiSections) {
         if (d.table == nullptr) {
@@ -1023,7 +1158,7 @@ TEST_CASE("device_ci section registry self-check", "[device_ci][v2]") {
         CHECK(names == d.n_fields);
         CHECK(d.row_cap > 0);
     }
-    CHECK(status_only == 3);
+    CHECK(status_only == 11);
     CHECK(std::string(kDeviceCiSections[0].section) == "chassis");
 }
 
@@ -1122,21 +1257,24 @@ TEST_CASE("device_ci schema created by the frozen migrations matches the section
     CHECK(live_columns(pool, "retention_meta") ==
           std::vector<std::string>{"key:text:NO", "value:text:NO"});
 
-    // The 11 scalars appended to device_ci at wire positions 22-32, after the 26 v1 columns
-    // (v1 ends at last_seen) and blob_version; v5's changed_at is the last column.
+    // The scalars appended to device_ci: wire positions 22-32 (v2) after the 26 v1 columns (v1 ends
+    // at last_seen) and blob_version, then v5's changed_at, then wire positions 33-42 (v9).
     const auto dev = live_columns(pool, "device_ci");
-    // 26 v1 columns, blob_version, then the appended scalars, then changed_at (v5): tied to the wire
-    // constant, so a new scalar (kDeviceCiScalarFields grows) fails here until a migration adds its
-    // column.
+    // Tied to the wire constant, so a new scalar fails here until a migration adds its column.
     REQUIRE(dev.size() == 26 + 1 + (yuzu::server::kDeviceCiScalarFields - 22) + 1);
-    CHECK(dev.back() == "changed_at:bigint:NO");
     CHECK(dev[26] == "blob_version:smallint:NO");
+    CHECK(dev[38] == "changed_at:bigint:NO");
     const std::vector<std::string> scalars{
-        "chassis_type",    "chassis_serial",      "chassis_asset_tag", "chassis_source",
-        "board_vendor",    "board_product",       "board_serial",      "board_source",
+        "chassis_type",    "chassis_serial",       "chassis_asset_tag", "chassis_source",
+        "board_vendor",    "board_product",        "board_serial",      "board_source",
         "machine_id_hash", "machine_id_algorithm", "machine_id_source"};
     for (std::size_t i = 0; i < scalars.size(); ++i)
         CHECK(dev[27 + i] == scalars[i] + ":text:NO");
+    const std::vector<std::string> posture{
+        "os_display_version", "timezone",     "last_boot",    "os_install_date", "directory_site",
+        "encryption_summary", "mdm_enrolled", "mdm_provider", "vm_flag",         "hypervisor"};
+    for (std::size_t i = 0; i < posture.size(); ++i)
+        CHECK(dev[39 + i] == posture[i] + ":text:NO");
 }
 
 // #7164: a database the runner calls current but whose schema lacks something this binary reads
@@ -1459,7 +1597,7 @@ TEST_CASE("ingest_device_ci_report end-to-end (all wire shapes)", "[pg][device_c
         yuzu::test::LogCapture cap(spdlog::level::warn);
         agentpb::InventoryReport rpt;
         (*rpt.mutable_content_hashes())["device_ci"] = "somehash";
-        (*rpt.mutable_plugin_data())["device_ci"] = std::string(kBlobCap + 1, 'x'); // > 96 KiB
+        (*rpt.mutable_plugin_data())["device_ci"] = std::string(kBlobCap + 1, 'x'); // > 100 KiB
         agentpb::InventoryAck ack;
         yuzu::server::ingest_device_ci_report(store, "agent-big", rpt, ack, &metrics);
         cap.stop();
@@ -1514,7 +1652,7 @@ TEST_CASE("v2 full ingest stores the scalars and the rows of every section", "[p
 
     auto secs = store.get_device_ci_sections("agent-v2");
     REQUIRE(secs.has_value());
-    REQUIRE(secs->size() == 12);
+    REQUIRE(secs->size() == 20);
     for (std::size_t i = 0; i < secs->size(); ++i)
         CHECK((*secs)[i].kind == yuzu::server::kDeviceCiSections[i].section);
     const auto* ch = find_section(*secs, "chassis");
@@ -1579,7 +1717,7 @@ TEST_CASE("v2 round trip: every scalar and every list column reads back exactly;
     const DeviceCiRecord a = distinct_v2_record("A");
     const DeviceCiRecord b = distinct_v2_record("B");
     // The fixtures really exercise what this case claims to.
-    REQUIRE(a.sections.size() == 12);
+    REQUIRE(a.sections.size() == 20);
     REQUIRE(find_section(a, "swap")->level.empty());   // a cleared level is part of generation A
     REQUIRE(!find_section(b, "swap")->level.empty());
     REQUIRE(find_section(a, "dimm")->rows.size() == 2);
@@ -1621,6 +1759,41 @@ TEST_CASE("v2 round trip: every scalar and every list column reads back exactly;
     // Nothing of generation A lingers in any child table.
     CHECK(count_rows(pool, count_sql("device_inventory_store.device_ci_dimm WHERE agent_id = "
                                      "'agent-rt' AND slot LIKE 'A-%'")) == 0);
+
+    // A blank OS or posture value replaces the stored one.
+    DeviceCiRecord c = b;
+    for (std::string* v :
+         {&c.os_display_version, &c.timezone, &c.last_boot, &c.os_install_date, &c.directory_site,
+          &c.encryption_summary, &c.mdm_enrolled, &c.mdm_provider, &c.vm_flag, &c.hypervisor})
+        v->clear();
+    REQUIRE(put(c) == InventoryIngestOutcome::kStored);
+    verify(c);
+}
+
+TEST_CASE("a swap row whose total is `-` is stored and read back as the literal `-`",
+          "[pg][device_ci][v2]") {
+    // The daily row of a Mac carries `-` for the total; total_mb is TEXT NOT NULL, so the store
+    // keeps the literal and only the read model serves null.
+    YUZU_REQUIRE_PG_DB_TPL(db, device_ci_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 3}};
+    REQUIRE(pool.valid());
+    DeviceInventoryStore store{pool};
+    REQUIRE(store.is_open());
+
+    DeviceCiRecord r = distinct_v2_record("A");
+    for (auto& sec : r.sections)
+        if (sec.kind == "swap")
+            sec.rows = {{"/System/Volumes/VM/swapfile", "-", "sysctl"}};
+    REQUIRE(store.apply_device_ci("agent-swap", DeviceInventoryStore::canonical_hash(r),
+                                  std::optional<DeviceCiRecord>{r},
+                                  1) == InventoryIngestOutcome::kStored);
+    const auto secs = store.get_device_ci_sections("agent-swap");
+    REQUIRE(secs.has_value());
+    const auto* swap = find_section(*secs, "swap");
+    REQUIRE(swap != nullptr);
+    REQUIRE(swap->rows.size() == 1);
+    CHECK(swap->rows[0] ==
+          std::vector<std::string>{"/System/Volumes/VM/swapfile", "-", "sysctl"});
 }
 
 TEST_CASE("get_device_ci_sections on an open store: broken child read degrades; "
@@ -2203,7 +2376,7 @@ TEST_CASE("ingest seam: a full v2 report stores; the next hash-only report does 
     CHECK(ack.need_full_size() == 0);
     auto secs = store.get_device_ci_sections("agent-i2");
     REQUIRE(secs.has_value());
-    CHECK(secs->size() == 12);
+    CHECK(secs->size() == 20);
 
     agentpb::InventoryReport hashonly;
     (*hashonly.mutable_content_hashes())["device_ci"] = h;
@@ -2262,7 +2435,7 @@ TEST_CASE("mixed version: an old 22-field blob and a v2 blob for different agent
     CHECK(old_secs->empty());
     auto new_secs = store.get_device_ci_sections("agent-new");
     REQUIRE(new_secs.has_value());
-    CHECK(new_secs->size() == 12);
+    CHECK(new_secs->size() == 20);
 }
 
 // ── The persisted per-section row count (migration v3, up-2) ───────────────────────────────────
@@ -4521,7 +4694,7 @@ TEST_CASE("the keyset statement without changed_since is the unfiltered statemen
     constexpr const char* kTail =
         " FROM device_inventory_store.device_ci WHERE true ORDER BY agent_id COLLATE \"C\" ASC LIMIT $1::bigint";
     CHECK(base.sql.ends_with(std::string(", content_hash") + kTail));
-    CHECK(base.sql.find("machine_id_source, changed_at, content_hash FROM") != std::string::npos);
+    CHECK(base.sql.find("hypervisor, changed_at, content_hash FROM") != std::string::npos);
     CHECK(base.sql.find("changed_since") == std::string::npos);
     CHECK(base.sql.find("changed_at >=") == std::string::npos);
     CHECK(base.params == std::vector<std::string>{"100"});
@@ -4956,7 +5129,7 @@ TEST_CASE("migration v5 refuses a pre-existing changed_at that is not bigint NOT
                         "DEFAULT 0");
         CHECK(try_open(log));
         CHECK(log.find("migration v5 failed") == std::string::npos);
-        CHECK(stored_version() == 8); // v5 accepted the column, then v6, v7 and v8 ran after it
+        CHECK(stored_version() == 9); // v5 accepted the column, then v6 to v9 ran after it
         CHECK(v5_hash_rows() == 1); // the control: an accepted v5 DOES record its hash
         CHECK(count_rows(pool, "SELECT count(*) FROM pg_indexes WHERE schemaname = 'device_inventory_store' "
                                "AND indexname = 'device_ci_changed_at_idx'") == 1);
@@ -5255,6 +5428,21 @@ TEST_CASE("migration v8 creates the fc_hba and iscsi child tables with text pinn
     const auto d = yuzu::server::sha256_hex(sql);
     REQUIRE(d.has_value());
     CHECK(*d == "075003b55a1cbfedc7c481ba0e32400d588a9b94e35a8ca7a267a12eecd8cbc3");
+}
+
+// Kills: a v9 whose text drifts (its hash is recorded in every database that ran it), or a v9 that
+// is not re-runnable over a database that already has the columns.
+TEST_CASE("migration v9 adds the OS and posture columns with text pinned by SHA-256",
+          "[device_ci][v2][migration]") {
+    const auto& all = yuzu::server::device_inventory_migrations();
+    REQUIRE(all.size() >= 9);
+    REQUIRE(all[8].version == 9);
+    const std::string& sql = all[8].sql;
+    CHECK(sql.find("ADD COLUMN IF NOT EXISTS hypervisor") != std::string::npos);
+    CHECK(sql.find("DROP") == std::string::npos);
+    const auto d = yuzu::server::sha256_hex(sql);
+    REQUIRE(d.has_value());
+    CHECK(*d == "77fa950f8b39b2c8cde51b52c74f8a2c804bd3cc0da793337a707475b43ee2d4");
 }
 
 TEST_CASE("migration v7 schema: tombstone columns, identity key, removed_at index, seeded complete_since",

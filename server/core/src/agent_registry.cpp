@@ -983,6 +983,21 @@ bool AgentRegistry::deliver(AgentSession& s, const std::string& agent_id,
         return false;
     if (!identity_bound && refuse_secret_route(cmd, metrics_, agent_id, "unbound_stream"))
         return false; // before any Write: nothing reaches a stream that did not prove the agent
+    // Governance F2: remember a protective command BEFORE the write (the answer can arrive
+    // before Write returns), so its terminal answer takes the ingest gate's protective route.
+    // Only the containment actions (`is_firewall_control_plugin`): a `__guard__.push_rules`
+    // answer never reaches the ingest gate on this path (the Subscribe loop drops every
+    // `__guard__` reply first), so its id would never be consumed and would only fill this
+    // session's record (Gate 3 F6).
+    const bool protective = yuzu::protective::is_firewall_control_plugin(cmd.wire().plugin(),
+                                                                         cmd.wire().action()) &&
+                            !cmd.wire().command_id().empty();
+    if (protective) {
+        std::lock_guard plock(s.protective_mu);
+        if (s.protective_awaiting.size() >= kMaxProtectiveAwaiting)
+            s.protective_awaiting.pop_front();
+        s.protective_awaiting.push_back(cmd.wire().command_id());
+    }
     // The write is bounded by cancelling the stream at the deadline, which ends a pending Write.
     // `context` is borrowed from the stream's handler, which cannot return while this thread holds
     // write_mu (detach_stream), and `guard` is destroyed before the caller releases it. A null
@@ -999,6 +1014,12 @@ bool AgentRegistry::deliver(AgentSession& s, const std::string& agent_id,
     // The watchdog runs a callback and erases a registration under one mutex, so after this the
     // cancel has either happened and set `cancelled`, or never will.
     guard.reset();
+    if (protective && !ok) {
+        std::lock_guard plock(s.protective_mu);
+        if (const auto it = std::ranges::find(s.protective_awaiting, cmd.wire().command_id());
+            it != s.protective_awaiting.end())
+            s.protective_awaiting.erase(it);
+    }
     // PRECEDENCE: the return value is `ok`, the write's own result, whatever the watchdog did.
     // `cancelled` says the watchdog cancelled the stream at the deadline; it drives the counter
     // and the warning. A write that returned true is never reported as not sent, and a counted
@@ -1087,6 +1108,26 @@ bool AgentRegistry::send_via_directory(const std::string& agent_id, const Classi
         return false;
     std::lock_guard glock(gw_pending_mu_);
     gw_pending_.push_back({agent_id, cmd.wire(), cluster_id});
+    return true;
+}
+
+bool AgentRegistry::take_protective_answer(const std::string& agent_id,
+                                          const std::string& command_id) {
+    if (command_id.empty())
+        return false;
+    std::shared_ptr<AgentSession> session;
+    {
+        std::lock_guard lock(mu_);
+        const auto it = agents_.find(agent_id);
+        if (it == agents_.end())
+            return false;
+        session = it->second;
+    }
+    std::lock_guard plock(session->protective_mu);
+    const auto it = std::ranges::find(session->protective_awaiting, command_id);
+    if (it == session->protective_awaiting.end())
+        return false;
+    session->protective_awaiting.erase(it);
     return true;
 }
 
@@ -1274,6 +1315,9 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"processes.query", "Filter processes by case-insensitive name match"},
         {"processes.detail", "Running processes with owner, times, memory, I/O and state, one row "
                              "each, filtered by pid, name, user or minimum age"},
+        {"processes.open_files", "Open descriptors of a process or of every process (kind, path, "
+                                 "socket endpoints, SHA-256 of each file), filtered by pid, path, "
+                                 "sha256 or kind"},
         // hardware
         {"hardware.manufacturer", "System manufacturer string"},
         {"hardware.model", "System model / product name"},
@@ -1286,6 +1330,7 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"hardware.baseboard", "Baseboard vendor, product and serial (read on Windows and Linux; macOS has no public source and answers one unsupported status row)"},
         {"hardware.swap", "Swap devices and page files with total and used size (read on Windows, Linux and macOS; the macOS total is the swap allocated at the time of the read)"},
         {"hardware.machine_id", "Fixed-label HMAC-SHA256 of the OS machine identifier, a stable pseudonym that is not secret from a holder of the raw id (read on Windows and Linux; macOS has no OS machine identifier beyond the hardware UUID and answers one unsupported status row)"},
+        {"hardware.model_name", "Sold model name of the machine: SMBIOS system information on Windows and Linux (the product name; on a Lenovo machine the version field when it contains a letter and a space), the hw.model identifier on macOS"},
         // disk_actions
         {"disk_actions.smart", "Per-physical-drive health: model, transport, media type and, where the OS exposes it, wear indicators"},
         {"disk_actions.volumes", "Mapping between physical drives and the logical volumes they back, with mount points (block-device mounts only on Linux)"},
@@ -1297,6 +1342,10 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"os_info.os_build", "OS build identifier"},
         {"os_info.os_arch", "CPU architecture"},
         {"os_info.uptime", "System uptime in seconds and human-readable form"},
+        {"os_info.os_display_version", "Release name the vendor shows for the OS (VERSION_ID, ProductVersion, DisplayVersion)"},
+        {"os_info.timezone", "Operating system time zone name (IANA name on Linux and macOS, Windows zone key name on Windows)"},
+        {"os_info.last_boot", "Time of the last boot as unix seconds; it moves only on a restart or when the system clock is stepped"},
+        {"os_info.install_date", "Operating system install date as unix seconds (Windows InstallDate; the birth time of the root filesystem on Linux; when Setup Assistant last completed on macOS)"},
         // services
         {"services.list", "Installed services with name, status, and startup type"},
         {"services.running", "Only currently running services"},
@@ -1379,6 +1428,7 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"device_identity.device_name", "Machine hostname"},
         {"device_identity.domain", "DNS/AD domain and join status"},
         {"device_identity.ou", "Active Directory organizational unit path"},
+        {"device_identity.site", "Active Directory site (Windows)"},
         // discovery
         {"discovery.scan_subnet", "ARP scan + ping sweep of a subnet to find live hosts"},
         // firewall
@@ -1389,10 +1439,9 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"firewall.quarantine_status", "Check whether quarantine rules are currently in force"},
         {"firewall.quarantine_allow", "Add or remove exceptions on an active quarantine allow-list"},
         // certificates
-        {"certificates.list", "List certificates in system stores"},
-        {"certificates.details", "Get details for a certificate by thumbprint"},
-        {"certificates.delete", "Delete a certificate by thumbprint from a given store"},
+        {"certificates.delete", "Delete the one certificate a discover row names by its occurrence id (the occ_id column), found again in the same call, from a system store, a keychain or a trust directory file that holds that certificate alone"},
         {"certificates.discover", "Discover every certificate in the OS stores of a device, with every decoded data point"},
+        {"certificates.login_keychain", "macOS: report the certificates of a signed-in user's login keychain, read in that user's session; session_user names the user, otherwise the console user"},
         {"certificates.protocols", "Report the protocols a device is configured to speak and the certificate each service is configured to present"},
         {"certificates.scan", "Scan the likely locations of a device for certificate files and keystores (PEM, DER, PKCS#7, PKCS#12, JKS, JCEKS, BKS, NSS cert9) and report the certificates in them; tries keystore passwords in this order in a machine directory: the secret named by keystore_secret_ref when one is delivered, then none, empty and the Java default, and in a user directory (a home wherever it sits, a service account's included) only none, empty and the Java default; an /etc/passwd that is not read in full leaves no machine directory; per-user profiles of Windows and macOS are not read; NSS cert8, BCFKS, IBM KDB, BouncyCastle UBER and Windows SST are reported unsupported"},
         {"certificates.walk", "Walk the local disks of a device for certificate files and keystores after the likely locations (discover's stores, then scan's places, then every local mount or fixed drive), under approval; network and pseudo filesystems are not walked; Windows profile directories and macOS ones under /Users/<name>, /private/var/root or /Volumes/<volume> are not read, a macOS home kept elsewhere is; tries keystore passwords none, empty and changeit only; a cursor resumes it"},
@@ -1474,6 +1523,8 @@ const std::unordered_map<std::string, std::string>& AgentRegistry::action_descri
         {"san_inventory.iscsi", "iSCSI sessions with initiator name, target and portal (planned on every OS; one unsupported status row)"},
         // imprint
         {"imprint.configure", "Read or set Imprint's local switch and byte budget (the retained file identity index on this device)"},
+        {"imprint.status", "Report the state of this device's retained file identity index: indexing state, store size, why the baseline is not indexing, excluded directories no walk has reached, and per-volume coverage (answered from the store; starts no walk)"},
+        {"imprint.find", "Find the files this device's retained index holds under each SHA-256 digest asked for, with the coverage the answer rests on (read from the stored index; starts no walk)"},
         // pkg_inventory
         {"pkg_inventory.managers",
          "List package managers present on the host with manager-level config facts "
@@ -3728,7 +3779,17 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
     int plugin_reject_unknown = 0;
     int plugin_reject_malformed = 0;
     int plugin_reject_over_cap = 0;
-    int sync_skipping = 0; // #5332: agents whose installed_software daily sync is skipping
+    // #5332: agents whose daily sync of a source is skipping, one series per source. Only
+    // `protection` sets a skip reason in this build, so `installed_software` publishes 0. The tag
+    // keys are std::string because get_view below takes const std::string&.
+    struct SyncSkipSource {
+        std::string source;
+        std::string key;
+    };
+    static const std::array<SyncSkipSource, 2> kSyncSkip{
+        {{"installed_software", "yuzu.sync.installed_software.skip_streak"},
+         {"protection", "yuzu.sync.protection.skip_streak"}}};
+    std::array<int, kSyncSkip.size()> sync_skipping{};
 
     // #3663: agent command-dedup store telemetry. Counts of AGENTS (not sums of per-process
     // counters), published every sweep including 0, so a flat 0 is a measurement;
@@ -3867,12 +3928,11 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
         // #5332: agents whose daily-sync source is skipping (skip_streak > 0). Same
         // digits-only/>0 rule as the echo total above; its 18-char cap vs the emitter's 6 is
         // harmless - the value is only counted, never summed or labelled.
-        // One source today (the agent emitter, #5327, is generic over every registered sync
-        // source, but only installed_software sets skip_reason); make this a table when a
-        // second source emits skip_streak.
-        static const std::string kKeySyncSkip{"yuzu.sync.installed_software.skip_streak"};
-        if (parse_echo_corruption_total(get_view(kKeySyncSkip)))
-            ++sync_skipping;
+        // The agent emitter (#5327) is generic over every registered sync source; kSyncSkip lists
+        // the sources this sweep counts.
+        for (std::size_t i = 0; i < kSyncSkip.size(); ++i)
+            if (parse_echo_corruption_total(get_view(kSyncSkip[i].key)))
+                ++sync_skipping[i];
 
         // #3663: agent command-dedup store. Absent tag = this agent does not report it (an
         // older agent): skipped, neither counted nor rejected. A PRESENT tag is classified once
@@ -4396,8 +4456,9 @@ void AgentHealthStore::recompute_metrics(yuzu::MetricsRegistry& metrics,
     // #5332: published every sweep, 0 included (a server-owned count over the reporting
     // population, like yuzu_fleet_echo_db_corruption_agents above), so the fixed label set
     // needs no clear_gauge_family.
-    metrics.gauge("yuzu_fleet_inventory_sync_skipping", {{"source", "installed_software"}})
-        .set(static_cast<double>(sync_skipping));
+    for (std::size_t i = 0; i < kSyncSkip.size(); ++i)
+        metrics.gauge("yuzu_fleet_inventory_sync_skipping", {{"source", kSyncSkip[i].source}})
+            .set(static_cast<double>(sync_skipping[i]));
     // #3663: agent command-dedup store. The agent COUNTS and the two meta-gauges are
     // server-owned counts over the reporting population, published every sweep, 0 included
     // (no clear needed). Only the capacity MAX is absent-not-zero: cleared at the top, set

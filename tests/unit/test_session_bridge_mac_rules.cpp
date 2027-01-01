@@ -6,6 +6,13 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#if defined(__APPLE__) && defined(YUZU_HAVE_SECURITY_FRAMEWORK)
+#include <CoreFoundation/CoreFoundation.h>
+#include <Security/Security.h>
+
+#include <yuzu/agent/scoped_cfref.hpp>
+#endif
+
 #include "mac_session_trigger.hpp"
 #include "session_bridge.hpp"
 #include "session_bridge_mac_rules.hpp"
@@ -38,6 +45,15 @@ GuiSessionsRead read_of(std::vector<GuiSession> sessions) {
     return r;
 }
 
+/// The background sessions of `account`: what a call naming it reaches beyond the console targets.
+std::vector<SessionTarget> background_of(const SessionListing& listing, std::string_view account) {
+    const auto all = select_targets(listing, account, true);
+    const auto console = select_targets(listing, account);
+    REQUIRE(all.has_value());
+    REQUIRE(console.has_value());
+    return {all->begin() + static_cast<std::ptrdiff_t>(console->size()), all->end()};
+}
+
 std::vector<std::byte> bytes_of(const std::string& s) {
     std::vector<std::byte> out(s.size());
     std::memcpy(out.data(), s.data(), s.size());
@@ -66,8 +82,10 @@ static_assert(kMacInboxPushBound == std::chrono::seconds{10});
 TEST_CASE("mac rules: the user key round trips and is strict", "[session_bridge][mac_rules]") {
     CHECK(user_key_of_uid(501) == "uid:501");
     CHECK(user_key_of_uid(0) == "uid:0");
-    for (const std::uint32_t uid : {0u, 1u, 501u, 4294967295u})
+    for (const std::uint32_t uid : {1u, 501u, 4294967295u})
         CHECK(uid_of_user_key(user_key_of_uid(uid)) == uid);
+    // Root is spelled, never parsed: a key naming uid 0 reaches no session.
+    CHECK_FALSE(uid_of_user_key("uid:0").has_value());
     // Delete the strict parse and a hostile key selects a uid.
     for (const char* bad :
          {"", "uid:", "uid:-1", "uid:+5", "uid:05", "uid:00", "uid:4294967296", "uid:99999999999",
@@ -96,8 +114,8 @@ TEST_CASE("mac rules: a session that is not a target is not one", "[session_brid
     CHECK(r.targets[0].account == "kit");
     CHECK(r.targets[0].user_key == "uid:503");
     // kim is signed in off the console: a background target, never a target.
-    REQUIRE(r.background.size() == 1);
-    CHECK(r.background[0].account == "kim");
+    REQUIRE(background_of(r, "kim").size() == 1);
+    CHECK(background_of(r, "kim")[0].account == "kim");
 }
 
 TEST_CASE("mac rules: a signed-in user off the console is a background target",
@@ -106,10 +124,11 @@ TEST_CASE("mac rules: a signed-in user off the console is a background target",
         const auto r = resolve_mac_sessions(read_of({session(501, 100015, "kim", false)}));
         REQUIRE(r.state == ListingState::usable);
         CHECK(r.targets.empty());
-        REQUIRE(r.background.size() == 1);
-        CHECK(r.background[0].session_id == 100015);
-        CHECK(r.background[0].account == "kim");
-        CHECK(r.background[0].user_key == "uid:501");
+        const auto off = background_of(r, "kim");
+        REQUIRE(off.size() == 1);
+        CHECK(off[0].session_id == 100015);
+        CHECK(off[0].account == "kim");
+        CHECK(off[0].user_key == "uid:501");
     }
     SECTION("login not done, or root, is in neither list") {
         const auto r = resolve_mac_sessions(read_of({
@@ -118,7 +137,8 @@ TEST_CASE("mac rules: a signed-in user off the console is a background target",
         }));
         REQUIRE(r.state == ListingState::usable);
         CHECK(r.targets.empty());
-        CHECK(r.background.empty());
+        CHECK(background_of(r, "sam").empty());
+        CHECK(background_of(r, "root").empty());
     }
     SECTION("a uid with a console row and a background row is one console target") {
         const auto r = resolve_mac_sessions(
@@ -126,13 +146,14 @@ TEST_CASE("mac rules: a signed-in user off the console is a background target",
         REQUIRE(r.state == ListingState::usable);
         REQUIRE(r.targets.size() == 1);
         CHECK(r.targets[0].session_id == 100015);
-        CHECK(r.background.empty());
+        CHECK(background_of(r, "kim").empty());
     }
     SECTION("a uid is one background target however many rows it has") {
         const auto r = resolve_mac_sessions(
             read_of({session(501, 100015, "kim", false), session(501, 100099, "kim", false)}));
-        REQUIRE(r.background.size() == 1);
-        CHECK(r.background[0].session_id == 100015);
+        const auto off = background_of(r, "kim");
+        REQUIRE(off.size() == 1);
+        CHECK(off[0].session_id == 100015);
     }
     SECTION("a malformed account name in a background row makes the whole list unavailable") {
         for (const auto& name : {std::string{}, std::string(257, 'a'), std::string{"a\nb"}}) {
@@ -140,7 +161,7 @@ TEST_CASE("mac rules: a signed-in user off the console is a background target",
                 read_of({session(501, 100015, "kim", true), session(502, 100016, name, false)}));
             CHECK(r.state == ListingState::unavailable);
             CHECK(r.targets.empty());
-            CHECK(r.background.empty());
+            CHECK(background_of(r, "kim").empty());
         }
     }
     SECTION("the limit counts on-console rows only") {
@@ -150,7 +171,8 @@ TEST_CASE("mac rules: a signed-in user off the console is a background target",
         const auto r = resolve_mac_sessions(read_of(rows));
         REQUIRE(r.state == ListingState::usable);
         CHECK(r.targets.size() == 1);
-        CHECK(r.background.size() == kMaxCallSessions + 1);
+        for (std::uint32_t i = 0; i <= kMaxCallSessions; ++i)
+            CHECK(background_of(r, "b" + std::to_string(i)).size() == 1);
     }
     SECTION("too many on-console rows leaves no background target") {
         std::vector<GuiSession> rows{session(900, 300000, "bg", false)};
@@ -158,7 +180,7 @@ TEST_CASE("mac rules: a signed-in user off the console is a background target",
             rows.push_back(session(500 + i, 100000 + i, "u" + std::to_string(i), true));
         const auto r = resolve_mac_sessions(read_of(rows));
         CHECK(r.state == ListingState::too_many);
-        CHECK(r.background.empty());
+        CHECK_FALSE(select_targets(r, "bg", true).has_value());
     }
 }
 
@@ -418,4 +440,42 @@ TEST_CASE("mac rules: macOS provenance tokens are the closed set", "[session_bri
                 const auto token = trigger_plan(501, runner, runner);
                 CHECK((token.empty() || in_set(token)));
             }
+}
+
+// ── Both requirement strings compile under Security ──────────────────────────
+//
+// The pure rules above only build the text. The daemon hands it to SecRequirementCreateWithString at
+// run time, and a malformed head would answer "no helper is trusted" on a real host only. This case
+// compiles the text a build option selects, so a typo in either form fails here.
+
+#if defined(__APPLE__) && defined(YUZU_HAVE_SECURITY_FRAMEWORK)
+namespace {
+OSStatus compile_requirement(const std::string& text) {
+    const yuzu::agent::ScopedCFRef<CFStringRef> cf{
+        CFStringCreateWithCString(kCFAllocatorDefault, text.c_str(), kCFStringEncodingUTF8)};
+    if (!cf)
+        return errSecParam;
+    SecRequirementRef raw = nullptr;
+    const OSStatus st = SecRequirementCreateWithString(cf.get(), kSecCSDefaultFlags, &raw);
+    const yuzu::agent::ScopedCFRef<SecRequirementRef> req{raw};
+    return st;
+}
+} // namespace
+#endif
+
+TEST_CASE("both peer requirement strings compile under Security", "[session_bridge][mac_rules]") {
+#if defined(__APPLE__) && defined(YUZU_HAVE_SECURITY_FRAMEWORK)
+    const auto dev = peer_requirement("adhoc");
+    REQUIRE(dev.has_value());
+    CHECK(compile_requirement(*dev) == errSecSuccess);
+
+    const auto release = peer_requirement("ABCDE12345");
+    REQUIRE(release.has_value());
+    CHECK(compile_requirement(*release) == errSecSuccess);
+
+    // The compiler is not vacuous: a malformed head is refused.
+    CHECK(compile_requirement("anchor apple generic and and identifier") != errSecSuccess);
+#else
+    SKIP("the Security framework is not available in this build");
+#endif
 }

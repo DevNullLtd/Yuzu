@@ -1605,6 +1605,31 @@ TEST_CASE("REAL AgentHealthStore: a rogue agent cannot poison the guardian io-ce
     CHECK(unlabelled_series(out, "yuzu_fleet_guardian_io_ceiling_reporting") == 1.0);
 }
 
+TEST_CASE("REAL AgentHealthStore: a capacity-refusal tag alone rolls up, and a forged "
+          "value is rejected",
+          "[guardian][io][ceiling][rollup][real]") {
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+
+    google::protobuf::Map<std::string, std::string> honest;
+    honest["yuzu.os"] = "linux";
+    honest["yuzu.guardian_io_file_disarm_rejected_capacity"] = "4";
+    store.upsert("honest", honest);
+
+    google::protobuf::Map<std::string, std::string> rogue;
+    rogue["yuzu.os"] = "linux";
+    rogue["yuzu.guardian_io_file_disarm_rejected_capacity"] = "99999999999999999999";
+    store.upsert("rogue", rogue);
+
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    const std::string out = metrics.serialize();
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_io_file_disarm_rejected_capacity") == 4.0);
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_io_ceiling_reporting") == 1.0);
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_io_ceiling_tag_rejected") == 1.0);
+    CHECK_FALSE(
+        has_unlabelled_series(out, "yuzu_fleet_guardian_io_arm_disarm_rejected_ceiling"));
+}
+
 TEST_CASE("REAL AgentHealthStore: a torn arm-gauge pair (one key present, its "
           "partner missing) reads each gauge independently - absent stays absent, "
           "present stays present, the reporting count still fires",
@@ -3924,6 +3949,30 @@ TEST_CASE("REAL AgentHealthStore: yuzu_fleet_inventory_sync_skipping counts vali
     CHECK(series_val(metrics.serialize(), gauge) == 0.0);
 }
 
+TEST_CASE("REAL AgentHealthStore: yuzu_fleet_inventory_sync_skipping counts each source on its own series",
+          "[health_store][sync][skip][real]") {
+    AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    // The wire keys the agent writes, pinned literally (not re-derived through a builder).
+    const char* const sw = "yuzu.sync.installed_software.skip_streak";
+    const char* const prot = "yuzu.sync.protection.skip_streak";
+    const char* const sw_gauge = "yuzu_fleet_inventory_sync_skipping{source=\"installed_software\"} ";
+    const char* const prot_gauge = "yuzu_fleet_inventory_sync_skipping{source=\"protection\"} ";
+    beat_tags(store, "only-protection", {{prot, "3"}});
+    beat_tags(store, "both", {{sw, "2"}, {prot, "1"}});
+    beat_tags(store, "zero", {{sw, "0"}, {prot, "0"}});
+    beat_tags(store, "none", {});
+    beat_tags(store, "bad", {{prot, "x"}});
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    CHECK(series_val(metrics.serialize(), sw_gauge) == 1.0);
+    CHECK(series_val(metrics.serialize(), prot_gauge) == 2.0);
+
+    // Every snapshot pruned: both series are still published, at 0.
+    store.recompute_metrics(metrics, std::chrono::seconds{0});
+    CHECK(series_val(metrics.serialize(), sw_gauge) == 0.0);
+    CHECK(series_val(metrics.serialize(), prot_gauge) == 0.0);
+}
+
 // ── #5403: pending-Spark-Disarm age (fleet MAX) and deadline count (fleet SUM) ────────────
 //
 // Driven through the REAL AgentHealthStore (see the journal block above for why). The age
@@ -5209,6 +5258,37 @@ TEST_CASE("REAL AgentHealthStore: guardian volume rows reject 2^53 and above, co
     CHECK(unlabelled_series(out, "yuzu_fleet_guardian_rules_skipped") == 7.0);
     CHECK_FALSE(has_unlabelled_series(out, "yuzu_fleet_guardian_rules_rebuilt_unhealthy"));
     CHECK(unlabelled_series(out, "yuzu_fleet_guardian_health_tag_rejected") == 5.0);
+}
+
+TEST_CASE("REAL AgentHealthStore: the valve-forced Reapply volume row sums, is sparse, rejects 2^53, "
+          "and does not count an agent as reporting a guardian health fault (#10475)",
+          "[guardian][spark_fault][fleet][real][10475]") {
+    constexpr const char* kValve = "yuzu.guardian_valve_forced_reapplies";
+    yuzu::server::detail::AgentHealthStore store;
+    yuzu::MetricsRegistry metrics;
+    fault_beat(store, "a", "linux", {{kValve, "12"}});
+    fault_beat(store, "b", "linux", {{kValve, "30"}, {kVolSkipped, "5"}});
+    fault_beat(store, "c", "linux", {});
+    fault_beat(store, "big", "linux", {{kValve, "9007199254740992"}}); // 2^53: rejected
+    store.recompute_metrics(metrics, std::chrono::seconds{300});
+    auto out = metrics.serialize();
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_valve_forced_reapplies") == 42.0);
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_rules_skipped") == 5.0);
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_health_tag_rejected") == 1.0);
+    // A volume row is routine, so an agent reporting only it is not "reporting" a health problem.
+    yuzu::server::detail::AgentHealthStore only;
+    yuzu::MetricsRegistry m_only;
+    fault_beat(only, "v", "linux", {{kValve, "3"}});
+    only.recompute_metrics(m_only, std::chrono::seconds{300});
+    out = m_only.serialize();
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_valve_forced_reapplies") == 3.0);
+    CHECK(unlabelled_series(out, "yuzu_fleet_guardian_health_reporting") == 0.0);
+
+    yuzu::server::detail::AgentHealthStore none;
+    yuzu::MetricsRegistry m_none;
+    fault_beat(none, "c", "linux", {});
+    none.recompute_metrics(m_none, std::chrono::seconds{300});
+    CHECK_FALSE(has_unlabelled_series(m_none.serialize(), "yuzu_fleet_guardian_valve_forced_reapplies"));
 }
 
 TEST_CASE("REAL AgentHealthStore: guardian volume fleet sum saturates at 2^53-1 and is monotonic "

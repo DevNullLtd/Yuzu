@@ -917,7 +917,9 @@ must carry a visible `docs-unchanged: <section> — <reason>` line, which
 the job prints. It diffs the `refs/pull/<N>/merge` commit against that
 commit's first parent, so the change it judges is exactly the PR's own,
 however far the target branch has moved since `base.sha` was recorded;
-the spawn scan's grandfathering base is taken the same way. The two
+the spawn scan's grandfathering base is taken the same way, and so is the
+base of the outbound pack digest list (a step of `docs-lint-changelog-docs`,
+which feeds the `CHANGELOG order` check). The three
 bases come from `scripts/ci/pr-merge-parent.sh`, which fails the job
 closed when the checked-out merge commit does not merge the PR's head
 (push again for a fresh run: a re-run reuses the same event); its
@@ -968,8 +970,8 @@ header names only "CHANGELOG order" as its required check. It installs PyYAML fr
 `requirements-ci.txt` with `--require-hashes` (a `--user` install, skipped when PyYAML is already
 importable), so it reaches PyPI and is its own job so that an outage reds only this check. The
 same test is registered as the `definition descriptions` test in `tests/meson.build` (suite
-`docs`), and the `linux` job of `ci.yml` lists `--suite docs` (the Linux leg is the only one that
-runs that suite, "Test suites by leg" below), so the ratchet is enforced on the required
+`docs`), and the `linux` job of `ci.yml` runs it (its non-pg half excludes only the pg suites; the Linux leg is the only one that
+runs the `docs` suite, "Test suites by leg" below), so the ratchet is enforced on the required
 `Linux gcc-15 debug` leg without depending on the advisory job. A PR that changes only `docs/**` or root `*.md` builds nothing (see "Docs-only changes"),
 but it cannot touch `content/` or the baseline, which are classified as code.
 
@@ -985,7 +987,7 @@ a hosted runner, so it is its own job, `execution-owner-key-selftest` (check nam
 key tripwire self-test"), which keeps it out of the required check's shard budgets. That job
 is **advisory**: the workflow's own header names only "CHANGELOG order" as required, and the
 repository owner may add the job to branch protection. Both tests are also registered in
-`tests/meson.build` (suite `docs`), and the `linux` job of `ci.yml` lists `--suite docs`, so the
+`tests/meson.build` (suite `docs`), and the `linux` job of `ci.yml` runs that suite, so the
 self-test still gates on the required `Linux gcc-15 debug` leg without depending on the advisory
 job. A red self-test job means a frozen set no longer matches or a mutation went undetected; it is
 fixed by reviewing the edit, not by re-running the job.
@@ -1003,14 +1005,25 @@ in memory and requires every mutation to be caught; it is its own advisory job,
 reason as the owner-key self-test above. Both runs are also registered in `tests/meson.build`
 (suite `docs`), so the self-test still gates on the required `Linux gcc-15 debug` leg.
 
+### Service token minter authority wiring gate (`docs` suite + `docs-lint.yml`)
+
+`tests/test_service_minter_authority_wiring_lexical.py` is a best-effort lexical check, not a
+control-flow proof, that the admit gates, the dispatch-reach facts and `server.cpp`'s wiring
+(which no unit test builds) keep asking the one minter check. Its self-test mutates the real
+sources in memory and requires every requirement id to go red. Both run in `docs-lint.yml` and
+are registered in `tests/meson.build` (suite `docs`).
+
 ### ClusterFuzzLite (`cflite-pr.yml` + `cflite-batch.yml`)
 
 PR-scoped libFuzzer fuzzing of the untrusted-input parsers (target
 inventory: `.clusterfuzzlite/README.md`). Not a required status check, and
 deliberately path-gated to the fuzzed compile closure — the parser families under
 `server/core/src/` and `agents/shared/` (the ordered walker is `agents/shared/fs_walk*.hpp`, the mount-table parser `agents/shared/network_fstype*.hpp` and its reader `agents/shared/mount_table_read*.hpp` with `agents/shared/posix_secure_read*.hpp`), the components
-ZIP reader and native-library adapter under `agents/plugins/components/src/`, and the `files` search sources under
-`agents/plugins/files/src/`, plus `tests/fuzz/` and `.clusterfuzzlite/` — so
+ZIP reader and native-library adapter under `agents/plugins/components/src/`, the `files` search sources under
+`agents/plugins/files/src/`, and the certificates plugin under `agents/plugins/certificates/src/` with the headers its
+parsers reach (`agents/shared/secret_bytes*`, `bounded_wait*`, `row_byte_budget*`, `ini_parse*` and `sshd_config_lex*`,
+the agent-core `bounded_status`, `cert_page_budget`, `keychain_read` and `win_registry_read` headers, and the SDK's
+`plugin.h`, `plugin.hpp` and `string_utils.hpp`), plus `tests/fuzz/`, `.clusterfuzzlite/` and `scripts/ci/cflite_fetch_corpora.py` — so
 "why did the fuzz check not run on my PR" is almost always "the PR touches
 nothing a harness compiles". The two workflows share one paths list;
 KEEP-IN-SYNC banners in both plus `.clusterfuzzlite/build.sh` bind them.
@@ -1019,6 +1032,12 @@ inspects a bounded diff window (the #1978 limitation that moved `ci.yml`
 onto `detect-code-change.sh`), so a very large PR touching a fuzzed file
 can skip both legs; adopting the detect-code-change pattern here is
 tracked on #3771.
+
+`cflite-pr.yml` fetches each built target's corpus by name (a lookup and a download
+per target), then runs the fuzzers with
+`NO_CLUSTERFUZZ_DEPLOYMENT: 'true'`, which keeps the corpus directory it was
+given and makes no artifact request, and uploads `out/artifacts` as
+`cflite-pr-crashes` when the job fails.
 
 `cflite-batch.yml` (push-to-dev on those paths; manual dispatch once the
 file is on `main` — until then push-to-dev is its only live trigger) grows
@@ -1043,6 +1062,64 @@ a `cflite-batch-broken` issue (the `nightly-broken` pattern, minus the
 merge discipline — it is a repair prompt, not a gate); while it is open,
 coverage staleness silently degrades PR-time pruning **within** the 30-day
 window the age gate above doesn't cover, so treat it as same-week work.
+
+After the batch job's fuzz run, a step checks by name that the run uploaded a
+corpus for every built target (`--verify-uploads`): a missing upload fails the
+job, and an upload under half the size of the copy before it is a warning.
+
+Both workflows fetch corpora themselves, by name, with
+`scripts/ci/cflite_fetch_corpora.py` (#10137), and give `run_fuzzers` a
+placeholder instead of a token. Upstream's own lookup pages through every
+artifact in the repo and, when the one it wants does not exist, can loop until
+the repo's shared `GITHUB_TOKEN` API quota is used up, which fails unrelated
+workflows. A target with no stored corpus is new: it is fuzzed from its seeds,
+with a notice, and its first batch run creates the corpus. If a corpus may exist
+but cannot be fetched, a PR run warns and fuzzes that target from seeds, while
+a batch, coverage or prune run **fails before fuzzing**. That is deliberate:
+continuing would upload a corpus grown from seeds as the newest one. To
+recover, read the annotations of the "Fetch stored corpora" step. If it names
+damaged artifacts, a re-run cannot help: someone with write access deletes each
+with `gh api -X DELETE repos/DevNullLtd/Yuzu/actions/artifacts/<id>`, then
+re-runs. If the time budget
+is spent on every run, the corpora have outgrown it: raise it in the script.
+For anything else (HTTP 403 is usually the API quota, which resets hourly), use
+"Re-run failed jobs" later, unless a newer run is already green, and
+investigate if it fails again. Only corpora from this repo's own `dev` runs are
+used. When the quota is what failed, the alert job's own API call can fail too,
+so the red run may be the only sign. `build_fuzzers` still pages for the
+coverage report, but only when a live one exists, so that walk ends.
+
+### Gateway kTLS fuzzing (`gateway-ktls-fuzz.yml`)
+
+libFuzzer over the gateway's kTLS handshake NIF (`gateway/apps/yuzu_gw/c_src/yuzu_gw_ktls_nif.c`, the C that parses
+TLS records from unauthenticated agents), under ASan + UBSan + LSan, via `scripts/ci/gateway-ktls-fuzz.sh` (its header
+and `docs/erlang-gateway-build.md`, "The kTLS NIF"). It is separate from ClusterFuzzLite because the NIF needs OpenSSL 3
+and a current `<linux/tls.h>`, which the pinned OSS-Fuzz base-builder lacks; a hosted `ubuntu-24.04` runner gets both
+from apt. Not a required status check.
+
+| Trigger | Seconds per mode (two modes run concurrently) |
+|---|---|
+| `pull_request` to dev/main touching the NIF, `c_src/fuzz/`, the script or the workflow | 240 |
+| push to dev on the same paths | 900 |
+| `schedule`, 03:17 UTC daily, checks out **dev** (main lags and lacks the NIF until a release) | 1800 |
+| `workflow_dispatch` (`seconds`, 1..3000) | 900 by default |
+
+`schedule` and `workflow_dispatch` fire only once the workflow file is on main; until then the PR and push-to-dev legs
+are the only live ones. The corpus persists in the GHA cache as an additive cache (daily time-bucket key, restored from
+the three named previous days, saved only by non-PR runs whose fuzz step passed, after the merge-minimise). The
+repository is public and the NIF parses unauthenticated bytes, so no run, of any trigger, publishes a reproducer or a
+crash location (`SECURITY.md`): nothing is uploaded, the step log carries only each mode's statistics, never a sanitizer
+report, and the logs left on the runner are redacted of input bytes (`KTLS_FUZZ_REDACT_INPUTS=1`). Reproduce locally
+with the script, which prints the reports when run by hand. A red non-PR run opens or comments on a
+`gateway-ktls-fuzz-broken` issue, which a human closes after the fix; a memory-safety finding is triaged under
+`SECURITY.md`, not in that issue. Each mode's statistics and corpus size go to the job summary.
+
+Accepted residual (owner Nathan, 2026-12-06): a red run, and the issue it opens, is public, so anyone can see THAT a
+failure exists and when; not where or how. No CI leg is set up to run the live kernel-TLS eunit tests or the NIF's
+kernel paths on a real kernel (nothing sets `YUZU_REQUIRE_KTLS_TESTS`): a self-hosted Big Tam job (needs `libssl-dev`
+and the `tls` module) is deferred to wave 2. Installing `libssl-dev` on Big Tam does not change what the release
+packages carry: `release.yml` `build-gateway` sets `YUZU_GW_KTLS_NIF=disabled`, and its "Assert no kTLS NIF in the
+gateway packages" step fails the release if the NIF is in the tarball, `.deb` or `.rpm`.
 
 ### Capability matrix drift gate (`check-capability-matrix.sh`, #2204)
 
@@ -2839,7 +2916,7 @@ root-key case), by `test_spark_mechanism.cpp` through its `skip_or_fail_registry
 user: a key directly under `bam` was allowed, `bam\State\UserSettings` was refused; LOCAL SYSTEM could write both on that host; the Windows CI leg's own account is not LOCAL SYSTEM and was refused at `bam\State\UserSettings` in CI run 43294719354, #7637), and then
 the case SKIPs even with the flag set. The exclusion is proven live only where the account may write (e.g. a LOCAL SYSTEM
 host), so while the Windows runner's account stays refused CI does not run it (#7637; the missing test of the skip
-decision is #7638). Any other failure of that case still fails the job, including a refusal to open `bam\State` for reading, which has not been measured (#7637). The other two are deliberate bare SKIPs in the Spark Registry `[7877]` cases (`test_spark_mechanism.cpp`, header of the `[7877]` helpers): `skip_hkcr_case_under_local_system` (a LocalSystem token has no per-user class view) and `skip_unless_root_serial_host`, which skips cases N15 and N15m unless `YUZU_REGISTRY_ROOT_SERIAL=1` is set. No workflow sets that variable (it is a property of a host that runs one job at a time), so N15 and N15m never run in CI, and N14's exact-count half is gated by `root_serial_host()` (a query, not a skip: the rest of N14 runs in CI): the exact-count proof of the predefined-root guards is rig-only, and CI covers the guards through N15c (a bounded count) and `tests/test_registry_root_guard_lexical.py`. Two classes were added with the Registry ancestor chain (#7877 R3 PR-A). The fourth is the hive-privilege skip: the scratch-hive cases (W9c, W20a, W20b) are BARE SKIPs when the token cannot enable SeBackupPrivilege or SeRestorePrivilege (`skip_hive_case`), even with the flag set, because an account without those privileges cannot load a scratch hive. On PR #9660's CI run 47676308782 (head 8a85db83ed, Windows MSVC debug) W20b, W20a and W9c ran for real, so the CI leg's account holds both privileges and CI does prove those three cases there; the skip stays correct for a runner whose account lacks the privileges, and how often it happens on the shared pool is unmeasured (#9657). The rig also runs them, under an elevated Administrator and under NT AUTHORITY\SYSTEM; the SYSTEM run is rig-only and is NOT the CI identity. The fifth is the inconclusive-noise class: a chain case that cannot reach its assertion (a shared-node signal between a case's mutation and the end of its 700 ms quiet window, a premise the box did not meet, a slow box) is a bare SKIP on CI, counted in a process tally that a tally case reports as the count so far (the order of the cases is random by default and no shard passes `--order`, so that case is not last; Catch2's own skipped total is the complete figure) (a case that only loses its exact-count checks WARNs and continues; that is not a skip; the A-6a cases judge the window quiet only if the mechanism saw no chain signal since it was built, so a signal during set-up, whose verification can land inside the window, also takes that path and is not a failure), and a FAILURE on a box where `YUZU_R3_REQUIRE_QUIET=1` is set. Quiet-window proofs are serial-only: the operator of a rig sets the variable for serial single-filter runs, and a concurrent whole-suite run leaves it unset and reports the tally, because sibling shards write under HKCU\Software (node 1 of every chain) and the concurrent arrangement cannot be quiet. The job-level
+decision is #7638). Any other failure of that case still fails the job, including a refusal to open `bam\State` for reading, which has not been measured (#7637). The other two are deliberate bare SKIPs in the Spark Registry `[7877]` cases (`test_spark_mechanism.cpp`, header of the `[7877]` helpers): `skip_hkcr_case_under_local_system` (a LocalSystem token has no per-user class view) and `skip_unless_root_serial_host`, which skips cases N15 and N15m unless `YUZU_REGISTRY_ROOT_SERIAL=1` is set. No workflow sets that variable (it is a property of a host that runs one job at a time), so N15 and N15m never run in CI, and N14's exact-count half is gated by `root_serial_host()` (a query, not a skip: the rest of N14 runs in CI): the exact-count proof of the predefined-root guards is rig-only, and CI covers the guards through N15c (a bounded count) and `tests/test_registry_root_guard_lexical.py`. Two classes were added with the Registry ancestor chain (#7877 R3 PR-A). The fourth is the hive-privilege skip: the scratch-hive cases (W9c, W20a, W20b) are BARE SKIPs when the token cannot enable SeBackupPrivilege or SeRestorePrivilege (`skip_hive_case`), even with the flag set, because an account without those privileges cannot load a scratch hive. On PR #9660's CI run 47676308782 (head 8a85db83ed, Windows MSVC debug) W20b, W20a and W9c ran for real, so the CI leg's account holds both privileges and CI does prove those three cases there; the skip stays correct for a runner whose account lacks the privileges, and how often it happens on the shared pool is unmeasured (#9657). The rig also runs them, under an elevated Administrator and under NT AUTHORITY\SYSTEM; the SYSTEM run is rig-only and is NOT the CI identity. The fifth is the inconclusive-noise class: a chain case that cannot reach its assertion (a shared-node signal between a case's mutation and the end of its 700 ms quiet window, a premise the box did not meet, a slow box) is a bare SKIP on CI, counted in a process tally that a tally case reports as the count so far (the order of the cases is random by default and no shard passes `--order`, so that case is not last; Catch2's own skipped total is the complete figure) (a case that only loses its exact-count checks WARNs and continues; that is not a skip; the A-6a cases judge the window quiet only if the shared-node canary saw no change since the mechanism was built, so a signal during set-up, whose verification can land inside the window, also takes that path and is not a failure), and a FAILURE on a box where `YUZU_R3_REQUIRE_QUIET=1` is set. Quiet-window proofs are serial-only: the operator of a rig sets the variable for serial single-filter runs, and a concurrent whole-suite run leaves it unset and reports the tally, because sibling shards write under HKCU\Software (node 1 of every chain) and the concurrent arrangement cannot be quiet. Whether a run was disturbed is decided by a shared-node canary in the test harness (an independent watch on HKCU\Software, armed before the mechanism), never by the mechanism's own `chain_signals`. Where a case checks for quiet since the mechanism was built, a run whose mechanism counted more chain signals than the case's own while the canary saw no change FAILS (#9604 governance, UP-6); a window measured from a later baseline is decided by the canary alone, and a change landing while the canary re-arms can make such a window read quiet, which can only fail an exact check, never hide one. Each test process that runs a chain case (an `[r3chain]` case, or a "Registry held check (real mechanism)" case; the held-check cases run in shard B) or records an inconclusive run writes one line, `cases=<M> inconclusive=<N>`, to `r3chain-inconclusive.<pid>.txt` in `YUZU_R3CHAIN_REPORT_DIR` when that variable is set; the Windows job sets it to its `meson-logs` directory, and its "Surface the r3chain inconclusive rate" step lists every such file and the totals in the job summary, with a note when the totals are above 25%. It adds no annotation: the 25% threshold is not yet calibrated against CI history (light churn on a rig already reaches about 35%), and the step never fails the job. N counts records (a case with sections can record more than once), M counts chain cases, and a flake-retry rerun of one case writes its own file; a process that crashes or times out writes none. The four runner agents share one workspace, so a concurrent run of the same build type can clear or add files in the directory the step lists. The job-level
 `YUZU_TEST_REGISTRY_SCOPE` (`<run id>-<attempt>-<build type>`) puts every scratch key under
 `YuzuTest-<scope>-`, so two test phases sharing a box through the 2-slot gate judge only their own keys. The script
 scans only the direct children named `YuzuTest-*` of `HKLM\SOFTWARE`, its `Wow6432Node`, `HKCU\Software` and (for the
@@ -3147,7 +3224,7 @@ overwrites meson's single `testlog.junit.xml`, so only the pg-gated call's
 clean invocation, so a clean pg-shard pass can silently overwrite recovered-
 flake evidence the cheap-suite calls found earlier. (Both telemetry losses are
 closed on Linux since 2026-11-10: each invocation has its own `--logbase` and
-all three are imported; see "Linux test step: concurrent non-pg and pg
+every one is imported; see "Linux test step: concurrent non-pg and pg
 halves". Windows still has them.) And groups 1/2 now run
 entirely outside `with-test-slot.sh` — before this split, one gated invocation
 covered all 32 tests; up to 4 concurrent Linux jobs' cheap-suite phases can now
@@ -3404,7 +3481,7 @@ sleeping, which the 2026-10-11 pairings could not foresee, so it became the
 natural receiver for M's heaviest clause, a pairing that rule does not name.
 No shard count changes (14 pg, 4 non-pg), the `[pg]` and non-pg populations
 are exact partitions before and after (5792 and 6732 cases on the binary measured
-before dev was merged; 5832 and 6867 after), and pg B's priority is now 186. Windows MSVC measurements of this
+before dev was merged; 5832 and 6867 after), and pg B's priority was then 186. Windows MSVC measurements of this
 change (kingsley, one process per shard, one sample, not a like-for-like
 comparison with the CI shard times): non-pg A 67.0 s, B 142.2 s, C 91.1 s,
 D 0.55 s (D was 124-131 s on the Windows build host before the scan change, per #4882); `[oidc]` alone is 61.5 s
@@ -3430,7 +3507,7 @@ group with `--suite server-pg` instead of enumerating names, and a new
 (`'server pg shard partition invariant'`, `suite: ['server', 'server-checks']`
 — the second label let the Windows non-pg step's
 `assert-suite-cover.py` select it until ADR-0035 step 1 made that leg
-agent-only; Linux selects it by name) that discovers
+agent-only; Linux runs it in its non-pg half, selected by suite exclusion) that discovers
 every `server-pg`-suite entry via `meson introspect --tests` and proves, via
 `--list-tests --reporter xml` against the real compiled binary, that every
 `[pg]`-tagged Catch2 case lands in exactly one shard — none lost, none
@@ -3519,9 +3596,9 @@ match (`fnmatch` against a literal with no glob characters, `mtest.py`'s
 (`MesonException`), not a silent near-miss. A `--suite` typo, by contrast,
 exits 0 silently **on a plain `meson test` run** — the invocation shape
 ci.yml actually uses — (`mtest.py`'s `get_tests`/`doit` print "No suitable
-tests defined." and return success); this is exactly why the smoke and
-non-pg invocations select by explicit name/suite list rather than a broader
-subtractive filter. Caveat found during adversarial review (both reviewers
+tests defined." and return success); this is why the smoke invocation selects
+by explicit name, and why the non-pg half, which selects by exclusion, first
+lists its expected server entries by name with `meson test --list`. Caveat found during adversarial review (both reviewers
 independently probed this, one initially over-read it as a documentation
 error): `meson test --list --suite <bad>` is a different code path and
 exits 1 — the silent-0 behavior is specific to the real run, not `--list`.
@@ -3728,11 +3805,19 @@ background halves and waits on both:
 
 | Half | What it runs | Slot gate |
 |---|---|---|
-| non-pg | `--num-processes 4` over `agent docs proto echo gateway platform`, then `--num-processes 2` over server shards A to D plus the four named checks (cheap first; the second does not start if the first fails) | none, as before |
+| non-pg | `--num-processes 6 --no-suite server-pg --no-suite server-pg-smoke` (everything else, one run, start order from meson `priority:`; see below) | none, as before |
 | pg, `pg_mode=full` | `--num-processes 4 --suite server-pg` | `with-test-slot.sh 3`, as before |
 | pg, `pg_mode=smoke` | `"server pg smoke"` by name | none, as before |
 
-Selections, widths, the slot gate and the `Resolve pg_mode + assert Postgres DSN`
+Since 2026-12-29 the non-pg half is one 6-wide run. Before that it was two runs
+back to back (cheap suites 4 wide, then server shards 2 wide, cheap first), and
+it was the longer half: about 1,150 s against 730 s for the pg half on
+`gcc-15`/`debug` jobs from 2026-12-22. The sections below on Push 2a, 2b and 2d
+describe that earlier shape. The one run also includes `drogon build canary` and
+`reregistration audit budget allocation failure`, which the old name lists
+omitted. A failure in a quick entry no longer stops the half early.
+
+The slot gate and the `Resolve pg_mode + assert Postgres DSN`
 step are unchanged; the step also rejects a `pg_mode` other than `full` or
 `smoke`. Both halves always run to the end. Each half's output is printed, in
 one collapsed group, as soon as that half ends; a failing half gets an
@@ -3745,7 +3830,7 @@ Running two `meson test` processes in one build directory needs four kinds of
 isolation, all in the step:
 
 1. **Log names.** Every invocation passes its own meson `--logbase`
-   (`testlog-nonpg-cheap`, `testlog-nonpg-server`, `testlog-pg`), so none
+   (`testlog-nonpg`, `testlog-pg`), so none
    overwrites another's `testlog.{txt,json,junit.xml}`. `flake-retry.py` reads
    the `--logbase` back from its passthrough arguments and uses it for the junit
    it classifies, its retry report (`<logbase>-flake-retry.json`) and its
@@ -3754,7 +3839,8 @@ isolation, all in the step:
    path keeps its old name. `test-durations-summary.py` and the telemetry
    finalizer (`ci-telemetry.py finish`, one `--logbase` per base) take the same
    names. First thing in the step, before the `pg_mode` check and the
-   `meson-test-prereq` build, it deletes all three bases' files left by an
+   `meson-test-prereq` build, it deletes both bases' files (and the retired `testlog-nonpg-cheap` and
+   `testlog-nonpg-server` names) left by an
    earlier run in the persistent build directory, and the legacy default
    `testlog.{txt,json,junit.xml}` from before the per-invocation names, so an
    invocation that never ran this time (or a step that failed before either half
@@ -3807,17 +3893,43 @@ stay concurrent. It is read when a job starts, so it applies to runs that start
 after it is set, not to runs already in progress. It needs no code change, so
 use it first; a revert of the change is the fallback.
 
-**Revert triggers.** Set `YUZU_CI_SEQUENTIAL_HALVES=1` on any of these on the
-`gcc-15`/`debug` leg after the change: a spark or guardian `spin_until` (or
+**Width (since 2026-12-29).** The non-pg half is one run at
+`--num-processes 6`; the full pg half is unchanged at 4. The switch above does
+not change the width. It was first tried 8 wide (PR #11236, job 163598272756):
+the non-pg half passed in 553 s but pg shards F and C timed out at 700 s. The
+6-wide run has not been measured on the CI runners yet. The measurement plan below was written for the 4 + 4 shape; apply its
+per-entry checks, with the last 12 or more dev-push runs before this change as
+the baseline.
+
+**Revert triggers.** These apply to every Linux leg that runs this step, not
+only `gcc-15`/`debug`: a spark or guardian `spin_until` (or
 `ArmOutcomeKind`/`ReceiptStatus`) failure; a `blocked log sink SIGTERM
 harness` failure; a pg-shard TIMEOUT or repeated 560 s watchdog warnings; a
-non-pg entry passing 80% of its meson timeout. Each of these is a load
-symptom the non-pg width history and Push 2c already treat as revert-grade. A
-red that also occurs at a comparable rate with the switch set is recorded,
-not a reason to keep the switch on.
+non-pg entry passing 80% of its meson timeout. Each of these is a load symptom
+the non-pg width history and Push 2c already treat as revert-grade.
+
+1. Set `YUZU_CI_SEQUENTIAL_HALVES=1`. A red that also occurs at a comparable
+   rate with the switch set is recorded, not a reason to keep the switch on.
+2. If a trigger persists with the switch set, lower the non-pg width in
+   `ci.yml` and change its pins in the same edit
+   (`tests/shell/test_linux_concurrent_step.sh` and
+   `scripts/ci/test_runner_health_check.py`). Judge this against runs from
+   before this change, not only against the rate with the switch set, because
+   the switch keeps the 6-wide run and the new start order.
+
+This change also moved meson `priority:` values, which set start order in the
+nightly ASan, TSan and coverage runs, `sanitizer-tests.yml` and
+`fork-dynamic-review.yml` too. Those run plain `meson test`, not
+this step, so neither the switch nor the width affects them. Watch the same
+triggers on those runs; one there that comes from start order is a reason to
+revert the change.
+
+Also revert the change if the Linux test step on `gcc-15`/`debug` is not at
+least 10% shorter in median than in the 12 or more dev-push runs before it.
+"The change" in this block means the 2026-12-29 one-run change.
 
 **Slot-gate sizing.** `with-test-slot.sh 3` was sized for a slot holder that
-runs only pg shards. A job holding a slot now also runs up to 4 non-pg
+runs only pg shards. A job holding a slot now also runs up to 6 non-pg
 workers at the same time, so each slot carries more load than when the count
 was chosen. Nothing changes the count here; watch the triggers above, which
 are where the extra load would show.
@@ -3825,9 +3937,11 @@ are where the extra load would show.
 **Expected effect and measurement plan.** The saving applies to the
 `pg_mode=full` leg (`gcc-15`/`debug`) only: on the smoke legs the pg half takes
 seconds, so the step lasts about as long as the non-pg half, as before. On the
-full leg the step should last about as long as the longer half, the pg half.
-Both halves share the job's 16 CPUs (up to 4 non-pg workers: 4 for the cheap
-suites, 2 for the server-shard invocation; beside up to 4 pg shards), so the
+full leg the step should last about as long as the longer half. Before
+2026-12-29 that was the non-pg half (about 1,150 s against 730 s); which half
+is longer with the non-pg half 6 wide has not been measured.
+Both halves share the job's 16 CPUs (at introduction, up to 4 non-pg workers
+beside up to 4 pg shards; 6 non-pg since 2026-12-29), so the
 saving is an estimate until measured:
 
 - Baseline: the `gcc-15`/`debug` job wall time (`started_at` to
@@ -3924,7 +4038,8 @@ before bundling it with a width push.
 
 Until Push 2a (below), and for the pg-shards step until Push 2c, Linux ran
 `--num-processes 2` on every test invocation since #3443; the server-shard
-invocation stays at 2. The
+invocation stayed at 2 until 2026-12-29, when both non-pg invocations became
+one 6-wide run. The
 2026-10-20 baseline at that width: the 14 pg shards were 1,778 serial-s over
 907 s wall (sum/wall 1.96, so both workers were busy throughout); the non-pg
 step was 678 serial-s over 5.4 min; the worst shard, M, took 244 s, 35% of its
@@ -4002,7 +4117,7 @@ triggers. A `priority:` on `gateway eunit` is a separate, later axis (Push 2b be
   the `Ok:`, `Fail:` and `Skipped:` lines: Ok 100, Fail 0, Skipped 5 for the first
   invocation and Ok 8 for the second.
 - Timeouts are not in the log: read `timeout:` in `tests/meson.build`. The ones
-  that matter: agent shard C 480 s (shards A, B, D, E and F 240 s), `blocked log sink
+  that matter: agent shard C 480 s (shards A, B, D, E, F and G 240 s), `blocked log sink
   SIGTERM harness` 300 s, echo 180 s (`echo unit tests`; `echo fold sizing` and `echo v10 migration` are 300 s), `gateway eunit` and `gateway ct` 600 s. (Shard
   C was 240 s until #7135, a deliberate, temporary raise: see the sizing comment in
   `tests/meson.build`, and #7177 for the split that brings C back down. Echo was 90 s
@@ -4011,11 +4126,11 @@ triggers. A `priority:` on `gateway eunit` is a separate, later axis (Push 2b be
   192 s and 72 s 80% thresholds for them in the decision rule are against those old
   values; the current marks are 384 s for shard C and 144 s for echo, so while the
   raise stands neither warns as early as it did. Shards A and B are unchanged at
-  240 s and a 192 s mark, and shards D (#8852), E (#7877 F2) and F (#7877 R3 A-9) have the same 240 s and 192 s mark.)
+  240 s and a 192 s mark, and shards D (#8852), E (#7877 F2), F (#7877 R3 A-9) and G (the Imprint cases) have the same 240 s and 192 s mark.)
 - Not usable: the step summaries are not exposed by the jobs API, the meson-logs
   artifact uploads only on failure, and the runner telemetry database does not
-  carry these entries (the junit import runs once at job end and reads the last
-  invocation's file).
+  carry these entries (at the time, the junit import ran once at job end and read
+  the last invocation's file).
 - Comparator: the two PR runs above. Push runs (6.7 min median) agree with them at
   np=2, so the comparison is not distorted for this step; the PR runs are still
   the better match for how the new samples run. Take two same-SHA samples: the
@@ -4028,7 +4143,7 @@ applied to this step (now the non-pg half, timed as above): (a) the `Test (non-p
 more (about 40 s); (b) no entry of 5 s or more at np=2 takes more than 1.5x the
 mean of its two np=2 times (shorter entries have no stable ratio); (c) no entry
 reaches 80% of its own meson timeout (480 s for `gateway eunit` and `gateway ct`,
-240 s for the harness, 192 s for agent shards A, B, D, E and F, 192 s for shard C before #7135
+240 s for the harness, 192 s for agent shards A, B, D, E, F and G, 192 s for shard C before #7135
 and 384 s now, 72 s for echo before #7135 and 144 s now); and the entry
 count (105 when this rule was written; agent shard D, #8852, and the Registry guard lexical gate, #7877 R2, add two to the first invocation, and agent shard E and the File parent-watch floor lexical gate, #7877 F2, two more, and agent shard F, #7877 R3 A-9, one more, so
 compare with a contemporaneous baseline, not the literal) and skip count (5) are unchanged. Revert at once on any of: a spark or
@@ -4037,10 +4152,11 @@ guardian case failing (a `spin_until` that never resolves, an
 (`tests/known-flaky.json` is empty, so flake-retry retries nothing); the
 `blocked log sink SIGTERM harness` failing (it asserts a fixed 8 s exit after
 SIGTERM and is not scaled for load); a `gateway eunit` or `gateway ct` failure;
-any red cheap-suites invocation. To revert, set `--num-processes` on the first
-`flake-retry.py` call of the Linux job's `Test (non-pg suites)` step back to 2
-(since 2026-11-10: the first call in `nonpg_half` of `Test (non-pg + pg halves,
-concurrent)`).
+any red cheap-suites invocation. To revert, the instruction then was to set
+`--num-processes` on the first `flake-retry.py` call of the Linux job's
+`Test (non-pg suites)` step back to 2. That call no longer exists: since
+2026-12-29 the non-pg half is one call that also runs the server shards, and its
+width is covered under "Linux test step: concurrent non-pg and pg halves".
 Before the next rung, add a flake-rate check: two green samples cannot tell a 10%
 flake rate from none, so require 10 or more push runs on the leg with no
 non-timing red.
@@ -4103,8 +4219,8 @@ written and are brought forward by the width commit, not before.
 
 **Push 2b (`gateway eunit` starts first, `priority: 120`).** A meson `priority:`
 on the `gateway eunit` test in the root `meson.build` (about the entry's measured
-seconds; the non-pg server shards use 10 to 50 and the pg shards a sparse rank
-scale of 160 to 260). It only orders starts: the entry that ran last at np=4 now
+seconds; when added, the non-pg server shards used 10 to 50 and the pg shards a
+sparse rank scale of 160 to 260; see `tests/meson.build` for current values). It only orders starts: the entry that ran last at np=4 now
 starts first, so its 120 s overlaps the other entries instead of trailing them.
 The 105 entries, the suites and the width are unchanged, and at
 `--num-processes 1` the order changes but the wall time cannot. Meson sorts the
@@ -4637,8 +4753,8 @@ itself evidence of runner/job termination rather than a fabricated result.
 
 **Multi-invocation telemetry gap (Linux closed 2026-11-10; Windows closed by
 ADR-0035 ladder step 1), since the "Suite isolation" split above:** on Linux
-each invocation now has its own meson `--logbase` and the finalizer imports all
-three (`ci-telemetry.py finish --logbase ...`); the Windows leg is now
+each invocation now has its own meson `--logbase` and the finalizer imports
+every one (`ci-telemetry.py finish --logbase ...`); the Windows leg is now
 agent-only with ONE test invocation, so its single `testlog.junit.xml` is the
 whole record. The rest of this paragraph is history for both. Before
 that, the finalizer imported one `meson-logs/testlog.junit.xml`, and both platforms'
@@ -4717,7 +4833,8 @@ silently turning its required jobs into successful skips. The control interface 
 runner drift from authentication, API/transport, and malformed-response
 failures; missing evidence is a failure, never an inferred healthy state.
 The query requires the `RUNNER_INVENTORY_TOKEN` PAT secret (fine-grained,
-Administration:read on Tr3kkR/Yuzu). Expected failures publish a typed
+Administration:read on DevNullLtd/Yuzu; rotation: `docs/ci-troubleshooting.md`
+§9). Expected failures publish a typed
 `failure_kind` and `failure_report`; an unexpected crash before those outputs
 still takes the sentinel's fallback issue path.
 
@@ -4800,12 +4917,14 @@ agent-only (the `server` option is off for a non-Linux target), so a `build_serv
 | `capability matrix gate shell tests (#2204 F10)` | picks `.so`/`.dylib`/`.dll` and loads the real fixture plugins through `capmatrix-gen` on each leg |
 | `healthcheck CLI contract (#5906)` | a bash test that drives the real native `yuzu-server` binary (`.exe` probe, `MSYS2_ARG_CONV_EXCL`, `cygpath`); labelled `['server', 'platform']` (Linux only since ADR-0035 step 1; not registered when `build_server=false`) |
 
-Linux selects `--suite docs … --suite platform`; Windows selects `--suite agent
+Linux excludes only `server-pg` and `server-pg-smoke` in its non-pg half (so it
+runs `docs` and `platform`); Windows selects `--suite agent
 --suite platform --suite proto --suite echo --suite gateway` (not `docs`) with `--exclude-suite docs` on its coverage guard; macOS runs
-everything but `--no-suite docs`. The six dual-labelled node tests
+everything but `--no-suite docs`. The seven dual-labelled node tests
 (`shell bell script behaviour`, `tokens page rotate behaviour`,
 `echo timeline script behaviour`, `mcp http adapter behaviour`,
-`swagger page behaviour` and `executions drawer script behaviour`; `['server', 'docs']`)
+`swagger page behaviour`, `executions drawer script behaviour` and
+`session activity marker`; `['server', 'docs']`)
 therefore no longer run on Windows or macOS, by intent. Like its siblings, the
 `mcp http adapter behaviour` test skips (exit 77) wherever `node` is absent.
 Before moving an entry, grep the docs-suite tests, Python and shell, for a
@@ -5304,7 +5423,7 @@ reversible test tooling — no ADR (rationale in the wrapper header).
 **Per-case duration summary (#4884).** The suite-budget table above is
 per meson entry. Next to it, `scripts/ci/test-durations-summary.py` appends a
 "Test durations — <label>" block to the job summary after each
-`flake-retry.py` invocation in the Linux (three), Windows (one, since ADR-0035
+`flake-retry.py` invocation in the Linux (two on the full-pg leg), Windows (one, since ADR-0035
 step 1) and macOS (one) Test steps: every entry's wall seconds, meson timeout and
 share of it, then the 25 slowest Catch2 cases (entry, case, seconds, runs). The
 non-PR pg smoke run (the Linux step's smoke branch; the Windows `Test (pg smoke)`
@@ -5359,9 +5478,9 @@ one file is one PG-instance event, not a test bug.
 ## Agent unit-test shards (#5073)
 
 The agent suite's single `agent unit tests` entry (one serial Catch2 process,
-240 s budget) is six entries over the same `yuzu_agent_tests` binary:
-`agent unit tests shard A`, `shard B`, `shard C`, `shard D`, `shard E`, `shard F`, each `suite: ['agent',
-'agent-shard']`, one positional tag spec, a per-shard `timeout:` (A, B, D, E and F 240 s;
+240 s budget) is ten entries over the same `yuzu_agent_tests` binary:
+`agent unit tests shard A`, `shard B`, `shard C`, `shard D`, `shard E`, `shard F`, `shard G`, `shard H`, `shard I`, `shard J`, each `suite: ['agent',
+'agent-shard']`, one positional tag spec, a per-shard `timeout:` (A, B, D, E, F, G, H, I and J 240 s;
 C 480 s, raised from the old single entry's 240 s by #7135 as a deliberate,
 temporary exception to the 50% budget rule in `docs/testing/unit-test-conventions.md`,
 to come back down with the split tracked as #7177). #7135 measured shard C at
@@ -5376,7 +5495,7 @@ also take
 failing when `meson test --suite agent --test-args '[tag]'` appends a second
 positional spec. It does not make that a targeted run: Catch2 binds the extra
 spec to the LAST comma-separated OR term only, so it is exact only for the
-comma-free shards C, D and F, it widens shards A, B and E, and a mistyped tag is not loud. Run the binary
+comma-free shards C, D, F, G, H, I and J, it widens shards A, B and E, and a mistyped tag is not loud. Run the binary
 directly for a targeted run (`build-*/tests/yuzu_agent_tests '[tag]'`, see
 `docs/build-guide.md` "Direct binary invocation"). Repro (2026-10-01, Linux
 `build-linux/tests/yuzu_agent_tests`, `<shard spec> '[nonexistent_zzz]'
@@ -5416,9 +5535,9 @@ E under four overlapping test phases is an ESTIMATE, about 139 s (58% of 240 s),
 the agent shards degrade like the server suite, not a measurement.
 Shard F (#7877 R3 PR-A) is the dedicated `[r3chain]` shard for the Registry ancestor-chain
 cases, carved after E and before D. A new Registry chain case MUST carry `[r3chain]` (a case that
-does not runs in shard D, which has almost no headroom). F holds the 62 Windows chain cases of
-`test_spark_mechanism.cpp` and the 43 cross-platform pure model cases of
-`test_spark_registry_chain.cpp`, 105 cases in all, so it is non-empty on Linux and macOS (43
+does not runs in shard D, which has almost no headroom). F holds the 71 Windows chain cases of
+`test_spark_mechanism.cpp` and the 59 cross-platform pure model cases of
+`test_spark_registry_chain.cpp`, 130 cases in all, so it is non-empty on Linux and macOS (59
 cases) and the checker's `matched ZERO cases` guard holds there. The chain cases keep `[7877]`
 and every other tag; shards A, B, C and D carry `~[r3chain]`, so a `[r3chain]` case runs in F
 only, and F carries `~[f2sentinel]`, so E stays first. Shard D measured 118 s standalone on the
@@ -5430,6 +5549,7 @@ timeout, and the timeout is deliberately not raised.
 Measured on one Windows rig (an elevated Administrator token, December 2026), at 99 cases in F (three
 more, two cause-text model cases and the W10h Windows case, made it 102, and three further model
 cases of the last review round (a cut-rules case, a wide-character case and a scenario) make it 105;
+one later Windows case (#9604) makes it 106 and the later #9604 cases (model and Windows) make it 120, totals with no timing in this paragraph;
 the 102-case total was timed once, and the 105-case total in the two bursts of four whole-suite runs described below), under the real
 concurrent arrangement (`meson test --suite agent --num-processes 4`, the environment variable
 `YUZU_R3_REQUIRE_QUIET` unset, as CI runs it), three consecutive whole-suite runs of the final tree,
@@ -5481,6 +5601,10 @@ all four whole-suite runs were clean (the A-6a failures of the earlier four did 
 does not establish that the failures are fixed. F ran 122.39 to 122.95 s here against 120.17 to 121.19 s in the previous
 burst at the same case count; the cause of the difference is not established. The trigger above has fired on the rig in
 this burst as well.
+At 127 cases (commit d9dac21658, #10167; one Windows rig, weecolin; a release build, where a PR or `dev` push CI run
+builds Windows in debug), three serial runs of the shard alone took 134.8, 134.5 and 133.3 s wall, all
+passing, over the 120 s split trigger. The three model cases added after that commit (130 in all) are not
+in those timings.
 The rig figures are single-rig and author-run; the one CI sample (run 47676308782) is marked as
 such. The budget for each shard is at most 120 s, and past that the shard is split, never given a
 longer timeout.
@@ -5517,10 +5641,71 @@ direct-child change of the node every chain shares (the exception is the first c
 notes on shard F above record that sibling writers under `HKCU\Software` have broken exact-count checks, so this is not
 a new class of exposure, but the entry has not been run concurrently with the other shards.
 
+Two shared-walker cases are hidden from every shard and run by hand on a Windows host (#10389). No scheduled job runs
+them, because the first needs an NTFS volume and a fixed entry count, and the second needs a cloud sync root that
+a CI runner does not have.
+
+- `yuzu_agent_tests.exe "[.fs_walk_bigdir]"` creates a directory of `YUZU_TEST_BIGDIR_ENTRIES` empty files (default
+  50001) on the volume that holds the temporary directory and walks it completely across slices. On a volume without
+  stable listing ids the case skips itself. Measured, with scope: one Windows host, NTFS system volume, debug build of
+  `933e020ee2` (not a CI runner), the default entry count: 1 case, 15 assertions, passed, 14 s wall.
+- `yuzu_agent_tests.exe "[.fs_read_placeholder]"` needs `YUZU_TEST_CLOUD_PLACEHOLDER` to name an unhydrated file of a
+  cloud sync root (and optionally `YUZU_TEST_CLOUD_HYDRATED` a hydrated one). It skips when the variable is unset. The
+  same host has no cloud sync root, so the case skipped (1 skip, 0 assertions, exit code 4): it has not run to a result
+  and this section records no pass for it. The result needs a host with a sync root and the provider's data-fetch
+  counters read before and after the case.
+
+Shard G is the dedicated `[imprint]` shard for the Imprint plugin's cases, carved first, ahead of E, F and D. A new Imprint
+case MUST carry `[imprint]` (a case that does not runs in shard C, the complement). The set opens a SQLite file for
+each case, which costs most on Windows, and shard C sat at 444 s to 480 s of its 480 s on the Windows MSVC debug leg, so
+the cases do not join it. G is non-empty on every platform. The budget is at most 120 s standalone on the rig (50% of
+240 s); past that G is split, never given a longer timeout. Measured, with scope: on a Mac (macOS debug, a build of
+`ea647e47d8`, not a CI runner) 320 `[imprint]` cases ran in 16.7 s standalone and the meson entry took 47 s with other
+work on the host. The Windows MSVC debug figure for G is not measured: the only Windows reading is from before the carve
+(270 Imprint cases took 38.8 s of the 473 s shard C ran in one lab run of `35cd3623c9`, about 8%, on a host that also ran a
+build and a Linux leg, where the cases common to that run and to two lab runs of `dev` took 1.26 to 1.32 times as long), so it is
+likely an overestimate of the cost the carve moves, and not G's own time. The first Windows CI run of G replaces this paragraph's
+figure.
+
+Shard H is the dedicated `[echo]` shard for the Echo plugin's dispatcher cases, carved first, ahead of G, E, F and D. In
+`yuzu_agent_tests` the one source carrying `[echo]` is `tests/unit/test_echo_local_dispatcher.cpp`: 15 cases, each starting
+the real Echo plugin over its own SQLite store. A new case there MUST carry `[echo]` (one that does not runs in shard C, the
+complement). The other Echo sources are in the separate `yuzu_echo_tests` binary, suite `echo`. H is non-empty on every
+platform. Shard C ended at 480.12 s to 480.13 s of its 480 s on the Windows MSVC debug leg in three lab runs of the Imprint
+reconcile change (491 s with no limit), and its slowest stretches are these cases, so they do not join it. C keeps its 480 s
+and the split stays tracked as #7177. Measured, with scope: the Windows MSVC debug run of shard C at `dd2bfb0797` (a lab run of
+another change on 2026-12-16; C timed out at 480.12 s with 7,688 of its 8,113 cases logged, and the other agent shards ran
+beside it) timed 13 of the 15 cases at 144.4 s together. At the carve's head the same leg (Windows MSVC debug, a lab run, 2026-12-19) timed C at 347.85 s of 480 s and H at 187.49 s of 240 s (78%); H alone, one process, a quiet box, took 183.07 s (76%). The five longest cases alone were 41.4, 25.0, 21.9, 13.8 and 13.3 s, and about 4 s of every plugin start is a fixed wait. That is above the 120 s standalone budget (50% of 240 s) the dedicated shards keep, so H is over budget on Windows and is never given a longer timeout. On a Mac (macOS debug, a build of `f32cfd8ca0`, not a CI runner) the 15 cases ran in 2.4 s.
+
+Shard I is the dedicated `[pieces]` shard for the certificates plugin's cases over objects of 4 MiB and more, carved after H
+and J and ahead of G, E, F and D. A new case that reads an object in pieces MUST carry `[pieces]` (one that does not runs in
+the shard its other tags name, or in shard C). Its 53 cases read a certificate or a revocation list in pieces through the
+store legs, the scan and the row and page rules, or build the objects over 4 MiB that the four `[cert_der][head]` cases ask
+about, and every object in it is the smallest that crosses its bound. I is non-empty on every platform: the cases compile on
+all three. The budget is at most 120 s standalone on the slowest leg (50% of 240 s); past that I is split, never given a
+longer timeout. Measured, with scope: on a Mac (macOS debug, a build of `97d36d8910`, not a CI runner, load average 9 to 11
+from other work) the 53 cases ran in 93.8 s of wall time in one process. The Windows MSVC debug and Linux figures for I are
+not recorded here: the first CI run of I replaces this paragraph's figure, and a figure over 120 s there splits the shard.
+
+Shard J is the dedicated `[pieces_heavy]` shard for the heaviest of those cases, carved after H and ahead of I, G, E, F and D.
+A new case that reads an object of exactly 16 MiB, or that reads a file in pieces through the file leg, MUST carry
+`[pieces_heavy]` beside `[pieces]` (one that does not runs in shard I). Its 24 cases are the 14 `[pieces]` cases of
+`tests/unit/test_certificates_discover_legs.cpp`, the five `[file]` cases of
+`tests/unit/test_certificates_discover.cpp`, and the five other cases that each read an object of exactly 16 MiB, the ceiling
+of an object in pieces (the scan, the keyed store, the PEM list, the Windows store page and the row rule); the sixth case at
+that ceiling, the file leg's, is one of the 14. J is non-empty on every platform. The budget is the same as I's. Measured, with
+scope: on the same Mac and build as I (load average 9 to 11), the 24 cases ran in 78.2 s of wall time in one process. The
+Windows MSVC debug and Linux figures for J are not recorded here: the first CI run of J replaces this paragraph's figure, and
+a figure over 120 s there splits the shard.
+
 Partition rule and measured balance live in the comment above the entries in
 `tests/meson.build`: a case runs in the lowest-numbered shard holding any of its
-tags (except the dedicated shards D, E and F, which are carved first, in the order E, F, D: every
-other shard carries `~[f2sentinel]`, so an `[f2sentinel]` case runs in E whatever other
+tags (except the dedicated shards H, J, I, G, D, E and F, which are carved first, in the order H, J, I, G, E, F, D: H holds the
+`[echo]` cases and every other shard carries `~[echo]`, so an `[echo]` case runs in H whatever other tags it has; J holds the
+`[pieces_heavy]` cases and every shard but H and J carries `~[pieces_heavy]`, so a `[pieces_heavy]` case without `[echo]` runs in J whatever other tags it has; I holds the
+`[pieces]` cases and every shard but H, J and I carries `~[pieces]`, so a `[pieces]` case without `[echo]` or `[pieces_heavy]` runs in I whatever other tags it has;
+G holds the `[imprint]` cases and every shard but H, J, I and G carries `~[imprint]`, so an `[imprint]` case without `[echo]`, `[pieces_heavy]` or `[pieces]` runs in G whatever other tags it has;
+every shard but H, J, I, G and E carries `~[f2sentinel]`, so an `[f2sentinel]` case without `[echo]`, `[pieces_heavy]`, `[pieces]` or `[imprint]` runs in E whatever other
 tags it has, F comes next with `~[r3chain]` on A, B, C and D, so an `[r3chain]` case without
 `[f2sentinel]` runs in F whatever other tags it has, and shards A, B and C carry `~[7877]`, so a
 `[7877]` case without `[f2sentinel]` or `[r3chain]` runs in D whatever other tags it has), shard C is the AND-NOT

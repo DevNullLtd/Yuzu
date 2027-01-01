@@ -130,6 +130,18 @@ registry or the Chrome CDN) stops the run before the build, and so does a gcovr 
 missing or its lockfile stamp is absent or different.
 Details, recovery and the integrity posture: `tests/puppeteer/README.md` and `docs/ci-architecture.md`.
 
+Phase 2 (the upgrade test) pulls the previous release, a public image, from ghcr.io. It runs every docker
+call through a throwaway owner-only `DOCKER_CONFIG` with no credential store (deleted on exit, keeping your
+docker context), so a macOS `osxkeychain` store that a session without a GUI login (Claude Code, ssh, launchd)
+cannot read no longer breaks the pull; your `~/.docker/config.json` is never touched. For a private image or
+the anonymous rate limit, set the optional **`GHCR_TOKEN`** in the environment that runs `/test`: a token
+that needs only the `read:packages` scope, ideally a classic PAT with just that scope. `GHCR_TOKEN="$(gh
+auth token)"` also works after `gh auth refresh -h github.com -s read:packages`, but it is gh's whole OAuth
+token (`repo`, `workflow`, ...), and it stays set in whatever shell or session you export it in, so set it
+per run, from a command or an owner-only file rather than typed literally (a literal lands in shell history or
+the session transcript), and never in a shell profile or `.claude/settings*.json`. Details: `.claude/skills/test/SKILL.md`
+Phase 2, "Registry credentials".
+
 Tests require `-Dbuild_tests=true`. vcpkg installs Catch2 (the default-on `tests` feature, see "Dependency features") only on `x64 | arm64`; the ARM64 cross-compile CI job intentionally skips tests.
 
 ### Direct binary invocation
@@ -151,7 +163,7 @@ Every `dependency()` is marked `include_type: 'system'` so vcpkg/gRPC/abseil/pro
 
 - Manifest `vcpkg.json`; pinned baseline `9eec002df1cd109f8f104cd966a763daf9751489` (matches `vcpkgGitCommitId` in CI). `builtin-baseline` is required by the abseil `version>=` constraint — without it vcpkg resolves against HEAD.
 - **`overrides` (security pins above the baseline).** `vcpkg.json` pins `brotli` 1.2.1 and `sqlite3` 3.54.1 without moving the baseline. Which CVEs each pin fixes, the decisions behind them, how to confirm the linked versions and when to delete each entry: [Security dependency pins](#security-dependency-pins) below.
-- OpenSSL is **required on every platform including Windows** — gRPC's TLS/JWT/PEM paths compile against OpenSSL headers regardless of linkage, so `grpc.lib` needs `libssl`+`libcrypto`; it is an unconditional top-level dep (the old `!windows`/schannel filter was disproven, #375).
+- OpenSSL 3.0 or later is **required on every platform including Windows** — gRPC's TLS/JWT/PEM paths compile against OpenSSL headers regardless of linkage, so `grpc.lib` needs `libssl`+`libcrypto`; it is an unconditional top-level dep (the old `!windows`/schannel filter was disproven, #375).
 - `catch2` is platform-filtered to `x64 | arm64` (not 32-bit ARM).
 - **libpq (ADR-0006/0008):** on Windows it is a **DLL** (the static override covers only the grpc stack), a server-only concern since ADR-0035 step 3 (the release zip's vcpkg-DLL sweep no longer sees it, and `release.yml`'s `build-windows` "Verify the agent runs from the packaged archive" step refuses any of the nine server DLLs, i.e. the `libpq*`, `libecpg*`, `libpgtypes*`, `drogon*`, `trantor*`, `jsoncpp*` and `*xmlsec*` families, in the agent archive); `libpq_dep` is gated on the server being built (the `build_server` variable; agent stays SQLite); manifest pins `default-features: false, features: [openssl]`; the buildtype-conditional `_vcpkg_lib_win` pick is load-bearing (pure-C libpq has no `detect_mismatch`, so a wrong-CRT lib links silently). No cmake target carries static libpq's full closure (`libpgcommon`/`libpgport` live in `libpq.pc`'s `Libs.private`) — `meson.build`'s `libpq_dep` block wires it explicitly. libpq 18 no longer installs `libpgcommon.lib`/`libpgport.lib` on Windows, so only `libpq.lib` is required there; the other two are linked when present.
 - **libxlsxwriter (SAM-36b, `format=xlsx` of the installed-software export):** a server-only port (the `server` feature), so the Windows and macOS agent-only legs never install it, and `x64-linux` gains two target-triplet ports (libxlsxwriter 1.2.4 port-version 2 and minizip 1.3.2; zlib is already there), checked with `vcpkg install --dry-run` at the pinned baseline. The port installs only a pkg-config module (`xlsxwriter`, which lists `zlib minizip` as public requirements) and no CMake package, so `server/core/meson.build` uses pkg-config alone and the static link carries minizip and zlib through it. It is used in constant-memory mode through one translation unit (`software_export_xlsx.cpp`); its library licence is BSD-2-Clause and minizip's is the zlib licence (both in `NOTICE`). Because `vcpkg.json` changed, the first CI run after the change is one cold vcpkg build.

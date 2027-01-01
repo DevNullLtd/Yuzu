@@ -195,7 +195,8 @@ they exist only in the same-machine archive (a changed copy of the committed scr
   `unavailable`.
 - **Not done here:** the early-harness reruns on the corrected clock (item 5), H9, an interleaved or
   randomised design (management moved within a batch, management on gateway-1), a second look at the probes after
-  the 6 s read, and any test of the mechanism. They remain open on #7051.
+  the 6 s read, and any test of the mechanism. They remain open on #7051, except that H9 and an interleaved
+  design (with management on gateway-3 throughout) have since been run in `ws13-0-f3-probes-f10-interleave-h9.md`.
 
 ## State left
 

@@ -5,6 +5,7 @@
 
 #include "local_dispatcher.hpp"
 #include "session_helper.hpp"
+#include "test_getenv.hpp"
 
 #include <session_bridge_wire.hpp>
 #include <yuzu/agent/kv_store.hpp>
@@ -46,7 +47,7 @@ constexpr const char* kPluginExt = ".so";
 
 fs::path fixture_path(std::string_view base_name) {
     fs::path directory;
-    if (const auto* build_root = std::getenv("MESON_BUILD_ROOT"))
+    if (const auto* build_root = yuzu::test::get_env("MESON_BUILD_ROOT"))
         directory = fs::path{build_root} / "tests";
     else
         directory = current_executable_path().parent_path();
@@ -56,10 +57,26 @@ fs::path fixture_path(std::string_view base_name) {
     return fs::absolute(fixture);
 }
 
-wire::PluginFile listed(std::string_view base_name, std::string sha256 = {}) {
-    const auto path = fixture_path(base_name);
+wire::PluginFile listed_file(const fs::path& path, std::string sha256 = {}) {
     const auto u8 = path.u8string();
     return {std::string{u8.begin(), u8.end()}, sha256.empty() ? sha256_file(path) : sha256};
+}
+
+wire::PluginFile listed(std::string_view base_name, std::string sha256 = {}) {
+    return listed_file(fixture_path(base_name), std::move(sha256));
+}
+
+/// The real certificates plugin of this build, which the test executable depends on.
+fs::path certificates_library() {
+    fs::path root;
+    if (const auto* build_root = yuzu::test::get_env("MESON_BUILD_ROOT"))
+        root = fs::path{build_root};
+    else
+        root = current_executable_path().parent_path().parent_path();
+    const auto library = root / "agents" / "plugins" / "certificates" / (std::string{"certificates"} + kPluginExt);
+    INFO("Required compiled plugin: " << library.string());
+    REQUIRE(fs::is_regular_file(library));
+    return fs::absolute(library);
 }
 
 /// The two ends of one in-memory pipe. The helper's end is a HelperChannel; the test's end is below.
@@ -224,13 +241,13 @@ const std::vector<wire::KeyValue> kPrefTwo{{"fixture_pref", "two"}};
 
 TEST_CASE("session helper: only the listed files are loaded, by hash", "[session_helper][load]") {
     // Checked first: nothing in this process may have mapped the unlisted fixture before.
-    REQUIRE(std::getenv("YUZU_TEST_UNLISTED_FIXTURE_LOADED") == nullptr);
+    REQUIRE(yuzu::test::get_env("YUZU_TEST_UNLISTED_FIXTURE_LOADED") == nullptr);
     {
         Run run;
         // The unlisted fixture sits beside the listed one and is never named.
         CHECK(run.hello({listed("session_fixture_plugin")}) ==
               std::vector<std::string>{"session_fixture"});
-        CHECK(std::getenv("YUZU_TEST_UNLISTED_FIXTURE_LOADED") == nullptr);
+        CHECK(yuzu::test::get_env("YUZU_TEST_UNLISTED_FIXTURE_LOADED") == nullptr);
         const auto refused = run.call(1, "ask", {}, {}, 30, "unlisted_fixture");
         CHECK(refused.rc == 1);
         CHECK(refused.output == "status|error|not a session action");
@@ -249,7 +266,7 @@ TEST_CASE("session helper: only the listed files are loaded, by hash", "[session
             std::vector<ListedPlugin>{{fixture_path("unlisted_fixture_plugin"),
                                        sha256_file(fixture_path("unlisted_fixture_plugin"))}});
         REQUIRE(result.errors.empty());
-        CHECK(std::getenv("YUZU_TEST_UNLISTED_FIXTURE_LOADED") != nullptr);
+        CHECK(yuzu::test::get_env("YUZU_TEST_UNLISTED_FIXTURE_LOADED") != nullptr);
     }
 }
 
@@ -430,6 +447,17 @@ TEST_CASE("session helper: a collector's rows, budgets and cancellation", "[sess
         CHECK(run.rows_until_end(1).second == YUZU_COLLECT_DONE);
         CHECK(run.call(3, "ask").rc == 0); // the helper still serves
     }
+    SECTION("a callback that throws when the Cancel arrives does not end the helper") {
+        run.start(1, "cb_throws_later");
+        REQUIRE(run.take<wire::Row>([](std::uint32_t id, const wire::Row& r) {
+            return id == 1 && r.text == "ready|1";
+        }));
+        run.send(1, wire::Cancel{});
+        CHECK(run.call(2, "ask", {{"mode", "release"}}).rc == 0);
+        CHECK(run.rows_until_end(1).second == YUZU_COLLECT_DONE);
+        run.start(3, "answer"); // the helper still serves a run
+        CHECK(run.rows_until_end(3).first == std::vector<std::string>{"answer|yes"});
+    }
     SECTION("a Cancel fires the registered callback once, and the collector then ends in RETRY") {
         run.start(1, "cancel");
         REQUIRE(run.take<wire::Row>([](std::uint32_t id, const wire::Row& r) {
@@ -460,6 +488,34 @@ TEST_CASE("session helper: a collector's rows, budgets and cancellation", "[sess
     SECTION("a Cancel for a call, or for nothing, changes nothing") {
         run.send(9, wire::Cancel{});
         CHECK(run.call(1, "ask").rc == 0);
+    }
+}
+
+TEST_CASE("session helper: a standing collector runs one slice and answers a Cancel once",
+          "[session_helper][stream][standing]") {
+    Run run;
+    run.hello({listed("session_fixture_plugin")});
+
+    SECTION("a slice sends its rows and ends in DONE, run after run") {
+        const std::vector<std::string> slice{"foreground|a.exe|1000", "foreground|b.exe|2000"};
+        run.start(1, "slice", {}, "tick_collector");
+        CHECK(run.rows_until_end(1) == std::pair{slice, std::int32_t{YUZU_COLLECT_DONE}});
+        run.start(2, "slice", {}, "tick_collector");
+        CHECK(run.rows_until_end(2) == std::pair{slice, std::int32_t{YUZU_COLLECT_DONE}});
+    }
+    SECTION("a Cancel after the callback is registered runs it once and refuses the later row") {
+        run.start(1, "cancel_then_emit", {}, "tick_collector");
+        REQUIRE(run.take<wire::Row>([](std::uint32_t id, const wire::Row& r) {
+            return id == 1 && r.text == "ready|1";
+        }));
+        run.send(1, wire::Cancel{}); // after the row: ordered by frames
+        CHECK(run.call(2, "ask", {{"mode", "release"}}).rc == 0);
+        // DONE: the callback ran exactly once and the emit after the cancel was refused
+        CHECK(run.rows_until_end(1) ==
+              std::pair{std::vector<std::string>{}, std::int32_t{YUZU_COLLECT_DONE}});
+
+        run.start(3, "slice", {}, "tick_collector"); // the helper serves a second run
+        CHECK(run.rows_until_end(3).first.size() == 2);
     }
 }
 
@@ -546,3 +602,55 @@ TEST_CASE("session helper: the first frame is Hello, once", "[session_helper][pr
         CHECK(garbage.finish().end == HelperEnd::protocol_error);
     }
 }
+
+// ---- the real certificates plugin: certificates.login_keychain runs in the helper (ADR-3003) ----
+
+#if defined(__APPLE__)
+namespace {
+
+/// The non-empty lines of a call's captured output.
+std::vector<std::string> output_rows(const wire::Result& r) {
+    std::vector<std::string> rows;
+    for (std::size_t at = 0; at < r.output.size();) {
+        const auto end = (std::min)(r.output.find('\n', at), r.output.size());
+        if (end > at)
+            rows.push_back(r.output.substr(at, end - at));
+        at = end + 1;
+    }
+    return rows;
+}
+
+} // namespace
+
+// A call with no time left for a read: the 2 s the plugin holds back leave a budget of zero, whatever the clock says.
+TEST_CASE("session helper: login_keychain with no time left answers a cursor and reads no certificate",
+          "[session_helper][certificates_login_keychain]") {
+    Run run{HelperTimes{60s, 60s}}; // the grace outlasts the call, so the helper never calls it wedged
+    REQUIRE(run.hello({listed_file(certificates_library())}) == std::vector<std::string>{"certificates"});
+    const auto result = run.call(1, "login_keychain", {}, {}, 1, "certificates");
+    CHECK(result.truncated == 0);
+    const auto rows = output_rows(result);
+    REQUIRE_FALSE(rows.empty());
+    INFO(rows.back());
+    if (rows.back().starts_with("discover|busy|"))
+        return;
+    CHECK(rows.back().starts_with("discover|ok|"));
+    CHECK(rows.back().find("|coverage=partial|") != std::string::npos);
+    CHECK(std::ranges::any_of(rows, [](const std::string& row) { return row.starts_with("cursor|"); }));
+    // no row of a certificate: only coverage, the cursor and the trailer
+    CHECK(std::ranges::all_of(rows, [](const std::string& row) {
+        return row.starts_with("coverage|") || row.starts_with("cursor|") || row.starts_with("discover|");
+    }));
+}
+#elif defined(_WIN32)
+// Not on Linux: load_listed loads through /proc/self/fd/N there, glibc finds a mapped image by that name, and
+// this library stays mapped, so it would answer a later load pass in this test process.
+TEST_CASE("session helper: certificates declares nothing for this OS, so login_keychain is refused",
+          "[session_helper][certificates_login_keychain]") {
+    Run run;
+    CHECK(run.hello({listed_file(certificates_library())}).empty());
+    const auto refused = run.call(1, "login_keychain", {}, {}, 30, "certificates");
+    CHECK(refused.rc == 1);
+    CHECK(refused.output == "status|error|not a session action");
+}
+#endif

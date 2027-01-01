@@ -588,36 +588,24 @@ TEST_CASE("privacy_permissions macOS: a path on a network mount is refused befor
     }
 }
 
-// A caller-owned array like getmntinfo_r_np hands back, so snapshot_mounts' free() is exercised.
+// The mount fetch seam: the list the shared read_macos_network_mounts would answer, or nullopt for an unreadable table.
 std::string g_fake_mount_point;
 int g_fake_fetch_calls = 0;
-int g_fake_fetch_flags = 0;
-int fake_fetch_nfs(struct statfs** out, int flags) {
+std::optional<std::vector<std::string>> fake_fetch_nfs() {
     ++g_fake_fetch_calls;
-    g_fake_fetch_flags = flags;
-    auto* table = static_cast<struct statfs*>(std::calloc(2, sizeof(struct statfs)));
-    std::strncpy(table[0].f_mntonname, "/", sizeof table[0].f_mntonname - 1);
-    std::strncpy(table[0].f_fstypename, "apfs", sizeof table[0].f_fstypename - 1);
-    std::strncpy(table[1].f_mntonname, g_fake_mount_point.c_str(), sizeof table[1].f_mntonname - 1);
-    std::strncpy(table[1].f_fstypename, "nfs", sizeof table[1].f_fstypename - 1);
-    *out = table;
-    return 2;
+    return std::vector<std::string>{g_fake_mount_point};
 }
-int fake_fetch_null_array(struct statfs** out, int flags) { // count > 0 but nothing to read
+std::optional<std::vector<std::string>> fake_fetch_empty() {
     ++g_fake_fetch_calls;
-    g_fake_fetch_flags = flags;
-    *out = nullptr;
-    return 3;
+    return std::vector<std::string>{};
 }
-int fake_fetch_fails(struct statfs** out, int flags) {
+std::optional<std::vector<std::string>> fake_fetch_fails() {
     ++g_fake_fetch_calls;
-    g_fake_fetch_flags = flags;
-    *out = nullptr;
-    return 0;
+    return std::nullopt;
 }
 
-TEST_CASE("privacy_permissions macOS: one collection takes exactly one non-blocking mount "
-          "snapshot and the guard it builds is what the reads obey",
+TEST_CASE("privacy_permissions macOS: one collection takes exactly one mount snapshot and the guard it builds is "
+          "what the reads obey",
           "[privacy_permissions][macos][internals]") {
     if (::geteuid() < 500) SKIP("homes owned by a system uid are not enumerated");
     yuzu::test::TempDir tmp{"yuzu_test_pp_collect_"};
@@ -637,6 +625,11 @@ TEST_CASE("privacy_permissions macOS: one collection takes exactly one non-block
                    row.state == PermissionState::allowed;
         });
     };
+    const auto ends_with_location_row = [](const SourceRead& r) {
+        REQUIRE_FALSE(r.rows.empty());
+        const auto& last = r.rows.back();
+        return last.category == "location" && last.state == PermissionState::unsupported;
+    };
 
     SECTION("the snapshot's network mount refuses that home; the sibling still reads") {
         g_fake_mount_point = (users / "a").string();
@@ -644,28 +637,33 @@ TEST_CASE("privacy_permissions macOS: one collection takes exactly one non-block
         SourceRead r;
         run_collection(r.rows, r.acc, (base / "system.db").string(), users.string(), fake_fetch_nfs);
         CHECK(g_fake_fetch_calls == 1);
-        CHECK(g_fake_fetch_flags == MNT_NOWAIT);
         CHECK(r.has_raw("a:network_mount"));
         CHECK_FALSE(allowed_for(r, "a"));
         CHECK(allowed_for(r, "b"));
+        CHECK(ends_with_location_row(r));
     }
-    SECTION("a count with no array is the same named failure, never a null dereference") {
+    SECTION("an empty mount list reads every source") {
+        g_fake_fetch_calls = 0;
         SourceRead r;
-        run_collection(r.rows, r.acc, (base / "system.db").string(), users.string(),
-                       fake_fetch_null_array);
-        CHECK(r.has_raw("mounts:getmntinfo_failed"));
+        run_collection(r.rows, r.acc, (base / "system.db").string(), users.string(), fake_fetch_empty);
+        CHECK(g_fake_fetch_calls == 1);
         CHECK(allowed_for(r, "a"));
+        CHECK(allowed_for(r, "b"));
+        CHECK(r.count("camera", PermissionState::allowed) == 3); // the system database and both homes
+        CHECK(ends_with_location_row(r));
     }
-    SECTION("a snapshot that cannot be read is named, and the sources are still read") {
+    SECTION("an unreadable mount table answers the failure row and the location row, and reads no source") {
         g_fake_fetch_calls = 0;
         SourceRead r;
         run_collection(r.rows, r.acc, (base / "system.db").string(), users.string(), fake_fetch_fails);
         CHECK(g_fake_fetch_calls == 1);
-        CHECK(g_fake_fetch_flags == MNT_NOWAIT);
-        CHECK(r.has_raw("mounts:getmntinfo_failed"));
-        CHECK(r.acc.any_failure()); // CONSTRAINED: the run says it read without the guard
-        CHECK(allowed_for(r, "a"));
-        CHECK(allowed_for(r, "b"));
+        // The system database and both homes each yield an allowed row when they are read (the sections above), so the
+        // exact two rows are the proof that none was opened.
+        REQUIRE(r.rows.size() == 2);
+        CHECK(r.rows[0].raw == "mounts:getmntinfo_failed");
+        CHECK(r.rows[1].category == "location");
+        CHECK(r.rows[1].state == PermissionState::unsupported);
+        CHECK(r.acc.any_failure()); // CONSTRAINED
     }
 }
 

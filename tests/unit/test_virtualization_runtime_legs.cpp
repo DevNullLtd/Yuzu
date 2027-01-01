@@ -9,6 +9,7 @@
  */
 #include <catch2/catch_test_macros.hpp>
 
+#include "mount_table_fixtures.hpp"
 #include "virtualization_legs.hpp"
 
 #if !defined(_WIN32)
@@ -985,8 +986,59 @@ TEST_CASE("runtime seam: a data root on a network mount is never stat'd", "[virt
     unreadable.mountinfo_unreadable = true;
     const Posture u = unreadable.run("");
     CHECK(has_token(u, "mountinfo:unreadable"));
-    CHECK(std::count(unreadable.stat_calls.begin(), unreadable.stat_calls.end(), "/var/lib/docker") ==
-          1); // with no table the roots are stat'd anyway
+    CHECK(u.status == StatusState::constrained);
+    // with no table the data roots are never stat'd; the sockets and the config files are not guarded by the table
+    // and still are
+    // MUTATION: removing the unreadable branch before the data-root stat stats the three roots again.
+    for (const char* data_root : {"/var/lib/docker", "/var/lib/containers", "/var/lib/containerd"})
+        CHECK(std::count(unreadable.stat_calls.begin(), unreadable.stat_calls.end(), data_root) == 0);
+    CHECK(std::count(unreadable.stat_calls.begin(), unreadable.stat_calls.end(), "/run/docker.sock") >= 1);
+    CHECK(std::count(unreadable.stat_calls.begin(), unreadable.stat_calls.end(), "/etc/containerd/config.toml") >= 1);
+}
+
+TEST_CASE("runtime seam: a data root is skipped when a network mount is on it, above it or below it, on a '/' boundary",
+          "[virtualization][runtime][mounts]") {
+    struct Case {
+        const char* mount;
+        bool skipped;
+    };
+    for (const Case c : {Case{"/var/lib/docker", true},          // equal
+                         Case{"/var/lib", true},                 // the root lies under the mount
+                         Case{"/var/lib/docker/overlay2", true}, // the mount lies under the root
+                         Case{"/", true},
+                         Case{"/var/lib/dockerx", false}, // beside it: a shared prefix is not a component
+                         Case{"/srv/data", false}}) {
+        CAPTURE(c.mount);
+        Fake f;
+        f.network_mounts = {c.mount};
+        const Posture p = f.run("");
+        CHECK(has_token(p, "docker:network_fs_skipped") == c.skipped);
+        CHECK(std::count(f.stat_calls.begin(), f.stat_calls.end(), "/var/lib/docker") == (c.skipped ? 0 : 1));
+    }
+}
+
+TEST_CASE("runtime seam: a bind source exposes the runtime socket when it is, or contains, a default socket",
+          "[virtualization][runtime][mounts]") {
+    struct Case {
+        const char* source;
+        const char* exposed;
+    };
+    for (const Case c : {Case{"/run/docker.sock", "yes"}, Case{"/run", "yes"}, Case{"/var/run", "yes"}, Case{"/", "yes"},
+                         Case{"/run/docker.sock/x", "no"}, // under the socket
+                         Case{"/run/dock", "no"},          // a shared prefix is not a component
+                         Case{"/data", "no"}}) {
+        CAPTURE(c.source);
+        Fake f;
+        f.with_docker_socket();
+        f.happy_version();
+        f.reply("/info", http(200, kInfo));
+        f.reply("/containers/json?all=1", http(200, list_of({'a'})));
+        f.reply("/containers/" + id('a') + "/json", http(200, inspect_body(false, c.source)));
+        const Posture p = f.run(kEndpoint);
+        const auto containers = rows_with(p, "container|");
+        REQUIRE(containers.size() == 1);
+        CHECK(containers[0].substr(containers[0].rfind('|') + 1) == c.exposed);
+    }
 }
 
 #if !defined(_WIN32)
@@ -1027,8 +1079,19 @@ TEST_CASE("runtime seam: a table with a row that does not parse leaves the mount
         CHECK(f.network_mounts.empty()); // the mounts of the rows that did parse are not used
         const Posture p = f.run("");
         CHECK(has_token(p, "mountinfo:unreadable"));
-        CHECK(std::count(f.stat_calls.begin(), f.stat_calls.end(), "/var/lib/docker") == 1); // with no table the roots are stat'd anyway
+        CHECK(std::count(f.stat_calls.begin(), f.stat_calls.end(), "/var/lib/docker") == 0); // with no table no root is stat'd
     }
+
+    // the kept-mount bound of the shared reader: 16,384 network mounts are a whole table, 16,385 are an unreadable one
+    Fake at = fake_over(yuzu::test::network_mount_lines(yuzu::shared::fs_walk::kMaxKeptMounts));
+    CHECK_FALSE(at.mountinfo_unreadable);
+    CHECK(at.network_mounts.size() == yuzu::shared::fs_walk::kMaxKeptMounts);
+    Fake over = fake_over(yuzu::test::network_mount_lines(yuzu::shared::fs_walk::kMaxKeptMounts + 1));
+    CHECK(over.mountinfo_unreadable);
+    CHECK(over.network_mounts.empty());
+    static_cast<void>(over.run(""));
+    for (const char* data_root : {"/var/lib/docker", "/var/lib/containers", "/var/lib/containerd"})
+        CHECK(std::count(over.stat_calls.begin(), over.stat_calls.end(), data_root) == 0);
 }
 #endif
 

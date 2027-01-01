@@ -5,6 +5,8 @@
 /// means for the request that drew it, under the rules of that request's definition. It also
 /// reads the values a definition asks to keep (extraction) and, with the Retry-After reader
 /// (outbound_retry_after.hpp), states the vendor's request to slow down as a fact.
+/// evaluate_probe reads the answer to a probe (a read that declares `matches`) as a finding: none,
+/// one or many records carrying a request's wire key.
 ///
 /// Pure: no I/O, no clock (`now` is passed in), no store, no transport and no secret type. The
 /// response is borrowed for one call. The evaluator keeps no state, so it may be called from
@@ -23,11 +25,17 @@
 ///      condition holds decides. A rule with a pointer needs the response body as strict JSON
 ///      (parse_strict, at most kMaxResponseBodyBytes), parsed at most once; the rules parse it
 ///      only when such a rule is reached (extraction parses it too, when a spec reads a JSON
-///      pointer). If the body is not usable (empty, not identity-encoded, or refused by the
-///      parser), the rule cannot be decided and the evaluation stops: a mutation with a 2xx status
-///      is `EffectAssumed`, any other status on a mutation is `Ambiguous`, a read is `ReadFailed`,
-///      and `undecidable` is set. A rule whose status range does not hold the status is skipped
-///      and never stops the evaluation, whatever the body.
+///      pointer or a first element). If the body is not usable (empty, not identity-encoded, or
+///      refused by the parser), the rule cannot be decided and the evaluation stops: a mutation
+///      with a 2xx status is `EffectAssumed` when no rule for that status has `when` and
+///      `Ambiguous` when one has, any other status on a mutation is `Ambiguous`, a read is
+///      `ReadFailed`, and `undecidable` is set. A rule whose status range does not hold the status
+///      is skipped and never stops the evaluation, whatever the body. A rule with `when` needs the
+///      body in the same way, and its conditions must hold as well as its pointer. The rule's own
+///      `pointer` is read first: when it does not match, `when` is not read. A false condition
+///      makes the rule not match even when another is in doubt. Otherwise a condition in doubt (see
+///      outbound_conditions.hpp) stops the evaluation exactly as an unusable body does: no later
+///      rule, not-processed status or table row is consulted.
 ///   2. A mutation whose not-processed list holds the status is `NoEffect`.
 ///   3. Otherwise a fixed table by status. On a mutation only a rule can say `Delivered`: a 2xx or
 ///      3xx status no rule matched is `EffectAssumed`; 401 is `AuthFailed`; 429 is `Throttled`; any
@@ -51,8 +59,9 @@
 /// `rule_index`; an effect outside the enum gives `Ambiguous`. The rules, the not-processed list
 /// and the table are not consulted, nothing is extracted, and Retry-After (step 0) is still read.
 /// Every refusal of the validator does this, among them: a not-processed status outside 400-599
-/// or ambiguous-only; a 2xx rule that says `Rejected`, `AuthFailed` or `Throttled` with no
-/// pointer; `Delivered` outside 2xx; a rule whose range reaches outside 100-599; a no-effect
+/// or ambiguous-only; a 2xx rule that says `AuthFailed` or `Throttled`; a 2xx rule that says
+/// `Rejected` with no pointer and no `eq` or `in` condition on a pointer, or `Ambiguous` with no
+/// condition; `Delivered` outside 2xx; a rule whose range reaches outside 100-599; a no-effect
 /// outcome on an ambiguous-only status or a 3xx; `EffectAssumed` outside 3xx; a rule outcome
 /// outside the enum; `Ambiguous` or `EffectAssumed` in a read; a not-processed list or an
 /// extraction on a read; a pointer whose parsed and text halves disagree. A definition that
@@ -64,9 +73,17 @@
 /// the vendor did: a caller that catches it records the mutation as `Ambiguous` and never retries
 /// it.
 ///
-/// The two enum dispatches of this file, `to_contract` and `extract_one`, are exhaustive switches
-/// with no default: a new enumerator is a compiler warning (-Wswitch) and a failed static_assert
-/// on its kRows table.
+/// A read that declares `matches` (a probe of a probe-and-reconcile mutation) is not a plain read:
+/// evaluate_response never says `Delivered` for it, because the answer to such a read is a count
+/// of matching records and means nothing until evaluate_probe has checked every row. Where
+/// the rules or the table would say `Delivered`, evaluate_response says `ReadFailed` with
+/// `undecidable` set, `by_rule` false and no `rule_index`; every other outcome (AuthFailed,
+/// Throttled, Rejected, ReadFailed) is as it would be for any read. evaluate_probe is the entry
+/// point for such a read; see its comment.
+///
+/// The three enum dispatches of this file, `to_contract`, `extract_one` and `probe_finding_name`,
+/// are exhaustive switches with no default: a new enumerator is a compiler warning (-Wswitch) and
+/// a failed static_assert on its kRows table.
 
 #include <nlohmann/json.hpp>
 
@@ -79,6 +96,7 @@
 #include <utility>
 #include <vector>
 
+#include "outbound_conditions.hpp"
 #include "outbound_registry.hpp"
 #include "outbound_request_definition.hpp"
 #include "outbound_retry_after.hpp"
@@ -91,8 +109,9 @@ namespace yuzu::server::outbound {
 ///   AuthFailed: the credential was refused.
 ///   Throttled: the vendor asked us to slow down.
 ///   Ambiguous: the response does not settle whether the request took effect.
-///   EffectAssumed: assume the effect happened (a redirect, or a success whose reference or body
-///                  could not be read, or a transport result that says the same).
+///   EffectAssumed: assume the effect happened (a redirect, or a success whose reference could not
+///                  be read, or whose body could not when no rule for the status has conditions,
+///                  or a transport result that says the same).
 ///   NoEffect: the request did not reach the vendor, or the vendor says it did not process it.
 ///   ReadFailed: a read that did not return what it asked for.
 enum class ContractOutcome : std::uint8_t {
@@ -144,15 +163,17 @@ struct Evaluation {
     ContractOutcome outcome = ContractOutcome::Ambiguous;
     bool by_rule = false;                  ///< true only when a rule matched
     std::optional<std::size_t> rule_index; ///< set exactly when by_rule is
-    bool undecidable = false; ///< a rule needed the body and it was unusable, or fail closed
+    bool undecidable = false; ///< a rule needed the body and it was unusable, one of its
+                              ///< conditions was in doubt, or fail closed
     /// Set whenever a readable Retry-After header exists, whatever the outcome.
     std::optional<RetryAfter> retry_after;
 };
 
 /// Why one extraction gave no value. `kCount` is the number of codes, not a code.
 enum class ExtractFault : std::uint8_t {
-    Absent,      ///< no value there: a missing pointer, no usable body, a missing header, or a
-                 ///< reference whose text is empty
+    Absent,      ///< no value there: a missing pointer, no usable body, a missing header, a
+                 ///< reference whose text is empty, a list with no match, or a list whose first
+                 ///< match is not certain
     NotScalar,   ///< an object, an array, a float or null, or a boolean reference
     TooLong,     ///< more than kMaxExtractedBytes
     ControlByte, ///< a byte below 0x20 or DEL
@@ -188,10 +209,81 @@ struct ResponseVerdict {
 /// is also refused when it is a bool (NotScalar) or its text is empty (Absent): neither names a
 /// record. A ResponseHeader spec reads `headers` only, never `scope`: the first header whose name
 /// equals the spec's, ignoring case, as opaque text (never parsed as a URL or a date); none is
-/// Absent. A value is then refused as TooLong (over kMaxExtractedBytes), ControlByte (a byte below
+/// Absent. A FirstElement spec finds the first matching element of its list in `scope`
+/// (first_match, which takes its visits from `budget`) and reads `pointer` in that element by the
+/// JsonPointer rules; no match, and a match in doubt, are Absent. A value is then refused as
+/// TooLong (over kMaxExtractedBytes), ControlByte (a byte below
 /// 0x20 or DEL), or NotUtf8, in that order. A spec whose source is outside the enum gives Absent.
-[[nodiscard]] std::expected<std::string, ExtractFault>
-extract_one(const ExtractionSpec& spec, const nlohmann::json* scope, HeaderView headers);
+[[nodiscard]] std::expected<std::string, ExtractFault> extract_one(const ExtractionSpec& spec,
+                                                                   const nlohmann::json* scope,
+                                                                   HeaderView headers,
+                                                                   VisitBudget& budget);
+/// The same with a visit budget of its own, for a caller that reads one value.
+[[nodiscard]] inline std::expected<std::string, ExtractFault>
+extract_one(const ExtractionSpec& spec, const nlohmann::json* scope, HeaderView headers) {
+    VisitBudget budget;
+    return extract_one(spec, scope, headers, budget);
+}
+
+/// What a probe found: no row for our key, exactly one, or more than one.
+enum class ProbeFinding : std::uint8_t { None, One, Many, kCount };
+
+[[nodiscard]] constexpr std::string_view probe_finding_name(ProbeFinding f) noexcept {
+    switch (f) {
+    case ProbeFinding::None:
+        return "none";
+    case ProbeFinding::One:
+        return "one";
+    case ProbeFinding::Many:
+        return "many";
+    case ProbeFinding::kCount:
+        break;
+    }
+    return "unknown";
+}
+/// The spelling rows_complete reads, as for every other enum of the engine.
+[[nodiscard]] constexpr std::string_view name(ProbeFinding f) noexcept {
+    return probe_finding_name(f);
+}
+
+/// The verdict on one probe response.
+///   evaluation: the verdict under the read's rules and table, as evaluate_response gives it for
+///               any read, except that a 2xx answer that is not a complete, checked list, and
+///               a refused definition or wire key at any status, is `ReadFailed` with
+///               `undecidable` set (and `by_rule` false, no `rule_index`).
+///   finding:    set exactly when `evaluation.outcome` is `Delivered`.
+///   reference:  set only for `One` and only when the definition declares a `reference_pointer`
+///               whose value could be read.
+///   reference_fault: set only for `One`, when a `reference_pointer` is declared and its value
+///               could not be read; the finding stays `One`, with no reference.
+struct ProbeVerdict {
+    Evaluation evaluation;
+    std::optional<ProbeFinding> finding;
+    std::optional<std::string> reference;
+    std::optional<ExtractFault> reference_fault;
+};
+
+/// The verdict on the answer to a probe: the read `def` declares with `matches`, sent to find the
+/// request that carried `wire_key`. The answer is a finding (`None`, `One` or `Many`) only when
+/// ALL of these hold; otherwise there is no finding, and the outcome is `ReadFailed`, undecidable,
+/// except where the second item passes another outcome through:
+///   - `def` passes validate_definition, declares `matches`, and `wire_key` is a wire key
+///     (is_wire_key);
+///   - the read's own rules and table say `Delivered` (any other outcome, `AuthFailed`,
+///     `Throttled`, `Rejected` or the table's `ReadFailed`, is passed through unchanged, and a rule
+///     that cannot be decided because the body is unusable is `ReadFailed`, undecidable);
+///   - the status is exactly 200 (another 2xx, 206 included, is not a complete list);
+///   - the body is usable (identity-encoded, non-empty, strict JSON) and `result_pointer` holds an
+///     array;
+///   - EVERY element of that array is an object whose `key_pointer` is a string equal to
+///     `wire_key`, byte for byte. A vendor that ignores a filter it does not know answers rows of
+///     other requests, and those must never read as "none", "one" or "many".
+/// An empty array is `None`, one element `One`, more than one `Many`. For `One` the
+/// `reference_pointer`, when declared, is read from that element by extract_one's rules for a
+/// reference. Retry-After is read from the headers whatever the outcome. Reads the response only;
+/// no I/O. Needs `ctx` for Retry-After as evaluate_response does.
+[[nodiscard]] ProbeVerdict evaluate_probe(const RequestDefinition& def, std::string_view wire_key,
+                                          const CompleteResponse& response, const EvalContext& ctx);
 
 // --- contract rows ---------------------------------------------------------------------------
 // One table per enum that this file dispatches on. rows_complete proves each enumerator has a row
@@ -227,7 +319,23 @@ inline constexpr ContractRow kRowsExtractionSource[] = {
     {static_cast<std::uint8_t>(ExtractionSource::ResponseHeader),
      "T-SWEEP extraction source: every source extracts",
      "T-EXT extraction source: faults per source"},
+    {static_cast<std::uint8_t>(ExtractionSource::FirstElement),
+     "T-SWEEP extraction source: every source extracts",
+     "T-EXT extraction source: faults per source"},
 };
 static_assert(rows_complete<ExtractionSource>(kRowsExtractionSource));
+
+inline constexpr ContractRow kRowsProbeFinding[] = {
+    {static_cast<std::uint8_t>(ProbeFinding::None),
+     "T-SWEEP probe finding: every finding is reached",
+     "T-PROBE probe finding: answers that are no finding"},
+    {static_cast<std::uint8_t>(ProbeFinding::One),
+     "T-SWEEP probe finding: every finding is reached",
+     "T-PROBE probe finding: answers that are no finding"},
+    {static_cast<std::uint8_t>(ProbeFinding::Many),
+     "T-SWEEP probe finding: every finding is reached",
+     "T-PROBE probe finding: answers that are no finding"},
+};
+static_assert(rows_complete<ProbeFinding>(kRowsProbeFinding));
 
 } // namespace yuzu::server::outbound

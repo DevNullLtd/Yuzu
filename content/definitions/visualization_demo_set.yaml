@@ -44,12 +44,12 @@ metadata:
       - security.vuln_scan.scan
       # Pie of Windows Defender real-time protection state.
       - security.antivirus.defender_status
-      # Pie of disk encryption protection status (BitLocker / LUKS / FileVault).
+      # Pie of volumes by encryption state (BitLocker / LUKS / FileVault).
       - security.encryption.state
       # Column chart of firewall state per profile (multi_series demo).
       - security.firewall.state
       # Pie of certificates by issuer with top-N + "Other" rollup.
-      - security.certificates.list
+      - security.certificates.discover
       # Pie of OS distribution across the fleet.
       - device.os_info.os_name
 

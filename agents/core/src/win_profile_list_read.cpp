@@ -3,7 +3,7 @@
 
 #include <yuzu/agent/win_profile_list_read.hpp>
 
-#include "win_bounded_run.hpp"
+#include "bounded_run.hpp"
 
 #ifdef _WIN32
 
@@ -24,7 +24,7 @@ namespace yuzu::agent::win {
 namespace {
 
 // Process-wide: one read in flight.
-SingleFlightSlot& g_profile_list_slot = detail::new_slot();
+SingleFlightSlot& g_profile_list_slot = bounded_run::new_slot();
 
 #ifdef _WIN32
 
@@ -68,13 +68,13 @@ ProfileListRead read_raw() {
 // The driver is instantiated here so every byte the detached thread runs is agent-core text.
 
 ProfileListRead read_profile_list(std::chrono::milliseconds deadline) {
-    return detail::run_bounded_read<ProfileListRead>(g_profile_list_slot, deadline, "profile_list",
+    return bounded_run::run_bounded_read<ProfileListRead>(g_profile_list_slot, deadline, "profile_list",
                                                      [] { return read_raw(); });
 }
 
 ProfileListRead read_profile_list_for_test(std::chrono::milliseconds deadline,
                                            const std::function<ProfileListRead()>& reader) {
-    return detail::run_bounded_read<ProfileListRead>(g_profile_list_slot, deadline, "profile_list", reader);
+    return bounded_run::run_bounded_read<ProfileListRead>(g_profile_list_slot, deadline, "profile_list", reader);
 }
 
 } // namespace yuzu::agent::win

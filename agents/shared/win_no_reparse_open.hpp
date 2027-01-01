@@ -52,9 +52,11 @@
 // on its own: the verified root handle, so a bare drive root can be listed. Its answer is `ok` or
 // `refused` only, and its CreateFileW has no deadline.
 //
-// The Windows body is `#ifdef _WIN32`; `drive_relative_name`, `is_drive_letter` and
-// `root_attributes_accepted` are pure and above the guard so every OS tests them.
+// The Windows body is `#ifdef _WIN32`; `drive_relative_name` and `root_attributes_accepted` are pure and above the
+// guard, and `is_drive_letter` is pure in win_drive_letter.hpp, so every OS tests them.
 #pragma once
+
+#include <win_drive_letter.hpp> // yuzu::win::is_drive_letter
 
 #include <cstddef>
 #include <cstdint>
@@ -62,11 +64,6 @@
 #include <string>
 
 namespace yuzu::win {
-
-/// An ASCII drive letter, `A` to `Z` or `a` to `z`: the one letter rule of this opener.
-[[nodiscard]] constexpr bool is_drive_letter(wchar_t c) noexcept {
-    return (c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z');
-}
 
 /// The check on the bare root's own handle: the attribute query succeeded, the handle is a directory
 /// (0x10, FILE_ATTRIBUTE_DIRECTORY) and not a reparse point (0x400, FILE_ATTRIBUTE_REPARSE_POINT).
@@ -386,6 +383,21 @@ open_file_no_reparse(const std::wstring& path,
     // No SYNCHRONIZE, and so no kFileSynchronousIoNonalert (which would need it).
     return open_below_root(path, DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            kFileNonDirectoryFile | kFileOpenReparsePoint);
+}
+
+/// Open the file at the absolute NT name `name` (`\Device\HarddiskVolume3\...`, as the kernel names
+/// a mapping) for its attributes only, with no reparse point followed anywhere in the name (a leaf
+/// reparse point opens as itself). The handle can read no byte of the file, recall none of it and
+/// refuse no other program a read, write, rename or delete. The caller says which device names it
+/// may pass; a name that does not start with `\` is `refused` with no call made. The status mapping
+/// is the file open's.
+[[nodiscard]] inline NoReparseOpenResult open_nt_name_for_attributes(const std::wstring& name) {
+    using namespace no_reparse_detail;
+    if (name.empty() || name.front() != L'\\')
+        return {};
+    return open_relative(nullptr, name, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, kFileOpen,
+                         kFileNonDirectoryFile | kFileSynchronousIoNonalert | kFileOpenReparsePoint);
 }
 
 /// ONE component to create or open inside a held directory: no separator, no stream colon, no

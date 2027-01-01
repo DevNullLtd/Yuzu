@@ -78,7 +78,7 @@ inline constexpr std::int64_t kMcpDefaultLimit = 20;
 
 /// The byte budget of one page's ROWS, per surface (compile-time constants, not flags). The sum of
 /// `row_wire_bytes` over the rows a page serves stays within it, except that a page ALWAYS serves its
-/// first row (one row is at most about 180 KB with worst-case JSON control-byte escaping, so the
+/// first row (one row is at most about 250 KB with worst-case JSON control-byte escaping, so the
 /// first row of a page cannot wedge a walk, and a row is never truncated). REST serves the rows
 /// once; the MCP `tool_result` emits the payload twice (as `content[0].text`, escaped, and as
 /// `structuredContent`), so its budget is smaller. The whole response body is the budget plus the

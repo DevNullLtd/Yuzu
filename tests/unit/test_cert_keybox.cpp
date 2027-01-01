@@ -12,7 +12,7 @@
  *  - the whole-file test in split_keybox: "whole file", "K1", "truncation".
  *  - the secret flag and the secret packet of a keyblock: "secret".
  *  - a blob version other than 1 and an X.509 blob are counted in `unsupported` and skipped: "types and versions", "an
- *    X.509 blob".
+ *    X.509 blob"; a keyblock of a key version the decoder does not read is kept: "a keyblock of a key version".
  *  - the keybox magic (type 1 and version 1): "a header-only keybox is whole".
  */
 
@@ -23,6 +23,7 @@
 #include <cert_x509.hpp>
 
 #include "cert_ssh_openpgp_fixtures.hpp"
+#include "secret_wipe_probe.hpp"
 
 #include <algorithm>
 #include <set>
@@ -45,19 +46,19 @@ Bytes bytes_of(std::span<const unsigned char> s) {
 Bytes cat(std::initializer_list<Bytes> parts) {
     return bld::cat(parts);
 }
-std::string id_of(const std::string& bytes) {
+std::string id_of(std::string_view bytes) {
     return cert::object_id({reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size()});
 }
 std::vector<std::string> ids(const cert::KeyboxSplit& s) {
     std::vector<std::string> out;
     for (const auto& c : s.certs)
-        out.push_back(id_of(c.bytes));
+        out.push_back(id_of(c.bytes.view()));
     return out;
 }
-cert::ObjectRecord decode(const std::string& bytes) {
+cert::ObjectRecord decode(std::string_view bytes) {
     return cert::decode_openpgp({reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size()},
                                 [](std::span<const unsigned char> d) {
-                                    return yuzu::cert_x509::detail::digest_hex(EVP_sha1(), d);
+                                    return yuzu::cert_x509::digest_hex(EVP_sha1(), d);
                                 });
 }
 std::string value(const cert::ObjectRecord& r, std::string_view key) {
@@ -147,7 +148,7 @@ TEST_CASE("cert_keybox: parity with gpg: the container-written keybox gives its 
     const fx::PgpKeyFixture* want[] = {&fx::kAlice, &fx::kBob};
     for (std::size_t i = 0; i < 2; ++i) {
         CAPTURE(i);
-        const auto rec = decode(s.certs[i].bytes);
+        const auto rec = decode(s.certs[i].bytes.view());
         REQUIRE(rec.decode == cert::DecodeStatus::ok);
         CHECK(rec.kind == cert::Kind::openpgp);
         CHECK(value(rec, "openpgp.fingerprint") == want[i]->fingerprint);
@@ -170,7 +171,7 @@ TEST_CASE("cert_keybox: the same key in a keybox and in an export is the same ob
         const auto from_export = cert::split_openpgp_keyring(sp(export_bytes), 4);
         REQUIRE(from_export.certs.size() == 1);
         // `gpg --list-packets` of the export: the packets it holds are the packets the keybox's keyblock holds
-        CHECK(id_of(s.certs[i].bytes) == id_of(from_export.certs[0].bytes));
+        CHECK(id_of(s.certs[i].bytes.view()) == id_of(from_export.certs[0].bytes.view()));
     }
 }
 
@@ -180,14 +181,14 @@ TEST_CASE("cert_keybox: an X.509 blob beside OpenPGP keys is counted and never d
     CHECK(s.refused == 0);
     CHECK(s.unsupported == 1);
     REQUIRE(s.certs.size() == 1);
-    CHECK(value(decode(s.certs[0].bytes), "openpgp.fingerprint") == fx::kAlice.fingerprint);
+    CHECK(value(decode(s.certs[0].bytes.view()), "openpgp.fingerprint") == fx::kAlice.fingerprint);
     // no octet of the X.509 keyblock, and none of its subject, is in any object, field or property
     const auto& x509 = fx::kKeyboxWithX509.blobs.back();
     REQUIRE(x509.type == 3);
     const Bytes keyblock(file.begin() + static_cast<std::ptrdiff_t>(x509.offset + x509.keyblock_off),
                          file.begin() + static_cast<std::ptrdiff_t>(x509.offset + x509.keyblock_off + x509.keyblock_len));
     const std::string window(keyblock.begin() + 40, keyblock.begin() + 72);
-    const std::string all = s.certs[0].bytes;
+    const std::string all(s.certs[0].bytes.view());
     CHECK(all.find(window) == std::string::npos);
     const auto rec = decode(all);
     for (const auto& f : rec.fields)
@@ -384,7 +385,7 @@ TEST_CASE("cert_keybox: the budget: a cut before the secret packet delivers noth
     // CONSTRUCTED: the secret key packet is filler of tag 5, placed last so every cut point is before it
     const Bytes secret_packet = bld::packet(5, Bytes(20, 's'));
     const Bytes file = cat({kbx_header(), kbx_blob(2, 1, 0, kAliceKeyblock), kbx_blob(2, 1, 0, cat({kBobKeyblock, secret_packet}))});
-    auto count = cert::production_budget({}, {});
+    auto count = cert::production_budget({});
     const auto whole = cert::frame_keybox(sp(file), cert::kMaxKeyboxBlobs, count);
     REQUIRE(whole.whole);
     REQUIRE(whole.secret_seen);
@@ -403,7 +404,7 @@ TEST_CASE("cert_keybox: the budget: a cut before the secret packet delivers noth
 TEST_CASE("cert_keybox: the budget: a stop in the split of a whole, secret-free file keeps the certificates split so far",
           "[cert_keybox][budget]") {
     const Bytes file = cat({kbx_header(), kbx_blob(2, 1, 0, kAliceKeyblock), kbx_blob(2, 1, 0, kBobKeyblock)});
-    auto count = cert::production_budget({}, {});
+    auto count = cert::production_budget({});
     const auto both = cert::split_keybox(sp(file), count);
     REQUIRE(both.certs.size() == 2);
     cert::Budget budget(cert::BudgetLimits{.steps = count.steps() - 1}, {}, std::nullopt, {});
@@ -439,7 +440,21 @@ TEST_CASE("cert_keybox: types and versions: an unknown type and a blob version o
     CHECK(s.unsupported == 2);
     CHECK(s.refused == 0);
     REQUIRE(s.certs.size() == 1);
-    CHECK(value(decode(s.certs[0].bytes), "openpgp.fingerprint") == fx::kBob.fingerprint);
+    CHECK(value(decode(s.certs[0].bytes.view()), "openpgp.fingerprint") == fx::kBob.fingerprint);
+}
+
+TEST_CASE("cert_keybox: a keyblock of a key version the decoder does not read is a certificate with its bytes, not a gap", "[cert_keybox]") {
+    // CONSTRUCTED: Alice's keyblock with the version octet of its primary key packet changed to 5
+    Bytes v5 = kAliceKeyblock;
+    v5[cert::next_packet(sp(v5), 0)->header] = 5;
+    const auto s = split(cat({kbx_header(), kbx_blob(2, 1, 0, v5), kbx_blob(2, 1, 0, kBobKeyblock)}));
+    CHECK(s.unsupported == 0);
+    CHECK(s.refused == 0);
+    REQUIRE(s.certs.size() == 2);
+    CHECK(s.certs[0].bytes.size() == v5.size());
+    CHECK(s.certs[0].blob == 1);
+    CHECK(decode(s.certs[0].bytes.view()).decode == cert::DecodeStatus::unsupported);
+    CHECK(decode(s.certs[1].bytes.view()).decode == cert::DecodeStatus::ok);
 }
 
 TEST_CASE("cert_keybox: metadata: GnuPG's index, trust data and checksum never reach an object", "[cert_keybox]") {
@@ -452,8 +467,8 @@ TEST_CASE("cert_keybox: metadata: GnuPG's index, trust data and checksum never r
     REQUIRE(sb.certs.size() == 2);
     for (std::size_t i = 0; i < 2; ++i) {
         CHECK(sa.certs[i].bytes == sb.certs[i].bytes);
-        const auto ra = decode(sa.certs[i].bytes);
-        const auto rb = decode(sb.certs[i].bytes);
+        const auto ra = decode(sa.certs[i].bytes.view());
+        const auto rb = decode(sb.certs[i].bytes.view());
         CHECK(ra.id == rb.id);
         REQUIRE(ra.fields.size() == rb.fields.size());
         for (std::size_t k = 0; k < ra.fields.size(); ++k)
@@ -487,4 +502,19 @@ TEST_CASE("cert_keybox: truncation: the parity fixture cut at every octet gives 
             CHECK(s.refused == 1);
         }
     }
+}
+
+TEST_CASE("cert_keybox: the bytes of a split certificate are wiped when the split is destroyed", "[cert_keybox][wipe]") {
+    const Bytes file = bytes_of(fx::kKeyboxTwoKeys.binary);
+    const yuzu::test::WipeProbe probe;
+    const char* block = nullptr;
+    std::size_t capacity = 0;
+    {
+        const auto s = split(file);
+        REQUIRE_FALSE(s.certs.empty());
+        block = s.certs[0].bytes.data();
+        capacity = s.certs[0].bytes.capacity();
+        CHECK(yuzu::test::WipeProbe::records_of(block).empty()); // held while the split lives
+    }
+    CHECK(yuzu::test::WipeProbe::wiped_once(block, capacity));
 }

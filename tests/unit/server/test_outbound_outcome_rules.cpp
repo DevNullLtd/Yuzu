@@ -54,6 +54,29 @@ OutcomeRule lit_rule(std::uint16_t lo, std::uint16_t hi, std::string_view p, Rul
     return OutcomeRule{lo, hi, ptr(p), std::move(lit), o};
 }
 
+/// A rule with conditions and no pointer of its own.
+OutcomeRule when_rule(std::uint16_t lo, std::uint16_t hi, std::vector<Condition> when,
+                      RuleOutcome o) {
+    OutcomeRule r = status_rule(lo, hi, o);
+    r.when = std::move(when);
+    return r;
+}
+Condition cond(std::string_view p, ConditionOp op, RuleLiteral value) {
+    Condition c;
+    c.pointer = ptr(p);
+    c.op = op;
+    c.values = {std::move(value)};
+    return c;
+}
+/// How many elements of /items have the /state `state`, compared with `n`.
+Condition count_cond(std::string state, ConditionOp op, std::int64_t n) {
+    Condition c;
+    c.count = ElementMatch{ptr("/items"), ptr("/state"), std::move(state)};
+    c.op = op;
+    c.values = {n};
+    return c;
+}
+
 ExtractionSpec json_spec(std::string name, std::string_view p, bool reference = false) {
     ExtractionSpec e;
     e.name = std::move(name);
@@ -143,6 +166,60 @@ void check_unmatched(const Got& g, Out want) {
     CHECK_FALSE(g.undecidable);
 }
 
+// --- probe fixtures ---------------------------------------------------------------------------
+
+constexpr std::string_view kKey = "abc123";
+
+/// A valid probe read: it filters on the key and matches rows under /result by their /ref.
+RequestDefinition probe_read(std::vector<OutcomeRule> rules = {},
+                             std::optional<std::string_view> reference = "/id",
+                             std::string_view result = "/result") {
+    RequestDefinition d;
+    d.id = "find_record";
+    d.effect = Effect::Read;
+    d.method = HttpMethod::Get;
+    d.path_segments = {Constant{"records"}};
+    d.query = {QueryParam{"filter", KeyFilter{"ref"}}, QueryParam{"limit", Constant{"2"}}};
+    d.rules = std::move(rules);
+    ProbeMatch m{ptr(result), ptr("/ref"), std::nullopt};
+    if (reference.has_value())
+        m.reference_pointer = ptr(*reference);
+    d.matches = std::move(m);
+    const auto fault = validate_definition(d);
+    INFO("fixture fault at " << (fault ? fault->where : ""));
+    REQUIRE_FALSE(fault.has_value());
+    return d;
+}
+
+ProbeVerdict probe(const RequestDefinition& d, const Resp& r, std::string_view key = kKey) {
+    return evaluate_probe(
+        d, key, CompleteResponse{r.status, HeaderView{r.headers}, r.body, r.not_identity}, ctx());
+}
+ProbeVerdict probe(const RequestDefinition& d, int status, std::string body,
+                   std::string_view key = kKey) {
+    return probe(d, Resp{status, std::move(body), {}, false}, key);
+}
+
+/// The answer is no finding: ReadFailed, undecidable, no rule named, nothing else set.
+void check_no_finding(const ProbeVerdict& v) {
+    CHECK(v.evaluation.outcome == Out::ReadFailed);
+    CHECK(v.evaluation.undecidable);
+    CHECK_FALSE(v.evaluation.by_rule);
+    CHECK_FALSE(v.evaluation.rule_index.has_value());
+    CHECK_FALSE(v.finding.has_value());
+    CHECK_FALSE(v.reference.has_value());
+    CHECK_FALSE(v.reference_fault.has_value());
+}
+
+/// A passed-through verdict: not Delivered, undecidable not set, no finding.
+void check_passed_through(const ProbeVerdict& v, Out want) {
+    CHECK(v.evaluation.outcome == want);
+    CHECK_FALSE(v.evaluation.undecidable);
+    CHECK_FALSE(v.finding.has_value());
+    CHECK_FALSE(v.reference.has_value());
+    CHECK_FALSE(v.reference_fault.has_value());
+}
+
 } // namespace
 
 TEST_CASE("T21 rules: first match wins, rule_index, by_rule", "[outbound_outcome]") {
@@ -170,6 +247,198 @@ TEST_CASE("T21 rules: first match wins, rule_index, by_rule", "[outbound_outcome
 
     // No rule matched: by_rule is false, there is no rule index.
     check_unmatched(got(mutation({}), 200), Out::EffectAssumed);
+}
+
+TEST_CASE("when: a true condition decides, a false one falls through, doubt stops",
+          "[outbound_outcome]") {
+    // A later rule and the status table both say "delivered" or "assumed": what doubt must not
+    // reach.
+    const auto d = mutation({when_rule(200, 200, {cond("/state", ConditionOp::Equal, "failed"s)},
+                                       RuleOutcome::Rejected),
+                             status_rule(200, 200, RuleOutcome::Delivered)});
+    const auto yes = got(d, 200, R"({"state":"failed"})");
+    CHECK(yes.outcome == Out::Rejected);
+    CHECK(yes.rule_index == std::optional<std::size_t>{0});
+    CHECK_FALSE(yes.undecidable);
+    for (const char* body : {R"({"state":"ok"})", R"({"state":null})", "{}"}) {
+        INFO(body);
+        const auto no = got(d, 200, body);
+        CHECK(no.outcome == Out::Delivered);
+        CHECK(no.rule_index == std::optional<std::size_t>{1});
+    }
+    for (const char* body : {R"({"state":7})", R"({"state":{}})", "[]", "7", "", "not json"}) {
+        INFO(body);
+        const auto doubt = got(d, 200, body);
+        CHECK(doubt.outcome == Out::Ambiguous);
+        CHECK(doubt.undecidable);
+        CHECK_FALSE(doubt.by_rule);
+        CHECK_FALSE(doubt.rule_index.has_value());
+    }
+    // Another status never reads the body.
+    check_unmatched(got(d, 500, "not json"), Out::Ambiguous);
+}
+
+TEST_CASE("when: a success that a condition cannot be read from is ambiguous, whatever the order",
+          "[outbound_outcome]") {
+    const auto delivered =
+        when_rule(200, 200, {count_cond("failed", ConditionOp::Equal, 0)}, RuleOutcome::Delivered);
+    const auto rejected =
+        when_rule(200, 200, {cond("/state", ConditionOp::Equal, "failed"s)}, RuleOutcome::Rejected);
+    std::string long_list = R"({"state":"done","items":[)";
+    for (int i = 0; i < 1'001; ++i)
+        long_list += i == 0 ? R"({"state":"ok"})" : R"(,{"state":"ok"})";
+    long_list += "]}";
+    const auto unclear = [](const Got& e) {
+        return e.outcome == Out::Ambiguous && e.undecidable && !e.by_rule;
+    };
+    // The delivered rule first: a list it cannot read hides the refusal after it, and is unclear.
+    const auto first = mutation({delivered, rejected});
+    CHECK(unclear(got(first, 200, R"({"state":"failed","items":"x"})")));
+    CHECK(unclear(got(first, 200, R"({"state":"done","items":[{}]})")));
+    CHECK(unclear(got(first, 200, long_list)));
+    // The refusal first: it decides before the list is read.
+    const auto last = mutation({rejected, delivered});
+    CHECK(got(last, 200, R"({"state":"failed","items":"x"})").outcome == Out::Rejected);
+    CHECK(unclear(got(last, 200, R"({"state":"done","items":"x"})")));
+    // A rule with a pointer and no conditions assumes the effect when the body is not usable; with
+    // conditions beside the pointer it does not.
+    auto rule = lit_rule(200, 200, "/ok", true, RuleOutcome::Delivered);
+    CHECK(got(mutation({rule}), 200, "not json").outcome == Out::EffectAssumed);
+    rule.when = {cond("/n", ConditionOp::Equal, std::int64_t{1})};
+    CHECK(unclear(got(mutation({rule}), 200, "not json")));
+}
+
+TEST_CASE("when: an unusable 2xx body is unclear when any rule for the status has conditions",
+          "[outbound_outcome]") {
+    const auto refusal = lit_rule(200, 200, "/error", true, RuleOutcome::Rejected);
+    const auto delivered =
+        when_rule(200, 200, {count_cond("failed", ConditionOp::Equal, 0)}, RuleOutcome::Delivered);
+    for (const char* body : {"", "<html>", R"({"items":[],"items":[]})"}) {
+        INFO(body);
+        for (const auto& d : {mutation({refusal, delivered}), mutation({delivered, refusal})}) {
+            const auto e = got(d, 200, body);
+            CHECK(e.outcome == Out::Ambiguous);
+            CHECK(e.undecidable);
+            CHECK_FALSE(e.by_rule);
+        }
+        // Conditions on another status say nothing of this one.
+        auto other = delivered;
+        other.status_lo = other.status_hi = 201;
+        CHECK(got(mutation({refusal, other}), 200, body).outcome == Out::EffectAssumed);
+    }
+    // A readable body is judged by the rules in order.
+    CHECK(got(mutation({refusal, delivered}), 200, R"({"error":true,"items":[]})").outcome ==
+          Out::Rejected);
+    CHECK(got(mutation({refusal, delivered}), 200, R"({"items":[]})").outcome == Out::Delivered);
+}
+
+TEST_CASE("when: refusal, unclear and delivered rules in the order the pack page shows",
+          "[outbound_outcome]") {
+    Condition done = cond("/state", ConditionOp::InSet, "done"s);
+    done.values.push_back("closed"s);
+    const auto d =
+        mutation({when_rule(200, 200, {cond("/state", ConditionOp::Equal, "failed"s)},
+                            RuleOutcome::Rejected),
+                  when_rule(200, 200, {count_cond("failed", ConditionOp::Greater, 0)},
+                            RuleOutcome::Ambiguous),
+                  when_rule(200, 200, {done, count_cond("failed", ConditionOp::Equal, 0)},
+                            RuleOutcome::Delivered)});
+    CHECK(got(d, 200, R"({"state":"failed","items":"x"})").outcome == Out::Rejected);
+    CHECK(got(d, 200, R"({"state":"done","items":[{"state":"failed"}]})").outcome ==
+          Out::Ambiguous);
+    CHECK(got(d, 200, R"({"state":"done","items":[{}]})").outcome == Out::Ambiguous);
+    CHECK(got(d, 200, R"({"state":"closed","items":[{"state":"ok"}]})").outcome == Out::Delivered);
+    // A state no rule names, and an answer with no list, match no rule.
+    check_unmatched(got(d, 200, R"({"state":"new","items":[]})"), Out::EffectAssumed);
+    check_unmatched(got(d, 200, R"({"state":"done"})"), Out::EffectAssumed);
+}
+
+TEST_CASE("when: a rule may call a success ambiguous", "[outbound_outcome]") {
+    const auto d = mutation({when_rule(200, 200, {count_cond("failed", ConditionOp::Greater, 0)},
+                                       RuleOutcome::Ambiguous),
+                             status_rule(200, 200, RuleOutcome::Delivered)});
+    const auto partly = got(d, 200, R"({"items":[{"state":"ok"},{"state":"failed"}]})");
+    CHECK(partly.outcome == Out::Ambiguous);
+    CHECK(partly.by_rule);
+    CHECK_FALSE(partly.undecidable);
+    CHECK(got(d, 200, R"({"items":[{"state":"ok"}]})").outcome == Out::Delivered);
+}
+
+TEST_CASE("when: doubt on a status that is not a success is ambiguous, and on a read failed",
+          "[outbound_outcome]") {
+    const auto when = std::vector{cond("/code", ConditionOp::Equal, std::int64_t{4})};
+    const auto m = mutation({when_rule(400, 400, when, RuleOutcome::Rejected),
+                             status_rule(400, 400, RuleOutcome::Rejected)});
+    CHECK(got(m, 400, R"({"code":4})").outcome == Out::Rejected);
+    const auto doubt = got(m, 400, R"({"code":"4"})");
+    CHECK(doubt.outcome == Out::Ambiguous);
+    CHECK(doubt.undecidable);
+
+    const auto r = read({when_rule(200, 200, when, RuleOutcome::Delivered)});
+    CHECK(got(r, 200, R"({"code":4})").outcome == Out::Delivered);
+    const auto failed = got(r, 200, R"({"code":"4"})");
+    CHECK(failed.outcome == Out::ReadFailed);
+    CHECK(failed.undecidable);
+}
+
+TEST_CASE("when: stands beside the rule's own pointer, and both must hold", "[outbound_outcome]") {
+    auto rule = lit_rule(200, 200, "/ok", true, RuleOutcome::Delivered);
+    rule.when = {cond("/n", ConditionOp::GreaterOrEqual, std::int64_t{2})};
+    const auto d = mutation({rule});
+    CHECK(got(d, 200, R"({"ok":true,"n":2})").by_rule);
+    check_unmatched(got(d, 200, R"({"ok":true,"n":1})"), Out::EffectAssumed);
+    // The pointer is read first: when it does not match, a condition in doubt is not consulted.
+    check_unmatched(got(d, 200, R"({"ok":false,"n":"2"})"), Out::EffectAssumed);
+    CHECK(got(d, 200, R"({"ok":true,"n":"2"})").undecidable);
+}
+
+TEST_CASE("when: a partly failed list is an assumed effect, and a list in doubt says neither",
+          "[outbound_outcome]") {
+    const auto d = mutation(
+        {when_rule(
+             200, 200,
+             {count_cond("failed", ConditionOp::Equal, 0), cond("/done", ConditionOp::Equal, true)},
+             RuleOutcome::Delivered),
+         when_rule(200, 200, {cond("/done", ConditionOp::Equal, false)}, RuleOutcome::Rejected)});
+    CHECK(got(d, 200, R"({"done":true,"items":[{"state":"ok"}]})").outcome == Out::Delivered);
+    CHECK(got(d, 200, R"({"done":true,"items":[]})").outcome == Out::Delivered);
+    check_unmatched(got(d, 200, R"({"done":true,"items":[{"state":"failed"}]})"),
+                    Out::EffectAssumed);
+    check_unmatched(got(d, 200, R"({"done":true})"), Out::EffectAssumed); // no list is not zero
+    CHECK(got(d, 200, R"({"done":true,"items":[{}]})").undecidable);
+    // A false condition beside the doubt settles that rule, and the next one is read.
+    CHECK(got(d, 200, R"({"done":false,"items":[{}]})").outcome == Out::Rejected);
+}
+
+TEST_CASE("when: a reference from a first element that is not found leaves the effect assumed",
+          "[outbound_outcome]") {
+    ExtractionSpec ref = json_spec("ref", "/id", true);
+    ref.source = ExtractionSource::FirstElement;
+    ref.first = ElementMatch{ptr("/items"), ptr("/state"), "new"s};
+    const auto d = mutation({status_rule(200, 200, RuleOutcome::Delivered)}, {}, {ref});
+    const auto found =
+        eval(d, Resp{200, R"({"items":[{"state":"old","id":1},{"state":"new","id":2}]})", {}});
+    CHECK(found.evaluation.outcome == Out::Delivered);
+    CHECK(found.extracted.reference == std::optional<std::string>{"2"});
+    for (const char* body :
+         {R"({"items":[{"state":"old","id":1}]})", R"({"items":[{"id":1}]})", "{}", "not json"}) {
+        INFO(body);
+        const auto v = eval(d, Resp{200, body, {}});
+        CHECK(v.evaluation.outcome == Out::EffectAssumed);
+        CHECK_FALSE(v.extracted.reference.has_value());
+        REQUIRE(v.extracted.faults.size() == 1);
+        CHECK(v.extracted.faults[0].second == ExtractFault::Absent);
+    }
+}
+
+TEST_CASE("when: a check request reads its rules' conditions, and doubt is no finding",
+          "[outbound_outcome]") {
+    const auto d = probe_read(
+        {when_rule(200, 200, {cond("/partial", ConditionOp::Equal, true)}, RuleOutcome::Rejected)});
+    const auto one = probe(d, 200, R"({"result":[{"ref":"abc123","id":"r1"}]})");
+    CHECK(one.finding == std::optional{ProbeFinding::One});
+    check_passed_through(probe(d, 200, R"({"partial":true,"result":[]})"), Out::Rejected);
+    check_no_finding(probe(d, 200, R"({"partial":"yes","result":[]})"));
 }
 
 TEST_CASE("T22 pointer rule: absent pointer is no match, present needs not null",
@@ -1148,9 +1417,614 @@ TEST_CASE("T31e neutral definitions through evaluate_response", "[outbound_outco
     CHECK(got(lookup, 404).by_rule);
 }
 
+// --- evaluate_probe ---------------------------------------------------------------------------
+
+TEST_CASE("T-PROBE an empty array is none, one of our rows is one, two or more are many",
+          "[outbound_outcome]") {
+    const auto d = probe_read();
+
+    const auto none = probe(d, 200, R"({"result":[]})");
+    CHECK(none.evaluation.outcome == Out::Delivered);
+    CHECK_FALSE(none.evaluation.undecidable);
+    CHECK_FALSE(none.evaluation.by_rule);
+    CHECK(none.finding == std::optional<ProbeFinding>{ProbeFinding::None});
+    CHECK_FALSE(none.reference.has_value());
+    CHECK_FALSE(none.reference_fault.has_value());
+
+    const auto one = probe(d, 200, R"({"result":[{"ref":"abc123","id":"r1"}]})");
+    CHECK(one.evaluation.outcome == Out::Delivered);
+    CHECK_FALSE(one.evaluation.undecidable);
+    CHECK(one.finding == std::optional<ProbeFinding>{ProbeFinding::One});
+    CHECK(one.reference == std::optional<std::string>{"r1"});
+    CHECK_FALSE(one.reference_fault.has_value());
+
+    const auto two =
+        probe(d, 200, R"({"result":[{"ref":"abc123","id":"r1"},{"ref":"abc123","id":"r2"}]})");
+    CHECK(two.evaluation.outcome == Out::Delivered);
+    CHECK(two.finding == std::optional<ProbeFinding>{ProbeFinding::Many});
+    // A duplicate names no single record: no reference is read.
+    CHECK_FALSE(two.reference.has_value());
+    CHECK_FALSE(two.reference_fault.has_value());
+
+    const auto three =
+        probe(d, 200, R"({"result":[{"ref":"abc123"},{"ref":"abc123"},{"ref":"abc123"}]})");
+    CHECK(three.finding == std::optional<ProbeFinding>{ProbeFinding::Many});
+
+    // Other fields of a row and of the body are of no concern.
+    const auto extra =
+        probe(d, 200, R"({"meta":{"n":1},"result":[{"x":[1,2],"ref":"abc123","y":null}]})");
+    CHECK(extra.finding == std::optional<ProbeFinding>{ProbeFinding::One});
+}
+
+TEST_CASE("T-PROBE the result pointer may be the root", "[outbound_outcome]") {
+    const auto d = probe_read({}, std::nullopt, "");
+    CHECK(probe(d, 200, "[]").finding == std::optional<ProbeFinding>{ProbeFinding::None});
+    CHECK(probe(d, 200, R"([{"ref":"abc123"}])").finding ==
+          std::optional<ProbeFinding>{ProbeFinding::One});
+    CHECK(probe(d, 200, R"([{"ref":"abc123"},{"ref":"abc123"}])").finding ==
+          std::optional<ProbeFinding>{ProbeFinding::Many});
+    // The body is an object: the root is not an array.
+    check_no_finding(probe(d, 200, R"({"result":[]})"));
+    // A nested result pointer reads at depth.
+    const auto deep = probe_read({}, std::nullopt, "/a/b");
+    CHECK(probe(deep, 200, R"({"a":{"b":[{"ref":"abc123"}]}})").finding ==
+          std::optional<ProbeFinding>{ProbeFinding::One});
+    check_no_finding(probe(deep, 200, R"({"a":{"c":[]}})"));
+}
+
+TEST_CASE("T-PROBE answers that are no finding: unrelated rows", "[outbound_outcome]") {
+    const auto d = probe_read();
+    // A vendor that ignores a filter it does not know answers rows of other requests. None of
+    // these may read as none, one or many.
+    for (const char* body : {
+             R"({"result":[{"ref":"other"}]})",
+             R"({"result":[{"ref":"other1"},{"ref":"other2"}]})",
+             R"({"result":[{"ref":"other1"},{"ref":"other2"},{"ref":"other3"}]})",
+             R"({"result":[{"ref":"abc123x"}]})",
+             R"({"result":[{"id":"r1"}]})",
+         }) {
+        INFO(body);
+        check_no_finding(probe(d, 200, body));
+    }
+}
+
+TEST_CASE("T-PROBE answers that are no finding: a mix of our key and another",
+          "[outbound_outcome]") {
+    const auto d = probe_read();
+    for (const char* body : {
+             R"({"result":[{"ref":"abc123"},{"ref":"other"}]})",
+             R"({"result":[{"ref":"other"},{"ref":"abc123"}]})",
+             R"({"result":[{"ref":"abc123"},{"ref":"abc123"},{"ref":"other"}]})",
+             R"({"result":[{"ref":"abc123"},{"id":"r2"}]})",
+         }) {
+        INFO(body);
+        check_no_finding(probe(d, 200, body));
+    }
+}
+
+TEST_CASE("T-PROBE answers that are no finding: the key is missing or is not our string",
+          "[outbound_outcome]") {
+    const auto d = probe_read();
+    for (const char* body : {
+             R"({"result":[{}]})",                          // missing
+             R"({"result":[{"ref":null}]})",                // null
+             R"({"result":[{"ref":123}]})",                 // a number
+             R"({"result":[{"ref":true}]})",                // a boolean
+             R"({"result":[{"ref":["abc123"]}]})",          // an array
+             R"({"result":[{"ref":{"v":"abc123"}}]})",      // an object
+             R"({"result":[{"ref":""}]})",                  // empty
+             R"({"result":[{"ref":"ABC123"}]})",            // a different case
+             R"({"result":[{"ref":"abc12"}]})",             // truncated
+             R"({"result":[{"ref":"abc1234"}]})",           // longer
+             R"({"result":[{"ref":" abc123"}]})",           // padded
+             R"({"result":[{"REF":"abc123"}]})",            // the name in another case
+             R"({"result":[{"ref":"abc123"},{"ref":12}]})", // the second row
+         }) {
+        INFO(body);
+        check_no_finding(probe(d, 200, body));
+    }
+}
+
+TEST_CASE("T-PROBE answers that are no finding: elements that are not objects",
+          "[outbound_outcome]") {
+    const auto d = probe_read();
+    for (const char* body : {
+             R"({"result":[1]})",
+             R"({"result":["abc123"]})",
+             R"({"result":[null]})",
+             R"({"result":[true]})",
+             R"({"result":[[{"ref":"abc123"}]]})",
+             R"({"result":[{"ref":"abc123"},"abc123"]})",
+             R"({"result":[{"ref":"abc123"},null]})",
+         }) {
+        INFO(body);
+        check_no_finding(probe(d, 200, body));
+    }
+}
+
+TEST_CASE("T-PROBE answers that are no finding: the result is not an array or is missing",
+          "[outbound_outcome]") {
+    const auto d = probe_read();
+    for (const char* body : {
+             R"({"result":{}})",
+             R"({"result":{"ref":"abc123"}})",
+             R"({"result":"abc123"})",
+             R"({"result":null})",
+             R"({"result":0})",
+             R"({"result":false})",
+             R"({"other":[]})", // the pointer is missing
+             R"({})",
+             R"([])", // an array, but not at the pointer
+             R"([{"ref":"abc123"}])",
+             R"("abc123")",
+             "7",
+             "null",
+         }) {
+        INFO(body);
+        check_no_finding(probe(d, 200, body));
+    }
+}
+
+TEST_CASE("T-PROBE answers that are no finding: the body is unusable", "[outbound_outcome]") {
+    const auto d = probe_read();
+    // Empty.
+    check_no_finding(probe(d, 200, ""));
+    // Not identity-encoded: the bytes were dropped, whatever they were.
+    check_no_finding(probe(d, Resp{200, R"({"result":[]})", {}, true}));
+    // Malformed JSON, trailing text, and a body over the parser's limit.
+    for (const char* body :
+         {R"({"result":[})", R"({"result":[]} x)", "not json", "{", R"({"result":[],})"}) {
+        INFO(body);
+        check_no_finding(probe(d, 200, body));
+    }
+    std::string huge(kMaxResponseBodyBytes + 1, ' ');
+    huge += R"({"result":[]})";
+    check_no_finding(probe(d, 200, std::move(huge)));
+}
+
+TEST_CASE("T-PROBE only a 200 is a finding; 201, 202, 204 and 206 are not a complete list",
+          "[outbound_outcome]") {
+    const auto d = probe_read();
+    const std::string body = R"({"result":[{"ref":"abc123","id":"r1"}]})";
+    CHECK(probe(d, 200, body).finding == std::optional<ProbeFinding>{ProbeFinding::One});
+    for (const int status : {201, 202, 203, 204, 206, 207, 226, 299}) {
+        INFO("status " << status);
+        check_no_finding(probe(d, status, body));
+        check_no_finding(probe(d, status, R"({"result":[]})"));
+        check_no_finding(probe(d, status, ""));
+    }
+}
+
+TEST_CASE("T-PROBE a response that is not a success is passed through", "[outbound_outcome]") {
+    const auto d = probe_read();
+    // Even a body that would be a finding does not make one.
+    const std::string body = R"({"result":[{"ref":"abc123","id":"r1"}]})";
+    check_passed_through(probe(d, 401, body), Out::AuthFailed);
+    check_passed_through(probe(d, 401, ""), Out::AuthFailed);
+    check_passed_through(probe(d, 429, body), Out::Throttled);
+    check_passed_through(probe(d, 404, body), Out::Rejected);
+    check_passed_through(probe(d, 400, ""), Out::Rejected);
+    check_passed_through(probe(d, 403, body), Out::Rejected);
+    check_passed_through(probe(d, 408, body), Out::ReadFailed);
+    for (const int status : {500, 502, 503, 504, 301, 302, 100, 0, 600}) {
+        INFO("status " << status);
+        check_passed_through(probe(d, status, body), Out::ReadFailed);
+    }
+}
+
+TEST_CASE("T-PROBE a 429 states Retry-After, and it is read for every answer",
+          "[outbound_outcome]") {
+    const auto d = probe_read();
+    const auto throttled = probe(d, Resp{429, "", {{"Retry-After", "30"}}, false});
+    check_passed_through(throttled, Out::Throttled);
+    REQUIRE(throttled.evaluation.retry_after.has_value());
+    CHECK(throttled.evaluation.retry_after->delay == std::chrono::seconds{30});
+    CHECK(throttled.evaluation.retry_after->horizon == std::chrono::seconds{3600});
+    CHECK_FALSE(throttled.evaluation.retry_after->beyond_horizon);
+
+    // A 5xx, a finding and a refused answer carry it too, and it changes none of them.
+    const auto five = probe(d, Resp{503, "", {{"retry-after", "7200"}}, false});
+    check_passed_through(five, Out::ReadFailed);
+    REQUIRE(five.evaluation.retry_after.has_value());
+    CHECK(five.evaluation.retry_after->beyond_horizon);
+
+    const auto found = probe(d, Resp{200, R"({"result":[]})", {{"Retry-After", "5"}}, false});
+    CHECK(found.finding == std::optional<ProbeFinding>{ProbeFinding::None});
+    REQUIRE(found.evaluation.retry_after.has_value());
+    CHECK(found.evaluation.retry_after->delay == std::chrono::seconds{5});
+
+    const auto unreadable = probe(d, Resp{200, "", {{"Retry-After", "5"}}, false});
+    check_no_finding(unreadable);
+    REQUIRE(unreadable.evaluation.retry_after.has_value());
+
+    CHECK_FALSE(probe(d, Resp{429, "", {{"Retry-After", "soon"}}, false})
+                    .evaluation.retry_after.has_value());
+    CHECK_FALSE(probe(d, Resp{429, "", {}, false}).evaluation.retry_after.has_value());
+}
+
+TEST_CASE("T-PROBE a rule that turns a 200 into rejected is passed through", "[outbound_outcome]") {
+    const std::string rows = R"("result":[{"ref":"abc123","id":"r1"}])";
+    const auto body = R"({"error":"denied",)" + rows + "}";
+    const auto d = probe_read({ptr_rule(200, 299, "/error", RuleOutcome::Rejected)});
+    const auto v = probe(d, 200, body);
+    CHECK(v.evaluation.outcome == Out::Rejected);
+    CHECK(v.evaluation.by_rule);
+    CHECK(v.evaluation.rule_index == std::optional<std::size_t>{0});
+    CHECK_FALSE(v.evaluation.undecidable);
+    CHECK_FALSE(v.finding.has_value());
+    CHECK_FALSE(v.reference.has_value());
+    // The rule's pointer is absent: no rule matched, the table says Delivered, a finding.
+    CHECK(probe(d, 200, "{" + rows + "}").finding ==
+          std::optional<ProbeFinding>{ProbeFinding::One});
+    // The validator refuses these outcomes on a 2xx of a read, so the definition decides nothing,
+    // whether the rule's pointer is there or not.
+    for (const auto outcome :
+         {RuleOutcome::AuthFailed, RuleOutcome::Throttled, RuleOutcome::Ambiguous}) {
+        INFO(name(outcome));
+        auto refused = probe_read(); // the fixture itself requires a valid definition
+        refused.rules = {ptr_rule(200, 299, "/error", outcome)};
+        check_no_finding(probe(refused, 200, body));
+        check_no_finding(probe(refused, 200, "{" + rows + "}"));
+    }
+}
+
+TEST_CASE(
+    "T-PROBE a rule that says Delivered is kept, and a rule that cannot be decided is no finding",
+    "[outbound_outcome]") {
+    const auto d = probe_read({lit_rule(200, 299, "/ok", true, RuleOutcome::Delivered)});
+    const auto v = probe(d, 200, R"({"ok":true,"result":[{"ref":"abc123","id":"r9"}]})");
+    CHECK(v.evaluation.outcome == Out::Delivered);
+    CHECK(v.evaluation.by_rule);
+    CHECK(v.evaluation.rule_index == std::optional<std::size_t>{0});
+    CHECK(v.finding == std::optional<ProbeFinding>{ProbeFinding::One});
+    CHECK(v.reference == std::optional<std::string>{"r9"});
+    // A rule that needs the body when there is none: undecidable, no finding.
+    check_no_finding(probe(d, 200, ""));
+    check_no_finding(probe(d, Resp{200, R"({"ok":true,"result":[]})", {}, true}));
+    check_no_finding(probe(d, 200, "{"));
+    // The rule's value is not the literal: the table says Delivered, the finding stands.
+    CHECK(probe(d, 200, R"({"ok":false,"result":[]})").finding ==
+          std::optional<ProbeFinding>{ProbeFinding::None});
+}
+
+TEST_CASE("T-PROBE a reference that is read, and one that cannot be", "[outbound_outcome]") {
+    const auto d = probe_read();
+    const std::string head = R"({"result":[{"ref":"abc123","id":)";
+    // Readable: a string, an integer as decimal.
+    CHECK(probe(d, 200, head + R"("r1"}]})").reference == std::optional<std::string>{"r1"});
+    CHECK(probe(d, 200, head + "42}]}").reference == std::optional<std::string>{"42"});
+    // Unreadable: the finding stays One, no reference, the fault is recorded (never a Many).
+    struct Case {
+        const char* value;
+        ExtractFault fault;
+    };
+    for (const auto& c :
+         {Case{"\"\"", ExtractFault::Absent}, Case{"true", ExtractFault::NotScalar},
+          Case{"false", ExtractFault::NotScalar}, Case{"null", ExtractFault::NotScalar},
+          Case{"1.5", ExtractFault::NotScalar}, Case{"{}", ExtractFault::NotScalar},
+          Case{"[]", ExtractFault::NotScalar}, Case{"\"a\\nb\"", ExtractFault::ControlByte}}) {
+        INFO(c.value);
+        const auto v = probe(d, 200, head + c.value + "}]}");
+        CHECK(v.evaluation.outcome == Out::Delivered);
+        CHECK_FALSE(v.evaluation.undecidable);
+        CHECK(v.finding == std::optional<ProbeFinding>{ProbeFinding::One});
+        CHECK_FALSE(v.reference.has_value());
+        CHECK(v.reference_fault == std::optional<ExtractFault>{c.fault});
+    }
+    // A missing reference pointer in the row.
+    const auto absent = probe(d, 200, R"({"result":[{"ref":"abc123"}]})");
+    CHECK(absent.finding == std::optional<ProbeFinding>{ProbeFinding::One});
+    CHECK(absent.reference_fault == std::optional<ExtractFault>{ExtractFault::Absent});
+    // Too long.
+    const auto long_ref =
+        probe(d, 200, head + "\"" + std::string(kMaxExtractedBytes + 1, 'x') + "\"}]}");
+    CHECK(long_ref.finding == std::optional<ProbeFinding>{ProbeFinding::One});
+    CHECK(long_ref.reference_fault == std::optional<ExtractFault>{ExtractFault::TooLong});
+    // No reference declared: nothing is read and no fault is made up.
+    const auto none_declared = probe_read({}, std::nullopt);
+    const auto v = probe(none_declared, 200, R"({"result":[{"ref":"abc123","id":"r1"}]})");
+    CHECK(v.finding == std::optional<ProbeFinding>{ProbeFinding::One});
+    CHECK_FALSE(v.reference.has_value());
+    CHECK_FALSE(v.reference_fault.has_value());
+}
+
+TEST_CASE("T-PROBE a definition that is invalid or has no matches decides nothing",
+          "[outbound_outcome]") {
+    const std::string body = R"({"result":[{"ref":"abc123","id":"r1"}]})";
+    // Invalid: a read with a not-processed list (the validator refuses it).
+    auto bad = probe_read();
+    bad.not_processed = {404};
+    REQUIRE(validate_definition(bad).has_value());
+    check_no_finding(probe(bad, 200, body));
+    // Retry-After is still a fact of the response.
+    const auto bad429 = probe(bad, Resp{429, "", {{"Retry-After", "9"}}, false});
+    check_no_finding(bad429);
+    REQUIRE(bad429.evaluation.retry_after.has_value());
+    CHECK(bad429.evaluation.retry_after->delay == std::chrono::seconds{9});
+
+    // Invalid: matches on a method that is not GET.
+    auto post = probe_read();
+    post.method = HttpMethod::Post;
+    REQUIRE(validate_definition(post).has_value());
+    check_no_finding(probe(post, 200, body));
+
+    // Invalid: a pointer whose two halves disagree.
+    auto torn = probe_read();
+    torn.matches->key_pointer.text = "/other";
+    REQUIRE(validate_definition(torn).has_value());
+    check_no_finding(probe(torn, 200, body));
+
+    // Valid, but no matches: a plain read, and a mutation.
+    check_no_finding(probe(read({}), 200, body));
+    check_no_finding(probe(read({}), 200, R"({"result":[]})"));
+    check_no_finding(probe(mutation({status_rule(200, 299, RuleOutcome::Delivered)}), 200, body));
+}
+
+TEST_CASE("T-PROBE a wire key that is not a wire key decides nothing", "[outbound_outcome]") {
+    const auto d = probe_read();
+    const std::string key64(64, 'k');
+    const std::string key65(65, 'k');
+    // The bound is inclusive.
+    CHECK(probe(d, 200, R"({"result":[{"ref":")" + key64 + R"("}]})", key64).finding ==
+          std::optional<ProbeFinding>{ProbeFinding::One});
+    for (const std::string_view bad :
+         {std::string_view{""}, std::string_view{"a b"}, std::string_view{"a/b"},
+          std::string_view{"a=b"}, std::string_view{"a&b"}, std::string_view{"a\nb"},
+          std::string_view{"a\0b", 3}, std::string_view{"caf\xC3\xA9"}, std::string_view{key65}}) {
+        INFO("key of " << bad.size() << " bytes");
+        // A body that agrees with the bad key must not make a finding of it.
+        const std::string row = "{\"result\":[{\"ref\":\"" + std::string(bad) + "\"}]}";
+        check_no_finding(probe(d, 200, row, bad));
+        check_no_finding(probe(d, 200, R"({"result":[]})", bad));
+    }
+    // A key with every character of the charset.
+    const std::string_view all = "AZaz09-_";
+    CHECK(probe(d, 200, R"({"result":[{"ref":"AZaz09-_"}]})", all).finding ==
+          std::optional<ProbeFinding>{ProbeFinding::One});
+}
+
+TEST_CASE("T-PROBE a 200 with an error member beside an empty list is none unless a rule names "
+          "the member",
+          "[outbound_outcome]") {
+    const std::string body = R"({"error":"x","result":[]})";
+    // No rule reads the member: the empty list is the answer, decided by no rule.
+    const auto plain = probe(probe_read(), 200, body);
+    CHECK(plain.evaluation.outcome == Out::Delivered);
+    CHECK_FALSE(plain.evaluation.by_rule);
+    CHECK_FALSE(plain.evaluation.rule_index.has_value());
+    CHECK_FALSE(plain.evaluation.undecidable);
+    CHECK(plain.finding == std::optional<ProbeFinding>{ProbeFinding::None});
+
+    // A rejected rule on 200 to 299 that points at the member: the answer is Rejected, by that
+    // rule, and the empty list is no finding.
+    const auto d = probe_read({ptr_rule(200, 299, "/error", RuleOutcome::Rejected)});
+    const auto v = probe(d, 200, body);
+    CHECK(v.evaluation.outcome == Out::Rejected);
+    CHECK(v.evaluation.by_rule);
+    CHECK(v.evaluation.rule_index == std::optional<std::size_t>{0});
+    CHECK_FALSE(v.evaluation.undecidable);
+    CHECK_FALSE(v.finding.has_value());
+    CHECK_FALSE(v.reference.has_value());
+    CHECK_FALSE(v.reference_fault.has_value());
+
+    // The same rule does not fire when the member is absent or null: the empty list is none.
+    for (const char* clean : {R"({"result":[]})", R"({"error":null,"result":[]})"}) {
+        INFO(clean);
+        const auto n = probe(d, 200, clean);
+        CHECK(n.evaluation.outcome == Out::Delivered);
+        CHECK_FALSE(n.evaluation.by_rule);
+        CHECK(n.finding == std::optional<ProbeFinding>{ProbeFinding::None});
+    }
+}
+
+TEST_CASE("T-PROBE a duplicate member anywhere in the body is no finding", "[outbound_outcome]") {
+    // The strict parser refuses a document whose object holds a name twice, so the evaluator
+    // never reads one of the two values as the answer, whichever comes first.
+    for (const char* body : {
+             R"({"result":[{"ref":"abc123","ref":"x"}]})",
+             R"({"result":[{"ref":"x","ref":"abc123"}]})",
+             R"({"result":[{"ref":"abc123","ref":"abc123"}]})",
+             R"({"result":[],"result":[{"ref":"abc123"}]})",
+             R"({"result":[{"ref":"abc123"}],"result":[]})",
+             R"({"result":[{"ref":"abc123","id":"r1","id":"r2"}]})",
+         }) {
+        INFO(body);
+        check_no_finding(probe(probe_read(), 200, body));
+    }
+}
+
+TEST_CASE("T-PROBE a number, a boolean or a null is not our key even when its text equals it",
+          "[outbound_outcome]") {
+    const auto d = probe_read();
+    struct Case {
+        const char* value; // the row's `ref`, as JSON text
+        std::string_view key;
+    };
+    for (const auto& c : {Case{"123456", "123456"}, Case{"0", "0"}, Case{"true", "true"},
+                          Case{"false", "false"}, Case{"null", "null"}}) {
+        INFO(c.value);
+        const std::string row = std::string{R"({"result":[{"ref":)"} + c.value + "}]}";
+        check_no_finding(probe(d, 200, row, c.key));
+        // The same text as a JSON string is the key.
+        const std::string quoted = std::string{R"({"result":[{"ref":")"} + c.value + R"("}]})";
+        const auto v = probe(d, 200, quoted, c.key);
+        CHECK(v.evaluation.outcome == Out::Delivered);
+        CHECK(v.finding == std::optional<ProbeFinding>{ProbeFinding::One});
+    }
+    // A number among strings that equal the key spoils the whole list.
+    check_no_finding(probe(d, 200, R"({"result":[{"ref":"123456"},{"ref":123456}]})", "123456"));
+}
+
+TEST_CASE("T-PROBE a nested key pointer finds our row, and a row without it is no finding",
+          "[outbound_outcome]") {
+    auto d = probe_read();
+    d.matches->key_pointer = ptr("/fields/ref");
+    REQUIRE_FALSE(validate_definition(d).has_value());
+
+    const auto one = probe(d, 200, R"({"result":[{"fields":{"ref":"abc123"},"id":"r1"}]})");
+    CHECK(one.evaluation.outcome == Out::Delivered);
+    CHECK_FALSE(one.evaluation.undecidable);
+    CHECK(one.finding == std::optional<ProbeFinding>{ProbeFinding::One});
+    CHECK(one.reference == std::optional<std::string>{"r1"});
+
+    const auto many =
+        probe(d, 200, R"({"result":[{"fields":{"ref":"abc123"}},{"fields":{"ref":"abc123"}}]})");
+    CHECK(many.evaluation.outcome == Out::Delivered);
+    CHECK(many.finding == std::optional<ProbeFinding>{ProbeFinding::Many});
+
+    const auto none = probe(d, 200, R"({"result":[]})");
+    CHECK(none.finding == std::optional<ProbeFinding>{ProbeFinding::None});
+
+    // A row that lacks the nested member, or holds something else there, is not a row of ours.
+    for (const char* body : {
+             R"({"result":[{"fields":{}}]})",
+             R"({"result":[{"fields":"abc123"}]})",
+             R"({"result":[{"fields":null}]})",
+             R"({"result":[{"fields":{"ref":123}}]})",
+             R"({"result":[{"fields":{"ref":"other"}}]})",
+             R"({"result":[{"ref":"abc123"}]})", // the member at the top of the row, not nested
+             R"({"result":[{"fields":{"ref":"abc123"}},{"id":"r2"}]})", // one good row, one without
+             R"({"result":[{"id":"r1"},{"fields":{"ref":"abc123"}}]})",
+         }) {
+        INFO(body);
+        check_no_finding(probe(d, 200, body));
+    }
+}
+
+TEST_CASE("T-PROBE a row that is an array is not a row, even when the key pointer is an index",
+          "[outbound_outcome]") {
+    auto d = probe_read();
+    d.matches->key_pointer = ptr("/0");
+    REQUIRE_FALSE(validate_definition(d).has_value());
+
+    // The pointer would read "abc123" out of an array row; only an object is a row.
+    for (const char* body : {
+             R"({"result":[["abc123"]]})",
+             R"({"result":[["abc123"],["abc123"]]})",
+             R"({"result":[{"0":"abc123"},["abc123"]]})",
+         }) {
+        INFO(body);
+        check_no_finding(probe(d, 200, body));
+    }
+    // An object whose member is named "0" is a row.
+    const auto v = probe(d, 200, R"({"result":[{"0":"abc123","id":"r1"}]})");
+    CHECK(v.evaluation.outcome == Out::Delivered);
+    CHECK(v.finding == std::optional<ProbeFinding>{ProbeFinding::One});
+}
+
+TEST_CASE("T-PROBE a finding is set exactly when the outcome is Delivered", "[outbound_outcome]") {
+    const auto d = probe_read();
+    const std::string bodies[] = {R"({"result":[]})",
+                                  R"({"result":[{"ref":"abc123","id":"r1"}]})",
+                                  R"({"result":[{"ref":"abc123"},{"ref":"abc123"}]})",
+                                  R"({"result":[{"ref":"other"}]})",
+                                  R"({"result":{}})",
+                                  "",
+                                  "{"};
+    for (const int status : {0, 100, 200, 201, 204, 206, 301, 401, 404, 408, 429, 500, 503, 600}) {
+        for (const auto& body : bodies) {
+            INFO("status " << status << " body " << body);
+            const auto v = probe(d, status, body);
+            CHECK(v.finding.has_value() == (v.evaluation.outcome == Out::Delivered));
+            if (v.finding.has_value()) {
+                CHECK(status == 200);
+                CHECK_FALSE(v.evaluation.undecidable);
+            }
+            // A reference exists only beside a One.
+            if (v.reference.has_value() || v.reference_fault.has_value())
+                CHECK(v.finding == std::optional<ProbeFinding>{ProbeFinding::One});
+        }
+    }
+}
+
+TEST_CASE("T-PROBE evaluate_response never says Delivered for a read with matches",
+          "[outbound_outcome]") {
+    const auto d = probe_read();
+    const std::string rows = R"({"result":[{"ref":"abc123","id":"r1"}]})";
+    // Where a plain read says Delivered, this one is a read that failed and could not be decided.
+    for (const std::string& body :
+         {rows, std::string(R"({"result":[]})"), std::string(""), std::string("{")}) {
+        INFO(body);
+        const auto v = eval(d, Resp{200, body, {}, false});
+        CHECK(v.evaluation.outcome == Out::ReadFailed);
+        CHECK(v.evaluation.undecidable);
+        CHECK_FALSE(v.evaluation.by_rule);
+        CHECK_FALSE(v.evaluation.rule_index.has_value());
+        CHECK(v.extracted.values.empty());
+        CHECK_FALSE(v.extracted.reference.has_value());
+    }
+    CHECK(eval(d, Resp{204, "", {}, false}).evaluation.outcome == Out::ReadFailed);
+    CHECK(eval(d, Resp{204, "", {}, false}).evaluation.undecidable);
+    // Every other outcome is as for any read.
+    const auto auth = eval(d, Resp{401, "", {}, false}).evaluation;
+    CHECK(auth.outcome == Out::AuthFailed);
+    CHECK_FALSE(auth.undecidable);
+    const auto throttled = eval(d, Resp{429, "", {{"Retry-After", "4"}}, false}).evaluation;
+    CHECK(throttled.outcome == Out::Throttled);
+    REQUIRE(throttled.retry_after.has_value());
+    CHECK(throttled.retry_after->delay == std::chrono::seconds{4});
+    const auto rejected = eval(d, Resp{404, "", {}, false}).evaluation;
+    CHECK(rejected.outcome == Out::Rejected);
+    CHECK_FALSE(rejected.undecidable);
+    const auto five = eval(d, Resp{500, "", {}, false}).evaluation;
+    CHECK(five.outcome == Out::ReadFailed);
+    CHECK_FALSE(five.undecidable);
+    // A rule that says Delivered is overridden; a rule that says Rejected is kept.
+    const auto by_rule = probe_read({status_rule(200, 299, RuleOutcome::Delivered)});
+    const auto vr = eval(by_rule, Resp{200, rows, {}, false}).evaluation;
+    CHECK(vr.outcome == Out::ReadFailed);
+    CHECK(vr.undecidable);
+    CHECK_FALSE(vr.by_rule);
+    // A 2xx rule that says Rejected needs a pointer.
+    const auto refusing = probe_read({ptr_rule(200, 200, "/error", RuleOutcome::Rejected)});
+    const auto vf = eval(refusing, Resp{200, R"({"error":"x"})", {}, false}).evaluation;
+    CHECK(vf.outcome == Out::Rejected);
+    CHECK(vf.by_rule);
+    CHECK_FALSE(vf.undecidable);
+}
+
+TEST_CASE("T-SWEEP probe finding: every finding is reached", "[outbound_outcome]") {
+    struct Case {
+        ProbeFinding finding;
+        const char* body;
+        std::string_view spelling;
+    };
+    const Case cases[] = {
+        {ProbeFinding::None, R"({"result":[]})", "none"},
+        {ProbeFinding::One, R"({"result":[{"ref":"abc123"}]})", "one"},
+        {ProbeFinding::Many, R"({"result":[{"ref":"abc123"},{"ref":"abc123"}]})", "many"},
+    };
+    static_assert(std::size(cases) == static_cast<std::size_t>(ProbeFinding::kCount));
+    const auto d = probe_read();
+    const auto failed =
+        yuzu::server::outbound::test::sweep_failures<ProbeFinding>([&](ProbeFinding f) {
+            const auto& c = cases[static_cast<std::size_t>(f)];
+            if (c.finding != f)
+                return false;
+            const auto v = probe(d, 200, c.body);
+            return v.finding == std::optional<ProbeFinding>{f} &&
+                   v.evaluation.outcome == Out::Delivered && probe_finding_name(f) == c.spelling &&
+                   name(f) == c.spelling;
+        });
+    CHECK(failed.empty());
+    CHECK(probe_finding_name(ProbeFinding::kCount) == "unknown");
+    CHECK(probe_finding_name(static_cast<ProbeFinding>(77)) == "unknown");
+}
+
+TEST_CASE("T-PROBE probe finding: answers that are no finding", "[outbound_outcome]") {
+    // The negative twin of the finding sweep: each way to be no finding, in one place.
+    const auto d = probe_read();
+    check_no_finding(probe(d, 200, R"({"result":[{"ref":"other"}]})"));
+    check_no_finding(probe(d, 206, R"({"result":[]})"));
+    check_no_finding(probe(d, 200, R"({"result":{}})"));
+    check_no_finding(probe(d, 200, ""));
+    check_passed_through(probe(d, 401, ""), Out::AuthFailed);
+}
+
 TEST_CASE("contract rows: outcome tables", "[outbound_outcome]") {
     STATIC_REQUIRE(rows_complete<RuleOutcome>(kRowsRuleOutcome));
     STATIC_REQUIRE(rows_complete<ExtractionSource>(kRowsExtractionSource));
+    STATIC_REQUIRE(rows_complete<ProbeFinding>(kRowsProbeFinding));
     for (const auto& r : kRowsRuleOutcome) {
         CHECK(r.positive_test == "T-SWEEP rule outcome: every outcome maps and evaluates");
         CHECK(r.negative_test == "T-OUT rule outcome: refusals and fail closed");
@@ -1158,5 +2032,9 @@ TEST_CASE("contract rows: outcome tables", "[outbound_outcome]") {
     for (const auto& r : kRowsExtractionSource) {
         CHECK(r.positive_test == "T-SWEEP extraction source: every source extracts");
         CHECK(r.negative_test == "T-EXT extraction source: faults per source");
+    }
+    for (const auto& r : kRowsProbeFinding) {
+        CHECK(r.positive_test == "T-SWEEP probe finding: every finding is reached");
+        CHECK(r.negative_test == "T-PROBE probe finding: answers that are no finding");
     }
 }

@@ -132,8 +132,10 @@ inline constexpr ProtectivePredicate kProtectivePredicate = &yuzu::protective::i
 
 // Requirement edges, per action. app_usage.summary and app_usage.last_used
 // open echo.db read-only (app_usage_plugin.cpp:112-160). app_usage.foreground
-// has NO edge: do_foreground (app_usage_plugin.cpp:572) emits a constant
-// constrained line and never touches echo.db.
+// and app_usage.foreground_switch have NO edge: they never touch echo.db. On
+// Windows the agent daemon answers both through the user-session bridge; on
+// every other OS do_foreground (app_usage_plugin.cpp) emits a constant
+// constrained line.
 inline constexpr std::array<RequirementEdge, 2> kRequirements{{
     {"app_usage.summary", "echo"},
     {"app_usage.last_used", "echo"},
@@ -156,6 +158,7 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"app_usage", "summary", kWin | kLin | kMac},
     {"app_usage", "last_used", kWin | kLin | kMac},
     {"app_usage", "foreground", kWin | kLin | kMac},
+    {"app_usage", "foreground_switch", kWin | kLin | kMac},
     {"asset_tags", "sync", kWin | kLin | kMac},
     {"asset_tags", "status", kWin | kLin | kMac},
     {"asset_tags", "get", kWin | kLin | kMac},
@@ -166,10 +169,9 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"browser_inventory", "browsers", kWin | kLin | kMac},
     {"browser_inventory", "profiles", kWin | kLin | kMac},
     {"browser_policy", "policies", kWin | kLin | kMac},
-    {"certificates", "list", kWin | kLin | kMac},
-    {"certificates", "details", kWin | kLin | kMac},
     {"certificates", "delete", kWin | kLin | kMac},
     {"certificates", "discover", kWin | kLin | kMac},
+    {"certificates", "login_keychain", kMac},
     {"certificates", "protocols", kWin | kLin | kMac},
     {"certificates", "scan", kWin | kLin | kMac},
     {"certificates", "walk", kWin | kLin | kMac},
@@ -188,6 +190,7 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"device_identity", "device_name", kWin | kLin | kMac},
     {"device_identity", "domain", kWin | kLin | kMac},
     {"device_identity", "ou", kWin | kLin | kMac},
+    {"device_identity", "site", kWin},
     {"diagnostics", "log_level", kWin | kLin | kMac},
     {"diagnostics", "certificates", kWin | kLin | kMac},
     {"diagnostics", "connection_info", kWin | kLin | kMac},
@@ -231,6 +234,7 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"hardware", "baseboard", kWin | kLin},
     {"hardware", "swap", kWin | kLin | kMac},
     {"hardware", "machine_id", kWin | kLin},
+    {"hardware", "model_name", kWin | kLin | kMac},
     {"http_client", "download", kWin | kLin | kMac},
     {"http_client", "get", kWin | kLin | kMac},
     {"http_client", "head", kWin | kLin | kMac},
@@ -280,6 +284,10 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"os_info", "os_build", kWin | kLin | kMac},
     {"os_info", "os_arch", kWin | kLin | kMac},
     {"os_info", "uptime", kWin | kLin | kMac},
+    {"os_info", "os_display_version", kWin | kLin | kMac},
+    {"os_info", "timezone", kWin | kLin | kMac},
+    {"os_info", "last_boot", kWin | kLin | kMac},
+    {"os_info", "install_date", kWin | kLin | kMac},
     {"peripherals", "usb", kWin | kLin | kMac},
     {"peripherals", "pci", kWin | kLin | kMac},
     {"peripherals", "thunderbolt", kWin | kLin | kMac},
@@ -302,6 +310,7 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     {"processes", "list", kWin | kLin | kMac},
     {"processes", "list_hashed", kWin | kLin | kMac},
     {"processes", "list_tree", kWin | kLin | kMac},
+    {"processes", "open_files", kWin | kLin | kMac},
     {"processes", "query", kWin | kLin | kMac},
     {"procfetch", "procfetch_fetch", kWin | kLin | kMac},
     {"rdp_control", "set_state", kWin},
@@ -324,8 +333,10 @@ inline constexpr auto kUnitOs = std::to_array<UnitOsRow>({
     // san_inventory: planned on every leg (applicable).
     {"san_inventory", "fc_hba", kWin | kLin | kMac},
     {"san_inventory", "iscsi", kWin | kLin | kMac},
-    // imprint: configure is supported on every leg (the store and the switch).
+    // imprint: configure, find and status are supported on every leg (the store, the switch and the stored answer).
     {"imprint", "configure", kWin | kLin | kMac},
+    {"imprint", "find", kWin | kLin | kMac},
+    {"imprint", "status", kWin | kLin | kMac},
     {"sccm", "client_version", kWin},
     {"sccm", "site", kWin},
     {"script_exec", "exec", kWin | kLin | kMac},

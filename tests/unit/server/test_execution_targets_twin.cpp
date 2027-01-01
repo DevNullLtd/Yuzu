@@ -193,3 +193,22 @@ TEST_CASE("parse_execution_targets_args: the cursor is bounded to what a stored 
           json(std::string("\xff")), json(7), json(nullptr)})
         CHECK(refusal(with_id("cursor", value)) == "invalid cursor; restart from the first page");
 }
+
+TEST_CASE("execution_targets_page_json: every next_cursor it issues is a cursor the parser accepts",
+          "[mcp][execution][targets]") {
+    // The stored ids a page can end on: a control byte, a multi-byte character, the longest id the
+    // tracker stores and an empty id. A refused cursor would end the paging at that row.
+    for (const std::string id :
+         {std::string("a\x01" "b"), std::string("a\x1f"), std::string("a\x7f"),
+          std::string("caf\xc3\xa9"), std::string(kMaxTargetIdBytes, 'z'), std::string{}}) {
+        ExecutionTargetPage page;
+        page.rows = {{id, "contacted", "", 0, 0}};
+        page.has_more = true;
+        const auto body = execution_targets_page_json("e1", page, 1, false);
+        const auto parsed = mcp::parse_execution_targets_args(
+            json{{"execution_id", "e1"}, {"cursor", body.at("next_cursor")}});
+        REQUIRE(parsed);
+        REQUIRE(parsed->query.after_agent_id.has_value());
+        CHECK(*parsed->query.after_agent_id == id);
+    }
+}

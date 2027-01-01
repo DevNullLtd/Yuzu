@@ -236,6 +236,23 @@ constexpr int kMaxLinkHops = 40;
 enum class Ident { Different, Same, CandidateUnknown, ReservedUnknown };
 
 Ident identity_of(const fs::path& a, const fs::path& b) {
+#ifndef _WIN32
+    namespace rsv = yuzu::filesystem::reserved;
+    // Gate 3 F7: ::stat directly (stat_id), never fs::exists/fs::equivalent: libstdc++ reports
+    // some stat errors (EACCES under an unsearchable directory) as "not found", which read as
+    // Different and failed this guard OPEN. stat_id says Absent only for ENOENT/ENOTDIR.
+    const rsv::StatResult sa = rsv::stat_id(a);
+    if (sa.kind == rsv::StatKind::Error)
+        return Ident::CandidateUnknown;
+    if (sa.kind == rsv::StatKind::Absent)
+        return Ident::Different;
+    const rsv::StatResult sb = rsv::stat_id(b);
+    if (sb.kind == rsv::StatKind::Error)
+        return Ident::ReservedUnknown;
+    if (sb.kind == rsv::StatKind::Absent)
+        return Ident::Different;
+    return sa.id == sb.id ? Ident::Same : Ident::Different;
+#else
     std::error_code e;
     const bool ea = fs::exists(a, e);
     if (e)
@@ -251,6 +268,7 @@ Ident identity_of(const fs::path& a, const fs::path& b) {
     if (e)
         return absent_error(e) ? Ident::Different : Ident::CandidateUnknown;
     return same ? Ident::Same : Ident::Different;
+#endif
 }
 
 // Re-resolve one list of reserved paths in place (the original entries stay; each distinct resolved
@@ -500,12 +518,29 @@ bool path_is_reserved_unguarded(const fs::path& p, yuzu::filesystem::reserved::W
                 if (e5 && !absent_error(e5))
                     return true;
                 if (reg && !e5) {
+#ifndef _WIN32
+                    // Not fs::equivalent: libstdc++ reports a stat failure on ONE operand as
+                    // no_such_file_or_directory, so an entry this process may list but not stat
+                    // (a 0444 or 0400 reserved dir, a 0644 subdir) read as absent and its hard
+                    // link was served. stat_id tells "no such file" apart from every other error.
+                    const auto entry = yuzu::filesystem::reserved::stat_id(it->path());
+                    if (entry.kind == yuzu::filesystem::reserved::StatKind::Error)
+                        return true;
+                    if (entry.kind == yuzu::filesystem::reserved::StatKind::Present) {
+                        const auto cand = yuzu::filesystem::reserved::stat_id(canon);
+                        if (cand.kind == yuzu::filesystem::reserved::StatKind::Error)
+                            return true;
+                        if (cand.kind == yuzu::filesystem::reserved::StatKind::Present && cand.id == entry.id)
+                            return true;
+                    }
+#else
                     std::error_code e6;
                     const bool same = fs::equivalent(it->path(), canon, e6);
                     if (e6 && !absent_error(e6))
                         return true;
                     if (same && !e6)
                         return true;
+#endif
                 }
                 it.increment(e4);
                 if (e4)
@@ -549,14 +584,22 @@ bool is_reserved_canonical(const std::string& canonical) {
     return path_is_reserved_raw(canonical);
 }
 
-void add_reserved(yuzu::filesystem::reserved::Set& set, std::string_view raw, bool is_dir) {
+// The one `agent.*` path key the agent publishes as UTF-8 text (agent.cpp, `path_to_utf8`); every other
+// key is the active code page's spelling (`.string()`), which the narrow path constructor reads back.
+inline constexpr std::string_view kUtf8PathKey = "agent.data_dir";
+
+void add_reserved(yuzu::filesystem::reserved::Set& set, std::string_view raw, bool is_dir,
+                  bool utf8) {
     if (raw.empty())
         return;
     std::error_code ec;
+    fs::path named = utf8 ? path_from_bytes(std::string{raw}) : fs::path{};
+    if (named.empty()) // never reserve nothing: fall back to the narrow spelling
+        named = fs::path{std::string{raw}};
     // weakly_canonical: the key/log may not exist yet; resolves the existing prefix's symlinks.
-    auto c = fs::weakly_canonical(fs::path{std::string{raw}}, ec);
+    auto c = fs::weakly_canonical(named, ec);
     if (ec)
-        c = fs::path{std::string{raw}}.lexically_normal(); // never drop a reserved entry
+        c = named.lexically_normal(); // never drop a reserved entry
     (is_dir ? set.dirs : set.files).push_back(path_bytes(c));
 }
 
@@ -2615,9 +2658,9 @@ void yuzu::filesystem::init_reserved_set(yuzu::PluginContext& ctx) {
     yuzu::filesystem::reserved::Set set = baseline_reserved(); // init only ADDS to the baseline
     // Derived from the ONE authoritative list (agent_reserved_path_keys.hpp).
     for (auto key : yuzu::shared::agent_paths::kReservedDirKeys)
-        add_reserved(set, ctx.get_config(key), /*is_dir=*/true);
+        add_reserved(set, ctx.get_config(key), /*is_dir=*/true, key == kUtf8PathKey);
     for (auto key : yuzu::shared::agent_paths::kReservedFileKeys)
-        add_reserved(set, ctx.get_config(key), /*is_dir=*/false);
+        add_reserved(set, ctx.get_config(key), /*is_dir=*/false, key == kUtf8PathKey);
     std::lock_guard lk(g_reserved_mu);
     g_reserved_set() = std::move(set);
 }

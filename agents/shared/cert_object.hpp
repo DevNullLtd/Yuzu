@@ -103,7 +103,7 @@ struct ObjectRecord {
     /// the decoder of a relative kind accepted them): a malformed X.509 one is still a certificate and is delivered
     /// as a failed decode. false for anything else a label framed (a key body), or an item its decoder refuses: a
     /// driver delivers no row, and no bytes, of such an object.
-    bool walked_as_certificate{false};
+    bool walked_as_object{false};
     // the common columns; "unknown" or empty when the object did not give them
     std::string subject, issuer, not_before, not_after, key_alg, sig_alg;
     std::optional<std::size_t> key_bits;
@@ -115,14 +115,17 @@ struct ObjectRecord {
 };
 
 /// One property of an occurrence: metadata the source holds about the place, never read from the object.
-/// Always inline: text as text, bytes as lowercase hex, `len` the raw length. A property over the reader's
-/// bound has value "-", its real `len` and `over_bound` set.
+/// Inline up to kMaxPropBytes: text as text, bytes as lowercase hex, `len` the raw length. A longer one has `over_bound`
+/// set and its real `len` and is written with the value "-": `value` is empty when it was not read (past the occurrence's
+/// ceiling, `prop_over_bound`), and holds the raw octets of the whole value when `pieced` is set (it is written as
+/// `propbytes` rows). No value filter matches an `over_bound` property.
 struct Prop {
     std::string key;
     FieldType type{FieldType::text};
     std::string value;
     std::size_t len{0};
     bool over_bound{false};
+    bool pieced{false};
 };
 
 /// One place an object sits: a store, a keychain, a file.
@@ -185,6 +188,10 @@ struct Occurrence {
 struct PemOversize {
     std::string id;
     std::uint64_t octets{0};
+    /// The body's base64 text, as the range [body_from, body_to) of the text that was scanned: a piece of the object is
+    /// decoded from it (`decode_pem_window`) while the text is still held, so the body is never held whole.
+    std::size_t body_from{0};
+    std::size_t body_to{0};
 };
 
 struct PemBlock {
@@ -201,6 +208,32 @@ struct PemScan {
     bool cut{false}; ///< the budget refused: the blocks before the refusal are kept and the rest of the text was not framed
 };
 
+/// True when the BEGIN marker at `at` of `text` starts a line: the one line rule of the PEM readers and of the sniff
+/// that decides whether a file is read at all. The offset behind a UTF-8 byte order mark is the start of the first line.
+[[nodiscard]] inline bool pem_line_start(std::string_view text, std::size_t at) noexcept {
+    return at == 0 || text[at - 1] == '\n' || text[at - 1] == '\r' || (at == 3 && text.starts_with("\xEF\xBB\xBF"));
+}
+
+/// True when `head` opens with the byte order mark of UTF-16 text, of either order.
+[[nodiscard]] inline bool utf16_bom(std::string_view head) noexcept {
+    return head.starts_with("\xFF\xFE") || head.starts_with("\xFE\xFF");
+}
+
+/// The text behind that mark as one byte per 16-bit unit, for the PEM readers: an ASCII unit keeps its byte, and every
+/// other unit (a surrogate half included) becomes 0x01, which is no line break, no white space and no base64 character, so
+/// a line of prose in any script is passed over and a block with such a unit inside its own lines is refused as any
+/// malformed block is. An odd trailing byte is left out. Offset n of the result is offset 2 + 2n of `file`.
+[[nodiscard]] inline SecretBytes narrow_utf16(std::string_view file) {
+    const std::size_t low = file.starts_with("\xFF\xFE") ? 0 : 1; // where the low octet of a unit stands
+    SecretBytes out;
+    out.reserve(file.size() / 2);
+    for (std::size_t i = 2; i + 1 < file.size(); i += 2) {
+        const auto unit = static_cast<unsigned char>(file[i + low]);
+        out.push_back(file[i + 1 - low] == 0 && unit < 0x80 ? static_cast<char>(unit) : '\x01');
+    }
+    return out;
+}
+
 namespace detail {
 
 inline constexpr std::string_view kPemBegin = "-----BEGIN ";
@@ -216,7 +249,7 @@ inline constexpr std::size_t kMaxPemLabel = 64;
 [[nodiscard]] inline std::size_t next_begin(std::string_view text, std::size_t from) noexcept {
     for (std::size_t at = text.find(kPemBegin, from); at != std::string_view::npos;
          at = text.find(kPemBegin, at + 1)) {
-        if (at == 0 || text[at - 1] == '\n' || text[at - 1] == '\r')
+        if (pem_line_start(text, at))
             return at;
     }
     return std::string_view::npos;
@@ -241,16 +274,15 @@ inline constexpr std::size_t kMaxPemLabel = 64;
     return chars / 4 * 3 - pad;
 }
 
-/// The identity of the body between `from` and `to` without holding it: its base64 text is read through one window of
-/// kPemWindow characters and each window is decoded, hashed and dropped, so no allocation is the size of the body.
-/// nullopt when the body is not strict base64 (the whole of base64_decode's rules, applied across windows: padding
-/// only at the very end).
-[[nodiscard]] inline std::optional<PemOversize> hash_pem_body(std::string_view text, std::size_t from, std::size_t to) {
+/// The octets of the body between `from` and `to`, handed to `sink` as spans in order and never all at once: its base64 text
+/// is read through one window of kPemWindow characters and each window is decoded, passed on and dropped, so no allocation
+/// is the size of the body. false when the body is not strict base64 (the whole of base64_decode's rules, applied across
+/// windows: padding only at the very end); `sink` has then been given the windows before the fault.
+template <class Sink>
+[[nodiscard]] bool for_each_pem_body_run(std::string_view text, std::size_t from, std::size_t to, Sink&& sink) {
     constexpr std::size_t kPemWindow = 4096; // a multiple of four
     SecretBytes window;
     window.reserve(kPemWindow);
-    Sha256 hash;
-    PemOversize out;
     bool failed = false;
     const auto drain = [&](bool final) {
         if (window.empty())
@@ -260,10 +292,8 @@ inline constexpr std::size_t kMaxPemLabel = 64;
         auto decoded = base64_decode<SecretBytes>(window.view());
         if (!decoded)
             failed = true;
-        else {
-            hash.update(decoded->data(), decoded->size());
-            out.octets += decoded->size();
-        }
+        else
+            sink(std::span<const unsigned char>(reinterpret_cast<const unsigned char*>(decoded->data()), decoded->size()));
         window.clear();
     };
     for (std::size_t i = from; i < to && !failed; ++i) {
@@ -276,9 +306,23 @@ inline constexpr std::size_t kMaxPemLabel = 64;
     }
     if (!failed)
         drain(true);
-    if (failed || out.octets == 0)
+    return !failed;
+}
+
+/// The identity of the body between `from` and `to` without holding it (see for_each_pem_body_run). nullopt when the body
+/// is not strict base64 or decodes to nothing.
+[[nodiscard]] inline std::optional<PemOversize> hash_pem_body(std::string_view text, std::size_t from, std::size_t to) {
+    Sha256 hash;
+    PemOversize out;
+    const bool ok = for_each_pem_body_run(text, from, to, [&](std::span<const unsigned char> run) {
+        hash.update(run.data(), run.size());
+        out.octets += run.size();
+    });
+    if (!ok || out.octets == 0)
         return std::nullopt;
     out.id = hash.hex_digest();
+    out.body_from = from;
+    out.body_to = to;
     return out;
 }
 
@@ -361,6 +405,29 @@ template <class Accept>
 /// The blocks of `text` that hold a CRL, a certification request or an attribute certificate (see the banner).
 [[nodiscard]] inline PemScan scan_pem_relatives(std::string_view text, Budget& budget) {
     return detail::scan_pem_labelled(text, [](std::string_view label) { return relative_pem_kind(label).has_value(); }, budget);
+}
+
+/// The octets [offset, offset + max) of the body between `from` and `to` (an oversize block's range), in a wiping buffer: the
+/// same strict base64 rules as hash_pem_body, read through the same windows, so the body is never held whole and the pieces
+/// of a body hash to the id `hash_pem_body` gave it. An offset equal to the body's octets gives an empty window; nullopt
+/// for an offset past them and for text that is not strict base64.
+[[nodiscard]] inline std::optional<SecretOctets> decode_pem_window(std::string_view text, std::size_t from, std::size_t to,
+                                                                    std::uint64_t offset, std::size_t max) {
+    SecretOctets out;
+    out.reserve(max);
+    std::uint64_t at = 0; // the octet the next run starts at
+    const bool ok = detail::for_each_pem_body_run(text, from, to, [&](std::span<const unsigned char> run) {
+        const std::uint64_t end = at + run.size();
+        if (end > offset && at < offset + max) {
+            const std::uint64_t first = (std::max)(at, offset) - at;
+            const std::uint64_t last = (std::min)(end, offset + max) - at;
+            out.append(run.subspan(first, last - first));
+        }
+        at = end;
+    });
+    if (!ok || offset > at)
+        return std::nullopt;
+    return out;
 }
 
 } // namespace yuzu::shared::cert

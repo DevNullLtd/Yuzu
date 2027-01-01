@@ -9,7 +9,7 @@
 #include "win_session_task.hpp"
 
 #include "session_bridge_win_rules.hpp" // valid_pipe_suffix, task_sddl
-#include "win_bounded_run.hpp"
+#include "bounded_run.hpp"
 
 #include <algorithm>
 #include <utility>
@@ -36,8 +36,8 @@ namespace yuzu::agent::win {
 namespace {
 
 // Process-wide: one run in flight, and one registration or removal in flight.
-SingleFlightSlot& g_run_slot = detail::new_slot();
-SingleFlightSlot& g_register_slot = detail::new_slot();
+SingleFlightSlot& g_run_slot = bounded_run::new_slot();
+SingleFlightSlot& g_register_slot = bounded_run::new_slot();
 
 constexpr std::size_t kMaxTaskNameBytes = 256;
 constexpr std::size_t kMaxHelperPathBytes = 1024;
@@ -267,7 +267,7 @@ SessionTaskResult run_session_task(std::uint32_t session_id, const std::string& 
     if (!run_request_valid(std::string{kSessionTaskName}, pipe_suffix))
         return refused();
     // The worker owns copies: it can outlive this call.
-    return detail::run_bounded_read<SessionTaskResult>(
+    return bounded_run::run_bounded_read<SessionTaskResult>(
         g_run_slot, deadline, "session_task_run",
         [name = std::string{kSessionTaskName}, session_id, suffix = pipe_suffix] {
             return run_raw(name, session_id, suffix);
@@ -276,7 +276,7 @@ SessionTaskResult run_session_task(std::uint32_t session_id, const std::string& 
 
 SessionTaskResult run_session_task_for_test(std::chrono::milliseconds deadline,
                                             const std::function<SessionTaskResult()>& runner) {
-    return detail::run_bounded_read<SessionTaskResult>(g_run_slot, deadline, "session_task_run",
+    return bounded_run::run_bounded_read<SessionTaskResult>(g_run_slot, deadline, "session_task_run",
                                                        runner);
 }
 
@@ -286,7 +286,7 @@ SessionTaskResult run_named_session_task_for_test(const std::string& task_name,
                                                   std::chrono::milliseconds deadline) {
     if (!run_request_valid(task_name, pipe_suffix))
         return refused();
-    return detail::run_bounded_read<SessionTaskResult>(
+    return bounded_run::run_bounded_read<SessionTaskResult>(
         g_run_slot, deadline, "session_task_run",
         [name = task_name, session_id, suffix = pipe_suffix] {
             return run_raw(name, session_id, suffix);
@@ -304,7 +304,7 @@ SessionTaskResult register_session_task(const std::string& helper_exe_utf8,
     auto sddl = task_sddl(service_sid_text);
     if (!sddl)
         return refused();
-    return detail::run_bounded_read<SessionTaskResult>(
+    return bounded_run::run_bounded_read<SessionTaskResult>(
         g_register_slot, deadline, "session_task_register",
         [path = helper_exe_utf8, descriptor = std::move(*sddl)] {
             return register_raw(path, descriptor);
@@ -312,7 +312,7 @@ SessionTaskResult register_session_task(const std::string& helper_exe_utf8,
 }
 
 SessionTaskResult unregister_session_task(std::chrono::milliseconds deadline) {
-    return detail::run_bounded_read<SessionTaskResult>(g_register_slot, deadline,
+    return bounded_run::run_bounded_read<SessionTaskResult>(g_register_slot, deadline,
                                                        "session_task_unregister",
                                                        [] { return unregister_raw(); });
 }

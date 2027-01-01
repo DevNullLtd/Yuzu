@@ -13,6 +13,7 @@
 #include "sha256_hex.hpp"
 #include "approvals_page_render.hpp"
 #include "mcp_instruction_authoring.hpp"
+#include "outbound_submit_batch_ticket.hpp"
 #include "web_utils.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -991,4 +992,66 @@ TEST_CASE("approvals_page_render: a redacted unbound row is not tagged Bound and
     CHECK(html.find("data-redacted") == std::string::npos);
     CHECK(html.find(" data-scope=\"group:x\"") != std::string::npos);
     CHECK(html.find("redacted - confined view") == std::string::npos);
+}
+
+TEST_CASE("approvals_page_render: a row the viewer cannot decide says so, and only then",
+          "[ui][approvals][render]") {
+    // PR 1.8: a ticket whose definition needs an extra permission of its approver
+    // (kApproverPermissions) is rendered with a row-level `data-can-decide="0"` when the viewer
+    // lacks it. A row without that need emits nothing, so the page follows the list's attribute.
+    ApprovalListView v;
+    v.now = kNow;
+    v.can_decide = true;
+    auto plain = make_row("a1", "pending");
+    auto outbound = make_row("a2", "pending");
+    outbound.definition_id = "mcp.submit_outbound_request";
+    outbound.mcp = true;
+    outbound.can_decide = false;
+    v.rows = {plain, outbound};
+    const auto html = render_approvals_page(v);
+
+    CHECK(count_of(html, "data-can-decide=\"0\"") == 1);
+    // The list-level attribute is untouched.
+    CHECK(count_of(html, "data-can-decide=\"1\"") == 1);
+    const auto row_a2 = html.find("data-id=\"a2\"");
+    REQUIRE(row_a2 != std::string::npos);
+    const auto row_end = html.find(">", row_a2);
+    REQUIRE(row_end != std::string::npos);
+    CHECK(html.substr(row_a2, row_end - row_a2).find("data-can-decide=\"0\"") != std::string::npos);
+    const auto row_a1 = html.find("data-id=\"a1\"");
+    REQUIRE(row_a1 != std::string::npos);
+    CHECK(html.substr(row_a1, html.find(">", row_a1) - row_a1).find("data-can-decide") ==
+          std::string::npos);
+}
+
+TEST_CASE("approvals_page_render: a batch row marked undecidable says so, and the longest batch "
+          "text is shown in full",
+          "[ui][approvals][render]") {
+    // A row that the caller marks undecidable (the page routes do so for a ticket whose approver
+    // needs a permission the viewer lacks; kApproverPermissions has a row for a batch ticket) is
+    // rendered with `data-can-decide="0"`.
+    ApprovalListView v;
+    v.now = kNow;
+    v.can_decide = true;
+    auto batch = make_row("b1", "pending");
+    batch.definition_id = "mcp.submit_outbound_request_batch";
+    batch.mcp = true;
+    batch.can_decide = false;
+    v.rows = {batch};
+    const auto html = render_approvals_page(v);
+    const auto row = html.find("data-id=\"b1\"");
+    REQUIRE(row != std::string::npos);
+    CHECK(html.substr(row, html.find(">", row) - row).find("data-can-decide=\"0\"") !=
+          std::string::npos);
+
+    // The longest approval text of a batch is never clipped, so the approver can read all of it.
+    namespace ob = yuzu::server::outbound;
+    STATIC_REQUIRE(ob::kBatchSubjectMaxBytes <= kScopeAttrBytes);
+    auto full = make_row("b2", "pending");
+    full.definition_id = "mcp.submit_outbound_request_batch";
+    full.scope_expression = std::string(ob::kBatchSubjectMaxBytes, 'S');
+    CHECK_FALSE(scope_is_clipped(full.scope_expression));
+    const auto full_html = render_approvals_page(make_view({full}));
+    CHECK(full_html.find("data-scope-clipped") == std::string::npos);
+    CHECK(count_of(full_html, " data-scope=\"" + full.scope_expression + "\"") == 1);
 }

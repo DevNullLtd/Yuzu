@@ -47,7 +47,8 @@ struct OpenAnswer {
 };
 
 /// Absent only for ENOENT: the name is not there. A hop that is not a directory (ENOTDIR, `/etc/passwd/x`) is a path
-/// that cannot be resolved, never an absence. Otherwise the descriptor or spelling refusal when there is one, a link
+/// that cannot be resolved, never an absence. Otherwise the descriptor or spelling refusal when there is one, a path the
+/// checked open refused as under a network mount (`mount_refused`) as `network_or_device`, a link
 /// swapped in below the judged path or a path that is not an absolute, dot-free spelling as `unresolvable`, a leaf
 /// that is not a regular file as `not_regular`, and anything else as `unreadable`.
 [[nodiscard]] inline OpenAnswer answer_of_open_failure(yuzu::shared::fs_read::ReadStatus status,
@@ -57,6 +58,8 @@ struct OpenAnswer {
         return err == ENOENT ? OpenAnswer{true, {}} : OpenAnswer{false, "unresolvable"};
     if (refusal != yuzu::shared::local_path::Refusal::none)
         return {false, refusal_cause(refusal)};
+    if (status == ReadStatus::mount_refused) // the checked open's own judgement of a run-start network mount
+        return {false, "network_or_device"};
     if (status == ReadStatus::link || status == ReadStatus::invalid)
         return {false, "unresolvable"};
     if (status == ReadStatus::not_regular)

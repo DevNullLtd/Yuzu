@@ -304,6 +304,58 @@ std::uint64_t listed_length(const FileExtents& x) {
 
 } // namespace
 
+// ---- an environment that did not take ----
+
+TEST_CASE("file_search worker environment: the work does not run when the read environment did not take",
+          "[file_search][file_search_shell]") {
+    const auto ran = std::make_shared<std::atomic<int>>(0); // co-owned: a worker that timed out would outlive this frame
+    const auto work = [ran]() -> WorkResult {
+        ran->fetch_add(1);
+        return WorkResult{};
+    };
+    {
+        set_worker_environment_failure_for_test(true);
+        const yuzu::test::ScopeExit restore{[] { set_worker_environment_failure_for_test(false); }};
+        const auto refused = run_on_worker(std::chrono::seconds{60}, work);
+        REQUIRE(refused.status == RunStatus::completed);
+        REQUIRE(refused.value.has_value());
+        CHECK(refused.value->threw);
+        CHECK(ran->load() == 0);
+    }
+    const auto taken = run_on_worker(std::chrono::seconds{60}, work);
+    REQUIRE(taken.status == RunStatus::completed);
+    REQUIRE(taken.value.has_value());
+    CHECK_FALSE(taken.value->threw);
+    CHECK(ran->load() == 1);
+}
+
+TEST_CASE("file_search shell: the search leg opens no file for a reader", "[file_search][file_search_shell]") {
+    Fixture fx{"yuzu_test_fs_noopen_"};
+    std::ofstream(fx.root / "real.bin") << "x";
+    CHECK_FALSE(os_make_leg(Unit{}).ops.open_file((fx.root / "real.bin").string()).has_value());
+}
+
+#if defined(__APPLE__)
+TEST_CASE("file_search worker environment: dataless materialisation is off for the work and left as it was for the caller",
+          "[file_search][file_search_shell]") {
+    const auto policy = [] {
+        return ::getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD);
+    };
+    const int before = policy();
+    REQUIRE(before >= 0);
+    const auto inside = std::make_shared<std::atomic<int>>(-1);
+    const auto out = run_on_worker(std::chrono::seconds{60}, [inside, policy]() -> WorkResult {
+        inside->store(policy());
+        return WorkResult{};
+    });
+    REQUIRE(out.status == RunStatus::completed);
+    REQUIRE(out.value.has_value());
+    CHECK_FALSE(out.value->threw);
+    CHECK(inside->load() == IOPOL_MATERIALIZE_DATALESS_FILES_OFF);
+    CHECK(policy() == before);
+}
+#endif
+
 // ---- the worker's I/O class ----
 
 TEST_CASE("file_search worker environment: the work function runs at the background I/O class",
@@ -432,6 +484,36 @@ TEST_CASE("file_search extents shell: a dense, an empty and a sparse file read a
 #endif
 }
 
+#if defined(__linux__)
+TEST_CASE("file_search extents shell: a file with more extents than one request holds reports their count",
+          "[file_search][file_search_shell][file_search_extents]") {
+    Fixture fx{"yuzu_test_fs_shell_"};
+    const fs::path many = fx.root / "many.bin";
+    constexpr std::size_t kBlocks = kMaxExtents + 8;
+    constexpr off_t kStride = 1024 * 1024; // the gap after each block keeps it an extent of its own
+    {
+        const yuzu::agent::ScopedFd fd{::open(many.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600)};
+        REQUIRE(fd.valid());
+        REQUIRE(::ftruncate(fd.get(), static_cast<off_t>(kBlocks) * kStride) == 0);
+        const std::string block(4096, 'z');
+        for (std::size_t i = 0; i < kBlocks; ++i)
+            REQUIRE(::pwrite(fd.get(), block.data(), block.size(), static_cast<off_t>(i) * kStride) ==
+                    static_cast<ssize_t>(block.size()));
+        REQUIRE(::fsync(fd.get()) == 0); // the blocks are allocated before the extents are read
+    }
+
+    const FileExtents x = extents_of(many);
+    REQUIRE((x.state == ExtentsState::ok || x.state == ExtentsState::unsupported));
+    if (x.state == ExtentsState::unsupported) {
+        WARN("file_search extents: this volume does not report extents; the count past one request is not checked");
+        return;
+    }
+    CHECK(x.total == kBlocks);
+    CHECK(x.total_exact);
+    CHECK(x.extents.size() == kMaxExtents);
+}
+#endif
+
 #if defined(__APPLE__)
 TEST_CASE("file_search extents shell: a clone shares all its blocks and a plain file shares none",
           "[file_search][file_search_shell][file_search_extents]") {
@@ -499,6 +581,89 @@ struct Unlock {
 TEST_CASE("file_search package probe: only Linux has a leg",
           "[file_search][file_search_shell][file_search_package_probe]") {
     CHECK(static_cast<bool>(os_make_package_probe()) == kLinuxHost);
+}
+
+TEST_CASE("file_search package probe: a file whose identity cannot be read is unreadable, with no facts",
+          "[file_search][file_search_shell][file_search_package_probe]") {
+    Fixture fx{"yuzu_test_fs_pkgstat_"};
+    write_file(fx.root / "a.bin", 4096);
+
+    int files_asked = 0;
+    const PackageProbe failing = make_posix_package_probe([&files_asked](int fd, struct stat& st) {
+        if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
+            return ::fstat(fd, &st);
+        ++files_asked;
+        return -1;
+    });
+    const ProbeResult refused = look_at_path(failing, fx.root / "a.bin");
+    CHECK(files_asked == 1);
+    CHECK(refused.kind == ProbeKind::unreadable);
+    CHECK_FALSE(refused.file.facts.opened);
+    CHECK(refused.file.facts.size == 0);
+    CHECK(refused.file.extents.extents.empty());
+    CHECK(refused.id.file_id == 0);
+
+    const ProbeResult read = look_at_path(make_posix_package_probe(), fx.root / "a.bin");
+    CHECK(read.kind == ProbeKind::file);
+    CHECK(read.file.facts.opened);
+    CHECK(read.file.facts.size == 4096);
+    CHECK(read.id.file_id != 0);
+}
+
+TEST_CASE("file_search package probe: a held directory is reused only while its name still leads to it",
+          "[file_search][file_search_shell][file_search_package_probe]") {
+    Fixture fx{"yuzu_test_fs_pkgheld_"};
+    fs::create_directory(fx.root / "d");
+    write_file(fx.root / "d" / "f.bin", 4096);
+    const auto inode_of = [](const fs::path& p) {
+        struct stat st {};
+        REQUIRE(::stat(p.c_str(), &st) == 0);
+        return static_cast<std::uint64_t>(st.st_ino);
+    };
+
+    int stats = 0; // one per directory opened, and one per file looked at
+    const PackageProbe probe = make_posix_package_probe([&stats](int fd, struct stat& st) {
+        ++stats;
+        return ::fstat(fd, &st);
+    });
+    const ProbeResult first = look_at_path(probe, fx.root / "d" / "f.bin");
+    REQUIRE(first.kind == ProbeKind::file);
+    REQUIRE(first.id.file_id == inode_of(fx.root / "d" / "f.bin"));
+
+    stats = 0;
+    CHECK(look_at_path(probe, fx.root / "d" / "f.bin").id.file_id == first.id.file_id);
+    CHECK(stats == 1); // every directory was held: only the file is statted
+
+    fs::rename(fx.root / "d", fx.root / "old");
+    fs::create_directory(fx.root / "d");
+    write_file(fx.root / "d" / "f.bin", 8192);
+    stats = 0;
+    const ProbeResult replaced = look_at_path(probe, fx.root / "d" / "f.bin");
+    REQUIRE(replaced.kind == ProbeKind::file);
+    CHECK(replaced.id.file_id == inode_of(fx.root / "d" / "f.bin"));
+    CHECK(replaced.id.file_id != first.id.file_id);
+    CHECK(replaced.file.facts.size == 8192);
+    CHECK(stats == 2); // the new directory and its file
+}
+
+TEST_CASE("file_search package probe: a directory whose identity cannot be read is unreadable",
+          "[file_search][file_search_shell][file_search_package_probe]") {
+    Fixture fx{"yuzu_test_fs_pkgdirstat_"};
+    write_file(fx.root / "a.bin", 4096);
+    bool fail_directories = true;
+    const PackageProbe probe = make_posix_package_probe([&fail_directories](int fd, struct stat& st) {
+        if (::fstat(fd, &st) != 0)
+            return -1;
+        return fail_directories && S_ISDIR(st.st_mode) ? -1 : 0;
+    });
+    const ProbeResult refused = look_at_path(probe, fx.root / "a.bin");
+    CHECK(refused.kind == ProbeKind::unreadable);
+    CHECK_FALSE(refused.file.facts.opened);
+
+    fail_directories = false;
+    const ProbeResult read = look_at_path(probe, fx.root / "a.bin");
+    CHECK(read.kind == ProbeKind::file);
+    CHECK(read.file.facts.size == 4096);
 }
 
 TEST_CASE("file_search package probe: a file, a directory, a link, a missing name and a FIFO each answer what they are",
@@ -764,6 +929,50 @@ TEST_CASE("file_search posix: a directory skipped only through the typed root's 
         const auto shell = os_make_leg(unit).ops.list(unit.walk_root, 100); // the shell passes `respelled` on
         CHECK(std::ranges::count_if(shell.entries, [](const auto& e) { return e.gap.has_value(); }) == 1);
     }
+}
+
+#if defined(__APPLE__)
+TEST_CASE("file_search posix: with no firmlink list the Data tree's leg never opens a refused mount's Data spelling",
+          "[file_search][file_search_shell][firmlinks]") {
+    yuzu::test::TempDir tmp;
+    fs::create_directories(tmp.path);
+    const std::string top = fs::canonical(tmp.path).string(); // under /private, which the Data volume holds
+    fs::create_directories(top + "/disk/inner");
+    const std::string data = "/System/Volumes/Data";
+    yuzu::file_search_test::Mounts m;
+    m.add("/", "apfs", "1:1", "/", "/dev/disk3s1s1")
+        .add(data, "apfs", "1:5", "/", "/dev/disk3s5")
+        .add(top + "/disk", "exfat", "9:9", "/", "/dev/disk9s1");
+    const VolumePlan plan = build_plan(m.table(), data + top, Os::macos);
+    REQUIRE(plan.units.size() == 1);
+    const Unit& unit = plan.units[0];
+    const std::string left_out = data + top + "/disk";
+    std::vector<std::string> log;
+    auto leg = fsw::make_search_leg(
+        unit.prune, [&log](const std::string& path) { log.push_back(path); }, {}, {}, unit.network, unit.respelled);
+    const auto listing = leg.ops.list(unit.walk_root, 100);
+    REQUIRE_FALSE(listing.error);
+    REQUIRE(listing.entries.size() == 1);
+    CHECK(listing.entries[0].gap == fsr::GapCause::other_device);
+    CHECK(leg.ops.list(left_out, 100).error);
+    CHECK(std::ranges::none_of(log, [&](const std::string& p) { return p.starts_with(left_out); }));
+    CHECK(os_make_leg(unit).ops.list(left_out, 100).error);
+}
+#endif
+
+TEST_CASE("file_search posix: the mount read answers nothing once the stop flag is set",
+          "[file_search][file_search_shell]") {
+    CHECK_FALSE(os_read_mounts("/", [] { return true; }, false));
+#if defined(__APPLE__)
+    int polls = 0; // set after the table read: the firmlink read is not made
+    CHECK_FALSE(os_read_mounts("/", [&polls] { return ++polls > 1; }, false));
+    CHECK(polls == 2);
+#elif defined(__linux__)
+    REQUIRE(os_read_mounts("/", [] { return false; }, false).has_value()); // positive control
+    int polls = 0; // set at the second poll, the one before the first read of the table
+    CHECK_FALSE(os_read_mounts("/", [&polls] { return ++polls > 1; }, false));
+    CHECK(polls == 2);
+#endif
 }
 
 // ---- the digest hook ----

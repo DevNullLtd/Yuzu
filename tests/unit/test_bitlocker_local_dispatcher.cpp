@@ -1,41 +1,23 @@
 /**
- * test_bitlocker_local_dispatcher.cpp -- execute-path coverage for the
- * bitlocker plugin's Windows leg (Wave-3 native-acquisition migration off
- * the raw `manage-bde -status` popen onto in-process
- * Win32_EncryptableVolume WMI + per-volume GetConversionStatus()/
- * GetEncryptionMethod() method calls).
+ * test_bitlocker_local_dispatcher.cpp -- execute-path coverage for the bitlocker plugin's Windows
+ * leg: the ACTUAL built bitlocker.dll is loaded through PluginHandle::load and driven through
+ * yuzu::agent::LocalDispatcher, the way test_registry_local_dispatcher.cpp and
+ * test_antivirus_local_dispatcher.cpp do for their plugins.
  *
- * test_bitlocker_windows_wmi.cpp already covers every pure WMI-row-mapping
- * function (parse_encryptable_volumes, parse_conversion_status,
- * parse_encryption_method, format_volume_row, ...) as fixture-driven unit
- * tests -- but nothing in this branch previously exercised the plugin's
- * actual execute() path against a real WMI provider. This file closes that
- * gap the same way test_registry_local_dispatcher.cpp (PR1.7) and
- * test_antivirus_local_dispatcher.cpp do: load the ACTUAL built
- * bitlocker.dll via PluginHandle::load and drive it through
- * yuzu::agent::LocalDispatcher.
+ * test_bitlocker_windows_wmi.cpp covers the pure WMI-row mapping. This file pins the CONTRACT of
+ * the real answer, whatever the host's BitLocker state, elevation or volume count: the status row
+ * comes first, every other line is an AM-12 `encryption` row, the command returns 0, the typed
+ * result is declared, and the core's reader (protection_section_of) accepts the answer as a
+ * protection section, never as undeclared or malformed.
  *
- * Scope, deliberately: assertions are host-config-agnostic (no assumption
- * about whether BitLocker is on, whether the run is elevated, or how many
- * volumes exist) -- they pin CONTRACT shape (rc, well-formed output) rather
- * than a specific encryption state. One assertion IS host-independent and
- * is the actual regression pin for the encryption_method fix: whenever a
- * `volume|` row is emitted, its method field (5th of 6) is never the raw
- * lowercase literal "unknown" that the pre-fix code hardcoded
- * unconditionally -- it is now either a real WMI-decoded method or the
- * honestly-capitalized "Unknown" degrade value, which is a materially
- * different (and truthful) signal to a caller checking for the old bug's
- * exact sentinel.
- *
- * Linux/macOS execute paths (libblkid/sysfs, fdesetup/diskutil) are
- * intentionally NOT covered here, same reasoning as
- * test_antivirus_local_dispatcher.cpp. Windows-only; the plugin's WMI code
- * is a no-op elsewhere.
+ * Linux and macOS are covered by the pure-leg tests (test_bitlocker_linux_parsers.cpp,
+ * test_bitlocker_macos.cpp). Windows-only; the plugin's WMI code is a no-op elsewhere.
  */
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <string>
+#include "test_getenv.hpp"
 
 #ifdef _WIN32
 
@@ -43,6 +25,7 @@
 #include <yuzu/plugin.h>
 
 #include "local_dispatcher.hpp"
+#include "sync_source_protection.hpp"
 
 #include <cstdlib>
 #include <filesystem>
@@ -58,7 +41,7 @@ fs::path find_bitlocker_plugin() {
     const std::string lib_name = "bitlocker.dll";
 
     std::vector<fs::path> candidates;
-    if (auto* build_root = std::getenv("MESON_BUILD_ROOT")) {
+    if (auto* build_root = yuzu::test::get_env("MESON_BUILD_ROOT")) {
         candidates.emplace_back(fs::path{build_root} / "agents" / "plugins" / "bitlocker" /
                                 lib_name);
     }
@@ -103,7 +86,7 @@ std::vector<std::string> split_fields(const std::string& line) {
 
 } // namespace
 
-TEST_CASE("bitlocker plugin: state executes via LocalDispatcher against real WMI",
+TEST_CASE("bitlocker plugin: state answers one status row first, then encryption rows, rc 0",
           "[bitlocker][windows][local_dispatcher]") {
     auto plugin_path = find_bitlocker_plugin();
     if (plugin_path.empty()) {
@@ -117,49 +100,38 @@ TEST_CASE("bitlocker plugin: state executes via LocalDispatcher against real WMI
     REQUIRE(descriptor != nullptr);
 
     yuzu::agent::LocalDispatcher dispatcher;
-    auto result = dispatcher.run(descriptor, "state");
-    auto lines = split_lines(result.captured);
+    const auto result = dispatcher.run(descriptor, "state");
+    const auto lines = split_lines(result.captured);
 
-    if (result.rc != 0) {
-        // Total WMI query failure (e.g. unprivileged run against the
-        // admin-only MicrosoftVolumeEncryption namespace) -- report_bitlocker_
-        // status() returns false, execute() maps that to rc=1. The contract
-        // is an "error|" line, never a silent empty failure.
-        bool saw_error = false;
-        for (const auto& l : lines) {
-            if (l.starts_with("error|")) {
-                saw_error = true;
-                break;
-            }
-        }
-        CHECK(saw_error);
-        WARN("bitlocker state query failed on this host (likely unprivileged run against "
-             "the admin-only namespace) -- skipping the per-volume method-field pin");
-        return;
-    }
-
-    // Success: either "volume|none|no_encryptable_volumes" (no encryptable
-    // volumes at all) or one "volume|<drive>|<conversion>|<pct>|<method>|
-    // <protection>" row per volume.
+    // A query that failed (an unprivileged run against the admin-only namespace) is still an
+    // answered command: rc 0, a typed result and one status row.
+    CHECK(result.rc == 0);
+    CHECK(result.result_status != YUZU_RESULT_STATUS_UNDECLARED);
     REQUIRE_FALSE(lines.empty());
+    CHECK(lines.front().starts_with("status|state|"));
 
+    std::size_t status_rows = 0;
     for (const auto& line : lines) {
-        if (!line.starts_with("volume|"))
+        CHECK_FALSE(line.starts_with("error|"));
+        CHECK_FALSE(line.starts_with("volume|"));
+        CHECK_FALSE(line.starts_with("filevault|"));
+        if (line.starts_with("status|")) {
+            ++status_rows;
             continue;
-        auto fields = split_fields(line);
-        if (fields.size() != 6)
-            continue; // the "volume|none|no_encryptable_volumes" 3-field sentinel
-
-        const std::string& method = fields[4];
-        // The actual regression pin: the pre-fix code hardcoded this field
-        // to the literal lowercase "unknown" unconditionally -- it must
-        // never be that exact sentinel again. A real value (e.g.
-        // "XTS-AES 128") or the honest degrade "Unknown" (capitalized, from
-        // encryption_method_text's fallback) are both acceptable; the raw
-        // lowercase literal is not.
-        CHECK(method != "unknown");
-        CHECK_FALSE(method.empty());
+        }
+        CHECK(line.starts_with("encryption|"));
+        CHECK(split_fields(line).size() == 4);
     }
+    CHECK(status_rows == 1);
+
+    // The reader the daily sync uses takes the answer as a section of its own: not undeclared, not
+    // a missing or malformed status row, and no row dropped.
+    const auto section =
+        yuzu::agent::protection_section_of(true, true, result, "encryption", "state");
+    CHECK(section.reason != "agent:result_undeclared");
+    CHECK(section.reason != "agent:no_status_row");
+    CHECK(section.reason != "agent:bad_status");
+    CHECK_FALSE(section.reason.starts_with("agent:rows_dropped"));
 }
 
 #endif // _WIN32

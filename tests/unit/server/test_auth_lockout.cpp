@@ -17,13 +17,22 @@
 #include <yuzu/server/auth.hpp>
 #include <yuzu/server/auth_db.hpp>
 
+#include "pg/pg_pool.hpp"
+#include "pg/pg_raii.hpp"
+
+#include "../test_helpers.hpp"
 #include "test_auth_db_pg_helper.hpp"
+#include "test_joining_thread.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <libpq-fe.h>
+
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <memory>
+#include <string>
 #include <vector>
 
 using namespace yuzu::server;
@@ -37,16 +46,399 @@ struct LockoutFixture {
     // jthread (the rapid create/destruct of one fixture per
     // TEST_CASE_METHOD otherwise spawns+joins it once per case).
     yuzu::test::AuthDbPg db;
+    std::string hash; ///< alice's stored password hash
 
     LockoutFixture() {
         auto salt = AuthManager::random_bytes(16);
         auto salt_hex = AuthManager::bytes_to_hex(salt);
-        auto hash = AuthManager::pbkdf2_sha256("pw", salt, 1000);
+        hash = AuthManager::pbkdf2_sha256("pw", salt, 1000);
         REQUIRE(db->upsert_user("alice", hash, salt_hex, Role::admin).has_value());
     }
 };
 
+constexpr AuthDB::PasswordLockoutPolicy kPolicy{/*source=*/3, /*account=*/6, /*window=*/900};
+
+/// One value from the fixture database, over its own connection.
+std::string scalar(const std::string& dsn, const std::string& sql) {
+    yuzu::server::pg::PgConn c{PQconnectdb(dsn.c_str())};
+    REQUIRE(PQstatus(c.get()) == CONNECTION_OK);
+    yuzu::server::pg::PgResult r{PQexec(c.get(), sql.c_str())};
+    INFO(PQerrorMessage(c.get()));
+    REQUIRE(r.ok());
+    return PQntuples(r.get()) == 0 || PQnfields(r.get()) == 0 ? std::string{}
+                                                              : std::string(PQgetvalue(r.get(), 0, 0));
+}
+
+/// Every source row, as one comparable string.
+std::string source_rows(const std::string& dsn) {
+    return scalar(dsn, "SELECT COALESCE(string_agg(s.source || ':' || s.failed_count || ':' || "
+                       "COALESCE(s.locked_until::text, '-') || ':' || COALESCE(s.known_at::text, "
+                       "'-') || ':' || s.xmin::text, ',' ORDER BY s.source), '') "
+                       "FROM auth.login_source_attempts s");
+}
+
 } // namespace
+
+// ── Per-(user, source) tier and account threshold (#10879) ──────────────────
+
+TEST_CASE_METHOD(LockoutFixture,
+                 "a locked source adds nothing to the account and leaves other sources alone",
+                 "[pg][auth][lockout][source]") {
+    for (int i = 0; i < 3; ++i)
+        REQUIRE(db->reserve_password_attempt("alice", "A", kPolicy)->reserved);
+    for (int i = 0; i < 5; ++i) {
+        auto r = db->reserve_password_attempt("alice", "A", kPolicy);
+        REQUIRE(r.has_value());
+        CHECK_FALSE(r->reserved);
+        CHECK(r->refused == AuthDB::LockScope::kSource);
+    }
+    CHECK(db->lockout_status("alice")->failed_count == 3);
+    CHECK_FALSE(db->lockout_status("alice")->locked);
+    CHECK(db->lockout_status("alice")->locked_sources == std::vector<std::string>{"A"});
+    auto other = db->reserve_password_attempt("alice", "B", kPolicy);
+    REQUIRE(other.has_value());
+    CHECK(other->reserved);
+    CHECK(other->failed_count == 1);
+    CHECK(other->account_count == 4);
+}
+
+TEST_CASE_METHOD(LockoutFixture,
+                 "the account threshold refuses unrecognised sources, admits a recognised one, and "
+                 "a recognised source is still bound by the source threshold",
+                 "[pg][auth][lockout][source]") {
+    REQUIRE(db->mark_source_known("alice", "home", hash).has_value());
+    REQUIRE(db->mark_source_known("alice", "unattributed", hash).has_value());
+    CHECK(scalar(db.dsn(), "SELECT count(*) FROM auth.login_source_attempts") == "1");
+    int armed = 0;
+    for (const char* source : {"A", "B"})
+        for (int i = 0; i < 3; ++i) {
+            auto r = db->reserve_password_attempt("alice", source, kPolicy);
+            REQUIRE((r && r->reserved));
+            armed += r->account_armed ? 1 : 0;
+        }
+    CHECK(armed == 1);
+    for (const char* stranger : {"C", "unattributed"}) {
+        auto r = db->reserve_password_attempt("alice", stranger, kPolicy);
+        REQUIRE(r.has_value());
+        CHECK_FALSE(r->reserved);
+        CHECK(r->refused == AuthDB::LockScope::kAccount);
+    }
+    const auto lock = scalar(db.dsn(), "SELECT locked_until::text FROM auth.users "
+                                       "WHERE username = 'alice'");
+    for (int i = 0; i < 3; ++i) {
+        auto r = db->reserve_password_attempt("alice", "home", kPolicy);
+        REQUIRE(r.has_value());
+        CHECK(r->reserved);
+        CHECK_FALSE(r->account_armed);
+    }
+    CHECK_FALSE(db->reserve_password_attempt("alice", "home", kPolicy)->reserved);
+    // A live account lock is never extended.
+    CHECK(scalar(db.dsn(), "SELECT locked_until::text FROM auth.users "
+                           "WHERE username = 'alice'") == lock);
+    // Recognition lasts 30 days.
+    REQUIRE(db->mark_source_known("alice", "old", hash).has_value());
+    scalar(db.dsn(), "UPDATE auth.login_source_attempts SET known_at = now() - interval '31 days' "
+                     "WHERE source = 'old'");
+    CHECK_FALSE(db->reserve_password_attempt("alice", "old", kPolicy)->reserved);
+}
+
+TEST_CASE_METHOD(LockoutFixture,
+                 "a source is not recognised once the password that was verified is replaced",
+                 "[pg][auth][lockout][source]") {
+    // What a reset landing between a sign-in's verify and its recognition leaves behind.
+    scalar(db.dsn(), "UPDATE auth.users SET password_hash = 'replaced' WHERE username = 'alice'");
+    CHECK(db->mark_source_known("alice", "stale-password", hash).has_value());
+    CHECK(scalar(db.dsn(), "SELECT count(*) FROM auth.login_source_attempts") == "0");
+    CHECK(db->mark_source_known("alice", "current", "replaced").has_value());
+    CHECK(scalar(db.dsn(), "SELECT count(*) FROM auth.login_source_attempts") == "1");
+}
+
+TEST_CASE_METHOD(LockoutFixture, "eviction and the recognised cap keep the newest sources",
+                 "[pg][auth][lockout][source]") {
+    const auto sources = [&](const char* where) {
+        return scalar(db.dsn(), std::string("SELECT string_agg(source, ',' ORDER BY source) FROM "
+                                            "auth.login_source_attempts WHERE ") +
+                                    where);
+    };
+    for (int i = 10; i < 27; ++i)
+        REQUIRE(db->mark_source_known("alice", "k" + std::to_string(i), hash).has_value());
+    CHECK(sources("known_at IS NOT NULL") ==
+          "k11,k12,k13,k14,k15,k16,k17,k18,k19,k20,k21,k22,k23,k24,k25,k26");
+    for (int i = 0; i < 8; ++i) {
+        REQUIRE(db->clear_failed_logins("alice").has_value()); // keep the account open
+        REQUIRE(db->reserve_password_attempt("alice", "u" + std::to_string(i), {5, 5, 900})
+                    ->reserved);
+    }
+    CHECK(sources("known_at IS NULL") == "u3,u4,u5,u6,u7");
+}
+
+TEST_CASE_METHOD(LockoutFixture, "both counters restart once their window has passed",
+                 "[pg][auth][lockout][source]") {
+    for (int i = 0; i < 2; ++i)
+        REQUIRE(db->reserve_password_attempt("alice", "A", kPolicy)->reserved);
+    scalar(db.dsn(), "UPDATE auth.login_source_attempts SET last_attempt_at = now() - "
+                     "interval '901 seconds'");
+    scalar(db.dsn(), "UPDATE auth.users SET failed_login_window_started_at = now() - "
+                     "interval '901 seconds' WHERE username = 'alice'");
+    auto r = db->reserve_password_attempt("alice", "A", kPolicy);
+    REQUIRE((r && r->reserved));
+    CHECK(r->failed_count == 1);
+    CHECK(r->account_count == 1);
+}
+
+TEST_CASE_METHOD(LockoutFixture,
+                 "the account window runs from the first counted attempt, not the latest",
+                 "[pg][auth][lockout][source]") {
+    const auto age_window = [&](int secs) {
+        scalar(db.dsn(), "UPDATE auth.users SET failed_login_window_started_at = "
+                         "failed_login_window_started_at - interval '" +
+                             std::to_string(secs) + " seconds' WHERE username = 'alice'");
+    };
+    REQUIRE(db->reserve_password_attempt("alice", "A", kPolicy)->account_count == 1);
+    age_window(450);
+    const auto start = scalar(db.dsn(), "SELECT failed_login_window_started_at::text FROM "
+                                        "auth.users WHERE username = 'alice'");
+    CHECK(db->reserve_password_attempt("alice", "B", kPolicy)->account_count == 2);
+    CHECK(scalar(db.dsn(), "SELECT failed_login_window_started_at::text FROM auth.users "
+                           "WHERE username = 'alice'") == start);
+    // No quiet gap, but the first attempt is now more than a window old.
+    age_window(451);
+    CHECK(db->reserve_password_attempt("alice", "C", kPolicy)->account_count == 1);
+}
+
+TEST_CASE_METHOD(LockoutFixture, "a count with no window start ages from its last attempt",
+                 "[pg][auth][lockout][source]") {
+    scalar(db.dsn(), "UPDATE auth.users SET failed_login_count = 3, last_failed_login_at = now(), "
+                     "failed_login_window_started_at = NULL WHERE username = 'alice'");
+    CHECK(db->reserve_password_attempt("alice", "A", kPolicy)->account_count == 4);
+    scalar(db.dsn(), "UPDATE auth.users SET last_failed_login_at = now() - interval '901 seconds', "
+                     "failed_login_window_started_at = NULL WHERE username = 'alice'");
+    CHECK(db->reserve_password_attempt("alice", "B", kPolicy)->account_count == 1);
+}
+
+TEST_CASE_METHOD(LockoutFixture,
+                 "an attempt deletes the account's rows older than 30 days, keeping locked ones",
+                 "[pg][auth][lockout][source]") {
+    for (const char* source : {"stale", "stale-locked", "fresh"})
+        REQUIRE(db->reserve_password_attempt("alice", source, kPolicy)->reserved);
+    REQUIRE(db->mark_source_known("alice", "stale-known", hash).has_value());
+    REQUIRE(db->mark_source_known("alice", "me", hash).has_value());
+    const auto age = [&] {
+        scalar(db.dsn(), "UPDATE auth.login_source_attempts SET "
+                         "last_attempt_at = now() - interval '31 days', "
+                         "known_at = known_at - interval '31 days' WHERE source <> 'fresh'");
+        scalar(db.dsn(), "UPDATE auth.login_source_attempts SET "
+                         "locked_until = now() + interval '1 hour' WHERE source = 'stale-locked'");
+    };
+    const auto sources = [&] {
+        return scalar(db.dsn(), "SELECT string_agg(source, ',' ORDER BY source) "
+                                "FROM auth.login_source_attempts");
+    };
+    age();
+    REQUIRE(db->reserve_password_attempt("alice", "me", kPolicy)->reserved);
+    CHECK(sources() == "fresh,me,stale-locked");
+    // The attempting source's own expired recognition is cleared with it.
+    CHECK(scalar(db.dsn(), "SELECT count(*) FROM auth.login_source_attempts "
+                           "WHERE known_at IS NOT NULL") == "0");
+    // A refused attempt deletes too.
+    age();
+    CHECK_FALSE(db->reserve_password_attempt("alice", "stale-locked", kPolicy)->reserved);
+    CHECK(sources() == "fresh,stale-locked");
+}
+
+TEST_CASE_METHOD(LockoutFixture,
+                 "a success gives back only its own source's attempts; a fault gives back one",
+                 "[pg][auth][lockout][source]") {
+    for (int i = 0; i < 2; ++i)
+        REQUIRE(db->reserve_password_attempt("alice", "attacker", kPolicy).has_value());
+    REQUIRE(db->reserve_password_attempt("alice", "owner", kPolicy).has_value());
+    auto mine = db->reserve_password_attempt("alice", "owner", kPolicy);
+    REQUIRE(mine->failed_count == 2);
+    REQUIRE(db->refund_password_attempt("alice", "owner", mine->failed_count, kPolicy));
+    CHECK(db->lockout_status("alice")->failed_count == 2); // the attacker's
+    CHECK(scalar(db.dsn(), "SELECT failed_count FROM auth.login_source_attempts "
+                           "WHERE source = 'attacker'") == "2");
+    // A refund larger than the source holds takes only what the source held from the account.
+    REQUIRE(db->reserve_password_attempt("alice", "owner", kPolicy).has_value());
+    REQUIRE(db->refund_password_attempt("alice", "owner", 3, kPolicy));
+    CHECK(db->lockout_status("alice")->failed_count == 2);
+    // Exactly one, from both.
+    REQUIRE(db->refund_password_attempt("alice", "attacker", 1, kPolicy));
+    CHECK(db->lockout_status("alice")->failed_count == 1);
+    CHECK(scalar(db.dsn(), "SELECT failed_count FROM auth.login_source_attempts "
+                           "WHERE source = 'attacker'") == "1");
+}
+
+TEST_CASE_METHOD(LockoutFixture, "a refund reports the locks still standing under a lowered "
+                                 "threshold",
+                 "[pg][auth][lockout][source]") {
+    for (int i = 0; i < 2; ++i)
+        REQUIRE(db->reserve_password_attempt("alice", "A", kPolicy).has_value());
+    const AuthDB::PasswordLockoutPolicy lowered{1, 1, 900};
+    auto armed = db->reserve_password_attempt("alice", "A", lowered);
+    REQUIRE((armed && armed->source_armed && armed->account_armed));
+    auto standing = db->refund_password_attempt("alice", "A", 1, lowered);
+    REQUIRE(standing.has_value());
+    CHECK(standing->source_locked);
+    CHECK(standing->account_locked);
+}
+
+TEST_CASE_METHOD(LockoutFixture,
+                 "rows stay bounded at the account threshold plus the recognised cap; an unknown "
+                 "name writes nothing",
+                 "[pg][auth][lockout][source]") {
+    const AuthDB::PasswordLockoutPolicy wide{5, 10'000, 900};
+    const AuthDB::PasswordLockoutPolicy small{5, 20, 900};
+    for (int i = 0; i < 20; ++i)
+        REQUIRE(db->mark_source_known("alice", "k" + std::to_string(i), hash).has_value());
+    CHECK(scalar(db.dsn(), "SELECT count(*) FROM auth.login_source_attempts "
+                           "WHERE known_at IS NOT NULL") == "16");
+    for (int i = 0; i < 100; ++i)
+        REQUIRE(db->reserve_password_attempt("alice", "u" + std::to_string(i), wide).has_value());
+    // Under a smaller account threshold the excess goes, at most 64 rows per attempt.
+    REQUIRE(db->clear_failed_logins("alice").has_value());
+    scalar(db.dsn(), "UPDATE auth.users SET failed_login_count = 0 WHERE username = 'alice'");
+    for (int i = 0; i < 1000; ++i) {
+        if (i % 10 == 0)
+            REQUIRE(db->clear_failed_logins("alice").has_value()); // keep the account open
+        REQUIRE(db->reserve_password_attempt("alice", "v" + std::to_string(i), small)->reserved);
+    }
+    CHECK(scalar(db.dsn(), "SELECT count(*) FROM auth.login_source_attempts "
+                           "WHERE known_at IS NULL") == "20");
+    CHECK(scalar(db.dsn(), "SELECT count(*) FROM auth.login_source_attempts") == "36");
+    CHECK(scalar(db.dsn(), "SELECT count(*) FROM auth.login_source_attempts "
+                           "WHERE source = 'v999'") == "1");
+
+    const auto before = source_rows(db.dsn());
+    auto ghost = db->reserve_password_attempt("nobody", "A", kPolicy);
+    REQUIRE(ghost.has_value());
+    CHECK(ghost->reserved);
+    CHECK(ghost->failed_count == 0);
+    CHECK(db->mark_source_known("nobody", "A", hash).has_value());
+    CHECK(source_rows(db.dsn()) == before);
+}
+
+TEST_CASE_METHOD(LockoutFixture,
+                 "concurrent bursts never verify more than the source threshold per source or the "
+                 "account threshold in all",
+                 "[pg][auth][lockout][source][concurrency]") {
+    constexpr AuthDB::PasswordLockoutPolicy policy{3, 8, 900};
+    constexpr int kThreads = 40;
+    std::atomic<int> total{0};
+    std::atomic<int> per_source[5]{};
+    // A second pool and AuthDB on the same database stand for a second replica.
+    yuzu::server::pg::PgPool pool2{
+        yuzu::server::pg::PgPool::Options{.conninfo = db.dsn(), .size = 4}};
+    yuzu::test::TempDir keys2; // a codec registers a secret column once: the second needs its own
+    yuzu::server::FileKeyProvider provider2{keys2.path};
+    yuzu::server::pg::SecretCodec codec2{provider2};
+    AuthDB replica{pool2, codec2, 0};
+    REQUIRE(replica.is_open());
+    {
+        std::vector<yuzu::test::JoiningThread> ts;
+        for (int i = 0; i < kThreads; ++i)
+            ts.emplace_back([&, i] {
+                const int source = i % 5;
+                AuthDB& store = i % 2 == 0 ? *db : replica;
+                for (int attempt = 0; attempt < 50; ++attempt) {
+                    auto r = store.reserve_password_attempt("alice", std::to_string(source), policy);
+                    if (!r)
+                        continue; // pool or row-lock wait: nothing was counted
+                    if (r->reserved) {
+                        ++total;
+                        ++per_source[source];
+                    }
+                    return;
+                }
+            });
+    }
+    CHECK(total.load() == policy.account_threshold);
+    for (const auto& n : per_source)
+        CHECK(n.load() <= policy.source_threshold);
+}
+
+TEST_CASE_METHOD(LockoutFixture, "every clearing path reaches the source rows",
+                 "[pg][auth][lockout][source]") {
+    auto seed = [&] {
+        for (int i = 0; i < 3; ++i)
+            REQUIRE(db->reserve_password_attempt("alice", "A", kPolicy).has_value());
+        REQUIRE(db->mark_source_known("alice", "home", hash).has_value());
+    };
+    const std::string kLocked = "SELECT count(*) FROM auth.login_source_attempts "
+                                "WHERE failed_count > 0 OR locked_until IS NOT NULL";
+    const std::string kRows = "SELECT count(*) FROM auth.login_source_attempts";
+    const std::string kKnown = "SELECT count(*) FROM auth.login_source_attempts "
+                               "WHERE known_at IS NOT NULL";
+    seed();
+    REQUIRE(db->clear_account_lockouts("alice").has_value()); // admin unlock
+    CHECK(scalar(db.dsn(), kLocked) == "0");
+    CHECK(scalar(db.dsn(), kKnown) == "1");
+    seed();
+    REQUIRE(db->clear_failed_logins("alice").has_value());
+    CHECK(scalar(db.dsn(), kLocked) == "0");
+    seed();
+    REQUIRE(db->remove_user("alice").has_value()); // soft delete
+    CHECK(scalar(db.dsn(), kRows) == "0");
+    REQUIRE(db->reactivate_user("alice").has_value());
+    seed();
+    REQUIRE(db->reactivate_user("alice").has_value());
+    CHECK(scalar(db.dsn(), kRows) == "0");
+}
+
+TEST_CASE_METHOD(LockoutFixture,
+                 "every source-row write waits for the account's row lock and changes nothing "
+                 "without it",
+                 "[pg][auth][lockout][source][fail-closed]") {
+    for (int i = 0; i < 2; ++i)
+        REQUIRE(db->reserve_password_attempt("alice", "A", kPolicy).has_value());
+    const auto before = source_rows(db.dsn());
+    yuzu::server::pg::PgConn holder{PQconnectdb(db.dsn().c_str())};
+    REQUIRE(PQstatus(holder.get()) == CONNECTION_OK);
+    REQUIRE(yuzu::server::pg::PgResult{PQexec(holder.get(), "BEGIN")}.ok());
+    REQUIRE(yuzu::server::pg::PgResult{
+        PQexec(holder.get(), "SELECT 1 FROM auth.users WHERE username = 'alice' FOR UPDATE")}
+                .ok());
+
+    auto rsv = db->reserve_password_attempt("alice", "B", kPolicy);
+    REQUIRE_FALSE(rsv.has_value());
+    CHECK(rsv.error() == AuthDBError::RowLockTimeout);
+    auto rfd = db->refund_password_attempt("alice", "A", 1, kPolicy);
+    REQUIRE_FALSE(rfd.has_value());
+    CHECK(rfd.error() == AuthDBError::RowLockTimeout);
+    CHECK_FALSE(db->mark_source_known("alice", "A", hash).has_value());
+    CHECK_FALSE(db->clear_account_lockouts("alice").has_value());
+    CHECK_FALSE(db->clear_failed_logins("alice").has_value());
+    CHECK_FALSE(db->reactivate_user("alice").has_value());
+    CHECK(source_rows(db.dsn()) == before);
+    REQUIRE(yuzu::server::pg::PgResult{PQexec(holder.get(), "ROLLBACK")}.ok());
+}
+
+TEST_CASE_METHOD(LockoutFixture, "a failing source table fails the reservation closed and counts "
+                                 "nothing",
+                 "[pg][auth][lockout][source][fail-closed]") {
+    scalar(db.dsn(), "ALTER TABLE auth.login_source_attempts RENAME TO gone");
+    auto r = db->reserve_password_attempt("alice", "A", kPolicy);
+    REQUIRE_FALSE(r.has_value());
+    CHECK(scalar(db.dsn(), "SELECT failed_login_count FROM auth.users "
+                           "WHERE username = 'alice'") == "0");
+}
+
+TEST_CASE("the account threshold must not be below the source threshold",
+          "[auth][lockout][source][config]") {
+    CHECK_FALSE(account_lockout_config_error(5, 100).has_value());
+    CHECK_FALSE(account_lockout_config_error(5, 5).has_value());
+    CHECK_FALSE(account_lockout_config_error(0, 0).has_value()); // lockout off
+    CHECK(account_lockout_config_error(5, 4).has_value());
+    CHECK(account_lockout_config_error(5, 0).has_value());
+}
+
+TEST_CASE_METHOD(LockoutFixture, "the reservation refuses a policy it cannot enforce",
+                 "[pg][auth][lockout][source]") {
+    CHECK_FALSE(db->reserve_password_attempt("alice", "A", {5, 4, 900}).has_value());
+    CHECK_FALSE(db->reserve_password_attempt("alice", "A", {0, 100, 900}).has_value());
+    CHECK_FALSE(db->reserve_password_attempt("alice", "A", {5, 100, 0}).has_value());
+    CHECK_FALSE(db->reserve_password_attempt("alice", "", {5, 100, 900}).has_value());
+}
 
 TEST_CASE_METHOD(LockoutFixture, "fresh user is not locked", "[pg][auth][lockout]") {
     auto st = db->lockout_status("alice");

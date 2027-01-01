@@ -8,19 +8,19 @@
       "legs": {
         "linux": {
           "fallback": "",
-          "mechanism": "rpm+apt",
-          "rung": "2",
+          "mechanism": "pkgdb_in_process_read",
+          "rung": "1",
           "support": "supported"
         },
         "macos": {
           "fallback": "",
-          "mechanism": "system_profiler",
+          "mechanism": "system_profiler_json",
           "rung": "2",
           "support": "supported"
         },
         "windows": {
           "fallback": "",
-          "mechanism": "wmi_bounded_query",
+          "mechanism": "wua_history+wmi_bounded_query",
           "rung": "1",
           "support": "supported"
         }
@@ -108,8 +108,8 @@
   ],
   "caveats": [
     "**macOS `missing` can return zero rows with no placeholder.** `do_missing`'s macOS branch only writes an `available|none|...` placeholder when `softwareupdate -l`'s raw output is empty (`windows_updates_plugin.cpp:569-575`); when the raw output is non-empty but entirely banner/status text, `parse_softwareupdate_list` filters every line out (`windows_updates_parsers.hpp:228-243`, drops `\"Software Update\"`/`\"Finding\"`/`\"No new\"` lines) and nothing is written at all — exactly what the macOS sample above shows for `missing`. A consumer cannot distinguish \"no updates\" from \"the tool produced nothing recognisable\" for this action on macOS.",
-    "**`installed`/`missing` have no single field schema.** The `identifier|description|install_date` and `title|severity` shapes declared in the definition YAML fit the Windows leg; on Linux and macOS both actions emit two data fields, not three (`installed`) or the raw tool line (`missing`/yum and macOS), and on Linux `installed`'s third field is a package version, not a date, whenever the `apt` fallback ran instead of `rpm` (`windows_updates_plugin.cpp:252-272`).",
-    "**`installed`'s row order and cap changed with the WMI migration.** The retired PowerShell path returned the 50 most-recently-installed hotfixes, newest first; the WMI-sourced path returns up to 512 rows in whatever order the provider yields (WQL has no `ORDER BY` for a data-class query) — disclosed in `windows_updates_plugin.cpp:200-207` and the `wave3-pr33d` changelog entry, not a defect.",
+    "**`missing` has no single field schema.** It emits the raw tool line on Linux (`apt`, then `yum`) and macOS and three fields on Windows; `installed` data rows are the one five-cell shape on every OS.",
+    "**A row is evidence of what the source holds, not of what is installed now.** The Windows update history lists installations that a later removal may have undone, and the QFE list is the servicing stack's own view; a Linux row dated from a dpkg `.list` file's modification time is that file's modification time, which may differ from the time of the install or upgrade. A date of `-` means the source held none, not that the item is undated in fact. An empty answer is a sentinel row saying no history was reported, never a statement that nothing is installed.",
     "**The `raw_sockets` mechanism name is ordinary TCP, not `SOCK_RAW`.** `test_dns`/`test_tcp` (`windows_updates_plugin.cpp:788-881`) use `getaddrinfo` + a plain `SOCK_STREAM` `connect()`; the descriptor's mechanism string is a convention shared across plugins for \"direct BSD/Winsock sockets\", not a literal raw-socket claim.",
     "**`missing`'s Windows leg is unverified on real Windows.** The header comment above `do_missing`'s WUA branch (`windows_updates_plugin.cpp:309-320`) states it \"could not be verified on this (non-Windows) host\" and was written from the documented COM API surface; `test_windows_updates_win_actions.cpp` deliberately exercises only `installed`, not `missing`, to avoid a network-dependent unit test."
   ],
@@ -119,7 +119,7 @@
       "author_roles": [
         "content-author"
       ],
-      "description": "Lists installed OS updates and packages on the endpoint. On Windows uses a bounded WMI Win32_QuickFixEngineering query (KB ID, description, install date; capped at 512 rows with no sort order -- not the 50 most-recent-first list the retired PowerShell Get-HotFix path returned). On Linux tries rpm --last (capped 50 lines) then falls back to apt list --installed (capped 50 lines) if rpm reports nothing. On macOS uses system_profiler SPInstallHistoryDataType (capped to the first 100 matched lines).",
+      "description": "Lists the OS updates and packages installed on the endpoint, one row per item, with the install date as ISO 8601 UTC. Windows: the Windows Update Agent's install history (successful installations only, newest first, capped at 2000 entries) plus the Win32_QuickFixEngineering rows the history does not list; when one source fails the other's rows are returned and the result status names the failed source. Linux: every package of the dpkg and rpm databases with its rpm install time or the modification time of its dpkg list file, newest first. macOS: the install history that system_profiler reports, newest first, capped at 2000 entries. The Windows and macOS rows are install history: an item removed later is still listed.",
       "display_name": "List Installed Updates",
       "execute_roles": [
         "endpoint-admin",
@@ -219,7 +219,7 @@
     }
   ],
   "description": "Updates/packages: installed, available, pending-reboot, patch connectivity",
-  "how_it_works": "`installed` and `missing` each read update state through a different mechanism per OS and emit\nwhatever shape that mechanism naturally returns — there is no shared cross-platform schema. `installed`\nruns first: a bounded WMI query on Windows, `rpm --last` falling back to `apt list --installed` on\nLinux, `system_profiler SPInstallHistoryDataType` on macOS. `missing` mirrors that fan-out with a\ndifferent mechanism per OS (WUA COM search, `apt`/`yum`, `softwareupdate -l`). On Windows this is not a\nsingle blocking call: `do_missing` calls `IUpdateSearcher::BeginSearch` (async) then polls\n`ISearchJob::get_IsCompleted` every 500ms until it returns true or a 120s deadline elapses\n(`windows_updates_plugin.cpp:381-398`) — the real WUA search against the Windows Update service is what\nmakes this action's measured runtime (~12s in the capture below) far longer than every other action\nhere, all of which are local reads. `pending_reboot` is\nindependent of both — three-to-four per-OS existence/comparison checks, each written as its own row,\nfolded into one trailing `reboot_required` summary row. `patch_connectivity` is the odd one out: a pure\nnetwork probe (DNS + TCP, no update-manager call at all) against either the caller's `targets` parameter\nor a built-in per-OS default list, so it is the plugin's only action that takes parameters and the only\none whose mechanism is identical on every OS.\n\nThis plugin is deliberately never a mutator: it has no install/patch-apply action anywhere in it (that\nlives in other plugins, e.g. `sccm`, `software_actions`). It is also deliberately not an exhaustive\nhistory: `installed` is bounded (512 rows on Windows, 50 lines on Linux, 100 matched lines on macOS),\nnever a full historical log.\n\n**`patch_connectivity` with a `targets` parameter is a network probe and is bounded accordingly.** At most 16 caller-supplied targets are accepted per dispatch (more is an `error` row), a target whose resolved address is loopback, unspecified, link-local (cloud metadata, including `169.254.169.254`, `168.63.129.16`, the Alibaba Cloud metadata address, `fd00:ec2::254`), multicast or reserved is answered `refused|address_not_probeable` with no resolved address shown and no connect attempt (RFC 1918 stays allowed because a WSUS server is routinely private), and the TCP probe connects to the address that was just classified rather than resolving the name a second time. The built-in default targets are not judged. The name lookup itself (`getaddrinfo`) has no timeout of its own, so it runs on a bounded helper (the target's timeout) and a name that does not answer is a failed lookup. One 60 s budget covers the whole dispatch: the lookup and the connect are each clamped to what is left of it (the connect timeout is recomputed after the lookup), a target reached after it is reported `skipped|dispatch_deadline_exceeded`, and a dispatch therefore ends by about 60 s. It still holds a command worker for that long, and as many such dispatches as the agent has ordinary command workers delay other ordinary commands for that long (the reserved protective worker stays free); the helper itself can stay blocked in the kernel after a timeout (the unload drain barrier is tracked as #8204). Server-side, a dispatch with a non-empty `targets` parameter is authorised as `Infrastructure:Read`; the built-in default targets stay `SoftwareDeployment:Read`; there is no approval gate. The escalation is enforced where the command is sent; the pre-dispatch dry run (which sees no parameters) judges the row's own `SoftwareDeployment` securable, so a caller holding only that grant can pass the dry run and be refused at send. The refused/`dns_ok` rows are a weak oracle for which internal names resolve to a refused address.",
+  "how_it_works": "`installed` reports one row shape on every OS, `<kind>|identifier|description|install_date|source`,\nread from a different source per OS. Windows merges the Windows Update Agent history\n(`IUpdateSearcher::QueryHistory`, read by a bounded agent-core function) with the bounded\n`Win32_QuickFixEngineering` WMI query; Linux reads the dpkg and rpm package databases in-process (a\nbounded agent-core read, no subprocess); macOS runs `system_profiler SPInstallHistoryDataType -json`.\n`missing` has no shared schema and uses a different mechanism per OS (WUA COM search, `apt`/`yum`, `softwareupdate -l`). On Windows this is not a\nsingle blocking call: `do_missing` calls `IUpdateSearcher::BeginSearch` (async) then polls\n`ISearchJob::get_IsCompleted` every 500ms until it returns true or a 120s deadline elapses\n(`windows_updates_plugin.cpp:381-398`) — the real WUA search against the Windows Update service is what\nmakes this action's measured runtime (~12s in the capture below) far longer than every other action\nhere, all of which are local reads. `pending_reboot` is\nindependent of both — three-to-four per-OS existence/comparison checks, each written as its own row,\nfolded into one trailing `reboot_required` summary row. `patch_connectivity` is the odd one out: a pure\nnetwork probe (DNS + TCP, no update-manager call at all) against either the caller's `targets` parameter\nor a built-in per-OS default list, so it is the plugin's only action that takes parameters and the only\none whose mechanism is identical on every OS.\n\nThis plugin is deliberately never a mutator: it has no install/patch-apply action anywhere in it (that\nlives in other plugins, e.g. `sccm`, `software_actions`). It is also deliberately not an exhaustive\nlog of everything that ever happened to the endpoint: `installed` is bounded (2000 history entries and\n512 QFE rows on Windows, 2000 rows on macOS, the whole of both package databases on Linux), and a read cut at a\ncap says so in its result status.\n\nWhat is a row: on Windows, a successful installation in the update history (a removal, or a failed,\naborted or unfinished attempt, is not a row) and each QFE hotfix whose KB the history does not carry;\non macOS, each entry of the install history; on Linux, each installed package of the dpkg and of the\nrpm database. What is not a row: anything the source does not hold. A cell is cut at 4096 bytes and\nthen ends in `...`, with the answer `CONSTRAINED`, and a NUL byte is written as a space. Date rules: `install_date` is ISO 8601 UTC\n(`YYYY-MM-DDTHH:MM:SSZ`), `YYYY-MM-DD` where the source holds only a date (a QFE hotfix), or `-` where\nthe source holds none or holds one this plugin cannot read as a date. On Linux the rpm date is the\npackage header's install time; the dpkg database holds no install time, so the date is the modification\ntime of the package's `info/<name>.list` file, which may differ from the time of the install or upgrade\n(a missing, non-regular or symlinked list file gives `-`, and the row is kept; with no `info`\ndirectory at all every dpkg row is `-` and the result status says so). Windows history rows come first,\nnewest first; macOS and Linux rows are newest first, undated rows last.\nMeasured on one bare-metal Windows 11 host (2026-12-24): 2 KBs were listed by both the QFE list and the update\nhistory; the history date equalled the QFE date for one and fell one day earlier for the other. A KB the history\ncarries is shown once, from the history.\n\n**`patch_connectivity` with a `targets` parameter is a network probe and is bounded accordingly.** At most 16 caller-supplied targets are accepted per dispatch (more is an `error` row), a target whose resolved address is loopback, unspecified, link-local (cloud metadata, including `169.254.169.254`, `168.63.129.16`, the Alibaba Cloud metadata address, `fd00:ec2::254`), multicast or reserved is answered `refused|address_not_probeable` with no resolved address shown and no connect attempt (RFC 1918 stays allowed because a WSUS server is routinely private), and the TCP probe connects to the address that was just classified rather than resolving the name a second time. The built-in default targets are not judged. The name lookup itself (`getaddrinfo`) has no timeout of its own, so it runs on a bounded helper (the target's timeout) and a name that does not answer is a failed lookup. One 60 s budget covers the whole dispatch: the lookup and the connect are each clamped to what is left of it (the connect timeout is recomputed after the lookup), a target reached after it is reported `skipped|dispatch_deadline_exceeded`, and a dispatch therefore ends by about 60 s. It still holds a command worker for that long, and as many such dispatches as the agent has ordinary command workers delay other ordinary commands for that long (the reserved protective worker stays free); the helper itself can stay blocked in the kernel after a timeout (the unload drain barrier is tracked as #8204). Server-side, a dispatch with a non-empty `targets` parameter is authorised as `Infrastructure:Read`; the built-in default targets stay `SoftwareDeployment:Read`; there is no approval gate. The escalation is enforced where the command is sent; the pre-dispatch dry run (which sees no parameters) judges the row's own `SoftwareDeployment` securable, so a caller holding only that grant can pass the dry run and be refused at send. The refused/`dns_ok` rows are a weak oracle for which internal names resolve to a refused address.",
   "inputs": [
     {
       "constraints": null,
@@ -280,14 +280,30 @@
     "gathered": true,
     "mutating": false
   },
-  "leg_hash": "007b2e86015f",
+  "leg_hash": "ad14061e6587",
   "manifest_version": 1,
   "name": "windows_updates",
   "outputs": [
     {
       "columns": [
         {
-          "description": "The updated item's identifier: a Windows KB number, an installed Linux package name, or a macOS update/app name. Values: free text.",
+          "description": "Which kind of item the row is: update on Windows and macOS, package on Linux; status marks the row a failed or empty read writes, which is not an item. Values: update, package, status.",
+          "example": "update",
+          "name": "row_kind",
+          "platforms": [
+            "windows",
+            "linux",
+            "darwin"
+          ],
+          "type": "string",
+          "values": [
+            "update",
+            "package",
+            "status"
+          ]
+        },
+        {
+          "description": "The updated item's identifier: the KB number on Windows (the update's id when its title names none, or - when it has neither), the package name on Linux, the update or app name on macOS. Values: free text.",
           "example": "KB5122385",
           "name": "identifier",
           "platforms": [
@@ -299,19 +315,33 @@
           "values": null
         },
         {
-          "description": "A short human-readable label for the item. Populated only on Windows (the WMI Description field); Linux and macOS rows carry only two data fields (identifier + install_date), so this column is always empty there. Values: free text or empty.",
-          "example": "Update",
+          "description": "What the item is: the update title on Windows, the package version on Linux (rpm: epoch:version-release), the installed version on macOS. Values: free text or empty.",
+          "example": "2026-09 Cumulative Update for Windows 11 (KB5122385)",
           "name": "description",
           "platforms": [
-            "windows"
+            "windows",
+            "linux",
+            "darwin"
           ],
           "type": "string",
           "values": null
         },
         {
-          "description": "The date or version string the source reports, verbatim: Windows WMI InstalledOn, macOS's \"Install Date:\" text, or Linux's rpm --last date -- but a package VERSION string (not a date) when the apt list --installed fallback ran instead of rpm, since apt has no install-date field. Values: free text (a date string, or a package version on Linux/apt).",
-          "example": "9/1/2026",
+          "description": "When the item was installed or last changed, as ISO 8601 UTC (YYYY-MM-DDTHH:MM:SSZ), a bare date (YYYY-MM-DD) where the source holds only a date, or - when the source gives none. Windows: the update history's date, or the QFE InstalledOn date. Linux: rpm's install time, or the modification time of dpkg's package list file (which may differ from the time of the install or upgrade; a restored or imaged system carries the image's times). macOS: the install history's date. Removals are not rows.",
+          "example": "2026-09-01T10:22:31Z",
           "name": "install_date",
+          "platforms": [
+            "windows",
+            "linux",
+            "darwin"
+          ],
+          "type": "string",
+          "values": null
+        },
+        {
+          "description": "Where the row came from. Windows: wua_history or qfe. Linux: dpkg or rpm. macOS: install_history. A failed or empty read writes no such row: it writes the three-cell row `status|none|<reason>` instead, which no column matcher reads. Values: wua_history, qfe, dpkg, rpm, install_history.",
+          "example": "wua_history",
+          "name": "source",
           "platforms": [
             "windows",
             "linux",
@@ -586,7 +616,7 @@
       "definition_id": "workflow.patch_connectivity_audit"
     }
   ],
-  "outputs_note": "Pipe-delimited rows, one `write_output()` call per line. `installed` and `missing` are **not** a single\nstable schema: the field count and the meaning of each field vary by OS, and on Linux by which tool ran\n(`rpm` vs its `apt` fallback for `installed`; `apt` vs its `yum` fallback for `missing`). `pending_reboot`\nis a stable 3-field `source|pending|detail` shape for every row including the summary. `patch_connectivity`\nmultiplexes three distinct row shapes (DNS, TCP, summary) as `tag|value` pairs after a shared\n`target|<url>|` (or `summary|`) prefix — an unpopulated field is simply absent from that row, never a `-`\nplaceholder.",
+  "outputs_note": "Pipe-delimited rows, one `write_output()` call per line. An `installed` data row is one five-cell shape on every\nOS (`<kind>|identifier|description|install_date|source`; the kind is the `row_kind` column, `update`\non Windows and macOS and `package` on Linux; a failed or empty read writes the three-cell row `status|none|<reason>`,\nwhich no result-set column matcher reads; a `|` inside a cell is\nwritten `\\|`). `missing` is **not** a single stable schema: the field count and the meaning of each\nfield vary by OS, and on Linux by which tool ran (`apt` vs its `yum` fallback). `pending_reboot`\nis a stable 3-field `source|pending|detail` shape for every row including the summary. `patch_connectivity`\nmultiplexes three distinct row shapes (DNS, TCP, summary) as `tag|value` pairs after a shared\n`target|<url>|` (or `summary|`) prefix — an unpopulated field is simply absent from that row, never a `-`\nplaceholder.",
   "platforms": {
     "linux": "supported",
     "macos": "supported",
@@ -594,23 +624,23 @@
   },
   "privileges": [
     {
-      "grant": "None documented in this plugin's code: the WMI query and WUA COM search are daemon-mediated broker calls, and the three registry reads are presence-only `RegOpenKeyExA(..., KEY_READ)` calls against HKLM.",
-      "if_refused": "`installed`/`missing`: `WMI query failed: ...` / `Failed to ... (0x...)` rows plus `UNAVAILABLE`/`CONSTRAINED`; `pending_reboot`: the affected check's row reads `false` (key not found reads the same as key inaccessible — no distinct refusal shape)",
-      "measured": "2026-09-07, bare-metal, `SYSTEM`",
+      "grant": "None documented in this plugin's code: the update-history read, the WMI query and the WUA COM search are daemon-mediated broker calls, and the three registry reads are presence-only `RegOpenKeyExA(..., KEY_READ)` calls against HKLM.",
+      "if_refused": "`installed`: when one source failed, the other source's rows plus `CONSTRAINED`; when both failed, a sentinel row (`status|none|<reason>`) plus `UNAVAILABLE` if neither came up (the history read completed with a stage failure or no API, and the WMI connection itself failed), else `CONSTRAINED`; `missing`: `Failed to ... (0x...)` rows plus `UNAVAILABLE`/`CONSTRAINED`; `pending_reboot`: the affected check's row reads `false` (key not found reads the same as key inaccessible — no distinct refusal shape)",
+      "measured": "2026-12-24, bare-metal, `SYSTEM`",
       "os": "Windows",
       "runs_as": "agent service account (LocalSystem today, #1442)"
     },
     {
-      "grant": "None measured: `system_profiler`, `softwareupdate -l`, and the DNS/TCP probes all returned real data unprivileged.",
+      "grant": "None measured: `system_profiler` (install history and software update), `softwareupdate -l`, and the DNS/TCP probes all returned real data unprivileged.",
       "if_refused": "tool spawn/timeout is forwarded via `forward_runner_failure`; a fully-filtered `softwareupdate -l` output returns zero `missing` rows with no explicit refusal marker (see Caveats)",
-      "measured": "2026-09-07, euid 501 (`jsmith`)",
+      "measured": "2026-12-24, bare-metal, euid 501",
       "os": "macOS",
       "runs_as": "agent daemon, unprivileged"
     },
     {
-      "grant": "None measured: `rpm`/`apt`/`yum` and the filesystem/kernel checks all ran successfully. Sample was captured as `euid 0` in a container, so this is not evidence the agent's usual non-root identity is sufficient — only that the code makes no explicit privilege check.",
-      "if_refused": "a spawn/timeout failure is forwarded via `forward_runner_failure`; a clean \"nothing to report\" exit (e.g. `apt` finding no upgrades) is not distinguishable from a refusal in the row data alone",
-      "measured": "2026-09-06, container, `euid 0`",
+      "grant": "None measured: the package-database read, `apt`/`yum` and the filesystem/kernel checks all ran successfully. Sample was captured as `euid 0` on a dpkg virtual machine, so this is not evidence the agent's usual non-root identity is sufficient — only that the code makes no explicit privilege check.",
+      "if_refused": "`installed`: a package database that cannot be read, that changed while dpkg ran, or whose read did not complete is a sentinel row plus `CONSTRAINED` (`windows_updates:pkgdb:<bounded cause>` for a read that did not complete, the reader's own token for one that failed, for example `dpkg_list:unreadable` or `dpkg_updates:locked`); `missing`: a spawn/timeout failure is forwarded via `forward_runner_failure`, and a clean \"nothing to report\" exit (e.g. `apt` finding no upgrades) is not distinguishable from a refusal in the row data alone",
+      "measured": "2026-12-24, virtual machine, `euid 0`",
       "os": "Linux",
       "runs_as": "agent daemon (`_yuzu`/`yuzu` per `docs/agent-privilege-model.md`'s general convention — no dedicated row exists for this plugin)"
     }
@@ -619,21 +649,99 @@
   "result_status": [
     {
       "completeness": "PARTIAL",
-      "provenance": "`wmi_bounded:<token>`",
-      "status": "`UNAVAILABLE` / `CONSTRAINED`",
-      "when": "`installed`/Windows — the WMI connection or query itself failed"
+      "provenance": "`wmi_bounded:<token>` or `windows_updates:wua_history:<cause>`",
+      "status": "`CONSTRAINED`",
+      "when": "`installed`/Windows — one source failed (the QFE query, or the update-history read, whose cause is a bounded-call cause or `<stage>_hresult_<hex8>`); the other source's rows are kept"
+    },
+    {
+      "completeness": "PARTIAL",
+      "provenance": "`windows_updates:wua_history:<cause>,wmi_bounded:<token>`",
+      "status": "`UNAVAILABLE`",
+      "when": "`installed`/Windows — neither source came up: the history read completed with a stage failure or no API, and the WMI connection itself failed (`com_init_failed`, `wbem_locator_failed`, `wmi_connect_failed_<hr>`); one sentinel row"
+    },
+    {
+      "completeness": "PARTIAL",
+      "provenance": "`windows_updates:wua_history:<cause>,wmi_bounded:<token>`",
+      "status": "`CONSTRAINED`",
+      "when": "`installed`/Windows — both sources failed and one of them did not come up whole: the history read timed out, was busy, was abandoned or was rejected, or the WMI connection worked and the query failed; one sentinel row"
+    },
+    {
+      "completeness": "PARTIAL",
+      "provenance": "`windows_updates:wua_history:row_cap`",
+      "status": "`CONSTRAINED`",
+      "when": "`installed`/Windows — the 2000-entry history cap was hit; the newest 2000 entries are kept"
+    },
+    {
+      "completeness": "PARTIAL",
+      "provenance": "`windows_updates:wua_history:short_collection`",
+      "status": "`CONSTRAINED`",
+      "when": "`installed`/Windows — the history collection held fewer entries than the service's count; the entries it held are kept"
     },
     {
       "completeness": "PARTIAL",
       "provenance": "`wmi_bounded:row_cap_truncated`",
-      "status": "`OK`",
-      "when": "`installed`/Windows — the 512-row cap was hit"
+      "status": "`CONSTRAINED`",
+      "when": "`installed`/Windows — the 512-row QFE cap was hit and the history was not cut"
+    },
+    {
+      "completeness": "PARTIAL",
+      "provenance": "`windows_updates:pkgdb:<bounded cause>` (`deadline_exceeded`, `call_in_progress`, `abandoned_call_pending`)",
+      "status": "`CONSTRAINED`",
+      "when": "`installed`/Linux — the package database read did not complete: its deadline passed, another read held the slot, an earlier read is still blocked, or the call was refused; a sentinel row, never a shortened list"
+    },
+    {
+      "completeness": "PARTIAL",
+      "provenance": "`windows_updates:<reader token>`, for example `dpkg_updates:locked`, `dpkg_status:changed_during_read`, `dpkg_list:not_regular`, `rpm_sqlite:locked`, `pkgdb:timeout`",
+      "status": "`CONSTRAINED`",
+      "when": "`installed`/Linux — the read completed and failed with the reader's own token (a dpkg run in progress or between the status read and the list files, an `info` directory or database that cannot be read, a lapsed clock); a sentinel row. A failure of either database withholds both lists: a host with dpkg packages and an unreadable rpm database lists none"
+    },
+    {
+      "completeness": "PARTIAL",
+      "provenance": "`windows_updates:dpkg_list:unreadable`, `windows_updates:dpkg_status:corrupt`; both at once are one prefix and a comma-joined tail, `windows_updates:dpkg_list:unreadable,dpkg_status:corrupt`",
+      "status": "`CONSTRAINED`",
+      "when": "`installed`/Linux — every package is listed but the rows are short: there is no dpkg `info` directory (dpkg rows are undated), or an installed stanza has no Version"
+    },
+    {
+      "completeness": "PARTIAL",
+      "provenance": "`windows_updates:pkgdb:empty`",
+      "status": "`CONSTRAINED`",
+      "when": "`installed`/Linux — a package database was found and lists no package; one sentinel row"
+    },
+    {
+      "completeness": "PARTIAL",
+      "provenance": "`windows_updates:pkgdb:no_database`",
+      "status": "`UNAVAILABLE`",
+      "when": "`installed`/Linux — neither a dpkg nor an rpm database was found"
+    },
+    {
+      "completeness": "PARTIAL",
+      "provenance": "`windows_updates:system_profiler:exit_nonzero` / `output_cap` / `unreadable_json` / a runner outcome",
+      "status": "`CONSTRAINED`",
+      "when": "`installed`/macOS — `system_profiler` did not finish or its output was not the install-history document; a sentinel row"
     },
     {
       "completeness": "PARTIAL",
       "provenance": "(forwarded runner outcome, e.g. `subprocess_runner:line_limit`)",
       "status": "`OK`",
-      "when": "`installed`/Linux — `rpm`/`apt` output hit the 50-line cap"
+      "when": "`missing`/Linux — `apt list --upgradable` output hit the runner's line cap"
+    },
+    {
+      "completeness": "PARTIAL",
+      "provenance": "`windows_updates:install_history:row_cap`",
+      "status": "`CONSTRAINED`",
+      "when": "`installed`/macOS — the 2000-row cap was hit"
+    },
+    {
+      "completeness": "PARTIAL",
+      "provenance": "`windows_updates:install_history:unreadable_entry`",
+      "status": "`CONSTRAINED`",
+      "when": "`installed`/macOS — an entry of the document has no readable name; the readable rows are kept, or one sentinel row when there is none"
+    },
+    {
+      "completeness": "PARTIAL",
+      "provenance": "`windows_updates:installed:cell_cut`, after any other token of the same answer",
+      "status": "`CONSTRAINED`",
+      "when": "`installed`/every OS — a cell was over 4096 bytes and is written cut; every row is kept"
     },
     {
       "completeness": "PARTIAL",
@@ -657,19 +765,19 @@
       "completeness": "PARTIAL",
       "provenance": "`subprocess_runner:spawn_error`",
       "status": "`UNAVAILABLE`",
-      "when": "`missing`/Linux, `missing`/macOS, `installed`/macOS — the child process (rpm/apt/yum, system_profiler, softwareupdate) could not be spawned at all, forwarded via `forward_runner_failure`"
+      "when": "`missing`/Linux, `missing`/macOS — the child process (apt/yum, softwareupdate) could not be spawned at all, forwarded via `forward_runner_failure`"
     },
     {
       "completeness": "PARTIAL",
       "provenance": "`subprocess_runner:deadline` / `subprocess_runner:cancelled` / `subprocess_runner:signaled`",
       "status": "`CONSTRAINED`",
-      "when": "`missing`/Linux, `missing`/macOS, `installed`/macOS — the runner's deadline elapsed and the child was killed still running, the run was cancelled before finishing, or the child was killed by a signal rather than a clean exit, forwarded via `forward_runner_failure`"
+      "when": "`missing`/Linux, `missing`/macOS — the runner's deadline elapsed and the child was killed still running, the run was cancelled before finishing, or the child was killed by a signal rather than a clean exit, forwarded via `forward_runner_failure`"
     },
     {
       "completeness": "—",
       "provenance": "—",
       "status": "(forwarded runner outcome, or none)",
-      "when": "`missing`/Linux, `missing`/macOS, `installed`/macOS — `forward_runner_failure` only reports a status for a genuine spawn/deadline/truncation degradation; a clean tool exit leaves the status `UNDECLARED`"
+      "when": "`missing`/Linux, `missing`/macOS — `forward_runner_failure` only reports a status for a genuine spawn/deadline/truncation degradation; a clean tool exit leaves the status `UNDECLARED`"
     },
     {
       "completeness": "—",
@@ -687,17 +795,17 @@
           "params": "",
           "rc": 0,
           "result_status": {
-            "completeness": "PARTIAL",
-            "provenance": "subprocess_runner:line_limit",
-            "status": "OK"
+            "completeness": "UNKNOWN",
+            "provenance": "",
+            "status": "UNDECLARED"
           },
-          "row_count": 49,
+          "row_count": 741,
           "rows": [
-            "package|apt|3.0.3",
-            "package|autoconf|2.72-3.1",
-            "package|automake|1:1.17-4",
-            "package|autotools-dev|20240727.1",
-            "package|base-files|13.8+deb13u6"
+            "package|liberror-perl|0.17030-1ubuntu0.26.04.1|2026-12-24T06:12:13Z|dpkg",
+            "package|krb5-locales|1.22.1-2ubuntu4.4|2026-12-22T06:04:40Z|dpkg",
+            "package|libgssapi-krb5-2|1.22.1-2ubuntu4.4|2026-12-22T06:04:40Z|dpkg",
+            "package|libk5crypto3|1.22.1-2ubuntu4.4|2026-12-22T06:04:40Z|dpkg",
+            "package|libkrb5-3|1.22.1-2ubuntu4.4|2026-12-22T06:04:40Z|dpkg"
           ],
           "truncated": false
         },
@@ -711,9 +819,13 @@
             "provenance": "",
             "status": "UNDECLARED"
           },
-          "row_count": 1,
+          "row_count": 59,
           "rows": [
-            "available|none|System is up to date"
+            "available|apt|3.2.2ubuntu0.1",
+            "available|base-files|14ubuntu6.3",
+            "available|dirmngr|2.4.8-4ubuntu3.2",
+            "available|distro-info|1.15ubuntu0.1",
+            "available|glycin-loaders|2.1.5+ds-0ubuntu0.2"
           ],
           "truncated": false
         },
@@ -747,21 +859,21 @@
           },
           "row_count": 5,
           "rows": [
-            "target|https://archive.ubuntu.com|dns_ok|true|dns_ms|37|ip|185.125.190.83",
-            "target|https://archive.ubuntu.com|tcp_ok|true|tcp_ms|14",
-            "target|https://security.ubuntu.com|dns_ok|true|dns_ms|12|ip|185.125.190.82",
-            "target|https://security.ubuntu.com|tcp_ok|true|tcp_ms|19",
+            "target|https://archive.ubuntu.com|dns_ok|true|dns_ms|19|ip|91.189.91.81",
+            "target|https://archive.ubuntu.com|tcp_ok|true|tcp_ms|88",
+            "target|https://security.ubuntu.com|dns_ok|true|dns_ms|16|ip|185.125.190.82",
+            "target|https://security.ubuntu.com|tcp_ok|true|tcp_ms|25",
             "summary|targets_tested|2|targets_reachable|2|targets_failed|0"
           ],
           "truncated": false
         }
       ],
       "stamp": {
-        "date": "2026-09-06",
-        "host_class": "container",
-        "leg_hash": "007b2e86015f",
+        "date": "2026-12-24",
+        "host_class": "vm",
+        "leg_hash": "ad14061e6587",
         "os": "linux",
-        "os_version": "Debian GNU/Linux 13 (trixie) aarch64",
+        "os_version": "Ubuntu 26.04.1 LTS x86_64",
         "privilege": "euid 0"
       }
     },
@@ -777,13 +889,13 @@
             "provenance": "",
             "status": "UNDECLARED"
           },
-          "row_count": 50,
+          "row_count": 100,
           "rows": [
-            "update|macOS 26.5.1|18/07/2026, 01:41",
-            "update|MAContent10_AssetPack_0048_AlchemyPadsDigitalHolyGhost|18/07/2026, 01:44",
-            "update|MAContent10_AssetPack_0310_UB_DrumMachineDesignerGB|18/07/2026, 01:44",
-            "update|MAContent10_AssetPack_0312_UB_UltrabeatKitsGBLogic|18/07/2026, 01:44",
-            "update|MAContent10_AssetPack_0314_AppleLoopsHipHop1|18/07/2026, 01:44"
+            "update|RosettaUpdateAuto||2026-12-22T13:09:54Z|install_history",
+            "update|macOS 27.3.1|27.3.1|2026-12-22T13:09:46Z|install_history",
+            "update|Yuzu Agent 0.0.1||2026-12-22T11:52:35Z|install_history",
+            "update|Command Line Tools for Xcode 27.3|27.3|2026-12-21T19:05:01Z|install_history",
+            "update|XProtectPlistConfigData|5380|2026-12-18T11:21:39Z|install_history"
           ],
           "truncated": false
         },
@@ -830,22 +942,22 @@
           },
           "row_count": 5,
           "rows": [
-            "target|https://swscan.apple.com|dns_ok|true|dns_ms|12|ip|2.16.176.247",
-            "target|https://swscan.apple.com|tcp_ok|true|tcp_ms|22",
-            "target|https://swdist.apple.com|dns_ok|true|dns_ms|2|ip|17.253.29.150",
-            "target|https://swdist.apple.com|tcp_ok|true|tcp_ms|23",
+            "target|https://swscan.apple.com|dns_ok|true|dns_ms|4|ip|2.16.176.247",
+            "target|https://swscan.apple.com|tcp_ok|true|tcp_ms|18",
+            "target|https://swdist.apple.com|dns_ok|true|dns_ms|2|ip|17.253.77.203",
+            "target|https://swdist.apple.com|tcp_ok|true|tcp_ms|15",
             "summary|targets_tested|2|targets_reachable|2|targets_failed|0"
           ],
           "truncated": false
         }
       ],
       "stamp": {
-        "date": "2026-09-07",
+        "date": "2026-12-24",
         "host_class": "bare-metal",
-        "leg_hash": "007b2e86015f",
+        "leg_hash": "ad14061e6587",
         "os": "macos",
-        "os_version": "macOS 26.6.2 arm64",
-        "privilege": "euid 501 (jsmith)"
+        "os_version": "macOS 27.3.1 arm64",
+        "privilege": "euid 501"
       }
     },
     "windows": {
@@ -860,12 +972,13 @@
             "provenance": "",
             "status": "UNDECLARED"
           },
-          "row_count": 4,
+          "row_count": 266,
           "rows": [
-            "update|KB5122385|Update|9/1/2026",
-            "update|KB5054156|Update|2/16/2026",
-            "update|KB5120998|Update|9/1/2026",
-            "update|KB5120997|Update|8/31/2026"
+            "update|KB2267602|Security Intelligence Update for Microsoft Defender Antivirus - KB2267602 (Version 1.467.147.0) - Current Channel (Broad)|2026-12-24T06:18:22Z|wua_history",
+            "update|KB2267602|Security Intelligence Update for Microsoft Defender Antivirus - KB2267602 (Version 1.467.146.0) - Current Channel (Broad)|2026-12-24T05:08:06Z|wua_history",
+            "update|dcfe0e79-869b-4d07-9fcc-d540aaa73229|9NRZT3Q9R3DL-Microsoft.WindowsAppRuntime.2|2026-12-23T19:53:07Z|wua_history",
+            "update|KB2267602|Security Intelligence Update for Microsoft Defender Antivirus - KB2267602 (Version 1.467.136.0) - Current Channel (Broad)|2026-12-23T16:11:19Z|wua_history",
+            "update|dcfe0e79-869b-4d07-9fcc-d540aaa73229|9NRZT3Q9R3DL-Microsoft.WindowsAppRuntime.2|2026-12-23T09:53:22Z|wua_history"
           ],
           "truncated": false
         },
@@ -879,9 +992,11 @@
             "provenance": "",
             "status": "UNDECLARED"
           },
-          "row_count": 1,
+          "row_count": 3,
           "rows": [
-            "available|Security Intelligence Update for Microsoft Defender Antivirus - KB2267602 (Version 1.459.91.0) - Current Channel (Broad)|"
+            "available|Security Intelligence Update for Microsoft Defender Antivirus - KB2267602 (Version 1.467.152.0) - Current Channel (Broad)|",
+            "available|Intel net Driver Update (24.40.0.4)|",
+            "available|Intel Corporation Bluetooth Driver Update (24.90.0.3)|"
           ],
           "truncated": false
         },
@@ -916,21 +1031,21 @@
           },
           "row_count": 7,
           "rows": [
-            "target|https://windowsupdate.microsoft.com|dns_ok|true|dns_ms|3|ip|128.85.102.70",
-            "target|https://windowsupdate.microsoft.com|tcp_ok|true|tcp_ms|160",
-            "target|https://update.microsoft.com|dns_ok|true|dns_ms|0|ip|128.85.102.70",
-            "target|https://update.microsoft.com|tcp_ok|true|tcp_ms|170",
-            "target|https://download.windowsupdate.com|dns_ok|true|dns_ms|7|ip|199.232.54.172"
+            "target|https://windowsupdate.microsoft.com|dns_ok|true|dns_ms|15|ip|128.85.102.70",
+            "target|https://windowsupdate.microsoft.com|tcp_ok|true|tcp_ms|157",
+            "target|https://update.microsoft.com|dns_ok|true|dns_ms|8|ip|128.85.102.70",
+            "target|https://update.microsoft.com|tcp_ok|true|tcp_ms|152",
+            "target|https://download.windowsupdate.com|dns_ok|true|dns_ms|9|ip|109.61.19.21"
           ],
           "truncated": false
         }
       ],
       "stamp": {
-        "date": "2026-09-07",
+        "date": "2026-12-24",
         "host_class": "bare-metal",
-        "leg_hash": "007b2e86015f",
+        "leg_hash": "ad14061e6587",
         "os": "windows",
-        "os_version": "Microsoft Windows NT 10.0.26200.0 x64",
+        "os_version": "Windows 10.0.26300 x86_64",
         "privilege": "SYSTEM"
       }
     }
@@ -989,6 +1104,7 @@
     ],
     "privilege_row": false,
     "tests": [
+      "tests/test_windows_updates_definition.py",
       "tests/unit/test_windows_updates_parsers.cpp",
       "tests/unit/test_windows_updates_posix_actions.cpp",
       "tests/unit/test_windows_updates_win_actions.cpp"
@@ -996,10 +1112,10 @@
   },
   "version": "1.1.0",
   "where_the_data_goes": [
-    "**Instruction result only.** Rows travel over the agent's mTLS gRPC channel as the command response and land in the ResponseStore, queryable at `/api/responses/{id}`. The dashboard renders every action of this plugin generically as Agent/Key/Value rows (`result_parsing.hpp`'s `kKeyValuePlugins`), not a plugin-specific table.",
+    "**Instruction result only.** Rows travel over the agent's mTLS gRPC channel as the command response and land in the ResponseStore, queryable at `/api/responses/{id}`. The dashboard renders this plugin generically as Agent/Key/Value rows (`result_parsing.hpp`'s `kKeyValuePlugins`), except where the definition declares a row discriminator (`installed`), whose rows show one cell per declared column.",
     "**`pending_reboot` also feeds `/auto` Pre-flight.** `preflight_parse.hpp` parses its trailing `reboot_required|<bool>|<reasons>` row as an unconditional summary for the \"reboot\" readiness check.",
     "**Not consumed by** the daily-sync inventory framework (ADR-0016), Echo, DEX, or metrics.",
-    "**Sensitivity.** `installed`/`missing` rows can name specific installed software indirectly — a Windows KB title/description often embeds a product name (e.g. \"...for Microsoft Defender Antivirus...\") — an installed-software signal by another route; `pending_reboot` and `patch_connectivity` rows carry nothing beyond boolean/timing/target-URL data and the device id.",
+    "**Sensitivity.** `installed`/`missing` rows can name specific installed software indirectly (on Linux every installed package) — a Windows KB title/description often embeds a product name (e.g. \"...for Microsoft Defender Antivirus...\") — an installed-software signal by another route; `pending_reboot` and `patch_connectivity` rows carry nothing beyond boolean/timing/target-URL data and the device id.",
     "**Siblings:** `content/definitions/t2_capabilities.yaml` (`device.windows_updates.patch_connectivity`, the definition that actually declares this action's parameters and result columns) and `content/definitions/t2_chaining_examples.yaml` (`workflow.patch_connectivity_audit`, a two-step compliance workflow chaining `patch_connectivity` into a log upload). `sccm` and `software_actions` cover the mutating side (deploying/applying updates) this plugin deliberately does not.",
     "**MCP / REST.** Discover: `discover_plugins` (summary) → `yuzu://plugin-docs` (this page as data) → `discover_instructions` / `get_definition(\"device.windows_updates.installed\")`. Run: `execute_instruction {definition_id, parameters}`. Read: `/api/responses/{id}`, plus the `/auto` Pre-flight page for `pending_reboot`."
   ]

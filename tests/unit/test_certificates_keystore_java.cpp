@@ -77,7 +77,7 @@ cd::ParsedFile read(const std::string& name, std::string bytes) {
 /// read whole and refuses every derivation.
 int stop_asks(const std::string& name, std::string bytes, const char* operator_password) {
     int asks = 0;
-    auto budget = sc::production_budget({}, [&] {
+    auto budget = sc::production_budget([&] {
         ++asks;
         return false;
     });
@@ -181,8 +181,8 @@ TEST_CASE("jceks: the same layout, verified the same way, and a secret-key entry
     REQUIRE(got.objects.size() == 1);
     CHECK(sha_of(got.objects[0]) == fx::kCa3Sha256);
     REQUIRE(got.gaps.size() == 1);
-    CHECK(got.gaps[0].state == "partial");
-    CHECK(got.gaps[0].reason == "format_unsupported");
+    CHECK(got.gaps[0].state == cd::CoverageState::partial);
+    CHECK(got.gaps[0].reason.view() == "format_unsupported");
     CHECK(prop(got.objects[0], "ks.opened_with") == "not_verified"); // a file that did not read whole is never verified
 }
 
@@ -207,7 +207,7 @@ TEST_CASE("bks: a file whose name is not a keystore name is not tried as one", "
     const auto other = read("a.dat", bytes); // BKS has no magic: the name is what makes a file one
     CHECK(other.objects.empty());
     REQUIRE(other.gaps.size() == 1);
-    CHECK(other.gaps[0].reason == "format_unsupported");
+    CHECK(other.gaps[0].reason.view() == "format_unsupported");
 }
 
 TEST_CASE("bks budget: an integrity iteration count above the limit is kdf_over_bound with no derivation, and the certificates are still read",
@@ -219,7 +219,7 @@ TEST_CASE("bks budget: an integrity iteration count above the limit is kdf_over_
     bytes[at + 1] = '\x10'; // 0x00100000 = 1,048,576 > 1,000,000
     bytes[at + 2] = '\x00';
     bytes[at + 3] = '\x00';
-    auto budget = sc::production_budget({}, {});
+    auto budget = sc::production_budget({});
     yuzu::shared::SecretBytes scratch;
     std::string copy = bytes;
     const auto got = scan::parse_scan_file("a.bks", copy, budget, scratch, nullptr);
@@ -227,9 +227,9 @@ TEST_CASE("bks budget: an integrity iteration count above the limit is kdf_over_
     CHECK(budget.stopped() == sc::BudgetStop::kdf_call);
     REQUIRE(got.objects.size() == 3);
     CHECK(prop(got.objects[0], "ks.opened_with") == "not_verified");
-    CHECK(std::ranges::any_of(got.gaps, [](const cd::SourceStatus& g) { return g.state == "partial" && g.reason == "kdf_over_bound"; }));
+    CHECK(std::ranges::any_of(got.gaps, [](const cd::SourceStatus& g) { return g.state == cd::CoverageState::partial && g.reason.view() == "kdf_over_bound"; }));
     // the control: the real count (1,814) is admitted, derived and verified
-    auto real = sc::production_budget({}, {});
+    auto real = sc::production_budget({});
     std::string again = fx::kBks2Changeit;
     const auto ok = scan::parse_scan_file("a.bks", again, real, scratch, nullptr);
     CHECK(real.derivations() == 2); // the empty password, then the default
@@ -240,13 +240,13 @@ TEST_CASE("bks budget: the stop predicate is asked before the derivation", "[cer
     // the empty password, then the default one: two derivations, each asked first
     const int fires_from = stop_asks("a.bks", fx::kBks2Changeit, nullptr) - 2;
     int asked = 0;
-    auto budget = sc::production_budget({}, [&] { return ++asked > fires_from; });
+    auto budget = sc::production_budget([&] { return ++asked > fires_from; });
     yuzu::shared::SecretBytes scratch;
     std::string bytes = fx::kBks2Changeit;
     const auto got = scan::parse_scan_file("a.bks", bytes, budget, scratch, nullptr);
     CHECK(budget.derivations() == 0);
     CHECK(got.objects.size() == 3); // read, not verified
-    CHECK(std::ranges::any_of(got.gaps, [](const cd::SourceStatus& g) { return g.reason == "deadline_exceeded"; }));
+    CHECK(std::ranges::any_of(got.gaps, [](const cd::SourceStatus& g) { return g.reason.view() == "deadline_exceeded"; }));
 }
 
 TEST_CASE("keystore bounds: a length or count past the bytes that remain is a gap, never an over-read, in every layout",
@@ -316,8 +316,8 @@ TEST_CASE("keystore bounds: more certificates than the cap is partial with resou
     const auto got = scan::parse_scan_file("a.jks", whole, budget, scratch, nullptr);
     CHECK(got.objects.size() == 2);
     REQUIRE(got.gaps.size() == 1);
-    CHECK(got.gaps[0].state == "partial");
-    CHECK(got.gaps[0].reason == "resource_exhausted");
+    CHECK(got.gaps[0].state == cd::CoverageState::partial);
+    CHECK(got.gaps[0].reason.view() == "resource_exhausted");
 }
 
 TEST_CASE("keystore decode: a certificate that does not decode is delivered with its exact bytes, never dropped or read as valid",
@@ -370,12 +370,12 @@ TEST_CASE("keystore bounds: an entry that holds no certificate is read past and 
     auto scan_budget = steps(5);
     const auto got = scan::parse_scan_file("a.jks", jks, scan_budget, scratch, nullptr);
     REQUIRE(got.gaps.size() == 1);
-    CHECK(got.gaps[0].state == "partial");
-    CHECK(got.gaps[0].reason == "resource_exhausted");
+    CHECK(got.gaps[0].state == cd::CoverageState::partial);
+    CHECK(got.gaps[0].reason.view() == "resource_exhausted");
     auto bks_scan_budget = steps(5);
     const auto bks_got = scan::parse_scan_file("a.bks", bks, bks_scan_budget, scratch, nullptr);
     REQUIRE(bks_got.gaps.size() == 1);
-    CHECK(bks_got.gaps[0].reason == "resource_exhausted");
+    CHECK(bks_got.gaps[0].reason.view() == "resource_exhausted");
 }
 
 TEST_CASE("jks: a stop or an expired deadline ends the integrity check between candidates, and the certificates are kept",
@@ -384,7 +384,7 @@ TEST_CASE("jks: a stop or an expired deadline ends the integrity check between c
     yuzu::shared::SecretBytes scratch;
     // the control: a delivered password that matches nothing, then the empty and the default one: three candidates
     {
-        auto budget = sc::production_budget({}, {});
+        auto budget = sc::production_budget({});
         const auto got = scan::parse_scan_file("a.jks", bytes, budget, scratch, "wrong");
         REQUIRE(got.objects.size() == 3);
         CHECK(prop(got.objects.at(0), "ks.opened_with") == "default_password");
@@ -402,21 +402,21 @@ TEST_CASE("jks: a stop or an expired deadline ends the integrity check between c
     for (const cd::FileObject& o : got.objects)
         CHECK(prop(o, "ks.opened_with") == "not_verified");
     REQUIRE(got.gaps.size() == 1);
-    CHECK(got.gaps[0].state == "partial");
-    CHECK(got.gaps[0].reason == "deadline_exceeded");
+    CHECK(got.gaps[0].state == cd::CoverageState::partial);
+    CHECK(got.gaps[0].reason.view() == "deadline_exceeded");
     // a deadline that has passed on the injected clock reads nothing at all
     const auto t0 = std::chrono::steady_clock::now();
     sc::Budget late(sc::BudgetLimits{}, [t0] { return t0 + std::chrono::seconds(1); }, t0, {});
     const auto none = scan::parse_scan_file("a.jks", bytes, late, scratch, "wrong");
     CHECK(none.objects.empty());
     REQUIRE(none.gaps.size() == 1);
-    CHECK(none.gaps[0].reason == "deadline_exceeded");
+    CHECK(none.gaps[0].reason.view() == "deadline_exceeded");
 }
 
 TEST_CASE("keystore bounds: a certificate of a type other than X.509 is a gap, never a clean empty answer",
           "[certificates_keystore][bounds][foreign]") {
     const auto has_unsupported = [](const cd::ParsedFile& f) {
-        return std::ranges::any_of(f.gaps, [](const cd::SourceStatus& g) { return g.state == "partial" && g.reason == "format_unsupported"; });
+        return std::ranges::any_of(f.gaps, [](const cd::SourceStatus& g) { return g.state == cd::CoverageState::partial && g.reason.view() == "format_unsupported"; });
     };
     const auto jks_with = [](const std::string& type) {
         return be32(0xFEEDFEEDu) + be32(2) + be32(1) + be32(2) + utf("a") + kDate + utf(type) + be32(4) + "abcd" + kDigest;
@@ -524,7 +524,7 @@ TEST_CASE("bks budget: the operator attempt asks the budget first; a stop or an 
     const std::string sealed = op::reseal_bks(fx::kBks2Changeit, op::kPassword);
     // exactly one derivation when the delivered password matches, and three when it does not (it, empty, default)
     {
-        auto budget = sc::production_budget({}, {});
+        auto budget = sc::production_budget({});
         yuzu::shared::SecretBytes scratch;
         std::string bytes = sealed;
         const auto got = scan::parse_scan_file("a.bks", bytes, budget, scratch, op::kPassword);
@@ -532,7 +532,7 @@ TEST_CASE("bks budget: the operator attempt asks the budget first; a stop or an 
         CHECK(prop(got.objects.at(0), "ks.opened_with") == "operator_password");
     }
     {
-        auto budget = sc::production_budget({}, {});
+        auto budget = sc::production_budget({});
         yuzu::shared::SecretBytes scratch;
         std::string bytes = fx::kBks2Changeit;
         const auto got = scan::parse_scan_file("a.bks", bytes, budget, scratch, op::kWrongPassword);
@@ -543,13 +543,13 @@ TEST_CASE("bks budget: the operator attempt asks the budget first; a stop or an 
     {
         const int fires_from = stop_asks("a.bks", sealed, op::kPassword) - 1;
         int asked = 0;
-        auto budget = sc::production_budget({}, [&] { return ++asked > fires_from; });
+        auto budget = sc::production_budget([&] { return ++asked > fires_from; });
         yuzu::shared::SecretBytes scratch;
         std::string bytes = sealed;
         const auto got = scan::parse_scan_file("a.bks", bytes, budget, scratch, op::kPassword);
         CHECK(budget.derivations() == 0);
         CHECK(prop(got.objects.at(0), "ks.opened_with") == "not_verified");
-        CHECK(std::ranges::any_of(got.gaps, [](const cd::SourceStatus& g) { return g.reason == "deadline_exceeded"; }));
+        CHECK(std::ranges::any_of(got.gaps, [](const cd::SourceStatus& g) { return g.reason.view() == "deadline_exceeded"; }));
     }
     // an iteration count over the limit: kdf_over_bound, zero derivations, the certificates still read
     {
@@ -559,13 +559,13 @@ TEST_CASE("bks budget: the operator attempt asks the budget first; a stop or an 
         bytes[at + 1] = '\x10';
         bytes[at + 2] = '\x00';
         bytes[at + 3] = '\x00';
-        auto budget = sc::production_budget({}, {});
+        auto budget = sc::production_budget({});
         yuzu::shared::SecretBytes scratch;
         const auto got = scan::parse_scan_file("a.bks", bytes, budget, scratch, op::kPassword);
         CHECK(budget.derivations() == 0);
         CHECK(budget.stopped() == sc::BudgetStop::kdf_call);
         CHECK(got.objects.size() == 3);
-        CHECK(std::ranges::any_of(got.gaps, [](const cd::SourceStatus& g) { return g.reason == "kdf_over_bound"; }));
+        CHECK(std::ranges::any_of(got.gaps, [](const cd::SourceStatus& g) { return g.reason.view() == "kdf_over_bound"; }));
     }
 }
 

@@ -866,6 +866,29 @@ TEST_CASE("route: POST .../sync — bad source is a 400, denied+audited, never d
     REQUIRE(denied);
 }
 
+TEST_CASE("route: POST .../sync — protection is an accepted source and the refusal text names it",
+          "[hardware][route][rest]") {
+    {
+        HwHarness h;
+        auto res = h.sink.Post("/api/v1/hardware/agent-1/sync", R"({"source":"protection"})");
+        REQUIRE(res);
+        CHECK(res->status == 202);
+        CHECK(contains(res->body, R"("source":"protection")"));
+        CHECK(h.sync_dispatch_calls == 1);
+        REQUIRE(h.audits.size() == 1);
+        CHECK(h.audits[0] == "inventory.sync.request|requested");
+        CHECK(h.audit_details[0] == "source=protection");
+    }
+    {
+        HwHarness h;
+        auto res = h.sink.Post("/api/v1/hardware/agent-1/sync", R"({"source":"Protection"})");
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(contains(res->body, "software_licensing, protection, all"));
+        CHECK(h.sync_dispatch_calls == 0);
+    }
+}
+
 TEST_CASE("route: POST .../sync — non-string source is a 400, not an uncaught throw "
           "(governance Gate 4)",
           "[hardware][route][rest]") {
@@ -3284,16 +3307,18 @@ TEST_CASE("readouts: list KPIs describe the scoped roster only and hide when not
 
     HardwareListPage page;
     page.kpis = admitted;
-    const auto shown = render_hardware_list_fragment(page, false, false);
+    const auto shown =
+        render_hardware_list_fragment(page, false, false, false, false, /*now_ms=*/0);
     CHECK(contains(shown, "Median memory, 2 devices with hardware synced"));
     CHECK(contains(shown, "By manufacturer: Dell 2"));
     // CI columns degraded: no readout (a blank would read as "none").
-    const auto degraded = render_hardware_list_fragment(page, true, false);
+    const auto degraded =
+        render_hardware_list_fragment(page, true, false, false, false, /*now_ms=*/0);
     CHECK_FALSE(contains(degraded, "Median memory"));
     // Nothing synced: hidden.
     HardwareListPage bare;
     bare.kpis = hardware_kpis({ci_row("x", "", "")});
-    const auto none = render_hardware_list_fragment(bare, false, false);
+    const auto none = render_hardware_list_fragment(bare, false, false, false, false, /*now_ms=*/0);
     CHECK_FALSE(contains(none, "Median memory"));
     CHECK_FALSE(contains(none, "By manufacturer"));
 }

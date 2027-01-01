@@ -29,7 +29,7 @@ namespace yuzu::certificates_scan {
 [[nodiscard]] inline certificates_discover::ParsedFile parse_scan_file(const std::string& name, std::string_view bytes,
                                                                        const std::function<bool()>& stop = {},
                                                                        const char* operator_password = nullptr) {
-    auto budget = ::yuzu::shared::cert::production_budget({}, stop);
+    auto budget = ::yuzu::shared::cert::production_budget(stop);
     yuzu::shared::SecretBytes scratch;
     return parse_scan_file(name, bytes, budget, scratch, operator_password);
 }
@@ -40,18 +40,18 @@ namespace yuzu::shared::cert::cms {
 
 /// The roles of one SignedData under a fresh production budget.
 [[nodiscard]] inline Roles signer_roles(std::span<const unsigned char> der) {
-    Budget budget = production_budget({}, {});
+    Budget budget = production_budget({});
     return signer_roles(der, budget);
 }
 
 [[nodiscard]] inline std::optional<std::size_t> content_info_length(std::span<const unsigned char> der) noexcept {
-    Budget budget = production_budget({}, {});
+    Budget budget = production_budget({});
     return content_info_length(der, budget);
 }
 
 /// One signed object that is its own container (a signed relative), read under a fresh production budget.
 [[nodiscard]] inline std::optional<SignedData> read_signed_data(std::span<const unsigned char> der) {
-    Budget budget = production_budget({}, {});
+    Budget budget = production_budget({});
     return read_signed_data(der, budget);
 }
 
@@ -61,7 +61,7 @@ namespace yuzu::shared::cert::efi {
 
 /// The signature lists of one variable under a fresh production budget.
 [[nodiscard]] inline SigLists parse_signature_lists(std::span<const unsigned char> data) {
-    Budget budget = production_budget({}, {});
+    Budget budget = production_budget({});
     return parse_signature_lists(data, budget);
 }
 
@@ -71,12 +71,12 @@ namespace yuzu::shared::cert {
 
 /// A trust list or a timestamp token under a fresh production budget.
 [[nodiscard]] inline ObjectRecord decode_ctl(std::span<const unsigned char> der) {
-    Budget budget = production_budget({}, {});
+    Budget budget = production_budget({});
     return decode_ctl(der, budget);
 }
 
 [[nodiscard]] inline ObjectRecord decode_timestamp_token(std::span<const unsigned char> der) {
-    Budget budget = production_budget({}, {});
+    Budget budget = production_budget({});
     return decode_timestamp_token(der, budget);
 }
 
@@ -87,12 +87,12 @@ namespace yuzu::shared::cert {
 }
 
 [[nodiscard]] inline bool dearmor_public_blocks(std::string_view text, SecretBytes& out, std::vector<ArmorBlock>& blocks) {
-    Budget budget = production_budget({}, {});
+    Budget budget = production_budget({});
     return dearmor_public_blocks(text, out, blocks, budget);
 }
 
 [[nodiscard]] inline OpenPgpFraming frame_openpgp_stream(std::span<const unsigned char> in) {
-    Budget budget = production_budget({}, {});
+    Budget budget = production_budget({});
     return frame_openpgp_stream(in, budget);
 }
 
@@ -102,7 +102,7 @@ namespace yuzu::shared::cert {
 }
 
 [[nodiscard]] inline KeyboxFraming frame_keybox(std::span<const unsigned char> in, std::size_t max_blobs) {
-    Budget budget = production_budget({}, {});
+    Budget budget = production_budget({});
     return frame_keybox(in, max_blobs, budget);
 }
 
@@ -118,12 +118,12 @@ namespace yuzu::shared::cert {
 
 /// The PEM framing under a fresh production budget.
 [[nodiscard]] inline PemScan scan_pem(std::string_view text) {
-    Budget budget = production_budget({}, {});
+    Budget budget = production_budget({});
     return scan_pem(text, budget);
 }
 
 [[nodiscard]] inline PemScan scan_pem_relatives(std::string_view text) {
-    Budget budget = production_budget({}, {});
+    Budget budget = production_budget({});
     return scan_pem_relatives(text, budget);
 }
 
@@ -134,13 +134,13 @@ namespace yuzu::certificates_ssh_openpgp {
 /// A key file under a fresh production budget.
 [[nodiscard]] inline certificates_discover::ParsedFile parse_key_file(const std::string& name, std::string_view bytes,
                                                                       KeyFormat format, bool by_name) {
-    auto budget = ::yuzu::shared::cert::production_budget({}, {});
+    auto budget = ::yuzu::shared::cert::production_budget({});
     return parse_key_file(name, bytes, format, by_name, budget);
 }
 
 [[nodiscard]] inline certificates_discover::ParsedFile parse_openpgp_file(std::string_view bytes, bool by_name,
                                                                           ::yuzu::shared::SecretBytes& scratch) {
-    auto budget = ::yuzu::shared::cert::production_budget({}, {});
+    auto budget = ::yuzu::shared::cert::production_budget({});
     return parse_openpgp_file(bytes, by_name, scratch, budget);
 }
 
@@ -150,7 +150,7 @@ namespace yuzu::shared::cert::jwk {
 
 /// One JWK or JWKS file under a fresh production budget.
 [[nodiscard]] inline JwkFile parse_jwk_file(std::string_view text) {
-    Budget budget = production_budget({}, {});
+    Budget budget = production_budget({});
     return parse_jwk_file(text, budget);
 }
 
@@ -160,7 +160,7 @@ namespace yuzu::certificates_profiles {
 
 /// One property list under a fresh production budget.
 [[nodiscard]] inline Profile parse_profile(std::string_view bytes) {
-    auto budget = ::yuzu::shared::cert::production_budget({}, {});
+    auto budget = ::yuzu::shared::cert::production_budget({});
     return parse_profile(bytes, budget);
 }
 
@@ -193,7 +193,7 @@ namespace yuzu::certificates_discover {
 
 /// One trust file under a fresh production budget.
 [[nodiscard]] inline ParsedFile parse_cert_file(const std::string& name, std::string_view bytes, bool p11kit_only = false) {
-    auto budget = ::yuzu::shared::cert::production_budget({}, {});
+    auto budget = ::yuzu::shared::cert::production_budget({});
     return parse_cert_file(name, bytes, budget, p11kit_only);
 }
 
@@ -203,7 +203,7 @@ namespace yuzu::certificates_p11kit {
 
 /// One p11-kit file under a fresh production budget.
 [[nodiscard]] inline Parsed parse(std::string_view text) {
-    auto budget = ::yuzu::shared::cert::production_budget({}, {});
+    auto budget = ::yuzu::shared::cert::production_budget({});
     return parse(text, budget);
 }
 
@@ -214,12 +214,12 @@ namespace yuzu::certificates_keystore {
 /// A PKCS#7 under a fresh production budget.
 [[nodiscard]] inline std::optional<certificates_discover::ParsedFile> parse_pkcs7_der(std::string_view bytes,
                                                                                       std::uint64_t offset = 0) {
-    auto budget = ::yuzu::shared::cert::production_budget({}, {});
+    auto budget = ::yuzu::shared::cert::production_budget({});
     return parse_pkcs7_der(bytes, offset, budget);
 }
 
 [[nodiscard]] inline certificates_discover::ParsedFile parse_pkcs7_pem(std::string_view text) {
-    auto budget = ::yuzu::shared::cert::production_budget({}, {});
+    auto budget = ::yuzu::shared::cert::production_budget({});
     return parse_pkcs7_pem(text, budget);
 }
 

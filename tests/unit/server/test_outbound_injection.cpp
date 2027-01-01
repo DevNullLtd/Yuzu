@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <limits>
 #include <span>
 #include <string>
 #include <string_view>
@@ -330,6 +331,7 @@ TEST_CASE("T-SWEEP auth scheme: every scheme injects", "[outbound_injection]") {
         {AuthScheme::Basic, 1, "Authorization", "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ=="},
         {AuthScheme::BearerStatic, 1, "Authorization", "Bearer open-sesame"},
         {AuthScheme::ApiKeyHeader, 1, "X-Service-Key", "open-sesame"},
+        {AuthScheme::OAuth2ClientCredentials, 1, "Authorization", "Bearer open-sesame"},
     };
     static_assert(std::size(want) == static_cast<std::size_t>(AuthScheme::kCount));
     const auto failed = yuzu::server::outbound::test::sweep_failures<AuthScheme>([&](AuthScheme s) {
@@ -354,6 +356,10 @@ TEST_CASE("T-AUTH auth scheme: refusals per scheme", "[outbound_injection]") {
     check_refused(AuthScheme::Basic, "a", "", "", Fault::BadCredentialBytes);
     // BearerStatic: a space in the secret.
     check_refused(AuthScheme::BearerStatic, "", "a b", "", Fault::BadCredentialBytes);
+    // OAuth2ClientCredentials: the access token is the secret, and a space or an empty token is
+    // refused like a bearer secret.
+    check_refused(AuthScheme::OAuth2ClientCredentials, "", "a b", "", Fault::BadCredentialBytes);
+    check_refused(AuthScheme::OAuth2ClientCredentials, "", "", "", Fault::BadCredentialBytes);
     // ApiKeyHeader: a reserved name.
     check_refused(AuthScheme::ApiKeyHeader, "", "k", "Authorization", Fault::BadHeaderName);
     // None refuses nothing, whatever it is given.
@@ -415,9 +421,85 @@ TEST_CASE("T-AUTH a credential whose header value is over kMaxHeaderValueBytes i
     };
     accepted(AuthScheme::BearerStatic, "", a(4089), "", 4096);
     check_refused(AuthScheme::BearerStatic, "", a(4090), "", Fault::BadCredentialBytes);
+    // An access token: "Bearer " and the token, the same limit.
+    accepted(AuthScheme::OAuth2ClientCredentials, "", a(4089), "", 4096);
+    check_refused(AuthScheme::OAuth2ClientCredentials, "", a(4090), "", Fault::BadCredentialBytes);
     accepted(AuthScheme::ApiKeyHeader, "", a(4096), "X-Service-Key", 4096);
     check_refused(AuthScheme::ApiKeyHeader, "", a(4097), "X-Service-Key",
                   Fault::BadCredentialBytes);
     accepted(AuthScheme::Basic, "", a(3065), "", 4094);
     check_refused(AuthScheme::Basic, "", a(3066), "", Fault::BadCredentialBytes);
+}
+
+TEST_CASE("T-AUTH the length of a value is judged from the two sizes, with no overflow",
+          "[outbound_injection]") {
+    using detail::kMaxBasicJoinedBytes;
+    using detail::value_fits;
+    constexpr auto kMax = std::numeric_limits<std::size_t>::max();
+    static_assert(kMaxBasicJoinedBytes == 3066);
+
+    // The limits, from the layout of each value.
+    CHECK(value_fits(AuthScheme::BearerStatic, 0, 4089));
+    CHECK_FALSE(value_fits(AuthScheme::BearerStatic, 0, 4090));
+    CHECK(value_fits(AuthScheme::OAuth2ClientCredentials, 0, 4089));
+    CHECK_FALSE(value_fits(AuthScheme::OAuth2ClientCredentials, 0, 4090));
+    CHECK(value_fits(AuthScheme::ApiKeyHeader, 0, 4096));
+    CHECK_FALSE(value_fits(AuthScheme::ApiKeyHeader, 0, 4097));
+    CHECK(value_fits(AuthScheme::Basic, 0, 3065));
+    CHECK_FALSE(value_fits(AuthScheme::Basic, 0, 3066));
+    CHECK(value_fits(AuthScheme::Basic, 40, 3025));
+    CHECK_FALSE(value_fits(AuthScheme::Basic, 40, 3026));
+    CHECK(value_fits(AuthScheme::Basic, 3064, 1));
+    CHECK_FALSE(value_fits(AuthScheme::Basic, 3065, 1));
+    CHECK_FALSE(value_fits(AuthScheme::Basic, 3066, 0));
+    CHECK_FALSE(value_fits(AuthScheme::Basic, 3100, 0));
+    // A scheme with no value has nothing to fit.
+    CHECK_FALSE(value_fits(AuthScheme::None, 0, 0));
+
+    // Sizes no span has. A sum of two of them (or one with the colon, the prefix or the padding
+    // added) wraps past zero into a small number; none of them fits.
+    for (const std::size_t n :
+         {std::size_t{1} << 40, kMax / 2, kMax - 8, kMax - 7, kMax - 3, kMax - 2, kMax - 1, kMax}) {
+        INFO("size " << n);
+        for (const auto scheme : {AuthScheme::BearerStatic, AuthScheme::OAuth2ClientCredentials,
+                                  AuthScheme::ApiKeyHeader, AuthScheme::Basic}) {
+            CHECK_FALSE(value_fits(scheme, 0, n));
+            CHECK_FALSE(value_fits(scheme, 2, n));
+            CHECK_FALSE(value_fits(scheme, n, n));
+            // Only Basic reads the user size; for the others it is not looked at, so a secret
+            // that fits fits whatever the user size says.
+            if (scheme == AuthScheme::Basic) {
+                CHECK_FALSE(value_fits(scheme, n, 0));
+                CHECK_FALSE(value_fits(scheme, n, 1));
+            } else {
+                CHECK(value_fits(scheme, n, 1));
+            }
+        }
+    }
+    CHECK_FALSE(value_fits(AuthScheme::Basic, 2, kMax - 2));        // 2 + 1 + (kMax - 2) wraps to 0
+    CHECK_FALSE(value_fits(AuthScheme::Basic, kMax - 1, 2));        // (kMax - 1) + 1 + 2 wraps to 2
+    CHECK_FALSE(value_fits(AuthScheme::BearerStatic, 0, kMax - 6)); // 7 + (kMax - 6) wraps to 0
+}
+
+TEST_CASE("T-AUTH a Basic value is held to kMaxHeaderValueBytes by the user and secret together",
+          "[outbound_injection]") {
+    // `Basic ` and four base64 characters for each started group of three bytes of `user:secret`:
+    // 3066 bytes of that text is the most a value of 4096 bytes can hold.
+    const std::string user(40, 'u');
+    {
+        auto r = request();
+        REQUIRE(inject(r, AuthScheme::Basic, user, std::string(3025, 's')).has_value());
+        CHECK(r.headers.back().second.size() == 4094);
+    }
+    check_refused(AuthScheme::Basic, user, std::string(3026, 's'), "", Fault::BadCredentialBytes);
+    check_refused(AuthScheme::Basic, std::string(3065, 'u'), "s", "", Fault::BadCredentialBytes);
+    {
+        auto r = request();
+        REQUIRE(inject(r, AuthScheme::Basic, std::string(3064, 'u'), "s").has_value());
+        CHECK(r.headers.back().second.size() == 4094);
+    }
+    // The colon in the user is still the first refusal, then the empty secret, then the size.
+    check_refused(AuthScheme::Basic, "a:" + std::string(3100, 'u'), std::string(3100, 's'), "",
+                  Fault::BasicUserColon);
+    check_refused(AuthScheme::Basic, std::string(3100, 'u'), "", "", Fault::BadCredentialBytes);
 }

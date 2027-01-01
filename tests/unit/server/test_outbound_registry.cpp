@@ -57,20 +57,26 @@ constexpr ContractRow kTwoRows[] = {
 
 } // namespace
 
-TEST_CASE("registry: the version is 4 and every enum is closed at its pinned size",
+TEST_CASE("registry: the version is 7 and every enum is closed at its pinned size",
           "[outbound_registry]") {
-    STATIC_REQUIRE(kOutboundRegistryVersion == 4);
+    STATIC_REQUIRE(kOutboundRegistryVersion == 7);
+    STATIC_REQUIRE(kMinOutboundRegistryVersion == 6);
+    STATIC_REQUIRE(kConditionsRegistryVersion == 7);
     STATIC_REQUIRE(count_of<Effect>() == 2);
     STATIC_REQUIRE(count_of<HttpMethod>() == 6);
-    STATIC_REQUIRE(count_of<AuthScheme>() == 4);
+    STATIC_REQUIRE(count_of<AuthScheme>() == 5);
     STATIC_REQUIRE(count_of<BodyEncoding>() == 1);
-    STATIC_REQUIRE(count_of<GuaranteeClass>() == 2);
+    STATIC_REQUIRE(count_of<GuaranteeClass>() == 3);
+    STATIC_REQUIRE(count_of<OnAbsent>() == 1);
     STATIC_REQUIRE(count_of<KeyCarrier>() == 2);
     STATIC_REQUIRE(count_of<DedupScope>() == 3);
     STATIC_REQUIRE(count_of<SameKeyDifferentPayload>() == 3);
     STATIC_REQUIRE(count_of<RuleOutcome>() == 6);
-    STATIC_REQUIRE(count_of<ExtractionSource>() == 2);
+    STATIC_REQUIRE(count_of<ExtractionSource>() == 3);
+    STATIC_REQUIRE(count_of<ConditionOp>() == 7);
     STATIC_REQUIRE(count_of<ThrottleSource>() == 1);
+    STATIC_REQUIRE(count_of<ResetForm>() == 3);
+    STATIC_REQUIRE(count_of<ThrottleScope>() == 2);
     STATIC_REQUIRE(count_of<EncoderPosition>() == 4);
     STATIC_REQUIRE(count_of<VariableType>() == 3);
     STATIC_REQUIRE(count_of<DataClass>() == 2);
@@ -80,16 +86,21 @@ TEST_CASE("registry: the version is 4 and every enum is closed at its pinned siz
 TEST_CASE("registry: every enumerator has one stable snake_case name", "[outbound_registry]") {
     check_names<Effect>({"read", "mutation"});
     check_names<HttpMethod>({"get", "post", "put", "patch", "delete", "head"});
-    check_names<AuthScheme>({"none", "basic", "bearer_static", "api_key_header"});
+    check_names<AuthScheme>(
+        {"none", "basic", "bearer_static", "api_key_header", "oauth2_client_credentials"});
     check_names<BodyEncoding>({"json"});
-    check_names<GuaranteeClass>({"receiver_dedup", "none"});
+    check_names<GuaranteeClass>({"receiver_dedup", "none", "probe_reconcile"});
+    check_names<OnAbsent>({"hold"});
     check_names<KeyCarrier>({"header", "body_pointer"});
     check_names<DedupScope>({"credential", "account", "endpoint"});
     check_names<SameKeyDifferentPayload>({"refused", "returns_original", "undocumented"});
     check_names<RuleOutcome>(
         {"delivered", "rejected", "auth_failed", "throttled", "ambiguous", "effect_assumed"});
-    check_names<ExtractionSource>({"json_pointer", "response_header"});
+    check_names<ExtractionSource>({"json_pointer", "response_header", "first_element"});
+    check_names<ConditionOp>({"eq", "ne", "lt", "le", "gt", "ge", "in"});
     check_names<ThrottleSource>({"retry_after"});
+    check_names<ResetForm>({"epoch_seconds", "delta_seconds", "http_date"});
+    check_names<ThrottleScope>({"group", "definition"});
     check_names<EncoderPosition>({"path_segment", "query_value", "header_value", "json_value"});
     check_names<VariableType>({"string", "integer", "boolean"});
     check_names<DataClass>({"operational", "personal"});
@@ -221,4 +232,19 @@ TEST_CASE("registry: bounds are the pinned numbers", "[outbound_registry]") {
     STATIC_REQUIRE(kMaxExtractedBytes == 1024);
     STATIC_REQUIRE(kMinDedupWindow == std::chrono::seconds{1});
     STATIC_REQUIRE(kMaxDedupWindow == std::chrono::seconds{30 * 24 * 3600});
+    // Registry version 5 includes the throttle declaration bounds.
+    STATIC_REQUIRE(kMaxThrottleHeaderNameBytes == 64);
+    STATIC_REQUIRE(kMaxBudgetCount == 1'000'000'000);
+    // Registry version 6 includes the probe settle delay bounds.
+    STATIC_REQUIRE(kMinProbeSettleDelay == std::chrono::seconds{1});
+    STATIC_REQUIRE(kMaxProbeSettleDelay == std::chrono::seconds{3600});
+    STATIC_REQUIRE(kMinProbeSettleDelay < kMaxProbeSettleDelay);
+    // Registry version 7 includes the condition bounds.
+    STATIC_REQUIRE(kMaxConditionsPerRule == 4);
+    STATIC_REQUIRE(kMaxConditionSetLiterals == 32);
+    STATIC_REQUIRE(kMaxConditionListElements == 1'000);
+    STATIC_REQUIRE(kMaxConditionVisits == 10'000);
+    STATIC_REQUIRE(kMaxConditionListsPerDefinition == 10);
+    STATIC_REQUIRE(kMaxConditionListsPerDefinition * kMaxConditionListElements ==
+                   kMaxConditionVisits);
 }

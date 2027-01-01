@@ -27,6 +27,7 @@
 #include "command_capability.hpp" // #3685: CommandCapability / ClassificationError — ClassifyFn's return type
 #include "config_write.hpp" // config::Backing: get/set_runtime_config's backing pointers
 #include "dispatch_caller.hpp" // PLAN-006: DispatchCaller — the principal threaded to dispatch_fn
+#include "four_eyes_automation.hpp" // four-eyes P2: FourEyesRefusalFn (get_deployment's hold)
 // ADR-0031 operator surface (PR1.6c) — MCP twins of the operator
 // mint/list/revoke upload-grant routes. Reuses UploadGrantListAuthorization/
 // UploadGrantListDecision verbatim (not redefined) so the REST list-admit
@@ -625,6 +626,9 @@ public:
     /// (`nullptr`, the default) => both tools answer "unavailable". This is the live
     /// `/auto` engine's store, NOT the dormant `SoftwareDeploymentStore`.
     void set_deployment_run_store(DeploymentRunStore* store) { deployment_run_store_ = store; }
+    /// Four-eyes P2: the seam `get_deployment` asks for a running deployment's four-eyes hold
+    /// (the same `FourEyesRefusalFn` the `/auto` Deploy engine asks). Unset = no hold shown.
+    void set_four_eyes_refusal_fn(FourEyesRefusalFn fn) { four_eyes_refusal_fn_ = std::move(fn); }
     /// Network discovery read seam, backing `list_discovered_devices` (mirrors
     /// GET /api/v1/network/discovered-devices; same shared builders). A
     /// function rather than a store so tests inject fixtures. Unset (empty,
@@ -852,8 +856,8 @@ public:
     void set_software_lifecycle_store(SoftwareLifecycleStore* store) { software_lifecycle_store_ = store; }
 
     /// The product registry behind get_software_normalization_status, list_software_curation_queue,
-    /// curate_software_alias, reject_software_curation and replace_software_normalization_pack: the
-    /// SAME instance SoftwareCurationRoutes borrows. Wired once at construction; unset = those tools
+    /// curate_software_alias, reject_software_curation, replace_software_normalization_pack,
+    /// list_software_products and set_software_product_governance: the SAME instance SoftwareCurationRoutes borrows. Wired once at construction; unset = those tools
     /// answer an internal error with no retry hint.
     void set_product_registry_store(ProductRegistryStore* store) { product_registry_store_ = store; }
 
@@ -1580,6 +1584,7 @@ private:
     // #4036 (api-parity Batch A) — see set_preflight_run_store above.
     PreflightRunStore* preflight_run_store_{nullptr};
     DeploymentRunStore* deployment_run_store_{nullptr};
+    FourEyesRefusalFn four_eyes_refusal_fn_; ///< four-eyes P2; see set_four_eyes_refusal_fn
     DiscoveredDevicesReadFn discovered_devices_reader_;
     // #2146 Batch B2 — see set_result_set_store above.
     ResultSetStore* result_set_store_{nullptr};
@@ -1647,5 +1652,13 @@ private:
 // (docs/observability-conventions.md: bounded-label counters are pre-seeded
 // to 0 so absent() alerts stay meaningful).
 std::vector<std::string> approval_gated_tool_names();
+
+// The served tools mapped to exactly this (securable, operation) pair that take an approval
+// ticket at the supervised tier, derived from the same merged catalogue the boot validator reads
+// (legacy rows plus the registry files), never a hand list. Sorted; empty when no served tool
+// maps to the pair. The REST mirror's remediation text names these so it never points a caller at
+// a ticket flow that does not exist for the pair.
+std::vector<std::string> approval_gated_tools_for_pair(std::string_view securable_type,
+                                                       std::string_view operation);
 
 } // namespace yuzu::server::mcp

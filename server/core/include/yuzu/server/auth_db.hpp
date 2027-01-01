@@ -35,6 +35,7 @@
 #include <string_view>
 #include <vector>
 
+#include "../../../src/secure_buffer.hpp" // DeviceCookieKey::secret
 #include "yuzu/server/auth.hpp"  // For Role, UserEntry, PendingAgent, etc.
 #include "yuzu/server/enrollment_cfg_import.hpp" // legacy-import row/result types (pure)
 #include "yuzu/server/mfa_binding_check.hpp"     // MfaBindingCheck (recovery one-shots only)
@@ -107,12 +108,12 @@ enum class AuthDBError : std::uint8_t {
     /// `is_store_unavailable()` returns true for it and every existing 503
     /// mapping is preserved. StoreBusy means "empty lease", period: the bounded
     /// acquire-retry (`acquire_with_retry`) is orthogonal — it just reduces how
-    /// often StoreBusy is returned on the two off-stripe login-decision reads
+    /// often StoreBusy is returned on the two login-decision reads
     /// (`mfa_status`/`load_mfa_row`) that can afford to wait, and there StoreBusy
-    /// follows retry-exhaustion; the stripe-held login acquires
-    /// (`lockout_status`/`record_failed_login`/`clear_failed_logins`) return it
-    /// on a single un-retried acquire (retrying under the login stripe would
-    /// amplify an outage into worker starvation — see `acquire_with_retry`).
+    /// follows retry-exhaustion; the lockout reserve/refund acquires
+    /// (`reserve_password_attempt`/`refund_password_attempt`) return it
+    /// on a single un-retried acquire (retrying would hold a PBKDF2 slot and
+    /// a worker through an outage — see `acquire_with_retry`).
     /// Either way it never weakens fail-closed: a genuine outage still 503s.
     /// (Other AuthDB methods outside this login set still report an acquire
     /// timeout as `QueryFailed`/`WriteFailed`; they emit no degrade metric, so
@@ -167,6 +168,11 @@ enum class AuthDBError : std::uint8_t {
     /// (`is_store_unavailable` is false): the caller refuses (409) and the operator re-proves.
     /// Appended last: the enum is a fixed-width `uint8_t` and the ordinals are pinned by a test.
     FactorChanged,
+    /// #8215: the password lockout reservation (or its refund) waited longer than its short
+    /// `lock_timeout` for the account's `auth.users` row (SQLSTATE 55P03): a stalled holder, not
+    /// an exhausted pool. `is_store_unavailable()`: the caller fails closed (503) and labels the
+    /// degrade `row_lock_timeout`, never `pool_acquire_timeout`. Appended last (ordinals pinned).
+    RowLockTimeout,
 };
 
 /// True iff `e` maps to the fail-closed 503 class: the AuthDB store itself being
@@ -193,7 +199,7 @@ enum class AuthDBError : std::uint8_t {
 [[nodiscard]] inline bool is_store_unavailable(AuthDBError e) noexcept {
     return e == AuthDBError::SecretUnavailable || e == AuthDBError::QueryFailed ||
            e == AuthDBError::WriteFailed || e == AuthDBError::StoreBusy ||
-           e == AuthDBError::EntropyUnavailable;
+           e == AuthDBError::RowLockTimeout || e == AuthDBError::EntropyUnavailable;
 }
 
 /// True iff `e` is the CSPRNG failing while minting an MFA secret or recovery code
@@ -387,37 +393,52 @@ public:
     /// for the elevate handler's source-scope guard — see
     /// `docs/security-reviews/sso-durable-identity-2026-07-03.md`).
     /// TODO(#1915): tighten this seam to enforce a reserved prefix
-    /// on `principal` and `source ∈ {oidc,saml,ad}` — this call site is the
-    /// ONLY intended caller (the OIDC callback), so today's looseness is
+    /// on `principal` and `source ∈ {oidc,saml,ad}` — the intended callers
+    /// are the OIDC callback (`"oidc"`) and the SAML callback (`"saml"`), and the RBAC
+    /// administration containment reads the exact string `'saml'`, so today's looseness is
     /// latent, not actively exploitable, but it is a landmine for any future
     /// caller.
     /// On first login this INSERTs a row with `password_hash`/`salt_hex` = ''
     /// (never resolvable on the local login path — see file header note),
     /// `role='user'`, `elevation_eligible=false`. On every subsequent login the `ON CONFLICT`
-    /// arm refreshes ONLY `display_name`/`last_seen_at` (plus the two administrator-group
-    /// columns below). It deliberately does NOT touch `role` or `elevation_eligible`, so an
-    /// admin's standing role grant and JIT-elevation eligibility for this principal survive
-    /// re-login. Call from the OIDC callback AFTER minting the session (independent DB I/O,
-    /// not under AuthManager's `mu_`); a failed write is returned to the caller, and the OIDC
-    /// callback refuses the sign-in on it (see `AuthManager::provision_sso_identity`). An
-    /// embedded NUL in `iss`, `sub`, `principal` or `idp_admin_group` is refused
+    /// arm refreshes ONLY `display_name`/`last_seen_at` (which never moves back), plus the two
+    /// administrator-group columns below. It deliberately does NOT touch `role` or
+    /// `elevation_eligible`, so an admin's standing role grant and JIT-elevation eligibility for
+    /// this principal survive re-login. Call from the OIDC callback AFTER minting the session
+    /// (independent DB I/O, not under AuthManager's `mu_`); a failed write is returned to the
+    /// caller, and the OIDC callback refuses the sign-in on it (see
+    /// `AuthManager::provision_sso_identity`). An embedded NUL in `iss`, `sub`, `principal` or
+    /// `idp_admin_group` is refused
     /// (`WriteFailed`); one in `display_name` (an IdP-controlled label) is dropped before the
-    /// write. The write is one short transaction that waits at most `kWriteTimeout` (2 s) for a
-    /// contended `auth.users` row; a lock-wait expiry is `WriteFailed` like any other failure.
+    /// write. The write is one short transaction, serialised per principal, whose every lock
+    /// wait (the per-principal advisory lock, then the `auth.users` row) is at most
+    /// `kWriteTimeout` (2 s); a lock-wait expiry is `WriteFailed` like any other failure.
     ///
     /// `idp_admin_group` is the administrator-group fact of THIS sign-in, written in both arms
     /// with the same statement: the group id the sign-in resolved admin through, or empty when
     /// it resolved `user` for any reason. Non-empty stores `idp_admin_group` and
     /// `idp_admin_asserted_at = now()` (the database clock); empty stores NULL in both columns,
-    /// so a later non-admin sign-in clears an earlier assertion. Nothing else writes these two
-    /// columns. The default is empty ("not attested"), the safe direction for a caller that has
-    /// no admin decision to record.
-    std::expected<void, AuthDBError> upsert_sso_identity(const std::string& principal,
-                                                          const std::string& iss,
-                                                          const std::string& sub,
-                                                          const std::string& display_name,
-                                                          const std::string& source,
-                                                          const std::string& idp_admin_group = {});
+    /// so a later non-admin sign-in clears an earlier assertion. Two exceptions in the
+    /// `ON CONFLICT` arm: an inactive row holds no fact (both columns NULL), and an asserting
+    /// sign-in whose transaction began before the one that last wrote the row keeps the newer
+    /// fact. A clearing sign-in always clears.
+    /// The other writers are `clear_sso_admin_fact` and the soft delete, which clears both columns
+    /// (`auth_sql::soft_delete_user_in_txn`). The default is empty ("not attested"), the safe
+    /// direction for a caller that has no admin decision to record.
+    ///
+    /// Returns the recorded group before and after this write.
+    std::expected<auth::SsoAdminFactChange, AuthDBError>
+    upsert_sso_identity(const std::string& principal, const std::string& iss,
+                        const std::string& sub, const std::string& display_name,
+                        const std::string& source, const std::string& idp_admin_group = {});
+
+    /// Remove the administrator-group record of an existing `oidc` row (#5182), for a sign-in
+    /// that resolved `user` and may be refused before `upsert_sso_identity` runs. Creates no
+    /// row and writes nothing when none is recorded. Takes the same per-principal lock as the
+    /// upsert and moves `last_seen_at` on, so an earlier-started assertion cannot restore the
+    /// record. Returns the recorded group before and after.
+    std::expected<auth::SsoAdminFactChange, AuthDBError>
+    clear_sso_admin_fact(const std::string& principal);
 
     /// Get a user by username. Returns UserEntry on success.
     std::expected<auth::UserEntry, AuthDBError> get_user(const std::string& username);
@@ -641,7 +662,7 @@ public:
     ///
     /// Semantics (deliberate, do not "improve" without a fresh security
     /// review): clears `failed_login_count` / `last_failed_login_at` /
-    /// `locked_until` — a returning user must not inherit a stale lockout
+    /// `locked_until` and deletes the account's source-address rows — a returning user must not inherit a stale lockout
     /// from before they were deprovisioned. Does NOT touch
     /// `mfa_totp_secret` / MFA enrollment state — `remove_user` wiped that
     /// deliberately on deactivation (see its header comment) and this does
@@ -668,22 +689,20 @@ public:
     // ── Account-lockout Operations ───────────────────────────────────────
     //
     // SOC 2 CC6.3 — brute-force / credential-stuffing protection on the
-    // local-password login path. See `/auth-and-authz` skill gap matrix
-    // entry P0 #2 and docs/auth-architecture.md. Lockout state lives as
-    // three columns on `auth.users`: failed_login_count,
-    // last_failed_login_at, locked_until. A non-existent username has no
-    // row, so spraying random usernames cannot grow storage and cannot lock
-    // a non-existent account. Policy (threshold + window) is owned by the
-    // caller (ServerConfig) and passed in, so AuthDB stays policy-free and
-    // an operator can retune without a schema change. The lockout is
-    // temporary/auto-expiring (locked_until is a future timestamp), so it
-    // cannot be weaponised to permanently DoS a legitimate principal.
-    // `locked_until > now()` is evaluated in SQL, never a parsed string.
+    // local-password login path, in two tiers (#10879): per (account, source address) in
+    // `auth.login_source_attempts`, and per account in `auth.users` (failed_login_count,
+    // last_failed_login_at, locked_until). See docs/auth-architecture.md "Account lockout". A
+    // non-existent username has no row in either, so spraying random usernames cannot grow
+    // storage and cannot lock a non-existent account. Policy (thresholds + window) is owned by
+    // the caller (ServerConfig) and passed in, so AuthDB stays policy-free. Locks are temporary
+    // (locked_until is a future timestamp), evaluated in SQL against the database clock.
 
     struct LockoutStatus {
         bool locked{false};       // locked_until is set AND still in the future
-        int failed_count{0};      // current consecutive-failure counter
+        int failed_count{0};      // stored account counter (may belong to a past window)
         std::string locked_until; // UTC timestamp text, or "" when unlocked
+        /// The sources locked for this account now (`lockout_status` only; #10879).
+        std::vector<std::string> locked_sources;
     };
 
     struct LockoutRecord {
@@ -693,6 +712,11 @@ public:
         std::string locked_until; // UTC timestamp text, or "" when not locked
     };
 
+    /// TEST-ONLY / admin seams: `lockout_status`, `record_failed_login` and `clear_failed_logins`
+    /// have NO login-route caller (pinned by tests/test_mfa_budget_wiring_lexical.py). Never call
+    /// one from a login route: `reserve_password_attempt` is the ONLY login-path counter, and a
+    /// read-then-write here would re-open the check-then-act race it closed.
+    ///
     /// Read-only lockout pre-check. Returns a zero-initialised LockoutStatus
     /// (locked=false) when the user row is absent — callers treat "no such
     /// user" as "not locked" so the bad-username path is indistinguishable
@@ -708,8 +732,92 @@ public:
     std::expected<LockoutRecord, AuthDBError>
     record_failed_login(const std::string& username, int threshold, int window_secs);
 
-    /// Clear lockout state on a successful login or admin unlock. Resets the
-    /// counter to 0 and NULLs both timestamps. Idempotent; no-op on absent
+    // ── Password attempt accounting: two tiers (#8215, #10879) ───────────
+    //
+    // Per (account, source): `auth.login_source_attempts`, locked at `source_threshold`.
+    // Per account: the `auth.users` columns, locked at `account_threshold`. An account lock
+    // refuses only sources not recognised for that account. Every write to a source row is made
+    // under the account's `auth.users` row lock.
+
+    /// A recognised address is one that completed a password sign-in within this many days.
+    static constexpr int kKnownSourceLifeDays = 30;
+    /// Recognised addresses kept per account.
+    static constexpr int kKnownSourcesPerUser = 16;
+
+    struct PasswordLockoutPolicy {
+        int source_threshold{5};
+        int account_threshold{100}; // must be >= source_threshold
+        int window_secs{900};       // lock duration, source idle restart, account window
+    };
+
+    enum class LockScope : std::uint8_t { kNone, kSource, kAccount };
+
+    /// #8307: the known-device cookie key shared by every replica (stored only as an ADR-0010
+    /// envelope in `auth.device_cookie_keys`).
+    struct DeviceCookieKey {
+        std::int64_t id{0};
+        SecureBuffer secret; ///< move-only, wiped on destruction
+    };
+    /// Read the newest key, creating the first one if there is none (concurrent creators all
+    /// read back the one row that won).
+    std::expected<DeviceCookieKey, AuthDBError> load_or_create_device_cookie_key();
+
+    /// #8307: what a known-device cookie is checked against.
+    struct DeviceAccount {
+        std::int64_t id{0};
+        std::string password_hash;
+    };
+    /// The ACTIVE account with a local password named `username`; an engaged `nullopt` when
+    /// there is none.
+    std::expected<std::optional<DeviceAccount>, AuthDBError>
+    device_account(const std::string& username);
+
+    /// `reserved == false`: nothing was spent and the caller MUST NOT verify. A zero-row answer
+    /// (unknown or inactive name) is `reserved == true`, `failed_count == 0`: no budget to spend.
+    struct PasswordReservation {
+        int failed_count{0};    // this SOURCE's counter after the reservation; what a success refunds
+        int account_count{0};   // the account counter after the reservation
+        bool reserved{true};
+        LockScope refused{LockScope::kNone};
+        bool source_armed{false};  // THIS call armed the source lock
+        bool account_armed{false}; // THIS call armed the account lock
+    };
+
+    /// Which locks still stand after a refund.
+    struct PasswordRefund {
+        bool source_locked{false};
+        bool account_locked{false};
+    };
+
+    /// RESERVE one password attempt BEFORE the password is verified: both tiers are checked and
+    /// counted under the account's row lock, DB clock, correct across replicas. The row-lock wait
+    /// is bounded (a short transaction-local `lock_timeout`; expiry is `RowLockTimeout`, an empty
+    /// lease `StoreBusy`). Refuses a threshold or window <= 0 and an account threshold below the
+    /// source threshold (lockout off means the caller never reserves). ANY error means the
+    /// attempt could not be counted: the caller MUST NOT verify (fail closed, 503).
+    std::expected<PasswordReservation, AuthDBError>
+    reserve_password_attempt(const std::string& username, const std::string& source,
+                             const PasswordLockoutPolicy& policy);
+
+    /// Give back a reservation after the password verified (or a store fault that proved nothing):
+    /// subtracts `count` (the source count the reserve returned for a verified password, 1 for a
+    /// fault) from the source, and what the source lost from the account. Never resets, clamps at
+    /// 0, lifts a lock only when its count is under its threshold. A failed or lost refund leaves
+    /// a correct-password attempt counted (errs toward counting).
+    std::expected<PasswordRefund, AuthDBError>
+    refund_password_attempt(const std::string& username, const std::string& source, int count,
+                            const PasswordLockoutPolicy& policy);
+
+    /// Recognise `source` for `username` after a password sign-in minted a session, keeping the
+    /// newest `kKnownSourcesPerUser`. `unattributed` is never recognised. Writes nothing when
+    /// `verified_hash_hex`, the hash that sign-in verified, is no longer the account's: a
+    /// password change committed since then has forgotten the account's sources.
+    std::expected<void, AuthDBError> mark_source_known(const std::string& username,
+                                                       const std::string& source,
+                                                       const std::string& verified_hash_hex);
+
+    /// Clear lockout state (test and admin seam). Resets the account counter and every source
+    /// count and lock, keeping recognised addresses. Idempotent; no-op on absent
     /// rows. Returns InvalidUsername for malformed input.
     std::expected<void, AuthDBError> clear_failed_logins(const std::string& username);
 
@@ -746,8 +854,9 @@ public:
     /// refund errs toward counting.
     std::expected<void, AuthDBError> refund_mfa_attempt(const std::string& username, int threshold);
 
-    /// Operator unlock: clear the password-lockout columns AND the MFA failure budget in ONE
-    /// statement (no window where one is lifted and the other is not). Idempotent.
+    /// Operator unlock: clear the account columns, every source count and lock AND the MFA failure
+    /// budget in ONE transaction (no window where one is lifted and another is not). Recognised
+    /// addresses are kept. Idempotent.
     std::expected<void, AuthDBError> clear_account_lockouts(const std::string& username);
 
     /// Reset the MFA failure budget (a verified second factor). Idempotent.
@@ -1237,6 +1346,16 @@ private:
 /// Validate username format.
 /// Rules: 1-64 chars, alphanumeric + . _ - only, no ':' (config injection).
 bool is_valid_username(const std::string& username);
+
+/// Why the account-lockout flags cannot be served, or nullopt. `source_threshold` 0 turns
+/// lockout off, and the account threshold is then unused.
+inline std::optional<std::string> account_lockout_config_error(int source_threshold,
+                                                               int account_threshold) {
+    if (source_threshold <= 0 || account_threshold >= source_threshold)
+        return std::nullopt;
+    return "--auth-lockout-account-threshold (" + std::to_string(account_threshold) +
+           ") must be at least --auth-lockout-threshold (" + std::to_string(source_threshold) + ")";
+}
 
 /// True iff `username` begins with a reserved SSO-principal or engine-
 /// principal namespace prefix (`oidc:`, `saml:`, `ad:`, `engine:`; case-

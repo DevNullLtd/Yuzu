@@ -138,6 +138,7 @@
 ///                                     in-process)
 
 #include "authz_gates.hpp" // authz::FleetReadGate (Dashboard health panel)
+#include "client_key.hpp" // canonical_peer_key: the /64 collapse for the probe bucket (#8307)
 #include "rate_limiter.hpp"
 #include "security_headers.hpp"
 
@@ -185,6 +186,7 @@ class BaselineStore;        // + fragment summary
 class OffloadTargetStore;
 namespace outbound {
 class OutboundConnectionStore;
+class OutboundPackStore;
 class OutboundRequestStore;
 } // namespace outbound
 class WebhookStore;
@@ -224,6 +226,7 @@ class EnablementStore;
 class FileSearchJobStore;
 class AppUsageStore;
 class CertificateInventoryStore;
+class ProtectionStore;
 class ProductRegistryStore;
 class SoftwareCollectionSettingsStore;
 class SoftwareLifecycleStore;
@@ -264,7 +267,8 @@ namespace health {
 
 /// The per-source rate-limit gate for `/health` and `/api/health`, called by the
 /// pre-routing chokepoint in server.cpp with `api_rate_limiter_` (the `--rate-limit`
-/// limiter, default 100 requests/second per source). Only a request that carries a
+/// limiter, default 100 requests/second per source), or for a reserved source (#10879) with the
+/// reserved instance of the same rate. Only a request that carries a
 /// credential header (`request_carries_credential`) is charged. The check is on header
 /// presence, whether or not the credential is valid, and is coarse by design: a `Cookie`
 /// without a `yuzu_session=` value or a non-Bearer `Authorization` header is charged
@@ -276,9 +280,9 @@ namespace health {
 /// any other path returns true without touching the limiter. On refusal `res` is filled
 /// with the standard 429 (A4 envelope).
 ///
-/// Residual: the limiter keeps one entry per source address and `RateLimiter::purge_stale`
-/// has no production caller, so entries are retained until the server restarts. Purging
-/// them is planned follow-up work.
+/// The limiter keeps one entry per source (the peer, IPv6 collapsed to its /64: #8307); the
+/// server's 15 s sweep calls `RateLimiter::purge_stale` on it, and the map is capped
+/// (`kMaxBuckets`, new keys beyond it share one overflow bucket).
 ///
 /// A new credential source added to `AuthRoutes::resolve_session` must also be added to
 /// `request_carries_credential`, otherwise requests using it are neither charged here nor
@@ -289,7 +293,8 @@ namespace health {
         return true;
     if (!request_carries_credential(req))
         return true;
-    if (limiter.allow("probe:" + req.remote_addr))
+    // The same pure /64 canonicaliser as the API bucket (no trust logic, no header read).
+    if (limiter.allow("probe:" + client_key::canonical_peer_key(req.remote_addr)))
         return true;
     write_rate_limited_response(res);
     return false;
@@ -437,6 +442,7 @@ struct Deps {
     BaselineStore* baseline_store{nullptr};
     OffloadTargetStore* offload_target_store{nullptr};
     outbound::OutboundConnectionStore* outbound_connection_store{nullptr};
+    outbound::OutboundPackStore* outbound_pack_store{nullptr};
     outbound::OutboundRequestStore* outbound_request_store{nullptr};
     WebhookStore* webhook_store{nullptr};
     CaStore* ca_store{nullptr};
@@ -474,6 +480,7 @@ struct Deps {
     EnablementStore* enablement_store{nullptr}; // ADR-3006 (also a /healthz row)
     AppUsageStore* app_usage_store{nullptr}; // Wave 7 PR7.2 (gov Gate 3 sre HIGH finding)
     CertificateInventoryStore* certificate_inventory_store{nullptr}; // slice-2 PR 2a-2a
+    ProtectionStore* protection_store{nullptr};                      // AM-12
     ProductRegistryStore* product_registry_store{nullptr};
     SoftwareCollectionSettingsStore* software_collection_settings_store{nullptr}; // SAM-34
     SoftwareLifecycleStore* software_lifecycle_store{nullptr};                    // SAM-23

@@ -339,6 +339,8 @@ struct FakeClaimRuntime {
     std::uint64_t claims_dropped_at_stop() const noexcept { return 110; }
     std::uint64_t compensation_deadline_elapsed() const noexcept { return 111; } // #4472
     std::uint64_t disarm_deadline_elapsed() const noexcept { return 112; }       // #5403
+    std::uint64_t disarm_retained() const noexcept { return 113; }               // #10874
+    std::uint64_t arms_expired_behind_retained_disarm() const noexcept { return 114; }
 };
 
 } // namespace
@@ -359,7 +361,9 @@ TEST_CASE("health heartbeat: guardian_spark_claim_health_stats binds every runti
     CHECK(s.claims_dropped_at_stop == 110);
     CHECK(s.compensation_deadline_elapsed == 111);
     CHECK(s.disarm_deadline_elapsed == 112); // #5403, folded in so the template is the ONE place
-    // Only the runtime's twelve: every earlier counter and the engine-owned ack_maint_exceptions
+    CHECK(s.disarms_retained == 113); // #10874
+    CHECK(s.arms_expired_behind_retained_disarm == 114);
+    // Only the runtime's fourteen: every earlier counter and the engine-owned ack_maint_exceptions
     // stay 0, so a second emit of this struct adds nothing to the first emit's tags.
     CHECK(s.unhealthy_suppressed == 0);
     CHECK(s.unhealthy_refreshed == 0);
@@ -373,7 +377,9 @@ TEST_CASE("health heartbeat: guardian_spark_claim_health_stats binds every runti
     // Through the emitter, each lands under its own key with its own value.
     std::map<std::string, std::string> tags;
     emit_guardian_health_heartbeat_tags(tags, s);
-    CHECK(tags.size() == 12);
+    CHECK(tags.size() == 14);
+    CHECK(tags.at("yuzu.guardian_arms_expired_behind_retained_disarm") == "114");
+    CHECK(tags.at("yuzu.guardian_disarms_retained") == "113"); // #10874
     CHECK(tags.at("yuzu.guardian_disarm_deadline_elapsed") == "112");
     CHECK(tags.at("yuzu.guardian_compensation_deadline_elapsed") == "111");
     CHECK(tags.at("yuzu.guardian_orphan_disarms_started") == "101");
@@ -425,7 +431,7 @@ TEST_CASE("health heartbeat: collect_guardian_spark_health_tags is the ONE assem
     collect_guardian_spark_health_tags(eng, tags, now);
 
     // 12 runtime counters + the engine-owned ack_maint_exceptions + the two ages.
-    CHECK(tags.size() == 15);
+    CHECK(tags.size() == 17);
     CHECK(tags.at("yuzu.guardian_disarm_deadline_elapsed") == "112");
     CHECK(tags.at("yuzu.guardian_compensation_deadline_elapsed") == "111");
     CHECK(tags.at("yuzu.guardian_orphan_disarms_started") == "101");
@@ -502,6 +508,25 @@ TEST_CASE("health heartbeat: rules_skipped and rules_rebuilt_unhealthy emit thei
     std::map<std::string, std::string> none;
     emit_guardian_health_heartbeat_tags(none, GuardianHealthStats{});
     CHECK(none.empty()); // sparse: 0 is never published
+}
+
+TEST_CASE("health heartbeat: valve_forced_reapplies emits its own pinned key when non-zero "
+          "and nothing when zero (#10475)",
+          "[guardian][health][heartbeat][10475]") {
+    CHECK(std::string(kGuardianValveForcedReappliesTag) == "yuzu.guardian_valve_forced_reapplies");
+    std::map<std::string, std::string> one;
+    emit_guardian_health_heartbeat_tags(one, GuardianHealthStats{.valve_forced_reapplies = 9});
+    REQUIRE(one.size() == 1);
+    CHECK(one.at("yuzu.guardian_valve_forced_reapplies") == "9");
+    // Distinct values beside the other two volume counters: a swapped emitter line is a wrong value.
+    std::map<std::string, std::string> all;
+    emit_guardian_health_heartbeat_tags(
+        all, GuardianHealthStats{
+                 .rules_skipped = 3, .rules_rebuilt_unhealthy = 4, .valve_forced_reapplies = 5});
+    REQUIRE(all.size() == 3);
+    CHECK(all.at("yuzu.guardian_rules_skipped") == "3");
+    CHECK(all.at("yuzu.guardian_rules_rebuilt_unhealthy") == "4");
+    CHECK(all.at("yuzu.guardian_valve_forced_reapplies") == "5");
 }
 
 TEST_CASE("health heartbeat: the Spark fault trio is emitted including 0 when present and "

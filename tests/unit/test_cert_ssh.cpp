@@ -153,7 +153,7 @@ TEST_CASE("cert_ssh: parity with ssh-keygen -lf for every key fixture", "[cert_s
         const auto rec = cert::decode_ssh(as_span(blob));
         CHECK(rec.decode == cert::DecodeStatus::ok);
         CHECK(rec.kind == cert::Kind::ssh_key);
-        CHECK(rec.walked_as_certificate);
+        CHECK(rec.walked_as_object);
         CHECK(one(rec, "ssh.fingerprint") == k.fingerprint);
         CHECK(one(rec, "ssh.key.bits") == std::to_string(k.bits));
         CHECK(one(rec, "ssh.key.type") == k.type);
@@ -404,14 +404,14 @@ TEST_CASE("cert_ssh: authorized_keys privacy: options are names only and no valu
     CHECK(parsed.refused == 1);
     const auto& obj = parsed.objects[0];
     std::vector<std::string> options;
-    std::string everything = obj.blob;
+    std::string everything(obj.blob.view());
     for (const auto& p : obj.props) {
         everything += p.key + '=' + p.value + ';';
         if (p.key == "ssh.line.option")
             options.push_back(p.value);
     }
     CHECK(options == std::vector<std::string>{"command", "from", "environment", "no-pty", "cert-authority"});
-    const auto rec = cert::decode_ssh(as_span(obj.blob));
+    const auto rec = cert::decode_ssh(as_span(std::string(obj.blob.view())));
     for (const auto& f : rec.fields)
         everything += f.key + '=' + f.value + ';';
     for (const char* secret : {"secret-cmd", "hunter2", "10.9.8.7", "SECRET=abc", "owner-secret", "laptop.example.org"})
@@ -445,7 +445,7 @@ TEST_CASE("cert_ssh: known_hosts privacy: a host count and a hashed flag, never 
     CHECK(prop(parsed.objects[3], "ssh.line.option") == "cert-authority");
     CHECK(prop(parsed.objects[4], "ssh.line.option") == "revoked");
     for (const auto& o : parsed.objects) {
-        std::string everything = o.blob;
+        std::string everything(o.blob.view());
         for (const auto& p : o.props)
             everything += p.key + '=' + p.value + ';';
         for (const char* secret : {"example.org", "c2FsdH", "aGFzaG", "salt", "plain"})
@@ -546,7 +546,7 @@ TEST_CASE("cert_ssh: the budget ends the read: the cap is the budget's, a step l
         CHECK(budget.stopped() == cert::BudgetStop::steps);
     }
     SECTION("an action stop before the first line reads nothing and says so") {
-        auto budget = cert::production_budget({}, [] { return true; });
+        auto budget = cert::production_budget([] { return true; });
         const auto r = cert::parse_ssh_text(text, cert::SshGrammar::bare_keys, budget);
         CHECK(r.objects.empty());
         CHECK(r.capped);
@@ -644,11 +644,33 @@ TEST_CASE("cert_ssh: the token of a key line and the blob decoded from it are wi
         CHECK(yuzu::test::WipeProbe::every_record_zero());
     }
     {
-        // a key that is read: the token and the decode are gone, and only the public blob the result holds is left
+        // a key that is read: the token is gone on return, and the decode is the blob the result holds, wiped with it
         const yuzu::test::WipeProbe probe;
-        const auto read = sb::try_read_key(fx::kSshKeys[0].line, 0);
-        REQUIRE(read.key.has_value());
+        const char* block = nullptr;
+        std::size_t capacity = 0;
+        {
+            const auto read = sb::try_read_key(fx::kSshKeys[0].line, 0);
+            REQUIRE(read.key.has_value());
+            block = read.key->blob.data();
+            capacity = read.key->blob.capacity();
+            CHECK(yuzu::test::WipeProbe::count() == 1);
+        }
+        CHECK(yuzu::test::WipeProbe::wiped_once(block, capacity));
         CHECK(yuzu::test::WipeProbe::count() == 2);
         CHECK(yuzu::test::WipeProbe::every_record_zero());
     }
+}
+
+TEST_CASE("cert_ssh: the blob of a parsed key line is wiped when the parse is destroyed", "[cert_ssh][wipe]") {
+    const std::string line = std::string(fx::kSshKeys[0].line) + "\n";
+    const yuzu::test::WipeProbe probe;
+    const char* block = nullptr;
+    std::size_t capacity = 0;
+    {
+        const auto parsed = cert::parse_ssh_text(line, cert::SshGrammar::bare_keys, 8);
+        REQUIRE(parsed.objects.size() == 1);
+        block = parsed.objects[0].blob.data();
+        capacity = parsed.objects[0].blob.capacity();
+    }
+    CHECK(yuzu::test::WipeProbe::wiped_once(block, capacity));
 }

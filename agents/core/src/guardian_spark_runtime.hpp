@@ -300,6 +300,14 @@ private:
     std::atomic<std::uint64_t>* counter_{nullptr};
 };
 
+/// #10874: which admission refusals of a retained Disarm are worth redriving the moment a
+/// slot of its class frees. Capacity and Ceiling are congestion. Every other failure
+/// (LaunchFailed, AlreadyRunning, WorkerThrew, a throw building the call) stays with the
+/// periodic sweep, so a persistent fault cannot drive a hot loop.
+[[nodiscard]] constexpr bool is_redrivable_refusal(IoFailure f) noexcept {
+    return f == IoFailure::CapacityExhausted || f == IoFailure::CeilingExhausted;
+}
+
 class YUZU_EXPORT GuardianSparkRuntime : public std::enable_shared_from_this<GuardianSparkRuntime> {
 public:
     /// A recovery emits a PAIR of entries (guard.healthy + the verdict) that
@@ -819,8 +827,9 @@ public:
     }
     /// rung 9c R5.2: disarm claims the executor refused at admission (capacity, key,
     /// ceiling, launch) and that were RETAINED at the head of their key entry rather
-    /// than dropped (the #3415 gap, now counted); each is re-driven by the next
-    /// same-key event.
+    /// than dropped (the #3415 gap, now counted); each is re-driven by a freed slot
+    /// of its class (capacity and ceiling refusals, #10874), the next same-key event,
+    /// or redrive_retained_disarms().
     ///
     /// up-5 (#4221, rung 9c PR-5b): the number CURRENTLY retained - i.e. awaiting a
     /// redrive and not yet finally resolved. Was a monotonic, cumulative-since-boot
@@ -1024,6 +1033,9 @@ public:
     /// Dispatching-window race deterministically. Set before triggering the
     /// dispatch; consumed (moved out, resetting to empty) under registry_mu_.
     void set_dispatch_entry_hook_for_test(std::function<void()> hook);
+    /// #10874 test seam: fires at most once, off-lock, between a Disarm's submit() return
+    /// and the re-lock that settles the admission result. The hook may set it again.
+    void set_disarm_post_submit_hook_for_test(std::function<void()> hook);
     /// #5719 test seam: fires at most once, in attach_rule(NonWaiting), after attach_core()
     /// returned Pending and before that function re-inspects its claim (an attach that returns
     /// Armed, Failed or Reobserved earlier leaves it set). The hook runs with
@@ -1068,7 +1080,9 @@ public:
     /// one orphan's Disarm claim (inside the per-orphan containment); 14 = a throw in the
     /// orphan pass's off-lock collection push, after the Disarm is already durable in
     /// claims_ and keys_ has been erased; 15 = a throw at the top of the orphan pass,
-    /// outside the per-orphan containment (the walk itself). 0 = off.
+    /// outside the per-orphan containment (the walk itself). 10 (between a release take and its
+    /// dispatch) and 11 (a waiter-queue push) each sit on both the parked-arm and the
+    /// retained-disarm path. 0 = off.
     void set_drain_fault_point_for_test(int point) noexcept;
     /// R5.2 detach fault seam (adversarial re-review r2 C1): consumed once by the next
     /// detach_rule_locked that builds a DISARM claim - throws std::bad_alloc at the
@@ -1318,8 +1332,9 @@ public:
     using FixReport = std::function<void(const FixPreRead&)>;
     using FixDispatch = std::function<bool(const std::string&, FixReport)>;
     void set_fix_dispatcher(FixDispatch dispatcher);
-    /// A fix of `rule_id` just succeeded: a compliant read is not a new edge. The result
-    /// record says so when it is stored; this covers the time until then.
+    /// A fix of `rule_id` just succeeded: a compliant read is not a new edge, and the next
+    /// drift is reported whatever the debounce window says (#10543, see mark_told_compliant).
+    /// The result record says so when it is stored; this covers the time until then.
     void mark_fixed(const std::string& rule_id, std::uint64_t generation);
 
     /// The next pass over `rule_id` that reaches a verdict sends it, changed or not.
@@ -1685,6 +1700,14 @@ private:
         // the FRONT of its class's waiter queue (FIFO fairness) rather than the back.
         bool arm_parked{false};
         std::uint32_t arm_park_count{0};
+
+        // #10874: Disarm-claim-only, registry_mu_-guarded. `redrive_queued` is true while
+        // the claim has an entry on its class's retained_disarm_waiters_ deque;
+        // `release_epoch_at_flip` is class_release_epoch_ as read when the claim was last
+        // set Dispatching, so a refusal can tell that a slot freed in between.
+        bool redrive_queued{false};
+        std::uint64_t redrive_seq{0}; // place in that queue: order of first queueing, 0 = none
+        std::uint64_t release_epoch_at_flip{0};
     };
     struct KeyClaimQueue {
         std::deque<std::shared_ptr<KeyClaim>> fifo; ///< front() = the current claim
@@ -2150,14 +2173,15 @@ public:
     /// rung 9c PR-2 Unit 3 (Astra opine review Blocker 4): bounded, on-demand
     /// maintenance pass for retained disarms - one attempted re-submission per
     /// currently-Queued Disarm head across every key, no sleeps/recursion/waiting
-    /// for quota. Without this, a disarm retained after an admission refusal (or
-    /// dropped by a caller-side throw between detach_rule_locked() and
-    /// submit_disarm_off_lock()) sits inert until a FUTURE same-key attach happens
-    /// to redrive it - which may never come for a key nothing re-attaches to. A
-    /// future heartbeat tick (Unit 5) is its production caller; exposed standalone
-    /// here so a test can drive it directly. Returns the number of claims this call
-    /// attempted to redrive (a redrive can itself be refused again; that retained
-    /// claim is picked up again on the next call).
+    /// for quota. This is the backstop, not the prompt path for a capacity or ceiling
+    /// refusal: a slot of the claim's class freeing redrives those (#10874,
+    /// take_after_release_locked). It is what reaches a disarm refused for any other
+    /// reason, one whose worker threw, a ceiling-refused head of a class with nothing
+    /// in flight, and one dropped by a caller-side throw between detach_rule_locked()
+    /// and submit_disarm_off_lock(). ConvergenceScheduler's priority lane is its
+    /// production caller; a same-key attach also redrives that key's head. Returns the
+    /// number of claims this call attempted to redrive (a redrive can itself be refused
+    /// again; that retained claim is picked up again later).
     std::size_t redrive_retained_disarms();
 
     /// #5168: bounded, on-demand pass for Arm claims PARKED after a CONGESTION refusal
@@ -2274,6 +2298,25 @@ public:
     /// #5168 test seam: total entries across the per-class waiter deques (live and
     /// stale), to pin that they stay bounded.
     [[nodiscard]] std::size_t parked_arm_waiter_depth_for_test() const;
+    /// #10874: see arm_capacity_refusals_. Indexed by io_class_index().
+    [[nodiscard]] std::array<std::uint64_t, kIoClassCount> arm_capacity_refusals() const noexcept {
+        return load_counts(arm_capacity_refusals_);
+    }
+    [[nodiscard]] std::array<std::uint64_t, kIoClassCount>
+    disarm_capacity_refusals() const noexcept {
+        return load_counts(disarm_capacity_refusals_);
+    }
+    /// #10874: arm claims whose deadline expired while the head of their key was a
+    /// retained disarm. A stop or an exception rollback is not an expiry.
+    [[nodiscard]] std::uint64_t arms_expired_behind_retained_disarm() const noexcept {
+        return arms_expired_behind_retained_disarm_.load(std::memory_order_relaxed);
+    }
+    /// #10874: entries (stale ones included) on the retained-disarm waiter deques.
+    [[nodiscard]] std::size_t retained_disarm_waiter_depth_for_test() const;
+    /// #10874: disarms taken for redrive because a slot of their class freed.
+    [[nodiscard]] std::uint64_t disarm_redrives_on_release() const noexcept {
+        return disarm_redrives_on_release_.load(std::memory_order_relaxed);
+    }
     /// #5168: monotonic count of first parkings (a claim re-refused after a
     /// redrive is not counted again). Lock-free.
     [[nodiscard]] std::uint64_t arms_parked_total() const noexcept {
@@ -2529,13 +2572,16 @@ private:
     /// here). This function only handles SYNCHRONOUS admission: an executor
     /// ADMISSION refusal (capacity, key, ceiling, launch, or a throw building the
     /// call) does NOT drop the claim - it is RETAINED at the head, counted
-    /// (disarm_retained_), and re-driven by the next same-key event (an attach on
-    /// the key, which then queues its own arm behind it) or by
-    /// redrive_retained_disarms(); only Stopped drops it, counted, via
-    /// fail_all_claims_locked. No-op if the claim is no longer the Queued head
+    /// (disarm_retained_), and re-driven by a freed slot of its class (capacity and
+    /// ceiling refusals, #10874), the next same-key event (an attach on the key,
+    /// which then queues its own arm behind it) or redrive_retained_disarms(); only Stopped drops
+    /// it, counted, via fail_all_claims_locked. No-op if the claim is no longer the Queued head
     /// (another caller, or a prior retry, is already driving it, or it already
     /// completed). Never called with either runtime lock held.
     void submit_disarm_off_lock(const std::shared_ptr<KeyClaim>& claim);
+    /// Submit a Disarm head the caller has already flipped to Dispatching under
+    /// registry_mu_, and settle the admission result. Same lock rules as above.
+    void drive_dispatching_disarm_off_lock(const std::shared_ptr<KeyClaim>& claim);
     /// The submit() completion callback for a DISARM claim, on the detached worker
     /// (rung 9c PR-2 Unit 3): pop it and dispatch the next head ("refill" - an arm
     /// queued behind it) on a real completion; on a worker throw, retain it exactly
@@ -2598,13 +2644,51 @@ private:
     /// un-parked Queued head (the next redrive pass adopts it), so a taken claim is never
     /// left Dispatching with nothing to complete it. Counts arm_redrives_. Never throws.
     void dispatch_parked_arm_guarded(const std::shared_ptr<KeyClaim>& c) noexcept;
+    /// #10874, registry_mu_ held: call just before abandoning an Arm claim on its deadline.
+    void count_expiry_behind_retained_disarm_locked(const std::string& key,
+                                                    const KeyClaim& claim) noexcept;
+    /// #10874, registry_mu_ held. Settle a refused Disarm head: count and retain it, and
+    /// queue it for redrive if the refusal is redrivable. Returns true when a slot of its
+    /// class freed since the claim was set Dispatching and `may_recheck`: the claim is
+    /// then Dispatching again and the caller must submit it once more. While stopping_,
+    /// a redrivable refusal drops the key's claims with a count.
+    [[nodiscard]] bool retain_disarm_locked(const std::shared_ptr<KeyClaim>& claim, IoFailure why,
+                                            bool may_recheck) noexcept;
+    void enqueue_retained_disarm_locked(const std::shared_ptr<KeyClaim>& claim) noexcept;
+    [[nodiscard]] bool
+    retained_disarm_entry_valid_locked(const std::shared_ptr<KeyClaim>& c) const noexcept;
+    /// #10874, registry_mu_ held. At most one claim to dispatch after a release, already
+    /// flipped to Dispatching. `slot_freed` false means only a compensation permit was
+    /// released, so only a parked arm can be taken. `refill_takes_slot`: a same-class
+    /// refill arm will use the freed slot. `skip` is never taken.
+    [[nodiscard]] std::shared_ptr<KeyClaim>
+    take_after_release_locked(IoClass freed, bool slot_freed, bool refill_takes_slot,
+                              const KeyClaim* skip) noexcept;
+    [[nodiscard]] static std::array<std::uint64_t, kIoClassCount>
+    load_counts(const std::array<std::atomic<std::uint64_t>, kIoClassCount>& a) noexcept {
+        std::array<std::uint64_t, kIoClassCount> out{};
+        for (std::size_t i = 0; i < kIoClassCount; ++i)
+            out[i] = a[i].load(std::memory_order_relaxed);
+        return out;
+    }
+    static void count_capacity_refusal(
+        std::array<std::atomic<std::uint64_t>, kIoClassCount>& a, IoClass c,
+        const IoResult<void>& adm) noexcept {
+        if (!adm && adm.error() == IoFailure::CapacityExhausted)
+            a[io_class_index(c)].fetch_add(1, std::memory_order_relaxed);
+    }
+    /// #10874: dispatch what take_after_release_locked() returned, off-lock. Never throws.
+    void dispatch_taken_guarded(const std::shared_ptr<KeyClaim>& c) noexcept;
+    /// #10874: the Disarm half; a throw hands the claim back to its deque. Never throws.
+    void dispatch_retained_disarm_guarded(const std::shared_ptr<KeyClaim>& c) noexcept;
     /// #5168, registry_mu_ held: release `claim`'s compensation permit and, since a
     /// permit just freed, pick a parked arm to dispatch off-lock into `class_refill`
     /// (left untouched if already set). `refill` is the same-key refill the caller is
     /// about to dispatch, if any.
     void release_compensation_and_drain_locked(KeyClaim& claim,
                                                const std::shared_ptr<KeyClaim>& refill,
-                                               std::shared_ptr<KeyClaim>& class_refill) noexcept;
+                                               std::shared_ptr<KeyClaim>& class_refill,
+                                               bool slot_freed) noexcept;
     /// Pop every TERMINAL, never-dispatched claim at the front of `entry` (a Queued
     /// claim that already carries an outcome or a commit exception: a withdrawn or
     /// release-failed tombstone), retrying its index release. Governance pass-3
@@ -2856,7 +2940,7 @@ private:
     /// recovery on_arm_complete's own fallback path always has (a throw publishing
     /// hands the head back to Queued so the next same-key event re-drives it,
     /// rather than wedging the key until restart).
-    void finalize_arm_compensation(std::shared_ptr<ArmCompensation> cont) noexcept;
+    void finalize_arm_compensation(std::shared_ptr<ArmCompensation> cont, bool slot_freed) noexcept;
     /// The submit() completion callback for an ARM claim, on the detached worker:
     /// the moved post-wait commit (rung 9c R5.2, commit-in-callback). Commits the
     /// head and every live sibling against the one subscription, or fails them all;
@@ -3316,6 +3400,19 @@ private:
     std::array<std::deque<std::weak_ptr<KeyClaim>>, kIoClassCount> parked_arm_waiters_;
     std::atomic<std::uint64_t> arms_parked_total_{0};
     std::atomic<std::uint64_t> arm_redrives_{0};
+    /// #10874: per-class FIFO of retained disarms refused for executor capacity or
+    /// ceiling, ordered by first queueing, and the count of slot releases open to a
+    /// disarm per class (not one set aside for a refill arm). Both
+    /// registry_mu_-guarded. Weak: claims_ owns the claims. Cleared by begin_stop().
+    std::array<std::deque<std::weak_ptr<KeyClaim>>, kIoClassCount> retained_disarm_waiters_;
+    std::array<std::uint64_t, kIoClassCount> class_release_epoch_{};
+    std::uint64_t last_redrive_seq_{0}; ///< registry_mu_; feeds KeyClaim::redrive_seq
+    std::atomic<std::uint64_t> disarm_redrives_on_release_{0};
+    /// #10874: executor CapacityExhausted refusals by class (attempts, not distinct
+    /// claims); a compensating disarm counts as a disarm.
+    std::array<std::atomic<std::uint64_t>, kIoClassCount> arm_capacity_refusals_{};
+    std::array<std::atomic<std::uint64_t>, kIoClassCount> disarm_capacity_refusals_{};
+    std::atomic<std::uint64_t> arms_expired_behind_retained_disarm_{0};
     std::atomic<std::uint64_t> compensation_deadline_elapsed_{0};
     std::atomic<std::uint64_t> disarm_deadline_elapsed_{0}; ///< #5403: see disarm_deadline_elapsed()
     /// up-2 (#4221, rung 9c PR-5c): a genuinely new claimant refused immediately
@@ -3344,6 +3441,8 @@ private:
     std::atomic<std::uint64_t> detach_sweep_left_residue_{0}; ///< PR-5a #4221 cs-103: last-on-key sweep left the fifo non-empty (a retained owner tombstone; see detach_sweep_left_residue())
     std::function<void()> drain_gap_hook_for_test_; ///< registry_mu_-guarded; see the setter
     std::function<void()> dispatch_entry_hook_for_test_; ///< registry_mu_-guarded; see the setter
+    std::function<void()>
+        disarm_post_submit_hook_for_test_;              ///< registry_mu_-guarded; see the setter
     std::function<void()> attach_resume_hook_for_test_; ///< registry_mu_-guarded; see the setter
     /// registry_mu_-guarded; see the setter. mutable: the hooked accessors are const.
     mutable std::function<void(ReceiptReadSite)> receipt_read_hook_for_test_;

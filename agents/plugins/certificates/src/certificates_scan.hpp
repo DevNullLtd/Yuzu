@@ -39,7 +39,8 @@
 // `CERTIFICATE REQUEST`, `NEW CERTIFICATE REQUEST` or `ATTRIBUTE CERTIFICATE` (one object per block, beside the
 // certificate blocks, every other label counted and never decoded); a DER file is the first of the six decoders that
 // accepts its bytes structurally. A file with one of those extensions that no decoder accepts is `partial` with
-// `unreadable_file` (`over_object_bound` when it is over the object bound), never a clean answer.
+// `unreadable_file` (`over_object_bound` when it is over the object bound, a revocation list whose opening reads as one
+// excepted: it is delivered in pieces up to sc::kMaxPiecedObjectBytes), never a clean answer.
 //
 // KEY-DERIVATION WORK is bounded in total, not only per call (the read budget, cert_budget.hpp): the driver checks its
 // deadline between two reads and then runs the parser synchronously, so a planted file holding many derivations, each
@@ -64,6 +65,7 @@
 #include <openssl/crypto.h>
 
 #include <algorithm>
+#include <charconv>
 #include <array>
 #include <cctype>
 #include <chrono>
@@ -133,18 +135,9 @@ inline constexpr std::string_view kUnsupportedName = "cert8.db";
     return dot == std::string_view::npos || dot == 0 ? std::string_view{} : lower.substr(dot);
 }
 
-/// `name` in ASCII lower case: the one spelling every name rule compares.
-[[nodiscard]] inline std::string lower_of(const std::string& name) {
-    std::string lower = name;
-    for (char& c : lower)
-        if (c >= 'A' && c <= 'Z')
-            c = static_cast<char>(c - 'A' + 'a');
-    return lower;
-}
-
 /// What the root does with a file named `name`: the whole candidate rule, from the name alone.
 [[nodiscard]] inline cd::Admit candidate(const std::string& name) {
-    const std::string lower = lower_of(name);
+    const std::string lower = shc::ascii_lower(name);
     const auto in = [](const auto& table, std::string_view v) { return std::ranges::find(table, v) != table.end(); };
     if (in(kNeverOpenedNames, lower))
         return cd::Admit::skip;
@@ -166,10 +159,11 @@ inline constexpr std::string_view kUnsupportedName = "cert8.db";
 
 inline constexpr std::string_view kPemMarker = "-----BEGIN ";
 /// The PEM labels that make a tier 2 file worth reading: a certificate (the labels scan_pem reads), a PKCS#7 or an
-/// OpenPGP public key block (the one armor label this reader decodes). Each
+/// OpenPGP public key block (the one armor label this reader decodes, shc::kArmorBegin past the marker). Each
 /// is followed by its closing dashes, so `CERTIFICATE REQUEST` and `PRIVATE KEY` are none of them.
 inline constexpr std::array<std::string_view, 5> kCertificatePemLabels = {
-    "CERTIFICATE-----", "TRUSTED CERTIFICATE-----", "X509 CERTIFICATE-----", "PKCS7-----", "PGP PUBLIC KEY BLOCK-----"};
+    "CERTIFICATE-----", "TRUSTED CERTIFICATE-----", "X509 CERTIFICATE-----", "PKCS7-----",
+    shc::kArmorBegin.substr(kPemMarker.size())};
 /// The property that names the format of the file a certificate came from (a key of cert_rows.hpp's kKeyTable).
 inline constexpr std::string_view kContainerFormatKey = "container.format";
 
@@ -177,11 +171,11 @@ inline constexpr std::string_view kContainerFormatKey = "container.format";
 /// range and never whole.
 enum class Magic { none, pem, der, jks, jceks, sqlite, keybox, openpgp, ssh, pe, macho, cvc };
 
-/// True when `text` holds the BEGIN marker of a certificate or PKCS#7 block at the start of a line (the line rule
-/// scan_pem applies), so the PEM readers would find a block to read.
+/// True when `text` holds the BEGIN marker of a certificate or PKCS#7 block at the start of a line (pem_line_start,
+/// the rule scan_pem applies), so the PEM readers would find a block to read.
 [[nodiscard]] inline bool has_certificate_pem(std::string_view text) noexcept {
     for (std::size_t at = text.find(kPemMarker); at != std::string_view::npos; at = text.find(kPemMarker, at + 1)) {
-        if (at != 0 && text[at - 1] != '\n' && text[at - 1] != '\r')
+        if (!shc::pem_line_start(text, at))
             continue;
         const std::string_view label = text.substr(at + kPemMarker.size());
         if (std::ranges::any_of(kCertificatePemLabels, [&](std::string_view l) { return label.starts_with(l); }))
@@ -199,9 +193,9 @@ enum class Magic { none, pem, der, jks, jceks, sqlite, keybox, openpgp, ssh, pe,
     }
     if (shc::keybox_magic(b))
         return Magic::keybox;
-    if (starts("\xFE\xED\xFE\xED"))
+    if (starts(keystore::kJksMagic))
         return Magic::jks;
-    if (starts("\xCE\xCE\xCE\xCE"))
+    if (starts(keystore::kJceksMagic))
         return Magic::jceks;
     if (starts(keystore::kSqliteMagic))
         return Magic::sqlite;
@@ -224,11 +218,19 @@ enum class Magic { none, pem, der, jks, jceks, sqlite, keybox, openpgp, ssh, pe,
 /// sniff. An executable image is no hit either: it is read by range, never whole. The sniff parses nothing: it looks at
 /// the first 64 KiB of a file and decides whether the file is read.
 [[nodiscard]] inline bool sniff_hit(std::string_view first_bytes) {
+    if (shc::utf16_bom(first_bytes))
+        return has_certificate_pem(shc::narrow_utf16(first_bytes).view());
     const Magic m = sniff_magic(first_bytes);
     if (m == Magic::pem)
         return has_certificate_pem(first_bytes);
     return m != Magic::none && m != Magic::pe && m != Magic::macho;
 }
+
+// ---- the scan's cursor ----
+
+/// A scan seals its cursor under its own label, so a token of `discover` is refused by `scan` and a token of `scan` by
+/// `discover` before any plan is built. The bounds are discover's.
+inline constexpr cd::CursorShape kScanCursor{.label = "yuzu.certificates.scan.cursor"};
 
 // ---- the keystore password a scan names ----
 
@@ -273,11 +275,11 @@ inline void set_format(cd::ParsedFile& file, std::string_view format) {
 /// was skipped) is a gap too, never a clean answer.
 inline void gap_of_end(cd::ParsedFile& out, keystore::StoreEnd end, bool foreign) {
     if (foreign)
-        cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"});
+        cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "format_unsupported"});
     switch (end) {
     case keystore::StoreEnd::complete: break;
-    case keystore::StoreEnd::truncated: cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"}); break;
-    case keystore::StoreEnd::unsupported_entry: cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"}); break;
+    case keystore::StoreEnd::truncated: cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "unreadable_file"}); break;
+    case keystore::StoreEnd::unsupported_entry: cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "format_unsupported"}); break;
     case keystore::StoreEnd::budget: break; // the budget names its own reason: gap_of_budget
     }
 }
@@ -309,20 +311,22 @@ inline void gap_of_end(cd::ParsedFile& out, keystore::StoreEnd end, bool foreign
 /// the file's read.
 inline void gap_of_budget(cd::ParsedFile& out, const shc::Budget& budget) {
     if (!budget.ok())
-        cd::detail::push_unique(out.gaps, {"partial", std::string(shc::budget_reason(budget.stopped()))});
+        cd::detail::push_unique(out.gaps, cd::budget_gap(budget));
 }
 
-/// The coverage reason of how a cert9 read ended, or null when the ending names none. A stop under a budget that is
-/// still ok is the reader's own time limit: a limit, so the file is delivered at once and never read again. A halted
-/// budget names itself (gap_of_budget).
-[[nodiscard]] constexpr const char* nss_end_reason(keystore::NssEnd end, bool budget_ok) noexcept {
+/// What a cert9 read that ended early is, as a coverage gap. A stop under a budget that is still ok is the reader's own
+/// time limit: a limit, so the file is delivered at once and never read again. A halted budget names itself
+/// (gap_of_budget).
+inline void gap_of_end(cd::ParsedFile& out, keystore::NssEnd end, bool budget_ok) {
     switch (end) {
-    case keystore::NssEnd::complete: return nullptr;
-    case keystore::NssEnd::unreadable: return "unreadable_file";
-    case keystore::NssEnd::stopped: return budget_ok ? "resource_exhausted" : nullptr;
-    case keystore::NssEnd::over_cap: return "resource_exhausted";
+    case keystore::NssEnd::complete: break;
+    case keystore::NssEnd::unreadable: cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "unreadable_file"}); break;
+    case keystore::NssEnd::stopped:
+        if (budget_ok)
+            cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "resource_exhausted"});
+        break;
+    case keystore::NssEnd::over_cap: cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "resource_exhausted"}); break;
     }
-    return nullptr;
 }
 
 /// The kinds a DER file is tried as, in order, once it is no certificate, PKCS#7 bundle or PKCS#12 store: the first decoder
@@ -330,17 +334,35 @@ inline void gap_of_budget(cd::ParsedFile& out, const shc::Budget& budget) {
 inline constexpr std::array<shc::Kind, 6> kRelativeKinds = {shc::Kind::crl,           shc::Kind::csr, shc::Kind::attr_cert,
                                                             shc::Kind::ocsp_response, shc::Kind::ctl, shc::Kind::timestamp_token};
 
-/// The first of `kinds` whose decoder accepts `bytes` (decode_object: `walked_as_certificate` is the acceptance), or none.
+/// A trust list or a timestamp token is an object of its file and is charged against the file's cap before it is
+/// delivered. Every other kind is admitted as charged: this helper charges only the two signed tokens.
+[[nodiscard]] inline bool admit_signed_token(shc::Kind kind, std::size_t octets, shc::Budget& budget) {
+    return (kind != shc::Kind::ctl && kind != shc::Kind::timestamp_token) || budget.admit_object(octets);
+}
+
+/// The first of `kinds` whose decoder accepts `bytes` (decode_object: `walked_as_object` is the acceptance), or none.
 /// The decoders read under the file's `budget`: a refusal of it ends the search, and the caller names it.
 [[nodiscard]] inline std::optional<shc::Kind> first_accepting(std::string_view bytes, std::span<const shc::Kind> kinds,
                                                               shc::Budget& budget) {
     for (const shc::Kind kind : kinds) {
         if (!budget.ok())
             break;
-        if (ssh::decode_object(kind, as_bytes(bytes), std::nullopt, budget).walked_as_certificate)
+        if (ssh::decode_object(kind, as_bytes(bytes), std::nullopt, budget).walked_as_object)
             return kind;
     }
     return std::nullopt;
+}
+
+/// The object of a DER file over kMaxObjectBytes that is a revocation list: the object is delivered in pieces when the
+/// ruling on its opening admits it (sc::oversize_ruling), and any other file over the bound is no object. No decoder reads
+/// a file this large, so its kind is never taken from its name: only a list is offered, and its opening must agree. A
+/// request over the bound is never pieced.
+[[nodiscard]] inline bool add_oversize_list(std::string_view bytes, std::span<const shc::Kind> kinds, cd::ParsedFile& out) {
+    if (std::ranges::find(kinds, shc::Kind::crl) == kinds.end() ||
+        shc::oversize_ruling(shc::Kind::crl, as_bytes(bytes.substr(0, shc::kPieceBytes)), bytes.size()) != shc::Oversize::pieces)
+        return false;
+    out.objects.push_back(ssh::detail::object_of(bytes, shc::Kind::crl, 0, std::nullopt, "der", false));
+    return true;
 }
 
 /// The objects of the PEM blocks that hold a CRL, a request or an attribute certificate, one per block, in file order,
@@ -354,9 +376,18 @@ inline void add_pem_relatives(std::string_view text, cd::ParsedFile& out, shc::B
     const shc::PemScan scan = shc::scan_pem_relatives(text, budget); // each decoded body is a SecretBytes: wiped when the scan ends
     for (const shc::PemBlock& block : scan.blocks) {
         const shc::Kind kind = *shc::relative_pem_kind(block.label); // scan_pem_relatives frames no other label
+        if (block.oversize && kind == shc::Kind::crl) { // never held whole: delivered in pieces when its decoded opening reads as a list
+            cd::FileObject o;
+            o.kind = kind;
+            o.offset = block.offset;
+            o.over_bound = block.oversize;
+            o.props.push_back(keystore::text_prop(std::string(kContainerFormatKey), "pem"));
+            out.objects.push_back(std::move(o));
+            continue;
+        }
         if (!block.der ||
-            !ssh::decode_object(kind, as_bytes(block.der->view()), std::nullopt, budget).walked_as_certificate) {
-            cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"});
+            !ssh::decode_object(kind, as_bytes(block.der->view()), std::nullopt, budget).walked_as_object) {
+            cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "unreadable_file"});
             continue;
         }
         out.objects.push_back(ssh::detail::object_of(block.der->view(), kind, block.offset, std::nullopt, "pem", false));
@@ -365,11 +396,11 @@ inline void add_pem_relatives(std::string_view text, cd::ParsedFile& out, shc::B
 }
 
 [[nodiscard]] inline bool has_relative_extension(const std::string& name) {
-    return std::ranges::find(kRelativeExtensions, extension_of(lower_of(name))) != kRelativeExtensions.end();
+    return std::ranges::find(kRelativeExtensions, extension_of(shc::ascii_lower(name))) != kRelativeExtensions.end();
 }
 
 [[nodiscard]] inline bool has_keystore_extension(const std::string& name) {
-    const std::string lower = lower_of(name);
+    const std::string lower = shc::ascii_lower(name);
     const std::string_view ext = extension_of(lower);
     return ext == ".bks" || ext == ".keystore" || ext == ".truststore" || ext == ".ks" || lower == "cacerts" ||
            lower == "jssecacerts";
@@ -387,7 +418,7 @@ inline constexpr std::string_view kSignFormatKey = "sign.format";
     case cms::Role::timestamp_signer: return "timestamp_signer";
     case cms::Role::timestamp_chain: return "timestamp_chain";
     }
-    return "chain";
+    std::unreachable(); // every enumerator returns above
 }
 
 [[nodiscard]] inline std::string_view bytes_view(const std::vector<unsigned char>& v) noexcept {
@@ -435,7 +466,7 @@ inline constexpr std::string_view kSignFormatKey = "sign.format";
         admitted.insert(bytes_view(der));
     std::optional<cd::ParsedFile> outer = keystore::parse_pkcs7_der(blob, 0, budget, 0, std::move(admitted));
     if (!outer && roles.certs.empty() && roles.stop == cms::Stop::malformed) {
-        cd::detail::push_unique(out.gaps, {"partial", "unreadable_file"});
+        cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "unreadable_file"});
         return out;
     }
     if (outer)
@@ -470,8 +501,8 @@ inline constexpr std::string_view kSignFormatKey = "sign.format";
     case cms::Stop::none:
     case cms::Stop::budget: break; // the budget's own gap is above
     case cms::Stop::depth:
-    case cms::Stop::count: cd::detail::push_unique(out.gaps, {"partial", "walk_budget"}); break;
-    case cms::Stop::malformed: cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"}); break;
+    case cms::Stop::count: cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "walk_budget"}); break;
+    case cms::Stop::malformed: cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "format_unsupported"}); break;
     case cms::Stop::failed: break; // an allocation failure: the budget holds it as resource_exhausted
     }
     return out;
@@ -508,33 +539,36 @@ inline constexpr std::string_view kJwkAlgKey = "jwk.alg";
     cd::ParsedFile out;
     const jwk::JwkFile file = jwk::parse_jwk_file(bytes, budget);
     if (file.private_seen) {
-        cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"});
+        cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "format_unsupported"});
         return out;
     }
     if (file.stopped && !file.ok) {
-        cd::detail::push_unique(out.gaps, {"partial", std::string(shc::budget_reason(budget.stopped()))});
+        cd::detail::push_unique(out.gaps, cd::budget_gap(budget));
         return out;
     }
     if (!file.ok) {
-        cd::detail::push_unique(out.gaps, {"unsupported", "format_unsupported"});
+        cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "format_unsupported"});
         return out;
     }
     if (file.dropped)
-        cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"});
+        cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "format_unsupported"});
     if (file.stopped) // the walk ended after the check for a private member: what was admitted is delivered
-        cd::detail::push_unique(out.gaps, {"partial", std::string(shc::budget_reason(budget.stopped()))});
+        cd::detail::push_unique(out.gaps, cd::budget_gap(budget));
     std::size_t index = 0;
     for (const jwk::JwkKey& key : file.keys) {
+        if (key.canonical.empty()) // an entry whose key was left out: only its certificates follow
+            continue;
         cd::FileObject o;
         cd::assign_der(o, key.canonical);
         o.kind = shc::Kind::jwk;
         o.offset.reset();
         o.index = index++;
-        const auto add = [&o](std::string_view name, std::string_view value, std::size_t over) {
-            if (over != 0) // over the bound: the row says so and carries no byte (ADR-3010 D7)
+        std::uint64_t kept = 0; // bytes of the long values of this key kept so far
+        const auto add = [&o, &kept](std::string_view name, std::string_view value, std::size_t over) {
+            if (over != 0) // over the ceiling: the row says so and carries no byte (ADR-3010 D7)
                 o.props.push_back({std::string(name), shc::FieldType::text, {}, over, true});
             else if (!value.empty())
-                o.props.push_back(keystore::text_prop(std::string(name), value));
+                o.props.push_back(shc::fitted_prop(std::string(name), shc::FieldType::text, value, kept));
         };
         add(kJwkKidKey, key.kid, key.kid_over);
         add(kJwkUseKey, key.use, key.use_over);
@@ -571,13 +605,13 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
     case profiles::Payload::pkcs12: return "pkcs12";
     case profiles::Payload::developer: return "developer";
     }
-    return "root";
+    std::unreachable(); // every enumerator returns above
 }
 
 /// A configuration or provisioning profile: only its certificate payloads leave it (certificates_profiles.hpp), each with
 /// `profile.kind` and `profile.payload`. A signed profile (a CMS SignedData) is unwrapped to its property list first; a
 /// SignedData that cms::read_signed_data does not read (a segmented eContent included) is `partial|format_unsupported` for
-/// the file, never a silent miss, and a binary property list is `unsupported|format_unsupported`. A root, pkcs1, pem or
+/// the file, never a silent miss, and so is a binary property list and a payload list that is not an array. A root, pkcs1, pem or
 /// developer payload is read by the certificate parser. A pkcs12 payload is read with NO delivered password (the profile's
 /// own password is never read, so a locked one is `keystore_locked`). A payload is a certificate to this reader, never a
 /// place: no object has an offset. The unwrapped plist, every payload buffer and `scratch` are wiping buffers.
@@ -590,8 +624,8 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
         const auto signed_data = cms::read_signed_data(as_bytes(bytes), budget);
         if (!signed_data) {
             // a read the budget refused is the budget's reason; a SignedData that does not read is format_unsupported
-            cd::detail::push_unique(out.gaps, budget.ok() ? cd::SourceStatus{"partial", "format_unsupported"}
-                                                          : cd::SourceStatus{"partial", std::string(shc::budget_reason(budget.stopped()))});
+            cd::detail::push_unique(out.gaps, budget.ok() ? cd::SourceStatus{cd::CoverageState::partial, "format_unsupported"}
+                                                          : cd::budget_gap(budget));
             return out;
         }
         unwrapped.assign(std::string_view(reinterpret_cast<const char*>(signed_data->econtent.data()), signed_data->econtent.size()));
@@ -600,11 +634,11 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
     profiles::Profile profile = profiles::parse_profile(plist, budget);
     const auto read_stop = budget.stopped(); // a payload cut here is the budget's; a later pkcs12 payload may stop it too
     if (profile.over_bound) { // a bound reached (ADR-3010 D10b): partial, never unsupported
-        cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"});
+        cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "format_unsupported"});
         return out;
     }
     if (profile.binary_plist || profile.kind.empty()) {
-        cd::detail::push_unique(out.gaps, {"unsupported", "format_unsupported"});
+        cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "format_unsupported"});
         return out;
     }
     std::size_t index = 0;
@@ -615,11 +649,11 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
             if (p12)
                 part = std::move(*p12);
             else
-                cd::detail::push_unique(part.gaps, {"partial", "format_unsupported"});
+                cd::detail::push_unique(part.gaps, {cd::CoverageState::partial, "format_unsupported"});
         } else {
             part = cd::parse_cert_file(name, payload.bytes.view(), budget);
             if (part.objects.empty() && part.gaps.empty()) // a payload that is no certificate is no silent miss
-                cd::detail::push_unique(part.gaps, {"partial", "format_unsupported"});
+                cd::detail::push_unique(part.gaps, {cd::CoverageState::partial, "format_unsupported"});
         }
         for (cd::FileObject& o : part.objects) { // the payloads were admitted to the budget as they were taken
             o.offset.reset();
@@ -632,8 +666,8 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
             cd::detail::push_unique(out.gaps, std::move(g));
     }
     if (!profile.ok) // a bound or a payload that did not read, or the budget that ended the read
-        cd::detail::push_unique(out.gaps, {"partial", read_stop == shc::BudgetStop::none ? std::string("format_unsupported")
-                                                                                          : std::string(shc::budget_reason(read_stop))});
+        cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, read_stop == shc::BudgetStop::none ? cd::Reason{"format_unsupported"}
+                                                                                          : cd::reason_of(read_stop)});
     return out;
 }
 
@@ -658,13 +692,13 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
     const bool relative_name = detail::has_relative_extension(name);
     const auto unsupported = [&] {
         if (relative_name)
-            cd::detail::push_unique(out.gaps, {"partial", bytes.size() > shc::kMaxObjectBytes ? "over_object_bound" : "unreadable_file"});
+            cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, bytes.size() > shc::kMaxObjectBytes ? cd::Reason{"over_object_bound"} : cd::Reason{"unreadable_file"}});
         else if (!tier2)
-            cd::detail::push_unique(out.gaps, {"unsupported", "format_unsupported"});
+            cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "format_unsupported"});
     };
     // the names of a catalogue, a JWK file and a profile are read by their own reader, whatever the first bytes are
     {
-        const std::string lower = lower_of(name);
+        const std::string lower = shc::ascii_lower(name);
         if (extension_of(lower) == ".cat")
             return detail::parse_catalogue(bytes, budget);
         if (detail::is_jwk_name(lower))
@@ -672,19 +706,37 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
         if (detail::is_profile_name(lower))
             return detail::parse_profile_file(name, bytes, budget, scratch);
     }
+    // PEM text saved as UTF-16 is narrowed into a wiping buffer and read as the PEM file it is. Its offsets are mapped
+    // back to the file's; an object over the bound is not delivered in pieces, which are cut from the file's own bytes
+    if (shc::utf16_bom(bytes)) {
+        const yuzu::shared::SecretBytes text = shc::narrow_utf16(bytes);
+        if (text.view().find(kPemMarker) != std::string_view::npos) {
+            out = parse_scan_file(name, text.view(), budget, scratch, operator_password);
+            if (std::erase_if(out.objects, [](const cd::FileObject& o) { return o.over_bound.has_value(); }) != 0)
+                cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "resource_exhausted"});
+            for (cd::FileObject& o : out.objects)
+                if (o.offset)
+                    o.offset = 2 + 2 * *o.offset;
+            return out;
+        }
+    }
 
     // the DER of a relative that no decoder before it claimed: the object of the first of `kinds` whose decoder accepts
     // the bytes, or of `sniffed`, a kind the caller's own sniff established
     const auto relative_der = [&](std::span<const shc::Kind> kinds, std::optional<shc::Kind> sniffed = std::nullopt) {
+        if (bytes.size() > shc::kMaxObjectBytes) // no decoder reads it
+            return detail::add_oversize_list(bytes, kinds, out);
         auto kind = detail::first_accepting(bytes, kinds, budget);
         if (!kind)
             kind = sniffed;
-        if (kind)
+        if (kind && !detail::admit_signed_token(*kind, bytes.size(), budget))
+            detail::gap_of_budget(out, budget);
+        else if (kind)
             out.objects.push_back(ssh::detail::object_of(bytes, *kind, 0, std::nullopt, "der", false));
         return kind.has_value();
     };
     // a name the SSH grammars own is read by its grammar, never guessed from the bytes
-    if (const auto grammar = ssh::ssh_grammar_of(lower_of(name)); grammar && *grammar != shc::SshGrammar::bare_keys)
+    if (const auto grammar = ssh::ssh_grammar_of(shc::ascii_lower(name)); grammar && *grammar != shc::SshGrammar::bare_keys)
         return ssh::parse_key_file(name, bytes, ssh::KeyFormat::ssh, false, budget);
     switch (sniff_magic(bytes)) {
     case Magic::keybox:
@@ -703,7 +755,7 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
         for (cd::SourceStatus& g : p7.gaps)
             cd::detail::push_unique(out.gaps, std::move(g));
         // an armored OpenPGP public key block in the same file (the only armor label read)
-        if (bytes.find("-----BEGIN PGP PUBLIC KEY BLOCK-----") != std::string::npos) {
+        if (bytes.find(shc::kArmorBegin) != std::string::npos) {
             cd::ParsedFile pgp = ssh::parse_key_file(name, bytes, ssh::KeyFormat::openpgp, false, budget);
             for (cd::FileObject& o : pgp.objects)
                 out.objects.push_back(std::move(o));
@@ -741,7 +793,7 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
             detail::first_accepting(bytes, std::span<const shc::Kind>(detail::kRelativeKinds).last(2), budget);
         if (auto p7 = keystore::parse_pkcs7_der(bytes, 0, budget, budget.objects() - before)) {
             detail::set_format(*p7, "pkcs7");
-            if (signed_kind) // the token first, the certificates it carries after it
+            if (signed_kind && detail::admit_signed_token(*signed_kind, bytes.size(), budget)) // the token first
                 p7->objects.insert(p7->objects.begin(), ssh::detail::object_of(bytes, *signed_kind, 0, std::nullopt, "pkcs7", false));
             detail::gap_of_budget(*p7, budget);
             return std::move(*p7);
@@ -794,9 +846,8 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
         }
         detail::set_format(out, "cert9");
         if (nss->wal_mode) // pages still in the write-ahead log are not in the image
-            cd::detail::push_unique(out.gaps, {"partial", "format_unsupported"});
-        if (const char* reason = detail::nss_end_reason(nss->end, budget.ok()))
-            cd::detail::push_unique(out.gaps, {"partial", reason});
+            cd::detail::push_unique(out.gaps, {cd::CoverageState::partial, "format_unsupported"});
+        detail::gap_of_end(out, nss->end, budget.ok());
         detail::gap_of_budget(out, budget);
         return out;
     }
@@ -851,6 +902,13 @@ inline constexpr std::string_view kProfilePayloadKey = "profile.payload";
 // the shells (certificates_scan_{linux,macos,win}.cpp) only resolve what the OS has to resolve (the mount table, the
 // known folders, the local users) and hand the roots to scan_source.
 
+/// Whether `X:/...` names an absolute path on this host. On a POSIX host it is a relative one.
+#ifdef _WIN32
+inline constexpr bool kDriveRoots = true;
+#else
+inline constexpr bool kDriveRoots = false;
+#endif
+
 /// One directory tree to walk: an absolute path in the walker's form (`/` separated, `X:/...` on Windows) and how
 /// many directory levels below it are walked.
 struct ScanRoot {
@@ -863,6 +921,8 @@ struct ScanRoot {
     std::function<cd::Admit(const std::string&)> admit{};
     bool key_sibling = false;
     std::optional<std::uint64_t> owner{};
+    /// Whether the path may be a drive form (`X:/...`): true for a Windows root, and on a Windows host for any.
+    bool drive_path = kDriveRoots;
 };
 
 struct RootSpec {
@@ -870,10 +930,11 @@ struct RootSpec {
     std::size_t depth;
 };
 
-/// A root is absolute, has no NUL, and no `.`, `..` or empty component (a trailing slash included): a table never
-/// holds one and a root spelled that way is never opened (scan_source).
-[[nodiscard]] inline bool valid_root(std::string_view p) noexcept {
-    const bool drive = p.size() >= 3 && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':' && p[2] == '/';
+/// A root is absolute on the platform it belongs to (`drive_paths`: a drive form is absolute there), has no NUL, and
+/// no `.`, `..` or empty component (a trailing slash included): a table never holds one and a root spelled that way is
+/// never opened (scan_source).
+[[nodiscard]] inline bool valid_root(std::string_view p, bool drive_paths = kDriveRoots) noexcept {
+    const bool drive = drive_paths && p.size() >= 3 && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':' && p[2] == '/';
     if (p.empty() || p.find('\0') != std::string_view::npos || p.size() > cd::kMaxPositionBytes || !(p[0] == '/' || drive))
         return false;
     if (p.size() > 1 && p.back() == '/') // a trailing slash is an empty component: `/a/b/` is not a root
@@ -952,7 +1013,7 @@ struct KeyDirAt {
     for (std::size_t at = 0; at <= path.size();) {
         const std::size_t slash = path.find('/', at);
         const std::size_t end = slash == std::string_view::npos ? path.size() : slash;
-        const std::string component = lower_of(std::string(path.substr(at, end - at)));
+        const std::string component = shc::ascii_lower(std::string(path.substr(at, end - at)));
         for (std::size_t i = 0; i < kLinuxUserKeyRoots.size(); ++i)
             if (component == kLinuxUserKeyRoots[i].path)
                 return KeyDirAt{i, end};
@@ -981,6 +1042,8 @@ inline constexpr std::size_t kMaxScanUsers = 64;
     if (system_drive)
         for (const RootSpec& r : kWindowsSystemDriveRoots)
             out.push_back({*system_drive + "/" + std::string(r.path), r.depth});
+    for (ScanRoot& r : out)
+        r.drive_path = true; // Windows roots, whatever host builds the plan
     return out;
 }
 
@@ -1002,10 +1065,17 @@ struct LocalUser {
     for (const LocalUser& u : users) {
         for (const RootSpec& r : kLinuxUserRoots)
             out.push_back({u.home + "/" + std::string(r.path), r.depth, u.name});
-        out.push_back({u.home + "/" + std::string(kLinuxUserKeyRoots[0].path), kLinuxUserKeyRoots[0].depth, u.name,
-                       ssh::ssh_user_dir_admit, true, u.uid});
-        out.push_back({u.home + "/" + std::string(kLinuxUserKeyRoots[1].path), kLinuxUserKeyRoots[1].depth, u.name,
-                       ssh::gnupg_dir_admit, false, u.uid});
+        out.push_back({.path = u.home + "/" + std::string(kLinuxUserKeyRoots[0].path),
+                       .depth = kLinuxUserKeyRoots[0].depth,
+                       .user = u.name,
+                       .admit = ssh::ssh_user_dir_admit,
+                       .key_sibling = true,
+                       .owner = u.uid});
+        out.push_back({.path = u.home + "/" + std::string(kLinuxUserKeyRoots[1].path),
+                       .depth = kLinuxUserKeyRoots[1].depth,
+                       .user = u.name,
+                       .admit = ssh::gnupg_dir_admit,
+                       .owner = u.uid});
     }
     return out;
 }
@@ -1032,11 +1102,13 @@ struct PasswdLine {
         line = line.substr(colon + 1);
     }
     PasswdLine out;
-    if (n < 7 || f[2].empty() || f[2].size() > 10 || !std::ranges::all_of(f[2], [](char c) { return c >= '0' && c <= '9'; }))
+    if (n < 7 || f[2].empty() || f[2].size() > 10)
+        return out;
+    const auto [end, ec] = std::from_chars(f[2].data(), f[2].data() + f[2].size(), out.uid);
+    if (ec != std::errc{} || end != f[2].data() + f[2].size())
         return out;
     out.parsed = true;
     out.name = f[0];
-    out.uid = std::stoull(std::string(f[2]));
     std::string_view home = f[5];
     if (home.size() > 1 && home.back() == '/')
         home.remove_suffix(1);
@@ -1215,30 +1287,14 @@ struct DirVerdict {
     return out;
 }
 
-/// A source that only answers with a coverage status: a root or a step the shell could not take.
-[[nodiscard]] inline cd::Source status_source(std::string id, cd::SourceStatus status, bool finished_gap = false) {
-    cd::Source s;
-    s.id = std::move(id);
-    s.kind = std::string(cd::kScanSourceKinds[0]);
-    s.unanswered = cd::unanswered_cause(status);
-    s.read = [status = std::move(status), finished_gap](const std::string&, std::size_t, std::size_t) {
-        cd::Chunk c;
-        if (finished_gap)
-            c.gaps.push_back(status); // answered, with a gap: the source is partial
-        else {
-            c.ok = false;
-            c.failure = status;
-        }
-        return c;
-    };
-    return s;
-}
+/// The source kind of every scan source.
+inline const std::string kScanKind(cd::kScanSourceKinds[0]);
 
 /// The one row that says the per-user profile directories of Windows and macOS are not read (ADR-3010 D10a: nothing measured
 /// them under antivirus, cloud placeholders and consent prompts). Both shells add exactly this source, so the status
 /// they report is one definition, pinned by a test.
 [[nodiscard]] inline cd::Source user_profiles_source() {
-    return status_source("scan:user_profiles", {"not_attempted", "user_dir_unmeasured"});
+    return cd::status_source("scan:user_profiles", kScanKind, {cd::CoverageState::not_attempted, "user_dir_unmeasured"});
 }
 
 /// `leg` with `retype` applied to every listing it gives (a directory and its entries): the way a walk keeps out of a
@@ -1303,7 +1359,8 @@ scan_dir_rule(const ScanRoot& root, const char* operator_password, std::shared_p
 /// handed the delivered one (scan_dir_rule). A dedicated root (an `admit` rule: a per-user `.ssh` or `.gnupg`) reads its
 /// key files by name. The root's path must be valid (valid_root): the callers check it.
 [[nodiscard]] inline cd::FileRoot scan_file_root(const ScanRoot& root, const cd::FileLeg& leg, const char* operator_password,
-                                                 std::shared_ptr<const Accounts> accounts = nullptr) {
+                                                 std::shared_ptr<const Accounts> accounts = nullptr,
+                                                 std::shared_ptr<const std::vector<cd::ReadRoot>> read_roots = nullptr) {
     cd::FileRoot fr;
     fr.id = "scan:" + root.path;
     fr.kind = std::string(cd::kScanSourceKinds[0]);
@@ -1320,22 +1377,26 @@ scan_dir_rule(const ScanRoot& root, const char* operator_password, std::shared_p
     fr.sniff_hit = sniff_hit;
     fr.parse_signature = signature_parser();
     fr.verify_multi_chunk = true;
+    fr.read_roots = std::move(read_roots);
+    fr.judge_key_names = static_cast<bool>(root.admit); // a dedicated root: a key file it cannot open is a gap, not no key
+    fr.reader = cd::Reader::scan; // every scan root reads by the scan's rules, a dedicated key root included
     return fr;
 }
 
 /// The source of one root: a walk over scan_file_root. A root that is not a valid root (a `..` component, a relative
 /// path) opens nothing: it is a failed source, never a walk of wherever it resolves.
 [[nodiscard]] inline cd::Source scan_source(const ScanRoot& root, const cd::FileLeg& leg, const char* operator_password,
-                                            std::shared_ptr<const Accounts> accounts = nullptr) {
+                                            std::shared_ptr<const Accounts> accounts = nullptr,
+                                            std::shared_ptr<std::vector<cd::ReadRoot>> read_roots = nullptr) {
     const std::string id = "scan:" + root.path;
-    if (!valid_root(root.path))
-        return status_source(id, {"inaccessible", "read_failed"});
+    if (!valid_root(root.path, root.drive_path))
+        return cd::failed_source(id, kScanKind);
     // a user directory of Windows or macOS is never entered, whatever root reaches it (ADR-3010 D10a): not as a child of a
     // root, and not as the root itself
     cd::FileLeg walked = leg;
     if (accounts && accounts->os != fsr::Os::linux_os) {
         if (classify_dir(root.path, *accounts).cls == DirClass::user)
-            return status_source(id, {"not_attempted", "user_dir_unmeasured"});
+            return cd::status_source(id, kScanKind, {cd::CoverageState::not_attempted, "user_dir_unmeasured"});
         walked = retyped_listings(std::move(walked), [accounts](const std::string& dir, std::vector<cd::fsw::DirEntry>& entries) {
             for (cd::fsw::DirEntry& e : entries)
                 if (e.type == cd::fsw::DirEntry::Type::dir && !e.gap &&
@@ -1343,7 +1404,9 @@ scan_dir_rule(const ScanRoot& root, const char* operator_password, std::shared_p
                     e.type = cd::fsw::DirEntry::Type::other;
         });
     }
-    cd::FileRoot fr = scan_file_root(root, walked, operator_password, std::move(accounts));
+    cd::FileRoot fr = scan_file_root(root, walked, operator_password, std::move(accounts), read_roots);
+    if (read_roots) // a root that is walked is a root a link of the plan may be read in
+        read_roots->push_back(cd::read_root_of(fr));
     cd::Source s;
     s.id = id;
     s.kind = fr.kind;
@@ -1353,8 +1416,8 @@ scan_dir_rule(const ScanRoot& root, const char* operator_password, std::shared_p
 
 // ---- container layers (ADR-3010 container source) ----
 //
-// The plan holds exactly two sources for the container stores of a Linux host, whatever the stores hold: a source id is
-// part of the plan hash a cursor carries, so a source per layer would end a paged run with `bad_cursor` whenever a
+// The plan holds exactly two sources for the container stores of a Linux host, whatever the stores hold: a cursor names
+// its source by id, so a source per layer would read as a source that left the plan (`plan_changed`) whenever a
 // container started or stopped between two slices. Each source resolves its store (resolve_layers, which uses only the
 // store's own metadata files, never a runtime socket) once per slice and then reads the layers it names, in key order,
 // each as a walk of its root under the machine roots' candidate, sniff and key-directory rules and a parser with NO
@@ -1380,7 +1443,7 @@ inline constexpr std::array<LayerStore, 2> kLayerStores = {{
 
 /// The one row that says the container stores of Windows and macOS are not read.
 [[nodiscard]] inline cd::Source container_layers_unsupported_source() {
-    return status_source("scan:container_layers", {"unsupported", "not_supported_here"});
+    return cd::status_source("scan:container_layers", kScanKind, {cd::CoverageState::unsupported, "not_supported_here"});
 }
 
 /// The boundary of resolve_layers over the leg: every byte comes from the leg's bounded content read and every listing
@@ -1428,6 +1491,10 @@ inline constexpr std::array<LayerStore, 2> kLayerStores = {{
         case cd::rd::ReadStop::complete:
         case cd::rd::ReadStop::budget_bytes: break;
         case cd::rd::ReadStop::failed:
+            if (stop && stop()) { // a read the stop cut after the pace answers `busy`: a cut, never a verdict on the file
+                out.state = layers::ReadState::stopped;
+                return out;
+            }
             out.state = read.status == cd::rd::ReadStatus::not_found           ? layers::ReadState::absent
                         : read.status == cd::rd::ReadStatus::permission_denied ? layers::ReadState::permission_denied
                                                                                 : layers::ReadState::failed;
@@ -1453,6 +1520,10 @@ inline constexpr std::array<LayerStore, 2> kLayerStores = {{
             case cd::rd::ReadStop::complete:
             case cd::rd::ReadStop::budget_bytes: break;
             case cd::rd::ReadStop::failed:
+                if (stop && stop()) {
+                    out.state = layers::ReadState::stopped;
+                    return out;
+                }
                 out.state = again.status == cd::rd::ReadStatus::permission_denied ? layers::ReadState::permission_denied
                             : (again.status == cd::rd::ReadStatus::not_found || again.status == cd::rd::ReadStatus::link ||
                                again.status == cd::rd::ReadStatus::not_regular || again.status == cd::rd::ReadStatus::changed)
@@ -1559,7 +1630,7 @@ inline void add_layer_props(cd::Item& item, const layers::LayerRoot& layer) {
     const layers::Layers& answer = *run.answer;
     if (answer.state == "inaccessible") {
         chunk.ok = false;
-        chunk.failure = {answer.state, answer.reason};
+        chunk.failure = cd::status_of(answer.state, answer.reason);
         return chunk;
     }
     if (answer.state == "complete" && answer.reason == "absent") {
@@ -1569,9 +1640,9 @@ inline void add_layer_props(cd::Item& item, const layers::LayerRoot& layer) {
     if (!run.gaps_given) { // the store's own gaps, once per slice
         run.gaps_given = true;
         if (answer.state == "partial") {
-            chunk.gaps.push_back({answer.state, answer.reason});
+            chunk.gaps.push_back(cd::status_of(answer.state, answer.reason));
             for (const auto& [state, reason] : answer.more)
-                chunk.gaps.push_back({state, reason});
+                chunk.gaps.push_back(cd::status_of(state, reason));
         }
     }
     // the first layer whose key is not below the position: a layer that is gone starts the next one from its beginning,
@@ -1588,13 +1659,15 @@ inline void add_layer_props(cd::Item& item, const layers::LayerRoot& layer) {
     fr.links_are_gaps = true; // a link in a layer is never read: it is a gap, so a layer with one does not read complete
     cd::Chunk read = cd::file_reader(std::move(fr), leg)(inner, max_items, max_bytes);
     if (!read.ok) { // that layer gave no answer: a gap on the store, and the read goes on with the next layer
-        chunk.gaps.push_back({"partial", read.failure.reason});
+        chunk.gaps.push_back({cd::CoverageState::partial, read.failure.reason});
     } else {
+        chunk.charged = read.charged; // the layer's read spent a try: the driver may take it back
         for (cd::SourceStatus& gap : read.gaps)
             chunk.gaps.push_back(std::move(gap));
-        if (!read.unanswered.empty()) { // the content reader did not answer: the store's read ends with that row
+        if (!read.unanswered.empty()) { // the content reader did not answer: the store's read is asked again at that layer
             chunk.unanswered = std::move(read.unanswered);
-            chunk.finished = true;
+            chunk.finished = false;
+            chunk.end_position = layer_position(layer.key, read.end_position);
             return chunk;
         }
         chunk.restarted = read.restarted;
@@ -1628,7 +1701,6 @@ inline void add_layer_props(cd::Item& item, const layers::LayerRoot& layer) {
                                                                         std::size_t max_bytes) {
         return detail::read_layer_store(*run, store, leg, position, max_items, max_bytes);
     };
-    s.read.content_reader = true; // its manifests and layer files are read through the leg's content reader
     return s;
 }
 
@@ -1642,7 +1714,44 @@ enum class DriveClass { fixed, not_fixed, unknown };
 struct WinDrive {
     char letter = 'C'; ///< upper case, 'A' to 'Z': judge_profile_list compares it with the upper-cased letter of a profile path
     DriveClass cls = DriveClass::unknown;
+    /// The volume (`\\?\Volume{guid}\`) whose mount points hold this letter's root, as the bounded volume listing named it;
+    /// empty when no listed volume names the letter, or when the listing did not answer (WindowsFacts::volumes_cause).
+    std::string volume{};
 };
+
+/// The letter of the unit that walks drive `d`: the first fixed letter of `d`'s volume (the walk's one unit per volume), or
+/// NUL when `d` is not a fixed drive or no listed volume names it.
+[[nodiscard]] inline char unit_letter_of(std::span<const WinDrive> drives, const WinDrive& d) {
+    if (d.cls != DriveClass::fixed || d.volume.empty())
+        return '\0';
+    for (const WinDrive& other : drives)
+        if (other.cls == DriveClass::fixed && other.volume == d.volume)
+            return other.letter;
+    return '\0';
+}
+
+/// One volume of the bounded volume-names listing: its name and its mount points, UTF-8 (`C:\`, `D:\data\`).
+struct VolumeMounts {
+    std::string name;
+    std::vector<std::string> mount_points;
+};
+
+/// The volume whose mount points hold the root of drive `letter` (`X:\`, either case of the letter), or empty when none
+/// does or when more than one volume claims it. A mount point inside a volume (`D:\data\`) is a folder, not the letter's root.
+[[nodiscard]] inline std::string volume_of_letter(char letter, std::span<const VolumeMounts> volumes) {
+    const auto upper = [](char c) { return c >= 'a' && c <= 'z' ? static_cast<char>(c - 'a' + 'A') : c; };
+    const std::string root = {upper(letter), ':', '\\'};
+    std::string found;
+    for (const VolumeMounts& v : volumes)
+        for (const std::string& mount : v.mount_points) {
+            if (mount.size() != root.size() || std::string{upper(mount[0]), mount[1], mount[2]} != root)
+                continue;
+            if (!found.empty() && found != v.name)
+                return {};
+            found = v.name;
+        }
+    return found;
+}
 
 /// What the shell found when it opened one profile's directory without following a reparse point and listed nothing.
 enum class ProfileRoot { ok, absent, link, unknown };
@@ -1698,7 +1807,10 @@ struct ProfileListFacts {
 /// function that decides whether the profile directories are known. The list is judged BEFORE any record is dropped: a list
 /// that could not be read in full, or one whose profile directory is, or is reached through, a link or a mount point (its
 /// label does not name where it is, so another root would walk it), is not whole. The records on a drive that is not a fixed
-/// drive of `drives` are not part of the judgement (no root of the plan reaches them).
+/// drive of `drives` are not part of the judgement (no root of the plan reaches them). A profile directory is spelled onto
+/// the unit letter of its volume, whichever letter of the volume its path names, so one volume reached by two letters has one
+/// spelling of each directory. A profile on a fixed letter that no listed volume names, and a volume listing that did not
+/// answer (`volumes_cause`), make the list not whole: no unit can say which letter holds the directory.
 enum class ProfileListState { whole, failed, linked, cut };
 
 struct ProfileJudgement {
@@ -1712,23 +1824,24 @@ struct ProfileJudgement {
     [[nodiscard]] std::optional<cd::SourceStatus> status() const {
         switch (state) {
         case ProfileListState::whole: return std::nullopt;
-        case ProfileListState::failed: return cd::SourceStatus{"inaccessible", cause.empty() ? "read_failed" : cause};
-        case ProfileListState::linked: return cd::SourceStatus{"not_attempted", "root_is_link"};
-        case ProfileListState::cut: return cd::SourceStatus{"partial", "walk_budget"};
+        case ProfileListState::failed: return cd::SourceStatus{cd::CoverageState::inaccessible, cause.empty() ? cd::Reason{"read_failed"} : cd::reason_of(cause)};
+        case ProfileListState::linked: return cd::SourceStatus{cd::CoverageState::not_attempted, "root_is_link"};
+        case ProfileListState::cut: return cd::SourceStatus{cd::CoverageState::partial, "walk_budget"};
         }
-        return cd::SourceStatus{"inaccessible", "read_failed"};
+        return cd::SourceStatus{cd::CoverageState::inaccessible, "read_failed"};
     }
 };
 
-[[nodiscard]] inline ProfileJudgement judge_profile_list(std::span<const WinDrive> drives, const ProfileListFacts& facts) {
-    bool failed = !facts.cause.empty() || facts.root_rc != kErrorSuccess || facts.record_failures != 0 ||
+[[nodiscard]] inline ProfileJudgement judge_profile_list(std::span<const WinDrive> drives, const ProfileListFacts& facts,
+                                                         std::string_view volumes_cause = {}) {
+    bool failed = !facts.cause.empty() || !volumes_cause.empty() || facts.root_rc != kErrorSuccess || facts.record_failures != 0 ||
                   (!facts.at_cap && facts.last_rc != kErrorNoMoreItems) ||
                   (facts.at_cap && facts.probe_rc != kErrorNoMoreItems && facts.probe_rc != kErrorSuccess) ||
                   std::ranges::any_of(facts.records, [](const ProfileFact& r) { return r.unreadable; });
     const bool cut = facts.truncated || (facts.at_cap && facts.probe_rc == kErrorSuccess);
     bool linked = false;
     ProfileJudgement out;
-    out.cause = facts.cause;
+    out.cause = facts.cause.empty() ? std::string(volumes_cause) : facts.cause;
     for (const ProfileFact& rec : facts.records) {
         if (yuzu::profiles::is_system_sid(rec.sid) || rec.path.empty())
             continue; // a `.bak` entry is not dropped: its folder can hold a user's data
@@ -1738,11 +1851,19 @@ struct ProfileJudgement {
             continue;
         }
         const char letter = static_cast<char>(std::toupper(static_cast<unsigned char>((*label)[1])));
-        if (!std::ranges::any_of(drives, [&](const WinDrive& d) { return d.cls == DriveClass::fixed && d.letter == letter; }))
+        const auto drive = std::ranges::find_if(drives, [&](const WinDrive& d) { return d.cls == DriveClass::fixed && d.letter == letter; });
+        if (drive == drives.end())
             continue; // no root of this plan reaches it
+        const char unit = unit_letter_of(drives, *drive);
+        if (unit == '\0') { // a fixed letter no volume names: which unit walks this directory is unknown
+            failed = true;
+            continue;
+        }
+        std::string spelled = *label;
+        spelled[1] = unit;
         switch (rec.root) {
         case ProfileRoot::ok:
-        case ProfileRoot::absent: out.roots.push_back(*label); break; // an absent directory can appear before a walk reaches it
+        case ProfileRoot::absent: out.roots.push_back(std::move(spelled)); break; // an absent directory can appear before a walk reaches it
         case ProfileRoot::link: linked = true; break;
         case ProfileRoot::unknown: failed = true; break;
         }
@@ -1758,6 +1879,10 @@ struct ProfileJudgement {
 struct WindowsFacts {
     std::vector<WinDrive> drives;
     ProfileListFacts profiles;
+    /// Why the volume listing gave no answer: the cause token of a bounded call that did not complete (`bounded_gap`), or
+    /// `read_failed` for a listing that did not end whole. Empty: the listing answered and each drive's `volume` is as it
+    /// named it.
+    std::string volumes_cause;
 };
 
 /// Where a plan gets the Windows facts when it is built inside a walk: the snapshot the walk already read, so one slice reads
@@ -1794,8 +1919,10 @@ struct ScanInputs {
 inline void push_root_sources(std::vector<cd::Source>& plan, const std::vector<ScanRoot>& roots,
                               const std::optional<cd::SourceStatus>& refusal, const cd::FileLeg& leg, const char* operator_password,
                               const std::shared_ptr<const Accounts>& accounts) {
+    auto read_roots = std::make_shared<std::vector<cd::ReadRoot>>(); // each walked root adds itself: a link is read in a root of its kind and reader that reads its target
     for (const ScanRoot& root : roots)
-        plan.push_back(refusal ? status_source("scan:" + root.path, *refusal) : scan_source(root, leg, operator_password, accounts));
+        plan.push_back(refusal ? cd::status_source("scan:" + root.path, kScanKind, *refusal)
+                               : scan_source(root, leg, operator_password, accounts, read_roots));
 }
 
 /// The Linux plan over the network mounts and the passwd its shell read, each `nullopt` for a read that failed (ADR-3010
@@ -1821,18 +1948,17 @@ linux_scan_plan(const std::optional<std::vector<std::string>>& network_mounts, c
     const auto accounts = std::make_shared<const Accounts>(linux_accounts(passwd, users.users));
     std::optional<cd::Source> users_gap;
     if (!passwd)
-        users_gap = status_source("scan:users", {"inaccessible", passwd_cause.empty() || !cd::known_reason(passwd_cause)
-                                                                     ? std::string("read_failed")
-                                                                     : std::string(passwd_cause)});
+        users_gap = cd::status_source("scan:users", kScanKind, {cd::CoverageState::inaccessible, passwd_cause.empty() ? cd::Reason{"read_failed"}
+                                                                                                                          : cd::reason_of(passwd_cause)});
     else if (users.truncated || users.dropped != 0 || !accounts->complete)
-        users_gap = status_source("scan:users", {"partial", "walk_budget"}, /*finished_gap=*/true);
-    push_root_sources(plan, linux_roots(users.users), table_ok ? std::nullopt : std::optional<cd::SourceStatus>(cd::SourceStatus{"inaccessible", "read_failed"}),
+        users_gap = cd::status_source("scan:users", kScanKind, {cd::CoverageState::partial, "walk_budget"}, /*finished_gap=*/true);
+    push_root_sources(plan, linux_roots(users.users), table_ok ? std::nullopt : std::optional<cd::SourceStatus>(cd::SourceStatus{cd::CoverageState::inaccessible, "read_failed"}),
                       leg, operator_password, accounts);
     // The two container stores, always: their ids do not depend on what a store holds (a cursor names the plan), and the
     // stores' own metadata is read under the leg's mount rule like every other root.
     for (const LayerStore& store : kLayerStores)
         plan.push_back(table_ok ? container_layer_source(store, leg)
-                                : status_source(std::string(store.id), {"inaccessible", "read_failed"}));
+                                : cd::failed_source(std::string(store.id), kScanKind));
     if (users_gap)
         plan.push_back(std::move(*users_gap));
     return plan;
@@ -1851,7 +1977,7 @@ macos_scan_plan(const std::optional<std::vector<std::string>>& network_mounts,
     std::vector<ScanRoot> roots;
     for (const RootSpec& spec : kMacosRoots)
         roots.push_back({std::string(spec.path), spec.depth});
-    push_root_sources(plan, roots, table_ok ? std::nullopt : std::optional<cd::SourceStatus>(cd::SourceStatus{"inaccessible", "read_failed"}),
+    push_root_sources(plan, roots, table_ok ? std::nullopt : std::optional<cd::SourceStatus>(cd::SourceStatus{cd::CoverageState::inaccessible, "read_failed"}),
                       leg, operator_password, accounts);
     plan.push_back(container_layers_unsupported_source());
     plan.push_back(user_profiles_source());
@@ -1869,16 +1995,16 @@ windows_scan_plan(const ScanInputs& in, const std::function<cd::FileLeg(std::vec
     const cd::FileLeg leg = make_leg({});
     const auto accounts = std::make_shared<Accounts>();
     accounts->os = fsr::Os::windows;
-    std::optional<cd::SourceStatus> refusal = cd::SourceStatus{"inaccessible", "read_failed"}; // no facts: no root is walked
+    std::optional<cd::SourceStatus> refusal = cd::SourceStatus{cd::CoverageState::inaccessible, "read_failed"}; // no facts: no root is walked
     if (in.windows && !in.windows->drives.empty()) { // no drive letter is a drive list that could not be read
-        ProfileJudgement judged = judge_profile_list(in.windows->drives, in.windows->profiles);
+        ProfileJudgement judged = judge_profile_list(in.windows->drives, in.windows->profiles, in.windows->volumes_cause);
         refusal = judged.status();
         accounts->profile_roots = std::move(judged.roots);
     }
     push_root_sources(plan, windows_roots(in.program_data, in.program_files, in.program_files_x86, in.system_drive), refusal, leg,
                       operator_password, accounts);
     if (!in.program_data || !in.program_files || !in.program_files_x86 || !in.system_drive)
-        plan.push_back(status_source("scan:known_folders", {"inaccessible", "read_failed"}));
+        plan.push_back(cd::failed_source("scan:known_folders", kScanKind));
     plan.push_back(container_layers_unsupported_source());
     plan.push_back(user_profiles_source());
     return plan;

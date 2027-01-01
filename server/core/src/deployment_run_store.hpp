@@ -87,6 +87,11 @@ struct DeviceTransition {
     std::string to_step;
     std::int64_t exit_code = 0;
     std::string error;
+    /// Non-zero: the row moves only while it still carries this claim token, the one
+    /// `claim_for_stage` / `claim_for_exec` returned for the claim being undone. A revert of an
+    /// unsent claim sets it, so it can never move a row a later claim has taken. 0 = step guard
+    /// only.
+    std::int64_t claim_token = 0;
 };
 
 class DeploymentRunStore {
@@ -158,17 +163,21 @@ public:
                        const std::vector<DeviceTransition>& transitions);
 
     /// CAS: claim `candidates` currently in 'pending' → 'staging', RETURNING the
-    /// claimed ids. The caller dispatches `stage` to exactly the returned set.
-    [[nodiscard]] std::vector<std::string> claim_for_stage(const std::string& deployment_id,
-                                                           const std::vector<std::string>& candidates);
+    /// claimed ids. The caller dispatches `stage` to exactly the returned set. `claim_token`, when
+    /// given, receives the token this claim stamped on its rows (one per claim, never reused; 0
+    /// when nothing was claimed).
+    [[nodiscard]] std::vector<std::string>
+    claim_for_stage(const std::string& deployment_id, const std::vector<std::string>& candidates,
+                    std::int64_t* claim_token = nullptr);
 
     /// CAS — THE execute-once guard: claim `candidates` currently in 'staged' →
     /// 'executing', RETURNING the claimed ids. The caller dispatches
     /// `execute_staged` to exactly the returned set. A concurrent advance (or a
     /// re-advance after restart) matches zero rows for an already-claimed device,
-    /// so the installer is dispatched at most once.
-    [[nodiscard]] std::vector<std::string> claim_for_exec(const std::string& deployment_id,
-                                                          const std::vector<std::string>& candidates);
+    /// so the installer is dispatched at most once. `claim_token` as for `claim_for_stage`.
+    [[nodiscard]] std::vector<std::string>
+    claim_for_exec(const std::string& deployment_id, const std::vector<std::string>& candidates,
+                   std::int64_t* claim_token = nullptr);
 
     /// Mark out-of-scope `agent_ids` (still in 'pending'/'staged', never executed)
     /// as 'skipped'. Returns the count moved.

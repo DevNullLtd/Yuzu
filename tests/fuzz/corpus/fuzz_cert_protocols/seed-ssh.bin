@@ -1,0 +1,4 @@
+Ciphers aes256-gcm@openssh.com
+HostKey /etc/ssh/ssh_host_ed25519_key
+Match User x
+  KexAlgorithms curve25519-sha256

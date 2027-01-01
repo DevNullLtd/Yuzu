@@ -361,7 +361,7 @@ exec /usr/local/bin/yuzu-server "$@"
 
 ## Outbound connections
 
-[Outbound connections](outbound-connections.md) name the public HTTPS destinations the server may send to and hold their sealed credentials. Only `Administrator` manages them by default. Note that API tokens are not asked for MFA on any step-up route, these included: an administrator's API token can write a connection and its credential with no second factor, so scope and expire such tokens accordingly. The host check made when a connection is written is advisory; it is not a send-time egress control.
+[Outbound connections](outbound-connections.md) name the public HTTPS destinations the server may send to and hold their sealed credentials. Only `Administrator` manages them by default. Note that API tokens are not asked for MFA on any step-up route, these included: an administrator's API token can write a connection and its credential with no second factor, so scope and expire such tokens accordingly. The host check made when a connection is written is advisory; it is not a send-time egress control. A connection can present a client certificate whose private key is a file in the `outbound-client-keys` folder of `--ca-dir` (the default CA folder when the flag is not given): the account the server runs as and root can read it, and an administrator who may write connections can point a connection at any key in that folder by its name, so treat that right as the right to use every key there. The key is a plain PEM file protected by its owner and mode, so disk encryption is yours to provide; no hardware module or secret store is supported, and the key is never sent or read over the API ([outbound connections](outbound-connections.md#client-certificate-and-key-file)).
 
 ## Random-number failure during MFA enrolment
 
@@ -378,7 +378,7 @@ yuzu-server --rate-limit 100 --login-rate-limit 10
 ```
 
 - `--rate-limit`: Maximum API requests per second per IP (default: 100). It is also the per-source budget for `/health` and `/api/health` requests that carry a credential header; values below 1 are treated as 1
-- `--login-rate-limit`: Maximum login attempts per second per IP (default: 10). It covers local login, SAML start and ACS, and OIDC sign-in start (`GET /auth/oidc/start`) and callback (`GET /auth/callback`), because these are unauthenticated entry points that trigger outbound requests. An OIDC sign-in uses two requests from the browser's source address, one for start and one for the callback. The same bucket carries the local MFA step-up (`POST /login/mfa/stepup`), which an approver needs for approve and reject. Behind a reverse proxy or NAT that does not preserve the client address, every user shares one source address, so raise `--login-rate-limit` to roughly twice the peak number of simultaneous sign-ins per second. Raising it loosens the only per-address limit on password guessing at `POST /login` and on TOTP guessing at `POST /login/mfa/stepup`, so keep it as low as the proxied population allows.
+- `--login-rate-limit`: Maximum login attempts per second per IP (default: 10). It covers local login, SAML start and ACS, and OIDC sign-in start (`GET /auth/oidc/start`) and callback (`GET /auth/callback`), because these are unauthenticated entry points that trigger outbound requests. An OIDC sign-in uses two requests from the browser's source address, one for start and one for the callback. The same bucket carries the local MFA step-up (`POST /login/mfa/stepup`), which an approver needs for approve and reject. A local sign-in (`POST /login`, `/login/mfa`) carrying a valid [known-device cookie](authentication.md#known-device-sign-ins-during-a-login-flood) has a second bucket of the same rate for its account, used only when the address's bucket refuses; it admits only that account. Behind a reverse proxy or NAT that does not preserve the client address, every user shares one source address, so raise `--login-rate-limit` to roughly twice the peak number of simultaneous sign-ins per second. Raising it loosens the only per-address limit on password guessing at `POST /login` and on TOTP guessing at `POST /login/mfa/stepup`, so keep it as low as the proxied population allows.
 
 Clients exceeding the limit receive `429 Too Many Requests` with a `Retry-After: 1` header.
 
@@ -399,6 +399,10 @@ Forward the client's `Host` unchanged (`proxy_set_header Host $http_host;`), as 
 Cookie-session writes require a same-site `Origin` or `Referer`. The server applies one check to every request that is authorised by a session cookie (local, OIDC or SAML) and uses any method other than `GET`, `HEAD` or `OPTIONS`: the request must carry an `Origin` or `Referer` that names the same host as the request's `Host` header or one of the origins declared with `--csrf-trusted-origin` (environment variable `YUZU_CSRF_TRUSTED_ORIGIN`). A request without a usable header, or with one naming another site, is refused `403` `cross-site request refused` after authentication and before step-up evaluation, challenge emission and route-handler effects, and before the body is read. Requests authenticated only by an API, MCP or engine token are exempt, because they do not ride a browser cookie; a request that presents a valid session cookie is treated as a cookie request even if it also carries a token. Evidence: each refusal writes a `csrf.denied` audit row (see [Audit Log](audit-log.md)) and increments `yuzu_server_csrf_denied_total{path_class,reason}` (see [Metrics](metrics.md)). The check fails closed: if it cannot complete, the request is refused and counted with `reason` `gate_error`, and a refusal whose audit row could not be written carries the `Sec-Audit-Failed` response header. The same-host comparison is scheme-aware where the server can know the public scheme. On a server that terminates TLS itself (HTTPS enabled), the `Origin` or `Referer` must be `https://`, and default ports are scheme-aware (`:443` is the default, `:80` is not), so `Host: yuzu.example.com` is matched only by `https://yuzu.example.com` or `https://yuzu.example.com:443`. Behind a TLS-terminating reverse proxy the server listens in plain HTTP and the `Host` header carries no scheme, so the server cannot see the public scheme: declare the public origin WITH its scheme (`--csrf-trusted-origin https://yuzu.example.com`) and a plain-`http://` `Origin` for that host and port is then refused, while a bare-host entry matches either scheme. Stated limits: on a plain-HTTP listener where no `https://` origin is declared for the host, an `http://` `Origin` naming the same host and port as `Host` is still treated as same-site, so a proxied deployment should declare its public `https://` origin; the endpoints that answer before a session exists (sign-in and similar) are outside the check; any origin you declare, including a sibling subdomain, is trusted completely; and the control relies on the browser sending `Origin` or `Referer`, so a proxy that injects or strips either header turns it off or locks every write out. It narrows, and does not eliminate, cross-site request risk, and it complements the other layers rather than replacing them.
 
 Cookie-session requests that dispatch work, persist state or force a refresh of server state (the guarded reads) are held to the same rule, whichever method they use. For those requests the browser's fetch metadata decides, and a `Sec-Fetch-Site` header that is present decides alone: `Origin` and `Referer` are not consulted. A request whose `Sec-Fetch-Site` header is `same-origin`, or `none` (a navigation the user started, such as a typed address or a bookmark), is admitted; any other value (`cross-site`, `same-site` or anything unrecognised) is refused `403` with reason `origin_mismatch`. Only a request without `Sec-Fetch-Site`, such as one from a script, `curl` or an old client, falls back to the `Origin` or `Referer` rule above, with the same trusted origins and the same scheme handling, and is refused with the same three reasons. A repeated `Sec-Fetch-Site` header is treated as a non-matching value and refused with `origin_mismatch`, even when a good `Origin` is also sent; to cure such a refusal send `Sec-Fetch-Site` once with value `same-origin` or `none`, or remove the header and send a same-site `Origin` or `Referer`. Page script cannot set `Sec-Fetch-Site`, and the dashboard's own requests send `same-origin`, so on HTTPS or loopback the dashboard needs no change. Browsers send `Sec-Fetch-*` headers only to potentially trustworthy origins (HTTPS and loopback), and Safari before 16.4 does not send them at all, so on a plain-HTTP listener at a non-loopback address these requests fall back to the `Origin` or `Referer` rule: a same-origin `GET` carries no `Origin`, so the dashboard then depends on the `Referer` the browser sends, which the server's default `Referrer-Policy` (`strict-origin-when-cross-origin`) supplies; a proxy or page policy of `no-referrer` would break those panels on such a deployment. A TLS-terminating proxy is unaffected, because the browser talks to the proxy over HTTPS. Requests authenticated only by a token are exempt, as above. The set of covered requests is an explicit, reviewed list kept as data next to the decision (`kFetchMetadataGuardedPaths` in `same_site_write_policy.hpp`), matched on the exact request path (the path, never a query flag, selects the gate); a best-effort source-text test is meant to fail when a handler that dispatches work or changes state is added without an entry (it is lexical and has stated blind spots), and the live-stack security test exercises one covered request. Refusals use the same `403` body, `csrf.denied` audit row (its `target_id` is `GET <path>` or `HEAD <path>`), counter and alerts as writes. Additional stated limits for these requests: fetch metadata does not tell a browser's own prefetch, prerender or link-preview of an address apart from a user action, so a request the same user's browser issues on its own initiative is admitted; a client that sends neither `Sec-Fetch-Site` nor `Origin`/`Referer` is refused; a request whose path is not on the list is not checked, and cookie-reachable `GET` requests outside the list remain there by decision. The audit `detail` text for a refusal of one of these requests still reads "browser write refused".
+
+## MFA step-up and the MCP tools
+
+A fresh MFA proof is asked only of a cookie session on the named high-risk REST routes (see [Authentication](authentication.md)). MCP tools apply no MFA step-up; the supervised tier and approval tickets are the control. The Guardian Baseline create and update tools (`create_guardian_baseline`, `update_guardian_baseline`) are an example: their REST routes ask a cookie session for a fresh proof, and the tools do not, although both write an `attempted` audit row first. A Baseline edit never changes what agents enforce, only a deploy does. The deploy and delete tools (`deploy_guardian_baseline`, `delete_guardian_baseline`) change what agents enforce, so they also need an approval ticket at the supervised tier, and their REST routes ask a cookie session for a fresh proof. A deploy is waived from the ticket for that one call only when every member Guard, enabled or not, is in `audit` mode and, on a redeploy, every previously deployed member the deploy drops is in `audit` mode too; a previous snapshot that cannot be read needs a ticket, and a Baseline with no member counts as observe-only when it drops no such member (the empty-set acknowledgement still applies). The REST routes and the dashboard buttons refuse a session authenticated by an MCP token (`403`), so that credential changes what agents enforce only through the tools. The controls of each surface are in [the Baseline deploy and delete controls by surface](guaranteed-state.md#baseline-deploy-and-delete-controls-by-surface).
 
 ## HTTP Security Response Headers
 
@@ -588,6 +592,12 @@ Five classes that used to appear on this list no longer belong on it:
   configured target's credential without the matching keys directory — the
   target survives, but its credential must be re-entered.
 
+Outbound connection credentials (`outbound_connection_store.connection.credential` and the staged
+`connection.next_credential`, ADR-0077) are `SecretCodec`-encrypted and follow the same
+pairing rule: restore the database dump together with the matching keys directory. After a restore, check
+each connection's current credential with the vendor, because a backup taken before a promote holds the old
+secret ([outbound connections](../outbound-connections.md#credential-rotation)). The private keys of outbound client certificates are not in the database: they are the files of `outbound-client-keys` inside `--ca-dir`, so they belong to the backup of that directory, to be restored with their owner and mode, and are not in a dump ([outbound connections](../outbound-connections.md#client-certificate-and-key-file)).
+
 ## Plugin Allowlist
 
 In production, verify plugin binaries against a SHA-256 allowlist to prevent loading of tampered or unauthorized code:
@@ -688,6 +698,54 @@ curl -s -X POST http://localhost:8080/api/v1/quarantine \
   -H "Content-Type: application/json" \
   -d '{"agent_id": "compromised-agent-id", "reason": "malware", "whitelist": "10.0.0.5"}'
 ```
+
+### Quarantining many devices at once
+
+The reconciler works through quarantine records one device at a time, so the time to contain a large
+group from records alone grows with its size and with the time of each database write. One
+`firewall.quarantine` command that names all the devices in `agent_ids` does not wait for it.
+
+Measured on 2026-12-17 with synthetic agents on one 16-core machine, while other commands were sent
+to the whole fleet:
+
+| How | Devices | Devices contained |
+|---|---|---|
+| One `firewall.quarantine` command | 1,000 | all in 0.2 s |
+| Quarantine records | 2,000 | half in 61 s, 90% in 119 s, all in 235 s |
+| Quarantine records, each database write delayed by 50 to 300 ms | 2,000 | 533 in 15 minutes |
+
+In an emergency, send the command first, then write a quarantine record for each device. The command
+needs an administrator or an approval. It calls its list **`exceptions`**, not `whitelist`, and takes
+two entries for each address, `<ip>/out` and `<ip>/in`. An unknown parameter such as `whitelist` is
+ignored without an error, and the devices are then contained without those addresses:
+
+```bash
+curl -s -X POST http://localhost:8080/api/command \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"plugin": "firewall", "action": "quarantine", "agent_ids": ["agent-1", "agent-2"],
+       "params": {"exceptions": "10.0.0.5/out,10.0.0.5/in"}}'
+```
+
+The record for each of these devices must then carry the matching whitelist, here `10.0.0.5`. If the two
+differ, the device keeps the exceptions of the command and the record is not confirmed. Try the
+command on one device before you send it to many. The record is still needed: without it the server does not contain the device again after
+it loses its containment, and does not block other commands to it. The answers to a large command are
+stored one after another, so check `firewall.quarantine_status` before you treat a device as not
+contained because its answer is missing. Until the server has stored the answers of the whole command, a
+further containment command to any device in it (a release, a changed exception, a status read) waits,
+for at most 225 s with 1,000 devices. These are synthetic agents that do not change a real
+firewall; on a real device, add the time of the firewall change itself.
+
+**Containment needs the database.** While the server cannot reach PostgreSQL it refuses a containment
+command, because it cannot check who may send it. In a test with the network to the database cut,
+`POST /api/command` answered after 21 s with `404` `destructive_no_visible_target` ("no reachable
+in-scope agent"). If you get that answer for devices that are connected, check the database first. Devices
+that are contained already are not released by an outage.
+
+A database that is frozen but still acknowledges network traffic is worse: the request gets no answer. In a
+test there was none after 60 s, and a server told to stop was still running after 180 s. The shipped systemd
+unit ends it after 210 s (`TimeoutStopSec`). Fail over or restart the database first.
 
 ### The whitelist (read this before quarantining a dual-stack host)
 
@@ -1159,13 +1217,13 @@ IOC checks run locally on each endpoint, querying active connections (Windows: `
 
 The `certificates` plugin enumerates certificates in system stores for compliance auditing, expiration monitoring, and security review.
 
-### Listing Certificates
-
-Execute the `certificates.list` action to get all certificates with subject, issuer, thumbprint, and expiry date. Use `certificates.details` with a thumbprint parameter for full certificate details including key usage, serial number, and chain information.
-
 ### Discovering Certificates
 
-Execute `certificates.discover` (the `security.certificates.discover` instruction) to read every certificate a device holds, from every store, keychain and trust directory the operating system has, instead of one store: the decoded data points of each certificate, every place it was found, the store's own properties and its exact bytes. It parses and returns no private key; a key is reported only as the store's metadata says (`present`, `none` or `unknown`). Beside X.509 certificates it reports SSH public keys and certificates and OpenPGP public keys, as the kinds `ssh_key`, `ssh_cert` and `openpgp`: it reads the machine's SSH directory on every OS (`/etc/ssh`, `/private/etc/ssh`, `ProgramData\ssh`; only `ssh_known_hosts` and the host `*.pub` files are opened, never a host private key) and, on Linux, the system OpenPGP keyring directories (`/etc/apt`, `/usr/share/keyrings`, `/etc/pki/rpm-gpg`). An SSH certificate's key id and principals and an OpenPGP key's user ids (a name and an e-mail address as the key's owner wrote them; a public keyring also holds those of other people) are rows, searchable by filter and personal data to the extent they name people; a key comment, an `authorized_keys` option value and a known_hosts host name are never reported, and a secret key packet in a public key block or a binary keyring means no object from that file. The certificates that a file carries inside it are not read by `discover`: the kind `jwk` (a JSON Web Key), the signer certificates of signed binaries and catalogues, the certificates of profile files and the files of container image layers belong to `scan` and `walk` (below). On Linux it also reads the certificates held in the UEFI Secure Boot variables (`PK`, `KEK`, `db`, `dbx`) and the shim's Machine Owner Key lists, as the source kind `firmware` (`source_kinds=firmware` selects them alone; each row names its variable and the owner GUID of its entry, and an owner-enrolled key's subject can name a person or a team); macOS and Windows report those sources `unsupported`, and an answer that reads the `firmware` kind ends `coverage=partial`, because the TPM endorsement certificate is read on no OS (see "Firmware sources" in the [plugin README](../../agents/plugins/certificates/README.md)). Filters (`source_kinds`, `where` and the convenience parameters such as `issuer`, `key_bits_below` and `expires_within_days`) run on the device, and a long answer is continued with the `cursor` row. Every answer carries a `coverage` row per source and ends with a `discover` row, so an empty answer is never confusable with an unread one. The action is dispatched under `Security:Read` with no approval and ships on; an operator can turn it off with the plugin-config kill switch (`PUT /api/v1/plugin-config/certificates/kill-switch?action=discover {"enabled":false}`, `PluginConfig:Write`). See the [plugin README](../../agents/plugins/certificates/README.md) and [ADR-3010](../adr/3010-on-demand-certificate-discovery.md).
+Execute `certificates.discover` (the `security.certificates.discover` instruction) to read every certificate a device holds, from every store, keychain and trust directory the operating system has (on macOS not the login keychains: see "Reading a user's login keychain" below), instead of one store: the decoded data points of each certificate, every place it was found, the store's own properties and its exact bytes. It parses and returns no private key; a key is reported only as the store's metadata says (`present`, `none` or `unknown`). Beside X.509 certificates it reports SSH public keys and certificates and OpenPGP public keys, as the kinds `ssh_key`, `ssh_cert` and `openpgp`: it reads the machine's SSH directory on every OS (`/etc/ssh`, `/private/etc/ssh`, `ProgramData\ssh`; only `ssh_known_hosts` and the host `*.pub` files are opened, never a host private key) and, on Linux, the system OpenPGP keyring directories (`/etc/apt`, `/usr/share/keyrings`, `/etc/pki/rpm-gpg`). An SSH certificate's key id and principals and an OpenPGP key's user ids (a name and an e-mail address as the key's owner wrote them; a public keyring also holds those of other people) are rows, searchable by filter and personal data to the extent they name people; a key comment, an `authorized_keys` option value and a known_hosts host name are never reported, and a secret key packet in a public key block or a binary keyring means no object from that file. The certificates that a file carries inside it are not read by `discover`: the kind `jwk` (a JSON Web Key), the signer certificates of signed binaries and catalogues, the certificates of profile files and the files of container image layers belong to `scan` and `walk` (below). On Linux it also reads the certificates held in the UEFI Secure Boot variables (`PK`, `KEK`, `db`, `dbx`) and the shim's Machine Owner Key lists, as the source kind `firmware` (`source_kinds=firmware` selects them alone; each row names its variable and the owner GUID of its entry, and an owner-enrolled key's subject can name a person or a team); macOS and Windows report those sources `unsupported`, and the TPM endorsement certificate is read on no OS, which is not a gap, so an answer that reads the `firmware` kind can say `coverage=complete` (see "Firmware sources" in the [plugin README](../../agents/plugins/certificates/README.md)). Filters (`source_kinds`, `where` and the convenience parameters such as `issuer`, `key_bits_below` and `expires_within_days`) run on the device, and a long answer is continued with the `cursor` row. Every answer carries a `coverage` row per source and ends with a `discover` row, so an empty answer is never confusable with an unread one. The action is dispatched under `Security:Read` with no approval and ships on; an operator can turn it off with the plugin-config kill switch (`PUT /api/v1/plugin-config/certificates/kill-switch?action=discover {"enabled":false}`, `PluginConfig:Write`). See the [plugin README](../../agents/plugins/certificates/README.md) and [ADR-3010](../adr/3010-on-demand-certificate-discovery.md).
+
+### Reading a user's login keychain
+
+Execute `certificates.login_keychain` (the `security.certificates.login_keychain` instruction) to read the certificates of a signed-in user's login keychain on macOS; no daemon action reads a login keychain. It runs in that user's session, in the user-session helper, as that user, and gives `discover`'s rows, filters and `cursor` for that one keychain, under a `user` row and a `session` row. With no `session_user` it reads the console user's keychain; `session_user` names one signed-in account by its short name, and an account that is not on the console is not measured on a real Mac. The action is dispatched under `Security:Read` with no approval and ships on; an operator can turn it off with the plugin-config kill switch (`PUT /api/v1/plugin-config/certificates/kill-switch?action=login_keychain {"enabled":false}`, `PluginConfig:Write`). Its stored rows are in the Forensics read tier like every `certificates` result, and they name the user. It answers `status|not_reachable` when nobody is signed in, the helper is not installed or the agent was built without a signing identity; the reason is in the agent's log. See the [plugin README](../../agents/plugins/certificates/README.md) and the [user-session bridge](../user-session-bridge.md).
 
 ### Reporting Certificate Protocols
 
@@ -1179,12 +1237,12 @@ Execute `certificates.walk` (the `security.certificates.walk` instruction) to go
 
 ### Busy answers, limits and counters
 
-`discover`, `scan`, `walk` and `protocols` each run one call at a time on a device, and each is refused on a device whose load reads busy. A second call of the same action, or a call to such a device, is answered `busy` (`call_in_progress` or `device_busy`) with the cursor it was given and reads nothing. A call with a cursor is also answered `busy`, with `deadline_exceeded`, `call_in_progress` or `abandoned_call_pending`, when a read its list of sources needs did not answer and the list differs from the cursor's; it reads nothing either.
+`discover`, `scan`, `walk`, `protocols` and `delete` each run one call at a time on a device, and each is refused on a device whose load reads busy. `delete` holds the slot `discover` holds. A second call of the same action, or a call to such a device, is answered `busy` (`action_in_progress` or `device_busy`) with the cursor it was given and reads nothing. A call with a cursor is also answered `busy`, with `deadline_exceeded`, `call_in_progress` or `abandoned_call_pending`, when a read its list of sources needs did not answer and the list differs from the cursor's; it reads nothing either.
 
-- **Retry.** A `busy` answer exits 0, so a fleet run that succeeded can still hold devices that read nothing: filter it for `busy` rows and dispatch those devices again with the cursor. If a `busy` for a list read persists, start the run again with no cursor.
-- **A held slot.** The log line of a call the slot refused (`busy|call_in_progress`) carries `held_ms`, how long the holder has had the slot. A value past one slice (60000 for `discover`, `scan` and `walk`, 30000 for `protocols`) is expected while the holder finishes what it has in flight. When refused calls keep showing a rising value past twice the slice (120000 and 60000), the holder has not returned: restart the agent, which discards the running call's answer. See "Counters, the log line and a held slot" in the [plugin README](../../agents/plugins/certificates/README.md#discover-coverage-and-limits).
+- **Retry.** A `busy` answer of `discover`, `scan`, `walk` or `protocols` exits 0 (a `delete` answer other than `ok` exits 1), so a fleet run that succeeded can still hold devices that read nothing: filter it for `busy` rows and dispatch those devices again with the cursor. If a `busy` for a list read persists, start the run again with no cursor.
+- **A held slot.** The log line of a call the slot refused (`busy|action_in_progress`) carries `held_ms`, how long the holder has had the slot. A value past one slice (60000 for `discover`, `scan` and `walk`, 30000 for `protocols`) is expected while the holder finishes what it has in flight. When refused calls keep showing a rising value past twice the slice (120000 and 60000), the holder has not returned: restart the agent, which discards the running call's answer. See "Counters, the log line and a held slot" in the [plugin README](../../agents/plugins/certificates/README.md#discover-coverage-and-limits).
 - **`resource_exhausted`.** A source with this reason ran out of a count, of octets, of nested reads, of key derivations, of memory or of a reader's own time limit: the rows delivered before the limit are kept. A count, octet, nested-read or derivation limit gives the same cut on every read; a cut for memory or for a reader's own time limit can clear on a later read.
-- **Counters.** The agent sends eight totals since the plugin was loaded as heartbeat status tags `yuzu.plugin.certificates.<key>`: `ok`, `gapped`, `busy_slot`, `busy_device`, `invalid`, `secret_refused`, `failed` and `load_yields`. A tag is absent until its event happens. `list`, `details` and `delete` take no slot and no load check and are not counted.
+- **Counters.** The agent sends eight totals since the plugin was loaded as heartbeat status tags `yuzu.plugin.certificates.<key>`: `ok`, `gapped`, `busy_slot`, `busy_device`, `invalid`, `secret_refused`, `failed` and `load_yields`. A tag is absent until its event happens. A `delete` answer is counted by its status (`refused` as `invalid`, `failed` as `failed`).
 
 ### Who can read the results
 
@@ -1192,12 +1250,14 @@ The stored results of every `certificates` action are in the Forensics read tier
 
 ### Certificate Deletion
 
-Execute the `certificates.delete` action with a thumbprint parameter to remove a certificate from the system store. This is useful for revoking compromised certificates or cleaning up expired entries.
+Execute `certificates.delete` (the `security.certificates.delete` instruction) with one parameter, `occurrence`: the `occ_id` column (32 lowercase hex digits) of an `occ` row of a `certificates.discover` answer, which names one certificate in one place. The call reads the places of the device's operating system again from their first position, finds that occurrence in this call and removes it from that place only. It removes a certificate and nothing else: no key container, no other copy of the certificate and no link. It is destructive and needs an administrator or an approval for each dispatch.
 
-Platform implementations:
-- **Windows:** CryptoAPI (`CertOpenStore`, `CertEnumCertificatesInStore`)
-- **Linux:** PEM files in `/etc/ssl/certs/`
-- **macOS:** `security find-certificate` CLI
+Places it acts on:
+- **Windows:** every system store of the LocalMachine location, through one bounded agent-core call that opens only an existing store and certificate.
+- **Linux:** a file in one of the thirteen trust roots, removed only when it holds that one certificate and nothing else. A bundle, a file with another object and a file with any other content is refused with the file unchanged.
+- **macOS:** the System keychain, with `security delete-certificate` by the certificate's SHA-1. The answer is `ok` only when a second read of the keychain does not find the certificate.
+
+The answer is one trailer row: a status (`ok`, `refused`, `failed`, `invalid`, `busy` or `internal_error`) and a reason. The exit code is 0 for `ok` and 1 for every other status. See "Delete answers" in the [plugin README](../../agents/plugins/certificates/README.md) for each reason and the state of the place it leaves.
 
 ## OIDC Hardening
 
@@ -1232,7 +1292,7 @@ The alerts below belong to `--agent-reregistration-proof` (see [Upgrading: re-re
 
 ### YuzuAgentReregistrationWouldRefuse
 
-`audit` mode admitted a re-registration that `enforce` would refuse. For each `outcome` in `yuzu_register_reregistration_total{mode="audit"}`: `no_proof` (no certificate or token shown for a live-leaf id), `unattested_gateway` (a gateway that cannot witness certificates: set `witness_client_cert` on its agent listener; the gateway reads its configuration at boot), `revoked_identity`, `lookup_failed` (the CA store could not be read). Look at the `agent.reregistration_unproven` rows for the agent ids and addresses. Do not switch to `enforce` while real agents appear here.
+`audit` mode admitted a re-registration that `enforce` would refuse. For each `outcome` in `yuzu_register_reregistration_total{mode="audit"}`: `no_proof` (no certificate or token shown for a live-leaf id), `unattested_gateway` (a gateway that cannot witness certificates: set `witness_client_cert` on its agent listener; the gateway reads its configuration at boot), `revoked_identity`, `lookup_failed` (the CA store could not be read). Look at the `agent.reregistration_unproven` rows for the agent ids and addresses. Do not switch to `enforce` while real agents appear here. `certificate_resent` is not a refusal and does not block the switch: an agent lost its first answer and was sent its certificate again.
 
 ### YuzuAgentReregistrationUnattestedGateway
 

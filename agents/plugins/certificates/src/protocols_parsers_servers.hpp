@@ -15,10 +15,12 @@
 // withholds the whole value as `-`.
 
 #include "protocols_model.hpp"
-#include "protocols_parsers_tls.hpp" // the shared registry readers: reg_probe, reg_number, reg_sha1
+#include "protocols_parsers_tls.hpp"
+#include "protocols_registry.hpp" // the shared registry readers: reg_probe, reg_number, reg_sha1
 
 #include <yuzu/agent/win_registry_read.hpp>
 
+#include <libxml/dict.h>
 #include <libxml/parser.h>
 #include <libxml/tree.h>
 
@@ -72,8 +74,10 @@ namespace detail {
     // goes to make_binding as written, and make_binding cuts it. A `$variable`, an empty value and `[inline]`
     // stay as written.
     const bool unreadable = detail::opaque_ref(ref) || ref.empty() || ref[0] == '$' || ref == "[inline]";
+    // only a readable reference is joined: a cut one is passed on as the view it is, so no copy of it is made
+    const std::string joined = unreadable ? std::string{} : join_ref(root, ref);
     auto b = make_binding(f, role, line, std::move(scope), std::move(endpoint), RefKind::path,
-                          unreadable ? std::string(ref) : join_ref(root, ref), use);
+                          unreadable ? ref : std::string_view(joined), use);
     if (unreadable)
         b.resolve = Resolve::unsupported_ref;
     return b;
@@ -141,6 +145,10 @@ public:
         tok.kind = NginxTok::K::word;
         if (c == '"' || c == '\'') {
             ++i_;
+            std::size_t stop = i_; // the closing quote, or the end of the text: the word is reserved once
+            while (stop < t_.size() && t_[stop] != c)
+                stop += t_[stop] == '\\' && stop + 1 < t_.size() ? 2 : 1;
+            tok.text.reserve(stop - i_);
             while (i_ < t_.size() && t_[i_] != c) {
                 if (t_[i_] == '\\' && i_ + 1 < t_.size()) {
                     // nginx's own rule (ngx_conf_read_token): a backslash is dropped before a quote or a backslash
@@ -163,23 +171,24 @@ public:
                 ++i_;
             return tok;
         }
+        const std::size_t from = i_; // an unquoted word is a run of the text: copied once, at its own size
         while (i_ < t_.size()) {
             const char d = t_[i_];
             if (std::isspace(static_cast<unsigned char>(d)) != 0 || d == ';' || d == '"' || d == '\'')
                 break;
             if (d == '{' || d == '}') {
-                if (tok.text.ends_with('$')) { // ${var}
+                if (i_ > from && t_[i_ - 1] == '$') { // ${var}
                     while (i_ < t_.size() && t_[i_] != '}')
-                        tok.text += t_[i_++];
+                        ++i_;
                     if (i_ < t_.size())
-                        tok.text += t_[i_++];
+                        ++i_;
                     continue;
                 }
                 break;
             }
-            tok.text += d;
             ++i_;
         }
+        tok.text = t_.substr(from, i_ - from);
         return tok;
     }
 
@@ -246,6 +255,7 @@ inline bool parse_nginx_conf(std::string_view text, const FileCtx& f, NginxState
                              const IncludeFn& inc) {
     detail::NginxLexer lex(text);
     std::vector<detail::NginxTok> stmt;
+    bool over_bound = false; // the statement passed the word bound: its words are discarded up to its `;`, `{` or `}`
     for (;;) {
         auto tok = lex.next();
         using K = detail::NginxTok::K;
@@ -255,13 +265,18 @@ inline bool parse_nginx_conf(std::string_view text, const FileCtx& f, NginxState
             return true;
         }
         if (tok.kind == K::word) {
-            if (stmt.size() >= kMaxStatementWords) { // a statement is held until its `;`: one more word ends the source
+            if (over_bound)
+                continue;
+            if (stmt.size() >= kMaxStatementWords) { // a statement is held until its `;`: one more word skips it
                 out.end().partial(reason::config_over_parse_bound);
-                return false;
+                stmt.clear();
+                over_bound = true;
+                continue;
             }
             stmt.push_back(std::move(tok));
             continue;
         }
+        over_bound = false; // with no statement held, `{` opens an unnamed block and `}` closes as usual
         if (tok.kind == K::close) {
             if (st.blocks.empty()) {
                 out.end().partial(reason::malformed_config);
@@ -285,30 +300,30 @@ inline bool parse_nginx_conf(std::string_view text, const FileCtx& f, NginxState
         }
         const auto name = lower_ascii(stmt[0].text);
         const auto line = stmt[0].line;
-        std::vector<std::string> args;
+        std::vector<std::string> args; // the words are moved: a statement is held once
+        args.reserve(stmt.size() - 1);
         for (std::size_t i = 1; i < stmt.size(); ++i)
-            args.push_back(stmt[i].text);
+            args.push_back(std::move(stmt[i].text));
         stmt.clear();
         if (tok.kind == K::open) {
             if (!detail::may_open(st.blocks.size(), name, out.end()))
                 return false;
-            if (name == "server")
+            // a `server` inside a `server` (nginx refuses the file): the outer block and its pending bindings stay, and
+            // the inner one is an unnamed block, so its `}` does not close the outer server
+            const bool nested = name == "server" && st.server.has_value();
+            if (nested)
+                out.end().partial(reason::malformed_config);
+            else if (name == "server")
                 st.server = NginxServer{.ordinal = ++st.servers_opened, .context = detail::nginx_level(st)};
-            st.blocks.push_back(name);
+            st.blocks.push_back(nested ? std::string{} : name);
             continue;
         }
         // a directive
         if (name == "include") {
             if (args.empty())
                 continue;
-            if (!inc) { // no include function: the file is not read, and the source says so
-                out.end().partial(reason::include_unsupported);
-                continue;
-            }
             const auto depth = st.blocks.size();
-            const bool more = inc(args[0], [&](std::string_view sub, std::string_view path) {
-                FileCtx child = f;
-                child.path = std::string(path);
+            const bool more = follow_include(inc, args[0], f, out, [&](std::string_view sub, const FileCtx& child) {
                 return parse_nginx_conf(sub, child, st, out, inc);
             });
             if (!more)
@@ -404,6 +419,7 @@ struct ApacheState {
     std::string server_root; ///< `ServerRoot`; the leg seeds it with the configured root
     std::vector<ApacheSection> sections;
     std::size_t vhosts_opened = 0; ///< counted across every file of the source: a block's scope is its ordinal
+    // these two judge ONE server configuration: the leg clears them before each main file
     bool vhost_without_protocols = false; ///< a TLS VirtualHost closed without its own SSLProtocol
     bool global_protocols_set = false;    ///< SSLProtocol seen outside every VirtualHost
 };
@@ -422,20 +438,29 @@ inline std::optional<std::vector<std::string>> apache_args(std::string_view s) {
             ++i;
         if (i >= s.size())
             break;
-        std::string a;
+        std::string a; // built at its final size: one allocation an argument
         if (s[i] == '"' || s[i] == '\'') {
             const char q = s[i++];
-            while (i < s.size() && s[i] != q) {
-                if (s[i] == '\\' && i + 1 < s.size() && (s[i + 1] == '\\' || s[i + 1] == q))
+            const auto escapes = [&](std::size_t at) {
+                return s[at] == '\\' && at + 1 < s.size() && (s[at + 1] == '\\' || s[at + 1] == q);
+            };
+            std::size_t stop = i;
+            while (stop < s.size() && s[stop] != q)
+                stop += escapes(stop) ? 2 : 1;
+            if (stop >= s.size())
+                return std::nullopt;
+            a.reserve(stop - i);
+            while (i < stop) {
+                if (escapes(i))
                     ++i;
                 a += s[i++];
             }
-            if (i >= s.size())
-                return std::nullopt;
             ++i; // the closing quote
         } else {
+            const std::size_t from = i;
             while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i])) == 0)
-                a += s[i++];
+                ++i;
+            a = s.substr(from, i - from);
         }
         out.push_back(std::move(a));
     }
@@ -457,7 +482,7 @@ inline ApacheSection* apache_vhost(ApacheState& st) {
 /// address. Conditional sections (`IfModule`, `IfDefine`) are transparent: their content is emitted
 /// as written.
 inline bool parse_apache_conf(std::string_view text, const FileCtx& f, ApacheState& st, Emitter& out,
-                              const IncludeFn& inc) {
+                              const IncludeFn& inc, const IncludeFn& optional_inc = {}) {
     return for_each_logical_line(text, [&](std::size_t no, std::string_view raw) {
         const auto line = trim(raw);
         if (line.empty() || line[0] == '#')
@@ -476,7 +501,7 @@ inline bool parse_apache_conf(std::string_view text, const FileCtx& f, ApacheSta
                 }
                 const auto sec = std::move(st.sections.back());
                 st.sections.pop_back();
-                // No default row here: a global SSLProtocol applies wherever it sits (finish_apache_conf).
+                // No default row here: a global SSLProtocol applies wherever it sits (apache_needs_default).
                 if (sec.name == "virtualhost" && sec.ssl_engine && !sec.set_protocols)
                     st.vhost_without_protocols = true;
                 return true;
@@ -489,11 +514,11 @@ inline bool parse_apache_conf(std::string_view text, const FileCtx& f, ApacheSta
                 sec.ordinal = ++st.vhosts_opened;
             if (sp != std::string_view::npos) {
                 const auto a = detail::apache_args(inner.substr(sp));
-                if (!a) { // an unterminated quote in the section line: the line is dropped, the source is partial
+                // an unterminated quote in the section line: the source is partial and the section is still opened (with
+                // no endpoint), so its closing tag pops it and not the section around it
+                if (!a)
                     out.end().partial(reason::malformed_config);
-                    return true;
-                }
-                if (!a->empty())
+                else if (!a->empty())
                     sec.endpoint = (*a)[0];
             }
             if (!detail::may_open(st.sections.size(), sec.name, out.end()) || !detail::name_fits(sec.endpoint, out.end()))
@@ -512,18 +537,19 @@ inline bool parse_apache_conf(std::string_view text, const FileCtx& f, ApacheSta
         auto* vh = detail::apache_vhost(st);
         const std::string scope = vh ? "vhost:" + std::to_string(vh->ordinal) : "global";
         if (name == "serverroot" && !args.empty()) {
+            if (!detail::name_fits(args[0], out.end()))
+                return false; // held for every later relative path: bounded like every kept name
             st.server_root = args[0];
-        } else if ((name == "include" || name == "includeoptional") && !args.empty() && !inc) {
-            out.end().partial(reason::include_unsupported); // no include function: the file is not read
         } else if ((name == "include" || name == "includeoptional") && !args.empty()) {
             const auto depth = st.sections.size();
             // A relative Include resolves against the ServerRoot in force at this line: the include function was
             // built on the seeded root, so a later ServerRoot would otherwise be ignored and the file never read.
-            const bool more = inc(detail::join_ref(st.server_root, args[0]), [&](std::string_view sub, std::string_view path) {
-                FileCtx child = f;
-                child.path = std::string(path);
-                return parse_apache_conf(sub, child, st, out, inc);
-            });
+            // IncludeOptional follows the include function for which an absent target is not a gap
+            const bool more = follow_include(name == "includeoptional" && optional_inc ? optional_inc : inc,
+                                             detail::join_ref(st.server_root, args[0]), f, out,
+                                             [&](std::string_view sub, const FileCtx& child) {
+                                                 return parse_apache_conf(sub, child, st, out, inc, optional_inc);
+                                             });
             if (!more)
                 return false;
             if (st.sections.size() != depth)
@@ -546,16 +572,23 @@ inline bool parse_apache_conf(std::string_view text, const FileCtx& f, ApacheSta
     });
 }
 
-/// After every file of an Apache source, when the parse ran to its end: a section still open is malformed;
-/// and TLS VirtualHosts that relied on an inherited SSLProtocol the whole source never set globally give ONE
-/// default row at scope `global` while the source ended complete (decided here because the directive applies
-/// wherever it sits).
+/// TLS VirtualHosts relied on an inherited SSLProtocol that the configuration never set outside one. Decided after a
+/// main file and everything it includes, because the directive applies wherever it sits.
+[[nodiscard]] inline bool apache_needs_default(const ApacheState& st) {
+    return st.vhost_without_protocols && !st.global_protocols_set;
+}
+
+/// The one default row of an Apache source, at scope `global`, only while the source ended complete.
+[[nodiscard]] inline bool emit_apache_default(const FileCtx& f, Emitter& out) {
+    return emit_default_if_complete(out, f, Role::server, "global", "sslprotocol", kImplementationDefault);
+}
+
+/// After one configuration, when the parse ran to its end: a section still open is malformed, and the default row
+/// is written when it is needed.
 inline bool finish_apache_conf(const FileCtx& f, const ApacheState& st, Emitter& out) {
     if (!st.sections.empty())
         out.end().partial(reason::malformed_config);
-    if (st.vhost_without_protocols && !st.global_protocols_set)
-        return emit_default_if_complete(out, f, Role::server, "global", "sslprotocol", kImplementationDefault);
-    return true;
+    return !apache_needs_default(st) || emit_apache_default(f, out);
 }
 
 // ---------------------------------------------------------------------------
@@ -571,7 +604,7 @@ struct HttpSysRecord {
     std::string app_id;
     bool hash_invalid = false; ///< SslCertHash is there but is not a SHA-1 (wrong type, size or digits)
     bool unreadable = false;   ///< its key, or one of its values, could not be read: no certificate is claimed
-    std::uint32_t key_error = 0; ///< the error its key answered when it was refused (else 0)
+    std::uint32_t key_error = 0; ///< the error its key, or its first refused value, answered (else 0)
 };
 
 /// Reads the HTTP.sys records of `SslBindingInfo` (`sni == false`) or `SslSniBindingInfo`. A record deleted
@@ -596,6 +629,9 @@ struct HttpSysRecord {
         const auto app = detail::reg_probe(k, "AppId");
         r.unreadable = hash.state == detail::RegState::unreadable || store.state == detail::RegState::unreadable ||
                        app.state == detail::RegState::unreadable;
+        for (const std::uint32_t error : {hash.win_error, store.win_error, app.win_error}) // the first refused value names the reason
+            if (r.key_error == 0)
+                r.key_error = error;
         r.hash_invalid = hash.state == detail::RegState::invalid;
         r.sha1 = hash.hex;
         if (store.state == detail::RegState::value && store.value->type == detail::kRegSz)
@@ -659,30 +695,19 @@ inline bool parse_rdp(const FileCtx& f, const yuzu::agent::win::RegKeyValues& ke
     const auto emit_num = [&](std::string_view value_name, std::string_view k, auto&& words) {
         FileCtx where = f;
         where.path = f.path + "\\" + std::string(value_name);
-        const auto n = detail::reg_number(key, value_name);
-        switch (n.state) {
-        case detail::RegState::value:
-            return out.emit(make_setting(where, Role::server, Origin::explicit_, 0, "rdp-tcp", std::string(k), words(n.n)));
-        case detail::RegState::invalid:
-            return out.emit(make_setting(where, Role::server, Origin::unknown, 0, "rdp-tcp", std::string(k), "invalid_type"));
-        case detail::RegState::unreadable:
-            return detail::emit_unreadable(out, where, Role::server, "rdp-tcp", std::string(k));
-        case detail::RegState::absent:
-            break;
-        }
-        return out.emit(make_default(where, Role::server, "rdp-tcp", std::string(k), kOsDefault));
+        return detail::emit_reg_number(out, where, Role::server, "rdp-tcp", k, detail::reg_number(key, value_name), words,
+                                       kOsDefault);
     };
     const auto layer = [](std::uint64_t n) -> std::string {
         return n == 0 ? "rdp" : n == 1 ? "negotiate" : n == 2 ? "tls" : "unknown:" + std::to_string(n);
     };
     const auto number = [](std::uint64_t n) { return std::to_string(n); };
-    const auto nla = [](std::uint64_t n) -> std::string { return n == 0 ? "no" : "yes"; };
     if (!emit_num("SecurityLayer", "security_layer", layer) || !emit_num("MinEncryptionLevel", "min_encryption_level", number) ||
-        !emit_num("UserAuthentication", "user_authentication", nla))
+        !emit_num("UserAuthentication", "user_authentication", detail::yes_no_of))
         return false;
     const auto hash = detail::reg_sha1(key, "SSLCertificateSHA1Hash");
     if (hash.state == detail::RegState::unreadable) {
-        out.end().note(CoverageState::inaccessible, reason::unreadable);
+        out.end().note(CoverageState::inaccessible, detail::refusal_reason(hash.win_error));
         return true;
     }
     if (hash.state == detail::RegState::absent)
@@ -693,13 +718,16 @@ inline bool parse_rdp(const FileCtx& f, const yuzu::agent::win::RegKeyValues& ke
 }
 
 /// An instance key under `SOFTWARE\Microsoft\Microsoft SQL Server` that may be put into a registry
-/// path: letters, digits, `_`, `.`, `$`, one to 64 bytes, and never a parent or empty component.
+/// path: letters, digits, `_`, `.`, `$`, `#` (SQL Server allows `_`, `$` and `#` in an instance name), one to
+/// 64 bytes, and never a parent or empty component.
 [[nodiscard]] inline bool valid_sql_instance_key(std::string_view k) {
     if (k.empty() || k.size() > 64 || k.front() == '.' || k.back() == '.' || k.find("..") != std::string_view::npos)
         return false;
-    for (const char c : k)
-        if (std::isalnum(static_cast<unsigned char>(c)) == 0 && c != '_' && c != '.' && c != '$')
+    for (const char c : k) { // ASCII letters and digits only, whatever the C locale
+        const bool alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+        if (!alnum && c != '_' && c != '.' && c != '$' && c != '#')
             return false;
+    }
     return true;
 }
 
@@ -712,28 +740,12 @@ inline bool parse_sql_server(const FileCtx& f, std::string_view instance, const 
     const std::string scope = "instance=" + std::string(instance);
     FileCtx where = f;
     where.path = f.path + "\\ForceEncryption";
-    const auto n = detail::reg_number(key, "ForceEncryption");
-    bool ok = false;
-    switch (n.state) {
-    case detail::RegState::value:
-        ok = out.emit(make_setting(where, Role::server, Origin::explicit_, 0, scope, "force_encryption",
-                                   n.n == 0 ? "no" : "yes"));
-        break;
-    case detail::RegState::invalid:
-        ok = out.emit(make_setting(where, Role::server, Origin::unknown, 0, scope, "force_encryption", "invalid_type"));
-        break;
-    case detail::RegState::unreadable:
-        ok = detail::emit_unreadable(out, where, Role::server, scope, "force_encryption");
-        break;
-    case detail::RegState::absent:
-        ok = out.emit(make_default(where, Role::server, scope, "force_encryption", kImplementationDefault));
-        break;
-    }
-    if (!ok)
+    if (!detail::emit_reg_number(out, where, Role::server, scope, "force_encryption", detail::reg_number(key, "ForceEncryption"),
+                                 detail::yes_no_of, kImplementationDefault))
         return false;
     const auto hash = detail::reg_sha1(key, "Certificate");
     if (hash.state == detail::RegState::unreadable) {
-        out.end().note(CoverageState::inaccessible, reason::unreadable);
+        out.end().note(CoverageState::inaccessible, detail::refusal_reason(hash.win_error));
         return true;
     }
     if (hash.state == detail::RegState::absent)
@@ -748,12 +760,45 @@ inline bool parse_sql_server(const FileCtx& f, std::string_view instance, const 
 
 namespace detail {
 
+/// Overwrites in place the content of every text and CDATA node, under elements and under their attributes,
+/// through a volatile pointer: a document can hold a Wi-Fi key or a password. Node-owned buffers only: an entity
+/// reference is never entered (its content belongs to the entity) and a buffer the document's dictionary owns is
+/// left alone. libxml2's own parse buffers are not reached. Run by ~XmlDocGuard.
+inline void overwrite_xml_text(xmlDocPtr doc) noexcept {
+    if (doc == nullptr)
+        return;
+    const auto overwrite = [doc](xmlNodePtr n) noexcept {
+        if ((n->type != XML_TEXT_NODE && n->type != XML_CDATA_SECTION_NODE) || n->content == nullptr ||
+            (doc->dict != nullptr && xmlDictOwns(doc->dict, n->content) == 1))
+            return;
+        for (volatile xmlChar* p = n->content; *p != 0; ++p)
+            *p = 0; // floor-ok: ~XmlDocGuard runs this
+    };
+    for (xmlNodePtr n = doc->children; n != nullptr;) {
+        overwrite(n);
+        if (n->type == XML_ELEMENT_NODE) {
+            for (xmlAttrPtr a = n->properties; a != nullptr; a = a->next)
+                for (xmlNodePtr v = a->children; v != nullptr; v = v->next)
+                    overwrite(v);
+            if (n->children != nullptr) {
+                n = n->children;
+                continue;
+            }
+        }
+        while (n->next == nullptr && n->parent != nullptr && n->parent->type == XML_ELEMENT_NODE)
+            n = n->parent;
+        n = n->next;
+    }
+}
+
 struct XmlDocGuard {
     xmlDocPtr d = nullptr;
     explicit XmlDocGuard(xmlDocPtr doc) : d(doc) {}
     ~XmlDocGuard() {
-        if (d != nullptr)
+        if (d != nullptr) {
+            overwrite_xml_text(d);
             xmlFreeDoc(d);
+        }
     }
     XmlDocGuard(XmlDocGuard&& o) noexcept : d(o.d) { o.d = nullptr; }
     XmlDocGuard(const XmlDocGuard&) = delete;
@@ -780,7 +825,8 @@ using XmlBuf = std::unique_ptr<xmlChar, void (*)(void*)>;
         return XmlDocGuard{nullptr};
     }
     XmlDocGuard g{xmlReadMemory(text.data(), static_cast<int>(text.size()), "config.xml", nullptr,
-                                XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING | XML_PARSE_BIG_LINES)};
+                                XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING | XML_PARSE_BIG_LINES |
+                                    XML_PARSE_NODICT)}; // NODICT: every value is the node's own buffer
     if (g.d == nullptr || g.d->intSubset != nullptr || g.d->extSubset != nullptr) {
         end.partial(reason::malformed_xml);
         return XmlDocGuard{nullptr};

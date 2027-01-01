@@ -145,6 +145,12 @@ build_tests    = get_option('build_tests')
 if get_option('build_contract_tests') and not build_tests
   error('build_contract_tests requires build_tests=true')
 endif
+# The development peer identity makes the agent daemon accept any helper signed with the helper's
+# identifier (docs/user-session-bridge.md). A build that ships is never one: allow it for debug builds only.
+if host_machine.system() == 'darwin' and get_option('macos_session_peer_identity') == 'adhoc' and \
+   not (get_option('buildtype') in ['debug', 'debugoptimized'])
+  error('-Dmacos_session_peer_identity=adhoc is a development value and is accepted only with --buildtype=debug or debugoptimized (this build is ' + get_option('buildtype') + '). A release build passes the Team ID.')
+endif
 
 # ── Dependencies ──────────────────────────────────────────────────────────────
 # All third-party includes are marked `include_type: 'system'` so the compiler
@@ -785,7 +791,8 @@ if _gw_otp_bin != ''
   # EUnit runs as SHARDS (`gateway eunit shard A`, `... B`, `... C`), each a
   # deterministic share of the top-level apps/yuzu_gw/test modules
   # (`test_gateway.py ... eunit --shard K/N`; partition, and why the shards
-  # together run exactly what `rebar3 eunit --dir apps/yuzu_gw/test` does,
+  # together run the tests `rebar3 eunit --dir apps/yuzu_gw/test` runs, plus
+  # one prelude test per shard (#10979),
   # in scripts/gateway_eunit_shards.py, pinned by
   # tests/test_gateway_eunit_shards.py). One whole-suite run took 461s on
   # the Windows MSVC leg at 56f3e0df6 (85% of the wrapper's 540s deadline)
@@ -808,12 +815,12 @@ if _gw_otp_bin != ''
   # where parallel meson test execution can starve a shard of CPU. Change
   # this and the wrapper's value together.
   #
-  # priority 120 (342ae2efe): gateway eunit is the longest entry of
-  # the Linux cheap-suites invocation (about 111 to 122 s unsharded over eleven
+  # priority 120 (342ae2efe): gateway eunit was the longest entry of
+  # the former Linux cheap-suites invocation (about 111 to 122 s unsharded over eleven
   # runs on the self-hosted Linux runner, 2026-10-24) and, defined last, it used
-  # to start last. 120 sits between the pg shards (160-260, a sparse rank
-  # scale) and the non-pg shards (10-50) in tests/meson.build, so the eunit
-  # shards start first and overlap the other entries instead of trailing them.
+  # to start last. 120 sits above server shards C and D (45, 10) and below
+  # A and B (140-150) in tests/meson.build, so at the current
+  # non-pg width the eunit shards still start at once, not last.
   # Priority only orders starts: it moves no case and cannot change the total
   # work (at --num-processes 1 the order changes, the wall time does not).
   # `gateway ct` below carries the same priority for the same reason.
@@ -840,8 +847,8 @@ if _gw_otp_bin != ''
   #
   # priority 120, as the eunit shards: at the default 0, and defined after
   # every tests/meson.build entry, `gateway ct` (about 130s on the Linux CI
-  # leg) is queued behind the whole cheap-suites invocation, and it was the
-  # last entry of that invocation to finish in all 22 Linux CI runs sampled
+  # leg) was queued behind the whole former cheap-suites invocation, and it was
+  # the last entry of that invocation to finish in all 22 Linux CI runs sampled
   # in 2026-11. Started with the eunit shards, it overlaps them instead.
   test('gateway ct',
     _python3,

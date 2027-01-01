@@ -83,6 +83,7 @@
 #include <win_placeholder_view.hpp>
 #include <win_str.hpp>
 #include <win_thread_error_mode.hpp>
+#include <win_upcase.hpp>
 
 #include <yuzu/agent/confined_fs.hpp>
 #include <yuzu/agent/win_ntfs_enum.hpp>
@@ -156,40 +157,8 @@ void os_in_worker_environment(const std::function<void()>& body) {
 
 // ---- names ----
 
-namespace {
-
-[[nodiscard]] std::string windows_upcase(std::string_view name) {
-    if (std::ranges::all_of(name, [](unsigned char c) { return c < 0x80; })) {
-        std::string out(name);
-        for (auto& c : out)
-            if (c >= 'a' && c <= 'z')
-                c = static_cast<char>(c - 'a' + 'A');
-        return out;
-    }
-    // Not ASCII: UTF-8 to UTF-16 through win_str.hpp, the invariant locale's upper-casing, back to UTF-8. Any
-    // failure leaves the bytes as they are (a name that cannot be converted compares as the bytes it is). The
-    // shared conversion replaces an invalid sequence rather than failing, so strictness is the round trip: a
-    // name that does not convert back to its own bytes was not valid UTF-8.
-    const std::wstring wide = yuzu::win::to_wide(name);
-    if (wide.empty() || yuzu::win::from_wide(wide.data(), static_cast<int>(wide.size())) != name)
-        return std::string(name);
-    const int wide_len = static_cast<int>(wide.size());
-    const int up_len = ::LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE, wide.data(), wide_len, nullptr, 0, nullptr,
-                                       nullptr, 0);
-    if (up_len <= 0)
-        return std::string(name);
-    std::wstring upper(static_cast<std::size_t>(up_len), L'\0');
-    if (::LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE, wide.data(), wide_len, upper.data(), up_len, nullptr,
-                        nullptr, 0) != up_len)
-        return std::string(name);
-    std::string out = yuzu::win::from_wide(upper.data(), up_len);
-    return out.empty() ? std::string(name) : out;
-}
-
-} // namespace
-
 fsr::NameSemantics os_name_semantics() {
-    return {"windows_upcase_v1", [](std::string_view s) { return windows_upcase(s); }};
+    return {"windows_upcase_v1", [](std::string_view s) { return yuzu::shared::windows_upcase(s); }};
 }
 
 // ---- the volume ----
@@ -291,14 +260,15 @@ BlockedQueries g_blocked_queries;
 
 } // namespace
 
-/// The mount table of a Windows search. A named root: the ONE entry of the volume that holds it; a timeout or a
-/// refused worker reads as an unreadable table. The all-volumes root: an entry per volume of the host, from one
-/// bounded listing and one bounded query per volume, all inside kVolumeDiscoveryDeadline (win_rules).
+/// The mount table of a Windows search. A named root: the ONE entry of the volume that holds it; a timeout, a
+/// refused worker and a set stop flag read as an unreadable table (win_rules::named_root_mount_table). The
+/// all-volumes root: an entry per volume of the host, from one bounded listing and one bounded query per volume,
+/// all inside kVolumeDiscoveryDeadline (win_rules).
 std::optional<yuzu::shared::MountTable> os_read_mounts(const std::string& root, const std::function<bool()>& stop,
                                                        bool depth_limited) {
     if (root == fsr::kAllVolumesRoot) {
         const auto until = wr::Clock::now() + kVolumeDiscoveryDeadline;
-        // The ONE read of the volume names; the lexical gate allows this file to call it and no other.
+        // The ONE read of the volume names in this plugin; the lexical gate allows this file and the certificates Windows facts to call it.
         const auto listing = yuzu::agent::win::read_volume_names(yuzu::agent::win::kVolumeNamesDeadline);
         return wr::windows_mount_table(
             listing,
@@ -308,16 +278,12 @@ std::optional<yuzu::shared::MountTable> os_read_mounts(const std::string& root, 
             },
             kVolumeQueryDeadline, &wr::Clock::now, until, stop);
     }
-    const auto label = wr::split_label(root);
-    if (!label)
-        return std::nullopt;
-    const wr::Asked asked =
-        ask_volume(label->volume, kVolumeQueryDeadline, label->components.empty(), depth_limited);
-    if (asked.status != wr::AskStatus::answered)
-        return std::nullopt;
-    yuzu::shared::MountTable table;
-    table.entries.push_back(wr::mount_entry_of(label->volume, asked.facts));
-    return table;
+    return wr::named_root_mount_table(
+        root,
+        [depth_limited](const wr::Label& label) {
+            return ask_volume(label.volume, kVolumeQueryDeadline, label.components.empty(), depth_limited);
+        },
+        stop);
 }
 
 // ---- the leg of one unit ----

@@ -47,7 +47,7 @@ inline DeviceCiRecord make_ci_record(std::string id) {
 
 /// The widest row the wire can carry: every free-text field at the 1024-byte ingest clamp and made
 /// of 0x01 bytes, which JSON escapes to the six-byte `\u0001` (the longest form per byte), so one
-/// row serves at roughly 180 KB. `fill` picks another byte (a `"` doubles in the row's own JSON and
+/// row serves at roughly 240 KB. `fill` picks another byte (a `"` doubles in the row's own JSON and
 /// doubles again in the MCP text copy, the worst case for that copy). The numeric fields stay plain
 /// decimals. `id` is the agent_id; the byte-bound tests walk and measure rows made with it.
 inline DeviceCiRecord make_worst_case_ci_record(std::string id, char fill = '\x01') {
@@ -60,7 +60,9 @@ inline DeviceCiRecord make_worst_case_ci_record(std::string id, char fill = '\x0
           &r.primary_mac, &r.macs_summary, &r.os_name, &r.os_version, &r.os_build, &r.arch,
           &r.chassis_type, &r.chassis_serial, &r.chassis_asset_tag, &r.chassis_source,
           &r.board_vendor, &r.board_product, &r.board_serial, &r.board_source, &r.machine_id_hash,
-          &r.machine_id_algorithm, &r.machine_id_source})
+          &r.machine_id_algorithm, &r.machine_id_source, &r.os_display_version, &r.timezone,
+          &r.last_boot, &r.os_install_date, &r.directory_site, &r.encryption_summary,
+          &r.mdm_enrolled, &r.mdm_provider, &r.vm_flag, &r.hypervisor})
         *f = wide;
     r.cpu_cores = "64";
     r.cpu_threads = "128";

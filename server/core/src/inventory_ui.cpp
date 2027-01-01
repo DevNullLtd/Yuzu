@@ -862,14 +862,14 @@ std::string find_os_cell(const SoftwareFindRow& r) {
     return dash();
 }
 
-std::string find_status_pill(const std::string& status, bool comp) {
+std::string find_status_pill(const std::string& status) {
     if (status == "current")
         return "<span class=\"pill ok\">current</span>";
     if (status == "disabled")
         return "<span class=\"pill idle\" title=\"this source is switched off on the device\">"
                "disabled</span>";
-    return std::string("<span class=\"pill warn\" title=\"the last report did not confirm this ") +
-           (comp ? "component" : "install") + "\">unconfirmed</span>";
+    return "<span class=\"pill warn\" title=\"not confirmed by the last report, or the device has "
+           "sent no report for 72 h\">unconfirmed</span>";
 }
 
 std::string find_ago(std::int64_t now, std::int64_t then) {
@@ -909,12 +909,12 @@ std::string find_row_html(const SoftwareFindRow& r, bool comp, std::int64_t now)
                  ? "<span class=\"inv-grey\" title=\"not inside an application folder\">" +
                        std::string(kEm) + "</span>"
                  : find_path_cell(r.anchor_app, false);
-        h += "</td><td>" + find_status_pill(r.status, true) + "</td>";
+        h += "</td><td>" + find_status_pill(r.status) + "</td>";
     } else {
         h += "<td class=\"inv-mono\">" + (r.version.empty() ? dash() : esc(r.version)) + "</td><td>" +
              find_path_cell(r.path, false) + "</td><td class=\"inv-mono\">" +
              (r.install_type.empty() ? dash() : esc(r.install_type)) + "</td><td>" +
-             find_status_pill(r.status, false) + "</td><td>" +
+             find_status_pill(r.status) + "</td><td>" +
              (r.last_confirmed_at > 0 ? find_ago(now, r.last_confirmed_at) : dash()) + "</td>";
     }
     return h + "<td>" + synced_cell(now, r.last_synced) + "</td></tr>";
@@ -985,8 +985,9 @@ std::string find_table_head(bool comp) {
                   "after 48 h\">Last synced</th>"
                 : "<th scope=\"col\">Device</th><th scope=\"col\">OS</th><th scope=\"col\">Version"
                   "</th><th scope=\"col\">Install location</th><th scope=\"col\">Install type</th>"
-                  "<th scope=\"col\" title=\"confirmed by the device's last report, unconfirmed if it "
-                  "was not\">Status</th><th scope=\"col\" title=\"When a report last confirmed this "
+                  "<th scope=\"col\" title=\"current when the device's last report confirmed it; "
+                  "unconfirmed when it did not, or when the device has sent no report for 72 h\">"
+                  "Status</th><th scope=\"col\" title=\"When a report last confirmed this "
                   "install\">Last confirmed</th><th scope=\"col\" title=\"When the device last sent "
                   "its software inventory; amber after 48 h\">Last synced</th>";
 }
@@ -1013,7 +1014,7 @@ std::string find_cards(const SoftwareFindData& d) {
         only.status = "unconfirmed";
         h += "<div class=\"fs-apart\" role=\"note\"><div class=\"big\">" + fmt_int(t.devices_unconfirmed) +
              (t.devices_unconfirmed == 1 ? " device" : " devices") +
-             "</div><div class=\"h\">Not confirmed by their last report</div><div class=\"s2\">"
+             "</div><div class=\"h\">Not confirmed, or silent for 72 h</div><div class=\"s2\">"
              "Included in the counts above. Yuzu keeps the last known component and marks it "
              "unconfirmed.</div><button type=\"button\" class=\"inv-link\" " +
              find_get_attrs(only) + ">show only these</button></div>";

@@ -242,22 +242,23 @@ TEST_CASE("Pbkdf2Budget: per-source keys are per class (an unauthenticated hash 
     CHECK(more.ok());
 }
 
-TEST_CASE("login_sizing at the real pool sizes: caps, lanes, waiters and the boot warnings",
+TEST_CASE("login_sizing at the real pool sizes: caps, lanes and the boot warnings",
           "[pbkdf2_budget][sizing]") {
     struct Row {
         std::size_t pool;
-        int cap, bg, unauth, auth, waiters;
+        int cap, bg, unauth, auth;
         bool small, covers, crowded;
     };
     // per-source cap 4 (the default): covers the lane while the lane is <= 4.
     const Row rows[] = {
-        {6, 4, 1, 2, 1, 2, true, true, true},
-        {10, 5, 1, 2, 2, 2, true, true, false},
-        {16, 8, 2, 3, 3, 2, true, true, false},
-        {36, 9, 2, 4, 3, 4, true, true, false},
-        {48, 12, 3, 5, 4, 6, true, false, false},
-        {64, 16, 4, 6, 6, 8, false, false, false},
-        {264, 66, 4, 31, 31, 33, false, false, false},
+        {4, 4, 1, 2, 1, true, true, true}, // cap >= pool: the one row where pool_crowded is TRUE
+        {6, 4, 1, 2, 1, true, true, false},
+        {10, 5, 1, 2, 2, true, true, false},
+        {16, 8, 2, 3, 3, true, true, false},
+        {36, 9, 2, 4, 3, true, true, false},
+        {48, 12, 3, 5, 4, true, false, false},
+        {64, 16, 4, 6, 6, false, false, false},
+        {264, 66, 4, 31, 31, false, false, false},
     };
     for (const auto& r : rows) {
         INFO("pool " << r.pool);
@@ -266,7 +267,6 @@ TEST_CASE("login_sizing at the real pool sizes: caps, lanes, waiters and the boo
         CHECK(z.break_glass_lane == r.bg);
         CHECK(z.unauthenticated_lane == r.unauth);
         CHECK(z.authenticated_lane == r.auth);
-        CHECK(z.stripe_waiters == r.waiters);
         CHECK(z.small_pool == r.small);
         CHECK(z.per_source_covers_lane == r.covers);
         CHECK(z.pool_crowded == r.crowded);
@@ -275,9 +275,48 @@ TEST_CASE("login_sizing at the real pool sizes: caps, lanes, waiters and the boo
         CHECK(b.break_glass_cap() == z.break_glass_lane);
         CHECK(b.unauthenticated_cap() == z.unauthenticated_lane);
         CHECK(Pbkdf2Budget::lanes_for_cap(z.cap).authenticated == z.authenticated_lane);
+        CHECK(z.device_lane == std::min(4, std::max(1, r.cap / 8)));
+        CHECK(Pbkdf2Budget::lanes_for_cap(z.cap).device == z.device_lane);
     }
     // A per-source cap below the lane does not warn; at the lane it does.
     CHECK(yuzu::server::login_sizing(264, 31).per_source_covers_lane);
     CHECK(yuzu::server::login_sizing(264, 30).per_source_covers_lane == false);
     CHECK(yuzu::server::login_sizing(10, 1).per_source_covers_lane == false);
+}
+
+TEST_CASE("device lane: extra to the cap, one per key, rate and lane bounded (#8307)",
+          "[pbkdf2_budget][device]") {
+    using yuzu::server::Pbkdf2Refusal;
+    Pbkdf2Budget b{16}; // device lane of 2
+    b.set_device_min_interval(std::chrono::milliseconds(0));
+    {
+        auto a = b.try_acquire_device("1:aa");
+        auto again = b.try_acquire_device("1:aa");
+        auto c = b.try_acquire_device("2:bb");
+        auto full = b.try_acquire_device("3:cc");
+        CHECK(a.ok());
+        CHECK(again.refusal() == Pbkdf2Refusal::kPerPrincipal);
+        CHECK(c.ok());
+        CHECK(full.refusal() == Pbkdf2Refusal::kClassFull);
+        CHECK(b.in_flight() == 0); // outside the cap and its gauge
+    }
+    {
+        auto released = b.try_acquire_device("3:cc");
+        CHECK(released.ok());
+        // Idle entries past the interval are dropped, so the state does not grow with keys.
+        CHECK(b.device_state_count() == 1);
+    }
+    b.set_device_min_interval(std::chrono::minutes(10));
+    CHECK(b.try_acquire_device("3:cc").refusal() == Pbkdf2Refusal::kRate);
+    CHECK(b.try_acquire_device("3:dd").ok()); // the same account, another password tag
+}
+
+TEST_CASE("device lane: the generic entry refuses the device class (#8307)",
+          "[pbkdf2_budget][device]") {
+    Pbkdf2Budget b{16};
+    auto slot = b.try_acquire(yuzu::server::Pbkdf2Class::kDevice, "1:aa", "1:aa");
+    CHECK_FALSE(slot.ok());
+    CHECK(slot.refusal() == yuzu::server::Pbkdf2Refusal::kClassFull);
+    CHECK(b.in_flight() == 0);
+    CHECK(b.device_state_count() == 0);
 }

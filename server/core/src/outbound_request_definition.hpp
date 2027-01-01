@@ -31,11 +31,28 @@
 ///     only ambiguous or an assumed effect. A rule whose range holds a status outside that list and
 ///     whose outcome is not ambiguous is refused. A "rejected" verdict on a success status needs a
 ///     pointer into the body to justify it: not the empty root pointer, unless the rule also
-///     compares a literal.
+///     compares a literal. An `eq` or `in` condition on a pointer justifies it too; a `ne`, an
+///     ordered comparison or a count does not.
+///   - a response condition (OutcomeRule::when) compares a pointer or a count with literals its
+///     operator takes, and one definition reads at most kMaxConditionListsPerDefinition lists, so
+///     its lists at their longest stay within the visit budget of one response.
 ///   - the wire key (the key a receiver-dedup mutation sends so the vendor can recognise a
-///     repeat) appears only in a receiver-dedup mutation whose key is carried in the body: as a
-///     whole path segment (at most one) and once in the body at the declared pointer. A
-///     header-carrier mutation may not put it in the path (refused until a pack needs it).
+///     repeat, and a probe-and-reconcile one so a check can find the record) appears only in a
+///     mutation of one of those two classes whose key is carried in the body: as a whole path
+///     segment (at most one) and once in the body at the declared pointer. A header-carrier
+///     mutation may not put it in the path (refused until a pack needs it).
+///   - a probe-and-reconcile mutation (class ProbeReconcile) carries its wire key once in the body
+///     at the declared pointer, and may also carry it as one path segment, as a body-carried dedup
+///     key may. Its `probe` names a read of the same set that declares `matches`, checked by
+///     validate_definitions. That read has method GET, no variables, no body and exactly one key
+///     filter, which is the whole value of one query parameter; a key filter anywhere else is
+///     refused. The filter field is a plain column name (is_key_filter_field). `matches` says where
+///     the answer's array, each element's key and the vendor's record reference sit.
+///   - the request id placeholder {"$request_id":true} is a body leaf only: never a path segment, a
+///     query value or a header part, and it is allowed in a definition of any guarantee class. It
+///     stands for a value the server supplies for the vendor to store, and it is not a variable,
+///     so it has no data class and adds no wire key. Any other value of the key is refused
+///     (BadPlaceholder).
 ///   - an extraction cannot read the response header Set-Cookie, Set-Cookie2, Cookie,
 ///     Authorization, Proxy-Authorization, WWW-Authenticate or Proxy-Authenticate (any letter
 ///     case), or the whole body (an empty pointer).
@@ -110,11 +127,11 @@ enum class DefinitionFaultCode : std::uint8_t {
                            ///< second path segment is a wire key
     DuplicateId,           ///< two definitions in a set share an id
     BoundOutOfRange,       ///< a numeric bound is outside what the registry allows
-    WireKeyWithoutClass,   ///< a wire key where no receiver-dedup mutation carries it
+    WireKeyWithoutClass,   ///< a wire key where no keyed mutation carries it
     RepeatSafeOnRead,      ///< repeat_safe on a read
     LiteralWithoutPointer, ///< a rule compares a literal but names no pointer
-    RejectedOn2xxNeedsPointer, ///< "rejected" on a success status with no pointer, or the root one
-                               ///< and no literal
+    RejectedOn2xxNeedsPointer, ///< "rejected" on a success status with no pointer (or the root one
+                               ///< and no literal) and no `eq` or `in` condition on a pointer
     RuleOnAmbiguousOnlyStatus, ///< a mutation rule whose range holds a 1xx, 4xx or 5xx status not
                                ///< on the no-effect allow-list, and whose outcome is not ambiguous
     RuleOnRedirect,            ///< a mutation rule on 3xx that is neither ambiguous nor assumed
@@ -123,6 +140,11 @@ enum class DefinitionFaultCode : std::uint8_t {
                                ///< kMaxHeaderValueParts parts in a header value, or
                                ///< kMaxDefinitionsPerPack definitions in one call
     UnusedVariable,            ///< a declared variable no path, query, header or body uses
+    ProbeMatchFault,           ///< `matches` off a GET read with no variables, or a bad pointer
+    KeyFilterFault,            ///< a key filter not in its one place, not once, or a bad field
+    ProbeReferenceFault,       ///< a class ProbeReconcile `probe` that is no id or no probe read
+    ConditionFault,            ///< a response condition is not one the registry allows, a rule has
+                               ///< too many, or the definition reads too many lists
     Unimplemented,             ///< an enumerator with no validation case (the sweep catches this)
     kCount,
 };
@@ -207,6 +229,14 @@ enum class DefinitionFaultCode : std::uint8_t {
         return "too_many_entries";
     case C::UnusedVariable:
         return "unused_variable";
+    case C::ProbeMatchFault:
+        return "probe_match_fault";
+    case C::KeyFilterFault:
+        return "key_filter_fault";
+    case C::ProbeReferenceFault:
+        return "probe_reference_fault";
+    case C::ConditionFault:
+        return "condition_fault";
     case C::Unimplemented:
         return "unimplemented";
     case C::kCount:
@@ -244,7 +274,12 @@ struct VariableRef {
 };
 /// The wire key of the request (see the file comment for where it may appear).
 struct WireKeyRef {};
-using TemplatePart = std::variant<Constant, VariableRef, WireKeyRef>;
+/// The filter of a probe read: the whole value of one query parameter, rendered as `field=<wire
+/// key>` and then encoded as a query value. `field` is the vendor's column name for the key.
+struct KeyFilter {
+    std::string field;
+};
+using TemplatePart = std::variant<Constant, VariableRef, WireKeyRef, KeyFilter>;
 
 /// One variable a definition declares. The model has no optional variables. `max_len` bounds a
 /// String's bytes; `min` and `max` bound an Integer; a Boolean has no bound. Each ignores the
@@ -273,24 +308,47 @@ struct HeaderTemplate {
 /// What a rule's pointer value is compared with: JSON null, a string, an integer or a bool.
 using RuleLiteral = std::variant<std::monostate, std::string, std::int64_t, bool>;
 
+/// The elements of the list at `list` whose value at `field` (read from the element) equals
+/// `equals`.
+struct ElementMatch {
+    PackPointer list;
+    PackPointer field;
+    RuleLiteral equals;
+};
+
+/// One response condition: the value at a pointer, or the number of matching elements of a list,
+/// compared with a literal. Exactly one of `pointer` and `count` is set. `values` holds one
+/// literal, or for InSet 1 to kMaxConditionSetLiterals of one type. What each comparison means, and
+/// when one cannot be answered, is in outbound_conditions.hpp.
+struct Condition {
+    std::optional<PackPointer> pointer;
+    std::optional<ElementMatch> count;
+    ConditionOp op = ConditionOp::Equal;
+    std::vector<RuleLiteral> values;
+};
+
 /// One ordered rule: a status range (inclusive), optionally a pointer into the JSON body (and a
-/// literal the value there must equal), and the outcome when it matches.
+/// literal the value there must equal), the outcome when it matches, and optionally conditions that
+/// must all hold as well.
 struct OutcomeRule {
     std::uint16_t status_lo;
     std::uint16_t status_hi;
     std::optional<PackPointer> pointer;
     std::optional<RuleLiteral> literal;
     RuleOutcome outcome;
+    std::vector<Condition> when{};
 };
 
-/// One value to read from a response: a JSON pointer, or a response header kept as opaque text.
+/// One value to read from a response: a JSON pointer, a response header kept as opaque text, or a
+/// JSON pointer into the first element of a list that matches.
 /// At most one spec per definition is the reference to the vendor's record.
 struct ExtractionSpec {
     std::string name;
     ExtractionSource source = ExtractionSource::JsonPointer;
-    std::optional<PackPointer> pointer; ///< JsonPointer source only
+    std::optional<PackPointer> pointer; ///< JsonPointer: in the body; FirstElement: in the element
     std::string header;                 ///< ResponseHeader source only
     bool is_reference = false;
+    std::optional<ElementMatch> first; ///< FirstElement source only
 };
 
 /// Class ReceiverDedup: the vendor deduplicates on a key we send. The carrier says where.
@@ -305,7 +363,17 @@ struct ReceiverDedupDecl {
 };
 /// Class None: nothing protects a repeat; an uncertain send waits for an operator.
 struct NoGuaranteeDecl {};
-using GuaranteeDecl = std::variant<ReceiverDedupDecl, NoGuaranteeDecl>;
+/// Class ProbeReconcile: the vendor keeps no dedup key, so after an uncertain send a read named by
+/// `probe` finds the record by the wire key, which the mutation carries in its body at
+/// `body_pointer`. `settle_delay` is the wait before that check; `on_absent` is what to do when the
+/// check finds nothing.
+struct ProbeReconcileDecl {
+    PackPointer body_pointer;
+    std::string probe; ///< the id of a read with `matches` in the same set
+    std::chrono::seconds settle_delay{kMinProbeSettleDelay};
+    OnAbsent on_absent = OnAbsent::Hold;
+};
+using GuaranteeDecl = std::variant<ReceiverDedupDecl, NoGuaranteeDecl, ProbeReconcileDecl>;
 
 static_assert(std::variant_size_v<GuaranteeDecl> ==
                   static_cast<std::size_t>(GuaranteeClass::kCount),
@@ -313,9 +381,22 @@ static_assert(std::variant_size_v<GuaranteeDecl> ==
 
 /// The class a declaration belongs to.
 [[nodiscard]] inline GuaranteeClass guarantee_class(const GuaranteeDecl& decl) noexcept {
-    return std::holds_alternative<ReceiverDedupDecl>(decl) ? GuaranteeClass::ReceiverDedup
-                                                           : GuaranteeClass::None;
+    if (std::holds_alternative<ReceiverDedupDecl>(decl))
+        return GuaranteeClass::ReceiverDedup;
+    if (std::holds_alternative<ProbeReconcileDecl>(decl))
+        return GuaranteeClass::ProbeReconcile;
+    return GuaranteeClass::None;
 }
+
+/// How a probe read's answer is matched to the key. The answer holds an array at `result_pointer`
+/// (the root pointer is allowed); every element is an object whose string at `key_pointer` is the
+/// key; `reference_pointer`, when set, reads the vendor's record reference out of the one matching
+/// element. Neither of the last two may be the root pointer.
+struct ProbeMatch {
+    PackPointer result_pointer;
+    PackPointer key_pointer;
+    std::optional<PackPointer> reference_pointer;
+};
 
 // --- the definition ---------------------------------------------------------------------------
 
@@ -339,6 +420,8 @@ struct RequestDefinition {
         not_processed;                      ///< statuses that mean "the vendor did not process it"
     std::vector<ExtractionSpec> extraction; ///< mutations only
     std::optional<GuaranteeDecl> guarantee; ///< mutations only
+    /// A probe read only: a GET with no variables, named by a class ProbeReconcile mutation.
+    std::optional<ProbeMatch> matches;
 };
 
 /// Where and why a definition was refused. `definition_id` is the id when it is a valid
@@ -381,8 +464,9 @@ validate_definitions(std::span<const RequestDefinition> defs);
 /// The only statuses in 100-199 and 400-599 that, on a mutation, may be read as "the vendor did
 /// not act": a rule may map one to an outcome other than `Ambiguous`, and `not_processed` may list
 /// one except 401 and 429 (the validator refuses those two there). A change to this list raises
-/// kOutboundRegistryVersion. Every other status in those two ranges (409, 408, 425, 499 and all 1xx
-/// and 5xx among them) can only be read as ambiguous. 2xx and 3xx have their own rules.
+/// kOutboundRegistryVersion and, because it judges differently what an accepted version allows,
+/// kMinOutboundRegistryVersion. Every other status in those two ranges (409, 408, 425, 499 and all
+/// 1xx and 5xx among them) can only be read as ambiguous. 2xx and 3xx have their own rules.
 inline constexpr std::array<unsigned, 16> kNoEffectStatuses = {
     400, 401, 403, 404, 405, 406, 410, 411, 412, 413, 414, 415, 422, 428, 429, 431};
 
@@ -416,8 +500,16 @@ inline constexpr ContractRow kRowsGuaranteeClass[] = {
      "T-SWEEP guarantee class: every class validates", "T-CLS guarantee class: refusals per class"},
     {static_cast<std::uint8_t>(GuaranteeClass::None),
      "T-SWEEP guarantee class: every class validates", "T-CLS guarantee class: refusals per class"},
+    {static_cast<std::uint8_t>(GuaranteeClass::ProbeReconcile),
+     "T-SWEEP guarantee class: every class validates", "T-CLS guarantee class: refusals per class"},
 };
 static_assert(rows_complete<GuaranteeClass>(kRowsGuaranteeClass));
+
+inline constexpr ContractRow kRowsOnAbsent[] = {
+    {static_cast<std::uint8_t>(OnAbsent::Hold), "T-SWEEP on absent: every value validates",
+     "T-ABS on absent: refusals per value"},
+};
+static_assert(rows_complete<OnAbsent>(kRowsOnAbsent));
 
 inline constexpr ContractRow kRowsVariableType[] = {
     {static_cast<std::uint8_t>(VariableType::String), "T-SWEEP variable type: every type validates",

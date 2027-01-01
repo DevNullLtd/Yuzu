@@ -275,8 +275,12 @@ GENERAL_NAMES* build_san_gens(const SubjectAltNames& san) {
 }
 
 // Add an extension by NID built from a config-style string, against ctx.
+// The nconf form, not X509V3_EXT_conf_nid: that one sets an unsynchronised OpenSSL
+// static on first use, a data race when two threads issue at once (#11194). The null
+// CONF is read only for a value starting with '@'; ours are literals, eku_value() or the
+// "critical,CA:TRUE,pathlen:<n>" string of self_sign_ca.
 bool add_ext(X509* cert, X509V3_CTX* ctx, int nid, const std::string& value) {
-    X509_EXTENSION_ptr ext{X509V3_EXT_conf_nid(nullptr, ctx, nid, value.c_str())};
+    X509_EXTENSION_ptr ext{X509V3_EXT_nconf_nid(nullptr, ctx, nid, value.c_str())};
     if (!ext)
         return false;
     return X509_add_ext(cert, ext.get(), -1) == 1;
@@ -722,8 +726,8 @@ std::optional<std::vector<uint8_t>> build_crl(std::string_view ca_cert_pem,
         X509V3_CTX crlctx;
         X509V3_set_ctx(&crlctx, ca.get(), nullptr, nullptr, crl.get(), 0);
         X509V3_set_ctx_nodb(&crlctx);
-        X509_EXTENSION_ptr akid{
-            X509V3_EXT_conf_nid(nullptr, &crlctx, NID_authority_key_identifier, "keyid:always")};
+        X509_EXTENSION_ptr akid{ // the nconf form: see add_ext
+            X509V3_EXT_nconf_nid(nullptr, &crlctx, NID_authority_key_identifier, "keyid:always")};
         if (!akid || X509_CRL_add_ext(crl.get(), akid.get(), -1) != 1) {
             log_ssl_errors("build_crl akid");
             return std::nullopt;
@@ -1006,6 +1010,25 @@ bool cert_matches_key(std::string_view cert_pem, std::string_view key_pem) {
     return rc == 1;
 }
 
+bool csr_proves_cert_key(std::string_view csr_pem, std::string_view cert_pem) {
+    if (csr_pem.empty() || csr_pem.size() > kMaxCsrPemBytes || cert_pem.empty())
+        return false;
+    X509_REQ_ptr req = load_csr(csr_pem);
+    X509_ptr cert = load_cert(cert_pem);
+    if (!req || !cert) {
+        ERR_clear_error(); // caller input: nothing may stay queued for the next OpenSSL user
+        return false;
+    }
+    EVP_PKEY* req_pub = X509_REQ_get0_pubkey(req.get());  // borrowed
+    EVP_PKEY* cert_pub = X509_get0_pubkey(cert.get());    // borrowed
+    // The cheap key comparison first: the signature is checked only for a key that matches.
+    const bool ok = req_pub && cert_pub && EVP_PKEY_eq(req_pub, cert_pub) == 1 &&
+                    X509_REQ_verify(req.get(), req_pub) == 1;
+    if (!ok)
+        ERR_clear_error();
+    return ok;
+}
+
 bool cert_is_ca(std::string_view cert_pem) {
     X509_ptr cert = load_cert(cert_pem);
     if (!cert) {
@@ -1104,6 +1127,10 @@ bool verify_chain(std::string_view, std::string_view) {
     return false;
 }
 bool cert_matches_key(std::string_view, std::string_view) {
+    (void)unavailable();
+    return false;
+}
+bool csr_proves_cert_key(std::string_view, std::string_view) {
     (void)unavailable();
     return false;
 }

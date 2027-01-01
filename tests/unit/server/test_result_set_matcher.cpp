@@ -9,11 +9,16 @@
  * server maintenance thread is a thin caller; this is where the rule lives.
  */
 
+#include "../../../agents/plugins/antivirus/src/antivirus_parsers.hpp" // the rows the plugin writes
+#include "../../../agents/plugins/processes/src/processes_rows.hpp" // the rows the plugin writes
 #include "result_set_matcher.hpp"
 #include "agent.pb.h"
 #include "live_model.hpp"
 #include "result_parsing.hpp"
 #include "unverified_frame_registry.hpp"
+#include "bundled_content.hpp" // kBundledDefinitions
+
+#include <inventory_status_row.hpp>
 
 #include <catch2/catch_test_macros.hpp>
 #include <nlohmann/json.hpp>
@@ -349,9 +354,8 @@ TEST_CASE("matcher: a JSON unsigned cell above INT64_MAX is not read as its int6
 }
 
 // ── declared-column matcher over plain pipe rows ─────────────────────────────
-// A plugin that is neither echo nor JSON (security.certificates.list) writes a header row
-// then pipe rows; the column is resolved from the definition's declared names, which admission
-// stores in the matcher (bind_declared_columns).
+// A plugin that is neither echo nor JSON writes a header row then pipe rows; the column is resolved from the
+// definition's declared names, which admission stores in the matcher (bind_declared_columns).
 namespace {
 const char* kCertSchema =
     R"([{"name":"subject","type":"string"},{"name":"issuer","type":"string"},)"
@@ -648,17 +652,22 @@ TEST_CASE("matcher: search_dir 0.5.0 result rows are data rows; trailer, count a
 }
 
 TEST_CASE("matcher: partialWhenConstrained is bound from the definition only and marks only a "
-          "CONSTRAINED answer unresolved (#6478)",
+          "degraded answer unresolved (#6478)",
           "[result_set][matcher]") {
     nlohmann::json m{{"column", "path"}, {"op", "eq"}, {"value", "/tmp/absent"}};
     bind_declared_columns(m, kSearchDir050Schema, "files");
     CHECK(m["partial_when_constrained"] == true);
-    // Who matches is unchanged; only a CONSTRAINED (4) answer is unresolved. 0 is a row with no
-    // typed status (an agent older than the bounded walk, a legacy row), 1 OK, 2 and 3 the others.
+    // Who matches is unchanged; an UNAVAILABLE (2), PERMISSION_DENIED (3) or CONSTRAINED (4)
+    // answer is unresolved. 0 is a row with no typed status and 1 is OK.
     CHECK_FALSE(response_matches(m.dump(), kOk, "total_matches|0"));
+    CHECK(kPluginResultUnavailable == 2);
+    CHECK(kPluginResultPermissionDenied == 3);
     CHECK(kPluginResultConstrained == 4);
-    CHECK(constrained_answer_is_unresolved(m.dump(), 4));
-    for (int status : {0, 1, 2, 3, 5}) {
+    for (int status : {2, 3, 4}) {
+        CAPTURE(status);
+        CHECK(constrained_answer_is_unresolved(m.dump(), status));
+    }
+    for (int status : {0, 1, 5}) {
         CAPTURE(status);
         CHECK_FALSE(constrained_answer_is_unresolved(m.dump(), status));
     }
@@ -807,7 +816,7 @@ TEST_CASE("matcher: one parsed matcher answers every row as the one-shot predica
     // The table is not one-sided: each question is answered yes somewhere in it, and no elsewhere.
     CHECK(members == 49);
     CHECK(lacking == 12);
-    CHECK(unresolved == 1);
+    CHECK(unresolved == 3);
 }
 
 TEST_CASE("matcher: `in` matches a cell equal to a value_set entry byte for byte (#6478)",
@@ -1670,4 +1679,230 @@ TEST_CASE("matcher: a partial processes.detail answer with no matching process i
     bind_declared_columns(m, kProcessDetailSchema, "processes");
     CHECK_FALSE(response_matches(m.dump(), kOk, kProcessSummaryRow));
     CHECK(constrained_answer_is_unresolved(m.dump(), kPluginResultConstrained));
+}
+
+// device.wifi.connected opts in to partialWhenConstrained (tests/test_wifi_definition.py pins it
+// on the shipped definition), so a read that did not complete is not a clean non-member. A literal
+// copy of the column names.
+TEST_CASE("matcher: a partial wifi.connected answer with no matching channel is unresolved",
+          "[result_set][matcher]") {
+    nlohmann::json m{{"column", "channel"}, {"op", "eq"}, {"value", "36"}};
+    bind_declared_columns(
+        m,
+        R"({"partialWhenConstrained":true,)"
+        R"("columns":[{"name":"row_kind","type":"string","discriminator":true},)"
+        R"({"name":"ssid"},{"name":"signal"},{"name":"security"},{"name":"bssid"},)"
+        R"({"name":"interface_or_channel"},{"name":"channel"},{"name":"noise_dbm"}]})",
+        "wifi");
+
+    CHECK(response_matches(m.dump(), kOk,
+                           "connected|lab|80|WPA2-Personal|AA:BB:CC:DD:EE:FF|wlan0|36|-"));
+
+    // A capped or abandoned read: no match, and unresolved under CONSTRAINED.
+    CHECK_FALSE(response_matches(m.dump(), kOk,
+                                 "connected|unknown|Wi-Fi connection state could not be "
+                                 "determined|0|none|none|-|-"));
+    CHECK(constrained_answer_is_unresolved(m.dump(), kPluginResultConstrained));
+    CHECK(constrained_answer_is_unresolved(m.dump(), kPluginResultUnavailable));
+
+    // A disconnected station carries no CONSTRAINED status: a clean non-match.
+    CHECK_FALSE(response_matches(m.dump(), kOk, "connected|none|Not connected|0|none|none|-|-"));
+    CHECK_FALSE(constrained_answer_is_unresolved(m.dump(), 0));
+}
+
+// processes.list_hashed and list_tree rows as the plugin formats them, against literal copies of
+// the two definitions' column names; tests/test_processes_definition.py pins both copies.
+namespace {
+const char* kListHashedSchema =
+    R"({"columns":[{"name":"row_kind","type":"string","discriminator":true},)"
+    R"({"name":"pid"},{"name":"name"},{"name":"sha256"},{"name":"path"}]})";
+const char* kListTreeSchema =
+    R"({"columns":[{"name":"row_kind","type":"string","discriminator":true},)"
+    R"({"name":"pid"},{"name":"ppid"},{"name":"name"},{"name":"sha256"},{"name":"path"}]})";
+
+const char* kListSchema =
+    R"({"columns":[{"name":"row_kind","type":"string","discriminator":true},)"
+    R"({"name":"pid"},{"name":"name"}]})";
+const char* kQuerySchema =
+    R"({"columns":[{"name":"row_kind","type":"string","discriminator":true},)"
+    R"({"name":"pid"},{"name":"name"}]})";
+
+bool hashed_matches(const char* schema, const std::string& column, const std::string& value,
+                    std::string_view output) {
+    nlohmann::json m{{"column", column}, {"op", "eq"}, {"value", value}};
+    bind_declared_columns(m, schema, "processes");
+    return response_matches(m.dump(), kOk, output);
+}
+} // namespace
+
+TEST_CASE("matcher: processes.list_hashed and list_tree columns bind on the rows the plugin writes",
+          "[result_set][matcher]") {
+    const std::string hashed = yuzu::processes::format_hashed_row(4242, "nginx", "ab12", "/usr/sbin/nginx");
+    CHECK(hashed_matches(kListHashedSchema, "name", "nginx", hashed));
+    CHECK(hashed_matches(kListHashedSchema, "pid", "4242", hashed));
+    CHECK(hashed_matches(kListHashedSchema, "path", "/usr/sbin/nginx", hashed));
+    CHECK_FALSE(hashed_matches(kListHashedSchema, "name", "sshd", hashed));
+    const std::string tree = yuzu::processes::format_tree_row(4242, 1, "nginx", "ab12", "/usr/sbin/nginx");
+    CHECK(hashed_matches(kListTreeSchema, "name", "nginx", tree));
+    CHECK(hashed_matches(kListTreeSchema, "ppid", "1", tree));
+    CHECK_FALSE(hashed_matches(kListTreeSchema, "ppid", "2", tree));
+}
+
+TEST_CASE("matcher: processes.list and query columns bind on the rows the plugin writes",
+          "[result_set][matcher]") {
+    const std::string row = yuzu::processes::format_query_row(4242, "nginx");
+    CHECK(hashed_matches(kListSchema, "name", "nginx", row));
+    CHECK(hashed_matches(kListSchema, "pid", "4242", row));
+    CHECK_FALSE(hashed_matches(kListSchema, "name", "sshd", row));
+    const std::string found = "found|true\n" + row;
+    CHECK(hashed_matches(kQuerySchema, "name", "nginx", found));
+    CHECK(hashed_matches(kQuerySchema, "pid", "4242", found));
+    CHECK_FALSE(hashed_matches(kQuerySchema, "name", "sshd", found));
+    // The two-field found row is narrower than the declaration: no column matcher reads it.
+    CHECK_FALSE(hashed_matches(kQuerySchema, "row_kind", "found", found));
+    CHECK_FALSE(hashed_matches(kQuerySchema, "pid", "true", found));
+    CHECK_FALSE(hashed_matches(kQuerySchema, "row_kind", "found", "found|false"));
+}
+
+// The shipped disk-encryption definition, bound as admission binds it, over the rows the plugin writes.
+#include "bundled_content.hpp" // kBundledDefinitions
+
+namespace {
+std::string bind_encryption_matcher(nlohmann::json m) {
+    for (const auto& raw : yuzu::server::kBundledDefinitions) {
+        const auto envelope = nlohmann::json::parse(raw);
+        if (envelope.at("id") == "security.encryption.state")
+            bind_declared_columns(m, envelope.at("result_schema").get<std::string>(), "bitlocker");
+    }
+    return m.dump();
+}
+
+std::string encryption_matcher(const std::string& column, const std::string& value) {
+    return bind_encryption_matcher({{"column", column}, {"op", "eq"}, {"value", value}});
+}
+} // namespace
+
+TEST_CASE("matcher: encryption columns bind on the rows the plugin writes",
+          "[result_set_matcher][declared_columns][bitlocker]") {
+    const std::string rows = "status|state|supported|-\n"
+                             "encryption|C:|encrypted|xts_aes_128\n"
+                             "encryption|D:|not_encrypted|-";
+
+    CHECK(response_matches(encryption_matcher("state", "not_encrypted"), kOk, rows));
+    CHECK(response_matches(encryption_matcher("method", "xts_aes_128"), kOk, rows));
+    CHECK_FALSE(response_matches(encryption_matcher("state", "suspended"), kOk, rows));
+    // the status row is as wide as a volume row: only the discriminator column reads it
+    CHECK(response_matches(encryption_matcher("row_kind", "status"), kOk, rows));
+    CHECK_FALSE(response_matches(encryption_matcher("state", "supported"), kOk, rows));
+    CHECK_FALSE(response_matches(encryption_matcher("volume", "state"), kOk, rows));
+    CHECK_FALSE(response_matches(encryption_matcher("method", "-"), kOk,
+                                 "status|state|supported|-\nencryption|C:|encrypted|xts_aes_128"));
+    for (const char* level : {"constrained", "unsupported"}) {
+        CAPTURE(level);
+        CHECK_FALSE(response_matches(encryption_matcher("state", level), kOk,
+                                     "status|state|" + std::string(level) + "|bitlocker:access_denied"));
+    }
+    // a `status` row of another shape is data
+    CHECK(response_matches(encryption_matcher("volume", "E:"), kOk, "status|E:|other|-"));
+    CHECK(constrained_answer_is_unresolved(encryption_matcher("state", "not_encrypted"),
+                                           kPluginResultConstrained));
+}
+
+TEST_CASE("quantified matchers read only the discriminator on typed status rows",
+          "[result_set][matcher][quantified][bitlocker]") {
+    const auto any = [](const std::string& column, const std::string& value) {
+        return bind_encryption_matcher({
+            {"kind", "any"},
+            {"where", {{"column", column}, {"op", "eq"}, {"value", value}}}
+        });
+    };
+    const auto status = any("row_kind", "status");
+    const auto state = any("state", "supported");
+    CHECK(response_matches(status, kOk, "status|state|supported|-"));
+    CHECK_FALSE(response_matches(state, kOk, "status|state|supported|-"));
+    const nlohmann::json encrypted = {{"column", "state"}, {"op", "eq"}, {"value", "encrypted"}};
+    const auto negated = bind_encryption_matcher({{"kind", "any"}, {"where", {{"not", encrypted}}}});
+    CHECK_FALSE(response_matches(negated, kOk, "status|state|supported|-"));
+    CHECK_FALSE(response_matches(any("volume", "state"), kOk, "status|state|constrained|-"));
+    CHECK_FALSE(response_matches(any("method", "-"), kOk, "status|state|unsupported|-"));
+    CHECK(response_matches(any("volume", "E:"), kOk, "status|E:|other|-"));
+    CHECK(response_matches(any("state", "encrypted"), kOk,
+                           "status|state|supported|-\nencryption|C:|encrypted|xts_aes_128"));
+}
+
+// The shipped antivirus definitions, bound as admission binds them, over the rows the plugin writes.
+namespace {
+std::string antivirus_matcher(std::string_view definition, const std::string& column,
+                              const std::string& value) {
+    nlohmann::json m{{"column", column}, {"op", "eq"}, {"value", value}};
+    for (const auto& raw : yuzu::server::kBundledDefinitions) {
+        const auto envelope = nlohmann::json::parse(raw);
+        if (envelope.at("id") == definition)
+            bind_declared_columns(m, envelope.at("result_schema").get<std::string>(), "antivirus");
+    }
+    return m.dump();
+}
+} // namespace
+
+TEST_CASE("matcher: the shipped antivirus definitions bind the plugin's rows",
+          "[result_set][matcher]") {
+    namespace av = yuzu::antivirus;
+    using yuzu::shared::StatusLevel;
+    const std::string products =
+        yuzu::shared::format_status_row("products", StatusLevel::supported, "") + "\n" +
+        *av::format_av_product_row("Windows Defender", "active");
+    const std::string status =
+        yuzu::shared::format_status_row("status", StatusLevel::supported, "") + "\n" +
+        av::format_av_status_row("disabled", "2026-09-06");
+    const auto id = [](const char* name) { return std::string("security.antivirus.") + name; };
+
+    CHECK(response_matches(antivirus_matcher(id("products"), "name", "Windows Defender"), kOk,
+                           products));
+    CHECK(response_matches(antivirus_matcher(id("products"), "state", "active"), kOk, products));
+    // The status row is one field wider than declared: never a data row.
+    CHECK_FALSE(response_matches(antivirus_matcher(id("products"), "name", "products"), kOk,
+                                 products));
+    for (const char* name : {"defender_status", "xprotect_status"}) {
+        CAPTURE(name);
+        const auto off = antivirus_matcher(id(name), "value", "disabled");
+        // Detail rows are as wide as the columns, so a column matcher reads them.
+        CHECK(response_matches(antivirus_matcher(id(name), "value", "5380"), kOk,
+                               "definition_version|5380|-"));
+        CHECK(response_matches(off, kOk, status));
+        CHECK_FALSE(response_matches(antivirus_matcher(id(name), "value", "enabled"), kOk, status));
+        // A read that did not complete is unresolved, not a clean non-match.
+        const auto unread = yuzu::shared::format_status_row("status", StatusLevel::constrained,
+                                                            "defender:no_status_instance");
+        CHECK_FALSE(response_matches(off, kOk, unread));
+        CHECK(constrained_answer_is_unresolved(off, kPluginResultConstrained));
+    }
+}
+
+TEST_CASE("matcher: every cell of a windows_updates installed row binds its declared column",
+          "[result_set][matcher]") {
+    // device.windows_updates.installed: the kind cell is declared as the row discriminator, so the
+    // five-cell row splits at every pipe rather than into the plugin's two-cell key and remainder.
+    constexpr const char* kSchema =
+        R"({"columns":[{"name":"row_kind","type":"string","discriminator":true},)"
+        R"({"name":"identifier","type":"string"},{"name":"description","type":"string"},)"
+        R"({"name":"install_date","type":"string"},{"name":"source","type":"string"}]})";
+    const auto hit = [](const char* column, const char* value) {
+        nlohmann::json m{{"column", column}, {"op", "eq"}, {"value", value}};
+        bind_declared_columns(m, kSchema, "windows_updates");
+        return response_matches(m.dump(), kOk, "package|bash|5.2-1|2026-09-01T10:22:31Z|dpkg");
+    };
+    CHECK(hit("row_kind", "package"));
+    CHECK(hit("identifier", "bash"));
+    CHECK(hit("description", "5.2-1"));
+    CHECK(hit("install_date", "2026-09-01T10:22:31Z"));
+    CHECK(hit("source", "dpkg"));
+    CHECK_FALSE(hit("source", "rpm"));
+
+    // The row a failed or empty read writes is narrower than the declaration: no matcher reads it.
+    const std::string failed = "status|none|package database unavailable: dpkg_list:unreadable";
+    for (auto m : {nlohmann::json{{"column", "identifier"}, {"op", "exists"}},
+                   nlohmann::json{{"column", "row_kind"}, {"op", "eq"}, {"value", "package"}}}) {
+        bind_declared_columns(m, kSchema, "windows_updates");
+        CHECK_FALSE(response_matches(m.dump(), kOk, failed));
+    }
 }

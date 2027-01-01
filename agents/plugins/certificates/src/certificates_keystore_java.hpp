@@ -34,6 +34,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace yuzu::certificates_keystore {
@@ -122,26 +123,27 @@ private:
     bool ok_ = true;
 };
 
+/// What one certificate record came to. No certificate and neither flag set: the read ran off the end.
+struct CertRead {
+    std::optional<StoreCert> cert;
+    bool foreign = false; ///< a certificate of another type was skipped
+    bool capped = false;  ///< the budget refused the certificate
+};
+
 /// A certificate as the Java layouts write it: its type name, a four-byte length and the bytes. Only an X.509
-/// certificate is taken; another type is skipped by its length and noted in `tally`. Returns false when the read ran
-/// off the end. An X.509 certificate is one object of `budget`, charged with its octets.
-inline bool read_cert(ByteReader& r, bool typed, std::vector<StoreCert>& into, CertTally& tally,
-                      ::yuzu::shared::cert::Budget& budget) {
+/// certificate is taken; another type is skipped by its length. An X.509 certificate is one object of `budget`,
+/// charged with its octets.
+[[nodiscard]] inline CertRead read_cert(ByteReader& r, bool typed, ::yuzu::shared::cert::Budget& budget) {
     const bool x509 = !typed || r.utf() == "X.509";
     const std::size_t at = r.pos();
     const auto der = r.take(r.u32());
     if (!r.ok())
-        return false;
-    if (!x509) {
-        tally.foreign = true;
-        return true;
-    }
-    if (!budget.admit_object(der.size())) {
-        tally.capped = true;
-        return true;
-    }
-    into.push_back({at + 4, der});
-    return true;
+        return {};
+    if (!x509)
+        return {.foreign = true};
+    if (!budget.admit_object(der.size()))
+        return {.capped = true};
+    return {.cert = StoreCert{at + 4, der}};
 }
 
 } // namespace detail
@@ -160,20 +162,25 @@ struct JavaStore {
 
 inline constexpr std::size_t kJavaDigestBytes = 20;
 
-/// The layout of a JKS (magic 0xFEEDFEED) or JCEKS (0xCECECECE) file; nullopt when `bytes` is neither or its
-/// version is not 1 or 2.
+/// The four leading bytes of a JKS file and of a JCEKS file: the one spelling, read by the layout reader and by the
+/// scan's format sniff.
+inline constexpr std::string_view kJksMagic = "\xFE\xED\xFE\xED";
+inline constexpr std::string_view kJceksMagic = "\xCE\xCE\xCE\xCE";
+
+/// The layout of a JKS or JCEKS file; nullopt when `bytes` is neither or its version is not 1 or 2.
 [[nodiscard]] inline std::optional<JavaStore> read_java_store(std::span<const unsigned char> bytes,
                                                               ::yuzu::shared::cert::Budget& budget) {
     detail::ByteReader r(bytes);
-    const auto magic = r.u32();
-    if (!r.ok() || (magic != 0xFEEDFEEDu && magic != 0xCECECECEu))
+    const auto lead = r.take(4);
+    const std::string_view magic(reinterpret_cast<const char*>(lead.data()), lead.size());
+    if (!r.ok() || (magic != kJksMagic && magic != kJceksMagic))
         return std::nullopt;
     const auto version = r.u32();
     const auto count = r.u32();
     if (!r.ok() || (version != 1 && version != 2))
         return std::nullopt;
     JavaStore out;
-    out.jceks = magic == 0xCECECECEu;
+    out.jceks = magic == kJceksMagic;
     const bool typed = version == 2; // version 1 has no certificate type name: X.509 is implied
     for (std::uint32_t i = 0; i < count; ++i) {
         if (!budget.step()) {
@@ -188,14 +195,21 @@ inline constexpr std::size_t kJavaDigestBytes = 20;
             out.end = StoreEnd::truncated;
             return out;
         }
+        const auto take_cert = [&] {
+            const auto got = detail::read_cert(r, typed, budget);
+            if (got.cert)
+                entry.certs.push_back(*got.cert);
+            out.tally.foreign |= got.foreign;
+            out.tally.capped |= got.capped;
+        };
         if (tag == 1) { // a private key entry: the protected key is skipped by its length, the chain is public
             entry.key_entry = true;
             (void)r.take(r.u32());
             const auto chain = r.u32();
             for (std::uint32_t c = 0; c < chain && r.ok() && !out.tally.capped; ++c)
-                detail::read_cert(r, typed, entry.certs, out.tally, budget);
+                take_cert();
         } else if (tag == 2) { // a trusted certificate
-            detail::read_cert(r, typed, entry.certs, out.tally, budget);
+            take_cert();
         } else { // a JCEKS secret key (a serialised object of unknown length), or a tag nothing writes
             out.end = StoreEnd::unsupported_entry;
             return out;

@@ -180,10 +180,12 @@ struct HardwareListPage {
 
 /// One CI row. String `ci_*` sentinels ("" or "unknown") normalise to JSON `null` —
 /// the JSON reader has no `ci_disp()`, so "not yet synced" must be explicit.
-[[nodiscard]] nlohmann::json hardware_row_json(const InventoryDeviceRow& row);
+[[nodiscard]] nlohmann::json hardware_row_json(const InventoryDeviceRow& row, std::int64_t now_ms);
 
+/// `now_ms` (epoch milliseconds) is the clock each row's `status` is derived against.
 [[nodiscard]] nlohmann::json hardware_list_json(const HardwareListPage& page, bool ci_degraded,
-                                                std::size_t devices_omitted, bool tags_degraded = false);
+                                                std::size_t devices_omitted, bool tags_degraded,
+                                                std::int64_t now_ms);
 
 /// What a `CiDetailFn` caller asks the record composition to read (#7162; it replaced a
 /// `bool with_sections`). `WithSections` reads the v2 per-section statuses and rows in the SAME
@@ -392,6 +394,13 @@ inline constexpr std::array<int, 3> kSyncNowMinAgentVersion{0, 13, 1};
 inline constexpr std::chrono::hours kHardwareRosterWindow{24 * 30};
 inline constexpr std::int64_t kHardwareStaleAfterMs = 2LL * 24 * 60 * 60 * 1000;
 
+/// The device record's and list row's `status`: "current" when the device was heard from
+/// (`InventoryDeviceRow::last_seen_ms`) within software_list::kRowUnconfirmedAfterS, the window
+/// the software rows use, else "unconfirmed" (also for an unknown time, <= 0). Separate from the
+/// 48 h `stale` flag above.
+[[nodiscard]] std::string_view derive_device_status(std::int64_t last_seen_ms,
+                                                    std::int64_t now_ms) noexcept;
+
 // ── #5531: the store-to-bit mappings, pure so a revert is visible to a unit test ──
 
 /// Failed read -> `roster_degraded` + `ci_degraded` + `tags_degraded` (no enrichment of an
@@ -483,7 +492,17 @@ enum class HardwareCiRead {
 /// (a blank or "unknown" value is null; a v2 scalar the agent could not read is null), WITHOUT
 /// `sections`. `hardware_ci_json` builds `ci` from this plus `sections`, and the bulk CI page
 /// (`hardware_ci_page_model.hpp`) uses it alone, so the two cannot disagree on a field.
+/// Eight derived keys are always present (null when no rule or table row produced the value):
+/// `device_type`, `cpu_family`, `cpu_generation` (an integer) and `marketing_name`, each with a
+/// `<name>_source` that is `derived` exactly when the value is non-null. They are computed here
+/// at read time from the served `chassis_type`, `model` and `cpu_model`; they are not stored, not
+/// covered by `content_hash` or `changed_at`, and never read or change a section.
+/// `vm_role` is derived the same way: see `derive_vm_role`.
 [[nodiscard]] nlohmann::json hardware_ci_scalars_json(const DeviceCiRecord& ci);
+
+/// The role of a device: "physical" (`vm_flag` "no"), "cloud_pc" (`vm_flag` "yes" and `model`
+/// contains "Cloud PC" or "Windows 365"), "vm" (any other "yes") or "unknown" (no vm_flag).
+[[nodiscard]] std::string_view derive_vm_role(std::string_view vm_flag, std::string_view model);
 
 /// `ci.sections` of `hardware_ci_json`: one `{kind, status, reason, source, complete, rows}` entry
 /// per section the device reported, in registry order. `status`/`reason` are the served verdict

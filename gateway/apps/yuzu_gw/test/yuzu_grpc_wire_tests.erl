@@ -63,6 +63,11 @@ plaintext_test_() ->
          {"a thrown grpc_error (yuzu_grpc_stream:error/2) is its status", fun() -> unary_throw(State) end},
          {"a message with percent and CRLF survives the trailers", fun() -> unary_message_encoding(State) end},
          {"a bad return is INTERNAL", fun() -> unary_bad_return(State) end},
+         {"extra trailer fields of an error status arrive in a trailers-only response; "
+          "unsafe ones are left out", fun() -> unary_extra_trailers(State) end},
+         {"extra trailer fields of an error status after a message arrive in the trailers",
+          fun() -> stream_extra_trailers(State) end},
+         {"statuses without extra fields carry none", fun() -> no_extra_trailers(State) end},
          {"an unexported method is UNIMPLEMENTED and runs nothing", fun() -> unimplemented(State) end},
          {"server-stream: N messages then status 0", fun() -> stream_messages(State) end},
          {"server-stream: no messages is status 0", fun() -> stream_empty(State) end},
@@ -198,6 +203,74 @@ unary_message_encoding(#{chan := Chan}) ->
 
 unary_bad_return(#{chan := Chan}) ->
     ?assertMatch({error, {<<"13">>, _}, _}, heartbeat(Chan, <<"badreturn">>)).
+
+%% The response to one Heartbeat with Command, read with gun so that every
+%% field of the response is seen: {HeadersOrTrailers, HowItEnded}.
+raw_heartbeat(Port, Command) ->
+    raw_call(Port, ?HEARTBEAT,
+             agent_pb:encode_msg(#{session_id => Command}, 'yuzu.agent.v1.HeartbeatRequest')).
+
+raw_call(Port, Path, Message) ->
+    {ok, Conn} = gun:open("localhost", Port, #{protocols => [http2], retry => 0}),
+    try
+        {ok, http2} = gun:await_up(Conn, 5000),
+        Ref = gun:post(Conn, Path, [{<<"content-type">>, <<"application/grpc">>},
+                                    {<<"te">>, <<"trailers">>}],
+                       yuzu_grpc_frame:encode(Message)),
+        raw_end(Conn, Ref)
+    after
+        gun:close(Conn)
+    end.
+
+raw_end(Conn, Ref) ->
+    case gun:await(Conn, Ref, 5000) of
+        {response, fin, 200, Headers} -> {Headers, trailers_only};
+        {response, nofin, 200, _Headers} -> raw_end(Conn, Ref);
+        {data, nofin, _} -> raw_end(Conn, Ref);
+        {trailers, Trailers} -> {Trailers, trailers}
+    end.
+
+-define(HINT_KEPT, [{<<"x-yuzu-retry-after-ms">>, <<"5000">>}, {<<"x-stub-note">>, <<"kept">>}]).
+%% The gRPC retry design's pushback field is among the ones left out: a handler
+%% may attach fields of its own only.
+-define(HINT_DROPPED, [<<"grpc-retry-pushback-ms">>, <<"Bad Name">>, <<"bad name">>,
+                       <<"x-stub-break">>, <<"set-cookie">>]).
+
+assert_hint_fields(Fields) ->
+    [?assertEqual({K, V}, lists:keyfind(K, 1, Fields)) || {K, V} <- ?HINT_KEPT],
+    [?assertEqual(false, lists:keyfind(K, 1, Fields)) || K <- ?HINT_DROPPED],
+    %% The handler's own grpc-status and content-type did not replace the
+    %% layer's, and each is there once.
+    ?assertEqual([<<"14">>], [V || {<<"grpc-status">>, V} <- Fields]),
+    ?assertEqual([<<"busy">>], [V || {<<"grpc-message">>, V} <- Fields]),
+    ?assertEqual([], [V || {<<"content-type">>, V} <- Fields, V =/= <<"application/grpc">>]).
+
+unary_extra_trailers(#{port := Port}) ->
+    [begin
+         {Fields, How} = raw_heartbeat(Port, Command),
+         ?assertEqual(trailers_only, How),
+         assert_hint_fields(Fields)
+     end || Command <- [<<"err_hint">>, <<"throw_hint">>]],
+    %% Extra fields that are no map: the status, and nothing else of the handler's.
+    {Bad, trailers_only} = raw_heartbeat(Port, <<"err_hint_bad">>),
+    ?assertEqual({<<"grpc-status">>, <<"14">>}, lists:keyfind(<<"grpc-status">>, 1, Bad)),
+    ?assertEqual(false, lists:keyfind(<<"x-yuzu-retry-after-ms">>, 1, Bad)).
+
+stream_extra_trailers(#{port := Port}) ->
+    {Fields, How} = raw_call(Port, ?EXECUTE,
+                             agent_pb:encode_msg(#{action => <<"count_err_hint">>},
+                                                 'yuzu.agent.v1.CommandRequest')),
+    ?assertEqual(trailers, How),
+    assert_hint_fields(Fields).
+
+no_extra_trailers(#{port := Port}) ->
+    [begin
+         {Fields, _} = raw_heartbeat(Port, Command),
+         ?assertEqual({<<"grpc-status">>, Status}, lists:keyfind(<<"grpc-status">>, 1, Fields)),
+         ?assertEqual([], [K || {K, _} <- Fields,
+                                K =:= <<"x-yuzu-retry-after-ms">> orelse K =:= <<"x-stub-note">>])
+     end || {Command, Status} <- [{<<"ok">>, <<"0">>}, {<<"err5">>, <<"5">>},
+                                  {<<"throw12">>, <<"12">>}, {<<"badreturn">>, <<"13">>}]].
 
 unimplemented(#{chan := Chan}) ->
     yuzu_grpc_stub_svc:reset(),

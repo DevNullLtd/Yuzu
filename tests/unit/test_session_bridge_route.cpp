@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <ranges>
 #include <string>
 #include <vector>
 
@@ -159,6 +160,66 @@ TEST_CASE("session route: declaration validation", "[session_bridge][route]") {
     CHECK(says(validate_session_declarations(&null_table.descriptor).value_or(""), "null"));
 }
 
+TEST_CASE("session route: a collector no action names is a standing collector",
+          "[session_bridge][route][standing]") {
+    Tables t;
+    const auto d = session_declarations(t.get());
+    CHECK_FALSE(is_standing_collector(d, d.collectors[0])); // "survey" is named by action "ask"
+
+    // A standing collector: one no session action names, with its switch and its read action.
+    Tables s;
+    s.actions = {"ask", "local", "ask_result", "ask_cancel", "tick_result", "tick_switch", nullptr};
+    s.collectors.push_back({"tick", kWin, collect, "tick_result", "tick_switch"});
+    const auto sd = session_declarations(s.get());
+    CHECK_FALSE(validate_session_declarations(s.get()).has_value());
+    CHECK_FALSE(is_standing_collector(sd, sd.collectors[0]));
+    CHECK(is_standing_collector(sd, sd.collectors[1]));
+
+    // Without a switch action it is refused with the fixed text.
+    CHECK(says(refusal([](Tables& x) {
+                   x.actions = {"ask", "local", "ask_result", "ask_cancel", "tick_result", nullptr};
+                   x.collectors.push_back({"tick", kWin, collect, "tick_result", nullptr});
+               }),
+               "a standing collector needs a switch action"));
+
+    // A named collector may still go without a cancel action (the first case of the validation test).
+    CHECK(refusal([](Tables& x) { x.collectors[0].cancel_action = nullptr; }).empty());
+}
+
+TEST_CASE("session route: a standing collector's actions route to the bridge",
+          "[session_bridge][route][standing]") {
+    Tables s;
+    s.actions = {"ask", "local", "ask_result", "ask_cancel", "tick_result", "tick_switch", nullptr};
+    s.collectors.push_back({"tick", kWin, collect, "tick_result", "tick_switch"});
+    const auto* desc = s.get();
+    const auto d = session_declarations(desc);
+    CHECK(decide_route(desc, "tick_result", false, kWin, RouteMode::daemon) ==
+          RouteKind::stream_result);
+    CHECK(decide_route(desc, "tick_switch", false, kWin, RouteMode::daemon) ==
+          RouteKind::stream_cancel);
+    // Another OS gives them no role.
+    CHECK(decide_route(desc, "tick_switch", false, kLin, RouteMode::daemon) ==
+          RouteKind::in_process);
+    CHECK(find_collector_for_action(d, "tick_result", kWin) == &d.collectors[1]);
+    CHECK(find_collector_for_action(d, "tick_switch", kWin) == &d.collectors[1]);
+    CHECK(find_collector_for_action(d, "tick_switch", kLin) == nullptr);
+    CHECK(find_collector_for_action(d, "local", kWin) == nullptr);
+}
+
+TEST_CASE("session route: ABI 3 and 4 descriptors never read a standing table",
+          "[session_bridge][route][standing]") {
+    // A standing collector is read only where the session tables are (ABI 5 and above).
+    Tables s;
+    s.collectors.push_back({"tick", kWin, collect, "tick_result", nullptr});
+    for (const std::uint32_t abi : {3u, 4u}) {
+        const auto* desc = s.get();
+        YuzuPluginDescriptor old = *desc;
+        old.abi_version = abi;
+        CHECK_FALSE(validate_session_declarations(&old).has_value());
+        CHECK(session_declarations(&old).collectors.empty());
+    }
+}
+
 TEST_CASE("session route: one routing role per action and OS", "[session_bridge][route]") {
     CHECK(says(refusal([](Tables& t) {
                    t.session_actions.push_back({"ask", kWin, 30, nullptr});
@@ -273,22 +334,35 @@ TEST_CASE("select_targets: session_user matches the macOS short name by ASCII fo
     SessionListing mac;
     mac.state = ListingState::usable;
     mac.targets = {{100015, "kim", "uid:501"}, {100031, "sam", "uid:502"}};
-    const auto named = select_targets(mac, "KIM");
-    REQUIRE(named);
-    REQUIRE(named->size() == 1);
-    CHECK(named->front().session_id == 100015);
-    CHECK(named->front().user_key == "uid:501");
-    CHECK(select_targets(mac, "al")->empty());       // a prefix is not the account
+    for (const char* spelling : {"KIM", "kIm", "kim"}) { // case fold: the rule the code states
+        const auto named = select_targets(mac, spelling);
+        REQUIRE(named);
+        REQUIRE(named->size() == 1);
+        CHECK(named->front().session_id == 100015);
+        CHECK(named->front().user_key == "uid:501");
+    }
+    CHECK(select_targets(mac, "ki")->empty());       // a real prefix of `kim` is not the account
+    CHECK(select_targets(mac, "kimm")->empty());     // nor is a longer name that starts with it
+    CHECK(select_targets(mac, "im")->empty());       // nor a suffix
     CHECK(select_targets(mac, "uid:501")->empty());  // the key is not a name
+    CHECK(select_targets(mac, "501")->empty());
     CHECK(select_targets(mac, "")->size() == 2);
 }
+
+namespace {
+template <class T>
+concept ReadableSessions = std::ranges::range<T> || requires(T t) { t.items_; };
+} // namespace
+// The background sessions have one reader, select_targets.
+static_assert(!ReadableSessions<BackgroundTargets>);
 
 TEST_CASE("select_targets: a background session is reached only by a call that names its account",
           "[session_bridge][route]") {
     SessionListing mac;
     mac.state = ListingState::usable;
     mac.targets = {{100015, "kim", "uid:501"}};
-    mac.background = {{100031, "sam", "uid:502"}, {100040, "lee", "uid:503"}};
+    mac.background.add({100031, "sam", "uid:502"});
+    mac.background.add({100040, "lee", "uid:503"});
 
     SECTION("an empty session_user reads the console targets only") {
         const auto all = select_targets(mac, "", true);
@@ -332,9 +406,9 @@ TEST_CASE("select_targets: a background session is reached only by a call that n
     }
     SECTION("the limit applies to the selected set") {
         auto crowd = mac;
-        crowd.background.clear();
+        crowd.background = {};
         for (std::uint32_t i = 0; i <= 32; ++i)
-            crowd.background.push_back({200000 + i, "same", "uid:" + std::to_string(600 + i)});
+            crowd.background.add({200000 + i, "same", "uid:" + std::to_string(600 + i)});
         const auto named = select_targets(crowd, "same", true);
         REQUIRE_FALSE(named);
         CHECK(named.error() == "too many sessions (limit 32)");

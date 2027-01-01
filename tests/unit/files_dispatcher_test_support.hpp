@@ -13,6 +13,7 @@
 #include <yuzu/plugin.h>
 
 #include "test_helpers.hpp"
+#include "test_getenv.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -74,7 +75,7 @@ inline fs::path find_plugin() {
 #pragma warning(push)
 #pragma warning(disable : 4996)
 #endif
-    auto* build_root = std::getenv("MESON_BUILD_ROOT");
+    auto* build_root = yuzu::test::get_env("MESON_BUILD_ROOT");
 #if defined(_MSC_VER)
 #pragma warning(pop)
 #endif
@@ -110,7 +111,7 @@ inline std::optional<LoadedPlugin> load_or_fail() {
 #pragma warning(push)
 #pragma warning(disable : 4996)
 #endif
-    const bool under_meson = std::getenv("MESON_BUILD_ROOT") != nullptr;
+    const bool under_meson = yuzu::test::get_env("MESON_BUILD_ROOT") != nullptr;
 #if defined(_MSC_VER)
 #pragma warning(pop)
 #endif

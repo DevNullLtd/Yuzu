@@ -1,0 +1,3 @@
+{"pack_format":1,"registry_version":6,"name":"p","version":1,"definitions":[{"id":"f","effect":"read","method":"get","query":[{"name":"q","value":{"$key_filter":"ref"}}],"matches":{"result_pointer":"/r","key_pointer":"/ref","reference_pointer":"/id"}}]}
+%%
+{"r":[{"ref":"abc123","id":"1"}]}

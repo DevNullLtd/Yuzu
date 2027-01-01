@@ -12,6 +12,7 @@
  */
 
 #include "auth_routes.hpp"
+#include "mcp_server.hpp"
 #include "mcp_stream.hpp"
 
 #include "analytics_event_store.hpp"
@@ -23,16 +24,20 @@
 #include "test_analytics_pg_helper.hpp" // AnalyticsEventStorePg — ADR-0049 PG port
 #include "test_api_token_pg_helper.hpp" // ApiTokenStorePg — PR 4.1 PG port
 #include "test_tag_store_pg_helper.hpp" // TagStorePg — ADR-0050 PG port
+#include "oidc_principal.hpp"
+#include "saml_principal.hpp"
 #include "oidc_provider.hpp"
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp" // PgConn/PgResult — the CH-4 saboteur's second connection
 #include "rbac_store.hpp"
 #include "service_scope_policy.hpp"
 #include "tag_store.hpp"
+#include "test_auth_db_rbac_pg_template.hpp" // AuthDbPg + rbac_store: the minter-authority rig
 #include "../test_helpers.hpp" // YUZU_REQUIRE_PG_DB_TPL / PgTestTemplate / TempDbFile
 #include "../test_log_capture.hpp" // yuzu::test::LogCapture / stray_control_bytes
 #include <yuzu/metrics.hpp>
 #include <yuzu/server/auth.hpp>
+#include <yuzu/server/scim_store.hpp>
 #include <yuzu/server/server.hpp>
 
 #include <catch2/catch_test_macros.hpp>
@@ -56,6 +61,14 @@ using namespace yuzu::server;
 namespace pg = yuzu::server::pg;
 
 namespace {
+
+/// The server hands the auth layer the catalogue lookup that names the MCP tools in a
+/// supervised-tier refusal; a test that builds AuthRoutes itself does the same.
+void wire_approval_tools(AuthRoutes& ar) {
+    ar.set_approval_gated_tools_fn([](std::string_view securable, std::string_view op) {
+        return mcp::approval_gated_tools_for_pair(securable, op);
+    });
+}
 
 /// Holds every store + ref AuthRoutes needs so the test body stays compact.
 /// Stores that the methods under test do not dereference (RbacStore,
@@ -99,6 +112,7 @@ struct AuthRoutesFixture {
             /*tag_store=*/nullptr,
             analytics.get(),
             oidc_mu, oidc_provider);
+        wire_approval_tools(*ar);
     }
 
     ~AuthRoutesFixture() {
@@ -183,6 +197,7 @@ struct ServiceScopeFlipRig {
         ar = std::make_unique<AuthRoutes>(cfg, auth_mgr, &rbac, api_tokens.get(),
                                           /*audit_store=*/nullptr, /*mgmt_group_store=*/nullptr,
                                           &tags, /*analytics_store=*/nullptr, oidc_mu, oidc_provider);
+        wire_approval_tools(*ar);
     }
 
     /// Mint a token as "minter" — empty `scope_service` ⇒ a non-service token.
@@ -630,6 +645,7 @@ TEST_CASE("AuthRoutes::require_admin — decision table over every session state
     AuthRoutes ar{fix.cfg, fix.auth_mgr, /*rbac_store=*/nullptr, fix.api_tokens.get(),
                   &audit_store, /*mgmt_group_store=*/nullptr, /*tag_store=*/nullptr,
                   fix.analytics.get(), fix.oidc_mu, fix.oidc_provider};
+    wire_approval_tools(ar);
     REQUIRE(fix.auth_mgr.upsert_user("plain_user", "password1234", auth::Role::user));
 
     const auto now = std::chrono::duration_cast<std::chrono::seconds>(
@@ -891,6 +907,27 @@ TEST_CASE("AuthRoutes::require_permission - supervised MCP token blocked from ap
     CHECK(res.body.find("approval") != std::string::npos);
 }
 
+// No Guardian write is ticket-free: an audit-mode rule body is refused like any other.
+TEST_CASE("AuthRoutes::require_permission - supervised MCP token blocked from every Guardian "
+          "write on a REST transport",
+          "[pg][auth_routes][scope][mcp]") {
+    AuthRoutesFixture fix;
+    auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                   std::chrono::system_clock::now().time_since_epoch()).count();
+    auto raw = fix.api_tokens->create_token("mcp-gsw-sup", "test_user",
+                                            now + 3600, "", "supervised");
+    REQUIRE(raw.has_value());
+    for (const char* op : {"Write", "Push", "Delete"}) {
+        auto req = request_with_header("Authorization", "Bearer " + *raw);
+        req.method = "POST";
+        req.path = "/api/v1/guaranteed-state/rules";
+        req.body = R"({"enforcement_mode":"audit"})";
+        httplib::Response res;
+        CHECK_FALSE(fix.ar->require_permission(req, res, "GuaranteedState", op));
+        CHECK(res.status == 403);
+    }
+}
+
 // Workflow:Execute joined the supervised-tier requires_approval() list (owner ruling 2026-10-30).
 // The legacy POST /api/workflows/{id}/execute route gates on require_permission, which mirrors
 // that rule on every non-MCP transport, so a supervised token is refused pending a ticket. The ticket
@@ -927,9 +964,10 @@ TEST_CASE("AuthRoutes::require_permission - supervised MCP token blocked from ap
 // owner ruling): an unticketed update can flip approval_mode to `auto` or repoint plugin/action,
 // after which a schedule or an operator-tier run needs no human. require_permission mirrors the rule
 // on every non-MCP transport, so a supervised token is refused on the legacy PUT (and the v1 twins);
-// the ticket flow is the MCP update_definition tool. InstructionSet:Write is deliberately not gated.
+// the ticket flow is the MCP update_definition tool. InstructionSet:Write is gated too, like every
+// non-read pair at the supervised tier.
 TEST_CASE("AuthRoutes::require_permission - supervised MCP token blocked from approval-gated "
-          "InstructionDefinition:Write on the legacy REST route; InstructionSet:Write unaffected",
+          "InstructionDefinition:Write on the legacy REST route; InstructionSet:Write gated too",
           "[pg][auth_routes][scope][mcp]") {
     AuthRoutesFixture fix;
     auto now = std::chrono::duration_cast<std::chrono::seconds>(
@@ -947,11 +985,93 @@ TEST_CASE("AuthRoutes::require_permission - supervised MCP token blocked from ap
     CHECK(j["error"]["permission"].get<std::string>() == "InstructionDefinition:Write");
     CHECK(res.body.find("approval") != std::string::npos);
 
-    // Read stays open, and a set carries no authorization consumer so its write is not gated.
+    // Read stays open; a set's write is ticketed like every other non-read pair.
     httplib::Response read_res;
     CHECK(fix.ar->require_permission(req, read_res, "InstructionDefinition", "Read"));
     httplib::Response set_res;
-    CHECK(fix.ar->require_permission(req, set_res, "InstructionSet", "Write"));
+    CHECK_FALSE(fix.ar->require_permission(req, set_res, "InstructionSet", "Write"));
+    CHECK(set_res.status == 403);
+    CHECK(set_res.body.find("approval") != std::string::npos);
+}
+
+// The supervised tier tickets every non-read pair, and the REST mirror inherits that: a supervised
+// token is refused on a non-MCP transport for a pair that had no per-pair rule. Three classes of
+// pair, each asserting the exact 403 body: a pair with served MCP tools (the remediation names
+// them), a pair no served tool maps to (it must not point at a ticket flow), and the two exempt
+// pairs (not refused for want of a ticket).
+TEST_CASE("AuthRoutes::require_permission - supervised token on a non-read pair with MCP tools: "
+          "403 naming the real tools",
+          "[pg][auth_routes][scope][mcp]") {
+    AuthRoutesFixture fix;
+    auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                   std::chrono::system_clock::now().time_since_epoch()).count();
+    auto raw = fix.api_tokens->create_token("mcp-inv-sup", "test_user", now + 3600, "", "supervised");
+    REQUIRE(raw.has_value());
+    auto req = request_with_header("Authorization", "Bearer " + *raw);
+    req.path = "/api/v1/settings/runtime"; // a REST (non-MCP) transport
+    httplib::Response res;
+
+    const auto tools = yuzu::server::mcp::approval_gated_tools_for_pair("Infrastructure", "Write");
+    REQUIRE_FALSE(tools.empty());
+    CHECK_FALSE(fix.ar->require_permission(req, res, "Infrastructure", "Write"));
+    CHECK(res.status == 403);
+    auto j = nlohmann::json::parse(res.body);
+    CHECK(j["error"]["code"].get<int>() == 403);
+    CHECK(j["error"]["permission"].get<std::string>() == "Infrastructure:Write");
+    const auto remediation = j["error"]["remediation"].get<std::string>();
+    for (const auto& t : tools)
+        CHECK(remediation.find(t) != std::string::npos);
+    CHECK(remediation.find("approval_id") != std::string::npos);
+    CHECK(remediation.find("this route has no ticket flow of its own") != std::string::npos);
+}
+
+TEST_CASE("AuthRoutes::require_permission - supervised token on a non-read pair no served tool "
+          "maps to: 403 that names no ticket flow",
+          "[pg][auth_routes][scope][mcp]") {
+    AuthRoutesFixture fix;
+    auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                   std::chrono::system_clock::now().time_since_epoch()).count();
+    auto raw = fix.api_tokens->create_token("mcp-inv-rest", "test_user", now + 3600, "", "supervised");
+    REQUIRE(raw.has_value());
+    auto req = request_with_header("Authorization", "Bearer " + *raw);
+    req.path = "/api/v1/schedules";
+    httplib::Response res;
+
+    REQUIRE(yuzu::server::mcp::approval_gated_tools_for_pair("Schedule", "Write").empty());
+    CHECK_FALSE(fix.ar->require_permission(req, res, "Schedule", "Write"));
+    CHECK(res.status == 403);
+    auto j = nlohmann::json::parse(res.body);
+    CHECK(j["error"]["permission"].get<std::string>() == "Schedule:Write");
+    const auto remediation = j["error"]["remediation"].get<std::string>();
+    CHECK(remediation.find("no MCP tool to take an approval ticket") != std::string::npos);
+    CHECK(remediation.find("approval_id") == std::string::npos);
+}
+
+TEST_CASE("AuthRoutes::require_permission - the two exempt pairs are never refused for want of a "
+          "ticket on a supervised token",
+          "[pg][auth_routes][scope][mcp]") {
+    AuthRoutesFixture fix;
+    auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                   std::chrono::system_clock::now().time_since_epoch()).count();
+    auto raw = fix.api_tokens->create_token("mcp-inv-exempt", "test_user", now + 3600, "", "supervised");
+    REQUIRE(raw.has_value());
+    for (const auto& [sec, op] : {std::pair<const char*, const char*>{"AccessReview", "Attest"},
+                                  {"Approval", "Approve"}}) {
+        INFO(sec << ":" << op);
+        auto req = request_with_header("Authorization", "Bearer " + *raw);
+        req.path = "/api/v1/access-reviews/1/attest";
+        httplib::Response res;
+        (void)fix.ar->require_permission(req, res, sec, op);
+        // The ticket gate does not fire. (Whether the caller's RBAC grant admits it is a separate
+        // question this test does not ask.)
+        CHECK(res.body.find("requires approval for this MCP tier") == std::string::npos);
+    }
+    // A sibling operation on the same securable is still ticketed.
+    auto req = request_with_header("Authorization", "Bearer " + *raw);
+    req.path = "/api/v1/access-reviews";
+    httplib::Response res;
+    CHECK_FALSE(fix.ar->require_permission(req, res, "AccessReview", "Write"));
+    CHECK(res.body.find("requires approval for this MCP tier") != std::string::npos);
 }
 
 // ProductPack:Write (POST /api/product-packs) joined the supervised-tier requires_approval() list
@@ -1173,6 +1293,142 @@ TEST_CASE("AuthRoutes::require_permission - supervised MCP token gets approval_r
         httplib::Response res;
         CHECK(fix.ar->require_permission(req, res, "RevocationSource", "Read"));
         CHECK(res.body.find("approval") == std::string::npos);
+    }
+}
+
+// PR 1.8: OutboundRequest:Execute joined the supervised-tier requires_approval() list. A submit
+// queues a call to an external service, so a supervised MCP token held by an administrator must
+// not use POST /api/v1/outbound/requests to skip the ticket the MCP tool asks for. On a REST
+// transport require_permission applies the same predicate and answers 403, and the answer names
+// the MCP tool, the caller key and the approver. The operator and readonly tiers are refused by the
+// tier policy itself (Execute is not Read). The reads are untouched. PR 1.9 added OutboundRequest:Write (cancel and resolve) to the same list.
+TEST_CASE("AuthRoutes::require_permission - a supervised MCP token cannot submit an outbound "
+          "request over REST, and is pointed at the MCP tool",
+          "[pg][auth_routes][scope][mcp]") {
+    AuthRoutesFixture fix;
+    auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                   std::chrono::system_clock::now().time_since_epoch())
+                   .count();
+    auto sup =
+        fix.api_tokens->create_token("mcp-ob-sup", "test_user", now + 3600, "", "supervised");
+    auto op = fix.api_tokens->create_token("mcp-ob-op", "test_user", now + 3600, "", "operator");
+    auto ro = fix.api_tokens->create_token("mcp-ob-ro", "test_user", now + 3600, "", "readonly");
+    REQUIRE(sup.has_value());
+    REQUIRE(op.has_value());
+    REQUIRE(ro.has_value());
+
+    {
+        auto req = request_with_header("Authorization", "Bearer " + *sup);
+        req.method = "POST";
+        req.path = "/api/v1/outbound/requests"; // a REST (non-MCP) transport
+        httplib::Response res;
+        CHECK_FALSE(fix.ar->require_permission(req, res, "OutboundRequest", "Execute"));
+        CHECK(res.status == 403);
+        CHECK(res.body.find("approval") != std::string::npos);
+        CHECK(res.body.find("submit_outbound_request") != std::string::npos);
+        CHECK(res.body.find("caller_key") != std::string::npos);
+        // The answer names the batch tool too, for up to 25 requests in one call.
+        CHECK(res.body.find("submit_outbound_request_batch for up to 25 requests in one call") !=
+              std::string::npos);
+        // "submit_outbound_request" is a prefix of the batch tool's name, so it is counted only
+        // where it stands by itself: the single tool is named on its own as well.
+        std::size_t single_alone = 0;
+        constexpr std::string_view kSingle = "submit_outbound_request";
+        for (auto at = res.body.find(kSingle); at != std::string::npos;
+             at = res.body.find(kSingle, at + 1)) {
+            const auto next = at + kSingle.size();
+            if (next >= res.body.size() || res.body[next] != '_')
+                ++single_alone;
+        }
+        CHECK(single_alone >= 1);
+    }
+    {
+        // The batch route is gated by the same pair and gives the same answer.
+        auto req = request_with_header("Authorization", "Bearer " + *sup);
+        req.method = "POST";
+        req.path = "/api/v1/outbound/requests/batch";
+        httplib::Response res;
+        CHECK_FALSE(fix.ar->require_permission(req, res, "OutboundRequest", "Execute"));
+        CHECK(res.status == 403);
+        CHECK(res.body.find("approval") != std::string::npos);
+        CHECK(res.body.find("submit_outbound_request_batch for up to 25 requests in one call") !=
+              std::string::npos);
+        CHECK(res.body.find("caller_key") != std::string::npos);
+    }
+    for (const auto* raw : {&*op, &*ro}) {
+        auto req = request_with_header("Authorization", "Bearer " + *raw);
+        req.method = "POST";
+        req.path = "/api/v1/outbound/requests";
+        httplib::Response res;
+        CHECK_FALSE(fix.ar->require_permission(req, res, "OutboundRequest", "Execute"));
+        CHECK(res.status == 403);
+    }
+    {
+        // The reads are not approval-gated by the policy table.
+        auto req = request_with_header("Authorization", "Bearer " + *sup);
+        req.path = "/api/v1/outbound/requests";
+        httplib::Response res;
+        CHECK(fix.ar->require_permission(req, res, "OutboundRequest", "Read"));
+        CHECK(res.body.find("approval") == std::string::npos);
+    }
+}
+
+// PR 1.9: OutboundRequest:Write (cancel, resolve, replay and preview) is on the same list. A
+// supervised MCP-tier token held by an administrator must not end or resolve a request over REST
+// with no ticket; an operator or readonly MCP-tier token never reaches Write; a service-scoped
+// token is refused by the service-scope default-deny. The submit permission (Execute) and the reads
+// keep their rules.
+TEST_CASE("AuthRoutes::require_permission - MCP-tier and service-scoped tokens cannot cancel or "
+          "resolve an outbound request over REST",
+          "[pg][auth_routes][scope][mcp]") {
+    AuthRoutesFixture fix;
+    auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                   std::chrono::system_clock::now().time_since_epoch()).count();
+    auto sup = fix.api_tokens->create_token("mcp-obw-sup", "test_user", now + 3600, "", "supervised");
+    auto op = fix.api_tokens->create_token("mcp-obw-op", "test_user", now + 3600, "", "operator");
+    auto ro = fix.api_tokens->create_token("mcp-obw-ro", "test_user", now + 3600, "", "readonly");
+    auto svc = fix.api_tokens->create_token("obw-svc", "test_user", now + 3600, "svc-outbound", "");
+    REQUIRE(sup.has_value());
+    REQUIRE(op.has_value());
+    REQUIRE(ro.has_value());
+    REQUIRE(svc.has_value());
+
+    for (const auto* path : {"/api/v1/outbound/requests/0b9b1f0e-6f0a/cancel",
+                             "/api/v1/outbound/requests/0b9b1f0e-6f0a/resolve",
+                             "/api/v1/outbound/requests/0b9b1f0e-6f0a/replay"}) {
+        INFO(path);
+        {
+            auto req = request_with_header("Authorization", "Bearer " + *sup);
+            req.method = "POST";
+            req.path = path; // a REST (non-MCP) transport
+            httplib::Response res;
+            CHECK_FALSE(fix.ar->require_permission(req, res, "OutboundRequest", "Write"));
+            CHECK(res.status == 403);
+            CHECK(res.body.find("approval") != std::string::npos);
+            // The three action routes do not point at the preview tool.
+            CHECK(res.body.find("preview_outbound_request") == std::string::npos);
+        }
+        for (const auto* raw : {&*op, &*ro, &*svc}) {
+            auto req = request_with_header("Authorization", "Bearer " + *raw);
+            req.method = "POST";
+            req.path = path;
+            httplib::Response res;
+            CHECK_FALSE(fix.ar->require_permission(req, res, "OutboundRequest", "Write"));
+            CHECK(res.status == 403);
+        }
+    }
+    // The preview route (a GET) has its own tool: its 403 names that tool, and not the three
+    // operator-action tools.
+    {
+        auto req = request_with_header("Authorization", "Bearer " + *sup);
+        req.method = "GET";
+        req.path = "/api/v1/outbound/requests/0b9b1f0e-6f0a/preview";
+        httplib::Response res;
+        CHECK_FALSE(fix.ar->require_permission(req, res, "OutboundRequest", "Write"));
+        CHECK(res.status == 403);
+        CHECK(res.body.find("approval") != std::string::npos);
+        CHECK(res.body.find("preview_outbound_request") != std::string::npos);
+        CHECK(res.body.find("cancel_outbound_request") == std::string::npos);
     }
 }
 
@@ -1497,8 +1753,14 @@ TEST_CASE("AuthRoutes::require_permission — supervised MCP token blocked from 
     CHECK_FALSE(ok);
     CHECK(res.status == 403);
     CHECK(res.body.find("approval") != std::string::npos);
-    // A pair with no named MCP tool keeps the generic remediation.
-    CHECK(res.body.find("ticket-then-recall") != std::string::npos);
+    // The remediation names the MCP tools mapped to this pair, derived from the catalogue, and
+    // not the tool of another pair.
+    const auto tools = yuzu::server::mcp::approval_gated_tools_for_pair("Execution", "Execute");
+    REQUIRE_FALSE(tools.empty());
+    const auto remediation = nlohmann::json::parse(res.body)["error"]["remediation"].get<std::string>();
+    for (const auto& t : tools)
+        CHECK(remediation.find(t) != std::string::npos);
+    CHECK(remediation.find("ticket-then-recall") != std::string::npos);
     CHECK(res.body.find("execute_workflow") == std::string::npos);
 }
 
@@ -1711,6 +1973,7 @@ TEST_CASE("AuthRoutes::require_permission — the seeded-empty allow-list's admi
     YUZU_REQUIRE_PG_DB_TPL(rbac_db_, service_scope_flip_rbac_tpl);
     ServiceScopeFlipRig r{rbac_db_.dsn()};
     REQUIRE(r.rbac.set_permission({"ITServiceOwner", "Response", "Read", "allow"}).has_value());
+    REQUIRE(r.rbac.assign_role({"user", "minter", "Administrator"}).has_value()); // minter holds it
     auto token = r.mint("printers");
     auto req = request_with_header("Authorization", "Bearer " + token);
     httplib::Response res;
@@ -1768,6 +2031,7 @@ TEST_CASE("AuthRoutes::require_scoped_permission — service-scoped token with a
     YUZU_REQUIRE_PG_DB_TPL(rbac_db_, service_scope_flip_rbac_tpl);
     ServiceScopeFlipRig r{rbac_db_.dsn()};
     REQUIRE(r.rbac.set_permission({"ITServiceOwner", "Tag", "Write", "allow"}).has_value());
+    REQUIRE(r.rbac.assign_role({"user", "minter", "Administrator"}).has_value()); // minter holds it
     r.tags.set_tag("agent-1", "service", "printers");
     auto token = r.mint("printers");
     auto req = request_with_header("Authorization", "Bearer " + token);
@@ -2616,10 +2880,8 @@ TEST_CASE("AuthRoutes::require_tier_policy — operator tier is denied "
     }
 }
 
-TEST_CASE("AuthRoutes::require_tier_policy — supervised tier IS allowed "
-          "Infrastructure:Write (create/pin/unpin are never approval-gated "
-          "at any tier — Infrastructure:Write is absent from "
-          "requires_approval()'s list)",
+TEST_CASE("AuthRoutes::require_tier_policy — supervised tier's Infrastructure:Write "
+          "(create/pin/unpin) is approval-gated on a REST transport like every non-read pair",
           "[pg][auth_routes][mcp][tier_policy]") {
     AuthRoutesFixture fix;
     auth::Session session;
@@ -2629,8 +2891,11 @@ TEST_CASE("AuthRoutes::require_tier_policy — supervised tier IS allowed "
     req.path = "/api/v1/result-sets";
     httplib::Response res;
 
-    CHECK(fix.ar->require_tier_policy(req, res, session, "Infrastructure", "Write",
+    CHECK_FALSE(fix.ar->require_tier_policy(req, res, session, "Infrastructure", "Write",
                                             /*actionable_permission=*/true));
+    CHECK(res.status == 403);
+    CHECK(res.body.find("approval") != std::string::npos);
+    CHECK(res.body.find("create_result_set") != std::string::npos); // a tool mapped to the pair
 }
 
 TEST_CASE("AuthRoutes::require_tier_policy — supervised tier's "
@@ -2858,6 +3123,7 @@ TEST_CASE("AuthRoutes::audit_as_session_fn stamps the session it is handed, the 
     AuthRoutes ar{fix.cfg, fix.auth_mgr, /*rbac_store=*/nullptr, fix.api_tokens.get(),
                   &audit_store, /*mgmt_group_store=*/nullptr, /*tag_store=*/nullptr,
                   fix.analytics.get(), fix.oidc_mu, fix.oidc_provider};
+    wire_approval_tools(ar);
     // THE production writer: server.cpp hands exactly this closure to RestApiV1, so a
     // transposed argument anywhere on the path shows up in the row asserted below.
     const auto write = ar.audit_as_session_fn();
@@ -2969,6 +3235,7 @@ TEST_CASE("AuthRoutes::audit_event_for_session_fn builds the session-bound row w
     AuthRoutes ar{fix.cfg, fix.auth_mgr, /*rbac_store=*/nullptr, fix.api_tokens.get(),
                   &audit_store, /*mgmt_group_store=*/nullptr, /*tag_store=*/nullptr,
                   fix.analytics.get(), fix.oidc_mu, fix.oidc_provider};
+    wire_approval_tools(ar);
     const auto build = ar.audit_event_for_session_fn();
     httplib::Request req;
     req.remote_addr = "10.1.2.3";
@@ -3063,4 +3330,456 @@ TEST_CASE("LogCapture nested captures restore the outer logger and leave no regi
     }
     CHECK(spdlog::default_logger() == before);
     CHECK(spdlog::get("test_log_capture") == nullptr);
+}
+
+// ---------------------------------------------------------------------------
+// A service-scoped token is bound by what its minting account can do NOW: on the
+// per-device gate (and the allow-list branch of require_permission) the account
+// must be active AND hold the pair for the device, after the ITServiceOwner
+// ceiling and the service tag. A failed read is a retryable 503, never an admit.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr const char* kMinterPassword = "correct-horse-battery-staple";
+constexpr const char* kMinterIss = "https://idp.example.com/";
+constexpr const char* kGrantMessage =
+    "service-scoped token does not grant GuaranteedState:Read on this device: the account that "
+    "created the token does not hold it for this device";
+constexpr const char* kInactiveMessage =
+    "service-scoped token refused: the account that created it is deactivated, "
+    "no longer exists, or is a single-sign-on account with no account row yet "
+    "(its row is written when the person signs in). Revoke this token and create "
+    "a new one from an active account";
+constexpr const char* kDegradedMessage =
+    "authorization store degraded, cannot verify the token minter's authority";
+
+yuzu::test::PgTestTemplate minter_gate_tpl{
+    "authroutesmintergate", [](const std::string& dsn) {
+        yuzu::test::detail::setup_auth_db_rbac_pg_template(dsn);
+        pg::PgPool pool{{.conninfo = dsn, .size = 1}};
+        ManagementGroupStore mgmt{pool};
+        TagStore tags{pool};
+        AuditStore audit{pool};
+        ScimStore scim{pool};
+        if (!mgmt.is_open() || !tags.is_open() || !audit.is_open() || !scim.is_open())
+            throw std::runtime_error("minter gate template: a store failed to migrate");
+    }};
+
+/// Real AuthDB, RbacStore, ManagementGroupStore, TagStore, AuditStore and ScimStore behind a
+/// real AuthRoutes. Devices agent-a (group A) and agent-b (group B) both carry service=printers.
+/// "minter" is an active local account that holds NOTHING until a test grants it.
+struct MinterGateRig {
+    Config cfg{};
+    yuzu::MetricsRegistry metrics; // declared before the stores that keep a pointer to it
+    yuzu::test::AuthDbPg db{0, false, &minter_gate_tpl};
+    RbacStore rbac{db.pool()};
+    ManagementGroupStore mgmt{db.pool()};
+    TagStore tags{db.pool()};
+    AuditStore audit{db.pool()};
+    ScimStore scim{db.pool()};
+    yuzu::test::ApiTokenStorePg api_tokens;
+    auth::AuthManager auth_mgr{};
+    std::shared_mutex oidc_mu;
+    std::unique_ptr<oidc::OidcProvider> oidc_provider; // empty
+    std::unique_ptr<AuthRoutes> ar;
+    std::string gA, gB;
+
+    MinterGateRig() {
+        REQUIRE(rbac.is_open());
+        REQUIRE(mgmt.is_open());
+        REQUIRE(tags.is_open());
+        REQUIRE(audit.is_open());
+        REQUIRE(scim.is_open());
+        rbac.set_metrics(&metrics);
+        auth_mgr.set_metrics_registry(&metrics);
+        auth_mgr.set_auth_db(db.get());
+        auth_mgr.set_rbac_store(&rbac); // the production deactivation path needs the guard
+        rbac.set_rbac_enabled(true);
+        REQUIRE(auth_mgr.upsert_user("minter", kMinterPassword, auth::Role::user));
+
+        REQUIRE(rbac.set_permission({"ITServiceOwner", "GuaranteedState", "Read", "allow"})
+                    .has_value());
+        REQUIRE(rbac.create_role({"SmReader", "", false, 0}).has_value());
+        REQUIRE(rbac.set_permission({"SmReader", "GuaranteedState", "Read", "allow"}).has_value());
+        REQUIRE(rbac.create_role({"SmDenier", "", false, 0}).has_value());
+        REQUIRE(rbac.set_permission({"SmDenier", "GuaranteedState", "Read", "deny"}).has_value());
+
+        gA = make_group("A");
+        gB = make_group("B");
+        REQUIRE(mgmt.add_member(gA, "agent-a").has_value());
+        REQUIRE(mgmt.add_member(gB, "agent-b").has_value());
+        REQUIRE(tags.set_tag("agent-a", "service", "printers").has_value());
+        REQUIRE(tags.set_tag("agent-b", "service", "printers").has_value());
+        use_mgmt(&mgmt);
+    }
+
+    void use_mgmt(ManagementGroupStore* store) {
+        ar = std::make_unique<AuthRoutes>(cfg, auth_mgr, &rbac, api_tokens.get(), &audit, store,
+                                          &tags, /*analytics_store=*/nullptr, oidc_mu,
+                                          oidc_provider);
+    }
+
+    std::string make_group(const std::string& name) {
+        ManagementGroup g;
+        g.name = name;
+        g.membership_type = "static";
+        auto id = mgmt.create_group(g);
+        REQUIRE(id.has_value());
+        return *id;
+    }
+
+    std::string mint(const std::string& principal = "minter") {
+        auto raw = api_tokens->create_token("minter-gate", principal,
+                                            service_scope_flip_now_epoch() + 3600, "printers");
+        REQUIRE(raw.has_value());
+        return *raw;
+    }
+
+    void grant(const std::string& user = "minter") {
+        REQUIRE(rbac.assign_role({"user", user, "SmReader"}).has_value());
+    }
+
+    void sql(const std::string& statement) {
+        yuzu::server::pg::PgConn conn{PQconnectdb(db.dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        yuzu::server::pg::PgResult r{PQexec(conn.get(), statement.c_str())};
+        REQUIRE(r.ok());
+    }
+
+    /// The per-device gate on GuaranteedState:Read.
+    ScopedGateOutcome scoped(const std::string& token, const std::string& agent_id,
+                             httplib::Response& res) {
+        auto req = request_with_header("Authorization", "Bearer " + token);
+        return ar->require_scoped_permission_outcome(req, res, "GuaranteedState", "Read", agent_id);
+    }
+    ScopedGateOutcome scoped(const std::string& token, const std::string& agent_id) {
+        httplib::Response res;
+        return scoped(token, agent_id, res);
+    }
+
+    /// Audit rows with this action, result, target and detail. A minter refusal's detail ends
+    /// with "; token=<id>; permission=<pair>" (see `subject_of`), so that tail is allowed.
+    int rows(const std::string& action, const std::string& result, const std::string& target_type,
+             const std::string& target_id, const std::string& detail) {
+        auto all = audit.query({});
+        REQUIRE(all.has_value());
+        int n = 0;
+        for (const auto& row : *all) {
+            if (row.action == action && row.result == result && row.target_type == target_type &&
+                row.target_id == target_id &&
+                (row.detail == detail || row.detail.starts_with(detail + "; token=")))
+                ++n;
+        }
+        return n;
+    }
+
+    /// The audit detail of the one row with this action and result.
+    std::string detail_of(const std::string& action, const std::string& result) {
+        auto all = audit.query({});
+        REQUIRE(all.has_value());
+        std::string found;
+        int n = 0;
+        for (const auto& row : *all)
+            if (row.action == action && row.result == result) {
+                found = row.detail;
+                ++n;
+            }
+        REQUIRE(n == 1);
+        return found;
+    }
+
+    double refused(const std::string& reason) {
+        return metrics.counter("yuzu_auth_service_token_minter_refused_total", {{"reason", reason}})
+            .value();
+    }
+    double rbac_degrade(const std::string& reason) {
+        return metrics.counter("yuzu_server_rbac_read_degrade_total", {{"reason", reason}}).value();
+    }
+};
+
+nlohmann::json error_of(const httplib::Response& res) {
+    const auto j = nlohmann::json::parse(res.body, nullptr, /*allow_exceptions=*/false);
+    REQUIRE_FALSE(j.is_discarded());
+    REQUIRE(j.contains("error"));
+    return j.at("error");
+}
+
+/// 403 naming the cause, with no `.permission` (no grant cures it) and no retry hint.
+void check_minter_inactive_403(const httplib::Response& res) {
+    CHECK(res.status == 403);
+    const auto e = error_of(res);
+    CHECK(e.value("message", "") == kInactiveMessage);
+    CHECK(e.value("reason", "") == "minter_account_inactive");
+    CHECK_FALSE(e.contains("permission"));
+    CHECK(e.value("retry_after_ms", nlohmann::json{}).is_null());
+}
+
+/// Retryable 503 with no `.permission` (an outage is not cured by a grant).
+void check_minter_degraded_503(const httplib::Response& res) {
+    CHECK(res.status == 503);
+    const auto e = error_of(res);
+    CHECK(e.value("message", "") == kDegradedMessage);
+    CHECK(e.value("retry_after_ms", nlohmann::json{}) == 5000);
+    CHECK_FALSE(e.contains("permission"));
+    CHECK_FALSE(e.contains("reason"));
+}
+
+std::string degraded_detail(const std::string& source) {
+    return "service-scoped token blocked: read degraded resolving the minting account's "
+           "authority (source=" +
+           source + ")";
+}
+
+} // namespace
+
+TEST_CASE("per-device gate: a minter holding nothing is refused and told which permission",
+          "[pg][auth_routes][service_scope][minter]") {
+    MinterGateRig r;
+    const auto token = r.mint();
+
+    httplib::Response res;
+    CHECK(r.scoped(token, "agent-a", res) == ScopedGateOutcome::Denied);
+    CHECK(res.status == 403);
+    const auto e = error_of(res);
+    CHECK(e.value("message", "") == kGrantMessage);
+    CHECK(e.value("reason", "") == "minter_grant_missing");
+    CHECK(e.value("permission", "") == "GuaranteedState:Read");
+    CHECK(r.rows("auth.scoped_permission_required", "denied", "Agent", "agent-a",
+                 "service-scoped token blocked: minting account lacks GuaranteedState:Read for "
+                 "this agent") == 1);
+    CHECK(r.refused("grant_missing") == 1.0);
+    // The row names the refused token and the pair.
+    CHECK(r.detail_of("auth.scoped_permission_required", "denied") ==
+          "service-scoped token blocked: minting account lacks GuaranteedState:Read for this "
+          "agent; token=" +
+              r.api_tokens->token_id_of(token) + "; permission=GuaranteedState:Read");
+
+    // The same request is admitted once the minter holds the pair, and refused again as soon
+    // as the grant is removed.
+    r.grant();
+    CHECK(r.scoped(token, "agent-a") == ScopedGateOutcome::Admitted);
+    REQUIRE(r.rbac.unassign_role("user", "minter", "SmReader").has_value());
+    CHECK(r.scoped(token, "agent-a") == ScopedGateOutcome::Denied);
+    CHECK(r.refused("grant_missing") == 2.0);
+}
+
+TEST_CASE("per-device gate: the minter's management-group reach bounds the token",
+          "[pg][auth_routes][service_scope][minter]") {
+    MinterGateRig r;
+    const auto token = r.mint();
+    REQUIRE(r.mgmt.assign_role({r.gA, "user", "minter", "SmReader"}).has_value());
+
+    CHECK(r.scoped(token, "agent-a") == ScopedGateOutcome::Admitted);
+    // In the token's service, outside the minter's groups.
+    CHECK(r.scoped(token, "agent-b") == ScopedGateOutcome::Denied);
+
+    // A deny group reachable from the device wins over the allow group.
+    REQUIRE(r.mgmt.add_member(r.gB, "agent-a").has_value());
+    REQUIRE(r.mgmt.assign_role({r.gB, "user", "minter", "SmDenier"}).has_value());
+    CHECK(r.scoped(token, "agent-a") == ScopedGateOutcome::Denied);
+}
+
+TEST_CASE("per-device gate: a role the minter holds through an RBAC group counts until the "
+          "membership is removed",
+          "[pg][auth_routes][service_scope][minter]") {
+    MinterGateRig r;
+    const auto token = r.mint();
+    REQUIRE(r.rbac.create_group({"sm-team", "", "local", "", 0}).has_value());
+    REQUIRE(r.rbac.assign_role({"group", "sm-team", "SmReader"}).has_value());
+    REQUIRE(r.rbac.add_group_member("sm-team", "minter").has_value());
+
+    CHECK(r.scoped(token, "agent-a") == ScopedGateOutcome::Admitted);
+    REQUIRE(r.rbac.remove_group_member("sm-team", "minter").has_value());
+    CHECK(r.scoped(token, "agent-a") == ScopedGateOutcome::Denied);
+}
+
+TEST_CASE("per-device gate: a deactivated minting account is refused whatever grants survive",
+          "[pg][auth_routes][service_scope][minter]") {
+    MinterGateRig r;
+    r.grant();
+    const auto token = r.mint();
+    REQUIRE(r.scoped(token, "agent-a") == ScopedGateOutcome::Admitted);
+
+    REQUIRE(r.auth_mgr.remove_user_checked("minter") == auth::RemoveUserOutcome::Removed);
+    httplib::Response res;
+    CHECK(r.scoped(token, "agent-a", res) == ScopedGateOutcome::Denied);
+    check_minter_inactive_403(res);
+    CHECK(r.rows("auth.scoped_permission_required", "denied", "Agent", "agent-a",
+                 "service-scoped token blocked: minting account is not active") == 1);
+    // An inactive-account row still says which pair was refused.
+    CHECK(r.rows("auth.scoped_permission_required", "denied", "Agent", "agent-a",
+                 "service-scoped token blocked: minting account is not active; token=" +
+                     r.api_tokens->token_id_of(token) +
+                     "; permission=GuaranteedState:Read") == 1);
+    CHECK(r.refused("account_inactive") == 1.0);
+    CHECK(r.refused("grant_missing") == 0.0);
+
+    REQUIRE(r.auth_mgr.reactivate_user("minter"));
+    CHECK(r.scoped(token, "agent-a") == ScopedGateOutcome::Admitted);
+}
+
+TEST_CASE("per-device gate: an SSO minter whose SCIM record is deactivated is refused",
+          "[pg][auth_routes][service_scope][minter]") {
+    MinterGateRig r;
+    r.ar->set_scim_store(&r.scim);
+    const std::string sso = oidc::oidc_principal_id(kMinterIss, "sub-1");
+    // The row a real SSO sign-in writes: an SSO minter needs an active account row as well.
+    REQUIRE(r.db.get()->upsert_sso_identity(sso, kMinterIss, "sub-1", "Display", "oidc")
+                .has_value());
+    r.grant(sso);
+    const auto token = r.mint(sso);
+    REQUIRE(r.scoped(token, "agent-a") == ScopedGateOutcome::Admitted); // no SCIM record
+
+    auto resource = r.scim.create_resource("sso-user", "ext-1");
+    REQUIRE(resource);
+    REQUIRE(r.scim.upsert_link(kMinterIss, "sub-1", resource->scim_id));
+    CHECK(r.scoped(token, "agent-a") == ScopedGateOutcome::Admitted);
+    REQUIRE(r.scim.set_active(resource->scim_id, false));
+    httplib::Response res;
+    CHECK(r.scoped(token, "agent-a", res) == ScopedGateOutcome::Denied);
+    check_minter_inactive_403(res);
+}
+
+TEST_CASE("per-device gate: a SAML minter whose SCIM record is deactivated is refused",
+          "[pg][auth_routes][service_scope][minter]") {
+    MinterGateRig r;
+    r.ar->set_scim_store(&r.scim);
+    constexpr const char* kEntity = "https://saml.example.com/idp";
+    const std::string sso = saml::saml_principal_id(kEntity, "name-1");
+    REQUIRE(r.db.get()->upsert_sso_identity(sso, kEntity, "name-1", "Display", "saml")
+                .has_value());
+    r.grant(sso);
+    const auto token = r.mint(sso);
+    REQUIRE(r.scoped(token, "agent-a") == ScopedGateOutcome::Admitted); // no SCIM record
+
+    auto resource = r.scim.create_resource("saml-user", "ext-1");
+    REQUIRE(resource);
+    REQUIRE(r.scim.upsert_saml_link(kEntity, "name-1", resource->scim_id));
+    CHECK(r.scoped(token, "agent-a") == ScopedGateOutcome::Admitted);
+    REQUIRE(r.scim.set_active(resource->scim_id, false));
+    httplib::Response res;
+    CHECK(r.scoped(token, "agent-a", res) == ScopedGateOutcome::Denied);
+    check_minter_inactive_403(res);
+}
+
+TEST_CASE("per-device gate: the service ceiling's refusal keeps its answer for a removed minter",
+          "[pg][auth_routes][service_scope][minter]") {
+    MinterGateRig r;
+    const auto token = r.mint();
+    REQUIRE(r.auth_mgr.remove_user_checked("minter") == auth::RemoveUserOutcome::Removed);
+
+    // The seeded ITServiceOwner role holds no Security pair, so the ceiling refuses first.
+    auto req = request_with_header("Authorization", "Bearer " + token);
+    httplib::Response res;
+    CHECK(r.ar->require_scoped_permission_outcome(req, res, "Security", "Execute", "agent-a") ==
+          ScopedGateOutcome::Denied);
+    CHECK(res.status == 403);
+    CHECK(res.body.find("ITServiceOwner") != std::string::npos);
+    CHECK_FALSE(error_of(res).contains("reason"));
+    CHECK(r.refused("account_inactive") == 0.0);
+}
+
+TEST_CASE("per-device gate: a request refused before the minter check keeps its answer",
+          "[pg][auth_routes][service_scope][minter]") {
+    MinterGateRig r;
+    const auto token = r.mint(); // the minter holds nothing
+    REQUIRE(r.tags.set_tag("agent-c", "service", "other-service").has_value());
+
+    httplib::Response res;
+    CHECK(r.scoped(token, "agent-c", res) == ScopedGateOutcome::Denied);
+    CHECK(res.body.find("not in service") != std::string::npos);
+    CHECK(r.refused("grant_missing") == 0.0);
+    CHECK(r.refused("account_inactive") == 0.0);
+    CHECK(r.refused("read_degraded") == 0.0);
+}
+
+TEST_CASE("per-device gate: a failed read of the minter's authority is a retryable 503 naming "
+          "its source",
+          "[pg][auth_routes][service_scope][minter]") {
+    MinterGateRig r;
+    const auto token = r.mint();
+    const auto check_503 = [&](const std::string& source) {
+        httplib::Response res;
+        CHECK(r.scoped(token, "agent-a", res) == ScopedGateOutcome::Unavailable);
+        check_minter_degraded_503(res);
+        CHECK(r.rows("auth.scoped_permission_required", "denied", "Agent", "agent-a",
+                     degraded_detail(source) + "; token=" + r.api_tokens->token_id_of(token) +
+                         "; permission=GuaranteedState:Read") == 1);
+        CHECK(r.refused("read_degraded") == 1.0);
+    };
+
+    SECTION("account store") {
+        r.grant();
+        r.sql("ALTER TABLE auth.users RENAME TO users_gone");
+        check_503("account");
+        CHECK(r.rbac_degrade("query_error") == 0.0);
+    }
+    SECTION("RBAC query: counted once, by the store") {
+        r.sql("ALTER TABLE rbac_store.principal_roles RENAME TO principal_roles_gone");
+        check_503("rbac_store");
+        CHECK(r.rbac_degrade("query_error") == 1.0);
+    }
+    SECTION("management-group read") {
+        r.sql("ALTER TABLE management_group_store.management_group_roles "
+              "RENAME TO management_group_roles_gone");
+        check_503("mgmt_group_store");
+        CHECK(r.rbac_degrade("query_error") == 0.0);
+    }
+    SECTION("no management-group store and no fleet-wide grant") {
+        r.use_mgmt(nullptr);
+        check_503("mgmt_group_store");
+    }
+}
+
+TEST_CASE("require_permission allow-list branch: the minting account bounds it too",
+          "[pg][auth_routes][service_scope][minter]") {
+    MinterGateRig r;
+    const auto token = r.mint();
+    // The allow-list is empty in production; the test override is the only way past it.
+    r.ar->set_service_scope_global_safe_override_for_test(
+        std::vector<authz::PermPair>{{"GuaranteedState", "Read"}});
+    const auto call = [&](httplib::Response& res) {
+        auto req = request_with_header("Authorization", "Bearer " + token);
+        return r.ar->require_permission(req, res, "GuaranteedState", "Read");
+    };
+    const auto check_403 = [&](const std::string& detail) {
+        httplib::Response res;
+        CHECK_FALSE(call(res));
+        CHECK(res.status == 403);
+        const auto e = error_of(res);
+        CHECK(e.value("message", "") ==
+              "service-scoped token does not grant GuaranteedState:Read (requires ITServiceOwner "
+              "AND an explicit service-scope allow-list entry, and an active minting account "
+              "must hold it)");
+        CHECK_FALSE(e.contains("permission"));
+        CHECK(r.rows("auth.permission_required", "denied", "", "", detail) == 1);
+    };
+
+    // No grant, then a management-group grant only: this form is fleet-wide.
+    check_403("service-scoped token blocked: minting account lacks GuaranteedState:Read");
+    CHECK(r.refused("grant_missing") == 1.0);
+    REQUIRE(r.mgmt.assign_role({r.gA, "user", "minter", "SmReader"}).has_value());
+    {
+        httplib::Response res;
+        CHECK_FALSE(call(res));
+        CHECK(r.refused("grant_missing") == 2.0);
+    }
+
+    r.grant();
+    {
+        httplib::Response res;
+        CHECK(call(res));
+    }
+
+    REQUIRE(r.auth_mgr.remove_user_checked("minter") == auth::RemoveUserOutcome::Removed);
+    check_403("service-scoped token blocked: minting account is not active");
+    CHECK(r.refused("account_inactive") == 1.0);
+
+    r.sql("ALTER TABLE auth.users RENAME TO users_gone");
+    httplib::Response res;
+    CHECK_FALSE(call(res));
+    check_minter_degraded_503(res);
+    CHECK(r.rows("auth.permission_required", "denied", "", "", degraded_detail("account")) == 1);
+    CHECK(r.refused("read_degraded") == 1.0);
 }

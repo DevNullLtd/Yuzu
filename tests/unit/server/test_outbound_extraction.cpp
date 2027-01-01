@@ -48,6 +48,14 @@ ExtractionSpec json_spec(std::string_view p) {
     return e;
 }
 
+/// The field at `p` of the first element of /items whose /s is "b".
+ExtractionSpec first_spec(std::string_view p) {
+    ExtractionSpec e = json_spec(p);
+    e.source = ExtractionSource::FirstElement;
+    e.first = ElementMatch{ptr("/items"), ptr("/s"), "b"s};
+    return e;
+}
+
 ExtractionSpec header_spec(std::string header) {
     ExtractionSpec e;
     e.name = "value";
@@ -247,7 +255,8 @@ TEST_CASE("T29 extract_one: header first occurrence, ignoring case, URL kept as 
 }
 
 TEST_CASE("T-SWEEP extraction source: every source extracts", "[outbound_extraction]") {
-    const json doc = json::parse(R"({"v":"from-body"})");
+    const json doc = json::parse(
+        R"({"v":"from-body","items":[{"s":"a","v":"no"},{"s":"b","v":"from-element"}]})");
     const Hdrs headers = {{"X-V", "from-header"}};
     const auto failed =
         yuzu::server::outbound::test::sweep_failures<ExtractionSource>([&](ExtractionSource s) {
@@ -264,6 +273,10 @@ TEST_CASE("T-SWEEP extraction source: every source extracts", "[outbound_extract
                 e.header = "x-v";
                 want = "from-header";
                 break;
+            case ExtractionSource::FirstElement:
+                e = first_spec("/v");
+                want = "from-element";
+                break;
             case ExtractionSource::kCount:
                 return false;
             }
@@ -274,7 +287,8 @@ TEST_CASE("T-SWEEP extraction source: every source extracts", "[outbound_extract
 }
 
 TEST_CASE("T-EXT extraction source: faults per source", "[outbound_extraction]") {
-    const json doc = json::parse(R"({"n":null,"o":{},"s":"a\nb"})");
+    const json doc = json::parse(
+        R"({"n":null,"o":{},"s":"a\nb","items":[{"s":"b","n":null,"o":{},"c":"a\nb"}]})");
     const Hdrs headers = {{"X-Bad", "\xFF"}, {"X-Ctl", "a\x01"}};
     struct Case {
         ExtractionSource source;
@@ -286,6 +300,10 @@ TEST_CASE("T-EXT extraction source: faults per source", "[outbound_extraction]")
         {ExtractionSource::JsonPointer, "/n", ExtractFault::NotScalar},
         {ExtractionSource::JsonPointer, "/o", ExtractFault::NotScalar},
         {ExtractionSource::JsonPointer, "/s", ExtractFault::ControlByte},
+        {ExtractionSource::FirstElement, "/missing", ExtractFault::Absent},
+        {ExtractionSource::FirstElement, "/n", ExtractFault::NotScalar},
+        {ExtractionSource::FirstElement, "/o", ExtractFault::NotScalar},
+        {ExtractionSource::FirstElement, "/c", ExtractFault::ControlByte},
         {ExtractionSource::ResponseHeader, "X-Missing", ExtractFault::Absent},
         {ExtractionSource::ResponseHeader, "X-Bad", ExtractFault::NotUtf8},
         {ExtractionSource::ResponseHeader, "X-Ctl", ExtractFault::ControlByte},
@@ -296,6 +314,8 @@ TEST_CASE("T-EXT extraction source: faults per source", "[outbound_extraction]")
         e.source = c.source;
         if (c.source == ExtractionSource::JsonPointer)
             e.pointer = ptr(c.where);
+        else if (c.source == ExtractionSource::FirstElement)
+            e = first_spec(c.where);
         else
             e.header = c.where;
         INFO(c.where);
@@ -314,6 +334,35 @@ TEST_CASE("T-EXT extraction source: faults per source", "[outbound_extraction]")
         REQUIRE_FALSE(r.has_value());
         CHECK(r.error() == ExtractFault::Absent);
     }
+}
+
+TEST_CASE("T-EXT first element: no match and a match in doubt are Absent, never a later element",
+          "[outbound_extraction]") {
+    const auto read = [](const char* body) {
+        const json doc = json::parse(body);
+        return extract_one(first_spec("/id"), &doc, {});
+    };
+    using Got = std::expected<std::string, ExtractFault>;
+    CHECK(read(R"({"items":[{"s":"a","id":1},{"s":"b","id":2},{"s":"b","id":3}]})") == Got{"2"});
+    for (const char* body :
+         {R"({"items":[]})", R"({"items":[{"s":"a","id":1}]})", "{}", R"({"items":null})",
+          R"({"items":{"s":"b","id":1}})", R"({"items":[{"id":1},{"s":"b","id":2}]})",
+          R"({"items":[{"s":"b"},{"s":"b","id":2}]})"}) {
+        INFO(body);
+        CHECK(read(body) == Got{std::unexpected(ExtractFault::Absent)});
+    }
+    // No body, no match declared, and a spent budget.
+    CHECK(extract_one(first_spec("/id"), nullptr, {}) ==
+          Got{std::unexpected(ExtractFault::Absent)});
+    const json doc = json::parse(R"({"items":[{"s":"a"},{"s":"b","id":2}]})");
+    auto undeclared = first_spec("/id");
+    undeclared.first.reset();
+    CHECK(extract_one(undeclared, &doc, {}) == Got{std::unexpected(ExtractFault::Absent)});
+    VisitBudget two{2};
+    CHECK(extract_one(first_spec("/id"), &doc, {}, two) == Got{"2"});
+    VisitBudget one{1};
+    CHECK(extract_one(first_spec("/id"), &doc, {}, one) ==
+          Got{std::unexpected(ExtractFault::Absent)});
 }
 
 TEST_CASE("extraction splits values from the reference", "[outbound_extraction]") {
@@ -346,4 +395,57 @@ TEST_CASE("extraction splits values from the reference", "[outbound_extraction]"
     CHECK(v.extracted.values == values);
     CHECK(v.extracted.reference == std::optional<std::string>{"/items/1"});
     CHECK(v.extracted.faults.empty());
+}
+
+TEST_CASE(
+    "T29 probe reference: read from the one matching row by the reference rules of extract_one",
+    "[outbound_extraction]") {
+    RequestDefinition d;
+    d.id = "find_record";
+    d.effect = Effect::Read;
+    d.method = HttpMethod::Get;
+    d.path_segments = {Constant{"records"}};
+    d.query = {QueryParam{"filter", KeyFilter{"ref"}}, QueryParam{"limit", Constant{"2"}}};
+    d.matches = ProbeMatch{ptr("/result"), ptr("/ref"), ptr("/meta/id")};
+    REQUIRE_FALSE(validate_definition(d).has_value());
+
+    const EvalContext ctx{std::chrono::system_clock::time_point{},
+                          std::chrono::system_clock::time_point{}};
+    const auto probe_row = [&](const std::string& value) {
+        const std::string body = R"({"result":[{"ref":"k1","meta":{"id":)" + value + R"(}}]})";
+        return evaluate_probe(d, "k1", CompleteResponse{200, {}, body, false}, ctx);
+    };
+    // The same value, as extract_one would read it from the row as a reference spec.
+    ExtractionSpec spec;
+    spec.name = "reference";
+    spec.source = ExtractionSource::JsonPointer;
+    spec.pointer = ptr("/meta/id");
+    spec.is_reference = true;
+
+    const std::string long_text = "\"" + std::string(kMaxExtractedBytes + 1, 'x') + "\"";
+    const std::string exact_text = "\"" + std::string(kMaxExtractedBytes, 'x') + "\"";
+    for (const std::string& value :
+         {std::string(R"("r-1")"), std::string("7"), std::string("-7"), std::string(R"("")"),
+          std::string("true"), std::string("false"), std::string("null"), std::string("1.5"),
+          std::string("{}"), std::string("[]"), std::string(R"("a\u0001b")"),
+          std::string(R"("a\u0000b")"), long_text, exact_text}) {
+        INFO(value);
+        const json row = json::parse(R"({"meta":{"id":)" + value + "}}", nullptr, false);
+        const auto want =
+            row.is_discarded()
+                ? std::expected<std::string, ExtractFault>{std::unexpected(ExtractFault::NotUtf8)}
+                : extract_one(spec, &row, {});
+        const auto v = probe_row(value);
+        if (!v.finding.has_value()) {
+            // The row itself did not parse as strict JSON: no finding, nothing read.
+            CHECK_FALSE(want.has_value());
+            continue;
+        }
+        CHECK(*v.finding == ProbeFinding::One);
+        CHECK(v.reference.has_value() == want.has_value());
+        if (want.has_value())
+            CHECK(v.reference == std::optional<std::string>{*want});
+        else
+            CHECK(v.reference_fault == std::optional<ExtractFault>{want.error()});
+    }
 }

@@ -1,7 +1,7 @@
 # The daily sync
 
 Every agent sends a small, bounded, read-only summary of its machine once a day. That is the
-**daily sync** (ADR-0016): five **sources**, each on its own schedule, each answered by the server
+**daily sync** (ADR-0016): six **sources**, each on its own schedule, each answered by the server
 with either "stored" or "send that in full". This page is the reference for how it behaves. The
 data each source produces is described in its own manual page; this page says what is collected and
 sent, when, under which bounds, how to steer it and how to switch it off.
@@ -22,10 +22,11 @@ carries. `--inventory-disable` on the agent stops the whole daily-sync thread, e
 | Source | What it carries | Where it runs | Caps (agent side) | Server store |
 |---|---|---|---|---|
 | `installed_software` | The machine's installed software: eleven software facets and the component facet, reported as one section each (below) | Linux, macOS, Windows; each facet's OS coverage is in the next table | 20,000 rows per facet, 20,000 components, 3 MiB and 32 sections per report; 24 hours, in a 01:00 to 05:00 local window | `software_inventory_store` (rows, facet state, change history, components) |
-| `device_ci` | The device's stable hardware and OS identity as one record (serial, system UUID, BIOS, CPU, memory, disks, primary MAC, OS) with typed sections for CPUs, DIMMs, disks, volumes and more; no volatile figures | Linux, macOS, Windows; the four identity plugins must be loaded (`disk_actions` and `san_inventory` are optional) | 96 KiB per report; 24 hours, at the agent's stable moment of the day | `device_inventory_store` (table `device_ci`, plus one table of sections) |
+| `device_ci` | The device's stable hardware and OS identity as one record (serial, system UUID, BIOS, CPU, memory, disks, primary MAC, OS) with typed sections for CPUs, DIMMs, disks, volumes and more; no volatile figures | Linux, macOS, Windows; the four identity plugins must be loaded (`disk_actions`, `san_inventory`, `bitlocker`, `mgmt_posture` and `virtualization` are optional) | 100 KiB per report; 24 hours, at the agent's stable moment of the day | `device_inventory_store` (table `device_ci`, plus one table of sections) |
 | `app_usage` | Per-executable run counts, total seconds, first and last seen and a distinct-user count over a 30-day window, read from Echo's usage fold | Where the `app_usage` plugin and Echo's usage source run | 5,000 executables, 512 KiB per report; 24 hours | `app_usage_store` |
 | `app_perf` | Per-application, per-version, per-day CPU and working-set summaries of the last 2 completed UTC days, rolled up from Echo's performance warehouse | Windows (the warehouse is Windows-only; other OSs send nothing) | 1 MiB per report; 24 hours | The app-performance daily store |
 | `software_licensing` | Detected software licences: type, channel, status, expiry; the per-user reference is hashed by default | Where the `license_scan` plugin runs | 10,000 licence records and 1 MiB per report; 24 hours | The software-licensing store (`/api/v1/sle`) |
+| `protection` | Anti-virus products (name, state), the real-time protection state and definitions date, and per-volume disk encryption (volume, state, method), as three sections with a status each (see "Protection state (`protection`)") | Where the `antivirus` and `bitlocker` plugins run | 16 products, 1 status row and 64 volumes; 16 KiB per report; 24 hours | `protection_store` |
 
 A source whose plugin is not loaded is idle: it sends nothing and checks again at its next slot. A
 source that cannot answer one day (`app_perf` with no rollup rows, `device_ci` with a failed
@@ -104,8 +105,8 @@ never answers `oversize`, it cuts (see "When a walk stops at a limit").
   because a section that has drifted is refused by the server and asked for again on its own. The
   component facet is one more section of this report, with its own rules (see "Components in the
   daily sync").
-- **Weekly full, for the other sources.** `device_ci`, `app_usage`, `app_perf` and
-  `software_licensing` send a full payload at least every 7 days even when their hash has not moved,
+- **Weekly full, for the other sources.** `device_ci`, `app_usage`, `app_perf`,
+  `software_licensing` and `protection` send a full payload at least every 7 days even when their hash has not moved,
   as defence in depth against a cold server cache.
 - **A skipped cycle.** A source that cannot answer (its plugin not loaded, a required read that
   failed, a payload over its cap) skips the cycle, keeps its last hash and tries again one
@@ -147,7 +148,7 @@ status or token changes and again after Sync now, a server request, or a restart
 the agent, not on every quiet day. The component walk has its own 45-second budget inside the
 60-second stop of the sync thread (see "Bounds, per collection cycle").
 
-**`device_ci` sections.** The nine optional section actions of `device_ci` each run on a detached
+**`device_ci` sections.** The seventeen optional section actions of `device_ci` each run on a detached
 worker under 60 seconds, one at a time, through the same call and the same agent-lifetime set of
 single-flight flags as the installed-software actions:
 
@@ -157,32 +158,62 @@ single-flight flags as the installed-software actions:
 | `volumes`, `partitions`, `topology` | `disk_actions` | Worker | 60 seconds |
 | `fc_hba` (every OS answers `planned`) | `san_inventory` | Worker | 60 seconds |
 | `iscsi` (every OS answers `planned`) | `san_inventory` | Worker | 60 seconds |
+| `os_display_version`, `timezone`, `last_boot`, `install_date` | `os_info` | Worker | 60 seconds |
+| `site` | `device_identity` | Worker | 60 seconds |
+| `state` | `bitlocker` | Worker | 60 seconds |
+| `posture` | `mgmt_posture` | Worker | 60 seconds |
+| `host` | `virtualization` | Worker | 60 seconds |
+
+A `bitlocker`, `mgmt_posture` or `virtualization` plugin that the fleet settings switch off is not
+dispatched: its section (`encryption`, `mgmt` or `virt`) reads `disabled` with the reason
+`switched_off`. A device that has not yet received a settings document reads every switch as on.
 
 On Windows the `volumes` action makes its OS calls on a separate bounded worker in the agent core,
 under a 15-second deadline for the whole walk of the host's volumes.
 
 A section that does not answer ends the `device_ci` collection for that day: its action did not
 return within 60 seconds (`timeout`), an earlier worker of any action of that plugin is still inside
-it (`busy`), no worker could be started (`rejected`), or, on Windows, the volume read did not
-complete (its answer ends `windows:volumes:deadline_exceeded`, `windows:volumes:call_in_progress` or
-`windows:volumes:abandoned_call_pending`), or, on a Mac, a `diskutil` call for `partitions` or
-`topology` passed its deadline or was cancelled (its answer ends
-`macos:diskutil_list:deadline_exceeded` or `macos:diskutil_apfs_list:deadline_exceeded`). The agent
+it (`busy`), no worker could be started (`rejected`), or the reason list of its answer holds, in any
+position, a token that ends `:deadline_exceeded`, `:call_in_progress` or `:abandoned_call_pending`,
+or the token `subprocess_runner:deadline` (a tool the plugin runs passed its deadline). Such tokens
+come from:
+
+- the Windows volume read (`windows:volumes:<cause>`);
+- a `diskutil` call for `partitions` or `topology` on a Mac that passed its deadline or was cancelled
+  (`macos:diskutil_list:deadline_exceeded`, `macos:diskutil_apfs_list:deadline_exceeded`);
+- the BitLocker reads on Windows (`bitlocker:deadline_exceeded`);
+- the LUKS device scan on Linux (`luks:<cause>`). A block device that never answers holds back the
+  whole record, serial number, system UUID and MAC addresses included, until it answers or the agent
+  is restarted;
+- the Windows registry, join-information and directory-site reads of `os_info`, `site` and
+  `mgmt_posture` (for example `os_info:registry:<cause>` or
+  `windows:device_identity:directory_site:<cause>`).
+
+The same applies to the `system_profiler` run of `memory` on a Mac when it passes its deadline or is
+cancelled (`macos:system_profiler_memory:deadline_exceeded`). The agent
 logs a warning that names the action and the
-cause (`sync: device_ci section action '<action>' did not complete (<cause>) — skipping this cycle`),
+cause (`sync: device_ci section action '<action>' did not complete (<cause>) — skipping this cycle`
+for a section, and `sync: device_ci action 'memory' did not complete (<cause>) — skipping this cycle`
+for the `memory` run),
 sends no device inventory report
 and runs no later section, so the record the server holds is kept: the server replaces a device's
 stored values with whatever a report says. The scheduler leaves the last acknowledged report hash as
 it was, so the first collection after the worker returns is an ordinary one, and it sends the hash
 alone when the record is unchanged. A skipped collection is retried one interval later. A plugin
-that never returns keeps `device_ci` skipping until it returns or the agent is restarted. A section
-whose action answers with a failure, a truncation or an absent plugin is sent as a section status
-(`unavailable` with its reason), and the rest of the record is unaffected.
+that never returns keeps `device_ci` skipping until it returns or the agent is restarted, so a tool
+that never answers leaves a device with no record until it does (a record already stored stands). A
+Mac `system_profiler` run that completes and fails (a non-zero exit, a cut-short output or JSON that
+does not parse) is not a skip: the `memory` row is still sent, its section is `constrained` with the
+cause, and the type reads `unknown`. A section
+whose action answers with a failure or a truncation, or whose optional plugin (`disk_actions`,
+`san_inventory`, `bitlocker`, `mgmt_posture` or `virtualization`) is absent, is sent as a section
+status (`unavailable` with its reason), and the rest of the record is unaffected. Without the
+`hardware`, `device_identity`, `os_info` or `network_config` plugin, `device_ci` is not collected.
 
 The flag is per plugin and shared across sources. A stuck `hardware` section worker makes the
 `hardware.drivers_inventory` action of installed software report `timeout` with the token `busy`,
 and a stuck `drivers_inventory` worker makes `device_ci` skip its collection at its first `hardware`
-section. The flag keeps out the other bounded collector calls; the fifteen required `device_ci`
+section. The `bitlocker` flag is shared with the `protection` source in the same way. The flag keeps out the other bounded collector calls; the fifteen required `device_ci`
 actions and the operator-triggered dispatch do not take it.
 
 The other three sources and the fifteen required `device_ci` actions are not collected on workers:
@@ -193,7 +224,9 @@ interval later.
 
 **Reconnect wait.** The sync thread is joined when the agent reconnects, so a reconnect waits for a
 `device_ci` collection in progress. A section that does not answer ends the collection after its own
-60-second limit; when every section answers just inside its limit the wait is at most 540 seconds.
+60-second limit; when every section answers just inside its limit the section reads take at most
+1,020 seconds, and the fifteen required actions are not in that figure. A `protection`
+collection in progress is waited out too: at most 180 seconds, three calls of 60 seconds.
 These figures come on top of the installed-software collection: the
 `hardware` flag is shared by both sources, so one stalled `hardware` worker is waited out once per
 pass, by whichever source reaches it first. The fifteen required actions have no limit of their own.
@@ -298,7 +331,11 @@ its `sweep` switch and the switch of each component kind are carried as extra
 `plugin.components`, `plugin.components_<java|python|node|native>` lines, one per
 switch that is set (see "How to opt out" under "Components in the daily sync"). A
 per-group switch is not carried either: a stored document holds the six collector
-switches and no component switch.
+switches and no component switch. The plugin-wide, all-OS switches of the `antivirus`,
+`bitlocker`, `mgmt_posture` and `virtualization` plugins are carried as `plugin.<name>` lines, one
+per switch that is set. `antivirus` and `bitlocker` feed the `protection` source (see "Protection
+state (`protection`)"); `bitlocker`, `mgmt_posture` and `virtualization` also gate the `device_ci`
+reads of those plugins, plugin-wide and all-OS only.
 
 **Intervals of several days.** Without a window, a device syncs one interval after
 its last clean sync, at the agent's own offset. With a window (which needs a
@@ -526,8 +563,9 @@ that kind is not already marked), then `cut=`. Match a token by its words, not b
 
 The hosts read lists the devices that report installed software but have no component section
 that reads `current`: a device that never sent one, one whose collection is switched off, one
-whose last section was status-only, one flagged `=part` or `cut=`, and a newly enrolled device
-until its second collection.
+whose last section was status-only, one flagged `=part` or `cut=`, one silent for more than 72
+hours (its last accepted installed-software report), and a newly enrolled device until its
+second collection.
 
 ```bash
 # Devices whose component inventory is incomplete (within your scope):
@@ -661,41 +699,60 @@ on a few at-limit devices to see which walk is largest.
 The `device_ci` source collects the machine's stable hardware and OS identity as one record. What the server stores and how it is read is in [Installed-software inventory](inventory.md#device-identity-inventory-device_ci); this is the agent's side, one contiguous block.
 
 It is collected via the existing `hardware` (incl. a new `system` action for
-serial + UUID), `device_identity`, `os_info`, and `network_config` plugins. It
+serial + UUID), `device_identity`, `os_info`, and `network_config` plugins, with
+`disk_actions`, `san_inventory`, `bitlocker`, `mgmt_posture` and `virtualization` for the optional
+sections. It
 **excludes volatile telemetry** — free disk space, uptime, the device's own IP addresses —
 deliberately: those change between cycles and would flip the content hash every
-sync, defeating the hash-skip protocol.
+sync, defeating the hash-skip protocol. `last_boot` is carried, so a restart changes the content
+hash and `changed_at`; uptime itself is not sent.
 
-- **Windows domain and adapter reads.** On Windows, if the domain-join read or the
-  network adapter read gets no answer within 5 seconds, or the adapter read fails,
-  the agent skips that `device_ci` cycle; the stored record stays as it was, and a
+- **Windows domain, OU and adapter reads.** On Windows, if the domain-join read, the
+  computer object read behind `ou` (made only for a host joined to a domain) or the
+  network adapter read gets no answer within 5 seconds, or one of them answers with an
+  error, the agent skips that `device_ci` cycle; the stored record stays as it was, and a
   read that stays hung or keeps failing keeps it from updating.
+- **Linux domain.** On Linux, `domain` is the Active Directory domain named by sssd's
+  InfoPipe, `realm list` or `/etc/sssd/sssd.conf`. When none of those can be read, `domain`
+  returns 1 and the agent skips that `device_ci` cycle in the same way.
 - **Scope / privacy.** Machine-scope only (no per-user data), but serial/UUID/MAC
   are device-persistent identifiers — treat as potentially personal data where a
   device is person-assigned. The `fc_hba` and `iscsi` sections declare Fibre Channel port and
   node WWNs and iSCSI initiator, target and portal values, identifiers of the same kind; no OS is
   read for them in this build. The same **`--inventory-disable`** flag suppresses
-  `device_ci` along with the other sources (it gates the whole daily-sync thread). A volume
+  `device_ci` along with the other sources (it gates the whole daily-sync thread). The
+  `bitlocker`, `mgmt_posture` and `virtualization` fleet switches stop their five posture values.
+  Only the plugin-wide, all-OS switch reaches the collection, and a new device's first collection
+  reads every switch as on, so it can collect those values and the server stores them until the
+  device's next report replaces the record. A volume
   or partition mount point under a user profile, under `/Volumes`, or under `/media` or
   `/run/media` is replaced with `[redacted]` before it is sent. That removes one route to a personal name and is not a
   consent mechanism; other folder mounts, free text in the other columns, and the device
-  name, domain and OU are sent as the machine reports them.
+  name, domain and OU are sent as the machine reports them. The record also carries ten OS and
+  posture values, collected by default: the OS release name, the time zone and the directory site
+  (both location-indicative), the last boot time (activity-indicative), the OS install date, an
+  encryption summary, MDM enrolment and MDM server host, a virtual-machine flag and the
+  hypervisor. The `bitlocker`, `mgmt_posture` and `virtualization` fleet switches stop their five
+  posture values; `--inventory-disable` is the only opt-out for the other five.
 - **Pipes in firmware text.** The `hardware` plugin writes a literal `|` in a CPU model or a
   memory slot as `\|` and a backslash as `/`, on every OS, so the record's cores, threads and RAM are
   summed from the right columns whatever the firmware text holds (#7040). A pipe, backslash or line
   break in those fields changes the device's record once: it re-uploads with the corrected figures.
-  Known limit: a pipe in a disk model, adapter or the scalar fields of the record is still
-  split on every pipe, so a disk model with one reads wrongly (#7957).
-- **What the agent sends.** An agent that carries this change always sends the versioned
-  record; there is no flag to fall back to the earlier format, and `--inventory-disable`
-  still stops the collection. Each section reports one of four levels:
-  `ok`, `constrained` (partial: read the reason), `unavailable` (the data could not be
+  Known limit: a pipe in a disk model or the scalar fields of the record is split on every
+  pipe, so a disk model with one reads wrongly (#7957). The `network_config` adapter rows write a
+  pipe in an adapter name as `\|` and the record reads them on an unescaped pipe, so a pipe in an
+  adapter name does not move the MAC column (#8152).
+- **What the agent sends.** The agent always sends the versioned
+  record; there is no flag that selects another format, and `--inventory-disable`
+  still stops the collection. Each section reports one of five levels:
+  `disabled` (the fleet settings switch the plugin off), `ok`, `constrained` (partial: read the reason), `unavailable` (the data could not be
   read on this host) and `permission_denied` (the agent was refused). A section that is
   `unavailable` or `permission_denied` carries **no rows**, so an empty list under those
   levels means "not collected", not "the device has none". A reason of the form
   `<os>:planned` means the collector for that OS is not shipped yet; `agent:action_absent`
   means the loaded plugin does not have the action; `agent:plugin_not_loaded` means the plugin
-  that serves the section (`disk_actions` or `san_inventory`) is not loaded on that host;
+  that serves the section (`disk_actions`, `san_inventory`, `bitlocker`, `mgmt_posture` or
+  `virtualization`) is not loaded on that host;
   `agent:mount_points_redacted` means at least one mount point under a user profile, under
   `/Volumes`, or under `/media` or `/run/media` was replaced with `[redacted]` and the rest of the row is unchanged. A Windows volume
   read that does not complete is not a section state: the agent skips that day's collection and the
@@ -708,8 +765,57 @@ sync, defeating the hash-skip protocol.
   independently: one section being unavailable never stops the others, or the base device
   fields, from being reported.
 
-On Windows the `chassis`, `baseboard`, `swap` and `machine_id` sections report data (and the `cpu` and `dimm` rows carry the socket, stepping and DIMM identity columns); on Linux the same four sections report data (from `/sys/class/dmi/id` or the SMBIOS table, `/proc/swaps` and `/etc/machine-id`), and the `cpu` and `dimm` rows carry the socket, stepping and DIMM identity columns. A Linux section that could not be read reports `constrained`, `permission_denied` or `unavailable` with a reason token such as `linux:dmi:serial_denied`, `linux:dmi:absent`, `linux:swap:malformed_rows`, `linux:swap:unrecognised` or `linux:machine_id:invalid`. A Mac reports `swap`, and reads `unavailable` for `chassis` and `baseboard` (`macos:public_smbios_api:absent`) and `machine_id` (`macos:os_machine_id:absent`). A Mac's `dimm` section is always `constrained` with `macos:per_dimm_api:absent` (macOS has no per-DIMM source; the one row is the memory total), which is the expected answer; any other reason token means the total, type or manufacturer could not be read. A Windows section that could not be read reports `constrained`, `permission_denied` or `unavailable` with a reason token such as `smbios:win32_5`, `windows:machine_guid:absent` or `wmi:<class>:<cause>` (where `<class>` is `processors`, `memory`, `disks`, `pagefile_usage` or `pagefile_setting`); the full token list is in the Result status table of the hardware plugin README (`agents/plugins/hardware/README.md`). On Windows the `cpu`, `dimm` and `disk` sections also carry a non-`ok` status (with the reason token) when their WMI query fails, instead of reading as an empty `ok` section. The Windows `disk` section reads `constrained` (reason `windows:disks:call_in_progress`, `windows:disks:abandoned_call_pending`, `windows:disks:deadline_exceeded` or `windows:disks:probe_unverified`) when the read of the drives' bus and media does not complete or cannot be re-checked: its rows keep index, model and size, the interface reads `unknown`, the media type reads `unknown` or `Removable`, and the disk summary shows that until a later read completes (a drive that answers late keeps this until its call returns, and one that never answers keeps it until the agent restarts). All section values are stored in the device record and returned by `GET /api/v1/hardware/{id}` (the chassis, baseboard and machine-id values in `ci`, and every section's status, reason, source and rows in `ci.sections`; a `constrained` section reads as incomplete, and an `unavailable` or `permission_denied` one shows its reason and no rows). The MCP `get_hardware_ci` tool returns the same body and its output schema declares these keys. They are not yet shown on the Hardware pages. The Hardware list search (`q`) also matches the chassis asset tag, chassis serial and board serial.
+On Windows the `chassis`, `baseboard`, `swap` and `machine_id` sections report data (and the `cpu` and `dimm` rows carry the socket, stepping and DIMM identity columns); on Linux the same four sections report data (from `/sys/class/dmi/id` or the SMBIOS table, `/proc/swaps` and `/etc/machine-id`), and the `cpu` and `dimm` rows carry the socket, stepping and DIMM identity columns. A Linux section that could not be read reports `constrained`, `permission_denied` or `unavailable` with a reason token such as `linux:dmi:serial_denied`, `linux:dmi:absent`, `linux:swap:denied` (a refused `/proc/swaps` read, `permission_denied`), `linux:swap:malformed_rows`, `linux:swap:unrecognised` or `linux:machine_id:invalid`. A Mac reports `swap` as one row that names the swap device and carries no sizes (its `total_mb` reads null: macOS grows swap on demand, so the total moves between collections), and reads `unavailable` for `chassis` and `baseboard` (`macos:public_smbios_api:absent`) and `machine_id` (`macos:os_machine_id:absent`). A Mac's `dimm` section is always `constrained` with `macos:per_dimm_api:absent` (macOS has no per-DIMM source; the one row is the memory total), which is the expected answer; any other reason token means the total, type or manufacturer could not be read. A Mac's `cpu` section is `constrained` when the physical core count, the logical thread count or the CPU brand string could not be read (`macos:sysctl_hw_physicalcpu:unread`, `macos:sysctl_hw_logicalcpu:unread` or `macos:sysctl_machdep_cpu_brand_string:unread`; one token, the first in that order, when several are unread), and when the package count could not be read or does not divide the counts (`macos:sysctl_hw_packages:unread` or `macos:sysctl_hw_packages:uneven`). A Windows section that could not be read reports `constrained`, `permission_denied` or `unavailable` with a reason token such as `smbios:win32_5`, `windows:machine_guid:absent` or `wmi:<class>:<cause>` (where `<class>` is `processors`, `memory`, `disks`, `pagefile_usage` or `pagefile_setting`); the full token list is in the Result status table of the hardware plugin README (`agents/plugins/hardware/README.md`). On Windows the `cpu`, `dimm` and `disk` sections also carry a non-`ok` status (with the reason token) when their WMI query fails, instead of reading as an empty `ok` section. The Windows `disk` section reads `constrained` (reason `windows:disks:call_in_progress`, `windows:disks:abandoned_call_pending`, `windows:disks:deadline_exceeded` or `windows:disks:probe_unverified`) when the read of the drives' bus and media does not complete or cannot be re-checked: its rows keep index, model and size, the interface reads `unknown`, the media type reads `unknown` or `Removable`, and the disk summary shows that until a later read completes (a drive that answers late keeps this until its call returns, and one that never answers keeps it until the agent restarts). All section values are stored in the device record and returned by `GET /api/v1/hardware/{id}` (the chassis, baseboard and machine-id values in `ci`, and every section's status, reason, source and rows in `ci.sections`; a `constrained` section reads as incomplete, and an `unavailable` or `permission_denied` one shows its reason and no rows). The MCP `get_hardware_ci` tool returns the same body and its output schema declares these keys. They are not yet shown on the Hardware pages. The Hardware list search (`q`) also matches the chassis asset tag, chassis serial and board serial.
 
+
+## Protection state (`protection`)
+
+The `protection` source reports the machine's anti-virus and disk-encryption state. What the server
+stores and how it is read is in [Installed-software inventory](inventory.md#protection-state-protection);
+this is the agent's side.
+
+- **What it reads.** Three plugin calls, one per section: `antivirus.products` for `av_product`
+  (one row per product: name and state), `antivirus.status` for `av_status` (the real-time
+  protection state and the definitions date, or `-` when the plugin reports none) and
+  `bitlocker.state` for `encryption` (one row per volume: volume, state, method). Rows are read
+  only from an answer in the protection row schema. The source adds no collector of its own. Definition versions, scan timestamps and the percentage encrypted are
+  not carried.
+- **A status per section.** The report holds one status record per section, with a level (`ok`,
+  `constrained`, `unsupported`, `unavailable`, `permission_denied` or `disabled`) and a short
+  reason token, and rows only at level `ok`. A section that is not `ok` is status only: the server
+  keeps the rows it already holds for that section and shows them with the status, so a plugin
+  that fails one day does not erase the last good answer. One section failing does not stop the
+  others when each plugin call answered. A call that gets no answer within 60 seconds, or whose run
+  was cut short by a deadline, a cancellation or a signal, skips the whole cycle: nothing is sent and
+  the stored report stands (`skip_backoff`, a retry one hour later). An `antivirus` path check that
+  does not answer within its deadline does the same, as does a Windows anti-virus WMI query that runs
+  past its deadline. So do these `bitlocker` answers: `bitlocker:deadline_exceeded` (a Windows WMI
+  deadline), `luks:deadline_exceeded`, `luks:call_in_progress` and `luks:abandoned_call_pending` (the
+  Linux scan) and `subprocess_runner:deadline` (a macOS tool cut at its deadline). A check that stays
+  blocked, such as a Linux block device that stops answering, skips every cycle and every section
+  until it returns or the agent restarts. The skip is counted on
+  `yuzu_fleet_inventory_sync_skipping{source="protection"}`. A plugin that is not loaded is not a
+  skip: its section reads `unavailable` and the report is still sent.
+- **Where it runs.** Where the `antivirus` and `bitlocker` plugins are loaded. A plugin that is not
+  loaded gives its section the level `unavailable` and the reason `agent:plugin_not_loaded`. In
+  this build both plugins answer in the row schema, so a stored report carries rows for the two
+  anti-virus sections and a row per volume the `bitlocker` plugin reports (each encryptable volume on
+  Windows, each LUKS device on Linux, each APFS volume except Preboot, Recovery, VM, xART, Hardware
+  and Update on macOS).
+- **How to opt out.** Switch off the `antivirus` plugin, the `bitlocker` plugin or both with the
+  plugin kill switches. The switch is carried to the device with its other collection settings (see
+  "Registered apps and the kill switch"), and the section it feeds reads `disabled`. Only the
+  plugin-wide, all-OS switch is carried. `--inventory-disable` stops the whole daily sync. A device
+  that has not yet received its settings document reads every switch as on, so its first collection
+  reads both plugins even when they are switched off fleet-wide (see "The first collection of a
+  new device"; delivering the switches at registration is not built, #9054).
+- **On demand.** `POST /api/v1/hardware/{id}/sync` with `source` set to `protection` or `all` arms
+  the source on one device to collect and send at once. A forced pass that
+  cannot read a plugin sends nothing, records no skip and retries on the next tick.
+- **Bounds.** The blob is capped at 16 KiB; the schema's caps keep the widest possible report
+  within 80 % of it, and the server refuses a larger one. Equal sections give equal bytes, so an
+  unchanged state sends a content hash only, and a full report goes at least every 7 days.
+- **Privacy.** Machine scope only: no user name, file path or process id is read or sent.
 
 ## App usage inventory (`app_usage`)
 
@@ -744,12 +850,12 @@ The `app_usage` source derives machine-scope executable usage evidence read-only
   are stored.
 - **Stores.** Installed software, its facet state, change history and components are in
   `software_inventory_store`; the device record in `device_inventory_store`; usage in
-  `app_usage_store`; licences and application performance in their own stores; any other source
-  in the generic inventory store. Component rows are one per device, kind and path, and the
+  `app_usage_store`; protection state in `protection_store`; licences and application performance
+  in their own stores; any other source in the generic inventory store. Component rows are one per device, kind and path, and the
   facet's status and token are kept beside them, which is what the `current` and `unconfirmed`
   reads and the coverage filter use.
 - **Decommission.** Removing a device through `DELETE /api/v1/sle/agents/{agent_id}` erases its
-  rows from every store above, including its component rows and change history (see
+  rows from every store above, including its component rows, change history and protection state (see
   [REST API](rest-api.md)). Absence from a list is not decommission: a device that stops
   reporting keeps its last rows until then.
 - **Freshness.** `yuzu_inventory_stale_agents{source}` counts agents that have not synced a
@@ -765,7 +871,7 @@ The `app_usage` source derives machine-scope executable usage evidence read-only
 | Collection time | `yuzu_software_facet_duration_ms{facet,quantile}`: it covers every measured section, status-only ones included (a section whose status is `full`, `delta`, `constrained`, `timeout` or `oversize` on an enabled facet), and it is each device's last **sent** section: a device whose facet did not change sends nothing, so its figure is that of the day it last sent one, not refreshed daily |
 | Settings delivery | `yuzu_server_inventory_settings_push_total` and the two related counters, alert `YuzuInventorySettingsPushLoop` |
 | Staleness | `yuzu_inventory_stale_agents{source}` |
-| Per-device skip tags | `yuzu.sync.<source>.skip_streak` and `.last_skip` heartbeat tags (no source publishes them today) |
+| Per-device skip tags | `yuzu.sync.<source>.skip_streak` and `.last_skip` heartbeat tags, set by `protection`, the only source that names a skip reason in this build (every other source reports 0); the fleet gauge `yuzu_fleet_inventory_sync_skipping{source}` counts the devices whose streak is above 0 |
 
 Definitions, labels and the alerts are in [Metrics](metrics.md). Symptoms, causes and fixes for a
 quiet or failing sync (a plugin not loaded, a section stuck `constrained` or `timeout`, a refused
@@ -782,7 +888,7 @@ Every number in this document, with the named constant it comes from, where the 
 
 | Figure | Constant | File |
 |---|---|---|
-| 24 hours, the interval of every source | `SyncSource::interval`, set to `std::chrono::hours{24}` in each source's `make_*_source` | `agents/core/src/sync_source_installed_software.cpp`, `sync_source_device_ci.cpp`, `sync_source_app_usage.cpp`, `sync_source_app_perf.cpp`, `sync_source_software_licensing.cpp` |
+| 24 hours, the interval of every source | `SyncSource::interval`, set to `std::chrono::hours{24}` in each source's `make_*_source` | `agents/core/src/sync_source_installed_software.cpp`, `sync_source_device_ci.cpp`, `sync_source_app_usage.cpp`, `sync_source_app_perf.cpp`, `sync_source_software_licensing.cpp`, `sync_source_protection.cpp` |
 | 01:00 to 05:00 local, the installed-software window | `src.window = SyncWindow{60, 300}` (minutes after midnight); the fleet default `kFleetDefault` | `agents/core/src/sync_source_installed_software.cpp`; `server/core/src/collection_settings_resolve.hpp` |
 | 1 hour to 7 days, the interval a setting may take | `kSettingsMinIntervalS` (3,600), `kSettingsMaxIntervalS` (604,800); server `kMinIntervalS`, `kMaxIntervalS` | `agents/core/src/collection_settings_agent.hpp`; `server/core/src/collection_settings_resolve.hpp` |
 | 4096 bytes, the largest settings document | `kSettingsDocumentMaxBytes` | `agents/core/src/collection_settings_agent.hpp` |
@@ -812,11 +918,14 @@ Every number in this document, with the named constant it comes from, where the 
 | 3 MiB per report | `kV3MaxBlobBytes` | `agents/core/src/installed_software_v3.hpp` |
 | 32 sections per report | `kV3MaxSections` | `agents/core/src/installed_software_v3.hpp` |
 | The section's byte budget (the report less its header and a 256-byte status record for each of the 32 sections) | `kV3SectionByteBudget`, `kV3StatusRecordReserve` | `agents/core/src/installed_software_v3.hpp` |
-| 96 KiB, the `device_ci` report | `kDeviceCiMaxBlobBytes` | `agents/core/src/sync_source_device_ci.hpp` |
+| 100 KiB, the `device_ci` report | `kDeviceCiMaxBlobBytes` | `agents/core/src/sync_source_device_ci.hpp` |
 | 5,000 executables and 512 KiB, the `app_usage` report | `kMaxRecords`, `kMaxBlobBytes`; the plugin's `kMaxLastUsedRows` (5000) | `agents/core/src/sync_source_app_usage.cpp`; `agents/plugins/app_usage/src/app_usage_parsers.hpp` |
 | 30 days, the `app_usage` window | `kDefaultDays` | `agents/plugins/app_usage/src/app_usage_parsers.hpp` |
 | 1 MiB, the `app_perf` report; 2 completed UTC days | `kMaxBlobBytes`; `window_start = today_start - 2 * 86400` | `agents/core/src/sync_source_app_perf.cpp` |
 | 10,000 records and 1 MiB, the `software_licensing` report | `kMaxRecords`, `kMaxBlobBytes` | `agents/core/src/sync_source_software_licensing.cpp` |
+| 16 KiB, the `protection` report | `kProtectionMaxBlobBytes` | `agents/core/src/sync_source_protection.hpp` |
+| 16 products, 1 status row, 64 volumes; 128, 64, 32 and 64 bytes for a product name, a volume, a method and a reason | `kProtectionMaxAvProducts`, `kProtectionMaxAvStatusRows`, `kProtectionMaxVolumes`, `kProtectionMaxNameBytes`, `kProtectionMaxVolumeBytes`, `kProtectionMaxMethodBytes`, `kProtectionMaxReasonBytes` | `agents/shared/protection_row_schema.hpp` |
+| 60 seconds, the limit of one `protection` plugin call | `kProtectionActionLimit` | `agents/core/src/sync_source_protection.hpp` |
 | 45 seconds, one slice (43 seconds of walking, 2 seconds to build the answer) | `kSliceWall`, `kWalkWall`, `kAnswerReserve` | `agents/plugins/components/src/component_slice.hpp` |
 | 2,000,000 directory entries, one slice | `SweepLimits::max_entries` | `agents/plugins/components/src/component_sweep.hpp` |
 | 8 slices and 6 minutes, one collection | `kComponentMaxSlices`, `kComponentPassWall` | `agents/core/src/sync_source_installed_software.cpp` |

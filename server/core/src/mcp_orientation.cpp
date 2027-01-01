@@ -98,7 +98,7 @@ constexpr std::string_view kInventory[] = {"query_inventory", "list_inventory_ta
                                            "set_software_collection_settings",
                                            "get_software_host_collection_settings",
                                            // SAM-29: the lifecycle-rule and normalisation
-                                           // curation twins (three reads, five writes).
+                                           // curation twins (four reads, six writes).
                                            "list_software_lifecycle_rules",
                                            "import_software_lifecycle_rules",
                                            "delete_software_lifecycle_rules",
@@ -107,6 +107,8 @@ constexpr std::string_view kInventory[] = {"query_inventory", "list_inventory_ta
                                            "curate_software_alias",
                                            "reject_software_curation",
                                            "replace_software_normalization_pack",
+                                           "list_software_products",
+                                           "set_software_product_governance",
                                            // SAM-21: the components lookup twin.
                                            "query_software_components"};
 constexpr std::string_view kCompliance[] = {
@@ -240,7 +242,12 @@ constexpr std::string_view kDiscovery[] = {"discover_permissions", "discover_ins
 // counter) joins this family: it acts on the same live rule-set state the push
 // tool distributes, and get_guardian_policy_generation is its read-only twin.
 // list_guardian_baselines / get_guardian_baseline read the Baseline catalogue and one Baseline's
-// raw census; the census can differ from the dashboard percentage.
+// raw census; the census can differ from the dashboard percentage. create_guardian_baseline /
+// update_guardian_baseline edit the stored Baseline only; they never change what agents enforce.
+// deploy_guardian_baseline makes agents enforce a Baseline's member Guards fleet-wide and
+// delete_guardian_baseline removes one (a deployed one stops delivering its Guards): both are
+// fleet-wide changes of what agents enforce, and both need an approval ticket (a deploy of
+// observe-only members needs none).
 constexpr std::string_view kGuardian[] = {
     "get_guardian_status",         "list_guardian_rules",
     "get_guardian_rule_status",    "list_guardian_events",
@@ -249,7 +256,9 @@ constexpr std::string_view kGuardian[] = {
     "delete_guardian_rule",        "push_guardian_rules",
     "get_guardian_agent_status",   "get_guardian_device_compliance",
     "raise_guardian_policy_generation", "get_guardian_policy_generation",
-    "list_guardian_baselines",      "get_guardian_baseline"};
+    "list_guardian_baselines",      "get_guardian_baseline",
+    "create_guardian_baseline",     "update_guardian_baseline",
+    "deploy_guardian_baseline",     "delete_guardian_baseline"};
 // #4036 (api-parity Batch A) — the /auto pre-flight ASSESS + deploy ACT
 // stages' read twins. Own family, distinct from Fleet & agents / Live
 // execution: these are owner-scoped readiness/preview reads over the
@@ -378,16 +387,29 @@ constexpr std::string_view kRevocationSources[] = {
     "list_revocation_sources", "get_revocation_source", "register_revocation_source",
     "update_revocation_source", "remove_revocation_source", "reset_revocation_source_high_water"};
 
-// Outbound connections: the reads only. MCP has no tool that changes one.
-constexpr std::string_view kOutboundConnections[] = {"list_outbound_connections",
-                                                     "get_outbound_connection"};
+// Outbound request packs: read the stored versions this server recorded (the bytes are REST only).
+constexpr std::string_view kOutboundPacks[] = {"list_outbound_packs", "get_outbound_pack"};
 
-constexpr std::array<ToolFamily, 44> kFamilies{{
+// Outbound connections: the reads only. MCP has no tool that changes one.
+constexpr std::string_view kOutboundConnections[] = {
+    "list_outbound_connections", "get_outbound_connection", "list_outbound_connection_health"};
+
+// Outbound requests: submit one or a batch, list them, read one; cancel one, or settle one whose
+// send outcome is unknown (PR 1.9); preview the next send of one and send a dead one again. Both
+// submits, cancel, resolve, replay and the preview are approval-gated at the supervised tier (the
+// preview is a read of what the next send would be, but it holds OutboundRequest:Write).
+constexpr std::string_view kOutboundRequests[] = {
+    "submit_outbound_request",  "submit_outbound_request_batch", "list_outbound_requests",
+    "get_outbound_request",     "cancel_outbound_request",       "resolve_outbound_request",
+    "preview_outbound_request", "replay_outbound_request"};
+
+constexpr std::array<ToolFamily, 46> kFamilies{{
     {"Fleet & agents", "connected agents, their OS/arch/version, and details", kFleet},
     {"Tags", "read and write agent tags, and find agents by tag", kTags},
-    {"Instructions & schedules", "instruction definitions (read, create, edit, delete, import, "
-                                 "YAML save and validate), instruction sets, their full export, "
-                                 "and recurring schedules",
+    {"Instructions & schedules",
+     "instruction definitions (read, create, edit, delete, import, "
+     "YAML save and validate), instruction sets, their full export, "
+     "and recurring schedules",
      kDefinitions},
     {"Product packs", "installed bundles of instruction/policy/workflow content", kProductPacks},
     {"Command responses", "query and aggregate stored command/instruction responses", kResponses},
@@ -401,117 +423,154 @@ constexpr std::array<ToolFamily, 44> kFamilies{{
     {"Policy & compliance", "policies, per-device and fleet compliance, Guardian schemas",
      kCompliance},
     {"Scope targeting", "validate a scope expression and preview the devices it selects", kScope},
-    {"Result sets", "create, inspect, pin, and re-evaluate named scope-walking device sets "
-                    "(from a pre-computed list, an inventory query, an Echo SQL dispatch, or an "
-                    "instruction-result dispatch); walk their lineage",
+    {"Result sets",
+     "create, inspect, pin, and re-evaluate named scope-walking device sets "
+     "(from a pre-computed list, an inventory query, an Echo SQL dispatch, or an "
+     "instruction-result dispatch); walk their lineage",
      kResultSets},
     {"Management groups",
      "the hierarchical device grouping used for access scoping — list/create/get/update groups, "
      "manage static membership, and delegate group-scoped Operator/Viewer roles",
      kMgmtGroups},
-    {"Approvals", "list pending approvals; approve_request/reject_request always refuse "
-                  "(approver_assurance_required:*) -- deciding a ticket is a dashboard/REST act",
+    {"Approvals",
+     "list pending approvals; approve_request/reject_request always refuse "
+     "(approver_assurance_required:*) -- deciding a ticket is a dashboard/REST act",
      kApprovals},
     {"DEX signals",
      "digital-employee-experience reliability signals and their scope/detail, plus the customer "
      "score policy (get_dex_score_policy; set_dex_score_policy and reset_dex_score_policy are "
-     "supervised-tier writes, reset also approval-gated), and fleet application usage "
+     "supervised-tier writes, both approval-gated), and fleet application usage "
      "(get_dex_apps_usage: Forensics:Read as well, audited before the read)",
      kDexSignals},
     {"DEX performance",
      "fleet, cohort, device, and per-app performance over time; two members "
-     "(get_dex_device_perf_live, get_dex_device_procperf_live) dispatch a command to one device and wait for its answer",
+     "(get_dex_device_perf_live, get_dex_device_procperf_live) dispatch a command to one device "
+     "and wait for its answer",
      kDexPerf},
-    {"Network quality", "fleet and per-device network-quality posture, and hosts found by "
-                      "discovery scans",
+    {"Network quality",
+     "fleet and per-device network-quality posture, and hosts found by "
+     "discovery scans",
      kNetwork},
     {"Live execution", "dispatch plugin actions or bundles to endpoints and collect results",
      kExecution},
     {"Device remediation",
-     "quarantine a device (destructive, approval-gated) and list active quarantines",
-     kRemediation},
+     "quarantine a device (destructive, approval-gated) and list active quarantines", kRemediation},
     {"Certificates",
      "list issued agent certificates, revoke one, and issue a code-signing certificate via "
      "CSR custody",
      kCerts},
-    {"KEK rotation", "rotate the server's secrets-at-rest encryption key, resume an "
-                     "interrupted re-wrap, and check rotation status",
+    {"KEK rotation",
+     "rotate the server's secrets-at-rest encryption key, resume an "
+     "interrupted re-wrap, and check rotation status",
      kKekRotation},
-    {"Plugin configuration", "per-plugin config keys, write-only secrets, and the per-action "
-                             "kill switch",
+    {"Plugin configuration",
+     "per-plugin config keys, write-only secrets, and the per-action "
+     "kill switch",
      kPluginConfig},
-    {"Runtime configuration", "the server's own settings: effective values, stored overrides, "
-                              "and the one-key write",
+    {"Runtime configuration",
+     "the server's own settings: effective values, stored overrides, "
+     "and the one-key write",
      kRuntimeConfig},
-    {"Upload grants", "mint, list and revoke the one-time grants that authorize an agent to "
-                      "upload a file northbound",
+    {"Upload grants",
+     "mint, list and revoke the one-time grants that authorize an agent to "
+     "upload a file northbound",
      kUploadGrants},
     {"Engine principals", "provision and manage the durable identities behind use-case engines",
      kEnginePrincipals},
     {"Access reviews", "open, attest, close, and export SOC 2 access-certification reviews",
      kAccessReviews},
-    {"API tokens", "list/create/revoke/rotate your own API tokens (self-service; revoke "
-                   "additionally allows an elevated admin session to act on another user's "
-                   "token)",
+    {"API tokens",
+     "list/create/revoke/rotate your own API tokens (self-service; revoke "
+     "additionally allows an elevated admin session to act on another user's "
+     "token)",
      kApiTokens},
     {"Agentic helpers", "high-level workflow helpers: fast posture, classification, playbooks",
      kAgenticHelpers},
     {"Discovery", "enumerate permissions, instructions, routes, scope kinds, and plugins",
      kDiscovery},
-    {"Guardian", "live Guardian rule/event state, per-device guard status and recovery of the "
-                "policy generation (not the schema catalog -- see Policy & compliance for that)",
+    {"Guardian",
+     "live Guardian rule/event state, per-device guard status, Baselines (read, create, update, "
+     "deploy and delete) and recovery of the policy generation (not the schema catalog -- see "
+     "Policy & compliance for that)",
      kGuardian},
-    {"Pre-flight & deploy", "owner-scoped saved pre-flight runs, the deploy-config go/warn "
-                            "preview for one of them, and the caller's deployments and their "
-                            "device grids",
+    {"Pre-flight & deploy",
+     "owner-scoped saved pre-flight runs, the deploy-config go/warn "
+     "preview for one of them, and the caller's deployments and their "
+     "device grids",
      kPreflightDeploy},
     {"Workflows", "multi-step workflow definitions and their per-step execution records",
      kWorkflows},
-    {"Echo process-tree & retention", "operator-scoped device pickers for the Echo process-tree "
-                                     "and capture-sources frames, and the caller's own "
-                                     "retention-paused source scan",
+    {"Echo process-tree & retention",
+     "operator-scoped device pickers for the Echo process-tree "
+     "and capture-sources frames, and the caller's own "
+     "retention-paused source scan",
      kEcho},
     {"Directory & identity", "AD/Entra directory-synced users and directory-sync status",
      kDirectory},
-    {"Execution statistics", "fleet-wide, per-agent, and per-definition execution "
-                             "success/failure rollups",
+    {"Execution statistics",
+     "fleet-wide, per-agent, and per-definition execution "
+     "success/failure rollups",
      kExecutionStatistics},
-    {"Fleet visualization", "3D fleet topology snapshot -- per-machine processes, "
-                            "connections, and listening sockets, fleet-wide or per-host",
+    {"Fleet visualization",
+     "3D fleet topology snapshot -- per-machine processes, "
+     "connections, and listening sockets, fleet-wide or per-host",
      kFleetVisualization},
-    {"RBAC self-check", "check whether the calling principal itself holds a specific RBAC "
-                        "permission, describe the calling session (identity, role, tier, "
-                        "direct RBAC role names), and read whether RBAC enforcement is on and "
-                        "whether the caller could administer it",
+    {"RBAC self-check",
+     "check whether the calling principal itself holds a specific RBAC "
+     "permission, describe the calling session (identity, role, tier, "
+     "direct RBAC role names), and read whether RBAC enforcement is on and "
+     "whether the caller could administer it",
      kRbacCheck},
-    {"RBAC administration", "grant or revoke one of the 7 fleet-wide-assignable built-in RBAC "
-                            "roles to a human user, and switch RBAC enforcement on/off "
-                            "(Administrator-gated, not a plain permission check)",
+    {"RBAC administration",
+     "grant or revoke one of the 7 fleet-wide-assignable built-in RBAC "
+     "roles to a human user, and switch RBAC enforcement on/off "
+     "(Administrator-gated, not a plain permission check)",
      kRbacAdministration},
-    {"RBAC role assignments", "fleet-wide listing of the RBAC role assignments held fleet-wide (not roles held "
-                              "through a management group; the access review export lists those) -- "
-                              "who currently holds which role, across every principal type",
+    {"RBAC role assignments",
+     "fleet-wide listing of the RBAC role assignments held fleet-wide (not roles held "
+     "through a management group; the access review export lists those) -- "
+     "who currently holds which role, across every principal type",
      kRbacAssignmentsList},
-    {"Account lockout", "clear a local account's failed-login lockout and its MFA failure lock (SOC 2 CC6.3)",
+    {"Account lockout",
+     "clear a local account's failed-login lockout and its MFA failure lock (SOC 2 CC6.3)",
      kAccountLockout},
-    {"Offload targets", "configure event-forwarding webhook targets and inspect their delivery "
-                        "history",
+    {"Offload targets",
+     "configure event-forwarding webhook targets and inspect their delivery "
+     "history",
      kOffloadTargets},
-    {"Platform license", "the active platform license, activation, and lifecycle alerts",
-     kLicense},
-    {"Software deployments", "software-package fleet deployment lifecycle (list, create, "
-                             "rollback, cancel)",
+    {"Platform license", "the active platform license, activation, and lifecycle alerts", kLicense},
+    {"Software deployments",
+     "software-package fleet deployment lifecycle (list, create, "
+     "rollback, cancel)",
      kSoftwareDeployments},
-    {"Crypto dashboard", "the /crypto widget catalogue, your own widget layout, and counts of "
-                         "certificates issued by Yuzu's own CA (fixed windows, with as_of)",
+    {"Crypto dashboard",
+     "the /crypto widget catalogue, your own widget layout, and counts of "
+     "certificates issued by Yuzu's own CA (fixed windows, with as_of)",
      kCryptoDashboard},
-    {"Revocation sources", "administrator-only registry of CRL sources: the CAs and the CRL URLs "
-                           "the server may fetch for them (registration only; nothing is fetched "
-                           "or judged yet)",
+    {"Revocation sources",
+     "administrator-only registry of CRL sources: the CAs and the CRL URLs "
+     "the server may fetch for them (registration only; nothing is fetched "
+     "or judged yet)",
      kRevocationSources},
-    {"Outbound connections", "read the configured outbound HTTPS destinations and what each "
-                             "may be used for (creating and changing them is REST only)",
+    {"Outbound connections",
+     "read the configured outbound HTTPS destinations and what each "
+     "may be used for, and each one's queue depth and health "
+     "(creating and changing them is REST only)",
      kOutboundConnections},
+    {"Outbound requests",
+     "queue a call to an external service through a connection, read the "
+     "queue, cancel a request that is not being sent or release a dead "
+     "one that holds an ordering key, settle one whose "
+     "send outcome is unknown, send a dead one again, and preview the next "
+     "send (a supervised token needs a second "
+     "administrator's approval for submit, cancel, resolve, replay and "
+     "preview; success means queued, not delivered)",
+     kOutboundRequests},
+    {"Outbound request packs",
+     "read the stored versions of the request packs this server recorded, with each "
+     "version's definitions (recorded_by, source_ref and each definition's path are left "
+     "out; they and the exact bytes are REST only)",
+     kOutboundPacks},
 }};
 
 }  // namespace

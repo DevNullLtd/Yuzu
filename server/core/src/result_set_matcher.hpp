@@ -44,7 +44,8 @@
 //   "declared_columns":[names in output order], "plugin":"<name>"
 // (written at admission by bind_declared_columns), C's index is its position in that list, each
 // output line is split with `split_fields(plugin, line)`, and a line is skipped unless its field
-// count equals the list's exactly and it is not the header row. When the definition's FIRST
+// count equals the list's exactly and it is not the header row (under the discriminator below, a
+// typed status row is also skipped for every column but the first). When the definition's FIRST
 // declared column carries `discriminator: true` (the columns are then the wire fields in order,
 // leading row-kind tag included), bind_declared_columns also stores "row_discriminator":true and
 // the line is split on every unescaped pipe instead; without the flag a key/value plugin's rows
@@ -80,15 +81,16 @@ bool answer_lacks_matcher_column(std::string_view matcher_json, std::string_view
 
 /// Wire values of the typed terminal plugin status (agent.proto).
 inline constexpr int kPluginResultOk = 1;
+inline constexpr int kPluginResultUnavailable = 2;
+inline constexpr int kPluginResultPermissionDenied = 3;
 inline constexpr int kPluginResultConstrained = 4;
 
 /// True when `matcher_json` carries the server-authored `"partial_when_constrained": true` (stored
 /// by `bind_declared_columns` for a definition whose result schema sets `partialWhenConstrained`)
-/// and the answer's stored `plugin_result_status` is CONSTRAINED: the plugin examined only part of
-/// what it was asked to, so an answer with no matching row is not evidence of absence, and the
-/// membership computation counts the agent as failed rather than a clean non-member. False for
-/// every other matcher and status: a definition without the key (find_by_hash, every other plugin,
-/// a stored search_dir 0.4.0) and a row with no typed status (an older agent) are unaffected.
+/// and the answer's stored `plugin_result_status` is CONSTRAINED, UNAVAILABLE or
+/// PERMISSION_DENIED: the plugin read part of what it was asked for, or none of it, so an answer
+/// with no matching row is not evidence of absence, and the membership computation counts the
+/// agent as failed rather than a clean non-member. False for every other matcher and status.
 bool constrained_answer_is_unresolved(std::string_view matcher_json, int plugin_result_status);
 
 /// A stored matcher parsed once. The members read builds one per pending set and asks it about

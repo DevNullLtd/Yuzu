@@ -164,15 +164,25 @@ by name got `Connection_invalid` in a stand-in measurement on one Mac; the helpe
 service was accepted.
 
 **What is installed.** The loose-lane package (the macOS package the release ships) puts the helper at
-`/usr/local/bin/yuzu-session-helper` and its LaunchAgent at
-`/Library/LaunchAgents/com.yuzu.session-helper.plist`, both root-owned and not writable by another
-account. The plist holds four keys: `Label`, `ProgramArguments` (the helper, no argument),
+`/usr/local/bin/yuzu-session-helper`; the bundle-lane package carries it inside the signed app at
+`/Library/Application Support/YuzuAgent/YuzuAgent.app/Contents/MacOS/yuzu-session-helper`, signed under
+`com.yuzu.session-helper` with the development identity the bundle builder accepts: that copy meets the
+identifier-only requirement of an agent built with `adhoc` and not the Team ID requirement (section 3.2, the
+peer identity). Both lanes put its LaunchAgent at
+`/Library/LaunchAgents/com.yuzu.session-helper.plist`, root-owned and not writable by another
+account, with `ProgramArguments` naming the lane's helper. The plist holds four keys: `Label`, `ProgramArguments` (the helper, no argument),
 `LimitLoadToSessionType` `Aqua` and `ThrottleInterval` `1`. It has no `RunAtLoad`, no `KeepAlive`, no
 `MachServices`, no watch, queue or timer key and no socket: launchd loads the job in each graphical
 session and never starts it; only the agent starts it. `ThrottleInterval` is what bounds a start that
 replaces a running instance: 10.03 s under launchd's default interval and 1.04 s under 1 (stand-in
 measurement, `kickstart -k`, ten runs each, the same whether the old process exits at once or ignores
 its stop). The install and uninstall scripts treat both files like the agent's own (section 16).
+
+**The job is unloaded at install, at restore and at uninstall.** launchd keeps a loaded definition, so the
+install, a restore after a failed or interrupted install, and the uninstall each boot the job
+out of the graphical session of every uid that owns a `loginwindow` process (uid 0 is no session), and
+the daemon's next call loads the plist now on disk: it answers launchd's "not loaded" with one
+`launchctl bootstrap`, as above.
 
 **One start.** For a target session the daemon:
 
@@ -199,14 +209,16 @@ its stop). The install and uninstall scripts treat both files like the agent's o
 4. waits up to 10 s for the helper's first message (`macos:helper_connect_timeout` past it). XPC shows
    the listener a peer only when its first message arrives, so the helper's first message is a
    **knock**: a dictionary with no key. The accept handler reads the peer's effective user id and
-   audit session id from the public getters and hands the connection to the wait slot of that uid; a
-   different audit session id is delivered and refused by the portable check (`bridge:wrong_session`);
-   a peer no slot expects is dropped with one warning line;
+   audit session id from the public getters and hands the connection to the wait slot of that uid, which
+   takes it only when the peer's audit session id is the one that start waits for; any other peer is dropped
+   with one warning line, and the start goes on waiting for its own session's helper and ends
+   `macos:helper_connect_timeout` at the 10 s bound if none dials in;
 5. sends `Hello` and requires a `HelloAck`, as on Windows.
 
 **A session that is not on the console.** A background target (section 4) is started the same way: its
 uid names the `gui/<uid>` domain the `launchctl` run addresses, and the audit session id of that
-session is the one the helper's connection must carry (`bridge:wrong_session` otherwise). Nothing in
+session is the one the helper's connection must carry (a helper from any other audit session is dropped,
+and the start ends `macos:helper_connect_timeout`). Nothing in
 the accept handler or in the portable check compares the peer with the console session. A user whose
 graphical session has ended has no `gui/<uid>` domain, and the start answers `macos:no_gui_session`.
 A form the helper draws in a session that is not on the console is not seen by anyone at the screen
@@ -220,7 +232,14 @@ ends that instance and starts one that dials. An instance the daemon holds no ch
 nobody, so ending it costs no call.
 
 **The frames.** One XPC message carries one whole wire frame as one data value under one key; the one
-shared decoder reads it and no field of the message is read any other way (one fuzz target). A frame
+shared decoder reads it and no field of the message is read any other way (one fuzz target). The frame
+bound is checked on the data value's length before a byte of it is copied (`on_event`), so a frame over
+the bound is refused having cost the daemon nothing it keeps. XPC hands the handler the whole message, so
+what the bound caps is the daemon's copy, not the library's receipt: a probe that sent one data value
+through an anonymous in-process connection on one Mac (macOS 27.2) saw the handler receive 1 MiB, 64 MiB
+and 256 MiB whole, with the process's resident size growing by about twice the message size, one share
+for each side of the connection. Only code that meets the listener's code-signing requirement can open a
+connection and send a message at all. A frame
 is sent with a reply expected, and the receiver answers with an empty reply once the frame is in its
 bounded inbox (two frames), waiting for room first, for at most 10 s: an inbox that stays full that long
 means the reader is wedged, and the channel is closed. `send` answers ok on that reply, closed on an error
@@ -238,14 +257,28 @@ build option `macos_session_peer_identity`:
 |---|---|---|
 | empty (the default) | none: every helper is refused (`macos:peer_identity_unset`) | a build with no signing identity |
 | ten upper-case letters or digits (a Team ID) | `anchor apple generic and identifier "com.yuzu.session-helper"` and the Developer ID Application certificate chain markers and `certificate leaf[subject.OU]` equal to the Team ID | a release |
-| the lower-case word `adhoc` | `identifier "com.yuzu.session-helper"` | a development build only; a test pins that no workflow, script or packaging file passes it and that the option's default stays empty |
+| the lower-case word `adhoc` | `identifier "com.yuzu.session-helper"` | a development build only: a build type other than debug or debugoptimized stops at configure when given it; a test pins that no workflow, script or packaging file passes it and that the option's default stays empty |
 
 `release.yml` passes the notarization Team ID as the option, signs the helper under its identifier
 (`codesign --identifier com.yuzu.session-helper`: the linker's default identifier is the file name and
 does not bind the embedded Info.plist) and proves the signed file against the same requirement with
 `codesign --verify -R`; the route gate pins that the two requirement texts are one. A build whose
 signing secrets are absent carries no Team ID, so its agent refuses every helper and the four
-interaction actions answer `not_reachable` (`macos:peer_identity_unset`) on macOS.
+interaction actions and `certificates.login_keychain` answer `not_reachable` (`macos:peer_identity_unset`) on macOS. The bundle lane's helper is
+signed with a development identity, so it meets the `adhoc` row and never the Team ID row: an agent built with a
+Team ID refuses it (the listener refuses the peer and the start ends `macos:helper_connect_timeout`), and a bundle
+install is reached only by an agent built with `adhoc`.
+
+**The helper's log.** The helper writes its lifecycle to the unified log, subsystem
+`com.yuzu.session-helper`, category `lifecycle`: a default-level line when it starts (with its process id)
+and when it ends because the daemon's channel closed or it was idle, and an error-level line for a refused
+argument, a lost session loop and an end with a non-zero exit code. A helper that ends while a form or a
+plugin call is still running logs its exit line at error level, whatever the exit code. A helper that could not dial the daemon ends with exit code 4 at error level. Read it as the
+signed-in user, or as root for any user:
+
+```
+log show --last 1h --predicate 'subsystem == "com.yuzu.session-helper"'
+```
 
 **The helper's checks.** `yuzu-session-helper` takes no argument and refuses any (exit 2). It does not
 check the daemon's signature: only root can register the name in the system domain. The helper holds a
@@ -479,11 +512,13 @@ an unknown list reaches nobody (`not_reachable`, fail closed). From a usable lis
    `status|error|too many sessions (limit 32)`, as on Windows. Background targets are not on-console
    rows and do not count to the first limit.
 
-The five-minute relist that starts a waiting survey member is the only way a user who signs in later
-is reached: there is no session-change notification on macOS, so a survey for a user who is not signed
-in at the send time is shown at the next relist, at most five minutes after the user signs in. A
-survey for a user who is signed in off the console waits the same way and is shown at the first relist
-after that user's session is on the console.
+A change of the console user pokes the bridge at once: the agent subscribes to the console user of the
+SystemConfiguration dynamic store (`State:/Users/ConsoleUser`) on its own serial queue, and each change <!-- personal-data-ok: a SystemConfiguration key name, not a home path -->
+makes the bridge list the sessions again, so a survey for a user who signs in later is shown when the
+session appears. The five-minute relist remains the backstop (a store that does not answer, or a
+notification that was lost): a survey for a user who is not signed in at the send time is shown at the
+next relist at the latest, and a survey for a user who is signed in off the console is shown at the first
+relist after that user's session is on the console.
 
 **Linux.** One bounded read, `read_login_sessions` (5 s, ADR-3008), asks logind (sd-login) for the sessions
 and resolves each account name through the passwd database. A session is a **target** only when its class
@@ -527,6 +562,17 @@ A call is a flagged action run now, with no `answer_window_minutes`.
   `not_reachable` (provenance `bridge:<phase>_timeout`); after the call is sent it is `status|timeout`
   and the helper is told to cancel. The time left is passed to the plugin as
   `yuzu_ctx_time_left_ms()` (see section 8).
+- **The session list is read once.** It decides who is asked. Whose session takes the call is decided
+  when the channel is bound, not by the list: on Windows the pipe admits the target SID and the
+  client's session id must equal the target (section 3.1); on macOS the listener takes only a peer
+  whose code meets the signing requirement, under the target's user id and the audit session id the
+  start waits for (section 3.2); on Linux the peer's user id, process and control group are checked and
+  the user's display session is read again through the same filter (sections 3.3 and 4). A held channel
+  is used only while its user key is the target's. So a change between the list and the call cannot move
+  a call to another account: the call reaches the account the list named, in the session it was started
+  for, or ends unreachable or timed out. The list can be out of date about which session is on the
+  console, which changes who sees a form, not who answers. `certificates.login_keychain` takes no
+  account from the list at all: it reads the login keychain of the account the helper runs as.
 - **At most 4 calls at once per helper**; a fifth answers `status|busy`. A helper that exits idle
   between the daemon's decision and the send is retried once on a fresh helper inside the same
   deadline; a helper that closes without a goodbye is not retried.
@@ -612,11 +658,14 @@ task or the helper file blocked, a helper that never connects) costs one attempt
 session's other pending surveys fail without a second attempt and wait their own backoff, so one dead
 session does not keep the bridge thread for one start per survey.
 
-**Delivery trail.** Each member's record carries a trail written **before** a form is shown:
-`shown`, `re_shown` (once any earlier one was), and `closed <reason>` (`answered`, `suppressed`,
+**Delivery trail.** Each member's record carries a trail written **before** a form is requested from the
+helper: `requested`, `re_requested` (once any earlier one was), and `closed <reason>` (`answered`, `suppressed`,
 `declined`, `cancelled`, `retry`, `disconnect`, `window_end`). A member holds at most 16 entries; at
 the cap the second entry is folded into a count (`trail|elided <n>`), so the first time a form was
-shown is never lost and the loss is never silent.
+requested is never lost and the loss is never silent. A `requested` entry records the daemon's intent
+to ask the helper to show the form. It is written before a helper is acquired, so it does not say the
+request was sent or a form drawn: a member whose helper never started, or never drew the form, carries
+`requested` and no later entry.
 
 **Reading a survey: `survey_result`.** The agent core answers it from its store, by exactly one of:
 
@@ -633,7 +682,7 @@ user|CORP\jsmith
 status|answered | pending | suppressed | declined | cancelled | expired
 <the member's answer rows>
 gap|<from>/<to> <reason>           (a row the agent could not keep: row_limit, row_dropped, retry, disconnect, start_failed)
-trail|shown 2026-11-28T09:00:00Z
+trail|requested 2026-11-28T09:00:00Z
 trail|closed answered 2026-11-28T09:04:12Z
 ```
 
@@ -683,6 +732,114 @@ handle-rows success a normal answer would have) and counts `claim_resolved`; a f
 is retried on the backoff schedule until it is stored. A duplicate delivery of the same command id
 re-sends the handle rows (`stream_id`, `expires_at`, the `user|` rows) instead of creating a second
 survey.
+
+### 6.1 Standing collectors: foreground time
+
+A collector that **no session action names** as its `deferred_collector` is a **standing collector**.
+It has no survey and no window: an operator switches it on for one device, and until it is switched off
+the daemon runs it in every active session, one **slice** at a time. The ABI is the same (section 12.1):
+the collector's `cancel_action` is its switch and its `result_action` reads what was stored.
+`app_usage` declares one, `foreground` (Windows only), with `result_action` `foreground` and
+`cancel_action` `foreground_switch`; ADR-3020 records what it measures.
+
+**The switch.** `state=on` or `state=off` and no other parameter (anything else is
+`error|bad_param|state`, `bridge:bad_request`). Turning on writes the key `standing/<plugin>.<collector>`
+(`{"v":1,"since":<epoch seconds>}`); turning off deletes it. The store is changed first: a failed write
+changes nothing and answers `bridge:store_unavailable`. What the store holds is what a restart
+resumes, so the switch survives the agent stopping. A fifth standing collector on one device is refused
+(`too many standing collectors (limit 4)`, `bridge:store_full`, `kMaxStandingCollectors`). The reply is
+`state|on|<since>` or `state|off|0` plus `status|changed` or `status|unchanged`; repeating a state
+changes nothing.
+
+**Which sessions.** While a collector is on, the bridge lists the sessions itself, every 300 s and at
+once on a session change, with no survey open. It reaches the active sessions the listing names (a
+background session is never a target), one run per session. A listing that is not usable keeps the
+last targets and is reported as `listing|unavailable`; one with more than 32 sessions is
+`listing|too_many`.
+
+**A slice.** The collector runs until the stream's `expires_at`, which is at most
+`kSliceSeconds` (300 s) after the start and **never past the next UTC midnight**, so one slice always
+belongs to one UTC day. It emits its rows and returns `YUZU_COLLECT_DONE`; any other code, or a closed
+channel, loses the slice.
+
+- **One row per frame.** A row is `<key>|<subject>|<milliseconds>`: a key of 1 to 32 printable ASCII
+  bytes (`kMaxKeyBytes`, never a key only the daemon writes), a subject of 1 to 128 bytes with no control
+  byte (`kMaxSubjectBytes`) and 1 to 6 digits (`kMaxValueDigits`) of at most 302,000 ms
+  (`kSliceCeilingMs`: the slice plus 2 s of slack for the helper's clock). A frame is taken only when it
+  reduces to exactly one line with nothing dropped; an empty frame, a second line, a dropped line, a
+  field count other than three or a total over `kSliceCeilingMs` **poisons the whole slice**.
+- **Refused whole, never truncated.** A poisoned slice, or one with no row, is not folded at all: its
+  time is recorded as a `slice_refused` gap. At most 62 rows go in one slice (`kMaxSliceRows`: 56
+  applications and the six `unobserved` reasons of `app_usage`).
+- **A stop is not trusted.** A slice the bridge told to stop (the switch turned off, the session left,
+  the agent stopping) is not read for its rows whatever it answers: its time is a `slice_lost` gap.
+
+**The day record.** A folded slice is added to one record per collector, UTC day and user:
+`usage/<plugin>.<collector>/<YYYYMMDD>/<user key>` in the `__bridge__` namespace (section 9). The user
+key is the session's account SID, as the backend proved it and never as the helper claims it, and never
+an account name. The day is the day the slice **started** on. A record holds millisecond totals per
+`<key>|<subject>` and per gap reason, and an `open` marker per running session.
+
+**The marker and the gaps.** Before a slice is sent the daemon writes the session's marker into the
+record, in the same write that settles any marker the session still holds. A slice that folds clears its marker in its own
+write. A marker with no running slice behind it (the agent stopped, the helper died) is settled at the
+next start as `slice_lost` for the length of that slice. Every second not in a row is in one of four gap
+reasons, a closed set:
+
+| Gap reason | What it is |
+|---|---|
+| `slice_lost` | A slice that did not end whole: the helper left, the channel closed, the run was told to stop, or the agent stopped. Up to 300 s at each stop. |
+| `slice_refused` | A slice the checks above refused, or one that carried no row. |
+| `subject_cap` | Time of a subject that would be the 257th of the user's day (`kMaxSubjectsPerUserDay`): kept as a gap, never evicting a subject. |
+| `not_collected` | The wait between one slice ending and the next starting for the same session while the agent runs; a wait that spans UTC midnight counts on the later day. |
+
+A day record that cannot be read is never overwritten and reads as `gap|<day>|<user>|unreadable|0`. A
+fold the store did not take is **held** (at most 64, `kMaxHeldFolds`; one more is dropped and counted,
+its marker standing as `slice_lost`) and tried again on the survey backoff of 5, 15, 45, 135 then 300 s,
+and no new slice starts for that session meanwhile.
+
+**The caps and the one writer.** `write_day_record_locked` is the only call that stores a day record,
+and it decides every cap before anything is written: a refusal changes nothing, counts
+`admission_refused` and **evicts nothing**.
+
+| Limit | Constant | Refusal |
+|---|---|---|
+| 32 users for one collector on one UTC day | `kMaxUsersPerDay` | the session's status is `user_cap` |
+| 96 KiB for one day record (256 subjects at their worst size plus the reserve) | `kMaxDayRecordBytes` | the session's status is `store_full` |
+| 16 MiB of day records in all, counting every key under `usage/`, parsed or not | `kMaxUsageBytes` | the session's status is `store_full` |
+| 256 subjects in one user-day | `kMaxSubjectsPerUserDay` | the `subject_cap` gap |
+| A sum in one record never passes one UTC day | `kDayMs` | the sum saturates |
+| 4,096 rows in one answer | `kMaxResultRows` | `bridge:result_capped` |
+
+**Retention.** A day record is eligible for deletion when its UTC day has ended and 30 days have
+passed. The purge is the surveys' own (`stream::plan_purge`, all seven parts of
+`docs/clock-guarded-retention.md`) over an index of the records, with its own stored reading under the
+key `standing_retention`. It runs hourly of steady time **whenever either index holds a record**, so a
+device with only day records is purged too. A missing reading declines, the reading is stored before
+anything is deleted, at most 16 records go in a pass, and a record a running slice or a held fold
+belongs to is never deleted.
+
+**The result action.** It reads the switch and the day records and answers rows that name their day and
+user (`days` 1 to 31, default 1; anything else is `error|bad_param|days`, `bridge:bad_request`):
+
+| Row | Meaning |
+|---|---|
+| `state\|on\|<since>`, `state\|off\|0` | Whether the collector is on, and since when. First row, always. |
+| `listing\|too_many`, `listing\|unavailable` | Only while on: the session list was too large or unreadable (`bridge:too_many_sessions`, `bridge:sessions_unavailable`). |
+| `session\|<id>\|<status>` | While on, one per session: `collecting`, `waiting`, `not_reachable`, `user_cap`, `store_full` or `store_failed`. |
+| `<key>\|<day>\|<user>\|<subject>\|<seconds>` | One per stored subject; for `app_usage`, key `foreground` (an application) or `unobserved` (a reason). |
+| `gap\|<day>\|<user>\|<reason>\|<seconds>` | Every gap reason with time, and `unreadable`. |
+
+An answer is `OK` + `FULL` only when nothing is missing. A gap, a session that is not collecting or
+waiting, an unreadable record or a failed listing is `CONSTRAINED` + `PARTIAL` (`bridge:rows_limited`,
+or the more specific provenance above), never an empty success. After a start at which the agent moved
+its store aside (section 9), an answer that holds no switch and no stored day is `CONSTRAINED` +
+`PARTIAL` with `bridge:store_reset`: the device cannot tell a switch or a day it never held from one
+that went with the old store. A switch or a day the store does hold reads as itself.
+
+**What a stop loses.** Up to 300 s at each stop of the collector, of the session or of the agent: the
+slice in flight is settled as a `slice_lost` gap and nothing of it is counted. Time while the agent is
+not running is neither collected nor reported beyond that slice.
 
 ## 7. What the daemon does with the helper's data
 
@@ -868,7 +1025,9 @@ copy, and what is Linux's is `interaction_form_tools.hpp` (pure, tested on every
 use the name), one row per survey at key `stream/<id>`, value one JSON record: the request's
 parameters (the survey's title and questions as sent, at most 16 KiB), the audience (account and SID
 per member), each member's state, answer rows, gaps and delivery trail. The purge's clock reading is
-the row `retention` in the same namespace.
+the row `retention` in the same namespace. A standing collector (section 6.1) keeps its switch at
+`standing/<plugin>.<collector>`, its day records at `usage/<plugin>.<collector>/<YYYYMMDD>/<user key>`,
+and its own purge reading at `standing_retention`.
 
 **Caps.** At most **16 surveys open** (a live or pending collector), **500 kept** and **32 MiB** of
 records in all. The caps **refuse and never evict**: a survey that does not fit is refused with its
@@ -948,7 +1107,7 @@ record that cannot be parsed is kept, never opened and counted; the purge dates 
 
 | Place | Holds |
 |---|---|
-| The device: `kv_store.db`, `__bridge__` | The survey record described above: questions as sent, the account and SID of each member, every answer, the trail. 30 days after the window. |
+| The device: `kv_store.db`, `__bridge__` | The survey record described above: questions as sent, the account and SID of each member, every answer, the trail. 30 days after the window. A standing collector's day records (section 6.1): totals per user key, subject and gap reason; 30 days after the end of the UTC day. |
 | The server: the response store | The rows a call or `survey_result` returned, like any result, **in the Forensics read tier** (section 10), for the response retention. Answers of a windowed survey reach it only when `survey_result` is read. |
 | Not: the command dedup store | Only the terminal frame (status, exit code, a short text); never an answer. |
 | Not: the live output bus | The bus emits nothing for these frames. |
@@ -1081,10 +1240,10 @@ strong as the Windows session and pipe-ownership guarantees.
 
 | Question | Answer |
 |---|---|
-| Can another user's process connect to the Mach service? | Only code that meets the code-signing requirement, and then only for the uid and audit session the daemon is waiting for: the accept handler reads the peer's user id and audit session id from the public getters, a different user id finds no wait slot and is dropped with a warning, a different audit session id is refused as `bridge:wrong_session`. |
+| Can another user's process connect to the Mach service? | Only code that meets the code-signing requirement, and then only for the uid and audit session the daemon is waiting for: the accept handler reads the peer's user id and audit session id from the public getters, a different user id or a different audit session id finds no wait slot that takes it and is dropped with a warning. |
 | Can another process claim the service name first? | No: launchd registers the name for the daemon from its LaunchDaemon plist, in the system domain, which only root can load into. |
-| Can a process of that same user in that same session connect first? | Only if its code meets the requirement. In a release that means code signed by the release's Developer ID Team under the helper's identifier, so a script or other program of the user cannot. In a development build that passes `adhoc` it means any program that signs itself under the identifier: that value is for development and a test pins that no workflow, script or packaging file passes it. |
-| What does a build with no signing identity do? | It refuses every helper (`macos:peer_identity_unset`) before it opens XPC or runs anything: the four interaction actions answer `status|not_reachable` on macOS. A release built without the Team ID secret is such a build. |
+| Can a process of that same user in that same session connect first? | Only if its code meets the requirement. In a release that means code signed by the release's Developer ID Team under the helper's identifier, so a script or other program of the user cannot. In a development build that passes `adhoc` it means any program that signs itself under the identifier: that value is for development, any other build type stops at configure when given it, and a test pins that no workflow, script or packaging file passes it. |
+| What does a build with no signing identity do? | It refuses every helper (`macos:peer_identity_unset`) before it opens XPC or runs anything: the four interaction actions and `certificates.login_keychain` answer `status|not_reachable` on macOS. A release built without the Team ID secret is such a build. |
 | Can a call reach a user who is not at the console? | Only a call whose `session_user` names that account's short name; a call that names nobody and every survey reach the console session. The reach changes who is asked, not how the peer is proved: the same code-signing requirement, the same user id and the same audit session id of that user's session. A form drawn in that session is not seen until the user switches back to it, so the call ends at its deadline (`status|timeout`, or `status|unavailable|dialog timed out` for a form). |
 | Can a user start or end the job in their own session? | Yes: `launchctl` lets a user kickstart or stop their own job. A helper started that way finds no wait slot and is refused; ending one ends the call that was using it (`not_reachable` or `timeout` by its phase). The user can already close any form they see. |
 | What can root do? | Root can replace the agent, the helper and the plist, so root is outside the model, as on Windows. Root cannot make a helper meet the Developer ID requirement without the Team's certificate. |
@@ -1094,9 +1253,11 @@ strong as the Windows session and pipe-ownership guarantees.
 Residual risks on macOS: the trigger runs as root (`launchctl kickstart` into another user's login
 session needs root, `docs/agent-privilege-model.md`); a form can be spoofed by a program that draws a
 look-alike; whether `launchctl kickstart` starts the helper in the graphical session of a user who is
-not on the console, and whether the helper's Mach dial from there is accepted, are not measured:
+not on the console, whether the helper's Mach dial from there is accepted, and whether a
+`certificates.login_keychain` call naming that user reads their login keychain, are not measured:
 no real-Mac run with a second signed-in user has been taken, and the unit tests do not decide them
-(section 15).
+(section 15). A plugin file that root rewrites in place between the hash and the map is not stopped,
+by the daemon's scan or by the helper's load (#10073, open: `docs/darwin-compat.md`).
 
 **Linux, stated separately.**
 
@@ -1175,6 +1336,11 @@ const char* yuzu_ctx_storage_get(YuzuPluginContext* ctx, const char* key);  /* N
 int     yuzu_ctx_storage_set(YuzuPluginContext* ctx, const char* key, const char* value);  /* 0 on success */
 ```
 
+A collector that no session action names as its `deferred_collector` is a standing collector (section
+6.1): its `cancel_action` is the switch and its `result_action` reads the stored rows. `app_usage`
+declares `{"foreground", YUZU_SESSION_OS_WINDOWS, &foreground_collect, "foreground", "foreground_switch"}`
+and no session action.
+
 Every action named here, and the collector's `result_action` and `cancel_action`, must also be in the
 plugin's `actions[]`. `os_mask` says where an entry applies (`YUZU_SESSION_OS_LINUX 0x1`, `_MACOS 0x2`,
 `_WINDOWS 0x4`); **never `#ifdef` the tables on the target OS**.
@@ -1220,7 +1386,8 @@ any other action.
    `interaction`'s choice, not the host's. Whatever they are called, they take the same two selectors
    as section 6 (`stream_id` or `survey_command_id`, exactly one); the core reads no other parameter
    of them, and a collector's result and cancel actions act only on a survey of the plugin that
-   declared them.
+   declared them. A standing collector (section 6.1) is the exception: its cancel action takes `state`
+   (`on` or `off`) and its result action takes `days`, and each reads no other parameter.
 5. **No thread, no detach.** Plugin code starts no thread and never calls `.detach(` (the helper and the
    daemon own all threads; a form runs on the worker thread that runs its action or collector, and
    pumps its own messages there). Enforced by `tests/test_bounded_os_call_lexical.py`.
@@ -1255,6 +1422,11 @@ any other action.
 10. **Personal data.** If the rows name a person or what they typed, say so: decide the stored-row
     read tier in the capability catalogue row (`StoredRowTier::ForensicsRead`, per plugin), and add the
     plugin to every Forensics-tier list in the docs.
+11. **A standing collector is off until an operator switches it on.** Its slice ends within
+    `yuzu_stream_expires_at()`, emits at most 62 rows of the form in section 6.1, one per
+    `yuzu_stream_emit`, and returns `YUZU_COLLECT_DONE` only when the rows cover the slice; a cancel ends
+    it at once with no rows. Its switch is a Mutating action on a securable the plugin names, with an
+    explicit single device.
 
 ### 12.3 Forbidden primitives
 
@@ -1308,6 +1480,9 @@ ends every other run in that helper.
   agree are one key.
 - The rows hold no reserved key, and no more personal data than the action needs; the read tier and
   the docs lists are updated when they name a person.
+- A standing collector's slice never passes `yuzu_stream_expires_at()`, emits one row per call inside
+  62 rows, clears its cancel callback before the handle it guards is closed, and has a switch row that
+  needs one explicit device and an administrator or an approval.
 - The server side is complete: catalogue rows (and their stored-row tier), enablement units,
   definitions with the `user` and `session` result columns, and honest capability descriptors (legs
   with no backend are `planned`, never `supported`).
@@ -1351,7 +1526,7 @@ ends every other run in that helper.
    session. The collector reads do-not-disturb from the mirror, validates the form, shows it, and waits
    until the user answers, closes it or the daemon cancels it.
 4. Answer: rows are committed with the outcome `answered` in one write, with the trail
-   (`shown`, `closed answered`). Close: `declined`, never shown again. Do-not-disturb: `suppressed`.
+   (`requested`, `closed answered`). Close: `declined`, never shown again. Do-not-disturb: `suppressed`.
    Anything else (sign-out, crash, reboot, restart) retries after the backoff until the window ends.
 5. Later, `survey_result` with `survey_command_id` reads every device at once; `survey_cancel` with the
    same selector withdraws the pending members and closes their forms.
@@ -1433,13 +1608,17 @@ agent library's own wait driven by a small program in place of the daemon, and a
   or less spawns nothing), the row keys and the failed-read paths, and read the session declaration
   from the built plugin. The spawn itself is compiled and exercised only on Windows. No run of it in a
   signed-in user's session has been taken: the worst healthy time of ten is not measured.
+- **`certificates.login_keychain` (macOS).** Unit tests on every OS cover the plan of a read, its slice
+  limits and cursor, the declaration read from the built plugin, and the built plugin served by the helper
+  loop through the listed load; the keychain page read is compiled and exercised only on macOS. The
+  real-host results are in the real-host table of the pull request body, not in this guide.
 - **macOS, unit tests on every OS.** The pure rules (account key, session resolution including the
   background targets and their one-per-user-id rule, the named-call selection, the peer
   requirement, message and reply classification, the `launchctl` command lines and exit codes, the
   closed provenance set), the channel state (inbox, acknowledgement, wait slots, containment) with
   bounded waits that fail on expiry, the bounded session read through its test seam, the listed load
-  through the held descriptor (a file renamed over the listed one after the hash check is not loaded)
-  and the form run's settle-once state. Route-gate rules pin the macOS primitives to their files, and the
+  and the daemon's scan through the held descriptor (a file renamed over the hashed one after the hash
+  check is not loaded) and the form run's settle-once state. Route-gate rules pin the macOS primitives to their files, and the
   packaging, release-requirement and deployment-target tests run on the macOS leg.
 - **macOS, compiled and exercised only on macOS.** The XPC listener and channel, the `launchctl` start,
   the SystemConfiguration read, the AppKit shell and the helper's event loop; the unit suites cover
@@ -1451,8 +1630,9 @@ agent library's own wait driven by a small program in place of the daemon, and a
   hardened runtime with notarization (no signing identity was available; `release.yml`'s verify step
   is the first to evaluate them); fast user switching, one user id with two audit sessions, and XPC from
   a second user's helper (unit-tested only); `kickstart` into the graphical session of a user who is
-  not on the console and that helper's Mach dial (the unit tests cover the listing, the target rule
-  and the routing; no real-Mac run with a second signed-in user has been taken); uninstall with a
+  not on the console, that helper's Mach dial and a `certificates.login_keychain` call naming that user
+  (the unit tests cover the listing, the target rule and the routing; no real-Mac run with a second
+  signed-in user has been taken); uninstall with a
   directory account signed in (a stubbed process table only); the login-window state; and any macOS other than the one measured (the floor is 13.3: the three
   Objective-C++ binaries are inspected for a 13.3 deployment target, none was run there).
 - **Proved by unit tests only, not on a real host:** several users signed in at once, sign-out and
@@ -1482,14 +1662,12 @@ agent library's own wait driven by a small program in place of the daemon, and a
   the unit and the tools; `hidepid=2` on `/proc` without `CAP_SYS_PTRACE`; the helper's memory and wake-ups
   (section 14); and a user whose manager is not reachable at install (served at the next sign-in, unmeasured).
 - **Not built:** answer-later surveys on Linux (no stream collector, so `answer_window_minutes` is refused);
-  a macOS helper in the bundle-lane package (the release ships the
-  loose lane, and the bundle lane delivers no helper); a macOS session-change notification (a waiting
-  survey member is reached at the next five-minute relist); the daemon's own plugin scan on macOS
-  loads by path (only the helper loads by descriptor); a scoped (per management group) `Forensics:Read` for
+  a scoped (per management group) `Forensics:Read` for
   interaction results; any provision for a Windows agent whose files come only from self-update (which
   replaces only `yuzu-agent.exe` and places neither the task nor the helper, #8934; a supported agent
-  runs the runtime and plugins of its own release's installer or archive); an enable or disable
-  trigger for standing collectors; quiet-hours and presentation-mode awareness for forms.
+  runs the runtime and plugins of its own release's installer or archive); the server half of the
+  enable or disable trigger for standing collectors (#8935: the plugin kill switch does not stop a
+  device that is already switched on); quiet-hours and presentation-mode awareness for forms.
 
 ## 16. Where the code is
 
@@ -1498,13 +1676,15 @@ agent library's own wait driven by a small program in place of the daemon, and a
 | Descriptor, collector and stream API | `sdk/include/yuzu/plugin.h`, `sdk/include/yuzu/plugin.hpp` |
 | Routing and the one execute site | `agents/core/src/agent.cpp` (`route_execute`), `agents/core/src/session_bridge_route.hpp` |
 | Bridge, helper loop, stream state | `agents/core/src/session_bridge.{hpp,cpp}`, `session_helper.{hpp,cpp}`, `session_stream_state.hpp` |
+| Standing collectors | `agents/core/src/session_standing_state.hpp` (the pure state and caps), the standing parts of `session_bridge.cpp` and `session_bridge_route.hpp` (`is_standing_collector`), `agents/plugins/app_usage/src/app_usage_foreground.hpp` and `app_usage_foreground_win.cpp` (the collector) |
 | Wire | `agents/shared/session_bridge_wire.hpp` |
 | Windows backend | `agents/core/src/session_bridge_win.cpp`, `session_bridge_win_rules.hpp`, `session_helper_win_main.cpp`, `win_session_task.{hpp,cpp}`, `agents/core/include/yuzu/agent/win_account_sid.hpp` |
 | Linux backend | `agents/core/src/session_bridge_linux.{hpp,cpp}`, `session_bridge_linux_rules.hpp`, `linux_login_sessions.{hpp,cpp}`, `session_unix_channel.hpp`, `session_helper_linux_main.cpp`, `deploy/systemd/user/yuzu-session-helper.{path,service}`, `deploy/systemd/yuzu-agent.service` (the runtime directory) |
 | macOS backend | `agents/core/src/session_bridge_mac.mm`, `session_bridge_mac_rules.hpp`, `session_bridge_mac_state.hpp`, `mac_gui_sessions.{hpp,cpp}`, `mac_session_trigger.{hpp,cpp}`, `session_helper_mac_main.mm`, `session_helper_mac.plist`; the listed load through the held descriptor is `plugin_loader.cpp` (`load_listed`) |
 | Native forms | `agents/plugins/interaction/src/interaction_form_model.hpp`, `interaction_form_win.cpp`, `interaction_form_mac.mm`, `interaction_form_tools.hpp` (the Linux tool argv, display check and classification, portable), `interaction_form_linux.cpp`, `interaction_form_run.hpp` (the settle-once state of one form, portable) |
 | Installers and CLI | `deploy/packaging/windows/yuzu-agent.iss`, `agents/core/src/main.cpp`, `deploy/packaging/macos/` (`com.yuzu.session-helper.plist`, `com.yuzu.agent.plist`, `build-pkg.sh`, `preinstall`, `postinstall`, `uninstall.sh`), `deploy/packaging/debian/` and `deploy/packaging/rpm/` (the helper, the user units and the sign-in reach scripts), `.github/workflows/release.yml` (signing, the requirement check, the Linux archive) and `pre-release.yml` (the install check) |
+| macOS per-user read | `agents/plugins/certificates/src/certificates_plugin.cpp` (`login_keychain`, declared in a macOS-only session-action table), `certificates_login_keychain.hpp` (its limits and plan), `certificates_discover_macos.cpp` (the account and the keychain source) |
 | Windows per-user reads | `agents/plugins/network_config/src/network_config_plugin.cpp` (`proxy`, `mapped_drives`), `agents/plugins/printing/src/printing_plugin.cpp` (`printer_connections`); each declares its action in a Windows-only session-action table |
-| Server rows | `server/core/src/capability_decls/plugin_action_catalogue_interaction.hpp`, `plugin_action_catalogue_c.hpp` (`network_config`), `plugin_action_catalogue_printing.hpp`, `enablement_units.hpp` |
+| Server rows | `server/core/src/capability_decls/plugin_action_catalogue_interaction.hpp`, `plugin_action_catalogue_c.hpp` (`network_config`), `plugin_action_catalogue_printing.hpp`, `plugin_action_catalogue_certificates.hpp`, `enablement_units.hpp` |
 | Other consumers | `agents/plugins/software_actions/src/software_actions_plugin.cpp` (`kSessionActions`, the Windows leg of `do_list_upgradable`), `software_actions_parsers.hpp` (`winget_path_from`, `winget_child_env`, `winget_child_deadline`) |
-| Gates | `tests/test_session_route_wiring_lexical.py` (including the macOS rules and the release requirement), `tests/test_macos_deployment_target.py`, `tests/test_macos_app_packaging.py`, `tests/test_linux_session_units.py`, `scripts/ci/check-plugin-spawn-lexical.sh`, `tests/test_bounded_os_call_lexical.py`, `tests/test_stored_row_tier_tripwire.py` |
+| Gates | `tests/test_session_route_wiring_lexical.py` (including the macOS rules and the release requirement), `deploy/packaging/macos/build-app.py --check-deployment-target`, `tests/test_macos_app_packaging.py`, `tests/test_linux_session_units.py`, `scripts/ci/check-plugin-spawn-lexical.sh`, `tests/test_bounded_os_call_lexical.py`, `tests/test_stored_row_tier_tripwire.py` |

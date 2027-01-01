@@ -44,7 +44,7 @@ constexpr std::uint32_t kAllBits = kStatxType | kStatxNlink | kStatxIno;
 
 LinuxFdStat stat_of(std::uint16_t mode, std::uint64_t ino, std::uint32_t nlink = 1,
                     std::uint32_t mask = kAllBits) {
-    return {.err = 0, .mask = mask, .mode = mode, .ino = ino, .nlink = nlink};
+    return {.err = 0, .mask = mask, .mode = mode, .ino = ino, .dev = 70, .nlink = nlink};
 }
 
 LinuxFdStat stat_error(int err) { return {.err = err}; }
@@ -154,6 +154,7 @@ TEST_CASE("linux descriptors: a clean walk returns every row with its kind, name
     CHECK(row_of(p, 3).kind == DescriptorKind::file);
     CHECK(*row_of(p, 3).name == "/etc/hosts");
     CHECK(row_of(p, 3).object_id == 11);
+    CHECK(row_of(p, 3).object_dev == 70);
     CHECK(row_of(p, 3).link_state == LinkState::linked);
     CHECK(row_of(p, 4).kind == DescriptorKind::pipe);
     CHECK(row_of(p, 5).kind == DescriptorKind::device);
@@ -339,7 +340,7 @@ TEST_CASE("LX-04 a leader that exits while threads run is leader_exited, seen at
     }
 }
 
-TEST_CASE("LX-05 an empty table is complete only for a process with no resident memory",
+TEST_CASE("LX-05 an empty table is complete unless memory was released during the read",
           "[open_descriptors][agent]") {
     SECTION("no resident memory (a kernel thread): complete and empty") {
         FakeProc fake;
@@ -348,8 +349,16 @@ TEST_CASE("LX-05 an empty table is complete only for a process with no resident 
         CHECK(p.outcome == ProcessOutcome::complete);
         CHECK(p.rows.empty());
     }
-    SECTION("resident memory and no descriptor reads as an exec by another thread") {
+    SECTION("a daemon that holds memory at both reads and no descriptor: complete and empty (#10228)") {
         FakeProc fake;
+        const auto p = run(fake);
+        CHECK(p.outcome == ProcessOutcome::complete);
+        CHECK(p.rows.empty());
+        CHECK(p.error == 0);
+    }
+    SECTION("memory released between the reads is a process leaving, not an empty table (#10228)") {
+        FakeProc fake;
+        fake.stats = {ok(stat_line('S', 1, 987654, 100)), ok(stat_line('S', 1, 987654, 0))};
         const auto p = run(fake);
         CHECK(p.outcome == ProcessOutcome::changed_during_read);
         CHECK(p.rows.empty());
@@ -408,6 +417,93 @@ TEST_CASE("LX-08 a kernel-named object must agree with its stat; a path-named on
     CHECK(row_of(p, 7).kind == DescriptorKind::directory);
 }
 
+namespace {
+
+/// Counts of source calls, and how many of the first calls of each kind answer EINTR.
+struct Interrupts {
+    int list{0}, link{0}, stat{0};
+    int list_calls{0}, link_calls{0}, stat_calls{0};
+};
+
+ProcessDescriptors run_interrupted(FakeProc& fake, Interrupts& n) {
+    LinuxFdSource s = fake.source();
+    s.list_fds = [&, inner = s.list_fds](std::size_t cap) {
+        return n.list_calls++ < n.list ? LinuxFdList{.err = EINTR} : inner(cap);
+    };
+    s.readlink = [&, inner = s.readlink](std::uint32_t fd) {
+        return n.link_calls++ < n.link ? LinuxFdLink{.err = EINTR} : inner(fd);
+    };
+    s.stat = [&, inner = s.stat](std::uint32_t fd) {
+        return n.stat_calls++ < n.stat ? stat_error(EINTR) : inner(fd);
+    };
+    DescriptorBudget budget;
+    return assemble_linux_descriptors(kPid, s, budget, {});
+}
+
+} // namespace
+
+TEST_CASE("an interrupted source call is asked again, up to three more times (#10226)",
+          "[open_descriptors][agent]") {
+    static_assert(detail::kInterruptedReadRetries == 3);
+    const auto make = [] {
+        FakeProc fake;
+        fake.file(3, "/a").file(4, "/b");
+        return fake;
+    };
+    FakeProc clean = make();
+    const auto expected = run(clean);
+    REQUIRE(expected.outcome == ProcessOutcome::complete);
+    REQUIRE(numbers(expected) == std::vector<std::uint64_t>{3, 4});
+
+    for (const int times : {1, 3}) { // one EINTR from each call, then three: the same rows as none
+        FakeProc fake = make();
+        Interrupts n{.list = times, .link = times, .stat = times};
+        const auto p = run_interrupted(fake, n);
+        CHECK(p.outcome == ProcessOutcome::complete);
+        CHECK(p.error == 0);
+        CHECK(numbers(p) == numbers(expected));
+        CHECK(n.list_calls == times + 1);
+        CHECK(n.link_calls == times + 2); // the first descriptor, then the second
+        CHECK(n.stat_calls == times + 2);
+    }
+}
+
+TEST_CASE("a fourth EINTR is the ordinary errno path (#10226)", "[open_descriptors][agent]") {
+    const auto make = [] {
+        FakeProc fake;
+        fake.file(3, "/a").file(4, "/b");
+        return fake;
+    };
+    { // the descriptor's link: it is cut as an enumeration error, the next descriptor is read
+        FakeProc fake = make();
+        Interrupts n{.link = 4};
+        const auto p = run_interrupted(fake, n);
+        CHECK(p.outcome == ProcessOutcome::partial_enumeration_error);
+        CHECK(p.error == EINTR);
+        CHECK(numbers(p) == std::vector<std::uint64_t>{4});
+        CHECK(n.link_calls == 5);
+    }
+    { // its stat
+        FakeProc fake = make();
+        Interrupts n{.stat = 4};
+        const auto p = run_interrupted(fake, n);
+        CHECK(p.outcome == ProcessOutcome::partial_enumeration_error);
+        CHECK(p.error == EINTR);
+        CHECK(numbers(p) == std::vector<std::uint64_t>{4});
+        CHECK(n.stat_calls == 5);
+    }
+    { // the listing: nothing is read, and the process is not complete
+        FakeProc fake = make();
+        Interrupts n{.list = 4};
+        const auto p = run_interrupted(fake, n);
+        CHECK(p.outcome == ProcessOutcome::unreadable);
+        CHECK(p.error == EINTR);
+        CHECK(p.rows.empty());
+        CHECK(n.list_calls == 4);
+        CHECK(n.link_calls == 0);
+    }
+}
+
 // ── LX-09: the socket join ──────────────────────────────────────────────────
 
 namespace {
@@ -461,6 +557,85 @@ TEST_CASE("LX-09a two pids holding one socket point at one endpoint", "[open_des
         CHECK(list.endpoints.at(r.endpoint_index).local_port == 8080);
     }
     CHECK(list.endpoint_tables_complete);
+}
+
+TEST_CASE("LX-09a2 the list keeps only the endpoints a row names and renumbers them",
+          "[open_descriptors][agent]") {
+    EndpointJoin join;
+    join.intern(111, listener(1111)); // held by no listed process
+    join.intern(222, listener(2222));
+    join.intern(333, listener(3333)); // held by no listed process
+    join.intern(444, listener(4444));
+    PidEnumeration pids;
+    pids.pids = {10, 11};
+    std::vector<FakeProc> procs(2);
+    procs[0].socket(3, 444).socket(4, 222);
+    procs[1].socket(3, 222);
+    for (auto& proc : procs)
+        proc.stats = {ok(stat_line()), ok(stat_line())};
+    const auto list = assemble_descriptor_list(
+        pids, join, {}, [&](std::uint32_t pid, DescriptorBudget& budget, EndpointJoin& j) {
+            return assemble_linux_descriptors(pid, procs[pid - 10].source(), budget, j);
+        });
+    REQUIRE(list.endpoints.size() == 2);
+    const auto& first = list.processes.at(0);
+    const auto& second = list.processes.at(1);
+    CHECK(list.endpoints.at(row_of(first, 3).endpoint_index).local_port == 4444);
+    CHECK(list.endpoints.at(row_of(first, 4).endpoint_index).local_port == 2222);
+    CHECK(list.endpoints.at(row_of(second, 3).endpoint_index).local_port == 2222);
+    CHECK(row_of(first, 4).endpoint_index == row_of(second, 3).endpoint_index);
+}
+
+TEST_CASE("LX-09a2b the list renumbers a process's pid_endpoints with the rows' endpoints",
+          "[open_descriptors][agent]") {
+    EndpointJoin join;
+    join.intern(1, listener(1111)); // named by no process
+    join.intern(2, listener(2222)); // a pid endpoint of both processes
+    join.intern(3, listener(3333)); // named by no process
+    join.intern(4, listener(4444)); // a row's endpoint and a pid endpoint of the first process
+    PidEnumeration pids;
+    pids.pids = {10, 11};
+    const auto list = assemble_descriptor_list(
+        pids, join, {}, [](std::uint32_t pid, DescriptorBudget&, EndpointJoin&) {
+            ProcessDescriptors process;
+            process.pid = pid;
+            process.outcome = ProcessOutcome::complete;
+            if (pid == 10) {
+                OpenDescriptor row;
+                row.number = 3;
+                row.kind = DescriptorKind::socket;
+                row.endpoint_state = EndpointState::joined;
+                row.endpoint_index = 3;
+                process.rows.push_back(row);
+                process.pid_endpoints = {1, 3};
+            } else {
+                process.pid_endpoints = {1};
+            }
+            return process;
+        });
+    // First use: the first process's row, then its pid endpoints in order, then the second process.
+    REQUIRE(list.endpoints.size() == 2);
+    CHECK(list.endpoints.at(0).local_port == 4444);
+    CHECK(list.endpoints.at(1).local_port == 2222);
+    const auto& first = list.processes.at(0);
+    CHECK(first.rows.at(0).endpoint_index == 0);
+    CHECK(first.pid_endpoints == std::vector<std::uint32_t>{1, 0});
+    CHECK(list.processes.at(1).pid_endpoints == std::vector<std::uint32_t>{1});
+}
+
+TEST_CASE("LX-09a3 a process with no socket gets no endpoint from the host's tables",
+          "[open_descriptors][agent]") {
+    EndpointJoin join;
+    join.intern(111, listener(1111));
+    PidEnumeration pids;
+    pids.pids = {10};
+    FakeProc fake;
+    fake.file(3, "/etc/hosts");
+    const auto list = assemble_descriptor_list(
+        pids, join, {}, [&](std::uint32_t pid, DescriptorBudget& budget, EndpointJoin& j) {
+            return assemble_linux_descriptors(pid, fake.source(), budget, j);
+        });
+    CHECK(list.endpoints.empty());
 }
 
 TEST_CASE("LX-09b a socket in no table is not_in_tables; LX-09c an incomplete table makes it unavailable",
@@ -946,6 +1121,7 @@ TEST_CASE("LX-18 EACCES then ENOENT: the refusal is the cause, the vanished one 
     CHECK(p.outcome == ProcessOutcome::partial_enumeration_error);
     CHECK(p.error == EACCES);
     CHECK(p.refused == 1);
+    CHECK(p.unlisted == 1);
     CHECK(p.vanished == 1);
     CHECK(numbers(p) == std::vector<std::uint64_t>{5});
 }
@@ -960,6 +1136,7 @@ TEST_CASE("LX-19a a stat answer without the type bit gives no row and an error; 
     const auto p = run(fake);
     CHECK(p.outcome == ProcessOutcome::partial_enumeration_error);
     CHECK(p.error == EIO);
+    CHECK(p.unlisted == 1);
     CHECK(numbers(p) == std::vector<std::uint64_t>{4});
 }
 

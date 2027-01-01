@@ -353,12 +353,26 @@ operator-visible notes:
     pair can carry two marked rows. The marker is one extra line in the stored output, so a
     line-counting reader (the `echo_rows_ge` matcher's fallback) counts it, as it already does the
     byte-cap marker. Raise the flag for such commands.
+  - **Certificate answers.** One slice of a `certificates` answer (`discover`, `scan`, `walk` or
+    `protocols`) is at most 8 MiB of rows, so it stores up to 128 frames of at least 64 KiB, one
+    frame for the remainder and the terminal frame: 130 rows. Below 130 the newest frames of a slice
+    are refused, and the last of them carry its cursor row and its coverage trailer, so the stored
+    answer has no trailer and cannot be told from a truncated one. The server logs a warning at
+    startup when the flag is below 130 and leaves the value as given. The default of 256 holds a
+    whole slice.
   - **Terminal frame.** The cap bounds total rows. At the cap, one extra terminal-status row is still
     admitted, and only while no terminal row exists for that command and device, so a capped command
     still shows its outcome. A terminal frame with no output instead finalizes the retained rows in
     place (no new row), after which a further terminal frame at the cap is refused as a replay. A
     redelivered terminal frame on a command and device already at the cap is refused the same way, so
     it also counts as a cap drop and marks the row.
+  - **Refused before the database.** The same bound is applied, per command and device, before an
+    answer frame takes its place in the ingest queue (the agent's frame budget, see "command answers
+    wait for the database" in [upgrading.md](upgrading.md)): output frames past it are dropped
+    without any database work, so a capped stream no longer costs a database write per extra frame.
+    Such a frame leaves no marker on the stored rows; the execution reports the device's answer as
+    not fully stored instead. The store's own check still runs for the frames admitted, which
+    matters when a direct stream and a gateway forward write for the same pair.
   - **Counting.** Each refused frame counts on
     `yuzu_server_response_ingest_dropped_total{reason="per_agent_cap"}` (see [metrics.md](metrics.md))
     and logs a rate-limited warning. To find the command and device, grep the server log for
@@ -369,6 +383,8 @@ operator-visible notes:
     number of concurrent writers.
 - **Facets are bounded.** Each response keeps the distinct (column, value) pairs of its output as
   facets, which drive the facet filter, group-from-results and the agent-count preview.
+  - **`bitlocker`'s status row.** The leading `status|state|<level>|<reasons>` row is indexed on its
+    first column only, so a filter on Volume, State or Method does not match a device by that row.
   - **Long values.** A value over 2048 bytes (measured on the value as stored, after invalid UTF-8
     and NUL bytes are rewritten) is left out of the response's facets. It is excluded, never
     truncated, because a prefix would be a different value than the one the agent reported. The

@@ -94,7 +94,7 @@ CEL expressions are used in PolicyFragment compliance checks to evaluate instruc
 
 ### 1.1 OS Information (`os_info`)
 
-Query operating system name, version, build, architecture, and uptime. The simplest plugin — no parameters, read-only, all platforms.
+Query operating system name, version, build, architecture, uptime, display version, time zone, last boot and install date. The simplest plugin — no parameters, read-only, all platforms.
 
 #### Actions
 
@@ -105,6 +105,10 @@ Query operating system name, version, build, architecture, and uptime. The simpl
 | `os_build` | `device.os_info.os_build` | Build identifier (e.g., "22631.4890") |
 | `os_arch` | `device.os_info.os_arch` | CPU architecture (x86_64, aarch64) |
 | `uptime` | `device.os_info.uptime` | System uptime in seconds + display string |
+| `os_display_version` | `device.os_info.os_display_version` | Release name the vendor shows (e.g., "24.04", "23H2") |
+| `timezone` | `device.os_info.timezone` | The operating system's own time zone name (e.g., "Europe/London", "GMT Standard Time") |
+| `last_boot` | `device.os_info.last_boot` | Last boot as unix seconds |
+| `install_date` | `device.os_info.install_date` | Install date as unix seconds (the Linux and macOS values are not installer records) |
 
 #### YAML Definition
 
@@ -314,9 +318,12 @@ List and query running processes. Demonstrates multi-row results and aggregation
 |---|---|---|
 | `list` | `crossplatform.process.list` | List running processes (PID + name); optional `pid` and `name` filters |
 | `query` | `crossplatform.process.query` | Search processes by name substring |
+| `list_hashed` | `crossplatform.process.list_hashed` | Running processes with the SHA-256 and path of each process's executable image; optional `pid`, `name`, `path` and `sha256` filters |
+| `list_tree` | `crossplatform.process.list_tree` | The same with each process's parent pid, for rebuilding the process tree; optional `pid`, `name`, `path` and `sha256` filters |
 | `detail` | `crossplatform.process.detail` | Owner, start time, state, CPU, memory, threads, handles and I/O per process, then a summary row that says whether the answer is whole; optional `pid`, `name`, `user` and `min_age` filters |
+| `open_files` | `crossplatform.process.open_files` | The descriptors of one process, or of every process, with their kind, path, socket endpoints and, for a file, its SHA-256, then a summary row that says whether the answer is whole; optional `pid`, `path`, `sha256` and `kind` filters. Name a `pid`, a `path` or a `kind` for a host-wide lookup: a call over every open file of a busy host is usually partial. `kind=mapped` lists the files processes have mapped as code instead: `{"pid": "<pid>", "kind": "mapped"}` shows what one process has loaded, and `{"kind": "mapped", "sha256": "<digest>"}` finds which processes have a file of that digest loaded. An empty answer is a no only when the summary row says `complete`: a refused process and a row with no digest make it `partial` |
 
-`list`, `list_hashed`, `list_tree` and `query` answer one error row, and list nothing, for a filter the action does not take (`error|filter_not_supported|<key>`) or a filter value that does not parse (`error|filter_invalid|<key>`).
+`list`, `list_hashed`, `list_tree`, `query`, `detail` and `open_files` answer one error row, and list nothing, for a filter the action does not take (`error|filter_not_supported|<key>`) or a filter value that does not parse (`error|filter_invalid|<key>`).
 
 #### Python: Check if a Process is Running Across the Fleet
 
@@ -328,8 +335,8 @@ summary = wait_for(exec_id)
 
 responses = get_responses("crossplatform.process.query", exec_id)
 for row in responses:
-    found = row["output"].get("found", "false")
-    print(f"{row['agent_id']}: nginx {'RUNNING' if found == 'true' else 'NOT FOUND'}")
+    found = "found|true" in row["output"]
+    print(f"{row['agent_id']}: nginx {'RUNNING' if found else 'NOT FOUND'}")
 ```
 
 #### Python: Aggregate Process Count Across Fleet
@@ -347,7 +354,7 @@ for entry in r.json():
 Policy: ensure a critical agent process is always running:
 
 ```cel
-result.found == true
+result.output.contains("found|true")
 ```
 
 #### Dashboard UI
@@ -357,7 +364,7 @@ result.found == true
 3. Enter parameter: **Process Name Filter** = `sshd`
 4. Scope: `ostype == "linux"`
 5. Click **Run**
-6. In results, the `found` column shows `true`/`false` per agent
+6. In results, each agent's `found` row (`row_kind`) shows `true`/`false` under `pid`
 
 ---
 
@@ -929,15 +936,21 @@ Every plugin and action at a glance. Use Part 1 walkthroughs for detailed exampl
 | `device.os_info.os_build` | os_build | Q | WLM | *(none)* | os_build:string |
 | `device.os_info.os_arch` | os_arch | Q | WLM | *(none)* | os_arch:string |
 | `device.os_info.uptime` | uptime | Q | WLM | *(none)* | uptime_seconds:int64, uptime_display:string |
+| `device.os_info.os_display_version` | os_display_version | Q | WLM | *(none)* | os_display_version:string |
+| `device.os_info.timezone` | timezone | Q | WLM | *(none)* | timezone:string |
+| `device.os_info.last_boot` | last_boot | Q | WLM | *(none)* | last_boot_epoch:int64 |
+| `device.os_info.install_date` | install_date | Q | WLM | *(none)* | install_date_epoch:int64 |
 | `device.hardware.manufacturer` | manufacturer | Q | WLM | *(none)* | manufacturer:string |
 | `device.hardware.model` | model | Q | WLM | *(none)* | model:string |
+| `device.hardware.model_name` | model_name | Q | WLM | *(none)* | name:string, source:string |
 | `device.hardware.bios` | bios | Q | WLM | *(none)* | vendor:string, version:string, date:string |
-| `device.hardware.processors` | processors | Q | WLM | *(none)* | model:string, cores:int32, clock_mhz:int32 |
+| `device.hardware.processors` | processors | Q | WLM | *(none)* | model:string, cores:int32, clock_mhz:string |
 | `device.hardware.memory` | memory | Q | WLM | *(none)* | total_mb:int64, slots:int32, speed_mhz:int32 |
 | `device.hardware.disks` | disks | Q | WLM | *(none)* | model:string, size_gb:int64, interface:string |
 | `device.identity.device_name` | device_name | Q | WLM | *(none)* | hostname:string |
 | `device.identity.domain` | domain | Q | WLM | *(none)* | domain:string, domain_type:string |
 | `device.identity.ou` | ou | Q | WLM | *(none)* | ou:string |
+| `device.device_identity.site` | site | Q | W | *(none)* | site:string |
 | `crossplatform.storage.free` | free | Q | WLM | path:string (optional, default = volume root) | path:string, total_bytes:int64, free_bytes:int64, percent_used:int32 |
 | `device.diagnostics.cpu_usage` | cpu_usage | Q | WLM | *(none)* | cpu_percent:int32 |
 | `device.diagnostics.memory_usage` | memory_usage | Q | WLM | *(none)* | total_mb:int64, used_mb:int64, percent:int32 |
@@ -946,9 +959,12 @@ Every plugin and action at a glance. Use Part 1 walkthroughs for detailed exampl
 
 | Definition ID | Action | Type | Platforms | Parameters | Result Columns |
 |---|---|---|---|---|---|
-| `crossplatform.process.list` | list | Q | WLM | pid:int64, name:string | pid:int64, name:string |
+| `crossplatform.process.list` | list | Q | WLM | pid:int64, name:string | proc rows: row_kind, pid, name |
+| `crossplatform.process.list_hashed` | list_hashed | Q | WLM | pid:int64, name:string, path:string, sha256:string | proc rows: row_kind, pid, name, sha256, path |
+| `crossplatform.process.list_tree` | list_tree | Q | WLM | pid:int64, name:string, path:string, sha256:string | proc rows: row_kind, pid, ppid, name, sha256, path |
 | `crossplatform.process.detail` | detail | Q | WLM | pid:int64, name:string, user:string, min_age:int64 | row_kind:string, then 34 columns: the process fields and the summary row's counts (see `agents/plugins/processes/README.md`) |
-| `crossplatform.process.query` | query | Q | WLM | name:string (req) | found:bool, pid:int64, name:string |
+| `crossplatform.process.open_files` | open_files | Q | WLM | pid:int64, path:string, sha256:string, kind:string | row_kind:string, then 21 columns: the descriptor fields and the summary row's counts (see `agents/plugins/processes/README.md`) |
+| `crossplatform.process.query` | query | Q | WLM | name:string (req) | found row: row_kind, true/false; proc rows: row_kind, pid, name |
 | `crossplatform.service.list` | list | Q | WLM | *(none)* | name:string, display_name:string, status:string, startup_type:string |
 | `crossplatform.service.running` | running | Q | WLM | *(none)* | name:string, display_name:string, status:string, startup_type:string |
 | `crossplatform.service.set_start_mode` | set_start_mode | A | WLM | name:string (req), mode:enum (req) | status:string, service:string, mode:string (Linux also writes state:string, and note:string for static, indirect, alias or generated units) |
@@ -966,7 +982,7 @@ Every plugin and action at a glance. Use Part 1 walkthroughs for detailed exampl
 
 | Definition ID | Action | Type | Platforms | Parameters | Result Columns |
 |---|---|---|---|---|---|
-| `device.network_config.adapters` | adapters | Q | WLM | *(none)* | name:string, mac:string, speed_mbps:int64, status:string |
+| `device.network_config.adapters` | adapters | Q | WLM | *(none)* | name:string, mac:string, speed_mbps:int64, status:string, kind:string |
 | `device.network_config.ip_addresses` | ip_addresses | Q | WLM | *(none)* | adapter:string, address:string, prefix_length:int32, gateway:string |
 | `device.network_config.dns_servers` | dns_servers | Q | WLM | *(none)* | adapter:string, server:string, type:string |
 | `device.network_config.proxy` | proxy | Q | WLM | *(none)* | proxy_type:string, proxy_address:string, bypass:string |
@@ -979,7 +995,7 @@ Every plugin and action at a glance. Use Part 1 walkthroughs for detailed exampl
 | `device.network_actions.flush_dns` | flush_dns | A | WLM | *(none)* | status:string, output:string |
 | `device.network_actions.ping` | ping | A | WLM | host:string (req) | output:string |
 | `device.wifi.list_networks` | wifi scan | Q | WLM | *(none)* | ssid:string, signal:string, security:string |
-| `device.wifi.connected` | wifi status | Q | WLM | *(none)* | ssid:string, signal:string, security:string, bssid:string |
+| `device.wifi.connected` | wifi status | Q | WLM | *(none)* | row_kind:string, ssid:string, signal:string, security:string, bssid:string, interface_or_channel:string, channel:string, noise_dbm:string |
 | `device.wol.wake` | wake | A | WLM | mac:string (req), port:string | status:string, bytes_sent:string |
 | `device.discovery.scan_subnet` | discovery | Q | WLM | subnet:string (req) | ip_address:string, hostname:string, mac_address:string, managed:string |
 
@@ -993,7 +1009,7 @@ Every plugin and action at a glance. Use Part 1 walkthroughs for detailed exampl
 | `device.software_actions.installed_count` | count | Q | WLM | *(none)* | count:int32 |
 | `windows.software.msi.list` | msi list | Q | W | *(none)* | product_code:guid, name:string, version:string |
 | `windows.software.msi.product_codes` | msi codes | Q | W | *(none)* | product_code:guid, name:string |
-| `device.windows_updates.installed` | installed updates | Q | WLM | *(none)* | identifier:string, description:string, install_date:string |
+| `device.windows_updates.installed` | installed updates | Q | WLM | *(none)* | row_kind:string, identifier:string, description:string, install_date:string, source:string |
 | `device.windows_updates.missing` | missing updates | Q | WLM | *(none)* | title:string, severity:string |
 | `device.windows_updates.pending_reboot` | pending reboot | Q | WLM | *(none)* | source:string, pending:bool, detail:string |
 
@@ -1001,20 +1017,18 @@ Every plugin and action at a glance. Use Part 1 walkthroughs for detailed exampl
 
 | Definition ID | Action | Type | Platforms | Parameters | Result Columns |
 |---|---|---|---|---|---|
-| `security.antivirus.products` | products | Q | WLM | *(none)* | name:string, state:string |
-| `security.antivirus.defender_status` | defender | Q | W | *(none)* | realtime_protection:string, definition_version:string, last_update:string |
-| `security.antivirus.xprotect_status` | status | Q | M | *(none)* | definition_version:string, last_update:string, remediator_version:string, mrt_version:string |
+| `security.antivirus.products` | products | Q | WLM | *(none)* | row_kind:string, name:string, state:string |
+| `security.antivirus.defender_status` | defender | Q | W | *(none)* | row_kind:string, value:string, detail:string |
+| `security.antivirus.xprotect_status` | status | Q | M | *(none)* | row_kind:string, value:string, detail:string |
 | `security.firewall.state` | state | Q | WLM | *(none)* | profile_or_backend:string, state:string |
 | `security.firewall.rules` | rules | Q | WLM | *(none)* | rule_name:string, enabled:string, direction:string, action:string |
-| `security.certificates.list` | list | Q | WLM | store:string, expiring_within_days:int32 | subject:string, issuer:string, thumbprint:string, not_after:string |
-| `security.certificates.details` | details | Q | WLM | thumbprint:string (req) | subject:string, issuer:string, thumbprint:string, serial:string |
-| `security.certificates.delete` | delete | A | WLM | thumbprint:string (req), store:string | status:string |
+| `security.certificates.delete` | delete | A | WLM | occurrence:string (req) | row_kind:string, field_1:string (status), field_2:string (reason), field_3 to field_8:string |
 | `device.event_logs.errors` | errors | Q | WLM | log:string, hours:int32 | timestamp:string, event_id:string, source:string, message:string |
 | `device.event_logs.query` | query | Q | WLM | log:string (req), filter:string (req), count:int32 | timestamp:string, level:string, event_id:string, message:string |
 | `security.ioc.check` | ioc check | Q | WLM | ip_addresses:string, domains:string, file_hashes:string | type:string, value:string, matched:string, detail:string |
 | `security.vuln_scan.scan` | vuln scan | Q | WLM | *(none)* | severity:string, category:string, title:string, detail:string |
 | `security.vuln_scan.summary` | vuln summary | Q | WLM | *(none)* | severity:string, count:int32 |
-| `security.encryption.state` | bitlocker | Q | WLM | *(none)* | volume:string, protection_status:string, encryption_method:string |
+| `security.encryption.state` | bitlocker | Q | WLM | *(none)* | row_kind:string, volume:string, state:string, method:string |
 | `security.firewall.quarantine_status` | quarantine status | Q | WLM | *(none)* | row:string, value:string |
 | `security.firewall.quarantine` | quarantine | A | WLM | exceptions:string, ttl_seconds:string, probe_target:string | row:string, value:string |
 | `security.firewall.release` | release | A | WLM | *(none)* | row:string, value:string |

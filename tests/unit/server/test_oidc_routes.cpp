@@ -24,6 +24,7 @@
 #include "test_analytics_pg_helper.hpp" // AnalyticsEventStorePg — ADR-0049 PG port
 #include "test_auth_db_pg_helper.hpp"
 #include "test_api_token_pg_helper.hpp" // ApiTokenStorePg — PR 4.1 PG port
+#include "token_issuance_gate.hpp"      // decide_issuance: an orphaned link stays refused
 #include "audit_store.hpp"
 #include "oidc_principal.hpp"
 #include "oidc_provider.hpp"
@@ -36,6 +37,7 @@
 #include "../test_helpers.hpp"
 #include "../test_log_capture.hpp"
 #include <yuzu/server/auth.hpp>
+#include <yuzu/server/scim_store.hpp>
 #include <yuzu/server/server.hpp>
 #include <yuzu/metrics.hpp>
 
@@ -104,7 +106,8 @@ struct OidcRoutesFixture {
     std::unique_ptr<AuthRoutes>           auth_routes;
     yuzu::server::test::TestRouteSink     sink;
 
-    OidcRoutesFixture() {
+    /// `tokens` is null unless a test drives a sign-in that revokes credentials.
+    explicit OidcRoutesFixture(ApiTokenStore* tokens = nullptr) {
         fs::create_directories(tmp.path);
         auth_mgr.set_metrics_registry(&metrics);
 
@@ -120,13 +123,9 @@ struct OidcRoutesFixture {
 
         auth_routes = std::make_unique<AuthRoutes>(
             cfg, auth_mgr,
-            /*rbac_store=*/nullptr,
-            /*api_token_store=*/nullptr,
-            audit_store.get(),
+            /*rbac_store=*/nullptr, tokens, audit_store.get(),
             /*mgmt_group_store=*/nullptr,
-            /*tag_store=*/nullptr,
-            analytics.get(),
-            oidc_mu, oidc_provider);
+            /*tag_store=*/nullptr, analytics.get(), oidc_mu, oidc_provider);
         auth_routes->register_routes(sink);
     }
 
@@ -429,7 +428,7 @@ struct BindingRig {
     OidcRoutesFixture fix;
     oidc::OidcConfig cfg;
 
-    BindingRig() {
+    explicit BindingRig(ApiTokenStore* tokens = nullptr) : fix(tokens) {
         cfg = flow_cfg(idp.token_endpoint());
         fix.oidc_provider = std::make_unique<oidc::OidcProvider>(cfg);
         fix.cfg.oidc_redirect_uri = cfg.redirect_uri;
@@ -904,7 +903,7 @@ struct FactRig {
     yuzu::server::SessionStore store{*rig.fix.audit_pool};
     const std::string issuer = rig.cfg.issuer;
 
-    FactRig() {
+    explicit FactRig(ApiTokenStore* tokens = nullptr) : rig(tokens) {
         REQUIRE(store.is_open());
         rig.fix.auth_mgr.set_session_store(&store);
         rig.fix.auth_mgr.set_auth_db(authdb.get());
@@ -1129,7 +1128,7 @@ TEST_CASE("OIDC route: a sign-in whose identity fact cannot be written is refuse
     REQUIRE_FALSE(events.empty());
     CHECK(events.front().action == "auth.oidc_login_failed");
     CHECK(events.front().result == "failure");
-    CHECK(events.front().detail == "reason=identity_fact_write_failed");
+    CHECK(events.front().detail == "reason=identity_fact_write_failed;fact=cleared");
     CHECK(std::count_if(events.begin(), events.end(), [](const AuditEvent& e) {
               return e.action == "auth.oidc_login" && e.result == "ok";
           }) == 1); // the control login only
@@ -1140,7 +1139,7 @@ TEST_CASE("OIDC route: a sign-in whose identity fact cannot be written is refuse
     CHECK(f.rig.fix.counter("yuzu_auth_sso_admin_fact_write_total", {{"result", "cleared"}}) ==
           0.0);
     CHECK(f.rig.fix.counter("yuzu_auth_sso_admin_fact_write_total", {{"result", "failed"}}) ==
-          1.0);
+          2.0);
 }
 
 TEST_CASE("OIDC route: a first sign-in whose identity row cannot be inserted is refused - no "
@@ -1166,13 +1165,43 @@ TEST_CASE("OIDC route: a first sign-in whose identity row cannot be inserted is 
     REQUIRE_FALSE(events.empty());
     CHECK(events.front().action == "auth.oidc_login_failed");
     CHECK(events.front().result == "failure");
-    CHECK(events.front().detail == "reason=identity_fact_write_failed");
+    CHECK(events.front().detail == "reason=identity_fact_write_failed;fact=asserted");
     CHECK(f.rig.fix.counter("yuzu_auth_sso_admin_fact_write_total", {{"result", "failed"}}) ==
           1.0);
     CHECK(f.rig.fix.counter("yuzu_auth_sso_admin_fact_write_total", {{"result", "asserted"}}) ==
           0.0);
     CHECK(f.rig.fix.counter("yuzu_auth_sso_admin_fact_write_total", {{"result", "cleared"}}) ==
           0.0);
+}
+
+TEST_CASE("OIDC route: a failed early record removal is audited and the sign-in goes on",
+          "[pg][oidc][oidc_binding][auth_routes][idp_admin_fact]") {
+    FactRig f;
+    const std::string sub = "fern-sub";
+    const std::string p = f.principal(sub);
+    {
+        auto ok = f.sign_in(sub, groups_claim({"grp-admin"}));
+        REQUIRE(ok->get_header_value("Location") == "/home");
+    }
+    REQUIRE(f.group_of(p) == "grp-admin");
+    // Refuses only the first update; a sequence is not rolled back with the transaction.
+    f.run_auth("CREATE SEQUENCE auth.yuzu_test_once");
+    f.run_auth("CREATE FUNCTION auth.yuzu_test_refuse() RETURNS trigger LANGUAGE plpgsql AS "
+               "$$ BEGIN IF nextval('auth.yuzu_test_once') = 1 THEN RAISE EXCEPTION 'injected'; "
+               "END IF; RETURN NEW; END $$");
+    f.run_auth("CREATE TRIGGER yuzu_test_refuse BEFORE UPDATE ON auth.users "
+               "FOR EACH ROW EXECUTE FUNCTION auth.yuzu_test_refuse()");
+
+    auto r = f.sign_in(sub, groups_claim({"some-other-group"}));
+    CHECK(r->get_header_value("Location") == "/home");
+    CHECK(f.group_of(p) == "<null>");
+    CHECK(f.rig.fix.counter("yuzu_auth_sso_admin_fact_write_total", {{"result", "failed"}}) ==
+          1.0);
+    const auto events = f.rig.fix.audit_events(20);
+    CHECK(std::any_of(events.begin(), events.end(), [](const auto& e) {
+        return e.action == "auth.oidc_admin_fact" && e.result == "failure" &&
+               e.detail == "transition=clear_failed";
+    }));
 }
 
 TEST_CASE("OIDC route: a refused sign-in whose minted session cannot be deleted says so in the "
@@ -1193,7 +1222,7 @@ TEST_CASE("OIDC route: a refused sign-in whose minted session cannot be deleted 
                   "FOR EACH ROW EXECUTE FUNCTION session_store.yuzu_test_refuse()");
 
     Browser b;
-    const auto flow = f.rig.start(b, sub, groups_claim({"some-other-group"}));
+    const auto flow = f.rig.start(b, sub, groups_claim({"grp-admin"}));
     auto r = f.rig.callback(b, flow);
     CHECK(r->get_header_value("Location") == "/login?error=sso_failed");
     CHECK_FALSE(has_cookie_named(*r, "yuzu_session="));
@@ -1201,7 +1230,8 @@ TEST_CASE("OIDC route: a refused sign-in whose minted session cannot be deleted 
     const auto events = f.rig.fix.audit_events(20);
     REQUIRE_FALSE(events.empty());
     CHECK(events.front().action == "auth.oidc_login_failed");
-    CHECK(events.front().detail == "reason=identity_fact_write_failed;db_persisted=false");
+    CHECK(events.front().detail ==
+          "reason=identity_fact_write_failed;fact=asserted;db_persisted=false");
 }
 
 TEST_CASE("OIDC route: a principal id the store cannot hold still signs in and has no row",
@@ -1297,11 +1327,10 @@ TEST_CASE("AuthManager provision_sso_identity without a durable auth store is ok
         CHECK(fix.counter("yuzu_auth_sso_admin_fact_write_total", {{"result", result}}) == 0.0);
 }
 
-// Pins today's behaviour for a deactivated account: the sign-in still records the fact (the
-// write touches neither is_active nor role), so a reader of the fact must check the account
-// state itself.
-TEST_CASE("OIDC route: a sign-in to a deactivated account still records the fact and leaves "
-          "the account inactive",
+// A deactivated account takes no fact from a sign-in (the write touches neither is_active nor
+// role), so retrying cannot refresh an assertion.
+TEST_CASE("OIDC route: a sign-in to a deactivated account records no fact and leaves the "
+          "account inactive",
           "[pg][oidc][oidc_binding][auth_routes][idp_admin_fact]") {
     FactRig f;
     const std::string sub = "gone-sub";
@@ -1312,10 +1341,67 @@ TEST_CASE("OIDC route: a sign-in to a deactivated account still records the fact
     f.run_auth(("UPDATE auth.users SET is_active = FALSE WHERE username = '" + p + "'").c_str());
 
     f.sign_in(sub, groups_claim({"grp-admin"}));
-    CHECK(f.group_of(p) == "grp-admin");
-    CHECK(f.asserted_of(p) != "<null>");
+    CHECK(f.group_of(p) == "<null>");
+    CHECK(f.asserted_of(p) == "<null>");
     CHECK(f.column(p, "SELECT is_active::text FROM auth.users WHERE username = $1") == "false");
     CHECK(f.role_of(p) == "user");
+}
+
+TEST_CASE("OIDC route: each change of the recorded administrator group writes one audit row and "
+          "a re-assertion writes none",
+          "[pg][oidc][oidc_binding][auth_routes][idp_admin_fact]") {
+    FactRig f;
+    const std::string sub = "trail-sub";
+    const auto signs_in = [&](const nlohmann::json& claims) {
+        REQUIRE(f.sign_in(sub, claims)->get_header_value("Location") == "/home");
+    };
+    const auto rows = [&] {
+        std::vector<std::string> out; // newest first, as audit_events returns them
+        for (const auto& e : f.rig.fix.audit_events(100))
+            if (e.action == "auth.oidc_admin_fact") {
+                CHECK(e.result == "ok");
+                CHECK(e.principal == f.principal(sub));
+                out.push_back(e.detail);
+            }
+        return out;
+    };
+
+    signs_in(groups_claim({"some-other-group"})); // nothing recorded before or after
+    CHECK(rows().empty());
+    signs_in(groups_claim({"grp-admin"}));
+    signs_in(groups_claim({"grp-admin"})); // same group again: only the time moves
+    REQUIRE(rows().size() == 1);
+    CHECK(rows().front() == "transition=asserted;admin_group=grp-admin");
+    f.rig.fix.cfg.oidc_admin_group = "grp-admin-2";
+    signs_in(groups_claim({"grp-admin-2"}));
+    REQUIRE(rows().size() == 2);
+    CHECK(rows().front() == "transition=changed;previous_group=grp-admin;admin_group=grp-admin-2");
+    signs_in(nlohmann::json::object());
+    REQUIRE(rows().size() == 3);
+    CHECK(rows().front() == "transition=cleared;previous_group=grp-admin-2");
+}
+
+TEST_CASE("OIDC route: a sign-in that resolves user and is refused still removes the recorded "
+          "administrator group",
+          "[pg][oidc][oidc_binding][auth_routes][idp_admin_fact]") {
+    FactRig f;
+    const std::string sub = "refused-sub";
+    const std::string p = f.principal(sub);
+    REQUIRE(f.sign_in(sub, groups_claim({"grp-admin"}))->get_header_value("Location") == "/home");
+    REQUIRE(f.group_of(p) == "grp-admin");
+
+    // The session write fails, which refuses the sign-in before the identity write.
+    f.run_session("DROP TABLE session_store.sessions CASCADE");
+    const auto r = f.sign_in(sub, groups_claim({"some-other-group"}));
+    REQUIRE(r->get_header_value("Location") == "/login?error=sso_failed");
+    CHECK(f.group_of(p) == "<null>");
+    CHECK(f.asserted_of(p) == "<null>");
+    std::vector<std::string> rows;
+    for (const auto& e : f.rig.fix.audit_events(100))
+        if (e.action == "auth.oidc_admin_fact")
+            rows.push_back(e.detail);
+    REQUIRE(rows.size() == 2);
+    CHECK(rows.front() == "transition=cleared;previous_group=grp-admin");
 }
 
 TEST_CASE("OIDC route: a provider swap does not wait for an in-flight sign-in start",
@@ -1638,4 +1724,192 @@ TEST_CASE("OIDC binding route: a digest failure at the callback is audited as un
     events = fix.audit_events(1);
     REQUIRE_FALSE(events.empty());
     CHECK(events.front().detail == "reason=browser_binding_mismatch");
+}
+
+TEST_CASE("OIDC route: with no API token store an orphaned identity link refuses the sign-in",
+          "[pg][oidc][oidc_binding][auth_routes][relink]") {
+    FactRig f; // no token store: the revoke cannot run
+    ScimStore scim{*f.rig.fix.audit_pool};
+    REQUIRE(scim.is_open());
+    f.rig.fix.auth_routes->set_scim_store(&scim);
+    const struct ScimUnbind {
+        AuthRoutes& routes;
+        ~ScimUnbind() { routes.set_scim_store(nullptr); }
+    } unbind{*f.rig.fix.auth_routes};
+    const std::string sub = "nils-sub";
+
+    auto first = scim.create_resource("nils", sub);
+    REQUIRE(first.has_value());
+    REQUIRE(f.sign_in(sub, nlohmann::json::object())->get_header_value("Location") == "/home");
+    REQUIRE(scim.delete_by_scim_id(first->scim_id).value());
+    auto second = scim.create_resource("nils-again", sub);
+    REQUIRE(second.has_value());
+    const auto sessions_before = f.session_rows();
+
+    auto r = f.sign_in(sub, nlohmann::json::object());
+    CHECK(r->get_header_value("Location") == "/login?error=sso_failed");
+    CHECK(FactRig::session_token(*r).empty());
+    CHECK(f.session_rows() == sessions_before);
+    CHECK(scim.links_for_scim_id(second->scim_id)->empty());
+    CHECK(std::ranges::any_of(f.rig.fix.audit_events(20), [](const auto& row) {
+        return row.action == "auth.oidc_login_failed" && row.result == "denied" &&
+               row.detail == "reason=relink_revoke_failed";
+    }));
+}
+
+TEST_CASE("OIDC route: a first sign-in whose identity-link read fails is refused and leaves no "
+          "session",
+          "[pg][oidc][oidc_binding][auth_routes][relink][link_read]") {
+    FactRig f;
+    ScimStore scim{*f.rig.fix.audit_pool};
+    REQUIRE(scim.is_open());
+    f.rig.fix.auth_routes->set_scim_store(&scim);
+    const struct ScimUnbind {
+        AuthRoutes& routes;
+        ~ScimUnbind() { routes.set_scim_store(nullptr); }
+    } unbind{*f.rig.fix.auth_routes};
+    const std::string sub = "lena-sub";
+    auto resource = scim.create_resource("lena", sub);
+    REQUIRE(resource.has_value());
+
+    // Breaks the externalId lookup only: the deny check selects none of this column.
+    f.run_session("ALTER TABLE scim_store.scim_resources RENAME COLUMN etag_version TO etag_gone");
+    auto r = f.sign_in(sub, nlohmann::json::object());
+    f.run_session("ALTER TABLE scim_store.scim_resources RENAME COLUMN etag_gone TO etag_version");
+
+    CHECK(r->get_header_value("Location") == "/login?error=sso_failed");
+    CHECK(FactRig::session_token(*r).empty());
+    CHECK(f.session_rows() == 0);
+    CHECK(scim.links_for_scim_id(resource->scim_id)->empty());
+    CHECK(f.rig.fix.counter("yuzu_auth_oidc_login_total",
+                            {{"result", "error"}, {"role", "none"}}) == 1.0);
+    CHECK(std::ranges::any_of(f.rig.fix.audit_events(20), [&](const auto& row) {
+        return row.action == "auth.oidc_login_failed" && row.result == "denied" &&
+               row.principal == f.principal(sub) &&
+               row.detail == "reason=identity_link_read_failed";
+    }));
+
+    // The retry, with a readable store, signs in and forms the link.
+    auto retry = f.sign_in(sub, nlohmann::json::object());
+    CHECK(retry->get_header_value("Location") == "/home");
+    CHECK(scim.links_for_scim_id(resource->scim_id)->size() == 1);
+}
+
+// ADR-2001: SCIM DELETE then re-POST leaves the identity link orphaned, and the next sign-in
+// repoints it. A credential that survived the deprovision must not come back with it.
+TEST_CASE("OIDC route: an orphaned identity link is repointed only after the identity's "
+          "credentials are revoked",
+          "[pg][oidc][oidc_binding][auth_routes][relink]") {
+    yuzu::test::ApiTokenStorePg tokens; // before the rig: AuthRoutes keeps the pointer
+    FactRig f{tokens.get()};
+    ScimStore scim{*f.rig.fix.audit_pool};
+    REQUIRE(scim.is_open());
+    f.rig.fix.auth_routes->set_scim_store(&scim);
+    // `scim` is destroyed before the rig's AuthRoutes, so unbind it first.
+    const struct ScimUnbind {
+        AuthRoutes& routes;
+        ~ScimUnbind() { routes.set_scim_store(nullptr); }
+    } unbind{*f.rig.fix.auth_routes};
+    const std::string sub = "dora-sub";
+    const std::string principal = f.principal(sub);
+    const auto token_valid = [&](const std::string& raw) {
+        return tokens->validate_token_checked(raw, ApiTokenStore::TokenReadMode::kAuthoritative)
+                   .status == ApiTokenStore::TokenCheck::kValid;
+    };
+
+    auto first = scim.create_resource("dora", sub);
+    REQUIRE(first.has_value());
+    auto before = f.sign_in(sub, nlohmann::json::object()); // forms the link
+    REQUIRE(before->get_header_value("Location") == "/home");
+    const auto old_session = FactRig::session_token(*before);
+    auto survivor = tokens->create_token("survivor", principal);
+    auto bystander = tokens->create_token("bystander", "someone-else");
+    REQUIRE(survivor.has_value());
+    REQUIRE(bystander.has_value());
+
+    SECTION("control: a sign-in over a live link revokes nothing") {
+        auto again = f.sign_in(sub, nlohmann::json::object());
+        REQUIRE(again->get_header_value("Location") == "/home");
+        CHECK(token_valid(*survivor));
+        CHECK(f.rig.fix.auth_mgr.validate_session(old_session, yuzu::server::auth::SessionTouch::kSlide).has_value());
+    }
+
+    // The deprovision's own revoke is deliberately not run: these are the survivors.
+    REQUIRE(scim.delete_by_scim_id(first->scim_id).value());
+    auto second = scim.create_resource("dora-again", sub);
+    REQUIRE(second.has_value());
+
+    SECTION("revoke, then repoint") {
+        auto r = f.sign_in(sub, nlohmann::json::object());
+        REQUIRE(r->get_header_value("Location") == "/home");
+        CHECK_FALSE(token_valid(*survivor));
+        CHECK(token_valid(*bystander));
+        CHECK_FALSE(f.rig.fix.auth_mgr.validate_session(old_session, yuzu::server::auth::SessionTouch::kSlide).has_value());
+        CHECK(f.minted_session(*r).has_value()); // this sign-in's own session is kept
+        CHECK(scim.links_for_scim_id(second->scim_id)->size() == 1);
+        const auto rows = f.rig.fix.audit_events(20);
+        CHECK(std::ranges::any_of(rows, [&](const auto& row) {
+            return row.action == "auth.sso.relink_revoke" && row.result == "success" &&
+                   row.detail.find("api_tokens_revoked=1;") != std::string::npos;
+        }));
+    }
+    SECTION("a revoke that does not persist refuses the sign-in and leaves the link") {
+        yuzu::server::pg::PgPool side{{.conninfo = tokens.dsn(), .size = 1}};
+        const auto run = [&](const char* sql) {
+            auto lease = side.acquire();
+            REQUIRE(lease);
+            auto res = yuzu::server::pg::exec_params(lease.get(), sql, std::vector<std::string>{});
+            REQUIRE(res.status() == PGRES_COMMAND_OK);
+        };
+        const auto errors = [&] {
+            return f.rig.fix.metrics
+                .counter("yuzu_auth_oidc_login_total", {{"result", "error"}, {"role", "none"}})
+                .value();
+        };
+        const auto errors_before = errors();
+        run("ALTER TABLE api_token_store.api_tokens RENAME TO api_tokens_fault");
+        auto r = f.sign_in(sub, nlohmann::json::object());
+        run("ALTER TABLE api_token_store.api_tokens_fault RENAME TO api_tokens");
+
+        CHECK(r->get_header_value("Location") == "/login?error=sso_failed");
+        CHECK(FactRig::session_token(*r).empty());
+        CHECK(f.session_rows() == 0); // none minted; the revoke ended the earlier ones
+        CHECK(errors() == errors_before + 1);
+        CHECK(scim.links_for_scim_id(second->scim_id)->empty());
+        CHECK(scim.links_for_scim_id(first->scim_id)->size() == 1);
+        CHECK(decide_issuance(&scim, principal) == IssuanceVerdict::kRefused);
+        const auto rows = f.rig.fix.audit_events(20);
+        CHECK(std::ranges::any_of(rows, [](const auto& row) {
+            return row.action == "auth.sso.relink_revoke" && row.result == "failure";
+        }));
+        CHECK(std::ranges::any_of(rows, [&](const auto& row) {
+            return row.action == "auth.oidc_login_failed" && row.result == "denied" &&
+                   row.principal == principal && row.detail == "reason=relink_revoke_failed";
+        }));
+
+        // The next sign-in tries again.
+        auto retry = f.sign_in(sub, nlohmann::json::object());
+        REQUIRE(retry->get_header_value("Location") == "/home");
+        CHECK_FALSE(token_valid(*survivor));
+        CHECK(scim.links_for_scim_id(second->scim_id)->size() == 1);
+    }
+    SECTION("a session delete that does not persist refuses the sign-in and leaves the link") {
+        // The token revoke persists; only the durable session delete fails.
+        f.run_session("CREATE FUNCTION session_store.yuzu_test_refuse() RETURNS trigger LANGUAGE "
+                      "plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected'; END $$");
+        f.run_session("CREATE TRIGGER yuzu_test_refuse BEFORE DELETE ON session_store.sessions "
+                      "FOR EACH ROW EXECUTE FUNCTION session_store.yuzu_test_refuse()");
+        auto r = f.sign_in(sub, nlohmann::json::object());
+
+        CHECK(r->get_header_value("Location") == "/login?error=sso_failed");
+        CHECK(FactRig::session_token(*r).empty());
+        CHECK(f.session_rows_of(principal) == 1); // the earlier row survives; none minted
+        CHECK_FALSE(token_valid(*survivor));
+        CHECK(scim.links_for_scim_id(second->scim_id)->empty());
+        CHECK(scim.links_for_scim_id(first->scim_id)->size() == 1);
+        CHECK(std::ranges::any_of(f.rig.fix.audit_events(20), [](const auto& row) {
+            return row.action == "auth.sso.relink_revoke" && row.result == "failure" &&
+                   row.detail.find("sessions_db_error=true") != std::string::npos;
+        }));
+    }
 }

@@ -181,7 +181,9 @@ bool json_column_match(std::string_view output, const std::string& column, const
 // wire fields in order; without the flag a key/value plugin's rows are key + remainder and never
 // match a wider declaration. Either way a row is a data row only when its field count equals the
 // declared width: a line of any other width (status|not_found, not_available|<reason>, a longer
-// trailer, a malformed row) or that equals the header is skipped.
+// trailer, a malformed row) or that equals the header is skipped. Under the discriminator the
+// typed status row (`status|<action>|<level>|<tokens>`) answers only the discriminator column:
+// it says how the read went and can be exactly as wide as a data row.
 bool declared_column_match(std::string_view output, const std::string& column, const std::string& op,
                            const nlohmann::json& matcher, const ValueSet& in_set) {
     std::vector<std::string> declared;
@@ -205,6 +207,8 @@ bool declared_column_match(std::string_view output, const std::string& column, c
         const auto cells = all_pipes ? yuzu::server::split_all_pipes(line)
                                      : yuzu::server::split_fields(plugin, line);
         if (cells.size() != declared.size() || cells == declared)
+            continue;
+        if (all_pipes && idx != 0 && yuzu::server::is_typed_status_row(cells))
             continue;
         if (cell_satisfies(cells[idx], op, matcher, in_set))
             return true;
@@ -452,7 +456,9 @@ bool ParsedMatcher::answer_lacks_matcher_column(std::string_view output) const {
 }
 
 bool ParsedMatcher::constrained_answer_is_unresolved(int plugin_result_status) const {
-    return plugin_result_status == kPluginResultConstrained &&
+    return (plugin_result_status == kPluginResultConstrained ||
+            plugin_result_status == kPluginResultUnavailable ||
+            plugin_result_status == kPluginResultPermissionDenied) &&
            flag_is_true(*matcher_, kPartialWhenConstrainedKey);
 }
 

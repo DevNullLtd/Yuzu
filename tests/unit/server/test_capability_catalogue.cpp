@@ -57,8 +57,10 @@
 #include "capability_decls/plugin_action_catalogue_interaction.hpp"
 #include "approval_continuation.hpp"
 #include "command_capability.hpp"
+#include "dispatch_destructive_gate.hpp"
 #include "forensics_plugin_set.hpp"
 #include "live_model.hpp" // the live kind table the pairs below are read from
+#include "schedule_arming_check.hpp"
 #include "sensitive_instruction_params.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -785,6 +787,78 @@ TEST_CASE("capability catalogue: process_introspect.inspect pins its exact class
     check_row(*classified);
 }
 
+/// Exact-row pin for `app_usage.foreground_switch` (ADR-3020): the one switch of the foreground
+/// collector. Mutating and Reversible (the opposite call undoes it), on the single-target
+/// `Forensics` securable at `Write`, `Medium` (the floor for a write), behind `AdminOrApproval`
+/// (which also keeps a policy from dispatching it). Checked on the fragment AND as the composed
+/// registry classifies it. Moving it off the Forensics securable would make it fleet-wide; dropping
+/// the gate would let a policy or an unapproved caller start collecting on a device.
+TEST_CASE("capability catalogue: app_usage.foreground_switch pins its exact classification",
+          "[server][dispatch][capability]") {
+    const auto rows = capdecls::plugin_action_catalogue_app_usage();
+    REQUIRE(rows.size() == 4);
+    const auto check_row = [](const CommandCapability& r) {
+        CHECK(r.plugin == "app_usage");
+        CHECK(r.action == "foreground_switch");
+        CHECK(r.dispatch_class == DispatchClass::Mutating);
+        CHECK(r.mutability == Mutability::Reversible);
+        CHECK(r.securable == "Forensics");
+        CHECK(r.operation == authz::Operation::Write);
+        CHECK(r.risk_tier == authz::RiskTier::Medium);
+        CHECK(r.execute_gate == ExecuteGate::AdminOrApproval);
+        CHECK_FALSE(r.system_reserved);
+    };
+    const auto it = std::ranges::find_if(
+        rows, [](const CommandCapability& r) { return r.action == "foreground_switch"; });
+    REQUIRE(it != rows.end());
+    check_row(*it);
+    auto registry = build_registry(all_labeled_sources());
+    const auto classified = registry.classify("app_usage", "foreground_switch");
+    REQUIRE(classified.has_value());
+    check_row(*classified);
+}
+
+/// ADR-3020 D5: the switch is on one explicit device, never a group or the fleet. The row is
+/// Mutating, not Destructive, so it is the Forensics securable that puts it under the single-target
+/// rule: the first Mutating row there, and the one place that pins it. A route that omits the target,
+/// names two, or names a scope is refused by the shared gate. (The schedule path is a separate matter.)
+TEST_CASE("capability catalogue: app_usage.foreground_switch requires one explicit target",
+          "[server][dispatch][capability]") {
+    auto registry = build_registry(all_labeled_sources());
+    const auto classified = registry.classify("app_usage", "foreground_switch");
+    REQUIRE(classified.has_value());
+    CHECK(yuzu::server::requires_explicit_targets(*classified));
+    using yuzu::server::DestructiveTargetingVerdict;
+    const auto verdict = [&](bool agent_ids, bool scope, std::size_t count) {
+        return yuzu::server::evaluate_destructive_targeting(classified, agent_ids, scope, count).verdict;
+    };
+    CHECK(verdict(true, false, 1) == DestructiveTargetingVerdict::Targeted);
+    CHECK(verdict(false, false, 0) == DestructiveTargetingVerdict::RefuseUntargeted);
+    CHECK(verdict(true, false, 2) == DestructiveTargetingVerdict::RefuseUntargeted);
+    CHECK(verdict(true, true, 1) == DestructiveTargetingVerdict::RefuseUntargeted);
+}
+
+/// The schedule path dispatches by scope and never names the device, so a scheduled or queued
+/// `foreground_switch` is refused at arming (a definitive denial, not a held answer), whatever the
+/// store says; a Forensics read keeps the scheduled-read posture and reaches the store.
+TEST_CASE("capability catalogue: a scheduled foreground_switch is refused at arming",
+          "[server][dispatch][capability][schedule]") {
+    auto registry = build_registry(all_labeled_sources());
+    const auto sw = registry.classify("app_usage", "foreground_switch");
+    const auto rd = registry.classify("app_usage", "foreground");
+    REQUIRE(sw.has_value());
+    REQUIRE(rd.has_value());
+    CHECK(yuzu::server::forensics_write_names_one_device(*sw));
+    CHECK_FALSE(yuzu::server::forensics_write_names_one_device(*rd));
+    const auto armed = yuzu::server::schedule_arming_permitted(registry, nullptr, "alice", "app_usage",
+                                                               "foreground_switch", {{"state", "on"}});
+    REQUIRE(armed.has_value()); // a denial, never "unavailable: held and tried again"
+    CHECK_FALSE(*armed);
+    const auto read = yuzu::server::schedule_arming_permitted(registry, nullptr, "alice", "app_usage",
+                                                              "foreground", {});
+    CHECK_FALSE(read.has_value()); // the read reaches the store, which is absent here: held
+}
+
 /// Exact-row pin for the `files` rows. `search` and `package_files`: dispatched under the existing
 /// `FileRetrieval` securable with AdminOrApproval (NOT the single-target Forensics securable, so a
 /// search stays launchable at a group or the fleet), High risk, and ordinary stored rows. The
@@ -846,18 +920,18 @@ TEST_CASE("capability catalogue: the files rows pin their exact classification",
 
 /// Exact-row pin for the certificates rows: every one is on the existing `Security` securable at
 /// its own gate and every one carries the Forensics read flag, because the tier is per plugin. `discover`
-/// is an ordinary `Security:Read` row like `list` and declares no continuation parameter (its sealed
+/// is an ordinary `Security:Read` row and declares no continuation parameter (its sealed
 /// cursor is the agent's, never retained by the server). `scan` is a read at Medium risk gated
 /// AdminOrApproval (it opens files nobody named) and declares no continuation parameter either: a spent
 /// ticket covers one dispatch, a resumed slice is another. `walk` reads every local disk after those places, is
 /// gated AdminOrApproval at High risk, and is the one certificates row that declares `cursor` as its continuation
-/// parameter: one approval covers the slices of one walk.
+/// parameter: one approval covers the slices of one walk. `login_keychain` is classified as `discover` is.
 /// The generic invariants accept ANY stored-row tier, so without this pin a dropped flag on one
 /// row would only surface as a boot refusal.
 TEST_CASE("capability catalogue: the certificates rows pin their exact classification and tier",
           "[server][dispatch][capability][forensics]") {
     const auto rows = capdecls::plugin_action_catalogue_certificates();
-    REQUIRE(rows.size() == 7);
+    REQUIRE(rows.size() == 6);
     const auto check_row = [](const CommandCapability& r, std::string_view action, DispatchClass dc,
                               Mutability m, authz::Operation op, authz::RiskTier risk,
                               ExecuteGate gate, std::string_view continuation = {}) {
@@ -881,7 +955,7 @@ TEST_CASE("capability catalogue: the certificates rows pin their exact classific
         if (r.action == "walk")
             check_row(*classified, r.action, DispatchClass::ReadOnly, Mutability::None, authz::Operation::Read,
                       authz::RiskTier::High, ExecuteGate::AdminOrApproval, "cursor");
-        else if (r.action == "list" || r.action == "details" || r.action == "discover" || r.action == "protocols")
+        else if (r.action == "discover" || r.action == "protocols" || r.action == "login_keychain")
             check_row(*classified, r.action, DispatchClass::ReadOnly, Mutability::None,
                       authz::Operation::Read, authz::RiskTier::Low, ExecuteGate::None);
         else if (r.action == "scan")
@@ -1052,7 +1126,7 @@ TEST_CASE("capability catalogue: certificates.scan takes its keystore password a
     CHECK(effective_securable(*scan, &other) == "Security");
     CHECK(effective_securable(*scan, &named) == "PluginSecret");
     // the other certificates actions take no secret
-    for (const char* action : {"list", "details", "discover", "protocols", "walk", "delete"}) {
+    for (const char* action : {"discover", "login_keychain", "protocols", "walk", "delete"}) {
         const auto row = registry.classify("certificates", action);
         REQUIRE(row.has_value());
         CHECK(row->secret_param.empty());
@@ -1467,21 +1541,21 @@ TEST_CASE("capability catalogue: every Forensics-securable plugin is in the resp
     // The row count is pinned too: a new Forensics ACTION on an existing plugin changes no plugin
     // name, so the set below would not notice it, but it widens what the tier's audit and error
     // handling must cover. Update this number in the same change that adds the row.
-    CHECK(forensics_rows == 11);
+    CHECK(forensics_rows == 12);
 
     // A NEW Forensics plugin must be acknowledged HERE (and in test_response_tier_filter.cpp):
     // its stored rows become Forensics-tier on every operator read, which is a user-visible
     // change for anyone who holds Response:Read but not Forensics:Read.
     // Plus the unresolved-provenance sentinel (#4990): a response whose command id has no server
     // dispatch record is stored under it and is Forensics-tier everywhere.
-    // `interaction` and `certificates` are Forensics-tier through the stored-row flag on their rows
-    // (their dispatch securables are Infrastructure and Security, so neither is one of the
+    // `imprint`, `interaction` and `certificates` are Forensics-tier through the stored-row flag on their rows
+    // (their dispatch securables are Infrastructure, Infrastructure and Security, so none is one of the
     // `forensics_rows` counted above). Every certificates result, already stored ones
     // included, is read under the tier from this build on: docs/user-manual/upgrading.md records
     // it.
     CHECK(set->names() == std::vector<std::string>{"app_usage", "browser_inventory", "certificates",
-                                                   "execution_artifacts", "interaction",
-                                                   "privacy_permissions", "process_introspect",
+                                                   "execution_artifacts", "imprint",
+                                                   "interaction", "privacy_permissions", "process_introspect",
                                                    "remote_access_audit", "~unverified"});
     CHECK(set->contains(kUnverifiedProvenanceLabel));
 
@@ -1501,8 +1575,8 @@ TEST_CASE("capability catalogue: every Forensics-securable plugin is in the resp
             CHECK(std::ranges::binary_search(set->names(), lower));
         }
     }
-    // The seven certificates rows and the seven interaction rows (the tier is per plugin).
-    CHECK(flagged_rows == 14);
+    // The six certificates rows, the seven interaction rows and the three imprint rows (the tier is per plugin).
+    CHECK(flagged_rows == 16);
 }
 
 // #4990: the unresolved-provenance sentinel "~unverified" is safe as a stored plugin label only
@@ -1593,22 +1667,66 @@ TEST_CASE("capability catalogue: san_inventory.fc_hba and san_inventory.iscsi pi
     }
 }
 
-/// Exact-row pin for `imprint.configure`: it writes the plugin's own store, so it is
-/// Mutating/Reversible on `Infrastructure:Write` at Medium risk, behind the same
+/// Exact-row pins for the imprint rows. `configure` writes the plugin's own store and, with `tags_enabled`, permits
+/// attributes on files that no action removes, so it is Mutating/Irreversible on `Infrastructure:Write` at Medium
+/// risk, behind the same
 /// `AdminOrApproval` gate as `echo.configure`. The generic invariants accept any seeded securable
 /// and any gate, so only this pin catches the gate being dropped.
 TEST_CASE("capability catalogue: imprint.configure pins its exact classification and gate",
           "[server][dispatch][capability]") {
     const auto rows = capdecls::plugin_action_catalogue_imprint();
-    REQUIRE(rows.size() == 1);
+    REQUIRE(rows.size() == 3);
     const auto& r = rows[0];
     CHECK(r.plugin == "imprint");
     CHECK(r.action == "configure");
     CHECK(r.dispatch_class == DispatchClass::Mutating);
-    CHECK(r.mutability == Mutability::Reversible);
+    CHECK(r.mutability == Mutability::Irreversible);
     CHECK(r.securable == "Infrastructure");
     CHECK(r.operation == authz::Operation::Write);
     CHECK(r.risk_tier == authz::RiskTier::Medium);
     CHECK_FALSE(r.system_reserved);
     CHECK(r.execute_gate == ExecuteGate::AdminOrApproval);
+    CHECK(r.stored_rows == StoredRowTier::ForensicsRead); // the tier is per plugin: every imprint row carries it
+}
+
+/// Exact-row pin for `imprint.find`: it reads the stored index of the device (the attribute a hash it queues may set is
+/// the baseline's own write, recorded in the catalogue header), so it is ReadOnly/None on
+/// `FileRetrieval:Read` at High risk behind `AdminOrApproval`, like the files walker's reads, and it declares no
+/// continuation: each request, `after=` ones included, is approved on its own.
+TEST_CASE("capability catalogue: imprint.find pins its exact classification, gate and tier",
+          "[server][dispatch][capability]") {
+    const auto rows = capdecls::plugin_action_catalogue_imprint();
+    REQUIRE(rows.size() == 3);
+    const auto& r = rows[1];
+    CHECK(r.plugin == "imprint");
+    CHECK(r.action == "find");
+    CHECK(r.dispatch_class == DispatchClass::ReadOnly);
+    CHECK(r.mutability == Mutability::None);
+    CHECK(r.securable == "FileRetrieval");
+    CHECK(r.operation == authz::Operation::Read);
+    CHECK(r.risk_tier == authz::RiskTier::High);
+    CHECK_FALSE(r.system_reserved);
+    CHECK(r.execute_gate == ExecuteGate::AdminOrApproval);
+    CHECK(r.stored_rows == StoredRowTier::ForensicsRead);
+    CHECK(r.continuation_param.empty());
+}
+
+/// Exact-row pin for `imprint.status`: it reads the store's own state and coverage, so it is ReadOnly/None on
+/// `FileRetrieval:Read` at Low risk with no gate, and its rows are as Forensics-tier as every other imprint row.
+TEST_CASE("capability catalogue: imprint.status pins its exact classification, gate and tier",
+          "[server][dispatch][capability]") {
+    const auto rows = capdecls::plugin_action_catalogue_imprint();
+    REQUIRE(rows.size() == 3);
+    const auto& r = rows[2];
+    CHECK(r.plugin == "imprint");
+    CHECK(r.action == "status");
+    CHECK(r.dispatch_class == DispatchClass::ReadOnly);
+    CHECK(r.mutability == Mutability::None);
+    CHECK(r.securable == "FileRetrieval");
+    CHECK(r.operation == authz::Operation::Read);
+    CHECK(r.risk_tier == authz::RiskTier::Low);
+    CHECK_FALSE(r.system_reserved);
+    CHECK(r.execute_gate == ExecuteGate::None);
+    CHECK(r.stored_rows == StoredRowTier::ForensicsRead);
+    CHECK(r.continuation_param.empty());
 }

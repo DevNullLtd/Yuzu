@@ -23,6 +23,11 @@ fuzz_args = ['-fsanitize=fuzzer,address,undefined', '-fno-sanitize-recover=all']
 
 server_src_inc = include_directories('../../server/core/src', '../../agents/shared')
 
+# The full-parser certificate targets read through the plugin's own headers, which reach the SDK and agent-core headers.
+# Mirror these -I paths and libraries in .clusterfuzzlite/build.sh.
+cert_parser_inc = [include_directories('../../agents/plugins/certificates/src', '../../agents/core/include', '../../sdk/include')]
+fuzz_openssl_dep = dependency('openssl', version: '>=3.0', include_type: 'system')
+
 fuzz_targets = {
   'fuzz_preflight_parse': {
     'sources': files('fuzz_preflight_parse.cpp'),
@@ -102,19 +107,26 @@ fuzz_targets = {
       '../../agents/plugins/files/src',
     )],
   },
+  # The sealed cursor of the certificates actions: certificates_cursor.hpp (agents/plugins/certificates/src) over the
+  # sealed token (agents/shared, found through server_src_inc). Mirror this -I path in .clusterfuzzlite/build.sh.
+  'fuzz_cert_cursor': {
+    'sources': files('fuzz_cert_cursor.cpp'),
+    'deps': [],
+    'inc': [include_directories('../../agents/plugins/certificates/src')],
+  },
   'fuzz_ntfs_usn': {
     'sources': files('fuzz_ntfs_usn.cpp'),
     'deps': [],
   },
-  # The mount-table parsers of agents/shared/network_fstype.hpp (mount_entries, the lenient reading and the strict
-  # rule) and the strict stream reader of agents/shared/mount_table_read.hpp: agents/shared only, found through
-  # server_src_inc.
+  # The mount-table parsers of agents/shared/network_fstype.hpp (mount_entries and the strict
+  # rule) and the readers of agents/shared/mount_table_read.hpp (the strict stream reader, and the listed reader with
+  # keep_mounts held against an independent kept table): agents/shared only, found through server_src_inc.
   'fuzz_mount_entries': {
     'sources': files('fuzz_mount_entries.cpp'),
     'deps': [],
   },
   # The pure closure of the certificate extractor: cert_der.hpp and cert_object.hpp (agents/shared, found
-  # through server_src_inc). No libcrypto: the container build has no OpenSSL.
+  # through server_src_inc). No libcrypto.
   'fuzz_cert_der': {
     'sources': files('fuzz_cert_der.cpp'),
     'deps': [],
@@ -150,6 +162,74 @@ fuzz_targets = {
     'deps': [nlohmann_dep],
     'inc': [include_directories('../../sdk/include')],
   },
+  # The outbound REST engine's pack parser and response evaluator. Two of its headers call OpenSSL's SHA-256; the
+  # stand-in headers of openssl_stub take its place here and in the container build. secure_zero.hpp is an SDK header.
+  # Mirror the sources and both -I paths in .clusterfuzzlite/build.sh.
+  'fuzz_outbound_response': {
+    'sources': files(
+      'fuzz_outbound_response.cpp',
+      '../../server/core/src/outbound_pack.cpp',
+      '../../server/core/src/outbound_request_definition.cpp',
+      '../../server/core/src/outbound_conditions.cpp',
+      '../../server/core/src/outbound_outcome_rules.cpp',
+      '../../server/core/src/outbound_strict_json.cpp',
+      '../../server/core/src/outbound_retry_after.cpp',
+    ),
+    'deps': [nlohmann_dep],
+    'inc': [include_directories('openssl_stub', '../../sdk/include', '../../common/include')],
+  },
+  # The whole OpenPGP keyring read (parse_key_file and decode_object): certificates_ssh_openpgp.hpp and what it
+  # includes. libcrypto for the fingerprint digest.
+  'fuzz_cert_openpgp': {
+    'sources': files('fuzz_cert_openpgp.cpp'),
+    'deps': [spdlog_dep, fuzz_openssl_dep],
+    'inc': cert_parser_inc,
+  },
+  # The whole SSH public key read (parse_key_file over the three line grammars, and decode_ssh).
+  'fuzz_cert_ssh': {
+    'sources': files('fuzz_cert_ssh.cpp'),
+    'deps': [spdlog_dep, fuzz_openssl_dep],
+    'inc': cert_parser_inc,
+  },
+  # The whole GnuPG keybox read (parse_key_file and decode_object).
+  'fuzz_cert_keybox': {
+    'sources': files('fuzz_cert_keybox.cpp'),
+    'deps': [spdlog_dep, fuzz_openssl_dep],
+    'inc': cert_parser_inc,
+  },
+  # The whole p11-kit file read (parse_cert_file with a .p11-kit name and decode_object).
+  'fuzz_cert_p11kit': {
+    'sources': files('fuzz_cert_p11kit.cpp'),
+    'deps': [spdlog_dep, fuzz_openssl_dep],
+    'inc': cert_parser_inc,
+  },
+  # The libxml2 profile read (certificates_profiles.hpp), with the document guard that overwrites the tree's text.
+  'fuzz_cert_profiles': {
+    'sources': files('fuzz_cert_profiles.cpp'),
+    'deps': [spdlog_dep, fuzz_openssl_dep, libxml2_dep],
+    'inc': cert_parser_inc,
+  },
+  # The PKCS#12 and PKCS#7 reads of the scan (certificates_keystore_pkcs.hpp) over OpenSSL, with a small derivation
+  # budget.
+  'fuzz_cert_pkcs12': {
+    'sources': files('fuzz_cert_pkcs12.cpp'),
+    'deps': [spdlog_dep, fuzz_openssl_dep],
+    'inc': cert_parser_inc,
+  },
+  # The NSS certificate database read (read_cert9): SQLite over an in-memory image, no file.
+  'fuzz_cert_nss': {
+    'sources': files('fuzz_cert_nss.cpp'),
+    # a database is pages: the smoke run replays the seed whole
+    'max_len': '65536',
+    'deps': [sqlite3_dep],
+    'inc': cert_parser_inc,
+  },
+  # The configuration parsers of the protocols action (protocols_parsers_*.hpp); libxml2 for the two XML readers.
+  'fuzz_cert_protocols': {
+    'sources': files('fuzz_cert_protocols.cpp'),
+    'deps': [libxml2_dep],
+    'inc': cert_parser_inc,
+  },
 }
 
 foreach name, spec : fuzz_targets
@@ -170,7 +250,7 @@ foreach name, spec : fuzz_targets
     # entry under ASan/UBSan and exit — no mutation, so nothing is ever
     # written back into the source-tree corpus. Random exploration is
     # ClusterFuzzLite's job (cflite-pr.yml), not the unit suite's.
-    args: ['-runs=0', '-max_len=4096', corpus],
+    args: ['-runs=0', '-max_len=' + spec.get('max_len', '4096'), corpus],
     # detect_container_overflow=0: prebuilt libFuzzer runtimes (homebrew
     # LLVM on macOS, apt clang on Linux) are compiled without ASan
     # container annotations, so libFuzzer's OWN std::vector use trips a

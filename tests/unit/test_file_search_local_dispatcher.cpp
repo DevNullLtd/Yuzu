@@ -60,25 +60,33 @@
 
 #include "binary_header_test_util.hpp"
 #include "file_search_execute.hpp"
+#include "file_search_heartbeat.hpp"
 #include "file_search_rows.hpp"
 #include "file_search_test_support.hpp"
 #include "file_search_win_rules.hpp"
 #include "local_dispatcher.hpp"
 #include "test_helpers.hpp"
 #include "win_junction_test_support.hpp"
+#include "test_getenv.hpp"
 
 #include <file_search_names.hpp>
 #include <network_fstype.hpp>
 #include <sha256.hpp>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
+#include <exception>
 #include <filesystem>
 #include <fstream>
+#include <latch>
 #include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -122,7 +130,7 @@ std::vector<std::string> captured_rows(const std::string& captured) {
 #pragma warning(disable : 4996)
 #endif
 void require_plugin_or_skip() {
-    if (std::getenv("MESON_BUILD_ROOT") != nullptr) {
+    if (yuzu::test::get_env("MESON_BUILD_ROOT") != nullptr) {
         FAIL("file_search plugin library not found under meson test -- the plugin did not build, or "
              "link_depends is not forcing it to build before this test runs");
     }
@@ -147,7 +155,7 @@ fs::path find_plugin() {
 #pragma warning(push)
 #pragma warning(disable : 4996)
 #endif
-    auto* build_root = std::getenv("MESON_BUILD_ROOT");
+    auto* build_root = yuzu::test::get_env("MESON_BUILD_ROOT");
 #if defined(_MSC_VER)
 #pragma warning(pop)
 #endif
@@ -1224,9 +1232,109 @@ TEST_CASE("file_search plugin: the heartbeat totals count from this process's st
     CHECK(std::ranges::all_of(*slices, [](unsigned char c) { return c >= '0' && c <= '9'; }));
     CHECK(*slices == "1");
     CHECK_FALSE(kv->get("files", "heartbeat.stalled").has_value()); // a counter that never fired stays absent
+
+    // after shutdown() a call is a slice like any other, and it writes no heartbeat key
+    plugin->descriptor->shutdown(pctx.get());
+    const auto after = Call{fx.root.string(), "yuzu-fs-control-" + salt + "-*.bin", "", ""}.run(plugin->descriptor);
+    REQUIRE_FALSE(captured_rows(after.captured).empty());
+    CHECK(kv->get("files", "heartbeat.slices") == std::optional<std::string>{"1"});
+    CHECK_FALSE(kv->get("files", "heartbeat.failed").has_value());
 }
 
 #endif // !_WIN32
+
+// ---- the heartbeat publisher, over an injected store: no plugin, no KV file and no timed wait ----
+
+namespace {
+
+using Stored = std::vector<std::pair<std::string, std::string>>;
+using Delta = std::array<std::uint64_t, 8>;
+
+yuzu::file_search::HeartbeatPublisher::Store storing_into(Stored& out) {
+    return [&out](std::string_view key, const std::string& value) { out.emplace_back(std::string{key}, value); };
+}
+
+/// A give-up time that has passed when it is read: a quiesce takes the lock only if it is free.
+std::chrono::steady_clock::time_point passed() { return std::chrono::steady_clock::now(); }
+
+constexpr Delta kTwoKeys{1, 1, 0, 0, 0, 0, 0, 0};
+
+} // namespace
+
+TEST_CASE("file_search heartbeat: a store blocked in its call does not hold a quiesce, and nothing follows that call",
+          "[file_search][file_search_dispatcher][file_search_heartbeat]") {
+    yuzu::file_search::HeartbeatPublisher publisher;
+    std::latch entered{1};
+    std::latch release{1};
+    std::atomic<int> calls{0};
+    publisher.start([&](std::string_view, const std::string&) {
+        if (calls.fetch_add(1) == 0) {
+            entered.count_down();
+            release.wait();
+        }
+    });
+    std::thread publishing([&] { publisher.publish(kTwoKeys); });
+    entered.wait();
+    CHECK_FALSE(publisher.quiesce(passed())); // CHECK, so that the thread is always released and joined
+    release.count_down();
+    publishing.join();
+    CHECK(calls.load() == 1); // two keys were due
+    publisher.publish(kTwoKeys);
+    CHECK(calls.load() == 1);
+}
+
+TEST_CASE("file_search heartbeat: a store call admitted before the quiesce is made once, through a store still in place",
+          "[file_search][file_search_dispatcher][file_search_heartbeat]") {
+    yuzu::file_search::HeartbeatPublisher publisher;
+    Stored stored;
+    std::latch held{1};
+    std::latch release{1};
+    std::atomic<int> admitted{0};
+    publisher.start(storing_into(stored), [&] {
+        if (admitted.fetch_add(1) == 0) {
+            held.count_down();
+            release.wait();
+        }
+    });
+    std::exception_ptr error;
+    std::thread publishing([&] {
+        try {
+            publisher.publish(kTwoKeys);
+        } catch (...) {
+            error = std::current_exception();
+        }
+    });
+    held.wait();
+    CHECK(stored.empty()); // admitted, not yet made
+    CHECK_FALSE(publisher.quiesce(passed()));
+    release.count_down();
+    publishing.join();
+    CHECK_FALSE(error);
+    CHECK(stored == Stored{{"heartbeat.slices", "1"}});
+    publisher.publish(kTwoKeys);
+    CHECK(stored.size() == 1);
+    CHECK(publisher.quiesce(passed()));
+}
+
+TEST_CASE("file_search heartbeat: totals add up, only a count that moved is stored, and a start counts from zero",
+          "[file_search][file_search_dispatcher][file_search_heartbeat]") {
+    yuzu::file_search::HeartbeatPublisher publisher;
+    Stored stored;
+    publisher.publish(kTwoKeys); // before the first start: nothing to store through
+    publisher.start(storing_into(stored));
+    publisher.publish({2, 0, 0, 0, 0, 0, 0, 3});
+    publisher.publish({1, 0, 0, 0, 0, 0, 0, 0});
+    CHECK(stored == Stored{{"heartbeat.slices", "2"}, {"heartbeat.gaps", "3"}, {"heartbeat.slices", "3"}});
+
+    CHECK(publisher.quiesce(passed()));
+    publisher.publish(kTwoKeys);
+    CHECK(stored.size() == 3);
+
+    stored.clear();
+    publisher.start(storing_into(stored));
+    publisher.publish(kTwoKeys);
+    CHECK(stored == Stored{{"heartbeat.slices", "1"}, {"heartbeat.budget_stops", "1"}});
+}
 
 // The shell's own reader factory, as this test binary compiles it; no plugin is loaded and nothing is dispatched.
 TEST_CASE("file_search shell: the load reader keeps one rate baseline for all its readings",
@@ -1316,7 +1424,7 @@ TEST_CASE("file_search plugin: shutdown ends the next search cancelled and the n
     yuzu::test::ScopeExit shutdown_on_exit{[&] { plugin->descriptor->shutdown(pctx.get()); }};
     const Search running = search_all(plugin->descriptor, call);
 
-    // The cancelled end is reached only by a walk, so a fixture the plan refuses cannot show it.
+    // A fixture the plan refuses cannot show the cancelled end on every platform.
     const bool searched = fixture_was_searched(running);
     require_searched_when_searchable(fx.root, running, searched);
     if (!searched) {
@@ -1326,7 +1434,10 @@ TEST_CASE("file_search plugin: shutdown ends the next search cancelled and the n
     const auto stopped_rows = captured_rows(stopped.captured);
     REQUIRE_FALSE(stopped_rows.empty());
     CHECK(starts(stopped_rows.back(), "search|failed|cancelled|"));
-    check_quiet_coverage(stopped_rows);
+    // the mount read ends on the stop flag before any worker runs: no load check is made
+    CHECK(std::ranges::any_of(stopped_rows, [](const std::string& r) {
+        return starts(r, "coverage|") && r.ends_with("|load_busy=none|load_unchecked=all");
+    }));
     check_quiet_coverage(running.rows);
     CHECK(std::ranges::none_of(stopped_rows, [](const std::string& r) { return starts(r, "cursor|"); }));
 

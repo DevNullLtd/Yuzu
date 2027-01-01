@@ -2,8 +2,9 @@
 /// The pack format v1 parser and loader (PR 1.2). See outbound_pack.hpp for what it promises. The
 /// parse order is fixed, so the first fault is deterministic: the strict JSON parse, the root
 /// (pack_format and registry_version before the unknown-key check, so a later format reports its
-/// version), the definitions in array order, validate_definitions over all of them, then the
-/// evidence note. Within one object: type, unknown keys, required keys, values.
+/// version), the throttle declaration, the definitions in array order, validate_definitions over
+/// all of them, then the evidence note. Within one object: type, unknown keys, required keys,
+/// values.
 
 #include "outbound_pack.hpp"
 
@@ -143,7 +144,9 @@ Result<RuleLiteral> read_literal(const Json& v, const std::string& where) {
     return RuleLiteral{*n};
 }
 
-/// A constant (a string) or a one-key placeholder, {"$var":"<name>"} or {"$wire_key":true}.
+/// A constant (a string) or a one-key placeholder, {"$var":"<name>"}, {"$wire_key":true} or
+/// {"$key_filter":"<field>"}. The field of a key filter is judged by the validator, with the
+/// position of the part.
 Result<TemplatePart> read_part(const Json& v, const std::string& where) {
     if (v.is_string())
         return TemplatePart{Constant{v.get<std::string>()}};
@@ -153,6 +156,8 @@ Result<TemplatePart> read_part(const Json& v, const std::string& where) {
             return TemplatePart{VariableRef{it->get<std::string>()}};
         if (it.key() == "$wire_key" && it->is_boolean() && it->get<bool>())
             return TemplatePart{WireKeyRef{}};
+        if (it.key() == "$key_filter" && it->is_string())
+            return TemplatePart{KeyFilter{it->get<std::string>()}};
     }
     return std::unexpected(make_fault(Code::BadPart, where));
 }
@@ -275,10 +280,75 @@ Result<std::uint16_t> read_status(const Json& v, const std::string& where) {
     return static_cast<std::uint16_t>(*n);
 }
 
-Check read_rules(std::vector<OutcomeRule>& out, const Json& v, const std::string& where) {
+/// The `list`, `field` and `equals` keys of `obj`: the elements of a list that match.
+Check read_element_match(std::optional<ElementMatch>& out, const Json& obj,
+                         const std::string& where) {
+    if (auto f = require_keys(obj, where, {"list", "field", "equals"}))
+        return f;
+    ElementMatch m;
+    if (auto f = read_into(m.list, obj, "list", where, read_pointer))
+        return f;
+    if (auto f = read_into(m.field, obj, "field", where, read_pointer))
+        return f;
+    if (auto f = read_into(m.equals, obj, "equals", where, read_literal))
+        return f;
+    out = std::move(m);
+    return std::nullopt;
+}
+
+/// The conditions of a rule. Each has `op`, one of `pointer` and `count`, and `values` for the `in`
+/// operator or `value` for any other. How many there may be and which literals an operator takes
+/// are the validator's.
+Check read_when(std::vector<Condition>& out, const Json& v, const std::string& where) {
     return for_each(v, where, [&](const Json& e, const std::string& at) -> Check {
-        if (auto f = check_keys(e, at, {"status_lo", "status_hi", "pointer", "literal", "outcome"}))
+        if (auto f = check_keys(e, at, {"pointer", "count", "op", "value", "values"}))
             return f;
+        if (auto f = require_keys(e, at, {"op"}))
+            return f;
+        Condition c;
+        if (auto f = read_into(c.op, e, "op", at, read_enum<ConditionOp>))
+            return f;
+        const bool set = c.op == ConditionOp::InSet;
+        const bool count = e.contains("count");
+        if (auto f = refuse_keys(e, at, {set ? "value" : "values", count ? "pointer" : "count"}))
+            return f;
+        if (auto f = require_keys(e, at, {set ? "values" : "value", count ? "count" : "pointer"}))
+            return f;
+        if (count) {
+            const auto count_at = at_key(at, "count");
+            if (auto f = check_keys(e.at("count"), count_at, {"list", "field", "equals"}))
+                return f;
+            if (auto f = read_element_match(c.count, e.at("count"), count_at))
+                return f;
+        } else if (auto f = read_into(c.pointer, e, "pointer", at, read_pointer)) {
+            return f;
+        }
+        const auto add = [&](const Json& literal, const std::string& literal_at) -> Check {
+            auto l = read_literal(literal, literal_at);
+            if (!l)
+                return std::move(l.error());
+            c.values.push_back(std::move(*l));
+            return std::nullopt;
+        };
+        if (auto f = set ? for_each(e.at("values"), at_key(at, "values"), add)
+                         : add(e.at("value"), at_key(at, "value")))
+            return f;
+        out.push_back(std::move(c));
+        return std::nullopt;
+    });
+}
+
+Check read_rules(std::vector<OutcomeRule>& out, const Json& v, const std::string& where,
+                 std::uint32_t registry) {
+    return for_each(v, where, [&](const Json& e, const std::string& at) -> Check {
+        if (auto f = check_keys(
+                e, at, {"status_lo", "status_hi", "pointer", "literal", "when", "outcome"}))
+            return f;
+        // A key the stated registry version does not have is a key it does not know.
+        if (registry < kConditionsRegistryVersion) {
+            if (auto f = refuse_keys(e, at, {"when"}))
+                return f;
+        }
         if (auto f = require_keys(e, at, {"status_lo", "status_hi", "outcome"}))
             return f;
         OutcomeRule r{0, 0, std::nullopt, std::nullopt, RuleOutcome::Ambiguous};
@@ -298,6 +368,12 @@ Check read_rules(std::vector<OutcomeRule>& out, const Json& v, const std::string
                 return std::move(l.error());
             r.literal = std::move(*l);
         }
+        if (e.contains("when")) {
+            if (e.at("when").is_array() && e.at("when").empty())
+                return make_fault(Code::MissingKey, at_key(at, "when")); // says nothing
+            if (auto f = read_when(r.when, e.at("when"), at_key(at, "when")))
+                return f;
+        }
         if (auto f = read_into(r.outcome, e, "outcome", at, read_enum<RuleOutcome>))
             return f;
         out.push_back(std::move(r));
@@ -305,9 +381,12 @@ Check read_rules(std::vector<OutcomeRule>& out, const Json& v, const std::string
     });
 }
 
-Check read_extraction(std::vector<ExtractionSpec>& out, const Json& v, const std::string& where) {
+Check read_extraction(std::vector<ExtractionSpec>& out, const Json& v, const std::string& where,
+                      std::uint32_t registry) {
     return for_each(v, where, [&](const Json& e, const std::string& at) -> Check {
-        if (auto f = check_keys(e, at, {"name", "source", "pointer", "header", "is_reference"}))
+        if (auto f = check_keys(
+                e, at,
+                {"name", "source", "pointer", "header", "is_reference", "list", "field", "equals"}))
             return f;
         if (auto f = require_keys(e, at, {"name", "source"}))
             return f;
@@ -316,7 +395,16 @@ Check read_extraction(std::vector<ExtractionSpec>& out, const Json& v, const std
             return f;
         if (auto f = read_into(s.source, e, "source", at, read_enum<ExtractionSource>))
             return f;
-        if (s.source == ExtractionSource::JsonPointer) {
+        const bool first = s.source == ExtractionSource::FirstElement;
+        if (first && registry < kConditionsRegistryVersion)
+            return make_fault(Code::UnknownName, at_key(at, "source"));
+        if (!first) {
+            if (auto f = refuse_keys(e, at, {"list", "field", "equals"}))
+                return f;
+        } else if (auto f = read_element_match(s.first, e, at)) {
+            return f;
+        }
+        if (s.source != ExtractionSource::ResponseHeader) {
             if (auto f = refuse_keys(e, at, {"header"}))
                 return f;
             if (auto f = require_keys(e, at, {"pointer"}))
@@ -342,23 +430,9 @@ Check read_extraction(std::vector<ExtractionSpec>& out, const Json& v, const std
     });
 }
 
-Result<GuaranteeDecl> read_guarantee(const Json& g, const std::string& where) {
-    if (auto f = check_keys(g, where,
-                            {"class", "carrier", "scope", "same_key_diff", "window_seconds",
-                             "header", "body_pointer"}))
+Result<GuaranteeDecl> read_dedup_guarantee(const Json& g, const std::string& where) {
+    if (auto f = refuse_keys(g, where, {"probe", "settle_delay_seconds", "on_absent"}))
         return std::unexpected(std::move(*f));
-    if (auto f = require_keys(g, where, {"class"}))
-        return std::unexpected(std::move(*f));
-    GuaranteeClass klass{};
-    if (auto f = read_into(klass, g, "class", where, read_enum<GuaranteeClass>))
-        return std::unexpected(std::move(*f));
-    if (klass == GuaranteeClass::None) {
-        if (auto f = refuse_keys(
-                g, where,
-                {"carrier", "scope", "same_key_diff", "window_seconds", "header", "body_pointer"}))
-            return std::unexpected(std::move(*f));
-        return GuaranteeDecl{NoGuaranteeDecl{}};
-    }
     if (auto f = require_keys(g, where, {"carrier", "scope", "same_key_diff", "window_seconds"}))
         return std::unexpected(std::move(*f));
     ReceiverDedupDecl a;
@@ -393,13 +467,91 @@ Result<GuaranteeDecl> read_guarantee(const Json& g, const std::string& where) {
     return GuaranteeDecl{std::move(a)};
 }
 
+/// Class ProbeReconcile: all five keys, no other (`body_pointer` is spelled as for a body-carried
+/// dedup key). The bounds of the settle delay, the shape of the probe name and the probe's
+/// existence are the validator's.
+Result<GuaranteeDecl> read_probe_guarantee(const Json& g, const std::string& where) {
+    if (auto f = refuse_keys(g, where,
+                             {"carrier", "scope", "same_key_diff", "window_seconds", "header"}))
+        return std::unexpected(std::move(*f));
+    if (auto f =
+            require_keys(g, where, {"body_pointer", "probe", "settle_delay_seconds", "on_absent"}))
+        return std::unexpected(std::move(*f));
+    ProbeReconcileDecl a;
+    if (auto f = read_into(a.body_pointer, g, "body_pointer", where, read_pointer))
+        return std::unexpected(std::move(*f));
+    if (auto f = read_into(a.probe, g, "probe", where, read_string))
+        return std::unexpected(std::move(*f));
+    std::int64_t settle = 0;
+    if (auto f = read_into(settle, g, "settle_delay_seconds", where, read_int64))
+        return std::unexpected(std::move(*f));
+    a.settle_delay = std::chrono::seconds{settle};
+    if (auto f = read_into(a.on_absent, g, "on_absent", where, read_enum<OnAbsent>))
+        return std::unexpected(std::move(*f));
+    return GuaranteeDecl{std::move(a)};
+}
+
+Result<GuaranteeDecl> read_guarantee(const Json& g, const std::string& where) {
+    if (auto f =
+            check_keys(g, where,
+                       {"class", "carrier", "scope", "same_key_diff", "window_seconds", "header",
+                        "body_pointer", "probe", "settle_delay_seconds", "on_absent"}))
+        return std::unexpected(std::move(*f));
+    if (auto f = require_keys(g, where, {"class"}))
+        return std::unexpected(std::move(*f));
+    GuaranteeClass klass{};
+    if (auto f = read_into(klass, g, "class", where, read_enum<GuaranteeClass>))
+        return std::unexpected(std::move(*f));
+    switch (klass) {
+    case GuaranteeClass::None:
+        if (auto f = refuse_keys(g, where,
+                                 {"carrier", "scope", "same_key_diff", "window_seconds", "header"}))
+            return std::unexpected(std::move(*f));
+        if (auto f = refuse_keys(g, where, {"probe", "settle_delay_seconds", "on_absent"}))
+            return std::unexpected(std::move(*f));
+        if (auto f = refuse_keys(g, where, {"body_pointer"}))
+            return std::unexpected(std::move(*f));
+        return GuaranteeDecl{NoGuaranteeDecl{}};
+    case GuaranteeClass::ReceiverDedup:
+        return read_dedup_guarantee(g, where);
+    case GuaranteeClass::ProbeReconcile:
+        return read_probe_guarantee(g, where);
+    case GuaranteeClass::kCount:
+        break;
+    }
+    return std::unexpected(
+        make_fault(Code::UnknownName, at_key(where, "class"))); // read_enum never gives it
+}
+
+/// The `matches` object of a probe read: `result_pointer` and `key_pointer` required,
+/// `reference_pointer` optional. Which pointers may be the root, and where `matches` may stand, are
+/// the validator's.
+Check read_matches(std::optional<ProbeMatch>& out, const Json& v, const std::string& where) {
+    if (auto f = check_keys(v, where, {"result_pointer", "key_pointer", "reference_pointer"}))
+        return f;
+    if (auto f = require_keys(v, where, {"result_pointer", "key_pointer"}))
+        return f;
+    ProbeMatch m;
+    if (auto f = read_into(m.result_pointer, v, "result_pointer", where, read_pointer))
+        return f;
+    if (auto f = read_into(m.key_pointer, v, "key_pointer", where, read_pointer))
+        return f;
+    if (v.contains("reference_pointer")) {
+        if (auto f = read_into(m.reference_pointer, v, "reference_pointer", where, read_pointer))
+            return f;
+    }
+    out = std::move(m);
+    return std::nullopt;
+}
+
 /// One definition. Bounds (lengths, counts, ranges the validator knows) are the validator's; this
-/// only maps types and names.
-Check read_definition(RequestDefinition& d, const Json& v, const std::string& where) {
+/// only maps types and names, and refuses what `registry`, the version the pack states, lacks.
+Check read_definition(RequestDefinition& d, const Json& v, const std::string& where,
+                      std::uint32_t registry) {
     if (auto f = check_keys(v, where,
                             {"id", "effect", "method", "repeat_safe", "path_segments", "query",
                              "headers", "body_template", "variables", "rules", "not_processed",
-                             "extraction", "guarantee"}))
+                             "extraction", "guarantee", "matches"}))
         return f;
     if (auto f = require_keys(v, where, {"id", "effect", "method"}))
         return f;
@@ -443,7 +595,7 @@ Check read_definition(RequestDefinition& d, const Json& v, const std::string& wh
             return f;
     }
     if (v.contains("rules")) {
-        if (auto f = read_rules(d.rules, v.at("rules"), at_key(where, "rules")))
+        if (auto f = read_rules(d.rules, v.at("rules"), at_key(where, "rules"), registry))
             return f;
     }
     if (v.contains("not_processed")) {
@@ -458,7 +610,8 @@ Check read_definition(RequestDefinition& d, const Json& v, const std::string& wh
             return f;
     }
     if (v.contains("extraction")) {
-        if (auto f = read_extraction(d.extraction, v.at("extraction"), at_key(where, "extraction")))
+        if (auto f = read_extraction(d.extraction, v.at("extraction"), at_key(where, "extraction"),
+                                     registry))
             return f;
     }
     if (v.contains("guarantee")) {
@@ -467,11 +620,15 @@ Check read_definition(RequestDefinition& d, const Json& v, const std::string& wh
             return std::move(g.error());
         d.guarantee = std::move(*g);
     }
+    if (v.contains("matches")) {
+        if (auto f = read_matches(d.matches, v.at("matches"), at_key(where, "matches")))
+            return f;
+    }
     return std::nullopt;
 }
 
 /// The definitions array into `out`, then validate_definitions over all of them.
-Check read_definitions(std::vector<RequestDefinition>& out, const Json& v) {
+Check read_definitions(std::vector<RequestDefinition>& out, const Json& v, std::uint32_t registry) {
     const std::string where = "definitions";
     if (!v.is_array())
         return make_fault(Code::WrongType, where);
@@ -479,7 +636,7 @@ Check read_definitions(std::vector<RequestDefinition>& out, const Json& v) {
         return make_fault(Code::NoDefinitions, where);
     for (std::size_t i = 0; i < v.size(); ++i) {
         RequestDefinition d;
-        if (auto f = read_definition(d, v[i], at_index(where, i))) {
+        if (auto f = read_definition(d, v[i], at_index(where, i), registry)) {
             // The id is carried only when it is a valid identifier.
             if (v[i].is_object() && v[i].contains("id") && v[i].at("id").is_string() &&
                 is_identifier(v[i].at("id").get_ref<const std::string&>()))
@@ -498,6 +655,92 @@ Check read_definitions(std::vector<RequestDefinition>& out, const Json& v) {
         place = at_key(at_index(where, *bad->index), bad->where);
     return PackFault{Code::Definition, std::move(place), bad->definition_id, std::nullopt,
                      bad->code};
+}
+
+// --- throttle --------------------------------------------------------------------------------
+
+/// True when `text` holds `word`, in any letter case.
+bool holds_word(std::string_view text, std::string_view word) noexcept {
+    if (word.size() > text.size())
+        return false;
+    for (std::size_t i = 0; i + word.size() <= text.size(); ++i) {
+        if (detail::ascii_iequals(text.substr(i, word.size()), word))
+            return true;
+    }
+    return false;
+}
+
+/// A response header name a throttle declaration may name: 1 to kMaxThrottleHeaderNameBytes
+/// letters, digits and "-", not a reserved request header and not named like a credential.
+bool throttle_header_ok(std::string_view h) noexcept {
+    if (h.empty() || h.size() > kMaxThrottleHeaderNameBytes || header_reserved(h))
+        return false;
+    for (const char c : h) {
+        const bool letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+        if (!letter && !(c >= '0' && c <= '9') && c != '-')
+            return false;
+    }
+    for (const std::string_view word : {"authorization", "password", "secret", "token", "bearer"}) {
+        if (holds_word(h, word))
+            return false;
+    }
+    return true;
+}
+
+/// `obj[key]` as a header name of a throttle declaration.
+Check read_throttle_header(std::string& out, const Json& obj, const char* key,
+                           const std::string& where) {
+    if (auto f = read_into(out, obj, key, where, read_string))
+        return f;
+    if (!throttle_header_ok(out))
+        return make_fault(Code::Throttle, at_key(where, key));
+    return std::nullopt;
+}
+
+/// The optional root `throttle` object: at least one of `limit` and `remaining`, each a header
+/// name; `reset`, required with them, an object `{header, form}`; `scope`, optional. The names
+/// that are given must differ from each other, in any letter case.
+Check read_throttle_decl(std::optional<BudgetHeaders>& out, const Json& root) {
+    if (!root.contains("throttle"))
+        return std::nullopt;
+    const std::string where = "throttle";
+    const Json& t = root.at("throttle");
+    if (auto f = check_keys(t, where, {"limit", "remaining", "reset", "scope"}))
+        return f;
+    if (!t.contains("limit") && !t.contains("remaining"))
+        return make_fault(Code::Throttle, where); // a reset or a scope alone declares no count
+    if (auto f = require_keys(t, where, {"reset"}))
+        return f;
+    BudgetHeaders b;
+    if (t.contains("limit")) {
+        if (auto f = read_throttle_header(b.limit, t, "limit", where))
+            return f;
+    }
+    if (t.contains("remaining")) {
+        if (auto f = read_throttle_header(b.remaining, t, "remaining", where))
+            return f;
+    }
+    const std::string reset_at = at_key(where, "reset");
+    const Json& r = t.at("reset");
+    if (auto f = check_keys(r, reset_at, {"header", "form"}))
+        return f;
+    if (auto f = require_keys(r, reset_at, {"header", "form"}))
+        return f;
+    if (auto f = read_throttle_header(b.reset, r, "header", reset_at))
+        return f;
+    if (auto f = read_into(b.form, r, "form", reset_at, read_enum<ResetForm>))
+        return f;
+    if (t.contains("scope")) {
+        if (auto f = read_into(b.scope, t, "scope", where, read_enum<ThrottleScope>))
+            return f;
+    }
+    const auto same = [](const std::string& a, const std::string& c) {
+        return !a.empty() && detail::ascii_iequals(a, c);
+    };
+    if (same(b.limit, b.remaining) || same(b.limit, b.reset) || same(b.remaining, b.reset))
+        return make_fault(Code::Throttle, where);
+    out = std::move(b);
+    return std::nullopt;
 }
 
 // --- evidence --------------------------------------------------------------------------------
@@ -550,8 +793,9 @@ Check read_evidence(std::optional<EvidenceNote>& out, const Json& root,
 
 // --- the root --------------------------------------------------------------------------------
 
-/// pack_format and registry_version, judged before the unknown-key check.
-Check check_versions(const Json& root) {
+/// pack_format and registry_version, judged before the unknown-key check. The registry version goes
+/// into `out`.
+Check check_versions(std::uint32_t& out, const Json& root) {
     if (!root.is_object())
         return make_fault(Code::WrongType, std::string{});
     if (auto f = require_keys(root, std::string{}, {"pack_format"}))
@@ -568,8 +812,10 @@ Check check_versions(const Json& root) {
         return make_fault(Code::WrongType, "registry_version");
     if (registry.is_number_unsigned() && registry.get<std::uint64_t>() > kOutboundRegistryVersion)
         return make_fault(Code::RegistryVersionTooNew, "registry_version");
-    if (!registry.is_number_unsigned() || registry.get<std::uint64_t>() < kOutboundRegistryVersion)
+    if (!registry.is_number_unsigned() ||
+        registry.get<std::uint64_t>() < kMinOutboundRegistryVersion)
         return make_fault(Code::RegistryVersionTooOld, "registry_version");
+    out = static_cast<std::uint32_t>(registry.get<std::uint64_t>());
     return std::nullopt;
 }
 
@@ -582,16 +828,16 @@ std::expected<Pack, PackFault> parse_pack(std::string_view bytes) {
             return std::unexpected(
                 PackFault{Code::Json, std::string{}, std::string{}, doc.error()});
         const Json& root = *doc;
-        if (auto f = check_versions(root))
+        Pack pack;
+        if (auto f = check_versions(pack.registry_version_, root))
             return std::unexpected(std::move(*f));
-        if (auto f = check_keys(
-                root, std::string{},
-                {"pack_format", "registry_version", "name", "version", "evidence", "definitions"}))
+        if (auto f = check_keys(root, std::string{},
+                                {"pack_format", "registry_version", "name", "version", "throttle",
+                                 "evidence", "definitions"}))
             return std::unexpected(std::move(*f));
         if (auto f = require_keys(root, std::string{}, {"name", "version", "definitions"}))
             return std::unexpected(std::move(*f));
 
-        Pack pack;
         if (auto f = read_into(pack.name_, root, "name", std::string{}, read_string))
             return std::unexpected(std::move(*f));
         if (!is_identifier(pack.name_))
@@ -604,7 +850,10 @@ std::expected<Pack, PackFault> parse_pack(std::string_view bytes) {
             return std::unexpected(make_fault(Code::BadNumber, "version"));
         pack.version_ = static_cast<std::uint32_t>(*version);
 
-        if (auto f = read_definitions(pack.definitions_, root.at("definitions")))
+        if (auto f = read_throttle_decl(pack.throttle_, root))
+            return std::unexpected(std::move(*f));
+        if (auto f =
+                read_definitions(pack.definitions_, root.at("definitions"), pack.registry_version_))
             return std::unexpected(std::move(*f));
         if (auto f = read_evidence(pack.receiver_dedup_evidence_, root, pack.definitions_))
             return std::unexpected(std::move(*f));

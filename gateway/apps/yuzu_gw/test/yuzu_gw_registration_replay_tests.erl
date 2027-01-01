@@ -154,6 +154,8 @@ verdict_replay_test_() ->
         fun triggered_fires_once_per_appending_cast/0),
       t("E20 accepted=false: disconnect, no reannounce, breaker success, stamped",
         fun rejected_replay_disconnects_without_reannounce/0),
+      t("a replay answered with a re-sent certificate and no session disconnects the agent",
+        fun resent_certificate_replay_disconnects/0),
       t("E20 a missing accepted key still means accepted",
         fun missing_accepted_key_is_accepted/0),
       t("E20 an OK with no response message is a replay failure, not a crash",
@@ -1444,6 +1446,30 @@ release_notify_workers_until(Deadline) ->
         end
     end.
 
+%% The server sent the recorded certificate again and opened no session: there
+%% is nothing to adopt, so the agent is disconnected and registers again.
+resent_certificate_replay_disconnects() ->
+    [no_session_replay_disconnects(Id, Extra)
+     || {Id, Extra} <- [{<<"resent">>, #{issued_certificate => <<"LEAF-PEM">>}}, {<<"bare">>, #{}}]].
+
+no_session_replay_disconnects(Id, Extra) ->
+    watch(),
+    A = bind_agent(Id),
+    mock_unary(fun(<<"ProxyRegister">>, _Req, Hdr) when Hdr =/= undefined ->
+                       {ok, Extra#{accepted => true, session_id => <<>>}, #{}};
+                  (M, R, H) -> default_rpc(M, R, H)
+               end),
+    {_, Lines} = capture_logs(fun() ->
+        ok = yuzu_gw_upstream:replay_sessions([sid(A)]),
+        await(fun() -> lists:member({agent, disconnect, pid(A)}, agent_calls()) end),
+        await_idle()
+    end),
+    ?assert(lists:member(pid(A), disconnects())),
+    ?assertEqual([], reannounces()),
+    ?assertEqual(closed, yuzu_gw_upstream:circuit_state()),
+    ?assertMatch([_], [T || {warning, T} <- Lines, binary:match(T, <<"opened no session">>) =/= nomatch]),
+    ?assertEqual([], [T || {_, T} <- Lines, binary:match(T, <<"LEAF-PEM">>) =/= nomatch]).
+
 %% E20: the server answers OK but with accepted=false. The agent is
 %% disconnected so it follows its own registration path; no reannounce (the
 %% server never installed the session); the answer is authoritative, so the
@@ -1738,7 +1764,9 @@ format_status_shows_counts_not_requests() ->
                     {proxy_register, secret_req(2)},
                     {proxy_inventory, secret_req(3)},
                     {replay_sessions, [<<"fs-sess-4">>]},
-                    {'$gen_cast', {forward_guardian_message, <<"guardian-agent">>, secret_req(5)}}]],
+                    {'$gen_cast', {forward_guardian_message, <<"guardian-agent">>, secret_req(5)}},
+                    {guardian_result, self(), {ok, secret_req(6)}},
+                    {'$gen_cast', {guardian_wake, 7, <<"guardian-agent">>}}]],
     %% A message without a payload, and a state that is not the record, pass
     %% through safely.
     ?assertEqual(circuit_state,

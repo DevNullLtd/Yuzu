@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -464,6 +465,44 @@ kill_switch_denial(const CommandCapability& cap, const KillSwitchFn& action_allo
     return std::move(*decision);
 }
 
+/// Four-eyes P2 (Gate 8r): the reader `four_eyes_denial_or_kill_switch` takes, built from the
+/// three-state `PluginConfigStore::kill_switch_decision_checked` answer. A switch READ as off
+/// stays nullopt (killed for every OS); a failed read answers "allowed" (an empty set), so a store
+/// outage keeps the four-eyes reason instead of reading as a switched-off action. Never use this
+/// as a dispatch gate: an admitted pair takes the fail-closed `kill_switch_decision`.
+template <class Error>
+[[nodiscard]] std::optional<std::unordered_set<std::string>>
+kill_switch_read_as_off(std::expected<std::optional<std::unordered_set<std::string>>, Error> read) {
+    if (!read)
+        return std::unordered_set<std::string>{};
+    return std::move(*read);
+}
+
+/// Four-eyes P2 (F1): the answer a dispatch dry run gives for a pair
+/// `classify_and_authorize_dispatch` refused. When the refusal is four-eyes'
+/// (`second_person_required` or `four_eyes_state_unknown`) and the kill switch ALSO refuses the
+/// pair on every OS, the kill switch's refusal is given instead: four-eyes allowing the pair would
+/// not make it run, so the four-eyes reason would point the operator at the wrong cause. Every
+/// other refusal, an unclassified pair, and a pair the kill switch allows (or withholds on some OS
+/// only) keep `denial`. The result is always a refusal; nothing is admitted here. `action_allowed`
+/// answers nullopt only for a switch it READ as off: the production caller (server.cpp's dry run)
+/// passes a reader that answers "allowed" for a failed read, so a store outage keeps the four-eyes
+/// reason (the fail-closed `kill_switch_decision` would answer nullopt for both).
+[[nodiscard]] inline DispatchDenial
+four_eyes_denial_or_kill_switch(const CommandCapabilityRegistry& registry, std::string_view plugin,
+                                std::string_view action, DispatchDenial denial,
+                                const KillSwitchFn& action_allowed) {
+    if (denial.reason != DispatchDenialReason::SecondPersonRequired &&
+        denial.reason != DispatchDenialReason::FourEyesStateUnknown)
+        return denial;
+    const auto cap = registry.classify(plugin, action);
+    if (!cap)
+        return denial;
+    if (auto killed = kill_switch_denial(*cap, action_allowed); !killed)
+        return std::move(killed.error());
+    return denial;
+}
+
 /// The composition step `ServerImpl::build_classified_command` runs AFTER
 /// `classify_and_authorize_dispatch` succeeds — extracted for the identical
 /// reason that function was: a from-scratch copy inside a test is how a
@@ -703,6 +742,15 @@ struct AgentSession {
     std::mutex stream_mu;
     /// Serialises writes on `stream`; the only lock held across one (LOCKS, above).
     std::mutex write_mu;
+    /// Governance F2: command ids of CONTAINMENT commands (`is_firewall_control_plugin`; a
+    /// `__guard__` reply never reaches the ingest gate on the direct path, so it is not recorded)
+    /// written to this session's direct stream and not yet answered terminally. The server's own dispatch record:
+    /// `AgentRegistry::take_protective_answer` consumes an id on the first terminal answer, which
+    /// alone may take the ingest gate's protective route. Bounded at
+    /// `kMaxProtectiveAwaiting` (the oldest id is forgotten: its answer then takes the ordinary
+    /// route). A leaf lock: nothing is taken under it.
+    std::mutex protective_mu;
+    std::deque<std::string> protective_awaiting;
 
     /// #5685 follow-up: set once this session's `plugin_names` reached the durable presence row
     /// (a successful `OfflineEndpointStore::upsert` that carried them), so later heartbeats skip
@@ -1119,6 +1167,15 @@ public:
     };
 
     std::vector<GatewayPendingCmd> drain_gateway_pending();
+
+    /// Governance F2: protective command ids remembered per session (`AgentSession::protective_awaiting`).
+    static constexpr std::size_t kMaxProtectiveAwaiting = 64;
+    /// True, once, when `command_id` is a protective command this server wrote to `agent_id`'s
+    /// current direct stream and has not yet seen answered terminally: the caller then admits
+    /// the answer on the ingest gate's protective route. Consumes the record. Never decided from
+    /// the frame's own plugin or action.
+    [[nodiscard]] bool take_protective_answer(const std::string& agent_id,
+                                              const std::string& command_id);
 
     bool has_any() const;
 
