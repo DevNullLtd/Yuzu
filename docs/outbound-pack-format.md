@@ -85,8 +85,8 @@ stored name, version, pack format and registry version and the stored definition
 name, version, pack format, registry version, count, order, id, effect or class, bytes that
 do not match the stored digest, or a stored value that this store never writes, is a `damaged` answer (`500`),
 never a partial one. When the bytes do not
-parse, the answer is `200` with `readable` `false` and the parser's fault. The parser accepts registry
-versions 6 and 7: when a stored version states a number below the lowest accepted one, that
+parse, the answer is `200` with `readable` `false` and the parser's fault. The parser accepts the registry
+versions listed under [Caps and versions](#caps-and-versions): when a stored version states a number below the lowest accepted one, that
 version reads `readable` `false` with the fault `registry_version_too_old`, which is expected, and none of its
 name, version, pack format, registry version or definition rows is compared then. An answer that is not an error
 is not proof that a row is unaltered; the runbook lists [what no read check

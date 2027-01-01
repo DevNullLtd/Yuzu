@@ -1591,7 +1591,7 @@ hold the word `damaged`, which is the `reason` of the audit row `mcp.<tool>` (ou
     Compare it with the digest in `GET /api/v1/outbound/packs`. A version that neither source shows has no such
     check.
 - **A version with an old registry version.** The parser accepts the registry versions from a lowest one to
-  the server's own (6 and 7). When a stored version states a number below the lowest, the sound bytes are refused
+  the server's own ([which ones](outbound-pack-format.md#caps-and-versions)). When a stored version states a number below the lowest, the sound bytes are refused
   with the fault `registry_version_too_old` and the version reads `readable` `false`. That is expected, not damage. Such a
   version is not compared: none of its name, version, pack format, registry version or definition rows is checked
   against the pack, so a change there shows in no read. To check it by hand, read its definition rows and compare them with the bytes of

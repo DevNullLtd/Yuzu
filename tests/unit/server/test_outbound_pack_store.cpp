@@ -213,7 +213,7 @@ std::string insert_pack_sql(const std::string& name, std::uint32_t version,
                             const std::string& content_expr,
                             const std::string& digest_expr = std::string{},
                             std::uint32_t format = 1,
-                            std::uint32_t registry = kOutboundRegistryVersion) {
+                            std::uint32_t registry = kMinOutboundRegistryVersion) {
     const std::string digest = digest_expr.empty() ? "sha256(" + content_expr + ")" : digest_expr;
     return std::string{"INSERT INTO "} + kS +
            ".pack (name, version, pack_format, registry_version, digest, content, source, "
