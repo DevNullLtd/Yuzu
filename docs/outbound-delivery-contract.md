@@ -7,16 +7,105 @@ Retry-After in 1.1c-1; response evaluation and the rest in 1.1c-2) extend it, an
 pack format ([`outbound-pack-format.md`](outbound-pack-format.md)). The bounds the engine
 enforces are listed here and there; the pack parser uses the registry's constants.
 
-## What the probe-and-reconcile class does in this build
+## What the probe-and-reconcile class does
 
 Guarantee class C is `probe_reconcile`. A class C mutation is for a vendor that keeps no idempotency
 key but lets a client find a record by a value it chose: the mutation carries the wire key in its
 body, and a separate read (the check request, or probe) filters on a field that holds that key.
-This build declares the class, validates it, renders both requests and reads the answer to a check
-(`evaluate_probe`). It does **not** send a check. The sender does not know the class: a class C
-mutation whose outcome is unclear goes to `needs_resolution` and waits for an operator, as a class D
-mutation does. A check request cannot be submitted: the enqueue service refuses it
-(`DefinitionNotAllowed`). No shipped pack uses the class.
+The engine declares the class, validates it, renders both requests, reads the answer to a check
+(`evaluate_probe`) and sends the check itself, as the automatic check below. A check request cannot
+be submitted as a request of its own: the enqueue service refuses it (`DefinitionNotAllowed`), and
+the sender refuses a queued one the same way. No shipped pack uses the class.
+
+### The automatic check
+
+When a class C mutation's send is unclear, the request waits in `needs_resolution` with an open
+check. After the declaration's settle delay the sender sends the check request (a GET) and reads
+the answer with `evaluate_probe`:
+
+| The check finds | What happens | Reason stored |
+|---|---|---|
+| One row | the request is `delivered`; the reference is stored when the row's reference could be read | `probe_found`, or `probe_found_reference_unknown` when a reference was declared and could not be read |
+| No row | the check ends; the request stays in `needs_resolution` for an operator | `probe_found_none` |
+| More than one row | the check ends and `duplicate_found` is set; `send_again` and `replay` are refused; an operator decides | `probe_found_many` |
+| No usable answer (a failed read, a refused credential, a throttle, an answer that is not a complete list) | the check asks again later, until its deadline | `probe_retry` |
+
+The deadline is the settle delay plus one hour, fixed on the database clock when the unclear send is
+recorded and never extended. At the deadline the check ends, whatever its last answer was, with the
+reason `probe_timed_out`. A request that still owes its outcome audit row keeps the reason of the unclear send (`ambiguous_send`, `sender_exception`, `claim_lost_after_intent`); the check's own `probe_retry` and `probe_lost` become `probe_timed_out`.
+A check that is already being sent at the deadline finishes: at most the 120 second claim.
+
+Nothing in the check sends the mutation again. No path moves a request with an open check to
+`pending`, `retry_wait` or `dead`, and `send_again` is refused while a check is open. After a check
+found more than one row, `send_again` and `replay` are both refused (`duplicate_found`); a resend
+accepted before that finding arrived is not withdrawn, and if it ends `dead` it is not replayed. A finding of `none` says only that the check did not find a
+record this account can see; it never proves that no record exists (see "Probe evaluation" below).
+An operator can still mark a request delivered or abandon it while its check waits, and either ends
+the check. A finding of more than one row whose settle was stale or failed is kept as a late result
+on the attempt and also sets `duplicate_found`; a late single match stays on the attempt only, and if that
+late write fails nothing records the finding. See [outbound
+sender](outbound-sender.md#the-automatic-check-of-a-class-c-request) for the steps and the limits.
+
+### The duplicate look
+
+A check covers one generation: the one that was unclear. An operator's `send_again` and `replay`
+each raise the generation by one, and the wire key is derived from the request id and the
+generation, so two sends of one request carry two different keys, and the vendor can hold a record
+for each. After such a request is `delivered`, the sender reads once more, an hour after the
+delivery, for every generation, with the same check request (a `GET` with no variables), each time
+rendered with that generation's wire key. It only reads.
+
+A request is looked at when it is `delivered`, its definition is class C, its mutation was sent more
+than once, and no duplicate is recorded. A send that was settled as not sent does not count (one
+whose not-sent result arrived after its claim was lost does, and costs at most one more look). An
+automatic retry after an answer that had no effect does, so such a request is read too, for its one
+generation. The rows of every generation are added up:
+
+| The look finds | What happens |
+|---|---|
+| No row or one row in all generations together | the look ends as `clear`. It is not proof that no other record exists: the account may not see it |
+| Two rows or more in all generations together | the look ends as `duplicate`, `duplicate_found` is set, one audit row and one error log line (ids only) record it, and the count `yuzu_server_outbound_duplicate_checks_total{result="duplicate"}` rises. The look stops at the second row |
+| No usable answer (a failed read, a refused credential, a throttle, an answer that is not a complete list, a row without the key) | the look asks again later: after at least 15 minutes, and after a quarter of the time since the delivery once that is longer, never past the seven days |
+| No usable answer for seven days after the delivery | the look ends as `not_checked` |
+
+A look that cannot be made because the submitter is no longer permitted, the connection or the
+definition is gone, the pack changed or the key cannot be derived ends as `not_checked` with the
+refusal's name in its audit row. A hold (a paused connection, a quota, circuit or spacing wait, a
+credential or token that is unavailable) only delays it.
+
+Nothing in a look sends the mutation again, settles, releases or moves the request, or changes its
+state, reason, reference, `updated_at` or `audit_owed`. It sets only `duplicate_found` and the look's
+own columns. The answer's rows count only if every returned row carries exactly the generation's
+key, as for a check; a vendor that ignores the filter and answers other rows gives no usable answer.
+
+The look passes the same steps as a check (pacer, circuit breaker, submitter's permission, the
+connection, the allow list, the pack digest, the quota group and the credential) and is counted in
+the quota group's budget. The leader's sender makes at most one vendor read for looks every 10
+seconds, and only on a pass that found no request to send or check.
+
+Limits:
+
+- `clear` and `not_checked` are not findings of no duplicate. Only requests sent more than once
+  are looked at: a single send that the vendor itself turned into two records is not looked for (a
+  check flags it if one ran).
+- Only `delivered` requests are looked at. A request that ends `dead`, `abandoned` or in another
+  state is not.
+- There is one look for each request. A record that appears after it is not looked for.
+- A server that is never idle never looks, and never ends a look either until it is idle: a look
+  past seven days then ends as `not_checked` with no read.
+- A read that hangs holds the housekeeping worker for up to the 30 second send deadline, as a send
+  does. A request that arrives just after a look was chosen can overlap it by one read. On an OAuth
+  connection a look can also wait for the token endpoint, which the 10 seconds do not count.
+- A look's answer feeds the same holds as a check's: a refused credential holds the connection for 15
+  minutes, and failed reads count toward its circuit breaker, so a look can delay the connection's
+  sends.
+- A look reads the connection as it is at that time. After a change of host or path prefix it asks
+  the new one, and can end as `clear`.
+- No shipped pack uses class C, so no look is made with a shipped pack.
+
+See [outbound sender](outbound-sender.md#the-duplicate-look-of-a-delivered-class-c-request) for the
+steps and [the runbook](outbound-runbook.md#a-delivered-request-is-flagged-as-a-possible-duplicate)
+for what to do with a flagged request.
 
 ## The rule
 
@@ -75,7 +164,8 @@ Owner: `server/core/src/outbound_encoders.hpp`.
 
 ## Registry
 
-Owner: `server/core/src/outbound_registry.hpp`. Registry version 6 (`kOutboundRegistryVersion`).
+Owner: `server/core/src/outbound_registry.hpp`. Registry version 7 (`kOutboundRegistryVersion`);
+a pack may state version 6 or 7 (`kMinOutboundRegistryVersion`).
 Each enum is closed: a fixed number of enumerators, one stable snake_case `name()` each, and
 `"unknown"` for anything else. A pack names an enumerator by that text, except for `AuthScheme`,
 which a pack never names. Adding an enumerator raises the version, unless it is an `AuthScheme`
@@ -94,7 +184,8 @@ in the PR that adds it.
 | `DedupScope` | `credential`, `account`, `endpoint` |
 | `SameKeyDifferentPayload` | `refused`, `returns_original`, `undocumented` |
 | `RuleOutcome` | `delivered`, `rejected`, `auth_failed`, `throttled`, `ambiguous`, `effect_assumed` |
-| `ExtractionSource` | `json_pointer`, `response_header` |
+| `ExtractionSource` | `json_pointer`, `response_header`, `first_element` |
+| `ConditionOp` | `eq`, `ne`, `lt`, `le`, `gt`, `ge`, `in` |
 | `ThrottleSource` | `retry_after` |
 | `ResetForm` | `epoch_seconds`, `delta_seconds`, `http_date` |
 | `ThrottleScope` | `group`, `definition` |
@@ -105,8 +196,8 @@ in the PR that adds it.
 
 The renderer acts on `EncoderPosition` and `BodyEncoding` and checks the auth header name for
 `AuthScheme`, and the Retry-After reader acts on `ThrottleSource` and, for a declared budget, on
-`ResetForm`. The credential injector acts on `AuthScheme`, and the response evaluator acts on
-`RuleOutcome` and `ExtractionSource`.
+`ResetForm`. The credential injector acts on `AuthScheme`, the response evaluator acts on
+`RuleOutcome` and `ExtractionSource`, and the condition evaluator on `ConditionOp`.
 
 Registry version 2 (PR 1.1c-1) added three bounds (below) and widened what
 `kMaxRequestBodyBytes` bounds, from the serialised body template to the rendered body as well.
@@ -115,8 +206,10 @@ and one extracted value. Registry version 4 (PR 1.2) added the pack bounds, `Evi
 more reserved headers and the stricter definition rules below. Registry version 5 includes the
 throttle declaration of a pack: `ResetForm`, `ThrottleScope` and two bounds (below). Registry
 version 6 includes the guarantee class `probe_reconcile`, the `OnAbsent` enum and two settle-delay
-bounds (below). A change to the list of statuses that may be read as "the vendor did not act"
-(`kNoEffectStatuses`) raises the version too.
+bounds (below). Registry version 7 includes response conditions: `ConditionOp`, the extraction source
+`first_element` and five bounds (below). A change to the list of statuses that may be read as "the vendor did not act"
+(`kNoEffectStatuses`) raises the version too, and the lowest accepted version with it, because it
+judges differently what an accepted version allows.
 
 Left out of the registry on purpose, because nothing calls them: a general lookup read role, a
 general equality filter dialect (the only filter is the single key filter of a check request) and
@@ -125,8 +218,8 @@ as new enumerators under a new registry version. The registry has three guarante
 `receiver_dedup` (class A: the vendor deduplicates on a key we send), `probe_reconcile` (class C:
 the vendor can be asked for the record that carries the wire key) and `none` (class D: an uncertain
 send waits for an operator). `OnAbsent` has one value, `hold`: when a check finds no record, the
-request waits for an operator and is never sent again by itself. That behaviour belongs to the
-sender; this build only declares the value.
+request waits for an operator and is never sent again by itself. The sender does this: a check that
+finds no record ends, and the request waits for an operator (`probe_found_none`).
 
 ## Definition rules
 
@@ -199,7 +292,10 @@ fault is reported.
   the budget reader (below): a throttle header name of at most 64 bytes
   (`kMaxThrottleHeaderNameBytes`) and a declared limit or remaining count held at 1,000,000,000
   (`kMaxBudgetCount`). Registry version 6 holds, for class C, a settle delay of 1 second to 1 hour
-  (`kMinProbeSettleDelay`, `kMaxProbeSettleDelay`). A key filter field is at most 64 bytes
+  (`kMinProbeSettleDelay`, `kMaxProbeSettleDelay`). Registry version 7 holds, for conditions: 4 in a rule
+  (`kMaxConditionsPerRule`), 32 literals in a set (`kMaxConditionSetLiterals`), 1,000 elements in a
+  list that is read (`kMaxConditionListElements`), 10,000 elements visited for one response
+  (`kMaxConditionVisits`) and 10 lists read by one definition (`kMaxConditionListsPerDefinition`). A key filter field is at most 64 bytes
   (`kMaxKeyFilterFieldLen`, in the encoders).
 - Reserved headers (any letter case, plus every name starting `Proxy-` or `X-Forwarded-`):
   Host, Content-Length, Transfer-Encoding, Connection, Expect, Accept-Encoding, Authorization,
@@ -219,9 +315,9 @@ validator does not detect a rule that an earlier rule shadows.
 | Rule | Refused when |
 |---|---|
 | `delivered` | the range is not wholly inside 200-299 |
-| `rejected` | the range meets 200-299 and has no pointer, or its pointer is the empty root and it has no literal |
+| `rejected` | the range meets 200-299 and the rule has neither a pointer (the empty root without a literal does not count) nor an `eq` or `in` condition on a pointer |
 | `auth_failed`, `throttled` | the range meets 200-299 |
-| `ambiguous` | on a read, or the range meets 200-299 |
+| `ambiguous` | on a read, or the range meets 200-299 and the rule has no condition (`when`) |
 | `effect_assumed` | on a read, or (mutation) the range is not wholly inside 300-399 |
 | any outcome but `ambiguous` or `effect_assumed` | (mutation) the range meets 300-399 |
 | any outcome but `ambiguous` | (mutation) the range holds a status in 100-199 or 400-599 that is not one of 400, 401, 403, 404, 405, 406, 410, 411, 412, 413, 414, 415, 422, 428, 429 and 431 |
@@ -281,12 +377,14 @@ variables, so nothing a submitter supplied reaches it.
 
 ### Extraction
 
-Mutations only. A spec reads a JSON pointer or a response header (kept as opaque text), has a
+Mutations only. A spec reads a JSON pointer, a response header (kept as opaque text) or a pointer
+inside the first matching element of a list, has a
 unique name, and at most one spec is the reference to the vendor's record. A response-header
 extraction is refused (`ExtractionFault`, for every spec, not only the reference) when the
 header is named, in any letter case, Set-Cookie, Set-Cookie2, Cookie, Authorization,
 Proxy-Authorization, WWW-Authenticate or Proxy-Authenticate; a JSON-pointer extraction is
-refused when its pointer text is empty (the root).
+refused when its pointer text is empty (the root), and a first-element extraction when its `field` or
+its `pointer` is.
 
 ## Rendering
 
@@ -413,7 +511,8 @@ the rest of this file it reports facts and never decides; the quota engine
 
 ## Response evaluation
 
-Owner: `server/core/src/outbound_outcome_rules.{hpp,cpp}` (`evaluate_response`, `to_contract`).
+Owner: `server/core/src/outbound_outcome_rules.{hpp,cpp}` (`evaluate_response`, `to_contract`) and,
+for a rule's conditions, `server/core/src/outbound_conditions.{hpp,cpp}` (`conditions_hold`).
 Pure: no I/O, no clock (`now` is passed in), no secret type; stateless, so safe to call from
 several threads. `evaluate_response` runs `validate_definition` on the definition on every call
 (see "Fail closed" below). The outcomes are
@@ -428,9 +527,9 @@ The steps, in order:
    `external_ref` (at most 256 bytes; a longer one is not stored), and acts on the outcome as the
    table in `docs/outbound-sender.md` says.
 1. The rules, in order. A rule is considered when its status range holds the status (both ends
-   included). A rule with no pointer matches. A rule with a pointer needs the body as strict JSON
+   included). A rule with no pointer and no conditions matches. A rule with either needs the body as strict JSON
    (`parse_strict`, at most 1 MiB), read at most once; the rules read it only when such a rule is
-   reached (extraction reads it too, when a spec reads a JSON pointer). With the body parsed, the
+   reached (extraction reads it too, when a spec reads a JSON pointer or a first element). With the body parsed, the
    value at the pointer is read with a const lookup (`pointer_get`): a missing value, `/-` and a
    non-canonical index such as `/01` read nothing and do not match. With no literal, the rule
    matches when the value is present and not null. With a literal: a string matches the same
@@ -441,12 +540,21 @@ The steps, in order:
    If the body is not usable (empty, not identity-encoded, or refused by the parser: a duplicate
    key, too deep, too many values, not UTF-8, malformed, over 1 MiB), a pointer rule that is
    reached cannot be decided, and the evaluation stops there with `undecidable` set: a mutation
-   with a 2xx status is `effect_assumed`, a mutation with any other status is `ambiguous` (even
+   with a 2xx status is `effect_assumed` (`ambiguous` when any rule for that status has conditions,
+   whichever rule was reached first), a
+   mutation with any other status is `ambiguous` (even
    when a status default such as 401 or 429 exists: no default is substituted), and a read is
    `read_failed`. A rule whose status range does not hold the status is skipped and never stops
-   the evaluation, and a rule without a pointer that comes before a pointer rule still decides.
-   Keep pointer rules off statuses that carry no body: a 204, or a 3xx with an empty body, under a
-   pointer rule is the case above.
+   the evaluation, and a rule with neither a pointer nor conditions that comes before one still decides.
+   Conditions (`when`) are read after the rule's pointer, and only when it matched or there is none.
+   A false condition makes the rule not match, whatever the others are. Otherwise a condition in
+   doubt stops the evaluation with `undecidable` set: no later
+   rule, not-processed status or table row is consulted. A mutation is then `ambiguous`, on a 2xx
+   status too, and a read is `read_failed`; an unusable body gives
+   the same when a rule for the status has conditions. What is false and what is in doubt is in
+   [`outbound-pack-format.md`](outbound-pack-format.md#conditions-when).
+   Keep pointer rules, and rules with conditions, off statuses that carry no body: a 204, or a 3xx with an empty body, under such a
+   rule is the case above.
 2. On a mutation, a status in the definition's not-processed list is `no_effect`, with `by_rule`
    false. A rule that matched comes first, so a status that is both in the list and in a rule
    takes the rule's outcome. A read has no list.
@@ -482,7 +590,8 @@ has been checked (`evaluate_probe`, "Probe evaluation" below). Every other outco
 `throttled`, `rejected`, the table's `read_failed`) is as for any read. `classify_send_result` reaches
 this through `evaluate_response`, so it too never says `delivered` for a check request.
 
-A rule may map a status range to `ambiguous` on a mutation, which overrides the status default. A
+A rule may map a status range to `ambiguous` on a mutation, which overrides the status default (a
+2xx status only when the rule has conditions). A
 rule that yields `ambiguous` has `by_rule` set. What happens after an `ambiguous` (waiting for an
 operator, a probe) is not decided here.
 
@@ -492,7 +601,8 @@ nothing: `ambiguous` on a mutation and `read_failed` on a read, with `undecidabl
 false and no `rule_index`; an effect outside the enum gives `ambiguous`. The rules, the
 not-processed list and the table are not consulted and nothing is extracted. Every refusal of the
 validator does this, among them: a not-processed status outside 400-599 or ambiguous-only; a 2xx
-rule that says `rejected`, `auth_failed` or `throttled` with no pointer; `delivered` outside 2xx; a
+rule that says `auth_failed` or `throttled`; a 2xx rule that says `rejected` with no pointer and no
+`eq` or `in` condition on a pointer, or `ambiguous` with no condition; `delivered` outside 2xx; a
 rule whose range reaches outside 100-599; a no-effect outcome on an ambiguous-only status or a
 3xx; `effect_assumed` outside 3xx; a rule outcome outside the enum; `ambiguous` or
 `effect_assumed` in a read; a not-processed list or an extraction on a read; a pointer whose
@@ -507,8 +617,10 @@ says nothing about what the vendor did: a caller that catches it records the mut
 ## Probe evaluation
 
 Owner: `server/core/src/outbound_outcome_rules.{hpp,cpp}` (`evaluate_probe`). It reads the answer to
-a check request and says how many rows carry the request's wire key. It sends nothing, and this
-build has no caller that sends a check; it is given a response the caller already holds.
+a check request and says how many rows carry the request's wire key. It sends nothing: it is given a
+response the caller already holds. The sender is that caller for the automatic check
+(`classify_probe_result` in `outbound_prepare.hpp` lets only a complete, consistent transport answer
+reach it; every other result is a failed read with no finding).
 
 `evaluate_probe(def, wire_key, response, ctx)` returns a `ProbeVerdict`: an `Evaluation` like
 `evaluate_response`'s, and a `finding` of `none`, `one` or `many` that is set exactly when the
@@ -541,7 +653,9 @@ Owner: `server/core/src/outbound_outcome_rules.{hpp,cpp}` (`extract_one` and the
 - Only a `delivered` mutation extracts. A read never does, and neither does any other outcome.
 - A JSON pointer spec reads the parsed body: a string as it is, an integer as decimal, a boolean
   as `true` or `false`. An object, an array, a float or null is `NotScalar`; a missing value is
-  `Absent`. If the body is not usable, every pointer spec is `Absent`. A response header spec
+  `Absent`. If the body is not usable, every pointer and first-element spec is `Absent`. A
+  first-element spec finds the first matching element of its list (`first_match`) and reads its
+  pointer there by the same rules; no match, and a match in doubt, are `Absent`. A response header spec
   reads the headers whatever the state of the body: the first header of that name, ignoring
   case, kept as opaque text (never parsed as a URL or a date); none is `Absent`. A header
   reference therefore survives an unusable body.
@@ -653,20 +767,30 @@ secret; this is the one place a credential is put into a request.
 - An error field beside an empty array reads as `none` unless the read has a `rejected` rule with the
   `pointer` of that field, and only the one answer is read: no next-page signal is looked for. Both
   are for the pack author (see [Class C](outbound-pack-format.md#class-c-probe_reconcile-and-its-check-request)).
-- A finding of `none` says that the connection's account sees no record with the key. It is not proof
-  that no record exists: an account that cannot read the record gets the same empty list.
-- The sender does not send a check request. A class C mutation whose outcome is unclear waits for an
-  operator, as a class D mutation does; in this build no caller reads the finding or the
-  reference of `evaluate_probe`.
+- A finding of `none` says that the check did not find a record this account can see. It is not proof
+  that no record exists: an account that cannot read the record gets the same empty list, above all
+  after the connection's credential changed between the send and the check, and a vendor that
+  indexes slowly, or that lists a record only after the check, answers the same way. The sender
+  holds such a request for an operator and sends nothing again.
+- The sender sends the check after an unclear send and asks again, until the deadline, only for an
+  answer that decided nothing. A check covers the generation of the request it belongs to; a later
+  record of an earlier generation is looked for only by the duplicate look of a delivered request
+  (see "The duplicate look" above). A finding of `none` is final for that check; a later `one` does
+  not replace it.
+- A paged answer is read as one page. An empty first page with a next-page link, a filter the vendor
+  ignored that happens to show no visible rows, and an error field beside an empty list all read
+  as `none` unless the pack's rules say otherwise; none of them sends anything again.
+- The same record listed twice is counted as two rows, so a vendor that repeats a row makes the
+  check find more than one row. The sender words it as "the check found more than one row".
 - The evaluator reports facts. It does not retry, wait, probe or give up, and it does not check a
-  request's expiry itself.
+  request's expiry itself; the sender passes a check's deadline as the expiry.
 - The evaluator and the renderer hold no retention rule and no queue cap. The request store keeps
   both ([outbound requests](outbound-requests.md#retention)).
 - The evaluator and the renderer hold no ordering rule either. A request that carries an ordering key is
   sent only after every earlier request of its key (same connection, same submitter) has ended, and the
   claim in the request store decides that ([outbound sender](outbound-sender.md#ordering-within-a-key)).
   An answer the evaluator reads as ambiguous moves the request to `needs_resolution`,
-  which holds its key until an operator resolves it. The key orders when Yuzu starts sends. It does not
+  which holds its key until an operator resolves it (or, for a class C request, until its check marks it `delivered`). The key orders when Yuzu starts sends. It does not
   promise the vendor receives or finishes the calls in that order while an earlier attempt may still be
   in flight.
 
@@ -695,12 +819,13 @@ and in the 1.11 contract suite, which are outside this floor.
 - `server/core/src/outbound_render.hpp`, `server/core/src/outbound_render.cpp`
 - `server/core/src/outbound_retry_after.hpp`, `server/core/src/outbound_retry_after.cpp`
 - `server/core/src/outbound_outcome_rules.hpp`, `server/core/src/outbound_outcome_rules.cpp`
+- `server/core/src/outbound_conditions.hpp`, `server/core/src/outbound_conditions.cpp`
 - `server/core/src/outbound_prepare.hpp`, `server/core/src/outbound_credential_injection.hpp`
 - `tests/unit/server/test_outbound_encoders.cpp`, `tests/unit/server/test_outbound_strict_json.cpp`
 - `tests/unit/server/test_outbound_registry.cpp`, `tests/unit/server/test_outbound_definition_validate.cpp`
 - `tests/unit/server/test_outbound_render.cpp`, `tests/unit/server/test_outbound_retry_after.cpp`,
   `tests/unit/server/outbound_sweep_support.hpp`
-- `tests/unit/server/test_outbound_outcome_rules.cpp`,
+- `tests/unit/server/test_outbound_conditions.cpp`, `tests/unit/server/test_outbound_outcome_rules.cpp`,
   `tests/unit/server/test_outbound_extraction.cpp`, `tests/unit/server/test_outbound_prepare.cpp`,
   `tests/unit/server/test_outbound_injection.cpp`
 - `tests/test_outbound_seam_lexical.py`

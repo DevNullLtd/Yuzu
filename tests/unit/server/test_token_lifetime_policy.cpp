@@ -61,6 +61,18 @@ TEST_CASE("lifetime_not_longer: the comparison table", "[token][issuance][lifeti
     CHECK_FALSE(lifetime_not_longer(bad, inf));
 }
 
+TEST_CASE("lifetime_within: only a bounded lineage can be within a limit",
+          "[token][issuance][lifetime]") {
+    const auto d90 = lineage_lifetime(1000, 1000 + 90 * kDay);
+    CHECK(lifetime_within(d90, 90 * kDay)); // equal passes
+    CHECK_FALSE(lifetime_within(d90, 90 * kDay - 1));
+    CHECK(lifetime_within(d90, 90 * kDay + 1));
+    CHECK_FALSE(lifetime_within(d90, 0));
+    constexpr auto kMax = std::numeric_limits<std::int64_t>::max();
+    CHECK_FALSE(lifetime_within(lineage_lifetime(1000, 0), kMax));   // unbounded
+    CHECK_FALSE(lifetime_within(lineage_lifetime(1000, 999), kMax)); // invalid
+}
+
 TEST_CASE("ApiToken::lifetime_origin falls back to created_at", "[token][issuance][lifetime]") {
     yuzu::server::ApiToken t;
     t.created_at = 4000;

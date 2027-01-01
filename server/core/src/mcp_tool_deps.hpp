@@ -78,6 +78,7 @@
 #include "outbound_connection.hpp" // outbound::Connection / ConnectionError (store-free)
 #include "outbound_replay_preview.hpp" // outbound::ReplayPreview
 #include "outbound_connection_health.hpp" // outbound::HealthFn (pure, store-free)
+#include "outbound_pack_admin.hpp" // outbound::PackReads (closures only, store-free)
 #include "outbound_resolution_service.hpp" // outbound::ResolutionService's result and argument types
 #include "outbound_submit_ticket.hpp" // outbound::OutboundRequestPorts (closures only, store-free)
 #include "quarantine_visible.hpp" // QuarantineListFn
@@ -247,6 +248,10 @@ struct ToolDeps {
     using OutboundHealthFn = outbound::HealthFn;
     OutboundHealthFn outbound_health_fn;
 
+    // Stored request packs (mcp_tools_outbound_packs.cpp): the two reads of the pack store that
+    // REST GET /api/v1/outbound/packs[/{id}] makes. Read-only. An empty closure is not wired.
+    outbound::PackReads outbound_pack_reads;
+
     // Outbound requests (mcp_tools_outbound.cpp, and the approval gate in mcp_server.cpp): the
     // closures of the enqueue service and the request store that REST /api/v1/outbound/requests
     // uses. Unset members mean "not wired": every user answers an internal error.
@@ -303,13 +308,14 @@ struct ToolDeps {
     GuardianBaselinePrecheckFn guardian_baseline_precheck_fn;
     // Replay and preview of an outbound request (PR 2.4; mcp_tools_outbound.cpp): the two closures
     // of the same ResolutionService that REST POST .../replay and GET .../preview use. The preview
-    // opens no credential and sends nothing. Unset means "not wired", as above.
+    // opens no credential and sends nothing, and reads with the caller's read scope
+    // (`outbound_request_ports.read_scope`). Unset means "not wired", as above.
     using OutboundReplayFn =
         std::function<outbound::ResolutionService::Result<outbound::ResolutionResult>(
             const outbound::Actor&, const outbound::ReplayCommand&)>;
     using OutboundPreviewFn =
         std::function<outbound::ResolutionService::Result<outbound::ReplayPreview>(
-            const outbound::Actor&, std::string_view id)>;
+            const outbound::Actor&, std::string_view id, const outbound::RequestReadScope&)>;
     OutboundReplayFn outbound_replay_fn;
     OutboundPreviewFn outbound_preview_fn;
 };

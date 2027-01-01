@@ -18,11 +18,12 @@ only (section 9).
   what they answer.
 - It does this by starting a small helper program inside that person's own session, only when there
   is something to show, and by treating everything the helper sends back as untrusted.
-- Today two plugins use it. `interaction` (notifications, message boxes, input prompts and surveys)
-  runs on Windows, macOS and Linux. `software_actions` uses it on Windows only, for
+- Its users today include `interaction` (notifications, message boxes, input prompts and surveys), which
+  runs on Windows, macOS and Linux, and `software_actions`, which uses it on Windows only, for
   `list_upgradable`: winget is installed per user, so each signed-in person's upgrade list is read in
   that person's own session and the answer names the person. With nobody signed in, the answer is
-  `status|not_reachable`.
+  `status|not_reachable`. On macOS `certificates.login_keychain` reads the certificates in the signed-in
+  person's login keychain in that person's session.
 
 ## 2. Why it exists
 
@@ -414,10 +415,10 @@ Who may do what through Yuzu:
   a call that names that person with `session_user`, and then sees the form only after switching back
   to their own session; a call that names nobody, and every survey, ask the console person only.
   The agent only accepts a helper signed with Yuzu's release identity: a build made without that
-  identity refuses every helper, so the four actions answer `status|not_reachable` on macOS until the
+  identity refuses every helper, so the four actions and `certificates.login_keychain` answer `status|not_reachable` on macOS until the
   release carries it (`macos:peer_identity_unset`). Both macOS package lanes install the helper. The bundle
   lane's copy is signed with a development identity, so it meets the requirement of an agent built with the
-  development peer identity only; an agent built with a Team ID refuses it and the four actions answer
+  development peer identity only; an agent built with a Team ID refuses it and those actions answer
   `status|not_reachable`. The release ships the loose-lane package.
 - **Not checked on a real Mac by the author of this change:** fast user switching, two sessions of
   one user, a second user's helper, the keyboard and VoiceOver rows, and the signing and notarization
@@ -434,7 +435,8 @@ Who may do what through Yuzu:
   systemd 239 to 255 in containers with stand-in programs.
 - **Plugins using the bridge:** `interaction`, `software_actions` (Windows `list_upgradable`), and on Windows
   three read-only actions that report what is set for the signed-in person: `network_config.proxy`,
-  `network_config.mapped_drives` and `printing.printer_connections`. Their rows name the person (`user|`).
+  `network_config.mapped_drives` and `printing.printer_connections`; on macOS `certificates.login_keychain`,
+  which reads the certificates in that person's login keychain. Their rows name the person (`user|`).
   On a device where nobody is signed in they answer `status|not_reachable`. Other plugins are not built. ADR-3003 names the
   macOS Wi-Fi scan and macOS location as possible users. `app_usage` collects per-user foreground
   time on Windows through a standing collector: the agent runs it in every signed-in session, one

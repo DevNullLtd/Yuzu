@@ -385,6 +385,21 @@ open_file_no_reparse(const std::wstring& path,
                            kFileNonDirectoryFile | kFileOpenReparsePoint);
 }
 
+/// Open the file at the absolute NT name `name` (`\Device\HarddiskVolume3\...`, as the kernel names
+/// a mapping) for its attributes only, with no reparse point followed anywhere in the name (a leaf
+/// reparse point opens as itself). The handle can read no byte of the file, recall none of it and
+/// refuse no other program a read, write, rename or delete. The caller says which device names it
+/// may pass; a name that does not start with `\` is `refused` with no call made. The status mapping
+/// is the file open's.
+[[nodiscard]] inline NoReparseOpenResult open_nt_name_for_attributes(const std::wstring& name) {
+    using namespace no_reparse_detail;
+    if (name.empty() || name.front() != L'\\')
+        return {};
+    return open_relative(nullptr, name, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, kFileOpen,
+                         kFileNonDirectoryFile | kFileSynchronousIoNonalert | kFileOpenReparsePoint);
+}
+
 /// ONE component to create or open inside a held directory: no separator, no stream colon, no
 /// embedded NUL, not `.` or `..`, no trailing '.' or ' ' (the Win32 layer strips those, the NT open
 /// does not).

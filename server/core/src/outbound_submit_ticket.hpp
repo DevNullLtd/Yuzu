@@ -48,12 +48,18 @@
 
 #include "outbound_enqueue_service.hpp"
 #include "outbound_request.hpp"
+#include "outbound_request_read_scope.hpp"
+#include "outbound_request_visibility.hpp" // ReadScopeFn
 
 namespace httplib {
 struct Request;
 }
 
 namespace yuzu::server::outbound {
+
+struct BatchArguments; // outbound_submit_batch.hpp
+struct BatchCaller;
+struct BatchOutcome;
 
 /// The longest lifetime an MCP submit may ask for, counted from the creation of its approval.
 inline constexpr std::chrono::seconds kMcpMaxTtl{24 * 60 * 60};
@@ -159,6 +165,10 @@ inline constexpr std::string_view kOperatorSubjectHeader = "outbound_operator v1
 [[nodiscard]] std::optional<std::string>
 build_operator_ticket_subject(std::string_view tool_name, const nlohmann::json& arguments);
 
+/// `s` for display in a subject: control bytes and bytes outside ASCII become '_'; cut at `clip`
+/// bytes with "..." appended.
+[[nodiscard]] std::string fold_for_subject(std::string_view s, std::size_t clip);
+
 // --- the gate -------------------------------------------------------------------------------
 
 enum class GateCode : std::uint8_t {
@@ -176,6 +186,10 @@ struct GateRefusal {
     std::int64_t retry_after_ms = -1; ///< < 0: none
     bool caller_fault = true;         ///< audit result "denied" (true) or "failure" (false)
 };
+
+/// The gate's answer to a refused request and to refused arguments. Shared with the batch gate.
+[[nodiscard]] GateRefusal refusal_for(RequestError error);
+[[nodiscard]] GateRefusal refusal_for(const ArgumentFault& fault);
 
 /// The call may go on to the ticket. `subject` is the text the ticket is minted and matched with.
 struct GateProceed {
@@ -198,22 +212,37 @@ struct OutboundRequestPorts {
     using DryRunFn = std::function<std::expected<DryRunResult, RequestError>(const SubmitRequest&)>;
     /// OutboundEnqueueService::submit.
     using SubmitFn = std::function<std::expected<Accepted, RequestError>(const SubmitRequest&)>;
-    /// OutboundRequestStore::list. The page it returns holds no variables.
+    /// OutboundRequestStore::list, limited to `scope`. The page it returns holds no variables.
     using ListFn = std::function<std::expected<ListPage, RequestError>(
-        const ListFilter&, const std::optional<ListCursor>&, std::size_t limit)>;
-    /// OutboundRequestStore::get without variables.
-    using GetFn = std::function<std::expected<RequestRecord, RequestError>(std::string_view id)>;
+        const RequestReadScope&, const ListFilter&, const std::optional<ListCursor>&,
+        std::size_t limit)>;
+    /// OutboundRequestStore::get without variables, limited to `scope`.
+    using GetFn = std::function<std::expected<RequestRecord, RequestError>(
+        std::string_view id, const RequestReadScope&)>;
     /// The slug of a connection, for a read; nullopt when it cannot be found.
     using ConnectionSlugFn = std::function<std::optional<std::string>(std::int64_t connection_id)>;
 
     /// The attribution of the MCP request, for the submit audit rows. Unset = none recorded.
     using AttributionFn = std::function<SubmitAttribution(const httplib::Request&)>;
 
+    /// OutboundEnqueueService::room_for.
+    using BatchRoomFn = std::function<std::expected<bool, RequestError>(
+        std::string_view submitter, std::int64_t body_bytes, std::int64_t requests)>;
+    /// run_batch over the enqueue service (outbound_submit_batch.hpp). The REST route has the same.
+    using BatchFn = std::function<BatchOutcome(const BatchArguments&, std::chrono::seconds ttl,
+                                               const BatchCaller&)>;
+
     DryRunFn dry_run;
     SubmitFn submit;
+    BatchRoomFn batch_room;
+    BatchFn submit_batch;
+    std::function<bool()> stopping; ///< true once the server is stopping; read by the batch gate
     AttributionFn attribution;
     ListFn list;
     GetFn get;
+    /// The scope of a read (outbound_request_visibility.hpp): the one resolver the REST reads use.
+    /// `list` and `get` are called only with a scope it gave.
+    ReadScopeFn read_scope;
     ConnectionSlugFn connection_slug;
 };
 
@@ -254,6 +283,7 @@ struct ApproverPermission {
 
 inline constexpr ApproverPermission kApproverPermissions[] = {
     {"mcp.submit_outbound_request", "OutboundRequest", "Execute"},
+    {"mcp.submit_outbound_request_batch", "OutboundRequest", "Execute"},
     {"mcp.cancel_outbound_request", "OutboundRequest", "Write"},
     {"mcp.resolve_outbound_request", "OutboundRequest", "Write"},
     {"mcp.replay_outbound_request", "OutboundRequest", "Write"},

@@ -1,8 +1,9 @@
 /**
  * file_content_read.cpp -- read_file_content_chunk() (yuzu/agent/file_content_read.hpp): the bounded shell, with
  * its own single-flight slot, around one open through the walker's legs and one stamped, ranged read. The worker
- * runs entirely on the agent-core thread: it owns copies of the path, the refused mounts and the request, owns
- * every descriptor or handle it opens, and returns copied bytes only.
+ * runs entirely on the agent-core thread: it owns copies of the path and the request, shares the prepared
+ * refused-mount set (immutable, held by a shared_ptr), owns every descriptor or handle it opens, and returns copied
+ * bytes only.
  */
 
 #include <yuzu/agent/file_content_read.hpp>
@@ -26,6 +27,14 @@
 
 namespace yuzu::agent {
 
+/// What prepare_refused_mounts holds. Windows reads fixed local volumes only and keeps nothing.
+class RefusedMounts {
+public:
+#if !defined(_WIN32)
+    yuzu::shared::fs_walk::posix_detail::PreparedMounts set;
+#endif
+};
+
 namespace {
 
 namespace fr = yuzu::shared::fs_read;
@@ -36,6 +45,7 @@ SingleFlightSlot& g_content_slot = bounded_run::new_slot();
 
 std::atomic<detail::FileContentFn> g_test_content{nullptr};
 std::atomic<bool> g_dataless_guard_failure{false};
+std::atomic<std::size_t> g_prepared{0};
 
 [[nodiscard]] fr::Chunk refusal(fr::ReadStatus status) {
     fr::Chunk c;
@@ -46,7 +56,7 @@ std::atomic<bool> g_dataless_guard_failure{false};
 /// One chunk, read on the worker. `asked` is already bounded by the caller of this function.
 /// `dataless_guard_failed`: macOS only, the worker's dataless guard could not be engaged (the caller holds it).
 [[nodiscard]] fr::Chunk read_chunk_os([[maybe_unused]] const std::string& path,
-                                      [[maybe_unused]] const std::vector<std::string>& refused_mounts,
+                                      [[maybe_unused]] const std::shared_ptr<const RefusedMounts>& refused,
                                       std::uint64_t offset, std::size_t asked,
                                       [[maybe_unused]] bool dataless_guard_failed) {
 #if defined(_WIN32)
@@ -66,7 +76,9 @@ std::atomic<bool> g_dataless_guard_failure{false};
     if (dataless_guard_failed) // nothing is opened: a dataless file could be downloaded inside a read the deadline cannot interrupt
         return refusal(fr::ReadStatus::refused);
 #endif
-    auto opened = fsw::PosixFs{refused_mounts}.open_checked(path);
+    const fsw::PosixFs posix{fsw::FromPrepared{},
+                             std::shared_ptr<const fsw::posix_detail::PreparedMounts>(refused, &refused->set)};
+    auto opened = posix.open_checked(path);
     if (!opened)
         return refusal(opened.error());
     const int fd = opened->file.fd();
@@ -78,6 +90,10 @@ std::atomic<bool> g_dataless_guard_failure{false};
 } // namespace
 
 namespace detail {
+
+std::size_t refused_mounts_prepared_for_test() noexcept {
+    return g_prepared.load();
+}
 
 void set_file_content_for_test(FileContentFn fn, bool enable) noexcept {
     g_test_content.store(enable ? fn : nullptr);
@@ -95,19 +111,34 @@ void set_secret_wipe_hook_for_test(yuzu::shared::detail::WipedHook hook) noexcep
 
 // The driver is instantiated here so every byte the detached thread runs is agent-core text.
 
+std::shared_ptr<const RefusedMounts> prepare_refused_mounts([[maybe_unused]] std::vector<std::string> mounts) {
+    auto out = std::make_shared<RefusedMounts>();
+#if !defined(_WIN32)
+    out->set = fsw::posix_detail::prepare_mounts(mounts);
+#endif
+    g_prepared.fetch_add(1);
+    return out;
+}
+
 FileContentRead read_file_content_chunk(const std::string& path, const std::vector<std::string>& refused_mounts,
+                                        std::uint64_t offset, std::size_t max_bytes,
+                                        std::chrono::milliseconds deadline) {
+    return read_file_content_chunk(prepare_refused_mounts(refused_mounts), path, offset, max_bytes, deadline);
+}
+
+FileContentRead read_file_content_chunk(std::shared_ptr<const RefusedMounts> refused, const std::string& path,
                                         std::uint64_t offset, std::size_t max_bytes,
                                         std::chrono::milliseconds deadline) {
     // By value only: after the caller returns, the worker touches nothing but its own copies and the slot.
     return bounded_run::run_bounded_read<FileContentRead>(
         g_content_slot, deadline, "file_content",
-        [file = path, mounts = refused_mounts, offset, max_bytes, fn = g_test_content.load(),
+        [file = path, mounts = std::move(refused), offset, max_bytes, fn = g_test_content.load(),
          guard_fails = g_dataless_guard_failure.load()]() {
             FileContentRead out;
             // The OS offset type must hold the offset with the request added, and a request must ask for
             // something: both are refused before any open.
             constexpr auto kMaxOffset = static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)());
-            if (max_bytes == 0 || offset > kMaxOffset || max_bytes > kMaxOffset - offset) {
+            if (!mounts || max_bytes == 0 || offset > kMaxOffset || max_bytes > kMaxOffset - offset) {
                 out.chunk = refusal(fr::ReadStatus::invalid);
                 return out;
             }

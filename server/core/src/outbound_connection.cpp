@@ -19,7 +19,12 @@ namespace {
 
 using Error = ConnectionError;
 
-/// Labels of `a-z 0-9 - _`, none empty (so no leading, trailing or double dot).
+/// Longest label of a host name, in bytes (RFC 1035 2.3.4). A longer label names nothing a resolver
+/// serves.
+constexpr std::size_t kMaxDnsLabelBytes = 63;
+
+/// Labels of `a-z 0-9 - _`, none empty (so no leading, trailing or double dot) and none longer
+/// than kMaxDnsLabelBytes.
 bool is_dns_name(std::string_view host) noexcept {
     std::size_t label = 0;
     for (const char c : host) {
@@ -28,7 +33,8 @@ bool is_dns_name(std::string_view host) noexcept {
                 return false;
             label = 0;
         } else if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
-            ++label;
+            if (++label > kMaxDnsLabelBytes)
+                return false;
         } else {
             return false;
         }
@@ -218,8 +224,13 @@ bool Connection::allows(std::string_view pack, std::string_view id) const {
         spec.allowed, [&](const DefinitionRef& ref) { return ref.pack == pack && ref.id == id; });
 }
 
-std::optional<ConnectionError> validate_connection(const ConnectionSpec& spec,
-                                                   const DefinitionCatalogue& catalogue) {
+namespace {
+
+/// The one set of rules behind validate_connection and validate_stored_connection. `stored` reads
+/// the TLS settings with validate_stored_tls, which does not judge the policy of the client chain.
+[[nodiscard]] std::optional<ConnectionError> check_connection(const ConnectionSpec& spec,
+                                                              const DefinitionCatalogue& catalogue,
+                                                              bool stored) {
     if (!is_identifier(spec.slug))
         return Error::BadSlug;
     if (auto fault = check_host(spec.host))
@@ -241,6 +252,8 @@ std::optional<ConnectionError> validate_connection(const ConnectionSpec& spec,
     }
     if (!spec.quota_group.empty() && !is_identifier(spec.quota_group))
         return Error::BadQuotaGroup;
+    if (spec.tls && (stored ? validate_stored_tls(*spec.tls) : validate_tls(*spec.tls)))
+        return Error::BadTls;
     if (spec.allowed.size() > kMaxAllowedDefinitions)
         return Error::TooManyDefinitions;
     std::set<DefinitionRef> seen;
@@ -254,6 +267,18 @@ std::optional<ConnectionError> validate_connection(const ConnectionSpec& spec,
             return Error::AuthHeaderClash;
     }
     return std::nullopt;
+}
+
+} // namespace
+
+std::optional<ConnectionError> validate_connection(const ConnectionSpec& spec,
+                                                   const DefinitionCatalogue& catalogue) {
+    return check_connection(spec, catalogue, false);
+}
+
+std::optional<ConnectionError> validate_stored_connection(const ConnectionSpec& spec,
+                                                          const DefinitionCatalogue& catalogue) {
+    return check_connection(spec, catalogue, true);
 }
 
 std::optional<ConnectionError>
@@ -301,12 +326,29 @@ validate_credential(const ConnectionSpec& spec, const std::optional<CredentialIn
     if (secret.size() >= kOAuthSecretEchoMinBytes) {
         const std::string_view secret_text{reinterpret_cast<const char*>(secret.data()),
                                            secret.size()};
+        // The scope and the token path are stored and returned in the clear, like an extra field
+        // value. Only the secret is compared, never the client id.
+        if (spec.oauth.scope.find(secret_text) != std::string::npos ||
+            spec.oauth.token_path.find(secret_text) != std::string::npos)
+            return Error::BadOAuth;
         for (const auto& field : spec.oauth.extra) {
             if (field.value.find(secret_text) != std::string::npos)
                 return Error::BadOAuth;
         }
     }
     return std::nullopt;
+}
+
+std::optional<TlsSettings> token_endpoint_tls(const ConnectionSpec& spec) {
+    if (!spec.tls)
+        return std::nullopt;
+    if (spec.oauth.token_host == spec.host && spec.oauth.token_port == spec.port)
+        return spec.tls;
+    if (spec.tls->min_version == TlsFloor::Tls12)
+        return std::nullopt;
+    TlsSettings floor_only;
+    floor_only.min_version = spec.tls->min_version;
+    return floor_only;
 }
 
 std::string oauth_extra_encode(const std::vector<OAuthField>& extra) {
@@ -389,6 +431,16 @@ std::string oauth_fingerprint(const Connection& connection) {
     append_field(out, std::to_string(spec.oauth.token_port));
     append_field(out, spec.oauth.token_path);
     append_field(out, name(spec.auth));
+    append_field(out, spec.tls ? "1" : "0");
+    if (spec.tls) {
+        append_field(out, spec.tls->ca_pem);
+        append_field(out, std::to_string(spec.tls->spki_pins.size()));
+        for (const auto& pin : spec.tls->spki_pins)
+            append_field(out, pin);
+        append_field(out, name(spec.tls->min_version));
+        append_field(out, spec.tls->client_cert_pem);
+        append_field(out, spec.tls->client_key);
+    }
     return out;
 }
 

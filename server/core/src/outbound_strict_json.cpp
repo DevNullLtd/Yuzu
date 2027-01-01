@@ -4,6 +4,7 @@
 #include "mcp_jsonrpc.hpp" // mcp::json_exceeds_depth / kMcpMaxJsonDepth: shared #2437 depth guard
 
 #include <yuzu/log_token.hpp> // utf8_sequence_length: the one UTF-8 rule
+#include <yuzu/secure_zero.hpp> // the one string wipe
 
 #include <cstdint>
 #include <optional>
@@ -252,6 +253,27 @@ private:
     return out;
 }
 
+/// Zeroes the strings of `root` when it goes out of scope, unless `keep()` was called. `root` is
+/// the tree parse_strict is building, so this runs on every refusal and on an exception.
+class PartialTreeWipe {
+public:
+    explicit PartialTreeWipe(json& root) noexcept : root_(root) {}
+    ~PartialTreeWipe() {
+        if (!keep_)
+            zero_strings(root_);
+    }
+    PartialTreeWipe(const PartialTreeWipe&) = delete;
+    PartialTreeWipe& operator=(const PartialTreeWipe&) = delete;
+    PartialTreeWipe(PartialTreeWipe&&) = delete;
+    PartialTreeWipe& operator=(PartialTreeWipe&&) = delete;
+
+    void keep() noexcept { keep_ = true; }
+
+private:
+    json& root_;
+    bool keep_ = false;
+};
+
 } // namespace
 
 std::string_view json_fault_name(JsonFault fault) noexcept {
@@ -272,6 +294,22 @@ std::string_view json_fault_name(JsonFault fault) noexcept {
         break;
     }
     return "unknown";
+}
+
+void zero_strings(json& tree) noexcept {
+    // Recursive, one small frame per level. The depth is the tree's depth, and every tree this
+    // module builds is at most kMaxJsonDepth deep (StrictSax refuses to open a deeper container),
+    // so the stack use is bounded by that cap (a deeper tree built elsewhere would use more). It
+    // allocates nothing and cannot throw: a container iterates its values directly, with no key
+    // copy.
+    if (tree.is_string()) {
+        ::yuzu::secure_zero(tree.get_ref<std::string&>());
+        return;
+    }
+    if (tree.is_object() || tree.is_array()) {
+        for (auto& child : tree)
+            zero_strings(child);
+    }
 }
 
 std::expected<json, JsonFault> parse_strict(std::string_view body, std::size_t max_bytes) {
@@ -295,6 +333,11 @@ std::expected<json, JsonFault> parse_strict(std::string_view body, std::size_t m
         return std::unexpected(JsonFault::Malformed);
 
     json root;
+    // The tree is partial when the parse stops early. A document the parser refuses may hold a
+    // secret in a string it had already stored (a token answer with a repeated key, or with bytes
+    // after the object), so every string of the partial tree is zeroed on every way out except
+    // success, an exception included. Object keys and the library's own buffers are not zeroed.
+    PartialTreeWipe wipe{root};
     StrictSax sax(root);
     bool ok = false;
     try {
@@ -307,6 +350,7 @@ std::expected<json, JsonFault> parse_strict(std::string_view body, std::size_t m
     }
     if (!ok)
         return std::unexpected(sax.fault());
+    wipe.keep();
     return root;
 }
 

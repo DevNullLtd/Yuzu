@@ -52,6 +52,7 @@
 #include "engine_principal_store.hpp"   // EnginePrincipalStore (fwd-declared only in mcp_server.hpp)
 #include "openapi_spec_access.hpp"      // openapi_spec_json() (discover_routes tool)
 #include "outbound_url_policy.hpp"       // url_audit_detail: audit rows never carry a destination URL in full
+#include "outbound_submit_batch_ticket.hpp" // submit_outbound_request_batch: the same for a batch
 #include "outbound_submit_ticket.hpp" // submit_outbound_request: the approval gate's own checks and ticket subject
 #include "guardian_baseline_ops.hpp" // baseline_id_is_wellformed: the one 12-hex check
 #include "guardian_order_json.hpp"       // UP-14: the shared JSON of a device's ordering block (REST twin)
@@ -73,7 +74,7 @@
 #include "inventory_model.hpp"  // the generic inventory tools: shared parse, projection, paging
 #include "software_inventory_store.hpp"  // query_installed_software (typed daily-sync store)
 #include "software_licensing_store.hpp"  // query_software_licenses (ADR-3018 discovery store)
-#include "software_curation_api.hpp"    // SAM-29: the five curation twins' shared body
+#include "software_curation_api.hpp"    // SAM-29: the curation twins' shared body
 #include "software_curation_routes.hpp"  // SAM-29: curation_keys::kMaxKeyBytes (the reject key bound)
 #include "software_lifecycle_api.hpp"    // SAM-29: the three lifecycle-rule twins' shared body
 #include "software_lifecycle_import.hpp" // SAM-29: lifecycle_import::kImportMaxBytes (the content bound)
@@ -789,6 +790,8 @@ static_assert(kMaxFacetValueBytes == 2048,
 // #undef'd right after it.
 #define YUZU_MCP_RESULT_SET_ROW_PROPS R"j("id":{"type":"string"},"name":{"type":"string"},"owner_principal":{"type":"string"},"created_at":{"type":"integer"},"ttl_at":{"type":"integer"},"last_used_at":{"type":"integer"},"pinned":{"type":"boolean"},"parent_id":{"type":"string"},"source_kind":{"type":"string"},"status":{"type":"string","description":"pending, materialized or failed. failed: the fill was abandoned because the execution stored more than 100000 response rows; the set then reads device_count 0, agents_failed 0 and partial false, and the reason is in the server log only"},"source_execution_id":{"type":"string"},"device_count":{"type":"integer"},"agents_failed":{"type":"integer","description":"Agents that answered with a failure (or without the matcher's column, or with a constrained, unavailable or permission_denied answer when the definition sets partialWhenConstrained and the matcher's column is one it declares) and never matched; they are absent from the membership. Agents that never answered are counted in agents_unanswered. 0 for a failed set"},"agents_unanswered":{"type":"integer","description":"Targeted agents absent from the membership because they never answered before the set was filled, or because their answer was not fully stored; a set made from an inventory query also counts the devices left out of that read for the per-device limit (with a parent_id, only members of the parent, or all of them when more than 100 were left out), and each device whose version_gte or version_lte value could not be compared and that no condition matched. 1 can mean not known complete rather than an exact count. 0 for a failed set"},"partial":{"type":"boolean","description":"True when agents_failed or agents_unanswered is above zero: the set may be missing devices. A set created from a parent's members carries the parent's counters, summed along a lineage, so partial is the reliable signal. False for a failed set"})j"
 #define YUZU_MCP_RESULT_SET_ROW_REQUIRED R"j("id","name","owner_principal","created_at","ttl_at","last_used_at","pinned","parent_id","source_kind","status","source_execution_id","device_count","agents_failed","agents_unanswered","partial")j"
+#define YUZU_MCP_PRODUCT_ROW_PROPS R"j("product_id":{"type":"integer"},"norm_key":{"type":"string"},"vendor":{"type":"string"},"title":{"type":"string"},"edition":{"type":"string"},"platform":{"type":"string"},"category":{"type":"string"},"origin":{"type":"string"},"governance_status":{"type":"string","enum":["approved","prohibited","evaluation","none"]},"managed":{"type":"boolean"})j"
+#define YUZU_MCP_PRODUCT_ROW_REQUIRED R"j(["product_id","norm_key","vendor","title","edition","platform","category","origin","governance_status","managed"])j"
 static const ToolDef kTools[] = {
     {"list_agents",
      "List the connected agents the caller may read, with hostname, OS, architecture, "
@@ -1129,7 +1132,10 @@ static const ToolDef kTools[] = {
      "known, never zero), and package_id, always a string (the source's own package identifier: "
      "the Windows Installer product code on msi rows, an empty string when the source sets "
      "none). `count` is the rows "
-     "on the page. `totals` (installs, devices, as_of) is served "
+     "on the page. A device silent for more than 72 hours reads status "
+     "unconfirmed: last_seen is its last accepted report, which the 72 hours count from; "
+     "last_confirmed_at is when the facet last sent its rows in a full or delta section. "
+     "`totals` (installs, devices, as_of) is served "
      "only to a caller whose read is fleet-wide and only for an exact `name` with at most one "
      "version filter or range; otherwise totals is null and totals_omitted says why (scope | filters "
      "| building). A degraded rows, device-facts or totals read is a retryable error, never an "
@@ -2464,8 +2470,9 @@ static const ToolDef kTools[] = {
      "verdicts still waiting in the agent's send queue for the same rule and verdict kind, "
      "coalesce, so on an agent that honours the flag N calls can produce fewer than N bursts "
      "but never zero. With full_sync=false the agent merges the pushed rules and does not retry a "
-     "still-unresolved rule the push omits (it holds its policy generation instead); only a full "
-     "push or a push naming the rule does, and this tool does not bump the policy generation, so "
+     "still-unresolved rule the push omits (policy generation held); except self-retried "
+     "congestion expiry, only a full push or a push naming the rule does, and this tool does "
+     "not bump the policy generation, so "
      "a delta at the generation an agent already holds is not followed by an automatic full "
      "push. After a database restore, raise the policy generation first "
      "(raise_guardian_policy_generation), then send a full_sync push with emit_verdicts, never a "
@@ -2506,7 +2513,7 @@ static const ToolDef kTools[] = {
      " Ticketed at the supervised tier.",
      R"j({"type":"object","properties":{)j"
      R"j("approval_id":{"type":"string","maxLength":128,"description":"SUPERVISED tier: the approval ticket id from a prior approval_required (-32006) response, supplied after an admin approves it. Re-send exactly the same other arguments as the call that minted it."},"scope":{"type":"string","maxLength":2048,"default":"","description":"Scope DSL expression selecting target agents; empty = fleet-wide"},)j"
-     R"j("full_sync":{"type":"boolean","default":false,"description":"Force a full re-sync of the enabled rule set to in-scope agents. When false the push is a merge that does not retry a still-unresolved rule it omits"},)j"
+     R"j("full_sync":{"type":"boolean","default":false,"description":"Force a full re-sync of the enabled rule set to in-scope agents. When false the push is a merge that does not retry a still-unresolved rule it omits, though the agent retries a congestion expiry itself"},)j"
      R"j("emit_verdicts":{"type":"boolean","default":false,"description":"true asks each receiving agent for a fresh verdict from every healthy rule the push would otherwise leave untouched, so a server census row lost with the server's state is written again. Effective only on agents that run the Spark detection path, which no released agent does today; other agents ignore it. There it also restarts the retry policy of enforced Registry and Service rules, so one that had given up may write again. Costs about one event per healthy rule per agent; send once, never in a loop, never retry blindly. The server does not pace the burst; send about 1,000 agents per push (an estimate; scope by tag) and watch the ingest signals in the Guaranteed State manual, section Cost and pacing. Verify with get_guardian_rule_status. A non-boolean value is refused with -32602. With an empty or absent scope it is refused with -32602 unless acknowledge_fleet_wide is true"},)j"
      R"j("acknowledge_fleet_wide":{"type":"boolean","default":false,"description":"Must be true to send emit_verdicts true with an empty or absent scope, which asks every agent in the fleet for a verdict burst. Ignored otherwise. A non-boolean value is refused with -32602"},)j"
      R"j("acknowledge_empty_rule_set":{"type":"boolean","default":false,"description":"Must be true to send a full_sync push when no enabled rule with a structured spec is a member of a deployed Baseline, which converges every agent in scope to zero guards. The causes are: no rule row, no deployed Baseline, an empty or malformed snapshot, no member rule, every member disabled, every enabled member one the push drops (a rule_id outside the allowed characters or length, or a definition nested too deeply), or every enabled member without a structured spec, with an unrecognised spark or assertion type, or with a spark and assertion that do not fit (sent, but an agent arms nothing). The denied audit row counts rules, effective_rules and members; members above 0 with effective_rules 0 means the deployed rules arm nothing. Ignored otherwise. A non-boolean value is refused with -32602"})j"
@@ -4192,7 +4199,10 @@ static const ToolDef kTools[] = {
      "(kPermissionDenied, 'requires an MCP-tier bearer token'). "
      "Refusals: kPermissionDenied 'token issuance refused' when the caller (or its SCIM-linked "
      "principal) is no longer allowed to issue credentials - terminal, ask an administrator, "
-     "never retry; a retryable kInternalError carrying retry_after_ms when the token store is "
+     "never retry. A token-authenticated caller cannot create a token that can carry SSO "
+     "administrator authority unless its own token can too and expires no earlier; request an "
+     "earlier expiry or create it from a signed-in dashboard session; "
+     "a retryable kInternalError carrying retry_after_ms when the token store is "
      "briefly unavailable. "
      "Additive: mints a new credential, overwrites nothing (not idempotent - each call mints a "
      "distinct token).",
@@ -4480,7 +4490,9 @@ static const ToolDef kTools[] = {
      "target_provisioned true does not show that the person is still in the identity "
      "provider's administrator group, and SCIM deprovisioning revokes credentials without "
      "deactivating the row. While RBAC enforcement is off a "
-     "grant is recorded but has no effect on token or route authority. A SAML administrator "
+     "grant has no effect on sessions or permission checks, except that an Administrator grant "
+     "to an oidc: principal immediately lets that principal's eligible API tokens act as "
+     "administrator when a fresh matching sign-in record exists. A SAML administrator "
      "grant is accepted but is never counted by the last-Administrator guard (a SAML principal "
      "has no sign-in row) and cannot use these routes. Requires Security:Write "
      "(supervised MCP tier; approval-gated).",
@@ -6448,7 +6460,8 @@ static const ToolDef kTools[] = {
      "hosts route's component_coverage=incomplete filter (with component_kind for a kind switched "
      "off or not collected) lists those devices (list_software_hosts does not take it yet, #8793). "
      "A device whose component section is flagged partial lists what was reached and reads "
-     "unconfirmed. Results are scoped to the caller's management groups and, for a "
+     "unconfirmed, and so does every row of a device silent for more than 72 hours. "
+     "Results are scoped to the caller's management groups and, for a "
      "service-scoped token, to that token's service-tagged devices; devices_omitted counts devices "
      "that scope hid on a wide scope. Page with next_cursor passed back as cursor; on a wide scope a "
      "page can be empty with a non-null next_cursor, so keep paging until it is null; a malformed "
@@ -6570,9 +6583,47 @@ static const ToolDef kTools[] = {
      "/api/v1/hardware/{id}/actions. A served list is audited as hardware.actions.view.",
      R"j({"type":"object","properties":{"agent_id":{"type":"string","minLength":1,"maxLength":256,"description":"The device's agent_id, from list_hardware_ci or list_agents"},"plugin":{"type":"string","maxLength":128,"description":"Only this plugin's actions (exact name); omitted or empty lists every plugin"}},"required":["agent_id"],"additionalProperties":false})j",
      R"j({"type":"object","properties":{"agent_id":{"type":"string"},"state":{"type":"string","enum":["ready","offline"]},"definition_parameters_included":{"type":"boolean"},"actions":{"type":"array","items":{"type":"object","properties":{"plugin":{"type":"string"},"plugin_version":{"type":"string"},"action":{"type":"string"},"description":{"type":"string"},"dispatchable":{"type":"boolean","description":"False when the pair would be refused as unclassified, ambiguous or a bad name"},"classification":{"type":["object","null"],"description":"null when the pair is not in the capability catalogue, is ambiguous or has a bad name","properties":{"dispatch_class":{"type":"string","enum":["ReadOnly","Mutating","Destructive"]},"mutability":{"type":"string","enum":["None","Reversible","Irreversible"]},"securable":{"type":"string"},"operation":{"type":"string"},"risk_tier":{"type":"string","enum":["Low","Medium","High","Critical"]},"execute_gate":{"type":"string","enum":["None","AdminOrApproval","AlwaysApproval","Unspecified"]}},"required":["dispatch_class","mutability","securable","operation","risk_tier","execute_gate"]},"parameters":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"type":{"type":"string","enum":["string","integer","number","boolean"]},"description":{"type":"string"},"required":{"type":"boolean"},"sensitive":{"type":"boolean"},"default":{"type":["string","null"]},"enum":{"type":"array","items":{"type":"string"}}},"required":["name","type","description","required","sensitive","default","enum"]}},"example":{"type":["string","null"],"description":"A captured key=value invocation"}},"required":["plugin","plugin_version","action","description","dispatchable","classification","parameters","example"]}},"audit_persisted":{"type":"boolean","description":"Present (false) only when an audit row of this call could not be stored"}},"required":["agent_id","state","definition_parameters_included","actions"]})j"},
+    // ── AM-40: the catalogue product governance twins ──
+    // list_software_products mirrors GET /api/v1/inventory/software/normalization/products and
+    // set_software_product_governance mirrors PUT .../products/governance-status; each calls the
+    // SAME function its REST route calls (software_curation_api). Appended at the VERY END of
+    // kTools[] per the standing governance note above.
+    {"list_software_products",
+     "The canonical software products of the product registry, in norm_key order, each with its "
+     "governance_status (approved, prohibited, evaluation or none) and managed flag. Both are "
+     "labels: no rule acts on them. Use it to read the norm_key that "
+     "set_software_product_governance takes. limit is 1 to 10000 (default 10000); truncated is "
+     "true when more products follow, and there is no cursor. Input is strict: an unknown key or "
+     "an out-of-range limit is refused. A degraded store read is a retryable error, never an "
+     "empty list. Read-only. Audited as mcp.list_software_products. Mirrors GET "
+     "/api/v1/inventory/software/normalization/products. Requires Inventory:Read (global grant).",
+     R"j({"type":"object","properties":{"limit":{"type":"integer","default":10000,"minimum":1,"maximum":10000,"description":"Most products to return"}},"additionalProperties":false})j",
+     R"j({"type":"object","properties":{"items":{"type":"array","items":{"type":"object","properties":{)j" YUZU_MCP_PRODUCT_ROW_PROPS R"j(},"required":)j" YUZU_MCP_PRODUCT_ROW_REQUIRED R"j(}},"count":{"type":"integer"},"truncated":{"type":"boolean"},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit row for this read failed to persist"}},"required":["items","count","truncated"]})j"},
+    {"set_software_product_governance",
+     "Set the governance_status (approved, prohibited, evaluation or none) and managed flag of one "
+     "catalogue product, named by its norm_key as list_software_products shows it. All three "
+     "arguments are required. Both values are labels: no rule acts on them, neither changes how "
+     "titles resolve, and a pack replace keeps them. An unknown norm_key is refused and nothing "
+     "changes. SUPERVISED tier only (readonly and operator tokens are refused). Approval-gated: the "
+     "first call returns an approval_id (-32006) and changes nothing; once an administrator "
+     "approves it, repeat the identical call with that approval_id. Audited like the REST route: a "
+     "requested row is written BEFORE the change and the change is refused (retryable, nothing "
+     "changed) if that row cannot be stored. There is no outcome row, so after a failed store "
+     "write read the product with list_software_products before repeating. Mirrors PUT "
+     "/api/v1/inventory/software/normalization/products/governance-status. Requires "
+     "Inventory:Write (global grant).",
+     R"j({"type":"object","properties":{)j"
+     R"j("norm_key":{"type":"string","minLength":1,"maxLength":770,"description":"The product's norm_key as list_software_products shows it; at most 770 bytes of UTF-8 with no control byte"},)j"
+     R"j("governance_status":{"type":"string","enum":["approved","prohibited","evaluation","none"],"maxLength":16},)j"
+     R"j("managed":{"type":"boolean","description":"Whether the product is a managed application"},)j"
+     R"j("approval_id":{"type":"string","maxLength":128,"description":"SUPERVISED tier: the approval ticket id from a prior approval_required (-32006) response, supplied after an admin approves it. Re-send exactly the same other arguments as the call that minted it."})j"
+     R"j(},"required":["norm_key","governance_status","managed"],"additionalProperties":false})j",
+     R"j({"type":"object","properties":{)j" YUZU_MCP_PRODUCT_ROW_PROPS R"j(,"audit_persisted":{"type":"boolean","description":"Present and false only when an audit row failed to persist"}},"required":)j" YUZU_MCP_PRODUCT_ROW_REQUIRED R"j(})j"},
 };
 #undef YUZU_MCP_RESULT_SET_ROW_PROPS
 #undef YUZU_MCP_RESULT_SET_ROW_REQUIRED
+#undef YUZU_MCP_PRODUCT_ROW_PROPS
+#undef YUZU_MCP_PRODUCT_ROW_REQUIRED
 
 static_assert(software_catalogue::kCursorMaxBytes == mcp::kMcpCursorMaxLen,
               "the catalogue cursor bound must equal the MCP cursor input bound");
@@ -6598,6 +6649,7 @@ static const char* const kWriteToolsRaw[] = {
     // SAM-29: lifecycle-rule import and delete, and the normalisation curation writes (Inventory:Write).
     "import_software_lifecycle_rules", "delete_software_lifecycle_rules", "curate_software_alias",
     "reject_software_curation", "replace_software_normalization_pack",
+    "set_software_product_governance",
     "set_tag",         "delete_tag",     "execute_instruction", "execute_instruction_definition",
     "execute_workflow",
     // #2146 batch C: instruction-definition and instruction-set authoring twins. The five
@@ -6811,6 +6863,8 @@ static const ToolSecurityEntry kToolSecurityRows[] = {
     {"curate_software_alias", {"Inventory", "Write"}},
     {"reject_software_curation", {"Inventory", "Write"}},
     {"replace_software_normalization_pack", {"Inventory", "Write"}},
+    {"list_software_products", {"Inventory", "Read"}},
+    {"set_software_product_governance", {"Inventory", "Write"}},
     // SAM-21: the components lookup is the second twin of the fleet-read admit-then-filter gate,
     // so `confined` like query_installed_software. The sync status row is {Execution, Read}, NOT
     // {Execution, Execute}: this row feeds the tier, the approval rule and the readOnlyHint
@@ -7469,7 +7523,11 @@ constexpr std::string_view kRbacSecurables[] = {
     // Outbound connections (PR 1.4): mirrors rbac_store.cpp's types[] addition.
     "OutboundConnection",
     // Outbound requests (PR 1.8): mirrors rbac_store.cpp's types[] addition.
-    "OutboundRequest"};
+    "OutboundRequest",
+    // The all-submitters read of outbound requests: mirrors rbac_store.cpp's types[] addition.
+    "OutboundRequestAll",
+    // The stored request packs: mirrors rbac_store.cpp's types[] addition.
+    "OutboundPack"};
 
 // Borrowed (name, input_schema_json) row for the registration validator's
 // 4th sequence (#2405). Views are valid only for the duration of the call.
@@ -7806,6 +7864,9 @@ static const std::unordered_map<std::string, ToolAnnotation> kToolAnnotation = {
     {"reject_software_curation", {ToolEffect::Destructive, true, "Reject a software curation entry"}},
     {"replace_software_normalization_pack",
      {ToolEffect::Destructive, false, "Replace the software normalisation pack"}},
+    {"list_software_products", {ToolEffect::ReadOnly, true, "List catalogue software products"}},
+    {"set_software_product_governance",
+     {ToolEffect::Destructive, true, "Set software product governance status"}},
     {"query_software_components", {ToolEffect::ReadOnly, true, "Query software components"}},
     {"get_software_sync_status", {ToolEffect::ReadOnly, true, "Get software sync status"}},
     // File search job twins: create is an Execute-class tool (the floor test treats every Execute
@@ -8312,6 +8373,7 @@ std::span<const ToolRecord> registered_tool_records() {
         for (const auto span : {discovery_tool_records(), hardware_tool_records(),
                                 containment_tool_records(), crypto_tool_records(),
                                 dex_tool_records(), outbound_tool_records(),
+                                outbound_packs_tool_records(),
                                 guardian_baseline_tool_records()})
             all.insert(all.end(), span.begin(), span.end());
         return all;
@@ -11488,10 +11550,12 @@ McpServer::HandlerFn McpServer::build_handler(
                     "application/json");
             };
 
-            // submit_outbound_request only: what is left of the requested lifetime when its
+            // The two outbound submit tools only: what is left of the requested lifetime when the
             // approval is used, worked out by the approval gate below BEFORE the ticket is consumed
             // and handed to the handler in the context. Empty for every other call.
             std::optional<std::chrono::seconds> submit_remaining_ttl;
+            const bool is_outbound_submit = tool_name == "submit_outbound_request" ||
+                                            tool_name == "submit_outbound_request_batch";
 
             // deploy_guardian_baseline / delete_guardian_baseline only: what the Baseline lifecycle
             // gate (mcp_baseline_lifecycle_gate.hpp) settled, handed to the handler in the context.
@@ -11901,15 +11965,16 @@ McpServer::HandlerFn McpServer::build_handler(
                         }
                         canon = *operator_subject;
                     }
-                    if (tool_name == "submit_outbound_request") {
+                    // submit_outbound_request_batch: the same order, over every item of the batch
+                    // (outbound_submit_batch_ticket.hpp). A batch whose items are all stored
+                    // already is answered with them and needs no ticket.
+                    if (is_outbound_submit) {
                         namespace ob = yuzu::server::outbound;
                         if (!perm_fn(req, res, "OutboundRequest", "Execute"))
                             return;
                         const std::string submit_cid =
                             yuzu::server::detail::ensure_correlation_id(res);
-                        const auto gate = ob::evaluate_submit_gate(
-                            args, session->username, tool_deps_.outbound_request_ports);
-                        if (const auto* refusal = std::get_if<ob::GateRefusal>(&gate)) {
+                        const auto refuse_gate = [&](const ob::GateRefusal* refusal) {
                             const bool audit_ok = mcp_audit(
                                 refusal->caller_fault ? "denied" : "failure",
                                 "reason=" + refusal->reason + " correlation_id=" + submit_cid);
@@ -11922,24 +11987,53 @@ McpServer::HandlerFn McpServer::build_handler(
                                                      refusal->retry_after_ms, submit_cid, audit_ok,
                                                      refusal->reason),
                                             "application/json");
-                            return;
+                        };
+                        if (tool_name == "submit_outbound_request_batch") {
+                            const auto gate = ob::evaluate_batch_gate(
+                                args, session->username, tool_deps_.outbound_request_ports);
+                            if (const auto* refusal = std::get_if<ob::GateRefusal>(&gate)) {
+                                refuse_gate(refusal);
+                                return;
+                            }
+                            if (const auto* existing = std::get_if<ob::BatchGateExisting>(&gate)) {
+                                auto view = ob::batch_view(existing->outcome);
+                                if (!mcp_audit(
+                                        "success",
+                                        "items=" +
+                                            std::to_string(existing->outcome.entries.size()) +
+                                            " existing=all correlation_id=" + submit_cid))
+                                    view["audit_persisted"] = false;
+                                res.set_content(
+                                    success_response(
+                                        id, tool_result(view.dump(), ob::kMcpBatchOutputSchema)),
+                                    "application/json");
+                                return;
+                            }
+                            canon = std::get<ob::GateProceed>(gate).subject;
+                        } else {
+                            const auto gate = ob::evaluate_submit_gate(
+                                args, session->username, tool_deps_.outbound_request_ports);
+                            if (const auto* refusal = std::get_if<ob::GateRefusal>(&gate)) {
+                                refuse_gate(refusal);
+                                return;
+                            }
+                            if (const auto* existing = std::get_if<ob::GateExisting>(&gate)) {
+                                nlohmann::json existing_body{
+                                    {"request_id", existing->request_id},
+                                    {"state", std::string{ob::state_name(existing->state)}},
+                                    {"existing", true}};
+                                if (!mcp_audit("success",
+                                               "request_id=" + existing->request_id +
+                                                   " existing=true correlation_id=" + submit_cid))
+                                    existing_body["audit_persisted"] = false;
+                                res.set_content(
+                                    success_response(id, tool_result(existing_body.dump(),
+                                                                     ob::kMcpSubmitOutputSchema)),
+                                    "application/json");
+                                return;
+                            }
+                            canon = std::get<ob::GateProceed>(gate).subject;
                         }
-                        if (const auto* existing = std::get_if<ob::GateExisting>(&gate)) {
-                            nlohmann::json existing_body{
-                                {"request_id", existing->request_id},
-                                {"state", std::string{ob::state_name(existing->state)}},
-                                {"existing", true}};
-                            if (!mcp_audit("success",
-                                           "request_id=" + existing->request_id +
-                                               " existing=true correlation_id=" + submit_cid))
-                                existing_body["audit_persisted"] = false;
-                            res.set_content(
-                                success_response(id, tool_result(existing_body.dump(),
-                                                                 ob::kMcpSubmitOutputSchema)),
-                                "application/json");
-                            return;
-                        }
-                        canon = std::get<ob::GateProceed>(gate).subject;
                     }
                     // #2437: the two bounds the CLOSED subset cannot express
                     // (params key count, params key length) get checked HERE
@@ -12723,7 +12817,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     // replay_outbound_request and preview_outbound_request name theirs too: the
                     // approval covers this one action on this request, with these arguments.
                     const std::string mint_remediation =
-                        tool_name == "submit_outbound_request"
+                        is_outbound_submit
                             ? std::string{yuzu::server::outbound::kApproverRemediation}
                         : tool_name == "deploy_guardian_baseline"
                             ? std::string{yuzu::server::outbound::kBaselineDeployApproverRemediation}
@@ -13009,16 +13103,16 @@ McpServer::HandlerFn McpServer::build_handler(
                             "application/json");
                         return;
                     }
-                    // submit_outbound_request: the same tool and principal, an unspent ticket, but
-                    // a different subject: the arguments (the payload, the caller key or the
+                    // The two outbound submit tools: the same tool and principal, an unspent
+                    // ticket, but a different subject: the arguments (the payload, the caller key or the
                     // lifetime) changed after the approval was requested. Told apart from an
                     // ordinary mismatch for the principal who requested the ticket only, while it
                     // is unspent, as for the effect move above. The ticket is not consumed.
-                    if (tool_name == "submit_outbound_request" && appr &&
-                        appr->definition_id == definition_id &&
+                    if (is_outbound_submit && appr && appr->definition_id == definition_id &&
                         appr->submitted_by == session->username && appr->consumed_at == 0 &&
                         (appr->status == "pending" || appr->status == "approved") &&
-                        yuzu::server::outbound::is_submit_subject(appr->scope_expression) &&
+                        (yuzu::server::outbound::is_submit_subject(appr->scope_expression) ||
+                         yuzu::server::outbound::is_batch_subject(appr->scope_expression)) &&
                         appr->scope_expression != canon) {
                         const std::string changed_cid =
                             yuzu::server::detail::ensure_correlation_id(res);
@@ -13087,17 +13181,30 @@ McpServer::HandlerFn McpServer::build_handler(
                             "application/json");
                         return;
                     }
-                    // submit_outbound_request: the lifetime is counted from the creation of the
-                    // approval, so an approval older than the lifetime asked for is refused HERE,
+                    // The two outbound submit tools: the lifetime is counted from the creation of
+                    // the approval, so an approval older than the lifetime asked for is refused HERE,
                     // before the ticket is consumed, from the creation time of the approval read
                     // above (not a second read after the consume). The lifetime that remains is
                     // handed to the handler. An already-spent ticket is left to the uniform
                     // replay refusal at the consume.
-                    if (tool_name == "submit_outbound_request" && appr->consumed_at == 0) {
+                    if (is_outbound_submit && appr->consumed_at == 0) {
                         namespace ob = yuzu::server::outbound;
                         const std::string ttl_cid =
                             yuzu::server::detail::ensure_correlation_id(res);
-                        const auto parsed = ob::parse_submit_arguments(args);
+                        const auto parsed =
+                            [&]() -> std::expected<std::chrono::seconds, ob::ArgumentFault> {
+                            if (tool_name == "submit_outbound_request_batch") {
+                                const auto batch = ob::parse_batch(args, ob::kMcpBatchLimits);
+                                if (!batch)
+                                    return std::unexpected(ob::ArgumentFault{
+                                        batch.error().reason, batch.error().message});
+                                return batch->ttl.value_or(ob::kMcpMaxTtl);
+                            }
+                            const auto one = ob::parse_submit_arguments(args);
+                            if (!one)
+                                return std::unexpected(one.error());
+                            return ob::requested_ttl(*one);
+                        }();
                         if (!parsed) {
                             // The gate accepted these arguments a moment ago: failing here is a
                             // fault, and nothing is consumed.
@@ -13119,7 +13226,7 @@ McpServer::HandlerFn McpServer::build_handler(
                                                std::chrono::system_clock::now().time_since_epoch())
                                                .count();
                         const auto left =
-                            ob::remaining_ttl(ob::requested_ttl(*parsed),
+                            ob::remaining_ttl(*parsed,
                                               std::chrono::seconds{now_s - appr->submitted_at});
                         if (!left) {
                             const bool audit_ok = mcp_audit(
@@ -15544,7 +15651,7 @@ McpServer::HandlerFn McpServer::build_handler(
             // Each tool returns field for field what its REST route returns in `data`, because
             // both call the SAME function (software_lifecycle_api.cpp, software_curation_api.cpp):
             // the same gate, limits, refusals and audit rows. The gate is the GLOBAL Inventory
-            // pair the REST routes take (perm_fn: Read for the three reads, Write for the five
+            // pair the REST routes take (perm_fn: Read for the four reads, Write for the six
             // writes), after the tier check; a service-scoped token is refused by the generic C8
             // gate (every row is the default `denied` class), as REST refuses it. Handler order:
             // tier, permission, store wired, strict arguments, then the shared function. The domain
@@ -15556,7 +15663,9 @@ McpServer::HandlerFn McpServer::build_handler(
                 tool_name == "get_software_normalization_status" ||
                 tool_name == "list_software_curation_queue" ||
                 tool_name == "curate_software_alias" || tool_name == "reject_software_curation" ||
-                tool_name == "replace_software_normalization_pack") {
+                tool_name == "replace_software_normalization_pack" ||
+                tool_name == "list_software_products" ||
+                tool_name == "set_software_product_governance") {
                 namespace sla = software_lifecycle_api;
                 namespace sua = software_curation_api;
                 namespace sra = software_read_api;
@@ -15567,6 +15676,8 @@ McpServer::HandlerFn McpServer::build_handler(
                                   kMaxPackBytes == 1048576 && kMaxFieldBytes == 256 &&
                                   kCurationQueueMaxLimit == 500 &&
                                   curation_keys::kMaxKeyBytes == 2402 &&
+                                  sua::kProductListMaxLimit == 10000 &&
+                                  sua::kMaxNormKeyBytes == 770 &&
                                   (curation_keys::kMaxKeyBytes + 2) / 3 * 4 == 3204 &&
                                   (curation_keys::kMaxKeyBytes + 24 + 2) / 3 * 4 == 3236 &&
                                   kLifecycleImportFormatTokens.size() == 2 &&
@@ -15601,6 +15712,8 @@ McpServer::HandlerFn McpServer::build_handler(
                                                                {AT::kString, "approval_id", 0, 128}};
                 static constexpr sra::ArgSpec kPackArgs[] = {{AT::kString, "content", 0, kMaxPackBytes},
                                                              {AT::kString, "approval_id", 0, 128}};
+                static constexpr sra::ArgSpec kProductListArgs[] = {
+                    {AT::kInt, "limit", 1, sua::kProductListMaxLimit}};
                 // The ticket-gated tool that takes no other argument: the recall carries the
                 // ticket id, so a strict check that refused it would make every ticket unredeemable.
                 static constexpr sra::ArgSpec kTicketOnlyArgs[] = {{AT::kString, "approval_id", 0, 128}};
@@ -15769,6 +15882,27 @@ McpServer::HandlerFn McpServer::build_handler(
                     }
                     finish_curation(sua::reject(product_registry_store_, *key, audit_sink),
                                     std::string{});
+                } else if (tool_name == "list_software_products") {
+                    if (!strict(kProductListArgs))
+                        return;
+                    const bool has_limit = args.is_object() && args.contains("limit");
+                    const std::string limit_text =
+                        has_limit ? std::to_string(args["limit"].get<std::int64_t>()) : std::string{};
+                    finish_curation(
+                        sua::list_products(product_registry_store_,
+                                           has_limit ? std::optional<std::string_view>{limit_text}
+                                                     : std::nullopt),
+                        std::string{});
+                } else if (tool_name == "set_software_product_governance") {
+                    // No strict() here: it knows no boolean, and the shared function refuses an
+                    // unknown or mistyped field itself, audited as REST is. The ticket id of an
+                    // approved recall is not one of its fields.
+                    nlohmann::json body = args;
+                    if (body.is_object())
+                        body.erase("approval_id");
+                    finish_curation(
+                        sua::set_governance(product_registry_store_, body, audit_sink),
+                        "norm_key=" + audit_token(param_str(args, "norm_key").substr(0, 64)));
                 } else {
                     // replace_software_normalization_pack
                     if (!strict(kPackArgs))
@@ -38064,16 +38198,20 @@ McpServer::HandlerFn McpServer::build_handler(
                     const bool permanent =
                         yuzu::server::detail::classify_engine_store_error(result.error()) ==
                         yuzu::server::detail::EngineStoreErrorClass::PermanentStoreFault;
+                    const bool ineligible = result.error() == kIssuanceBearerIneligibleMsg;
                     bool audit_ok = true;
                     if (refused || retryable || permanent)
-                        audit_ok = audit_fn(
-                            req, "api_token.create", refused ? "denied" : "failure", "ApiToken",
-                            name,
-                            refused     ? "issuance_refused"
-                            : permanent ? "store_rejected"
-                                        : "store_unavailable");
+                        audit_ok = audit_fn(req, "api_token.create", refused ? "denied" : "failure",
+                                            "ApiToken", name,
+                                            ineligible  ? kAuditDetailBearerNotAdminEligible
+                                            : refused   ? "issuance_refused"
+                                            : permanent ? "store_rejected"
+                                                        : "store_unavailable");
                     res.set_content(
-                        a4_error(code, refused ? std::string(kIssuanceRefusedMsg) : result.error(),
+                        a4_error(code,
+                                 ineligible ? std::string(kIssuanceBearerIneligibleMsg)
+                                 : refused  ? std::string(kIssuanceRefusedMsg)
+                                            : result.error(),
                                  retryable ? "retry the request" : std::string_view{},
                                  /*retry_after_ms=*/retryable ? mcp::kMcpStoreFaultRetryMs : -1, {},
                                  audit_ok),

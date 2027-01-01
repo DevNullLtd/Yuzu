@@ -562,7 +562,6 @@ SESSION_BRIDGE_ALLOWLIST = {
 # Pre-existing sites, frozen by file AND token (a new token in the same file still fails). None is
 # session IPC: each reads an OS-owned service through a client the file already shipped.
 SESSION_GRANDFATHERED = {
-    "agents/shared/macos_console_user.hpp": frozenset({"asuser"}),  # launchctl asuser argv word
     "agents/plugins/firewall/src/firewall_snapshot_reader.hpp": frozenset({"AF_UNIX", "sockaddr_un"}),
     "agents/plugins/firewall/src/firewall_plugin.cpp": frozenset({"sockaddr_un"}),  # sun_path static_assert
     "agents/plugins/printing/src/printing_plugin.cpp": frozenset({"AF_UNIX"}),  # CUPS socket client
@@ -1256,7 +1255,7 @@ def run_selftest():
             "agents/core/src/win_session_task.cpp": "void b() { task->RunEx(0); }\n",
             "agents/core/src/main.cpp": "void c() { register_session_task(0); }\n",
             "agents/plugins/printing/src/printing_plugin.cpp": "void d() { cli.set_address_family(AF_UNIX); }\n",
-            "agents/shared/macos_console_user.hpp": 'const char* e = "asuser";\n',
+            "agents/plugins/firewall/src/firewall_plugin.cpp": "static_assert(sizeof(sockaddr_un) > 0);\n",
             "agents/core/src/mac_session_trigger.cpp": "void t() { kick_session_helper(1, d); }\n",
             "agents/core/src/session_bridge_mac.mm":
                 "void u() { xpc_connection_create_mach_service(n, q, 1); kick_session_helper(1, d); }\n",
@@ -1284,7 +1283,8 @@ def run_selftest():
             ("agents/core/src/session_unix_channel.hpp", "int c = socket(AF_UNIX, 1, 0);\n", "AF_UNIX"),
             ("agents/core/src/session_helper.cpp", "void h() { dial_rendezvous(d, 1, b); }\n",
              "dial_rendezvous"),
-            ("agents/shared/macos_console_user.hpp", 'const char* e = "kickstart";\n', "kickstart"),
+            ("agents/plugins/firewall/src/firewall_plugin.cpp", 'const char* e = "kickstart";\n', "kickstart"),
+            ("agents/shared/macos_console_user.hpp", 'const char* e = "asuser";\n', "asuser"),
             ("agents/plugins/printing/src/printing_plugin.cpp",
              "void m() { xpc_connection_create_mach_service(n, q, 0); }\n",
              "xpc_connection_create_mach_service"),

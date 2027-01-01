@@ -196,7 +196,7 @@ struct ToolCallContext {
     // test contexts built from nine values still compile. nullptr means "not
     // wired" and a handler that needs it must answer an internal error.
     const ToolDeps* deps = nullptr;
-    // submit_outbound_request only: the lifetime that remains of the requested one when the
+    // The two outbound submit tools only: the lifetime that remains of the requested one when the
     // approval is used, worked out by the approval gate BEFORE it consumed the ticket. Empty for
     // every other call, and for a call that carried no approval.
     std::optional<std::chrono::seconds> submit_remaining_ttl{};
@@ -306,6 +306,7 @@ std::span<const ToolRecord> containment_tool_records();
 std::span<const ToolRecord> crypto_tool_records();
 std::span<const ToolRecord> dex_tool_records();
 std::span<const ToolRecord> outbound_tool_records();
+std::span<const ToolRecord> outbound_packs_tool_records();
 std::span<const ToolRecord> guardian_baseline_tool_records();
 
 } // namespace yuzu::server::mcp

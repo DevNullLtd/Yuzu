@@ -17,9 +17,11 @@
 #include <yuzu/secure_zero.hpp>
 
 #include "bounded_resolver.hpp"
+#include "outbound_credential_trial.hpp" // TrialResult
 #include "outbound_destination_guard.hpp"
 #include "outbound_pack.hpp"
 #include "outbound_strict_json.hpp"
+#include "outbound_tls.hpp"
 #include "outbound_url_policy.hpp"
 #include "web_utils.hpp" // audit_token
 
@@ -37,7 +39,8 @@ constexpr std::size_t kAuditSlugBytes = 64;
     return std::unexpected(BodyFault{message});
 }
 
-/// Zeroes every string of the parsed credential object when the read ends, whatever it answered.
+/// Zeroes every string of the parsed credential object, and the parsed `tls.ca_pem`,
+/// `tls.client_cert_pem` and `tls.client_key` text, when the read ends, whatever it answered.
 struct WipeCredential {
     json& doc;
     explicit WipeCredential(json& d) : doc(d) {}
@@ -47,6 +50,14 @@ struct WipeCredential {
     void wipe() noexcept {
         if (!doc.is_object())
             return;
+        if (const auto tls = doc.find("tls"); tls != doc.end() && tls->is_object()) {
+            for (const char* member : {"ca_pem", "client_cert_pem", "client_key"}) {
+                if (const auto it = tls->find(member); it != tls->end()) {
+                    if (auto* text = it->get_ptr<std::string*>())
+                        ::yuzu::secure_zero(*text);
+                }
+            }
+        }
         const auto it = doc.find("credential");
         if (it == doc.end())
             return;
@@ -243,6 +254,267 @@ read_oauth(const json& object, const std::string& connection_host) {
     return out;
 }
 
+// The texts below name the limits of outbound_tls.hpp; these checks keep them true.
+static_assert(kMaxCaBundleBytes == 24u * 1024 && kMaxCaCertificates == 12 && kMaxSpkiPins == 8 &&
+                  kSpkiPinChars == 44,
+              "the tls refusal texts state these limits");
+
+static_assert(kMaxClientChainBytes == 12u * 1024 && kMaxClientChainCertificates == 4 &&
+                  kMaxClientKeyNameChars == 64,
+              "the client certificate refusal texts state these limits");
+
+// The largest legal body, written compactly: the newline escapes of a PEM text add at most one byte
+// per 27 (the shortest line), a definition entry is 159 bytes (two 64-character names), the
+// credential and the OAuth values are counted at two bytes a character, and 2 KiB is left for keys
+// and punctuation. The figure leaves out blank lines and narrow line wrapping inside the PEM texts,
+// which the readers accept; for those the body cap is the limit. It must stay under the cap the
+// pre-routing check applies.
+constexpr std::size_t kLargestLegalBodyBytes =
+    kMaxCaBundleBytes + kMaxCaBundleBytes / 27 + kMaxClientChainBytes + kMaxClientChainBytes / 27 +
+    kMaxSpkiPins * (kSpkiPinChars + 3) + kMaxClientKeyNameChars + 4 +
+    kMaxAllowedDefinitions * 159 + 2 * (kMaxCredentialUserBytes + kMaxCredentialSecretBytes) +
+    2 * kMaxHostBytes + kMaxPathPrefixBytes + kMaxTokenPathBytes + kMaxOAuthScopeBytes +
+    kMaxOAuthExtraFields * (kMaxOAuthFieldNameBytes + 2 * kMaxOAuthFieldValueBytes) + 384 + 2048;
+static_assert(kLargestLegalBodyBytes <= kConnectionBodyMaxBytes,
+              "the largest legal connection body, without blank lines or narrow line wrapping in "
+              "the PEM texts, must fit the body cap; the cap is the limit for those");
+
+/// The fixed text of a CA bundle that canonical_ca_bundle refused. It names the field and the rule,
+/// never the value.
+[[nodiscard]] std::string_view ca_fault_text(TlsFault fault) noexcept {
+    switch (fault) {
+    case TlsFault::CaTooLarge:
+        return "tls.ca_pem is limited to 24576 bytes";
+    case TlsFault::CaTooMany:
+        return "tls.ca_pem is limited to 12 certificates";
+    case TlsFault::CaNotAuthority:
+        return "tls.ca_pem holds a certificate that is not a certificate authority";
+    case TlsFault::CaNotCertificates:
+    case TlsFault::PinMalformed:
+    case TlsFault::PinDuplicate:
+    case TlsFault::PinsTooMany:
+    case TlsFault::ClientChainTooLarge:
+    case TlsFault::ClientChainNotCertificates:
+    case TlsFault::ClientChainTooMany:
+    case TlsFault::ClientCertificateUnusable:
+    case TlsFault::ClientChainOrder:
+    case TlsFault::ClientKeyName:
+    case TlsFault::ClientPairIncomplete:
+    case TlsFault::NotCanonical:
+    case TlsFault::Empty:
+    case TlsFault::kCount:
+        break;
+    }
+    return "tls.ca_pem must hold only PEM certificates";
+}
+
+/// The fixed text of a pin list that canonical_pins refused.
+[[nodiscard]] std::string_view pin_fault_text(TlsFault fault) noexcept {
+    switch (fault) {
+    case TlsFault::PinDuplicate:
+        return "tls.spki_pins names a pin twice";
+    case TlsFault::PinsTooMany:
+        return "tls.spki_pins is limited to 8 entries";
+    case TlsFault::CaTooLarge:
+    case TlsFault::CaNotCertificates:
+    case TlsFault::CaTooMany:
+    case TlsFault::CaNotAuthority:
+    case TlsFault::PinMalformed:
+    case TlsFault::ClientChainTooLarge:
+    case TlsFault::ClientChainNotCertificates:
+    case TlsFault::ClientChainTooMany:
+    case TlsFault::ClientCertificateUnusable:
+    case TlsFault::ClientChainOrder:
+    case TlsFault::ClientKeyName:
+    case TlsFault::ClientPairIncomplete:
+    case TlsFault::NotCanonical:
+    case TlsFault::Empty:
+    case TlsFault::kCount:
+        break;
+    }
+    return "tls.spki_pins entries must each be the Base64 text of a SHA-256 value (44 characters)";
+}
+
+/// The fixed text of a client certificate or key name that the text checks refused. It names the
+/// field and the limit, never the value.
+[[nodiscard]] std::string_view client_fault_text(TlsFault fault) noexcept {
+    switch (fault) {
+    case TlsFault::ClientChainTooLarge:
+        return "tls.client_cert_pem is limited to 12288 bytes";
+    case TlsFault::ClientChainTooMany:
+        return "tls.client_cert_pem is limited to 4 certificates";
+    case TlsFault::ClientCertificateUnusable:
+        return "tls.client_cert_pem: the first certificate must be allowed for client use and hold "
+               "an RSA key of 2048 bits or more, an EC key on P-256, P-384 or P-521, or an Ed25519 "
+               "key; no certificate that is not self-signed may be signed with SHA-1 or MD5";
+    case TlsFault::ClientChainOrder:
+        return "tls.client_cert_pem must hold the certificate first, then each certificate "
+               "authority that issued the one before it";
+    case TlsFault::ClientKeyName:
+        return "tls.client_key must be a name of 1 to 64 characters from a-z, 0-9, - and _, "
+               "starting with a letter or a digit";
+    case TlsFault::ClientPairIncomplete:
+        return "tls.client_cert_pem and tls.client_key must be sent together";
+    case TlsFault::CaTooLarge:
+    case TlsFault::CaNotCertificates:
+    case TlsFault::CaTooMany:
+    case TlsFault::CaNotAuthority:
+    case TlsFault::PinMalformed:
+    case TlsFault::PinDuplicate:
+    case TlsFault::PinsTooMany:
+    case TlsFault::NotCanonical:
+    case TlsFault::Empty:
+    case TlsFault::ClientChainNotCertificates:
+    case TlsFault::kCount:
+        break;
+    }
+    return "tls.client_cert_pem must hold only PEM certificates";
+}
+
+/// The `tls` member of a body: nullopt for null (no settings), else the settings with the bundle
+/// and the pins in their canonical form. Whether at least one member differs from its default is
+/// validate_tls's to say. A refusal never repeats a value.
+[[nodiscard]] std::expected<std::optional<TlsSettings>, BodyFault> read_tls(const json& value) {
+    if (value.is_null())
+        return std::optional<TlsSettings>{};
+    if (!value.is_object() ||
+        !only_keys(value, {"ca_pem", "spki_pins", "min_version", "client_cert_pem", "client_key"}))
+        return std::unexpected(
+            BodyFault{"tls must be null or an object with optional ca_pem, spki_pins, min_version, "
+                      "client_cert_pem and client_key"});
+    TlsSettings settings;
+
+    if (value.contains("ca_pem")) {
+        const auto* pem = string_at(value, "ca_pem");
+        if (pem == nullptr)
+            return std::unexpected(BodyFault{"tls.ca_pem must be a string"});
+        // An empty bundle is the default: the operating system's trust store.
+        if (!pem->empty()) {
+            auto canonical = canonical_ca_bundle(*pem);
+            if (!canonical)
+                return std::unexpected(BodyFault{ca_fault_text(canonical.error())});
+            settings.ca_pem = std::move(*canonical);
+        }
+    }
+
+    if (const auto it = value.find("spki_pins"); it != value.end()) {
+        constexpr std::string_view kShape = "tls.spki_pins must be a list of strings";
+        if (!it->is_array())
+            return std::unexpected(BodyFault{kShape});
+        // Bounded here so the list is never built past the limit canonical_pins applies.
+        if (it->size() > kMaxSpkiPins)
+            return std::unexpected(BodyFault{pin_fault_text(TlsFault::PinsTooMany)});
+        std::vector<std::string> pins;
+        for (const auto& entry : *it) {
+            const auto* pin = entry.get_ptr<const std::string*>();
+            if (pin == nullptr)
+                return std::unexpected(BodyFault{kShape});
+            pins.push_back(*pin);
+        }
+        auto canonical = canonical_pins(std::move(pins));
+        if (!canonical)
+            return std::unexpected(BodyFault{pin_fault_text(canonical.error())});
+        settings.spki_pins = std::move(*canonical);
+    }
+
+    if (value.contains("min_version")) {
+        const auto* text = string_at(value, "min_version");
+        const auto floor = text == nullptr ? std::nullopt : tls_floor_from_name(*text);
+        if (!floor)
+            return std::unexpected(BodyFault{"tls.min_version must be 1.2 or 1.3"});
+        settings.min_version = *floor;
+    }
+
+    if (value.contains("client_cert_pem")) {
+        const auto* pem = string_at(value, "client_cert_pem");
+        if (pem == nullptr)
+            return std::unexpected(BodyFault{"tls.client_cert_pem must be a string"});
+        if (!pem->empty()) {
+            auto canonical = canonical_client_chain(*pem);
+            if (!canonical)
+                return std::unexpected(BodyFault{client_fault_text(canonical.error())});
+            settings.client_cert_pem = std::move(*canonical);
+        }
+    }
+    if (value.contains("client_key")) {
+        const auto* key = string_at(value, "client_key");
+        if (key == nullptr)
+            return std::unexpected(BodyFault{"tls.client_key must be a string"});
+        if (!key->empty() && !is_client_key_name(*key))
+            return std::unexpected(BodyFault{client_fault_text(TlsFault::ClientKeyName)});
+        settings.client_key = *key;
+    }
+    // Both or neither: a certificate with no key, or a key with no certificate, is no identity.
+    if (settings.client_cert_pem.empty() != settings.client_key.empty())
+        return std::unexpected(BodyFault{client_fault_text(TlsFault::ClientPairIncomplete)});
+    return std::optional<TlsSettings>{std::move(settings)};
+}
+
+/// The client certificate of `tls`, or nullopt when it has none or it cannot be read.
+[[nodiscard]] std::optional<ClientCertificateInfo> client_info(const TlsSettings& tls) {
+    if (tls.client_cert_pem.empty())
+        return std::nullopt;
+    return describe_client_certificate(tls.client_cert_pem);
+}
+
+/// What a REST read shows of the settings: null for none, else the bundle (public data), one entry
+/// per certificate of it, the pins and the floor.
+[[nodiscard]] json tls_json(const std::optional<TlsSettings>& tls) {
+    if (!tls)
+        return json(nullptr);
+    json certificates = json::array();
+    for (const auto& info : describe_ca_bundle(tls->ca_pem))
+        certificates.push_back(json{{"sha256", info.sha256}, {"not_after", info.not_after}});
+    const auto client = client_info(*tls);
+    return json{{"ca_pem", tls->ca_pem},
+                {"ca_certificates", std::move(certificates)},
+                {"spki_pins", tls->spki_pins},
+                {"min_version", std::string{name(tls->min_version)}},
+                {"client_cert_pem", tls->client_cert_pem},
+                {"client_certificate",
+                 client ? json{{"sha256", client->sha256},
+                               {"not_before", client->not_before},
+                               {"not_after", client->not_after}}
+                        : json(nullptr)},
+                {"client_key", tls->client_key}};
+}
+
+/// What the MCP projection shows: whether a custom bundle is set, how many pins, the floor, whether
+/// a client certificate is set and when it ends. No certificate text, key name and no pin.
+[[nodiscard]] json tls_projection(const std::optional<TlsSettings>& tls) {
+    if (!tls)
+        return json(nullptr);
+    const auto client = client_info(*tls);
+    return json{{"custom_ca", !tls->ca_pem.empty()},
+                {"spki_pins", tls->spki_pins.size()},
+                {"min_version", std::string{name(tls->min_version)}},
+                {"client_certificate", tls->has_client_certificate()},
+                {"client_certificate_not_after", client ? json(client->not_after) : json(nullptr)}};
+}
+
+/// `none`, or `ca:<n>,pins:<n>,min:<v>,trust:<16 hex>`: the certificate count, the pin count, the
+/// floor and the start of the trust digest, which moves with every change of the bundle or the
+/// pins. With a client certificate it ends `,client_cert:<16 hex>,client_key:<name>,
+/// client_cert_not_after:<epoch>`: the start of the certificate's SHA-256, the key's name and the
+/// expiry. No certificate text and no pin. `unknown` stands for a value that cannot be computed.
+[[nodiscard]] std::string tls_audit_words(const std::optional<TlsSettings>& tls) {
+    if (!tls)
+        return "none";
+    const auto certificates = describe_ca_bundle(tls->ca_pem).size();
+    const auto digest = tls_trust_digest(*tls);
+    std::string out = "ca:" + std::to_string(certificates) +
+                      ",pins:" + std::to_string(tls->spki_pins.size()) +
+                      ",min:" + std::string{name(tls->min_version)} +
+                      ",trust:" + (digest ? digest->substr(0, 16) : std::string{"unknown"});
+    if (tls->has_client_certificate()) {
+        const auto client = client_info(*tls);
+        out += ",client_cert:" + (client ? client->sha256.substr(0, 16) : std::string{"unknown"}) +
+               ",client_key:" + audit_token(tls->client_key) + ",client_cert_not_after:" +
+               (client ? std::to_string(client->not_after) : std::string{"unknown"});
+    }
+    return out;
+}
+
 [[nodiscard]] json definitions_json(const std::vector<DefinitionRef>& refs) {
     json out = json::array();
     for (const auto& ref : refs)
@@ -289,7 +561,7 @@ std::expected<ConnectionRequest, BodyFault> parse_connection_body(std::string_vi
         const std::string_view key = item.key();
         if (key != "slug" && key != "host" && key != "port" && key != "path_prefix" &&
             key != "auth_scheme" && key != "api_key_header" && key != "allowed_definitions" &&
-            key != "credential" && key != "quota_group" && key != "oauth" &&
+            key != "credential" && key != "quota_group" && key != "oauth" && key != "tls" &&
             !(replace && key == "revision"))
             return refuse("the body holds an unknown field");
     }
@@ -341,6 +613,14 @@ std::expected<ConnectionRequest, BodyFault> parse_connection_body(std::string_vi
         spec.oauth = std::move(*settings);
     } else if (oauth != doc.end()) {
         return refuse("oauth is only for auth_scheme oauth2_client_credentials");
+    }
+
+    if (const auto it = doc.find("tls"); it != doc.end()) {
+        auto tls = read_tls(*it);
+        if (!tls)
+            return std::unexpected(tls.error());
+        out.tls_stated = true;
+        spec.tls = std::move(*tls);
     }
 
     if (doc.contains("api_key_header")) {
@@ -445,6 +725,14 @@ std::expected<CredentialRequest, BodyFault> parse_credential_body(std::string_vi
     return out;
 }
 
+std::string_view client_identity_fault_text(ClientIdentityFault fault) noexcept {
+    return fault == ClientIdentityFault::CertificateExpired
+               ? "the client certificate is out of date: it has expired or is not yet valid"
+               : "the client key cannot be used: it is missing, unsafe, protected by a "
+                 "passphrase, not a supported key, not the key of the certificate, not usable by "
+                 "the TLS library with this certificate, or not read in time";
+}
+
 Refusal refusal_of(ConnectionError error) noexcept {
     using E = ConnectionError;
     const auto caller = [](int status, std::string_view message,
@@ -485,6 +773,23 @@ Refusal refusal_of(ConnectionError error) noexcept {
     case E::BadQuotaGroup:
         return caller(400, "quota_group must be empty or a lower-case identifier of at most 64 "
                            "characters");
+    case E::BadTls:
+        return caller(400, "tls settings are not valid: set a CA bundle, a pin, a client "
+                           "certificate or min_version 1.3, or send null");
+    case E::TlsRequired:
+        return caller(409, "the connection has TLS settings and the body does not state them",
+                      "send tls with the settings to keep, or null to remove them");
+    case E::BadClientKey:
+        return caller(400, "the client certificate or key cannot be used on this server");
+    case E::ClientKeyUnavailable:
+        return {409, "the client key of this connection cannot be used",
+                "put the key file the connection names on this server, readable by the server's "
+                "account only and matching the certificate, or replace the pair, then test again",
+                false, false};
+    case E::ClientCertificateExpired:
+        return {409,
+                "the client certificate of this connection has expired or is not yet valid",
+                "replace the connection with a current certificate, then test again", false, false};
     case E::SlugImmutable:
         return caller(400, "slug cannot be changed");
     case E::SlugTaken:
@@ -503,9 +808,10 @@ Refusal refusal_of(ConnectionError error) noexcept {
         // comes first in the advice: a discard drops a healthy staged credential.
         return {409, "the staged credential cannot be used; stage it again",
                 "if the encryption key was rotated on another server, make sure this server's keys "
-                "directory holds the new key file, restart this server and promote again; "
-                "otherwise check the connection's host and token endpoint, then stage the "
-                "credential again or discard it",
+                "directory holds the new key file, restart this server, then try again; "
+                "otherwise check the connection's host, token endpoint, CA bundle and key pins "
+                "against a trusted source before sending the credential again, then stage it "
+                "again or discard it",
                 false, false};
     case E::CurrentUnusable:
         // The key rotation comes first in the advice: a replace drops a healthy staged credential.
@@ -516,9 +822,24 @@ Refusal refusal_of(ConnectionError error) noexcept {
                 "nothing was staged",
                 "if the encryption key was rotated on another server, make sure this server's keys "
                 "directory holds the new key file, restart this server and stage again; otherwise "
-                "check the connection's host and token endpoint, then replace the connection with "
-                "its credential",
+                "check the connection's host, token endpoint, CA bundle and key pins against a "
+                "trusted source before sending the credential again, then replace the connection "
+                "with its credential",
                 false, false};
+    case E::TestNotSupported:
+        return caller(
+            409, "the connection's auth_scheme has no token endpoint to test a credential against");
+    case E::TestTooSoon:
+        // The retry time is the denial's own, which the route sets; this answer carries none.
+        return {429,
+                "a credential test of this connection ran within the last minute or is running",
+                "wait for the time given, then test again", false, true};
+    case E::TestBusy:
+        return {503,
+                "the server is already running as many credential tests as it allows",
+                {},
+                true,
+                false};
     case E::NotFound:
         return caller(404, "no such outbound connection");
     case E::StoreUnavailable:
@@ -528,7 +849,7 @@ Refusal refusal_of(ConnectionError error) noexcept {
         return store_unavailable;
     case E::DbError:
         return {503, "the outbound connection store failed",
-                "read the connection to see whether the change was applied", true, false};
+                "read the connection to see its current state", true, false};
     case E::kCount:
         break;
     }
@@ -599,6 +920,7 @@ nlohmann::json connection_view(const Connection& c, const DefinitionCatalogue& c
               {"allowed_definitions", std::move(allowed)},
               {"created_at", c.created_at},
               {"updated_at", c.updated_at}};
+    view["tls"] = tls_json(c.spec.tls);
     if (c.spec.auth == AuthScheme::OAuth2ClientCredentials)
         view["oauth"] = oauth_json(c.spec.oauth);
     return view;
@@ -611,19 +933,24 @@ nlohmann::json connection_projection(const Connection& c) {
                 {"auth_scheme", std::string{name(c.spec.auth)}},
                 {"origin", "https://" + host_port_of(c.spec)},
                 {"quota_group", c.spec.quota_group},
+                {"tls", tls_projection(c.spec.tls)},
                 {"allowed_definitions", definitions_json(c.spec.allowed)}};
 }
 
 std::string connection_audit_detail(std::string_view cid, const ConnectionSpec& spec,
                                     CredentialChange credential, const ConnectionSpec* before) {
-    const char* change = credential == CredentialChange::Set    ? "set"
-                         : credential == CredentialChange::Kept ? "kept"
-                                                                : "none";
+    const char* change = credential == CredentialChange::Set       ? "set"
+                         : credential == CredentialChange::Kept    ? "kept"
+                         : credential == CredentialChange::Removed ? "removed"
+                                                                   : "none";
     std::string out = "cid=" + std::string{cid} + " slug=" + audit_token(spec.slug) + " " +
                       url_audit_detail("https://" + host_port_of(spec) + spec.path_prefix) +
                       " auth=" + std::string{name(spec.auth)};
     if (spec.auth == AuthScheme::OAuth2ClientCredentials)
         out += oauth_audit_detail(spec.oauth);
+    out += " tls=" + tls_audit_words(spec.tls);
+    if (before != nullptr && before->tls != spec.tls)
+        out += " tls_before=" + tls_audit_words(before->tls);
     out += std::string{" credential="} + change +
            " definitions=" + std::to_string(spec.allowed.size()) +
            " quota_group=" + audit_token(spec.quota_group);
@@ -648,6 +975,24 @@ std::string credential_success_detail(std::string_view attempted,
                                       const CredentialNumbers& numbers) {
     return std::string{attempted} + " new_revision=" + std::to_string(numbers.revision) +
            " new_next_revision=" + std::to_string(numbers.next_revision);
+}
+
+std::string credential_test_detail(std::string_view attempted, const TrialResult& outcome) {
+    std::string out{attempted};
+    out += " test_result=";
+    out += outcome.result;
+    out += " status_class=";
+    out += outcome.status_class;
+    return out;
+}
+
+nlohmann::json credential_test_view(std::int64_t id, const CredentialNumbers& tested,
+                                    const TrialResult& outcome) {
+    return json{{"id", id},
+                {"revision", tested.revision},
+                {"next_revision", tested.next_revision},
+                {"result", std::string{outcome.result}},
+                {"status_class", std::string{outcome.status_class}}};
 }
 
 std::string refusal_audit_detail(std::string_view cid, std::string_view reason,

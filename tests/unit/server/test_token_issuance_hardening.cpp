@@ -1186,3 +1186,311 @@ TEST_CASE("issuance: opening the store a second time leaves the v5 backfill resu
     REQUIRE(PQntuples(v.get()) == 1);
     CHECK(std::atoi(PQgetvalue(v.get(), 0, 0)) >= 5);
 }
+
+// ── A bearer may not create a token of a higher class than its own ─────────
+
+namespace {
+
+// Mints a token through the unchecked interactive form and returns its stored row.
+ApiToken seed_token(ApiTokenStore& store, const std::string& principal, const std::string& name,
+                    int64_t expires_at, const std::string& scope = {},
+                    const std::string& tier = {}) {
+    REQUIRE(store.create_token(name, principal, expires_at, scope, tier).has_value());
+    return row_named(store, principal, name);
+}
+
+void check_bearer_ineligible(const std::expected<std::string, std::string>& r) {
+    REQUIRE_FALSE(r.has_value());
+    CHECK(r.error() == kIssuanceBearerIneligibleMsg);
+    CHECK(detail::classify_engine_store_error(r.error()) ==
+          detail::EngineStoreErrorClass::IssuanceRefused);
+}
+
+} // namespace
+
+TEST_CASE("issuance: a bearer that may not carry administrator authority cannot create a token "
+          "that may",
+          "[pg][token][issuance][eligibility]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::token_issuance_pg_template);
+    PgPool pool{{.conninfo = db.dsn(), .size = 6}};
+    ApiTokenStore store{pool};
+
+    const std::string principal = "oidc:olga-elig";
+    const int64_t now = now_s();
+    auto mint_as = [&](const ApiToken& bearer, int64_t expires_at, const std::string& scope = {},
+                       const std::string& tier = {}) {
+        return store.create_token_for(IssuanceCaller::bearer(bearer.token_id), "child", principal,
+                                      expires_at, scope, tier);
+    };
+    auto refused_and_nothing_written = [&](const ApiToken& bearer, int64_t expires_at) {
+        const auto before = all_rows(store, principal).size();
+        const auto counted = store.issuance_bearer_admin_ineligible();
+        check_bearer_ineligible(mint_as(bearer, expires_at));
+        CHECK(all_rows(store, principal).size() == before);
+        CHECK(store.issuance_bearer_admin_ineligible() == counted + 1);
+        CHECK(store.issuance_caller_invalid() == 0);
+    };
+
+    SECTION("a never-expiring bearer: an eligible target is refused, an ineligible one minted") {
+        const ApiToken bearer = seed_token(store, principal, "bearer", 0);
+        refused_and_nothing_written(bearer, now + 30 * kDay);
+        CHECK(mint_as(bearer, 0).has_value());
+        CHECK(mint_as(bearer, now + 91 * kDay).has_value());
+        CHECK(mint_as(bearer, now + 30 * kDay, "", "readonly").has_value());
+        CHECK(mint_as(bearer, now + 30 * kDay, "payments").has_value());
+        CHECK(store.issuance_bearer_admin_ineligible() == 1);
+    }
+    SECTION("a 91-day bearer: refused at the default limit, admitted with no limit") {
+        const ApiToken bearer = seed_token(store, principal, "bearer", now + 91 * kDay);
+        CHECK_FALSE(store.sso_admin_token_policy_wired());
+        refused_and_nothing_written(bearer, now + 30 * kDay);
+        store.set_sso_admin_token_policy(make_token_admin_policy(0));
+        CHECK(store.sso_admin_token_policy_wired());
+        CHECK(mint_as(bearer, now + 30 * kDay).has_value());
+    }
+    SECTION("authority switched off: no bearer creates a plain token, whatever either lifetime") {
+        const ApiToken perpetual = seed_token(store, principal, "perpetual", 0);
+        const ApiToken longer = seed_token(store, principal, "longer", now + 91 * kDay);
+        const ApiToken shorter = seed_token(store, principal, "shorter", now + 30 * kDay);
+        store.set_sso_admin_token_policy(make_token_admin_policy(-1));
+        for (const ApiToken* bearer : {&perpetual, &longer, &shorter}) {
+            refused_and_nothing_written(*bearer, now + 1 * kDay);
+            refused_and_nothing_written(*bearer, now + 91 * kDay);
+            refused_and_nothing_written(*bearer, 0);
+        }
+        CHECK(mint_as(shorter, now + 7 * kDay, "", "readonly").has_value());
+        CHECK(mint_as(shorter, now + 7 * kDay, "payments").has_value());
+    }
+    SECTION("the configured limit applies to both the target and the bearer") {
+        const ApiToken bearer = seed_token(store, principal, "bearer", now + 30 * kDay);
+        store.set_sso_admin_token_policy(make_token_admin_policy(7));
+        // Bearer over the limit: an eligible (in-limit) target is refused, a longer one is not.
+        refused_and_nothing_written(bearer, now + 5 * kDay);
+        CHECK(mint_as(bearer, now + 20 * kDay).has_value());
+    }
+    SECTION("an eligible bearer creates an eligible token") {
+        const ApiToken bearer = seed_token(store, principal, "bearer", now + 60 * kDay);
+        CHECK(mint_as(bearer, now + 30 * kDay).has_value());
+        CHECK(store.issuance_bearer_admin_ineligible() == 0);
+    }
+    SECTION("an admin-capable token created by a token may not outlive it") {
+        const ApiToken bearer = seed_token(store, principal, "bearer", now + 30 * kDay);
+        CHECK(mint_as(bearer, now + 30 * kDay).has_value()); // the same instant
+        refused_and_nothing_written(bearer, now + 30 * kDay + 1);
+        refused_and_nothing_written(bearer, now + 60 * kDay); // within the 90-day limit
+        // A token that cannot carry administrator authority is not held to it.
+        CHECK(mint_as(bearer, now + 60 * kDay, "payments").has_value());
+    }
+    SECTION("with no limit, an expiring token still cannot create a never-expiring one") {
+        store.set_sso_admin_token_policy(make_token_admin_policy(0));
+        const ApiToken expiring = seed_token(store, principal, "expiring", now + 30 * kDay);
+        refused_and_nothing_written(expiring, 0);
+        const ApiToken never = seed_token(store, principal, "never", 0);
+        CHECK(mint_as(never, 0).has_value());
+        CHECK(mint_as(never, now + 400 * kDay).has_value());
+    }
+    SECTION("a tiered or service-scoped bearer cannot create a plain token, only its own class") {
+        const ApiToken tiered =
+            seed_token(store, principal, "tiered", now + 30 * kDay, "", "supervised");
+        const ApiToken scoped = seed_token(store, principal, "scoped", now + 30 * kDay, "payments");
+        refused_and_nothing_written(tiered, now + 30 * kDay);
+        refused_and_nothing_written(scoped, now + 30 * kDay);
+        CHECK(mint_as(tiered, now + 30 * kDay, "", "supervised").has_value());
+        CHECK(mint_as(scoped, now + 30 * kDay, "payments").has_value());
+    }
+    SECTION("the bearer is judged on its lineage, not on created_at") {
+        const ApiToken bearer = seed_token(store, principal, "bearer", now + 10 * kDay);
+        set_instants(pool, bearer.token_id, now, now - 100 * kDay, now + 10 * kDay);
+        refused_and_nothing_written(bearer, now + 30 * kDay);
+    }
+    SECTION("a bearer with an untrusted lineage is ineligible even with no limit") {
+        store.set_sso_admin_token_policy(make_token_admin_policy(0));
+        const ApiToken bearer = seed_token(store, principal, "bearer", now + 30 * kDay);
+        set_instants(pool, bearer.token_id, now, now + 100 * kDay, now + 30 * kDay);
+        refused_and_nothing_written(bearer, now + 30 * kDay);
+    }
+    SECTION("an interactive caller is not subject to the rule") {
+        CHECK(store
+                  .create_token_for(IssuanceCaller::interactive(), "child", principal,
+                                    now + 30 * kDay)
+                  .has_value());
+        CHECK(store.issuance_bearer_admin_ineligible() == 0);
+    }
+}
+
+TEST_CASE("issuance: a bearer cannot rotate its way to a later-expiring administrator-capable "
+          "token",
+          "[pg][token][issuance][eligibility]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::token_issuance_pg_template);
+    PgPool pool{{.conninfo = db.dsn(), .size = 6}};
+    ApiTokenStore store{pool};
+
+    const std::string principal = "oidc:rita-rotate";
+    const int64_t now = now_s();
+    const ApiToken bearer = seed_token(store, principal, "bearer", now + 30 * kDay);
+    const auto rotate_as_bearer = [&](const std::string& target, std::optional<int64_t> expires) {
+        return store.rotate_token_for(IssuanceCaller::bearer(bearer.token_id), target, 7 * kDay,
+                                      now_s(), principal, "", "", expires);
+    };
+    const auto refused = [&](const std::string& target, std::optional<int64_t> expires) {
+        const auto before = all_rows(store, principal).size();
+        const auto counted = store.issuance_bearer_lifetime_refused();
+        const auto r = rotate_as_bearer(target, expires);
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error() == "no such token to rotate");
+        CHECK(all_rows(store, principal).size() == before);
+        CHECK(store.issuance_bearer_lifetime_refused() == counted + 1);
+    };
+
+    SECTION("a sibling that expires later") {
+        const ApiToken later = seed_token(store, principal, "later", now + 60 * kDay);
+        refused(later.token_id, std::nullopt);
+    }
+    SECTION("a later expiry asked for on itself") {
+        refused(bearer.token_id, now + 60 * kDay);
+    }
+    SECTION("authority switched off: a never-expiring sibling") {
+        const ApiToken perpetual = seed_token(store, principal, "perpetual", 0);
+        store.set_sso_admin_token_policy(make_token_admin_policy(-1));
+        refused(perpetual.token_id, std::nullopt);
+    }
+    SECTION("authority switched off: a later expiry asked for on itself") {
+        store.set_sso_admin_token_policy(make_token_admin_policy(-1));
+        refused(bearer.token_id, now + 200 * kDay);
+    }
+    SECTION("authority switched off: itself, expiry unchanged, still rotates") {
+        store.set_sso_admin_token_policy(make_token_admin_policy(-1));
+        CHECK(rotate_as_bearer(bearer.token_id, std::nullopt).has_value());
+    }
+    SECTION("authority switched off: re-serving an in-flight successor that expires later") {
+        const ApiToken sibling = seed_token(store, principal, "sibling", now + 30 * kDay);
+        set_instants(pool, bearer.token_id, now, now, now + 30 * kDay);
+        set_instants(pool, sibling.token_id, now, now, now + 30 * kDay);
+        REQUIRE(store
+                    .rotate_token(sibling.token_id, 7 * kDay, now_s(), principal, "", "",
+                                  now + 200 * kDay)
+                    .has_value());
+        store.set_sso_admin_token_policy(make_token_admin_policy(-1));
+        refused(sibling.token_id, std::nullopt);
+    }
+    SECTION("authority switched off: a later tiered sibling still rotates") {
+        const ApiToken tiered =
+            seed_token(store, principal, "tiered", now + 60 * kDay, "", "supervised");
+        store.set_sso_admin_token_policy(make_token_admin_policy(-1));
+        CHECK(rotate_as_bearer(tiered.token_id, std::nullopt).has_value());
+    }
+    SECTION("authority switched off: a later sibling over the default limit") {
+        const ApiToken later = seed_token(store, principal, "later", now + 200 * kDay);
+        store.set_sso_admin_token_policy(make_token_admin_policy(-1));
+        refused(later.token_id, std::nullopt);
+    }
+    SECTION("itself, expiry unchanged") {
+        CHECK(rotate_as_bearer(bearer.token_id, std::nullopt).has_value());
+    }
+    SECTION("re-serving an in-flight successor that expires later") {
+        const ApiToken sibling = seed_token(store, principal, "sibling", now + 30 * kDay);
+        // Same lineage as the bearer, so the lifetime rule admits it and only the expiry
+        // rule can refuse.
+        set_instants(pool, bearer.token_id, now, now, now + 30 * kDay);
+        set_instants(pool, sibling.token_id, now, now, now + 30 * kDay);
+        REQUIRE(store
+                    .rotate_token(sibling.token_id, 7 * kDay, now_s(), principal, "", "",
+                                  now + 60 * kDay)
+                    .has_value());
+        refused(sibling.token_id, std::nullopt);
+    }
+}
+
+TEST_CASE("issuance: a local principal's bearer is not subject to the eligibility refusal",
+          "[pg][token][issuance][eligibility]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::token_issuance_pg_template);
+    PgPool pool{{.conninfo = db.dsn(), .size = 6}};
+    ApiTokenStore store{pool};
+
+    const std::string principal = "pete-local";
+    const ApiToken bearer = seed_token(store, principal, "bearer", 0);
+    CHECK(store
+              .create_token_for(IssuanceCaller::bearer(bearer.token_id), "child", principal,
+                                now_s() + 30 * kDay)
+              .has_value());
+    CHECK(store.issuance_bearer_admin_ineligible() == 0);
+}
+
+TEST_CASE("issuance: the eligibility refusal judges the bearer row read under the lock",
+          "[pg][token][issuance][eligibility][isolation]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::token_issuance_pg_template);
+    PgPool pool{{.conninfo = db.dsn(), .size = 6}};
+    ApiTokenStore store{pool};
+
+    const std::string principal = "oidc:quinn-locked";
+    const int64_t now = now_s();
+    const ApiToken bearer = seed_token(store, principal, "bearer", now + 30 * kDay);
+    auto minted = run_parked(
+        store,
+        [&] {
+            return store.create_token_for(IssuanceCaller::bearer(bearer.token_id), "child",
+                                          principal, now + 30 * kDay);
+        },
+        [&] {
+            commit_on_separate_connection(
+                db.dsn(), "UPDATE api_token_store.api_tokens SET lifetime_origin_at = " +
+                              std::to_string(now - 365 * kDay) + " WHERE token_id = '" +
+                              bearer.token_id + "'");
+        });
+    check_bearer_ineligible(minted);
+    CHECK(all_rows(store, principal).size() == 1);
+}
+
+// Rotation carries no eligibility check of its own: the tier guard and the bearer lifetime rule
+// already keep a bearer from obtaining an eligible successor it could not have held.
+TEST_CASE("issuance: rotation gives an ineligible bearer no eligible credential it did not have",
+          "[pg][token][issuance][eligibility][rotation]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, yuzu::test::token_issuance_pg_template);
+    PgPool pool{{.conninfo = db.dsn(), .size = 6}};
+    ApiTokenStore store{pool};
+
+    const std::string principal = "oidc:rosa-rotate";
+    const int64_t now = now_s();
+    const ApiToken eligible = seed_token(store, principal, "eligible", now + 30 * kDay);
+    auto rotate_as = [&](const ApiToken& bearer, const ApiToken& target,
+                         const std::string& tier = {}, const std::string& scope = {}) {
+        return store.rotate_token_for(IssuanceCaller::bearer(bearer.token_id), target.token_id,
+                                      7 * kDay, now_s(), principal, tier, scope);
+    };
+    auto eligibility_of = [&](const std::string& raw) {
+        const ApiToken t = resolve(store, raw);
+        return token_admin_eligibility(t.principal_kind, t.principal_id, t.scope_service,
+                                       t.mcp_tier, t.lifetime_origin(), t.expires_at,
+                                       TokenAdminPolicy{});
+    };
+    auto refused = [&](const std::expected<std::string, std::string>& r) {
+        REQUIRE_FALSE(r.has_value());
+        CHECK(r.error() == "no such token to rotate");
+    };
+
+    SECTION("a never-expiring or 91-day bearer cannot rotate an eligible sibling") {
+        const ApiToken perpetual = seed_token(store, principal, "perpetual", 0);
+        const ApiToken longer = seed_token(store, principal, "longer", now + 91 * kDay);
+        refused(rotate_as(perpetual, eligible));
+        refused(rotate_as(longer, eligible));
+    }
+    SECTION("a tiered or service-scoped bearer cannot rotate a plain sibling") {
+        const ApiToken tiered =
+            seed_token(store, principal, "tiered", now + 30 * kDay, "", "supervised");
+        const ApiToken scoped = seed_token(store, principal, "scoped", now + 30 * kDay, "payments");
+        refused(rotate_as(tiered, eligible, "supervised"));
+        refused(rotate_as(scoped, eligible, "", "payments"));
+    }
+    SECTION("an ineligible bearer's own successor stays ineligible") {
+        const ApiToken longer = seed_token(store, principal, "longer", now + 91 * kDay);
+        auto succ = rotate_as(longer, longer);
+        REQUIRE(succ.has_value());
+        CHECK(eligibility_of(*succ) == TokenAdminEligibility::kLifetimeTooLong);
+    }
+    SECTION("an eligible bearer rotating a never-expiring sibling gets an ineligible successor") {
+        const ApiToken perpetual = seed_token(store, principal, "perpetual", 0);
+        auto succ = rotate_as(eligible, perpetual);
+        REQUIRE(succ.has_value());
+        CHECK(eligibility_of(*succ) == TokenAdminEligibility::kLifetimeUnbounded);
+    }
+}

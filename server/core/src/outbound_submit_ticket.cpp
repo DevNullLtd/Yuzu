@@ -29,9 +29,11 @@ constexpr std::array<std::string_view, 8> kArgumentKeys = {
     return std::unexpected(ArgumentFault{reason, message});
 }
 
+} // namespace
+
 /// `s` for display: control bytes and bytes outside ASCII become '_', so the text is one line of
 /// valid UTF-8 whatever was typed; cut at `clip` bytes with "..." appended.
-[[nodiscard]] std::string fold_for_subject(std::string_view s, std::size_t clip) {
+std::string fold_for_subject(std::string_view s, std::size_t clip) {
     std::string out;
     const bool cut = s.size() > clip;
     const std::size_t n = cut ? clip : s.size();
@@ -45,7 +47,7 @@ constexpr std::array<std::string_view, 8> kArgumentKeys = {
     return out;
 }
 
-[[nodiscard]] GateRefusal refusal_for(RequestError error) {
+GateRefusal refusal_for(RequestError error) {
     const SubmitRefusal r = submit_refusal_of(error);
     GateRefusal g;
     g.code = r.caller_fault ? GateCode::InvalidParams : GateCode::Internal;
@@ -57,7 +59,7 @@ constexpr std::array<std::string_view, 8> kArgumentKeys = {
     return g;
 }
 
-[[nodiscard]] GateRefusal refusal_for(const ArgumentFault& f) {
+GateRefusal refusal_for(const ArgumentFault& f) {
     GateRefusal g;
     g.code = GateCode::InvalidParams;
     g.reason = std::string{f.reason};
@@ -67,8 +69,6 @@ constexpr std::array<std::string_view, 8> kArgumentKeys = {
     g.caller_fault = true;
     return g;
 }
-
-} // namespace
 
 std::expected<SubmitArguments, ArgumentFault> parse_submit_arguments(const Json& arguments) {
     if (!arguments.is_object())

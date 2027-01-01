@@ -253,6 +253,8 @@ inline constexpr TwinRow kExpectedTwins[] = {
     {"curate_software_alias", "Inventory", "Write", false},
     {"reject_software_curation", "Inventory", "Write", false},
     {"replace_software_normalization_pack", "Inventory", "Write", false},
+    {"list_software_products", "Inventory", "Read", true},
+    {"set_software_product_governance", "Inventory", "Write", false},
     // SAM-21: the components lookup twin, pinned against GET /api/v1/inventory/software/components
     // (rest_api_v1.cpp: fleet_read_fn Inventory:Read), and the sync status twin, pinned against
     // GET /api/v1/hardware/sync/{execution_id} (hardware_routes.cpp). The status row is a READ
@@ -334,7 +336,7 @@ inline constexpr TwinRow kExpectedTwins[] = {
     {"get_rbac_enforcement", "Infrastructure", "Read", true},
     // The outbound connection reads: twins of GET /api/v1/outbound/connections[/{id}] and of
     // GET /api/v1/outbound/connections/health. MCP has no tool that changes a connection. The
-    // health read also needs OutboundRequest:Read, which its handler checks itself.
+    // health read also needs OutboundRequestAll:Read, which its handler checks itself.
     {"list_outbound_connections", "OutboundConnection", "Read", true},
     {"get_outbound_connection", "OutboundConnection", "Read", true},
     {"list_outbound_connection_health", "OutboundConnection", "Read", true},
@@ -342,6 +344,9 @@ inline constexpr TwinRow kExpectedTwins[] = {
     // /api/v1/outbound/requests[/{id}]. The submit is Execute, which makes it a write tool and, at
     // the supervised tier, approval-gated.
     {"submit_outbound_request", "OutboundRequest", "Execute", false},
+    // The batch submit: twin of POST /api/v1/outbound/requests/batch, the same pair as the single
+    // submit, so a write tool and, at the supervised tier, approval-gated.
+    {"submit_outbound_request_batch", "OutboundRequest", "Execute", false},
     {"list_outbound_requests", "OutboundRequest", "Read", true},
     {"get_outbound_request", "OutboundRequest", "Read", true},
     // PR 1.9: twins of POST /api/v1/outbound/requests/{id}/cancel and .../resolve. Both are Write
@@ -352,6 +357,10 @@ inline constexpr TwinRow kExpectedTwins[] = {
     // Write, so both are write tools, and at the supervised tier each is approval-gated.
     {"preview_outbound_request", "OutboundRequest", "Write", false},
     {"replay_outbound_request", "OutboundRequest", "Write", false},
+    // The stored request packs: twins of GET /api/v1/outbound/packs and GET
+    // /api/v1/outbound/packs/{id}. Both are reads, so every tier reads them.
+    {"list_outbound_packs", "OutboundPack", "Read", true},
+    {"get_outbound_pack", "OutboundPack", "Read", true},
 };
 
 } // namespace yuzu::server::twin_table

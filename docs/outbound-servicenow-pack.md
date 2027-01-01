@@ -7,8 +7,8 @@ embedded in the server at build time. It declares **guarantee class D** (`none`)
 look a record up or de-duplicate by key, so every ambiguous send waits for an operator.
 
 Background: [outbound connections](outbound-connections.md), [outbound requests](outbound-requests.md),
-[operator runbook](outbound-runbook.md). The pack is at `version` 3 and is written for registry
-version 6. It declares no `throttle` key, so no request budget is read from response headers; a
+[operator runbook](outbound-runbook.md). The pack is at `version` 3 and states registry
+version 6, one of the versions the server accepts. It declares no `throttle` key, so no request budget is read from response headers; a
 `Retry-After` header on any answer is read, and a throttle answer holds the connection's quota
 group ([`outbound-quota-groups.md`](outbound-quota-groups.md)). A request queued
 under other pack bytes (another digest) ends `dead`, reason `pack_changed`: the digest covers the whole
@@ -19,8 +19,8 @@ or the vendor can get a second record; the answer does not name the request, so 
 list by its connection, definition and creation time. The list holds an ended request for 180 days. If it
 is not there, search the ServiceNow table before using a new caller key: by `correlation_id` if you kept the
 request id (see [Definitions](#definitions), "Request trace"), otherwise by the field values you submitted.
-A `dead` request can follow an earlier attempt that reached ServiceNow: check its `generation` as the
-[runbook](outbound-runbook.md) says. A `dead` request with an ordering key holds the ordering key until it
+A `dead` request can follow an earlier attempt that reached ServiceNow: search for the record before you
+submit the work again, unless [the request shows that nothing was sent](outbound-runbook.md#when-to-search-the-vendor-first). A `dead` request with an ordering key holds the ordering key until it
 is cancelled.
 
 ## Definitions
@@ -241,10 +241,10 @@ no rule matched ([sender: what a result does](outbound-sender.md#what-a-result-d
 | `201` with `result.number` | `delivered`, reference stored | |
 | `401` | `retry_wait`, reason `auth_failed` | the connection is held for 15 minutes; fix the credential (on a ServiceNow developer instance an unknown user gave `401`, one send, and this outcome). For an OAuth connection, a token that had been accepted before is dropped and the request is tried again after about a second with a new token; a new token's `401` waits the 15 minutes ([outbound sender](outbound-sender.md#a-rejected-token)) |
 | `429` | `retry_wait`, reason `throttled` | waits for the larger of the backoff and `Retry-After`; a wait longer than the request's life ends it `dead`, reason `throttle_beyond_horizon` |
-| `400` | `dead`, reason `rejected_by_vendor` | the vendor did not act on it |
+| `400` | `dead`, reason `rejected_by_vendor` | Yuzu reads it as "ServiceNow did not act on it", which is not confirmed (see [Known limits](#known-limits)) |
 | `403`, `404` | `needs_resolution`, reason `ambiguous_send` | waits for an operator: Yuzu cannot tell whether the record was created (whether a gateway or an access rule can answer this after the record exists is unconfirmed) |
 | other `2xx` or `3xx`, or a `201` with no number or an unreadable body | `delivered`, reason `delivered_reference_unknown` | the effect is assumed and flagged; no reference is stored |
-| `405`, `406`, `410`, `411`, `412`, `413`, `414`, `415`, `422`, `428`, `431` | `dead`, reason `rejected_by_vendor` | the engine's table for statuses that mean the vendor did not act |
+| `405`, `406`, `410`, `411`, `412`, `413`, `414`, `415`, `422`, `428`, `431` | `dead`, reason `rejected_by_vendor` | the engine's table for statuses that it reads as "the vendor did not act"; that is not confirmed for ServiceNow (see [Known limits](#known-limits)) |
 | any `1xx`, any other `4xx` (such as `408` or `409`), any `5xx`, a timeout or reset after the request was written and before a `2xx` status line was read | `needs_resolution`, reason `ambiguous_send` | waits for an operator; a timeout or reset after a `2xx` status line, with the whole request body written, ends `delivered`, reason `delivered_reference_unknown` |
 | not sent (connection refused, name not resolved) | `retry_wait`, reason `not_sent` | sent again after a backoff |
 
@@ -263,7 +263,7 @@ to ServiceNow, because a class D definition carries none.
 
 - Every ambiguous send waits for an operator, and a "send again" may create a duplicate. Mitigation:
   the runbook walk-through and the explicit duplicate confirmation.
-- There is no lookup or probe: this pack declares no check request, and the sender does not send one. The operator searches ServiceNow by hand.
+- There is no lookup or probe: this pack declares no check request, so the sender has none to send. The operator searches ServiceNow by hand.
 - Basic authentication with a static service-account password. The credential is sealed in the
   connection store and exists in a request header only while a send runs. To change the password,
   stage the new one and promote it; an account that accepts one password at a time needs the paused
@@ -291,7 +291,8 @@ to ServiceNow, because a class D definition carries none.
   was answered with a redirect to a page. The engine records a redirect as `delivered`, reason
   `delivered_reference_unknown`, with no reference. Check the connection (host and an empty
   `path_prefix`) before you rely on a `delivered` request that has no reference. After you correct
-  the connection, send such a request again under a new caller key: the same key returns the stored
+  the connection, search ServiceNow for the record. If it is not there, send such a request again under a
+  new caller key: the same key returns the stored
   `delivered` request and sends nothing. This is a known limit of the engine's status table.
 - A `403` or `404` waits for an operator. If the cause is permanent (for example the service account
   lacks the right to create in the table), each request sent for that connection ends up
@@ -313,7 +314,8 @@ to ServiceNow, because a class D definition carries none.
   life, at most 72 hours, or when it arrives after the request expired); `400` ends the request
   `dead`. A `403` or `404` is read as ambiguous and waits for an operator. Whether ServiceNow, or a
   gateway in front of it, can send any of these after the record was created is not confirmed
-  against a live instance.
+  against a live instance, so search ServiceNow by `correlation_id` before you replay, or submit again,
+  a request, unless [the request shows that nothing was sent](outbound-runbook.md#when-to-search-the-vendor-first).
 - Restoring a backup or promoting a lagging standby can bring back a request that was already sent
   (see [the sender's operator notes](outbound-sender.md#for-the-operator)); check ServiceNow before
   sending such a request again.

@@ -10,6 +10,10 @@
 #include "test_api_token_pg_helper.hpp" // ApiTokenStorePg
 #include "outbound_connection_pg_support.hpp"
 #include "outbound_credential_injection.hpp" // detail::append_base64 (leak scan)
+#include "outbound_credential_trial.hpp"
+#include "outbound_request_support.hpp" // the client key fixture
+#include "fake_vendor/fake_vendor.hpp"
+#include "outbound_transport.hpp"
 #include "test_route_sink.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -22,6 +26,9 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
+#include <csignal>
+#include <functional>
 #include <expected>
 #include <shared_mutex>
 #include <map>
@@ -31,9 +38,11 @@
 #include <set>
 #include <span>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 using namespace yuzu::server;
@@ -52,8 +61,122 @@ struct AuditRow {
     }
 };
 
+namespace fv = yuzu::test::fake_vendor;
+
+/// A write to a connection the vendor has closed must not kill the test process (the transport's
+/// precondition).
+const bool kSigpipeIgnored = [] {
+    std::signal(SIGPIPE, SIG_IGN);
+    return true;
+}();
+
+/// The transport config of the credential test: short plain-http calls to the loopback listener.
+TransportConfig trial_transport_config() {
+    TransportConfig c;
+    c.connect_timeout = std::chrono::seconds(1);
+    c.read_timeout = std::chrono::seconds(5);
+    c.write_timeout = std::chrono::seconds(5);
+    c.d_drain = std::chrono::milliseconds(250);
+    c.tcp_nodelay = true;
+    c.ca_cert_path = fv::shared_test_pki().ca_path;
+    return c;
+}
+
+/// Every name resolves to the loopback listener.
+net::LookupFn loopback_lookup() {
+    return [](const std::string&) {
+        return net::ResolveResult{net::ResolveStatus::kOk, {"127.0.0.1"}};
+    };
+}
+
+/// A transport the test scripts for the credential test: it counts and records its calls, answers
+/// with `handler`, and can hold every call until `release()`.
+class ScriptedTransport final : public OutboundTransport {
+public:
+    std::function<SendResult(const PreparedRequest&)> handler;
+    std::atomic<int> calls{0};
+    std::atomic<bool> hold{false};
+    std::atomic<bool> timed_out{false}; ///< a held call gave up waiting for release()
+
+    SendResult send(const PreparedRequest& request, Deadline) override {
+        {
+            const std::lock_guard lock{mu_};
+            bodies_.push_back(request.body);
+            ++entered_;
+        }
+        ++calls;
+        cv_.notify_all();
+        if (hold) {
+            std::unique_lock lock{mu_};
+            if (!cv_.wait_for(lock, std::chrono::seconds(10), [&] { return open_; }))
+                timed_out = true;
+        }
+        return handler(request);
+    }
+    /// True once `n` calls have arrived.
+    [[nodiscard]] bool wait_entered(int n) {
+        std::unique_lock lock{mu_};
+        return cv_.wait_for(lock, std::chrono::seconds(10), [&] { return entered_ >= n; });
+    }
+    void release() {
+        {
+            const std::lock_guard lock{mu_};
+            open_ = true;
+        }
+        cv_.notify_all();
+    }
+    [[nodiscard]] std::vector<std::string> bodies() {
+        const std::lock_guard lock{mu_};
+        return bodies_;
+    }
+
+private:
+    std::mutex mu_;
+    std::condition_variable cv_;
+    int entered_ = 0;
+    bool open_ = false;
+    std::vector<std::string> bodies_;
+};
+
+/// Opens the hold of a ScriptedTransport when it goes out of scope, so a test that stops early
+/// never leaves a thread waiting.
+struct ReleaseOnExit {
+    ScriptedTransport& transport;
+    ~ReleaseOnExit() { transport.release(); }
+};
+
+SendResult scripted_answer(int status, std::string body = {}) {
+    SendResult r;
+    r.core.outcome = SendOutcome::Definite;
+    r.core.reason = OutcomeReason::Complete;
+    r.core.status = status;
+    r.core.response_body = std::move(body);
+    return r;
+}
+
+std::string token_body(std::string_view token) {
+    return R"({"access_token":")" + std::string{token} +
+           R"(","token_type":"Bearer","expires_in":1799})";
+}
+
 struct Harness {
     yuzu::test::AdminStoreFixture pg;
+
+    // The credential test. By default a trial over the real transport (no vendor listening), which
+    // the gate cases never reach; a test that sends calls use_scripted() or use_vendor() first.
+    bool wire_trial{true};
+    std::unique_ptr<OutboundTransport> next_transport;
+    ScriptedTransport* scripted{nullptr};
+    std::optional<fv::ListenerOptions> vendor_options;
+    std::unique_ptr<fv::Listener> vendor;
+    std::unique_ptr<CredentialTrial> trial;
+    std::atomic<std::int64_t> trial_ms{0}; ///< the trial's clock
+    std::atomic<bool> trial_stopping{false};
+    std::optional<std::chrono::milliseconds> trial_deadline;
+    std::mutex mu; ///< guards audit, perm_calls and step_up_labels: a test may call from threads
+    /// Runs once, inside the trial's open of the staged credential (after the attempted row). It
+    /// may change the store; an error it returns is the answer of the open.
+    std::function<std::optional<ConnectionError>()> before_open;
 
     // Session and gates.
     std::string mcp_tier;
@@ -78,6 +201,8 @@ struct Harness {
 
     bool wire_auth{true};
     bool wire_store{true};
+    /// Where a write that names a client certificate loads its key. Null = not wired.
+    const ClientIdentitySource* identities{nullptr};
     /// When set, the routes' auth, permission and same-site session come from these real gates
     /// instead of the fakes.
     AuthRoutes* real_gates{nullptr};
@@ -86,8 +211,58 @@ struct Harness {
     OutboundConnectionRoutes routes;
     TestRouteSink sink; // after the route owner
 
+    ScriptedTransport& use_scripted() {
+        auto transport = std::make_unique<ScriptedTransport>();
+        transport->handler = [](const PreparedRequest&) {
+            return scripted_answer(200, token_body("scripted-token-1"));
+        };
+        scripted = transport.get();
+        next_transport = std::move(transport);
+        return *scripted;
+    }
+    void use_vendor(fv::ListenerOptions options) { vendor_options = std::move(options); }
+    /// The port of the token endpoint a connection of this harness names.
+    [[nodiscard]] int token_port() const { return vendor ? vendor->port() : 443; }
+
     void start() {
         OutboundConnectionRoutes::Deps deps;
+        if (wire_trial) {
+            std::unique_ptr<OutboundTransport> transport = std::move(next_transport);
+            if (!transport)
+                transport = std::make_unique<HttplibOutboundTransport>(
+                    trial_transport_config(), loopback_lookup(),
+                    std::make_shared<net::ResolverPool>());
+            if (vendor_options) {
+                vendor = std::make_unique<fv::Listener>(std::move(*vendor_options));
+                REQUIRE(vendor->ok());
+            }
+            CredentialTrial::Config config;
+            config.open =
+                [this](std::int64_t id, std::int64_t revision,
+                       std::int64_t next_revision) -> std::expected<OpenedNext, ConnectionError> {
+                if (before_open) {
+                    const auto hook = std::move(before_open);
+                    before_open = nullptr;
+                    if (const auto error = hook())
+                        return std::unexpected(*error);
+                }
+                return pg.store->open_next(id, revision, next_revision);
+            };
+            config.transport = std::move(transport);
+            config.stopping = [this] {
+                return trial_stopping.load();
+            };
+            config.now = [this] {
+                return CredentialTrial::Clock::time_point{} +
+                       std::chrono::milliseconds{trial_ms.load()};
+            };
+            config.url_scheme = "http";
+            config.policy = DestinationPolicy::legacy_delivery();
+            config.deadline = trial_deadline;
+            config.client_identities = identities;
+            trial = std::make_unique<CredentialTrial>(std::move(config));
+            deps.trial = trial.get();
+        }
         if (wire_auth) {
             deps.auth_fn = [this](const httplib::Request&,
                                   httplib::Response& res) -> std::optional<auth::Session> {
@@ -99,7 +274,10 @@ struct Harness {
             };
             deps.perm_fn = [this](const httplib::Request&, httplib::Response& res,
                                   const std::string& type, const std::string& op) {
-                perm_calls.push_back(type + ":" + op);
+                {
+                    const std::lock_guard lock{mu};
+                    perm_calls.push_back(type + ":" + op);
+                }
                 if (denied_op && *denied_op == op) {
                     res.status = 403;
                     res.set_content(R"({"error":{"code":403,"message":"no"}})", "application/json");
@@ -111,6 +289,7 @@ struct Harness {
         deps.audit_fn = [this](const httplib::Request&, const std::string& action,
                                const std::string& result, const std::string& type,
                                const std::string& id, const std::string& detail) {
+            const std::lock_guard lock{mu};
             if (audit_fails.count(result))
                 return false;
             audit.push_back({action, result, type, id, detail});
@@ -121,7 +300,10 @@ struct Harness {
             {}};
         deps.step_up_fn = [this](const httplib::Request&, httplib::Response& res,
                                  const auth::Session&, const std::string& label) {
-            step_up_labels.push_back(label);
+            {
+                const std::lock_guard lock{mu};
+                step_up_labels.push_back(label);
+            }
             if (!step_up_ok) {
                 res.status = 401;
                 return false;
@@ -153,6 +335,7 @@ struct Harness {
                                       it == answers_by_name.end() ? answers : it->second};
         };
         deps.resolver_pool = std::make_shared<net::ResolverPool>(pool_size);
+        deps.client_identities = identities;
         routes.register_routes(sink, std::move(deps));
     }
 
@@ -320,6 +503,8 @@ constexpr Mutation kMutations[] = {
      "POST /api/v1/outbound/connections/{id}/credential/promote"},
     {"POST", "/credential/discard", "Write", "outbound.connection.credential.discard",
      "POST /api/v1/outbound/connections/{id}/credential/discard"},
+    {"POST", "/credential/test", "Write", "outbound.connection.credential.test",
+     "POST /api/v1/outbound/connections/{id}/credential/test"},
 };
 
 /// The path and body of mutation `m` against the existing connection `id`.
@@ -332,7 +517,7 @@ std::pair<std::string, std::string> request_for(Harness& h, const Mutation& m, s
         body = replace_body(h.stored(id)).dump();
     else if (suffix == "/credential/stage")
         body = stage_body(h.stored(id), "next-tok-123456").dump();
-    else if (suffix == "/credential/promote")
+    else if (suffix == "/credential/promote" || suffix == "/credential/test")
         body = promote_body(h.stored(id)).dump();
     else if (suffix == "/credential/discard")
         body = discard_body(h.stored(id)).dump();
@@ -697,6 +882,10 @@ TEST_CASE("outbound connection routes[pg]: no attempted row, no change",
     h.audit_fails = {"attempted"};
     for (const auto& m : kMutations) {
         INFO(m.label);
+        // The test reaches its attempted row only for an oauth connection with a staged value: it
+        // has its own case.
+        if (m.suffix != nullptr && std::string_view{m.suffix} == "/credential/test")
+            continue;
         const auto [path, body] = request_for(h, m, id);
         const auto res = h.call(m.method, path, body);
         CHECK(res->status == 503);
@@ -2006,7 +2195,7 @@ struct HealthHarness {
 };
 
 const std::vector<std::string> kHealthGates{"auth", "OutboundConnection:Read",
-                                            "OutboundRequest:Read"};
+                                            "OutboundRequestAll:Read"};
 
 } // namespace
 
@@ -2050,9 +2239,9 @@ TEST_CASE("outbound connection health route: a refusal at either gate reads noth
         CHECK(h.calls == std::vector<std::string>{"auth", "OutboundConnection:Read"});
         CHECK(h.health_calls == 0);
     }
-    SECTION("no OutboundRequest:Read: the counts cover every submitter, so it refuses") {
+    SECTION("no OutboundRequestAll:Read: the counts cover every submitter, so it refuses") {
         HealthHarness h;
-        h.denied_securable = "OutboundRequest";
+        h.denied_securable = "OutboundRequestAll";
         h.start();
         const auto res = h.get();
         CHECK(res->status == 403);
@@ -2060,6 +2249,17 @@ TEST_CASE("outbound connection health route: a refusal at either gate reads noth
         CHECK(h.health_calls == 0);
         CHECK(res->body.find("connections") == std::string::npos);
     }
+}
+
+TEST_CASE("outbound connection health route: OutboundRequest:Read is not asked, so refusing it "
+          "changes nothing",
+          "[outbound_connection_routes][outbound_connection_health]") {
+    HealthHarness h;
+    h.denied_securable = "OutboundRequest";
+    h.start();
+    CHECK(h.get()->status == 200);
+    CHECK(h.calls == kHealthGates);
+    CHECK(h.health_calls == 1);
 }
 
 TEST_CASE("outbound connection health route: an unwired gate or closure, or a failed read, is 503",
@@ -2455,4 +2655,1772 @@ TEST_CASE("outbound connection routes[pg]: T-LEAK no client id or secret in a re
         CHECK(audit.find(needle) == std::string::npos);
         CHECK(logs.text().find(needle) == std::string::npos);
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// POST /api/v1/outbound/connections/{id}/credential/test
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+
+constexpr const char* kTestOp = "outbound.connection.credential.test";
+constexpr const char* kLiveUser = "live-client-id";
+constexpr const char* kLiveSecret = "Live-Secret_Value9";
+constexpr const char* kStagedUser = "trial-client-id";
+constexpr const char* kStagedSecret = "Staged-Secret_Value9";
+
+/// The create body of an oauth connection whose token endpoint is on `port`.
+json trial_create_body(std::string slug, int port, const std::string& client_auth = "basic") {
+    auto body = oauth_create_body(std::move(slug));
+    body["oauth"]["token_port"] = port;
+    body["oauth"]["client_auth"] = client_auth;
+    body["credential"] = {{"user", kLiveUser}, {"secret", kLiveSecret}};
+    return body;
+}
+
+/// An oauth connection of the harness's token endpoint, with a credential staged unless `stage` is
+/// false. Its numbers are then revision 1 and next_revision 1 (0 when nothing is staged).
+std::int64_t trial_connection(Harness& h, const std::string& slug, bool stage = true,
+                              const std::string& client_auth = "basic") {
+    const auto id = h.create(trial_create_body(slug, h.token_port(), client_auth));
+    if (stage) {
+        const auto staged = h.call("POST", credential_path_of(id, "stage"),
+                                   stage_body(h.stored(id), kStagedSecret, kStagedUser).dump());
+        REQUIRE(staged->status == 200);
+    }
+    return id;
+}
+
+std::unique_ptr<httplib::Response> run_test(Harness& h, std::int64_t id) {
+    return h.call("POST", credential_path_of(id, "test"), promote_body(h.stored(id)).dump());
+}
+
+json data_of(const httplib::Response& res) {
+    return json::parse(res.body).at("data");
+}
+
+/// `error.retry_after_ms` of an A4 error reply, or -1 when it is null or absent.
+std::int64_t retry_after_ms_of(const httplib::Response& res) {
+    const auto error = json::parse(res.body).at("error");
+    if (!error.contains("retry_after_ms") || !error.at("retry_after_ms").is_number_integer())
+        return -1;
+    return error.at("retry_after_ms").get<std::int64_t>();
+}
+
+/// The staged credential and both numbers are as they were: a test changes nothing stored.
+void check_stored_as(Harness& h, std::int64_t id, const Connection& before) {
+    const auto now = h.stored(id);
+    CHECK(now.revision == before.revision);
+    CHECK(now.next_revision == before.next_revision);
+    CHECK(now.next_staged_at == before.next_staged_at);
+    CHECK(now.paused == before.paused);
+    CHECK(current_secret(h, id) == kLiveSecret);
+}
+
+fv::Script status_script(int status, std::string body = {}) {
+    fv::Response r;
+    r.status = status;
+    r.body = std::move(body);
+    return fv::Script::respond(std::move(r));
+}
+
+} // namespace
+
+TEST_CASE("outbound connection routes[pg]: a credential test answers 200 with one result and one "
+          "status class, whatever the token endpoint said",
+          "[pg][outbound_connection_routes][outbound_trial]") {
+    struct Case {
+        fv::Script script;
+        const char* result;
+        const char* status_class;
+    };
+    std::vector<Case> cases;
+    cases.push_back({fv::Script::token_response("vendor-token-1", 1799), "ok", "2xx"});
+    cases.push_back({status_script(401), "refused", "4xx"});
+    cases.push_back({status_script(400), "refused", "4xx"});
+    cases.push_back({status_script(429), "unavailable", "4xx"});
+    cases.push_back({status_script(408), "unavailable", "4xx"});
+    cases.push_back({status_script(503), "unavailable", "5xx"});
+    cases.push_back(
+        {fv::Script::redirect(302, "https://elsewhere.example.com/x"), "invalid_response", "3xx"});
+    cases.push_back({status_script(200, "this is not a token"), "invalid_response", "2xx"});
+    cases.push_back({fv::Script::reset_after(fv::Read::Request), "unavailable", "none"});
+
+    Harness h;
+    std::int64_t first_id = 0;
+    fv::ListenerOptions options;
+    for (const auto& c : cases)
+        options.scripts.push_back(c.script);
+    h.use_vendor(std::move(options));
+    h.start();
+
+    for (std::size_t i = 0; i < cases.size(); ++i) {
+        const auto& c = cases[i];
+        INFO("case " << i << " " << c.result << " " << c.status_class);
+        const auto id = trial_connection(h, "trial_" + std::to_string(i));
+        // A paused connection is tested as well, and stays paused.
+        if (i == 0) {
+            first_id = id;
+            REQUIRE(h.call("POST", path_of(id, "/pause"))->status == 200);
+        }
+        const auto before = h.stored(id);
+        h.audit.clear();
+
+        const auto res = run_test(h, id);
+        INFO(res->body);
+        REQUIRE(res->status == 200);
+        CHECK(res->get_header_value("Cache-Control") == "no-store, private");
+        CHECK_FALSE(res->get_header_value("Sec-Audit-Failed") == "true");
+        // Exactly these five fields: no vendor text, no exact status, no token, nothing more.
+        CHECK(data_of(*res) == json{{"id", id},
+                                    {"revision", before.revision},
+                                    {"next_revision", before.next_revision},
+                                    {"result", c.result},
+                                    {"status_class", c.status_class}});
+        // One call, and nothing stored moved.
+        CHECK(h.vendor->accepted() == i + 1);
+        check_stored_as(h, id, before);
+
+        const bool passed = std::string_view{c.result} == "ok";
+        CHECK(h.results(kTestOp) ==
+              std::vector<std::string>{"attempted", passed ? "success" : "failure"});
+        REQUIRE(h.audit.size() == 2);
+        CHECK(h.audit[0].target_type == "OutboundConnection");
+        CHECK(h.audit[0].target_id == std::to_string(id));
+        CHECK(h.audit[0].detail.find("slug=trial_" + std::to_string(i)) != std::string::npos);
+        CHECK(h.audit[0].detail.find("revision=1 next_revision=1") != std::string::npos);
+        CHECK(h.audit[0].detail.find("test_result") == std::string::npos);
+        CHECK(h.audit[1].detail.starts_with(h.audit[0].detail));
+        CHECK(h.audit[1].detail.ends_with(std::string{" test_result="} + c.result +
+                                          " status_class=" + c.status_class));
+    }
+    CHECK(h.stored(first_id).paused);
+
+    // The staged credential, never the current one, went to the token endpoint.
+    REQUIRE(h.vendor->wait_for_finished(1, std::chrono::seconds(5)));
+    const auto first = h.vendor->connection(1);
+    REQUIRE(first.has_value());
+    CHECK(first->request_head.find(base64_of(std::string{kStagedUser} + ":" + kStagedSecret)) !=
+          std::string::npos);
+    CHECK(first->request_head.find(base64_of(std::string{kLiveUser} + ":" + kLiveSecret)) ==
+          std::string::npos);
+    CHECK(first->request_body.starts_with("grant_type=client_credentials"));
+}
+
+TEST_CASE("outbound connection routes[pg]: a credential test refused before the call sends "
+          "nothing and says why",
+          "[pg][outbound_connection_routes][outbound_trial]") {
+    Harness h;
+    auto& transport = h.use_scripted();
+    h.start();
+    const auto reply_is = [&](const httplib::Response& res, int status, std::string_view reason) {
+        INFO(res.body);
+        CHECK(res.status == status);
+        CHECK(reason_of(res) == reason);
+        CHECK(h.results(kTestOp) == std::vector<std::string>{"denied"});
+        REQUIRE(h.audit.size() == 1);
+        CHECK(h.audit[0].detail.find("reason=" + std::string{reason}) != std::string::npos);
+        CHECK(transport.calls == 0);
+        h.audit.clear();
+    };
+
+    SECTION("a body that is not exactly the two numbers") {
+        const auto id = trial_connection(h, "bad_body");
+        h.audit.clear();
+        for (const std::string& body :
+             {std::string{}, std::string{"not json"}, std::string{R"({"revision":1})"},
+              std::string{R"({"next_revision":1})"},
+              std::string{
+                  R"({"revision":1,"next_revision":1,"credential":{"secret":"zzz-marker"}})"},
+              std::string{R"({"revision":0,"next_revision":1})"},
+              std::string{R"({"revision":1,"next_revision":-1})"},
+              std::string{R"({"revision":"1","next_revision":1})"}}) {
+            INFO(body);
+            const auto res = h.call("POST", credential_path_of(id, "test"), body);
+            CHECK(res->body.find("zzz-marker") == std::string::npos);
+            reply_is(*res, 400, "bad_body");
+        }
+        // Over the cap: refused before it is read, with no row.
+        const auto huge = h.call("POST", credential_path_of(id, "test"),
+                                 std::string(kConnectionBodyMaxBytes + 1, 'a'));
+        CHECK(huge->status == 413);
+        CHECK(reason_of(*huge) == "body_too_large");
+        CHECK(h.audit.empty());
+    }
+
+    SECTION("an unknown or oversized id") {
+        for (const std::string bad : {"999999", "99999999999999999999999999"}) {
+            INFO(bad);
+            const auto res = h.call("POST", std::string{kBase} + "/" + bad + "/credential/test",
+                                    R"({"revision":1,"next_revision":0})");
+            reply_is(*res, 404, "not_found");
+        }
+        // The body is read before the connection: a bad body for an id that does not exist is
+        // answered as a bad body.
+        const auto bad = h.call("POST", std::string{kBase} + "/999999/credential/test", "not json");
+        reply_is(*bad, 400, "bad_body");
+    }
+
+    SECTION("a scheme with no token endpoint, each of the other four") {
+        for (const std::string scheme : {"none", "basic", "bearer_static", "api_key_header"}) {
+            INFO(scheme);
+            auto body = create_body("scheme_" + scheme);
+            body["auth_scheme"] = scheme;
+            if (scheme == "none")
+                body.erase("credential");
+            if (scheme == "basic")
+                body["credential"] = {{"user", "svc-user"}, {"secret", "svc-secret-1"}};
+            if (scheme == "api_key_header")
+                body["api_key_header"] = "X-Service-Key";
+            const auto id = h.create(body);
+            h.audit.clear();
+            const auto res = run_test(h, id);
+            reply_is(*res, 409, "test_not_supported");
+            // The scheme is judged before the numbers: with stale numbers the answer is the same.
+            const auto stale = h.call("POST", credential_path_of(id, "test"),
+                                      R"({"revision":9,"next_revision":9})");
+            reply_is(*stale, 409, "test_not_supported");
+        }
+    }
+
+    SECTION("stale numbers, then nothing staged") {
+        const auto id = trial_connection(h, "numbers", /*stage=*/false);
+        h.audit.clear();
+        // Nothing is staged: the numbers are judged first, so a stale one is `changed`.
+        const auto stale_revision =
+            h.call("POST", credential_path_of(id, "test"), R"({"revision":2,"next_revision":0})");
+        reply_is(*stale_revision, 409, "changed");
+        const auto stale_next =
+            h.call("POST", credential_path_of(id, "test"), R"({"revision":1,"next_revision":3})");
+        reply_is(*stale_next, 409, "changed");
+        const auto missing = run_test(h, id);
+        reply_is(*missing, 409, "next_missing");
+        CHECK(h.stored(id).next_revision == 0);
+
+        // Staged, then stale: still `changed`, and the right numbers are accepted.
+        REQUIRE(h.call("POST", credential_path_of(id, "stage"),
+                       stage_body(h.stored(id), kStagedSecret, kStagedUser).dump())
+                    ->status == 200);
+        h.audit.clear();
+        const auto old_numbers =
+            h.call("POST", credential_path_of(id, "test"), R"({"revision":1,"next_revision":0})");
+        reply_is(*old_numbers, 409, "changed");
+        CHECK(run_test(h, id)->status == 200);
+        CHECK(transport.calls == 1);
+    }
+
+    SECTION("a staged value that does not open, and the minute is not used up") {
+        const auto id = trial_connection(h, "unusable");
+        pg::PgConn conn{PQconnectdb(h.pg.db->dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        pg::PgResult flipped{
+            PQexec(conn.get(), "UPDATE outbound_connection_store.connection SET next_credential = "
+                               "set_byte(next_credential, length(next_credential) - 1, "
+                               "get_byte(next_credential, length(next_credential) - 1) # 255)")};
+        REQUIRE(flipped.ok());
+        h.audit.clear();
+        const auto res = run_test(h, id);
+        INFO(res->body);
+        CHECK(res->status == 409);
+        CHECK(reason_of(*res) == "next_unusable");
+        CHECK(message_of(*res) == "the staged credential cannot be used; stage it again");
+        CHECK(h.results(kTestOp) == std::vector<std::string>{"attempted", "failure"});
+        CHECK(transport.calls == 0);
+        // No call was made, so the same connection is tested again at once once it is staged anew.
+        REQUIRE(h.call("POST", credential_path_of(id, "discard"), discard_body(h.stored(id)).dump())
+                    ->status == 200);
+        REQUIRE(h.call("POST", credential_path_of(id, "stage"),
+                       stage_body(h.stored(id), kStagedSecret, kStagedUser).dump())
+                    ->status == 200);
+        CHECK(run_test(h, id)->status == 200);
+        CHECK(transport.calls == 1);
+    }
+}
+
+TEST_CASE("outbound connection routes[pg]: a credential test is limited per connection and in the "
+          "server, with the denial's own retry time",
+          "[pg][outbound_connection_routes][outbound_trial]") {
+    Harness h;
+    auto& transport = h.use_scripted();
+    h.start();
+    const auto retry_header = [](const httplib::Response& res) {
+        return res.get_header_value("Retry-After");
+    };
+
+    SECTION("one call per connection per minute, counted from the start of the call") {
+        const auto id = trial_connection(h, "limited");
+        REQUIRE(run_test(h, id)->status == 200);
+        CHECK(transport.calls == 1);
+        h.audit.clear();
+
+        const auto soon = run_test(h, id);
+        INFO(soon->body);
+        CHECK(soon->status == 429);
+        CHECK(reason_of(*soon) == "test_too_soon");
+        CHECK(retry_header(*soon) == "60");
+        CHECK(retry_after_ms_of(*soon) == 60000);
+        CHECK(h.results(kTestOp) == std::vector<std::string>{"denied"});
+        CHECK(transport.calls == 1);
+
+        h.trial_ms = 30000;
+        const auto half = run_test(h, id);
+        CHECK(half->status == 429);
+        CHECK(retry_header(*half) == "30");
+        CHECK(retry_after_ms_of(*half) == 30000);
+
+        // One millisecond short of the minute: the time left is rounded up to a whole second in the
+        // header and exact in the body.
+        h.trial_ms = 59999;
+        const auto edge = run_test(h, id);
+        CHECK(edge->status == 429);
+        CHECK(retry_header(*edge) == "1");
+        CHECK(retry_after_ms_of(*edge) == 1);
+        CHECK(transport.calls == 1);
+
+        h.trial_ms = 60000;
+        CHECK(run_test(h, id)->status == 200);
+        CHECK(transport.calls == 2);
+        // The new minute counts from this call, not from the first.
+        h.trial_ms = 60001;
+        const auto again = run_test(h, id);
+        CHECK(again->status == 429);
+        CHECK(retry_after_ms_of(*again) == 59999);
+        CHECK(retry_header(*again) == "60");
+
+        // Another connection has its own minute.
+        const auto other = trial_connection(h, "limited_two");
+        CHECK(run_test(h, other)->status == 200);
+    }
+
+    SECTION("two at once in the server, a third refused, a running one refused for the same "
+            "connection") {
+        transport.hold = true;
+        const auto a = trial_connection(h, "busy_a");
+        const auto b = trial_connection(h, "busy_b");
+        const auto c = trial_connection(h, "busy_c");
+        std::unique_ptr<httplib::Response> reply_a;
+        std::unique_ptr<httplib::Response> reply_b;
+        {
+            const auto body_a = promote_body(h.stored(a)).dump();
+            const auto body_b = promote_body(h.stored(b)).dump();
+            std::jthread thread_a{[&] {
+                reply_a = h.sink.dispatch("POST", credential_path_of(a, "test"), body_a);
+            }};
+            std::jthread thread_b{[&] {
+                reply_b = h.sink.dispatch("POST", credential_path_of(b, "test"), body_b);
+            }};
+            // Declared after the threads, so it opens the hold before they are joined.
+            const ReleaseOnExit release{transport};
+            REQUIRE(transport.wait_entered(2));
+            h.audit.clear();
+
+            const auto busy = run_test(h, c);
+            INFO(busy->body);
+            CHECK(busy->status == 503);
+            CHECK(reason_of(*busy) == "test_busy");
+            CHECK(retry_header(*busy) == "10");
+            CHECK(retry_after_ms_of(*busy) == 10000);
+            // The server's own limit is not a fault of the caller.
+            CHECK(h.results(kTestOp) == std::vector<std::string>{"failure"});
+
+            h.audit.clear();
+            const auto running = run_test(h, a);
+            CHECK(running->status == 429);
+            CHECK(reason_of(*running) == "test_too_soon");
+            // Its call has started: the hint is the time left of the minute, not the busy time.
+            CHECK(retry_header(*running) == "60");
+            CHECK(retry_after_ms_of(*running) == 60000);
+            CHECK(h.results(kTestOp) == std::vector<std::string>{"denied"});
+            CHECK(transport.calls == 2);
+            h.trial_ms = 20000;
+            const auto later = run_test(h, a);
+            CHECK(later->status == 429);
+            CHECK(retry_header(*later) == "40");
+            CHECK(retry_after_ms_of(*later) == 40000);
+
+            transport.release();
+        }
+        REQUIRE(reply_a);
+        REQUIRE(reply_b);
+        CHECK(reply_a->status == 200);
+        CHECK(reply_b->status == 200);
+        CHECK_FALSE(transport.timed_out);
+        // The places are back, and the refused one never used its minute.
+        CHECK(run_test(h, c)->status == 200);
+        // The two that ran have used theirs.
+        CHECK(run_test(h, a)->status == 429);
+    }
+
+    SECTION("a test after the server began to stop is refused and sends nothing") {
+        const auto id = trial_connection(h, "stopping");
+        h.trial_stopping = true;
+        h.audit.clear();
+        const auto res = run_test(h, id);
+        CHECK(res->status == 503);
+        CHECK(reason_of(*res) == "store_unavailable");
+        CHECK(transport.calls == 0);
+    }
+}
+
+TEST_CASE("outbound connection routes[pg]: a credential test without its attempted row makes no "
+          "call and keeps the place",
+          "[pg][outbound_connection_routes][outbound_trial]") {
+    Harness h;
+    auto& transport = h.use_scripted();
+    h.start();
+    const auto id = trial_connection(h, "no_row");
+    const auto before = h.stored(id);
+    h.audit_fails = {"attempted"};
+    const auto res = run_test(h, id);
+    CHECK(res->status == 503);
+    CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+    CHECK(transport.calls == 0);
+    check_stored_as(h, id, before);
+    // The attempted row failed before the call: the minute is not used and the place is back.
+    h.audit_fails.clear();
+    CHECK(run_test(h, id)->status == 200);
+    CHECK(transport.calls == 1);
+}
+
+TEST_CASE("outbound connection routes[pg]: a lost outcome row of a credential test keeps the 200 "
+          "and says so",
+          "[pg][outbound_connection_routes][outbound_trial]") {
+    Harness h;
+    auto& transport = h.use_scripted();
+    h.start();
+    const auto lost = [](const httplib::Response& res, std::string_view result) {
+        INFO(res.body);
+        CHECK(res.status == 200);
+        CHECK(res.get_header_value("Sec-Audit-Failed") == "true");
+        CHECK(data_of(res).at("audit_persisted") == false);
+        CHECK(data_of(res).at("result") == result);
+    };
+    SECTION("a pass") {
+        const auto id = trial_connection(h, "lost_ok");
+        h.audit_fails = {"success"};
+        lost(*run_test(h, id), "ok");
+    }
+    SECTION("a test that did not pass") {
+        transport.handler = [](const PreparedRequest&) {
+            return scripted_answer(401);
+        };
+        const auto id = trial_connection(h, "lost_refused");
+        h.audit_fails = {"failure"};
+        lost(*run_test(h, id), "refused");
+    }
+}
+
+TEST_CASE("outbound connection routes[pg]: a credential test that throws gives a fixed 503 and a "
+          "failure row",
+          "[pg][outbound_connection_routes][outbound_trial]") {
+    Harness h;
+    auto& transport = h.use_scripted();
+    std::atomic<bool> fail{true};
+    transport.handler = [&fail](const PreparedRequest&) -> SendResult {
+        if (fail)
+            throw std::runtime_error("boom-marker");
+        return scripted_answer(200, token_body("scripted-token-2"));
+    };
+    LogCapture logs;
+    h.start();
+    const auto id = trial_connection(h, "throws");
+    h.audit.clear();
+    const auto res = run_test(h, id);
+    INFO(res->body);
+    CHECK(res->status == 503);
+    CHECK(reason_of(*res) == "test_failed");
+    CHECK(message_of(*res) == "the credential test could not be completed");
+    CHECK(res->body.find("boom-marker") == std::string::npos);
+    CHECK(h.results(kTestOp) == std::vector<std::string>{"attempted", "failure"});
+    CHECK(h.audit.back().detail.find("reason=test_failed") != std::string::npos);
+    CHECK(h.audit.back().detail.find("boom-marker") == std::string::npos);
+    CHECK(logs.text().find("boom-marker") == std::string::npos);
+    // One warning line, with the connection id and fixed words only.
+    const std::string line =
+        "the credential test of connection " + std::to_string(id) + " ended in a fault";
+    const auto first_at = logs.text().find(line);
+    REQUIRE(first_at != std::string::npos);
+    CHECK(logs.text().find(line, first_at + 1) == std::string::npos);
+    // The call may have been made, so the answer says to wait the whole minute.
+    CHECK(retry_after_ms_of(*res) == 60000);
+    CHECK(res->get_header_value("Retry-After") == "60");
+    // The call was made, so the minute is used; the place is back, so another connection runs.
+    CHECK(run_test(h, id)->status == 429);
+    fail = false;
+    const auto other = trial_connection(h, "throws_two");
+    CHECK(run_test(h, other)->status == 200);
+}
+
+TEST_CASE("outbound connection routes[pg]: a credential test that throws with its failure row "
+          "lost still answers 503 test_failed and says so",
+          "[pg][outbound_connection_routes][outbound_trial]") {
+    Harness h;
+    auto& transport = h.use_scripted();
+    transport.handler = [](const PreparedRequest&) -> SendResult {
+        throw std::runtime_error("boom-marker");
+    };
+    h.start();
+    const auto id = trial_connection(h, "throws_lost");
+    h.audit.clear();
+    h.audit_fails = {"failure"};
+    const auto res = run_test(h, id);
+    INFO(res->body);
+    CHECK(res->status == 503);
+    CHECK(reason_of(*res) == "test_failed");
+    CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
+    CHECK(res->get_header_value("Retry-After") == "60");
+    CHECK(res->body.find("boom-marker") == std::string::npos);
+    // Only the attempted row is stored.
+    CHECK(h.results(kTestOp) == std::vector<std::string>{"attempted"});
+}
+
+TEST_CASE("outbound connection routes[pg]: a trial that is not wired answers 503 before any gate",
+          "[pg][outbound_connection_routes][outbound_trial]") {
+    Harness h;
+    h.wire_trial = false;
+    h.start();
+    const auto id = h.create(create_body());
+    h.audit.clear();
+    h.perm_calls.clear();
+    h.step_up_labels.clear();
+    const auto res =
+        h.call("POST", credential_path_of(id, "test"), R"({"revision":1,"next_revision":0})");
+    CHECK(res->status == 503);
+    CHECK(h.audit.empty());
+    CHECK(h.perm_calls.empty());
+    CHECK(h.step_up_labels.empty());
+    // The other credential routes do not need it.
+    CHECK(h.call("POST", credential_path_of(id, "discard"), R"({"next_revision":0})")->status ==
+          409);
+}
+
+TEST_CASE("outbound connection routes[pg]: the store is asked before the body is read",
+          "[pg][outbound_connection_routes][outbound_trial]") {
+    Harness h;
+    h.wire_store = false;
+    h.start();
+    h.audit.clear();
+    // A bad body and a good one get the same 503, and neither writes a row.
+    CHECK(h.call("POST", credential_path_of(1, "test"), "{}")->status == 503);
+    CHECK(h.call("POST", credential_path_of(1, "test"), R"({"revision":1,"next_revision":0})")
+              ->status == 503);
+    CHECK(h.audit.empty());
+}
+
+TEST_CASE("outbound connection routes[pg]: an error of the trial after the attempted row answers "
+          "as a promote does and keeps the minute",
+          "[pg][outbound_connection_routes][outbound_trial]") {
+    Harness h;
+    auto& transport = h.use_scripted();
+    h.start();
+    const auto id = trial_connection(h, "late_error");
+    // Each case fails the open of the staged credential, once, after the attempted row.
+    const auto fails = [&](std::function<std::optional<ConnectionError>()> hook, int status,
+                           std::string_view reason, std::string_view audit_result) {
+        INFO(reason);
+        h.before_open = std::move(hook);
+        h.audit.clear();
+        const auto res = run_test(h, id);
+        INFO(res->body);
+        CHECK(res->status == status);
+        CHECK(reason_of(*res) == reason);
+        CHECK(h.results(kTestOp) ==
+              std::vector<std::string>{"attempted", std::string{audit_result}});
+        CHECK(h.audit.back().detail.find("reason=" + std::string{reason}) != std::string::npos);
+        CHECK(transport.calls == 0);
+        // No call was made, so the minute is not used: once a credential is staged, the same
+        // connection runs at once.
+        if (!h.stored(id).next_staged_at)
+            REQUIRE(h.call("POST", credential_path_of(id, "stage"),
+                           stage_body(h.stored(id), kStagedSecret, kStagedUser).dump())
+                        ->status == 200);
+        h.audit.clear();
+        const auto again = run_test(h, id);
+        CHECK(again->status == 200);
+    };
+
+    SECTION("another call staged again between the row and the open") {
+        fails(
+            [&]() -> std::optional<ConnectionError> {
+                REQUIRE(h.call("POST", credential_path_of(id, "stage"),
+                               stage_body(h.stored(id), "Newer-Secret_Value9", kStagedUser).dump())
+                            ->status == 200);
+                return std::nullopt;
+            },
+            409, "changed", "denied");
+        CHECK(transport.calls == 1);
+    }
+    SECTION("another call discarded it between the row and the open") {
+        fails(
+            [&]() -> std::optional<ConnectionError> {
+                REQUIRE(h.call("POST", credential_path_of(id, "discard"),
+                               discard_body(h.stored(id)).dump())
+                            ->status == 200);
+                return std::nullopt;
+            },
+            // The discard moved next_revision, and the open compares both numbers with the row
+            // before it asks whether anything is staged: the body's numbers are stale, so
+            // `changed`.
+            409, "changed", "denied");
+        CHECK(transport.calls == 1);
+    }
+    SECTION("the staged credential was gone when it was opened") {
+        // Not reachable through the routes, which compare the numbers first; the hook gives the
+        // open's answer directly.
+        fails([]() -> std::optional<ConnectionError> { return ConnectionError::NextMissing; }, 409,
+              "next_missing", "denied");
+        CHECK(transport.calls == 1);
+    }
+    SECTION("the store failed") {
+        fails([]() -> std::optional<ConnectionError> { return ConnectionError::DbError; }, 503,
+              "db_error", "failure");
+        CHECK(transport.calls == 1);
+    }
+    SECTION("the store is unavailable") {
+        fails([]() -> std::optional<ConnectionError> { return ConnectionError::StoreUnavailable; },
+              503, "store_unavailable", "failure");
+        CHECK(transport.calls == 1);
+    }
+}
+
+TEST_CASE("outbound connection routes[pg]: a promote needs no test and follows a refused or "
+          "unavailable one",
+          "[pg][outbound_connection_routes][outbound_trial]") {
+    Harness h;
+    auto& transport = h.use_scripted();
+    h.start();
+    const auto promote_after = [&](int vendor_status, std::string_view slug,
+                                   std::string_view result) {
+        INFO(slug);
+        transport.handler = [vendor_status](const PreparedRequest&) {
+            return scripted_answer(vendor_status);
+        };
+        const auto id = trial_connection(h, std::string{slug});
+        const auto res = run_test(h, id);
+        REQUIRE(res->status == 200);
+        CHECK(data_of(*res).at("result") == result);
+        const auto promoted =
+            h.call("POST", credential_path_of(id, "promote"), promote_body(h.stored(id)).dump());
+        INFO(promoted->body);
+        CHECK(promoted->status == 200);
+        CHECK(current_secret(h, id) == kStagedSecret);
+    };
+    promote_after(401, "after_refused", "refused");
+    promote_after(503, "after_unavailable", "unavailable");
+
+    const auto id = trial_connection(h, "no_test");
+    CHECK(h.call("POST", credential_path_of(id, "promote"), promote_body(h.stored(id)).dump())
+              ->status == 200);
+    CHECK(current_secret(h, id) == kStagedSecret);
+}
+
+TEST_CASE("outbound connection routes[pg]: a stage, promote or discard during a credential test "
+          "waits for nothing and the reply keeps the tested numbers",
+          "[pg][outbound_connection_routes][outbound_trial]") {
+    Harness h;
+    auto& transport = h.use_scripted();
+    transport.hold = true;
+    h.start();
+    const auto id = trial_connection(h, "race");
+    const auto tested = h.stored(id);
+    std::unique_ptr<httplib::Response> reply;
+    const auto body = promote_body(tested).dump();
+    {
+        std::jthread runner{[&] {
+            reply = h.sink.dispatch("POST", credential_path_of(id, "test"), body);
+        }};
+        const ReleaseOnExit release{transport}; // opens the hold before the thread is joined
+        REQUIRE(transport.wait_entered(1));
+
+        SECTION("stage") {
+            const auto res =
+                h.call("POST", credential_path_of(id, "stage"),
+                       stage_body(h.stored(id), "Newer-Secret_Value9", kStagedUser).dump());
+            CHECK(res->status == 200);
+        }
+        SECTION("promote") {
+            const auto res = h.call("POST", credential_path_of(id, "promote"),
+                                    promote_body(h.stored(id)).dump());
+            CHECK(res->status == 200);
+        }
+        SECTION("discard") {
+            const auto res = h.call("POST", credential_path_of(id, "discard"),
+                                    discard_body(h.stored(id)).dump());
+            CHECK(res->status == 200);
+        }
+        // The competing call was answered while the test still held its call.
+        CHECK_FALSE(transport.timed_out);
+        transport.release();
+    }
+    REQUIRE(reply);
+    INFO(reply->body);
+    CHECK(reply->status == 200);
+    CHECK_FALSE(transport.timed_out);
+    // The result belongs to the numbers that were tested.
+    CHECK(data_of(*reply) == json{{"id", id},
+                                  {"revision", tested.revision},
+                                  {"next_revision", tested.next_revision},
+                                  {"result", "ok"},
+                                  {"status_class", "2xx"}});
+    // And a promote with those numbers is refused: the connection has moved on.
+    const auto late = h.call("POST", credential_path_of(id, "promote"), body);
+    CHECK(late->status == 409);
+    CHECK(reason_of(*late) == "changed");
+}
+
+TEST_CASE("outbound connection routes[pg]: T-LEAK no client id, secret or token in a credential "
+          "test reply, row or log",
+          "[pg][outbound_connection_routes][security][outbound_trial]") {
+    LogCapture logs;
+    Harness h;
+    const std::string token = "Leak-Token_Value-77";
+    const auto pair_text = [](std::string_view user, std::string_view secret) {
+        return std::string{user} + ":" + std::string{secret};
+    };
+    // The token endpoint echoes every form of every value it could have seen.
+    std::string echo;
+    for (const std::string& value : {std::string{kStagedUser}, std::string{kStagedSecret},
+                                     std::string{kLiveUser}, std::string{kLiveSecret}, token}) {
+        echo += " " + value + " " + base64_of(value) + " " + url_encoded_of(value) + " " +
+                hex_of(value);
+    }
+    echo += " " + base64_of(pair_text(kStagedUser, kStagedSecret)) + " " +
+            base64_of(pair_text(kLiveUser, kLiveSecret));
+    fv::ListenerOptions options;
+    options.scripts.push_back(fv::Script::token_response(token, 1799, R"("scope":"echo")"));
+    options.scripts.push_back(status_script(401, echo));
+    options.scripts.push_back(status_script(200, "not json " + echo));
+    options.scripts.push_back(status_script(503, echo));
+    h.use_vendor(std::move(options));
+    h.start();
+
+    std::string replies;
+    for (int i = 0; i < 4; ++i) {
+        const auto id = trial_connection(h, "leak_trial_" + std::to_string(i));
+        const auto res = run_test(h, id);
+        REQUIRE(res->status == 200);
+        replies += res->body + "\n";
+        for (const auto& [name, value] : res->headers)
+            replies += name + ": " + value + "\n";
+    }
+    std::string audit;
+    for (const auto& row : h.audit)
+        audit += row.line() + "\n";
+    REQUIRE(replies.find("leak_trial_0") == std::string::npos); // the slug is in no reply
+    REQUIRE(audit.find("leak_trial_0") != std::string::npos);   // the scan reads the rows
+    REQUIRE(audit.find(kTestOp) != std::string::npos);
+    REQUIRE(h.vendor->accepted() == 4);
+
+    std::vector<std::string> needles;
+    for (const std::string& value : {std::string{kStagedUser}, std::string{kStagedSecret},
+                                     std::string{kLiveUser}, std::string{kLiveSecret}, token}) {
+        needles.push_back(value);
+        needles.push_back(base64_of(value));
+        needles.push_back(url_encoded_of(value));
+        needles.push_back(hex_of(value));
+    }
+    needles.push_back(base64_of(pair_text(kStagedUser, kStagedSecret)));
+    needles.push_back(base64_of(pair_text(kLiveUser, kLiveSecret)));
+    for (const auto& needle : needles) {
+        INFO("needle " << needle);
+        CHECK(replies.find(needle) == std::string::npos);
+        CHECK(audit.find(needle) == std::string::npos);
+        CHECK(logs.text().find(needle) == std::string::npos);
+    }
+}
+
+TEST_CASE("outbound connection routes[pg]: a delete says the credential was removed, and a "
+          "connection with none says none",
+          "[pg][outbound_connection_routes]") {
+    Harness h;
+    h.start();
+    const auto word_of = [](const AuditRow& row) {
+        const auto at = row.detail.find(" credential=");
+        REQUIRE(at != std::string::npos);
+        const auto start = at + std::string_view{" credential="}.size();
+        return row.detail.substr(start, row.detail.find(' ', start) - start);
+    };
+    const auto id = h.create(create_body());
+    h.audit.clear();
+    REQUIRE(h.call("DELETE", path_of(id))->status == 200);
+    REQUIRE(h.results("outbound.connection.delete") ==
+            std::vector<std::string>{"attempted", "success"});
+    for (const auto& row : h.audit)
+        CHECK(word_of(row) == "removed");
+
+    auto none = create_body("plain");
+    none["auth_scheme"] = "none";
+    none.erase("credential");
+    const auto none_id = h.create(none);
+    h.audit.clear();
+    REQUIRE(h.call("DELETE", path_of(none_id))->status == 200);
+    REQUIRE(h.audit.size() == 2);
+    for (const auto& row : h.audit)
+        CHECK(word_of(row) == "none");
+
+    // The other writes keep their words: a pause and a resume leave the credential in place.
+    const auto kept_id = h.create(create_body("kept"));
+    h.audit.clear();
+    REQUIRE(h.call("POST", path_of(kept_id, "/pause"))->status == 200);
+    REQUIRE(h.call("POST", path_of(kept_id, "/resume"))->status == 200);
+    REQUIRE(h.audit.size() == 4);
+    for (const auto& row : h.audit)
+        CHECK(word_of(row) == "kept");
+}
+
+// ---- TLS trust settings ----
+namespace {
+
+constexpr const char* kTlsPinA = "1wIqvuIJSf7rsW1LTfLX8jbTLE4WASkBMsehAfuGBT4=";
+constexpr const char* kTlsPinB = "5mw8kLRA7ehzkxJDEeJV/byMn6iHelQagW8vPOv4BRU=";
+constexpr const char* kTlsPinC = "VWAycU+jea+q4DO/u7nA7CwXT14PBJ3P2d/47euGAYk=";
+
+/// The `tls` object of a body: the test authority, two pins and the floor `min_version`.
+json tls_object(const char* min_version = "1.3") {
+    json tls = json::object();
+    tls["ca_pem"] = fv::shared_test_pki().ca_pem;
+    tls["spki_pins"] = json::array({kTlsPinB, kTlsPinA});
+    tls["min_version"] = min_version;
+    return tls;
+}
+
+/// The `tls` object that repeats the settings of the stored connection `c`.
+json tls_of(const Connection& c) {
+    REQUIRE(c.spec.tls.has_value());
+    json tls = json::object();
+    tls["ca_pem"] = c.spec.tls->ca_pem;
+    tls["spki_pins"] = c.spec.tls->spki_pins;
+    tls["min_version"] = std::string{name(c.spec.tls->min_version)};
+    if (c.spec.tls->has_client_certificate()) {
+        tls["client_cert_pem"] = c.spec.tls->client_cert_pem;
+        tls["client_key"] = c.spec.tls->client_key;
+    }
+    return tls;
+}
+
+/// A create body with TLS settings.
+json tls_create_body(std::string slug = "pinned") {
+    auto body = create_body(std::move(slug));
+    body["tls"] = tls_object();
+    return body;
+}
+
+/// The replace body that repeats `c` with its TLS settings, without a credential.
+json tls_replace_body(const Connection& c) {
+    auto body = replace_body(c);
+    body["tls"] = tls_of(c);
+    return body;
+}
+
+/// The words of an audit detail after `key`, up to the next space.
+std::string words_after(const std::string& detail, std::string_view key) {
+    const auto at = detail.find(key);
+    REQUIRE(at != std::string::npos);
+    const auto start = at + key.size();
+    return detail.substr(start, detail.find(' ', start) - start);
+}
+
+} // namespace
+
+TEST_CASE("outbound connection routes[pg]: tls settings are written, read and audited",
+          "[pg][outbound_connection_routes][outbound_tls]") {
+    Harness h;
+    h.start();
+
+    // A connection without settings reads as null and audits `tls=none`.
+    const auto plain = h.create(create_body("plain"));
+    CHECK(json::parse(h.get("/" + std::to_string(plain))->body)["data"]["tls"].is_null());
+    CHECK_FALSE(h.stored(plain).spec.tls.has_value());
+    REQUIRE(h.audit.size() == 2);
+    for (const auto& row : h.audit)
+        CHECK(row.detail.find(" tls=none ") != std::string::npos);
+
+    h.audit.clear();
+    const auto made = h.call("POST", kBase, tls_create_body().dump());
+    INFO(made->body);
+    REQUIRE(made->status == 201);
+    const auto data = json::parse(made->body)["data"];
+    const auto id = data.at("id").get<std::int64_t>();
+
+    // What is stored and returned is the canonical form: the pins sorted, the bundle re-encoded.
+    const auto canonical = canonical_ca_bundle(fv::shared_test_pki().ca_pem);
+    REQUIRE(canonical.has_value());
+    const auto stored = h.stored(id).spec.tls;
+    REQUIRE(stored.has_value());
+    CHECK(stored->ca_pem == *canonical);
+    CHECK(stored->spki_pins == std::vector<std::string>{kTlsPinA, kTlsPinB});
+    CHECK(stored->min_version == TlsFloor::Tls13);
+    const auto& view = data.at("tls");
+    REQUIRE(view.is_object());
+    CHECK(view.at("ca_pem") == *canonical);
+    CHECK(view.at("spki_pins") == json::array({kTlsPinA, kTlsPinB}));
+    CHECK(view.at("min_version") == "1.3");
+    const auto certificates = describe_ca_bundle(*canonical);
+    REQUIRE(certificates.size() == 1);
+    REQUIRE(view.at("ca_certificates").size() == 1);
+    CHECK(view.at("ca_certificates")[0].at("sha256") == certificates[0].sha256);
+    CHECK(view.at("ca_certificates")[0].at("not_after") == certificates[0].not_after);
+
+    // A read and the list show the same.
+    CHECK(json::parse(h.get("/" + std::to_string(id))->body)["data"] == data);
+    bool listed = false;
+    for (const auto& connection : json::parse(h.get()->body)["data"]["connections"])
+        listed = listed || connection == data;
+    CHECK(listed);
+
+    // Both rows name counts, the floor and the start of the digest; neither holds a certificate
+    // or a pin.
+    REQUIRE(h.audit.size() == 2);
+    const auto digest = tls_trust_digest(*stored);
+    REQUIRE(digest.has_value());
+    for (const auto& row : h.audit) {
+        CHECK(row.detail.find(" tls=ca:1,pins:2,min:1.3,trust:" + digest->substr(0, 16) + " ") !=
+              std::string::npos);
+        CHECK(row.detail.find("tls_before") == std::string::npos);
+        CHECK(row.detail.find("BEGIN") == std::string::npos);
+        for (const auto* pin : {kTlsPinA, kTlsPinB, kTlsPinC})
+            CHECK(row.detail.find(pin) == std::string::npos);
+    }
+
+    // `tls: null` on a create is the same as leaving it out.
+    auto null_body = create_body("nulled");
+    null_body["tls"] = nullptr;
+    const auto nulled = h.create(null_body);
+    CHECK_FALSE(h.stored(nulled).spec.tls.has_value());
+}
+
+TEST_CASE("outbound connection routes[pg]: a replace must say what becomes of the tls settings",
+          "[pg][outbound_connection_routes][outbound_tls]") {
+    Harness h;
+    h.start();
+    const auto id = h.create(tls_create_body());
+    const auto before = h.stored(id);
+    h.audit.clear();
+
+    // Left out: 409 tls_required, one denied row, no attempted row, nothing changed.
+    const auto left_out = h.call("PUT", path_of(id), replace_body(before).dump());
+    INFO(left_out->body);
+    CHECK(left_out->status == 409);
+    CHECK(reason_of(*left_out) == "tls_required");
+    CHECK(message_of(*left_out).find("TLS settings") != std::string::npos);
+    CHECK(json::parse(left_out->body)["error"]["remediation"].get<std::string>().find("null") !=
+          std::string::npos);
+    REQUIRE(h.audit.size() == 1);
+    CHECK(h.audit[0].action == "outbound.connection.update");
+    CHECK(h.audit[0].result == "denied");
+    CHECK(h.audit[0].detail.find("reason=tls_required") != std::string::npos);
+    CHECK(h.stored(id).spec == before.spec);
+    CHECK(h.stored(id).revision == before.revision);
+
+    // It is decided before the attempted row: a store that cannot write that row still answers 409.
+    h.audit.clear();
+    h.audit_fails = {"attempted"};
+    const auto no_row = h.call("PUT", path_of(id), replace_body(before).dump());
+    CHECK(no_row->status == 409);
+    CHECK(reason_of(*no_row) == "tls_required");
+    h.audit_fails.clear();
+
+    // A replace that leaves out the settings and names a revision other than the one just read is
+    // `changed`, whether it is far off or one ahead. The route answers it: one denied row, no
+    // attempted row, nothing written.
+    for (const auto ahead : {std::int64_t{5}, std::int64_t{1}}) {
+        INFO("revision ahead by " << ahead);
+        auto stale = replace_body(before);
+        stale["revision"] = before.revision + ahead;
+        h.audit.clear();
+        h.audit_fails = {"attempted"};
+        const auto stale_res = h.call("PUT", path_of(id), stale.dump());
+        CHECK(stale_res->status == 409);
+        CHECK(reason_of(*stale_res) == "changed");
+        h.audit_fails.clear();
+        REQUIRE(h.audit.size() == 1);
+        CHECK(h.audit[0].result == "denied");
+        CHECK(h.audit[0].detail.find("reason=changed") != std::string::npos);
+        CHECK(h.stored(id).spec == before.spec);
+        CHECK(h.stored(id).revision == before.revision);
+    }
+    {
+        // A connection with no settings gets the same answer, so a racing replace that adds
+        // settings cannot make the stated number come true.
+        const auto bare = h.create(create_body("bare_stale"));
+        auto stale = replace_body(h.stored(bare));
+        stale["revision"] = h.stored(bare).revision + 1;
+        h.audit.clear();
+        h.audit_fails = {"attempted"};
+        const auto res = h.call("PUT", path_of(bare), stale.dump());
+        CHECK(res->status == 409);
+        CHECK(reason_of(*res) == "changed");
+        h.audit_fails.clear();
+        CHECK(h.stored(bare).revision == 1);
+    }
+    {
+        // Stating the settings, or null, is not touched: the store judges the revision, after the
+        // attempted row.
+        for (const bool null_tls : {false, true}) {
+            auto stale = tls_replace_body(before);
+            if (null_tls)
+                stale["tls"] = nullptr;
+            stale["revision"] = before.revision + 5;
+            stale["credential"] = {{"secret", "tok-new-654321"}};
+            h.audit.clear();
+            const auto stated = h.call("PUT", path_of(id), stale.dump());
+            CHECK(stated->status == 409);
+            CHECK(reason_of(*stated) == "changed");
+            CHECK(h.results("outbound.connection.update") ==
+                  std::vector<std::string>{"attempted", "denied"});
+        }
+    }
+
+    // Stated, the same settings are kept and the revision moves.
+    h.audit.clear();
+    const auto kept = h.call("PUT", path_of(id), tls_replace_body(before).dump());
+    INFO(kept->body);
+    REQUIRE(kept->status == 200);
+    CHECK(h.stored(id).spec.tls == before.spec.tls);
+    CHECK(json::parse(kept->body)["data"]["revision"] == before.revision + 1);
+    for (const auto& row : h.audit)
+        CHECK(row.detail.find("tls_before") == std::string::npos);
+
+    // A connection that has none needs nothing said.
+    const auto bare = h.create(create_body("bare"));
+    const auto bare_put = h.call("PUT", path_of(bare), replace_body(h.stored(bare)).dump());
+    CHECK(bare_put->status == 200);
+}
+
+TEST_CASE("outbound connection routes[pg]: the tls object as read is refused until its read-only "
+          "members are left out",
+          "[pg][outbound_connection_routes][outbound_tls]") {
+    Harness h;
+    h.start();
+    const auto id = h.create(tls_create_body());
+    const auto before = h.stored(id);
+    const auto read = json::parse(h.get("/" + std::to_string(id))->body)["data"]["tls"];
+    REQUIRE(read.is_object());
+    REQUIRE(read.contains("ca_certificates"));
+    REQUIRE(read.contains("client_certificate"));
+
+    // Sent back exactly as read, and with one of the two read-only members left out: each of them
+    // is refused as an unknown key, one denied row, nothing written.
+    auto echoed = replace_body(before);
+    echoed["tls"] = read;
+    for (const char* left_out : {"", "ca_certificates", "client_certificate"}) {
+        CAPTURE(left_out);
+        auto body = echoed;
+        body["tls"].erase(left_out);
+        h.audit.clear();
+        const auto refused = h.call("PUT", path_of(id), body.dump());
+        INFO(refused->body);
+        CHECK(refused->status == 400);
+        CHECK(reason_of(*refused) == "bad_body");
+        CHECK(message_of(*refused).find("min_version, client_cert_pem and client_key") !=
+              std::string::npos);
+        REQUIRE(h.audit.size() == 1);
+        CHECK(h.audit[0].result == "denied");
+        CHECK(h.stored(id).revision == before.revision);
+    }
+
+    // The same object without either is accepted and keeps the settings.
+    auto accepted = echoed;
+    accepted["tls"].erase("ca_certificates");
+    accepted["tls"].erase("client_certificate");
+    const auto done = h.call("PUT", path_of(id), accepted.dump());
+    INFO(done->body);
+    REQUIRE(done->status == 200);
+    CHECK(h.stored(id).spec.tls == before.spec.tls);
+}
+
+TEST_CASE("outbound connection routes[pg]: tls null removes the settings and shows the before",
+          "[pg][outbound_connection_routes][outbound_tls]") {
+    Harness h;
+    h.start();
+    auto none_scheme = tls_create_body();
+    none_scheme["auth_scheme"] = "none";
+    none_scheme.erase("credential");
+    const auto id = h.create(none_scheme);
+    const auto before = h.stored(id);
+    REQUIRE(before.spec.tls.has_value());
+    const auto digest = tls_trust_digest(*before.spec.tls);
+    REQUIRE(digest.has_value());
+
+    // Scheme none has no credential, so nothing has to be sent with the change.
+    auto remove = replace_body(before);
+    remove["tls"] = nullptr;
+    h.audit.clear();
+    const auto put = h.call("PUT", path_of(id), remove.dump());
+    INFO(put->body);
+    REQUIRE(put->status == 200);
+    CHECK_FALSE(h.stored(id).spec.tls.has_value());
+    CHECK(json::parse(put->body)["data"]["tls"].is_null());
+    REQUIRE(h.audit.size() == 2);
+    for (const auto& row : h.audit) {
+        CHECK(words_after(row.detail, " tls=") == "none");
+        CHECK(words_after(row.detail, " tls_before=") ==
+              "ca:1,pins:2,min:1.3,trust:" + digest->substr(0, 16));
+    }
+}
+
+TEST_CASE("outbound connection routes[pg]: a change of the bundle or the pins needs the credential",
+          "[pg][outbound_connection_routes][outbound_tls]") {
+    Harness h;
+    h.start();
+    const auto id = h.create(tls_create_body());
+
+    const auto refuses = [&](json body) {
+        const auto before = h.stored(id);
+        h.audit.clear();
+        const auto res = h.call("PUT", path_of(id), body.dump());
+        INFO(res->body);
+        CHECK(res->status == 400);
+        CHECK(reason_of(*res) == "credential_required");
+        REQUIRE_FALSE(h.audit.empty());
+        CHECK(h.audit.back().result == "denied");
+        CHECK(h.stored(id).spec == before.spec);
+        CHECK(h.stored(id).revision == before.revision);
+    };
+
+    // One pin more, a pin fewer, and the settings removed.
+    auto more = tls_replace_body(h.stored(id));
+    more["tls"]["spki_pins"].push_back(kTlsPinC);
+    refuses(more);
+    auto fewer = tls_replace_body(h.stored(id));
+    fewer["tls"]["spki_pins"] = json::array({kTlsPinA});
+    refuses(fewer);
+    auto removed = replace_body(h.stored(id));
+    removed["tls"] = nullptr;
+    refuses(removed);
+
+    // The same change with the credential in the replace is made.
+    more["credential"] = {{"secret", "tok-new-654321"}};
+    const auto done = h.call("PUT", path_of(id), more.dump());
+    INFO(done->body);
+    REQUIRE(done->status == 200);
+    const auto widened = h.stored(id);
+    REQUIRE(widened.spec.tls.has_value());
+    CHECK(widened.spec.tls->spki_pins.size() == 3);
+    CHECK(h.audit.back().detail.find("credential=set") != std::string::npos);
+    CHECK(h.audit.back().detail.find(" tls=ca:1,pins:3,") != std::string::npos);
+    CHECK(h.audit.back().detail.find(" tls_before=ca:1,pins:2,") != std::string::npos);
+
+    // The floor alone is not part of what the credential is bound to: no credential is needed.
+    auto floor = tls_replace_body(h.stored(id));
+    floor["tls"]["min_version"] = "1.2";
+    h.audit.clear();
+    const auto lowered = h.call("PUT", path_of(id), floor.dump());
+    INFO(lowered->body);
+    REQUIRE(lowered->status == 200);
+    const auto relaxed = h.stored(id);
+    REQUIRE(relaxed.spec.tls.has_value());
+    CHECK(relaxed.spec.tls->min_version == TlsFloor::Tls12);
+    REQUIRE_FALSE(h.audit.empty());
+    CHECK(h.audit.back().detail.find("credential=kept") != std::string::npos);
+}
+
+TEST_CASE("outbound connection routes[pg]: a bad tls body is refused without echo",
+          "[pg][outbound_connection_routes][outbound_tls]") {
+    Harness h;
+    h.start();
+    const auto id = h.create(create_body());
+    const std::string marker = "zzz-key-marker";
+    const std::string key_block =
+        "-----BEGIN PRIVATE KEY-----\n" + marker + "\n-----END PRIVATE KEY-----\n";
+
+    struct Case {
+        json tls;
+        const char* reason;
+        const char* message;
+    };
+    const std::vector<Case> cases{
+        {json{{"ca_pem", key_block}}, "bad_body", "tls.ca_pem must hold only PEM certificates"},
+        {json{{"ca_pem", fv::shared_test_pki().ca_pem + key_block}}, "bad_body",
+         "tls.ca_pem must hold only PEM certificates"},
+        {json{{"ca_pem", fv::shared_test_pki().leaf_cert_pem}}, "bad_body",
+         "tls.ca_pem holds a certificate that is not a certificate authority"},
+        {json{{"spki_pins", json::array({marker})}}, "bad_body",
+         "tls.spki_pins entries must each be the Base64 text of a SHA-256 value (44 characters)"},
+        {json{{"min_version", "1.1"}}, "bad_body", "tls.min_version must be 1.2 or 1.3"},
+        {json{{marker, 1}}, "bad_body",
+         "tls must be null or an object with optional ca_pem, spki_pins, min_version, "
+         "client_cert_pem and client_key"},
+        {json{{"client_cert_pem", key_block}, {"client_key", "vendor-a"}}, "bad_body",
+         "tls.client_cert_pem must hold only PEM certificates"},
+        // The certificate is judged first, so a usable one is needed for the key name to be.
+        {json{{"client_cert_pem", yuzu::test::make_client_material().cert_pem},
+              {"client_key", key_block}},
+         "bad_body",
+         "tls.client_key must be a name of 1 to 64 characters from a-z, 0-9, - and _, starting "
+         "with a letter or a digit"},
+        {json{{"client_key", "vendor-a"}}, "bad_body",
+         "tls.client_cert_pem and tls.client_key must be sent together"},
+        // Every member at its default: well formed, but no settings at all.
+        {json::object(), "bad_tls",
+         "tls settings are not valid: set a CA bundle, a pin, a client certificate or "
+         "min_version 1.3, or send null"},
+        {json{{"min_version", "1.2"}}, "bad_tls",
+         "tls settings are not valid: set a CA bundle, a pin, a client certificate or "
+         "min_version 1.3, or send null"},
+    };
+    for (std::size_t i = 0; i < cases.size(); ++i) {
+        INFO("case " << i);
+        auto create = create_body("refused");
+        create["tls"] = cases[i].tls;
+        auto replace = replace_body(h.stored(id));
+        replace["tls"] = cases[i].tls;
+        struct Request {
+            std::string method;
+            std::string path;
+            json body;
+        };
+        const std::vector<Request> requests{{"POST", kBase, create}, {"PUT", path_of(id), replace}};
+        for (const auto& request : requests) {
+            h.audit.clear();
+            const auto res = h.call(request.method, request.path, request.body.dump());
+            CHECK(res->status == 400);
+            CHECK(reason_of(*res) == cases[i].reason);
+            CHECK(message_of(*res) == cases[i].message);
+            CHECK(res->body.find(marker) == std::string::npos);
+            CHECK(res->body.find("BEGIN") == std::string::npos);
+            REQUIRE(h.audit.size() == 1);
+            CHECK(h.audit[0].result == "denied");
+            CHECK(h.audit[0].detail.find(marker) == std::string::npos);
+            CHECK(h.audit[0].detail.find("BEGIN") == std::string::npos);
+        }
+    }
+    CHECK(h.count() == 1);
+    CHECK_FALSE(h.stored(id).spec.tls.has_value());
+}
+
+TEST_CASE("outbound connection routes[pg]: an oauth connection takes tls settings",
+          "[pg][outbound_connection_routes][outbound_tls][outbound_oauth]") {
+    Harness h;
+    h.start();
+    auto body = oauth_create_body();
+    body["tls"] = tls_object("1.2");
+    const auto made = h.call("POST", kBase, body.dump());
+    INFO(made->body);
+    REQUIRE(made->status == 201);
+    const auto data = json::parse(made->body)["data"];
+    const auto id = data.at("id").get<std::int64_t>();
+    CHECK(data.at("oauth").at("token_host") == "auth.example.com");
+    CHECK(data.at("tls").at("min_version") == "1.2");
+    CHECK(h.stored(id).spec.tls.has_value());
+
+    // A replace that leaves tls out is refused here too; with tls null and the credential it works.
+    CHECK(h.call("PUT", path_of(id), oauth_replace_body(h.stored(id)).dump())->status == 409);
+    auto remove = oauth_replace_body(h.stored(id));
+    remove["tls"] = nullptr;
+    remove["credential"] = {{"user", "client-id-1"}, {"secret", "client-secret-value"}};
+    const auto put = h.call("PUT", path_of(id), remove.dump());
+    INFO(put->body);
+    REQUIRE(put->status == 200);
+    CHECK_FALSE(h.stored(id).spec.tls.has_value());
+}
+
+// ---- client certificate and key name ----
+namespace {
+
+/// The `tls` object that names the fixture's certificate and key.
+json client_tls_object(const yuzu::test::ClientIdentityFixture& fixture) {
+    const auto settings = fixture.settings();
+    return json{{"client_cert_pem", settings.client_cert_pem}, {"client_key", settings.client_key}};
+}
+
+/// Does any text of `texts` hold one of the fixture's secrets (the key's first Base64 line, the
+/// key folder) or a private key block?
+bool shows_secret(const yuzu::test::ClientIdentityFixture& fixture,
+                  const std::vector<std::string>& texts) {
+    for (const auto& text : texts) {
+        if (text.find("PRIVATE KEY") != std::string::npos)
+            return true;
+        for (const auto& secret : fixture.secrets())
+            if (text.find(secret) != std::string::npos)
+                return true;
+    }
+    return false;
+}
+
+} // namespace
+
+TEST_CASE("outbound connection routes[pg]: a client certificate is loaded once, before the host "
+          "lookup and the store write, then stored, shown and audited",
+          "[pg][outbound_connection_routes][outbound_tls][outbound_client_cert]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    LogCapture logs;
+    yuzu::test::ClientIdentityFixture fixture;
+    yuzu::test::CountingIdentitySource source{fixture.source()};
+    Harness h;
+    h.identities = &source;
+    h.start();
+    std::atomic<int> lookups_at_load{-1};
+    std::atomic<std::size_t> stored_at_load{99};
+    source.on_load = [&] {
+        lookups_at_load = h.lookups->load();
+        const auto rows = h.pg.store->list();
+        stored_at_load = rows ? rows->size() : 98;
+    };
+
+    auto body = create_body("mtls");
+    body["tls"] = client_tls_object(fixture);
+    const auto made = h.call("POST", kBase, body.dump());
+    INFO(made->body);
+    REQUIRE(made->status == 201);
+    CHECK(source.loads() == 1);
+    CHECK(lookups_at_load == 0);
+    CHECK(stored_at_load == 0);
+    CHECK(h.lookups->load() >= 1);
+    REQUIRE(source.asked().size() == 1);
+    CHECK(source.asked()[0].client_key == fixture.key_name());
+    CHECK(source.asked()[0].client_cert_pem == fixture.settings().client_cert_pem);
+
+    const auto data = json::parse(made->body)["data"];
+    const auto id = data.at("id").get<std::int64_t>();
+    const auto stored = h.stored(id).spec.tls;
+    REQUIRE(stored.has_value());
+    CHECK(stored->client_cert_pem == fixture.settings().client_cert_pem);
+    CHECK(stored->client_key == fixture.key_name());
+    const auto info = describe_client_certificate(stored->client_cert_pem);
+    REQUIRE(info.has_value());
+    const auto& view = data.at("tls");
+    CHECK(view.at("client_cert_pem") == stored->client_cert_pem);
+    CHECK(view.at("client_key") == fixture.key_name());
+    CHECK(view.at("client_certificate").at("sha256") == info->sha256);
+    CHECK(view.at("client_certificate").at("not_before") == info->not_before);
+    CHECK(view.at("client_certificate").at("not_after") == info->not_after);
+    CHECK(json::parse(h.get("/" + std::to_string(id))->body)["data"] == data);
+
+    // Both rows name the digest start, the key's name and the end; none holds the text.
+    REQUIRE(h.audit.size() == 2);
+    const std::string words = ",client_cert:" + info->sha256.substr(0, 16) + ",client_key:" +
+                              fixture.key_name() +
+                              ",client_cert_not_after:" + std::to_string(info->not_after) + " ";
+    std::vector<std::string> rows;
+    for (const auto& row : h.audit) {
+        CHECK(row.detail.find(words) != std::string::npos);
+        CHECK(row.detail.find("BEGIN") == std::string::npos);
+        rows.push_back(row.line());
+    }
+    CHECK_FALSE(shows_secret(fixture, rows));
+    CHECK_FALSE(shows_secret(fixture, {made->body, logs.text()}));
+}
+
+TEST_CASE("outbound connection routes[pg]: a client certificate whose key cannot be used is refused "
+          "before anything is looked up or stored",
+          "[pg][outbound_connection_routes][outbound_tls][outbound_client_cert]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    LogCapture logs;
+    yuzu::test::ClientIdentityFixture fixture;
+    yuzu::test::CountingIdentitySource source{fixture.source()};
+    Harness h;
+    h.identities = &source;
+    h.start();
+    const auto id = h.create(create_body("plain"));
+    const auto before = h.stored(id);
+
+    struct Case {
+        const char* what;
+        std::function<void()> break_it;
+        std::function<void()> mend_it;
+        ClientIdentityFault fault;
+    };
+    const std::vector<Case> cases{
+        {"the key file is missing", [&] { fixture.remove_key(); }, [&] { fixture.write_key(); },
+         ClientIdentityFault::KeyUnavailable},
+        {"the key file is open to its group", [&] { fixture.loosen_key(); },
+         [&] { fixture.write_key(); }, ClientIdentityFault::KeyUnavailable},
+        {"the certificate has expired", [&] { fixture.expire(); }, [&] { fixture.unexpire(); },
+         ClientIdentityFault::CertificateExpired},
+    };
+    for (const auto& c : cases) {
+        INFO(c.what);
+        c.break_it();
+        auto create = create_body("mtls");
+        create["tls"] = client_tls_object(fixture);
+        auto replace = replace_body(before);
+        replace["tls"] = client_tls_object(fixture);
+        struct Request {
+            std::string method;
+            std::string path;
+            json body;
+        };
+        const std::vector<Request> requests{{"POST", kBase, create}, {"PUT", path_of(id), replace}};
+        for (const auto& request : requests) {
+            INFO(request.method);
+            h.audit.clear();
+            const int loads = source.loads();
+            const int lookups = h.lookups->load();
+            const auto res = h.call(request.method, request.path, request.body.dump());
+            CHECK(res->status == 400);
+            CHECK(reason_of(*res) == "bad_client_key");
+            CHECK(message_of(*res) == client_identity_fault_text(c.fault));
+            CHECK(source.loads() == loads + 1);
+            CHECK(h.lookups->load() == lookups);
+            REQUIRE(h.audit.size() == 1);
+            CHECK(h.audit[0].result == "denied");
+            CHECK(h.audit[0].detail.find("reason=bad_client_key") != std::string::npos);
+            CHECK_FALSE(shows_secret(fixture, {res->body, h.audit[0].line(), logs.text()}));
+        }
+        c.mend_it();
+    }
+    CHECK(h.count() == 1);
+    CHECK(h.stored(id).spec == before.spec);
+    CHECK(h.stored(id).revision == before.revision);
+    // Mended, the same write goes through.
+    auto create = create_body("mtls");
+    create["tls"] = client_tls_object(fixture);
+    CHECK(h.call("POST", kBase, create.dump())->status == 201);
+}
+
+TEST_CASE("outbound connection routes[pg]: a client certificate with no key source is a 503 and "
+          "stores nothing",
+          "[pg][outbound_connection_routes][outbound_tls][outbound_client_cert]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    yuzu::test::ClientIdentityFixture fixture;
+    Harness h; // identities stays null
+    h.start();
+    auto body = create_body("mtls");
+    body["tls"] = client_tls_object(fixture);
+    const auto res = h.call("POST", kBase, body.dump());
+    INFO(res->body);
+    CHECK(res->status == 503);
+    CHECK(reason_of(*res) == "client_key_source_unavailable");
+    CHECK(h.count() == 0);
+    CHECK(h.lookups->load() == 0);
+    REQUIRE(h.audit.size() == 1);
+    CHECK(h.audit[0].result == "failure");
+    CHECK(h.audit[0].detail.find("reason=client_key_source_unavailable") != std::string::npos);
+    CHECK_FALSE(shows_secret(fixture, {res->body, h.audit[0].line()}));
+
+    // A write that names no client certificate needs no source.
+    CHECK(h.call("POST", kBase, create_body("plain").dump())->status == 201);
+    auto pins_only = create_body("pinned");
+    pins_only["tls"] = json{{"spki_pins", json::array({kTlsPinA})}};
+    CHECK(h.call("POST", kBase, pins_only.dump())->status == 201);
+}
+
+TEST_CASE("outbound connection routes[pg]: a credential test whose client key or certificate "
+          "cannot be used answers 409 and calls nobody",
+          "[pg][outbound_connection_routes][outbound_trial][outbound_client_cert]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    LogCapture logs;
+    yuzu::test::ClientIdentityFixture fixture;
+    yuzu::test::CountingIdentitySource source{fixture.source()};
+    Harness h;
+    h.identities = &source;
+    auto& transport = h.use_scripted();
+    h.start();
+
+    // The token endpoint is at the connection's own host and port, so the test carries the client
+    // certificate and reads its key.
+    auto body = oauth_create_body("mtls_trial");
+    body["port"] = 443;
+    body["oauth"]["token_host"] = "records.example.com";
+    body["oauth"]["token_port"] = 443;
+    body["tls"] = client_tls_object(fixture);
+    const auto id = h.create(body);
+    REQUIRE(h.call("POST", credential_path_of(id, "stage"),
+                   stage_body(h.stored(id), kStagedSecret, kStagedUser).dump())
+                ->status == 200);
+    const auto before = h.stored(id);
+
+    struct Case {
+        const char* what;
+        std::function<void()> break_it;
+        std::function<void()> mend_it;
+        const char* reason;
+    };
+    const std::vector<Case> cases{
+        {"the key file is missing", [&] { fixture.remove_key(); }, [&] { fixture.write_key(); },
+         "client_key_unavailable"},
+        {"the key file is open to its group", [&] { fixture.loosen_key(); },
+         [&] { fixture.write_key(); }, "client_key_unavailable"},
+        {"the certificate has expired", [&] { fixture.expire(); }, [&] { fixture.unexpire(); },
+         "client_certificate_expired"},
+    };
+    for (const auto& c : cases) {
+        INFO(c.what);
+        c.break_it();
+        h.audit.clear();
+        const int loads = source.loads();
+        const auto res = run_test(h, id);
+        INFO(res->body);
+        CHECK(res->status == 409);
+        CHECK(reason_of(*res) == c.reason);
+        CHECK(source.loads() == loads + 1);
+        CHECK(transport.calls == 0);
+        // The attempted row, then an outcome row that is a failure and not a caller's denial.
+        CHECK(h.results(kTestOp) == std::vector<std::string>{"attempted", "failure"});
+        REQUIRE(h.audit.size() == 2);
+        CHECK(h.audit[1].detail.find("reason=" + std::string{c.reason}) != std::string::npos);
+        CHECK_FALSE(shows_secret(
+            fixture, {res->body, h.audit[0].line(), h.audit[1].line(), logs.text()}));
+        const auto now = h.stored(id);
+        CHECK(now.revision == before.revision);
+        CHECK(now.next_revision == before.next_revision);
+        CHECK(now.next_staged_at == before.next_staged_at);
+        c.mend_it();
+    }
+    // No call was made, so the minute is not used: mended, the same test runs at once.
+    h.audit.clear();
+    const auto mended = run_test(h, id);
+    INFO(mended->body);
+    CHECK(mended->status == 200);
+    CHECK(transport.calls == 1);
+}
+
+TEST_CASE("outbound connection routes[pg]: a replace says what becomes of a client certificate, "
+          "and null removes both parts",
+          "[pg][outbound_connection_routes][outbound_tls][outbound_client_cert]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    yuzu::test::ClientIdentityFixture fixture;
+    yuzu::test::CountingIdentitySource source{fixture.source()};
+    Harness h;
+    h.identities = &source;
+    h.start();
+    auto body = create_body("mtls");
+    body["tls"] = client_tls_object(fixture);
+    const auto id = h.create(body);
+    const auto before = h.stored(id);
+    const auto info = describe_client_certificate(before.spec.tls->client_cert_pem);
+    REQUIRE(info.has_value());
+    int loads = source.loads();
+    h.audit.clear();
+
+    // Left out: 409 tls_required, the key is not read, nothing changes.
+    const auto left_out = h.call("PUT", path_of(id), replace_body(before).dump());
+    CHECK(left_out->status == 409);
+    CHECK(reason_of(*left_out) == "tls_required");
+    CHECK(source.loads() == loads);
+    CHECK(h.stored(id).spec == before.spec);
+    CHECK(h.stored(id).revision == before.revision);
+
+    // Stated as it is: the key is read once and the credential is kept.
+    h.audit.clear();
+    const auto kept = h.call("PUT", path_of(id), tls_replace_body(before).dump());
+    INFO(kept->body);
+    REQUIRE(kept->status == 200);
+    CHECK(source.loads() == loads + 1);
+    CHECK(h.stored(id).spec.tls == before.spec.tls);
+    REQUIRE_FALSE(h.audit.empty());
+    CHECK(h.audit.back().detail.find("credential=kept") != std::string::npos);
+    CHECK(h.audit.back().detail.find("tls_before") == std::string::npos);
+    loads = source.loads();
+
+    // Null removes the certificate and the key name together; no key is read, and the credential
+    // is not asked for again because a client certificate decides who we are, not who gets it.
+    auto remove = replace_body(h.stored(id));
+    remove["tls"] = nullptr;
+    h.audit.clear();
+    const auto put = h.call("PUT", path_of(id), remove.dump());
+    INFO(put->body);
+    REQUIRE(put->status == 200);
+    CHECK(source.loads() == loads);
+    CHECK_FALSE(h.stored(id).spec.tls.has_value());
+    CHECK(json::parse(put->body)["data"]["tls"].is_null());
+    REQUIRE_FALSE(h.audit.empty());
+    for (const auto& row : h.audit) {
+        CHECK(words_after(row.detail, " tls=") == "none");
+        CHECK(words_after(row.detail, " tls_before=").find("client_cert:" + info->sha256.substr(0, 16)) !=
+              std::string::npos);
+    }
+}
+
+namespace {
+
+/// An EC P-256 certificate issued by another name and signed with SHA-1: its chain, written as it
+/// is, holds a certificate that is not self-signed and has a weak signature.
+std::string sha1_issued_certificate() {
+    using namespace yuzu::test::client_fixture_detail;
+    const Owned<EVP_PKEY> key{EVP_PKEY_Q_keygen(nullptr, nullptr, "EC", "P-256")};
+    const Owned<EVP_PKEY> signer{EVP_PKEY_Q_keygen(nullptr, nullptr, "EC", "P-256")};
+    const Owned<X509> x{X509_new()};
+    REQUIRE((key && signer && x));
+    constexpr long kDay = 86400;
+    X509_set_version(x.get(), 2);
+    ASN1_INTEGER_set(X509_get_serialNumber(x.get()), 3);
+    X509_gmtime_adj(X509_getm_notBefore(x.get()), -kDay);
+    X509_gmtime_adj(X509_getm_notAfter(x.get()), 365 * kDay);
+    X509_set_pubkey(x.get(), key.get());
+    const auto name_of = [](X509_NAME* name, const char* cn) {
+        X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
+                                   reinterpret_cast<const unsigned char*>(cn), -1, -1, 0);
+    };
+    name_of(X509_get_subject_name(x.get()), "yuzu-test-client");
+    name_of(X509_get_issuer_name(x.get()), "yuzu-test-authority");
+    const auto add = [&x](int nid, const char* value) {
+        const Owned<X509_EXTENSION> ext{X509V3_EXT_conf_nid(nullptr, nullptr, nid, value)};
+        REQUIRE(ext);
+        REQUIRE(X509_add_ext(x.get(), ext.get(), -1) == 1);
+    };
+    add(NID_basic_constraints, "critical,CA:FALSE");
+    add(NID_key_usage, "critical,digitalSignature");
+    add(NID_ext_key_usage, "clientAuth");
+    REQUIRE(X509_sign(x.get(), signer.get(), EVP_sha1()) > 0);
+    const Owned<BIO> bio{BIO_new(BIO_s_mem())};
+    REQUIRE((bio && PEM_write_bio_X509(bio.get(), x.get()) == 1));
+    return bio_text(bio.get());
+}
+
+} // namespace
+
+TEST_CASE("outbound connection routes[pg]: a client certificate signed with SHA-1 is 400 bad_body at "
+          "create and at replace, and stores nothing",
+          "[pg][outbound_connection_routes][outbound_tls][outbound_client_cert]") {
+    Harness h;
+    h.start();
+    const auto id = h.create(create_body("plain"));
+    const auto before = h.stored(id);
+    const json tls{{"client_cert_pem", sha1_issued_certificate()}, {"client_key", "vendor-a"}};
+    auto create = create_body("mtls");
+    create["tls"] = tls;
+    auto replace = replace_body(before);
+    replace["tls"] = tls;
+    for (const auto& [method, path, request] :
+         {std::tuple{std::string{"POST"}, std::string{kBase}, create},
+          std::tuple{std::string{"PUT"}, path_of(id), replace}}) {
+        INFO(method);
+        h.audit.clear();
+        const auto res = h.call(method, path, request.dump());
+        CHECK(res->status == 400);
+        CHECK(reason_of(*res) == "bad_body");
+        CHECK(message_of(*res) ==
+              "tls.client_cert_pem: the first certificate must be allowed for client use and hold an "
+              "RSA key of 2048 bits or more, an EC key on P-256, P-384 or P-521, or an Ed25519 key; "
+              "no certificate that is not self-signed may be signed with SHA-1 or MD5");
+        CHECK(res->body.find("BEGIN") == std::string::npos);
+    }
+    CHECK(h.count() == 1);
+    CHECK(h.stored(id).spec == before.spec);
+}
+
+TEST_CASE("outbound connection routes[pg]: a pair that load refuses is 400 bad_client_key at create "
+          "and at replace, and stores nothing",
+          "[pg][outbound_connection_routes][outbound_tls][outbound_client_cert]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    yuzu::test::ClientIdentityFixture fixture;
+    yuzu::test::CountingIdentitySource source{fixture.source()};
+    Harness h;
+    h.identities = &source;
+    h.start();
+    const auto id = h.create(create_body("plain"));
+    const auto before = h.stored(id);
+    // The key file is sound; the source refuses the pair, as it does one the TLS library will not use.
+    source.fail_with(ClientIdentityFault::KeyUnavailable);
+
+    auto create = create_body("mtls");
+    create["tls"] = client_tls_object(fixture);
+    auto replace = replace_body(before);
+    replace["tls"] = client_tls_object(fixture);
+    for (const auto& [method, path, request] :
+         {std::tuple{std::string{"POST"}, std::string{kBase}, create},
+          std::tuple{std::string{"PUT"}, path_of(id), replace}}) {
+        INFO(method);
+        h.audit.clear();
+        const auto res = h.call(method, path, request.dump());
+        CHECK(res->status == 400);
+        CHECK(reason_of(*res) == "bad_client_key");
+        CHECK(message_of(*res) == client_identity_fault_text(ClientIdentityFault::KeyUnavailable));
+        REQUIRE(h.audit.size() == 1);
+        CHECK(h.audit[0].result == "denied");
+    }
+    CHECK(h.count() == 1);
+    CHECK(h.stored(id).spec == before.spec);
+    CHECK(h.stored(id).revision == before.revision);
+}
+
+TEST_CASE("outbound connection routes[pg]: a stored client chain that the write policy refuses is "
+          "listed and shown, and a replace that sends it back is a bad certificate",
+          "[pg][outbound_connection_routes][outbound_tls][outbound_client_cert]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    yuzu::test::ClientIdentityFixture fixture;
+    yuzu::test::CountingIdentitySource source{fixture.source()};
+    Harness h;
+    h.identities = &source;
+    h.start();
+    const auto plain = h.create(create_body("plain"));
+    auto body = create_body("mtls");
+    body["tls"] = client_tls_object(fixture);
+    const auto id = h.create(body);
+
+    // Our certificate twice: in canonical form, but the second is no authority that signed the first.
+    {
+        pg::PgConn conn{PQconnectdb(h.pg.db->dsn().c_str())};
+        REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+        pg::PgResult changed{PQexec(
+            conn.get(), ("UPDATE outbound_connection_store.connection_tls SET client_cert_pem = "
+                         "client_cert_pem || client_cert_pem WHERE connection_id = " +
+                         std::to_string(id))
+                            .c_str())};
+        REQUIRE(changed.ok());
+    }
+    const auto stored = h.stored(id);
+    REQUIRE(stored.spec.tls.has_value());
+    REQUIRE(validate_tls(*stored.spec.tls) == TlsFault::ClientChainOrder);
+    const auto info = describe_client_certificate(stored.spec.tls->client_cert_pem);
+    REQUIRE(info.has_value());
+
+    h.audit.clear();
+    const auto got = h.get("/" + std::to_string(id));
+    INFO(got->body);
+    REQUIRE(got->status == 200);
+    const auto view = json::parse(got->body)["data"]["tls"];
+    CHECK(view.at("client_cert_pem") == stored.spec.tls->client_cert_pem);
+    CHECK(view.at("client_certificate").at("sha256") == info->sha256);
+    CHECK(view.at("client_certificate").at("not_after") == info->not_after);
+
+    const auto listed = h.get();
+    INFO(listed->body);
+    REQUIRE(listed->status == 200);
+    const auto rows = json::parse(listed->body)["data"];
+    CHECK(rows.at("total") == 2);
+    CHECK(h.get("/" + std::to_string(plain))->status == 200);
+
+    // Sending the chain back is a write: the policy applies and the text names the certificate.
+    const int loads = source.loads();
+    const auto put = h.call("PUT", path_of(id), tls_replace_body(stored).dump());
+    CHECK(put->status == 400);
+    CHECK(reason_of(*put) == "bad_body");
+    CHECK(message_of(*put) ==
+          "tls.client_cert_pem must hold the certificate first, then each certificate authority "
+          "that issued the one before it");
+    CHECK(source.loads() == loads);
+    CHECK(h.stored(id).spec == stored.spec);
+}
+
+TEST_CASE("outbound connection routes[pg]: a private key pasted into the client fields is refused "
+          "and never repeated",
+          "[pg][outbound_connection_routes][outbound_tls][outbound_client_cert][security]") {
+    LogCapture logs;
+    const std::string marker = "zzz-client-key-marker";
+    const std::string key_block =
+        "-----BEGIN PRIVATE KEY-----\n" + marker + "\n-----END PRIVATE KEY-----\n";
+    Harness h;
+    h.start();
+    const auto id = h.create(create_body("plain"));
+    const auto before = h.stored(id);
+    const std::vector<json> tls_objects{
+        json{{"client_cert_pem", key_block}, {"client_key", "vendor-a"}},
+        json{{"client_cert_pem", key_block + "\n"}, {"client_key", key_block}},
+        json{{"client_cert_pem", "x"}, {"client_key", key_block}},
+    };
+    for (const auto& tls : tls_objects) {
+        auto create = create_body("pasted");
+        create["tls"] = tls;
+        auto replace = replace_body(before);
+        replace["tls"] = tls;
+        for (const auto& [method, path, request] :
+             {std::tuple{std::string{"POST"}, std::string{kBase}, create},
+              std::tuple{std::string{"PUT"}, path_of(id), replace}}) {
+            h.audit.clear();
+            const auto res = h.call(method, path, request.dump());
+            CHECK(res->status == 400);
+            CHECK(reason_of(*res) == "bad_body");
+            CHECK(res->body.find(marker) == std::string::npos);
+            CHECK(res->body.find("BEGIN") == std::string::npos);
+            REQUIRE(h.audit.size() == 1);
+            CHECK(h.audit[0].line().find(marker) == std::string::npos);
+            CHECK(h.audit[0].line().find("BEGIN") == std::string::npos);
+        }
+    }
+    CHECK(logs.text().find(marker) == std::string::npos);
+    CHECK(h.count() == 1);
+    CHECK(h.stored(id).spec == before.spec);
 }

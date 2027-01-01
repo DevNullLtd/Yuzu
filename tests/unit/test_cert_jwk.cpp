@@ -162,7 +162,7 @@ std::span<const unsigned char> bytes_of(const yuzu::shared::SecretBytes& s) {
 bool holds(const jwk::JwkFile& r, std::string_view needle) {
     const auto in = [&](const std::string& s) { return s.find(needle) != std::string::npos; };
     for (const auto& k : r.keys)
-        if (in(k.canonical) || in(k.kid) || in(k.use) || in(k.alg) || std::ranges::any_of(k.x5c, [&](const yuzu::shared::SecretBytes& s) { return s.view().find(needle) != std::string_view::npos; }))
+        if (k.canonical.view().find(needle) != std::string_view::npos || in(k.kid) || in(k.use) || in(k.alg) || std::ranges::any_of(k.x5c, [&](const yuzu::shared::SecretBytes& s) { return s.view().find(needle) != std::string_view::npos; }))
             return true;
     return false;
 }
@@ -977,4 +977,23 @@ TEST_CASE("jwk wipe: a refused member leaves the converted text and the partial 
     }
     CHECK(yuzu::test::WipeProbe::count() == before + 2);
     CHECK(yuzu::test::WipeProbe::every_record_zero());
+}
+
+TEST_CASE("cert_jwk: the canonical form of a key is wiped when the parse is destroyed", "[cert_jwk][wipe]") {
+    const std::string text = R"({"keys":[{"kty":"OKP","crv":"Ed25519","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}]})";
+    const yuzu::test::WipeProbe probe;
+    const char* block = nullptr;
+    std::size_t capacity = 0;
+    std::size_t before = 0; // the block's address may have served an earlier buffer
+    {
+        const auto file = jwk::parse_jwk_file(text);
+        REQUIRE(file.keys.size() == 1);
+        block = file.keys[0].canonical.data();
+        capacity = file.keys[0].canonical.capacity();
+        before = yuzu::test::WipeProbe::records_of(block).size();
+    }
+    const auto records = yuzu::test::WipeProbe::records_of(block);
+    REQUIRE(records.size() == before + 1);
+    CHECK(records.back().capacity == capacity);
+    CHECK(records.back().all_zero);
 }

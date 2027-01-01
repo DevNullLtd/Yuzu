@@ -98,7 +98,7 @@ constexpr std::string_view kInventory[] = {"query_inventory", "list_inventory_ta
                                            "set_software_collection_settings",
                                            "get_software_host_collection_settings",
                                            // SAM-29: the lifecycle-rule and normalisation
-                                           // curation twins (three reads, five writes).
+                                           // curation twins (four reads, six writes).
                                            "list_software_lifecycle_rules",
                                            "import_software_lifecycle_rules",
                                            "delete_software_lifecycle_rules",
@@ -107,6 +107,8 @@ constexpr std::string_view kInventory[] = {"query_inventory", "list_inventory_ta
                                            "curate_software_alias",
                                            "reject_software_curation",
                                            "replace_software_normalization_pack",
+                                           "list_software_products",
+                                           "set_software_product_governance",
                                            // SAM-21: the components lookup twin.
                                            "query_software_components"};
 constexpr std::string_view kCompliance[] = {
@@ -385,20 +387,23 @@ constexpr std::string_view kRevocationSources[] = {
     "list_revocation_sources", "get_revocation_source", "register_revocation_source",
     "update_revocation_source", "remove_revocation_source", "reset_revocation_source_high_water"};
 
+// Outbound request packs: read the stored versions this server recorded (the bytes are REST only).
+constexpr std::string_view kOutboundPacks[] = {"list_outbound_packs", "get_outbound_pack"};
+
 // Outbound connections: the reads only. MCP has no tool that changes one.
 constexpr std::string_view kOutboundConnections[] = {
     "list_outbound_connections", "get_outbound_connection", "list_outbound_connection_health"};
 
-// Outbound requests: submit one, list them, read one (PR 1.8); cancel one, or settle one whose send
-// outcome is unknown (PR 1.9); preview the next send of one and send a dead one again. Submit,
-// cancel, resolve, replay and the preview are approval-gated at the supervised tier (the preview
-// is a read of what the next send would be, but it holds OutboundRequest:Write).
+// Outbound requests: submit one or a batch, list them, read one; cancel one, or settle one whose
+// send outcome is unknown (PR 1.9); preview the next send of one and send a dead one again. Both
+// submits, cancel, resolve, replay and the preview are approval-gated at the supervised tier (the
+// preview is a read of what the next send would be, but it holds OutboundRequest:Write).
 constexpr std::string_view kOutboundRequests[] = {
-    "submit_outbound_request", "list_outbound_requests",   "get_outbound_request",
-    "cancel_outbound_request", "resolve_outbound_request", "preview_outbound_request",
-    "replay_outbound_request"};
+    "submit_outbound_request",  "submit_outbound_request_batch", "list_outbound_requests",
+    "get_outbound_request",     "cancel_outbound_request",       "resolve_outbound_request",
+    "preview_outbound_request", "replay_outbound_request"};
 
-constexpr std::array<ToolFamily, 45> kFamilies{{
+constexpr std::array<ToolFamily, 46> kFamilies{{
     {"Fleet & agents", "connected agents, their OS/arch/version, and details", kFleet},
     {"Tags", "read and write agent tags, and find agents by tag", kTags},
     {"Instructions & schedules",
@@ -561,6 +566,11 @@ constexpr std::array<ToolFamily, 45> kFamilies{{
      "administrator's approval for submit, cancel, resolve, replay and "
      "preview; success means queued, not delivered)",
      kOutboundRequests},
+    {"Outbound request packs",
+     "read the stored versions of the request packs this server recorded, with each "
+     "version's definitions (recorded_by, source_ref and each definition's path are left "
+     "out; they and the exact bytes are REST only)",
+     kOutboundPacks},
 }};
 
 }  // namespace

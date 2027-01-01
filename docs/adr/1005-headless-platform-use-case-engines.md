@@ -2999,14 +2999,35 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
      `exception:#9381 revisit:2027-03-31` rows in `scripts/ci/api-parity/other.json`. The same
      connections surface has no definitions catalogue on REST or MCP yet: an operator names
      definitions by pack and id (tracked in #10490). Approved by the owner of the outbound REST
-     engine work on 2026-12-18, recorded on #6700.
+     engine work on 2026-12-18, recorded on #6700. The TLS trust settings (`tls`) are read on both
+     surfaces, and the MCP read gives less: it returns only whether a custom CA is set, the number of pins, the
+     version floor, whether a client certificate is set (`client_certificate`) and its end date
+     (`client_certificate_not_after`), so the certificates, the pins, the client certificate text and its
+     digest, and the key's name are read over REST only. The key itself has no route and no tool: the key file is
+     placed on the server's disk by an operator and never crosses REST or MCP (ADR-0077 item 14).
 
-   - **Outbound connection credential rotation, REST only (#9381).** `POST
-     /api/v1/outbound/connections/{id}/credential/stage`, `.../credential/promote` and
-     `.../credential/discard` have no MCP twin: MCP never stages, promotes or discards a credential
-     and never handles one, as for the five connection writes above. Ledgered as three v1-keyed
+   - **Outbound connection credential rotation, REST only (#9381, #11110).** `POST
+     /api/v1/outbound/connections/{id}/credential/stage`, `.../credential/promote`,
+     `.../credential/discard` and `.../credential/test` have no MCP twin: MCP never stages, promotes,
+     discards or tests a credential and never handles one, as for the five connection writes above. The
+     test asks the connection's token endpoint for one token with the staged OAuth credential and
+     reports one of four fixed results. Ledgered as four v1-keyed
      `exception:#9381 revisit:2027-03-31` rows in `scripts/ci/api-parity/other.json`. Tracked as
-     #9381, to be revisited by 2027-03-31. Approved by the owner of the outbound REST engine work.
+     #9381 and #11110, to be revisited by 2027-03-31. Approved by the owner of the outbound REST engine work
+     (the test on 2026-12-29).
+
+   - **2026-12-31 (stored outbound packs: the content route, REST only, #10490).** `GET
+     /api/v1/outbound/packs` and `GET /api/v1/outbound/packs/{id}` have the MCP twins `list_outbound_packs`
+     and `get_outbound_pack`. `GET /api/v1/outbound/packs/{id}/content` (the exact stored bytes of a pack
+     version, up to 1 MiB, as an attachment) has no MCP twin: the bytes are a file download that carries
+     text the pack's author wrote, and MCP answers with structured results. This entry is dated after the connections
+     entry above and does not change it: the definitions catalogue that entry names as missing is the stored packs read
+     here. The two MCP reads leave out
+     what a person outside this server may have written (each definition's request path, `source_ref`,
+     `recorded_by`) and name the omitted fields in the answer. Ledgered as one v1-keyed
+     `exception:#10490 revisit:2027-03-31` row in `scripts/ci/api-parity/other.json`. The MCP reads are
+     `OutboundPack:Read`, the securable of the three routes. The exception is recorded in this ledger
+     (#10490, revisit 2027-03-31); ADR-owner acceptance is pending.
 
 ## Interim rules (until the named follow-ups ship)
 

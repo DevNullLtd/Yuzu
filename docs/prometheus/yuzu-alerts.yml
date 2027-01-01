@@ -2394,7 +2394,21 @@ groups:
         # rbac_enabled_non_canonical, stale_beyond_accepted_bound, and
         # generation_refresh_failed_within_bound are OBSERVE-ONLY — the read
         # still PROCEEDS (served from cache / the last-known-good enabled
-        # value), nothing is denied. generation_refresh_failed_within_bound in
+        # value) and the read itself denies nobody. One consequence outlasts
+        # it: the four retryable checks (Forensics tier, approval reads,
+        # outbound request reads, software collection settings of one group)
+        # answer 503 to a caller without the grant only when the stored
+        # rbac_enabled row, read in the same statement as the grant, is not
+        # exactly true: off and not yet adopted here, missing or
+        # non-canonical until repaired (rbac_enabled_non_canonical, not
+        # alerted), or RBAC off with a server that has gone about 5 s without
+        # reading the setting and a request that overlaps the refresh (the
+        # retry succeeds). While the stored setting is on, a stale cached view
+        # alone gives no 503, except for an engine principal when the cached
+        # setting is off (its check is engine_grant_checked, through the
+        # permission cache). A refresh that
+        # keeps failing is generation_refresh_failed, which this alert covers.
+        # generation_refresh_failed_within_bound in
         # particular exists BECAUSE of this exclusion rule: once the bounded
         # ~5s stale-serve window (ADR-0041 Update) let a failed refresh keep
         # serving cached decisions instead of denying, the original single
@@ -2403,8 +2417,8 @@ groups:
         # this rule exists to prevent, just via a different reason value.
         # Splitting it keeps generation_refresh_failed denial-only. Folding
         # any of the three observe-only reasons into this alert's reason=~match
-        # would page "requests being denied" for a condition that denies
-        # nobody — a false alarm during exactly the kind of incident this
+        # would page "requests being denied" for a condition whose read
+        # denies nobody — a false alarm during exactly the kind of incident this
         # alert exists to page accurately for. If any ever needs its own
         # alert, it must NOT claim that anything is being denied.
         expr: |
@@ -5011,7 +5025,9 @@ groups:
             REST and legacy routes, a JSON-RPC internal error carrying retry_after_ms on MCP)
             or show a notice (dashboard); no Forensics row is served and no partial result is
             returned. rbac_unavailable: the authorization store answered
-            unavailable. unwired: a dependency of the resolver was never wired, which a running
+            unavailable, the check found no grant while the stored RBAC setting, read in
+            the same statement, was not on, or, with RBAC off, the role of the token's
+            owner could not be read. unwired: a dependency of the resolver was never wired, which a running
             server should not show. Usually PostgreSQL pool saturation or a store outage:
             correlate with yuzu_server_rbac_read_degrade_total, the pool metrics and the
             server log line "Forensics-tier visibility could not be resolved".
@@ -9362,8 +9378,8 @@ groups:
             is `no_store`/`pool_acquire_timeout`/`query_error`, never a bad-input
             case). Usually PostgreSQL pool saturation / failover — correlate
             with the pool metrics.
-      # OIDC sign-in refused because the administrator-group record could not be
-      # written to auth.users (#5182). yuzu_auth_sso_admin_fact_write_total is
+      # A write of the administrator-group record on auth.users failed (#5182). The
+      # identity write refuses the sign-in; the early removal does not by itself. yuzu_auth_sso_admin_fact_write_total is
       # pre-seeded to 0 for every result, so increase() is meaningful from the first
       # scrape. A single refusal keeps the 10m increase above zero for the whole
       # window, so one refused sign-in fires after the 2m hold; that is deliberate:
@@ -9378,12 +9394,12 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: "OIDC sign-ins refused on {{ $labels.instance }}: the auth store write failed"
+          summary: "OIDC administrator record writes failing on {{ $labels.instance }}"
           description: >-
             yuzu_auth_sso_admin_fact_write_total{result="failed"} increased on
-            {{ $labels.instance }}: OIDC sign-ins are being refused (the user lands on
-            /login?error=sso_failed, no cookie is set, the session just minted is ended)
-            because the administrator-group record could not be written to auth.users.
+            {{ $labels.instance }}. A failed identity write refuses the sign-in (the user lands on
+            /login?error=sso_failed, no cookie is set, the session just minted is ended). A failed early removal of the record refuses
+            nothing by itself and is audited as auth.oidc_admin_fact with transition=clear_failed.
             The identity provider is not the cause. Check the auth database's
             reachability and connection pool, the `auth.oidc_login_failed` audit rows
             with reason=identity_fact_write_failed, and
@@ -9450,9 +9466,9 @@ groups:
             that raises no alert while the latch is set.
       # The window gauge is the configured --mfa-step-up-window-secs. 0 or less
       # is the documented recovery lever (it disables the stale-proof requirement
-      # on the 57 ordinary step-up routes, and also lets SAML sessions through
+      # on the 59 ordinary step-up routes, and also lets SAML sessions through
       # them and skips the store read there; engine denials and the unwired-store
-      # 503 still apply; approve and reject are two of the 57, and the central
+      # 503 still apply; approve and reject are two of the 59, and the central
       # check passes them at 0 but the approver gate still refuses for them; the
       # two factor-credential rows and the JIT-elevation routes keep their own
       # windows); it must not be left on.
@@ -9466,17 +9482,37 @@ groups:
           summary: "MFA step-up stale-proof requirement is disabled (--mfa-step-up-window-secs <= 0)"
           description: >-
             The server was started with --mfa-step-up-window-secs 0 (or less),
-            so the stale-proof requirement is disabled on the 57 ordinary
+            so the stale-proof requirement is disabled on the 59 ordinary
             step-up routes: no stale proof is refused (so none is recorded),
             and SAML sessions and the authentication-store read are skipped
             too, while engine denials and unwired-store refusals still apply
-            and are recorded. Approval approve and reject are two of the 57:
+            and are recorded. Approval approve and reject are two of the 59:
             the central check passes them at 0, but the approver gate still
             refuses a stale proof, a SAML session and an unenrolled account.
             The two factor-credential rows and the JIT-elevation routes keep
             their own windows. This is a recovery lever, not a
             steady state: restore the window (default 300) and restart once
             the reason it was set is resolved.
+      # #8307. The gauge is per replica and is not published under
+      # --auth-mode=sso-only, where the known-device lane is off by design.
+      - alert: YuzuAuthDeviceKeyNotReady
+        expr: |
+          yuzu_auth_device_key_ready == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Known-device sign-in lane is off on {{ $labels.instance }}"
+          description: >-
+            This replica could not load the known-device cookie key at start, so
+            it sets and honours no known-device cookie, and a login flood can
+            refuse returning browsers as well as new ones. The server log line
+            "known-device cookie key could not be loaded" names the reason. The
+            key is loaded only at process start. A store outage at start clears
+            once the process is started again with the store healthy; an
+            unreadable key row does not, and has to be deleted first
+            (docs/ops-runbooks/auth-db-recovery.md).
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/ops-runbooks/auth-db-recovery.md#the-known-device-cookie-key"
 
   - name: yuzu-ota
     # Agent OTA pull bounds (#913 per-peer admission, #911 deadlines, #416
@@ -10581,6 +10617,40 @@ groups:
             unchecked. Check /readyz and the SCIM schema, then pool exhaustion on this server.
             Callers retry; rotation and bearer-only automation resume once the check can decide.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/user-manual/metrics.md#api-token-issuance-hardening-metrics"
+  - name: yuzu-token-admin-authority
+    # An API token of a single sign-on user acts as administrator only when two reads answer: the
+    # owner's grant and group record, then the token's own row (after the account role read). When one cannot be answered
+    # the request is served with role user (so an admin-only call answers 403, not 503) and
+    # yuzu_auth_token_admin_authority_total is incremented with result unavailable or
+    # token_unavailable. Integrations that depend on the token then fail on a fault that does not
+    # otherwise name itself.
+    #
+    # The rule has the shape of YuzuTokenIssuanceGateUnavailable: the 5 minute increase must stay
+    # above zero for 10 minutes, so one failed read or a short burst never pages.
+    #
+    # Known blind spots: nothing is counted while no such token is in use; in a total database
+    # outage tokens are refused once the 60 s validate cache lapses, so the rule may not reach its
+    # hold; a stream recheck is not counted;
+    # the count is per replica.
+    rules:
+      - alert: YuzuTokenAdminAuthorityUnavailable
+        expr: |
+          sum by (instance) (
+            increase(yuzu_auth_token_admin_authority_total{result=~"unavailable|token_unavailable"}[5m])
+          ) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "SSO administrators' API tokens are being treated as ordinary users"
+          description: >-
+            yuzu_auth_token_admin_authority_total{result="unavailable" or "token_unavailable"}
+            has been increasing on {{ $labels.instance }} for 10 minutes: a database read (the account role, the grant or the token row) needed
+            to give an SSO administrator's API token its authority could not be answered, so the
+            token acts as a user and admin-only calls answer 403. Nothing was granted
+            unchecked. Check the auth database, the RBAC and API token schemas and pool
+            exhaustion on this server. The next request after recovery is decided normally.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/ops-runbooks/auth-db-recovery.md#sso-administrator-api-tokens-answered-403"
   - name: yuzu-metrics-scrape
     # /metrics requires authentication from every peer unless the server runs with
     # --metrics-no-auth or the opt-in --metrics-trust-loopback. A scrape job that sends no
@@ -10894,14 +10964,19 @@ groups:
           description: >-
             One or more outbound requests ended dead in the last 15 minutes. A dead request is not
             sent again by itself. Read them with GET /api/v1/outbound/requests?state=dead for the
-            reason. Once the cause is fixed, preview a request (GET
+            reason. The list shows every submitter's requests only with OutboundRequestAll:Read (administrators hold it); without it the list holds only your own, and an empty list does not mean nothing happened. Once the cause is fixed, preview a request (GET
             /api/v1/outbound/requests/{id}/preview) and replay it, or cancel one that has an
             ordering key, or submit a new request when it cannot be replayed (its payload is
             gone, the attempt of its latest claim may have reached the vendor, or the payload
-            itself must change). The replay checks only that attempt: when an operator sent the
-            request again earlier, read its earlier attempts and search the vendor first. A dead
-            request that has an ordering key holds its key until it is cancelled, or replayed and
-            then ends: a new request on that key queues behind it.
+            itself must change). Before a replay or a new request, search the vendor for the
+            record unless the request shows that nothing was sent (attempt_no is 0 or 1,
+            generation is 1, outcome is absent or not_sent, and state is not sending,
+            needs_resolution, delivered or abandoned): Yuzu does not check that the vendor created
+            nothing before it answered. The replay checks
+            only the attempt of the latest claim: when an operator sent the request again earlier,
+            read its earlier attempts and search the vendor first. A dead request that has an
+            ordering key holds its key until it is cancelled, or replayed and then ends: a new
+            request on that key queues behind it.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
 
       - alert: YuzuOutboundRequestExpiredUnsent
@@ -10917,7 +10992,7 @@ groups:
           summary: "An outbound request expired before it was delivered ({{ $labels.job }})"
           description: >-
             In the last 15 minutes one or more outbound requests passed their expiry before they
-            were delivered. Read them with GET /api/v1/outbound/requests?state=expired. A connection that
+            were delivered. Read them with GET /api/v1/outbound/requests?state=expired. The list shows every submitter's requests only with OutboundRequestAll:Read (administrators hold it); without it the list holds only your own, and an empty list does not mean nothing happened. A connection that
             stays paused, held or unreachable for longer than the request lifetime can cause this,
             and so can a replayed request whose connection stayed paused for its 24 hour lifetime:
             it cannot be replayed, and if it has an ordering key the key is released. Resume a
@@ -10928,7 +11003,11 @@ groups:
         # A send whose outcome is unknown waits for a person: sending again could create a second
         # record, so the server does not. Four hours is a working half day. Past it the operator is
         # probably not looking, a duplicate or a lost record is aging, and the row holds queue
-        # capacity.
+        # capacity. The gauge leaves out a request whose automatic check (class C) is open and before
+        # its deadline: that request waits for the sender, whose sweep ends the check at its deadline.
+        # A check past its deadline that the sweep has not ended counts as held, with its age taken
+        # from the deadline; the overdue clock of a request whose check ended runs from the check's
+        # end. With the sender not running, YuzuOutboundSenderStalled fires on the due checks.
         expr: |
           max by (job) (yuzu_server_outbound_needs_resolution_oldest_age_seconds) > 14400
         for: 5m
@@ -10938,9 +11017,11 @@ groups:
           summary: "An outbound request has waited over 4 hours for an operator ({{ $labels.job }})"
           description: >-
             The oldest outbound request waiting for resolution is {{ $value | printf "%.0f" }}
-            seconds old. Its send outcome is unknown. Find it with
-            GET /api/v1/outbound/requests?state=needs_resolution, check the vendor for the record,
-            and resolve it.
+            seconds old. Its send outcome is unknown. A request whose automatic check is open and before
+            its deadline is not counted. Find it
+            with GET /api/v1/outbound/requests?state=needs_resolution, check the vendor for the
+            record, and resolve it. A finding of none by a check is not proof that no record exists.
+            The list shows every submitter's requests only with OutboundRequestAll:Read (administrators hold it); without it the list holds only your own, and an empty list does not mean nothing happened.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
 
       - alert: YuzuOutboundNeedsResolution
@@ -10949,7 +11030,8 @@ groups:
         # at before this is raised. It covers 1 to 99 waiting requests; 100 or more is the
         # YuzuOutboundNeedsResolutionBacklog band, so only one of the two fires at a time. It
         # does not fire while the oldest waiting request has waited over 4 hours: the critical
-        # YuzuOutboundNeedsResolutionOverdue alert covers that case.
+        # YuzuOutboundNeedsResolutionOverdue alert covers that case. The gauge leaves out a request
+        # whose automatic check (class C) is open and before its deadline.
         expr: |
           (
             max by (job) (yuzu_server_outbound_needs_resolution) > 0
@@ -10964,14 +11046,16 @@ groups:
           summary: "Outbound requests are waiting for an operator ({{ $labels.job }})"
           description: >-
             {{ $value | printf "%.0f" }} outbound requests are waiting for resolution, and for at
-            least the last 30 minutes the count has stayed between 1 and 99. Read them with GET
-            /api/v1/outbound/requests?state=needs_resolution and resolve each one.
+            least the last 30 minutes the count has stayed between 1 and 99. A request whose automatic
+            check is open and before its deadline is not counted. Read them with GET
+            /api/v1/outbound/requests?state=needs_resolution and resolve each one. The list shows every submitter's requests only with OutboundRequestAll:Read (administrators hold it); without it the list holds only your own, and an empty list does not mean nothing happened.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
 
       - alert: YuzuOutboundNeedsResolutionBacklog
         # 100 waiting requests is 1 percent of the global queue cap (10,000) and 4 percent of one
         # submitter's cap (2,500): many sends are ending ambiguously at once, which is a vendor
-        # outage or a network fault rather than a few unlucky requests.
+        # outage or a network fault rather than a few unlucky requests. The gauge leaves out a
+        # request whose automatic check (class C) is open and before its deadline.
         expr: |
           max by (job) (yuzu_server_outbound_needs_resolution) >= 100
         for: 10m
@@ -10982,7 +11066,8 @@ groups:
           description: >-
             {{ $value | printf "%.0f" }} outbound requests are waiting for resolution. Many sends
             ended with an unknown outcome at once: check the vendor and the network path before
-            resolving them one by one.
+            resolving them one by one. A request whose automatic check is open and before its deadline
+            is not counted.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
 
       - alert: YuzuOutboundQueueNearCap
@@ -11017,7 +11102,7 @@ groups:
           summary: "Outbound submits are being refused because the queue is full ({{ $labels.job }})"
           description: >-
             Outbound submits were refused with queue_full in the last 10 minutes. Read the queue
-            with GET /api/v1/outbound/requests and find what is holding it.
+            with GET /api/v1/outbound/requests and find what is holding it. The list shows every submitter's requests only with OutboundRequestAll:Read (administrators hold it); without it the list holds only your own, and an empty list does not mean nothing happened.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
 
       - alert: YuzuOutboundSenderStalled
@@ -11028,10 +11113,11 @@ groups:
         # gauge keeps rising and nothing is claimed, so it fires. If the store cannot be read, the
         # gauge keeps its last value, so this rule may not fire for that. It overlaps YuzuLeaderNoLeader on purpose (that one says why, this
         # one says the effect); the runbook says to check leadership first. The due-age gauge
-        # counts only due, unexpired work, so a paused connection or an authentication hold does
-        # not raise it. A request held back by its ordering key is due and does raise it, until the
+        # counts only due, unexpired work (a queued request, or an automatic check that is due and
+        # before its deadline, so a stopped sender with only checks waiting raises it), so a paused
+        # connection or an authentication hold does not raise it. A request held back by its ordering key is due and does raise it, until the
         # key is released or the waiting request expires (a keyed dead request holds its key until
-        # an operator cancels it, or replays it and it then ends). A retry_wait request that still owes its outcome audit row is
+        # an operator cancels it, or replays it and it then ends). A retry_wait request, or a due check, that still owes its outcome audit row is
         # due and counts too, although the claim skips it until the row is stored, so an audit
         # store outage can fire this alert with that as the only cause (YuzuOutboundAuditOwedStale
         # fires beside it and names it).
@@ -11045,14 +11131,16 @@ groups:
         annotations:
           summary: "The outbound sender is not claiming due work ({{ $labels.job }})"
           description: >-
-            Outbound work has been due for {{ $value | printf "%.0f" }} seconds and nothing has been
-            claimed for sending in 5 minutes. Check yuzu_server_leader_is_leader and
+            Outbound work (a queued request or an automatic check) has been due for
+            {{ $value | printf "%.0f" }} seconds and nothing has been claimed for sending in 5
+            minutes. Check yuzu_server_leader_is_leader and
             YuzuLeaderNoLeader first, then the server log for the sender. If the leader and the
             sender are healthy, look for a request held back by its ordering key (blocked_by on the
-            single get): a dead request that has an ordering key holds its key until it is cancelled, or replayed
+            single get; the single get shows another submitter's request only with
+            OutboundRequestAll:Read): a dead request that has an ordering key holds its key until it is cancelled, or replayed
             and then ends.
-            A retry_wait request that owes its outcome audit row is due but is not claimed until
-            the row is stored (audit_pending on its single get, and YuzuOutboundAuditOwedStale);
+            A retry_wait request, or a due check, that owes its outcome audit row is counted as due
+            but is not claimed until the row is stored (audit_pending on its single get, and YuzuOutboundAuditOwedStale);
             see "An owed audit row is holding retries" in the runbook,
             outbound-runbook.md#an-owed-audit-row-is-holding-retries.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
@@ -11106,7 +11194,8 @@ groups:
             {{ $value | printf "%.0f" }} seconds. An owed request in retry_wait waits for that row
             before it is retried, and a request with an ordering key holds its key meanwhile; the
             runbook covers the other states. Check that the audit store is reachable and writable,
-            then read the request views for audit_pending and blocked_by.
+            then read the request views for audit_pending and blocked_by (the single get shows
+            another submitter's request only with OutboundRequestAll:Read).
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#an-owed-audit-row-is-holding-retries"
 
       - alert: YuzuOutboundCredentialRefused
@@ -11128,6 +11217,35 @@ groups:
             An outbound connection's credential was refused by the vendor or could not be used in
             the last 30 minutes. Check the connection's credential and its status.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
+
+      - alert: YuzuOutboundClientKeyHeld
+        # Requests of a connection with a client certificate are held because the leader could
+        # not use the key file (client_key_unavailable) or our certificate is out of date
+        # (client_certificate_expired). A held request is tried again every 60 seconds, so the
+        # counter keeps rising while requests of such a connection are queued and the fault lasts.
+        # Only a held send or a held check of an unclear send is counted: a duplicate look, a test
+        # of a staged credential and a create or replace are not, and a paused or idle connection
+        # produces nothing. A quiet alert therefore does not show that the fault is repaired.
+        # Only the server that leads sends, so the series of the leader is the one that rises; a
+        # server that lacks the key file shows it when it takes over.
+        expr: |
+          sum by (job, instance, reason) (
+            increase(yuzu_server_outbound_authorization_refused_total{reason=~"client_key_unavailable|client_certificate_expired"}[10m])
+          ) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Outbound requests are held for a client key or certificate ({{ $labels.job }}, {{ $labels.reason }})"
+          description: >-
+            Outbound requests were held in the last 10 minutes because a connection's client key
+            file could not be used on {{ $labels.instance }} (client_key_unavailable) or its client
+            certificate is expired or not yet valid (client_certificate_expired). Nothing was sent
+            by these attempts. They are tried again every minute; a held send ends expired at its own expiry and a held
+            check of an unclear send ends probe_timed_out and waits for an operator. Read
+            the connections that name a client certificate and repair the key file or replace the
+            certificate.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#a-client-key-or-certificate-is-held-or-refused"
 
       - alert: YuzuOutboundRetentionPassFailed
         # An outbound retention pass failed (the store call errored). Variable values, old
@@ -11214,3 +11332,28 @@ groups:
             nothing. A single blocked pass is routine and is not reported. Find the session that
             holds the lock (the server log names the stage that was blocked) and end it.
           runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#alerts-and-what-to-do"
+
+      - alert: YuzuOutboundStoredPackMismatch
+        # On one server, the database has no stored version equal to the server's copy of at least
+        # one shipped pack: the row of that name and version holds other bytes, or the server's
+        # bytes are stored under another entry. The gauge is set once, when that server starts, so
+        # it clears only on a restart that finds none. Each replica is read on its own, so the
+        # alert names the replica that still holds the value. The stored row changes no send: the
+        # sender, the connection checks and the replay preview use the server's copy. A pack whose
+        # bytes changed does end the requests to be sent for it (`pack_changed`). The server log names
+        # each pack, its version and both digests.
+        expr: |
+          max by (job, instance) (yuzu_server_outbound_stored_pack_mismatch) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "A stored outbound pack differs from the server's copy ({{ $labels.job }}, {{ $labels.instance }})"
+          description: >-
+            On {{ $labels.instance }}, shipped outbound packs with no stored version equal to the
+            server's copy, as found when it started: {{ $value | printf "%.0f" }}. The stored row
+            changes no send. A pack with changed bytes ends the requests still to be sent for it
+            (`pack_changed`), so let those requests finish before installing a build that changes a pack.
+            The server log names each pack, its version and both digests; the runbook says what to
+            do. The value clears when that server restarts and finds none.
+          runbook_url: "https://github.com/DevNullLtd/Yuzu/blob/main/docs/outbound-runbook.md#a-stored-pack-differs-from-the-servers-copy"

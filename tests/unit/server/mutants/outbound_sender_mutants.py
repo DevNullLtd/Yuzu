@@ -51,7 +51,8 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[4]
 SRC = "server/core/src"
 SOURCES = tuple(f"{SRC}/{n}.cpp" for n in (
-    "outbound_request", "outbound_request_store", "outbound_sender", "outbound_backoff",
+    "outbound_request", "outbound_request_store", "outbound_sender", "outbound_tls",
+    "outbound_backoff",
     "outbound_send_pacer", "outbound_audit_reconciler", "outbound_connection_store", "auth"))
 TESTS = ("tests/unit/test_runner_main.cpp",) + tuple(f"tests/unit/server/{n}.cpp" for n in (
     "test_outbound_sender", "test_outbound_request_store_claim", "test_outbound_backoff",
@@ -64,14 +65,15 @@ MUTANTS = [
         ('fence_sql(fence) + " RETURNING " + record_columns(true);',
          'std::string{"true"} + " RETURNING " + record_columns(true);')]),
     ("02-settle-fence-removed", "outbound_request_store.cpp", [
-        ('fence_sql(fence) + " RETURNING id";', 'std::string{"true"} + " RETURNING id";')]),
+        ('"claim_is_probe = $12::boolean AND " +\n            fence_sql(fence) + " RETURNING id";',
+         '"claim_is_probe = $12::boolean AND " +\n            std::string{"true"} + " RETURNING id";')]),
     ("03-settle-ignores-token", "outbound_request_store.cpp", [
-        ('"WHERE id = $1::uuid AND attempt_token = $2::uuid AND state = \'sending\' AND " +',
-         '"WHERE id = $1::uuid AND ($2::uuid IS NOT NULL) AND state = \'sending\' AND " +')]),
+        ('"WHERE id = $1::uuid AND attempt_token = $2::uuid AND state = \'sending\' AND "\n            "claim_is_probe = $12::boolean AND " +',
+         '"WHERE id = $1::uuid AND ($2::uuid IS NOT NULL) AND state = \'sending\' AND "\n            "claim_is_probe = $12::boolean AND " +')]),
     ("04-intent-ignores-claim-expiry", "outbound_request_store.cpp", [
         ('"state = \'sending\' AND claim_expires_at > now() AND " +', '"state = \'sending\' AND " +')]),
     ("05-intent-skipped", "outbound_sender.cpp", [
-        ("const auto intent = deps_.backend.record_send_intent(rec_.id, token_, *f);",
+        ("const auto intent =\n            deps_.backend.record_send_intent(rec_.id, token_, *f, intent_probe_delay());",
          "const std::expected<bool, RequestError> intent = true;\n        static_cast<void>(f);")]),
     ("06-send-despite-refused-intent", "outbound_sender.cpp", [
         ("        if (!*intent) {\n            spdlog::info(\"outbound_sender: request {}: the intent was refused; not sent\", rec_.id);\n            return BeforeSend::Stop;\n        }\n",
@@ -95,14 +97,14 @@ MUTANTS = [
         ("if (stored.spec != snapshot.spec || stored.paused != snapshot.paused ||\n        stored.revision != snapshot.revision)",
          "if (false)")]),
     ("14-mismatch-report-removed", "outbound_connection_store.cpp", [
-        ("on_binding_mismatch_(snapshot.id);", "static_cast<void>(snapshot.id);")]),
+        ("on_binding_mismatch_(snapshot.id, column);", "static_cast<void>(column);")]),
     ("16-missing-secret-branch-removed", "outbound_connection_store.cpp", [
-        ("(void)codec_.decrypt(secret_id(snapshot.id), Bytes{});", ";")]),
+        ("(void)codec_.decrypt(secret_id(stored.id), Bytes{});", ";")]),
     ("17-wipe-removed", "outbound_sender.cpp", [
         ("::yuzu::secure_zero(request_->headers[index_].second);", ";")]),
     ("18-intent-audit-first-removed", "outbound_sender.cpp", [
-        ('if (!audit(kIntentAction, "attempted", base_detail()))',
-         'if (false && !audit(kIntentAction, "attempted", base_detail()))')]),
+        ('if (!audit(kIntentAction, "attempted", base_detail() + check_tag()))',
+         'if (false && !audit(kIntentAction, "attempted", base_detail() + check_tag()))')]),
     ("19-settle-does-not-set-audit-owed", "outbound_request_store.cpp", [
         ('"audit_owed = true, attempt_token = NULL, claim_expires_at = NULL, updated_at = now() "',
          '"audit_owed = audit_owed, attempt_token = NULL, claim_expires_at = NULL, updated_at = now() "')]),
@@ -116,7 +118,7 @@ MUTANTS = [
         ('fence_sql(fence) +\n            " ORDER BY claim_expires_at, id LIMIT $1::bigint FOR UPDATE SKIP LOCKED";',
          'std::string{"true"} +\n            " ORDER BY claim_expires_at, id LIMIT $1::bigint FOR UPDATE SKIP LOCKED";'),
         # the move statement carries the fence too: both are removed
-        ('fence_sql(fence) + " RETURNING r.state";', 'std::string{"true"} + " RETURNING r.state";')]),
+        ('fence_sql(fence) + " RETURNING r.id::text, r.state";', 'std::string{"true"} + " RETURNING r.id::text, r.state";')]),
     ("24-recheck-ignores-leadership", "outbound_sender.cpp", [
         ("if (!leading || stopping || !room) {", "if (stopping || !room) {")]),
     ("25-recheck-ignores-claim-room", "outbound_sender.cpp", [
@@ -132,27 +134,27 @@ MUTANTS = [
     # The claim does not take a retry_wait request that owes its earlier attempt's outcome row.
     # Killed by "an owed retry_wait request is not claimed until its row is stored".
     ("33-claim-takes-an-owed-retry-wait-request", "outbound_request_store.cpp", [
-        ("\"AND NOT (r.audit_owed AND r.state = 'retry_wait') \"", '""'),
-        ("\"('pending','retry_wait') AND NOT (audit_owed AND state = 'retry_wait') AND \" +",
-         "\"('pending','retry_wait') AND \" +")]),
+        ("\"now() AND NOT (r.audit_owed AND r.state = 'retry_wait')\";", '"now()";'),
+        ("(state IN ('pending','retry_wait') AND NOT (audit_owed AND state = 'retry_wait')) ",
+         "(state IN ('pending','retry_wait')) ")]),
     # The pick (the inner term) alone is dropped: the outer re-check refuses the picked row, so
     # the claim answers nothing while another request is due. Killed by the same case.
     ("33b-claim-picks-an-owed-retry-wait-request", "outbound_request_store.cpp", [
-        ("\"AND NOT (r.audit_owed AND r.state = 'retry_wait') \"", '""')]),
+        ("\"now() AND NOT (r.audit_owed AND r.state = 'retry_wait')\";", '"now()";')]),
     # The guard also holds a pending request that carries the flag. Killed by "a pending request
     # is claimed whatever its audit flag says".
     ("34-claim-holds-a-pending-request-that-owes-a-row", "outbound_request_store.cpp", [
-        ("\"AND NOT (r.audit_owed AND r.state = 'retry_wait') \"", "\"AND NOT r.audit_owed \""),
-        ("\"('pending','retry_wait') AND NOT (audit_owed AND state = 'retry_wait') AND \" +",
-         "\"('pending','retry_wait') AND NOT audit_owed AND \" +")]),
+        ("\"now() AND NOT (r.audit_owed AND r.state = 'retry_wait')\";", "\"now() AND NOT r.audit_owed\";"),
+        ("(state IN ('pending','retry_wait') AND NOT (audit_owed AND state = 'retry_wait')) ",
+         "(state IN ('pending','retry_wait') AND NOT audit_owed) ")]),
     # The guard reads the submit flag too. Killed by "an owed retry_wait request is not claimed
     # until its row is stored" (the submit flag stays set after the row is stored).
     ("35-claim-guard-reads-the-submit-flag", "outbound_request_store.cpp", [
-        ("\"AND NOT (r.audit_owed AND r.state = 'retry_wait') \"",
-         "\"AND NOT ((r.audit_owed OR r.submit_audit_owed) AND r.state = 'retry_wait') \""),
-        ("\"('pending','retry_wait') AND NOT (audit_owed AND state = 'retry_wait') AND \" +",
-         "\"('pending','retry_wait') AND NOT ((audit_owed OR submit_audit_owed) AND state = "
-         "'retry_wait') AND \" +")]),
+        ("\"now() AND NOT (r.audit_owed AND r.state = 'retry_wait')\";",
+         "\"now() AND NOT ((r.audit_owed OR r.submit_audit_owed) AND r.state = 'retry_wait')\";"),
+        ("(state IN ('pending','retry_wait') AND NOT (audit_owed AND state = 'retry_wait')) ",
+         "(state IN ('pending','retry_wait') AND NOT ((audit_owed OR submit_audit_owed) AND state = "
+         "'retry_wait')) ")]),
     # The oldest-owed read counts a request that is being sent. Killed by "the oldest owed row is
     # the age of the oldest owed request that is not sending".
     ("36-oldest-owed-read-counts-a-sending-request", "outbound_request_store.cpp", [
@@ -176,6 +178,65 @@ MUTANTS = [
         ("            deps_.metrics->gauge(kAuditOwedOldestMetric).set(static_cast<double>(*oldest));\n",
          "            deps_.metrics->gauge(kAuditOwedOldestMetric).set(static_cast<double>(*oldest));\n"
          "        else\n            deps_.metrics->gauge(kAuditOwedOldestMetric).set(0);\n")]),
+    # The request is prepared with no TLS settings. Killed by "sender: the connection's TLS
+    # settings are on the mutation it sends" and its twins for a read and a check.
+    ("41-prepared-request-drops-the-tls-settings", "outbound_sender.cpp", [
+        ("            made->request.tls = snapshot.spec.tls;\n", "")]),
+    # Only the floor is carried. Killed by the same cases (the CA bundle and the pins are absent).
+    ("42-prepared-request-carries-only-the-floor", "outbound_sender.cpp", [
+        ("            made->request.tls = snapshot.spec.tls;\n",
+         "            if (snapshot.spec.tls)\n"
+         "                made->request.tls =\n"
+         "                    TlsSettings{std::string{}, {}, snapshot.spec.tls->min_version};\n")]),
+    # The pins are dropped and the rest kept. Killed by the same cases.
+    ("43-prepared-request-drops-the-pins", "outbound_sender.cpp", [
+        ("            made->request.tls = snapshot.spec.tls;\n",
+         "            made->request.tls = snapshot.spec.tls;\n"
+         "            if (made->request.tls)\n"
+         "                made->request.tls->spki_pins.clear();\n")]),
+    # -- our client certificate (the key file of a connection that names one). Each comment names the
+    # test case of test_outbound_sender.cpp, "sender client key: ...", that kills the mutant. A
+    # twin for a duplicate look belongs to the duplicate look suite.
+    # Both faults are refused outright instead of held. Killed by "a fault the source reports maps
+    # to its own refusal" and "a key that cannot be used holds the request with no intent and no
+    # attempt, and the same request sends once it can".
+    ("44-client-key-faults-are-denials", "outbound_sender.hpp", [
+        ("    case SendRefusal::TokenRefused:\n    case SendRefusal::ClientKeyUnavailable:\n"
+         "    case SendRefusal::ClientCertificateExpired:\n        return true;",
+         "    case SendRefusal::TokenRefused:\n        return true;")]),
+    # The key is read after the intent audit row. Killed by "the key is read after the credential
+    # and before the intent, and the send carries it" and "a key that cannot be used holds the request
+    # with no intent and no attempt...".
+    ("45-client-key-read-after-the-intent-row", "outbound_sender.cpp", [
+        ("        {\n            auto identity = load_client_identity(deps_.client_identities, snapshot.spec.tls);\n            if (!identity)\n                return refuse(identity.error() == ClientIdentityFault::CertificateExpired\n                                  ? SendRefusal::ClientCertificateExpired\n                                  : SendRefusal::ClientKeyUnavailable);\n            prepared_->request.client_identity = std::move(*identity);\n        }\n", ""),
+        ("            return refuse(SendRefusal::AuditUnavailable);\n        const auto f = fence();",
+         "            return refuse(SendRefusal::AuditUnavailable);\n        {\n            auto identity = load_client_identity(deps_.client_identities, snapshot.spec.tls);\n            if (!identity)\n                return refuse(identity.error() == ClientIdentityFault::CertificateExpired\n                                  ? SendRefusal::ClientCertificateExpired\n                                  : SendRefusal::ClientKeyUnavailable);\n            prepared_->request.client_identity = std::move(*identity);\n        }\n        const auto f = fence();")]),
+    # A connection that names a certificate is sent with no identity on it when there is no source
+    # to read it from. Killed by "with no source a connection that names a certificate is held and
+    # nothing is sent".
+    ("46-client-key-no-source-sends-without-the-certificate", "outbound_sender.cpp", [
+        ("            auto identity = load_client_identity(deps_.client_identities, snapshot.spec.tls);\n",
+         "            auto identity = deps_.client_identities == nullptr\n"
+         "                                ? std::expected<ClientIdentityPtr, ClientIdentityFault>{ClientIdentityPtr{}}\n"
+         "                                : load_client_identity(deps_.client_identities, snapshot.spec.tls);\n")]),
+    # The identity is read and not put on the request. Killed by "the key is read after the
+    # credential and before the intent, and the send carries it".
+    ("47-client-identity-not-put-on-the-request", "outbound_sender.cpp", [
+        ("            prepared_->request.client_identity = std::move(*identity);\n", "")]),
+    # The sender re-validates a stored connection by the policy of a write: a stored client chain
+    # that the policy refuses ends the request as connection_invalid and is no hold. Killed by
+    # "sender client key: a stored chain that the write policy refuses holds the request, and a
+    # request of another connection is delivered".
+    ("49-stored-chain-judged-by-the-write-policy", "outbound_sender.cpp", [
+        ("        if (validate_stored_connection(checked, deps_.catalogue))\n",
+         "        if (validate_connection(checked, deps_.catalogue))\n")]),
+    # An expired certificate is held under the key's reason. Killed by "an expired certificate holds
+    # under its own reason, and sends again once the clock is right".
+    ("48-expired-certificate-held-as-an-unavailable-key", "outbound_sender.cpp", [
+        ("                return refuse(identity.error() == ClientIdentityFault::CertificateExpired\n"
+         "                                  ? SendRefusal::ClientCertificateExpired\n"
+         "                                  : SendRefusal::ClientKeyUnavailable);",
+         "                return refuse(SendRefusal::ClientKeyUnavailable);")]),
 ]
 # name, old, new, check (14 or 16 of tests/test_outbound_seam_lexical.py)
 WIRING_MUTANTS = [

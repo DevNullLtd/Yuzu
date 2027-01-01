@@ -1,0 +1,4 @@
+client
+remote vpn.example.org 1194
+cipher AES-256-GCM
+ca ca.pem

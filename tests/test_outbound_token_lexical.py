@@ -16,15 +16,17 @@ rule. It is lexical: a floor under the unit tests, not a proof. Rules:
   4. the only members read from an answer are `access_token`, `token_type` and `expires_in`
      (every `->find("...")` / `.find("...")` literal on the parsed document); `refresh_token`,
      `instance_url` and every other member are never named.
-  5. one send, one open: exactly one `.send(` and one `cfg_.open(` in the .cpp, both inside
-     `OAuthTokenSource::fetch`, and `fetch` is called only after `lock.unlock();`, so the call and
-     the credential open never run under the cache's lock.
+  5. one send, one open: exactly one `.send(` or `->send(` in the .cpp, inside `call_token_endpoint`, and
+     exactly one `cfg_.open(`, inside `OAuthTokenSource::fetch`. `call_token_endpoint(` is called
+     once, from `fetch`. `fetch` is called only after `lock.unlock();`, so the call and the
+     credential open never run under the cache's lock.
   6. no unbounded wait: no `cv_.wait(`; every wait has a deadline (`wait_until` / `wait_for`).
   7. no threads: no `std::thread`, `std::jthread`, `std::async`, `detach(` or `sleep_for` in
      production code. The module starts nothing and sleeps never.
-  8. secrets are wiped: the request wipe zeroes the body and every header value, the fetch holds a
-     `RequestWipe` on the request and a `StringWipe` on the response body, and the parser zeroes the
-     token string its JSON tree held.
+  8. secrets are wiped: the request wipe zeroes the body and every header value,
+     `call_token_endpoint` holds a `RequestWipe` on the request and a `StringWipe` on the response
+     body, and the answer parser holds a `TreeWipe` on its JSON tree, which zeroes every string of
+     the tree with `zero_strings`.
   9. the Authorization header is made by `inject_credential` only: no `"Basic "` or `"Bearer "`
      literal and no `append_base64` call in the module.
  10. the token is never put in a URL: `token_url` names no credential, no `access_token` and no
@@ -32,6 +34,9 @@ rule. It is lexical: a floor under the unit tests, not a proof. Rules:
  11. ASCII: every string literal in both files is ASCII (metric HELP texts reach the exposition).
  12. the access token bound leaves room for `Bearer ` in kMaxHeaderValueBytes: the header holds
      `kMaxAccessTokenBytes = kMaxHeaderValueBytes - 7`.
+ 13. the connection's TLS settings reach the token request: `call_token_endpoint` sets
+     `request->tls = tls` before its one send, and `fetch` passes `token_endpoint_tls(` of the
+     snapshot's spec as the settings (the address table lives in that one function).
 
 The self-test mutates in-memory copies of the real files and requires each rule to fire, and a
 comment to satisfy nothing.
@@ -147,17 +152,31 @@ def check_all(files):
             if re.search(r"\"" + name + r"\"", b):
                 found.append(f"{p}: the member {name} is named (rule 4)")
 
-    # 5. one send, one open, both in fetch, fetch only after unlock
+    # 5. one send in call_token_endpoint, one open in fetch, one call of the first from fetch,
+    #    fetch only after unlock
+    call_body = body_of(cpp_code, "TokenCall call_token_endpoint(")
     fetch_body = body_of(cpp_code, "OAuthTokenSource::fetch(")
+    if call_body is None:
+        found.append(f"{CPP}: call_token_endpoint not found (rule 5)")
+    else:
+        total = len(re.findall(r"(?:\.|->)\s*send\s*\(", cpp_code))
+        inside = len(re.findall(r"(?:\.|->)\s*send\s*\(", call_body))
+        if total != 1 or inside != 1:
+            found.append(f"{CPP}: expected exactly one send( and inside call_token_endpoint, found "
+                         f"{total} in the file and {inside} in it (rule 5)")
     if fetch_body is None:
         found.append(f"{CPP}: OAuthTokenSource::fetch not found (rule 5)")
     else:
-        for pat, what in ((r"\.\s*send\s*\(", "send("), (r"\bcfg_\s*\.\s*open\s*\(", "cfg_.open(")):
-            total = len(re.findall(pat, cpp_code))
-            inside = len(re.findall(pat, fetch_body))
-            if total != 1 or inside != 1:
-                found.append(f"{CPP}: expected exactly one {what} and inside fetch, found {total} "
-                             f"in the file and {inside} in fetch (rule 5)")
+        total = len(re.findall(r"\bcfg_\s*\.\s*open\s*\(", cpp_code))
+        inside = len(re.findall(r"\bcfg_\s*\.\s*open\s*\(", fetch_body))
+        if total != 1 or inside != 1:
+            found.append(f"{CPP}: expected exactly one cfg_.open( and inside fetch, found {total} "
+                         f"in the file and {inside} in fetch (rule 5)")
+        total = len(re.findall(r"\bcall_token_endpoint\s*\(", cpp_code))
+        inside = len(re.findall(r"\bcall_token_endpoint\s*\(", fetch_body))
+        if total != 2 or inside != 1:
+            found.append(f"{CPP}: expected the definition and one call of call_token_endpoint( "
+                         f"from fetch, found {total} in the file and {inside} in fetch (rule 5)")
     calls = list(re.finditer(r"\bfetch\s*\(\s*snapshot\s*\)", cpp_code))
     if len(calls) != 1:
         found.append(f"{CPP}: expected exactly one call of fetch(snapshot) (rule 5)")
@@ -183,14 +202,21 @@ def check_all(files):
             not re.search(r"for\s*\(.*:\s*r_\s*\.\s*headers\s*\)[\s\S]*secure_zero\s*\(\s*\w+\s*\.\s*second",
                           wipe):
         found.append(f"{CPP}: ~RequestWipe does not zero the body and every header value (rule 8)")
-    if not re.search(r"\bconst\s+RequestWipe\s+\w+\s*\{\s*\*\s*request\s*\}", cpp_code):
-        found.append(f"{CPP}: fetch holds no RequestWipe on the request (rule 8)")
+    call_body = body_of(cpp_code, "TokenCall call_token_endpoint(") or ""
+    if not re.search(r"\bconst\s+RequestWipe\s+\w+\s*\{\s*\*\s*request\s*\}", call_body):
+        found.append(f"{CPP}: call_token_endpoint holds no RequestWipe on the request (rule 8)")
     if not re.search(r"\bconst\s+StringWipe\s+\w+\s*\{\s*sent\s*\.\s*core\s*\.\s*response_body\s*\}",
-                     cpp_code):
-        found.append(f"{CPP}: fetch holds no StringWipe on the response body (rule 8)")
+                     call_body):
+        found.append(f"{CPP}: call_token_endpoint holds no StringWipe on the response body (rule 8)")
+    tree_wipe = body_of(cpp_code, "~TreeWipe()")
+    if tree_wipe is None or not re.search(r"\bzero_strings\s*\(\s*tree_\s*\)", tree_wipe):
+        found.append(f"{CPP}: ~TreeWipe does not call zero_strings on the tree (rule 8)")
     parse_body = body_of(cpp_code, "parse_token_response(std::string_view")
-    if parse_body is None or not re.search(r"secure_zero\s*\(\s*\*\s*p\s*\)", cpp_code):
-        found.append(f"{CPP}: the parser does not zero the token its JSON tree held (rule 8)")
+    if parse_body is None or not re.search(r"\bconst\s+TreeWipe\s+\w+\s*\{\s*\*\s*doc\s*\}",
+                                           parse_body):
+        found.append(f"{CPP}: the parser holds no TreeWipe on its JSON tree (rule 8)")
+    elif re.search(r"\bsecure_zero\s*\(\s*\*\s*p\s*\)", parse_body):
+        found.append(f"{CPP}: the parser zeroes the access token alone (rule 8)")
 
     # 9. the Authorization header comes from inject_credential
     for p, b in lit.items():
@@ -220,6 +246,18 @@ def check_all(files):
     # 12. the token bound leaves room for "Bearer "
     if not re.search(r"kMaxAccessTokenBytes\s*=\s*kMaxHeaderValueBytes\s*-\s*7\s*;", hpp_lit):
         found.append(f"{HPP}: kMaxAccessTokenBytes is not kMaxHeaderValueBytes - 7 (rule 12)")
+
+    # 13. the TLS settings of the connection reach the token request
+    call_body = body_of(cpp_code, "TokenCall call_token_endpoint(") or ""
+    set_at = re.search(r"\brequest\s*->\s*tls\s*=\s*tls\s*;", call_body)
+    send_at = re.search(r"(?:\.|->)\s*send\s*\(", call_body)
+    if set_at is None or send_at is None or set_at.start() > send_at.start():
+        found.append(f"{CPP}: call_token_endpoint does not set request->tls = tls before its "
+                     f"send (rule 13)")
+    fetch_body = body_of(cpp_code, "OAuthTokenSource::fetch(") or ""
+    if not re.search(r"\bcall_token_endpoint\s*\([^;]*\btoken_endpoint_tls\s*\(\s*snapshot\s*\.\s*spec"
+                     r"\s*\)", fetch_body):
+        found.append(f"{CPP}: fetch does not pass token_endpoint_tls(snapshot.spec) (rule 13)")
     return sorted(found)
 
 
@@ -292,6 +330,24 @@ class SelfTest(unittest.TestCase):
                           "Fetched fetched = fetch(snapshot);\n        (void)cfg_.open(snapshot);"), 5)
         self.fires(mutate(self.real, CPP, "lock.unlock();\n        Fetched fetched = fetch(snapshot);",
                           "Fetched fetched = fetch(snapshot);"), 5)
+        # the send is outside call_token_endpoint, or the helper is called a second time
+        self.fires(mutate(self.real, CPP, "OAuthTokenSource::Fetched OAuthTokenSource::fetch(const Connection& snapshot) {",
+                          "OAuthTokenSource::Fetched OAuthTokenSource::fetch(const Connection& snapshot) {\n"
+                          "    cfg_.transport.send(*x, d);"), 5)
+        self.fires(mutate(self.real, CPP, "    out.token = std::move(call.token);",
+                          "    (void)call_token_endpoint(cfg_.transport, snapshot.spec.oauth, "
+                          "cfg_.url_scheme, policy, *opened, cfg_.fetch_deadline);\n"
+                          "    out.token = std::move(call.token);"), 5)
+        # a send through a pointer counts too
+        self.fires(mutate(self.real, CPP, "OAuthTokenSource::~OAuthTokenSource() {",
+                          "OAuthTokenSource::~OAuthTokenSource() {\n    cfg_.transport->send(*x, d);"),
+                   5)
+        self.fires(mutate(self.real, CPP, "OAuthTokenSource::Fetched OAuthTokenSource::fetch(const Connection& snapshot) {",
+                          "OAuthTokenSource::Fetched OAuthTokenSource::fetch(const Connection& snapshot) {\n"
+                          "    p->send(*x, d);"), 5)
+        # the helper is no longer called from fetch
+        self.fires(mutate(self.real, CPP, "TokenCall call =\n        call_token_endpoint(",
+                          "TokenCall call =\n        call_other("), 5)
 
     def test_rule6_unbounded_wait(self):
         self.fires(mutate(self.real, CPP, "cv_.wait_until(lock, give_up);", "cv_.wait(lock);"), 6)
@@ -308,7 +364,8 @@ class SelfTest(unittest.TestCase):
         self.fires(mutate(self.real, CPP, "::yuzu::secure_zero(h.second);", ""), 8)
         self.fires(mutate(self.real, CPP, "const RequestWipe wipe_request{*request};", ""), 8)
         self.fires(mutate(self.real, CPP, "const StringWipe wipe_body{sent.core.response_body};", ""), 8)
-        self.fires(mutate(self.real, CPP, "::yuzu::secure_zero(*p);", ""), 8)
+        self.fires(mutate(self.real, CPP, "const TreeWipe wipe_tree{*doc};", ""), 8)
+        self.fires(mutate(self.real, CPP, "~TreeWipe() { zero_strings(tree_); }", "~TreeWipe() {}"), 8)
 
     def test_rule9_authorization_header(self):
         self.fires(mutate(self.real, CPP, "request.headers.emplace_back(\"Accept\", \"application/json\");",
@@ -327,6 +384,20 @@ class SelfTest(unittest.TestCase):
 
     def test_rule12_bound(self):
         self.fires(mutate(self.real, HPP, "kMaxHeaderValueBytes - 7", "kMaxHeaderValueBytes"), 12)
+
+    def test_rule13_tls_settings(self):
+        self.fires(mutate(self.real, CPP, "request->tls = tls;", ""), 13)
+        self.fires(mutate(self.real, CPP, "request->tls = tls;", "request->tls = std::nullopt;"),
+                   13)
+        self.fires(mutate(self.real, CPP,
+                          "    request->tls = tls;\n    SendResult sent = transport.send(*request, "
+                          "Deadline{SteadyClock::now() + deadline});",
+                          "    SendResult sent = transport.send(*request, Deadline{SteadyClock::now() "
+                          "+ deadline});\n    request->tls = tls;"), 13)
+        self.fires(mutate(self.real, CPP, "token_endpoint_tls(snapshot.spec)", "snapshot.spec.tls"),
+                   13)
+        self.fires(mutate(self.real, CPP, "token_endpoint_tls(snapshot.spec)", "std::nullopt"), 13)
+        self.fires(mutate(self.real, CPP, "request->tls = tls;", "// request->tls = tls;"), 13)
 
     def test_comments_satisfy_and_trip_nothing(self):
         mutated = mutate(self.real, CPP, "OAuthTokenSource::~OAuthTokenSource() {",

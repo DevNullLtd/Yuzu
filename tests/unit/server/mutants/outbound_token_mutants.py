@@ -18,8 +18,14 @@ Not a meson test: it is run by hand, one C++ build at a time:
   nice -n 19 python3 <this file> --build DIR --report FILE
 
 usage: outbound_token_mutants.py --build DIR [--only SUBSTR] [--jobs N] [--report FILE]
+                                 [--baseline-only] [--check-anchors]
 --build is a configured and built meson directory whose source tree is at the commit under test.
 Exit 0 only when the baseline passes and every selected mutant is killed.
+
+  --baseline-only   build, link and run the unmodified copy, print its case count, and stop (no
+                    mutant). Run it as soon as the suite is written or changed, before a final run.
+  --check-anchors   no build: apply every patch of every mutant to the real file in memory (an
+                    anchor that is not found exactly once is an ERROR). Needs no --build.
 """
 import argparse
 import concurrent.futures
@@ -36,7 +42,8 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[4]
 SRC = "server/core/src"
-SOURCES = tuple(f"{SRC}/{n}.cpp" for n in ("outbound_token", "outbound_connection", "outbound_sender"))
+SOURCES = tuple(f"{SRC}/{n}.cpp" for n in ("outbound_token", "outbound_connection",
+                                           "outbound_tls", "outbound_sender"))
 TESTS = ("tests/unit/test_runner_main.cpp",) + tuple(f"tests/unit/server/{n}.cpp" for n in (
     "fake_vendor/fake_vendor", "test_outbound_token", "test_outbound_sender_token"))
 
@@ -100,8 +107,8 @@ MUTANTS = [
         ("if (!e.token.empty() && t < e.usable_until) {", "if (!e.token.empty()) {")]),
     ("23-lifetime-counted-from-after-the-send", "outbound_token.cpp", [
         ("    out.fetched_at = now_();\n", ""),
-        ("    const StringWipe wipe_body{sent.core.response_body};",
-         "    const StringWipe wipe_body{sent.core.response_body};\n    out.fetched_at = now_();")]),
+        ("    out.token = std::move(call.token);",
+         "    out.fetched_at = now_();\n    out.token = std::move(call.token);")]),
     ("24-failures-not-reset-by-a-success", "outbound_token.cpp", [
         ("                mine->failures = 0;\n", "")]),
     ("25-expires-in-ignored", "outbound_token.cpp", [
@@ -112,6 +119,102 @@ MUTANTS = [
          "!it->second.fetching && !it->second.token.empty()) {")]),
     ("27-exception-guard-never-resets", "outbound_token.cpp", [
         ("        if (done_)\n            return;\n        try {", "        if (true)\n            return;\n        try {")]),
+    ("28-call-ignores-the-deadline-it-is-given", "outbound_token.cpp", [
+        ("transport.send(*request, Deadline{SteadyClock::now() + deadline});",
+         "transport.send(*request, Deadline{SteadyClock::now() + kTokenFetchDeadline});")]),
+    ("29-fetch-passes-a-fixed-deadline", "outbound_token.cpp", [
+        ("token_endpoint_tls(snapshot.spec), *opened, cfg_.fetch_deadline,\n                            *identity);",
+         "token_endpoint_tls(snapshot.spec), *opened, kTokenFetchDeadline,\n                            *identity);")]),
+    ("30-429-read-as-refused", "outbound_token.cpp", [
+        ("if (status == 408 || status == 425 || status == 429 || (status >= 500 && status <= 599)) {",
+         "if (status == 408 || status == 425 || (status >= 500 && status <= 599)) {")]),
+    ("31-call-reads-retry-after-from-every-status", "outbound_token.cpp", [
+        ("    if (status >= 400 && status <= 499) {\n        fail(TokenFaultKind::Refused);\n        return out;",
+         "    if (status >= 400 && status <= 499) {\n        fail(TokenFaultKind::Refused);\n"
+         "        const auto wall = std::chrono::system_clock::now();\n"
+         "        out.retry_after = read_throttle(ThrottleSource::RetryAfter, "
+         "HeaderView{core.response_headers}, EvalContext{wall, wall + kRetryAfterHorizonCap});\n"
+         "        return out;")]),
+    ("32-unbuildable-credential-leaves-a-note", "outbound_token.cpp", [
+        ("        // call is made, and the operator has to change the credential or the style.\n        out.kind = TokenFaultKind::Refused;\n        return out;",
+         "        // call is made, and the operator has to change the credential or the style.\n        out.kind = TokenFaultKind::Refused;\n        out.note = TokenFetchNote{\"refused\", \"none\"};\n        return out;")]),
+    ("33-call-takes-the-policy-from-the-request-default", "outbound_token.cpp", [
+        ("    auto request =\n        build_token_request(oauth, url_scheme, policy, credential.user(), credential.secret());",
+         "    auto request = build_token_request(oauth, url_scheme, DestinationPolicy::legacy_delivery(),\n"
+         "                                       credential.user(), credential.secret());")]),
+    ("34-call-takes-the-scheme-from-a-constant", "outbound_token.cpp", [
+        ("        build_token_request(oauth, url_scheme, policy, credential.user(), credential.secret());",
+         "        build_token_request(oauth, \"https\", policy, credential.user(), credential.secret());")]),
+    # -- the TLS trust settings of the connection
+    # Killed by "T-TOK tls call: the settings the caller gives are on the one request".
+    ("35-call-drops-the-settings", "outbound_token.cpp", [
+        ("    request->tls = tls;\n", "")]),
+    # Killed by the same case: the settings are the caller's, never a default.
+    ("36-call-sends-the-floor-of-nothing", "outbound_token.cpp", [
+        ("    request->tls = tls;\n", "    request->tls = std::nullopt;\n")]),
+    # Killed by "T-TOK tls source: the token request carries the connection's settings by its
+    # address" (another host must get the floor only).
+    ("37-fetch-sends-the-connections-settings-whole", "outbound_token.cpp", [
+        ("token_endpoint_tls(snapshot.spec), *opened,", "snapshot.spec.tls, *opened,")]),
+    # Killed by the same case (the connection's own endpoint must get every setting).
+    ("38-fetch-sends-no-settings", "outbound_token.cpp", [
+        ("token_endpoint_tls(snapshot.spec), *opened,", "std::nullopt, *opened,")]),
+    # Killed by "T-TOK tls source: a change to any TLS setting drops the cached token" and the
+    # sender's "a settings change under an unchanged revision fetches a new token".
+    ("39-fingerprint-ignores-the-ca", "outbound_connection.cpp", [
+        ("        append_field(out, spec.tls->ca_pem);\n", "")]),
+    ("40-fingerprint-ignores-the-pins", "outbound_connection.cpp", [
+        ("        for (const auto& pin : spec.tls->spki_pins)\n            append_field(out, pin);\n",
+         "")]),
+    ("41-fingerprint-ignores-the-floor", "outbound_connection.cpp", [
+        ("        append_field(out, name(spec.tls->min_version));\n", "")]),
+    # The "1"/"0" marker alone is not a mutant: the settings are the last fields and each field
+    # carries its length, so a key with settings differs from one without them either way.
+    ("42-fingerprint-ignores-the-settings", "outbound_connection.cpp", [
+        ('    append_field(out, spec.tls ? "1" : "0");\n    if (spec.tls) {',
+         '    if (false && spec.tls) {')]),
+    # -- our client certificate on a token call. Each comment names the test case that kills it
+    # (test_outbound_token.cpp, "T-TOK client key: ..."; test_outbound_sender_token.cpp, "sender
+    # token client key: ...").
+    # "the identity is read for a call to the connection's own endpoint and for no other"
+    ("43-token-identity-read-for-the-connections-own-settings", "outbound_token.cpp", [
+        ("    return load_client_identity(source, token_endpoint_tls(spec));",
+         "    return load_client_identity(source, spec.tls);")]),
+    # same case, rows "another host" and "the same host and another port": the settings of another
+    # endpoint keep the client certificate
+    # "a connection that names no client certificate never reads a key"
+    ("44-token-key-read-for-settings-with-no-certificate", "outbound_token.cpp", [
+        ("    if (!tls || !tls->has_client_certificate())\n        return ClientIdentityPtr{};",
+         "    if (!tls)\n        return ClientIdentityPtr{};")]),
+    # "a fault reading the key ends the fetch with no call, no note and no wait, and the next
+    # caller reads the key again"
+    ("45-token-key-fault-is-remembered", "outbound_token.cpp", [
+        ("    return kind == TokenFaultKind::Credential || kind == TokenFaultKind::ClientKeyUnavailable ||\n"
+         "           kind == TokenFaultKind::ClientCertificateExpired;",
+         "    return kind == TokenFaultKind::Credential;")]),
+    # same case, row "certificate expired"
+    ("46-token-expired-certificate-read-as-key-unavailable", "outbound_token.cpp", [
+        ("        out.kind = identity.error() == ClientIdentityFault::CertificateExpired\n"
+         "                       ? TokenFaultKind::ClientCertificateExpired\n"
+         "                       : TokenFaultKind::ClientKeyUnavailable;",
+         "        out.kind = TokenFaultKind::ClientKeyUnavailable;")]),
+    # "with no source a call that names a certificate is never made"
+    ("47-token-no-source-sends-without-the-certificate", "outbound_token.cpp", [
+        ("    if (source == nullptr)\n        return std::unexpected(ClientIdentityFault::KeyUnavailable);\n",
+         "    if (source == nullptr)\n        return ClientIdentityPtr{};\n")]),
+    # "a direct call puts the identity it is given on its one request"
+    ("48-token-identity-not-put-on-the-request", "outbound_token.cpp", [
+        ("    request->client_identity = identity;\n", "")]),
+    # The sender hands its token source no key source. Killed by "sender token client key: a token
+    # call to the connection's own host and port carries the identity, as does the resource call".
+    ("49-sender-gives-its-token-source-no-key-source", "outbound_sender.cpp", [
+        ("          .client_identities = deps_.client_identities}) {}", "          .client_identities = nullptr}) {}")]),
+    # An expired certificate in a token call is held as an unavailable key. Killed by "sender token
+    # client key: a fault reading the key for the token call holds the request with its own reason,
+    # no call, no fetch row and no pacer wait" (row "expired").
+    ("50-token-expired-certificate-held-as-an-unavailable-key", "outbound_sender.cpp", [
+        ("        case TokenFaultKind::ClientCertificateExpired:\n            r = SendRefusal::ClientCertificateExpired;",
+         "        case TokenFaultKind::ClientCertificateExpired:\n            r = SendRefusal::ClientKeyUnavailable;")]),
 ]
 
 
@@ -227,13 +330,38 @@ def build_and_run(build, args, work, name, target, patches, cache):
     raise RuntimeError(f"{name}: no usable test summary (rc {run.returncode}):\n{out[-2000:]}")
 
 
+def check_anchors(selected):
+    """Resolve every patch against the real file with no build. True when every anchor is found
+    exactly once and every patch changes its file."""
+    ok = True
+    for name, target, patches in selected:
+        try:
+            before = (REPO / SRC / target).read_text(encoding="utf-8")
+            if patch(before, patches, name) == before:
+                raise ValueError(f"{name}: the patch of {target} changed nothing")
+            print(f"{name}: anchors ok ({target})")
+        except ValueError as e:
+            ok = False
+            print(f"{name}: ERROR: {e}")
+    print("ANCHORS OK" if ok else "FAILED")
+    return ok
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--build", required=True, type=Path)
+    ap.add_argument("--build", type=Path)
     ap.add_argument("--only", default="")
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--report")
+    ap.add_argument("--baseline-only", action="store_true",
+                    help="build and run the unmodified copy only, then stop")
+    ap.add_argument("--check-anchors", action="store_true",
+                    help="resolve every patch on the real files; no build")
     args = ap.parse_args()
+    if args.check_anchors:
+        return 0 if check_anchors([m for m in MUTANTS if args.only in m[0]]) else 1
+    if args.build is None:
+        ap.error("--build is required (except with --check-anchors)")
     before = hashes()
     selected = [m for m in MUTANTS if args.only in m[0]]
     if not selected:
@@ -257,6 +385,8 @@ def main():
         note(f"baseline: {cases} cases, {failed} failed, {skipped} skipped")
         if failed or skipped or not cases:
             ok = False
+        elif args.baseline_only:
+            pass
         else:
             for name, target, patches in selected:
                 try:
@@ -271,7 +401,8 @@ def main():
     if hashes() != before:
         note("ERROR: a real source file changed during the run")
         ok = False
-    scope = "PARTIAL RUN" if args.only else "ALL MUTANTS KILLED"
+    scope = ("BASELINE ONLY" if args.baseline_only
+             else "PARTIAL RUN" if args.only else "ALL MUTANTS KILLED")
     note(scope if ok else "FAILED")
     if args.report:
         Path(args.report).write_text("\n".join(lines) + "\n")

@@ -37,6 +37,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <functional>
 #include <optional>
 #include <stdexcept>
@@ -332,8 +333,10 @@ TEST_CASE("RbacStore: seed data — securable types", "[rbac_store][pg]") {
     // +Forensics (37th) +Decommission (38th, Wave 7 PR7.2) = 38,
     // +RevocationSource (ADR-0070 R1, slice 2b-1a) = 39,
     // +OutboundConnection (outbound connection administration, PR 1.4) = 40,
-    // +OutboundRequest (outbound request submit and read, PR 1.8) = 41.
-    REQUIRE(types.size() == 41);
+    // +OutboundRequest (outbound request submit and read, PR 1.8) = 41,
+    // +OutboundRequestAll (reads every submitter's outbound requests) = 42,
+    // +OutboundPack (the stored request packs) = 43.
+    REQUIRE(types.size() == 43);
 
     auto has = [&](const std::string& t) {
         return std::find(types.begin(), types.end(), t) != types.end();
@@ -371,6 +374,8 @@ TEST_CASE("RbacStore: seed data — securable types", "[rbac_store][pg]") {
     CHECK(has("RevocationSource")); // ADR-0070 R1: registered CRL sources (admin-only)
     CHECK(has("OutboundConnection")); // outbound connections (egress targets)
     CHECK(has("OutboundRequest"));    // outbound requests (submit and read)
+    CHECK(has("OutboundRequestAll")); // outbound requests of every submitter (read)
+    CHECK(has("OutboundPack")); // the stored outbound request packs (read)
     CHECK(has("Directory"));   // #4031 prerequisite fix — AD/Entra directory-sync
     CHECK(has("Enrollment"));  // #4031: auto-approve rules + pending-agent visibility
     CHECK(has("OidcConfig"));  // #4031: OIDC SSO config read (deliberately not "Directory")
@@ -425,6 +430,123 @@ TEST_CASE("RbacStore: OutboundRequest is seeded to Administrator only", "[rbac_s
     }
 }
 
+// OutboundRequestAll:Read shows every submitter's outbound requests. Seeded to Administrator only;
+// a custom role may be granted it. Read is the only operation any route or tool asks for.
+TEST_CASE("RbacStore: OutboundRequestAll is seeded to Administrator only", "[rbac_store][pg]") {
+    RBAC_STORE(store);
+    for (const char* op : {"Read", "Write", "Execute", "Delete"})
+        CHECK(role_grants(store, "Administrator", "OutboundRequestAll", op));
+    for (const auto& role : store.list_roles()) {
+        if (role.name == "Administrator")
+            continue;
+        for (const char* op : {"Read", "Write", "Execute", "Delete", "Approve", "Push", "Attest"}) {
+            INFO("role=" << role.name << " op=" << op);
+            CHECK(role_denies(store, role.name, "OutboundRequestAll", op));
+        }
+    }
+}
+
+// The seed runs at every start, against the database as it is. It adds the securable's type row and
+// the Administrator grants when they are missing, and leaves every other row alone.
+TEST_CASE("RbacStore: the seed adds a missing OutboundRequestAll and its Administrator grants and "
+          "leaves other rows alone",
+          "[rbac_store][pg]") {
+    RBAC_STORE(store);
+    REQUIRE(store.assign_role({"user", "pre-existing", "Operator"}).has_value());
+    const auto before = store.get_role_permissions("Administrator").size();
+    {
+        auto lease = rbac_pool_fx_.acquire();
+        REQUIRE(lease);
+        REQUIRE(pg::exec_params(lease.get(),
+                                "DELETE FROM rbac_store.role_permissions WHERE securable_type = "
+                                "'OutboundRequestAll'",
+                                std::vector<std::string>{})
+                    .status() == PGRES_COMMAND_OK);
+        REQUIRE(pg::exec_params(
+                    lease.get(),
+                    "DELETE FROM rbac_store.securable_types WHERE name = 'OutboundRequestAll'",
+                    std::vector<std::string>{})
+                    .status() == PGRES_COMMAND_OK);
+    }
+    const auto types_without = store.list_securable_types();
+    REQUIRE(std::find(types_without.begin(), types_without.end(), "OutboundRequestAll") ==
+            types_without.end());
+    REQUIRE(role_denies(store, "Administrator", "OutboundRequestAll", "Read"));
+    REQUIRE(store.get_role_permissions("Administrator").size() == before - 5);
+
+    RbacStore reopened{rbac_pool_fx_};
+    REQUIRE(reopened.is_open());
+    const auto types = reopened.list_securable_types();
+    CHECK(std::find(types.begin(), types.end(), "OutboundRequestAll") != types.end());
+    CHECK(role_grants(reopened, "Administrator", "OutboundRequestAll", "Read"));
+    CHECK(reopened.get_role_permissions("Administrator").size() == before);
+    for (const auto& role : reopened.list_roles()) {
+        if (role.name == "Administrator")
+            continue;
+        INFO("role=" << role.name);
+        CHECK(role_denies(reopened, role.name, "OutboundRequestAll", "Read"));
+    }
+    CHECK(reopened.get_principal_roles("user", "pre-existing").size() == 1);
+}
+
+// OutboundPack:Read lists and opens the stored request packs. Seeded to Administrator only; a custom
+// role may be granted it. Read is the only operation any route or tool asks for.
+TEST_CASE("RbacStore: OutboundPack is seeded to Administrator only", "[rbac_store][pg]") {
+    RBAC_STORE(store);
+    for (const char* op : {"Read", "Write", "Execute", "Delete"})
+        CHECK(role_grants(store, "Administrator", "OutboundPack", op));
+    for (const auto& role : store.list_roles()) {
+        if (role.name == "Administrator")
+            continue;
+        for (const char* op : {"Read", "Write", "Execute", "Delete", "Approve", "Push", "Attest"}) {
+            INFO("role=" << role.name << " op=" << op);
+            CHECK(role_denies(store, role.name, "OutboundPack", op));
+        }
+    }
+}
+
+// The seed runs at every start, against the database as it is: a missing type row and its
+// Administrator grants are added, and every other row is left alone.
+TEST_CASE("RbacStore: the seed adds a missing OutboundPack and its Administrator grants and "
+          "leaves other rows alone",
+          "[rbac_store][pg]") {
+    RBAC_STORE(store);
+    REQUIRE(store.assign_role({"user", "pre-existing", "Operator"}).has_value());
+    const auto before = store.get_role_permissions("Administrator").size();
+    {
+        auto lease = rbac_pool_fx_.acquire();
+        REQUIRE(lease);
+        REQUIRE(pg::exec_params(lease.get(),
+                                "DELETE FROM rbac_store.role_permissions WHERE securable_type = "
+                                "'OutboundPack'",
+                                std::vector<std::string>{})
+                    .status() == PGRES_COMMAND_OK);
+        REQUIRE(pg::exec_params(lease.get(),
+                                "DELETE FROM rbac_store.securable_types WHERE name = 'OutboundPack'",
+                                std::vector<std::string>{})
+                    .status() == PGRES_COMMAND_OK);
+    }
+    const auto types_without = store.list_securable_types();
+    REQUIRE(std::find(types_without.begin(), types_without.end(), "OutboundPack") ==
+            types_without.end());
+    REQUIRE(role_denies(store, "Administrator", "OutboundPack", "Read"));
+    REQUIRE(store.get_role_permissions("Administrator").size() == before - 5);
+
+    RbacStore reopened{rbac_pool_fx_};
+    REQUIRE(reopened.is_open());
+    const auto types = reopened.list_securable_types();
+    CHECK(std::find(types.begin(), types.end(), "OutboundPack") != types.end());
+    CHECK(role_grants(reopened, "Administrator", "OutboundPack", "Read"));
+    CHECK(reopened.get_role_permissions("Administrator").size() == before);
+    for (const auto& role : reopened.list_roles()) {
+        if (role.name == "Administrator")
+            continue;
+        INFO("role=" << role.name);
+        CHECK(role_denies(reopened, role.name, "OutboundPack", "Read"));
+    }
+    CHECK(reopened.get_principal_roles("user", "pre-existing").size() == 1);
+}
+
 TEST_CASE("RbacStore: seed data — operations", "[rbac_store][pg]") {
     RBAC_STORE(store);
     auto ops = store.list_operations();
@@ -457,12 +579,14 @@ TEST_CASE("RbacStore: seeded catalogues match the MCP C8 validator mirrors",
 TEST_CASE("RbacStore: seed data — Administrator has all permissions", "[rbac_store][pg]") {
     RBAC_STORE(store);
     auto perms = store.get_role_permissions("Administrator");
-    // 41 types * 5 CRUD ops = 205 permissions, plus a single targeted Push
-    // grant on GuaranteedState (= 206), plus a single AccessReview:Attest grant
-    // (Periodic Access Reviews, CC6.2, = 207), plus a single ApiToken:Rotate
-    // grant (P2 #11, SOC 2 CC6.3) = 208 permissions total. Push, Attest, and
+    // 43 types * 5 CRUD ops = 215 permissions, plus a single targeted Push
+    // grant on GuaranteedState (= 216), plus a single AccessReview:Attest grant
+    // (Periodic Access Reviews, CC6.2, = 217), plus a single ApiToken:Rotate
+    // grant (P2 #11, SOC 2 CC6.3) = 218 permissions total. Push, Attest, and
     // Rotate are deliberately NOT cross-seeded on other securables — see the
-    // rationale in rbac_store.cpp seed_defaults(). (41st: OutboundRequest, PR 1.8; 40th:
+    // rationale in rbac_store.cpp seed_defaults(). (43rd: OutboundPack;
+    // 42nd: OutboundRequestAll;
+    // 41st: OutboundRequest, PR 1.8; 40th:
     // OutboundConnection; 39th: RevocationSource, ADR-0070 R1, slice 2b-1a; 38th: Decommission,
     // Wave 7 PR7.2; 37th: Forensics, Wave 7 forensics class; 36th-34th: Directory/
     // Enrollment/OidcConfig, #4031; 33rd-30th: TlsConfig/PluginSigning/
@@ -473,7 +597,11 @@ TEST_CASE("RbacStore: seed data — Administrator has all permissions", "[rbac_s
     // PluginConfig, PR1.9a peer finding PLAN-001; 23rd: EnginePrincipal,
     // #2376; 22nd: AccessReview, SOC 2 CC6.2; 21st: SoftwareLicensing,
     // ADR-3018.)
-    CHECK(perms.size() == 208);
+    constexpr std::size_t kSecurableTypes = 43;
+    constexpr std::size_t kCrudOps = 5;
+    // GuaranteedState:Push, AccessReview:Attest and ApiToken:Rotate.
+    constexpr std::size_t kTargetedGrants = 3;
+    CHECK(perms.size() == kSecurableTypes * kCrudOps + kTargetedGrants);
     for (auto& p : perms)
         CHECK(p.effect == "allow");
 
@@ -1015,6 +1143,363 @@ TEST_CASE("rbac_enforcement_label maps exactly onto rbac_enforcement_in_effect, 
         CHECK(rbac_enforcement_in_effect(&store) ==
              (rbac_enforcement_label(&store) != RbacEnforcementLabel::kDisabled));
     }
+}
+
+// The pure derivation of the label from the first read and one snapshot of the flag and its
+// freshness (`rbac_enforcement_label_of`). It needs no database: every input combination is
+// given. After a first read of false a stale snapshot is kDegraded whatever flag it holds, an
+// enabled and fresh one is kEnabled (a refresh landed between the two reads, and a derivation from
+// the first read alone would call the store disabled), and a disabled and fresh one is kDisabled.
+TEST_CASE("rbac_enforcement_label_of derives the label from the first read and one snapshot",
+          "[rbac_store][visibility][enforcement_view]") {
+    using View = RbacStore::EnforcementView;
+    constexpr RbacEnforcementLabel kEn = RbacEnforcementLabel::kEnabled;
+    constexpr RbacEnforcementLabel kDis = RbacEnforcementLabel::kDisabled;
+    constexpr RbacEnforcementLabel kDeg = RbacEnforcementLabel::kDegraded;
+    for (const bool first : {false, true}) {
+        for (const bool enabled : {false, true}) {
+            for (const bool stale : {false, true}) {
+                INFO("first=" << first << " enabled=" << enabled << " stale=" << stale);
+                const auto got = rbac_enforcement_label_of(first, View{enabled, stale});
+                if (first)
+                    CHECK(got == kEn);
+                else if (stale)
+                    CHECK(got == kDeg);
+                else if (enabled)
+                    CHECK(got == kEn);
+                else
+                    CHECK(got == kDis);
+            }
+        }
+    }
+    // The named case: the first read said false, and the snapshot is enabled and fresh.
+    CHECK(rbac_enforcement_label_of(false, View{true, false}) == kEn);
+    // A first read of false with a snapshot that is disabled and fresh is the one kDisabled.
+    CHECK(rbac_enforcement_label_of(false, View{false, false}) == kDis);
+    // A first read of false with a stale view never reads as disabled, and a stale snapshot is
+    // kDegraded whatever flag it holds.
+    CHECK(rbac_enforcement_label_of(false, View{false, true}) == kDeg);
+    CHECK(rbac_enforcement_label_of(false, View{true, true}) == kDeg);
+    // The snapshot only ever moves an answer from kDisabled to an enforcing one: a first read of
+    // true is kEnabled whatever the snapshot says.
+    CHECK(rbac_enforcement_label_of(true, View{false, true}) == kEn);
+    CHECK(rbac_enforcement_label_of(true, View{false, false}) == kEn);
+}
+
+TEST_CASE("RbacStore::enforcement_view reports the flag and the staleness it holds, without "
+          "refreshing",
+          "[rbac_store][visibility][enforcement_view][pg]") {
+    SECTION("a not-open store is disabled and stale") {
+        PgPool bad{{.conninfo = "host=127.0.0.1 port=1 dbname=nope user=nope connect_timeout=1",
+                    .size = 1}};
+        RbacStore broken{bad};
+        REQUIRE_FALSE(broken.is_open());
+        const auto view = broken.enforcement_view();
+        CHECK_FALSE(view.enabled);
+        CHECK(view.stale);
+    }
+    SECTION("an open store reports its cached flag and the staleness of the same moment") {
+        RBAC_STORE(store);
+        store.set_rbac_enabled(true);
+        auto view = store.enforcement_view();
+        CHECK(view.enabled);
+        CHECK_FALSE(view.stale);
+        CHECK(view.stale == store.rbac_enabled_view_degraded());
+        // Aged past the bound with nothing to refresh it: the snapshot says stale and still shows
+        // the cached flag. It does not refresh, so asking again gives the same answer.
+        store.age_refresh_state_for_test(std::chrono::milliseconds(5200));
+        view = store.enforcement_view();
+        CHECK(view.enabled);
+        CHECK(view.stale);
+        const auto again = store.enforcement_view();
+        CHECK(again.enabled);
+        CHECK(again.stale);
+        CHECK(again.stale == store.rbac_enabled_view_degraded());
+    }
+    SECTION("a local write leaves the flag and the staleness alone") {
+        RBAC_STORE(store);
+        store.set_rbac_enabled(true);
+        store.age_refresh_state_for_test(std::chrono::milliseconds(5200));
+        const auto before = store.enforcement_view();
+        REQUIRE(before.stale);
+        // A role write clears the permission cache and moves the cached generation. It does not
+        // read the flag, so the view is as stale as it was: the clock is not advanced.
+        REQUIRE(store.create_role({"ev_local_write", "", false, 0}).has_value());
+        const auto after = store.enforcement_view();
+        CHECK(after.enabled == before.enabled);
+        CHECK(after.stale);
+        CHECK(store.rbac_enabled_view_degraded());
+        // A toggle published by this store is the other way the clock advances: it publishes the
+        // flag the view stands for.
+        REQUIRE(store.set_rbac_enabled(true).has_value());
+        const auto toggled = store.enforcement_view();
+        CHECK(toggled.enabled);
+        CHECK_FALSE(toggled.stale);
+    }
+}
+
+namespace {
+// One statement on the test database, outside the store under test.
+void confirmed_test_sql(const std::string& dsn, const std::string& sql) {
+    pg::PgConn conn{PQconnectdb(dsn.c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    pg::PgResult r{PQexec(conn.get(), sql.c_str())};
+    INFO(PQerrorMessage(conn.get()));
+    REQUIRE(r.ok());
+}
+} // namespace
+
+// check_permission_confirmed answers from ONE statement that reads the stored RBAC setting
+// together with the caller's roles and their effects: a grant with no deny is true, a "no" is
+// false only while the stored setting is exactly "true", anything else is unconfirmed.
+TEST_CASE("RbacStore::check_permission_confirmed: the grant and the stored RBAC setting come "
+          "from one statement",
+          "[rbac_store][visibility][enforcement_view][pg][confirmed]") {
+    SECTION("a not-open store is a failed read") {
+        PgPool bad{{.conninfo = "host=127.0.0.1 port=1 dbname=nope user=nope connect_timeout=1",
+                    .size = 1}};
+        RbacStore broken{bad};
+        REQUIRE_FALSE(broken.is_open());
+        const auto got = broken.check_permission_confirmed("bob", "Infrastructure", "Read");
+        REQUIRE_FALSE(got.has_value());
+        CHECK(std::string_view{got.error()} == kRbacErrStoreNotOpen);
+    }
+    SECTION("stored on: a grant is true, no grant is false, also on a stale cached view") {
+        RBAC_STORE(store);
+        store.set_rbac_enabled(true);
+        REQUIRE(store.assign_role({"user", "bob", "Administrator"}).has_value());
+        store.age_refresh_state_for_test(std::chrono::milliseconds(5200));
+        REQUIRE(store.rbac_enabled_view_degraded());
+        const auto granted = store.check_permission_confirmed("bob", "Infrastructure", "Read");
+        REQUIRE(granted.has_value());
+        CHECK(*granted);
+        const auto missing = store.check_permission_confirmed("nobody", "Infrastructure", "Read");
+        REQUIRE(missing.has_value());
+        CHECK_FALSE(*missing);
+        // The statement does not refresh: the cached view is as stale as it was.
+        CHECK(store.rbac_enabled_view_degraded());
+    }
+    SECTION("stored off: a grant is still true, a missing grant is unconfirmed") {
+        RBAC_STORE(store);
+        REQUIRE(store.assign_role({"user", "bob", "Administrator"}).has_value());
+        REQUIRE_FALSE(store.is_rbac_enabled());
+        const auto granted = store.check_permission_confirmed("bob", "Infrastructure", "Read");
+        REQUIRE(granted.has_value());
+        CHECK(*granted);
+        const auto off = store.check_permission_confirmed("nobody", "Infrastructure", "Read");
+        REQUIRE_FALSE(off.has_value());
+        CHECK(std::string_view{off.error()} == kRbacErrEnforcementUnconfirmed);
+    }
+    SECTION("stored on: a deny wins over an allow, and a deny is unconfirmed when the setting "
+            "is not on") {
+        RBAC_STORE(store);
+        REQUIRE(store.create_role({"cc_allow", "", false, 0}).has_value());
+        REQUIRE(store.create_role({"cc_deny", "", false, 0}).has_value());
+        REQUIRE(store.set_permission({"cc_allow", "Infrastructure", "Read", "allow"}).has_value());
+        REQUIRE(store.set_permission({"cc_deny", "Infrastructure", "Read", "deny"}).has_value());
+        REQUIRE(store.assign_role({"user", "bob", "cc_allow"}).has_value());
+        REQUIRE(store.assign_role({"user", "bob", "cc_deny"}).has_value());
+        const auto off = store.check_permission_confirmed("bob", "Infrastructure", "Read");
+        REQUIRE_FALSE(off.has_value());
+        CHECK(std::string_view{off.error()} == kRbacErrEnforcementUnconfirmed);
+        store.set_rbac_enabled(true);
+        const auto on = store.check_permission_confirmed("bob", "Infrastructure", "Read");
+        REQUIRE(on.has_value());
+        CHECK_FALSE(*on);
+    }
+    SECTION("the stored setting missing or not canonical: a missing grant is unconfirmed, a "
+            "grant is true") {
+        RBAC_STORE(store);
+        store.set_rbac_enabled(true);
+        REQUIRE(store.assign_role({"user", "bob", "Administrator"}).has_value());
+        // The schema refuses a value outside true/false; drop the constraint to reach that state.
+        confirmed_test_sql(
+            rbac_db_fx_.dsn(),
+            "ALTER TABLE rbac_store.rbac_meta DROP CONSTRAINT rbac_meta_enabled_canonical");
+        for (const char* stored : {"TRUE", "1", ""}) {
+            CAPTURE(stored);
+            confirmed_test_sql(rbac_db_fx_.dsn(),
+                               std::string{"UPDATE rbac_store.rbac_meta SET value = '"} + stored +
+                                   "' WHERE key = 'rbac_enabled'");
+            const auto missing =
+                store.check_permission_confirmed("nobody", "Infrastructure", "Read");
+            REQUIRE_FALSE(missing.has_value());
+            CHECK(std::string_view{missing.error()} == kRbacErrEnforcementUnconfirmed);
+        }
+        confirmed_test_sql(rbac_db_fx_.dsn(),
+                           "DELETE FROM rbac_store.rbac_meta WHERE key = 'rbac_enabled'");
+        const auto gone = store.check_permission_confirmed("nobody", "Infrastructure", "Read");
+        REQUIRE_FALSE(gone.has_value());
+        CHECK(std::string_view{gone.error()} == kRbacErrEnforcementUnconfirmed);
+        const auto granted = store.check_permission_confirmed("bob", "Infrastructure", "Read");
+        REQUIRE(granted.has_value());
+        CHECK(*granted);
+    }
+    SECTION("a grant committed between the call and the statement is seen") {
+        RBAC_STORE(store);
+        store.set_rbac_enabled(true);
+        store.set_confirmed_check_hook_for_test([&] {
+            REQUIRE(store.assign_role({"user", "bob", "Administrator"}).has_value());
+        });
+        const auto got = store.check_permission_confirmed("bob", "Infrastructure", "Read");
+        REQUIRE(got.has_value());
+        CHECK(*got);
+    }
+    SECTION("a cached allow whose grant was removed since is answered by the statement, not the "
+            "cache") {
+        RBAC_STORE(store);
+        store.set_rbac_enabled(true);
+        REQUIRE(store.assign_role({"user", "bob", "Administrator"}).has_value());
+        REQUIRE(store.check_permission("bob", "Infrastructure", "Read")); // cached allow
+        // The grant is removed behind this store's back, with no generation bump.
+        confirmed_test_sql(rbac_db_fx_.dsn(),
+                           "DELETE FROM rbac_store.principal_roles WHERE principal_id = 'bob'");
+        REQUIRE(
+            store.check_permission("bob", "Infrastructure", "Read")); // the cache still says yes
+        const auto got = store.check_permission_confirmed("bob", "Infrastructure", "Read");
+        REQUIRE(got.has_value());
+        CHECK_FALSE(*got);
+    }
+    SECTION("a statement that fails is its own error") {
+        RBAC_STORE(store);
+        store.set_rbac_enabled(true);
+        confirmed_test_sql(
+            rbac_db_fx_.dsn(),
+            "ALTER TABLE rbac_store.role_permissions RENAME TO role_permissions_gone");
+        const auto got = store.check_permission_confirmed("nobody", "Infrastructure", "Read");
+        confirmed_test_sql(
+            rbac_db_fx_.dsn(),
+            "ALTER TABLE rbac_store.role_permissions_gone RENAME TO role_permissions");
+        REQUIRE_FALSE(got.has_value());
+        CHECK(got.error().starts_with("query failed: "));
+    }
+}
+
+// The confirmed check and the default check read the same grants: direct, through a group, through
+// an engine principal's own grant, an allow with a deny, and none.
+TEST_CASE("RbacStore: check_permission_confirmed and check_permission_checked agree on every "
+          "kind of grant, with the stored setting on",
+          "[rbac_store][pg][confirmed]") {
+    RBAC_STORE(store);
+    REQUIRE(store.create_role({"cc_allow", "", false, 0}).has_value());
+    REQUIRE(store.create_role({"cc_deny", "", false, 0}).has_value());
+    REQUIRE(store.set_permission({"cc_allow", "Infrastructure", "Read", "allow"}).has_value());
+    REQUIRE(store.set_permission({"cc_deny", "Infrastructure", "Read", "deny"}).has_value());
+    // Direct grant.
+    REQUIRE(store.assign_role({"user", "direct", "cc_allow"}).has_value());
+    // A grant held through a group.
+    REQUIRE(store.create_group({"cc-team", "", "local", "", 0}).has_value());
+    REQUIRE(store.add_group_member("cc-team", "grouped").has_value());
+    REQUIRE(store.assign_role({"group", "cc-team", "cc_allow"}).has_value());
+    // The same shape without the grant: a member of a group that holds no role.
+    REQUIRE(store.create_group({"cc-empty", "", "local", "", 0}).has_value());
+    REQUIRE(store.add_group_member("cc-empty", "ungrouped").has_value());
+    // An engine principal's own grant, and one that has none.
+    REQUIRE(store.assign_role({"engine", "engine:cc1", "cc_allow"}).has_value());
+    // An allow and a deny through two roles.
+    REQUIRE(store.assign_role({"user", "both", "cc_allow"}).has_value());
+    REQUIRE(store.assign_role({"user", "both", "cc_deny"}).has_value());
+    store.set_rbac_enabled(true);
+
+    const std::vector<std::pair<std::string, bool>> cases{
+        {"direct", true},     {"grouped", true},     {"engine:cc1", true}, {"both", false},
+        {"ungrouped", false}, {"engine:cc2", false}, {"nobody", false},
+    };
+    for (const auto& [who, expected] : cases) {
+        CAPTURE(who);
+        const auto confirmed = store.check_permission_confirmed(who, "Infrastructure", "Read");
+        const auto checked = store.check_permission_checked(who, "Infrastructure", "Read");
+        REQUIRE(confirmed.has_value());
+        REQUIRE(checked.has_value());
+        CHECK(*confirmed == expected);
+        CHECK(*checked == expected);
+    }
+}
+
+// Two confirmed checks that cannot get a connection are two failures of the one breaker, so the
+// default check that follows, on a pair nothing has cached, is refused by the open breaker without
+// touching the pool.
+TEST_CASE("RbacStore: two confirmed checks on an exhausted pool open the shared breaker for the "
+          "default check",
+          "[rbac_store][pg][confirmed]") {
+    RBAC_STORE(replica_a);
+    replica_a.set_rbac_enabled(true);
+    PgPool pool_b{{.conninfo = rbac_db_fx_.dsn(), .size = 1}};
+    REQUIRE(pool_b.valid());
+    RbacStore replica_b{pool_b};
+    REQUIRE(replica_b.is_open());
+    auto held = pool_b.acquire(); // the one connection of the pool is taken
+    REQUIRE(held);
+
+    for (int i = 0; i < 2; ++i) {
+        const auto got = replica_b.check_permission_confirmed("nobody", "Infrastructure", "Read");
+        REQUIRE_FALSE(got.has_value());
+        CHECK(std::string_view{got.error()} == kRbacErrPoolAcquireTimeout);
+    }
+    const auto plain = replica_b.check_permission_checked("bob", "Infrastructure", "Read");
+    REQUIRE_FALSE(plain.has_value());
+    CHECK(std::string_view{plain.error()} == kRbacErrCircuitBreakerOpen);
+    const auto again = replica_b.check_permission_confirmed("nobody", "Infrastructure", "Read");
+    REQUIRE_FALSE(again.has_value());
+    CHECK(std::string_view{again.error()} == kRbacErrCircuitBreakerOpen);
+}
+
+// A stored write_generation that is LOWER than the cached one is adopted by the next local write,
+// so that a later change made through another store is seen once a refresh is due.
+TEST_CASE("RbacStore: a local write adopts a stored generation lower than the cached one, so a "
+          "later revoke elsewhere is seen",
+          "[rbac_store][pg][generation]") {
+    RBAC_STORE(store);
+    store.set_rbac_enabled(true);
+    PgPool pool_b{{.conninfo = rbac_db_fx_.dsn(), .size = 2}};
+    REQUIRE(pool_b.valid());
+    RbacStore other{pool_b};
+    REQUIRE(other.is_open());
+    other.use_no_session_store_for_test();
+    REQUIRE(store.create_role({"gen_role", "", false, 0}).has_value());
+    REQUIRE(store.set_permission({"gen_role", "Infrastructure", "Read", "allow"}).has_value());
+    REQUIRE(store.assign_role({"user", "bob", "gen_role"}).has_value());
+    REQUIRE(store.check_permission("bob", "Infrastructure", "Read")); // an allow, cached
+
+    // The stored generation goes back by two, then a local write here adopts the lower value.
+    confirmed_test_sql(rbac_db_fx_.dsn(),
+                       "UPDATE rbac_store.rbac_meta SET value = "
+                       "(value::bigint - 2)::text WHERE key = 'write_generation'");
+    REQUIRE(store.create_role({"gen_role_2", "", false, 0}).has_value());
+    REQUIRE(store.check_permission("bob", "Infrastructure", "Read")); // cached again
+
+    // A second store revokes: the stored generation moves up to the value the first store cached
+    // at the start. Once a refresh is due, this store sees it and denies.
+    REQUIRE(other.remove_permission("gen_role", "Infrastructure", "Read").has_value());
+    store.age_refresh_state_for_test(std::chrono::milliseconds(1100));
+    CHECK_FALSE(store.check_permission("bob", "Infrastructure", "Read"));
+}
+
+// A toggle whose generation is behind the flag generation this store already holds publishes
+// nothing, and so confirms nothing: it does not advance the freshness clock.
+TEST_CASE("RbacStore: a toggle behind the current flag generation does not advance the clock",
+          "[rbac_store][pg][enforcement_view]") {
+    RBAC_STORE(store);
+    store.set_rbac_enabled(true);
+    // Another server changes the flag under a higher generation, and a refresh here adopts it.
+    confirmed_test_sql(rbac_db_fx_.dsn(),
+                       "UPDATE rbac_store.rbac_meta SET value = (value::bigint + 5)::text "
+                       "WHERE key = 'write_generation'");
+    store.age_refresh_state_for_test(std::chrono::milliseconds(1100));
+    REQUIRE(store.is_rbac_enabled()); // the refresh
+    // The stored generation goes back, and a local write adopts it: the cached generation is now
+    // below the flag generation.
+    confirmed_test_sql(rbac_db_fx_.dsn(),
+                       "UPDATE rbac_store.rbac_meta SET value = "
+                       "(value::bigint - 4)::text WHERE key = 'write_generation'");
+    REQUIRE(store.create_role({"toggle_clock_role", "", false, 0}).has_value());
+    store.age_refresh_state_for_test(std::chrono::milliseconds(5200));
+    REQUIRE(store.enforcement_view().stale);
+    // The toggle commits at a generation below the flag generation: its flag is not published.
+    REQUIRE(store.set_rbac_enabled(false).has_value());
+    const auto view = store.enforcement_view();
+    CHECK(view.enabled); // the flag this store holds is the one it adopted
+    CHECK(view.stale);   // and nothing confirmed it
 }
 
 // The one asymmetry the header comment on rbac_enforcement_label() flags

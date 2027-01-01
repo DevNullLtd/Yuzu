@@ -37,8 +37,8 @@ inline constexpr std::array<std::string_view, 4> kDetailFilters{"pid", "name", "
 inline constexpr std::array<std::string_view, 4> kOpenFilesFilters{"pid", "path", "sha256", "kind"};
 
 /// The values of the `kind` filter: the kinds of an open descriptor, as its rows name them.
-inline constexpr std::array<std::string_view, 6> kKindValues{"file",   "directory", "pipe",
-                                                             "socket", "device",    "other"};
+inline constexpr std::array<std::string_view, 7> kKindValues{
+    "file", "directory", "pipe", "socket", "device", "other", "mapped"};
 
 [[nodiscard]] inline std::string ascii_lower(std::string_view text) {
     std::string out{text};
@@ -50,6 +50,9 @@ inline constexpr std::array<std::string_view, 6> kKindValues{"file",   "director
 /// The longest `user` value, the definition's maxLength: a longer one is refused, so no account
 /// lookup is asked for text the definition does not allow.
 inline constexpr std::size_t kMaxUserFilterBytes = 512;
+/// The longest `name` and `path` values, the definitions' maxLength: a longer one is refused.
+inline constexpr std::size_t kMaxNameFilterBytes = 256;
+inline constexpr std::size_t kMaxPathFilterBytes = 4096;
 
 /// The set filters. `name`, `path` and `sha256` are held lower-case; `user` as given.
 struct Filters {
@@ -101,10 +104,16 @@ parse_filters(const Get& get, std::span<const std::string_view> taken) {
             return invalid("sha256");
         out.sha256 = ascii_lower(text);
     }
-    if (const std::string_view text{get("name")}; !text.empty())
+    if (const std::string_view text{get("name")}; !text.empty()) {
+        if (text.size() > kMaxNameFilterBytes)
+            return invalid("name");
         out.name = ascii_lower(text);
-    if (const std::string_view text{get("path")}; !text.empty())
+    }
+    if (const std::string_view text{get("path")}; !text.empty()) {
+        if (text.size() > kMaxPathFilterBytes)
+            return invalid("path");
         out.path = ascii_lower(text);
+    }
     if (const std::string_view text{get("kind")}; !text.empty()) {
         // Lowercase only, as the definition's enum is: another spelling is refused.
         std::string kind{text};

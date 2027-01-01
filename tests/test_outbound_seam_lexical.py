@@ -30,6 +30,23 @@ Live from PR 1.2:
  12. `outbound_pack.{hpp,cpp}` construct no `json_pointer`; `parse_pack_pointer` builds them all.
  13. `server.cpp` calls `load_packs(kBundledOutboundPacks)` and the failure branch sets
      `startup_failed_`. A source scan only; it does not prove behaviour.
+Live from the pack store PR:
+ 20. the pack store's wiring in `server.cpp`: made once, after the packs are loaded and before the
+     connection store; the start refused (`startup_failed_ = true`) both when it is not open and
+     when `record_shipped_packs(*outbound_pack_store_, kBundledOutboundPacks,
+     yuzu::kFullVersionString, metrics_)` returns false; that call made once; the member declared;
+     reset in `stop()` after the web listener's join and before the pool. Its two reads: the
+     `outbound_pack_reads` value made once with a `list` and a `get` closure, each of which answers
+     `PackReadError::StoreUnavailable` for a null `outbound_pack_store_` before it calls the
+     store; `OutboundPackRoutes` registered once with `.auth_fn = auth_fn`, `.perm_fn = perm_fn` and
+     `.reads = outbound_pack_reads`; and
+     `tool_deps.outbound_pack_reads = outbound_pack_reads;` assigned once. A source scan; it does
+     not prove behaviour.
+ 21. among production sources only `server.cpp`, `health_routes.cpp` / `health_routes.hpp` and the
+     store's own two files include `outbound_pack_store.hpp`: the store is a record, nothing sends
+     from it.
+21b. the pack store's `look_up` makes one database call: the key and the digest are read in one
+     snapshot, so another server's commit is seen by both or by neither.
 Live from PR 1.1c-2:
   6. every header name in the brace list of `forbidden_header` in `outbound_transport.cpp` (the
      names the transport owns) is also reserved by the registry (`kReservedHeaders` or the
@@ -51,6 +68,29 @@ Live from PR 1.10:
      and made after the request store, and reset after the preflight thread is joined and before
      the request store. A source scan; it does not prove behaviour. The retention gate
      (tests/test_outbound_retention_lexical.py) checks the job block itself.
+Live from PR 3.5:
+ 16b. the credential test's wiring in `server.cpp`: made exactly once, after the connection store,
+     with a transport of its own, no `.policy`, `.url_scheme` or `.deadline`, a stop flag read by its
+     own `.stopping` lambda, and reset after the web listener's join and before the connection
+     store, judged inside the function that resets it.
+ 16c. `outbound_credential_trial.{hpp,cpp}`: never names `OAuthTokenSource`, starts no thread and
+     sleeps never, calls `call_token_endpoint(` once, and logs through one spdlog call whose
+     arguments are the format literal, the connection id and the fixed result.
+Live from the TLS trust settings (3.3a):
+ 18. every outbound send path carries the connection's TLS settings: the sender's one
+     `to_prepared_request(` call is followed by `.request.tls = snapshot.spec.tls`, and each of its
+     sends is of `prepared_->request`; `call_token_endpoint` sets `request->tls = tls` before its
+     one send, and both of its callers (the token source and the credential test) pass
+     `token_endpoint_tls(<the connection's spec>)`; the files that send, that construct a
+     `PreparedRequest` and that call `to_prepared_request(` are the known ones, so a new send path
+     fails here until it is classified; the replay preview prepares a request for display only and
+     has no transport.
+ 19. the batch wiring in `server.cpp`: the runner `outbound_batch_fn` is handed to the REST route
+     (`.batch_fn = outbound_batch_fn`) and to the MCP ports (`submit_batch = outbound_batch_fn`)
+     once each; the MCP ports also get `batch_room`; and the runner's own ports and the MCP ports
+     each get a `stopping` lambda whose whole body is one `return stop_requested_.load(<one plain
+     argument>);`, once each, so a batch and its approval gate both stop when the server does. A
+     source scan; it does not prove behaviour.
 Check 3 has no target yet (no file includes an outbound store): it is a function with a synthetic
 mutant (a self-test input that must fail) so a target-less check cannot rot. A later PR makes it
 live and extends ONE_ONE_FILES.
@@ -156,6 +196,9 @@ ONE_ONE_FILES = (
     "tests/unit/server/test_outbound_retry_after.cpp",
     "server/core/src/outbound_outcome_rules.hpp",
     "server/core/src/outbound_outcome_rules.cpp",
+    "server/core/src/outbound_conditions.hpp",
+    "server/core/src/outbound_conditions.cpp",
+    "tests/unit/server/test_outbound_conditions.cpp",
     "server/core/src/outbound_prepare.hpp",
     "server/core/src/outbound_credential_injection.hpp",
     "tests/unit/server/test_outbound_outcome_rules.cpp",
@@ -481,6 +524,377 @@ def check15(server_text):
     return problems
 
 
+# --- the pack store's wiring (check 20) -------------------------------------------------------
+_PACK_STORE_MAKE_RE = re.compile(r"\bmake_unique\s*<\s*outbound::OutboundPackStore\s*>")
+_PACK_STORE_DECL_RE = re.compile(
+    r"std::unique_ptr\s*<\s*outbound::OutboundPackStore\s*>\s*outbound_pack_store_\s*;")
+_PACK_STORE_RESET_RE = re.compile(r"\boutbound_pack_store_\s*\.\s*reset\s*\(\s*\)")
+_PACK_STORE_OPEN_RE = re.compile(
+    r"if\s*\(\s*!\s*outbound_pack_store_\s*->\s*is_open\s*\(\s*\)\s*\)\s*\{(.*?)\n\s*\}",
+    re.DOTALL)
+_RECORD_CALL_RE = re.compile(r"\brecord_shipped_packs\s*\(")
+_RECORD_BRANCH_RE = re.compile(
+    r"if\s*\(\s*!\s*(?:outbound\s*::\s*)?record_shipped_packs\s*\(\s*\*\s*outbound_pack_store_"
+    r"\s*,\s*kBundledOutboundPacks\s*,\s*yuzu\s*::\s*kFullVersionString\s*,\s*metrics_\s*\)"
+    r"\s*\)\s*\{(.*?)\n\s*\}", re.DOTALL)
+_STARTUP_FAILED_RE = re.compile(r"\bstartup_failed_\s*=\s*true\s*;")
+_PACK_READS_RE = re.compile(r"\boutbound::PackReads\s+outbound_pack_reads\s*\{")
+_PACK_ROUTES_CALL_RE = re.compile(r"\boutbound_pack_routes_\s*->\s*register_routes\s*\(")
+_PACK_READS_TO_ROUTES_RE = re.compile(r"\.\s*reads\s*=\s*outbound_pack_reads\s*[,}]")
+_PACK_ROUTES_AUTH_RE = re.compile(r"\.\s*auth_fn\s*=\s*auth_fn\s*[,}]")
+_PACK_ROUTES_PERM_RE = re.compile(r"\.\s*perm_fn\s*=\s*perm_fn\s*[,}]")
+_PACK_READS_TO_TOOLS_RE = re.compile(
+    r"\btool_deps\s*\.\s*outbound_pack_reads\s*=\s*outbound_pack_reads\s*;")
+_PACK_READ_REFUSES_RE = re.compile(
+    r"if\s*\(\s*!\s*outbound_pack_store_\s*\)\s*return\s+std\s*::\s*unexpected\s*\(\s*"
+    r"outbound\s*::\s*PackReadError\s*::\s*StoreUnavailable\s*\)\s*;")
+
+
+def _closure_body(code, start):
+    """The body of the lambda whose capture list opens at `code[start]`, or None."""
+    if start >= len(code) or code[start] != "[":
+        return None
+    cap_end = _closing(code, start)
+    brace = code.find("{", cap_end) if cap_end >= 0 else -1
+    if brace < 0 or ";" in code[cap_end + 1:brace]:
+        return None
+    end = _closing(code, brace)
+    return code[brace + 1:end] if end >= 0 else None
+
+
+def _pack_reads_problems(code):
+    """Problems with the pack reads: not made once as `outbound_pack_reads`, a `list` or `get`
+    closure that does not refuse a null store with StoreUnavailable before it calls the store, the
+    routes not registered once with the reads, or the tools not handed them once."""
+    problems = []
+    made = list(_PACK_READS_RE.finditer(code))
+    end = _closing(code, made[0].end() - 1) if len(made) == 1 else -1
+    if end < 0:
+        problems.append("the pack reads are not made exactly once, as outbound_pack_reads")
+    else:
+        body = code[made[0].end():end]
+        for member in ("list", "get"):
+            starts = [m.end() for m in re.finditer(r"\.\s*" + member + r"\s*=\s*(?=\[)", body)]
+            closure = _closure_body(body, starts[0]) if len(starts) == 1 else None
+            refuses = _PACK_READ_REFUSES_RE.search(closure) if closure is not None else None
+            call = (re.search(r"\boutbound_pack_store_\s*->\s*" + member + r"\s*\(", closure)
+                    if closure is not None else None)
+            if refuses is None or call is None or refuses.start() > call.start():
+                problems.append("the pack reads' " + member + " closure does not refuse a null "
+                                "outbound_pack_store_ with StoreUnavailable before it calls the "
+                                "store")
+    routes = list(_PACK_ROUTES_CALL_RE.finditer(code))
+    routes_end = _closing(code, routes[0].end() - 1) if len(routes) == 1 else -1
+    if routes_end < 0 or len(_PACK_READS_TO_ROUTES_RE.findall(
+            code[routes[0].end():routes_end])) != 1:
+        problems.append("OutboundPackRoutes is not registered exactly once with "
+                        ".reads = outbound_pack_reads")
+    for gate_re, gate in ((_PACK_ROUTES_AUTH_RE, ".auth_fn = auth_fn"),
+                          (_PACK_ROUTES_PERM_RE, ".perm_fn = perm_fn")):
+        if routes_end < 0 or len(gate_re.findall(code[routes[0].end():routes_end])) != 1:
+            problems.append("OutboundPackRoutes is not registered exactly once with " + gate)
+    if len(_PACK_READS_TO_TOOLS_RE.findall(code)) != 1:
+        problems.append("tool_deps.outbound_pack_reads is not assigned outbound_pack_reads exactly "
+                        "once")
+    return problems
+
+
+def check20(server_text):
+    """Problems with the pack store's wiring in server.cpp: not made exactly once, not made after
+    the packs are loaded and before the connection store, the start not refused when the store is
+    not open or when `record_shipped_packs(*outbound_pack_store_, kBundledOutboundPacks,
+    yuzu::kFullVersionString, metrics_)` returns false, that call not made exactly once, the member
+    not declared, or the store not reset exactly once, in the function that resets it, after the
+    web listener's join and before the pool. A source scan: it says nothing about what runs."""
+    code = _strip_comments(server_text)
+    problems = []
+    makes = list(_PACK_STORE_MAKE_RE.finditer(code))
+    loaded = _BOOT_CALL_RE.search(code)
+    connection = re.search(r"\bmake_unique\s*<\s*outbound::OutboundConnectionStore\s*>", code)
+    if len(makes) != 1:
+        problems.append("the pack store is not made exactly once, with make_unique")
+    elif loaded is None or connection is None or not (
+            loaded.start() < makes[0].start() < connection.start()):
+        problems.append("the pack store is not made after the packs are loaded and before the "
+                        "connection store")
+    opened = list(_PACK_STORE_OPEN_RE.finditer(code))
+    if len(opened) != 1 or not _STARTUP_FAILED_RE.search(opened[0].group(1)):
+        problems.append("the start is not refused when the pack store is not open")
+    calls = list(_RECORD_CALL_RE.finditer(code))
+    branches = list(_RECORD_BRANCH_RE.finditer(code))
+    if len(calls) != 1:
+        problems.append("record_shipped_packs is not called exactly once")
+    if len(branches) != 1 or not _STARTUP_FAILED_RE.search(branches[0].group(1)):
+        problems.append("the start is not refused when record_shipped_packs returns false, with "
+                        "the shipped packs, the build version and the metrics registry")
+    if len(_PACK_STORE_DECL_RE.findall(code)) != 1:
+        problems.append("the member outbound_pack_store_ is not declared")
+    resets = [m.start() for m in _PACK_STORE_RESET_RE.finditer(code)]
+    fn = _enclosing_function(code, resets[0]) if len(resets) == 1 else None
+    order = []
+    if fn is not None:
+        region = code[fn[0]:fn[1]]
+        for pattern in (r"\bweb_thread_\s*\.\s*join\s*\(\s*\)",
+                        _PACK_STORE_RESET_RE.pattern,
+                        r"\bpg_pool_\s*\.\s*reset\s*\(\s*\)"):
+            found = re.search(pattern, region)
+            order.append(None if found is None else found.start())
+    if fn is None or None in order or order != sorted(order):
+        problems.append("the pack store is not reset exactly once, after the web listener's join "
+                        "and before the pool")
+    return problems + _pack_reads_problems(code)
+
+
+# --- who includes the pack store (check 21) ---------------------------------------------------
+PACK_STORE_HEADER = "outbound_pack_store.hpp"
+PACK_STORE_INCLUDERS = frozenset({
+    "server/core/src/server.cpp",
+    "server/core/src/health_routes.cpp",
+    "server/core/src/health_routes.hpp",
+    "server/core/src/outbound_pack_store.hpp",
+    "server/core/src/outbound_pack_store.cpp",
+})
+
+
+def check21(files):
+    """Production files that include outbound_pack_store.hpp and are not one of
+    PACK_STORE_INCLUDERS. `files` maps relative paths to text (production sources only)."""
+    return sorted(
+        rel
+        for rel, text in files.items()
+        if rel not in PACK_STORE_INCLUDERS
+        and any(i.rpartition("/")[2] == PACK_STORE_HEADER for i in _INCLUDE_RE.findall(text))
+    )
+
+
+_LOOK_UP_RE = re.compile(r"\blook_up\s*\(\s*PGconn\b[^;{}]*\)\s*\{(.*?)\n\}", re.DOTALL)
+_DB_CALL_RE = re.compile(r"\b(?:exec_params|exec|PQexec\w*|PQsend\w*)\s*\(")
+
+
+def check21b(store_text):
+    """Problems with the pack store's look-up: not defined exactly once, or its body does not make
+    exactly one database call. A source scan: it does not read the SQL, and
+    it does not see a read moved to another function or a call that a loop makes twice."""
+    bodies = _LOOK_UP_RE.findall(_strip_comments(store_text))
+    if len(bodies) != 1:
+        return ["look_up is not defined exactly once"]
+    calls = len(_DB_CALL_RE.findall(bodies[0]))
+    return [] if calls == 1 else [f"look_up makes {calls} database calls, not one"]
+
+
+# --- the credential test's wiring and teardown order (check 16b) -------------------------------
+_LITERAL_OR_BRACE_RE = re.compile(r'"(?:[^"\\]|\\.)*"|\'(?:\\.|[^\\\'])\'|[{}]')
+_TRIAL_NAME = r"(?:\w+\s*::\s*)*CredentialTrial"
+_TRIAL_MAKE_RE = re.compile(r"\bmake_(?:unique|shared)\s*<\s*" + _TRIAL_NAME + r"\s*>\s*\(")
+_TRIAL_NEW_RE = re.compile(r"\bnew\s+" + _TRIAL_NAME + r"\b")
+_TRIAL_SEAMS_RE = re.compile(r"\.\s*(policy|url_scheme|deadline|now)\s*=(?!=)")
+# The whole body of the stop lambda: one return of one load call, whose argument holds none of
+# `; & | , ? ( ) [ ] { }`, so nothing can be combined with the load or follow it.
+_STOP_LAMBDA_RE = re.compile(
+    r"\s*return\s+stop_requested_\s*\.\s*load\s*\(\s*[^;&|,?()\[\]{}]*\)\s*;\s*")
+_FUNCTION_HEADER_RE = re.compile(
+    r"\)\s*(?:const\s*)?(?:noexcept\s*)?(?:override\s*)?(?:final\s*)?(?:->\s*[\w:<>&*\s]+)?$")
+
+
+def _closing(code, start):
+    """The index of the bracket that closes the one at `code[start]` (one of ( [ {), skipping
+    string and character literals; -1 when there is none."""
+    close = {"(": ")", "[": "]", "{": "}"}[code[start]]
+    depth, i, n = 0, start, len(code)
+    while i < n:
+        c = code[i]
+        if c in "\"'":
+            lit = _LITERAL_OR_BRACE_RE.match(code, i)
+            if lit:
+                i = lit.end()
+                continue
+        elif c == code[start]:
+            depth += 1
+        elif c == close:
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def _enclosing_function(code, pos):
+    """(start, end) of the outermost function body that holds `code[pos]`: the outermost enclosing
+    block whose header ends in `)` (a type or namespace block does not), or None."""
+    stack = []
+    for m in _LITERAL_OR_BRACE_RE.finditer(code, 0, pos):
+        if m.group(0) == "{":
+            stack.append(m.start())
+        elif m.group(0) == "}" and stack:
+            stack.pop()
+    for start in stack:
+        edge = max(code.rfind(ch, 0, start) for ch in ";{}")
+        if _FUNCTION_HEADER_RE.search(code[edge + 1:start].rstrip()):
+            end = _closing(code, start)
+            return (start, end if end >= 0 else len(code))
+    return None
+
+
+def check16b(server_text):
+    """Problems with the test of a staged credential in server.cpp: not made exactly once, not made
+    after the connection store, not declared after it, made with the sender's transport or without
+    one of its own, built with a test seam (`.policy`, `.url_scheme`, `.deadline`, `.now`), without
+    a stop flag read by its own `.stopping` lambda (the whole lambda body must be one `return
+    stop_requested_.load(<one plain argument>);`, so the flag cannot be combined with anything),
+    or not reset after the web listener's join and before
+    the connection store, judged inside the one function that resets it (request handlers use it
+    until that join, and it borrows the store). A source scan: it says nothing about what runs."""
+    code = _strip_comments(server_text)
+    problems = []
+
+    def first(pattern):
+        found = re.search(pattern, code)
+        return None if found is None else found.start()
+
+    store = first(r"make_unique\s*<\s*outbound::OutboundConnectionStore\s*>")
+    makes = list(_TRIAL_MAKE_RE.finditer(code))
+    if len(makes) != 1 or _TRIAL_NEW_RE.search(code):
+        problems.append("the credential test is not made exactly once, with make_unique")
+    made = makes[0] if makes else None
+    if store is None or made is None or made.start() < store:
+        problems.append("the credential test is not made after the connection store")
+    body = ""
+    if made is not None:
+        close = _closing(code, made.end() - 1)
+        body = code[made.end():close if close >= 0 else len(code)]
+    if not re.search(r"\.transport\s*=\s*std::make_unique\s*<\s*outbound::HttplibOutboundTransport\s*>",
+                     body) or "outbound_transport_" in body:
+        problems.append("the credential test does not have a transport of its own")
+    seams = sorted({m.group(1) for m in _TRIAL_SEAMS_RE.finditer(body)})
+    if seams:
+        problems.append("the credential test is built with a test seam: " + ", ".join(seams))
+    stops = list(re.finditer(r"\.\s*stopping\s*=\s*", body))
+    stop_ok = False
+    if len(stops) == 1:
+        at = stops[0].end()
+        if at < len(body) and body[at] == "[":
+            cap_end = _closing(body, at)
+            brace = body.find("{", cap_end) if cap_end >= 0 else -1
+            gap = body[cap_end + 1:brace] if brace >= 0 else ";"
+            if brace >= 0 and ";" not in gap and "{" not in gap:
+                end = _closing(body, brace)
+                lam = body[brace + 1:end] if end >= 0 else ""
+                stop_ok = bool(_STOP_LAMBDA_RE.fullmatch(lam))
+    if not stop_ok:
+        problems.append("the credential test does not read the stop flag in its own .stopping "
+                        "lambda")
+    declared = [first(r"unique_ptr\s*<\s*outbound::" + name + r"\s*>\s*" + member + r"\s*;")
+                for name, member in (("OutboundConnectionStore", "outbound_connection_store_"),
+                                     ("CredentialTrial", "outbound_credential_trial_"))]
+    if None in declared or declared != sorted(declared):
+        problems.append("the credential test is not declared after the connection store")
+    resets = [m.start() for m in re.finditer(r"\boutbound_credential_trial_\s*\.\s*reset\s*\(\s*\)",
+                                             code)]
+    fn = _enclosing_function(code, resets[0]) if len(resets) == 1 else None
+    order = []
+    if fn is not None:
+        region = code[fn[0]:fn[1]]
+        for pattern in (r"\bweb_thread_\s*\.\s*join\s*\(\s*\)",
+                        r"\boutbound_credential_trial_\s*\.\s*reset\s*\(\s*\)",
+                        r"\boutbound_connection_store_\s*\.\s*reset\s*\(\s*\)"):
+            found = re.search(pattern, region)
+            order.append(None if found is None else found.start())
+    if fn is None or None in order or order != sorted(order):
+        problems.append("the credential test is not reset after the web listener's join and before "
+                        "the connection store, in the function that resets it")
+    return problems
+
+
+# --- the credential test module itself (check 16c) ---------------------------------------------
+TRIAL_HPP = "server/core/src/outbound_credential_trial.hpp"
+TRIAL_CPP = "server/core/src/outbound_credential_trial.cpp"
+_TRIAL_THREAD_RE = re.compile(
+    r"\bstd\s*::\s*(?:thread|jthread|async)\b|\bdetach\s*\(|\bsleep_for\b|\bsleep_until\b"
+    r"|\busleep\b|\bnanosleep\b|\bpthread_create\b|#\s*include\s*<\s*(?:thread|future)\s*>")
+_TRIAL_LOG_CALL_RE = re.compile(r"\blog_finished\s*\(")
+# The second argument of log_finished: exactly the forms the code uses, `out.result` or one
+# `connection_error_name` call on a named ConnectionError value, with nothing after it.
+_TRIAL_RESULT_ARG_RE = re.compile(
+    r"out\s*\.\s*result"
+    r"|connection_error_name\s*\(\s*(?:\w+\s*::\s*)*ConnectionError\s*::\s*\w+\s*\)")
+# Any other way of writing output from the module.
+_TRIAL_OUTPUT_RE = re.compile(
+    r"\bSPDLOG_\w+|\bfmt\s*::\s*print(?:ln)?\b|\bstd\s*::\s*(?:print|println|cerr|cout|clog)\b"
+    r"|\b(?:printf|fprintf|vprintf|vfprintf|dprintf|puts|fputs|perror)\s*\(")
+
+
+def _top_level_args(text):
+    """The comma-separated arguments of `text` (the inside of a call), split outside brackets and
+    string literals."""
+    args, depth, cur, i = [], 0, [], 0
+    while i < len(text):
+        c = text[i]
+        if c in "\"'":
+            lit = _LITERAL_OR_BRACE_RE.match(text, i)
+            if lit:
+                cur.append(lit.group(0))
+                i = lit.end()
+                continue
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+        if c == "," and depth == 0:
+            args.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(c)
+        i += 1
+    args.append("".join(cur).strip())
+    return args
+
+
+def check16c(hpp_text, cpp_text):
+    """Problems with outbound_credential_trial.{hpp,cpp} (comments removed): it names
+    `OAuthTokenSource`; it starts a thread, sleeps or detaches; the .cpp does not call
+    `call_token_endpoint(` exactly once (the .hpp never); it writes output in any form but the one
+    spdlog call (an SPDLOG_ macro, fmt::print, std::print, printf and its relatives, std::cerr,
+    std::cout, std::clog); its logging is not exactly one spdlog call whose arguments are the
+    format literal, `id` and `result`, reached only through `log_finished(id, X)`, where X is
+    `out.result` or one `connection_error_name(ConnectionError::<name>)` call and nothing else.
+    A source scan, best effort: a name spelled through an alias or a macro, or a stream reached
+    some other way, is not seen, and it says nothing about what runs."""
+    problems = []
+    hpp, cpp = _strip_comments(hpp_text), _strip_comments(cpp_text)
+    for name, code in ((TRIAL_HPP, hpp), (TRIAL_CPP, cpp)):
+        if re.search(r"\bOAuthTokenSource\b", code):
+            problems.append(name + ": names OAuthTokenSource")
+        if _TRIAL_THREAD_RE.search(code):
+            problems.append(name + ": starts a thread or sleeps")
+    if re.search(r"\bcall_token_endpoint\s*\(", hpp):
+        problems.append(TRIAL_HPP + ": calls call_token_endpoint")
+    if len(re.findall(r"\bcall_token_endpoint\s*\(", cpp)) != 1:
+        problems.append(TRIAL_CPP + ": does not call call_token_endpoint( exactly once")
+    if re.search(r"\bspdlog\b", hpp) or _TRIAL_OUTPUT_RE.search(hpp):
+        problems.append(TRIAL_HPP + ": logs")
+    if _TRIAL_OUTPUT_RE.search(cpp):
+        problems.append(TRIAL_CPP + ": writes output other than the one spdlog call")
+    logs = list(re.finditer(r"\bspdlog\s*::\s*\w+\s*\(", cpp))
+    if len(logs) != 1:
+        problems.append(TRIAL_CPP + ": does not have exactly one spdlog call")
+    else:
+        close = _closing(cpp, logs[0].end() - 1)
+        args = _top_level_args(cpp[logs[0].end():close if close >= 0 else len(cpp)])
+        if len(args) != 3 or not args[0].startswith('"') or args[1:] != ["id", "result"] \
+                or args[0].count("{}") != 2:
+            problems.append(TRIAL_CPP + ": the log call is not (format literal, id, result)")
+    calls = [m for m in _TRIAL_LOG_CALL_RE.finditer(cpp)
+             if not cpp[:m.start()].rstrip().endswith("void")]
+    if not calls:
+        problems.append(TRIAL_CPP + ": log_finished is never called")
+    for m in calls:
+        close = _closing(cpp, m.end() - 1)
+        args = _top_level_args(cpp[m.end():close if close >= 0 else len(cpp)])
+        if len(args) != 2 or args[0] != "id" or not _TRIAL_RESULT_ARG_RE.fullmatch(args[1]):
+            problems.append(TRIAL_CPP + ": a log_finished call is not (id, the fixed result)")
+    return problems
+
+
 # --- the sender's wiring and the join-before-store order (check 16) --------------------------
 def check16(server_text):
     """Problems with the outbound sender in server.cpp: the sender not made after the request
@@ -603,6 +1017,247 @@ def check17(sender_text):
     if not re.search(r"void\s+OutboundSender::run\s*\(\s*\)\s*\{[^}]*\bWorkerGroup\s+\w+\s*;"
                      r"[^}]*\.\s*start\s*\(", code, re.S):
         problems.append("run() does not start its workers through a WorkerGroup")
+    return problems
+
+
+# --- every send path carries the TLS settings (check 18) -------------------------------------
+TOKEN_CPP = "server/core/src/outbound_token.cpp"
+PREVIEW_CPP = "server/core/src/outbound_replay_preview.cpp"
+PREPARE_HPP = "server/core/src/outbound_prepare.hpp"
+_SEND_RE = re.compile(r"(?:\.|->)\s*send\s*\(")
+_MAKE_PREPARED_RE = re.compile(r"\bto_prepared_request\s*\(")
+_CONSTRUCT_PREPARED_RE = re.compile(r"\bPreparedRequest\s*(?:\w+\s*)?\{")
+# The transport's own files and the httplib helper are not send paths of a request the engine
+# prepares.
+CHECK18_SKIP = ("outbound_transport.hpp", "outbound_transport.cpp", "outbound_http_client.hpp")
+CHECK18_SENDING = {SENDER_CPP, TOKEN_CPP}
+CHECK18_CONSTRUCTING = {PREPARE_HPP, TOKEN_CPP}
+CHECK18_PREPARING = {SENDER_CPP, PREVIEW_CPP, PREPARE_HPP}
+
+
+def check18(files):
+    """Problems with the send paths of `files` ({repo-relative path: text} of every
+    `server/core/src/outbound_*` source): a file that sends, constructs a `PreparedRequest` or
+    calls `to_prepared_request(` and is not one of the known ones; a `to_prepared_request(` call in
+    the sender not followed by `.request.tls = snapshot.spec.tls`; a send in the sender that is not
+    of `prepared_->request`; `call_token_endpoint` not setting `request->tls = tls` before its send;
+    the token source or the credential test not passing `token_endpoint_tls(` of the connection's
+    spec; the replay preview naming a transport. A source scan, best effort: a send reached through
+    an alias or another name is not seen, and it says nothing about what runs."""
+    problems = []
+    code = {rel: _strip_comments(text) for rel, text in files.items()
+            if rel.rsplit("/", 1)[-1] not in CHECK18_SKIP}
+    for rel, c in sorted(code.items()):
+        if _SEND_RE.search(c) and rel not in CHECK18_SENDING:
+            problems.append(rel + ": sends and is not a classified send path")
+        if _CONSTRUCT_PREPARED_RE.search(c) and rel not in CHECK18_CONSTRUCTING:
+            problems.append(rel + ": constructs a PreparedRequest and is not classified")
+        if _MAKE_PREPARED_RE.search(c) and rel not in CHECK18_PREPARING:
+            problems.append(rel + ": calls to_prepared_request( and is not classified")
+    for rel in sorted(CHECK18_SENDING | {PREVIEW_CPP, TRIAL_CPP}):
+        if rel not in code:
+            problems.append(rel + ": not found")
+
+    sender = code.get(SENDER_CPP, "")
+    calls = list(_MAKE_PREPARED_RE.finditer(sender))
+    if not calls:
+        problems.append(SENDER_CPP + ": no to_prepared_request( call")
+    for m in calls:
+        after = sender[m.end():m.end() + 800]
+        if not re.search(r"\b\w+\s*->\s*request\s*\.\s*tls\s*=\s*snapshot\s*\.\s*spec\s*\.\s*tls\s*;",
+                         after):
+            problems.append(SENDER_CPP + ": a to_prepared_request( call is not followed by "
+                            "request.tls = snapshot.spec.tls")
+    sends = list(_SEND_RE.finditer(sender))
+    if len(sends) != 2:
+        problems.append(SENDER_CPP + ": expected two sends, found " + str(len(sends)))
+    for m in sends:
+        if not re.match(r"\s*prepared_\s*->\s*request\s*,", sender[m.end():]):
+            problems.append(SENDER_CPP + ": a send is not of prepared_->request")
+
+    token = code.get(TOKEN_CPP, "")
+    at = re.search(r"\bTokenCall\s+call_token_endpoint\s*\(", token)
+    body = token[at.start():] if at else ""
+    set_at = re.search(r"\brequest\s*->\s*tls\s*=\s*tls\s*;", body)
+    send_at = _SEND_RE.search(body)
+    if at is None or set_at is None or send_at is None or set_at.start() > send_at.start():
+        problems.append(TOKEN_CPP + ": call_token_endpoint does not set request->tls = tls "
+                        "before its send")
+    fetch_at = token.find("OAuthTokenSource::fetch(")
+    if fetch_at < 0 or not re.search(
+            r"\bcall_token_endpoint\s*\([^;]*\btoken_endpoint_tls\s*\(\s*snapshot\s*\.\s*spec\s*\)",
+            token[fetch_at:]):
+        problems.append(TOKEN_CPP + ": the token source does not pass "
+                        "token_endpoint_tls(snapshot.spec)")
+    trial = code.get(TRIAL_CPP, "")
+    if not re.search(r"\bcall_token_endpoint\s*\([^;]*\btoken_endpoint_tls\s*\(\s*"
+                     r"next\s*->\s*connection\s*\.\s*spec\s*\)", trial):
+        problems.append(TRIAL_CPP + ": the credential test does not pass "
+                        "token_endpoint_tls(next->connection.spec)")
+    preview = code.get(PREVIEW_CPP, "")
+    if re.search(r"\btransport\b|\bOutboundTransport\b", preview):
+        problems.append(PREVIEW_CPP + ": names a transport")
+    return problems
+
+
+def read_outbound_sources(root=ROOT):
+    base = pathlib.Path(root) / "server/core/src"
+    return {
+        "server/core/src/" + e.name: e.read_text(encoding="utf-8", errors="replace")
+        for e in sorted(base.iterdir(), key=lambda x: x.name)
+        if e.is_file() and e.name.startswith("outbound_") and e.suffix in (".cpp", ".hpp")
+    }
+
+
+class Check18(unittest.TestCase):
+    """Every send path of the engine carries the connection's TLS settings."""
+
+    def setUp(self):
+        self.real = read_outbound_sources()
+
+    def bad(self, rel, old, new, count=1):
+        self.assertIn(old, self.real[rel], rel + ": anchor " + repr(old))
+        files = dict(self.real)
+        files[rel] = files[rel].replace(old, new, count)
+        return check18(files)
+
+    def test_the_real_send_paths_are_classified(self):
+        self.assertEqual([], check18(self.real))
+
+    def test_the_gate_is_not_vacuous(self):
+        sender = _strip_comments(self.real[SENDER_CPP])
+        self.assertEqual(1, len(_MAKE_PREPARED_RE.findall(sender)))
+        self.assertEqual(2, len(_SEND_RE.findall(sender)))
+        self.assertEqual(1, len(_SEND_RE.findall(_strip_comments(self.real[TOKEN_CPP]))))
+        for rel in CHECK18_SENDING | {PREVIEW_CPP, TRIAL_CPP, PREPARE_HPP}:
+            self.assertIn(rel, self.real)
+
+    def test_a_comment_satisfies_nothing(self):
+        self.assertTrue(self.bad(SENDER_CPP, "made->request.tls = snapshot.spec.tls;",
+                                 "// made->request.tls = snapshot.spec.tls;"))
+        self.assertTrue(self.bad(TOKEN_CPP, "request->tls = tls;", "// request->tls = tls;"))
+        self.assertEqual([], self.bad(TOKEN_CPP, "TokenCall call_token_endpoint(",
+                                      "// transport.send(*x, d); PreparedRequest r{};\n"
+                                      "TokenCall call_token_endpoint("))
+
+    def test_the_sender_must_set_the_settings_where_it_prepares(self):
+        self.assertTrue(self.bad(SENDER_CPP, "made->request.tls = snapshot.spec.tls;", ""))
+        self.assertTrue(self.bad(SENDER_CPP, "made->request.tls = snapshot.spec.tls;",
+                                 "made->request.tls = std::nullopt;"))
+        self.assertTrue(self.bad(SENDER_CPP, "made->request.tls = snapshot.spec.tls;",
+                                 "made->request.tls = rec_.tls;"))
+        # a second preparation with no assignment of its own
+        self.assertTrue(self.bad(
+            SENDER_CPP, "made->request.tls = snapshot.spec.tls;",
+            "made->request.tls = snapshot.spec.tls;\n}\nvoid g() {\n"
+            "auto other = to_prepared_request(std::move(*rendered), \"https\", hp, policy);\n"
+            "other.reset();\nvoid h() {"))
+
+    def test_the_sender_must_send_what_it_prepared(self):
+        self.assertTrue(self.bad(SENDER_CPP, "deps_.transport.send(prepared_->request,",
+                                 "deps_.transport.send(other_request,"))
+        self.assertTrue(self.bad(SENDER_CPP, "deps_.transport.send(prepared_->request,",
+                                 "deps_.transport.send(PreparedRequest{},"))
+        self.assertTrue(self.bad(SENDER_CPP, "wipe_.arm(&prepared_->request);",
+                                 "wipe_.arm(&prepared_->request);\n"
+                                 "deps_.transport.send(prepared_->request, d);"))
+
+    def test_the_token_call_must_set_the_settings_before_it_sends(self):
+        self.assertTrue(self.bad(TOKEN_CPP, "request->tls = tls;", ""))
+        self.assertTrue(self.bad(TOKEN_CPP, "request->tls = tls;", "request->tls = std::nullopt;"))
+        self.assertTrue(self.bad(
+            TOKEN_CPP, "    request->tls = tls;\n    SendResult sent = transport.send(*request, "
+            "Deadline{SteadyClock::now() + deadline});",
+            "    SendResult sent = transport.send(*request, Deadline{SteadyClock::now() + "
+            "deadline});\n    request->tls = tls;"))
+
+    def test_both_callers_must_pass_the_endpoint_settings(self):
+        self.assertTrue(self.bad(TOKEN_CPP, "token_endpoint_tls(snapshot.spec)",
+                                 "snapshot.spec.tls"))
+        self.assertTrue(self.bad(TOKEN_CPP, "token_endpoint_tls(snapshot.spec)", "std::nullopt"))
+        self.assertTrue(self.bad(TRIAL_CPP, "token_endpoint_tls(next->connection.spec)",
+                                 "next->connection.spec.tls"))
+        self.assertTrue(self.bad(TRIAL_CPP, "token_endpoint_tls(next->connection.spec)",
+                                 "std::nullopt"))
+
+    def test_a_new_send_path_is_refused_until_it_is_classified(self):
+        files = dict(self.real)
+        files["server/core/src/outbound_new_path.cpp"] = "void f() { transport.send(r, d); }\n"
+        self.assertTrue(check18(files))
+        files = dict(self.real)
+        files["server/core/src/outbound_new_path.cpp"] = "void f() { PreparedRequest r{}; }\n"
+        self.assertTrue(check18(files))
+        files = dict(self.real)
+        files["server/core/src/outbound_new_path.cpp"] = "void f() { to_prepared_request(a, b); }\n"
+        self.assertTrue(check18(files))
+        # the transport's own files and the httplib helper are not send paths of this kind
+        files = dict(self.real)
+        files["server/core/src/outbound_transport.cpp"] = "void f() { client.send(r); }\n"
+        files["server/core/src/outbound_http_client.hpp"] = "void f() { client.send(r); }\n"
+        self.assertEqual([], check18(files))
+
+    def test_the_preview_prepares_for_display_and_has_no_transport(self):
+        self.assertTrue(self.bad(PREVIEW_CPP, "to_prepared_request(",
+                                 "transport.send(), to_prepared_request("))
+        self.assertTrue(self.bad(PREVIEW_CPP, "to_prepared_request(",
+                                 "OutboundTransport* t; to_prepared_request("))
+
+    def test_a_missing_file_is_a_problem(self):
+        files = dict(self.real)
+        del files[PREVIEW_CPP]
+        self.assertTrue(check18(files))
+        self.assertTrue(check18({}))
+
+
+# --- the batch wiring in server.cpp (check 19) ---------------------------------------------------
+_BATCH_FN_DEF_RE = re.compile(r"\bBatchFn\s+outbound_batch_fn\s*=")
+
+
+def _stop_lambda_at(code, at):
+    """True when `code[at:]` starts a lambda `[...] { return stop_requested_.load(<plain>); }`
+    whose whole body is that one statement."""
+    if at >= len(code) or code[at] != "[":
+        return False
+    cap_end = _closing(code, at)
+    brace = code.find("{", cap_end) if cap_end >= 0 else -1
+    if brace < 0 or ";" in code[cap_end + 1:brace] or "{" in code[cap_end + 1:brace]:
+        return False
+    end = _closing(code, brace)
+    return end >= 0 and bool(_STOP_LAMBDA_RE.fullmatch(code[brace + 1:end]))
+
+
+def check19(server_text):
+    """Problems with the batch wiring in server.cpp: the runner not handed once to the REST route
+    and once to the MCP ports, no `batch_room` on the MCP ports, or a `stopping` port (the runner's
+    own `ports.stopping`, inside `outbound_batch_fn`, and the MCP ports' `stopping`) missing, made
+    twice, or reading anything but the stop flag as the whole body of its lambda. A source scan:
+    it says nothing about what runs."""
+    code = _strip_comments(server_text)
+    problems = []
+
+    def count(pattern):
+        return len(re.findall(pattern, code))
+
+    if count(r"\.\s*batch_fn\s*=\s*outbound_batch_fn\s*[,}]") != 1:
+        problems.append("the REST route is not handed outbound_batch_fn exactly once")
+    if count(r"\boutbound_request_ports\s*\.\s*submit_batch\s*=\s*outbound_batch_fn\s*;") != 1:
+        problems.append("the MCP ports are not handed outbound_batch_fn exactly once")
+    if count(r"\boutbound_request_ports\s*\.\s*batch_room\s*=") != 1:
+        problems.append("the MCP ports do not get batch_room exactly once")
+    defs = list(_BATCH_FN_DEF_RE.finditer(code))
+    runs = [m.start() for m in re.finditer(r"\brun_batch\s*\(", code)]
+    ports = list(re.finditer(r"(?<![\w])ports\s*\.\s*stopping\s*=\s*", code))
+    inside = False
+    if len(defs) == 1 and len(ports) == 1:
+        after = [r for r in runs if r > defs[0].end()]
+        inside = bool(after) and defs[0].end() < ports[0].start() < after[0]
+    if not inside or not _stop_lambda_at(code, ports[0].end()):
+        problems.append("the batch runner's ports do not read the stop flag in their own "
+                        "stopping lambda, once, inside outbound_batch_fn")
+    mcp = list(re.finditer(r"\boutbound_request_ports\s*\.\s*stopping\s*=\s*", code))
+    if len(mcp) != 1 or not _stop_lambda_at(code, mcp[0].end()):
+        problems.append("the MCP ports do not read the stop flag in their own stopping lambda, "
+                        "once")
     return problems
 
 
@@ -855,6 +1510,433 @@ class Check16(unittest.TestCase):
         self.assertTrue(check16(""))
 
 
+class Check20(unittest.TestCase):
+    GOOD = """
+    std::unique_ptr<outbound::OutboundPackStore> outbound_pack_store_;
+    auto packs = outbound::load_packs(kBundledOutboundPacks);
+    if (pg_pool_ && !startup_failed_) {
+        outbound_pack_store_ = std::make_unique<outbound::OutboundPackStore>(*pg_pool_);
+        if (!outbound_pack_store_->is_open()) {
+            spdlog::error("x");
+            startup_failed_ = true;
+        } else if (!outbound::record_shipped_packs(*outbound_pack_store_, kBundledOutboundPacks,
+                                                   yuzu::kFullVersionString, metrics_)) {
+            spdlog::error("y");
+            startup_failed_ = true;
+        }
+    }
+    c = std::make_unique<outbound::OutboundConnectionStore>(*p);
+    const outbound::PackReads outbound_pack_reads{
+        .list = [this]() -> std::expected<outbound::StoredPackList, outbound::PackReadError> {
+            if (!outbound_pack_store_)
+                return std::unexpected(outbound::PackReadError::StoreUnavailable);
+            return outbound_pack_store_->list();
+        },
+        .get = [this](std::int64_t id)
+            -> std::expected<outbound::StoredPack, outbound::PackReadError> {
+            if (!outbound_pack_store_)
+                return std::unexpected(outbound::PackReadError::StoreUnavailable);
+            return outbound_pack_store_->get(id);
+        }};
+    outbound_pack_routes_->register_routes(
+        *web_server_, OutboundPackRoutes::Deps{.auth_fn = auth_fn,
+                                               .perm_fn = perm_fn,
+                                               .reads = outbound_pack_reads});
+    tool_deps.outbound_pack_reads = outbound_pack_reads;
+    void ServerImpl::stop() {
+        web_thread_.join();
+        outbound_connection_store_.reset();
+        outbound_pack_store_.reset();
+        pg_pool_.reset();
+    }
+"""
+
+    def test_the_pack_store_wiring_in_the_real_tree(self):
+        text = (ROOT / SERVER_CPP).read_text(encoding="utf-8", errors="replace")
+        self.assertEqual([], check20(text))
+
+    def test_check20_mutants(self):
+        self.assertEqual([], check20(self.GOOD))
+        g = self.GOOD
+        swap = lambda a, b: g.replace(a, "@@").replace(b, a).replace("@@", b)
+        for old, new in (
+                # not made, made twice, made before the packs load, made after the connection store
+                ("outbound_pack_store_ = std::make_unique<outbound::OutboundPackStore>(*pg_pool_);",
+                 ""),
+                ("outbound_pack_store_ = std::make_unique<outbound::OutboundPackStore>(*pg_pool_);",
+                 "outbound_pack_store_ = std::make_unique<outbound::OutboundPackStore>(*pg_pool_);"
+                 "\n        outbound_pack_store_ = std::make_unique<outbound::OutboundPackStore>"
+                 "(*pg_pool_);"),
+                # an open failure that does not refuse
+                ("            spdlog::error(\"x\");\n            startup_failed_ = true;\n",
+                 "            spdlog::error(\"x\");\n"),
+                # a record failure that does not refuse
+                ("            spdlog::error(\"y\");\n            startup_failed_ = true;\n",
+                 "            spdlog::error(\"y\");\n"),
+                # the open test gone
+                ("if (!outbound_pack_store_->is_open())", "if (false)"),
+                # the record call with other arguments, negation dropped, or made twice
+                ("kBundledOutboundPacks,\n                                                   "
+                 "yuzu::kFullVersionString", "kBundledOutboundPacks,\n"
+                 "                                                   \"\""),
+                ("else if (!outbound::record_shipped_packs", "else if (outbound::record_shipped_packs"),
+                ("yuzu::kFullVersionString, metrics_)", "yuzu::kFullVersionString, other_)"),
+                ("    c = std::make_unique", "    record_shipped_packs(a);\n    c = std::make_unique"),
+                # no member, no reset, reset twice
+                ("    std::unique_ptr<outbound::OutboundPackStore> outbound_pack_store_;\n", ""),
+                ("        outbound_pack_store_.reset();\n", ""),
+                ("        outbound_pack_store_.reset();\n",
+                 "        outbound_pack_store_.reset();\n        outbound_pack_store_.reset();\n"),
+                # no join, no pool reset
+                ("        web_thread_.join();\n", ""),
+                ("        pg_pool_.reset();\n", "")):
+            self.assertIn(old, g)
+            self.assertTrue(check20(g.replace(old, new)), old)
+        # order: before the join, after the pool, made before the packs load, after the connection
+        self.assertTrue(check20(swap("web_thread_.join();", "outbound_pack_store_.reset();")))
+        self.assertTrue(check20(swap("outbound_pack_store_.reset();", "pg_pool_.reset();")))
+        load = "    auto packs = outbound::load_packs(kBundledOutboundPacks);\n"
+        self.assertIn(load, g)
+        self.assertTrue(check20(g.replace(load, "").replace(
+            "    void ServerImpl::stop()", load + "    void ServerImpl::stop()")))
+        self.assertTrue(check20(g.replace(load, "")))
+        made = "outbound_pack_store_ = std::make_unique<outbound::OutboundPackStore>(*pg_pool_);"
+        late = g.replace(made, "").replace(
+            "    void ServerImpl::stop()",
+            "    " + made + "\n    void ServerImpl::stop()")
+        self.assertTrue(check20(late))
+        # a comment is not code
+        self.assertTrue(check20(g.replace("        outbound_pack_store_.reset();\n",
+                                          "        // outbound_pack_store_.reset();\n")))
+        self.assertTrue(check20(""))
+
+    def test_check20_pack_reads_mutants(self):
+        g = self.GOOD
+        refusal = ("            if (!outbound_pack_store_)\n"
+                   "                return std::unexpected(outbound::PackReadError::"
+                   "StoreUnavailable);\n")
+        self.assertEqual(2, g.count(refusal))
+        first = g.index(refusal)
+        second = g.index(refusal, first + 1)
+        without_list = g[:first] + g[first + len(refusal):]
+        without_get = g[:second] + g[second + len(refusal):]
+        reads_start = g.index("    const outbound::PackReads outbound_pack_reads{")
+        reads_end = g.index("    outbound_pack_routes_->register_routes(")
+        block = g[reads_start:reads_end]
+        routes = "    outbound_pack_routes_->register_routes("
+        routes_start = g.index(routes)
+        routes_end = g.index("    tool_deps.outbound_pack_reads")
+        routes_call = g[routes_start:routes_end]
+        tools = "    tool_deps.outbound_pack_reads = outbound_pack_reads;\n"
+        other = "std::unexpected(outbound::PackReadError::NotFound)"
+        late_call = refusal.replace("if (!outbound_pack_store_)\n", "if (false)\n")
+        for what, text in (
+                # the reads not made, made twice, or named differently
+                ("no reads", g.replace(block, "")),
+                ("reads twice", g.replace(block, block + block)),
+                ("reads renamed", g.replace("outbound::PackReads outbound_pack_reads{",
+                                            "outbound::PackReads pack_reads{")),
+                # a closure that does not refuse a null store, or refuses with another answer
+                ("list unguarded", without_list),
+                ("get unguarded", without_get),
+                ("list refuses otherwise", g.replace(refusal, refusal.replace(
+                    "std::unexpected(outbound::PackReadError::StoreUnavailable)", other), 1)),
+                ("get refuses otherwise", g[:second] + refusal.replace(
+                    "std::unexpected(outbound::PackReadError::StoreUnavailable)", other) +
+                    g[second + len(refusal):]),
+                ("list guard that never holds", g[:first] + late_call + g[first + len(refusal):]),
+                ("list guard after the call", g[:first] + g[first + len(refusal):].replace(
+                    "            return outbound_pack_store_->list();\n",
+                    "            return outbound_pack_store_->list();\n" + refusal, 1)),
+                ("get guard after the call", without_get.replace(
+                    "            return outbound_pack_store_->get(id);\n",
+                    "            return outbound_pack_store_->get(id);\n" + refusal, 1)),
+                # the routes not registered, registered twice, or not given the reads
+                ("no routes", g.replace(routes_call, "")),
+                ("routes twice", g.replace(routes_call, routes_call + routes_call)),
+                ("routes without the reads", g.replace(".reads = outbound_pack_reads", ".reads = {}")),
+                ("routes another reads", g.replace(".reads = outbound_pack_reads",
+                                                   ".reads = other_reads")),
+                # the routes not given the session gate or the permission gate of the server
+                ("routes without the session gate", g.replace(".auth_fn = auth_fn",
+                                                              ".auth_fn = {}")),
+                ("routes another session gate", g.replace(".auth_fn = auth_fn",
+                                                          ".auth_fn = other_auth_fn")),
+                ("routes without the permission gate", g.replace(".perm_fn = perm_fn",
+                                                                 ".perm_fn = {}")),
+                ("routes another permission gate", g.replace(".perm_fn = perm_fn",
+                                                             ".perm_fn = draw_perm_fn")),
+                # the tools not handed the reads, handed them twice, or handed something else
+                ("no tools", g.replace(tools, "")),
+                ("tools twice", g.replace(tools, tools + tools)),
+                ("tools another reads", g.replace(
+                    "tool_deps.outbound_pack_reads = outbound_pack_reads;",
+                    "tool_deps.outbound_pack_reads = {};")),
+        ):
+            self.assertNotEqual(g, text, what)
+            self.assertTrue(check20(text), what)
+            # the fault is found by the pack reads' own check, not by another one
+            self.assertTrue(_pack_reads_problems(_strip_comments(text)), what)
+        # a comment is not code
+        self.assertTrue(check20(g.replace(tools, "    // " + tools)))
+
+
+class Check21(unittest.TestCase):
+    INC = '#include "outbound_pack_store.hpp"\n'
+
+    def test_the_real_includers(self):
+        files = {}
+        for p in sorted((ROOT / "server/core/src").rglob("*")):
+            if p.suffix in (".cpp", ".hpp"):
+                files[p.relative_to(ROOT).as_posix()] = p.read_text(
+                    encoding="utf-8", errors="replace")
+        self.assertEqual([], check21(files))
+        # not vacuous: the server's own wiring file includes it
+        self.assertIn(self.INC.strip(), files[SERVER_CPP])
+
+    def test_check21_mutants(self):
+        self.assertEqual([], check21({"server/core/src/server.cpp": self.INC,
+                                      "server/core/src/health_routes.cpp": self.INC}))
+        for rel in ("server/core/src/outbound_sender.cpp",
+                    "server/core/src/outbound_request_store.cpp",
+                    "server/core/src/webhook_store.cpp",
+                    "server/core/src/mcp_server.cpp",
+                    "server/core/src/outbound_pack_store_extra.cpp",
+                    "agents/core/src/agent.cpp"):
+            self.assertEqual([rel], check21({rel: self.INC}), rel)
+        # a path prefix does not hide it; a commented include is not one
+        self.assertEqual(["server/core/src/rest_api_v1.cpp"], check21(
+            {"server/core/src/rest_api_v1.cpp": '#include "server/core/src/outbound_pack_store.hpp"\n'}))
+        self.assertEqual([], check21({"server/core/src/rest_api_v1.cpp": "// " + self.INC}))
+
+    def test_the_look_up_is_one_statement(self):
+        text = (ROOT / "server/core/src/outbound_pack_store.cpp").read_text(encoding="utf-8")
+        self.assertEqual([], check21b(text))
+        call = "    const pg::PgResult res = pg::exec_params("
+        head = "std::optional<Look> look_up("
+        at = text.index(call, text.index(head))
+        self.assertTrue(check21b(text[:at] + "    pg::exec_params(conn, a, b);\n" + text[at:]))
+        self.assertTrue(check21b(text[:at] + "    PQexec(conn, a);\n" + text[at:]))
+        self.assertTrue(check21b(text[:at] + text[at:].replace("exec_params(", "other(", 1)))
+        self.assertTrue(check21b(""))
+
+
+class Check16b(unittest.TestCase):
+    GOOD = """
+struct Impl {
+    std::unique_ptr<outbound::OutboundConnectionStore> outbound_connection_store_;
+    std::unique_ptr<outbound::CredentialTrial> outbound_credential_trial_;
+    void start() {
+        a = std::make_unique<outbound::OutboundConnectionStore>(*p, *c, *d);
+        b = std::make_unique<outbound::CredentialTrial>(outbound::CredentialTrial::Config{
+            .open = f,
+            .transport = std::make_unique<outbound::HttplibOutboundTransport>(x, nullptr),
+            .stopping = [this] { return stop_requested_.load(std::memory_order_acquire); }});
+    }
+    void stop() noexcept override {
+        if (web_thread_.joinable()) {
+            web_thread_.join();
+        }
+        outbound_credential_trial_.reset();
+        outbound_connection_store_.reset();
+    }
+};
+"""
+
+    def test_the_credential_test_wiring_in_the_real_tree(self):
+        text = (ROOT / SERVER_CPP).read_text(encoding="utf-8", errors="replace")
+        self.assertEqual([], check16b(text))
+
+    def test_the_stop_function_is_found_in_the_real_tree(self):
+        # not vacuous: the order is judged inside the function that resets the trial
+        code = _strip_comments((ROOT / SERVER_CPP).read_text(encoding="utf-8", errors="replace"))
+        at = re.search(r"\boutbound_credential_trial_\s*\.\s*reset\s*\(\s*\)", code).start()
+        start, end = _enclosing_function(code, at)
+        header = code[:start].rstrip()
+        self.assertTrue(header.endswith("override") or header.endswith(")"), header[-40:])
+        self.assertIn("web_thread_", code[start:end])
+        self.assertIn("outbound_connection_store_.reset", code[start:end])
+
+    def test_check16b_mutants(self):
+        self.assertEqual([], check16b(self.GOOD))
+        made = self.GOOD[self.GOOD.index("        b = "):self.GOOD.index("    }\n    void stop")]
+        store = "        a = std::make_unique<outbound::OutboundConnectionStore>(*p, *c, *d);\n"
+        member = "    std::unique_ptr<outbound::CredentialTrial> outbound_credential_trial_;\n"
+        reset = "        outbound_credential_trial_.reset();\n"
+        join = ("        if (web_thread_.joinable()) {\n            web_thread_.join();\n"
+                "        }\n")
+        stop_flag = "return stop_requested_.load(std::memory_order_acquire);"
+        for old, new in (
+                (store + made, made + store),
+                ("std::make_unique<outbound::HttplibOutboundTransport>(x, nullptr)",
+                 "std::move(outbound_transport_)"),
+                (stop_flag, "return false;"),
+                (stop_flag, "return false && stop_requested_.load(std::memory_order_acquire);"),
+                (member, ""),
+                (reset, ""),
+                (join + reset, reset + join),
+                (reset + "        outbound_connection_store_.reset();\n",
+                 "        outbound_connection_store_.reset();\n" + reset)):
+            self.assertIn(old, self.GOOD)
+            self.assertTrue(check16b(self.GOOD.replace(old, new)), old)
+        self.assertTrue(check16b(""))
+
+    def test_check16b_test_seams_are_refused(self):
+        for seam in (".policy = DestinationPolicy{},", ".url_scheme = \"http\",",
+                     ".deadline = std::chrono::milliseconds{1},",
+                     ".now = [] { return Clock::time_point{}; },"):
+            got = check16b(self.GOOD.replace("            .open = f,\n",
+                                             "            .open = f,\n            " + seam + "\n"))
+            name = seam.split("=")[0].strip(" .")
+            self.assertIn("the credential test is built with a test seam: " + name, got, seam)
+
+    def test_check16b_stop_lambda_is_the_whole_body(self):
+        flag = "return stop_requested_.load(std::memory_order_acquire);"
+        self.assertIn(flag, self.GOOD)
+        want = "the credential test does not read the stop flag in its own .stopping lambda"
+        for body in ("return stop_requested_.load(std::memory_order_acquire) && (false);",
+                     "return stop_requested_.load(std::memory_order_acquire), (false);",
+                     "return stop_requested_.load(std::memory_order_acquire) ? false : true;",
+                     "return stop_requested_.load(std::memory_order_acquire) || true;",
+                     "return stop_requested_.load(std::memory_order_acquire) & 0;",
+                     "return stop_requested_.load(g() ? a : b);",
+                     "return stop_requested_.load(std::memory_order_acquire); return false;",
+                     "return stop_requested_.load(std::memory_order_acquire) + 0;"):
+            self.assertIn(want, check16b(self.GOOD.replace(flag, body)), body)
+        # the forms it does take
+        for body in ("return stop_requested_.load(std::memory_order_acquire);",
+                     "return stop_requested_ . load( std::memory_order_seq_cst ) ;",
+                     "return stop_requested_.load();"):
+            self.assertEqual([], check16b(self.GOOD.replace(flag, body)), body)
+
+    def test_check16b_every_construction_counts(self):
+        again = self.GOOD.replace(
+            "    }\n    void stop",
+            "        c = std::make_unique<yuzu::server::outbound::CredentialTrial>(\n"
+            "            outbound::CredentialTrial::Config{.open = f, .policy = p});\n"
+            "    }\n    void stop")
+        self.assertTrue(check16b(again))
+        # a qualified spelling of the one construction is still found, and judged
+        qualified = self.GOOD.replace("make_unique<outbound::CredentialTrial>",
+                                      "make_unique<yuzu::server::outbound::CredentialTrial>")
+        self.assertEqual([], check16b(qualified))
+        self.assertTrue(check16b(qualified.replace("            .open = f,\n",
+                                                   "            .open = f,\n            .policy = p,\n")))
+        self.assertTrue(check16b(self.GOOD.replace(
+            "b = std::make_unique<outbound::CredentialTrial>(",
+            "b = std::make_unique<outbound::CredentialTrial>(), c = new outbound::CredentialTrial(")))
+
+    def test_check16b_stop_flag_is_read_by_its_own_lambda(self):
+        # a lambda that returns false, then an unrelated read of the flag
+        other = self.GOOD.replace(
+            ".stopping = [this] { return stop_requested_.load(std::memory_order_acquire); }",
+            ".stopping = [] { return false; },\n"
+            "            .now = [this] { return stop_stamp(stop_requested_.load()); }")
+        self.assertTrue(check16b(other))
+        self.assertTrue(check16b(self.GOOD.replace(".stopping = ", ".stopped = ")))
+
+    def test_check16b_order_is_judged_in_the_function_that_resets(self):
+        # an earlier function joins first: the first join in the file is not the one that counts
+        early = "void other() { web_thread_.join(); }\n"
+        wrong = self.GOOD.replace("        if (web_thread_.joinable()) {\n"
+                                  "            web_thread_.join();\n        }\n", "")
+        self.assertEqual([], check16b(self.GOOD))
+        self.assertTrue(check16b(early + wrong))
+        self.assertTrue(check16b(wrong + "void later() { web_thread_.join(); }\n"))
+        self.assertEqual([], check16b(early + self.GOOD))
+
+
+class Check16c(unittest.TestCase):
+    """The test module's own gate: outbound_credential_trial.{hpp,cpp}."""
+
+    def setUp(self):
+        self.hpp = (ROOT / TRIAL_HPP).read_text(encoding="utf-8", errors="replace")
+        self.cpp = (ROOT / TRIAL_CPP).read_text(encoding="utf-8", errors="replace")
+
+    def test_the_trial_module_in_the_real_tree(self):
+        self.assertEqual([], check16c(self.hpp, self.cpp))
+
+    def test_the_gate_is_not_vacuous(self):
+        code = _strip_comments(self.cpp)
+        self.assertEqual(1, len(re.findall(r"\bcall_token_endpoint\s*\(", code)))
+        self.assertEqual(1, len(re.findall(r"\bspdlog\s*::", code)))
+        self.assertGreaterEqual(len(re.findall(r"\blog_finished\s*\(", code)), 3)
+
+    def bad(self, hpp=None, cpp=None):
+        return check16c(self.hpp if hpp is None else hpp, self.cpp if cpp is None else cpp)
+
+    def test_comments_satisfy_and_trip_nothing(self):
+        text = "// OAuthTokenSource std::thread sleep_for call_token_endpoint( spdlog::info(x)\n"
+        self.assertEqual([], self.bad(self.hpp + text, self.cpp + text + "/* detach( */\n"))
+
+    def test_check16c_mutants(self):
+        for what, hpp, cpp in (
+                ("names the token source", self.hpp + "\nclass OAuthTokenSource;\n", None),
+                ("names the token source in the cpp", None,
+                 self.cpp + "\nvoid a(OAuthTokenSource& s);\n"),
+                ("a thread", None, self.cpp + "\nvoid b() { std::thread t([] {}); }\n"),
+                ("a thread include", self.hpp + "\n#include <thread>\n", None),
+                ("a sleep", None, self.cpp + "\nvoid c() { std::this_thread::sleep_for(x); }\n"),
+                ("a detach", None, self.cpp + "\nvoid d(std::thread& t) { t.detach(); }\n"),
+                ("a second token call", None,
+                 self.cpp + "\nvoid e() { (void)call_token_endpoint(t, o, s, p, c, d); }\n"),
+                ("the token call in the header", self.hpp + "\ninline void f() { call_token_endpoint(); }\n",
+                 None),
+                ("no token call", None,
+                 re.sub(r"\bcall_token_endpoint\s*\(", "other_call(", self.cpp)),
+                ("a second log line", None,
+                 self.cpp + "\nvoid g() { spdlog::warn(\"x {}\", 1); }\n"),
+                ("logging in the header", self.hpp + "\n#include <spdlog/spdlog.h>\n", None),
+                ("a log argument", None,
+                 re.sub(r"spdlog::info\s*\([^;]*\);",
+                        'spdlog::info("{} {} {}", id, result, call.note->status_class);',
+                        self.cpp)),
+                ("the log arguments swapped", None,
+                 re.sub(r"spdlog::info\s*\([^;]*\);", 'spdlog::info("{} {}", result, id);',
+                        self.cpp)),
+                ("a note in the log line", None,
+                 self.cpp + "\nvoid h() { log_finished(id, call.note->status_class); }\n"),
+                ("another id in the log line", None,
+                 self.cpp + "\nvoid i() { log_finished(0, out.result); }\n")):
+            got = self.bad(hpp, cpp)
+            self.assertTrue(got, what)
+
+    def test_check16c_log_result_is_one_of_the_two_forms(self):
+        want = TRIAL_CPP + ": a log_finished call is not (id, the fixed result)"
+        for arg in ("connection_error_name(ConnectionError::TestBusy)"
+                    " + std::string(call.note->status_class)",
+                    "connection_error_name(ConnectionError::TestBusy) + \" x\"",
+                    "std::string{out.result} + \" \" + std::string{out.status_class}",
+                    "out.result + std::string(call.note->status_class)",
+                    "out.result_extra",
+                    "out.status_class",
+                    "connection_error_name(call.error)",
+                    "connection_error_name(ConnectionError::TestBusy).data()",
+                    "connection_error_name(f(ConnectionError::TestBusy))",
+                    "connection_error_name(ConnectionError::TestBusy)"
+                    ", connection_error_name(ConnectionError::TestBusy)",
+                    "call.note->status_class"):
+            got = self.bad(None, self.cpp + "\nvoid j() { log_finished(id, " + arg + "); }\n")
+            self.assertIn(want, got, arg)
+        for arg in ("out.result", "out . result",
+                    "connection_error_name(ConnectionError::TestBusy)",
+                    "connection_error_name( yuzu::server::outbound::ConnectionError::TestBusy )"):
+            got = self.bad(None, self.cpp + "\nvoid j() { log_finished(id, " + arg + "); }\n")
+            self.assertEqual([], got, arg)
+
+    def test_check16c_other_output_is_refused(self):
+        want_cpp = TRIAL_CPP + ": writes output other than the one spdlog call"
+        for call in ('SPDLOG_INFO("x {}", id);', 'SPDLOG_LOGGER_WARN(l, "x");',
+                     'fmt::print("x {}", id);', 'fmt::println("x");', 'std::print("x");',
+                     'std::println("x");', 'printf("x");', 'fprintf(stderr, "x");',
+                     'std::fprintf(stderr, "x");', 'puts("x");', 'perror("x");',
+                     'std::cerr << id;', 'std::cout << id;', 'std::clog << id;'):
+            got = self.bad(None, self.cpp + "\nvoid k(std::int64_t id) { " + call + " }\n")
+            self.assertIn(want_cpp, got, call)
+            got = self.bad(self.hpp + "\ninline void k(std::int64_t id) { " + call + " }\n", None)
+            self.assertIn(TRIAL_HPP + ": logs", got, call)
+
+
 class Check17(unittest.TestCase):
     GOOD = """
     class WorkerGroup {
@@ -892,6 +1974,114 @@ class Check17(unittest.TestCase):
         self.assertTrue(check17(self.GOOD + "\nvoid f() { std::thread t([] {}); }\n"))
         self.assertTrue(check17(self.GOOD.replace("class WorkerGroup", "class Other")))
         self.assertTrue(check17(""))
+
+
+class Check19(unittest.TestCase):
+    GOOD = """
+void start() {
+    const OutboundRequestRoutes::BatchFn outbound_batch_fn =
+        [this](const outbound::BatchArguments& batch, std::chrono::seconds ttl,
+               const outbound::BatchCaller& caller) {
+            outbound::BatchPorts ports;
+            if (auto* service = outbound_enqueue_service_.get()) {
+                ports.submit = [service](const outbound::SubmitRequest& r) { return service->submit(r); };
+                ports.now = [] { return std::chrono::steady_clock::now(); };
+                // stop() waits a bounded time for the web workers.
+                ports.stopping = [this] {
+                    return stop_requested_.load(std::memory_order_acquire);
+                };
+            }
+            return outbound::run_batch(batch, ttl, caller, ports);
+        };
+    routes->register_routes(Deps{
+        .perm_fn = perm_fn,
+        .batch_fn = outbound_batch_fn,
+        .service = s});
+}
+void wire_mcp() {
+    tool_deps.outbound_request_ports.submit_batch = outbound_batch_fn;
+    tool_deps.outbound_request_ports.stopping = [this] {
+        return stop_requested_.load(std::memory_order_acquire);
+    };
+    tool_deps.outbound_request_ports.batch_room =
+        [this](std::string_view s, std::int64_t b, std::int64_t r) { return room(s, b, r); };
+}
+"""
+    FLAG = "return stop_requested_.load(std::memory_order_acquire);"
+
+    def test_the_batch_wiring_in_the_real_tree(self):
+        text = (ROOT / SERVER_CPP).read_text(encoding="utf-8", errors="replace")
+        self.assertEqual([], check19(text))
+
+    def test_the_gate_is_not_vacuous_in_the_real_tree(self):
+        code = _strip_comments((ROOT / SERVER_CPP).read_text(encoding="utf-8", errors="replace"))
+        for needle, times in ((".batch_fn = outbound_batch_fn", 1),
+                              ("submit_batch = outbound_batch_fn", 1),
+                              ("outbound_request_ports.batch_room", 1),
+                              ("outbound_request_ports.stopping = [this]", 1),
+                              # the runner's own ports and the MCP ports both end in it
+                              ("ports.stopping = [this]", 2)):
+            self.assertEqual(times, code.count(needle), needle)
+
+    def test_check19_good_input_has_no_problems(self):
+        self.assertEqual([], check19(self.GOOD))
+
+    def test_check19_mutants(self):
+        for old, new in (
+                (".batch_fn = outbound_batch_fn,", ".batch_fn = nullptr,"),
+                (".batch_fn = outbound_batch_fn,",
+                 ".batch_fn = outbound_batch_fn, .batch_fn = outbound_batch_fn,"),
+                ("submit_batch = outbound_batch_fn;", "submit_batch = nullptr;"),
+                ("tool_deps.outbound_request_ports.batch_room =",
+                 "tool_deps.outbound_request_ports.batch_rooms ="),
+                ("ports.stopping = [this] {", "ports.stopped = [this] {"),
+                ("                ports.stopping = [this] {\n"
+                 "                    " + self.FLAG + "\n                };\n", ""),
+                ("tool_deps.outbound_request_ports.stopping = [this] {",
+                 "tool_deps.outbound_request_ports.stopped = [this] {"),
+                ("    tool_deps.outbound_request_ports.stopping = [this] {\n"
+                 "        " + self.FLAG + "\n    };\n", ""),
+        ):
+            self.assertIn(old, self.GOOD, old)
+            self.assertTrue(check19(self.GOOD.replace(old, new)), old)
+        self.assertTrue(check19(""))
+
+    def test_check19_both_stop_lambdas_are_the_whole_body(self):
+        for body in ("return false;",
+                     "return stop_requested_.load(std::memory_order_acquire) && false;",
+                     "return stop_requested_.load(std::memory_order_acquire) || true;",
+                     "return stop_requested_.load(std::memory_order_acquire); return false;",
+                     "return !stop_requested_.load(std::memory_order_acquire);",
+                     "return other_flag_.load(std::memory_order_acquire);"):
+            bad = self.GOOD.replace(self.FLAG, body)
+            self.assertEqual(2, len(check19(bad)), body)
+            one = self.GOOD.replace(self.FLAG, body, 1)
+            self.assertEqual(1, len(check19(one)), body)
+
+    def test_check19_a_second_stopping_port_of_either_kind_counts(self):
+        self.assertTrue(check19(self.GOOD.replace(
+            "ports.now = [] {",
+            "ports.stopping = [this] { " + self.FLAG + " };\n ports.now = [] {")))
+        self.assertTrue(check19(self.GOOD.replace(
+            "    tool_deps.outbound_request_ports.batch_room =",
+            "    tool_deps.outbound_request_ports.stopping = [this] { " + self.FLAG + " };\n"
+            "    tool_deps.outbound_request_ports.batch_room =")))
+
+    def test_check19_the_runner_ports_must_sit_inside_the_runner(self):
+        outside = self.GOOD.replace(
+            "                ports.stopping = [this] {\n"
+            "                    " + self.FLAG + "\n                };\n", "").replace(
+            "void wire_mcp() {",
+            "void wire_mcp() {\n    ports.stopping = [this] { " + self.FLAG + " };")
+        self.assertTrue(check19(outside))
+
+    def test_check19_comments_satisfy_nothing(self):
+        self.assertTrue(check19(self.GOOD.replace(
+            "submit_batch = outbound_batch_fn;", "// submit_batch = outbound_batch_fn;")))
+        self.assertTrue(check19(self.GOOD.replace(
+            "    tool_deps.outbound_request_ports.stopping = [this] {\n        " + self.FLAG
+            + "\n    };\n",
+            "    // tool_deps.outbound_request_ports.stopping = [this] { " + self.FLAG + " };\n")))
 
 
 class Check6RealTree(unittest.TestCase):

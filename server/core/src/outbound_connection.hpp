@@ -24,6 +24,7 @@
 
 #include "outbound_destination_guard.hpp"
 #include "outbound_registry.hpp"
+#include "outbound_tls.hpp"
 
 namespace yuzu::server::outbound {
 
@@ -55,8 +56,8 @@ inline constexpr std::size_t kMaxOAuthExtraFields = 8;
 inline constexpr std::size_t kMaxOAuthFieldNameBytes = 64;
 /// Longest extra form field value, in bytes.
 inline constexpr std::size_t kMaxOAuthFieldValueBytes = 256;
-/// Fewest bytes of a client secret that an extra field value is compared against (a shorter secret
-/// would match by chance inside an ordinary value).
+/// Fewest bytes of a client secret that the token path, the scope and an extra field value are
+/// compared against (a shorter secret would match by chance inside an ordinary value).
 inline constexpr std::size_t kOAuthSecretEchoMinBytes = 8;
 
 /// One request definition, by the name of its pack and its id.
@@ -124,6 +125,8 @@ struct ConnectionSpec {
     /// one quota group (outbound_quota_groups.hpp). Data an administrator states, never derived.
     std::string quota_group;
     OAuthSettings oauth; ///< oauth2_client_credentials only, otherwise empty
+    /// The TLS trust settings; empty: the operating system's trust store, any key, TLS 1.2 and up.
+    std::optional<TlsSettings> tls;
     bool operator==(const ConnectionSpec&) const = default;
 };
 
@@ -176,6 +179,8 @@ enum class ConnectionError : std::uint8_t {
     TooManyDefinitions,
     AuthHeaderClash, ///< the key header is also a header of an allowed definition
     BadQuotaGroup,   ///< not empty and not `[a-z][a-z0-9_]{0,63}`
+    BadTls,          ///< TLS settings that validate_tls refuses
+    TlsRequired,     ///< a replace that says nothing about the TLS settings the connection has
     SlugTaken,
     SlugImmutable,
     TooManyConnections,
@@ -188,12 +193,20 @@ enum class ConnectionError : std::uint8_t {
     CredentialUnavailable, ///< the sealed credential could not be opened (decrypt failure)
     CredentialMismatch,    ///< opened, but sealed for another destination than the row names
     CredentialMissing,     ///< a scheme other than none, and no sealed credential in the row
-    NextMissing,           ///< promote or discard, and no next credential is staged
-    NextUnusable, ///< promote, and the staged credential does not open, is not sealed for the row's
-                  ///< destination, or is not valid for the row: one answer for every cause
+    NextMissing,           ///< promote, discard or test, and no next credential is staged
+    NextUnusable, ///< promote or test, and the staged credential does not open, is not sealed for
+                  ///< the row's destination, or is not valid for the row: one answer for every
+                  ///< cause
     CurrentUnusable, ///< stage, and the current credential is missing, does not open, or was sealed
                      ///< for another destination than the row names: one answer for the three
                      ///< causes
+    TestNotSupported, ///< credential test, and the scheme has no token endpoint to ask
+    TestTooSoon,      ///< credential test, and one of this connection ran within the last minute or
+                      ///< is running
+    TestBusy,         ///< credential test, and the server already runs as many as it allows
+    BadClientKey,     ///< a write, and the key file or the certificate cannot be used on this server
+    ClientKeyUnavailable,     ///< credential test, and the client key file cannot be used
+    ClientCertificateExpired, ///< credential test, and our client certificate is out of date
     kCount,
 };
 
@@ -248,6 +261,10 @@ struct UpdateResult {
         return "auth_header_clash";
     case E::BadQuotaGroup:
         return "bad_quota_group";
+    case E::BadTls:
+        return "bad_tls";
+    case E::TlsRequired:
+        return "tls_required";
     case E::SlugTaken:
         return "slug_taken";
     case E::SlugImmutable:
@@ -274,6 +291,18 @@ struct UpdateResult {
         return "next_unusable";
     case E::CurrentUnusable:
         return "current_unusable";
+    case E::TestNotSupported:
+        return "test_not_supported";
+    case E::TestTooSoon:
+        return "test_too_soon";
+    case E::TestBusy:
+        return "test_busy";
+    case E::BadClientKey:
+        return "bad_client_key";
+    case E::ClientKeyUnavailable:
+        return "client_key_unavailable";
+    case E::ClientCertificateExpired:
+        return "client_certificate_expired";
     case E::kCount:
         break;
     }
@@ -286,6 +315,13 @@ struct UpdateResult {
 [[nodiscard]] std::optional<ConnectionError>
 validate_connection(const ConnectionSpec& spec, const DefinitionCatalogue& catalogue);
 
+/// validate_connection for a spec read from the store: the same rules, except that the certificates
+/// of a client chain are not judged for key type and size, client use, order or signature
+/// (validate_stored_tls). A stored chain that the write rules refuse is a connection: its requests
+/// are held when the client identity cannot be loaded, never ended. Writes use validate_connection.
+[[nodiscard]] std::optional<ConnectionError>
+validate_stored_connection(const ConnectionSpec& spec, const DefinitionCatalogue& catalogue);
+
 /// The fault of `credential` for `scheme`, or nullopt. `None` takes no credential and every other
 /// scheme needs one. A credential whose header value would be over kMaxHeaderValueBytes is refused.
 /// For oauth2_client_credentials `user` is the client id (one or more visible ASCII bytes, no
@@ -297,11 +333,18 @@ validate_credential(AuthScheme scheme, const std::optional<CredentialInput>& cre
 /// oauth2_client_credentials: with client authentication `basic` the client id and the secret are
 /// unreserved characters only (`A-Za-z0-9-._~`, so the form-encoded and the raw reading of them
 /// are the same bytes) and the Authorization header they make is within kMaxHeaderValueBytes;
-/// `form` takes any visible ASCII. An extra field value that holds the client secret (of at least
-/// kOAuthSecretEchoMinBytes bytes) is BadOAuth, checked only when `credential` is present. Any
-/// other scheme: the same answer as above.
+/// `form` takes any visible ASCII. A token path, a scope or an extra field value that holds the
+/// client secret (of at least kOAuthSecretEchoMinBytes bytes) is BadOAuth, checked only when
+/// `credential` is present. The client id is not compared. Any other scheme: the same answer as
+/// above.
 [[nodiscard]] std::optional<ConnectionError>
 validate_credential(const ConnectionSpec& spec, const std::optional<CredentialInput>& credential);
+
+/// The TLS settings for the token endpoint of `spec`. The connection's own settings, client
+/// certificate included, when the token host and port are the connection's; otherwise only its
+/// version floor (nullopt when that is the default), because the CA bundle, the pins and the
+/// client certificate describe the connection's host and no other.
+[[nodiscard]] std::optional<TlsSettings> token_endpoint_tls(const ConnectionSpec& spec);
 
 /// The extra form fields as one canonical fragment, `a=b&c=d`, every name and value
 /// percent-encoded (space is `%20`), in order; "" for none. This is how the store holds them.
@@ -313,7 +356,9 @@ validate_credential(const ConnectionSpec& spec, const std::optional<CredentialIn
 
 /// A string that is equal for two snapshots of a connection exactly when these are equal: id,
 /// revision, host, port, path prefix, token host, token port, token path and scheme name (the
-/// destination fields the sealed credential is bound to, plus the row's id and revision). Each is
+/// destination fields the sealed credential is bound to, plus the row's id and revision), and the
+/// TLS settings (the CA bundle, the pins, the version floor, the client certificate and the key
+/// name). Each is
 /// written as its length, a colon and its bytes, so no two different sets of fields give the same
 /// string. Holds no secret.
 [[nodiscard]] std::string oauth_fingerprint(const Connection& connection);

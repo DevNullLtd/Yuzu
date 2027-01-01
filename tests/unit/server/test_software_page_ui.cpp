@@ -1322,8 +1322,9 @@ TEST_CASE("find software: absent values render as a dash, the OS falls back to t
     const std::string dash = "<span class=\"inv-grey\">\xE2\x80\x94</span>";
     const std::string disabled =
         "<span class=\"pill idle\" title=\"this source is switched off on the device\">disabled</span>";
-    const std::string unconfirmed = "<span class=\"pill warn\" title=\"the last report did not "
-                                    "confirm this install\">unconfirmed</span>";
+    const std::string unconfirmed =
+        "<span class=\"pill warn\" title=\"not confirmed by the last report, or the device has "
+        "sent no report for 72 h\">unconfirmed</span>";
     // The cells after the host link of the page's one data row, up to its closing tag (the
     // version-group header is a different <tr>).
     const auto cells = [](const SoftwareFindRow& r) {

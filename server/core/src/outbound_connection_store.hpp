@@ -2,8 +2,8 @@
 
 /// @file outbound_connection_store.hpp
 /// The Postgres store of outbound connections (PR 1.3): schema `outbound_connection_store`, tables
-/// `connection`, `connection_definition` and `connection_oauth`. It follows the server store
-/// contract (ADR-0012) and the secrets rules of ADR-0010; its own decisions are in
+/// `connection`, `connection_definition`, `connection_oauth` and `connection_tls`. It follows the
+/// server store contract (ADR-0012) and the secrets rules of ADR-0010; its own decisions are in
 /// docs/adr/0077-outbound-connection-store.md.
 ///
 /// Token endpoint: table `connection_oauth` has one row for a connection of scheme
@@ -12,13 +12,23 @@
 /// snapshot; a connection whose scheme and row disagree is a database error, never a connection
 /// without an endpoint.
 ///
+/// TLS trust settings: table `connection_tls` has one row for a connection that has settings
+/// (ConnectionSpec::tls) and none for any other. The store writes it in the transaction that writes
+/// the connection and reads it in the same statement as the connection. A row that is not in the
+/// canonical form the store writes (outbound_tls.hpp) is a database error, never a connection
+/// without settings. The settings are public data: nothing in the row is a secret. A client
+/// certificate and the NAME of its key file are in the row; the key itself never is.
+///
 /// Posture: authoritative. The constructor fails closed (is_open() false) and every read reports a
 /// database error as an error, never as "not found" or an empty list (ADR-0036).
 ///
 /// Credential: column `connection.credential` holds a SecretCodec envelope, or NULL exactly when
 /// auth_scheme is `none` (a CHECK). The sealed plaintext carries the destination it was stored for
 /// (host, port, path prefix, scheme name, key header name; for oauth2_client_credentials also the
-/// token host, token port and token path), so a sender can refuse a row that no longer matches it.
+/// token host, token port and token path; and, when the connection's CA bundle or pins are set, the
+/// digest of them), so a sender can refuse a row that no longer matches it. A row whose CA bundle
+/// or pins were added, removed or altered since the credential was sealed does not match. The
+/// version floor is not sealed.
 /// open_credential (the sender's call, PR 1.6) opens it for one send and refuses on a mismatch; the
 /// pause flag and the allowed list are stored data that the sender checks itself, on the one
 /// snapshot it passes in.
@@ -96,6 +106,12 @@ private:
     std::size_t secret_size_;
 };
 
+/// A staged credential opened for a test, with the connection it was checked against.
+struct OpenedNext {
+    Connection connection;
+    OpenedCredential credential;
+};
+
 class OutboundConnectionStore {
 public:
     template <class T> using Result = std::expected<T, ConnectionError>;
@@ -118,10 +134,10 @@ public:
     /// Wire the read-degrade counter and the two credential counters. Call before any read.
     void set_metrics(yuzu::MetricsRegistry* metrics);
 
-    /// Called by open_credential, stage and promote, with the connection id and the column
-    /// (`credential` or `next_credential`), when a credential decrypts but is not sealed for the
-    /// connection's destination (server.cpp writes the audit row). An exception from it is caught
-    /// and logged. Call before any open_credential, stage or promote.
+    /// Called by open_credential, stage, promote and open_next, with the connection id and the
+    /// column (`credential` or `next_credential`), when a credential decrypts but is not sealed
+    /// for the connection's destination (server.cpp writes the audit row). An exception from it is
+    /// caught and logged. Call before any of those.
     using BindingMismatchFn =
         std::function<void(std::int64_t connection_id, std::string_view column)>;
     void set_binding_mismatch_sink(BindingMismatchFn fn) { on_binding_mismatch_ = std::move(fn); }
@@ -139,10 +155,11 @@ public:
     /// Replace everything but the slug and the pause flag. `revision` is the one the caller read:
     /// `Changed` when another update has committed since. With a scheme other than none, an
     /// omitted credential keeps the stored one, which is allowed only when host, port, path prefix,
-    /// scheme, key header and (for oauth2_client_credentials) token host, token port and token
-    /// path are unchanged (CredentialRequired otherwise), and, for that scheme, when the client
-    /// authentication does not move from `form` to `basic` (`form` takes any visible ASCII, and
-    /// `basic` takes unreserved characters only). Scheme none drops it.
+    /// scheme, key header, the CA bundle and the pins (compared with the stored ones under the row
+    /// lock; the version floor is not) and (for oauth2_client_credentials) token host, token port
+    /// and token path are unchanged (CredentialRequired otherwise), and, for that scheme, when the
+    /// client authentication does not move from `form` to `basic` (`form` takes any visible ASCII,
+    /// and `basic` takes unreserved characters only). Scheme none drops it.
     ///
     /// A staged next credential is kept exactly when the stored credential is kept. Otherwise it is
     /// dropped, `next_revision` moves, and the result says so (`staged_dropped`).
@@ -191,6 +208,14 @@ public:
     [[nodiscard]] Result<CredentialNumbers> promote(std::int64_t id, std::int64_t revision,
                                                     std::int64_t next_revision);
 
+    /// Open the staged credential of connection `id` for a test, under the same checks and with the
+    /// same errors as the first half of promote: `Changed` when `revision` or `next_revision`
+    /// differs from the row, `NextMissing`, `NextUnusable`, `NotFound`, `StoreUnavailable` and
+    /// `DbError`. Writes nothing and takes no KEK operation lock. No database connection is held
+    /// while the codec works or after this returns. Works on a paused connection.
+    [[nodiscard]] Result<OpenedNext> open_next(std::int64_t id, std::int64_t revision,
+                                               std::int64_t next_revision) const;
+
     /// Drop the staged credential without opening it, so it also clears a damaged one. `Changed`
     /// when `next_revision` differs from the row, `NextMissing` when `next_staged_at` is unset.
     /// Moves `next_revision`. Seals nothing, so it does not wait for a KEK operation. On success
@@ -224,6 +249,28 @@ private:
     /// send counts, a stage does not.
     [[nodiscard]] Result<OpenedCredential> open_sealed_credential(const Connection& stored,
                                                                   bool count_unavailable) const;
+
+    /// A staged credential that passed the checks promote and open_next share: the connection as
+    /// it was read, the decrypted plaintext in its wiping buffer and where the user and the secret
+    /// lie in it.
+    struct StagedOpen {
+        Connection connection;
+        SecureBuffer plain;
+        std::size_t user_at;
+        std::size_t user_size;
+        std::size_t secret_at;
+        std::size_t secret_size;
+    };
+
+    /// The first half of promote: the row is read, the caller's numbers are compared with it, the
+    /// staged blob is read with the numbers it was read at (the lease goes back before the codec
+    /// works), decrypted, checked against the row's destination and judged by validate_credential.
+    /// Writes nothing and takes no KEK operation lock. Errors: `StoreUnavailable`, `DbError`,
+    /// `NotFound`, `Changed`, `NextMissing` and `NextUnusable` (one answer for a staged value that
+    /// is missing, does not decrypt, was sealed for another destination or is not valid for the
+    /// row).
+    [[nodiscard]] Result<StagedOpen> open_staged(std::int64_t id, std::int64_t revision,
+                                                 std::int64_t next_revision) const;
 
     pg::PgPool& pool_;
     pg::SecretCodec& codec_;

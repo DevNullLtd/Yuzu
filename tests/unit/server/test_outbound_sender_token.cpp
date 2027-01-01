@@ -16,6 +16,7 @@
 #include "outbound_credential_injection.hpp" // detail::append_base64
 #include "outbound_pack.hpp"
 #include "outbound_render.hpp"
+#include "outbound_request_support.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 #include <spdlog/sinks/ostream_sink.h>
@@ -141,10 +142,21 @@ public:
         queue.erase(queue.begin());
         return std::optional<RequestRecord>{std::move(r)};
     }
-    RequestResult<bool> record_send_intent(std::string_view, std::string_view,
-                                           const LeaderFence&) override {
+    RequestResult<bool> record_send_intent(std::string_view, std::string_view, const LeaderFence&,
+                                           std::optional<std::chrono::seconds>) override {
         note("intent");
         return true;
+    }
+    RequestResult<std::size_t> end_overdue_probes(std::size_t, const LeaderFence&) override {
+        return std::size_t{0};
+    }
+    RequestResult<std::optional<DuplicateLook>>
+    next_duplicate_look(const LeaderFence&, std::span<const std::int64_t>) override {
+        return std::optional<DuplicateLook>{}; // no delivered request is waiting for a look
+    }
+    RequestResult<bool> record_duplicate_step(const LeaderFence&, std::string_view,
+                                              const DuplicateStep&) override {
+        return false;
     }
     RequestResult<bool> settle(std::string_view, std::string_view, const SettleSpec& spec,
                                const LeaderFence&) override {
@@ -163,7 +175,8 @@ public:
         note("late");
         return true;
     }
-    RequestResult<bool> mark_audit_written(std::string_view, std::int32_t) override {
+    RequestResult<bool> mark_audit_written(std::string_view, std::int32_t,
+                                           std::string_view) override {
         note("mark");
         return true;
     }
@@ -219,7 +232,8 @@ public:
     std::vector<PreparedRequest> resource_requests;
 
     static bool is_token(const PreparedRequest& request) {
-        return request.url.find("://login") != std::string::npos;
+        return request.url.find("://login") != std::string::npos &&
+               request.url.find("/oauth/token") != std::string::npos;
     }
 
     SendResult send(const PreparedRequest& request, Deadline) override {
@@ -336,7 +350,7 @@ struct Rig {
 
     /// `oauth`: the connection authenticates with the client credentials grant; false makes it a
     /// static bearer connection (the token endpoint is then never asked).
-    explicit Rig(bool oauth = true) {
+    explicit Rig(bool oauth = true, const ClientIdentitySource* identities = nullptr) {
         backend.log = &log;
         transport.log = &log;
         Connection c;
@@ -392,6 +406,7 @@ struct Rig {
                         }},
                         0ms,
                         1};
+        deps.client_identities = identities;
         sender = std::make_unique<OutboundSender>(std::move(deps));
         sender->seed_metrics();
     }
@@ -929,4 +944,274 @@ TEST_CASE("sender token[security]: no client credential or access token reaches 
         INFO(needle);
         CHECK(everything.find(needle) == std::string::npos);
     }
+}
+
+// --- the TLS trust settings of the connection ---------------------------------------------------
+
+namespace {
+
+/// A throwaway root certificate authority, used only to give the settings a bundle that parses.
+constexpr const char* kTlsTestRoot =
+    "-----BEGIN CERTIFICATE-----\n"
+    "MIIBlDCCATmgAwIBAgIUf4uFJee9dWPuhk8bZVQWq5OZ+howCgYIKoZIzj0EAwIw\n"
+    "FjEUMBIGA1UEAwwLVGVzdCBSb290IEQwIBcNMjYxMjMwMTYzMDA3WhgPMjEyNjEy\n"
+    "MDYxNjMwMDdaMBYxFDASBgNVBAMMC1Rlc3QgUm9vdCBEMFkwEwYHKoZIzj0CAQYI\n"
+    "KoZIzj0DAQcDQgAEAYA0EHODmoLP5CGaOTlWFyq3j62+FINABFsiBWYws2FDzcI9\n"
+    "DRW0W4ZwRnvtDNRsFff0XpQKNySGzSesafvYoqNjMGEwHQYDVR0OBBYEFJ2dnjho\n"
+    "3VoB7ChHBPXEp9ZaFQByMB8GA1UdIwQYMBaAFJ2dnjho3VoB7ChHBPXEp9ZaFQBy\n"
+    "MA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEGMAoGCCqGSM49BAMCA0kA\n"
+    "MEYCIQCY0cuVTsD3BRlWs4sAQmmcRiKpetCBWwsWQy7rhg3C5QIhANnTkbXsVXmZ\n"
+    "aQ+CptxgnIBFP4A/Rabq57BqVcRAZmMq\n"
+    "-----END CERTIFICATE-----\n";
+
+/// Settings with a CA bundle, two pins and the given floor.
+TlsSettings trust_settings(TlsFloor floor = TlsFloor::Tls13) {
+    const auto ca = canonical_ca_bundle(kTlsTestRoot);
+    REQUIRE(ca.has_value());
+    TlsSettings settings;
+    settings.ca_pem = *ca;
+    settings.spki_pins = {std::string(43, 'A') + "=",
+                          "jEi7U4li8aavfAlW4ksvcCxZ7lywns1Vmmm6oKtjtHo="};
+    settings.min_version = floor;
+    return settings;
+}
+
+TlsSettings floor_only() {
+    TlsSettings settings;
+    settings.min_version = TlsFloor::Tls13;
+    return settings;
+}
+
+} // namespace
+
+TEST_CASE("sender token tls: the resource gets every setting, the token endpoint of another host "
+          "only the floor",
+          "[outbound_sender][outbound_sender_token][outbound_tls]") {
+    Rig rig;
+    rig.backend.conn->spec.tls = trust_settings();
+    rig.queue(1);
+    CHECK(rig.tick() == 1);
+    REQUIRE(rig.transport.token_requests.size() == 1);
+    REQUIRE(rig.transport.resource_requests.size() == 1);
+    CHECK(rig.transport.resource_requests[0].tls == std::optional<TlsSettings>{trust_settings()});
+    CHECK(rig.transport.token_requests[0].tls == std::optional<TlsSettings>{floor_only()});
+}
+
+TEST_CASE("sender token tls: a token endpoint on another port gets only the floor, on the "
+          "connection's own host and port every setting",
+          "[outbound_sender][outbound_sender_token][outbound_tls]") {
+    SECTION("the same host, another port") {
+        Rig rig;
+        rig.backend.conn->spec.host = "login.example.com";
+        rig.backend.conn->spec.tls = trust_settings();
+        rig.backend.conn->spec.oauth.token_host = "login.example.com";
+        rig.backend.conn->spec.oauth.token_port = 8443;
+        rig.queue(1);
+        CHECK(rig.tick() == 1);
+        REQUIRE(rig.transport.token_requests.size() == 1);
+        CHECK(rig.transport.token_requests[0].tls == std::optional<TlsSettings>{floor_only()});
+        REQUIRE(rig.transport.resource_requests.size() == 1);
+        CHECK(rig.transport.resource_requests[0].tls ==
+              std::optional<TlsSettings>{trust_settings()});
+    }
+    SECTION("the same host and port") {
+        Rig rig;
+        rig.backend.conn->spec.host = "login.example.com";
+        rig.backend.conn->spec.tls = trust_settings();
+        rig.queue(1);
+        CHECK(rig.tick() == 1);
+        REQUIRE(rig.transport.token_requests.size() == 1);
+        CHECK(rig.transport.token_requests[0].tls == std::optional<TlsSettings>{trust_settings()});
+        REQUIRE(rig.transport.resource_requests.size() == 1);
+        CHECK(rig.transport.resource_requests[0].tls ==
+              std::optional<TlsSettings>{trust_settings()});
+    }
+}
+
+TEST_CASE("sender token tls: with the floor at its default another host's token request has none",
+          "[outbound_sender][outbound_sender_token][outbound_tls]") {
+    Rig rig;
+    rig.backend.conn->spec.tls = trust_settings(TlsFloor::Tls12);
+    rig.queue(1);
+    CHECK(rig.tick() == 1);
+    REQUIRE(rig.transport.token_requests.size() == 1);
+    CHECK_FALSE(rig.transport.token_requests[0].tls.has_value());
+    REQUIRE(rig.transport.resource_requests.size() == 1);
+    CHECK(rig.transport.resource_requests[0].tls ==
+          std::optional<TlsSettings>{trust_settings(TlsFloor::Tls12)});
+}
+
+TEST_CASE("sender token tls: a connection with no settings sends none to either endpoint",
+          "[outbound_sender][outbound_sender_token][outbound_tls]") {
+    Rig rig;
+    rig.queue(1);
+    CHECK(rig.tick() == 1);
+    REQUIRE(rig.transport.token_requests.size() == 1);
+    REQUIRE(rig.transport.resource_requests.size() == 1);
+    CHECK_FALSE(rig.transport.token_requests[0].tls.has_value());
+    CHECK_FALSE(rig.transport.resource_requests[0].tls.has_value());
+}
+
+TEST_CASE("sender token tls: a settings change under an unchanged revision fetches a new token",
+          "[outbound_sender][outbound_sender_token][outbound_tls]") {
+    Rig rig;
+    rig.backend.conn->spec.tls = trust_settings(TlsFloor::Tls12);
+    rig.queue(1);
+    CHECK(rig.tick() == 1);
+    REQUIRE(rig.transport.token_calls == 1);
+    // The same settings: the cached token is used.
+    rig.queue(1);
+    CHECK(rig.tick() == 1);
+    CHECK(rig.transport.token_calls == 1);
+    // A row whose settings were changed without a new revision.
+    rig.backend.conn->spec.tls->spki_pins.pop_back();
+    rig.queue(1);
+    CHECK(rig.tick() == 1);
+    CHECK(rig.transport.token_calls == 2);
+    // The floor alone also drops the token, and reaches the new token request.
+    rig.backend.conn->spec.tls->min_version = TlsFloor::Tls13;
+    rig.queue(1);
+    CHECK(rig.tick() == 1);
+    REQUIRE(rig.transport.token_calls == 3);
+    CHECK(rig.transport.token_requests[2].tls == std::optional<TlsSettings>{floor_only()});
+    REQUIRE(rig.transport.resource_requests.size() == 4);
+    REQUIRE(rig.transport.resource_requests[3].tls.has_value());
+    CHECK(rig.transport.resource_requests[3].tls->min_version == TlsFloor::Tls13);
+}
+
+// --- the client certificate of the connection ---------------------------------------------------
+
+namespace {
+
+constexpr const char* kFetches = "yuzu_server_outbound_token_fetches_total";
+
+using yuzu::test::CountingIdentitySource;
+
+/// A connection whose resource and token endpoint are one host and port, with the fixture's
+/// client certificate and the given floor.
+void own_token_host(Rig& rig, const yuzu::test::ClientIdentityFixture& ids,
+                    TlsFloor floor = TlsFloor::Tls12) {
+    rig.backend.conn->spec.host = "login.example.com";
+    TlsSettings settings = ids.settings();
+    settings.min_version = floor;
+    rig.backend.conn->spec.tls = settings;
+}
+
+} // namespace
+
+TEST_CASE("sender token client key: a token call to the connection's own host and port carries "
+          "the identity, as does the resource call",
+          "[outbound_sender][outbound_sender_token][outbound_client_key]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    yuzu::test::ClientIdentityFixture ids;
+    yuzu::test::CountingIdentitySource source{ids.source()};
+    Rig rig{true, &source};
+    own_token_host(rig, ids);
+    rig.queue(1);
+    CHECK(rig.tick() == 1);
+    REQUIRE(rig.transport.token_requests.size() == 1);
+    REQUIRE(rig.transport.resource_requests.size() == 1);
+    CHECK(rig.transport.token_requests[0].client_identity != nullptr);
+    CHECK(rig.transport.resource_requests[0].client_identity != nullptr);
+    CHECK(rig.transport.token_requests[0].tls ==
+          std::optional<TlsSettings>{rig.backend.conn->spec.tls});
+    // One read for the token call and one for the send: the key is never kept between them.
+    CHECK(source.loads() == 2);
+}
+
+TEST_CASE("sender token client key: a token call to another host or port reads no key and "
+          "carries none",
+          "[outbound_sender][outbound_sender_token][outbound_client_key]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    yuzu::test::ClientIdentityFixture ids;
+    for (const bool other_port : {false, true}) {
+        INFO((other_port ? "the same host, another port" : "another host"));
+        CountingIdentitySource source{ids.source()};
+        Rig rig{true, &source};
+        own_token_host(rig, ids, TlsFloor::Tls13);
+        if (other_port)
+            rig.backend.conn->spec.oauth.token_port = 8443;
+        else
+            rig.backend.conn->spec.host = "records.example.com";
+        rig.queue(1);
+        CHECK(rig.tick() == 1);
+        REQUIRE(rig.transport.token_requests.size() == 1);
+        REQUIRE(rig.transport.resource_requests.size() == 1);
+        CHECK(rig.transport.token_requests[0].client_identity == nullptr);
+        CHECK(rig.transport.token_requests[0].tls == std::optional<TlsSettings>{floor_only()});
+        CHECK(rig.transport.resource_requests[0].client_identity != nullptr);
+        // The only read is the resource's.
+        REQUIRE(source.loads() == 1);
+        CHECK(source.asked()[0] == *rig.backend.conn->spec.tls);
+    }
+}
+
+TEST_CASE("sender token client key: a fault reading the key for the token call holds the request "
+          "with its own reason, no call, no fetch row and no pacer wait",
+          "[outbound_sender][outbound_sender_token][outbound_client_key]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    struct Fault {
+        const char* name;
+        const char* reason;
+        std::function<void(yuzu::test::ClientIdentityFixture&)> make;
+        std::function<void(yuzu::test::ClientIdentityFixture&)> fix;
+    };
+    const std::vector<Fault> faults{
+        {"missing", "client_key_unavailable",
+         [](yuzu::test::ClientIdentityFixture& f) { f.remove_key(); },
+         [](yuzu::test::ClientIdentityFixture& f) { f.write_key(); }},
+        {"expired", "client_certificate_expired",
+         [](yuzu::test::ClientIdentityFixture& f) { f.expire(); },
+         [](yuzu::test::ClientIdentityFixture& f) { f.unexpire(); }},
+    };
+    for (const auto& fault : faults) {
+        INFO(fault.name);
+        yuzu::test::ClientIdentityFixture ids;
+        CountingIdentitySource source{ids.source()};
+        Rig rig{true, &source};
+        own_token_host(rig, ids);
+        fault.make(ids);
+        rig.queue(3);
+        CHECK(rig.tick() == 3);
+        CHECK(rig.transport.token_calls == 0);
+        CHECK(rig.transport.resource_sends == 0);
+        CHECK(fetch_rows(rig) == 0);
+        for (const char* result : {"ok", "refused", "unavailable", "invalid_response"})
+            CHECK(rig.counter(kFetches, "result", result) == 0.0);
+        CHECK_FALSE(rig.logged("audit:outbound.request.send_intent"));
+        CHECK(rig.backend.settles.empty());
+        // Every request names the fault itself: nothing is paced or remembered.
+        CHECK(rig.release_reasons() == std::vector<std::string>(3, fault.reason));
+        CHECK(rig.counter(kRefused, "reason", fault.reason) == 3.0);
+        CHECK(rig.metrics.counter("yuzu_server_outbound_paced_total").value() == 0.0);
+        for (const auto& row : rig.rows)
+            CHECK(row.action == "outbound.request.authorization_revoked");
+        for (const auto& secret : ids.secrets())
+            CHECK(rig.metrics.serialize().find(secret) == std::string::npos);
+
+        // Fixed: the very next request fetches a token and sends.
+        fault.fix(ids);
+        rig.queue(1);
+        CHECK(rig.tick() == 1);
+        CHECK(rig.transport.token_calls == 1);
+        CHECK(rig.transport.resource_sends == 1);
+        REQUIRE(rig.transport.token_requests.size() == 1);
+        CHECK(rig.transport.token_requests[0].client_identity != nullptr);
+    }
+}
+
+TEST_CASE("sender token client key: with no source a token call that names a certificate is "
+          "held",
+          "[outbound_sender][outbound_sender_token][outbound_client_key]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    yuzu::test::ClientIdentityFixture ids;
+    Rig rig; // no identity source
+    own_token_host(rig, ids);
+    rig.queue(1);
+    CHECK(rig.tick() == 1);
+    CHECK(rig.transport.token_calls == 0);
+    CHECK(rig.transport.resource_sends == 0);
+    REQUIRE(rig.backend.releases.size() == 1);
+    CHECK(rig.backend.releases[0].reason == "client_key_unavailable");
+    CHECK(fetch_rows(rig) == 0);
 }

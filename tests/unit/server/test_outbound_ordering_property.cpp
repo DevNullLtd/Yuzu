@@ -2,7 +2,8 @@
  * test_outbound_ordering_property.cpp -- PR 2.3 (outbound REST engine): the ordering rule of the
  * request store under random fault schedules. Yuzu does not start sending a keyed request until
  * every earlier request of its key (same connection, same submitter) has ended; `dead` and
- * `needs_resolution` hold the key until an operator acts, and retention never removes a keyed
+ * `needs_resolution` hold the key until an operator acts or, for an unclear class C send, until
+ * its check finds the record and ends it `delivered`, and retention never removes a keyed
  * `dead` request that holds its key. Arrival order at the vendor while an earlier ambiguous
  * attempt may still be in flight is not promised and is not tested here.
  *
@@ -644,7 +645,13 @@ private:
     /// resolution service writes the owed row first; this model calls the store directly, so it
     /// clears the flag the same way (false from the store means nothing was owed).
     void clear_owed_flag(Row& row) {
-        (void)need(env_.store->mark_audit_written(row.id, row.attempt_no), "mark_audit_written");
+        // The flag clears only while the request holds the reason the row is built from, which
+        // here is the reason it holds now ("none" when it holds none: nothing is owed then).
+        const auto stored =
+            need(env_.store->get(row.id, RequestReadScope::all(), false), "get");
+        (void)need(env_.store->mark_audit_written(row.id, row.attempt_no,
+                                                  stored.outcome_reason.value_or("none")),
+                   "mark_audit_written");
         row.owed = false;
     }
 

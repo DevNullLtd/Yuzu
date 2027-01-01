@@ -35,6 +35,7 @@
 #include "server_gateway_peer_options.hpp"
 #include "server_guardian_reconcile_options.hpp"
 #include "server_ota_options.hpp"
+#include "server_token_authority_options.hpp"
 #include "shutdown_drain_rules.hpp" // HA WS-8: --shutdown-drain-seconds bound
 #include "stream_budget.hpp" // detail::kMaxHttpWorkerThreads (pool ceiling)
 #include "web_utils.hpp"     // normalise_trusted_origins (#2537 CSRF allowlist)
@@ -410,7 +411,9 @@ int main(int argc, char* argv[]) {
         ->each([&cfg](const std::string&) { cfg.no_default_certs = true; })
         ->envname("YUZU_NO_DEFAULT_CERTS");
     app.add_option("--ca-dir", cfg.ca_dir,
-                   "Directory for the built-in CA + default certs (default: platform cert dir)")
+                   "Directory for the built-in CA + default certs (default: platform cert dir); its "
+                   "subfolder outbound-client-keys holds the private keys of outbound client "
+                   "certificates")
         ->envname("YUZU_CA_DIR");
     app.add_option("--cert-san", cfg.cert_sans,
                    "Extra Subject Alternative Name for the auto-generated default certs "
@@ -549,6 +552,11 @@ int main(int argc, char* argv[]) {
     // option. Registered from server_four_eyes_options.hpp so names, env spellings and defaults
     // are pinned by test_four_eyes_state.cpp. The boot decision is FourEyesState::boot.
     register_four_eyes_options(app, cfg);
+
+    // SSO administrator API tokens (#5182): the lineage-lifetime limit. Registered from
+    // server_token_authority_options.hpp so the name, env spelling, default and range are
+    // pinned by test_server_token_authority_options.cpp.
+    register_token_authority_options(app, cfg);
 
     // WP01: proof of identity when an already-enrolled agent id re-registers
     // (agent_reregistration_gate.hpp). Default `audit` for one release: decide and count, admit as
@@ -1634,6 +1642,17 @@ int main(int argc, char* argv[]) {
         spdlog::critical("Refusing to start: {}", guardian_reconcile_error);
         return EXIT_FAILURE;
     }
+    if (const std::string token_authority_error =
+            yuzu::server::token_authority_options_error(app);
+        !token_authority_error.empty()) {
+        spdlog::critical("Refusing to start: {}", token_authority_error);
+        return EXIT_FAILURE;
+    }
+    // Logged after logging is set up so the warning reaches --log-file.
+    if (const std::string token_authority_warning =
+            yuzu::server::token_authority_options_warning(cfg);
+        !token_authority_warning.empty())
+        spdlog::warn("{}", token_authority_warning);
 
     // ── Multi-host Postgres DSN guard (HA WS-8) ──
     // A multi-host DSN without target_session_attrs=read-write lets libpq put the
