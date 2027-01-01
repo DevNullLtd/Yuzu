@@ -19789,6 +19789,12 @@ void RestApiV1::register_routes(
                      // from a genuine last/empty page.
                      auto page = result_set_store->members_checked(id, cursor, limit, gate.scope);
                      if (!page) {
+                         if (page.error() == ResultSetError::NotFound) {
+                             audit_fn(req, "result_set.access", "denied", "ResultSet", id,
+                                      "not found or not owned");
+                             rs_err(res, 404, "RESULT_SET_NOT_FOUND: result set not found");
+                             return;
+                         }
                          // #4306 gov-4306-S8: audit parity with MCP's equivalent
                          // degraded-read branch, scoped to this branch only.
                          bool audit_ok = true;

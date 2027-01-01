@@ -550,8 +550,16 @@ MembersPageSql build_members_page_sql(const std::string& id, const std::string& 
 
 static std::expected<ResultSetStore::MembersPage, ResultSetError> read_members_page(
     PGconn* conn, const std::string& id, const std::string& cursor, int limit,
-    const authz::VisibleSet& visible) {
-    const auto built = build_members_page_sql(id, cursor, limit, visible);
+    const authz::VisibleSet& visible, bool check_existence) {
+    auto built = build_members_page_sql(id, cursor, limit, visible);
+    if (check_existence) {
+        // A display read can race deletion after authorization. Use one statement
+        // snapshot. A present set with no visible rows yields one SQL NULL because
+        // device_id is NOT NULL. A missing set yields no rows at all.
+        built.sql = "SELECT page.device_id FROM result_set_store.result_sets AS s "
+                    "LEFT JOIN (" + built.sql + ") AS page ON TRUE "
+                    "WHERE s.id = $1 ORDER BY page.device_id ASC";
+    }
     pg::PgResult res = pg::exec_params(conn, built.sql.c_str(), built.params);
     if (res.status() != PGRES_TUPLES_OK) {
         spdlog::error("ResultSetStore: member page query failed: {}", PQerrorMessage(conn));
@@ -559,6 +567,10 @@ static std::expected<ResultSetStore::MembersPage, ResultSetError> read_members_p
     }
     ResultSetStore::MembersPage page;
     const int rows = PQntuples(res.get());
+    if (check_existence && rows == 0)
+        return std::unexpected(ResultSetError::NotFound);
+    if (check_existence && PQgetisnull(res.get(), 0, 0))
+        return page;
     page.device_ids.reserve(static_cast<std::size_t>(rows));
     for (int i = 0; i < rows; ++i)
         page.device_ids.emplace_back(PQgetvalue(res.get(), i, 0));
@@ -577,14 +589,12 @@ std::expected<ResultSetStore::MembersPage, ResultSetError> ResultSetStore::membe
         return std::unexpected(ResultSetError::DbError);
     if (limit <= 0)
         limit = 1000;
-    if (visible && visible->empty())
-        return MembersPage{}; // deny-all: nothing to read, nothing to disclose
     auto lease = pool_.try_acquire_for(kReadTimeout);
     if (!lease) {
         spdlog::error("ResultSetStore::members_checked: no connection ({})", pool_.last_error());
         return std::unexpected(ResultSetError::DbError);
     }
-    return read_members_page(lease.get(), id, cursor, limit, visible);
+    return read_members_page(lease.get(), id, cursor, limit, visible, /*check_existence=*/true);
 }
 
 std::expected<std::vector<std::string>, ResultSetError>
@@ -632,7 +642,8 @@ ResultSetStore::matching_parent_members(const std::string& id,
         std::string cursor;
         do {
             // Even with zero matches, verify the membership table is readable (#4306).
-            auto page = read_members_page(conn, id, cursor, 1000, filter);
+            auto page = read_members_page(conn, id, cursor, 1000, filter,
+                                          /*check_existence=*/false);
             if (!page)
                 return false;
             matches.insert(matches.end(), std::make_move_iterator(page->device_ids.begin()),

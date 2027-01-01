@@ -211,6 +211,7 @@ struct AsyncHarness {
     /// the gate at all (same idiom as ScopeV1Harness's fleet_read_fn_reached
     /// in test_rest_scope_v1_routes.cpp).
     bool fleet_read_fn_reached{false};
+    std::function<void()> on_fleet_read;
 
     /// #4983: the presence-merged agent-id universe `POST /api/v1/result-sets`
     /// checks a non-empty device_ids against, via `set_all_agent_ids_fn`.
@@ -287,6 +288,8 @@ struct AsyncHarness {
                     r.status = 403;
                     return {};
                 }
+                if (on_fleet_read)
+                    on_fleet_read();
                 return {.admitted = true, .scope = fleet_read_scope_override};
             };
         }
@@ -4668,6 +4671,40 @@ TEST_CASE("GET /api/v1/result-sets and /{id}/members: a malformed limit is a 400
         REQUIRE(ok);
         CHECK(ok->status == 200);
     }
+}
+
+TEST_CASE("GET /api/v1/result-sets/{id}/members: deletion after ownership check refuses "
+          "the page instead of reporting a successful end of membership",
+          "[pg][result_set][pagination][8595]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    AsyncHarness h(pool);
+    const auto id = h.seed_materialized("vanishing-members", {"a", "b"});
+    std::string path = "/api/v1/result-sets/" + id + "/members?limit=1";
+
+    const bool continuation = GENERATE(false, true);
+    CAPTURE(continuation);
+    if (continuation) {
+        const auto first = h.sink.Get(path);
+        REQUIRE(first);
+        REQUIRE(first->status == 200);
+        const auto cursor =
+            nlohmann::json::parse(first->body).at("data").at("next_cursor").get<std::string>();
+        REQUIRE_FALSE(cursor.empty());
+        path += "&cursor=" + cursor;
+    }
+
+    // The route resolves current visibility between load_owned and members_checked.
+    bool deleted = false;
+    h.on_fleet_read = [&] { deleted = h.store->delete_set(id).has_value(); };
+    const auto res = h.sink.Get(path);
+    REQUIRE(deleted);
+    REQUIRE(res);
+    REQUIRE(res->status == 404);
+    const auto body = nlohmann::json::parse(res->body);
+    CHECK(body.at("error").at("message").get<std::string>().starts_with("RESULT_SET_NOT_FOUND"));
+    CHECK_FALSE(body.contains("data"));
 }
 
 TEST_CASE("GET /api/v1/result-sets/{id}/members: a degraded members-table read refuses "

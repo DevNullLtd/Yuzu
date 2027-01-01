@@ -260,6 +260,27 @@ TEST_CASE("build_members_page_sql: the visibility predicate precedes the keyset 
     }
 }
 
+TEST_CASE("ResultSetStore: member pages distinguish a missing set from an empty visible page",
+          "[pg][result_set][members][pagination]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    REQUIRE(pool.valid());
+    ResultSetStore store(pool);
+    auto rs = store.create_materialized(req("alice", "page-existence"), {"dev-a"});
+    REQUIRE(rs.has_value());
+    auto last = store.members_checked(rs->id, "dev-a", 1);
+    REQUIRE(last.has_value());
+    CHECK(last->device_ids.empty());
+    CHECK(last->next_cursor.empty());
+    REQUIRE(store.delete_set(rs->id).has_value());
+    auto gone = store.members_checked(rs->id, "dev-a", 1);
+    REQUIRE_FALSE(gone.has_value());
+    CHECK(gone.error() == ResultSetError::NotFound);
+    auto hidden = store.members_checked(rs->id, "", 1, authz::deny_all());
+    REQUIRE_FALSE(hidden.has_value());
+    CHECK(hidden.error() == ResultSetError::NotFound);
+}
+
 TEST_CASE("ResultSetStore: members_checked pushes the visible set into the SQL, so hidden ids "
           "neither appear nor consume page slots, at 1/9/10/11 visible members and page size 10 "
           "(mutation: drop the predicate and hidden ids lead the first page)",

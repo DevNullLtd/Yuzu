@@ -54469,6 +54469,42 @@ TEST_CASE("MCP get_result_set_members: a degraded members-table read refuses "
             PGRES_COMMAND_OK);
 }
 
+TEST_CASE("MCP get_result_set_members: deletion after ownership validation returns not found "
+          "instead of a successful empty page",
+          "[pg][mcp][integration][result-sets][security][members][pagination]") {
+    yuzu::test::ResultSetStorePg rs_bundle;
+    CreateRequest cr;
+    cr.owner_principal = "test-user";
+    cr.name = "deleted-before-page";
+    cr.source_kind = std::string(source_kind::kManualCurate);
+    cr.source_payload = "{}";
+    auto seeded = rs_bundle.get()->create_materialized(cr, {"dev-01"});
+    REQUIRE(seeded.has_value());
+
+    std::atomic<bool> deleted{false};
+    McpTestServer ts;
+    ts.result_set_store_for_test = rs_bundle.get();
+    // The fleet gate runs between rs_load_owned and members_checked.
+    ts.fleet_read_fn_for_test = [&](const httplib::Request&, httplib::Response&,
+                                    const std::string&, const std::string&)
+        -> yuzu::server::authz::FleetReadGate {
+        deleted.store(rs_bundle.get()->delete_set(seeded->id).has_value());
+        return {.admitted = true, .scope = std::nullopt};
+    };
+    ts.start();
+    auto res = ts.call(
+        R"({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"get_result_set_members","arguments":{"id":")" +
+        seeded->id + R"("}}})");
+    REQUIRE(res);
+    REQUIRE(deleted.load());
+    auto body = nlohmann::json::parse(res->body);
+    CHECK_FALSE(body.contains("result"));
+    REQUIRE(body.contains("error"));
+    CHECK(body["error"]["code"] == kInvalidParams);
+    CHECK(body["error"]["message"].get<std::string>().find("RESULT_SET_NOT_FOUND") !=
+          std::string::npos);
+}
+
 TEST_CASE("MCP get_result_set_members: the caller's CURRENT fleet-read scope reaches the SQL "
           "before LIMIT, so hidden ids neither appear nor take page slots, at 1/9/10/11 visible "
           "members and limit=10 (mutation: drop gate.scope and hidden ids lead page 1)",

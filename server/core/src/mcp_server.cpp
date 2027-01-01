@@ -21688,6 +21688,16 @@ McpServer::HandlerFn McpServer::build_handler(
                 auto page = result_set_store_->members_checked(rs_id, cursor,
                                                                static_cast<int>(limit), gate.scope);
                 if (!page) {
+                    if (page.error() == ResultSetError::NotFound) {
+                        mcp_audit("denied", "id=" + rs_id + " reason=not found or not owned");
+                        (void)audit_fn(req, "result_set.access", "denied", "ResultSet", rs_id,
+                                       "not found or not owned");
+                        // retry-hint-exempt: the set no longer exists.
+                        res.set_content(error_response(id, kInvalidParams,
+                                                       "RESULT_SET_NOT_FOUND: result set not found"),
+                                        "application/json");
+                        return;
+                    }
                     const bool audit_ok = mcp_audit("failure", rs_id);
                     res.set_content(
                         a4_error(kInternalError, "RESULT_SET_STORE_UNAVAILABLE: could not read "

@@ -5267,12 +5267,14 @@ incomplete, treat every later set whose independence cannot be established as su
 Use `result_set.create` audit events to identify the operators involved. For retained
 sets whose audit events have expired, consult `owner_principal` in the snapshot.
 
+Names resolve separately for each owner. Have each owner check all their schedules.
 After repair, recreate queries from verified parents using new, distinct names. Reusing
 a name can redirect existing references. Same-second creation times can tie. Compare the old
 IDs in the export to the replacement's membership only if equivalent authorization can
 be established independently. The CSVs do not record historical access grants. Only
-the owner can walk every page of `GET /api/v1/result-sets/{id}/members`. A successful
-empty page can also mean that the live replacement disappeared during the read. Validate
+the owner can walk every page of `GET /api/v1/result-sets/{id}/members`. If the
+replacement disappears before a page is read, REST returns HTTP 404 and MCP reports
+`RESULT_SET_NOT_FOUND`. An existing set can have no visible members. Validate
 the replacement is still materialized and the full distinct count matches when the owner
 can see the entire set. Incomplete visibility, differing lists, missing sets or failed
 pages leave the historical result unverified. Even equal lists cannot prove historical

@@ -364,7 +364,8 @@ public:
     ///
     /// `visible` is the caller's CURRENT list-read scope (the `fleet_read_fn` gate's `scope`,
     /// `Infrastructure:Read`): nullopt = unrestricted, engaged = only those device ids, engaged
-    /// but empty = none (an empty page without a round trip). It is applied in the SQL before
+    /// but empty = none. A missing set returns NotFound even for an empty scope. The same
+    /// SQL snapshot checks existence and applies the visibility filter before
     /// `ORDER BY`/`LIMIT` (ADR-0017 INV-3), so ids the caller can no longer see neither appear
     /// nor use up page slots, and the cursor walks only visible ids. EVERY read that DISPLAYS
     /// membership to a person must pass the caller's scope.
