@@ -2,7 +2,8 @@
   slice keeps the rows for refused mounts when the mount table changes, and its cursor carries the count of
   volumes and refused mounts past the 64 of a plan. When case is ignored, a root that a refused mount holds is
   refused, and a firmlink pair under a searchable local mount is looked up. Each mount point has one refused row
-  per reason.
+  per reason. A local mount on its own device below a root typed in another case than the mount table leaves no gap, and a
+  data-volume spelling of a share is a gap where it is listed, with no row of its own.
 - **`files` gap rows name their cause (#10565).** Names of a file that the slice deadline or a stop cuts on the
   NTFS file records read `slice_cut`. A gap list that is full still holds the first gap of each cause, and the
   per-folder match limit counts only the names that have rows.
