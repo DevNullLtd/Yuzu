@@ -21,8 +21,9 @@ bool has(const std::string& s, const char* needle) { return s.find(needle) != st
 TEST_CASE("network_actions.ping: refused destinations never reach the ping tool",
           "[agent][network_actions][destination][security][8277]") {
     LoadedSink sink("network_actions", /*allow_loopback=*/false);
-    for (const char* host : {"127.0.0.1", "169.254.169.254", "0.0.0.0", "224.0.0.1", "::1",
-                             "100.100.100.200"}) {
+    for (const char* host :
+         {"127.0.0.1", "169.254.169.254", "0.0.0.0", "224.0.0.1", "::1", "100.100.100.200",
+          "192.0.0.192", "fd00:ec2::1", "fd20:ce::254", "fd00:c1::a9fe:a9fe"}) {
         INFO(host);
         const auto r = sink.run("ping", {{"host", host}, {"count", "1"}});
         CHECK(r.rc != 0);
@@ -38,6 +39,8 @@ TEST_CASE("network_actions.ping: the opt-in admits loopback and nothing in the n
     CHECK_FALSE(has(lo.captured, "destination_refused"));
     const auto md = sink.run("ping", {{"host", "169.254.169.254"}, {"count", "1"}});
     CHECK(has(md.captured, "error|destination_refused"));
+    const auto oracle = sink.run("ping", {{"host", "192.0.0.192"}, {"count", "1"}});
+    CHECK(has(oracle.captured, "error|destination_refused"));
 }
 
 TEST_CASE("network_actions.ping: an unresolvable name is a closed unresolved token",
@@ -51,7 +54,8 @@ TEST_CASE("network_actions.ping: an unresolvable name is a closed unresolved tok
 TEST_CASE("wol.check: refused destinations answer an error row with no reachability verdict",
           "[agent][wol][destination][security][8277]") {
     LoadedSink sink("wol", /*allow_loopback=*/false);
-    for (const char* host : {"127.0.0.1", "169.254.169.254", "0.0.0.0", "224.0.0.1", "::1"}) {
+    for (const char* host : {"127.0.0.1", "169.254.169.254", "0.0.0.0", "224.0.0.1", "::1",
+                             "192.0.0.192", "fd00:ec2::1", "fd20:ce::254", "fd00:c1::a9fe:a9fe"}) {
         INFO(host);
         const auto r = sink.run("check", {{"host", host}, {"count", "1"}, {"timeout_ms", "100"}});
         CHECK(r.rc != 0);
