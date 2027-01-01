@@ -280,10 +280,75 @@ Result<std::uint16_t> read_status(const Json& v, const std::string& where) {
     return static_cast<std::uint16_t>(*n);
 }
 
-Check read_rules(std::vector<OutcomeRule>& out, const Json& v, const std::string& where) {
+/// The `list`, `field` and `equals` keys of `obj`: the elements of a list that match.
+Check read_element_match(std::optional<ElementMatch>& out, const Json& obj,
+                         const std::string& where) {
+    if (auto f = require_keys(obj, where, {"list", "field", "equals"}))
+        return f;
+    ElementMatch m;
+    if (auto f = read_into(m.list, obj, "list", where, read_pointer))
+        return f;
+    if (auto f = read_into(m.field, obj, "field", where, read_pointer))
+        return f;
+    if (auto f = read_into(m.equals, obj, "equals", where, read_literal))
+        return f;
+    out = std::move(m);
+    return std::nullopt;
+}
+
+/// The conditions of a rule. Each has `op`, one of `pointer` and `count`, and `values` for the `in`
+/// operator or `value` for any other. How many there may be and which literals an operator takes
+/// are the validator's.
+Check read_when(std::vector<Condition>& out, const Json& v, const std::string& where) {
     return for_each(v, where, [&](const Json& e, const std::string& at) -> Check {
-        if (auto f = check_keys(e, at, {"status_lo", "status_hi", "pointer", "literal", "outcome"}))
+        if (auto f = check_keys(e, at, {"pointer", "count", "op", "value", "values"}))
             return f;
+        if (auto f = require_keys(e, at, {"op"}))
+            return f;
+        Condition c;
+        if (auto f = read_into(c.op, e, "op", at, read_enum<ConditionOp>))
+            return f;
+        const bool set = c.op == ConditionOp::InSet;
+        const bool count = e.contains("count");
+        if (auto f = refuse_keys(e, at, {set ? "value" : "values", count ? "pointer" : "count"}))
+            return f;
+        if (auto f = require_keys(e, at, {set ? "values" : "value", count ? "count" : "pointer"}))
+            return f;
+        if (count) {
+            const auto count_at = at_key(at, "count");
+            if (auto f = check_keys(e.at("count"), count_at, {"list", "field", "equals"}))
+                return f;
+            if (auto f = read_element_match(c.count, e.at("count"), count_at))
+                return f;
+        } else if (auto f = read_into(c.pointer, e, "pointer", at, read_pointer)) {
+            return f;
+        }
+        const auto add = [&](const Json& literal, const std::string& literal_at) -> Check {
+            auto l = read_literal(literal, literal_at);
+            if (!l)
+                return std::move(l.error());
+            c.values.push_back(std::move(*l));
+            return std::nullopt;
+        };
+        if (auto f = set ? for_each(e.at("values"), at_key(at, "values"), add)
+                         : add(e.at("value"), at_key(at, "value")))
+            return f;
+        out.push_back(std::move(c));
+        return std::nullopt;
+    });
+}
+
+Check read_rules(std::vector<OutcomeRule>& out, const Json& v, const std::string& where,
+                 std::uint32_t registry) {
+    return for_each(v, where, [&](const Json& e, const std::string& at) -> Check {
+        if (auto f = check_keys(
+                e, at, {"status_lo", "status_hi", "pointer", "literal", "when", "outcome"}))
+            return f;
+        // A key the stated registry version does not have is a key it does not know.
+        if (registry < kConditionsRegistryVersion) {
+            if (auto f = refuse_keys(e, at, {"when"}))
+                return f;
+        }
         if (auto f = require_keys(e, at, {"status_lo", "status_hi", "outcome"}))
             return f;
         OutcomeRule r{0, 0, std::nullopt, std::nullopt, RuleOutcome::Ambiguous};
@@ -303,6 +368,12 @@ Check read_rules(std::vector<OutcomeRule>& out, const Json& v, const std::string
                 return std::move(l.error());
             r.literal = std::move(*l);
         }
+        if (e.contains("when")) {
+            if (e.at("when").is_array() && e.at("when").empty())
+                return make_fault(Code::MissingKey, at_key(at, "when")); // says nothing
+            if (auto f = read_when(r.when, e.at("when"), at_key(at, "when")))
+                return f;
+        }
         if (auto f = read_into(r.outcome, e, "outcome", at, read_enum<RuleOutcome>))
             return f;
         out.push_back(std::move(r));
@@ -310,9 +381,12 @@ Check read_rules(std::vector<OutcomeRule>& out, const Json& v, const std::string
     });
 }
 
-Check read_extraction(std::vector<ExtractionSpec>& out, const Json& v, const std::string& where) {
+Check read_extraction(std::vector<ExtractionSpec>& out, const Json& v, const std::string& where,
+                      std::uint32_t registry) {
     return for_each(v, where, [&](const Json& e, const std::string& at) -> Check {
-        if (auto f = check_keys(e, at, {"name", "source", "pointer", "header", "is_reference"}))
+        if (auto f = check_keys(
+                e, at,
+                {"name", "source", "pointer", "header", "is_reference", "list", "field", "equals"}))
             return f;
         if (auto f = require_keys(e, at, {"name", "source"}))
             return f;
@@ -321,7 +395,16 @@ Check read_extraction(std::vector<ExtractionSpec>& out, const Json& v, const std
             return f;
         if (auto f = read_into(s.source, e, "source", at, read_enum<ExtractionSource>))
             return f;
-        if (s.source == ExtractionSource::JsonPointer) {
+        const bool first = s.source == ExtractionSource::FirstElement;
+        if (first && registry < kConditionsRegistryVersion)
+            return make_fault(Code::UnknownName, at_key(at, "source"));
+        if (!first) {
+            if (auto f = refuse_keys(e, at, {"list", "field", "equals"}))
+                return f;
+        } else if (auto f = read_element_match(s.first, e, at)) {
+            return f;
+        }
+        if (s.source != ExtractionSource::ResponseHeader) {
             if (auto f = refuse_keys(e, at, {"header"}))
                 return f;
             if (auto f = require_keys(e, at, {"pointer"}))
@@ -462,8 +545,9 @@ Check read_matches(std::optional<ProbeMatch>& out, const Json& v, const std::str
 }
 
 /// One definition. Bounds (lengths, counts, ranges the validator knows) are the validator's; this
-/// only maps types and names.
-Check read_definition(RequestDefinition& d, const Json& v, const std::string& where) {
+/// only maps types and names, and refuses what `registry`, the version the pack states, lacks.
+Check read_definition(RequestDefinition& d, const Json& v, const std::string& where,
+                      std::uint32_t registry) {
     if (auto f = check_keys(v, where,
                             {"id", "effect", "method", "repeat_safe", "path_segments", "query",
                              "headers", "body_template", "variables", "rules", "not_processed",
@@ -511,7 +595,7 @@ Check read_definition(RequestDefinition& d, const Json& v, const std::string& wh
             return f;
     }
     if (v.contains("rules")) {
-        if (auto f = read_rules(d.rules, v.at("rules"), at_key(where, "rules")))
+        if (auto f = read_rules(d.rules, v.at("rules"), at_key(where, "rules"), registry))
             return f;
     }
     if (v.contains("not_processed")) {
@@ -526,7 +610,8 @@ Check read_definition(RequestDefinition& d, const Json& v, const std::string& wh
             return f;
     }
     if (v.contains("extraction")) {
-        if (auto f = read_extraction(d.extraction, v.at("extraction"), at_key(where, "extraction")))
+        if (auto f = read_extraction(d.extraction, v.at("extraction"), at_key(where, "extraction"),
+                                     registry))
             return f;
     }
     if (v.contains("guarantee")) {
@@ -543,7 +628,7 @@ Check read_definition(RequestDefinition& d, const Json& v, const std::string& wh
 }
 
 /// The definitions array into `out`, then validate_definitions over all of them.
-Check read_definitions(std::vector<RequestDefinition>& out, const Json& v) {
+Check read_definitions(std::vector<RequestDefinition>& out, const Json& v, std::uint32_t registry) {
     const std::string where = "definitions";
     if (!v.is_array())
         return make_fault(Code::WrongType, where);
@@ -551,7 +636,7 @@ Check read_definitions(std::vector<RequestDefinition>& out, const Json& v) {
         return make_fault(Code::NoDefinitions, where);
     for (std::size_t i = 0; i < v.size(); ++i) {
         RequestDefinition d;
-        if (auto f = read_definition(d, v[i], at_index(where, i))) {
+        if (auto f = read_definition(d, v[i], at_index(where, i), registry)) {
             // The id is carried only when it is a valid identifier.
             if (v[i].is_object() && v[i].contains("id") && v[i].at("id").is_string() &&
                 is_identifier(v[i].at("id").get_ref<const std::string&>()))
@@ -708,8 +793,9 @@ Check read_evidence(std::optional<EvidenceNote>& out, const Json& root,
 
 // --- the root --------------------------------------------------------------------------------
 
-/// pack_format and registry_version, judged before the unknown-key check.
-Check check_versions(const Json& root) {
+/// pack_format and registry_version, judged before the unknown-key check. The registry version goes
+/// into `out`.
+Check check_versions(std::uint32_t& out, const Json& root) {
     if (!root.is_object())
         return make_fault(Code::WrongType, std::string{});
     if (auto f = require_keys(root, std::string{}, {"pack_format"}))
@@ -726,8 +812,10 @@ Check check_versions(const Json& root) {
         return make_fault(Code::WrongType, "registry_version");
     if (registry.is_number_unsigned() && registry.get<std::uint64_t>() > kOutboundRegistryVersion)
         return make_fault(Code::RegistryVersionTooNew, "registry_version");
-    if (!registry.is_number_unsigned() || registry.get<std::uint64_t>() < kOutboundRegistryVersion)
+    if (!registry.is_number_unsigned() ||
+        registry.get<std::uint64_t>() < kMinOutboundRegistryVersion)
         return make_fault(Code::RegistryVersionTooOld, "registry_version");
+    out = static_cast<std::uint32_t>(registry.get<std::uint64_t>());
     return std::nullopt;
 }
 
@@ -740,7 +828,8 @@ std::expected<Pack, PackFault> parse_pack(std::string_view bytes) {
             return std::unexpected(
                 PackFault{Code::Json, std::string{}, std::string{}, doc.error()});
         const Json& root = *doc;
-        if (auto f = check_versions(root))
+        Pack pack;
+        if (auto f = check_versions(pack.registry_version_, root))
             return std::unexpected(std::move(*f));
         if (auto f = check_keys(root, std::string{},
                                 {"pack_format", "registry_version", "name", "version", "throttle",
@@ -749,11 +838,6 @@ std::expected<Pack, PackFault> parse_pack(std::string_view bytes) {
         if (auto f = require_keys(root, std::string{}, {"name", "version", "definitions"}))
             return std::unexpected(std::move(*f));
 
-        Pack pack;
-        // check_versions accepts only kOutboundRegistryVersion, a 32-bit value, so the cast cannot
-        // truncate.
-        pack.registry_version_ =
-            static_cast<std::uint32_t>(root.at("registry_version").get<std::uint64_t>());
         if (auto f = read_into(pack.name_, root, "name", std::string{}, read_string))
             return std::unexpected(std::move(*f));
         if (!is_identifier(pack.name_))
@@ -768,7 +852,8 @@ std::expected<Pack, PackFault> parse_pack(std::string_view bytes) {
 
         if (auto f = read_throttle_decl(pack.throttle_, root))
             return std::unexpected(std::move(*f));
-        if (auto f = read_definitions(pack.definitions_, root.at("definitions")))
+        if (auto f =
+                read_definitions(pack.definitions_, root.at("definitions"), pack.registry_version_))
             return std::unexpected(std::move(*f));
         if (auto f = read_evidence(pack.receiver_dedup_evidence_, root, pack.definitions_))
             return std::unexpected(std::move(*f));
