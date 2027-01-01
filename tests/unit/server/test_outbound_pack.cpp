@@ -793,12 +793,20 @@ TEST_CASE("T-PACK body template depth: 29 accepted, 30 refused", "[outbound_pack
     CHECK(f.json == JsonFault::TooDeep);
 }
 
-TEST_CASE("T-PACK pack_format and registry_version: equal accepted; older, newer and missing "
-          "refused; a future format with unknown keys reports the version",
+TEST_CASE("T-PACK pack_format and registry_version: the accepted range; below, above and "
+          "missing refused; a future format with unknown keys reports the version",
           "[outbound_pack]") {
     static_assert(kPackFormatVersion == 1);
-    static_assert(kOutboundRegistryVersion == 6);
+    static_assert(kOutboundRegistryVersion == 7);
+    static_assert(kMinOutboundRegistryVersion == 6);
     expect_ok(minimal());
+    for (const int version : {6, 7}) {
+        auto j = minimal();
+        j["registry_version"] = version;
+        INFO(version);
+        expect_ok(j);
+        CHECK(parse(j)->registry_version() == static_cast<std::uint32_t>(version));
+    }
     const auto with = [](const char* key, json v) {
         auto j = minimal();
         j[key] = std::move(v);
@@ -813,7 +821,7 @@ TEST_CASE("T-PACK pack_format and registry_version: equal accepted; older, newer
     CHECK(with("registry_version", 3) == Fault::RegistryVersionTooOld);
     CHECK(with("registry_version", 0) == Fault::RegistryVersionTooOld);
     CHECK(with("registry_version", -4) == Fault::RegistryVersionTooOld);
-    CHECK(with("registry_version", 7) == Fault::RegistryVersionTooNew);
+    CHECK(with("registry_version", 8) == Fault::RegistryVersionTooNew);
     CHECK(with("registry_version", UINT64_MAX) == Fault::RegistryVersionTooNew);
     for (const char* key : {"pack_format", "registry_version"}) {
         auto j = minimal();
@@ -827,12 +835,189 @@ TEST_CASE("T-PACK pack_format and registry_version: equal accepted; older, newer
     def0(j)["added_later"] = 1;
     CHECK(fault_of(j).code == Fault::PackFormatVersion);
     j = minimal();
-    j["registry_version"] = 7;
+    j["registry_version"] = 8;
     j["added_later"] = 1;
     CHECK(fault_of(j).code == Fault::RegistryVersionTooNew);
     // pack_format is judged first.
     j["pack_format"] = 2;
     CHECK(fault_of(j).code == Fault::PackFormatVersion);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Response conditions (registry version 7)
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+
+/// A version 7 pack: every operator, a count, a set, and a first-element reference.
+json conditional() {
+    auto j = example();
+    j["registry_version"] = 7;
+    def0(j)["rules"] = json::parse(R"json([
+      {"status_lo": 200, "status_hi": 200, "outcome": "rejected",
+       "when": [{"pointer": "/state", "op": "in", "values": ["failed", "void"]}]},
+      {"status_lo": 200, "status_hi": 200, "pointer": "/ok", "literal": true, "outcome": "delivered",
+       "when": [{"count": {"list": "/items", "field": "/state", "equals": "failed"},
+                 "op": "eq", "value": 0},
+                {"pointer": "/state", "op": "ne", "value": null},
+                {"pointer": "/n", "op": "ge", "value": -2},
+                {"pointer": "/n", "op": "lt", "value": 9}]},
+      {"status_lo": 400, "status_hi": 401, "outcome": "rejected"}])json");
+    def0(j)["extraction"] = json::parse(R"json([
+      {"name": "ref", "source": "first_element", "list": "/items", "field": "/state",
+       "equals": "new", "pointer": "/id", "is_reference": true}])json");
+    return j;
+}
+json& when0(json& j) {
+    return def0(j)["rules"][0]["when"][0];
+}
+json& count1(json& j) {
+    return def0(j)["rules"][1]["when"][0];
+}
+json& first0(json& j) {
+    return def0(j)["extraction"][0];
+}
+
+} // namespace
+
+TEST_CASE("T-PACK conditions: every key is read into the model", "[outbound_pack]") {
+    const auto pack = parse(conditional());
+    if (!pack.has_value())
+        FAIL(pack_fault_name(pack.error().code) << " at " << pack.error().where);
+    CHECK(pack->registry_version() == 7);
+    const auto& d = pack->definitions()[0];
+    REQUIRE(d.rules.size() == 3);
+
+    REQUIRE(d.rules[0].when.size() == 1);
+    const auto& in = d.rules[0].when[0];
+    CHECK_FALSE(d.rules[0].pointer.has_value());
+    REQUIRE(in.pointer.has_value());
+    CHECK(in.pointer->text == "/state");
+    CHECK_FALSE(in.count.has_value());
+    CHECK(in.op == ConditionOp::InSet);
+    CHECK(in.values == std::vector<RuleLiteral>{"failed"s, "void"s});
+
+    const auto& all = d.rules[1].when;
+    REQUIRE(all.size() == 4);
+    CHECK(d.rules[1].pointer->text == "/ok");
+    REQUIRE(all[0].count.has_value());
+    CHECK_FALSE(all[0].pointer.has_value());
+    CHECK(all[0].count->list.text == "/items");
+    CHECK(all[0].count->field.text == "/state");
+    CHECK(all[0].count->equals == RuleLiteral{"failed"s});
+    CHECK(all[0].op == ConditionOp::Equal);
+    CHECK(all[0].values == std::vector<RuleLiteral>{std::int64_t{0}});
+    CHECK(all[1].op == ConditionOp::NotEqual);
+    CHECK(all[1].values == std::vector<RuleLiteral>{std::monostate{}});
+    CHECK(all[2].op == ConditionOp::GreaterOrEqual);
+    CHECK(all[2].values == std::vector<RuleLiteral>{std::int64_t{-2}});
+    CHECK(all[3].op == ConditionOp::Less);
+    CHECK(d.rules[2].when.empty());
+
+    REQUIRE(d.extraction.size() == 1);
+    const auto& e = d.extraction[0];
+    CHECK(e.source == ExtractionSource::FirstElement);
+    CHECK(e.is_reference);
+    CHECK(e.pointer->text == "/id");
+    REQUIRE(e.first.has_value());
+    CHECK(e.first->list.text == "/items");
+    CHECK(e.first->field.text == "/state");
+    CHECK(e.first->equals == RuleLiteral{"new"s});
+}
+
+TEST_CASE("T-PACK conditions: a pack that states version 6 may use none", "[outbound_pack]") {
+    auto j = conditional();
+    j["registry_version"] = 6;
+    auto f = fault_of(j);
+    CHECK(f.code == Fault::UnknownKey);
+    CHECK(f.where == "definitions[0].rules[0]");
+    for (auto& rule : def0(j)["rules"])
+        rule.erase("when");
+    def0(j)["rules"].erase(0);
+    f = fault_of(j);
+    CHECK(f.code == Fault::UnknownName);
+    CHECK(f.where == "definitions[0].extraction[0].source");
+    first0(j) = {{"name", "ref"}, {"source", "json_pointer"}, {"pointer", "/id"}};
+    expect_ok(j);
+    // The same pack under version 7 is accepted, and keeps the number it states.
+    j["registry_version"] = 7;
+    expect_ok(j);
+    CHECK(parse(j)->registry_version() == 7);
+    CHECK(parse(minimal())->registry_version() == 6);
+}
+
+TEST_CASE("T-PACK conditions: strict keys, types and names", "[outbound_pack]") {
+    const char* const kWhen = "definitions[0].rules[0].when[0]";
+    const char* const kCount = "definitions[0].rules[1].when[0].count";
+    const char* const kFirst = "definitions[0].extraction[0]";
+    run(
+        {
+            {"when not an array", [](json& j) { def0(j)["rules"][0]["when"] = when0(j); },
+             Fault::WrongType},
+            {"when null", [](json& j) { def0(j)["rules"][0]["when"] = nullptr; }, Fault::WrongType},
+            {"when empty", [](json& j) { def0(j)["rules"][0]["when"] = json::array(); },
+             Fault::MissingKey, "definitions[0].rules[0].when"},
+            {"condition not an object", [](json& j) { when0(j) = "x"; }, Fault::WrongType, kWhen},
+            {"unknown key", [](json& j) { when0(j)["not"] = true; }, Fault::UnknownKey, kWhen},
+            {"no op", [](json& j) { when0(j).erase("op"); }, Fault::MissingKey},
+            {"unknown op", [](json& j) { when0(j)["op"] = "contains"; }, Fault::UnknownName},
+            {"op spelled as a symbol", [](json& j) { when0(j)["op"] = "=="; }, Fault::UnknownName},
+            {"no subject", [](json& j) { when0(j).erase("pointer"); }, Fault::MissingKey},
+            {"two subjects",
+             [](json& j) { when0(j)["count"] = def0(j)["rules"][1]["when"][0]["count"]; },
+             Fault::UnknownKey, kWhen},
+            {"in with value", [](json& j) { when0(j)["value"] = "failed"; }, Fault::UnknownKey,
+             kWhen},
+            {"in without values", [](json& j) { when0(j).erase("values"); }, Fault::MissingKey},
+            {"eq with values", [](json& j) { when0(j)["op"] = "eq"; }, Fault::UnknownKey, kWhen},
+            {"eq without value", [](json& j) { count1(j).erase("value"); }, Fault::MissingKey},
+            {"values not an array", [](json& j) { when0(j)["values"] = "failed"; },
+             Fault::WrongType},
+            {"a float value", [](json& j) { count1(j)["value"] = 0.5; }, Fault::WrongType},
+            {"an object in a set", [](json& j) { when0(j)["values"][1] = json::object(); },
+             Fault::WrongType},
+            {"bad pointer", [](json& j) { when0(j)["pointer"] = "state"; }, Fault::BadPointer},
+            {"count not an object", [](json& j) { count1(j)["count"] = "/items"; },
+             Fault::WrongType, kCount},
+            {"count with an unknown key", [](json& j) { count1(j)["count"]["op"] = "eq"; },
+             Fault::UnknownKey, kCount},
+            {"count without a list", [](json& j) { count1(j)["count"].erase("list"); },
+             Fault::MissingKey},
+            {"count without a field", [](json& j) { count1(j)["count"].erase("field"); },
+             Fault::MissingKey},
+            {"count without equals", [](json& j) { count1(j)["count"].erase("equals"); },
+             Fault::MissingKey},
+            {"first element without a list", [](json& j) { first0(j).erase("list"); },
+             Fault::MissingKey},
+            {"first element without a field", [](json& j) { first0(j).erase("field"); },
+             Fault::MissingKey},
+            {"first element without equals", [](json& j) { first0(j).erase("equals"); },
+             Fault::MissingKey},
+            {"first element without a pointer", [](json& j) { first0(j).erase("pointer"); },
+             Fault::MissingKey},
+            {"first element with a header", [](json& j) { first0(j)["header"] = "Location"; },
+             Fault::UnknownKey, kFirst},
+            {"a list on another source", [](json& j) { first0(j)["source"] = "json_pointer"; },
+             Fault::UnknownKey, kFirst},
+            {"a list on a header source",
+             [](json& j) {
+                 first0(j) = {{"name", "ref"},
+                              {"source", "response_header"},
+                              {"header", "Location"},
+                              {"list", "/items"}};
+             },
+             Fault::UnknownKey, kFirst},
+        },
+        conditional);
+}
+
+TEST_CASE("T-PACK conditions: the validator's fault keeps its code and place", "[outbound_pack]") {
+    auto j = conditional();
+    when0(j)["values"] = {"failed", 1};
+    const auto f = fault_of(j);
+    CHECK(f.code == Fault::Definition);
+    CHECK(f.definition == Def::ConditionFault);
+    CHECK(f.where == "definitions[0].rules[0].when[0]");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1817,15 +2002,19 @@ TEST_CASE("T-PACK every shipped pack parses", "[outbound_pack]") {
 
 TEST_CASE("pack: registry_version is the number the document declares", "[outbound_pack]") {
     // The accessor returns the number in the document, which is not the pack's version or its
-    // definition count. The parser accepts only kOutboundRegistryVersion, so the accessor, that
-    // constant and the document's number are one value, and an accessor that returned the constant
-    // would pass these checks too.
+    // definition count, and not a constant: the parser accepts 6 and 7, and each reads back as
+    // itself.
     for (const char* text : {kExample, kFull, kMinimal, kProbe}) {
         const auto r = parse_pack(text);
         REQUIRE(r.has_value());
         CHECK(r->registry_version() == 6);
-        CHECK(r->registry_version() == kOutboundRegistryVersion);
         CHECK(r->registry_version() == json::parse(text)["registry_version"].get<std::uint32_t>());
+
+        auto newer = json::parse(text);
+        newer["registry_version"] = 7;
+        const auto r7 = parse_pack(newer.dump());
+        REQUIRE(r7.has_value());
+        CHECK(r7->registry_version() == 7);
     }
     for (const auto& [file, bytes] : yuzu::server::kBundledOutboundPacks) {
         INFO(file);

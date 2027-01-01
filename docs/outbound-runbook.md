@@ -51,7 +51,7 @@ read the earlier attempts first.
 | `pending` | queued, not yet claimed | `cancel` if it should not be sent |
 | `sending` | the sender holds it and is sending now | none. `cancel` is refused (`in_flight`); wait for the attempt to finish |
 | `retry_wait` | not sent or not delivered; the sender will try again | `cancel` if it should not be tried again. Otherwise wait, and fix the cause (a paused connection, a refused credential, a token endpoint that is down or refuses the client, a vendor that keeps failing: see "When a connection's breaker is open"). A vendor throttle or a quota group hold needs no fix: see "When the vendor throttles". A request whose server log line reads `reason destination_resolver_busy`, or `destination refused`, needs the fix in [A destination is refused](#a-destination-is-refused) or [This server's own addresses cannot be read](#this-servers-own-addresses-cannot-be-read). The reason `destination_resolver_busy` is also logged when the resolver pool was full; only the interface cause comes with the warning about the network interfaces. A `pending` or `retry_wait` request behind an open breaker keeps its state until the breaker closes |
-| `needs_resolution` | the outcome is unknown: the request may or may not have reached the vendor | decide, then `resolve` (below). The one thing that moves it on without you is the sender's check of a class C request, which marks it `delivered` when it finds one row; every other request in this state waits for you. If it has an ordering key, the later requests of the key wait until it is resolved. A request that shows a `check` object (class C) is waiting for the sender's check: see [a request waits for its check](#a-request-waits-for-its-check). `send_again` is refused for it until the check ends |
+| `needs_resolution` | the outcome is unknown: the request may or may not have reached the vendor, or the vendor answered and the pack's conditions could not be read from the answer or call it unclear | decide, then `resolve` (below). The one thing that moves it on without you is the sender's check of a class C request, which marks it `delivered` when it finds one row; every other request in this state waits for you. If it has an ordering key, the later requests of the key wait until it is resolved. A request that shows a `check` object (class C) is waiting for the sender's check: see [a request waits for its check](#a-request-waits-for-its-check). `send_again` is refused for it until the check ends |
 | `delivered` | finished: sent, or marked delivered by an operator | none, unless the single get shows `check.duplicate_found` true: see [a delivered request is flagged as a possible duplicate](#a-delivered-request-is-flagged-as-a-possible-duplicate) |
 | `dead` | finished: refused by the vendor or ended by a send-time check | `preview`, then `replay` it to send it again as the same request ([A `dead` request is to be sent again](#a-dead-request-is-to-be-sent-again)), or leave it. A `replay` is refused `409` `duplicate_found` when a check found more than one row for the request ([a request waits for its check](#a-request-waits-for-its-check)). Or submit a new request with a new caller key. Search the vendor for the record before either, unless [the request shows that nothing was sent](#when-to-search-the-vendor-first). A `dead` request that has an ordering key still holds its key: `replay` it (it is then sent in its place and holds the key until it ends), or `cancel` it to release the key and let the later requests be sent ([A key is blocked](#a-key-is-blocked)) |
 | `expired` | finished undelivered: it ran out of life before it was delivered | none. Submit again with a new caller key, but first search the vendor for the record unless [the request shows that nothing was sent](#when-to-search-the-vendor-first) |
@@ -146,7 +146,10 @@ See [outbound circuit breaker](outbound-circuit-breaker.md).
 The sender writes a durable record before it sends (the send intent). If the answer is lost or
 unclear after that point (a timeout or a reset after bytes were written, a server error the pack
 treats as ambiguous, a worker that threw, or a claim that expired after the intent), the request
-cannot be repeated safely and cannot be called failed. It waits for you.
+waits here. So does one whose answer arrived, a 2xx included, when the pack's conditions could not be
+read from it or a rule of the pack calls it unclear, for example because only part of the work was
+done; the request does not show that this is why. In every case the request cannot be repeated safely
+and cannot be called failed. It waits for you.
 
 A request of a class C pack does not wait for you at once: it waits for the sender's own check first
 ([a request waits for its check](#a-request-waits-for-its-check)). Everything below applies to it
@@ -194,6 +197,7 @@ Do not guess. Look at the vendor first.
 | What you found | Action | Result |
 |---|---|---|
 | The record exists | `resolve` with `action: "delivered"`, and the vendor's reference as `external_ref` if you have it | `delivered`, reason `operator_delivered`. Marked as resolved by an operator |
+| The record exists, but only part of the work was done | Finish the rest at the vendor, or submit the rest as a new request with a new caller key. Then `resolve` with `action: "delivered"`. A new request with the same ordering key is sent only after you resolve this one. Do not send the whole request again | `delivered`, reason `operator_delivered` |
 | No record, and you are sure the request never took effect | `resolve` with `action: "send_again"` and `confirm_duplicate_risk: true` | `pending` with a new generation (a new wire key); the sender sends it again. Refused while a check is open (`check_open`) and after a check found more than one row (`duplicate_found`) |
 | No record, and it should not be sent at all | `resolve` with `action: "abandon"` | `abandoned`, reason `operator_abandoned`. Frees the queue slot |
 | You cannot tell | wait, or abandon | Waiting costs queue capacity only. Send again only if you accept a possible duplicate |
@@ -1165,7 +1169,9 @@ when it began.
   only once its check has ended (see [Why a request waits in
   needs_resolution](#why-a-request-waits-in-needs_resolution)). The first alert tells you there is
   work (1 to 99 waiting, and the oldest has not waited over 4 hours). The backlog alert replaces it at 100 or more and says many are waiting at once, which usually means the vendor was
-  failing or slow for a while. The overdue alert says the oldest has waited over 4 hours: a possible
+  failing or slow for a while. For a pack with conditions it can also mean that the vendor changed its
+  answers: if the vendor has the records, pause the connection and check the pack's conditions (see [the limits to plan
+  for](outbound-pack-format.md#conditions-when)). The overdue alert says the oldest has waited over 4 hours: a possible
   duplicate or lost action is ageing, and the request holds queue capacity. While the oldest has waited over 4 hours, the first alert does not fire.
 - **Read.** `GET /api/v1/outbound/requests?state=needs_resolution`, or the Held requests table in the
   Outbound connections panel (the first 100); both need `OutboundRequestAll:Read` to show every
