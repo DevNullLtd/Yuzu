@@ -211,6 +211,11 @@ void refuse_pinned_out(const Deps::AuditFn& audit, const httplib::Request& req,
            " arm=" + std::string(dispatch_arm_label(sel.arm));
 }
 
+/// The end of a create row of a selector request; empty for one that names its devices by id.
+[[nodiscard]] std::string selector_tail(const api::CreateRequest& rq) {
+    return rq.selector ? " " + selector_text(*rq.selector) : std::string{};
+}
+
 /// The creator needs an approval and named none: ask for one. The per-account bound
 /// is the same SOFT bound the other approval surfaces keep: the count is read, then the approval is
 /// minted, and this adds no lock and no reservation between the two.
@@ -223,7 +228,7 @@ void refuse_pinned_out(const Deps::AuditFn& audit, const httplib::Request& req,
                                  std::string_view cause = {}) {
         if (metrics != nullptr)
             metrics->counter(ie::kApprovalRefusedMetric, {{"reason", reason}}).increment();
-        (void)audit(result, std::string("reason=") + reason + std::string(cause));
+        (void)audit(result, std::string("reason=") + reason + std::string(cause) + selector_tail(rq));
         return refused(reason);
     };
     const auto subject = p.precheck(rq.spec, rq.agent_ids, rq.confirm, username);
@@ -234,7 +239,7 @@ void refuse_pinned_out(const Deps::AuditFn& audit, const httplib::Request& req,
         if (rule == ApprovalRule::approval_always && subject.error() != "unavailable")
             (void)audit("denied", "reason=" + subject.error() +
                                       " targets=" + std::to_string(rq.agent_ids.size()) +
-                                      (rq.selector ? " " + selector_text(*rq.selector) : ""));
+                                      selector_tail(rq));
         return refused(subject.error());
     }
     const auto pending = p.pending_count_for(username);
@@ -244,7 +249,8 @@ void refuse_pinned_out(const Deps::AuditFn& audit, const httplib::Request& req,
         return refuse_mint(ie::kReasonApprovalCapReached, "denied");
     // ADR-0033 section 9: no audit row, no mutation. The attempt is written before the mint, and a
     // row that does not persist mints nothing.
-    if (!audit("attempted", "step=approval_mint targets=" + std::to_string(rq.agent_ids.size())))
+    if (!audit("attempted", "step=approval_mint targets=" + std::to_string(rq.agent_ids.size()) +
+                                selector_tail(rq)))
         return refused("audit_unavailable");
     auto minted = p.mint(username, *subject);
     if (!minted) {
@@ -254,8 +260,8 @@ void refuse_pinned_out(const Deps::AuditFn& audit, const httplib::Request& req,
     }
     // The outcome row reports what the mint did: set-and-proceed, its loss is flagged on the
     // response (`Sec-Audit-Failed`).
-    (void)audit("pending", "approval=" + head_of(*minted) +
-                               " targets=" + std::to_string(rq.agent_ids.size()));
+    (void)audit("pending", "approval=" + head_of(*minted) + " targets=" +
+                               std::to_string(rq.agent_ids.size()) + selector_tail(rq));
     return {StartOutcome::Kind::pending_approval, std::move(*minted), {}};
 }
 
@@ -277,7 +283,8 @@ void refuse_pinned_out(const Deps::AuditFn& audit, const httplib::Request& req,
             return {StartOutcome::Kind::joined, (*started)->job_id, {}};
         // ADR-0033 section 9: the attempt is written before the spend, and a row that does not
         // persist spends nothing and creates nothing. A joined answer wrote no row.
-        if (!audit("attempted", "step=approval_spend approval=" + head_of(rq.approval_id)))
+        if (!audit("attempted",
+                   "step=approval_spend approval=" + head_of(rq.approval_id) + selector_tail(rq)))
             return refused("audit_unavailable");
         const auto spent = p.spend(rq.approval_id, username, request_match(*subject));
         // A store that cannot answer spends nothing and creates nothing. Every other refusal of the
@@ -354,7 +361,7 @@ StartOutcome start(const Ports& ports, yuzu::MetricsRegistry* metrics, ApprovalR
         return refused(ids.error());
     }
     // From here a selector request is the id request of the devices it names: the same judgment,
-    // approval subject and audit counts. Its rows also name the selector.
+    // approval subject and audit counts. Every create row of it also names the selector.
     api::CreateRequest named = rq;
     named.agent_ids = std::move(*ids);
     FileSearchJobRunner::Origin named_origin = origin;

@@ -1847,8 +1847,8 @@ TEST_CASE("file search job routes: a selector is resolved first, and the resolve
         CHECK(rig.post(selector_body())->status == 202);
         CHECK(rig.calls == after_resolve({"create", "precheck", "pending_count_for", "mint"}));
         REQUIRE(rig.audit.size() == 2);
-        CHECK(rig.audit[0].detail == "step=approval_mint targets=2");
-        CHECK(rig.audit[1].detail == "approval=A1B2C3D4 targets=2");
+        CHECK(rig.audit[0].detail == "step=approval_mint targets=2 scope=__all__ arm=broadcast");
+        CHECK(rig.audit[1].detail == "approval=A1B2C3D4 targets=2 scope=__all__ arm=broadcast");
     }
     SECTION("the spend resolves again before it reads or spends anything") {
         Rig rig;
@@ -1975,6 +1975,35 @@ TEST_CASE("file search job routes: every create row of a selector request names 
         REQUIRE(rig.audit.size() == 1);
         CHECK(rig.audit.front().detail ==
               "reason=invalid_scope scope=" + std::string(128, '_') + "... arm=scope");
+    }
+    SECTION("the approval rows name it: the request, its outcome, a refused mint and the spend") {
+        const auto rows_of = [](Rig& rig, const char* approval) {
+            auto body = selector_body();
+            if (*approval != '\0')
+                body["approval_id"] = approval;
+            const auto request = api::parse_create_request(body);
+            REQUIRE(request.has_value());
+            std::vector<std::string> rows;
+            const routes::CreateAudit audit = [&](std::string_view, const std::string& detail) {
+                rows.push_back(detail);
+                return true;
+            };
+            (void)routes::start(rig.ports(), &rig.metrics, routes::ApprovalRule::approval_always,
+                                *request, rig.session, {}, audit);
+            return rows;
+        };
+        const std::string tail = " scope=__all__ arm=broadcast";
+        Rig minted;
+        CHECK(rows_of(minted, "") ==
+              std::vector<std::string>{"step=approval_mint targets=2" + tail,
+                                       "approval=A1B2C3D4 targets=2" + tail});
+        Rig capped;
+        capped.pending_answer = ie::kSubmitterPendingCap;
+        CHECK(rows_of(capped, "") ==
+              std::vector<std::string>{std::string("reason=") + ie::kReasonApprovalCapReached + tail});
+        Rig spent;
+        CHECK(rows_of(spent, "ticket-1") ==
+              std::vector<std::string>{"step=approval_spend approval=ticket-1" + tail});
     }
     SECTION("a refusal before an approval is asked for names it too") {
         Rig rig;
