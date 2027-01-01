@@ -171,6 +171,7 @@ using ExtentReader = std::function<void(int fd, const struct stat& st)>;
 struct SearchHooks {
     AroundLookup around_lookup; // empty: lookups run bare
     ExtentReader read_extents;  // empty: no extents are read
+    std::function<std::uint64_t(const std::string& path)> device{}; // test seam: PosixFsOptions::device
 };
 
 /// Test seam for the enumeration: replaces readdir(3). Production never sets it.
@@ -453,6 +454,9 @@ struct PosixFsOptions {
     // test seam: the creation stamp (microseconds, 0 = unknown) a directory opened for listing reports; empty = the
     // opened directory's own
     std::function<std::uint64_t(const std::string& dir)> birth;
+    // test seam: the device of a listed entry, read for an `answered` entry only (0 = the read failed); empty = the
+    // entry's own fstatat, no link followed
+    std::function<std::uint64_t(const std::string& path)> device;
     // The byte budget of the names one paged pass keeps for the later pages of that directory (PageSet).
     std::size_t page_set_bytes{kPageSetBytes};
     // Opt-in device pin: a directory whose device differs from this one is refused (ListError::other_device) after it
@@ -468,8 +472,12 @@ struct PosixFsOptions {
     // macOS), on top of the `network_mounts`, which are compared in their collapsed spelling.
     std::vector<std::string> folded_mounts;
     // Mount spellings (file_search::Unit::respelled) the walk's hop and entry tests refuse whether or not
-    // `network_mounts` names them, and which a listing names as a gap instead of as the mount.
+    // `network_mounts` names them. A listing takes such an entry as skipped_as says: a network_mount gap when a
+    // folded mount names it, nothing when `answered` names it too and it is on another device (the mount itself), else
+    // an other_device gap.
     std::vector<std::string> respelled;
+    // The `respelled` entries whose mount is answered for elsewhere (file_search::Unit::answered).
+    std::vector<std::string> answered;
 };
 
 /// The creation time of an open descriptor, where the OS reports one: macOS always does; Linux does through statx
@@ -615,6 +623,8 @@ public:
             respelled_.insert(posix_detail::kept_spelling(m));
             refused->hops.insert(posix_detail::kept_spelling(m));
         }
+        for (const auto& m : opts_.answered)
+            answered_.insert(posix_detail::kept_spelling(m));
         refused_ = std::move(refused);
     }
 
@@ -931,10 +941,12 @@ private:
         guarded([&] {
             walked = shared::walk_dir_capped(stream, cap, [&](const struct dirent* e) {
                 if (wanted(std::string_view{e->d_name})) {
-                    if (const auto gap = skipped_as(dir, e->d_name)) { // never stat'ed or entered, and said to be so
-                        DirEntry de{e->d_name, DirEntry::Type::other};
-                        de.gap = gap;
-                        take(std::move(de));
+                    if (const auto skip = skipped_as(fd, out.dev, dir, e->d_name)) { // never typed or entered
+                        if (skip->gap) { // said to be skipped; without one the entry is left out
+                            DirEntry de{e->d_name, DirEntry::Type::other};
+                            de.gap = skip->gap;
+                            take(std::move(de));
+                        }
                     } else if (const auto type = classify_dirent(fd, dir, *e, refused_->hops, log_)) {
                         DirEntry de{e->d_name, *type};
                         de.file_id = static_cast<std::uint64_t>(e->d_ino);
@@ -977,11 +989,20 @@ private:
         return refused_->hops.contains(path) || (!folded_.empty() && folded_.contains(posix_detail::judged_spelling(path)));
     }
 
-    /// The gap of an entry that is a mount only in another spelling: a `respelled` entry, or one matching a folded
-    /// mount only in the judged spelling (another case or normalisation). On a case-sensitive volume it can be a
-    /// directory of its own, so it is not left out silently as the mount is.
-    [[nodiscard]] std::optional<yuzu::shared::file_search::GapCause> skipped_as(const std::string& dir,
-                                                                                const char* name) const {
+    /// An entry the walk neither types nor enters: taken with the gap `gap`, or, with none, not taken at all.
+    struct Skipped {
+        std::optional<yuzu::shared::file_search::GapCause> gap;
+    };
+
+    /// What becomes of an entry that is a mount only in another spelling: a `respelled` entry, or one matching a
+    /// folded mount only in the judged spelling (another case or normalisation). nullopt: classified as any entry. A
+    /// folded mount is a network_mount gap, answered before anything of the entry is read. An `answered` entry has its
+    /// device read in the listed directory: on another device it is the listed mount under this spelling, which its own
+    /// tree or row answers for, and is left out; on the same device (a directory of its own, as on a case-sensitive
+    /// volume), or when the read fails, it is an other_device gap. Any other respelled entry is an other_device gap and
+    /// nothing of it is read.
+    [[nodiscard]] std::optional<Skipped> skipped_as(int dir_fd, std::uint64_t dir_dev, const std::string& dir,
+                                                    const char* name) const {
         using yuzu::shared::file_search::GapCause;
         if (folded_.empty() && respelled_.empty())
             return std::nullopt;
@@ -990,8 +1011,20 @@ private:
         if (!respelled && refused_->hops.contains(full))
             return std::nullopt;
         if (!folded_.empty() && folded_.contains(posix_detail::judged_spelling(full)))
-            return GapCause::network_mount;
-        return respelled ? std::optional{GapCause::other_device} : std::nullopt;
+            return Skipped{GapCause::network_mount};
+        if (!respelled)
+            return std::nullopt;
+        if (answered_.contains(full)) {
+            posix_detail::note(log_, full);
+            std::uint64_t dev = 0;
+            if (opts_.device)
+                dev = opts_.device(full);
+            else if (struct stat st{}; ::fstatat(dir_fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0)
+                dev = posix_detail::device_of(st);
+            if (dev != 0 && dev != dir_dev)
+                return Skipped{};
+        }
+        return Skipped{GapCause::other_device};
     }
 
     void guarded(const std::function<void()>& body) const {
@@ -1154,7 +1187,8 @@ private:
 
     std::shared_ptr<const posix_detail::PreparedMounts> refused_; // network_mounts, with options.respelled in its hops
     std::unordered_set<std::string> folded_; // options.folded_mounts, judged: the hop and entry tests of the walk
-    std::unordered_set<std::string> respelled_; // options.respelled: listed as a gap, never entered (also a refused hop)
+    std::unordered_set<std::string> respelled_; // options.respelled: never entered (also a refused hop); see skipped_as
+    std::unordered_set<std::string> answered_;  // options.answered: the respelled entries whose device is read
     AccessLog log_;
     PosixFsOptions opts_;
     mutable std::vector<Held> stack_;
@@ -1186,8 +1220,8 @@ private:
 /// `network` is the unit's network spellings (file_search::Unit::network): refused at every hop and entry in the
 /// judged spelling, so a share is not reached by a path that spells it in another case or normalisation.
 ///
-/// `respelled` is the unit's Unit::respelled: never entered, whether or not `prune` names it, and named in the listing
-/// as a gap.
+/// `respelled` is the unit's Unit::respelled: never entered, whether or not `prune` names it, and listed as
+/// PosixFsOptions::respelled says. `answered` is the unit's Unit::answered.
 ///
 /// The descriptor stack is on: sibling and child directories open only the components the previous one
 /// did not already hold, at most file_search::kMaxPositionDepth + 1 descriptors in all. Not thread-safe:
@@ -1195,13 +1229,16 @@ private:
 [[nodiscard]] inline SearchLeg make_search_leg(std::vector<std::string> prune, AccessLog on_access = {},
                                                SearchHooks hooks = {}, ReadDirFn read_dir = {},
                                                std::vector<std::string> network = {},
-                                               std::vector<std::string> respelled = {}) {
+                                               std::vector<std::string> respelled = {},
+                                               std::vector<std::string> answered = {}) {
     PosixFsOptions opts;
     opts.descriptor_stack = true;
     opts.around = std::move(hooks.around_lookup);
     opts.read_dir = std::move(read_dir);
     opts.folded_mounts = std::move(network);
     opts.respelled = std::move(respelled);
+    opts.answered = std::move(answered);
+    opts.device = std::move(hooks.device);
     const auto fs = std::make_shared<const PosixFs>(prune, std::move(on_access), std::move(opts));
 
     SearchLeg leg;

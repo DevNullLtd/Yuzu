@@ -289,6 +289,9 @@ struct Unit {
     /// otherwise, or, on a macOS Data tree with no verified firmlink, the Data spelling of a refused local mount. Either
     /// can be a local directory of its own, so a walk reports it as a gap.
     std::vector<std::string> respelled;
+    /// The `respelled` entries that are walk_root's spelling of a mount: a unit or a row of the plan answers for that
+    /// mount, so a walk may leave such an entry out when it is on another device.
+    std::vector<std::string> answered;
     /// Paths of this tree the walk leaves to another tree because a verified firmlink reaches them there (macOS
     /// data volume); empty for every other tree. Covered by the units hash, so a cursor ends when it changes.
     std::vector<std::string> firmlink_prune;
@@ -932,8 +935,10 @@ firmlink_probe_for(std::string_view root, const yuzu::shared::MountTable& table)
         if (e == containing)
             for (std::string& pruned : u.prune) {
                 std::string walked = detail::respelled_below(pruned, u.walk_root);
-                if (walked != pruned)
+                if (walked != pruned) {
                     u.respelled.push_back(walked);
+                    u.answered.push_back(walked);
+                }
                 pruned = std::move(walked);
             }
         // With no verified pair, which directories the firmlinks join is not known: the Data tree leaves out the Data
@@ -950,7 +955,7 @@ firmlink_probe_for(std::string_view root, const yuzu::shared::MountTable& table)
                 u.prune.push_back(walked);
                 u.respelled.push_back(walked);
             }
-        for (auto* list : {&u.prune, &u.network, &u.respelled}) {
+        for (auto* list : {&u.prune, &u.network, &u.respelled, &u.answered}) {
             std::ranges::sort(*list);
             const auto twice = std::ranges::unique(*list);
             list->erase(twice.begin(), twice.end());
