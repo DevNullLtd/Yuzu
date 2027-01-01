@@ -293,7 +293,8 @@ FRAGMENT_FILES = [
 # os_info.support_end (ReadOnly/None, Inventory:Read, Low, gate None): +1 on top of 282 = 283.
 # certificates.login_keychain (ReadOnly/None, Security:Read, Low, gate None, ForensicsRead): +1 on top of 282 = 283,
 # re-derived by running this test.
-EXPECTED_TOTAL_ROWS = 283
+# os_info.support_end and certificates.login_keychain are each +1 on top of 282, and the catalogue holds both: 284.
+EXPECTED_TOTAL_ROWS = 284
 
 # Decision 1 (#1398 design doc): the ONLY prefixes a content-declared pair
 # with no catalogue row may carry — server-side handlers with no
