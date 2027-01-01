@@ -108,7 +108,7 @@ never answers `oversize`, it cuts (see "When a walk stops at a limit").
   daily sync").
 - **Weekly full, for the other sources.** `device_ci`, `app_usage`, `app_perf`,
   `software_licensing` and `protection` send a full payload at least every 7 days even when their hash has not moved,
-  as defence in depth against a cold server cache.
+  as defence in depth against a cold server cache. `os_support` sends its full record every cycle.
 - **A skipped cycle.** A source that cannot answer (its plugin not loaded, a required read that
   failed, a payload over its cap) skips the cycle, keeps its last hash and tries again one
   interval later; the reason is in the agent log. The installed-software source never skips: a
@@ -217,7 +217,9 @@ status (`unavailable` with its reason), and the rest of the record is unaffected
 The flag is per plugin and shared across sources. A stuck `hardware` section worker makes the
 `hardware.drivers_inventory` action of installed software report `timeout` with the token `busy`,
 and a stuck `drivers_inventory` worker makes `device_ci` skip its collection at its first `hardware`
-section. The `bitlocker` flag is shared with the `protection` source in the same way. The flag keeps out the other bounded collector calls; the fifteen required `device_ci`
+section. The `bitlocker` flag is shared with the `protection` source in the same way, and the
+`os_info` flag by the `os_support` source and the `os_info` sections of `device_ci`. The flag keeps out the other bounded collector calls; the
+fifteen required `device_ci`
 actions and the operator-triggered dispatch do not take it.
 
 The other three sources and the fifteen required `device_ci` actions are not collected on workers:
