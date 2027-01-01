@@ -1584,8 +1584,13 @@ release_row_of_session(AgentId, SessionId) ->
 %% session's debt. The row is read BEFORE the registry is asked, so a row the live session wrote
 %% was written after that session registered, and the registry then names it, not this one. A
 %% registry that cannot say (no table, a session of another process) leaves the row. A swap that
-%% lost its race reads again.
+%% lost its race reads again, three times in all; the next signal or state entry tries again.
 take_over_owed_row(AgentId, SessionId, Peer, AskFloor) ->
+    take_over_owed_row(AgentId, SessionId, Peer, AskFloor, 3).
+
+take_over_owed_row(_AgentId, _SessionId, _Peer, _AskFloor, 0) ->
+    ok;
+take_over_owed_row(AgentId, SessionId, Peer, AskFloor, Tries) ->
     case yuzu_gw_guardian_store:owed(AgentId) of
         none ->
             ok;
@@ -1594,7 +1599,7 @@ take_over_owed_row(AgentId, SessionId, Peer, AskFloor) ->
         Row ->
             case this_session_is_live(AgentId)
                  andalso yuzu_gw_guardian_store:rebind(Row, SessionId, Peer, AskFloor) of
-                stale -> take_over_owed_row(AgentId, SessionId, Peer, AskFloor);
+                stale -> take_over_owed_row(AgentId, SessionId, Peer, AskFloor, Tries - 1);
                 _     -> ok
             end
     end.

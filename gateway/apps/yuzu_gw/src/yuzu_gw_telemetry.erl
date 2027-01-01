@@ -1207,9 +1207,7 @@ metric_specs() ->
                    "(one agent's entries or its share of the bytes; one source address's share "
                    "of the hold), refusals at "
                    "admission that were never accepted. A returned report is sent again "
-                   "only by an agent build that keeps its own copy of its recent reports; "
-                   "no released build does yet, so until one does a returned report is "
-                   "gone from the agent"}]},
+                   "only by an agent that keeps its own copy of its recent reports"}]},
         {counter, [
             {name, yuzu_gw_guardian_forward_lost_total},
             {labels, [reason]},

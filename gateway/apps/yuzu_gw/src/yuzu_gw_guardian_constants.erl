@@ -68,8 +68,7 @@ hold_ttl_ms() -> 600000.
 %% @doc The age at which the agent resends a report of its copy that nobody has acknowledged
 %% (15 minutes, in ms). The copy is not discarded at this age: it is released by an `ack', by the
 %% copy's size and resend bounds, or at 7 days old. It must stay at least five minutes over hold_ttl_ms/0, so the agent does not
-%% resend a report the gateway still holds (pinned in yuzu_gw_guardian_constants_tests). Agents older
-%% than #11101 have no such copy, and the gateway reads this one nowhere but in that pin.
+%% resend a report the gateway still holds (pinned in yuzu_gw_guardian_constants_tests). The gateway reads this one nowhere but in that pin.
 -spec agent_trim_age_ms() -> pos_integer().
 agent_trim_age_ms() -> 900000.
 
