@@ -1266,8 +1266,9 @@ when it began.
   with the same `name` and `version`. Both need `OutboundPack:Read`, which only an `Administrator` holds unless it
   is granted, so ask one if you do not have it. The file under `content/packs/` in the source of your release also
   shows it, if its `version` is the same. Do not read another version: it may have a `job` where this one has none,
-  or none where this one has one. While `YuzuOutboundStoredPackMismatch` fires, the stored text can differ from
-  the text that the server sends by, so read the source file then. Such a request is a started job or a
+  or none where this one has one. If the list does not have that version, use the
+  source file of that version. While `YuzuOutboundStoredPackMismatch` fires, compare the stored text with the source
+  file of the same version, and if either has the `job`, treat the request as a possible started job. Such a request is a started job or a
   send that failed unclearly; the request does not show which, so look at the vendor. The first alert tells you there is
   work (1 to 99 waiting, and the oldest has not waited over 4 hours). The backlog alert replaces it at 100 or more and says many are waiting at once, which usually means the vendor was
   failing or slow for a while. For a pack with conditions it can also mean that the vendor changed its
