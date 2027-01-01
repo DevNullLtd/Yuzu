@@ -8617,19 +8617,23 @@ TEST_CASE("component facet: a pass still going after eight slices ends unfinishe
     CHECK(sorted_bodies(run.comp->comps) == bodies(found));
 }
 
-TEST_CASE("component facet: a pass still going after six minutes ends unfinished",
+TEST_CASE("component facet: no slice starts with less than one slice limit of the pass bound left",
           "[sync][collector][component]") {
-    fake_all_supported();
-    Collector c(component_plugins(), must_complete_tuning());
-    release_hold(c);
-    for (std::size_t n = 1; n <= 5; ++n)
-        g_comp.script.push_back(slice_step({"java", "j" + std::to_string(n) + ".jar"}, "cc1.S" + std::to_string(n) + ".T", n));
-    g_comp.on_call = [&c] { c.now += std::chrono::minutes{2}; }; // the fake clock the collector reads
-    const auto run = run_cycle(c, true);
-    CHECK(g_comp.calls == 3); // 2, 4 and 6 minutes in: the next slice is not started
-    REQUIRE(run.comp.has_value());
-    CHECK(run.comp->token == kAllPart);
-    CHECK(run.comp->comps.size() == 3);
+    // six minutes of pass, one of slice: a slice starts up to five minutes in
+    for (const auto [first_slice, calls] : {std::pair{std::chrono::seconds{301}, 1},
+                                            std::pair{std::chrono::seconds{299}, 2}}) {
+        INFO("the first slice takes " << first_slice.count() << " s");
+        fake_all_supported();
+        Collector c(component_plugins(), must_complete_tuning());
+        release_hold(c);
+        g_comp.script = {slice_step(kJar, "cc1.S1.T", 1), slice_step(kPy, "cc1.S2.T", 2), last_step(kLib, 3)};
+        g_comp.on_call = [&c, first_slice] { c.now += first_slice; }; // the fake clock the collector reads
+        const auto run = run_cycle(c, true);
+        CHECK(g_comp.calls == calls);
+        REQUIRE(run.comp.has_value());
+        CHECK(run.comp->token == kAllPart);
+        CHECK(run.comp->comps.size() == static_cast<std::size_t>(calls));
+    }
 }
 
 TEST_CASE("component facet: a path two slices read differently is kept once and marks its kind partial",

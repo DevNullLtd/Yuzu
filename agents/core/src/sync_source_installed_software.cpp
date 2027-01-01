@@ -728,7 +728,8 @@ constexpr std::string_view kComponentSweep = "sweep";
 // The hard stop of the sync thread for a sweep whose own budget is 45 s (ADR-0028).
 constexpr std::chrono::seconds kComponentLimit{60};
 // One collection is the slices of one pass, at most this many and this long, so a device's walk never
-// holds the sync thread past them. A pass still going at either bound ends unfinished.
+// holds the sync thread past them: a slice is not started with less than one slice limit of the time
+// bound left. A pass still going at either bound ends unfinished.
 constexpr std::size_t kComponentMaxSlices = 8;
 constexpr std::chrono::minutes kComponentPassWall{6};
 struct ComponentKind {
@@ -1379,7 +1380,8 @@ struct CollectorState {
             cursor = std::move(a.cursor);
             if (cursor.empty())
                 break;
-            if (slice >= kComponentMaxSlices || clock() - began >= kComponentPassWall) {
+            if (slice >= kComponentMaxSlices ||
+                clock() - began > kComponentPassWall - kComponentLimit) {
                 spdlog::info("sync: components pass ended unfinished at its slice or time bound "
                              "({} slice(s))",
                              slice);
