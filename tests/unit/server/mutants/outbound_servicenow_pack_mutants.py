@@ -55,7 +55,8 @@ FIXTURES = REPO / "tests/unit/fixtures"
 PACKS = REPO / "content/packs"
 PACK_NAME = "servicenow-table.json"
 SOURCES = ("outbound_pack.cpp", "outbound_request_definition.cpp", "outbound_strict_json.cpp",
-           "outbound_render.cpp", "outbound_outcome_rules.cpp", "outbound_retry_after.cpp")
+           "outbound_render.cpp", "outbound_outcome_rules.cpp", "outbound_retry_after.cpp",
+           "outbound_conditions.cpp")
 CONTRACT_TEST = "test_outbound_contract.cpp"
 DELIM = "YZMUT"
 

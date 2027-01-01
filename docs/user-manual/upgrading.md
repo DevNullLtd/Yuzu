@@ -11,6 +11,36 @@ A statement elsewhere on this page that a rollback, a mixed fleet or an in-place
 
 Running `dev` between releases? Some entries below describe changes on `dev` that are not in a release yet. For what a `git pull` of `dev` changed, run the repository script `python3 scripts/whats-new.py` (`--versions` for the version bumps, rebuild notes and Docker image bumps); see `changelog.d/README.md`.
 
+## Behaviour change: new `outbound_pack_store` schema, and a start that is refused without it
+
+This describes the build on a fresh database.
+
+- **Schema.** The server creates the `outbound_pack_store` schema (tables `pack` and `definition`,
+  version 1) at its first start and records each shipped outbound request pack in it, with the
+  pack's exact bytes and digest. The first start stores the ServiceNow table pack, version 3. A
+  start whose packs are all stored writes nothing. There is nothing to configure, and `pg_dump`
+  covers the new tables. The database role the server uses must be able to create the schema, its
+  tables and its triggers, as for the other stores.
+- **A start that is refused.** The server does not start when the store cannot be created or
+  checked: the migration fails, a table, column, key, check or trigger is missing or changed, a trigger was added,
+  a statement fails, or a shipped pack cannot be recorded or read back. The log line begins
+  `[PG] Refusing to start`, and the lines before it, which begin `OutboundPackStore:` or
+  `PgMigrationRunner:`, name the cause. [The runbook](../outbound-runbook.md#the-server-refuses-to-start-on-the-pack-store) lists
+  the log lines with their causes and repairs.
+- **A start that is not refused.** If the database already holds a shipped pack's name and version
+  with other bytes than the server's copy, the server logs an error that names the pack, the
+  version and both digests, sets `yuzu_server_outbound_stored_pack_mismatch` to the number of such
+  packs, and starts. The stored row changes no send, because sends use the packs in the server. A
+  pack whose bytes change does end the requests still to be sent for it (`pack_changed`), so let
+  the requests of that pack finish before you install a build that changes it. See [the
+  runbook](../outbound-runbook.md#a-stored-pack-differs-from-the-servers-copy).
+- **What reads the store.** Nothing sends from it, and it has no route, tool or screen. A stored
+  version cannot be changed or removed through the server.
+- **Health.** `/health` and `/readyz` report the store as `outbound_pack_store`. A content mismatch
+  does not show there: watch the gauge `yuzu_server_outbound_stored_pack_mismatch` for it.
+- **Alert.** The sample rules file has `YuzuOutboundStoredPackMismatch` in the group
+  `yuzu-outbound`; nothing loads that file for you.
+
 ## Behaviour change: the device record carries OS and posture values, and its ceiling is 100 KiB
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build.
@@ -68,9 +98,11 @@ A gateway that carries the Guardian hold holds a report and sends it again when 
 
 `--auth-reserved-source-cidr` (`YUZU_AUTH_RESERVED_SOURCE_CIDRS`) defaults to `127.0.0.0/8,::1/128`. A request from a listed address is rate limited by its own login and API limiter instances and may use 2 extra password-hash slots, so a break-glass sign-in from it is admitted when other addresses have filled the limiter. It skips no authentication, lockout, MFA or audit. A list replaces the default; `none` reserves nothing; a range wider than /16 (IPv4) or /48 (IPv6), outside `127.0.0.0/8`, stops the server from starting. With no trusted proxy configured, and a reserved list or the account lockout active, the server logs that posture as a WARNING: behind a proxy on the same host every client is loopback, so declare the proxy. Label values: `yuzu_auth_client_key_degraded_total{reason="no_claim_reserved_peer"}` and `yuzu_rate_limiter_overflow_total{limiter="login_reserved"|"api_reserved"}`. Container installs have no reservation for a remote operator unless the management range is listed and distinguishable; see [Authentication](authentication.md#reserved-sources-break-glass-during-a-login-flood).
 
-## Guardian Spark: refused disarms are retried when a slot frees, with eight new metrics (#10874)
+## Guardian Spark: refused disarms are retried when a slot frees, with nine new metrics (#10874)
 
 A Spark disarm that the agent refuses for lack of capacity is submitted again when a slot of its rule class frees. Spark is not enabled in production, so no production behaviour changes. An agent whose Guardian rules run on Spark (none in production) reports `yuzu.guardian_disarms_retained`, `yuzu.guardian_arms_expired_behind_retained_disarm` and six `yuzu.guardian_io_*_rejected_capacity` tags, and the server publishes the matching `yuzu_fleet_guardian_*` gauges (see `metrics.md`). No alert rule ships.
+
+An agent whose Guardian rules run on Spark (none in production) also re-arms by itself a rule whose arm expired behind congestion, with at most five attempts, counted afresh after a later push replaces the rule's retry state, and reports the attempts in the `yuzu.guardian_arm_retries` tag (server gauge `yuzu_fleet_guardian_arm_retries`; see `guaranteed-state.md`).
 
 `yuzu_fleet_guardian_io_ceiling_reporting` counts agents that sent any `yuzu.guardian_io_*` tag, and `yuzu_fleet_guardian_io_ceiling_tag_rejected` counts refused values of any of them, the six capacity tags included.
 
@@ -197,8 +229,8 @@ This build is supported in a fresh deployment only, where every writer runs it (
 - **A replace can drop a staged credential.** A `PUT` that carries a credential, or that moves the connection to `none`, discards the staged credential, moves `next_revision` and writes
   `staged_credential=dropped` in its audit row; its reply does not say so. A `PUT` that keeps the stored credential keeps the staged one.
 - **A stage opens the current credential first.** It is refused `409` `current_unusable`, with nothing staged, when the
-  current credential is missing, does not open or was sealed for another destination than the connection names. Rule out a key rotation
-  that this server did not see, then replace the connection with its credential to recover; a stage does not repair a damaged current credential, and a promote of a credential staged
+  current credential is missing, does not open or was sealed for another destination, CA bundle or set of key pins than the connection names. Rule out a key rotation
+  that this server did not see, check the host, the token endpoint, the CA bundle and the key pins against a trusted source, then replace the connection with its credential to recover; a stage does not repair a damaged current credential, and a promote of a credential staged
   earlier does when the current one is missing or does not open.
 - **The reply and the audit row carry the numbers the call committed.** A stage, promote or discard answers with the
   connection, or with only `id`, `revision` and `next_revision` when another call changed it first or it could not be read
@@ -246,13 +278,71 @@ section of this page): every writer runs this build. What it does:
 - **Limits.** One test per connection in 60 seconds and two at once in a server process, held in memory (a
   restart clears them). Refusals: `429` `test_too_soon` and `503` `test_busy`, both with `Retry-After`; an unexpected error answers `503` `test_failed`, also with `Retry-After`. Any other
   scheme answers `409` `test_not_supported`.
-- **Step-up.** The step-up table classifies the route `kRequired`, so the central check gates 60
-  routes (58 ordinary rows and the 2 factor-credential rows). `OutboundConnection:Write` and MFA step-up on a
+- **Step-up.** The step-up table classifies the route `kRequired`, so the central check gates 61
+  routes (59 ordinary rows and the 2 factor-credential rows). `OutboundConnection:Write` and MFA step-up on a
   browser session are needed; an API token is not asked for MFA. There is no MCP tool and no second approver.
 - **A new audit action** `outbound.connection.credential.test`: an `attempted` row, then `success` for `ok` and
   `failure` for the other results, with ` test_result=` and ` status_class=` in the detail. A delete of a
   connection that held a credential writes `credential=removed` in its `attempted` and `success` rows.
 - **One new OpenAPI operation.** The document has `postOutboundConnectionsByIdCredentialTest`, typed.
+
+## Behaviour change: an outbound connection can carry TLS trust settings (REST and MCP read)
+
+An outbound connection can name the certificate authorities it trusts, the server keys it accepts and the
+lowest TLS version it speaks (`tls` on `POST` and `PUT /api/v1/outbound/connections`). See [TLS trust
+settings](outbound-connections.md#tls-trust-settings) and [the connection
+reference](../outbound-connections.md#tls-trust-settings). Only publicly addressed destinations are
+admitted, whatever the settings say, so a CA bundle is for a vendor at a public address whose chain ends in a
+root outside the system store; a vendor on an internal address stays unreachable.
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics
+section of this page): every writer runs this build. What it does:
+
+- **Schema version 5 of `outbound_connection_store`.** The table `connection_tls` holds one row for a
+  connection that has settings: `ca_pem`, `spki_pins` (one comma-joined text) and `min_version`
+  (`1.2` or `1.3`, checked), with a check that a row never holds only defaults, and a foreign key to
+  `connection` that cascades on delete. A connection without settings has no row. The server reads the table
+  at start and refuses to start without it. A row that cannot be read back in its canonical form is a failed
+  read, never an empty answer. A database dump holds the settings in the clear: they are public data.
+- **A CA bundle is the only trust for its connection.** The operating system's trust store is not used for
+  it, so the bundle must hold the root that the vendor's chain ends in, and a server that the store would
+  refuse is accepted when the bundle trusts it. Pins are checked in addition to the
+  chain and the host name, and judge the server's own certificate only. The floor is `1.2` or `1.3`; nothing
+  lower can be stored or used. No certificate expiry is warned of, and revocation is not checked.
+- **A change to the bundle or the pins needs the credential.** The sealed credential carries a digest of the
+  bundle and the pins when either is set. A replace that changes them without a credential is `400`
+  `credential_required`; with one, a staged next credential is dropped, as for a change of host, so add the
+  vendor's next key before the vendor uses it, while the credential is at hand. The same certificates in
+  another order, or one of them twice, are a change of the bundle. A change of
+  the floor alone keeps the credential. A connection with no bundle and no pins seals its credential as a
+  connection without settings does. A row whose bundle or pins differ from the sealed ones, whichever way they
+  differ, is refused: a send answers `credential_mismatch`, a stage `409` `current_unusable`, and a promote
+  or a test `409` `next_unusable`. After an edit outside the API the requests the sender claims end `dead` and
+  need a `replay`; check the bundle and the pins against a trusted source before the credential is sent
+  again (see the [runbook](../outbound-runbook.md#before-you-send-the-credential-again)). With scheme `none`
+  nothing is sealed, so a direct database edit of the settings is not detected.
+- **A replace must state `tls`** for a connection that has settings: the object, or `null` to remove it.
+  Leaving it out is `409` `tls_required`. A body with an object that sets nothing is `400` `bad_tls`; other
+  faults in `tls` are `400` `bad_body` with fixed text.
+- **A refusal is "not sent".** A certificate that fails the bundle, the host name or a pin, a server below the
+  floor, or settings that cannot be applied end the attempt before any request byte is written. The request
+  waits in `retry_wait` with the reason `not_sent` and is tried again, until it is delivered or expires. See the
+  [runbook](../outbound-runbook.md#a-vendors-certificate-is-refused).
+- **The token endpoint.** An `oauth2_client_credentials` connection uses all its settings for a token endpoint
+  at the connection's host and port, and the floor only for any other, so a bundle and pins do not protect
+  the client secret at a token endpoint on another host or port. The cached token is dropped when any
+  setting changes, and the test of a staged credential follows the same rule.
+- **Reads and audit.** The REST view returns `tls`: `null`, or `{ca_pem, ca_certificates, spki_pins,
+  min_version}`; `ca_certificates` is read-only, so a client that reads a connection and replaces it must
+  leave it out of `tls` (it is `400` `bad_body` otherwise). The MCP reads return `null` or `{custom_ca,
+  spki_pins, min_version}`: the certificates and the pins are read over REST. The create, update, delete,
+  pause and resume audit rows carry `tls=none` or `tls=ca:<n>,pins:<n>,min:<v>,trust:<16 hex digits>`
+  (`trust:unknown` when the digest cannot be computed) after the authentication fields, and an update
+  that changes them adds `tls_before=...`; no certificate or pin is audited. A client that checks the fields
+  of a connection should tolerate `tls`.
+- **Nothing else is added.** No route, permission, step-up row, metric or flag. The body limit of the
+  connection routes stays 96 KiB.
+- **To do.** Keep a spare pin before a vendor renews with a new key (a pin is the key, not the certificate).
+  Send `tls` on every replace of a connection that has it.
 
 ## ⚠️ Breaking: outbound connections refuse a client secret in a clear field and a host label over 63 bytes (REST)
 
@@ -412,7 +502,8 @@ The server now runs two extra background threads, on the leader only: the outbou
 - **Pack changes:** a changed pack digest or definition ends queued requests `dead` (`pack_changed`), and
   a repeat of a caller key first used under another digest answers `key_conflict` until at least
   210 days after the first request ended: check what the first request did before using a new key, or the
-  vendor can get a second record. The shipped
+  vendor can get a second record. A queued request is sent only if its pack's digest matches the one it
+  was made against. The server accepts packs that state registry version 6 or 7. The shipped
   ServiceNow pack states registry version 6, which is part of its digest: see
   [the ServiceNow pack](../outbound-servicenow-pack.md).
 
@@ -743,6 +834,38 @@ both. There is no schema change, flag or configuration. See
 [outbound connections](outbound-connections.md#panel).
 
 - **One new OpenAPI operation.** The document gains `getOutboundConnectionsHealth`, typed. No existing `operationId` changed, so a generated client only gains one method.
+
+## Additive: outbound requests can be submitted in a batch (REST and MCP)
+
+An administrator can queue many outbound requests in one call: `POST /api/v1/outbound/requests/batch` takes up
+to 100 items, and the MCP tool `submit_outbound_request_batch` takes up to 25 behind one approval ticket. Each
+item becomes an ordinary request with its own result. The batch has no flag or configuration of its own. See
+[outbound requests](outbound-requests.md#submitting-many-requests-at-once).
+
+- **Not one transaction.** The items are queued one at a time, in order. A fault of the item itself refuses
+  that item and the next is tried; a fault of the server, a lost commit, the 15 second limit or a stopping server stops the
+  batch, and the items not yet queued are `not_attempted` (`unknown` for the item whose commit was lost). A queued item stays queued. Read the entry of each item, not
+  the status alone. Over MCP the approval is spent even when the batch stops part way, so sending the batch
+  again needs a new approval; a stored item then answers `existing`. Send the same payloads with the same caller keys.
+- **Every item needs a `caller_key`**, which is optional on a single REST submit, and no two items may share
+  the same connection, definition and caller key.
+- **Limits.** A REST body of at most 1 MiB and 5,000 JSON values (its own body-cap class,
+  `outbound_requests_batch`; a single submit body is capped at 1,000), names and values of all variables of all
+  items together of at most 1 MiB, and one lifetime for every item. The queue limits are those of single
+  submits, checked for each item.
+- **Rights and checks.** `OutboundRequest:Execute`, the single submit's checks in the same order, and MFA step-up
+  on a browser session (59 ordinary rows and the 2 factor-credential rows, 61 routes).
+  An API token without an MCP tier that holds the permission can submit a batch without MFA or an approval: protect it like an
+  administrator credential. Over MCP the approver must hold `OutboundRequest:Execute`. The `remediation` text of the
+  `403` that a supervised MCP token gets on the REST routes names both MCP tools; a client should not match on that text.
+- **Audit.** A new action, `outbound.request.submit_batch`, writes an `attempted` row before the first item and
+  a closing `success` or `failure` row with the counts. A `failure` on that row does not mean that nothing was
+  queued. Each item that passes the service's checks writes the `outbound.request.submit` rows of a single submit, with `item=N/M` in the detail.
+  The metric `yuzu_server_outbound_submit_refused_total{reason}` counts each refused item under its reason.
+- **The API rate limit** counts a batch call once.
+- **OpenAPI.** The operation is `postOutboundRequestsBatch`, typed.
+- **MCP.** The tool is `submit_outbound_request_batch`. It is held for an approval ticket at the
+  supervised tier, and its step-up row is pending as the single submit's is (the MCP step-up table has 102 rows).
 
 ## Behaviour change: outbound request reads cover the caller's own requests, and `OutboundRequestAll:Read` covers every submitter's
 
@@ -1838,7 +1961,7 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 
 ## Additive: Guardian Baselines can be deployed and deleted over REST and MCP
 
-**What changed.** `POST /api/v1/guaranteed-state/baselines/{baseline_id}/deploy` (`postGuaranteedStateBaselinesByBaselineIdDeploy`) and `DELETE /api/v1/guaranteed-state/baselines/{baseline_id}` (`deleteGuaranteedStateBaselinesByBaselineId`), and the MCP tools `deploy_guardian_baseline` and `delete_guardian_baseline`, run the operation the dashboard Deploy, Re-deploy and Delete buttons run. A deploy stores the Baseline's members as the set agents enforce, raises the policy generation and pushes to every connected agent; the delete of a deployed Baseline does the same withdrawal, so the Guards only that Baseline delivers stop being enforced once the fleet converges. Both carry these controls. `acknowledge_empty_rule_set` must be `true` for a deploy of a Baseline with no enabled member an agent can arm, and for the delete of a deployed Baseline (a body field on the REST deploy, a query parameter on the REST `DELETE`, an argument on the tools); without it the request is refused (`400`, MCP `-32602`) and nothing is changed. `If-Match` (MCP `if_match`) is optional: with it the call applies only to that version of the Baseline (`412` or `-32602` otherwise), and without it the operation still compares the version of the Baseline it read itself. That version token (`updated_at`) covers the Baseline row and does not move when a Guard is edited, enabled, disabled or deleted. On MCP, `delete_guardian_baseline` needs an approval ticket at the supervised tier, and `deploy_guardian_baseline` needs one unless every member Guard, enabled or not, is in `audit` mode and, for a redeploy, so is every previously deployed member the deploy drops (a Baseline with no member counts as observe-only when it drops no such member). A deploy ticket is bound to the call's arguments and to the member state digest the approver sees as `member_state_sha256`: each member's rule id, enabled flag, enforcement mode and Guard version, a hash of its definition, and the dropped previous members. It is not bound to the Baseline's version token, so a rename or a description edit after the approval does not void it, and a member or Guard content change does. A delete ticket is bound to the Baseline's id, lifecycle, version token, a digest of its deployed snapshot and its name. The approver needs `GuaranteedState:Push` (deploy) or `GuaranteedState:Delete` (delete). The REST routes take no ticket and refuse a credential that carries an MCP tier (`403`; the MCP tools are that credential's path); both are MFA step-up gated (`kRequired`), so the step-up list in [REST API](rest-api.md#step-up-envelope-on-high-risk-endpoints) has 60 routes (58 ordinary rows plus the 2 factor-credential rows). The answer carries `fan_out` (`dispatched`, `not_dispatched`, `deferred`, or `not_applicable` for the delete of a draft) and `agents`; for `not_dispatched` and `deferred` the agents converge only once the policy generation was raised. A lost connection after the write statement was sent is reported as an unconfirmed outcome (`503`, MCP `-32603`, no retry hint), and a ticketed MCP call has then spent its approval. The OpenAPI document has two more operations (340, 338 of them typed) and the MCP server has 277 tools.
+**What changed.** `POST /api/v1/guaranteed-state/baselines/{baseline_id}/deploy` (`postGuaranteedStateBaselinesByBaselineIdDeploy`) and `DELETE /api/v1/guaranteed-state/baselines/{baseline_id}` (`deleteGuaranteedStateBaselinesByBaselineId`), and the MCP tools `deploy_guardian_baseline` and `delete_guardian_baseline`, run the operation the dashboard Deploy, Re-deploy and Delete buttons run. A deploy stores the Baseline's members as the set agents enforce, raises the policy generation and pushes to every connected agent; the delete of a deployed Baseline does the same withdrawal, so the Guards only that Baseline delivers stop being enforced once the fleet converges. Both carry these controls. `acknowledge_empty_rule_set` must be `true` for a deploy of a Baseline with no enabled member an agent can arm, and for the delete of a deployed Baseline (a body field on the REST deploy, a query parameter on the REST `DELETE`, an argument on the tools); without it the request is refused (`400`, MCP `-32602`) and nothing is changed. `If-Match` (MCP `if_match`) is optional: with it the call applies only to that version of the Baseline (`412` or `-32602` otherwise), and without it the operation still compares the version of the Baseline it read itself. That version token (`updated_at`) covers the Baseline row and does not move when a Guard is edited, enabled, disabled or deleted. On MCP, `delete_guardian_baseline` needs an approval ticket at the supervised tier, and `deploy_guardian_baseline` needs one unless every member Guard, enabled or not, is in `audit` mode and, for a redeploy, so is every previously deployed member the deploy drops (a Baseline with no member counts as observe-only when it drops no such member). A deploy ticket is bound to the call's arguments and to the member state digest the approver sees as `member_state_sha256`: each member's rule id, enabled flag, enforcement mode and Guard version, a hash of its definition, and the dropped previous members. It is not bound to the Baseline's version token, so a rename or a description edit after the approval does not void it, and a member or Guard content change does. A delete ticket is bound to the Baseline's id, lifecycle, version token, a digest of its deployed snapshot and its name. The approver needs `GuaranteedState:Push` (deploy) or `GuaranteedState:Delete` (delete). The REST routes take no ticket and refuse a credential that carries an MCP tier (`403`; the MCP tools are that credential's path); both are MFA step-up gated (`kRequired`), so the step-up list in [REST API](rest-api.md#step-up-envelope-on-high-risk-endpoints) has 61 routes (59 ordinary rows plus the 2 factor-credential rows). The answer carries `fan_out` (`dispatched`, `not_dispatched`, `deferred`, or `not_applicable` for the delete of a draft) and `agents`; for `not_dispatched` and `deferred` the agents converge only once the policy generation was raised. A lost connection after the write statement was sent is reported as an unconfirmed outcome (`503`, MCP `-32603`, no retry hint), and a ticketed MCP call has then spent its approval. The OpenAPI document has two more operations (340, 338 of them typed) and the MCP server has 277 tools.
 
 **Who is affected.** Callers of the new routes and tools: a deploy needs a global `GuaranteedState:Push` grant and a delete a global `GuaranteedState:Delete` grant (a grant held only through a management group, and a service-scoped API token, are refused with `403`), the MCP tools need the supervised tier, and a cookie session needs a fresh MFA proof on the REST routes. An MCP caller of `deploy_guardian_baseline` or `delete_guardian_baseline` receives `-32006` and an `approval_id` where a ticket is needed. A SIEM rule or works-council report that selects Guardian audit rows sees `guaranteed_state.baseline.deploy` and `guaranteed_state.baseline.delete` rows with `result=attempted` from the REST routes and the MCP tools (the dashboard writes none), and `denied` rows for refusals. A generated client has the two new operations and their `operationId` values.
 
@@ -4078,14 +4201,14 @@ The agent now creates an empty file `guardian_boot_epoch.lock` in its `--data-di
 
 **What changed.** This is an agent change. The agent holds an acknowledgment application per policy push and reports a policy generation only once that application has no unresolved arm. Before this release every push replaced the open application, so a delta push (`full_sync=false`) that named only some rules forgot the pending arm, retained wedge or drained failure of every rule it left out. The generation could then be acknowledged while an omitted rule was still unarmed, with nothing left to retry it. Now a delta carries the unresolved outcome of each rule it does not name into the new application, and the following differ:
 
-- **The generation stays held.** While a carried rule is unresolved the agent does not acknowledge the generation. On an agent that enforces through the Spark engine (`prefer_spark=true`), a carried arm failure or wedge also keeps counting in `yuzu.guardian_arm_failed` (fleet gauge `yuzu_fleet_guardian_arm_failed`). A carried synchronous failure holds the generation without being counted there, and at the default `prefer_spark=false` the agent emits no arm gauge at all. Only a full push, or a delta that names the rule, replaces the carried entry. Repeating the same delta does not retry it.
+- **The generation stays held.** While a carried rule is unresolved the agent does not acknowledge the generation. On an agent that enforces through the Spark engine (`prefer_spark=true`), a carried arm failure or wedge also keeps counting in `yuzu.guardian_arm_failed` (fleet gauge `yuzu_fleet_guardian_arm_failed`). A carried synchronous failure holds the generation without being counted there, and at the default `prefer_spark=false` the agent emits no arm gauge at all. A full push, or a delta that names the rule, replaces the carried entry. Repeating the same delta does not retry it. The exception is an arm that ended on congestion expiry: the agent retries it itself (at most five attempts per rule, and never a failed boot re-arm), and a retry that arms the rule ends the entry.
 - **No automatic full push follows.** The REST and MCP push endpoints do not bump the policy generation (a rule create, update or delete does, and the heartbeat reconcile then re-pushes the trailing agent), so a delta at the generation the agent already holds is not followed by a heartbeat reconcile. To retry a carried failure, send a full push (after fixing any store write fault the agent log reports, because a full push can fail partway while one persists; see below): `POST /api/v1/guaranteed-state/push` with `{"full_sync": true}` and a `scope` covering every agent the delta reached (or the MCP tool `push_guardian_rules` with `full_sync`), as in [Guaranteed State](guaranteed-state.md#4-push-to-agents). At the default `prefer_spark=false` no per-agent signal names the affected agents (see below), so the scope of the delta that carried the hold is the one to use. A full push first tears down every legacy Guard on the agent (at the default `prefer_spark=false`; on a Spark-enforcing agent a healthy, unchanged rule is left alone) and then re-applies the rules it carries, so it disturbs every agent in its scope, not only the affected ones. It reaches only agents that are connected when it is sent: the `202` response counts the agents it was queued to, and an agent that is disconnected, or connected to another server replica, is not in that count; if it already holds the server's generation it is not reconciled when it returns, because this push bumps no generation, so send the full push again once the agent is connected to the server that handles it. The `202` does not report whether an agent applied the push; the evidence is each agent's own `Guardian: apply_rules ok (... failed=N ...)` log line for that push. A missing line does not by itself mean the push failed partway: it is also missing when the push was refused or rejected, when the agent runs at a log level above info, and, with `prefer_spark=true`, when the push was suppressed as an identical retry. A failed store write is logged as a `KvStore::set` error. If, at log level info, that error appears between the push's `Received command: plugin=__guard__, action=push_rules` line and the next `Received command` line (or the end of the log), and no `apply_rules ok` line appears in that window, a rule write failed (other store writers can log the same error, including inside that window, so confirm it is the push's own rule write): that rule and the rules after it were not re-armed, and a full push at a generation the agent already holds is not followed by an automatic resend. If the `apply_rules ok` line did print, the push completed and only the generation write failed, so the agent keeps its previous generation. Fix the store fault, then, if a rule write failed, send the full push again. Re-deploying a Baseline that delivers the rule also retries it: it bumps the generation and sends a full push to the agents connected to the server that handles the deploy, and unlike a REST or MCP push the heartbeat reconcile then re-pushes an agent that still trails (against a persisting store fault that agent is re-pushed, and torn down, again at each reconcile); a wedged rule is the exception: it stays held until its hung call returns or another exit in flip gate AC-1 applies (a full push that drops the rule, an edit that changes its watch target, or an agent restart, each with AC-1's conditions). Deleting a deployed Baseline also bumps the generation and sends a full push, but it withdraws every Guard that no other deployed Baseline delivers, so it is not a repair: a rule withdrawn that way is no longer enforced, and the hold on it ends because the rule is no longer pushed, not because it armed. Deleting a Baseline that was never deployed changes nothing on agents.
 - **A failure with no rule id is inherited, on the legacy path too.** A full push whose rule-key sweep, key delete or teardown fails, a push that cannot persist a rule, and a push interrupted by an exception used to be forgotten by the next delta, which then acknowledged the generation. The failure is now inherited by later deltas and cleared only by a full push whose steps all succeed. This applies at the default `prefer_spark=false`, so it changes behaviour on agents that do not enforce through the Spark engine.
 - **Boot re-arm failures keep their identity.** A failed start-up re-arm is recorded against its rule, so an unrelated delta no longer clears `yuzu.guardian_boot_rearm_unresolved`, except when the boot application could not be opened (see the residual below). A delta that names the rule clears it only when it arms the rule cleanly and nothing else is still unresolved or inherited. Only a full push now counts toward the boot catch-up back-off, so a stream of unrelated deltas neither extends nor refreshes it. A known residual remains: if the agent could not open its boot application (an allocation failure at start-up) and a boot re-arm also failed, the failure has no identity to carry, so the first later clean push, even an unrelated delta, clears the flag while that rule stays unarmed. It is live at the default `prefer_spark=false` (see AC-13 in the Spark flip gate). No in-product signal marks it, because the flag has cleared: the only trace is the agent's start-up log (`Guardian: rule '<id>' failed to re-arm (...)` and `N cached rule(s) failed to re-arm at boot`), and a restart re-runs the boot re-arm pass over the cached rules, which arms the rule only if the cause has cleared.
 - **A push that names the same rule id twice is rejected** before anything is changed. Rule ids are the primary key of the server's rule table, so only a hand-built push is expected to contain one.
 - **An allocation failure after the agent has begun applying a push** now leaves the application latched instead of acknowledgeable.
 
-**Who notices.** Operators who push deltas through the REST or MCP endpoints, and anyone watching `yuzu.guardian_arm_failed`. A push to either endpoint without `full_sync` is a delta, because `full_sync` defaults to `false`. The dashboard's Baseline deploy, the delete of a deployed Baseline, and the heartbeat reconcile of an agent that trails the server's generation send full pushes and are not affected. The gauge used to reset on every replacement; it can now hold at a nonzero value across omitting deltas until a full push or a push naming the rule replaces it (a wedge whose hung call is still outstanding is re-observed and counted again). That includes an entry that no longer reflects the rule's true state (a wedge adopted or settled before the agent retained it, the flip gate's AC-15), so a sustained `1` can persist for a rule that has since armed. The wedge suppress budget has always restarted on every replacement; what is new is that a carried hold survives the replacement, so alternating deltas and full pushes leave a hold with no elapsed-time bound. See [Guaranteed State](guaranteed-state.md) and the Spark flip gate (AC-11, AC-15).
+**Who notices.** Operators who push deltas through the REST or MCP endpoints, and anyone watching `yuzu.guardian_arm_failed`. A push to either endpoint without `full_sync` is a delta, because `full_sync` defaults to `false`. The dashboard's Baseline deploy, the delete of a deployed Baseline, and the heartbeat reconcile of an agent that trails the server's generation send full pushes and are not affected. The gauge used to reset on every replacement; it can now hold at a nonzero value across omitting deltas until a full push or a push naming the rule replaces it, or the agent's own retry of a congestion expiry arms the rule (a wedge whose hung call is still outstanding is re-observed and counted again). That includes an entry that no longer reflects the rule's true state (a wedge adopted or settled before the agent retained it, the flip gate's AC-15), so a sustained `1` can persist for a rule that has since armed. The wedge suppress budget has always restarted on every replacement; what is new is that a carried hold survives the replacement, so alternating deltas and full pushes leave a hold with no elapsed-time bound. See [Guaranteed State](guaranteed-state.md) and the Spark flip gate (AC-11, AC-15).
 
 **What you will see.**
 
@@ -4559,7 +4682,7 @@ the session store it uses to end the account's sessions the same way.
 
 ## ⚠️ Breaking: the OpenAPI document is larger and typed, every operation has an `operationId`, and there is a `/swagger` page
 
-**What changed.** `GET /api/v1/openapi.json` now gives 344 of its 346 operations a success response with a content block (the previous release's document listed 241 operations and did so for 14), and every operation carries an `operationId` (the earlier document had none; the stored-definition execute route is `postInstructionsByIdExecute`). The document also lists 110 operations that the previous release's document did not, among them `GET /config`, `PUT /config/{key}`, `POST /workflows/{id}/execute` (`postWorkflowsByIdExecute`) and `GET`, `PUT` and `DELETE /dex/score-policy`; all 110 are typed. Five operations the previous release's document listed (`GET /tar/capture-sources`, `GET /tar/process-tree`, `GET /tar/retention-paused`, `POST /tar/retention-paused/purge` and `POST /result-sets/from-tar-query`) are no longer listed. The default form of the document, which is also what the MCP resource `yuzu://openapi` serves, grew from about 314 KB (the previous release, v0.14.1) to about 670 KB as served. A second form, `GET /api/v1/openapi.json?guides=true` (the value must be exactly `true` or `1`), adds a prose guide to each of the 50 tag groups. The MCP resource and the discover tools never serve the guide form, short of a build defect. A new dashboard page, `/swagger`, renders the guide form in the browser. Both the route and the page need `Infrastructure:Read`, and the page has no navigation entry. The default form is re-serialised by the server, so its key order and whitespace differ from the guide form. Making the document typed changes the description of the API, not a route, request or response (the routes this release adds and the behaviour it changes are described in their own sections of this document), so the version rule in `docs/api-versioning-policy.md`, which governs routes and fields, does not call for a new version on account of the typing. It is marked Breaking because a generated client, a byte-for-byte pin of the document or a size-limited context stops working as before. <!-- cutover-ok: the note of a released build; the edit moves the operation counts only -->
+**What changed.** `GET /api/v1/openapi.json` now gives 345 of its 347 operations a success response with a content block (the previous release's document listed 241 operations and did so for 14), and every operation carries an `operationId` (the earlier document had none; the stored-definition execute route is `postInstructionsByIdExecute`). The document also lists 111 operations that the previous release's document did not, among them `GET /config`, `PUT /config/{key}`, `POST /workflows/{id}/execute` (`postWorkflowsByIdExecute`) and `GET`, `PUT` and `DELETE /dex/score-policy`; all 111 are typed. Five operations the previous release's document listed (`GET /tar/capture-sources`, `GET /tar/process-tree`, `GET /tar/retention-paused`, `POST /tar/retention-paused/purge` and `POST /result-sets/from-tar-query`) are no longer listed. The default form of the document, which is also what the MCP resource `yuzu://openapi` serves, grew from about 314 KB (the previous release, v0.14.1) to about 670 KB as served. A second form, `GET /api/v1/openapi.json?guides=true` (the value must be exactly `true` or `1`), adds a prose guide to each of the 50 tag groups. The MCP resource and the discover tools never serve the guide form, short of a build defect. A new dashboard page, `/swagger`, renders the guide form in the browser. Both the route and the page need `Infrastructure:Read`, and the page has no navigation entry. The default form is re-serialised by the server, so its key order and whitespace differ from the guide form. Making the document typed changes the description of the API, not a route, request or response (the routes this release adds and the behaviour it changes are described in their own sections of this document), so the version rule in `docs/api-versioning-policy.md`, which governs routes and fields, does not call for a new version on account of the typing. It is marked Breaking because a generated client, a byte-for-byte pin of the document or a size-limited context stops working as before. <!-- cutover-ok: the note of a released build; the edit moves the operation counts only -->
 
 **Who is affected.** Anyone who generates a client from the document (typed return types, renamed methods and a changed security-scheme model can break generated code), anyone who compares or hash-pins the document byte for byte, and any agentic worker that reads `yuzu://openapi` into its context.
 

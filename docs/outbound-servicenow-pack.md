@@ -7,8 +7,8 @@ embedded in the server at build time. It declares **guarantee class D** (`none`)
 look a record up or de-duplicate by key, so every ambiguous send waits for an operator.
 
 Background: [outbound connections](outbound-connections.md), [outbound requests](outbound-requests.md),
-[operator runbook](outbound-runbook.md). The pack is at `version` 3 and is written for registry
-version 6. It declares no `throttle` key, so no request budget is read from response headers; a
+[operator runbook](outbound-runbook.md). The pack is at `version` 3 and states registry
+version 6, one of the versions the server accepts. It declares no `throttle` key, so no request budget is read from response headers; a
 `Retry-After` header on any answer is read, and a throttle answer holds the connection's quota
 group ([`outbound-quota-groups.md`](outbound-quota-groups.md)). A request queued
 under other pack bytes (another digest) ends `dead`, reason `pack_changed`: the digest covers the whole

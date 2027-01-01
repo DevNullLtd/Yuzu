@@ -71,6 +71,41 @@ const char* sender_pack_json() {
 })json";
 }
 
+/// A pack whose rules read conditions: a class D mutation and a class C one with the same rules.
+std::string conditions_pack_json() {
+    const auto mutation = [](std::string_view id, std::string_view body, std::string_view cls) {
+        return std::string{R"json({"id": ")json"} + std::string{id} +
+               R"json(", "effect": "mutation", "method": "post", "path_segments": ["api", ")json" +
+               std::string{id} + R"json("],
+    "variables": [{"name": "title", "type": "string", "data_class": "operational", "max_len": 200}],
+    "body_template": )json" +
+               std::string{body} + R"json(,
+    "rules": [{"status_lo": 200, "status_hi": 200, "outcome": "delivered",
+               "when": [{"count": {"list": "/items", "field": "/state", "equals": "failed"},
+                         "op": "eq", "value": 0}]},
+              {"status_lo": 200, "status_hi": 200, "outcome": "ambiguous",
+               "when": [{"count": {"list": "/items", "field": "/state", "equals": "failed"},
+                         "op": "gt", "value": 0}]}],
+    "guarantee": )json" +
+               std::string{cls} + "}";
+    };
+    return R"json({
+  "pack_format": 1, "registry_version": 7, "name": "conditions_api", "version": 1,
+  "definitions": [)json" +
+           mutation("create_record", R"json({"title": {"$var": "title"}})json",
+                    R"json({"class": "none"})json") +
+           "," +
+           mutation("create_checked",
+                    R"json({"title": {"$var": "title"}, "ref": {"$wire_key": true}})json",
+                    R"json({"class": "probe_reconcile", "body_pointer": "/ref",
+                  "probe": "find_record", "settle_delay_seconds": 30, "on_absent": "hold"})json") +
+           R"json(,
+   {"id": "find_record", "effect": "read", "method": "get", "path_segments": ["api", "records"],
+    "query": [{"name": "filter", "value": {"$key_filter": "ref"}}],
+    "matches": {"result_pointer": "/result", "key_pointer": "/ref"}}]
+})json";
+}
+
 /// A pack that declares the headers that carry its budget: the count left in the window and the
 /// time the window ends, as epoch seconds. `scope` is "group" or "definition". It has two
 /// definitions, so a budget shared by both and one kept per definition can be told apart.
@@ -173,7 +208,7 @@ DefinitionCatalogue make_catalogue() {
     for (const std::string& text :
          {std::string{sender_pack_json()}, budget_pack_json("budget_api", "group"),
           budget_pack_json("budget_def_api", "definition"), std::string{probe_pack_json()},
-          probe_budget_pack_json()}) {
+          probe_budget_pack_json(), conditions_pack_json()}) {
         auto pack = parse_pack(text);
         if (!pack)
             throw std::runtime_error("fixture pack refused at " + pack.error().where);
@@ -439,6 +474,8 @@ struct Rig {
                           {"probe_api", "find_record"},        {"probe_api", "create_ref"},
                           {"probe_api", "find_ref"},           {"probe_api", "create_strict"},
                           {"probe_api", "find_strict"}};
+        for (const char* id : {"create_record", "create_checked", "find_record"})
+            c.spec.allowed.push_back({"conditions_api", id});
         backend.conn = c;
         backend.queue.push_back(record());
         SenderDeps deps{backend,
@@ -2099,6 +2136,45 @@ TEST_CASE("sender: an unclear send of a class C mutation opens its check and sen
     CHECK_FALSE(settle.duplicate_found);
     CHECK((settle.reason == "ambiguous_send" || settle.reason == "sender_exception"));
     CHECK(rig.backend.releases.empty());
+}
+
+TEST_CASE("sender: a success a condition cannot be read from is not recorded as delivered",
+          "[outbound_sender]") {
+    const char* id = "create_record";
+    const char* body = "";
+    auto probe = ProbeStep::None;
+    SECTION("a list that is not a list") {
+        body = R"({"items":"x"})";
+    }
+    SECTION("a body that is not JSON") {
+        body = "<html>";
+    }
+    SECTION("a rule that calls it ambiguous") {
+        body = R"({"items":[{"state":"failed"}]})";
+    }
+    SECTION("a class C mutation opens its check") {
+        id = "create_checked";
+        body = R"({"items":"x"})";
+        probe = ProbeStep::Open;
+    }
+    Rig rig;
+    rig.backend.queue = {rig.pack_record("conditions_api", id)};
+    rig.transport.result = definite(200, body);
+    CHECK(rig.tick() == 1);
+    CHECK(rig.tick() == 0);
+    CHECK(rig.transport.sends == 1);
+    REQUIRE(rig.backend.settles.size() == 1);
+    CHECK(rig.backend.settles[0].to == S::NeedsResolution);
+    CHECK(rig.backend.settles[0].reason == "ambiguous_send");
+    CHECK(rig.backend.settles[0].probe == probe);
+    // The same definition, with an answer that can be read.
+    Rig clean;
+    clean.backend.queue = {clean.pack_record("conditions_api", id)};
+    clean.transport.result = definite(200, R"({"items":[{"state":"ok"}]})");
+    CHECK(clean.tick() == 1);
+    REQUIRE(clean.backend.settles.size() == 1);
+    CHECK(clean.backend.settles[0].to == S::Delivered);
+    CHECK(clean.backend.settles[0].reason == "delivered");
 }
 
 TEST_CASE("sender: a mutation of any other class opens no check",
@@ -4284,4 +4360,126 @@ TEST_CASE("sender: a check whose leadership is lost before the settle records on
     CHECK(rig.backend.settles.empty());
     REQUIRE(rig.backend.late.size() == 1);
     CHECK(rig.backend.late[0].second == "probe_found_none");
+}
+
+// --- the TLS trust settings of the connection ---------------------------------------------------
+
+namespace {
+
+/// A throwaway root certificate authority, used only to give the settings a bundle that parses.
+constexpr const char* kTlsTestRoot =
+    "-----BEGIN CERTIFICATE-----\n"
+    "MIIBlDCCATmgAwIBAgIUf4uFJee9dWPuhk8bZVQWq5OZ+howCgYIKoZIzj0EAwIw\n"
+    "FjEUMBIGA1UEAwwLVGVzdCBSb290IEQwIBcNMjYxMjMwMTYzMDA3WhgPMjEyNjEy\n"
+    "MDYxNjMwMDdaMBYxFDASBgNVBAMMC1Rlc3QgUm9vdCBEMFkwEwYHKoZIzj0CAQYI\n"
+    "KoZIzj0DAQcDQgAEAYA0EHODmoLP5CGaOTlWFyq3j62+FINABFsiBWYws2FDzcI9\n"
+    "DRW0W4ZwRnvtDNRsFff0XpQKNySGzSesafvYoqNjMGEwHQYDVR0OBBYEFJ2dnjho\n"
+    "3VoB7ChHBPXEp9ZaFQByMB8GA1UdIwQYMBaAFJ2dnjho3VoB7ChHBPXEp9ZaFQBy\n"
+    "MA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEGMAoGCCqGSM49BAMCA0kA\n"
+    "MEYCIQCY0cuVTsD3BRlWs4sAQmmcRiKpetCBWwsWQy7rhg3C5QIhANnTkbXsVXmZ\n"
+    "aQ+CptxgnIBFP4A/Rabq57BqVcRAZmMq\n"
+    "-----END CERTIFICATE-----\n";
+
+/// Settings with a CA bundle, two pins and a floor of 1.3.
+TlsSettings trust_settings() {
+    const auto ca = canonical_ca_bundle(kTlsTestRoot);
+    REQUIRE(ca.has_value());
+    TlsSettings settings;
+    settings.ca_pem = *ca;
+    settings.spki_pins = {std::string(43, 'A') + "=",
+                          "jEi7U4li8aavfAlW4ksvcCxZ7lywns1Vmmm6oKtjtHo="};
+    settings.min_version = TlsFloor::Tls13;
+    return settings;
+}
+
+} // namespace
+
+TEST_CASE("sender: the connection's TLS settings are on the mutation it sends",
+          "[outbound_sender][outbound_tls]") {
+    Rig rig;
+    rig.backend.conn->spec.tls = trust_settings();
+    CHECK(rig.tick() == 1);
+    REQUIRE(rig.transport.sends == 1);
+    REQUIRE(rig.transport.seen.has_value());
+    CHECK(rig.transport.seen->method == "POST");
+    CHECK(rig.transport.seen->tls == std::optional<TlsSettings>{trust_settings()});
+}
+
+TEST_CASE(
+    "sender: a connection with no TLS settings sends none, for a mutation, a read and a check",
+    "[outbound_sender][outbound_tls]") {
+    SECTION("a mutation") {
+        Rig rig;
+        CHECK(rig.tick() == 1);
+        REQUIRE(rig.transport.seen.has_value());
+        CHECK_FALSE(rig.transport.seen->tls.has_value());
+    }
+    SECTION("a read") {
+        Rig rig;
+        RequestRecord read = rig.record();
+        read.definition_id = "ping";
+        read.variables = *canonical_variable_bytes(*rig.catalogue.find("example_api", "ping"), {});
+        rig.backend.queue = {read};
+        CHECK(rig.tick() == 1);
+        REQUIRE(rig.transport.seen.has_value());
+        CHECK(rig.transport.seen->method == "GET");
+        CHECK_FALSE(rig.transport.seen->tls.has_value());
+    }
+    SECTION("a check") {
+        Rig rig;
+        rig.backend.queue = {check_of(rig)};
+        rig.transport.result = definite(200, rows_of({element(key_of())}));
+        CHECK(rig.tick() == 1);
+        REQUIRE(rig.transport.seen.has_value());
+        CHECK_FALSE(rig.transport.seen->tls.has_value());
+    }
+}
+
+TEST_CASE("sender: the connection's TLS settings are on a read and on a check",
+          "[outbound_sender][outbound_tls]") {
+    SECTION("a read") {
+        Rig rig;
+        rig.backend.conn->spec.tls = trust_settings();
+        RequestRecord read = rig.record();
+        read.definition_id = "ping";
+        read.variables = *canonical_variable_bytes(*rig.catalogue.find("example_api", "ping"), {});
+        rig.backend.queue = {read};
+        CHECK(rig.tick() == 1);
+        REQUIRE(rig.transport.seen.has_value());
+        CHECK(rig.transport.seen->method == "GET");
+        CHECK(rig.transport.seen->tls == std::optional<TlsSettings>{trust_settings()});
+    }
+    SECTION("a check of a class C mutation") {
+        Rig rig;
+        rig.backend.conn->spec.tls = trust_settings();
+        rig.backend.queue = {check_of(rig)};
+        rig.transport.result = definite(200, rows_of({element(key_of())}));
+        CHECK(rig.tick() == 1);
+        REQUIRE(rig.transport.sends == 1);
+        REQUIRE(rig.transport.seen.has_value());
+        CHECK(rig.transport.seen->method == "GET");
+        CHECK(rig.transport.seen->tls == std::optional<TlsSettings>{trust_settings()});
+    }
+}
+
+TEST_CASE("sender: a settings change between two sends reaches the second send",
+          "[outbound_sender][outbound_tls]") {
+    Rig rig;
+    rig.backend.conn->spec.tls = trust_settings();
+    CHECK(rig.tick() == 1);
+    REQUIRE(rig.transport.seen.has_value());
+    CHECK(rig.transport.seen->tls == std::optional<TlsSettings>{trust_settings()});
+    rig.backend.conn->spec.tls->spki_pins.pop_back();
+    rig.clock += 1h; // past any spacing
+    rig.backend.queue = {rig.record()};
+    CHECK(rig.tick() == 1);
+    REQUIRE(rig.transport.sends == 2);
+    REQUIRE(rig.transport.seen->tls.has_value());
+    CHECK(rig.transport.seen->tls->spki_pins.size() == 1);
+    rig.backend.conn->spec.tls.reset();
+    rig.clock += 1h;
+    rig.backend.queue = {rig.record()};
+    CHECK(rig.tick() == 1);
+    REQUIRE(rig.transport.sends == 3);
+    CHECK_FALSE(rig.transport.seen->tls.has_value());
 }

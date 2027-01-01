@@ -140,8 +140,8 @@ MUTANTS = [
         ("        return std::unexpected(ConnectionError::NextUnusable);\n    }\n\n    TrialResult out;",
          "        return std::unexpected(ConnectionError::StoreUnavailable);\n    }\n\n    TrialResult out;")]),
     ("31-lock-held-over-the-call", [
-        ("const TokenCall call = call_token_endpoint(",
-         "const TokenCall call = (std::lock_guard<std::mutex>{mu_}, call_token_endpoint)(")]),
+        ("const TokenCall call =\n        call_token_endpoint(",
+         "const TokenCall call =\n        (std::lock_guard<std::mutex>{mu_}, call_token_endpoint)(")]),
     ("32-policy-seam-ignored", [
         ("cfg_.policy.has_value() ? *cfg_.policy : next->connection.destination_policy()",
          "next->connection.destination_policy()")]),
@@ -150,7 +150,7 @@ MUTANTS = [
     ("34-deadline-doubled", [
         ("(kTokenFetchDeadline);", "(kTokenFetchDeadline) * 2;")]),
     ("35-scheme-fixed", [
-        ("cfg_.url_scheme, policy, next->credential", "\"https\", policy, next->credential")]),
+        ("cfg_.url_scheme, policy,\n", "\"https\", policy,\n")]),
     # -- the result
     ("36-token-not-ok", [
         ("call.token.has_value() ? std::string_view{\"ok\"} : fixed_failure_result(call.kind)",
@@ -201,6 +201,14 @@ MUTANTS = [
     ("48-retry-hint-lower-bound-zero", [
         ("std::chrono::ceil<std::chrono::milliseconds>(left), std::chrono::milliseconds{1},",
          "std::chrono::ceil<std::chrono::milliseconds>(left), std::chrono::milliseconds{0},")]),
+    # -- the TLS trust settings of the connection
+    # Killed by "T-TRIAL request: the TLS settings follow the token address table, as a send does".
+    ("49-trial-sends-the-connections-settings-whole", [
+        ("token_endpoint_tls(next->connection.spec), next->credential",
+         "next->connection.spec.tls, next->credential")]),
+    ("50-trial-sends-no-settings", [
+        ("token_endpoint_tls(next->connection.spec), next->credential",
+         "std::nullopt, next->credential")]),
 ]
 
 def hashes():

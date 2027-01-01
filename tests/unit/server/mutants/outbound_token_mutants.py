@@ -42,7 +42,8 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[4]
 SRC = "server/core/src"
-SOURCES = tuple(f"{SRC}/{n}.cpp" for n in ("outbound_token", "outbound_connection", "outbound_sender"))
+SOURCES = tuple(f"{SRC}/{n}.cpp" for n in ("outbound_token", "outbound_connection",
+                                           "outbound_tls", "outbound_sender"))
 TESTS = ("tests/unit/test_runner_main.cpp",) + tuple(f"tests/unit/server/{n}.cpp" for n in (
     "fake_vendor/fake_vendor", "test_outbound_token", "test_outbound_sender_token"))
 
@@ -122,7 +123,8 @@ MUTANTS = [
         ("transport.send(*request, Deadline{SteadyClock::now() + deadline});",
          "transport.send(*request, Deadline{SteadyClock::now() + kTokenFetchDeadline});")]),
     ("29-fetch-passes-a-fixed-deadline", "outbound_token.cpp", [
-        ("policy, *opened, cfg_.fetch_deadline);", "policy, *opened, kTokenFetchDeadline);")]),
+        ("token_endpoint_tls(snapshot.spec), *opened, cfg_.fetch_deadline);",
+         "token_endpoint_tls(snapshot.spec), *opened, kTokenFetchDeadline);")]),
     ("30-429-read-as-refused", "outbound_token.cpp", [
         ("if (status == 408 || status == 425 || status == 429 || (status >= 500 && status <= 599)) {",
          "if (status == 408 || status == 425 || (status >= 500 && status <= 599)) {")]),
@@ -143,6 +145,34 @@ MUTANTS = [
     ("34-call-takes-the-scheme-from-a-constant", "outbound_token.cpp", [
         ("        build_token_request(oauth, url_scheme, policy, credential.user(), credential.secret());",
          "        build_token_request(oauth, \"https\", policy, credential.user(), credential.secret());")]),
+    # -- the TLS trust settings of the connection
+    # Killed by "T-TOK tls call: the settings the caller gives are on the one request".
+    ("35-call-drops-the-settings", "outbound_token.cpp", [
+        ("    request->tls = tls;\n", "")]),
+    # Killed by the same case: the settings are the caller's, never a default.
+    ("36-call-sends-the-floor-of-nothing", "outbound_token.cpp", [
+        ("    request->tls = tls;\n", "    request->tls = std::nullopt;\n")]),
+    # Killed by "T-TOK tls source: the token request carries the connection's settings by its
+    # address" (another host must get the floor only).
+    ("37-fetch-sends-the-connections-settings-whole", "outbound_token.cpp", [
+        ("token_endpoint_tls(snapshot.spec), *opened,", "snapshot.spec.tls, *opened,")]),
+    # Killed by the same case (the connection's own endpoint must get every setting).
+    ("38-fetch-sends-no-settings", "outbound_token.cpp", [
+        ("token_endpoint_tls(snapshot.spec), *opened,", "std::nullopt, *opened,")]),
+    # Killed by "T-TOK tls source: a change to any TLS setting drops the cached token" and the
+    # sender's "a settings change under an unchanged revision fetches a new token".
+    ("39-fingerprint-ignores-the-ca", "outbound_connection.cpp", [
+        ("        append_field(out, spec.tls->ca_pem);\n", "")]),
+    ("40-fingerprint-ignores-the-pins", "outbound_connection.cpp", [
+        ("        for (const auto& pin : spec.tls->spki_pins)\n            append_field(out, pin);\n",
+         "")]),
+    ("41-fingerprint-ignores-the-floor", "outbound_connection.cpp", [
+        ("        append_field(out, name(spec.tls->min_version));\n", "")]),
+    # The "1"/"0" marker alone is not a mutant: the settings are the last fields and each field
+    # carries its length, so a key with settings differs from one without them either way.
+    ("42-fingerprint-ignores-the-settings", "outbound_connection.cpp", [
+        ('    append_field(out, spec.tls ? "1" : "0");\n    if (spec.tls) {',
+         '    if (false && spec.tls) {')]),
 ]
 
 
