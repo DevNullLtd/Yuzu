@@ -5500,6 +5500,35 @@ TEST_CASE("imprint baseline: names moved past two batches keep their rows, and a
     sqlite3_close(raw);
 }
 
+TEST_CASE("imprint baseline: exactly one write of missing names is removed in one write",
+          "[imprint][baseline][notify]") {
+    Rig r;
+    r.listing_ids["/r"] = 77;
+    small_batches(r);
+    const auto files = static_cast<std::uint64_t>(kSmallBatch);
+    for (std::uint64_t i = 0; i < files; ++i)
+        r.add_file("/r/d/f" + std::to_string(1000 + i), 100 + i);
+    Journal journal{r};
+    walked_from(r);
+    for (int i = 0; i < 20 && r.step() == TickOutcome::more; ++i) {
+    }
+    REQUIRE(r.db->pending_batch(-1, 0, 100)->empty());
+    for (std::uint64_t i = 0; i < files; ++i)
+        r.remove("/r/d/f" + std::to_string(1000 + i));
+    r.tree.list_step = std::chrono::seconds{10};
+    journal.queue({{"d", false}}, "p1");
+    (void)r.step();
+    sqlite3* raw = nullptr;
+    REQUIRE(sqlite3_open_v2(r.db_path().string().c_str(), &raw, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK);
+    REQUIRE(sqlite3_exec(raw,
+                         "CREATE TRIGGER yuzu_test_last BEFORE DELETE ON paths WHEN (SELECT count(*) FROM paths) <= 1 "
+                         "BEGIN SELECT RAISE(ABORT, 'refused'); END",
+                         nullptr, nullptr, nullptr) == SQLITE_OK);
+    sqlite3_close(raw);
+    CHECK(r.step() == TickOutcome::store_error); // the second step is the write of removals
+    CHECK(*r.db->entry_count() == static_cast<std::int64_t>(files)); // one write: nothing of it stays
+}
+
 TEST_CASE("imprint baseline: a refused change write keeps the position and the listings in hand",
           "[imprint][baseline][notify]") {
     Rig r;
