@@ -11360,7 +11360,7 @@ Create a result set directly from a pre-computed device-id list (e.g. an operato
 
 | Status | Reason |
 |---|---|
-| 400 | `RESULT_SET_TOO_MANY_MEMBERS` (`device_ids` exceeds the per-set cap), or another `ResultSetError` (every non-quota `create_materialized` failure — including a store-level error — maps to `400`, not `503`) |
+| 400 | `RESULT_SET_TOO_MANY_MEMBERS` (`device_ids` exceeds the per-set cap), or `RESULT_SET_DB_ERROR` for a store failure during direct creation |
 | 400 | `name`/`source_kind` present but not a JSON string, or over the MCP-matching length cap (`name` 256 bytes, `source_kind` 64 bytes) - checked before `create_materialized` is ever called, not a `ResultSetError` (#4373) |
 | 400 | `RESULT_SET_BAD_PARENT` — `parent_id` supplied but empty/non-string. `parent_id` exceeding 64 bytes also returns 400, but without this code prefix (bare "parent_id must be at most 64 bytes") |
 | 400 | `RESULT_SET_BAD_REQUEST`: a NUL byte in `name`, `source_kind` or `parent_id`; nothing is created and the refusal is audited `result_set.create\|denied`, `reason=field_contains_nul source_kind=<kind>` (the same row the producers write); the MCP twin `create_result_set` reports a lost row as `error.data` `{"audit_persisted":false}` |
@@ -11369,7 +11369,7 @@ Create a result set directly from a pre-computed device-id list (e.g. an operato
 | 403 | Service-scoped API token |
 | 403 | `MCP token tier does not allow Infrastructure:Write` — an MCP-tiered bearer whose tier disallows this operation (`readonly`/`operator`; #5047). The caller's actual tier is not echoed in this message; it is recorded in the audit row only. |
 | 403 | (#4983) the caller lacks `Infrastructure:Read` — only reachable when `device_ids` is non-empty; a request without it never consults this gate |
-| 404 | `parent_id` supplied but not owned/found |
+| 404 | `RESULT_SET_NOT_FOUND` if the parent is missing, belongs to another caller or disappears before child insertion |
 | 409 | `RESULT_SET_NOT_READY` — `parent_id` names a set that is still `pending` (wait until it is `materialized`) or has `failed` (re-create it). A materialized parent that is incomplete is accepted; the new set is lineage-linked only and does not inherit its `agents_failed` and `agents_unanswered`, because its members are the supplied `device_ids`. A pending parent's refusal carries `retry_after_ms` 5000 and the remediation to wait until the set is materialized; a failed parent's carries `retry_after_ms` null and the remediation to re-create it. |
 | 429 | `RESULT_SET_QUOTA` — owner is at the per-owner set cap |
 | 503 | `RESULT_SET_TIER_POLICY_UNAVAILABLE` — the tier/approval check is misconfigured (server-side wiring fault, not a caller error; unreachable in a correctly-configured deployment) |

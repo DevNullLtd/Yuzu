@@ -1868,7 +1868,9 @@ static const ToolDef kTools[] = {
     {"create_result_set_from_inventory_query",
      "Create an owner-scoped result set from a SYNCHRONOUS inventory query — evaluates "
      "conditions against every agent's stored inventory server-side; membership is every "
-     "match, optionally narrowed to an owned parent set's CURRENT members. Requires "
+     "match, optionally narrowed to an owned parent set's CURRENT members. Zero matches "
+     "applies only to visible stored inventory within that scope. Check partial and use "
+     "get_result_set_members with the returned ID to inspect the set. Requires "
      "Inventory:Read (a synchronous read against InventoryStore, not a dispatch — same "
      "securable as query_installed_software). Service-scoped API tokens are denied "
      "outright, same as every other result-set tool in this family (#4980). If any "
