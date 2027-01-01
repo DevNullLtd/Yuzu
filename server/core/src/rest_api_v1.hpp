@@ -5,7 +5,7 @@
 #include "stream_budget.hpp"
 
 #include <yuzu/metrics.hpp>
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include "api_token_store.hpp"
 #include "agent_registry.hpp" // #6065 PR-Q: DispatchDenial -- AuthorizeDispatchFn's error type (as mcp_server.hpp)
@@ -98,7 +98,7 @@ class CollectionSettingsOrphanOwner; // #7274, borrowed (reaps a deleted group's
 // enrichment (user email best-effort). Both forward-declared (pointer-only in
 // register_routes); the .cpp includes access_review_store.hpp /
 // directory_sync.hpp. AuthDB is already forward-declared by the
-// <yuzu/server/auth.hpp> include above.
+// <yuzu/server/auth_types.hpp> include above.
 class AccessReviewStore;
 class DirectorySync;
 }
@@ -115,6 +115,10 @@ class DirectorySync;
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+namespace yuzu::server::auth {
+class AuthManager;
+}
 
 namespace yuzu::server {
 

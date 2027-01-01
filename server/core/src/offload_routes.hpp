@@ -5,7 +5,7 @@
 /// plane. Mirrors the WebhookRoutes shape: a sibling routes class registered
 /// directly on httplib::Server, gated on Infrastructure:Read/Write.
 
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include "audited_write.hpp"
 #include "http_route_sink.hpp"

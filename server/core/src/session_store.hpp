@@ -108,7 +108,7 @@ class PgPool;
 namespace yuzu::server {
 
 /// A durable session row, in wall-clock epoch-milliseconds. Mirrors the
-/// authz-relevant fields of `struct Session` (auth.hpp); presentation-only
+/// authz-relevant fields of `struct Session` (auth_types.hpp); presentation-only
 /// fields the map held but auth never keys on are carried verbatim.
 struct SessionRow {
     std::string token_hash; ///< SHA-256 (hex) of the bearer token — the primary key

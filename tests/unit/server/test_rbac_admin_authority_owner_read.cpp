@@ -11,7 +11,7 @@
 #include "pg/pg_pool.hpp"
 #include "pg/pg_raii.hpp"
 #include "rbac_store.hpp"
-#include <yuzu/server/auth.hpp>
+#include <yuzu/server/auth_types.hpp>
 
 #include "test_auth_db_pg_helper.hpp"
 #include "test_auth_db_rbac_pg_template.hpp"

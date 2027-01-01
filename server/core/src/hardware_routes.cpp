@@ -25,7 +25,7 @@
 #include "rest_audit.hpp"            // detail::emit_behavioral_audit, try_persist_audit
 #include "body_cap_policy.hpp"        // resolve_body_cap (the pre-routing twin of kBodyMaxBytes)
 
-#include <yuzu/server/auth.hpp> // auth::kMaxAgentIdLength
+#include <yuzu/server/auth_types.hpp> // auth::kMaxAgentIdLength
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>

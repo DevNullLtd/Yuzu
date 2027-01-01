@@ -13,7 +13,7 @@
 /// request authenticates or what it may do, so the client-supplied header can do no more than
 /// stop a session being extended and soften a refusal the caller gets anyway.
 
-#include <yuzu/server/auth.hpp> // auth::SessionTouch
+#include <yuzu/server/auth_types.hpp> // auth::SessionTouch
 
 #include <httplib.h>
 
