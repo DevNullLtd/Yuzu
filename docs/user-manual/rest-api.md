@@ -15194,7 +15194,7 @@ One stored version, with the fields of a list entry and:
 | `fault` | `null` when `readable`; otherwise `{code, where}`: the parser's fault name (with the JSON fault name and the definition fault name added after a colon when there is one) and the place in the pack |
 | `definitions` | one entry per definition, in pack order: `id`, `effect`, `guarantee_class` (empty when the definition declares none), `method`, `path` and `variables` (each with `name`, `type` and `data_class`) |
 
-`path` shows each segment after a `/`: a constant as written, a variable as `{name}` and the request's wire key as `{$wire_key}`. The path is text
+`path` shows each segment after a `/`: a constant as written, a variable as `{name}`, the request's wire key as `{$wire_key}` and the vendor's job reference in the poll of a job as `{$job_ref}`. The path is text
 the pack's author wrote, so MCP does not return it. When the parser refuses the stored bytes, the answer
 is `200`: `readable` is `false`, `definitions` come from the stored definition rows, and `method`,
 `path` and `variables` are `null`. A version that states a registry version below the lowest

@@ -47,9 +47,12 @@
 ///     meet those of a `job_started` rule, and a `rejected` rule whose statuses meet 200 to 299,
 ///     each pin a value the vendor sent (a literal that is not null, or an `eq` or `in` condition
 ///     on a pointer with a value that is not null), so a status or a member that is merely present
-///     never reads a started job as done or as refused. The poll is a GET read with no variables
-///     and no `matches` that holds the job reference placeholder (JobRef) once, as a whole path
-///     segment or a whole query value, and nowhere else: never a header, never the body.
+///     never reads a started job as done or as refused. Two limits: the check cannot tell whether a
+///     start answer also holds the value a rule names, and a `delivered` rule on a success status
+///     that no `job_started` rule names is not checked. The pack author answers for both. The poll
+///     is a GET read with no variables and no `matches` that holds the job reference placeholder
+///     (JobRef) once, as a whole path segment or a whole query value, and nowhere else: never a
+///     header, never the body.
 ///     validate_definitions checks that `poll` names such a read. The server does not poll.
 ///   - the wire key (the key a receiver-dedup mutation sends so the vendor can recognise a
 ///     repeat, and a probe-and-reconcile one so a check can find the record) appears only in a

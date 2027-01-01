@@ -277,6 +277,57 @@ TEST_CASE("pack admin: one version shows its definitions, and REST also shows th
     CHECK(ping.at("path") == "");
 }
 
+TEST_CASE("pack admin: a job poll's reference shows in its path, and only for REST",
+          "[outbound_pack_admin]") {
+    // Catches: a job reference segment that reads as no segment at all (a path of "/"), a pack with
+    // a job that is not readable, and a path that reaches an MCP answer.
+    std::string text = R"json({
+  "pack_format": 1, "registry_version": @REGISTRY@, "name": "job_api", "version": 2,
+  "definitions": [{
+    "id": "start_export", "effect": "mutation", "method": "post",
+    "path_segments": ["exports"],
+    "rules": [{"status_lo": 202, "status_hi": 202, "outcome": "job_started"},
+              {"status_lo": 400, "status_hi": 401, "outcome": "rejected"}],
+    "guarantee": {"class": "none"},
+    "job": {"reference": "/job/id", "poll": "check_export",
+            "interval_seconds": 30, "max_wait_seconds": 3600,
+            "succeeded": [{"pointer": "/state", "op": "eq", "value": "done"}],
+            "failed": [{"pointer": "/state", "op": "eq", "value": "failed"}],
+            "running": [{"pointer": "/state", "op": "in", "values": ["queued", "running"]}]}
+  }, {
+    "id": "check_export", "effect": "read", "method": "get",
+    "path_segments": ["jobs", {"$job_ref": true}]
+  }]
+})json";
+    const std::string key = "@REGISTRY@";
+    const auto at = text.find(key);
+    REQUIRE(at != std::string::npos);
+    text.replace(at, key.size(), std::to_string(kOutboundRegistryVersion));
+
+    auto head = summary(3);
+    head.name = "job_api";
+    head.version = 2;
+    head.definition_count = 2;
+    const StoredPack pack{
+        head, {{"start_export", "mutation", "none"}, {"check_export", "read", ""}}, text};
+
+    const auto rest = pack_view(pack, PackAudience::Rest);
+    REQUIRE(rest.has_value());
+    CHECK(rest->at("readable") == true);
+    CHECK(rest->at("fault").is_null());
+    REQUIRE(rest->at("definitions").size() == 2);
+    CHECK(rest->at("definitions")[0].at("path") == "/exports");
+    CHECK(rest->at("definitions")[1].at("path") == "/jobs/{$job_ref}");
+
+    const auto mcp = pack_view(pack, PackAudience::Mcp);
+    REQUIRE(mcp.has_value());
+    CHECK(mcp->at("readable") == true);
+    REQUIRE(mcp->at("definitions").size() == 2);
+    for (const auto& definition : mcp->at("definitions"))
+        CHECK_FALSE(definition.contains("path"));
+    CHECK_FALSE(has(mcp->dump(), "job_ref"));
+}
+
 TEST_CASE("pack admin: the MCP view leaves out what a person wrote and says so",
           "[outbound_pack_admin]") {
     // Catches: a path, a source reference or a recorder that reaches an MCP answer, and an
