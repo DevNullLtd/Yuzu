@@ -4518,6 +4518,41 @@ TEST_CASE("from-echo-query: a DbError from create_pending AFTER a successful dis
     CHECK(h.store->list_by_owner("operator-1", "", 50, next).empty());
 }
 
+TEST_CASE("REST result-set creation audits a parent lost at child insert",
+          "[pg][result_set][inventory][pagination]") {
+    YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);
+    PgPool pool{{.conninfo = db.dsn(), .size = 4}};
+    InventoryStore inventory{pool};
+    REQUIRE(inventory.is_open());
+    AsyncHarness h(pool, /*with_dispatch=*/true, &inventory);
+    const auto parent = h.seed_materialized("parent", {"device"});
+    yuzu::test::delete_parent_before_child_insert(db.dsn());
+
+    using Mode = yuzu::test::ChildCreation;
+    const auto mode = GENERATE(Mode::InventoryProducer, Mode::DirectManual, Mode::DirectInventory);
+    CAPTURE(mode);
+    nlohmann::json request{{"name", "child"}, {"parent_id", parent}};
+    if (mode == Mode::InventoryProducer) {
+        inventory.upsert("device", "custom", R"({"field1":"match"})", 1);
+        request["conditions"] = nlohmann::json::parse(
+            R"([{"plugin":"custom","field":"field1","op":"exists","value":""}])");
+    } else {
+        request["source_kind"] = mode == Mode::DirectManual ? "manual_curate" : "inventory_query";
+    }
+    const auto path = mode == Mode::InventoryProducer ? "/api/v1/result-sets/from-inventory-query"
+                                                      : "/api/v1/result-sets";
+    int status = 0;
+    const auto body = h.post(path, request.dump(), status);
+    REQUIRE(status == 404);
+    CHECK(body["error"]["message"] == "RESULT_SET_NOT_FOUND: result set not found");
+    REQUIRE_FALSE(h.audits.empty());
+    CHECK(h.audits.back().action == "result_set.access");
+    CHECK(h.audits.back().target_id == parent);
+    CHECK(h.audits.back().result == "denied");
+    CHECK(h.audits.back().detail == "not found or not owned");
+    yuzu::test::check_child_insert_rollback(db.dsn(), parent);
+}
+
 TEST_CASE("from-inventory-query: a failed continuation does not create a partial child",
           "[pg][result_set][async][inventory][pagination]") {
     YUZU_REQUIRE_PG_DB_TPL(db, result_set_tpl);

@@ -64,6 +64,48 @@ inline std::string seed_stale_result_set_collation(const std::string& dsn) {
                                                                  : "version mismatch";
 }
 
+enum class ChildCreation { InventoryProducer, DirectManual, DirectInventory };
+
+/// Remove the parent only after all route checks, inside the child INSERT. The
+/// real FK must reject the row. nextval survives rollback so an earlier refusal
+/// cannot make the test pass. All objects live in the fixture's disposable clone.
+inline void delete_parent_before_child_insert(const std::string& dsn) {
+    using namespace yuzu::server::pg;
+    PgConn conn{PQconnectdb(dsn.c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    PgResult result{PQexec(conn.get(), R"sql(
+        CREATE SEQUENCE result_set_store.parent_deletions;
+        CREATE FUNCTION result_set_store.delete_parent() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            DELETE FROM result_set_store.result_sets WHERE id = NEW.parent_id;
+            IF NOT FOUND THEN
+                RAISE EXCEPTION 'child insert did not have a live parent';
+            END IF;
+            PERFORM nextval('result_set_store.parent_deletions');
+            RETURN NEW;
+        END $$;
+        CREATE TRIGGER delete_parent BEFORE INSERT ON result_set_store.result_sets
+        FOR EACH ROW WHEN (NEW.parent_id IS NOT NULL)
+        EXECUTE FUNCTION result_set_store.delete_parent();
+    )sql")};
+    INFO(PQresultErrorMessage(result.get()));
+    REQUIRE(result.ok());
+}
+
+inline void check_child_insert_rollback(const std::string& dsn, const std::string& parent) {
+    using namespace yuzu::server::pg;
+    PgConn conn{PQconnectdb(dsn.c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    PgResult rows{PQexec(conn.get(), R"sql(
+        SELECT id, is_called AND last_value = 1
+        FROM result_set_store.result_sets CROSS JOIN result_set_store.parent_deletions
+    )sql")};
+    REQUIRE(rows.status() == PGRES_TUPLES_OK);
+    REQUIRE(PQntuples(rows.get()) == 1);
+    CHECK(parent == PQgetvalue(rows.get(), 0, 0));
+    CHECK(std::string_view{PQgetvalue(rows.get(), 0, 1)} == "t");
+}
+
 enum class ParentReadFault { Continuation, StaleOrdering, CatalogPermission, SilentOmission, Vanished };
 
 /// The initial request lookup sees the parent. The read-only paging snapshot sees

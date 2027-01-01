@@ -54293,6 +54293,51 @@ TEST_CASE("MCP create_result_set_from_echo_query: a post-dispatch DbError from c
             PGRES_COMMAND_OK);
 }
 
+TEST_CASE("MCP result-set creation audits a parent lost at child insert",
+          "[pg][mcp][integration][result-sets][inventory][pagination]") {
+    yuzu::test::ResultSetStorePg store;
+    yuzu::server::InventoryStore inventory{store.pool()};
+    REQUIRE(inventory.is_open());
+    CreateRequest cr;
+    cr.owner_principal = "test-user";
+    cr.name = "parent";
+    cr.source_kind = std::string(source_kind::kManualCurate);
+    cr.source_payload = "{}";
+    const auto row = store->create_materialized(cr, {"device"});
+    REQUIRE(row);
+    const auto& parent = row->id;
+    yuzu::test::delete_parent_before_child_insert(store.dsn());
+
+    using Mode = yuzu::test::ChildCreation;
+    const auto mode = GENERATE(Mode::InventoryProducer, Mode::DirectManual, Mode::DirectInventory);
+    CAPTURE(mode);
+    nlohmann::json request{{"name", "child"}, {"parent_id", parent}};
+    if (mode == Mode::InventoryProducer) {
+        inventory.upsert("device", "custom", R"({"field1":"match"})", 1);
+        request["conditions"] = nlohmann::json::parse(
+            R"([{"plugin":"custom","field":"field1","op":"exists","value":""}])");
+    } else {
+        request["source_kind"] = mode == Mode::DirectManual ? "manual_curate" : "inventory_query";
+    }
+    McpTestServer ts;
+    ts.result_set_store_for_test = store.get();
+    ts.inventory_store_for_test = &inventory;
+    ts.start();
+    const auto tool = mode == Mode::InventoryProducer ? "create_result_set_from_inventory_query"
+                                                      : "create_result_set";
+    const auto body = mcp_tool_call(ts, tool, request.dump());
+    REQUIRE(body["error"]["code"] == kInvalidParams);
+    CHECK(body["error"]["message"] == "RESULT_SET_NOT_FOUND: result set not found");
+    REQUIRE(mcp_audits(ts, "result_set.access|denied") == 1);
+    for (std::size_t i = 0; i < ts.audit_log.size(); ++i) {
+        if (ts.audit_log[i] == "result_set.access|denied") {
+            CHECK(ts.audit_target_ids.at(i) == parent);
+            CHECK(ts.audit_details.at(i).starts_with("not found or not owned correlation_id="));
+        }
+    }
+    yuzu::test::check_child_insert_rollback(store.dsn(), parent);
+}
+
 TEST_CASE("MCP create_result_set_from_inventory_query: a failed continuation leaves no child",
           "[pg][mcp][integration][result-sets][pagination]") {
     yuzu::test::ResultSetStorePg store;
