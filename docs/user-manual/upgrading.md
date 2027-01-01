@@ -672,7 +672,7 @@ The server now runs two extra background threads, on the leader only: the outbou
   a repeat of a caller key first used under another digest answers `key_conflict` until at least
   210 days after the first request ended: check what the first request did before using a new key, or the
   vendor can get a second record. A queued request is sent only if its pack's digest matches the one it
-  was made against. The server accepts packs that state registry version 6 or 7. The shipped
+  was made against. The server accepts packs that state registry version 6, 7 or 8. The shipped
   ServiceNow pack states registry version 6, which is part of its digest: see
   [the ServiceNow pack](../outbound-servicenow-pack.md).
 
