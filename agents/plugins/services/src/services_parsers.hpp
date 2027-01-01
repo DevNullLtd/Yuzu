@@ -383,7 +383,8 @@ enum class WinUnlisted {
 }
 
 /// The units to ask `systemctl show` about for a `resolve` parameter (names joined by ','). A name
-/// reaches argv only if is_safe_service_name accepts it; it stands for the unit
+/// reaches argv only if is_safe_service_name accepts it, ':' (a unit name character, and one a
+/// watched name may hold) allowed as well; it stands for the unit
 /// protection_systemd_unit gives. A name systemd cannot be asked about (a unit of another type, a
 /// template, a leading '@', nothing before `.service`, over its 255-byte limit) is left out rather
 /// than refused, and so is every name past kMaxResolveUnits.
@@ -392,7 +393,9 @@ enum class WinUnlisted {
     for (const std::string_view name : split_resolve(resolve)) {
         if (units.size() >= kMaxResolveUnits)
             break;
-        if (!is_safe_service_name(name))
+        if (name.size() > 255 || !std::ranges::all_of(name, [](char c) {
+                return c == ':' || is_safe_service_name({&c, 1});
+            }))
             continue;
         std::string unit = yuzu::shared::protection_systemd_unit(name);
         if (unit.ends_with(".service") && unit != ".service" && unit.front() != '@' &&
@@ -556,7 +559,9 @@ struct LaunchdListResult {
 /// Every label is validated via is_safe_service_name before being trusted
 /// into the result -- an unsafe label (e.g. containing '|') would otherwise
 /// corrupt the pipe-delimited protocol the caller emits it into, or a
-/// startup_type_for() join key.
+/// startup_type_for() join key. A label outside that set is listed too when `resolve` names it
+/// exactly and it is a watched name (which may hold a space, ':' or '$' and never a '|'), so a
+/// loaded watched job is never left out.
 ///
 /// Converged onto the shared raw-row decoder + structural validator
 /// (agents/shared/launchctl_list.hpp) rather than this file's own former
@@ -570,8 +575,10 @@ struct LaunchdListResult {
 /// only ever appears in the PID column, which round-trips via
 /// nullopt -> "-" below).
 inline LaunchdListResult parse_launchctl_list(std::string_view output, bool running_only,
-                                              std::size_t row_cap = kMaxServiceRows) {
+                                              std::size_t row_cap = kMaxServiceRows,
+                                              std::string_view resolve = {}) {
     LaunchdListResult result;
+    const auto watched = split_resolve(resolve);
 
     // Split into lines matching yuzu::agent::SubprocessResult::lines' own
     // contract (blank lines dropped, a trailing '\r' stripped) so behaviour
@@ -605,7 +612,9 @@ inline LaunchdListResult parse_launchctl_list(std::string_view output, bool runn
         }
         // Guard the label before it is ever trusted into the pipe-delimited
         // protocol or used as a startup_type_for() join key.
-        if (!is_safe_service_name(row.label))
+        if (!is_safe_service_name(row.label) &&
+            !(yuzu::shared::protection_service_name_ok(row.label) &&
+              std::ranges::find(watched, std::string_view{row.label}) != watched.end()))
             continue;
         if (running_only && !row.pid.has_value())
             continue;

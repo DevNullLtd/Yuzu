@@ -296,6 +296,22 @@ TEST_CASE("services: parse_launchctl_list reports a damaged row as malformed",
     }
 }
 
+TEST_CASE("services: parse_launchctl_list lists a watched label outside the label set",
+          "[services][macos][resolve]") {
+    const std::string out = "PID\tStatus\tLabel\n"
+                            "7\t0\tMy Agent\n"
+                            "8\t0\tcom.a:b$\n"
+                            "9\t0\tOther Agent\n"
+                            "-\t0\tx|y\n";
+    const auto result =
+        parse_launchctl_list(out, false, kMaxServiceRows, "My Agent,com.a:b$,x|y,Other");
+    REQUIRE(result.services.size() == 2);
+    CHECK(result.services[0].label == "My Agent");
+    CHECK(result.services[1].label == "com.a:b$");
+    CHECK_FALSE(result.malformed);
+    CHECK(parse_launchctl_list(out, false).services.empty()); // no resolve, the label set alone
+}
+
 // ── is_safe_service_name ─────────────────────────────────────────────────────
 
 TEST_CASE("services: is_safe_service_name accepts the documented character set",
@@ -1135,8 +1151,10 @@ TEST_CASE("services: a resolve list asks only about names systemd can be asked a
     CHECK(systemd_resolve_units("sshd,cron.service,-x,getty@tty1") ==
           Argv{"sshd.service", "cron.service", "-x.service", "getty@tty1.service"});
     // Left out, never refused: the rest of the list is still asked about.
-    CHECK(systemd_resolve_units("getty@,getty@.service,@x,.service,MSSQL$X,a b,a:b,,ssh") ==
+    CHECK(systemd_resolve_units("getty@,getty@.service,@x,.service,MSSQL$X,a b,,ssh") ==
           Argv{"ssh.service"});
+    // A colon is a unit name character: an installed, unloaded unit of such a name is asked about.
+    CHECK(systemd_resolve_units("a:b") == Argv{"a:b.service"});
     CHECK(systemd_resolve_units("docker.socket,logrotate.timer,php8.2-fpm") ==
           Argv{"php8.2-fpm.service"}); // another unit type is not asked about
     CHECK(systemd_resolve_units("").empty());

@@ -378,7 +378,8 @@ struct ServiceInfo {
 // (CA-1, governance A0 round-4): a truncated/zero-line/garbled-header
 // capture must never be reported as a genuine "0 services" answer, so the
 // caller must check this the same way it already checks list_res/disabled_res.
-std::vector<ServiceInfo> enumerate_services_macos(bool running_only, std::size_t& total_seen,
+std::vector<ServiceInfo> enumerate_services_macos(bool running_only, std::string_view resolve,
+                                                  std::size_t& total_seen,
                                                   yuzu::agent::SubprocessResult& list_res,
                                                   yuzu::agent::SubprocessResult& disabled_res,
                                                   bool& malformed) {
@@ -403,7 +404,8 @@ std::vector<ServiceInfo> enumerate_services_macos(bool running_only, std::size_t
     auto list_outcome = run_tool(std::move(list_argv));
     list_res = list_outcome.res;
 
-    auto parsed = yuzu::services::parse_launchctl_list(list_outcome.output, running_only);
+    auto parsed = yuzu::services::parse_launchctl_list(
+        list_outcome.output, running_only, yuzu::services::kMaxServiceRows, resolve);
     total_seen = parsed.total_seen;
     malformed = parsed.malformed;
     services.reserve(parsed.services.size());
@@ -773,7 +775,7 @@ private:
     }
 
     // `resolve` carries the watched names: Linux asks systemd about each, Windows opens each one
-    // the enumeration left out.
+    // the enumeration left out, macOS lists a watched label outside the label allowlist.
     int do_list(yuzu::CommandContext& ctx, bool running_only,
                 [[maybe_unused]] std::string_view resolve = {}) {
 #ifdef _WIN32
@@ -816,7 +818,8 @@ private:
         bool malformed = false;
         yuzu::agent::SubprocessResult list_res, disabled_res;
         auto services =
-            enumerate_services_macos(running_only, total_seen, list_res, disabled_res, malformed);
+            enumerate_services_macos(running_only, resolve, total_seen, list_res, disabled_res,
+                                     malformed);
         // Same honest-degrade discipline as Linux above, across BOTH
         // launchctl calls (list + print-disabled) -- never let the second
         // check overwrite an earlier degrade (status_forwarded discipline).
