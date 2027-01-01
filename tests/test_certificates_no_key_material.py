@@ -980,11 +980,12 @@ def _span_findings(name: str, ident: str, header: re.Pattern, pins, what: str, l
     return out
 
 
-# The route of the four paged actions: one table names each action's slot, trailer kind and body, `run_action` takes the
+# The route of the paged actions: one table names each action's slot, trailer kind and body, `run_action` takes the
 # slot from its descriptor BEFORE the body parses a request (an action answers `busy` ahead of any request parse), and
 # `execute` reaches an action only through the table.
 PAGED_ACTION_ROWS = (
     ("discover", "certificates_discover", "discover", "run_discover"),
+    ("login_keychain", "certificates_discover", "discover", "run_login_keychain"),
     ("scan", "certificates_scan", "discover", "run_scan"),
     ("walk", "certificates_walk", "discover", "run_walk"),
     ("protocols", "certificates_protocols", "protocols", "run_protocols"),
@@ -1493,13 +1494,12 @@ def budget_construction_findings(name: str, src: str) -> list[str]:
 
 
 # ---- the read budget is built only at the named containers (ADR-3010 D7) ----
-# One container is one budget: a file, an image, the login keychain export, a firmware variable, a protocols file and
+# One container is one budget: a file, an image, a firmware variable, a protocols file and
 # the decode of one delivered row each build exactly one, and a decoder takes the caller's. A call anywhere else is a
 # second budget over a read that already has one, and a call that has gone from a named file means a container lost its
 # budget: either way this table is the thing to update, with the ADR-3010 D7 container list.
 BUDGET_SITES = {
     "certificates_discover.hpp": 3,        # the image's regions, each file, the decode of one delivered row
-    "certificates_discover_macos.cpp": 1,  # the login keychain export
     "certificates_delete.hpp": 2,          # a file's parse, and the framing check that reads the same bytes once more
     "certificates_firmware.hpp": 1,        # one firmware variable
     "protocols_action.hpp": 1,             # the protocols file
@@ -2104,6 +2104,7 @@ def self_check() -> list[str]:
         "}\n"
         "constexpr ActionDescriptor kPagedActions[] = {\n"
         "    {\"discover\", yuzu::agent::ActionSlotId::certificates_discover, \"discover\", &run_discover},\n"
+        "    {\"login_keychain\", yuzu::agent::ActionSlotId::certificates_discover, \"discover\", &run_login_keychain},\n"
         "    {\"scan\", yuzu::agent::ActionSlotId::certificates_scan, \"discover\", &run_scan},\n"
         "    {\"walk\", yuzu::agent::ActionSlotId::certificates_walk, \"discover\", &run_walk},\n"
         "    {\"protocols\", yuzu::agent::ActionSlotId::certificates_protocols, \"protocols\", &run_protocols},\n"

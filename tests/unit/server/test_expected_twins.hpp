@@ -344,6 +344,9 @@ inline constexpr TwinRow kExpectedTwins[] = {
     // /api/v1/outbound/requests[/{id}]. The submit is Execute, which makes it a write tool and, at
     // the supervised tier, approval-gated.
     {"submit_outbound_request", "OutboundRequest", "Execute", false},
+    // The batch submit: twin of POST /api/v1/outbound/requests/batch, the same pair as the single
+    // submit, so a write tool and, at the supervised tier, approval-gated.
+    {"submit_outbound_request_batch", "OutboundRequest", "Execute", false},
     {"list_outbound_requests", "OutboundRequest", "Read", true},
     {"get_outbound_request", "OutboundRequest", "Read", true},
     // PR 1.9: twins of POST /api/v1/outbound/requests/{id}/cancel and .../resolve. Both are Write
@@ -354,6 +357,10 @@ inline constexpr TwinRow kExpectedTwins[] = {
     // Write, so both are write tools, and at the supervised tier each is approval-gated.
     {"preview_outbound_request", "OutboundRequest", "Write", false},
     {"replay_outbound_request", "OutboundRequest", "Write", false},
+    // The stored request packs: twins of GET /api/v1/outbound/packs and GET
+    // /api/v1/outbound/packs/{id}. Both are reads, so every tier reads them.
+    {"list_outbound_packs", "OutboundPack", "Read", true},
+    {"get_outbound_pack", "OutboundPack", "Read", true},
 };
 
 } // namespace yuzu::server::twin_table

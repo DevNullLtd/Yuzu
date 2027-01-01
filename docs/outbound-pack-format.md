@@ -31,9 +31,81 @@ the class.
 2. Rebuild the server. `server/core/scripts/embed_content.py` embeds the file's bytes unchanged
    (`kBundledOutboundPacks`). The build fails on a file that holds a non-ASCII byte, a NUL, a CR or
    the sequence `)BCT"` (write non-ASCII text as `\uXXXX`), and on two files with the same name.
-3. Start the server. It parses and validates every shipped pack.
+3. Add an entry for the file to `tests/outbound_pack_digests.json` (see "The digest list" below).
+4. Start the server. It parses and validates every shipped pack, then records each one in the
+   database (see "Stored copies" below).
 
 The build checks bytes only. The server's C++ parser is the one reader of the content.
+
+## The digest list
+
+`tests/outbound_pack_digests.json` lists every `*.json` file under `content/packs/`, in any
+subfolder, with the pack's `name`, its `version` and the SHA-256 of the file's bytes:
+
+```json
+{"format": 1, "packs": [{"name": "example_api", "version": 1, "sha256": "<64 lower-case hex digits>"}]}
+```
+
+A pack with other bytes is a new version. If you change a pack file in any way, raise its `version`
+and add a new entry; never edit the digest of an entry that exists, and keep the old entry. The
+gate `tests/test_outbound_pack_digests.py` fails when:
+
+- a shipped pack's name, version and digest are not listed;
+- a name and version, or a digest, is listed twice;
+- the list is malformed (an unknown key, a version below 1, a digest that is not 64 lower-case hex
+  digits).
+
+In CI the gate also reads the list at the first parent of the merge commit that the job
+`docs-lint-changelog-docs` checked out, and fails when an entry there is changed or missing. The run
+prints how many entries it compared, or that the base has no list. To get the digest of a file, run
+`sha256sum content/packs/<name>.json`.
+
+## Stored copies
+
+At every start the server records each shipped pack in its database (ADR-0082). It looks up the
+stored row of the pack's name and version. A name and version that is not stored is added with its
+exact bytes and digest. One that is stored is compared with the server's copy: if the stored row
+holds other bytes, or the server's bytes are stored under another entry, the server logs an error
+that names the pack, the version and both digests, raises `yuzu_server_outbound_stored_pack_mismatch`
+and starts. A start whose packs are all stored writes nothing. Sends, connection checks and the
+replay preview use the packs in the server, never the stored copy, so the stored row changes no
+send. A stored version cannot be changed or removed through the server.
+
+### Reading the stored copies
+
+An operator with `OutboundPack:Read` can list the stored versions and open one: `GET /api/v1/outbound/packs`,
+`GET /api/v1/outbound/packs/{id}` and, for the exact bytes as an attachment,
+`GET /api/v1/outbound/packs/{id}/content`; the MCP tools `list_outbound_packs` and `get_outbound_pack` give the
+list and one version without the request path of a definition, the source reference and the recording
+account. A version's answer shows each definition's id, effect, guarantee class, method and variables,
+so a pack's definition ids can be read without SQL. The `source` column has the values `shipped` and
+`imported`; this server records only shipped packs. An answer is built from the stored bytes, which the
+server parses with the same parser as at start. When the bytes parse, the answer checks the
+stored name, version, pack format and registry version and the stored definition rows against the pack's: a difference in
+name, version, pack format, registry version, count, order, id, effect or class, bytes that
+do not match the stored digest, or a stored value that this store never writes, is a `damaged` answer (`500`),
+never a partial one. When the bytes do not
+parse, the answer is `200` with `readable` `false` and the parser's fault. The parser accepts the registry
+versions listed under [Caps and versions](#caps-and-versions): when a stored version states a number below the lowest accepted one, that
+version reads `readable` `false` with the fault `registry_version_too_old`, which is expected, and none of its
+name, version, pack format, registry version or definition rows is compared then. An answer that is not an error
+is not proof that a row is unaltered; the runbook lists [what no read check
+shows](outbound-runbook.md#a-stored-pack-reads-as-damaged). See the [REST
+reference](user-manual/rest-api.md#outbound-packs) and the [runbook](outbound-runbook.md#a-stored-pack-reads-as-damaged).
+
+The comparison covers the bytes and digest of the versions this server ships, and nothing else.
+
+A pack whose bytes change under the same `version` is a different pack to the sender: a request
+records the pack's digest when it is queued, and a request whose pack has another digest when it is
+about to be sent ends `dead` with `pack_changed` and is not sent. This is why the digest list requires a
+new `version` for changed bytes, and why the requests queued for a pack should finish before a
+build that changes it is installed.
+
+The server does not start when the pack store cannot be created or checked, or when a shipped pack
+cannot be recorded or read back. The log lines are `[PG] Refusing to start: outbound pack store
+migration/open failed` and `[PG] Refusing to start: a shipped outbound pack could not be recorded`;
+the `OutboundPackStore:` and `PgMigrationRunner:` lines before them name the cause (see the [outbound
+runbook](outbound-runbook.md#the-server-refuses-to-start-on-the-pack-store)).
 
 ## Boot refusal
 
@@ -55,15 +127,16 @@ Apart from the placeholder keys `$var`, `$wire_key`, `$key_filter` and `$request
 names of the definition model, except `window_seconds` (the member is `window`) and
 `guarantee.class` (the model holds the class as the declaration's type). Enumerator values
 are the registry names, exact case. Every object refuses a key that is not listed for it. Nothing
-is defaulted except the keys marked optional. JSON `null` is accepted only for `rules[].literal`
-and inside a body template (not as the whole template).
+is defaulted except the keys marked optional. JSON `null` is accepted only for a literal
+(`rules[].literal`, a condition's `value`, an `equals`) and inside a body template (not as the whole
+template).
 
 ### Root object
 
 | Key | Type | Required | Rule |
 |---|---|---|---|
 | `pack_format` | integer | yes | exactly 1 |
-| `registry_version` | integer | yes | exactly the server's registry version (6) |
+| `registry_version` | integer | yes | 6 or 7; what the pack may use depends on it, see [Caps and versions](#caps-and-versions) |
 | `name` | string | yes | `[a-z][a-z0-9_]{0,63}`, unique among the shipped packs |
 | `version` | integer | yes | 1 to 4294967295; the pack author's revision number |
 | `throttle` | object | optional | the response headers that carry a request budget; see Throttle declaration |
@@ -108,11 +181,14 @@ as it is: the pack author chooses which variables a header carries.
 **Rule**: `status_lo` and `status_hi` (100 to 599) and `outcome` (`delivered`, `rejected`,
 `auth_failed`, `throttled`, `ambiguous`, `effect_assumed`) are required; `pointer` (a JSON pointer
 string) is optional; `literal` is optional: `null`, a string, a boolean or an integer that fits
-int64. No `literal` key means no literal; `"literal": null` compares with JSON null.
+int64. No `literal` key means no literal; `"literal": null` compares with JSON null. `when` is an
+optional array of 1 to 4 conditions, for registry version 7: see [Conditions](#conditions-when).
 
-**Extraction**: `name` and `source` (`json_pointer`, `response_header`) are required;
+**Extraction**: `name` and `source` (`json_pointer`, `response_header`, `first_element`) are required;
 `json_pointer` requires `pointer` and refuses `header`; `response_header` requires `header` and
-refuses `pointer`; `is_reference` (boolean) is optional.
+refuses `pointer`; `first_element`, for registry version 7, requires `list`, `field`, `equals` and
+`pointer` and refuses `header`: see [First element](#first-element-of-a-list). `is_reference`
+(boolean) is optional.
 
 **Guarantee**: `class` (`receiver_dedup`, `none`, `probe_reconcile`) is required. `none` takes no
 other key. `receiver_dedup` requires `carrier` (`header`, `body_pointer`), `scope` (`credential`,
@@ -125,6 +201,133 @@ other key. `receiver_dedup` requires `carrier` (`header`, `body_pointer`), `scop
 
 **Matches**: `result_pointer` and `key_pointer` (JSON pointer strings) are required;
 `reference_pointer` is optional. No other key.
+
+## Conditions: `when`
+
+A rule may carry conditions on the response body. All of them must hold, and so must the rule's own
+`pointer` when it has one. A pack that uses them states registry version 7.
+
+| Key | Required | Rule |
+|---|---|---|
+| `pointer` | exactly one of `pointer` and `count` | a JSON pointer to the value to compare |
+| `count` | see `pointer` | an object with exactly `list`, `field` and `equals`: the number of elements of the array at `list` whose value at `field` equals `equals`. `list` may be `""` (the body is the array); `field` may not |
+| `op` | yes | `eq`, `ne`, `lt`, `le`, `gt`, `ge`, `in` |
+| `value` | yes, except with `in` | one literal: any type for `eq` and `ne`, an integer for the other four and for every `count` |
+| `values` | yes, with `in` | an array of 1 to 32 literals of one type, not null; not with `count` |
+
+A string literal is at most 256 bytes. A definition may read at most 10 lists, its `count` conditions
+and its `first_element` extractions together. A `rejected` rule for a 2xx status needs a `pointer`
+of its own (not `""` without a `literal`) or a condition with `pointer` and `eq` or `in`: "is not",
+"more than" and a count do not name what the vendor said.
+
+A missing key, or one the condition does not take, is refused as elsewhere in a pack. A float, an
+array or an object as a literal is `wrong_type`. Literals the operator does not take, too many or too
+few of them, and a `field` of `""` are refused as `condition_fault`, at a place such as
+`rules[1].when[0]`; too many conditions in a rule at `rules[1].when`; too many lists at `rules`, or at
+`extraction` when the rules alone are within the limit. An empty `when` is `missing_key`. In a pack that
+states `registry_version` 6, `when` is `unknown_key` and `first_element` is `unknown_name`: state 7.
+
+A condition is true, false or in doubt:
+
+| What the response holds | Condition |
+|---|---|
+| a value of the literal's type | the comparison decides |
+| no value at the pointer, or null | false for every `op`, `ne` included. Compared with `null` itself, a null value makes `eq` true and any other value makes `ne` true |
+| a value of another type (a float is not an integer), or a pointer that steps into a string, a number or a boolean, or into an array by anything but an index (`-` and `01` are not indexes) | in doubt |
+| `count`: no list, or null | false. It is not a count of zero; an empty array is |
+| `count`: an element whose `field` is null | the element does not match, unless `equals` is null. An item with a null state is therefore not counted as failed |
+| `count`: not an array, more than 1,000 elements, an element that is not an object, has no `field` or has one of another type | in doubt |
+
+When every condition is true the rule matches. When one is false it does not match, and the next rule
+is tried. Otherwise one is in doubt, and no later rule, not-processed status or status default is
+used: a mutation is `ambiguous`, whatever the status, and a read is `read_failed`. A body that cannot be read as JSON
+does the same when a rule for that status has `when`, even if a rule with only a `pointer` is reached
+first. When no rule for the status has `when`, a mutation whose 2xx body cannot be read is
+`effect_assumed`. A rule with neither `pointer` nor `when` does not need the body: when it comes
+first, it decides.
+
+An `ambiguous` mutation waits for an operator, or for its check request when it is class C, and is not
+sent again by itself. For class C the check then decides: it can end the request `delivered` when the
+vendor has the record, whatever the answer said of the items.
+A read that failed is asked again after the backoff.
+
+The rules judge only an answer the transport read as complete. When the whole request was written, a
+2xx answer the transport saw cut short, over the size cap or not identity-encoded ends the mutation
+`delivered` with the reason `delivered_reference_unknown`, whatever conditions the pack has. An
+answer that states no length and is ended early by a clean close looks complete, so the rules judge it.
+
+A rule with `when` may say `ambiguous` for a 2xx status, for an answer that says the work was only
+partly done. Without `when` that is refused as `rule_outcome_not_allowed`.
+
+**A 2xx answer that no rule matches is not a refusal.** On a mutation it is `effect_assumed`, and the
+request ends `delivered` with the reason `delivered_reference_unknown`. So a condition on the
+`delivered` rule alone does not hold a request back: name the other answers too. Put the refusals
+first, then what is unclear, then `delivered`:
+
+```json
+[{"status_lo": 200, "status_hi": 200, "outcome": "rejected",
+  "when": [{"pointer": "/state", "op": "eq", "value": "failed"}]},
+ {"status_lo": 200, "status_hi": 200, "outcome": "ambiguous",
+  "when": [{"count": {"list": "/items", "field": "/state", "equals": "failed"},
+            "op": "gt", "value": 0}]},
+ {"status_lo": 200, "status_hi": 200, "outcome": "delivered",
+  "when": [{"pointer": "/state", "op": "in", "values": ["done", "closed"]},
+           {"count": {"list": "/items", "field": "/state", "equals": "failed"},
+            "op": "eq", "value": 0}]}]
+```
+
+A failed batch is refused even when its list cannot be read, because that rule comes first. A batch
+with a failed item, or with an item that cannot be read, is `ambiguous`. A state that no rule names
+in a batch with no failed item, and an answer without `items` whose state is not `failed`, match no
+rule, so the request ends `delivered` (`delivered_reference_unknown`): add a rule for each other
+answer the vendor can give.
+
+On a read, a 2xx answer that no rule matches is `delivered`, so a condition on a `delivered` rule
+guards nothing there. Refuse the rest with a second rule. This check request counts the rows only when
+the vendor says the list is complete; any other answer that has a list is refused or in doubt, and the
+check is asked again:
+
+```json
+[{"status_lo": 200, "status_hi": 200, "outcome": "delivered",
+  "when": [{"pointer": "/complete", "op": "eq", "value": true}]},
+ {"status_lo": 200, "status_hi": 200, "outcome": "rejected", "pointer": "/result"}]
+```
+
+More limits to plan for:
+
+- On a 401 or a 429, a condition in doubt also replaces the status default. The request is then
+  `ambiguous` (a read is `read_failed`), and the status alone does not hold the connection or the
+  quota group (budget headers the pack declares are read on every complete answer). Leave conditions off those two statuses unless the vendor's answer needs them.
+- A list that grows past 1,000 elements is in doubt, however its elements read.
+- When the vendor changes the type of a value a condition reads, every mutation whose answer that
+  condition judges waits for an operator, or for its check, and the queue can fill. Pause the
+  connection while you correct the pack. For other pack changes the queue should finish first (see
+  [Stored copies](#stored-copies)); here do not wait for it, because each further send adds a waiting
+  request. The corrected pack needs a higher `version` and a new entry in
+  [the digest list](#the-digest-list), and the server must be rebuilt with it. The requests that are
+  still to be sent under the old one then end `dead`, reason `pack_changed`.
+- An answer with no body, such as a 204, cannot be read. Leave conditions off such a status, or every
+  such answer to a mutation waits, unless a rule with neither `pointer` nor `when` comes first.
+- A `literal` beside a rule's `pointer` works another way: a value of another type does not match, and
+  the next rule is tried. Use `when` where a changed type must not fall through to `delivered`.
+- The record of the request does not say which rule decided, or that a condition was in doubt.
+- A count sees the one answer only. If the vendor pages the list, it counts the first page.
+
+## First element of a list
+
+A pack that uses it states registry version 7. An extraction with `source` `first_element` reads the
+array at `list`, takes the first element whose value at `field` equals `equals`, and reads `pointer` inside that element. `field` and `pointer` may
+not be `""`.
+
+```json
+{"name": "ref", "source": "first_element", "list": "/items", "field": "/state",
+ "equals": "created", "pointer": "/id", "is_reference": true}
+```
+
+The value is `absent` when no element matches, when the array is missing, null, not an array or
+longer than 1,000 elements, and when an element before the first match cannot be compared (it is not
+an object, or has no `field` or one of another type): that element could have been the first. A
+reference that cannot be read makes a `delivered` answer `effect_assumed`, as for every source.
 
 ## Class C: `probe_reconcile` and its check request
 
@@ -246,10 +449,22 @@ that a note is present and well formed; whether it is true is a matter for revie
 | Definitions in a pack | 64 (`kMaxDefinitionsPerPack`) |
 | Parts in one header value | 16 (`kMaxHeaderValueParts`) |
 | Evidence reference, note | 256 and 1,024 bytes |
+| Conditions in one rule | 4 (`kMaxConditionsPerRule`) |
+| Literals in one `in` set | 32 (`kMaxConditionSetLiterals`) |
+| Lists one definition reads | 10 (`kMaxConditionListsPerDefinition`) |
+| Elements of a list that is read | 1,000 (`kMaxConditionListElements`); 10,000 for one response (`kMaxConditionVisits`) |
 
-`registry_version` must equal the server's `kOutboundRegistryVersion`: a higher one is
-`registry_version_too_new`, a lower one `registry_version_too_old` (the pack must be revised for
-the new registry). A change to any registry enum or bound, or to the list of statuses that may be
+The server accepts packs that state registry version 6 or 7 (`kMinOutboundRegistryVersion` to
+`kOutboundRegistryVersion`): a higher one is `registry_version_too_new`, a lower one
+`registry_version_too_old` (the pack must be revised). A pack may use only what its stated version
+has: `when` in a version 6 pack is `unknown_key`, and `first_element` is `unknown_name`. The stated
+version is part of the pack's bytes and of its digest, so do not raise it in a pack that uses nothing
+new: requests queued under the other bytes would end `dead`, reason `pack_changed`, and a caller that
+repeats a submit with the same key gets `key_conflict`.
+
+A new version that only adds keeps the lowest accepted version. A change that refuses something an
+accepted version allows, or renders or judges it differently, raises the lowest accepted version.
+A change to any registry enum or bound, or to the list of statuses that may be
 read as "the vendor did not act", raises the version. The one exception is `AuthScheme`: a pack has
 no key that names an authentication scheme, so an `AuthScheme` enumerator does not raise it. `pack_format` and `registry_version` are
 judged before the unknown-key check, so a later format reports its version, not a key.

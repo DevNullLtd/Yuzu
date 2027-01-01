@@ -53,16 +53,22 @@ constexpr const char* kUnavailableMetric = "yuzu_server_outbound_credential_unav
 constexpr const char* kMismatchMetric = "yuzu_server_outbound_credential_binding_mismatch_total";
 
 /// First byte of the sealed plaintext: 1 for every scheme that has one destination, 2 for
-/// oauth2_client_credentials, whose secret also goes to the token endpoint.
+/// oauth2_client_credentials, whose secret also goes to the token endpoint. 3 and 4 are those two
+/// layouts with one more bound field, the digest of the trust settings (CA bundle and pins), used
+/// exactly when the connection's settings narrow trust (TlsSettings::narrows_trust).
 constexpr std::uint8_t kSealVersionPlain = 1;
 constexpr std::uint8_t kSealVersionOAuth = 2;
+constexpr std::uint8_t kSealVersionPlainTrust = 3;
+constexpr std::uint8_t kSealVersionOAuthTrust = 4;
 /// Fields of the sealed plaintext, each a u32 big-endian length and that many bytes: first the
 /// bound fields that name the destination, then user and secret. Version 1 binds five: host,
 /// port, path prefix, scheme name, key header name. Version 2 binds those and the token host, the
-/// token port and the token path.
+/// token port and the token path. Versions 3 and 4 bind the fields of version 1 and 2 and then the
+/// trust digest.
 constexpr std::size_t kBoundFieldsPlain = 5;
 constexpr std::size_t kBoundFieldsOAuth = 8;
-constexpr std::size_t kSealFieldsMax = kBoundFieldsOAuth + 2;
+constexpr std::size_t kBoundFieldsMax = kBoundFieldsOAuth + 1;
+constexpr std::size_t kSealFieldsMax = kBoundFieldsMax + 2;
 
 const std::vector<pg::PgMigration>& migrations() {
     // Unqualified DDL: the runner sets search_path to the store schema for the migration txn.
@@ -127,6 +133,31 @@ const std::vector<pg::PgMigration>& migrations() {
             "    CHECK ((next_credential IS NULL) = (next_staged_at IS NULL)),"
             "  ADD CONSTRAINT connection_next_scheme_check"
             "    CHECK (auth_scheme <> 'none' OR next_credential IS NULL);"},
+        // The TLS trust settings of a connection. The store keeps this row present exactly when
+        // the connection has settings: it writes both in one transaction and reads them in one
+        // statement. The pins are one comma-joined text (Base64 holds no comma). The CHECK keeps a
+        // row of defaults out: such settings are no row.
+        {5, "CREATE TABLE connection_tls ("
+            "  connection_id BIGINT PRIMARY KEY REFERENCES connection(id) ON DELETE CASCADE,"
+            "  ca_pem        TEXT   NOT NULL DEFAULT '',"
+            "  spki_pins     TEXT   NOT NULL DEFAULT '',"
+            "  min_version   TEXT   NOT NULL CHECK (min_version IN ('1.2','1.3')),"
+            "  CHECK (ca_pem <> '' OR spki_pins <> '' OR min_version <> '1.2')"
+            ");"},
+        // Our client certificate (with its chain) and the name of its key file. Both are empty or
+        // neither is. A row that holds only a client certificate is settings too, so the check of
+        // a row of defaults is replaced by one that counts it. The drop names the check migration 5
+        // made: if it were named otherwise the migration fails, and the old check is never left in
+        // force.
+        {6, "ALTER TABLE connection_tls"
+            "  DROP CONSTRAINT connection_tls_check,"
+            "  ADD COLUMN client_cert_pem TEXT NOT NULL DEFAULT '',"
+            "  ADD COLUMN client_key      TEXT NOT NULL DEFAULT '',"
+            "  ADD CONSTRAINT connection_tls_client_pair_check"
+            "    CHECK ((client_cert_pem = '') = (client_key = '')),"
+            "  ADD CONSTRAINT connection_tls_not_default_check"
+            "    CHECK (ca_pem <> '' OR spki_pins <> '' OR min_version <> '1.2'"
+            "           OR client_cert_pem <> '');"},
     };
     return kMigrations;
 }
@@ -215,13 +246,15 @@ bool schema_readable(PGconn* conn) {
         const char* table;
         const char* columns;
     };
-    static constexpr std::array<Probe, 4> kProbes{{
+    static constexpr std::array<Probe, 5> kProbes{{
         {"connection", "id, slug, host, port, path_prefix, auth_scheme, api_key_header, "
                        "credential, paused, revision, created_at, updated_at, quota_group"},
         {"connection", "next_credential, next_staged_at, next_revision"},
         {"connection_definition", "connection_id, pack_name, definition_id"},
         {"connection_oauth", "connection_id, token_host, token_port, token_path, client_auth, "
                              "scope, extra"},
+        {"connection_tls", "connection_id, ca_pem, spki_pins, min_version, client_cert_pem, "
+                           "client_key"},
     }};
     for (const auto& probe : kProbes) {
         const std::string sql = std::string{"SELECT "} + probe.columns +
@@ -298,10 +331,74 @@ std::optional<OAuthSettings> oauth_at(const pg::PgResult& res, int row, int firs
     return oauth;
 }
 
+/// The pins as the one text the store holds: comma-joined (Base64 holds no comma).
+std::string join_pins(const std::vector<std::string>& pins) {
+    std::string out;
+    for (const auto& pin : pins) {
+        if (!out.empty())
+            out.push_back(',');
+        out += pin;
+    }
+    return out;
+}
+
+/// The pins of a text join_pins made; an empty text is no pin. A pair of commas or a trailing comma
+/// gives an empty pin, which canonical_pins refuses.
+std::vector<std::string> split_pins(std::string_view text) {
+    std::vector<std::string> out;
+    if (text.empty())
+        return out;
+    while (true) {
+        const auto comma = text.find(',');
+        out.emplace_back(text.substr(0, comma));
+        if (comma == std::string_view::npos)
+            break;
+        text.remove_prefix(comma + 1);
+    }
+    return out;
+}
+
+/// The trust settings of a connection from the columns of its connection_tls row, which start at
+/// `first`: the row's key, then the CA bundle, the pins, the floor, the client certificate and the
+/// key name; the CA bundle, the pins and the client certificate are present on the first row of a
+/// connection only.
+/// False when the row is not one the store wrote: a column that is NULL, a floor that is not a
+/// name, a CA bundle, a list of pins or a client chain that is not in its canonical form, or
+/// settings that validate_stored_tls refuses. A client chain is read by its form: one that the
+/// write policy refuses is returned, and the loader of the identity holds that connection.
+/// `settings` stays empty when the connection has no row.
+bool tls_at(const pg::PgResult& res, int row, int first, std::optional<TlsSettings>& settings) {
+    settings.reset();
+    if (PQgetisnull(res.get(), row, first) != 0)
+        return true;
+    for (int column = first + 1; column <= first + 5; ++column) {
+        if (PQgetisnull(res.get(), row, column) != 0)
+            return false;
+    }
+    const auto floor = tls_floor_from_name(text_at(res, row, first + 3));
+    if (!floor)
+        return false;
+    TlsSettings read;
+    read.min_version = *floor;
+    read.ca_pem = text_at(res, row, first + 1);
+    read.spki_pins = split_pins(text_at(res, row, first + 2));
+    read.client_cert_pem = text_at(res, row, first + 4);
+    read.client_key = text_at(res, row, first + 5);
+    // validate_stored_tls refuses a bundle, a pin list or a client chain that is not in its
+    // canonical form, and half a pair.
+    if (validate_stored_tls(read))
+        return false;
+    settings = std::move(read);
+    return true;
+}
+
 /// The connections, or the one `id`, with their allowed lists and, for oauth2_client_credentials,
-/// their token endpoints, in ONE statement, so a row and its list are read from the same
-/// snapshot. A connection of that scheme with no connection_oauth row, or of another scheme with
-/// one, is a read failure. Ordered by id, then pack, then definition id.
+/// their token endpoints, and their TLS settings, in ONE statement, so a row and its list are read
+/// from the same snapshot. A connection of that scheme with no connection_oauth row, or of another
+/// scheme with one, is a read failure, and so is a connection_tls row that is not canonical. The
+/// join repeats a connection's columns on every one of its allowed definitions, so the long texts
+/// of connection_tls (the CA bundle, the pins and the client certificate) come back on the first
+/// row of a connection only. Ordered by id, then pack, then definition id.
 std::optional<std::vector<Connection>> read_connections(PGconn* conn,
                                                         std::optional<std::int64_t> id) {
     std::string sql =
@@ -309,10 +406,20 @@ std::optional<std::vector<Connection>> read_connections(PGconn* conn,
         "c.paused, c.created_at, c.updated_at, c.revision, d.pack_name, d.definition_id, "
         "c.quota_group, "
         "o.connection_id, o.token_host, o.token_port, o.token_path, o.client_auth, o.scope, "
-        "o.extra, c.next_staged_at, c.next_revision "
+        "o.extra, c.next_staged_at, c.next_revision, "
+        "t.connection_id, "
+        "CASE WHEN row_number() OVER (PARTITION BY c.id ORDER BY d.pack_name COLLATE \"C\", "
+        "d.definition_id COLLATE \"C\") = 1 THEN t.ca_pem END, "
+        "CASE WHEN row_number() OVER (PARTITION BY c.id ORDER BY d.pack_name COLLATE \"C\", "
+        "d.definition_id COLLATE \"C\") = 1 THEN t.spki_pins END, "
+        "t.min_version, "
+        "CASE WHEN row_number() OVER (PARTITION BY c.id ORDER BY d.pack_name COLLATE \"C\", "
+        "d.definition_id COLLATE \"C\") = 1 THEN t.client_cert_pem END, "
+        "t.client_key "
         "FROM outbound_connection_store.connection c "
         "LEFT JOIN outbound_connection_store.connection_definition d ON d.connection_id = c.id "
-        "LEFT JOIN outbound_connection_store.connection_oauth o ON o.connection_id = c.id ";
+        "LEFT JOIN outbound_connection_store.connection_oauth o ON o.connection_id = c.id "
+        "LEFT JOIN outbound_connection_store.connection_tls t ON t.connection_id = c.id ";
     std::vector<std::string> params;
     if (id) {
         sql += "WHERE c.id = $1::bigint ";
@@ -366,6 +473,11 @@ std::optional<std::vector<Connection>> read_connections(PGconn* conn,
                 }
                 c.spec.oauth = std::move(*oauth);
             }
+            if (!tls_at(res, row, 23, c.spec.tls)) {
+                spdlog::error("outbound_connection_store: connection {} has an unreadable TLS row",
+                              row_id);
+                return std::nullopt;
+            }
             out.push_back(std::move(c));
         }
         if (PQgetisnull(res.get(), row, 11) == 0)
@@ -417,6 +529,24 @@ std::expected<void, Error> insert_oauth(PGconn* conn, std::int64_t id, const OAu
     return {};
 }
 
+/// The one insert of a TLS settings row; the fault `statement_failed` chose on failure.
+std::expected<void, Error> insert_tls(PGconn* conn, std::int64_t id, const TlsSettings& tls) {
+    const pg::PgResult res = pg::exec_params(
+        conn,
+        "INSERT INTO outbound_connection_store.connection_tls "
+        "(connection_id, ca_pem, spki_pins, min_version, client_cert_pem, client_key) "
+        "VALUES ($1::bigint, $2, $3, $4, $5, $6)",
+        std::vector<std::string>{std::to_string(id), tls.ca_pem, join_pins(tls.spki_pins),
+                                 std::string{name(tls.min_version)}, tls.client_cert_pem,
+                                 tls.client_key});
+    if (res.status() != PGRES_COMMAND_OK) {
+        Error fault = Error::DbError;
+        statement_failed(res, "TLS row insert failed", id, fault);
+        return std::unexpected(fault);
+    }
+    return {};
+}
+
 /// The identity a blob of `column` is sealed for. The column is part of it, so a blob of one column
 /// does not open as the other.
 pg::SecretCodec::SecretId secret_id(std::int64_t id, const char* column = kSecretColumn) {
@@ -427,19 +557,39 @@ Bytes bytes_of(std::string_view text) {
     return {reinterpret_cast<const std::uint8_t*>(text.data()), text.size()};
 }
 
+/// The trust digest a credential sealed for `spec` is bound to: "" when the settings do not narrow
+/// trust (none, or a version floor only), else the digest of the CA bundle and the pins. nullopt
+/// when the digest cannot be computed: the caller refuses and never goes on without it.
+std::optional<std::string> trust_binding(const ConnectionSpec& spec) {
+    if (!spec.tls || !spec.tls->narrows_trust())
+        return std::string{};
+    auto digest = tls_trust_digest(*spec.tls);
+    if (!digest || digest->empty())
+        return std::nullopt;
+    return digest;
+}
+
 /// The destination fields of `spec` as they are sealed: host, port, path prefix, scheme name and
 /// key header name, and for oauth2_client_credentials also the token host, token port and token
-/// path.
+/// path; then, when `trust_digest` is not empty, that digest. The digest is borrowed: the string
+/// must outlive the binding.
 struct Binding {
-    explicit Binding(const ConnectionSpec& spec)
+    Binding(const ConnectionSpec& spec, std::string_view trust_digest)
         : port(std::to_string(spec.port)), token_port(std::to_string(spec.oauth.token_port)),
           count(spec.auth == AuthScheme::OAuth2ClientCredentials ? kBoundFieldsOAuth
                                                                  : kBoundFieldsPlain),
-          version(count == kBoundFieldsOAuth ? kSealVersionOAuth : kSealVersionPlain),
-          fields{bytes_of(spec.host),           bytes_of(port),
-                 bytes_of(spec.path_prefix),    bytes_of(name(spec.auth)),
-                 bytes_of(spec.api_key_header), bytes_of(spec.oauth.token_host),
-                 bytes_of(token_port),          bytes_of(spec.oauth.token_path)} {}
+          version(0), fields{bytes_of(spec.host),           bytes_of(port),
+                             bytes_of(spec.path_prefix),    bytes_of(name(spec.auth)),
+                             bytes_of(spec.api_key_header), bytes_of(spec.oauth.token_host),
+                             bytes_of(token_port),          bytes_of(spec.oauth.token_path)} {
+        const bool oauth = count == kBoundFieldsOAuth;
+        if (trust_digest.empty()) {
+            version = oauth ? kSealVersionOAuth : kSealVersionPlain;
+        } else {
+            version = oauth ? kSealVersionOAuthTrust : kSealVersionPlainTrust;
+            fields[count++] = bytes_of(trust_digest);
+        }
+    }
     Binding(const Binding&) = delete;
     Binding& operator=(const Binding&) = delete;
     Binding(Binding&&) = delete;
@@ -448,9 +598,9 @@ struct Binding {
 
     std::string port;
     std::string token_port;
-    std::size_t count;                           ///< how many of `fields` are bound
-    std::uint8_t version;                        ///< the first byte of the plaintext
-    std::array<Bytes, kBoundFieldsOAuth> fields; ///< borrows from the strings above and the spec
+    std::size_t count;                         ///< how many of `fields` are bound
+    std::uint8_t version;                      ///< the first byte of the plaintext
+    std::array<Bytes, kBoundFieldsMax> fields; ///< borrows from the strings above and the spec
 };
 
 /// Seal `credential` for column `column` of the row `id` with the destination of `spec`. The
@@ -458,7 +608,14 @@ struct Binding {
 std::optional<std::vector<std::uint8_t>> seal(pg::SecretCodec& codec, std::int64_t id,
                                               const char* column, const ConnectionSpec& spec,
                                               const CredentialInput& credential) {
-    const Binding binding{spec};
+    const auto digest = trust_binding(spec);
+    if (!digest) {
+        spdlog::error("outbound_connection_store: connection {}: the trust settings could not be "
+                      "digested",
+                      id);
+        return std::nullopt;
+    }
+    const Binding binding{spec, *digest};
     std::array<Bytes, kSealFieldsMax> fields{};
     std::ranges::copy(binding.fields, fields.begin());
     fields[binding.count] = credential.user;
@@ -552,47 +709,59 @@ struct SealedParts {
     std::size_t secret_size;
 };
 
-/// The parts of a decrypted plaintext, or nullopt when it is not a well-formed plaintext sealed for
-/// the destination of `spec`. The layout is the one `spec`'s scheme seals with: a plaintext of the
-/// other layout is refused.
-std::optional<SealedParts> parse_sealed(Bytes all, const ConnectionSpec& spec) {
-    const Binding binding{spec};
+/// Why a plaintext is not one sealed for a connection.
+enum class SealFault : std::uint8_t {
+    NotBound, ///< not well formed, or sealed for another destination or other trust settings
+    DigestUnavailable, ///< the trust digest of the row could not be computed: no verdict was
+                       ///< reached
+};
+
+/// The parts of a decrypted plaintext, or the fault when it is not a well-formed plaintext sealed
+/// for the destination and the trust settings of `spec`. The layout is the one `spec`'s scheme and
+/// settings seal with: a plaintext of the other layout is refused, a row whose settings were added
+/// or removed since the seal included.
+std::expected<SealedParts, SealFault> parse_sealed(Bytes all, const ConnectionSpec& spec) {
+    const auto digest = trust_binding(spec);
+    if (!digest)
+        return std::unexpected(SealFault::DigestUnavailable);
+    const Binding binding{spec, *digest};
     if (all.empty() || all[0] != binding.version)
-        return std::nullopt;
+        return std::unexpected(SealFault::NotBound);
     const std::size_t total = binding.count + 2;
     std::array<std::size_t, kSealFieldsMax> at{};
     std::array<std::size_t, kSealFieldsMax> length{};
     std::size_t pos = 1;
     for (std::size_t i = 0; i < total; ++i) {
         if (all.size() - pos < 4)
-            return std::nullopt;
+            return std::unexpected(SealFault::NotBound);
         std::size_t n = 0;
         for (std::size_t j = 0; j < 4; ++j)
             n = (n << 8) | all[pos + j];
         pos += 4;
         if (all.size() - pos < n)
-            return std::nullopt;
+            return std::unexpected(SealFault::NotBound);
         at[i] = pos;
         length[i] = n;
         pos += n;
     }
     if (pos != all.size())
-        return std::nullopt;
+        return std::unexpected(SealFault::NotBound);
     for (std::size_t i = 0; i < binding.count; ++i) {
         if (!std::ranges::equal(all.subspan(at[i], length[i]), binding.fields[i]))
-            return std::nullopt;
+            return std::unexpected(SealFault::NotBound);
     }
     const std::size_t user = binding.count;
     return SealedParts{at[user], length[user], at[user + 1], length[user + 1]};
 }
 
-/// The credential of a decrypted blob, or nullopt (parse_sealed).
-std::optional<OpenedCredential> unseal(SecureBuffer plain, const ConnectionSpec& spec) {
+/// The credential of a decrypted blob, or the fault (parse_sealed).
+std::expected<OpenedCredential, SealFault> unseal(SecureBuffer plain, const ConnectionSpec& spec) {
     const auto parts = parse_sealed(plain.span(), spec);
     if (!parts)
-        return std::nullopt;
-    return std::optional<OpenedCredential>{std::in_place,    std::move(plain), parts->user_at,
-                                           parts->user_size, parts->secret_at, parts->secret_size};
+        return std::unexpected(parts.error());
+    return std::expected<OpenedCredential, SealFault>{std::in_place,    std::move(plain),
+                                                      parts->user_at,   parts->user_size,
+                                                      parts->secret_at, parts->secret_size};
 }
 
 void count_degrade(yuzu::MetricsRegistry* metrics, const char* reason) {
@@ -733,11 +902,12 @@ void OutboundConnectionStore::set_metrics(yuzu::MetricsRegistry* metrics) {
         metrics_->counter(kDegradeMetric, {{"reason", reason}});
     metrics_->describe(kUnavailableMetric,
                        "Outbound credentials that could not be opened for a send (no sealed value "
-                       "on a scheme that needs one, or it did not decrypt)",
+                       "on a scheme that needs one, it did not decrypt, or the trust settings "
+                       "could not be checked)",
                        "counter");
     metrics_->describe(kMismatchMetric,
                        "Outbound credentials that decrypted but were sealed for another "
-                       "destination than the connection row names",
+                       "destination, CA bundle or key pins than the connection row names",
                        "counter");
     metrics_->counter(kUnavailableMetric);
     metrics_->counter(kMismatchMetric);
@@ -817,6 +987,12 @@ OutboundConnectionStore::create(const ConnectionSpec& spec,
         }
         if (spec.auth == AuthScheme::OAuth2ClientCredentials) {
             if (const auto inserted = insert_oauth(conn, id, spec.oauth); !inserted) {
+                fault = inserted.error();
+                return false;
+            }
+        }
+        if (spec.tls) {
+            if (const auto inserted = insert_tls(conn, id, *spec.tls); !inserted) {
                 fault = inserted.error();
                 return false;
             }
@@ -907,6 +1083,26 @@ OutboundConnectionStore::update(std::int64_t id, std::int64_t revision, const Co
                      text_at(old, 0, 3) != spec.path_prefix ||
                      text_at(old, 0, 4) != name(spec.auth) ||
                      text_at(old, 0, 5) != spec.api_key_header;
+        if (keep) {
+            // The CA bundle and the pins decide which server receives the credential, so a change
+            // of either (added, removed or altered) is a new destination, like a moved host. The
+            // version floor, the client certificate and the key name are not compared: they decide
+            // nothing about who receives the credential, so a change of them keeps it.
+            const pg::PgResult trust = pg::exec_params(
+                conn,
+                "SELECT ca_pem, spki_pins FROM outbound_connection_store.connection_tls "
+                "WHERE connection_id = $1::bigint",
+                std::vector<std::string>{std::to_string(id)});
+            if (trust.status() != PGRES_TUPLES_OK)
+                return statement_failed(trust, "TLS row read failed", id, fault);
+            const bool had = PQntuples(trust.get()) == 1;
+            const std::string_view stored_ca = had ? text_at(trust, 0, 0) : std::string_view{};
+            const std::string_view stored_pins = had ? text_at(trust, 0, 1) : std::string_view{};
+            const std::string new_pins = spec.tls ? join_pins(spec.tls->spki_pins) : std::string{};
+            const std::string_view new_ca =
+                spec.tls ? std::string_view{spec.tls->ca_pem} : std::string_view{};
+            moved = moved || stored_ca != new_ca || stored_pins != new_pins;
+        }
         bool resend = false;
         if (keep && spec.auth == AuthScheme::OAuth2ClientCredentials && !moved) {
             // The scheme is unchanged, so the stored row has a token endpoint: the sealed
@@ -971,6 +1167,19 @@ OutboundConnectionStore::update(std::int64_t id, std::int64_t revision, const Co
             return statement_failed(dropped, "oauth row delete failed", id, fault);
         if (spec.auth == AuthScheme::OAuth2ClientCredentials) {
             if (const auto inserted = insert_oauth(conn, id, spec.oauth); !inserted) {
+                fault = inserted.error();
+                return false;
+            }
+        }
+        const pg::PgResult trust_dropped =
+            pg::exec_params(conn,
+                            "DELETE FROM outbound_connection_store.connection_tls "
+                            "WHERE connection_id = $1::bigint",
+                            std::vector<std::string>{std::to_string(id)});
+        if (trust_dropped.status() != PGRES_COMMAND_OK)
+            return statement_failed(trust_dropped, "TLS row delete failed", id, fault);
+        if (spec.tls) {
+            if (const auto inserted = insert_tls(conn, id, *spec.tls); !inserted) {
                 fault = inserted.error();
                 return false;
             }
@@ -1173,6 +1382,8 @@ OutboundConnectionStore::open_staged(std::int64_t id, std::int64_t revision,
         return unusable("could not be opened");
     const Bytes opened = plain->span();
     const auto parts = parse_sealed(opened, stored->spec);
+    if (!parts && parts.error() == SealFault::DigestUnavailable)
+        return unusable("the trust settings could not be checked");
     if (!parts) {
         report_binding_mismatch(*stored, kNextSecretColumn);
         return std::unexpected(Error::NextUnusable);
@@ -1380,6 +1591,8 @@ OutboundConnectionStore::open_sealed_credential(const Connection& stored,
     if (!plain)
         return unavailable(Error::CredentialUnavailable, "could not be opened");
     auto opened = unseal(std::move(*plain), stored.spec);
+    if (!opened && opened.error() == SealFault::DigestUnavailable)
+        return unavailable(Error::CredentialUnavailable, "the trust settings could not be checked");
     if (!opened) {
         // The codec accepted the blob, so it audited nothing: this is the tamper signal.
         report_binding_mismatch(stored, kSecretColumn);
