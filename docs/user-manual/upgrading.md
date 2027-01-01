@@ -327,14 +327,15 @@ section of this page): every writer runs this build. What it does:
   floor, or settings that cannot be applied end the attempt before any request byte is written. The request
   waits in `retry_wait` with the reason `not_sent` and is tried again, until it is delivered or expires. See the
   [runbook](../outbound-runbook.md#a-vendors-certificate-is-refused).
-- **The token endpoint.** An `oauth2_client_credentials` connection uses all its settings for a token endpoint
+- **The token endpoint.** An `oauth2_client_credentials` connection uses all its settings (the client certificate included) for a token endpoint
   at the connection's host and port, and the floor only for any other, so a bundle and pins do not protect
   the client secret at a token endpoint on another host or port. The cached token is dropped when any
   setting changes, and the test of a staged credential follows the same rule.
 - **Reads and audit.** The REST view returns `tls`: `null`, or `{ca_pem, ca_certificates, spki_pins,
-  min_version}`; `ca_certificates` is read-only, so a client that reads a connection and replaces it must
-  leave it out of `tls` (it is `400` `bad_body` otherwise). The MCP reads return `null` or `{custom_ca,
-  spki_pins, min_version}`: the certificates and the pins are read over REST. The create, update, delete,
+  min_version, client_cert_pem, client_certificate, client_key}`; `ca_certificates` and `client_certificate`
+  are read-only, so a client that reads a connection and replaces it must
+  leave them out of `tls` (it is `400` `bad_body` otherwise). The MCP reads return `null` or `{custom_ca,
+  spki_pins, min_version, client_certificate, client_certificate_not_after}`: the certificates, the pins and the key name are read over REST. The create, update, delete,
   pause and resume audit rows carry `tls=none` or `tls=ca:<n>,pins:<n>,min:<v>,trust:<16 hex digits>`
   (`trust:unknown` when the digest cannot be computed) after the authentication fields, and an update
   that changes them adds `tls_before=...`; no certificate or pin is audited. A client that checks the fields
@@ -343,6 +344,80 @@ section of this page): every writer runs this build. What it does:
   connection routes stays 96 KiB.
 - **To do.** Keep a spare pin before a vendor renews with a new key (a pin is the key, not the certificate).
   Send `tls` on every replace of a connection that has it.
+
+## Behaviour change: an outbound connection can present a client certificate (REST and MCP read)
+
+An outbound connection can present a client certificate to its vendor: `tls.client_cert_pem` (our certificate,
+then its intermediates: certificate blocks only, with no text between them and no key) and `tls.client_key` (the
+**name** of a private key file on the server: 1 to 64 characters of `a-z`, `0-9`, `_` and `-`, the first a letter
+or a digit), set together or not at all. See [the client certificate and key
+file](outbound-connections.md#client-certificate-and-key-file) and [the connection
+reference](../outbound-connections.md#client-certificate-and-key-file). This describes the build in a fresh
+deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs
+this build. What it does:
+
+- **A folder you fill.** The key files are one file per key, `<name>.key`, in the folder
+  `outbound-client-keys` inside the server's CA folder (`--ca-dir`; the default CA folder when the flag is not given). Yuzu never creates the folder and never
+  writes, copies or deletes a file in it. Put each file on **every server that can send**, owned by the
+  account the server runs as, with no permission for group or others (`0600` or `0400` is usual), one hard link and at
+  most 1 MiB; the folder must be owned by that account or by root, not writable by group or others, and open to
+  the server's account for listing and entering. A link as the folder or as the file, a hard link, a group-readable
+  file, a file of another owner and a key with a passphrase are refused, so a container secret mount
+  that presents one of those must be copied to a regular file. Only the server that leads sends: if the leader
+  lacks the file, everything of that connection holds, and another server that lacks it shows that when it takes
+  over. The commands, a recipe for the shipped Docker Compose files and the steps to get both files from a `.pfx`
+  are in the [user manual](outbound-connections.md#client-certificate-and-key-file). The key is a plain file
+  protected by its owner and mode; Yuzu supports no hardware key or secret store for it and never sends or reads
+  it over the API. Back the folder up with the rest of `--ca-dir`, and restore its owner and mode (a restore
+  that does not keep them holds every request of the connection).
+- **Schema version 6 of `outbound_connection_store`.** The table `connection_tls` holds the columns `client_cert_pem`
+  and `client_key` (both `TEXT NOT NULL DEFAULT ''`, both empty or both set), and a row that
+  holds only a client certificate counts as settings. A row that cannot be read back in its canonical form is a
+  failed read, never an empty answer. The key itself is never in the database.
+- **Checked when it is written.** A create or a replace that names a client certificate loads the pair once on
+  the server that takes it, before anything is stored and before the host is looked up: `400`
+  `bad_client_key` when the certificate is out of date, the key cannot be used on this server, the pair is not usable by the TLS library with this certificate (an
+  intermediate with an RSA key under 2048 bits, for one), or the key is not read in time, and `400`
+  `bad_body` naming `tls.client_cert_pem` when the certificate is not allowed for client use, has a weak or
+  unsupported key, or a certificate of the chain that is not self-signed carries a SHA-1 or MD5 signature. The check covers only the server that answered.
+  Every replace that names a certificate needs a pair that loads, so an expired certificate blocks an unrelated
+  edit; pause, resume and delete work. Keys of RSA (2048 bits or more), EC (P-256, P-384, P-521) and Ed25519 are
+  accepted. A saved connection whose chain the write rules refuse is listed and described, and only its own
+  connection holds.
+- **Held when it fails at send time.** The key is read for each attempt and never cached, and a read that takes
+  longer than 5 seconds is given up, so keep the folder on local disk. A server reads one key at a time: while a
+  read is stalled, every connection with a client certificate is held, and connections without one are not affected. A key that cannot be used holds the
+  request as `client_key_unavailable`, and a certificate that is expired or not yet valid as
+  `client_certificate_expired`; a first send that is held sent nothing, and it is tried again every 60 seconds
+  until it is delivered or expires. A request whose earlier send was already unclear is different: its
+  read-only check is held instead, it stays `needs_resolution`, its earlier send may have taken effect, and if
+  the hold lasts until the check's deadline it ends `probe_timed_out` and an operator decides. Both reasons
+  are values of `yuzu_server_outbound_authorization_refused_total{reason}` and are audited as the other holds are,
+  and the sample alert `YuzuOutboundClientKeyHeld` (in `docs/prometheus/yuzu-alerts.yml`) fires while either
+  rises. Nothing warns before the certificate expires: read `tls.client_certificate.not_after`.
+- **What the vendor receives.** The certificate and key are put on every connection to the vendor, and the
+  vendor receives the certificate only when it asks for one and accepts the key and signature type; otherwise
+  the request goes out without it and nothing in Yuzu reports that. A request is never sent when the identity could not be put on the connection. Under TLS 1.2 our certificate (not the key)
+  can be read on the network path; `min_version` `"1.3"` hides it from the network path, not from a server that is
+  connected to.
+- **A vendor's refusal.** Under TLS 1.2 a vendor that asks for the certificate during the first handshake refuses
+  before any request byte, and a mutation is "not sent"; a vendor that asks later (renegotiation) can refuse
+  after the request was sent, and that send is unclear. Under TLS 1.3 the refusal arrives after our side of the
+  handshake has finished, so a mutation is
+  `needs_resolution` as `ambiguous_send`, with its check for a class C request, and is never sent again by the
+  sender. A request that only reads is `retry_wait` as `read_failed` under both versions and is tried again.
+- **The credential is not bound to it.** A change of the client certificate or its key name keeps the stored and
+  the staged credential and drops a cached OAuth token. A direct database edit of them is not detected.
+- **The token endpoint.** A token endpoint at the connection's own host and port is called with the client
+  certificate; any other host or port gets the version floor only.
+- **Reads and audit.** The REST view returns `client_cert_pem`, `client_certificate` (`null` or `{sha256,
+  not_before, not_after}`, read-only) and `client_key` inside `tls`. The MCP reads return
+  `client_certificate` (a boolean) and `client_certificate_not_after` (an integer or `null`), both required members of the output schemas of `list_outbound_connections` and `get_outbound_connection`. The `tls=` word of
+  the connection audit rows carries `client_cert:<16 hex digits>,client_key:<name>,client_cert_not_after:<epoch>`.
+  A client that checks the fields of `tls` must accept `client_cert_pem`, `client_certificate` and `client_key`,
+  and must leave `client_certificate` out of a replace.
+- **To do.** Put the key file on every server that can send before you write the connection. Rotate with a new
+  name, never by overwriting a file. Read the certificate's `not_after` on a schedule.
 
 ## ⚠️ Breaking: outbound connections refuse a client secret in a clear field and a host label over 63 bytes (REST)
 

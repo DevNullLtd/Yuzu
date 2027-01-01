@@ -3000,8 +3000,11 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
      connections surface has no definitions catalogue on REST or MCP yet: an operator names
      definitions by pack and id (tracked in #10490). Approved by the owner of the outbound REST
      engine work on 2026-12-18, recorded on #6700. The TLS trust settings (`tls`) are read on both
-     surfaces, and the MCP read gives less: it returns only whether a custom CA is set, the number of pins and
-     the version floor, so the certificates and the pins are read over REST.
+     surfaces, and the MCP read gives less: it returns only whether a custom CA is set, the number of pins, the
+     version floor, whether a client certificate is set (`client_certificate`) and its end date
+     (`client_certificate_not_after`), so the certificates, the pins, the client certificate text and its
+     digest, and the key's name are read over REST only. The key itself has no route and no tool: the key file is
+     placed on the server's disk by an operator and never crosses REST or MCP (ADR-0077 item 14).
 
    - **Outbound connection credential rotation, REST only (#9381, #11110).** `POST
      /api/v1/outbound/connections/{id}/credential/stage`, `.../credential/promote`,

@@ -105,10 +105,11 @@ std::expected<ReplayPreview, PreviewRefusal> build_preview(const PreviewInput& i
     if (to_hex(pack->digest()) != rec.pack_digest_hex)
         return std::unexpected(Refusal::PackChanged);
 
-    // Only this request's definition is kept in the list checked, as the sender does.
+    // Only this request's definition is kept in the list checked, as the sender does, and a client
+    // chain is read by its form, as the sender does.
     ConnectionSpec checked = snapshot.spec;
     checked.allowed = {DefinitionRef{rec.pack, rec.definition_id}};
-    if (validate_connection(checked, in.catalogue))
+    if (validate_stored_connection(checked, in.catalogue))
         return std::unexpected(Refusal::ConnectionInvalid);
 
     const auto values = decode_canonical_variables(*rec.variables);
