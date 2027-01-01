@@ -754,7 +754,8 @@ rebind(#{state := State} = Row, Session, Peer, AskFloor) when State =:= owed; St
                _Owed ->
                    Row
            end,
-    New = Back#{session := Session, peer := Peer, hold_id := undefined, hold_acked := false},
+    New = Back#{session := Session, peer := Peer, hold_id := yuzu_gw_guardian_signal:new_id(),
+                hold_acked := false},
     try cas_owed(map_row(Row), map_row(New)) of
         true  -> {ok, New};
         false -> stale

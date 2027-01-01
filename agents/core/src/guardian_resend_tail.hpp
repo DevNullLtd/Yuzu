@@ -22,6 +22,7 @@
 /// `replay` is always honoured. So an agent that gets no acks (a directly connected one) resends
 /// only when a gateway asks.
 
+#include <atomic>
 #include <sha256.hpp> // agents/shared
 
 #include <algorithm>
@@ -463,8 +464,10 @@ private:
 /// Never takes a GuardianEngine lock.
 class GuardianResender {
 public:
-    using Write = std::function<bool(const std::string& payload)>;
-    using Done = std::function<bool(const std::string& command_id)>;
+    /// `stream` names the stream the frame was chosen for: ask on_stream() under the lock that
+    /// publishes the sink, and write nothing when it says no.
+    using Write = std::function<bool(const std::string& payload, std::uint64_t stream)>;
+    using Done = std::function<bool(const std::string& command_id, std::uint64_t stream)>;
 
     struct SignalReply {
         bool handled{false};
@@ -552,6 +555,7 @@ public:
         try {
             {
                 std::lock_guard lock(tail_mu_);
+                ++stream_;
                 tail_.connected(Clock::now());
             }
             cv_.notify_all();
@@ -562,10 +566,14 @@ public:
     void disconnected() noexcept {
         {
             std::lock_guard lock(tail_mu_);
+            ++stream_;
             tail_.disconnected();
         }
         cv_.notify_all();
     }
+
+    /// False once connected() or disconnected() ran after the frame was chosen.
+    [[nodiscard]] bool on_stream(std::uint64_t stream) const noexcept { return stream_ == stream; }
 
     [[nodiscard]] GuardianResendStats stats() const {
         std::lock_guard lock(tail_mu_);
@@ -595,14 +603,17 @@ private:
                         cv_.wait(lock);
                     continue;
                 }
+                const std::uint64_t stream = stream_;
                 lock.unlock(); // never held across a write
                 bool ok = false;
                 try {
-                    ok = step.kind == Step::Kind::Send ? write_(step.payload) : done_(step.command_id);
+                    ok = step.kind == Step::Kind::Send ? write_(step.payload, stream)
+                                                      : done_(step.command_id, stream);
                 } catch (...) {
                 }
                 lock.lock();
-                if (step.kind == Step::Kind::Send)
+                // A refusal for a stream that is gone says nothing about the report.
+                if (step.kind == Step::Kind::Send && (ok || on_stream(stream)))
                     tail_.sent(step, ok, Clock::now());
             } catch (...) { // an allocation failure: drop the round (no `done`) and wait
                 if (!lock.owns_lock())
@@ -618,6 +629,7 @@ private:
     GuardianResendTail tail_;
     Write write_;
     Done done_;
+    std::atomic<std::uint64_t> stream_{0}; ///< written under tail_mu_
     bool stop_{false};
     bool running_{false}; ///< the thread was started and not asked to stop
     std::thread thread_;

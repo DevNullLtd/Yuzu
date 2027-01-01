@@ -123,6 +123,8 @@ agent_test_() ->
        fun a_give_up_over_a_stale_row_owes_the_live_session/0},
       {"COD-05: a hold cast that reaches the session after the replay was asked is dropped and counted stale, and the replay is written after the row's own hold",
        fun a_late_first_hold_is_fenced_and_the_hold_still_precedes_the_replay/0},
+      {"#11101: a replay asked between the rebind and the new session's stream entry writes a hold first",
+       fun a_replay_asked_between_rebind_and_stream_entry_writes_a_hold_first/0},
       {"COD-05: a hold for a row that is no longer owed, a hold the row has replaced, a replay the row no longer names and a hold already written are each dropped and counted, nothing is written",
        fun a_signal_the_row_no_longer_wants_is_dropped_and_counted/0},
       {"COD-05: the hold written for an unclean done is remembered, so its own late cast is not written twice",
@@ -1248,6 +1250,25 @@ a_late_first_hold_is_fenced_and_the_hold_still_precedes_the_replay() ->
         stop_agent(Pid)
     end).
 
+a_replay_asked_between_rebind_and_stream_entry_writes_a_hold_first() ->
+    with_store(fun() ->
+        AgentId = <<"rebind-ask-1">>,
+        _A = start_session(AgentId, <<"sess-A">>, self()),
+        ok = mark_row_for(AgentId, <<"sess-A">>),
+        B = start_session(AgentId, <<"sess-B">>, undefined),
+        %% the tick asks the rebound row before B enters streaming, so entry sends no hold
+        AskId = yuzu_gw_guardian_signal:new_id(),
+        {ok, #{hold_id := HoldId}} =
+            yuzu_gw_guardian_store:ask(AgentId, AskId, erlang:monotonic_time(millisecond)),
+        gen_statem:cast(B, {stream_ready, self()}),
+        ok = yuzu_gw_agent:guardian_signal(AgentId, replay, AskId, false, <<"sess-B">>),
+        {ok, #{state := streaming}} = yuzu_gw_agent:get_info(B),
+        ?assertMatch(#{command_id := HoldId, action := <<"hold">>},
+                     receive {send_command, C1} -> C1 after 1000 -> ?assert(false, no_hold) end),
+        ?assertMatch(#{command_id := AskId, action := <<"replay">>},
+                     receive {send_command, C2} -> C2 after 1000 -> ?assert(false, no_replay) end)
+    end).
+
 a_signal_the_row_no_longer_wants_is_dropped_and_counted() ->
     with_store(fun() ->
         {Pid, AgentId} = start_agent(<<"c05-2">>, self()),
@@ -1773,9 +1794,9 @@ a_rebound_row_forgets_the_old_sessions_hold() ->
         {ok, _} = yuzu_gw_guardian_store:stamp_hold(yuzu_gw_guardian_store:owed(AgentId), OldId, 1),
         {ok, _} = yuzu_gw_guardian_store:ack_hold(AgentId, OldId),
         B = start_session(AgentId, <<"sess-B">>, undefined),
-        ?assertMatch(#{session := <<"sess-B">>, state := owed, hold_id := undefined,
-                       hold_acked := false, peer := <<"127.0.0.1">>},
-                     yuzu_gw_guardian_store:owed(AgentId)),
+        #{session := <<"sess-B">>, state := owed, hold_id := Rebound,
+          hold_acked := false, peer := <<"127.0.0.1">>} = yuzu_gw_guardian_store:owed(AgentId),
+        ?assertNotEqual(OldId, Rebound),
         A ! {stream_data, #{command_id => OldId, status => 'SUCCESS', output => <<"held">>}},
         {ok, _} = yuzu_gw_agent:get_info(A),
         ?assertMatch(#{hold_acked := false}, yuzu_gw_guardian_store:owed(AgentId)),

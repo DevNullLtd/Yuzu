@@ -96,8 +96,8 @@ def problems(agent_src, tail_src):
     if not unwind:
         out.append("no ScopeExit ahead of the sink publication retracts it on an exception (6)")
 
-    write = (r" ?std::lock_guard lock\(stream_write_mu_\); return guardian_sink_stream_ && "
-             r"guardian_sink_stream_->Write\( ?resp, ?grpc::WriteOptions\(\) ?\); \}")
+    write = (r" ?std::lock_guard lock\(stream_write_mu_\); return guardian_resend_\.on_stream\( ?sink ?\) && "
+             r"guardian_sink_stream_ && guardian_sink_stream_->Write\( ?resp, ?grpc::WriteOptions\(\) ?\); \}")
     if not re.search(r"const auto resp = yuzu::agent::guardian_resend::make_resend_frame< ?"
                      r"pb::CommandResponse>\( ?payload ?\);" + write, t) or not re.search(
             r"const auto resp = yuzu::agent::guardian_resend::make_done_frame< ?"
@@ -105,7 +105,7 @@ def problems(agent_src, tail_src):
         out.append("a resender callback no longer writes the header's frame under the lock (7)")
 
     if not re.search(r"const auto resend = guardian_resend_\.stats\(\);", t) or (
-            ".evicted_current = resend.evicted, .replay_stuck = resend.capped, "
+            ".evicted = resend.evicted, .replay_stuck = resend.capped, "
             ".unacked = resend.unacked" not in t):
         out.append("the heartbeat is no longer fed the copy's numbers (8)")
 
@@ -129,13 +129,19 @@ AGENT_MUTATIONS = [
      "                    guardian_resend_.disconnected();\n                    std::lock_guard",
      "                    std::lock_guard"),
     ("resend frame not from the header", "make_resend_frame<", "make_other_frame<"),
+    ("resend written to a newer stream", "on_stream(sink) && guardian_sink_stream_ &&\n"
+     "                                   guardian_sink_stream_->Write(resp, grpc::WriteOptions());\n"
+     "                        },\n                        [this]",
+     "on_stream(0) && guardian_sink_stream_ &&\n"
+     "                                   guardian_sink_stream_->Write(resp, grpc::WriteOptions());\n"
+     "                        },\n                        [this]"),
     ("done frame not from the header", "make_done_frame<", "make_other_frame<"),
     ("signal reply not from the header", "guardian_resend::fill_signal_reply(", "(void)("),
     ("signal reply not written",
      "custody.reply);\n                                std::lock_guard lock(stream_write_mu_);\n"
      "                                stream->Write(resp, grpc::WriteOptions());",
      "custody.reply);"),
-    ("evicted feed removed", ".evicted_current = resend.evicted,", ""),
+    ("evicted feed removed", ".evicted = resend.evicted,", ""),
     ("join removed", "guardian_resend_.stop();", ""),
     ("member declared after the engine", "    yuzu::agent::GuardianResender guardian_resend_;\n", ""),
 ]

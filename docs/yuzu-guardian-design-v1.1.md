@@ -1189,7 +1189,7 @@ length of the run, not a limit). A `done` whose round began before a later give-
 | 15 minute resend | a report with no ack for 900 s (plus 0 to 90 s, drawn per report) is sent again, only once an ack has been seen on the stream and no `hold` is outstanding |
 | Resend cap | a report already sent again 8 times while acks kept arriving is dropped instead of sent a ninth time, and counted |
 | Threads | one joined resender thread; its mutex is never held across a write and it takes no engine lock |
-| Heartbeat tags | `evicted_current` (lost to the size cap or the 7 day age, or too large to keep), `replay_stuck` (dropped at the resend cap), `unacked` (held now). The size cap and resend cap counts move only once an ack has been seen on the stream; an age drop counts once an ack has been seen since the process started, because it usually follows a long outage, before the new stream's first ack |
+| Heartbeat tags | `evicted` (lost to the size cap or the 7 day age, or too large to keep), `replay_stuck` (dropped at the resend cap), `unacked` (held now). The size cap and resend cap counts move only once an ack has been seen on the stream; an age drop counts once an ack has been seen since the process started, because it usually follows a long outage, before the new stream's first ack |
 
 **The gateway keeps asking (owner ruling, 2026-12-31).** An agent with no `ack` since it started
 resends nothing by itself on a reconnect, so the gateway's owed row outlives the session. At a
@@ -1221,8 +1221,9 @@ stream that sees no ack is not sent again until the next reconnect or replay.
 forward step of the wall clock of more than 7 days drops every kept report. Expiry is lazy: it is
 applied when the resender thread next looks for work, so `unacked` can count an expired report until
 then. A `hold` pauses the 15 minute resend only; it does not stop a resend round already in progress.
-With server event retention below 7 days, a report resent after it was pruned is stored as new and
-can raise its alert again (owner ruling, 2026-12-31: documented and accepted).
+With server event retention below 8 days, a report resent after it was pruned is stored as new and
+can raise its alert again (documented, not enforced). The 8 is the 7 day age plus the time a resend
+can wait in the gateway hold.
 
 **What `held` covers (owner ruling, 2026-12-19).** After it answered `held`, a device keeps every
 report until it answers the replay round with `done`, including reports the gateway gives up after the

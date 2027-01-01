@@ -15,7 +15,7 @@
 /// and, in a THIRD table, the labelled COUNT-OF-AGENTS family for the three Spark runtime catch
 /// counters, `kGuardianSparkFaultMetrics`, bound to the agent's `GuardianSparkFaultStats`;
 /// #10475 added a third volume row (`valve_forced_reapplies`); #11101 added the three resend-copy
-/// rows (`evicted_current`, `replay_stuck`, `unacked`, the last a current count, not cumulative).
+/// rows (`evicted`, `replay_stuck`, `unacked`, the last a current count, not cumulative).
 /// Single source of truth for the `yuzu.guardian_*` heartbeat tag keys this rollup consumes,
 /// the `yuzu_fleet_guardian_*` gauge names they roll up into, their HELP text, and the
 /// forged-value-safe parse of the agent-supplied values.
@@ -368,7 +368,7 @@ inline constexpr GuardianHealthMetric kGuardianHealthMetrics[] = {
      "or waiting behind a hung one. Absent while prefer_spark is off. MONITOR-ONLY, same posture "
      "as the rest of this family"},
     // ---- #11101: the agent's report copy (two cumulative loss counts and one current count) ----
-    {"yuzu.guardian_evicted_current", "yuzu_fleet_guardian_evicted_current",
+    {"yuzu.guardian_evicted", "yuzu_fleet_guardian_evicted",
      "Fleet sum of Guardian reports agents lost from their resend copy before the gateway said "
      "they were settled (#11101): pushed out by the copy's size cap (384 reports, 768 KiB), "
      "larger than 128 KiB and never copied, or dropped at 7 days of age. Size losses are counted "
@@ -553,7 +553,7 @@ inline constexpr std::size_t kNGuardianHealthAgeMetrics = std::size(kGuardianHea
 /// guardian_legacy_sink_events_lost/guardian_legacy_sink_gap_rules/
 /// guardian_legacy_sink_dropped_unwired/guardian_disarm_deadline_elapsed/
 /// guardian_compensation_deadline_elapsed tag, guardian_fix_writes_stalled, one of the #11101
-/// report-copy tags guardian_evicted_current/guardian_replay_stuck/guardian_unacked (the last is
+/// report-copy tags guardian_evicted/guardian_replay_stuck/guardian_unacked (the last is
 /// nonzero on healthy agents), or any of the #5404 Spark claim-lifecycle tags (the
 /// #5403 and #4472 pending-age tags and the three volume tags guardian_rules_skipped /
 /// guardian_rules_rebuilt_unhealthy / guardian_valve_forced_reapplies do not count here: see
@@ -570,7 +570,7 @@ inline constexpr const char* kGuardianHealthReportingHelp =
     "yuzu.guardian_compensation_deadline_elapsed (#4472), or any #5404 Spark "
     "claim-lifecycle tag in this table (yuzu.guardian_orphan_disarms_started through "
     "yuzu.guardian_ack_maint_exceptions), yuzu.guardian_fix_writes_stalled, or the #11101 "
-    "yuzu.guardian_evicted_current, yuzu.guardian_replay_stuck and yuzu.guardian_unacked (the "
+    "yuzu.guardian_evicted, yuzu.guardian_replay_stuck and yuzu.guardian_unacked (the "
     "last is nonzero on healthy agents); the "
     "routine #7658 yuzu.guardian_rules_skipped / "
     "yuzu.guardian_rules_rebuilt_unhealthy and #10475 "

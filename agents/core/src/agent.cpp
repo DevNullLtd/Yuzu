@@ -2909,14 +2909,14 @@ public:
                 // #11101: the two callbacks run on the one resender thread.
                 try {
                     guardian_resend_.start(
-                        [this](const std::string& payload) {
+                        [this](const std::string& payload, std::uint64_t sink) {
                             const auto resp = yuzu::agent::guardian_resend::make_resend_frame<
                                 pb::CommandResponse>(payload);
                             std::lock_guard lock(stream_write_mu_);
-                            return guardian_sink_stream_ &&
+                            return guardian_resend_.on_stream(sink) && guardian_sink_stream_ &&
                                    guardian_sink_stream_->Write(resp, grpc::WriteOptions());
                         },
-                        [this](const std::string& command_id) {
+                        [this](const std::string& command_id, std::uint64_t sink) {
                             const auto resp = yuzu::agent::guardian_resend::make_done_frame<
                                 pb::CommandResponse>(
                                 command_id,
@@ -2924,7 +2924,7 @@ public:
                                     std::chrono::system_clock::now().time_since_epoch())
                                     .count());
                             std::lock_guard lock(stream_write_mu_);
-                            return guardian_sink_stream_ &&
+                            return guardian_resend_.on_stream(sink) && guardian_sink_stream_ &&
                                    guardian_sink_stream_->Write(resp, grpc::WriteOptions());
                         });
                 } catch (const std::exception& e) {
@@ -3864,7 +3864,7 @@ public:
                                         // collect_guardian_spark_health_tags below)
                                         .legacy_sink_dropped_unwired =
                                             guardian_->legacy_sink_dropped_unwired(),
-                                        .evicted_current = resend.evicted,
+                                        .evicted = resend.evicted,
                                         .replay_stuck = resend.capped,
                                         .unacked = resend.unacked});
                                 // F7 (#2298 rung 2): per-type CURRENT count of rules classified

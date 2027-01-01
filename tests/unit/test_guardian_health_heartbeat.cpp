@@ -652,8 +652,8 @@ TEST_CASE("health heartbeat: the report copy counters emit their own keys, spars
     emit_guardian_health_heartbeat_tags(tags, GuardianHealthStats{});
     CHECK(tags.empty());
     emit_guardian_health_heartbeat_tags(
-        tags, GuardianHealthStats{.evicted_current = 3, .replay_stuck = 4, .unacked = 5});
-    CHECK(tags == std::map<std::string, std::string>{{"yuzu.guardian_evicted_current", "3"},
+        tags, GuardianHealthStats{.evicted = 3, .replay_stuck = 4, .unacked = 5});
+    CHECK(tags == std::map<std::string, std::string>{{"yuzu.guardian_evicted", "3"},
                                                     {"yuzu.guardian_replay_stuck", "4"},
                                                     {"yuzu.guardian_unacked", "5"}});
 }

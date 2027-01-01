@@ -5996,7 +5996,7 @@ The server applies retention policies to stored data to manage disk usage. Reten
 |---|---|---|---|
 | Instruction responses | `--response-retention-days` | 90 days | Results from executed instructions. Older responses are purged on a daily schedule. The quarantine reconciler's recurring status replies are kept 24 hours; with retention 0 they are kept like every other response. |
 | Audit log entries | `--audit-retention-days` | 365 days | Records of who did what, when, and on which devices. |
-| Guardian (Guaranteed State) events | `--guardian-event-retention-days` | 30 days | Guaranteed State drift events, remediation events, and agent-sync events written by the Guardian engine. See [Guaranteed State](guaranteed-state.md) for the feature context. Keep 7 days or more where agents keep a report copy (they resend for up to 7 days): see [Retention](guaranteed-state.md#retention). |
+| Guardian (Guaranteed State) events | `--guardian-event-retention-days` | 30 days | Guaranteed State drift events, remediation events, and agent-sync events written by the Guardian engine. See [Guaranteed State](guaranteed-state.md) for the feature context. Keep 8 days or more where agents keep a report copy (they resend for up to 7 days, and the gateway can hold a resend): see [Retention](guaranteed-state.md#retention). |
 | File search jobs | `--file-search-job-retention-disable` (turns the prune off) | 90 days after a device settled | Fleet file search results: a settled device's row and its match rows, and a finished job's row once it has no device row left. A fixed window, not set by a flag; the hourly pass runs unless the flag is given, and then the rows are kept indefinitely. |
 
 Increasing a TTL preserves more history for compliance. **Reducing one does not

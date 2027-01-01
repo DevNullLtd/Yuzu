@@ -122,7 +122,7 @@ inline constexpr std::array<std::string_view, 145> kStateKeys = {
     "yuzu.guardian_disarm_pending_age_seconds",
     "yuzu.guardian_disarms_retained",
     "yuzu.guardian_drain_exceptions",
-    "yuzu.guardian_evicted_current",
+    "yuzu.guardian_evicted",
     "yuzu.guardian_fix_disabled",
     "yuzu.guardian_fix_reports_dropped",
     "yuzu.guardian_fix_writes_stalled",

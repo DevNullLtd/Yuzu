@@ -621,7 +621,7 @@ struct Wire {
 
     void start(GuardianResender& r) {
         r.start(
-            [this](const std::string& p) {
+            [this](const std::string& p, std::uint64_t) {
                 std::unique_lock lock(mu);
                 blocked = block;
                 cv.notify_all();
@@ -630,7 +630,7 @@ struct Wire {
                 cv.notify_all();
                 return true;
             },
-            [this](const std::string& id) {
+            [this](const std::string& id, std::uint64_t) {
                 std::lock_guard lock(mu);
                 log.push_back("done:" + id);
                 cv.notify_all();
@@ -810,6 +810,42 @@ TEST_CASE("resender: a reconnect writes the kept copy once an ack was seen", "[g
     std::this_thread::sleep_for(100ms);
     r.stop();
     CHECK(wire.log == std::vector<std::string>{"a"});
+}
+
+TEST_CASE("resender: a frame chosen before a reconnect is told its stream is gone",
+          "[guardian][resend]") {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool chosen = false, release = false;
+    std::vector<bool> allowed;
+    GuardianResender r(draw_zero);
+    r.start(
+        [&](const std::string&, std::uint64_t stream) {
+            std::unique_lock lock(mu);
+            chosen = true;
+            cv.notify_all();
+            cv.wait(lock, [&] { return release; });
+            allowed.push_back(r.on_stream(stream));
+            cv.notify_all();
+            return allowed.back();
+        },
+        [](const std::string&, std::uint64_t) { return true; });
+    r.keep(FakeEvent{"r", "drift.detected"}, "a");
+    (void)r.on_signal("replay", "gwg-1", "", true);
+    {
+        std::unique_lock lock(mu);
+        REQUIRE(cv.wait_for(lock, 10s, [&] { return chosen; }));
+    }
+    r.disconnected();
+    r.connected();
+    {
+        std::unique_lock lock(mu);
+        release = true;
+        cv.notify_all();
+        REQUIRE(cv.wait_for(lock, 10s, [&] { return !allowed.empty(); }));
+    }
+    r.stop();
+    CHECK(allowed == std::vector<bool>{false});
 }
 
 TEST_CASE("resender: stop waits for a write in flight", "[guardian][resend]") {
