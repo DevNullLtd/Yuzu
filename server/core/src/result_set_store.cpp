@@ -412,8 +412,9 @@ std::expected<ResultSet, ResultSetError> ResultSetStore::insert_row_impl(
         if (r1.status() != PGRES_TUPLES_OK || PQntuples(r1.get()) == 0) {
             // The parent can be deleted after the read snapshot closes. Only this
             // foreign key denotes a lost parent. Leave other write faults as DbError.
-            if (r1 && row.parent_id && row.source_kind == source_kind::kInventoryQuery &&
-                row.status == ResultSetStatus::Materialized) {
+            // Direct creation accepts caller-supplied source kinds. Classify the
+            // failure by the actual write and constraint, independent of that label.
+            if (r1 && row.parent_id && row.status == ResultSetStatus::Materialized) {
                 const char* state = PQresultErrorField(r1.get(), PG_DIAG_SQLSTATE);
                 const char* constraint = PQresultErrorField(r1.get(), PG_DIAG_CONSTRAINT_NAME);
                 if (state && std::string_view{state} == "23503" && constraint &&

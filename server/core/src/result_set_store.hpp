@@ -320,7 +320,8 @@ public:
     [[nodiscard]] bool is_open() const noexcept { return open_; }
 
     // ── Create ───────────────────────────────────────────────────────────────
-    /// Synchronous create: members are known now; lands `materialized`.
+    /// Synchronous creation stores the supplied membership as materialized.
+    /// A missing parent at insertion returns NotFound for every source kind.
     std::expected<ResultSet, ResultSetError> create_materialized(
         const CreateRequest& req, const std::vector<std::string>& members);
 

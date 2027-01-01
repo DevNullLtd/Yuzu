@@ -1425,7 +1425,11 @@ TEST_CASE("ResultSetStore: inventory parent access is rechecked in the paging sn
         auto matches = store.matching_parent_members(id, "alice", {"device"});
         REQUIRE(matches);
         REQUIRE(store.delete_set(id));
-        auto child = store.create_materialized(req("alice", "child", id), *matches);
+        auto child_request = req("alice", "child", id);
+        child_request.source_kind = GENERATE(std::string(source_kind::kInventoryQuery),
+                                             std::string(source_kind::kManualCurate));
+        CAPTURE(child_request.source_kind);
+        auto child = store.create_materialized(child_request, *matches);
         REQUIRE_FALSE(child);
         CHECK(child.error() == ResultSetError::NotFound);
         CHECK(store.count_for_owner_checked("alice").value() == 0);

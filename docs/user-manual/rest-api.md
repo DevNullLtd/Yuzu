@@ -9902,6 +9902,9 @@ producer; see `docs/scope-walking-design.md` for the full result-set surface).
 A `parent_id` must name a `materialized` set the caller owns: a `pending` or `failed`
 parent is refused with **409** `RESULT_SET_NOT_READY`, and the new set inherits an
 incomplete parent's `agents_failed` and `agents_unanswered`.
+At the start of the membership snapshot an expired, unpinned parent counts as missing,
+even before garbage collection. A parent deleted before child insertion also returns
+**404** `RESULT_SET_NOT_FOUND`. Both refusals record a `result_set.access` denial.
 The producer checks database collation before paging. Before creating a child, it
 independently verifies which candidates belong to the parent by comparing the parent
 set ID and device ID bytewise in the same PostgreSQL snapshot.

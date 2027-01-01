@@ -20707,6 +20707,10 @@ McpServer::HandlerFn McpServer::build_handler(
 
                 auto created = result_set_store_->create_materialized(cr, members);
                 if (!created) {
+                    if (cr.parent_id && created.error() == ResultSetError::NotFound) {
+                        rs_not_found(*cr.parent_id);
+                        return;
+                    }
                     if (created.error() == ResultSetError::DbError) {
                         res.set_content(
                             a4_error(kInternalError,
