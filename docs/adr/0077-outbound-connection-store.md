@@ -243,6 +243,6 @@ administrator, so it must not let the server be pointed at internal addresses.
   is not detected, because the credential is not bound to them. Hardware keys, keys sent over the API and
   certificate signing requests are not supported.
 - The store enforces nothing at send time. The sender checks the allowed list and the pause flag,
-  compares the sealed destination with the row (auditing a mismatch, and a missing blob as ADR-0010
-  asks), vets every resolved address under the connection's tier, and joins before the store is
-  destroyed.
+  compares the sealed destination with the row when it opens the credential (auditing a mismatch, and
+  a missing blob as ADR-0010 asks), vets every resolved address under the connection's tier, and
+  joins before the store is destroyed.

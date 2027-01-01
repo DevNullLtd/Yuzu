@@ -478,6 +478,12 @@ MUTANTS = [
     ("168-identity-reader-exception-read-as-an-empty-key", "outbound_client_identity.cpp", [
         ("                } catch (...) {\n                    got = std::unexpected(StrictKeyFault::ReadFailed);\n                }\n",
          "                } catch (...) {\n                    got = SecureBuffer{};\n                }\n")]),
+    # "a read that does not return is refused at its bound, and takes the slot until it does"
+    ("171-identity-worker-does-not-hold-the-slot", "outbound_client_identity.cpp", [
+        (", key = std::string(name), slot = std::move(*hold)] {\n", ", key = std::string(name)] {\n")]),
+    # "loads that overlap and are healthy all succeed, one read at a time"
+    ("172-identity-freed-slot-not-announced", "outbound_client_identity.cpp", [
+        ("                slot_->cv.notify_all();\n", "")]),
     # "a pair the TLS library will not use is refused as unusable"
     ("169-identity-unusable-pair-accepted", "outbound_client_identity.cpp", [
         ('    if (!scratch || !apply_client_identity(scratch.get(), *identity))\n        return refuse(key_name, "unusable");\n',

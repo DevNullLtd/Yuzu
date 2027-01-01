@@ -12,16 +12,16 @@
 /// that asks for a passphrase is refused: the password callback answers -1, because 0 would be
 /// read as an empty password. The parsed key must be the key of our certificate.
 ///
-/// THE READ IS BOUNDED. A stalled disk or share must not hold a sender worker, so the read runs
-/// on a detached worker thread and the caller waits for it at most `bound_` (one deadline for the
-/// wait for the slot and the wait for the read). The worker owns everything it touches: a shared
-/// pointer to the reader, its own copy of the key's name and the shared state of the read; it never
-/// touches the source, the caller's stack or the settings, and no exception leaves it. Nothing
-/// joins it, so the source may be destroyed while a worker is blocked in the file system. Only one
-/// read may run per source. A read whose caller gave up marks the slot stuck until the worker
-/// returns; every other load is then refused at once, as `timeout`, without waiting. A late result
-/// is dropped and wiped with the shared state. RESOURCE LEDGER: at most one detached thread per
-/// source, alive until the read returns. This is the shape of bounded_resolver.hpp.
+/// THE READ IS BOUNDED. A stalled disk or share must not hold a sender worker, so the read runs on
+/// a detached worker thread and the caller waits for it at most `bound_` (one deadline for the wait
+/// for the slot and the wait for the read). The worker owns everything it touches: a shared pointer
+/// to the reader, its own copy of the key's name, the shared state of the read and the slot; it
+/// never touches the source, the caller's stack or the settings, and no exception leaves it.
+/// Nothing joins it, so the source may be destroyed while a worker is blocked in the file system.
+/// Only one read may run per source. A read whose caller gave up marks the slot stuck until the
+/// worker returns; every other load is then refused at once, as `timeout`, without waiting. A late
+/// result is dropped and wiped with the shared state. RESOURCE LEDGER: at most one detached thread
+/// per source, alive until the read returns. This is the shape of bounded_resolver.hpp.
 ///
 /// ERRORS. OpenSSL's error queue is cleared on every way out, and no error text, path or key byte
 /// reaches a log line or a return value: a refusal is a fault code, and the one log line holds the
