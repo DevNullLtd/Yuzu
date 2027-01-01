@@ -1309,19 +1309,58 @@ TEST_CASE("FileSearchJobStore decides the row cap from the rows it holds",
     CHECK(fx.scalar("SELECT \"row\" FROM file_search_job_store.job_match "
                     "WHERE agent_id = 'over' AND seq = 49") == "match|1049");
 
+    // A full page with a cursor is still searched: nothing was dropped yet.
     const auto with_cursor = fx.store().record_answer("j1", "full-cursor", "x1-full-cursor",
                                                       answer("pending", "tok"),
                                                       numbered("match|", 50), 1900);
     REQUIRE(with_cursor.applied);
     CHECK(with_cursor.dropped == 0);
-    CHECK(with_cursor.state == "capped");
-    CHECK(device(fx, "j1", "full-cursor").row_capped);
+    CHECK(with_cursor.state == "pending");
+    CHECK_FALSE(device(fx, "j1", "full-cursor").row_capped);
 
     const auto exact = fx.store().record_answer("j1", "full-final", "x1-full-final", answer("done"),
                                                 numbered("match|", 50), 1900);
     REQUIRE(exact.applied);
     CHECK(exact.state == "done");
     CHECK_FALSE(device(fx, "j1", "full-final").row_capped);
+}
+
+TEST_CASE("FileSearchJobStore: a full device is searched to the end and remembers it was capped",
+          "[pg][store][file_search_job]") {
+    JobPg fx;
+    create(fx, "j1", {"walks", "unknown", "failed"});
+    for (const char* agent : {"walks", "unknown", "failed"}) {
+        REQUIRE(claim(fx, "j1", agent, 0, std::string("x1-") + agent).has_value());
+        // 51 distinct rows with a cursor: the 51st is dropped, the search goes on.
+        const auto first = fx.store().record_answer("j1", agent, std::string("x1-") + agent,
+                                                    answer("pending", "tok"),
+                                                    numbered("match|", 51), 1900);
+        REQUIRE(first.applied);
+        CHECK(first.state == "pending");
+        CHECK(first.dropped == 1);
+        CHECK(device(fx, "j1", agent).row_capped);
+        CHECK(device(fx, "j1", agent).cursor == "tok");
+        REQUIRE(claim(fx, "j1", agent, 1, std::string("x2-") + agent).has_value());
+    }
+
+    // The last slice adds nothing: the flag holds and the finished device reads `capped`.
+    const auto finished =
+        fx.store().record_answer("j1", "walks", "x2-walks", answer("done"), {}, 1900);
+    REQUIRE(finished.applied);
+    CHECK(finished.state == "capped");
+    CHECK(finished.dropped == 0);
+    CHECK(finished.matches == FileSearchJobStore::kMaxMatchRows);
+    CHECK(device(fx, "j1", "walks").row_capped);
+
+    // A search that did not finish keeps its own state and the flag.
+    for (const char* state : {"unknown", "failed"}) {
+        const auto r = fx.store().record_answer("j1", state, std::string("x2-") + state,
+                                                answer(state), {}, 1900);
+        REQUIRE(r.applied);
+        CHECK(r.state == state);
+        CHECK(device(fx, "j1", state).row_capped);
+        CHECK(match_count(fx, "j1", state) == "50");
+    }
 }
 
 TEST_CASE("FileSearchJobStore: a failure between two writes undoes them all",

@@ -2136,7 +2136,13 @@ TEST_CASE("FileSearchJobRunner: the row cap counts distinct matches across a cur
     CHECK_FALSE(fx.device(job, "agent-1").row_capped);
     CHECK(fx.device(job, "agent-1").state == "in_flight");
 
-    reply(ok_answer(match_rows(40, 51))); // eleven new: the 51st does not fit
+    reply(ok_answer(match_rows(40, 51), "c3")); // eleven new: the 51st does not fit
+    // The page is full, the search is not over: the device is sent the cursor again.
+    CHECK(fx.device(job, "agent-1").state == "in_flight");
+    CHECK(fx.device(job, "agent-1").row_capped);
+    CHECK(fx.sent.back().parameters.at("cursor") == "c3");
+
+    reply(ok_answer(match_rows(51, 55))); // the last slice: nothing more fits
     const auto row = fx.device(job, "agent-1");
     CHECK(row.state == "capped");
     CHECK(row.row_capped);
