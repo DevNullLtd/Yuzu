@@ -236,7 +236,15 @@ is the watchdog's.
   hold key pins, checked in addition to the chain and the host name, and a version floor of TLS 1.2
   (the default) or 1.3. A refusal by the bundle, the host name, a pin or the floor is `not_sent`, and
   settings that cannot be applied are `not_sent` with the reason `local_resource_unavailable`: they are
-  never dropped. The connection rules and what an operator sees are in
+  never dropped. A request whose settings name a client certificate carries a client identity (our
+  certificate chain and its key, built by the caller for that one request), and the two go together or not at
+  all: an `https` request with only one of them is refused as invalid. The identity is put on the client's
+  TLS context, and one that cannot be put there ends the call `not_sent`. The certificate and key are always
+  put on the connection; the vendor receives the certificate only when it asks for one and accepts the key
+  type and signature type, and otherwise the request goes without it and the transport does not report that.
+  When the vendor refuses our certificate in the first handshake, the refusal comes before any request byte;
+  a vendor that asks later, by renegotiating under TLS 1.2, or a refusal under TLS 1.3, can come after the
+  request was written, and that outcome is not `not_sent`: the transport classifies it by the rules above, as for any failure after a write. The connection rules and what an operator sees are in
   [outbound connections](outbound-connections.md#tls-trust-settings).
 - **Hardened client.** Each client is passed to `harden_outbound_client` right after it is built
   (R1), so the response is never decompressed and its body is bounded by a named `OutboundBodyCap`.
@@ -282,6 +290,6 @@ until an account holding `OutboundConnection:Write` creates a connection that al
   measured.
 - **Linux only (ADR-0035).**
 
-Out of scope for this transport: client certificates, a CONNECT proxy, retries above the address
+Out of scope for this transport: building a client identity (the caller does that), a CONNECT proxy, retries above the address
 loop, queueing and credentials. (The token source above it holds a connection's access token; the
 transport sees only the header the caller built.)

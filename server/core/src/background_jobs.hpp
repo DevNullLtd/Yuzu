@@ -68,7 +68,9 @@
 /// missed (cert reloader, catalogue rollup, provisional-MFA cleanup, OTA watchdog,
 /// MCP projector, MCP bridge sweep, MCP session gc, store-worker delivery pools);
 /// deliberately-excluded non-passes (documented so the next audit does not re-flag
-/// them): the detached per-dispatch gateway-forward thread, FleetTopologyStore's
+/// them): the detached per-dispatch gateway-forward thread, the detached worker of one outbound
+/// client key read (`outbound_client_identity.cpp`: per read, at most one per source, ends when
+/// the file read returns), FleetTopologyStore's
 /// request-path refill, ExecutionEventBus inline gc, `shutdown_watcher.hpp`'s
 /// signal self-pipe watcher, per-request SSE `wait_for` loops, and boot-time
 /// one-shot poll loops (`default_certs.cpp`, `nvd_client.cpp`), and

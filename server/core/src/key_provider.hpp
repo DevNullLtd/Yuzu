@@ -18,6 +18,7 @@
 #include "secure_buffer.hpp"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
@@ -27,6 +28,11 @@
 #include <span>
 #include <string>
 #include <string_view>
+
+#ifndef _WIN32
+#include <sys/stat.h>
+#include <sys/types.h>
+#endif
 
 namespace yuzu::server {
 
@@ -145,6 +151,40 @@ public:
     virtual bool delete_kek(std::string_view key_ref) = 0;
 };
 
+/// Why load_key_strict refused a key. A fault carries no path and no text.
+enum class StrictKeyFault : std::uint8_t {
+    BadName,     ///< not a safe file name component
+    Missing,     ///< the folder or the file is not there
+    Unsafe,      ///< a link, a wrong owner, a mode or a folder others can use, a file that is not regular
+    TooLarge,    ///< over 1 MiB
+    ReadFailed,  ///< empty, short, longer than it was, a read error, or any other failure
+    Unsupported, ///< this platform does not check what the read needs
+};
+
+#ifndef _WIN32
+/// The judgements of `load_key_strict`, pure functions over what `fstat` answered, so a unit test
+/// reaches every branch without making a file of another user. `self` is the effective user of the
+/// process. Each answers the fault, or nothing when the folder or file passes.
+///
+/// A folder belongs to `self` or to root and allows no write to group or others.
+[[nodiscard]] std::optional<StrictKeyFault> judge_key_folder(const struct stat& folder,
+                                                             uid_t self) noexcept;
+/// A file is regular, belongs to `self`, allows no access to group or others, has one hard link and
+/// 1 byte to 1 MiB. A link count of 0 (the file was unlinked after it was opened) is ReadFailed;
+/// a count above 1 is Unsafe.
+[[nodiscard]] std::optional<StrictKeyFault> judge_key_file(const struct stat& file,
+                                                           uid_t self) noexcept;
+
+/// What `read_key_bytes` found.
+struct KeyReadOutcome {
+    std::size_t count = 0; ///< bytes read into the buffer
+    bool failed = false;   ///< a read error, as distinct from the end of the file
+};
+/// Fills `buf` from `fd` until it is full or the file ends; retries a read that a signal
+/// interrupted. A read error sets `failed`; the end of the file does not.
+[[nodiscard]] KeyReadOutcome read_key_bytes(int fd, SecureBuffer& buf) noexcept;
+#endif
+
 /// File-backed key store. Keys live as `<base_dir>/<key_id>.key` with mode 0600
 /// inside a 0700 directory (`store_named_file` writes an operator-named file the
 /// same way and leaves an existing directory's mode alone). `key_ref` is the
@@ -178,6 +218,18 @@ public:
     [[nodiscard]] std::optional<std::array<std::uint8_t, 32>>
     kek_check_value(std::string_view key_ref, std::string_view kcv_alg) override;
     bool delete_kek(std::string_view key_ref) override;
+
+    /// Reads `<base_dir>/<key_id>.key` for a private key that only an operator may supply, and
+    /// judges the file it OPENED, never its path a second time. The folder is opened without
+    /// following a link and must belong to this process's user or to root and allow no write to
+    /// group or others. The file is opened inside it without following a link and must be a regular
+    /// file of this process's user, with no access for group or others, one hard link, and 1 byte to
+    /// 1 MiB (judge_key_folder, judge_key_file). The bytes go straight into a wiping buffer; a read
+    /// error, and a file longer or shorter than its size on open, is ReadFailed. Not on
+    /// KeyProvider: the other callers keep load_key. POSIX only; on Windows the answer is
+    /// Unsupported.
+    [[nodiscard]] std::expected<SecureBuffer, StrictKeyFault>
+    load_key_strict(std::string_view key_id) const;
 
     /// Exposed for callers/tests that need the resolved on-disk location for a
     /// given id without storing anything.

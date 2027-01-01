@@ -4483,13 +4483,18 @@ TEST_CASE("openapi_spec_json(): the outbound connection routes document the tls 
         return text.get<std::string>().find(needle) != std::string::npos;
     };
 
-    // The read view: null or the four members, none required for a reply that holds only an id.
+    // The read view: null or the seven members, none required for a reply that holds only an id.
     const json& schemas = spec.at("components").at("schemas");
     const json& view = schemas.at("OutboundConnection").at("properties").at("tls");
     CHECK(view.at("type") == "object");
     CHECK(view.at("nullable") == true);
-    CHECK(view.at("properties").size() == 4);
-    CHECK(view.at("required") == json({"ca_pem", "ca_certificates", "spki_pins", "min_version"}));
+    CHECK(view.at("properties").size() == 7);
+    CHECK(view.at("required") == json({"ca_pem", "ca_certificates", "spki_pins", "min_version",
+                                    "client_cert_pem", "client_certificate", "client_key"}));
+    const json& client = view.at("properties").at("client_certificate");
+    CHECK(client.at("nullable") == true);
+    CHECK(client.at("required") == json({"sha256", "not_before", "not_after"}));
+    CHECK(view.at("properties").at("client_key").at("type") == "string");
     CHECK(view.at("properties").at("min_version").at("enum") == json({"1.2", "1.3"}));
     const json& certificate = view.at("properties").at("ca_certificates").at("items");
     CHECK(certificate.at("required") == json({"sha256", "not_after"}));
@@ -4498,8 +4503,27 @@ TEST_CASE("openapi_spec_json(): the outbound connection routes document the tls 
     const json& input = schemas.at("OutboundTlsInput");
     CHECK(input.at("nullable") == true);
     CHECK(input.at("additionalProperties") == false);
-    CHECK(input.at("properties").size() == 3);
+    CHECK(input.at("properties").size() == 5);
     CHECK(input.at("properties").at("ca_pem").at("maxLength") == 24576);
+    CHECK(input.at("properties").at("client_cert_pem").at("maxLength") == 12288);
+    CHECK(input.at("properties").at("client_key").at("maxLength") == 64);
+    // The empty text is allowed and means none: a read shows an empty name for a connection without
+    // a client certificate, so a client that checks a body against the schema can send it back.
+    const std::string key_pattern = input.at("properties").at("client_key").at("pattern");
+    CHECK(key_pattern == "^([a-z0-9][a-z0-9_-]{0,63})?$");
+    CHECK(has(input.at("properties").at("client_key").at("description"), "Empty means none"));
+    {
+        const std::regex key_rule(key_pattern);
+        CHECK(std::regex_match(std::string{}, key_rule));
+        CHECK(std::regex_match(std::string{"vendor-a"}, key_rule));
+        CHECK(std::regex_match(std::string(64, 'a'), key_rule));
+        CHECK_FALSE(std::regex_match(std::string(65, 'a'), key_rule));
+        CHECK_FALSE(std::regex_match(std::string{"_a"}, key_rule));
+        CHECK_FALSE(std::regex_match(std::string{"-a"}, key_rule));
+        CHECK_FALSE(std::regex_match(std::string{"A"}, key_rule));
+        CHECK_FALSE(std::regex_match(std::string{"a/b"}, key_rule));
+    }
+    CHECK_FALSE(input.at("properties").contains("client_certificate"));
     CHECK(input.at("properties").at("spki_pins").at("maxItems") == 8);
     CHECK(input.at("properties").at("spki_pins").at("items").at("minLength") == 44);
     CHECK(input.at("properties").at("spki_pins").at("items").at("maxLength") == 44);
@@ -4507,6 +4531,22 @@ TEST_CASE("openapi_spec_json(): the outbound connection routes document the tls 
     CHECK(has(input.at("description"), "tls_required"));
     CHECK(has(input.at("description"), "credential_required"));
     CHECK(has(input.at("description"), "not a secret"));
+    CHECK(has(input.at("description"), "bad_client_key"));
+    CHECK(has(input.at("description"), "client_key_source_unavailable"));
+    CHECK(has(input.at("description"), "does not occur in a running server"));
+    // What the vendor receives, and who sends.
+    CHECK(has(input.at("description"), "only when it asks for one"));
+    CHECK(has(input.at("description"), "Only the server that leads sends"));
+    CHECK(has(input.at("description"), "pause, resume and delete work"));
+    // What each refusal is: a weak leaf or a weak signature is the write rules' (bad_body), an
+    // intermediate under 2048 bits is the TLS library's (bad_client_key).
+    CHECK(has(input.at("description"), "is signed with SHA-1 or MD5."));
+    CHECK(has(input.at("description"), "refused as 400 bad_body when its first certificate"));
+    CHECK(has(input.at("description"),
+              "an intermediate with an RSA key under 2048 bits, for one), is 400 bad_client_key"));
+    CHECK(has(input.at("description"), "its requests are held"));
+    CHECK_FALSE(has(input.at("description"), "still"));
+    CHECK(has(input.at("description"), "400 bad_body"));
 
     const auto body_schema = [&](const char* path, const char* method) -> const json& {
         REQUIRE(spec.at("paths").contains(path));
@@ -4528,12 +4568,20 @@ TEST_CASE("openapi_spec_json(): the outbound connection routes document the tls 
     CHECK(has(put.at("responses").at("409").at("description"), "changed"));
     CHECK(has(put.at("responses").at("400").at("description"), "credential_required"));
     CHECK(has(put.at("responses").at("400").at("description"), "bad_tls"));
+    CHECK(has(put.at("responses").at("400").at("description"), "bad_client_key"));
     const json& post = spec.at("paths").at("/outbound/connections").at("post");
+    CHECK(has(post.at("description"), "a client certificate with the name of its key file"));
     CHECK(has(post.at("responses").at("400").at("description"), "bad_tls"));
+    CHECK(has(post.at("responses").at("400").at("description"), "bad_client_key"));
     const json& list = spec.at("paths").at("/outbound/connections").at("get");
     CHECK(has(list.at("description"), "TLS settings"));
     const json& get = spec.at("paths").at("/outbound/connections/{id}").at("get");
     CHECK(has(get.at("description"), "TLS settings"));
+    // The test of a staged credential names the two holds a client certificate can end it in.
+    const json& trial =
+        spec.at("paths").at("/outbound/connections/{id}/credential/test").at("post");
+    CHECK(has(trial.at("responses").at("409").at("description"), "client_key_unavailable"));
+    CHECK(has(trial.at("responses").at("409").at("description"), "client_certificate_expired"));
 }
 
 // The get of one outbound request declares the answer for a stored row that cannot be parsed.

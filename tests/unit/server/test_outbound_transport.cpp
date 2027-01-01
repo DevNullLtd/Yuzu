@@ -48,6 +48,7 @@
 #include "../scoped_env.hpp"
 #include "../test_log_capture.hpp"
 #include "../tls_probe.hpp"
+#include "outbound_client_cert_support.hpp"
 #include "outbound_test_support.hpp"
 
 #include <yuzu/metrics.hpp>
@@ -55,6 +56,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
@@ -81,6 +83,7 @@
 #include <vector>
 
 using namespace yuzu::test::outbound;
+namespace oc = yuzu::test::outbound;
 using namespace std::chrono_literals;
 using ob::OutcomeReason;
 using ob::SendOutcome;
@@ -2076,6 +2079,384 @@ TEST_CASE("outbound_transport: settings at their defaults, a plain http address,
         std::this_thread::sleep_for(kQuiet);
         CHECK(l.accepted() == 0);
     }
+}
+
+// ── Our client certificate (TLS) ─────────────────────────────────────────────
+
+namespace yuzu::server::outbound {
+/// Reaches the private constructor of an identity that holds nothing.
+struct ClientIdentityTestAccess {
+    static ClientIdentityPtr nothing() { return ClientIdentityPtr{new ClientIdentity()}; }
+};
+} // namespace yuzu::server::outbound
+
+namespace {
+
+constexpr const char* kClientKey = "client-a";
+
+/// A vendor that asks for a client certificate and checks it against `authority_pem`. TLS 1.2
+/// only, TLS 1.3 only or both, by the two version limits (0: the fixture's own).
+fv::ListenerOptions asking_listener(fv::ClientAuth auth, const std::string& authority_pem,
+                                    int min_version = 0, int max_version = 0) {
+    auto o = tls_listener(fv::TlsProfile::Valid, max_version);
+    o.tls_min_version = min_version;
+    o.client_auth = auth;
+    o.client_ca_pem = authority_pem;
+    return o;
+}
+
+/// A client chain, its key file in a private folder, and the settings and identity of that pair.
+struct ClientFixture {
+    ClientPki pki = make_client_pki();
+    ClientKeyFolder keys;
+    ClientFixture() { keys.put(kClientKey, pki.leaf.key_pem); }
+    [[nodiscard]] ob::TlsSettings settings() const { return client_settings(pki, kClientKey); }
+    [[nodiscard]] ob::ClientIdentityPtr identity(const ob::TlsSettings& s) const {
+        return keys.load(s);
+    }
+};
+
+ob::PreparedRequest identity_request(const fv::Listener& l, std::optional<ob::TlsSettings> tls,
+                                     ob::ClientIdentityPtr identity) {
+    auto r = tls_request(l, std::move(tls));
+    r.client_identity = std::move(identity);
+    return r;
+}
+
+} // namespace
+
+TEST_CASE("outbound_transport: the vendor sees our certificate and its intermediate, under TLS 1.2 "
+          "and 1.3 (client certificate)",
+          "[outbound_transport][outbound_client_certificate]") {
+    struct Version {
+        int min;
+        int max;
+        const char* name;
+    };
+    const Version versions[] = {{0, TLS1_2_VERSION, "TLSv1.2"},
+                                {TLS1_3_VERSION, TLS1_3_VERSION, "TLSv1.3"}};
+    const ClientFixture fx;
+    for (const auto& v : versions) {
+        INFO(v.name);
+        fv::Listener l{asking_listener(fv::ClientAuth::Required, fx.pki.root.cert_pem, v.min, v.max)};
+        REQUIRE(l.ok());
+        auto t = make_transport(test_config());
+        const auto settings = fx.settings();
+        const auto identity = fx.identity(settings);
+        // One identity serves more than one send: it is immutable and holds nothing per send.
+        for (int i = 0; i < 2; ++i) {
+            const auto tr = timed_send(t, identity_request(l, settings, identity), deadline_in(3s));
+            YUZU_CHECK_SEND(tr.r, O::Definite, R::Complete);
+        }
+        const auto cs = settled(l, 2);
+        INFO(describe(cs));
+        REQUIRE(cs.size() == 2);
+        for (const auto& c : cs) {
+            CHECK(c.tls_handshake_done);
+            CHECK(c.tls_version == v.name);
+            CHECK(c.head_complete);
+            REQUIRE(c.client_chain_sha256.size() == 2);
+            CHECK(c.client_chain_sha256[0] == fx.pki.leaf_sha256);
+            CHECK(c.client_chain_sha256[1] == fx.pki.inter_sha256);
+        }
+    }
+}
+
+TEST_CASE("outbound_transport: a certificate named without an identity, or an identity without one "
+          "named, is not sent and nothing is looked up (client certificate)",
+          "[outbound_transport][outbound_client_certificate]") {
+    const ClientFixture fx;
+    fv::Listener l{asking_listener(fv::ClientAuth::Required, fx.pki.root.cert_pem)};
+    REQUIRE(l.ok());
+    GatedLookup gate({"127.0.0.1"}, Ms(0));
+    ob::HttplibOutboundTransport t(test_config(), gate.fn(), std::make_shared<net::ResolverPool>());
+    const auto settings = fx.settings();
+
+    // Nothing was looked up and nothing reached the vendor, not even a connection.
+    const auto expect_nothing_started = [&] {
+        CHECK(gate.calls() == 0);
+        std::this_thread::sleep_for(kQuiet);
+        CHECK(l.accepted() == 0);
+    };
+
+    SECTION("control: a matching pair is looked up and sent") {
+        const auto tr =
+            timed_send(t, identity_request(l, settings, fx.identity(settings)), deadline_in(3s));
+        YUZU_CHECK_SEND(tr.r, O::Definite, R::Complete);
+        CHECK(gate.calls() == 1);
+    }
+    SECTION("the settings name a certificate and there is no identity") {
+        const auto tr = timed_send(t, identity_request(l, settings, nullptr), deadline_in(3s));
+        YUZU_CHECK_SEND(tr.r, O::NotSent, R::InvalidRequest);
+        CHECK(tr.r.attempts == 0);
+        expect_nothing_started();
+    }
+    SECTION("there is an identity and the settings name no certificate") {
+        const auto tr = timed_send(
+            t, identity_request(l, tls_settings("", {}), fx.identity(settings)), deadline_in(3s));
+        YUZU_CHECK_SEND(tr.r, O::NotSent, R::InvalidRequest);
+        CHECK(tr.r.attempts == 0);
+        expect_nothing_started();
+    }
+    SECTION("there is an identity and no settings at all") {
+        const auto tr = timed_send(t, identity_request(l, std::nullopt, fx.identity(settings)),
+                                   deadline_in(3s));
+        YUZU_CHECK_SEND(tr.r, O::NotSent, R::InvalidRequest);
+        CHECK(tr.r.attempts == 0);
+        expect_nothing_started();
+    }
+}
+
+TEST_CASE("outbound_transport: a vendor that refuses our certificate: not sent under TLS 1.2, "
+          "never not sent under TLS 1.3 (client certificate)",
+          "[outbound_transport][outbound_client_certificate]") {
+    const ClientFixture fx;
+    const auto other_authority = gwpeer::make_ca("Yuzu Other Client Authority");
+    const auto settings = fx.settings();
+    const auto identity = fx.identity(settings);
+    auto t = make_transport(test_config());
+
+    SECTION("TLS 1.2: the refusal comes before our side of the handshake ends") {
+        // Control: the same pair is accepted by a vendor that trusts our authority.
+        fv::Listener ok{asking_listener(fv::ClientAuth::Required, fx.pki.root.cert_pem, 0,
+                                        TLS1_2_VERSION)};
+        REQUIRE(ok.ok());
+        const auto control =
+            timed_send(t, identity_request(ok, settings, identity), deadline_in(3s));
+        YUZU_CHECK_SEND(control.r, O::Definite, R::Complete);
+
+        fv::Listener l{asking_listener(fv::ClientAuth::Required, other_authority.cert_pem, 0,
+                                       TLS1_2_VERSION)};
+        REQUIRE(l.ok());
+        const auto tr = timed_send(t, identity_request(l, settings, identity), deadline_in(3s));
+        YUZU_CHECK_SEND(tr.r, O::NotSent, R::PreWriteError);
+        expect_no_request_byte(l, 1);
+        const auto cs = l.connections();
+        REQUIRE(cs.size() == 1);
+        CHECK_FALSE(cs[0].tls_handshake_done);
+        CHECK(cs[0].server_alert != -1); // the vendor refused us at the TLS level
+    }
+    SECTION("TLS 1.3: the refusal comes after the handshake, when the request may be written") {
+        fv::Listener ok{asking_listener(fv::ClientAuth::Required, fx.pki.root.cert_pem,
+                                        TLS1_3_VERSION, TLS1_3_VERSION)};
+        REQUIRE(ok.ok());
+        const auto control =
+            timed_send(t, identity_request(ok, settings, identity), deadline_in(3s));
+        YUZU_CHECK_SEND(control.r, O::Definite, R::Complete);
+
+        fv::Listener l{asking_listener(fv::ClientAuth::Required, other_authority.cert_pem,
+                                       TLS1_3_VERSION, TLS1_3_VERSION)};
+        REQUIRE(l.ok());
+        const auto tr = timed_send(t, identity_request(l, settings, identity), deadline_in(3s));
+        // Our side of a 1.3 handshake ends before the vendor judges our certificate, so the
+        // request head is written whatever the vendor then does: never "not sent". The reason is
+        // whatever the library reports for the closed connection.
+        CHECK(tr.r.core.outcome == O::Ambiguous);
+        CHECK(tr.r.core.reason != R::PreWriteError);
+        // The vendor's application never got a byte: it refused at the TLS level.
+        const auto cs = settled(l, 1);
+        INFO(describe(cs));
+        REQUIRE(cs.size() == 1);
+        CHECK_FALSE(cs[0].tls_handshake_done);
+        CHECK(cs[0].app_bytes_received == 0);
+        CHECK_FALSE(cs[0].head_complete);
+        CHECK(cs[0].server_alert != -1);
+    }
+}
+
+TEST_CASE("outbound_transport: our certificate beside a bundle, a pin and a floor (client "
+          "certificate)",
+          "[outbound_transport][outbound_client_certificate]") {
+    const auto& vendor = fv::shared_test_pki();
+    const ClientFixture fx;
+    auto settings = fx.settings();
+    settings.ca_pem = canonical_ca(vendor.ca_pem);
+    settings.spki_pins = {spki_pin_of(vendor.leaf_cert_pem)};
+    settings.min_version = ob::TlsFloor::Tls13;
+    auto t = make_transport(bare_config());
+
+    SECTION("all of them hold: the vendor is accepted and sees both certificates") {
+        fv::Listener l{asking_listener(fv::ClientAuth::Required, fx.pki.root.cert_pem)};
+        REQUIRE(l.ok());
+        const auto tr =
+            timed_send(t, identity_request(l, settings, fx.identity(settings)), deadline_in(3s));
+        YUZU_CHECK_SEND(tr.r, O::Definite, R::Complete);
+        const auto cs = settled(l, 1);
+        REQUIRE(cs.size() == 1);
+        CHECK(cs[0].tls_version == "TLSv1.3");
+        CHECK(cs[0].head_complete);
+        REQUIRE(cs[0].client_chain_sha256.size() == 2);
+        CHECK(cs[0].client_chain_sha256[0] == fx.pki.leaf_sha256);
+    }
+    SECTION("a pin that matches nothing still refuses the vendor, before any request byte") {
+        settings.spki_pins = {other_pin()};
+        fv::Listener l{asking_listener(fv::ClientAuth::Required, fx.pki.root.cert_pem)};
+        REQUIRE(l.ok());
+        const auto tr =
+            timed_send(t, identity_request(l, settings, fx.identity(settings)), deadline_in(3s));
+        YUZU_CHECK_SEND(tr.r, O::NotSent, R::PreWriteError);
+        expect_no_request_byte(l, 1);
+    }
+    SECTION("another authority's bundle still refuses the vendor") {
+        settings.ca_pem = canonical_ca(vendor.untrusted_ca_pem);
+        fv::Listener l{asking_listener(fv::ClientAuth::Required, fx.pki.root.cert_pem)};
+        REQUIRE(l.ok());
+        const auto tr =
+            timed_send(t, identity_request(l, settings, fx.identity(settings)), deadline_in(3s));
+        YUZU_CHECK_SEND(tr.r, O::NotSent, R::PreWriteError);
+        expect_no_request_byte(l, 1);
+    }
+    SECTION("a floor of 1.3 still refuses a vendor that stops at 1.2") {
+        fv::Listener l{asking_listener(fv::ClientAuth::Required, fx.pki.root.cert_pem, 0,
+                                       TLS1_2_VERSION)};
+        REQUIRE(l.ok());
+        const auto tr =
+            timed_send(t, identity_request(l, settings, fx.identity(settings)), deadline_in(3s));
+        YUZU_CHECK_SEND(tr.r, O::NotSent, R::PreWriteError);
+        expect_no_request_byte(l, 1);
+    }
+}
+
+TEST_CASE("outbound_transport: a connection with no certificate shows none to a vendor that asks "
+          "for one optionally (client certificate)",
+          "[outbound_transport][outbound_client_certificate]") {
+    const ClientFixture fx;
+    fv::Listener l{asking_listener(fv::ClientAuth::Optional, fx.pki.root.cert_pem)};
+    REQUIRE(l.ok());
+    auto t = make_transport(test_config());
+    const auto none = timed_send(t, tls_request(l, std::nullopt), deadline_in(3s));
+    const auto bare = timed_send(t, tls_request(l, tls_settings("", {})), deadline_in(3s));
+    // Control: the vendor does see a certificate when the connection has one.
+    const auto settings = fx.settings();
+    const auto with =
+        timed_send(t, identity_request(l, settings, fx.identity(settings)), deadline_in(3s));
+    YUZU_CHECK_SEND(none.r, O::Definite, R::Complete);
+    YUZU_CHECK_SEND(bare.r, O::Definite, R::Complete);
+    YUZU_CHECK_SEND(with.r, O::Definite, R::Complete);
+    const auto cs = settled(l, 3);
+    INFO(describe(cs));
+    REQUIRE(cs.size() == 3);
+    for (std::size_t i = 0; i < 2; ++i) {
+        CHECK(cs[i].tls_handshake_done);
+        CHECK(cs[i].head_complete);
+        CHECK(cs[i].client_chain_sha256.empty());
+    }
+    REQUIRE(cs[2].client_chain_sha256.size() == 2);
+    CHECK(cs[2].client_chain_sha256[0] == fx.pki.leaf_sha256);
+}
+
+TEST_CASE("outbound_transport: a request whose identity cannot be put on the connection is not "
+          "sent (client certificate)",
+          "[outbound_transport][outbound_client_certificate]") {
+    const ClientFixture fx;
+    // An identity that holds nothing cannot be applied. A load never returns one (it tries the pair
+    // on a scratch context first), so this is the only way to reach the refusal in the transport.
+    const auto settings = fx.settings();
+    const auto nothing = ob::ClientIdentityTestAccess::nothing();
+    // The vendor asks only optionally, so a send with no certificate would be served: it is the
+    // transport that must refuse.
+    fv::Listener l{asking_listener(fv::ClientAuth::Optional, fx.pki.root.cert_pem)};
+    REQUIRE(l.ok());
+    auto t = make_transport(test_config());
+
+    const auto control =
+        timed_send(t, identity_request(l, settings, fx.identity(settings)), deadline_in(3s));
+    YUZU_CHECK_SEND(control.r, O::Definite, R::Complete);
+
+    ob::SendResult r;
+    std::string log;
+    {
+        yuzu::test::LogCapture logs;
+        r = t.send(identity_request(l, settings, nothing), deadline_in(3s));
+        logs.stop();
+        log = logs.text();
+    }
+    YUZU_CHECK_SEND(r, O::NotSent, R::LocalResourceUnavailable);
+    CHECK(r.attempts == 1);
+    CHECK(count_of(log, "the TLS trust settings could not be applied") == 1);
+    CHECK(log.find("PRIVATE KEY") == std::string::npos);
+    CHECK(log.find(fx.keys.path().string()) == std::string::npos);
+    // Only the control reached the vendor: the refused send made no connection at all.
+    std::this_thread::sleep_for(kQuiet);
+    CHECK(l.accepted() == 1);
+}
+
+TEST_CASE("outbound_transport: a vendor that asks for a certificate but takes only RSA or ECDSA "
+          "signatures is served without ours when our key is Ed25519 (client certificate)",
+          "[outbound_transport][outbound_client_certificate]") {
+    // The certificate and key are on the connection either way; the vendor sees the certificate
+    // only when it asks and accepts the key's signature type. Here it asks and does not accept it:
+    // the TLS library sends an empty certificate, the handshake completes and the request goes.
+    const auto ed = oc::make_pki(oc::KeyKind::Ed25519);
+    const auto ec = oc::make_pki(oc::KeyKind::Ec256);
+    ClientKeyFolder keys;
+    keys.put("client-ed", oc::key_pem(ed.leaf_key.get()));
+    keys.put("client-ec", oc::key_pem(ec.leaf_key.get()));
+    const auto settings_of = [](const oc::Pki& pki, std::string key) {
+        auto chain = ob::canonical_client_chain(pki.chain());
+        REQUIRE(chain.has_value());
+        ob::TlsSettings s;
+        s.client_cert_pem = std::move(*chain);
+        s.client_key = std::move(key);
+        return s;
+    };
+    const auto ed_settings = settings_of(ed, "client-ed");
+    const auto ec_settings = settings_of(ec, "client-ec");
+
+    struct Version {
+        int min;
+        int max;
+        const char* name;
+    };
+    const Version versions[] = {{0, TLS1_2_VERSION, "TLSv1.2"},
+                                {TLS1_3_VERSION, TLS1_3_VERSION, "TLSv1.3"}};
+    for (const auto& v : versions) {
+        INFO(v.name);
+        // Only the control's root: the two roots share one name, and the vendor would pick the first.
+        auto options = asking_listener(fv::ClientAuth::Optional, ec.root.pem, v.min, v.max);
+        options.client_sigalgs = "ECDSA+SHA256:RSA+SHA256";
+        fv::Listener l{options};
+        REQUIRE(l.ok());
+        auto t = make_transport(test_config());
+
+        const auto not_shown = timed_send(
+            t, identity_request(l, ed_settings, keys.load(ed_settings)), deadline_in(3s));
+        // Control: a key the vendor does accept is shown, to the same listener.
+        const auto shown = timed_send(
+            t, identity_request(l, ec_settings, keys.load(ec_settings)), deadline_in(3s));
+        YUZU_CHECK_SEND(not_shown.r, O::Definite, R::Complete);
+        YUZU_CHECK_SEND(shown.r, O::Definite, R::Complete);
+        const auto cs = settled(l, 2);
+        INFO(describe(cs));
+        REQUIRE(cs.size() == 2);
+        CHECK(cs[0].tls_version == v.name);
+        CHECK(cs[0].client_cert_requested);
+        CHECK(cs[0].head_complete);
+        CHECK(cs[0].client_chain_sha256.empty());
+        CHECK(cs[1].client_cert_requested);
+        CHECK(cs[1].head_complete);
+        CHECK(cs[1].client_chain_sha256.size() == 2);
+    }
+}
+
+TEST_CASE("outbound_transport: a vendor that does not ask for a certificate is served and sees none "
+          "(client certificate)",
+          "[outbound_transport][outbound_client_certificate]") {
+    const ClientFixture fx;
+    fv::Listener l{tls_listener()};
+    REQUIRE(l.ok());
+    auto t = make_transport(test_config());
+    const auto settings = fx.settings();
+
+    const auto tr = timed_send(t, identity_request(l, settings, fx.identity(settings)), deadline_in(3s));
+    YUZU_CHECK_SEND(tr.r, O::Definite, R::Complete);
+    const auto cs = settled(l, 1);
+    INFO(describe(cs));
+    REQUIRE(cs.size() == 1);
+    CHECK(cs[0].tls_handshake_done);
+    CHECK(cs[0].head_complete);
+    CHECK_FALSE(cs[0].client_cert_requested);
+    CHECK(cs[0].client_chain_sha256.empty());
 }
 
 #endif // !YUZU_TSAN_BUILD
