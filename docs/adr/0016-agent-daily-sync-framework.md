@@ -2429,20 +2429,6 @@ single-flight keys `hardware`, `disk_actions`, `san_inventory`, `os_info`, `devi
 `bitlocker`, `mgmt_posture` and `virtualization`; `bitlocker` is also the key of the `protection`
 source, so a stuck `bitlocker` worker of either source makes the other skip its cycle.
 
-## Update (2026-12-29): the `os_support` source
-
-A source, `os_support`, carries the support-end date the operating system itself declares (Linux
-`SUPPORT_END` in `/etc/os-release`, else `/usr/lib/os-release`; Windows and macOS declare none). The
-agent reads it through the `os_info` plugin's `support_end` action and sends one record once a day:
-a version tag, the OS id, the OS version and the date. Nothing is sent when the OS states no date.
-
-The server side is one seam, `os_support_ingestion`, called by both `ReportInventory` and
-`ProxyInventory`, and `os_support` is a typed source in `kTypedInventorySources`. The date is stored
-in `software_lifecycle_store.lifecycle_declared` under the authenticated `agent_id`, one row per
-endpoint per event, with the server receipt time as `last_seen` (ADR-0012: the store stays the one
-owner of its schema, and the write is fail-soft). A report that breaks the record grammar is
-acknowledged and counted as `dropped`, never asked for again. A hash-only report is answered
-`need_full`. There is no read surface; the authority rule for the date is in ADR-0070's update.
 ### 2026-12-29 -- `install_date` is `YYYY-MM-DD` or empty
 
 Every `install_date` in the `installed_software` report is a real calendar date written `YYYY-MM-DD`, with a year from 1970 to 2999, or empty.
@@ -2458,6 +2444,20 @@ Amends the 2026-11-09 row status rule.
 - **Software rows.** A row reads `current` only when its facet last reported a `full` or `delta` section AND the server received that device's installed-software report (`inventory_state.last_seen`, hash-only reports included) within the last 72 hours, on the database clock. `disabled` wins over silence. A device with no report record reads `unconfirmed`.
 - **Hardware list and record.** `status` follows the device's last heartbeat over the same 72 hours.
 
+## Update (2026-12-29): the `os_support` source
+
+A source, `os_support`, carries the support-end date the operating system itself declares (Linux
+`SUPPORT_END` in `/etc/os-release`, else `/usr/lib/os-release`; Windows and macOS declare none). The
+agent reads it through the `os_info` plugin's `support_end` action and sends one record once a day:
+a version tag, the OS id, the OS version and the date. Nothing is sent when the OS states no date.
+
+The server side is one seam, `os_support_ingestion`, called by both `ReportInventory` and
+`ProxyInventory`, and `os_support` is a typed source in `kTypedInventorySources`. The date is stored
+in `software_lifecycle_store.lifecycle_declared` under the authenticated `agent_id`, one row per
+endpoint per event, with the server receipt time as `last_seen` (ADR-0012: the store stays the one
+owner of its schema, and the write is fail-soft). A report that breaks the record grammar is
+acknowledged and counted as `dropped`, never asked for again. A hash-only report is answered
+`need_full`. There is no read surface; the authority rule for the date is in ADR-0070's update.
 ## Routed-concern invariants
 
 Moved verbatim from the `Agent daily-sync framework` row of `.claude/routed-concerns.md` on 2026-11-12, when that always-loaded row was compressed to its catastrophic clauses plus a pointer here. This text is the authoritative long form of that row.
