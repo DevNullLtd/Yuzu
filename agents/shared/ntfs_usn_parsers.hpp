@@ -81,7 +81,7 @@ inline constexpr std::uint32_t kUsnReasonClose = 0x80000000;
 
 /// Nothing but an extended attribute write (and its close) happened: Imprint's own tag write does this.
 [[nodiscard]] inline constexpr bool usn_reason_is_ea_only(std::uint32_t reason) noexcept {
-    return (reason & ~(kUsnReasonEaChange | kUsnReasonClose)) == 0;
+    return reason != 0 && (reason & ~(kUsnReasonEaChange | kUsnReasonClose)) == 0;
 }
 
 /// One hard link of a file: its parent directory's id and its name there.

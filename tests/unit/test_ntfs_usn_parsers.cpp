@@ -371,6 +371,7 @@ TEST_CASE("a reason of only EA change and close is EA-only", "[ntfs_usn]") {
     CHECK(ntfs::usn_reason_is_ea_only(ntfs::kUsnReasonEaChange));
     CHECK(ntfs::usn_reason_is_ea_only(ntfs::kUsnReasonEaChange | ntfs::kUsnReasonClose));
     CHECK(ntfs::usn_reason_is_ea_only(ntfs::kUsnReasonClose));
+    CHECK_FALSE(ntfs::usn_reason_is_ea_only(0)); // a record that names no reason is listed, never passed over
     CHECK_FALSE(ntfs::usn_reason_is_ea_only(ntfs::kUsnReasonEaChange | 0x2)); // DATA_EXTEND
     CHECK_FALSE(ntfs::usn_reason_is_ea_only(ntfs::kUsnReasonFileCreate));
     CHECK_FALSE(ntfs::usn_reason_is_ea_only(ntfs::kUsnReasonRenameNewName | ntfs::kUsnReasonClose));
