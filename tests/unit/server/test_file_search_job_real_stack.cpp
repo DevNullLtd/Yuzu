@@ -1739,7 +1739,7 @@ TEST_CASE("scope job: an approval starts the job for the set it was asked for, a
     CHECK(data_of(*repeat).at("status") == "joined");
     CHECK(data_of(*repeat).at("job_id") == job);
 
-    // A device connects: the same request now names another set, which this approval does not cover.
+    // A device connects, so the same request names another set, which this approval does not cover.
     add_agent(fx, "agent-3");
     const auto changed = api.create(all_devices_body(ticket));
     CHECK(changed->status == 403);
