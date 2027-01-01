@@ -129,7 +129,7 @@ def problems(src):
             out.append(f"`{call}(tags, sync_kv);` is not called exactly once "
                        "in the heartbeat block after `emit_sync_skip_tags(`")
     if not re.search(STOP_LAMBDA, t):
-        out.append("make_installed_software_source is no longer handed the agent's stop "
+        out.append("make_installed_software_source is not handed the agent's stop "
                    "(a lambda over `stop_flag_`)")
 
     # 5. The helper's body: both exits, and the grace the drain waits.
