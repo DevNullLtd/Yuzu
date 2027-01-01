@@ -11,6 +11,20 @@ A statement elsewhere on this page that a rollback, a mixed fleet or an in-place
 
 Running `dev` between releases? Some entries below describe changes on `dev` that are not in a release yet. For what a `git pull` of `dev` changed, run the repository script `python3 scripts/whats-new.py` (`--versions` for the version bumps, rebuild notes and Docker image bumps); see `changelog.d/README.md`.
 
+## ⚠️ Breaking: on macOS `certificates.discover` and `walk` read no login keychain; `certificates.login_keychain` does
+
+This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.
+
+- **What changed.** On macOS, `certificates.discover` and `certificates.walk` report `mac:login` as `not_attempted` with `needs_user_session` and give no row from a login keychain. The new action `certificates.login_keychain` reads it, in the signed-in user's own session, in the user-session helper, as that user; the agent daemon runs no `launchctl asuser` or `sudo` for it. It gives `discover`'s rows, filters and cursor for that one keychain.
+- **Who can run it.** Anyone with `Security:Read`, with no approval gate, as `discover`. Its stored rows are in the Forensics read tier, so reading a result needs a global `Forensics:Read`.
+- **Policy checks.** A policy check that runs it is dispatched and scored, not `blocked`. The evaluator reads only the first row of the answer. When a signed-in account was targeted that row is `user|<account>`, whether or not the keychain was read; otherwise it is a `status` row.
+- **It ships on.** The server seeds no kill switch. To turn it off, `PUT /api/v1/plugin-config/certificates/kill-switch?action=login_keychain {"enabled":false}` (`PluginConfig:Write`).
+- **Whose keychain.** With no `session_user`, the console user's. With `session_user`, that signed-in account's. The user-session bridge's rule also reaches a named account whose session is not on the console; that read is not measured on a real Mac.
+- **When it answers `status|not_reachable`.** Nobody signed in, the helper not installed, or an agent built without a signing identity; the reason is in the agent's log.
+- **Large keychains.** One answer is one slice: continue with the cursor, naming the same `session_user`, within 60 seconds, before the idle helper exits.
+- **Audit.** The dispatch audit rows do not name `session_user`. An instruction execution keeps its parameters, `session_user` included.
+- **What you need to do.** A saved instruction or chart that reads login keychain certificates from a `discover` or `walk` result must run `certificates.login_keychain` for them. A policy check reads only the first row of the answer, so it cannot evaluate login keychain certificates, from `discover`, `walk` or `login_keychain`.
+
 ## Behaviour change: new `outbound_pack_store` schema, and a start that is refused without it
 
 **In short.** Affected: an administrator who reads the stored request packs, a role other than `Administrator` that should read them, and a database whose pack tables were altered by hand. To do: nothing, unless the server refuses to start (then follow [the runbook](../outbound-runbook.md#the-server-refuses-to-start-on-the-pack-store) for the log line) or another role needs `OutboundPack:Read` (a direct database write, see [RBAC](rbac.md)). A database whose tables only this store's migration made passes the start check.
@@ -1454,7 +1468,7 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 
 **What changed.**
 
-- A policy check that runs an ungated action of a Forensics-tier plugin (the `certificates` actions `list`, `details`, `discover` and `protocols`, `imprint.status`, and `interaction.survey_result`) is dispatched and scored. The evaluator reads the stored answer through a verdict-only filter, applies the policy's compliance expression and stores `compliant`, `non_compliant` or `error`; the device reads `unknown` only when it does not answer within the grace window.
+- A policy check that runs an ungated action of a Forensics-tier plugin (the `certificates` actions `list`, `details`, `discover`, `protocols` and `login_keychain`, `imprint.status`, and `interaction.survey_result`) is dispatched and scored. The evaluator reads the stored answer through a verdict-only filter, applies the policy's compliance expression and stores `compliant`, `non_compliant` or `error`; the device reads `unknown` only when it does not answer within the grace window.
 - `policy_status.check_result` for such a check is the fixed token `{"reason":"restricted_answer"}`. No row, value or excerpt of the answer is stored, shown on the compliance pages (REST, MCP and the dashboard), audited or logged. The answer itself stays in the response store at the Forensics read tier.
 - A check on a gated action is refused and shows `blocked`.
 - Storing a policy fragment whose check, fix or post-fix check runs an action of a Forensics-tier plugin (`POST /api/policy-fragments` and its re-approve route), and creating a policy that uses such a fragment (`POST /api/policies` and a product pack install), need the global `Forensics:Read` permission. A caller without it receives `403`; if the grant cannot be read the answer is a retryable `503`.

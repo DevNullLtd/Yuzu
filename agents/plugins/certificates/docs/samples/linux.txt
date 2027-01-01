@@ -1,4 +1,4 @@
-captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-19 · euid 0, host name redacted · leg-hash 436e4c91b199
+captured: linux Ubuntu 26.04.1 LTS x86_64 · vm · 2026-12-19 · euid 0, host name redacted · leg-hash 3c14fcd9c78a
 == action=discover where="kind in ssh_cert,ssh_key,openpgp;occ.store_or_path contains yuzu_test_snrcertssh"
 coverage|linux:/etc/ssl/certs|trust|complete|-|objects=0
 coverage|linux:/usr/share/ca-certificates|trust|complete|-|objects=0
