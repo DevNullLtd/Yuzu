@@ -12,7 +12,9 @@
 // Two tiers:
 //   - ALWAYS refused (no switch): unspecified (0.0.0.0/8, ::), link-local (169.254.0.0/16,
 //     fe80::/10 - the cloud metadata address 169.254.169.254 lives here), the other well-known
-//     cloud metadata addresses, multicast, and the reserved/broadcast block 240.0.0.0/4.
+//     cloud metadata addresses (inside fc00::/7 the whole block fd00:ec2::/32, fd20:ce::254 and
+//     fd00:c1::a9fe:a9fe; inside 192.0.0.0/24 only 192.0.0.192), multicast, and the
+//     reserved/broadcast block 240.0.0.0/4.
 //   - Refused UNLESS the process operator sets `--oidc-allow-private-networks`: loopback,
 //     RFC 1918, carrier-grade NAT (100.64.0.0/10), IPv6 unique-local (fc00::/7) and every other
 //     non-global unicast block (documentation, benchmarking, IETF protocol assignments, anything
@@ -129,6 +131,9 @@ constexpr AddressClass classify_ipv4(const Ipv4& a) {
         return AddressClass::CloudMetadata;
     if (a == Ipv4{168, 63, 129, 16}) // Azure platform endpoint (WireServer; otherwise "public")
         return AddressClass::CloudMetadata;
+    if (a ==
+        Ipv4{192, 0, 0, 192}) // Oracle Cloud metadata (inside 192.0.0.0/24, otherwise non-global)
+        return AddressClass::CloudMetadata;
     if (a[0] == 0) // 0.0.0.0/8 "this network"; Linux connects 0.0.0.0 to the local host
         return AddressClass::Unspecified;
     if (a[0] == 127)
@@ -197,11 +202,16 @@ constexpr AddressClass classify_ipv6(const Ipv6& a) {
     // ff00::/8 multicast.
     if (a[0] == 0xff)
         return AddressClass::Multicast;
-    // fc00::/7 unique-local, except the AWS IPv6 metadata address fd00:ec2::254.
+    // fc00::/7 unique-local, except the cloud metadata addresses inside it: the AWS block
+    // fd00:ec2::/32, Google's fd20:ce::254 and Oracle's fd00:c1::a9fe:a9fe.
     if ((a[0] & 0xfe) == 0xfc) {
-        const bool aws_metadata = a[0] == 0xfd && a[1] == 0x00 && a[2] == 0x0e && a[3] == 0xc2 &&
-                                  zeros(4, 14) && a[14] == 0x02 && a[15] == 0x54;
-        return aws_metadata ? AddressClass::CloudMetadata : AddressClass::UniqueLocal;
+        const bool aws = a[0] == 0xfd && a[1] == 0x00 && a[2] == 0x0e && a[3] == 0xc2;
+        const bool google = a[0] == 0xfd && a[1] == 0x20 && a[2] == 0x00 && a[3] == 0xce &&
+                            zeros(4, 14) && a[14] == 0x02 && a[15] == 0x54;
+        const bool oracle = a[0] == 0xfd && a[1] == 0x00 && a[2] == 0x00 && a[3] == 0xc1 &&
+                            zeros(4, 12) && a[12] == 0xa9 && a[13] == 0xfe && a[14] == 0xa9 &&
+                            a[15] == 0xfe;
+        return (aws || google || oracle) ? AddressClass::CloudMetadata : AddressClass::UniqueLocal;
     }
     // Anything outside 2000::/3 is not global unicast.
     if ((a[0] & 0xe0) != 0x20)
