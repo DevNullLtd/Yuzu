@@ -161,6 +161,7 @@ struct AsyncHarness {
     /// surface as `Sec-Audit-Failed: true` on the response rather than being
     /// swallowed — a refusal nobody can prove happened is not fail-closed.
     bool audit_ok{true};
+    bool throw_on_access_audit{false};
 
     // Fake-dispatch knobs / recording.
     std::vector<DispatchCall> calls;
@@ -297,6 +298,8 @@ struct AsyncHarness {
                                const std::string& result, const std::string&,
                                const std::string& target_id, const std::string& detail) -> bool {
             audits.push_back({action, result, detail, target_id});
+            if (throw_on_access_audit && action == "result_set.access")
+                throw std::runtime_error("injected access audit failure");
             return audit_ok;
         };
 
@@ -4698,13 +4701,33 @@ TEST_CASE("GET /api/v1/result-sets/{id}/members: deletion after ownership check 
         path += "&cursor=" + cursor;
     }
 
-    // The route resolves current visibility between load_owned and members_checked.
+    // Exercise both sides of the ownership check with a healthy or degraded sink.
+    enum class AuditResult { Persisted, Rejected, Threw };
+    const auto audit = GENERATE(AuditResult::Persisted, AuditResult::Rejected, AuditResult::Threw);
+    const bool delete_before_request = GENERATE(false, true);
+    CAPTURE(audit, delete_before_request);
+    h.audits.clear();
+    h.audit_ok = audit != AuditResult::Rejected;
+    h.throw_on_access_audit = audit == AuditResult::Threw;
     bool deleted = false;
-    h.on_fleet_read = [&] { deleted = h.store->delete_set(id).has_value(); };
+    auto remove_set = [&] { deleted = h.store->delete_set(id).has_value(); };
+    if (delete_before_request)
+        remove_set();
+    else
+        h.on_fleet_read = remove_set;
     const auto res = h.sink.Get(path);
     REQUIRE(deleted);
     REQUIRE(res);
     REQUIRE(res->status == 404);
+    REQUIRE(h.audits.size() == 1);
+    CHECK(h.audits.front().action == "result_set.access");
+    CHECK(h.audits.front().result == "denied");
+    CHECK(h.audits.front().target_id == id);
+    CHECK(h.audits.front().detail == "not found or not owned");
+    if (audit == AuditResult::Persisted)
+        CHECK_FALSE(res->has_header("Sec-Audit-Failed"));
+    else
+        CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
     const auto body = nlohmann::json::parse(res->body);
     CHECK(body.at("error").at("message").get<std::string>().starts_with("RESULT_SET_NOT_FOUND"));
     CHECK_FALSE(body.contains("data"));

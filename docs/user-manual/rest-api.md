@@ -9908,8 +9908,8 @@ set ID and device ID bytewise in the same PostgreSQL snapshot.
 A version mismatch, a missing actual version
 for a recorded version, an invalid result-set index with equal versions, or a missing,
 repeated or unexpected ID returns **503** `RESULT_SET_ORDERING_UNAVAILABLE` with a
-60-second retry hint. A failed page or verification query returns **503**
-`RESULT_SET_STORE_UNAVAILABLE` with a 5-second retry hint. Neither case creates a child.
+60-second retry hint. A failed page, verification query or catalog read returns **503**
+`RESULT_SET_STORE_UNAVAILABLE` with a 5-second retry hint, except for the privilege denial below. Neither case creates a child.
 A PostgreSQL catalog privilege denial returns **503** `RESULT_SET_CATALOG_PERMISSION_DENIED`
 with a null retry hint and instructions to restore the database role’s catalog privileges.
 See [PostgreSQL collation maintenance](server-admin.md#postgresql-collation-version)

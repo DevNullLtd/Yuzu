@@ -17675,6 +17675,15 @@ void RestApiV1::register_routes(
             res.set_content(detail::a4_error(res, msg, opts), "application/json");
         };
 
+        // Disappearance at either read has the same denial and audit contract.
+        // A failed audit must be visible without changing the existence-safe 404.
+        auto rs_not_found = [rs_err, audit_fn](const httplib::Request& req, const std::string& id,
+                                               httplib::Response& res) {
+            (void)detail::emit_behavioral_audit(audit_fn, req, res, "result_set.access", "denied",
+                                                "ResultSet", id, "not found or not owned");
+            rs_err(res, 404, "RESULT_SET_NOT_FOUND: result set not found");
+        };
+
         // Load a row and enforce the owner check. Returns nullopt and writes a
         // 404 (existence-oracle-safe: non-owner is indistinguishable from
         // missing) when the row is absent or not owned by the session — or a
@@ -17682,7 +17691,7 @@ void RestApiV1::register_routes(
         // which is TYPE-DISTINGUISHABLE from "not found" precisely so this
         // authorization gate never silently treats "could not verify
         // ownership" as "not owned, deny" mis-attributed as a clean 404.
-        auto load_owned = [result_set_store, rs_err, audit_fn](
+        auto load_owned = [result_set_store, rs_err, rs_not_found](
                               const httplib::Request& req, const std::string& id,
                               const std::string& owner,
                               httplib::Response& res) -> std::optional<ResultSet> {
@@ -17694,13 +17703,7 @@ void RestApiV1::register_routes(
             }
             const std::optional<ResultSet>& row = *row_result;
             if (!row || row->owner_principal != owner) {
-                // Audit the failed access so probing the existence oracle leaves
-                // a trail (review finding G). The 404 stays oracle-safe (a
-                // non-owner is indistinguishable from missing); the audit row is
-                // server-side only.
-                audit_fn(req, "result_set.access", "denied", "ResultSet", id,
-                         "not found or not owned");
-                rs_err(res, 404, "RESULT_SET_NOT_FOUND: result set not found");
+                rs_not_found(req, id, res);
                 return std::nullopt;
             }
             return row;
@@ -19775,7 +19778,7 @@ void RestApiV1::register_routes(
 
         // GET /api/v1/result-sets/{id}/members
         sink.Get(R"(/api/v1/result-sets/(rs_[0-9a-f]+)/members)",
-                 [auth_fn, audit_fn, result_set_store, rs_err, load_owned, fleet_read_fn,
+                 [auth_fn, audit_fn, result_set_store, rs_err, rs_not_found, load_owned, fleet_read_fn,
                   deny_fleet_wide_service_scoped](const httplib::Request& req,
                                                   httplib::Response& res) {
                      // guardian-confinement-2298 PR3 §3e sweep finding: see the
@@ -19834,19 +19837,14 @@ void RestApiV1::register_routes(
                      auto page = result_set_store->members_checked(id, cursor, limit, gate.scope);
                      if (!page) {
                          if (page.error() == ResultSetError::NotFound) {
-                             audit_fn(req, "result_set.access", "denied", "ResultSet", id,
-                                      "not found or not owned");
-                             rs_err(res, 404, "RESULT_SET_NOT_FOUND: result set not found");
+                             rs_not_found(req, id, res);
                              return;
                          }
                          // #4306 gov-4306-S8: audit parity with MCP's equivalent
                          // degraded-read branch, scoped to this branch only.
-                         bool audit_ok = true;
-                         if (audit_fn)
-                             audit_ok = audit_fn(req, "result_set.members", "failure", "ResultSet",
-                                                 id, "reason=store_degraded");
-                         if (!audit_ok)
-                             res.set_header("Sec-Audit-Failed", "true");
+                         (void)detail::emit_behavioral_audit(audit_fn, req, res, "result_set.members",
+                                                             "failure", "ResultSet", id,
+                                                             "reason=store_degraded");
                          rs_err(res, 503,
                                 "RESULT_SET_STORE_UNAVAILABLE: could not read result-set "
                                 "members",
@@ -20150,8 +20148,9 @@ void RestApiV1::register_routes(
                 // (mirrors command_routes.cpp's ladder callback, which fires
                 // once per ref too).
                 for (const auto& ref : outcome.failing_refs)
-                    audit_fn(req, "result_set.access", "denied", "ResultSet", ref,
-                             "not found or not owned");
+                    (void)detail::emit_behavioral_audit(audit_fn, req, res, "result_set.access",
+                                                        "denied", "ResultSet", ref,
+                                                        "not found or not owned");
                 res.status = 404;
                 res.set_content(detail::a4_error(res, "RESULT_SET_NOT_FOUND: result set not found"),
                                 "application/json");
