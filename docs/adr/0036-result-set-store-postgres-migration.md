@@ -114,18 +114,37 @@ repeatable-read transaction. Before reading the first page, check the database c
 and the result-set schema indexes in that same transaction using the shared PostgreSQL
 collation check. Version mismatch, a recorded version without an actual version, and an
 invalid index with equal versions refuse the operation and audit `ordering_unavailable`.
-On 2026-11-23 Nathan approved the existing PostgreSQL maintenance precondition for these
-inventory-query producer reads (D71). Rebuild affected indexes after a locale change
-before refreshing the recorded version. The indexed keyset relies on this procedure.
-A premature refresh or a change in sort rules with the same version can leave a stale
-index undetected and a stored child incomplete. Revisit the decision if the keyset or
-supported maintenance procedure changes.
-A catalog SQL error or failed page audits `store_degraded`. SQLSTATE 42501 requires operator repair and supplies no retry hint. Both producers discard accumulated
-matches before returning the error. Server memory covers the bounded candidates, their
-matches and one page, independently of the parent size. Materialized membership is immutable. The
-child insert references the parent through a foreign key, so a parent removed before insertion
-cannot yield a parentless child. The general scope-expression evaluator still loads a complete
-owned membership for repeated lookups while evaluating devices.
+
+Before creating a child, the producer checks that the indexed pages returned exactly the
+candidate IDs present in the parent. For each nonempty candidate set, one additional query
+compares both `result_set_id` and `device_id` bytewise using PostgreSQL's `"C"` collation
+in the same snapshot. The query returns at most one more ID than the pages returned.
+Each matching ID must occur exactly once in each result, so equal counts cannot hide a
+substituted ID. For an empty candidate set the producer still checks that it can read
+the membership table.
+
+The verification query may scan the entire membership table. It requires no new index
+and leaves public member cursors unchanged. Server memory holds the bounded candidates,
+their matches, one page and the verification data, independently of the parent size.
+
+Missing, repeated or unexpected IDs produce `OrderingUnavailable` and the audit reason
+`ordering_unavailable`. The producer also rejects an empty candidate ID or one containing
+a NUL byte. If a page or the verification query fails, the store returns `DbError`.
+The producer audits these failures and catalog SQL errors as `store_degraded`.
+A catalog permission denial (SQLSTATE 42501) requires operator repair and supplies no retry hint. Both producers discard accumulated matches
+before returning an error.
+
+On 2026-11-23 Nathan approved the PostgreSQL maintenance precondition for these
+inventory-query producer reads (D71). After a locale change, rebuild affected indexes
+before refreshing the recorded version. A premature refresh or a change in sort rules
+with the same version can leave a stale index undetected. Agreement on one intersection
+establishes only that the pages returned the expected candidate IDs in that snapshot.
+It cannot establish index health or repair earlier results.
+
+Materialized membership is immutable. The child insert references the parent through a
+foreign key, so a parent removed before insertion cannot yield a parentless child. The
+general scope-expression evaluator still loads a complete owned membership for repeated
+lookups while evaluating devices.
 
 ### 2026-07-26 hardening round (post-review)
 

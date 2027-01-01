@@ -2377,11 +2377,17 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 
 This describes the build in a fresh deployment (see "Deployment contract (hard cutover)" in the Forensics section of this page): every writer runs this build, and this page is not a procedure for a rolling or mixed-version upgrade.
 
-The REST and MCP inventory-query producers read a materialized parent in pages. If a parented query returns
-`RESULT_SET_ORDERING_UNAVAILABLE`, check the reason in the server log. Allow any current
-concurrent index rebuild to finish, then retry. For version mismatch, a missing actual
-version, or an invalid index left after a failed rebuild, follow the
-[PostgreSQL collation repair procedure](server-admin.md#postgresql-collation-version). If PostgreSQL denies catalog access, both producers return
+The REST and MCP inventory-query producers read a materialized parent in indexed pages.
+Before creating the child, they verify the candidate membership bytewise in the same
+snapshot. Budget for one extra query per intersection when there are candidates.
+The query can scan the entire membership table. Public member cursors stay the same
+and no new index is required.
+
+If a parented query returns `RESULT_SET_ORDERING_UNAVAILABLE`, check the server log.
+Allow any concurrent index rebuild to finish. For a version mismatch, a missing actual
+version, an invalid index left after a failed rebuild or a discrepancy in the paged IDs,
+follow the [PostgreSQL collation repair procedure](server-admin.md#postgresql-collation-version).
+If PostgreSQL denies catalog access, both producers return
 `RESULT_SET_CATALOG_PERMISSION_DENIED` with a null retry hint. An administrator must restore the
 Yuzu database role’s catalog privileges before retrying.
 

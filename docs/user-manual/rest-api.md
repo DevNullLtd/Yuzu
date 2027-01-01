@@ -9902,11 +9902,17 @@ producer; see `docs/scope-walking-design.md` for the full result-set surface).
 A `parent_id` must name a `materialized` set the caller owns: a `pending` or `failed`
 parent is refused with **409** `RESULT_SET_NOT_READY`, and the new set inherits an
 incomplete parent's `agents_failed` and `agents_unanswered`.
-The parent intersection uses one PostgreSQL snapshot and checks its database collation
-before paging. Different versions, a missing actual version for a recorded version, or an invalid result-set index with equal versions return **503**
-`RESULT_SET_ORDERING_UNAVAILABLE` with a 60-second retry hint. A failed continuation
-returns `RESULT_SET_STORE_UNAVAILABLE` with a 5-second retry hint. Neither case creates a
-partial child. A PostgreSQL catalog privilege denial returns **503** `RESULT_SET_CATALOG_PERMISSION_DENIED` with a null retry hint and instructions to restore the database role’s catalog privileges. See [PostgreSQL collation maintenance](server-admin.md#postgresql-collation-version)
+The producer checks database collation before paging. Before creating a child, it
+independently verifies which candidates belong to the parent by comparing the parent
+set ID and device ID bytewise in the same PostgreSQL snapshot.
+A version mismatch, a missing actual version
+for a recorded version, an invalid result-set index with equal versions, or a missing,
+repeated or unexpected ID returns **503** `RESULT_SET_ORDERING_UNAVAILABLE` with a
+60-second retry hint. A failed page or verification query returns **503**
+`RESULT_SET_STORE_UNAVAILABLE` with a 5-second retry hint. Neither case creates a child.
+A PostgreSQL catalog privilege denial returns **503** `RESULT_SET_CATALOG_PERMISSION_DENIED`
+with a null retry hint and instructions to restore the database role’s catalog privileges.
+See [PostgreSQL collation maintenance](server-admin.md#postgresql-collation-version)
 for the check's limits and operator repair steps.
 A degraded inventory store answers **503** `"inventory store degraded"` with
 `retry_after_ms` `5000`; nothing was created, so the retry is safe. A failed read of the
