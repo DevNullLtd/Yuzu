@@ -104,7 +104,7 @@ names exist, read the stored packs: `GET /api/v1/outbound/packs` lists every sto
 and version, and `GET /api/v1/outbound/packs/{id}` lists the definitions of one version, with each
 definition's `id`, `effect`, `guarantee_class`, method, path and variables. The MCP tools
 `list_outbound_packs` and `get_outbound_pack` give the same without the request path and the source
-text. Use the pack's `name` as `pack` and the definition's `id` as `definition_id`. The reads need
+text. For a pack with `source` `shipped`, use the pack's `name` as `pack` and the definition's `id` as `definition_id`; a pack with `source` `imported` cannot be used (see below). The reads need
 `OutboundPack:Read` (`Administrator` only by default), see [RBAC](rbac.md) and [the REST
 reference](rest-api.md#outbound-packs).
 

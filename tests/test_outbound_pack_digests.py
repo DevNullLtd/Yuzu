@@ -40,6 +40,9 @@ PACKS_DIR = "content/packs"
 _NAME_RE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _DIGEST_RE = re.compile(r"[0-9a-f]{64}")
 IMPORTED_PREFIX = "custom_"  # kImportedNamePrefix in server/core/src/outbound_pack_admin.hpp
+ADMIN_HEADER = "server/core/src/outbound_pack_admin.hpp"
+_PREFIX_CONSTANT_RE = re.compile(
+    r'\binline\s+constexpr\s+std::string_view\s+kImportedNamePrefix\s*=\s*"([^"]*)"\s*;')
 _ENTRY_KEYS = {"name", "version", "sha256"}
 
 
@@ -140,6 +143,18 @@ def shipped_packs(files):
         else:
             packs.append((rel, name, version, hashlib.sha256(data).hexdigest()))
     return packs, problems
+
+
+def prefix_problems(header_text):
+    """Problems with the hand copy of the imported prefix above: the header does not define
+    `kImportedNamePrefix` exactly once, or its literal is not IMPORTED_PREFIX."""
+    found = _PREFIX_CONSTANT_RE.findall(header_text)
+    if len(found) != 1:
+        return [f"{ADMIN_HEADER} does not define kImportedNamePrefix exactly once as a string literal"]
+    if found[0] != IMPORTED_PREFIX:
+        return [f"kImportedNamePrefix is {found[0]!r} in {ADMIN_HEADER} but this gate refuses "
+                f"{IMPORTED_PREFIX!r}"]
+    return []
 
 
 def check(files, list_text):
@@ -275,9 +290,28 @@ class RealTree(unittest.TestCase):
         self.assertIn("servicenow_table", [p[1] for p in packs])
         self.assertTrue(read_list(text)[0])
 
+    def test_the_prefix_is_the_one_in_the_header(self):
+        header = (ROOT / ADMIN_HEADER).read_text(encoding="utf-8")
+        self.assertEqual([], prefix_problems(header))
+        self.assertIn('kImportedNamePrefix = "custom_"', header)
+
     def test_the_gate_reads_the_set_the_build_embeds(self):
         embedder = (ROOT / "server/core/scripts/embed_content.py").read_text(encoding="utf-8")
         self.assertIn('(root / "packs").rglob("*.json")', embedder)
+
+
+class PrefixMutants(unittest.TestCase):
+    GOOD = 'inline constexpr std::string_view kImportedNamePrefix = "custom_";\n'
+
+    def test_the_good_header_passes(self):
+        self.assertEqual([], prefix_problems(self.GOOD))
+
+    def test_another_prefix_or_no_constant_fails(self):
+        for text in (self.GOOD.replace("custom_", "user_"), self.GOOD.replace("custom_", ""),
+                     "", "// " + self.GOOD.replace("inline constexpr", "inline const"),
+                     self.GOOD + self.GOOD,
+                     self.GOOD.replace('"custom_"', "std::string_view{}")):
+            self.assertTrue(prefix_problems(text), text)
 
 
 class Mutants(unittest.TestCase):

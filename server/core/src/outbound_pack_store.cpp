@@ -13,6 +13,7 @@
 #include <exception>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <span>
@@ -32,10 +33,14 @@ namespace yuzu::server::outbound {
 namespace {
 
 constexpr const char* kStoreName = "outbound_pack_store";
-// How long a call waits for a connection. When every connection of the pool is already in use, the
-// pool cuts the wait to its own fast-fail limit (500 ms by default).
+// How long a call waits for a connection, and an import for its turn. When every connection of the
+// pool is already in use, the pool cuts the wait to its own fast-fail limit (500 ms by default).
 constexpr std::chrono::milliseconds kWriteTimeout{4000};
 constexpr std::chrono::milliseconds kReadTimeout{4000};
+// The longest wait for the import lock, which another server may hold.
+constexpr const char* kImportLockTimeoutSql = "SET LOCAL lock_timeout = '3s'";
+// At this many imported versions a call that adds one logs a warning (four fifths of the limit).
+constexpr std::int64_t kImportWarnAt = kMaxImportedPacks / 5 * 4;
 
 /// The body of the one guard function, behind both tables' triggers. It names the statement and
 /// the table, never a row. This is the version 1 text: migration 1 creates the function from it and
@@ -564,7 +569,7 @@ std::expected<ImportLook, PackImportError> import_look_up(PGconn* conn, const st
                             "p.digest = decode($3, 'hex'), p.content = decode($4, 'hex'), "
                             "p.digest = sha256(p.content) FROM outbound_pack_store.pack p WHERE "
                             "(p.source = 'imported' AND p.name = $1 AND p.version = $2::bigint) OR "
-                            "p.digest = decode($3, 'hex')";
+                            "p.digest = decode($3, 'hex') ORDER BY p.id";
     const pg::PgResult res = pg::exec_params(
         conn, sql.c_str(), std::vector<std::string>{name, version, digest_hex, content_hex});
     const int rows = res.status() == PGRES_TUPLES_OK ? PQntuples(res.get()) : -1;
@@ -583,8 +588,9 @@ std::expected<ImportLook, PackImportError> import_look_up(PGconn* conn, const st
         return ImportLook{};
     const bool digest = flag(0, 14);
     if (rows != 1 || !flag(0, 13) || !flag(0, 16) || (digest && !flag(0, 15))) {
-        spdlog::error("OutboundPackStore: import look-up: the rows of this version and digest do "
-                      "not agree");
+        spdlog::error("OutboundPackStore: import {}: the rows of this version and digest do not "
+                      "agree",
+                      digest_hex);
         return std::unexpected(PackImportError::Damaged);
     }
     auto summary = summary_at(res, 0);
@@ -849,10 +855,21 @@ OutboundPackStore::import_pack(const CheckedPackImport& checked, const std::stri
         spdlog::error("OutboundPackStore: import: there is no account to record");
         return import_fault(Error::StoreUnavailable);
     }
+    // Imports on this object take turns before a connection is taken or the bytes are turned into
+    // text, so a wait here holds neither. Declared before the lease, so it is released after the
+    // connection goes back to the pool.
+    std::unique_lock turn{import_turn_, std::defer_lock};
     const std::string digest_hex =
         hex_text({reinterpret_cast<const char*>(pack.digest().data()), pack.digest().size()});
+    if (!turn.try_lock_for(kWriteTimeout)) {
+        spdlog::error("OutboundPackStore: import {}: another import on this server holds the "
+                      "turn",
+                      digest_hex);
+        return import_fault(Error::StoreUnavailable);
+    }
     const std::string content_hex = hex_text(checked.bytes);
     const std::string version = std::to_string(pack.version());
+    bool commit_sent = false;
     // The log names the digest of the file, never a byte of it.
     const auto unavailable = [&](const std::string& what) {
         spdlog::error("OutboundPackStore: import {}: {}", digest_hex, what);
@@ -871,10 +888,12 @@ OutboundPackStore::import_pack(const CheckedPackImport& checked, const std::stri
         if (!command_ok(conn, "BEGIN ISOLATION LEVEL READ COMMITTED", "begin failed"))
             return import_fault(Error::StoreUnavailable);
         pg::PgTxn txn{conn}; // rolls back on any return or exception below
+        if (!command_ok(conn, kImportLockTimeoutSql, "lock timeout failed"))
+            return import_fault(Error::StoreUnavailable);
 
         // The lock is its own statement, before the first look-up: in READ COMMITTED each later
         // statement takes its snapshot after the wait, so it sees the import that held the lock.
-        // The pool's lock timeout ends a wait that is too long as a failed statement.
+        // The lock timeout set above ends a wait that is too long as a failed statement.
         const pg::PgResult lock = pg::exec_params(
             conn, "SELECT pg_advisory_xact_lock(hashtextextended('outbound_pack_store:import', 0))",
             std::vector<std::string>{});
@@ -930,13 +949,24 @@ OutboundPackStore::import_pack(const CheckedPackImport& checked, const std::stri
             row->recorded_build != build)
             return damaged("the stored row differs from the one just written");
         PackImportResult out{std::move(*again->row), false};
-        if (txn.commit())
+        // From here anything that fails or throws is an unknown outcome: the commit may reach the
+        // database before its answer is lost.
+        commit_sent = true;
+        if (txn.commit()) {
+            if (*stored + 1 >= kImportWarnAt)
+                spdlog::warn("OutboundPackStore: import {}: {} of {} imported versions are stored",
+                             digest_hex, *stored + 1, kMaxImportedPacks);
             return out;
-        // The commit may have reached the database before the answer was lost.
+        }
         spdlog::error("OutboundPackStore: import {}: {}", digest_hex,
                       pg::query_failure_detail("commit failed", PQerrorMessage(conn)));
         return import_fault(Error::OutcomeUnknown);
     } catch (const std::exception& e) {
+        if (commit_sent) {
+            spdlog::error("OutboundPackStore: import {}: a fault after the commit was sent: {}",
+                          digest_hex, e.what());
+            return import_fault(Error::OutcomeUnknown);
+        }
         return unavailable(e.what());
     }
 }

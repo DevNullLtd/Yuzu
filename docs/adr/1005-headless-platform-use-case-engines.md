@@ -3030,14 +3030,17 @@ The binding rules above are prospective. Pre-existing surfaces that do not compl
      (#10490, revisit 2027-03-31); ADR-owner acceptance is pending.
 
    - **2027-01-01 (outbound pack import, REST only, #10490).** `POST /api/v1/outbound/packs` (store a pack file, up to
-     256 KiB, for good) has no MCP twin: MCP never imports a pack. An MCP-tier token of any tier that calls the route is
-     refused `403` and told that a person must import a pack and that no MCP tool does. The import is a human
-     administrator's act: it needs `OutboundPack:Write` and a durable `Administrator` role, and it takes
-     text that a person outside this server wrote, which MCP would pass on to a model. The two MCP reads of the stored packs
-     (`list_outbound_packs`, `get_outbound_pack`) stay read only, leave out that text and carry the field `source_note`, as
-     the REST reads do. This entry is dated after the stored-packs entry above and does not change it. Ledgered as one
-     v1-keyed `exception:#10490 revisit:2027-03-31` row in `scripts/ci/api-parity/other.json`. The exception is
-     recorded in this ledger (#10490, revisit 2027-03-31); ADR-owner acceptance is pending.
+     256 KiB, for good) has no MCP twin: no MCP tool imports a pack, and an MCP-tier token of any tier that calls the
+     route is refused `403`. The file is text that a person outside this server wrote, which an MCP tool would pass on to
+     a model. The import needs `OutboundPack:Write` and an active local account that holds `Administrator` directly, or
+     an active OIDC account that does so while RBAC is on. It
+     is not limited to a person at a keyboard: an administrator's own API token is admitted without a fresh MFA proof,
+     so a program that holds one can import. Administrator rights held only through a group or a temporary elevation, a
+     custom role, a SAML session and a service-scoped, engine or MCP-tier token are refused. The two MCP reads of the stored packs
+     (`list_outbound_packs`, `get_outbound_pack`) are read only, leave out that text and carry the field `source_note`,
+     as the REST reads do. This entry is dated after the stored-packs entry above and does not change it. Ledgered as
+     one v1-keyed `exception:#10490 revisit:2027-03-31` row in `scripts/ci/api-parity/other.json`. ADR-owner
+     acceptance is pending.
 
 ## Interim rules (until the named follow-ups ship)
 

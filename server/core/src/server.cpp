@@ -14779,8 +14779,8 @@ public:
         if (outbound_secret_codec_)
             outbound_secret_codec_->set_audit_hook({});
         outbound_secret_codec_.reset();
-        // Borrows the pool only; its other readers are the health routes and the pack reads (REST
-        // and MCP), whose listener is joined.
+        // Borrows the pool only; its other users are the health routes, the pack reads (REST and
+        // MCP) and the pack import (REST), whose listener is joined.
         outbound_pack_store_.reset();
         // CrlPublisher (HA WS-6 CRL follow-ups) borrows auth_key_provider_, audit_store_
         // AND ca_store_ by raw pointer (its Deps struct) — reset it HERE, before any of

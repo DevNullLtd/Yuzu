@@ -628,6 +628,33 @@ TEST_CASE("pack admin: every import error has a name, a status, a blame and text
     CHECK(names.size() == 13);
     CHECK(messages.size() == 13);
     CHECK(pack_import_error_name(static_cast<PackImportError>(99)) == "unknown");
+    const auto said = [](std::string_view text, std::string_view needle) {
+        return has(std::string{text}, needle);
+    };
+    // Every answer that stored nothing says so, and says what to do about an earlier request whose
+    // answer was lost: one meaning, in one set of words.
+    for (const auto error : {PackImportError::CheckFailed, PackImportError::StoreUnavailable}) {
+        INFO(pack_import_error_name(error));
+        const auto refusal = pack_import_refusal_of(error);
+        CHECK(said(refusal.message, "this request stored nothing"));
+        CHECK(said(refusal.message, kStoredNothingNote));
+        CHECK(refusal.remediation == kSendSameFileAgain);
+    }
+    CHECK(said(kSendSameFileAgain, "earlier request with this file had no clear answer"));
+    CHECK(said(kSendSameFileAgain, "send the same file again"));
+    CHECK(said(pack_import_refusal_of(PackImportError::OutcomeUnknown).remediation,
+               "send the same file again"));
+    // What each caller's refusal tells the caller to do.
+    CHECK(said(pack_import_refusal_of(PackImportError::TooLarge).remediation, "256 KiB"));
+    CHECK(said(pack_import_refusal_of(PackImportError::TooLarge).remediation, "20,000"));
+    CHECK(said(pack_import_refusal_of(PackImportError::NameReserved).remediation, "custom_"));
+    CHECK_FALSE(said(pack_import_refusal_of(PackImportError::NameReserved).remediation, "allow"));
+    CHECK_FALSE(
+        said(pack_import_refusal_of(PackImportError::InvalidPack).remediation, "place named"));
+    const auto limit = pack_import_refusal_of(PackImportError::PackLimit);
+    CHECK(said(limit.message, "200"));
+    CHECK(said(limit.remediation, "nothing in this server removes an imported version"));
+    CHECK(said(limit.remediation, "raises the limit"));
     // The read error of the same name is the same word.
     CHECK(pack_import_error_name(PackImportError::Damaged) ==
           pack_read_error_name(PackReadError::Damaged));
@@ -841,9 +868,10 @@ TEST_CASE("pack admin: every refusal text names its reason, and only what it may
     CHECK(detail({PackImportError::BadOrigin}) == "reason=invalid_origin");
     CHECK(detail({PackImportError::NameReserved}) == "reason=name_reserved");
     CHECK(detail({PackImportError::PackLimit}) == "reason=pack_limit");
-    CHECK(detail({PackImportError::CheckFailed}) == "reason=check_failed");
+    CHECK(detail({PackImportError::CheckFailed}) == "reason=check_failed outcome=nothing_stored");
     CHECK(detail({PackImportError::Damaged}) == "reason=damaged");
-    CHECK(detail({PackImportError::StoreUnavailable}) == "reason=store_unavailable");
+    CHECK(detail({PackImportError::StoreUnavailable}) ==
+          "reason=store_unavailable outcome=nothing_stored");
     CHECK(detail({PackImportError::OutcomeUnknown}) == "reason=outcome_unknown outcome=unknown");
     CHECK(detail({PackImportError::DigestMismatch,
                   std::string(64, 'a'),

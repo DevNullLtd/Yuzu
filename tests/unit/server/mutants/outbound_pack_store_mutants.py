@@ -63,6 +63,12 @@ Left out, and why:
     other columns than the statements name: no database state does it (the suite header says so).
   * The isolation level of `get`: the pack row and its definition rows are read in one snapshot, and
     no test can make a writer commit between the two statements, so no mutant of it is killed.
+  * The exception arms after the answer of a stored pack is known: `import_pack`'s `commit_sent`
+    arm (anything thrown after the commit was sent is OutcomeUnknown) and the import handler's
+    catch, which also covers the building of the answer. `PgTxn::commit` does not throw and no
+    seam makes the answer's own code throw, so no case reaches either; both are pinned by the
+    source scans 21c and 23 of tests/test_outbound_seam_lexical.py, which carry their own mutants.
+  * The `Location` header removed in that catch: no case sets it before a throw.
   * The not-open test at the start of `list` and `get`: a store that is not open has no usable
     connection either, so the steps after it give the same answer.
   * A check replaced by another expression under the same name: the keys-and-checks probe reads only
@@ -269,7 +275,14 @@ I_TWICE = "pack import[pg]: the same bytes twice keep the first importer and add
 I_CLASH = ("pack import[pg]: the same version with other bytes is refused with the stored digest")
 I_LIMIT = "pack import[pg]: the 200th imported version is stored and the 201st is refused"
 I_WAIT = ("pack import[pg]: an import that waits for the lock reads what the holder committed")
-I_TIMEOUT = ("pack import[pg]: a wait for the lock that the lock timeout ends stores nothing")
+I_TIMEOUT = ("pack import[pg]: a held import lock ends the wait in about 3 seconds as "
+             "StoreUnavailable")
+I_TURNS = ("pack import[pg]: imports on one store object take turns and the second holds no "
+           "connection while it waits")
+I_TURN_LIMIT = ("pack import[pg]: an import that gets no turn within 4 seconds stores nothing and "
+                "is logged by digest")
+I_WARN = ("pack import[pg]: a call that adds the 160th imported version logs the count, and one "
+          "that adds the 159th or adds nothing does not")
 I_NAME_FIRST = ("pack import[pg]: a name without custom_ is refused before a connection is taken")
 I_STATEMENT = "pack import[pg]: a failure at a statement stores neither table's rows"
 I_DAMAGED = ("pack import[pg]: rows that do not agree with each other or with the pack are "
@@ -313,6 +326,18 @@ R_LOST_ATTEMPT = ("outbound pack import: a lost attempted row is a 503 and the s
 R_ANSWERS = ("outbound pack import: each answer of the store is its status, its reason and its "
              "row")
 R_LOST_RESULT = "outbound pack import: a lost result row keeps the 2xx and says so"
+R_RAISES = ("outbound pack import: a store that raises is an unknown outcome, and says nothing of "
+            "it")
+R_PLACE = ("outbound pack import: the parser's refusal names its code and its place, or its code "
+           "alone")
+R_DECISION = ("outbound pack import[pg]: a group-held grant, a SAML session, an OIDC account that "
+              "is not an administrator and an elevated session are refused by the real decision")
+R_REAL = ("outbound pack import[pg]: over the real store a new file is 201, the same file again is "
+          "200 with the same id, and the same version with other bytes is 409")
+R_HELD = ("outbound pack import[pg]: a held import lock answers 503 store_unavailable in about 3 "
+          "seconds, says nothing was stored, and the same file is stored once the lock is free")
+R_ENGINE = ("outbound pack import: an engine session is refused by the real post-read stage, "
+            "before the handler, with no outbound.pack.import row")
 
 
 # --- patch helpers: each returns a function text -> text that raises ValueError on a bad anchor ---
@@ -1170,17 +1195,26 @@ MUTANTS = [
                                  '"SELECT count(*) FROM outbound_pack_store.pack",'))]),
     # 168 a commit that is refused is answered as nothing stored
     ("168-import-commit-failure-is-store-unavailable", ("store",), I_STATEMENT, [
-        (STORE_CPP, replace_once("return import_fault(Error::OutcomeUnknown);",
-                                 "return import_fault(Error::StoreUnavailable);"))]),
+        (STORE_CPP, replace_once('"OutboundPackStore: import {}: {}", digest_hex,\n'
+                                 '                      pg::query_failure_detail("commit failed", '
+                                 'PQerrorMessage(conn)));\n'
+                                 "        return import_fault(Error::OutcomeUnknown);",
+                                 '"OutboundPackStore: import {}: {}", digest_hex,\n'
+                                 '                      pg::query_failure_detail("commit failed", '
+                                 'PQerrorMessage(conn)));\n'
+                                 "        return import_fault(Error::StoreUnavailable);"))]),
     # 169 a commit that is refused is answered as stored
     ("169-import-commit-failure-is-success", ("store",), I_STATEMENT, [
-        (STORE_CPP, replace_once("        if (txn.commit())\n            return out;\n",
-                                 "        (void)txn.commit();\n        if (true)\n"
-                                 "            return out;\n"))]),
+        (STORE_CPP, replace_once("        if (txn.commit()) {\n            if (*stored + 1 >= "
+                                 "kImportWarnAt)",
+                                 "        (void)txn.commit();\n        if (true) {\n"
+                                 "            if (*stored + 1 >= kImportWarnAt)"))]),
     # 170 no commit is made, and the answer is that the pack is stored
     ("170-import-rolled-back-insert-is-answered-as-stored", ("store",), I_NEW, [
-        (STORE_CPP, replace_once("        if (txn.commit())\n            return out;\n",
-                                 "        if (true)\n            return out;\n"))]),
+        (STORE_CPP, replace_once("        if (txn.commit()) {\n            if (*stored + 1 >= "
+                                 "kImportWarnAt)",
+                                 "        if (true) {\n            if (*stored + 1 >= "
+                                 "kImportWarnAt)"))]),
 
     # --- the import: the POST handler (outbound_pack_routes.cpp) ---
     # 171 the service-scoped token refusal is skipped
@@ -1228,16 +1262,16 @@ MUTANTS = [
                                   'type.starts_with("application/json");'))]),
     # 181 a lost attempted row is ignored
     ("181-import-route-lost-attempted-row-is-ignored", ("routes",), R_LOST_ATTEMPT, [
-        (ROUTES_CPP, replace_once('"cid=" + cid + " " + ob::pack_import_attempt_detail(*checked)))\n'
+        (ROUTES_CPP, replace_once('nothing_stored(res, "audit log unavailable", true, {});\n'
                                   "            return;",
-                                  '"cid=" + cid + " " + ob::pack_import_attempt_detail(*checked)))\n'
-                                  "            (void)0;"))]),
+                                  "(void)0;"))]),
     # 182 a lost result row is not said in the data
     ("182-import-route-lost-result-row-is-not-said", ("routes",), R_LOST_RESULT, [
         (ROUTES_CPP, replace_once('data["audit_persisted"] = false;', "(void)0;"))]),
     # 183 a new pack is answered 200 and a known one 201
     ("183-import-route-201-and-200-are-swapped", ("routes",), R_NEW + "; " + R_LOST_RESULT, [
-        (ROUTES_CPP, replace_once("if (stored->already_stored) {", "if (!stored->already_stored) {"))]),
+        (ROUTES_CPP, replace_once("res.status = stored->already_stored ? 200 : 201;",
+                                  "res.status = stored->already_stored ? 201 : 200;"))]),
     # 184 a refusal of a caller's fault is audited `failure`, and any other `denied`
     ("184-import-route-refusal-result-word-is-swapped", ("routes",), R_REFUSALS + "; " + R_ANSWERS, [
         (ROUTES_CPP, replace_once('r.caller_fault ? "denied" : "failure"',
@@ -1257,10 +1291,103 @@ MUTANTS = [
     ("188-import-read-back-ignores-the-build", ("store",), I_READ_BACK, [
         (STORE_CPP, replace_once("row->recorded_build != build)", "false)"))]),
     # 189 two rows in the look-up (the version's row and another that holds the digest) are read as
-    # one: the first is looked at alone. The section that stores the version's row first is the one
-    # that fails, as a table scan answers the rows in the order they were stored.
+    # one: the first is looked at alone. The look-up ends in ORDER BY p.id, so the row stored
+    # first is the first one: the section that stores the version's row first is the one that
+    # fails.
     ("189-import-look-up-accepts-two-rows", ("store",), I_TWO_ROWS, [
         (STORE_CPP, replace_once("if (rows != 1 || !flag(0, 13)", "if (!flag(0, 13)"))]),
+
+    # --- the import: its turn, its lock timeout, its warning, its log line, its texts ---
+    # 190 an import does not wait for its turn: it asks the pool for a connection at once
+    ("190-import-takes-no-turn", ("store",), I_TURNS, [
+        (STORE_CPP, replace_once("if (!turn.try_lock_for(kWriteTimeout)) {", "if (false) {"))]),
+    # 191 the wait for the turn has no useful limit
+    ("191-import-turn-wait-is-not-bounded", ("store",), I_TURN_LIMIT, [
+        (STORE_CPP, replace_once("turn.try_lock_for(kWriteTimeout)",
+                                 "turn.try_lock_for(std::chrono::milliseconds(60000))"))]),
+    # 192 the import sets no lock timeout of its own, so the pool's 10 seconds rule
+    ("192-import-sets-no-lock-timeout", ("store",), I_TIMEOUT, [
+        (STORE_CPP, replace_once("if (!command_ok(conn, kImportLockTimeoutSql, "
+                                 '"lock timeout failed"))',
+                                 'if (!command_ok(conn, "SELECT 1", "lock timeout failed"))'))]),
+    # 193 the lock timeout is another length
+    ("193-import-lock-timeout-is-8-seconds", ("store",), I_TIMEOUT, [
+        (STORE_CPP, replace_once("SET LOCAL lock_timeout = '3s'", "SET LOCAL lock_timeout = '8s'"))]),
+    # 194 the warning starts one version late
+    ("194-import-warning-is-one-version-late", ("store",), I_WARN, [
+        (STORE_CPP, replace_once("if (*stored + 1 >= kImportWarnAt)",
+                                 "if (*stored + 1 > kImportWarnAt)"))]),
+    # 195 the warning starts at the limit
+    ("195-import-warning-starts-at-the-limit", ("store",), I_WARN, [
+        (STORE_CPP, replace_once("kMaxImportedPacks / 5 * 4;", "kMaxImportedPacks;"))]),
+    # 196 the warning is not written
+    ("196-import-warning-is-not-written", ("store",), I_WARN, [
+        (STORE_CPP, replace_once("if (*stored + 1 >= kImportWarnAt)",
+                                 "if (*stored + 1 >= kImportWarnAt && false)"))]),
+    # 197 a line of the look-up that says the rows disagree does not name the digest
+    ("197-import-look-up-line-lacks-the-digest", ("store",), I_DAMAGED, [
+        (STORE_CPP, replace_once('"OutboundPackStore: import {}: the rows of this version and digest '
+                                 'do not "\n'
+                                 '                      "agree",\n'
+                                 "                      digest_hex);",
+                                 '"OutboundPackStore: import {}: the rows of this version and digest '
+                                 'do not "\n'
+                                 '                      "agree",\n'
+                                 '                      std::string{"unknown"});'))]),
+    # 198 a refusal of the store that stored nothing does not say so
+    ("198-import-store-unavailable-message-lacks-the-words", ("admin", "routes"),
+     AI_ERRORS + "; " + R_ANSWERS, [
+        (ADMIN_CPP, replace_once('"the pack store is not available; this request stored nothing"',
+                                 '"the pack store is not available"'))]),
+    # 199 a refusal that stored nothing gives no advice about an earlier request
+    ("199-import-check-failed-has-no-advice", ("admin", "routes"), AI_ERRORS + "; " + R_ANSWERS, [
+        (ADMIN_CPP, replace_once('"the file could not be checked, a fault of this server; this '
+                                 'request stored nothing",\n            kSendSameFileAgain, false, '
+                                 'true};',
+                                 '"the file could not be checked, a fault of this server; this '
+                                 'request stored nothing",\n            "retry the same request", '
+                                 'false, true};'))]),
+    # 200 the audit text of a refusal that stored nothing does not say so
+    ("200-import-refusal-detail-lacks-nothing-stored", ("admin", "routes"),
+     AI_REFUSAL + "; " + R_ANSWERS, [
+        (ADMIN_CPP, replace_once('out += " outcome=nothing_stored";', "(void)0;"))]),
+    # 201 the limit refusal does not say that nothing removes a version
+    ("201-import-pack-limit-has-no-exit-text", ("admin", "routes"), AI_ERRORS + "; " + R_ANSWERS, [
+        (ADMIN_CPP, replace_once('"nothing in this server removes an imported version or raises the '
+                                 'limit"',
+                                 '"raise the limit"'))]),
+    # 202 the name refusal tells the caller to allow definitions by name
+    ("202-import-name-reserved-remediation-says-allow", ("admin",), AI_ERRORS, [
+        (ADMIN_CPP, replace_once('"rename the pack so that its name starts with custom_"',
+                                 '"rename the pack, and allow its definitions by the new name"'))]),
+    # 203 every 503 before the store gives its answer in other words: the helper drops the advice
+    ("203-import-route-stored-nothing-helper-drops-the-advice", ("routes",),
+     R_LOST_ATTEMPT + "; " + R_ADMIN, [
+        (ROUTES_CPP, replace_once("retryable, ob::kSendSameFileAgain, reason);",
+                                  "retryable, {}, reason);"))]),
+    # 204 a caller who is not an administrator is told nothing of what the account needs
+    ("204-import-route-not-administrator-has-no-remediation", ("routes",), R_ADMIN, [
+        (ROUTES_CPP, replace_once('"the account needs the Administrator role granted to it '
+                                  'directly, "\n'
+                                  '                             "not through a group",',
+                                  '"",'))]),
+    # 205 a lost attempted row is answered in the helper's own words
+    ("205-import-route-lost-attempted-row-keeps-its-words", ("routes",), R_LOST_ATTEMPT, [
+        (ROUTES_CPP, replace_once('nothing_stored(res, "audit log unavailable", true, {});',
+                                  "(void)0;"))]),
+    # 206 a fault while the store or the answer raised is not an unknown outcome
+    ("206-import-route-exception-is-not-refused", ("routes",), R_RAISES, [
+        (ROUTES_CPP, replace_once("refuse(ob::PackImportFault{ob::PackImportError::OutcomeUnknown});",
+                                  "(void)0;"))]),
+    # 207 a parser refusal with no place says "at" with nothing after it
+    ("207-import-route-message-says-at-without-a-place", ("routes",), R_PLACE + "; " + R_REFUSALS, [
+        (ROUTES_CPP, replace_once("if (!fault.where.empty())\n            out += \" at \" + fault.where;",
+                                  "out += \" at \" + fault.where;"))]),
+    # 208 the unwired import answers in its old words
+    ("208-import-route-unwired-answer-lacks-the-words", ("routes",),
+     "outbound pack import: an unwired import seam answers 503 on the POST alone", [
+        (ROUTES_CPP, replace_once('nothing_stored(res, "service unavailable", false, {});',
+                                  'res.status = 503;'))]),
 ]
 assert len({m[0] for m in MUTANTS}) == len(MUTANTS)
 

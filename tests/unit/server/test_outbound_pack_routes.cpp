@@ -14,12 +14,17 @@
 #include "auth_routes.hpp"
 #include "authz_topology_floor.hpp"
 #include "outbound_pack_admin.hpp"
+#include "outbound_pack_store.hpp" // a test may hold the store: the routes themselves take closures
 #include "oidc_provider.hpp"
 #include "outbound_registry.hpp"
 #include "rbac_admin_predicate.hpp" // kRbacAdminGate*AuditReason
 #include "rbac_store.hpp"
 #include "revocation_source_admin_gate.hpp"
 #include "rest_admin_session_denials.hpp" // mcp_token_denial_audit_detail
+#include "pg/pg_raii.hpp"
+#include "step_up_gate.hpp"   // StepUpChokepointDeps
+#include "step_up_policy.hpp" // step_up_policy_for
+#include "step_up_wiring.hpp" // detail::run_post_read_stage
 #include "sha256_hex.hpp"
 #include "test_api_token_pg_helper.hpp"  // ApiTokenStorePg
 #include "test_rbac_admin_surface_harness.hpp" // RbacRoleHarness
@@ -27,6 +32,7 @@
 #include "test_route_sink.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <libpq-fe.h>
 #include <nlohmann/json.hpp>
 #include <yuzu/metrics.hpp>
 #include <yuzu/server/auth.hpp>
@@ -657,6 +663,20 @@ std::string cid_of(const httplib::Response& res) {
     return res.get_header_value("X-Correlation-Id");
 }
 
+/// Every 503 of an import that stored nothing says the same, in the same words: this request
+/// stored nothing, and an earlier request with the same file may have stored it, so the file is
+/// sent again.
+void check_stored_nothing(const httplib::Response& res) {
+    const auto error = json::parse(res.body).at("error");
+    const auto message = error.at("message").get<std::string>();
+    const auto remediation = error.at("remediation").get<std::string>();
+    CHECK(message.find("this request stored nothing") != std::string::npos);
+    CHECK(remediation == std::string{ob::kSendSameFileAgain});
+    CHECK(remediation.find("earlier request with this file had no clear answer") !=
+          std::string::npos);
+    CHECK(remediation.find("send the same file again") != std::string::npos);
+}
+
 } // namespace
 
 TEST_CASE("outbound pack import: a new pack is 201, in the order of the handler, with its two rows",
@@ -816,6 +836,12 @@ TEST_CASE("outbound pack import: each refusal before the store answers its statu
         check_no_file(h, *res);
         CHECK(res->body.find("zzmarkerkey") == std::string::npos);
         CHECK(h.audit[0].detail.find("zzmarkerkey") == std::string::npos);
+        if (c.label == "not a pack") {
+            // The parser gave no place: the message does not say "at" with nothing after it.
+            const auto message = error.at("message").get<std::string>();
+            CHECK(message.find(" at ") == std::string::npos);
+            CHECK(message.find("(json:malformed)") != std::string::npos);
+        }
     }
 }
 
@@ -893,6 +919,9 @@ TEST_CASE("outbound pack import: a caller that may not import is refused in its 
         check_no_file(h, *res);
     }
     SECTION("an engine account") {
+        // The handler's own second defence. A running server refuses an engine earlier, in the
+        // central stage, with an `mfa.step_up.required` row (the case on the real stage below),
+        // so it never writes this row.
         Harness h;
         h.principal_kind = "engine";
         h.start();
@@ -919,6 +948,10 @@ TEST_CASE("outbound pack import: a caller that may not import is refused in its 
             const auto res = h.post(query, body);
             CHECK(res->status == 403);
             CHECK(res->body.find("no MCP tool does") != std::string::npos);
+            // The message does not say that a person is needed: an administrator's plain API
+            // token imports, and a program can hold one.
+            CHECK(res->body.find("plain API token can") != std::string::npos);
+            CHECK(res->body.find("person") == std::string::npos);
             CHECK(h.events == std::vector<std::string>{"auth", "audit:denied"});
             REQUIRE(h.audit.size() == 1);
             CHECK(h.audit[0].detail == detail::mcp_token_denial_audit_detail("admin", tier));
@@ -950,6 +983,10 @@ TEST_CASE("outbound pack import: a caller who is not an administrator is refused
         const auto res = h.post(Harness::query_for(body), body);
         CHECK(res->status == 403);
         CHECK(error_of(*res).at("reason") == "not_administrator");
+        // The refusal says what the caller needs: the role granted to the account itself.
+        const auto remediation = error_of(*res).at("remediation").get<std::string>();
+        CHECK(remediation.find("Administrator role granted to it directly") != std::string::npos);
+        CHECK(remediation.find("not through a group") != std::string::npos);
         CHECK(h.events == std::vector<std::string>{"auth", "perm:OutboundPack:Write", "admin:write",
                                                    "audit:denied"});
         REQUIRE(h.audit.size() == 1);
@@ -965,6 +1002,7 @@ TEST_CASE("outbound pack import: a caller who is not an administrator is refused
         CHECK(res->status == 503);
         CHECK(error_of(*res).at("reason") == "administrator_unavailable");
         CHECK(error_of(*res).at("retry_after_ms") == 5000);
+        check_stored_nothing(*res);
         REQUIRE(h.audit.size() == 1);
         CHECK(h.audit[0].detail == "role table unreadable");
         CHECK(h.imports_made() == 0);
@@ -1022,6 +1060,8 @@ TEST_CASE("outbound pack import: an administrator demoted between the two checks
         CHECK(res->status == (second == O::kDenied ? 403 : 503));
         CHECK(error_of(*res).at("reason") ==
               (second == O::kDenied ? "not_administrator" : "administrator_unavailable"));
+        if (second == O::kUnavailable)
+            check_stored_nothing(*res);
         CHECK(h.events == with_tail(gates_passed(), {"admin:write", "audit:denied"}));
         CHECK(h.results() == std::vector<std::string>{"denied"}); // no attempted row
         CHECK(h.imports_made() == 0);
@@ -1040,6 +1080,8 @@ TEST_CASE("outbound pack import: a lost attempted row is a 503 and the store is 
     CHECK(res->status == 503);
     CHECK(res->get_header_value("Sec-Audit-Failed") == "true");
     CHECK(error_of(*res).at("retry_after_ms") == 5000);
+    check_stored_nothing(*res);
+    CHECK_FALSE(error_of(*res).contains("reason"));
     CHECK(h.imports_made() == 0);
     CHECK(h.events == with_tail(gates_passed(), {"admin:write", "audit:attempted"}));
     CHECK(h.audit.empty());
@@ -1095,13 +1137,13 @@ TEST_CASE("outbound pack import: each answer of the store is its status, its rea
          "store_unavailable",
          true,
          "failure",
-         "reason=store_unavailable"},
+         "reason=store_unavailable outcome=nothing_stored"},
         {{ob::PackImportError::CheckFailed},
          503,
          "check_failed",
          true,
          "failure",
-         "reason=check_failed"},
+         "reason=check_failed outcome=nothing_stored"},
         {{ob::PackImportError::OutcomeUnknown},
          503,
          "outcome_unknown",
@@ -1132,6 +1174,17 @@ TEST_CASE("outbound pack import: each answer of the store is its status, its rea
         CHECK(h.audit[1].detail == "cid=" + cid_of(*res) + " " + row.detail);
         if (row.fault.code == ob::PackImportError::VersionExists)
             CHECK(error.at("message").get<std::string>().find(stored) != std::string::npos);
+        if (row.fault.code == ob::PackImportError::StoreUnavailable ||
+            row.fault.code == ob::PackImportError::CheckFailed)
+            check_stored_nothing(*res);
+        if (row.fault.code == ob::PackImportError::OutcomeUnknown)
+            CHECK(error.at("remediation").get<std::string>().find("send the same file again") !=
+                  std::string::npos);
+        if (row.fault.code == ob::PackImportError::PackLimit)
+            CHECK(error.at("remediation")
+                      .get<std::string>()
+                      .find("nothing in this server removes an imported version") !=
+                  std::string::npos);
         check_no_file(h, *res);
     }
 }
@@ -1185,6 +1238,8 @@ TEST_CASE("outbound pack import: an unwired import seam answers 503 on the POST 
         const auto res = h.post(Harness::query_for(body), body);
         CHECK(res->status == 503);
         check_private(*res);
+        check_stored_nothing(*res);
+        CHECK_FALSE(error_of(*res).contains("reason"));
         CHECK(h.events.empty()); // not even a gate ran
         CHECK(h.imports_made() == 0);
         // The reads need none of the three.
@@ -1354,6 +1409,11 @@ struct AdminFx {
     OutboundPackRoutes routes;
     int imports{0};
     std::vector<std::string> scope_counts;
+    /// The role the session itself carries. An elevated session carries the role it is elevated
+    /// to, whatever the account holds, so a test sets it apart from the account's stored role.
+    auth::Role session_role{auth::Role::user};
+    /// When set, the import goes to this real store instead of the recording fake.
+    std::unique_ptr<ob::OutboundPackStore> store;
 
     AdminFx() {
         OutboundPackRoutes::Deps d;
@@ -1392,6 +1452,8 @@ struct AdminFx {
         d.import_fn = [this](const ob::CheckedPackImport& checked, const std::string& account)
             -> std::expected<ob::PackImportResult, ob::PackImportFault> {
             ++imports;
+            if (store)
+                return store->import_pack(checked, account, "test-build");
             return ob::PackImportResult{
                 ob::StoredPackSummary{1, "imported", checked.pack.name(), 3, 1,
                                       static_cast<std::int64_t>(ob::kOutboundRegistryVersion),
@@ -1410,15 +1472,24 @@ struct AdminFx {
         s.principal_kind = h.session_principal_kind;
         s.auth_source = h.session_auth_source;
         s.mcp_tier = h.rest_session_mcp_tier;
+        s.role = session_role;
         return s;
     }
 
-    std::unique_ptr<httplib::Response> import_pack() {
-        const auto body = import_text();
+    /// The import of the file `body`.
+    std::unique_ptr<httplib::Response> import_body(const std::string& body) {
         auto res = h.sink.dispatch("POST", kBase + ("?" + Harness::query_for(body)), body,
                                    "application/octet-stream");
         REQUIRE(res);
         return res;
+    }
+
+    std::unique_ptr<httplib::Response> import_pack() { return import_body(import_text()); }
+
+    /// Stores over the real pack store, in the ephemeral database of the harness.
+    void use_real_store() {
+        store = std::make_unique<ob::OutboundPackStore>(h.auth_db.pool());
+        REQUIRE(store->is_open());
     }
 
     [[nodiscard]] std::vector<std::string> results() const {
@@ -1506,6 +1577,241 @@ TEST_CASE("outbound pack import[pg]: a service-scoped token and an MCP-tier bear
     for (const auto& row : fx.h.audit_log)
         CHECK(row.result == "denied");
     CHECK(fx.h.audit_log.size() == 4);
+}
+
+TEST_CASE("outbound pack import[pg]: a group-held grant, a SAML session, an OIDC account that is "
+          "not an administrator and an elevated session are refused by the real decision",
+          "[pg][outbound_pack_routes][import][admin]") {
+    // Catches: an administrator found through a group, a single sign-on session taken for a local
+    // account, and a session's elevated role taken for the account's own. The permission gate
+    // here admits every caller, so only the administrator decision refuses. Each section ends with
+    // the refusal's one `denied` row and no call to the store.
+    const auto refused = [](AdminFx& fx) {
+        const auto res = fx.import_pack();
+        CHECK(res->status == 403);
+        CHECK(json::parse(res->body).at("error").at("reason") == "not_administrator");
+        CHECK(fx.imports == 0);
+        CHECK(fx.results() == std::vector<std::string>{"denied"});
+    };
+    SECTION("an account that holds Administrator only through a group") {
+        AdminFx fx;
+        fx.h.session_user = "groupmember";
+        REQUIRE(
+            fx.h.auth_db->upsert_user("groupmember", "hash", "salt", auth::Role::user).has_value());
+        REQUIRE(
+            fx.h.rbac->create_group({.name = "pack-admins", .description = "d", .source = "local"})
+                .has_value());
+        REQUIRE(fx.h.rbac->add_group_member("pack-admins", "groupmember").has_value());
+        REQUIRE(fx.h.rbac->assign_role({"group", "pack-admins", "Administrator"}).has_value());
+        REQUIRE(fx.h.rbac->set_rbac_enabled(true).has_value());
+        refused(fx);
+        CHECK(fx.h.audit_log[0].detail == std::string{kRbacAdminGateDeniedAuditReason});
+    }
+    SECTION("a SAML session with the grant but no sign-in account") {
+        AdminFx fx;
+        const std::string saml = "saml:https://idp.example.test/entity#alice@example.test";
+        fx.h.session_user = saml;
+        fx.h.session_auth_source = "saml";
+        REQUIRE(fx.h.rbac->set_rbac_enabled(true).has_value());
+        REQUIRE(fx.h.rbac->assign_role({"user", saml, "Administrator"}).has_value());
+        refused(fx);
+        // The grant is found; the regime check is what refuses it.
+        CHECK(fx.h.audit_log[0].detail != std::string{kRbacAdminGateDeniedAuditReason});
+        CHECK(fx.h.audit_log[0].detail.find("regime") != std::string::npos);
+    }
+    SECTION("an OIDC account whose stored role is not administrator, with RBAC off") {
+        AdminFx fx;
+        const std::string oidc = "oidc:https://idp.example.test#sub-9";
+        fx.h.session_user = oidc;
+        fx.h.session_auth_source = "oidc";
+        REQUIRE(fx.h.seed_sso_row(oidc));
+        refused(fx);
+        CHECK(fx.h.audit_log[0].detail == std::string{kRbacAdminGateDeniedAuditReason});
+    }
+    SECTION("an elevated session of an account that is not an administrator") {
+        AdminFx fx;
+        REQUIRE(fx.h.auth_db->upsert_user(fx.h.session_user, "hash", "salt", auth::Role::user)
+                    .has_value());
+        fx.session_role = auth::Role::admin; // what an elevation makes the session carry
+        refused(fx);
+        CHECK(fx.h.audit_log[0].detail == std::string{kRbacAdminGateDeniedAuditReason});
+        // The control: once the account itself is an administrator, the same session imports.
+        REQUIRE(fx.h.rbac->set_local_role(fx.h.session_user, auth::Role::admin).kind ==
+                LocalRoleChangeResult::Kind::kChanged);
+        fx.h.audit_log.clear();
+        CHECK(fx.import_pack()->status == 201);
+    }
+}
+
+TEST_CASE("outbound pack import[pg]: over the real store a new file is 201, the same file again is "
+          "200 with the same id, and the same version with other bytes is 409",
+          "[pg][outbound_pack_routes][import][store]") {
+    // Catches: a route and a store that agree only with each other's fakes. The second request is
+    // the one a client sends when the answer to the first was lost: it must answer the stored
+    // version, with the first importer, and add no row.
+    AdminFx fx;
+    fx.h.make_caller_admin(/*rbac_on=*/false);
+    fx.use_real_store();
+    const auto body = import_text("custom_real", 3);
+
+    const auto first = fx.import_body(body);
+    REQUIRE(first->status == 201);
+    const auto created = json::parse(first->body).at("data");
+    const auto id = created.at("id").get<std::int64_t>();
+    CHECK(first->get_header_value("Location") == "/api/v1/outbound/packs/" + std::to_string(id));
+    CHECK(created.at("already_stored") == false);
+    CHECK(created.at("recorded_by") == fx.h.session_user);
+    CHECK(created.at("digest") == digest_of(body));
+    CHECK(created.at("source_note") == "imported, not checked by Yuzu");
+
+    const auto again = fx.import_body(body);
+    REQUIRE(again->status == 200);
+    const auto known = json::parse(again->body).at("data");
+    CHECK(known.at("id").get<std::int64_t>() == id);
+    CHECK(known.at("already_stored") == true);
+    CHECK(known.at("recorded_by") == fx.h.session_user);
+    CHECK_FALSE(again->has_header("Location"));
+    const auto listed = fx.store->list();
+    REQUIRE(listed.has_value());
+    CHECK(listed->total == 1);
+
+    const auto other = fx.import_body(body + "\n");
+    REQUIRE(other->status == 409);
+    const auto clash = json::parse(other->body).at("error");
+    CHECK(clash.at("reason") == "version_exists");
+    CHECK(clash.at("message").get<std::string>().find(digest_of(body)) != std::string::npos);
+    CHECK(fx.store->list()->total == 1);
+    CHECK(fx.results() == std::vector<std::string>{"attempted", "success", "attempted", "success",
+                                                   "attempted", "denied"});
+}
+
+TEST_CASE("outbound pack import[pg]: a held import lock answers 503 store_unavailable in about 3 "
+          "seconds, says nothing was stored, and the same file is stored once the lock is free",
+          "[pg][outbound_pack_routes][import][store]") {
+    // Catches: a wait that is not ended by the import's own lock timeout, an answer without the
+    // words every such 503 carries, and a refusal that is remembered. The lock is held by another
+    // connection, as another server would hold it.
+    AdminFx fx;
+    fx.h.make_caller_admin(/*rbac_on=*/false);
+    fx.use_real_store();
+    pg::PgConn holder{PQconnectdb(fx.h.auth_db.dsn().c_str())};
+    REQUIRE(PQstatus(holder.get()) == CONNECTION_OK);
+    {
+        pg::PgResult begin{PQexec(holder.get(), "BEGIN")};
+        REQUIRE(begin.ok());
+        pg::PgResult lock{PQexec(holder.get(), "SELECT pg_advisory_xact_lock(hashtextextended("
+                                               "'outbound_pack_store:import', 0))")};
+        REQUIRE(lock.ok());
+    }
+    const auto body = import_text("custom_locked", 1);
+    const auto start = std::chrono::steady_clock::now();
+    const auto res = fx.import_body(body);
+    const auto took = std::chrono::steady_clock::now() - start;
+    CHECK(res->status == 503);
+    CHECK(took >= std::chrono::milliseconds(2500));
+    CHECK(took < std::chrono::milliseconds(6000));
+    const auto error = json::parse(res->body).at("error");
+    CHECK(error.at("reason") == "store_unavailable");
+    CHECK(error.at("retry_after_ms") == 5000);
+    check_stored_nothing(*res);
+    CHECK(fx.store->list()->total == 0);
+    CHECK(fx.results() == std::vector<std::string>{"attempted", "failure"});
+
+    {
+        pg::PgResult done{PQexec(holder.get(), "COMMIT")};
+        REQUIRE(done.ok());
+    }
+    fx.h.audit_log.clear();
+    CHECK(fx.import_body(body)->status == 201);
+}
+
+TEST_CASE("outbound pack import: an engine session is refused by the real post-read stage, before "
+          "the handler, with no outbound.pack.import row",
+          "[outbound_pack_routes][import][stepup]") {
+    // Catches: a route that is not in the step-up table, a table row that does not take an engine
+    // principal out before any grant is read, and a text that puts an engine's refusal on the
+    // import's own row. The stage is the production function, called with the route's own method
+    // and pattern; a Handled answer means the handler is not run.
+    const auto* row = step_up_policy_for("POST", kBase);
+    REQUIRE(row != nullptr);
+    CHECK(row->cls == StepUpClass::kRequired);
+    CHECK(row->action_label == "POST /api/v1/outbound/packs");
+
+    const auto body = import_text();
+    httplib::Request req;
+    req.method = "POST";
+    req.path = kBase;
+    req.matched_route = kBase;
+    req.body = body;
+    req.set_header("Content-Type", "application/octet-stream");
+    httplib::Response res;
+
+    auth::Session engine;
+    engine.username = "engine:ci";
+    engine.role = auth::Role::admin;
+    engine.auth_source = "engine_token";
+    engine.principal_kind = "engine";
+    const StepUpSessionFn resolver = [&engine](const httplib::Request&) {
+        return std::optional<auth::Session>{engine};
+    };
+    const MfaStatusFn mfa_status = [](const std::string&) {
+        AuthDB::MfaStatus status;
+        status.enrolled = true;
+        status.factor_gen = 1;
+        return std::expected<AuthDB::MfaStatus, AuthDBError>{status};
+    };
+    struct StageRow {
+        std::string action, target, detail;
+    };
+    std::vector<StageRow> rows;
+    const StepUpAuditFn audit = [&rows](const httplib::Request&, const std::string& action,
+                                        const std::string&, const std::string&,
+                                        const std::string& target, const std::string& detail) {
+        rows.push_back({action, target, detail});
+        return true;
+    };
+    yuzu::MetricsRegistry metrics;
+    const StepUpChokepointDeps deps{.resolve_session = &resolver,
+                                    .mfa_status = &mfa_status,
+                                    .audit_fn = &audit,
+                                    .metrics = &metrics,
+                                    .window_secs = 300,
+                                    .mfa_enforcement = "optional"};
+    CHECK(yuzu::server::detail::run_post_read_stage(req, res, deps) ==
+          httplib::Server::HandlerResponse::Handled);
+    CHECK(res.status == 403);
+    REQUIRE(rows.size() == 1);
+    CHECK(rows[0].action == "mfa.step_up.required");
+    CHECK(rows[0].target == "POST /api/v1/outbound/packs");
+    CHECK(rows[0].detail.find("engine_principal_denied") != std::string::npos);
+    for (const auto& r : rows)
+        CHECK(r.action != kImportAction);
+}
+
+TEST_CASE("outbound pack import: the parser's refusal names its code and its place, or its code "
+          "alone",
+          "[outbound_pack_routes][import]") {
+    // Catches: a message that says "at" with nothing after it.
+    const auto body = import_text();
+    for (const bool place : {true, false}) {
+        INFO(place);
+        Harness h;
+        h.import_fault =
+            ob::PackImportFault{ob::PackImportError::InvalidPack, {}, {}, {}, "definition:bad_id",
+                                place ? "definitions[2].id" : ""};
+        h.start();
+        const auto res = h.post(Harness::query_for(body), body);
+        CHECK(res->status == 400);
+        const auto message = error_of(*res).at("message").get<std::string>();
+        if (place) {
+            CHECK(message.find("(definition:bad_id at definitions[2].id)") != std::string::npos);
+        } else {
+            CHECK(message.find("(definition:bad_id)") != std::string::npos);
+            CHECK(message.find(" at ") == std::string::npos);
+        }
+        CHECK(error_of(*res).at("remediation").get<std::string>().find("place named") ==
+              std::string::npos);
+    }
 }
 
 TEST_CASE("outbound pack import[pg]: the real permission gate refuses a user without the Write "

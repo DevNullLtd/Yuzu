@@ -5,9 +5,10 @@
 // They answer pack_list_view and pack_view with PackAudience::Mcp (outbound_pack_admin.hpp), the
 // same fields as REST except `recorded_by`, `source_ref` and the path of each definition, which
 // the answer names in `omitted_fields`. The exact bytes of a version have no MCP twin: the REST
-// content route gives them. Importing a pack has no MCP tool either: a person imports one over
-// REST. A stored version is a record, shipped or imported; requests are sent from the server's own
-// copy of a shipped pack, and no request uses an imported one.
+// content route gives them. Importing a pack has no MCP tool: the REST import refuses an MCP token
+// and takes an administrator's own REST session or plain API token. A stored version is a record,
+// shipped or imported; requests are sent from the server's own copy of a shipped pack, and no
+// request uses an imported one. No connection accepts the definition ids of an imported pack.
 // The tools come through the ToolDeps closure `outbound_pack_reads`; this file holds no store.
 
 #include "mcp_tool_registry.hpp"
@@ -149,8 +150,8 @@ void handle_get_outbound_pack(const ToolCallContext& ctx) {
 constexpr ToolRecord kToolRecords[] = {
     {"list_outbound_packs",
      "List the stored versions of outbound request packs, newest first, at most 1000, as a "
-     "snapshot read at call time. Use it to find a pack name and the definition ids that a "
-     "connection's allowed list takes, then call get_outbound_pack with the id for the "
+     "snapshot read at call time. Use it to find the name of a shipped pack and the definition ids "
+     "that a connection's allowed list takes, then call get_outbound_pack with the id for the "
      "definitions. Each version has id, source (shipped with this server, or imported as a file "
      "by an administrator), source_note (the same in words: an imported version is \"imported, not "
      "checked by Yuzu\"), name, "
@@ -162,7 +163,8 @@ constexpr ToolRecord kToolRecords[] = {
      "than listed, and an empty list means that this read found no stored version: a server that "
      "started has recorded its shipped packs, so an empty list is itself a sign to check the "
      "database. Requests are sent from the server's own copy of a shipped pack, not the stored "
-     "one, and no request uses an imported pack. "
+     "one, and no request uses an imported pack. An imported pack cannot be used: no connection's "
+     "allowed list accepts its definition ids. "
      "Read-only. Left out: recorded_by and source_ref "
      "(omitted_fields names them; the REST route GET /api/v1/outbound/packs shows both). Takes no "
      "arguments. A store fault is an internal error that carries retry_after_ms; a stored row that "
@@ -174,9 +176,11 @@ constexpr ToolRecord kToolRecords[] = {
      "One stored version of an outbound request pack by its id (from list_outbound_packs), as a "
      "snapshot read at call time: the fields of the list, readable (whether the stored bytes parse "
      "as a pack), fault (a code and a place, when they do not) and the definitions, each with id, "
-     "effect, guarantee_class, method and variables (name, type, data_class). The pack name and "
-     "the definition ids are what a connection's allowed list takes; list_outbound_connections "
-     "shows what each connection allows. The digest is checked against the stored bytes before the "
+     "effect, guarantee_class, method and variables (name, type, data_class). For a shipped pack, "
+     "the pack name and the definition ids are what a connection's allowed list takes; "
+     "list_outbound_connections shows what each connection allows. An imported pack cannot be "
+     "used: no connection's allowed list accepts its definition ids. The digest is checked against "
+     "the stored bytes before the "
      "answer. When the bytes do not parse, the definitions come from the stored rows alone and "
      "method and variables are null. recorded_build and recorded_at are the build and the time at "
      "which this database first recorded the version. An answer that is not an error is not proof "

@@ -1657,7 +1657,8 @@ when it began.
   SHA-256 is its `digest`, so `sha256sum` of the file shows what the database holds. The MCP tool
   `list_outbound_packs` shows the same list (without `source_ref` and `recorded_by`). The reads change nothing.
 - **Do.** No send needs stopping. A stored version cannot be edited or removed through the server,
-  and the database refuses it; do not switch the protections off. A restore of the whole database is
+  and the database refuses it; do not switch the protections off (the one change this runbook gives is [the
+  erasure of an account name](#erasing-the-name-of-the-account-that-imported-a-pack)). A restore of the whole database is
   not a remedy: it returns every store in that database (requests and their dedup records, audit
   rows, accounts, certificates) to the state of the backup, and a request that was already sent can
   then be sent again.
@@ -2022,30 +2023,88 @@ were removed or revoked after the backup return, and the audit rows since then a
 
 An administrator stores a pack file with `POST /api/v1/outbound/packs` ([the REST
 reference](user-manual/rest-api.md#outbound-packs), [what a pack decides](outbound-pack-format.md#importing-a-pack)).
-An imported pack is a record: no send, connection check or replay preview uses it, and a connection cannot
-name it. So an import that went wrong has not sent anything. What it leaves is a stored file that no route removes.
+The caller must be an active local account that holds the `Administrator` role directly (while RBAC is on, an active OIDC
+account with the same direct grant also passes); an administrator's API token
+passes the MFA step, so a program can import with one. An imported pack is a record: no send, connection check or replay
+preview uses it, and a connection cannot name it. So an import that went wrong has not sent anything. What it leaves is a
+stored file that no route removes.
 
 ### An import was refused, or its answer was lost
 
 Read `error.reason` of the answer, and the `outbound.pack.import` rows of the [audit log](user-manual/audit-log.md), which
-hold the same reason and never text from the file.
+hold the same reason and never free text from the file. A refusal has no `error.reason` in some cases: read the status
+and the header as the table says.
+
+Every `503` of an import except `outcome_unknown` means: this request stored nothing. If an earlier request with the same
+file had no clear answer, that one may have stored it: send the same file again.
 
 | Answer | What it means and what to do |
 |---|---|
-| `400` `invalid_sha256`, `invalid_origin` | The query is wrong. Give `sha256` once as 64 hex digits and `origin` once as 1 to 200 printable ASCII characters |
+| `400` `invalid_sha256`, `invalid_origin` | The query is wrong. Give `sha256` once as 64 hex digits and `origin` once as 1 to 200 printable ASCII characters, percent-encoded (`+`, `&`, `#`, `%` and the space need it) |
 | `400` `digest_mismatch` | The SHA-256 of the body is not the one you gave. The answer and the audit row show both. The usual cause is a client that changed the bytes: send the file with `curl --data-binary`, never `-d`, and work the digest out from the same file |
 | `400` `invalid_pack` | The parser refused the file. The answer and the audit row name the parser's fault and the place in the file, never a value. Correct the file at that place and import it again |
-| `400` `name_reserved` | The name does not start with `custom_`. Rename the pack |
+| `400` `name_reserved` | The name does not start with `custom_`. Rename the pack so that it does |
+| `403` `not_administrator` | The caller does not hold the `Administrator` role itself: a role held through a group, a SAML session, an elevated session, a custom role and, while RBAC is off, an OIDC session are refused. Import with an account that holds the grant itself |
+| `403`, no `error.reason` | A service-scoped token, an MCP-tier token or an engine principal, or a caller without `OutboundPack:Write`, or a cross-site cookie write. Each refusal has its own message. An engine principal is refused by the central step-up check and leaves an `mfa.step_up.required` row, not an `outbound.pack.import` row |
 | `409` `version_exists` | Another file with this name and version is stored. The answer gives its digest. Nothing was overwritten. Give your file a higher `version` |
 | `409` `pack_limit` | 200 imported versions are stored. See [The 200 limit](#the-200-limit-and-no-removal) |
-| `413`, `415` | The body is over 256 KiB, or its `Content-Type` is not `application/octet-stream` or `application/json` |
-| `503` `check_failed`, `store_unavailable` | Nothing was stored. Send the same request again. `check_failed` is a fault of the server's own digest or parser: if it repeats, read the server log |
-| `503` `outcome_unknown` | The answer to the database's commit was lost, so the pack may or may not be stored. **Send the same file again.** If it was stored the answer is `200` with `already_stored` `true` and the row of the first import; if it was not, this call stores it. Nothing is stored twice |
-| `503` and the header `Sec-Audit-Failed` | The `attempted` audit row could not be written, so nothing was stored. Send the request again when the audit log is available |
+| `413`, `415` | The body is over 256 KiB or holds more than 20,000 JSON values, or its `Content-Type` is not `application/octet-stream` or `application/json` |
+| `500` `damaged` | A stored row does not agree with itself: the row just written, read back, or the row already stored for this file or for this name and version. This request stored nothing. Do not send it again until you have read the server log (the line names the digest) and `GET /api/v1/outbound/packs` |
+| `503` `check_failed` | This request stored nothing. A fault of the server's own digest or parser: if it repeats, read the server log. Send the request again |
+| `503` `store_unavailable` | This request stored nothing. The import had no turn within 4 seconds on this server, no database connection within 4 seconds, no database lock within 3 seconds, or a statement failed. Send the same file again; if it repeats, see [When every import answers `store_unavailable`](#when-every-import-answers-store_unavailable) |
+| `503` `administrator_unavailable` | This request stored nothing. The authorization store could not say whether the caller is an administrator. Send the same file again |
+| `503` `outcome_unknown` | The answer to the database's commit was lost, or the server failed while it built the answer after the commit, so the pack may or may not be stored. **Send the same file again.** If it was stored the answer is `200` with `already_stored` `true` and the row of the first import; if it was not, this call stores it. Nothing is stored twice |
+| `503`, no `error.reason`, the header `Sec-Audit-Failed` | The `attempted` audit row could not be written, so this request stored nothing. Send the same file again when the audit log is available. A `503` with this header and the reason `outcome_unknown` means that the result row was lost as well |
+| `503`, no `error.reason`, no `retry_after_ms` | The import is not wired in this server: a fault that lasts until the server restarts. This request stored nothing |
+| `200` or `201` with the header `Sec-Audit-Failed` and `audit_persisted` `false` | The pack is stored; its result row was not written. Record the import yourself |
 
 An import whose answer never reached you (a dropped connection, a timeout) is the same case: send the same file
-again. `GET /api/v1/outbound/packs` shows whether a version is stored, and `recorded_by` and `recorded_at` on the
-row tell you whether it was your first request that stored it.
+again. A retry is judged by the parser of the build that runs it: if that parser refuses the file, the answer is
+`invalid_pack` whether or not an earlier request stored it. Then read `GET /api/v1/outbound/packs` and compare `digest`
+with the SHA-256 of your file; `recorded_by` and `recorded_at` on the row tell you whether your request stored it. Bear in
+mind that the list answers `500` (`damaged`) when any one row holds a value this store never writes: then send the file again
+instead, which answers for that file alone.
+
+An `attempted` row with no result row means the outcome was not recorded: the request stopped, or the answer was lost.
+No metric counts imports, and the audit rows are the only record: look for `attempted` rows without a result row, joined by the
+correlation id (`cid=`), and settle each with the list and the digest.
+
+### When every import answers `store_unavailable`
+
+Imports on one server take turns, so a stuck import holds at most one database connection of its server. Every other
+import waits at most 4 seconds for its turn, 4 seconds for a connection and 3 seconds for the database lock that the
+imports of all servers share, then answers `store_unavailable`. The server log has a line `OutboundPackStore: import <digest>:`
+that names the cause: no turn, no free connection, the lock (`import lock failed`) or a failed statement. One stuck holder
+fails every import on every server.
+
+Find the holder and the waiters of the import lock (this query was run on PostgreSQL 18 on a throwaway database):
+
+```sql
+WITH k AS (SELECT hashtextextended('outbound_pack_store:import',0) AS key)
+SELECT l.pid, l.granted, a.state, a.xact_start, now()-a.xact_start AS open_for,
+       a.wait_event_type, a.wait_event, left(a.query,60)
+  FROM pg_locks l JOIN pg_stat_activity a USING (pid), k
+ WHERE l.locktype='advisory'
+   AND l.classid=((k.key>>32)&4294967295)::oid AND l.objid=(k.key&4294967295)::oid AND l.objsubid=1
+ ORDER BY l.granted DESC, a.xact_start;
+```
+
+The row with `granted` `t` is the holder. Read its state before you end it:
+
+- **`idle in transaction`**: its server stopped or vanished between two statements (a paused or lost host, a partition).
+  The PostgreSQL defaults (`tcp_keepalives_idle` 7200 seconds, `idle_in_transaction_session_timeout` 0) do not end such a session
+  soon. `SELECT pg_terminate_backend(<pid>)` rolls its import back; that import stored nothing, and the next import can take the lock.
+- **`wait_event` `SyncRep`**: the commit is waiting for a synchronous standby. The commit has already happened on this server.
+  Ending the session keeps the pack on this server, and it may be missing on the standby. A wait for a standby has no time
+  limit from the server's statement timeout. Bring the standby back ([high-availability PostgreSQL](user-manual/ha-postgres.md)
+  says when writes stall) rather than ending the session. After a failover, read `GET /api/v1/outbound/packs` and import the
+  file again if its row is missing; the same file is stored once.
+- **An erasure block left open** ([below](#erasing-the-name-of-the-account-that-imported-a-pack)): the table is locked for writes until
+  the session commits or rolls back, and imports fail at the table's lock. That session does not hold the import lock, so the
+  query above does not show it: look in `pg_stat_activity` for a session that is `idle in transaction` with a `query` from the block. The same lock stops a server start that has a new shipped
+  pack to record. End the block with `ROLLBACK;` or `COMMIT;` in that session.
+
+After you end a holder, the answers of earlier imports remain unclear: send each of those files again, or read the list.
 
 ### A pack that was imported holds a password
 
@@ -2054,15 +2113,46 @@ the text of a file is not scanned for a secret, and a database backup keeps the 
 read the packs (`OutboundPack:Read`) can read the file from `GET /api/v1/outbound/packs/{id}/content`, and a database
 backup taken since the import holds it as well. Treat the old secret as disclosed to them. Then import the corrected file
 under a higher `version`, so that the stored list has a file that holds no secret beside it. The file with the secret
-stays stored.
+is stored for good, and the corrected file uses one of the 200.
+
+The `origin` text is a second permanent free-text field. It is stored for good, shown to every reader of the packs, copied
+into the `outbound.pack.import` audit rows (kept for the audit retention period, 365 days by default) and sent in the URL,
+where a proxy may log it. Put no secret and no person's name in it; give a change number. If one was put there, change
+the secret at the vendor, treat the audit rows and any proxy log as holding it, and see the next sections for what a database
+administrator can erase.
 
 ### The 200 limit, and no removal
 
 At most 200 imported versions are stored, counted across every name. The 201st import is refused `409` `pack_limit`.
-Nothing removes an imported version through the server, and the database refuses a `DELETE` and a `TRUNCATE` on the
-tables, so the limit cannot be freed by Yuzu, and it has no setting. In an evaluation or test setup that holds nothing you need, a new database has
-none stored. Do not switch the triggers off to remove a row. The one change this page gives for the tables is the erasure of an
-account name below.
+Nothing in the product removes an imported version or raises the limit, the database refuses a `DELETE` and a `TRUNCATE` on the
+tables, and the limit has no setting. So a production database that reaches 200 cannot import again in this build, and every
+correction of a file uses another of the 200. Import a release, not every build of a pipeline, and do not let a script loop over
+an administrator's API token. A new database holds none, which is no remedy for a database that holds data you need. Do not switch
+the triggers off to remove a row: the one change this page gives for the tables is the erasure of an account name and an origin
+below.
+
+Count what is stored with the entries of `GET /api/v1/outbound/packs` whose `source` is `imported` (`total` counts the shipped
+versions as well; the list holds at most 1000 entries and `truncated` says when it holds fewer):
+
+```bash
+curl -sS -H "Authorization: Bearer $YUZU_TOKEN" "$YUZU_URL/api/v1/outbound/packs" \
+  | jq '[.data.packs[] | select(.source == "imported")] | length'
+```
+
+When an import that adds a pack brings the number stored to 160 or more, the server writes one WARNING line to its log with the
+number stored of the 200.
+
+### Restore, failover and the ids of packs
+
+A restore to a backup taken before an import, or a standby that lacked its last transactions when it was promoted, loses that
+import together with its audit rows, because both are in the one database. The same file is stored once, so the rule is: list the
+packs, then send each file that is missing again. The new row may take the id that the lost one had, so two `success` rows in an
+audit trail kept elsewhere can name one id and two digests: the digest in the row tells them apart.
+
+A restore of a backup that holds an account name brings `recorded_by` back; run the erasure again. If a restore of the table's rows
+left the sequence of `pack.id` behind the stored ids, imports answer `store_unavailable` and the log shows a duplicate key on
+`pack_pkey`. Each try uses one id, so it ends by itself; the `setval` statement in the table of start-up lines above (the row about
+the sequence of `pack.id`) ends it at once.
 
 ### Erasing the name of the account that imported a pack
 
@@ -2071,7 +2161,8 @@ personal data. The row cannot be changed through the server, so it stays after t
 expired. Erasing it is a change made by a database administrator who owns the table, as the personal-data
 redaction of the access review tables is: follow the procedure in [Periodic access
 reviews](auth-architecture.md#periodic-access-reviews-soc-2-cc62) (item 4, "Deliberate no-prune"), which also says to
-re-verify that the guard triggers are enabled again. Yuzu writes no audit row for it, so record it yourself.
+re-verify that the guard triggers are enabled again. Yuzu writes no audit row for it. Keep a change record of your own:
+who ran it, which rows (the ids you read first), when, and the ticket that asked for it.
 
 **What holds the name, and what this erases.**
 
@@ -2080,10 +2171,12 @@ re-verify that the guard triggers are enabled again. Yuzu writes no audit row fo
   audit store has no guard triggers and keeps rows for the audit retention period (365 days by default). Erase or
   export them as your audit policy says.
 - `source_ref` of the version holds the text the importer typed as `origin`. If it names a person, it is free text in the
-  same row: it is not changed by the statement below.
+  same row: the statement below does not change it. `source_ref` has no check beyond `NOT NULL`, so a database administrator can
+  set it in the same `UPDATE` (add `source_ref = 'erased'` to the `SET` list); that variant was not tried. The `origin` is
+  also in the audit rows.
 - The file's own bytes hold whatever its author wrote, and cannot be erased.
-- **A database backup keeps a copy of all of this.** Erasing the live row does not change a backup. Follow the backup
-  retention of your site.
+- **A database backup keeps a copy of all of this.** Erasing the live row does not change a backup, and a restore of a
+  backup brings the name back. Follow the backup retention of your site.
 
 **The statement.** The migration of the store (`migration_v1_sql` in `server/core/src/outbound_pack_store.cpp`)
 makes the schema `outbound_pack_store`, the table `pack`, and on it two guard triggers: `pack_no_change` (a row
@@ -2092,7 +2185,9 @@ trigger, `BEFORE UPDATE OR DELETE`) and `pack_no_truncate` (a statement trigger,
 stands in the way of the update. A check on the table, `pack_recorded_by_matches_source`, requires `recorded_by` to
 be non-empty for an `imported` row, so the name is replaced by a fixed word and not by an empty text. Run it as the
 role that owns the table, in a `psql` session, in one transaction, and replace `<account name>` with the account's name
-(double any single quote in it). Read the rows first:
+(double any single quote in it). Do not run it while a server with a new shipped pack is starting, and before you begin set a
+limit so that a transaction you forget is ended by the database (for example
+`SET idle_in_transaction_session_timeout = '10min';`; this setting is not part of the block that was tried). Read the rows first:
 
 ```sql
 SELECT id, name, version, recorded_by, recorded_at
@@ -2108,19 +2203,20 @@ UPDATE outbound_pack_store.pack
 ALTER TABLE outbound_pack_store.pack ENABLE TRIGGER pack_no_change;
 SELECT tgname, tgenabled FROM pg_trigger
  WHERE tgrelid = 'outbound_pack_store.pack'::regclass AND NOT tgisinternal ORDER BY tgname;
-COMMIT;
 ```
 
-Before the `COMMIT`, check that the `UPDATE` reported the number of rows you read, and that the `SELECT` shows
-exactly two triggers, `pack_no_change` and `pack_no_truncate`, both with `tgenabled` `O`. If either is not so, run
-`ROLLBACK;`. The `ALTER TABLE` keeps the table locked until the end of the transaction, so no read, import or
-other session sees the trigger switched off, and the trigger is on again before the commit. The server's start check
-refuses a start when a guard trigger is not in its ordinary state (`O`), so a session that commits with a trigger
+The block ends at the `SELECT`, and the transaction remains open. Check that the `UPDATE` reported the number of rows you
+read, and that the `SELECT` shows exactly two triggers, `pack_no_change` and `pack_no_truncate`, both with `tgenabled` `O`.
+If both are so, type `COMMIT;`. If either is not, type `ROLLBACK;`. The `ALTER TABLE` takes a lock that makes every other
+session's write to the table wait until the end of the transaction, so an import, or a server start that records a new shipped
+pack, fails while you check; plain reads are not blocked (measured). The trigger is on again before the commit. The server's
+start check refuses a start when a guard trigger is not in its ordinary state (`O`), so a session that commits with a trigger
 left off stops the next start.
 
-**This SQL was not run.** It was written from the migration and the documented behaviour of PostgreSQL, and has not
-been run against a database. Try it first in a copy of the database, and read the rows again afterwards: `recorded_by`
-reads `erased`, the list answers `200`, and the start check passes.
+**What was tried.** The block was tried on PostgreSQL 18 on a throwaway database, on a table, its constraints and its two guard
+triggers rebuilt from the migration: the `UPDATE` reported the rows, both triggers were `O` afterwards, `recorded_by` read
+`erased`, and a later `UPDATE` outside the block was refused again. The server's start check after it was not tried, and
+neither was the `definition` table. Read the rows again afterwards: `recorded_by` reads `erased` and the list answers `200`.
 
 ## What the audit trail records
 
@@ -2152,10 +2248,12 @@ MCP the generic `mcp.preview_outbound_request` row, and over REST the standard
 log](user-manual/audit-log.md).
 
 An import of a pack writes `outbound.pack.import` rows: an `attempted` row before the pack is stored and a row for the result
-(`success`, `denied` for a caller's fault, `failure` for any other). The rows name the pack's name, version, digest, size, registry
-version, number of definitions and the origin as the importer stated it, and whether the version was already stored;
-a refusal names its reason, with both digests of a mismatch, the stored digest of a clash, or the parser's fault code and
-place. They never hold text from the file. The reads of the stored packs write no row on REST ([audit
+(`success`, `denied` for a refusal of the caller's credential or authority or of the file, `failure` for a fault of the server).
+The rows name the pack's name, version, digest, size, registry version, number of definitions and the origin as the importer
+stated it, and whether the version was already stored; a refusal of the file or the store names its reason, with both digests
+of a mismatch, the stored digest of a clash, or the parser's fault code and place. They hold no free text from the file: only
+the pack's name, version and registry version, counts and digests, and the origin. The rows of a service-scoped, MCP-tier or
+administrator refusal hold a fixed text and no reason; an engine principal leaves an `mfa.step_up.required` row instead. The reads of the stored packs write no row on REST ([audit
 log](user-manual/audit-log.md)).
 
 Ending a request as `expired` writes no audit row of its own; the count is logged. What stays for an

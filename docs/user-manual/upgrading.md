@@ -27,7 +27,7 @@ This describes the build in a fresh deployment (see "Deployment contract (hard c
 
 ## Behaviour change: new `outbound_pack_store` schema, and a start that is refused without it
 
-**In short.** Affected: an administrator who reads or imports the stored request packs, a role other than `Administrator` that should read them, and a database whose pack tables were altered by hand. To do: nothing, unless the server refuses to start (then follow [the runbook](../outbound-runbook.md#the-server-refuses-to-start-on-the-pack-store) for the log line) or another role needs `OutboundPack:Read` (a direct database write, see [RBAC](rbac.md)). A database whose tables only this store's migration made passes the start check.
+**In short.** Affected: an administrator who reads or imports the stored request packs, a role other than `Administrator` that should read them, and a database whose pack tables were altered by hand. To do: nothing, unless the server refuses to start (then follow [the runbook](../outbound-runbook.md#the-server-refuses-to-start-on-the-pack-store) for the log line), another role needs `OutboundPack:Read` (a direct database write, see [RBAC](rbac.md)), or someone is to import a pack (that needs an active account that holds the `Administrator` role directly, see below). A database whose tables only this store's migration made passes the start check.
 
 This describes the build on a fresh database.
 
@@ -61,23 +61,25 @@ This describes the build on a fresh database.
   tools `list_outbound_packs` and `get_outbound_pack`. A role that is not `Administrator` needs the grant
   that [RBAC](rbac.md) describes, a direct database write. `Administrator` holds all five operations of the
   type, so its effective permission count in an access review export is 218. This is how to look up the pack
-  name and the definition ids that a connection's allowed list takes. A successful read writes no audit row on REST
+  name and the definition ids of a shipped pack, which is what a connection's allowed list takes. A successful read writes no audit row on REST
   and the usual `mcp.<tool>` row on MCP. A stored version cannot be changed or removed through the server, and
   there is no screen. A read answers `damaged` (`500`) when the rows of a version do not agree; the runbook says
   [what that means and what no read check shows](../outbound-runbook.md#a-stored-pack-reads-as-damaged).
 - **Importing a pack.** An administrator stores a pack file with `POST /api/v1/outbound/packs?sha256=<64 hex>&origin=<text>`
-  (the file as the raw body, at most 256 KiB, at most 200 imported versions). It needs `OutboundPack:Write` and a
-  durable `Administrator` role (a custom role that holds `Write` is refused, and so is an administrator who holds the
-  role only through a group: a site whose administrators all come from single sign-on groups needs one direct grant
-  before anyone can import), a fresh MFA proof on a browser session (an administrator's own API token passes that step),
-  and the file's name must start with `custom_`. A file is checked for its shape by the same parser as the
-  shipped packs and is shown as `imported, not checked by Yuzu`. It is stored for good: no route removes it, and nothing
-  sends from it, so no connection can allow it. The account name of the importer is
+  (the file as the raw body, at most 256 KiB, at most 200 imported versions). It needs `OutboundPack:Write` and an
+  active account that holds the `Administrator` role directly: a local account or, while RBAC is on, an OIDC account. A
+  custom role that holds `Write`, a role held only through a group, a SAML session and an elevated session are refused, so a
+  site whose administrators hold the role only through single sign-on groups needs one direct grant before anyone can import. An MFA-enrolled local
+  cookie session needs a fresh MFA proof; an account with no MFA enrolled and an API token pass that step, so a program
+  that holds an administrator's API token can import: protect it like an administrator credential. The file's name must
+  start with `custom_`. A file is checked for its shape by the same parser as the
+  shipped packs and is shown as `imported, not checked by Yuzu`. It is stored for good: no route and no other part of the
+  product removes it or raises the limit of 200, and nothing sends from it, so no connection can allow it. The account name of the importer is
   stored in its row, as personal data; [the runbook](../outbound-runbook.md#erasing-the-name-of-the-account-that-imported-a-pack)
-  says how a database administrator erases it, and that a backup keeps a copy. No MCP tool imports a pack. The schema is
+  says how a database administrator erases it, and that a backup keeps a copy. No MCP tool imports a pack and there is no second approver. Import a release, not every build of a pipeline: each new version uses one of the 200 for good. The schema is
   version 1, and the import has no metric and no screen. Never put a secret in a pack (a file's text is not scanned; see [the
-  pack format](../outbound-pack-format.md#importing-a-pack)). Every list, get and MCP answer carries `source_note` on each
-  version.
+  pack format](../outbound-pack-format.md#importing-a-pack)). Every list and get answer, on REST and MCP, carries `source_note` on each
+  version; the content download does not.
 - **OpenAPI.** The document has the operations `getOutboundPacks`, `getOutboundPacksById`,
   `getOutboundPacksByIdContent` and `postOutboundPacks`, typed.
 - **Health.** `/health` and `/readyz` report the store as `outbound_pack_store`. A content mismatch
@@ -4801,7 +4803,7 @@ the session store it uses to end the account's sessions the same way.
 
 ## ⚠️ Breaking: the OpenAPI document is larger and typed, every operation has an `operationId`, and there is a `/swagger` page
 
-**What changed.** `GET /api/v1/openapi.json` now gives 349 of its 351 operations a success response with a content block (the previous release's document listed 241 operations and did so for 14), and every operation carries an `operationId` (the earlier document had none; the stored-definition execute route is `postInstructionsByIdExecute`). The document also lists 114 operations that the previous release's document did not, among them `GET /config`, `PUT /config/{key}`, `POST /workflows/{id}/execute` (`postWorkflowsByIdExecute`) and `GET`, `PUT` and `DELETE /dex/score-policy`; all 114 are typed. Five operations the previous release's document listed (`GET /tar/capture-sources`, `GET /tar/process-tree`, `GET /tar/retention-paused`, `POST /tar/retention-paused/purge` and `POST /result-sets/from-tar-query`) are no longer listed. The default form of the document, which is also what the MCP resource `yuzu://openapi` serves, grew from about 314 KB (the previous release, v0.14.1) to about 670 KB as served. A second form, `GET /api/v1/openapi.json?guides=true` (the value must be exactly `true` or `1`), adds a prose guide to each of the 50 tag groups. The MCP resource and the discover tools never serve the guide form, short of a build defect. A new dashboard page, `/swagger`, renders the guide form in the browser. Both the route and the page need `Infrastructure:Read`, and the page has no navigation entry. The default form is re-serialised by the server, so its key order and whitespace differ from the guide form. Making the document typed changes the description of the API, not a route, request or response (the routes this release adds and the behaviour it changes are described in their own sections of this document), so the version rule in `docs/api-versioning-policy.md`, which governs routes and fields, does not call for a new version on account of the typing. It is marked Breaking because a generated client, a byte-for-byte pin of the document or a size-limited context stops working as before. <!-- cutover-ok: the note of a released build; the edit moves the operation counts only -->
+**What changed.** `GET /api/v1/openapi.json` now gives 349 of its 351 operations a success response with a content block (the previous release's document listed 241 operations and did so for 14), and every operation carries an `operationId` (the earlier document had none; the stored-definition execute route is `postInstructionsByIdExecute`). The document also lists 115 operations that the previous release's document did not, among them `GET /config`, `PUT /config/{key}`, `POST /workflows/{id}/execute` (`postWorkflowsByIdExecute`) and `GET`, `PUT` and `DELETE /dex/score-policy`; all 115 are typed. Five operations the previous release's document listed (`GET /tar/capture-sources`, `GET /tar/process-tree`, `GET /tar/retention-paused`, `POST /tar/retention-paused/purge` and `POST /result-sets/from-tar-query`) are no longer listed. The default form of the document, which is also what the MCP resource `yuzu://openapi` serves, grew from about 314 KB (the previous release, v0.14.1) to about 670 KB as served. A second form, `GET /api/v1/openapi.json?guides=true` (the value must be exactly `true` or `1`), adds a prose guide to each of the 50 tag groups. The MCP resource and the discover tools never serve the guide form, short of a build defect. A new dashboard page, `/swagger`, renders the guide form in the browser. Both the route and the page need `Infrastructure:Read`, and the page has no navigation entry. The default form is re-serialised by the server, so its key order and whitespace differ from the guide form. Making the document typed changes the description of the API, not a route, request or response (the routes this release adds and the behaviour it changes are described in their own sections of this document), so the version rule in `docs/api-versioning-policy.md`, which governs routes and fields, does not call for a new version on account of the typing. It is marked Breaking because a generated client, a byte-for-byte pin of the document or a size-limited context stops working as before. <!-- cutover-ok: the note of a released build; the edit moves the operation counts only -->
 
 **Who is affected.** Anyone who generates a client from the document (typed return types, renamed methods and a changed security-scheme model can break generated code), anyone who compares or hash-pins the document byte for byte, and any agentic worker that reads `yuzu://openapi` into its context.
 

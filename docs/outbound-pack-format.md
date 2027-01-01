@@ -108,7 +108,10 @@ same parser that reads its own packs, stores the exact bytes for good and record
 stored pack can be listed and read with the stored-pack reads. **Nothing sends from an imported pack**: the sender,
 the connection checks and the replay preview use only the packs that ship with the server, so a connection cannot
 name a definition of an imported pack in its allowed list: the server refuses it as an unknown definition. No route
-removes an imported pack, and at most 200 imported versions are stored.
+and no other part of the product removes an imported pack or raises the limit: at most 200 imported versions are
+stored, so import a release, not every build of a pipeline. `GET /api/v1/outbound/packs` shows what is stored: count the
+entries whose `source` is `imported`. Who may import, and every answer of the route, are in the [REST
+reference](user-manual/rest-api.md#outbound-packs).
 
 **The name.** The name of an imported pack must start with `custom_`, and the name of a pack that ships with the server
 never does (`tests/test_outbound_pack_digests.py` refuses a shipped file whose name starts with it). An import whose
@@ -117,7 +120,8 @@ must give the copy a new name that starts with `custom_`. The copy is a differen
 the shipped one does not allow it. A name and version that is already stored with other bytes is refused
 (`version_exists`); give the file a higher `version`. The same bytes sent again answer `already_stored`.
 
-**What a pack decides.** A pack is not only a description: a send follows what the pack declares. The pack decides:
+**What a pack decides.** A pack is not only a description: a send follows what the pack declares. This applies to a
+pack that sends, which is a pack the server ships; an imported pack is stored and nothing sends from it. The pack decides:
 
 - which fields of a request, and which parts of an answer, leave Yuzu (the path, the headers, the body template and the variables that fill them);
 - what counts as delivered (the response rules and conditions);
@@ -137,7 +141,9 @@ them too, and no route removes them. If a secret was imported, change it at the 
 runbook](outbound-runbook.md#a-pack-that-was-imported-holds-a-password)).
 
 **What is recorded.** The version's row holds the bytes, the digest, the origin text as stated, the account name of the
-importer, the build and the time. The account name is personal data: the [runbook](outbound-runbook.md#erasing-the-name-of-the-account-that-imported-a-pack)
+importer, the build and the time. The `origin` is kept for good, shown to every account with `OutboundPack:Read` and
+copied into the audit rows of the import, and it travels in the URL, where a proxy may log it: put no secret and no
+person's name in it, and give a change number rather than a link that carries a token. The account name is personal data: the [runbook](outbound-runbook.md#erasing-the-name-of-the-account-that-imported-a-pack)
 says how a database administrator erases it. Each import writes audit rows ([audit
 log](user-manual/audit-log.md)).
 
@@ -183,7 +189,7 @@ template).
 |---|---|---|---|
 | `pack_format` | integer | yes | exactly 1 |
 | `registry_version` | integer | yes | 6 or 7; what the pack may use depends on it, see [Caps and versions](#caps-and-versions) |
-| `name` | string | yes | `[a-z][a-z0-9_]{0,63}`, unique among the shipped packs |
+| `name` | string | yes | `[a-z][a-z0-9_]{0,63}`, unique among the shipped packs; an imported pack's name starts with `custom_` |
 | `version` | integer | yes | 1 to 4294967295; the pack author's revision number |
 | `throttle` | object | optional | the response headers that carry a request budget; see Throttle declaration |
 | `evidence` | object | see Evidence | only key: `receiver_dedup` |

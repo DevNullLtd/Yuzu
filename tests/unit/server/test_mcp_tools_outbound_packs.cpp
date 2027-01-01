@@ -515,6 +515,8 @@ TEST_CASE("outbound pack tools: the served metadata is bounded, typed and honest
                                          "imported, not checked by Yuzu",
                                          "OutboundPack:Read",
                                          "allowed list",
+                                         "An imported pack cannot be used",
+                                         "accepts its definition ids",
                                          "snapshot read at call time",
                                          "first recorded the version",
                                          "not proof that"};

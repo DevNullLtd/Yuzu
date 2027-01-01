@@ -65,6 +65,15 @@
 /// of `rest_admin_session_denials.hpp` (each with its own audit reason, before this predicate); the
 /// MCP tool keeps its supervised tier, approval ticket and empty-tier deny. Neither call site adds an exception to any rule in this header.
 ///
+/// SCOPE EXTENSION (outbound request pack import): `POST /api/v1/outbound/packs`
+/// (`outbound_pack_routes.cpp`) gates on `OutboundPack:Write` and then on this predicate, through
+/// `revocation_source::decide_admin` with `RbacAdminSurface::kRest` and the regime check, asked
+/// before the checks of the file and again before the store step. A stored pack is kept for good,
+/// so a grant of the securable must not suffice, and a role held only through a group does not
+/// pass. The route refuses a service-scoped token, an engine session and an MCP-tier token before
+/// the predicate (`rest_admin_session_denials.hpp`). It has no MCP twin. It adds no exception to
+/// any rule in this header.
+///
 /// SCOPE EXTENSION (#6034, the Users and roles page hint): `rbac_admin_hint` (below) is the
 /// ONE advisory composition of this predicate (on the caller's `RbacAdminSurface`), then
 /// `RbacStore::check_caller_authorized_under_current_regime`. The A2 assign and unassign routes
@@ -188,8 +197,9 @@ namespace yuzu::server {
 enum class RbacAdminSurface {
     kRest, ///< The REST v1 route pair (A2), the enforcement-toggle route (A1),
            ///< the admin password reset (#5342), the Guardian policy-generation
-           ///< raise route and the removals epoch bump (`hardware_routes.cpp`, through
-           ///< `revocation_source::decide_admin`). An MCP-tier bearer token
+           ///< raise route, the removals epoch bump (`hardware_routes.cpp`, through
+           ///< `revocation_source::decide_admin`) and the request pack import
+           ///< (`outbound_pack_routes.cpp`, the same way). An MCP-tier bearer token
            ///< of ANY tier is structurally denied here — REST has no
            ///< maker-checker approval flow to fall back on.
     kMcp,  ///< The `assign_rbac_role`/`unassign_rbac_role` MCP tools (A2)

@@ -2513,6 +2513,29 @@ std::string last_id(const Fixture& f) {
 constexpr const char* kTakeImportLock =
     "SELECT pg_advisory_xact_lock(hashtextextended('outbound_pack_store:import', 0))";
 
+/// True when a backend of the database waits for the IMPORT advisory lock within `ms`: a lock
+/// request that is not granted, of the advisory kind, whose key is the import lock's own (the high
+/// half of the bigint is `classid`, the low half `objid`). A wait for any other lock does not
+/// count. Bounded, and no Catch2 macro: it runs on a thread.
+bool import_lock_waiter_appears(const std::string& dsn, int ms) {
+    PgConn conn{PQconnectdb(dsn.c_str())};
+    if (PQstatus(conn.get()) != CONNECTION_OK)
+        return false;
+    for (int waited = 0; waited < ms; waited += 20) {
+        PgResult res{PQexec(
+            conn.get(),
+            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND "
+            "database = (SELECT oid FROM pg_database WHERE datname = current_database()) AND "
+            "((classid::bigint << 32) | objid::bigint) = "
+            "hashtextextended('outbound_pack_store:import', 0)")};
+        if (res.ok() && PQntuples(res.get()) == 1 &&
+            std::string_view{PQgetvalue(res.get(), 0, 0)} != "0")
+            return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    return false;
+}
+
 } // namespace
 
 TEST_CASE("pack import: a closed store refuses, and a name without the prefix is refused first",
@@ -2669,6 +2692,45 @@ TEST_CASE("pack import[pg]: the 200th imported version is stored and the 201st i
     CHECK(last_id(f) == id_before);
 }
 
+TEST_CASE("pack import[pg]: a call that adds the 160th imported version logs the count, and one "
+          "that adds the 159th or adds nothing does not",
+          "[pg][outbound_pack_store]") {
+    // Catches: no early sign that the 200 stored versions, which nothing removes, are running out;
+    // a threshold off by one; and a warning from a call that stored nothing. The line names the
+    // digest of the file and the count, never a byte of it.
+    Fixture f;
+    seed_imported(f, 158);
+    LogCapture log;
+    const auto warnings = [&] {
+        std::size_t n = 0;
+        const auto text = log.text();
+        for (auto at = text.find("imported versions are stored"); at != std::string::npos;
+             at = text.find("imported versions are stored", at + 1))
+            ++n;
+        return n;
+    };
+    REQUIRE(f.store->import_pack(checked_of(pack_text("custom_a", 1)), "alice", "b").has_value());
+    REQUIRE(f.packs("source = 'imported'") == "159");
+    CHECK(warnings() == 0);
+
+    const auto bytes = pack_text("custom_b", 1);
+    REQUIRE(f.store->import_pack(checked_of(bytes), "alice", "b").has_value());
+    CHECK(warnings() == 1);
+    CHECK(has(log.text(), "import " + hex_of(bytes) + ": 160 of 200 imported versions are stored"));
+
+    // The same file again stores nothing and says nothing more.
+    const auto again = f.store->import_pack(checked_of(bytes), "bob", "b");
+    REQUIRE(again.has_value());
+    CHECK(again->already_stored);
+    CHECK(warnings() == 1);
+
+    REQUIRE(f.store->import_pack(checked_of(pack_text("custom_c", 1)), "alice", "b").has_value());
+    CHECK(warnings() == 2);
+    CHECK(has(log.text(), "161 of 200 imported versions are stored"));
+    // No byte of any file is in the log.
+    CHECK_FALSE(has(log.text(), "custom_b"));
+}
+
 TEST_CASE("pack import[pg]: two imports of the same bytes at once store one row and both answer",
           "[pg][outbound_pack_store]") {
     // Catches: a second import that fails on the key the first one took, or stores twice. A
@@ -2815,7 +2877,7 @@ TEST_CASE("pack import[pg]: an import that waits for the lock reads what the hol
         // The second thread commits when a backend is seen waiting for a lock, or after 10 s.
         Together pair{[&] { r = f.store->import_pack(mine, "alice", "build-b"); },
                       [&] {
-                          waited = lock_waiter_appears(f.dsn(), 10000);
+                          waited = import_lock_waiter_appears(f.dsn(), 10000);
                           PgResult done{PQexec(holder.get(), "COMMIT")};
                       }};
         pair.run();
@@ -2829,13 +2891,14 @@ TEST_CASE("pack import[pg]: an import that waits for the lock reads what the hol
     CHECK(f.definitions() == "2");
 }
 
-TEST_CASE("pack import[pg]: a wait for the lock that the lock timeout ends stores nothing",
-          "[pg][outbound_pack_store]") {
+TEST_CASE(
+    "pack import[pg]: a held import lock ends the wait in about 3 seconds as StoreUnavailable",
+    "[pg][outbound_pack_store]") {
+    // Catches: a wait that is not bounded by the import's own lock timeout (the pool's own is 10
+    // seconds), a wait that ends at once, a wait for a lock other than the import lock, and a
+    // timed-out import that leaves rows behind. The holder keeps the import lock for the whole
+    // call, and the waiter is the import lock's own request.
     Fixture f;
-    // The operator's own lock_timeout is kept by the pool, so the wait ends in 300 ms.
-    PgPool pool{{.conninfo = f.dsn() + " options='-c lock_timeout=300'", .size = 2}};
-    OutboundPackStore store{pool};
-    REQUIRE(store.is_open());
     PgConn holder{PQconnectdb(f.dsn().c_str())};
     REQUIRE(PQstatus(holder.get()) == CONNECTION_OK);
     {
@@ -2845,9 +2908,26 @@ TEST_CASE("pack import[pg]: a wait for the lock that the lock timeout ends store
         REQUIRE(lock.ok());
     }
     const auto bytes = pack_text("custom_acme", 1);
+    const auto checked = checked_of(bytes);
     LogCapture log;
-    CHECK(import_error_of(store.import_pack(checked_of(bytes), "alice", "b")) ==
-          Import::StoreUnavailable);
+    ImportResult r = not_run();
+    bool waited = false;
+    std::chrono::steady_clock::duration took{};
+    {
+        Together pair{[&] {
+                          const auto start = std::chrono::steady_clock::now();
+                          r = f.store->import_pack(checked, "alice", "b");
+                          took = std::chrono::steady_clock::now() - start;
+                      },
+                      [&] {
+                          waited = import_lock_waiter_appears(f.dsn(), 10000);
+                      }};
+        pair.run();
+    }
+    CHECK(waited);
+    CHECK(import_error_of(r) == Import::StoreUnavailable);
+    CHECK(took >= std::chrono::milliseconds(2500));
+    CHECK(took < std::chrono::milliseconds(6000));
     CHECK(has(log.text(), "import lock failed"));
     CHECK(f.packs() == "0");
     CHECK(f.definitions() == "0");
@@ -2856,9 +2936,92 @@ TEST_CASE("pack import[pg]: a wait for the lock that the lock timeout ends store
         REQUIRE(done.ok());
     }
     // Nothing is remembered: the same file is stored once the lock is free.
-    const auto later = store.import_pack(checked_of(bytes), "alice", "b");
+    const auto later = f.store->import_pack(checked, "alice", "b");
     REQUIRE(later.has_value());
     CHECK_FALSE(later->already_stored);
+}
+
+TEST_CASE("pack import[pg]: imports on one store object take turns and the second holds no "
+          "connection while it waits",
+          "[pg][outbound_pack_store]") {
+    // Catches: a second import that takes a connection before its turn. The pool has ONE
+    // connection, which the first import holds while it waits for the advisory lock; a second
+    // import that asked the pool for a connection would be refused within 500 ms (the pool's own
+    // fast-fail when every connection is in use), and here it is given 1.2 seconds.
+    Fixture f(1);
+    PgConn holder{PQconnectdb(f.dsn().c_str())};
+    REQUIRE(PQstatus(holder.get()) == CONNECTION_OK);
+    {
+        PgResult begin{PQexec(holder.get(), "BEGIN")};
+        REQUIRE(begin.ok());
+        PgResult lock{PQexec(holder.get(), kTakeImportLock)};
+        REQUIRE(lock.ok());
+    }
+    const auto first_bytes = pack_text("custom_one", 1);
+    const auto second_bytes = pack_text("custom_two", 1);
+    const auto first = checked_of(first_bytes);
+    const auto second = checked_of(second_bytes);
+    ImportResult a = not_run();
+    ImportResult b = not_run();
+    bool waited = false;
+    {
+        Together pair{[&] { a = f.store->import_pack(first, "alice", "b"); },
+                      [&] {
+                          // The first import holds the only connection and waits.
+                          waited = import_lock_waiter_appears(f.dsn(), 10000);
+                          std::thread later{[&] {
+                              b = f.store->import_pack(second, "bob", "b");
+                          }};
+                          std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+                          PgResult done{PQexec(holder.get(), "COMMIT")};
+                          later.join();
+                      }};
+        pair.run();
+    }
+    CHECK(waited);
+    REQUIRE(a.has_value());
+    REQUIRE(b.has_value());
+    CHECK_FALSE(a->already_stored);
+    CHECK_FALSE(b->already_stored);
+    CHECK(a->summary.recorded_by == "alice");
+    CHECK(b->summary.recorded_by == "bob");
+    CHECK(f.packs() == "2");
+}
+
+TEST_CASE("pack import[pg]: an import that gets no turn within 4 seconds stores nothing and is "
+          "logged by digest",
+          "[pg][outbound_pack_store]") {
+    // Catches: a turn that is waited for without a limit, and a refusal that is not logged with
+    // the digest of the file. One import is made slow by a trigger; the other answers
+    // StoreUnavailable at 4 seconds, and the slow one stores its pack.
+    Fixture f;
+    f.sql(std::string{"CREATE FUNCTION "} + kS +
+          ".slow_insert() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(5); "
+          "RETURN NULL; END $$");
+    f.sql(std::string{"CREATE TRIGGER slow_insert AFTER INSERT ON "} + kS +
+          ".pack FOR EACH ROW EXECUTE FUNCTION " + kS + ".slow_insert()");
+    const auto first_bytes = pack_text("custom_one", 1);
+    const auto second_bytes = pack_text("custom_two", 1);
+    const auto first = checked_of(first_bytes);
+    const auto second = checked_of(second_bytes);
+    LogCapture log;
+    ImportResult a = not_run();
+    ImportResult b = not_run();
+    {
+        Together pair{[&] { a = f.store->import_pack(first, "alice", "b"); },
+                      [&] {
+                          b = f.store->import_pack(second, "bob", "b");
+                      }};
+        pair.run();
+    }
+    // Whichever took the turn first stored its pack; the other one was refused at the turn.
+    CHECK(a.has_value() != b.has_value());
+    const auto& refused = a.has_value() ? b : a;
+    const auto& refused_bytes = a.has_value() ? second_bytes : first_bytes;
+    CHECK(import_error_of(refused) == Import::StoreUnavailable);
+    CHECK(has(log.text(), "import " + hex_of(refused_bytes) +
+                              ": another import on this server holds the turn"));
+    CHECK(f.packs() == "1");
 }
 
 TEST_CASE("pack import[pg]: a name without custom_ is refused before a connection is taken",
@@ -3054,15 +3217,19 @@ TEST_CASE("pack import[pg]: rows that do not agree with each other or with the p
         CHECK(f.everything() == before);
         CHECK(last_id(f) == id_before);
     };
+    // The line that says the rows do not agree names the digest of the file, as every line of an
+    // import does, so that the import can be found.
+    const std::string disagree =
+        "import " + hex_of(bytes) + ": the rows of this version and digest do not agree";
     SECTION("a shipped row holds the digest") {
         Fixture f;
         f.sql(insert_pack_sql("custom_acme", 1, "shipped", "", text_bytes(bytes)));
-        damaged(f);
+        damaged(f, disagree);
     }
     SECTION("an imported row of another name holds the digest") {
         Fixture f;
         f.sql(insert_imported_sql("custom_other", 1, text_bytes(bytes), "ticket", "carol"));
-        damaged(f);
+        damaged(f, disagree);
     }
     SECTION("the version's row has no definition rows") {
         Fixture f;
@@ -3247,10 +3414,14 @@ public:
 
 } // namespace
 
-TEST_CASE("pack import[pg]: no connection or request can name an imported pack",
+TEST_CASE("pack import[pg]: control: a connection and a request refuse the name of an imported "
+          "pack, as the catalogue is the shipped packs",
           "[pg][outbound_pack_store]") {
-    // Catches: an import that reaches what sends. The catalogue is built from the packs the
-    // server ships, as the server builds it, and an import changes none of it.
+    // A control, not a test of import_pack: the catalogue is built from the packs the server
+    // ships, as the server builds it, and has no link to the store, so no change to the import can
+    // fail this case. What holds the catalogue to the shipped packs is check 22 of
+    // tests/test_outbound_seam_lexical.py. The case shows what a caller meets: the name of an
+    // imported pack is refused by a connection and by a request.
     Fixture f;
     auto loaded = load_packs(yuzu::server::kBundledOutboundPacks);
     REQUIRE(loaded.has_value());

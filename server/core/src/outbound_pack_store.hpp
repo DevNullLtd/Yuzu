@@ -30,6 +30,7 @@
 
 #include <cstdint>
 #include <expected>
+#include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
@@ -119,17 +120,23 @@ public:
 
     /// Stores an imported pack for good, in one READ COMMITTED transaction that takes a
     /// database-wide advisory lock first, so imports take turns and each later statement sees the
-    /// import before it. The same bytes already imported answer the stored row with already_stored
+    /// import before it. Imports on one object take turns too, before a connection is taken: a call
+    /// that gets no turn within 4 seconds is StoreUnavailable, so one server holds at most one
+    /// connection of its pool for imports. The wait for the advisory lock, which other servers
+    /// may hold, ends after 3 seconds (`lock_timeout`, set for the transaction) as
+    /// StoreUnavailable. The same bytes already imported answer the stored row with already_stored
     /// and write nothing, so the first importer, time and origin stay. The same name and version
     /// with other bytes is VersionExists with the stored digest. At kMaxImportedPacks imported
     /// versions a new pack is PackLimit (after the two answers above). A name that does not start
     /// with kImportedNamePrefix is NameReserved before any connection is taken. Damaged when the
     /// rows found do not agree with each other or with the pack, or the row read back after the
-    /// insert is not the one written (nothing is stored). StoreUnavailable when nothing was stored:
-    /// the store is not open, `account` is empty, no connection is free within 4 seconds, a
-    /// statement fails (a wait for the lock that the pool's lock timeout ends is one), or an answer
-    /// has the wrong shape. OutcomeUnknown when the commit failed: the pack may or may not be
-    /// stored, and sending the same file again says which. `account`, the import's origin and
+    /// insert is not the one written (nothing is stored). StoreUnavailable when this call stored
+    /// nothing: the store is not open, `account` is empty, no turn or connection is free within 4
+    /// seconds, a statement fails (the 3 second wait for the lock is one), or an answer has the
+    /// wrong shape; an earlier call with the same file may have stored it. OutcomeUnknown when the
+    /// commit failed, or anything was thrown after it was sent: the pack may or may not be stored,
+    /// and sending the same file again says which. At 160 or more imported versions a call that
+    /// adds one logs a warning with the count. `account`, the import's origin and
     /// `build` (the server version) are recorded with a new row only. No byte of the file is
     /// logged.
     [[nodiscard]] std::expected<PackImportResult, PackImportFault>
@@ -139,6 +146,7 @@ public:
 private:
     pg::PgPool& pool_;
     bool open_{false};
+    std::timed_mutex import_turn_; ///< imports on this object take turns, before a connection
 };
 
 /// Records every shipped pack (kBundledOutboundPacks) and sets kStoredPackMismatchMetric. A pack

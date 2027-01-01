@@ -89,8 +89,17 @@ void import_error(httplib::Response& res, int status, std::string_view message, 
     res.set_content(detail::a4_error(res, message, opts), "application/json");
 }
 
+/// A 503 that stored nothing. Every such answer of the import, from the gates to the store, says
+/// the same: this request stored nothing, and an earlier one with the same file may have.
+void nothing_stored(httplib::Response& res, std::string_view what, bool retryable,
+                    std::string_view reason) {
+    import_error(res, 503, std::string{what} + "; " + std::string{ob::kStoredNothingNote},
+                 retryable, ob::kSendSameFileAgain, reason);
+}
+
 /// The refusal's text. A digest mismatch and a clash carry their digests here, as the envelope has
-/// no field for them; the parser's refusal carries its code and place. Nothing of the file.
+/// no field for them; the parser's refusal carries its code, and its place when it has one. Nothing
+/// of the file's content.
 std::string import_message(const ob::PackImportFault& fault) {
     std::string out{ob::pack_import_refusal_of(fault.code).message};
     if (fault.code == ob::PackImportError::DigestMismatch)
@@ -98,8 +107,12 @@ std::string import_message(const ob::PackImportFault& fault) {
                fault.actual_digest + ")";
     else if (fault.code == ob::PackImportError::VersionExists)
         out += " (stored sha256 " + fault.stored_digest + ")";
-    else if (fault.code == ob::PackImportError::InvalidPack)
-        out += " (" + fault.pack_fault + " at " + fault.where + ")";
+    else if (fault.code == ob::PackImportError::InvalidPack) {
+        out += " (" + fault.pack_fault;
+        if (!fault.where.empty())
+            out += " at " + fault.where;
+        out += ")";
+    }
     return out;
 }
 
@@ -184,8 +197,8 @@ void OutboundPackRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         const std::string target = "new";
         if (!deps_.auth_fn || !deps_.perm_fn || !deps_.audit_fn || !deps_.admin_fn ||
             !deps_.import_fn) {
-            res.status = 503; // a wiring fault lasts until a restart
-            res.set_content(detail::a4_error(res, "service unavailable"), "application/json");
+            // A wiring fault lasts until a restart: no retry time.
+            nothing_stored(res, "service unavailable", false, {});
             return;
         }
         const auto session = deps_.auth_fn(req, res);
@@ -202,8 +215,8 @@ void OutboundPackRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         if (detail::deny_mcp_token_session(
                 *session, req, res, deps_.audit_fn, action.c_str(), kTargetType.c_str(), "",
                 target.c_str(),
-                "MCP tokens cannot import request packs; a person imports one, and no MCP tool "
-                "does"))
+                "MCP tokens cannot import request packs, and no MCP tool does; an "
+                "administrator's REST session or plain API token can"))
             return;
         if (!deps_.perm_fn(req, res, kTargetType, "Write"))
             return; // the gate wrote 401/403/503 and its own denial row
@@ -219,8 +232,13 @@ void OutboundPackRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
                 spdlog::warn("{}: {} (user={})", action, decision.audit_reason, session->username);
             (void)detail::emit_behavioral_audit(deps_.audit_fn, req, res, action, "denied",
                                                 kTargetType, target, decision.audit_reason);
-            import_error(res, unavailable ? 503 : 403, decision.message, unavailable, {},
-                         unavailable ? "administrator_unavailable" : "not_administrator");
+            if (unavailable)
+                nothing_stored(res, decision.message, true, "administrator_unavailable");
+            else
+                import_error(res, 403, decision.message, false,
+                             "the account needs the Administrator role granted to it directly, "
+                             "not through a group",
+                             "not_administrator");
             return true;
         };
         if (admin_refused())
@@ -254,35 +272,38 @@ void OutboundPackRoutes::register_routes(HttpRouteSink& sink, Deps deps) {
         if (admin_refused())
             return;
         if (!detail::audit_attempted(deps_.audit_fn, req, res, action, kTargetType, target,
-                                     "cid=" + cid + " " + ob::pack_import_attempt_detail(*checked)))
+                                     "cid=" + cid + " " +
+                                         ob::pack_import_attempt_detail(*checked))) {
+            // The helper answered 503 and set Sec-Audit-Failed; the answer says what the others
+            // say.
+            nothing_stored(res, "audit log unavailable", true, {});
             return;
-        const auto stored = [&]() -> std::expected<ob::PackImportResult, ob::PackImportFault> {
-            try {
-                return deps_.import_fn(*checked, session->username);
-            } catch (const std::exception&) {
-                // Whatever it said is not logged: the file's bytes must never reach a log.
-                spdlog::error("{}: the store raised an exception", action);
-                return std::unexpected(ob::PackImportFault{ob::PackImportError::OutcomeUnknown});
+        }
+        try {
+            const auto stored = deps_.import_fn(*checked, session->username);
+            if (!stored) {
+                refuse(stored.error());
+                return;
             }
-        }();
-        if (!stored) {
-            refuse(stored.error());
-            return;
+            auto data = ob::pack_import_view(*stored);
+            if (!detail::emit_behavioral_audit(deps_.audit_fn, req, res, action, "success",
+                                               kTargetType, std::to_string(stored->summary.id),
+                                               "cid=" + cid + " " +
+                                                   ob::pack_import_success_detail(*stored)))
+                data["audit_persisted"] = false;
+            auto body = ok_json(std::move(data));
+            res.status = stored->already_stored ? 200 : 201;
+            if (!stored->already_stored)
+                res.set_header("Location",
+                               "/api/v1/outbound/packs/" + std::to_string(stored->summary.id));
+            res.set_content(std::move(body), "application/json");
+        } catch (const std::exception&) {
+            // Whatever it said is not logged: the file's bytes must never reach a log. A pack may
+            // be stored, so the answer is an unknown outcome.
+            spdlog::error("{}: the store or the answer raised an exception", action);
+            res.headers.erase("Location");
+            refuse(ob::PackImportFault{ob::PackImportError::OutcomeUnknown});
         }
-        auto data = ob::pack_import_view(*stored);
-        if (!detail::emit_behavioral_audit(deps_.audit_fn, req, res, action, "success", kTargetType,
-                                           std::to_string(stored->summary.id),
-                                           "cid=" + cid + " " +
-                                               ob::pack_import_success_detail(*stored)))
-            data["audit_persisted"] = false;
-        if (stored->already_stored) {
-            res.status = 200;
-        } else {
-            res.status = 201;
-            res.set_header("Location",
-                           "/api/v1/outbound/packs/" + std::to_string(stored->summary.id));
-        }
-        res.set_content(ok_json(std::move(data)), "application/json");
     });
 
     sink.Get("/api/v1/outbound/packs",

@@ -272,7 +272,8 @@ std::string_view pack_import_error_name(PackImportError error) noexcept {
 PackImportRefusal pack_import_refusal_of(PackImportError error) noexcept {
     switch (error) {
     case PackImportError::TooLarge:
-        return {413, "the pack file is over the size limit", "send a file of at most 256 KiB", true,
+        return {413, "the pack file is over the size limit",
+                "send a file of at most 256 KiB that holds at most 20,000 JSON values", true,
                 false};
     case PackImportError::UnsupportedMediaType:
         return {415, "the body must be the pack file itself",
@@ -290,24 +291,27 @@ PackImportRefusal pack_import_refusal_of(PackImportError error) noexcept {
                 "send the file with the SHA-256 of its exact bytes", true, false};
     case PackImportError::InvalidPack:
         return {400, "the pack parser refused the file",
-                "correct the file at the place named, then import it again", true, false};
+                "correct the file as the message says, then import it again", true, false};
     case PackImportError::NameReserved:
         return {400, "an imported pack's name must start with custom_",
-                "rename the pack, and allow its definitions by the new name", true, false};
+                "rename the pack so that its name starts with custom_", true, false};
     case PackImportError::VersionExists:
         return {409, "a different file with this pack name and version is already stored",
                 "raise the pack's version", true, false};
     case PackImportError::PackLimit:
         return {409, "the limit of 200 imported pack versions is reached",
-                "an imported version cannot be removed by this server", true, false};
+                "nothing in this server removes an imported version or raises the limit", true,
+                false};
     case PackImportError::CheckFailed:
-        return {503, "the file could not be checked, a fault of this server",
-                "retry the same request", false, true};
+        return {
+            503,
+            "the file could not be checked, a fault of this server; this request stored nothing",
+            kSendSameFileAgain, false, true};
     case PackImportError::Damaged:
         return {500, "the stored pack does not match what was imported", {}, false, false};
     case PackImportError::StoreUnavailable:
-        return {503, "the pack store is not available, nothing was stored",
-                "retry the same request", false, true};
+        return {503, "the pack store is not available; this request stored nothing",
+                kSendSameFileAgain, false, true};
     case PackImportError::OutcomeUnknown:
         break;
     }
@@ -384,6 +388,10 @@ std::string pack_import_refusal_detail(const PackImportFault& fault) {
         break;
     case PackImportError::OutcomeUnknown:
         out += " outcome=unknown";
+        break;
+    case PackImportError::CheckFailed:
+    case PackImportError::StoreUnavailable:
+        out += " outcome=nothing_stored";
         break;
     default:
         break;

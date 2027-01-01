@@ -19,11 +19,12 @@
 /// raw body. check_pack_import judges it without a database, in this order: the size, the form of
 /// `sha256`, the form of `origin`, the SHA-256 of the body against `sha256`, the pack parser, and
 /// the name prefix `custom_`. The digest is compared before the parser reads a byte. A refusal is a
-/// PackImportError with its status, closed name and audit text; no text of any refusal holds a
-/// value of the file, and a caller's text in an audit row passes the log-safe filter. The store
-/// (outbound_pack_store.hpp) then stores the checked file under one lock, or answers the file
-/// already stored, a clash, the count limit or a fault. Storing a pack does not make it usable:
-/// requests and connections use only the packs that ship with this server.
+/// PackImportError with its status, closed name and audit text. No audit text holds text of the
+/// file except the pack's name, version and registry version, and a caller's text in an audit row
+/// passes the log-safe filter. The store (outbound_pack_store.hpp) then stores the checked file
+/// under one lock, or answers the file already stored, a clash, the count limit or a fault.
+/// Storing a pack does not make it usable: requests and connections use only the packs that ship
+/// with this server.
 
 #include <nlohmann/json.hpp>
 
@@ -135,28 +136,31 @@ enum class PackAudience : std::uint8_t { Rest, Mcp };
                                                                      PackAudience);
 
 /// Why an import was refused or not completed. The comment on each is its status and closed name.
+/// CheckFailed and StoreUnavailable mean that this request stored nothing; an earlier request with
+/// the same file may have stored it, so sending the same file again is the way to find out.
 enum class PackImportError : std::uint8_t {
     TooLarge,             ///< 413 too_large
     UnsupportedMediaType, ///< 415 unsupported_media_type
     BadDigestParameter,   ///< 400 invalid_sha256: absent, given with different values or not 64 hex
-                        ///< digits (either case is accepted and compared as lower case)
-    BadOrigin, ///< 400 invalid_origin: absent, given with different values, empty, over
-               ///< kMaxOriginBytes, or a byte outside 0x20-0x7E
-    DigestMismatch,   ///< 400 digest_mismatch
-    InvalidPack,      ///< 400 invalid_pack: the parser refused the bytes
-    NameReserved,     ///< 400 name_reserved: the name does not start with kImportedNamePrefix
-    VersionExists,    ///< 409 version_exists: the same name and version, other bytes
-    PackLimit,        ///< 409 pack_limit: kMaxImportedPacks imported versions are stored
+                          ///< digits (either case is accepted and compared as lower case)
+    BadOrigin,            ///< 400 invalid_origin: absent, given with different values, empty, over
+                          ///< kMaxOriginBytes, or a byte outside 0x20-0x7E
+    DigestMismatch,       ///< 400 digest_mismatch
+    InvalidPack,          ///< 400 invalid_pack: the parser refused the bytes
+    NameReserved,         ///< 400 name_reserved: the name does not start with kImportedNamePrefix
+    VersionExists,        ///< 409 version_exists: the same name and version, other bytes
+    PackLimit,            ///< 409 pack_limit: kMaxImportedPacks imported versions are stored
     CheckFailed,      ///< 503 check_failed, retryable: the digest or the parser failed inside this
-                      ///< server
+                      ///< server; this request stored nothing
     Damaged,          ///< 500 damaged: the stored row does not agree with itself
-    StoreUnavailable, ///< 503 store_unavailable, retryable: nothing was stored
+    StoreUnavailable, ///< 503 store_unavailable, retryable: this request stored nothing
     OutcomeUnknown,   ///< 503 outcome_unknown, retryable: the commit's answer was lost; sending the
-                      ///< same file again is safe
+                      ///< same file again answers whether it was stored
 };
 
-/// A refusal and what it says. A field holds text only for the error it is named for; none ever
-/// holds a value of the file.
+/// A refusal and what it says. A field holds text only for the error it is named for; none holds
+/// text of the file except the parser's code and place (`pack_fault`, `where`), which name a
+/// format key or an index, never a value.
 struct PackImportFault {
     PackImportError code;
     std::string stated_digest{}; ///< DigestMismatch: the caller's, in lower case
@@ -169,6 +173,13 @@ struct PackImportFault {
 /// The closed name of an error, as in its comment above ("damaged" is the read error's name).
 /// "unknown" for a value outside the enumeration.
 [[nodiscard]] std::string_view pack_import_error_name(PackImportError) noexcept;
+
+/// What every import answer that stored nothing says: the message names it, and the advice is what
+/// to do when an earlier request with the same file had no clear answer.
+inline constexpr std::string_view kStoredNothingNote = "this request stored nothing";
+inline constexpr std::string_view kSendSameFileAgain =
+    "if an earlier request with this file had no clear answer, it may have stored it: send the "
+    "same file again";
 
 /// What a refusal answers with. `caller_fault` decides the audit result: `denied` for a caller's
 /// fault, `failure` otherwise.
@@ -196,7 +207,11 @@ check_pack_import(std::string_view body, std::span<const std::string> sha256,
 
 struct PackImportResult {
     StoredPackSummary summary;
-    bool already_stored; ///< the same bytes were imported before; `summary` is that version
+    /// The same bytes were imported before; `summary` is that version. The store compares the
+    /// bytes, the digest, the name, version, pack format, registry version, size and the number of
+    /// definition rows. It does not compare the definition rows one by one: `GET
+    /// /api/v1/outbound/packs/{id}` does.
+    bool already_stored;
 };
 /// Stores a checked file for `account`. The store's answer, or its fault.
 using PackImportFn = std::function<std::expected<PackImportResult, PackImportFault>(
@@ -205,8 +220,8 @@ using PackImportFn = std::function<std::expected<PackImportResult, PackImportFau
 /// The REST view of the stored version, plus `already_stored`.
 [[nodiscard]] nlohmann::json pack_import_view(const PackImportResult&);
 
-/// The audit texts, one `key=value` field after another, never a value of the file. The caller
-/// prepends the correlation id.
+/// The audit texts, one `key=value` field after another, with no text of the file except the
+/// pack's name, version and registry version. The caller prepends the correlation id.
 /// The attempt: the name, version, digest, size and registry version the file states, its
 /// definition count, and the origin as the caller wrote it.
 [[nodiscard]] std::string pack_import_attempt_detail(const CheckedPackImport&);
@@ -214,7 +229,7 @@ using PackImportFn = std::function<std::expected<PackImportResult, PackImportFau
 /// count and origin, and whether it was already stored.
 [[nodiscard]] std::string pack_import_success_detail(const PackImportResult&);
 /// A refusal: the reason, with both digests of a mismatch, the stored digest of a clash, or the
-/// parser's code and place. An unknown outcome says so.
+/// parser's code and place. An unknown outcome says so, and so does a refusal that stored nothing.
 [[nodiscard]] std::string pack_import_refusal_detail(const PackImportFault&);
 
 } // namespace yuzu::server::outbound
