@@ -29,7 +29,8 @@ inline void register_token_authority_options(CLI::App& app, Config& cfg) {
                    "owner's administrator authority (default: 90, range -1 to 36500). The same "
                    "number of days bounds how old the owner's last administrator sign-in may be. "
                    "0 removes the token lifetime limit; the sign-in age limit is then 90 days. "
-                   "-1 switches the authority off: no API token acts as administrator through it.")
+                   "-1 switches the authority off: no API token acts as administrator through it, and "
+                   "no API token can create an oidc: token with no scope or MCP tier.")
         ->default_val(kDefaultSsoAdminTokenMaxLifetimeDays)
         ->check(CLI::Range(kSsoAdminTokenAuthorityOff, kMaxSsoAdminTokenMaxLifetimeDays))
         ->envname("YUZU_SSO_ADMIN_TOKEN_MAX_LIFETIME_DAYS");
@@ -52,8 +53,8 @@ inline void register_token_authority_options(CLI::App& app, Config& cfg) {
 [[nodiscard]] inline std::string token_authority_options_warning(const Config& cfg) {
     if (cfg.sso_admin_token_max_lifetime_days == kSsoAdminTokenAuthorityOff)
         return "--sso-admin-token-max-lifetime-days=-1: single sign-on administrator authority on "
-               "API tokens is switched off. Token create and rotate limits stay as at the default "
-               "90 days.";
+               "API tokens is switched off. No API token can create an oidc: token with no scope or "
+               "MCP tier; create it from a signed-in session.";
     if (cfg.sso_admin_token_max_lifetime_days != 0)
         return {};
     return "--sso-admin-token-max-lifetime-days=0: no lifetime limit applies to API tokens that "

@@ -519,6 +519,7 @@ agent_test_exe = executable(
     'unit/test_certificates_macos.cpp',  # A-1.11 (INT-2 handoff): existed unregistered on the branch;
                                           # macos_console_user.hpp already reachable via the agents/shared
                                           # include_directories entry below.
+    'unit/test_certificates_login_keychain.cpp',  # certificates.login_keychain: the pure keychain page mapping (certificates_keychain_page.hpp)
     'unit/test_passwd_lookup.cpp',       # #3406: bounded passwd resolution (agent-core seam). The
                                           # load-bearing case injects a NEVER-RETURNING lookup and asserts
                                           # the caller is released inside its budget -- the regression that
@@ -1619,10 +1620,10 @@ endif
 # SHARD J (the certificates plugin's heaviest pieces cases): tag [pieces_heavy], a DEDICATED shard
 # (agent_shard_j_tags), carved after H and ahead of I, G, E, F, D, A and B, which all carry ~[pieces_heavy], so
 # a [pieces_heavy] case runs in J only, whatever else it is tagged (each also carries [pieces], which I would
-# otherwise take). It holds the six cases that each read an object of exactly 16 MiB, one per ceiling (the file
-# leg, the scan, the keyed store, the PEM list, the Windows store page and the row rule), and the cases that
+# otherwise take). It holds the five cases that each read an object of exactly 16 MiB, one per ceiling (the file
+# leg, the scan, the keyed store, the Windows store page and the row rule), and the cases that
 # read a file through the file leg (tests/unit/test_certificates_discover_legs.cpp and the [file] cases of
-# tests/unit/test_certificates_discover.cpp): 24 cases. A new case that reads an object of 16 MiB, or that
+# tests/unit/test_certificates_discover.cpp): 23 cases. A new case that reads an object of 16 MiB, or that
 # reads a file in pieces, MUST carry [pieces_heavy] beside [pieces]. J is non-empty on every platform. The
 # per-leg figures, with their case counts and the commit they were measured at, belong in
 # docs/ci-architecture.md (paragraph on shard J) because they rot. Budget: at most 120 s standalone on the
@@ -2237,6 +2238,8 @@ if build_server
       'unit/server/fake_vendor/fake_vendor.cpp', # #9380: loopback fake vendor fixture (raw sockets + OpenSSL server) for the outbound transport tests
       'unit/server/fake_vendor/test_fake_vendor.cpp', # #9380: [fake_vendor] fixture self-tests (no PG)
       'unit/server/test_outbound_transport.cpp', # #9380: outbound transport over the fake vendor, [outbound_transport] (no PG)
+      'unit/server/test_outbound_tunnel.cpp', # outbound REST engine: the proxy CONNECT exchange over a socketpair, [outbound_tunnel] (no PG)
+      'unit/server/test_outbound_proxy.cpp', # outbound REST engine: the proxy setting, its credential header and the sign-in address rule, [outbound_proxy] (pure, no PG)
       'unit/server/test_outbound_tls.cpp', # outbound REST engine: TLS trust settings, [outbound_tls] (pure, no PG)
       'unit/server/test_outbound_client_identity.cpp', # outbound REST engine: client certificate and key file identity, [outbound_client_identity] (temp files, no PG)
       'unit/server/test_outbound_transport_partb.cpp', # #9380: outbound transport Part B (N-run timing and fault runs), hidden tag [outbound_transport_partb][.] (no PG)
@@ -7501,11 +7504,11 @@ test('certificates no key material lexical gate selftest',
   timeout: 60,
 )
 
-# The five certificate actions (discover, protocols, scan, walk, delete) run through one pipeline: no run_protocols_slice,
+# The six certificate actions (discover, login_keychain, protocols, scan, walk, delete) run through one pipeline: no run_protocols_slice,
 # ProtoCursor, protocols_trailer_row or cp1 spelling and no name of a reader outside the driver's legs exists under agents/,
 # and is_gap, trailer_row and status_source each have one definition in the certificate sources. `delete` has one act per
 # place (one store delete call in agent core, one delete-certificate argv, one unlink_at call), never names discover_carry,
-# and actions() lists exactly the five. The self-test plants each forbidden spelling, each second definition and each
+# and actions() lists exactly the six. The self-test plants each forbidden spelling, each second definition and each
 # second act and requires it be named.
 test('certificates one pipeline lexical gate',
   _python3_test,
