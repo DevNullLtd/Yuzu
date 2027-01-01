@@ -574,8 +574,7 @@ def blank(text):
 
 
 # The caches below, like blank's and scan's, are keyed on the full text value (str is immutable), so an edited file is a
-# new key and no answer can be stale. The self-tests re-read the whole tree hundreds of times with one file changed.
-@functools.lru_cache(maxsize=None)
+# new key and no answer can be stale. The self-tests re-check the whole tree hundreds of times with one file changed.
 def blank_core(text):
     """`blank` after the compiler's line splice: an identifier split by backslash-newline is one token to it."""
     return blank(re.sub(r"\\\r?\n", "", text))
