@@ -653,6 +653,40 @@ TEST_CASE("walk plan: the file-mount question is asked only of a mount the plan 
     CHECK(asked == std::vector<std::string>{"/", "/etc/a", "/etc/b"});
 }
 
+TEST_CASE("walk plan: a planning the stop ended is one walk_budget note and no unit", "[certificates_walk][plan]") {
+    yuzu::shared::MountTable table;
+    table.entries = {mount("/", "ext4", 1), mount("/data", "ext4", 2)};
+    const auto v = cw::volumes_of_table(table, fsr::Os::linux_os, {}, [] { return true; });
+    CHECK(v.units.empty());
+    const auto* note = note_named(v, "walk:mounts");
+    REQUIRE(note != nullptr);
+    CHECK(note->status.state == cd::CoverageState::partial);
+    CHECK(note->status.reason.view() == "walk_budget");
+    // the control: a stop that is never set plans the table
+    CHECK(unit_paths(cw::volumes_of_table(table, fsr::Os::linux_os, {}, [] { return false; })) ==
+          std::vector<std::string>{"/", "/data"});
+}
+
+TEST_CASE("walk plan: one step budget covers every rebuild of a walk", "[certificates_walk][plan]") {
+    yuzu::shared::MountTable table;
+    table.entries = {mount("/", "overlay", 1), mount("/etc/hosts", "ext4", 2)};
+    table.entries[0].super_options = "rw,lowerdir=/l,upperdir=/u,workdir=/w";
+    const auto is_file = [](const std::string& point) { return point == "/etc/hosts"; };
+    yuzu::shared::OverlayJudgeBudget spare;
+    REQUIRE(fsr::build_plan(table, "/", fsr::Os::linux_os, spare).valid);
+    const std::uint64_t one = yuzu::shared::kMaxOverlayJudgeSteps - spare.steps_left;
+    REQUIRE(one > 0);
+    // one plan's steps are enough for one plan, and not for the rebuild the file mount asks for
+    CHECK(unit_paths(cw::volumes_of_table(table, fsr::Os::linux_os, {}, {}, one)).size() == 2);
+    const auto refused = cw::volumes_of_table(table, fsr::Os::linux_os, is_file, {}, one);
+    CHECK(refused.units.empty());
+    const auto* note = note_named(refused, "walk:mounts");
+    REQUIRE(note != nullptr);
+    CHECK(note->status.reason.view() == "walk_budget");
+    CHECK(unit_paths(cw::volumes_of_table(table, fsr::Os::linux_os, is_file, {}, 2 * one)) ==
+          std::vector<std::string>{"/"});
+}
+
 TEST_CASE("walk plan: on macOS the data volume is pruned from /, user directories are left and Shared is read",
           "[certificates_walk][plan]") {
     const auto v = volumes_over({mount("/", "apfs", 1), mount("/System/Volumes/Data", "apfs", 2)}, fsr::Os::macos);

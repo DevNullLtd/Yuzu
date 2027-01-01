@@ -218,6 +218,25 @@ TEST_CASE("imprint volumes: a failed read, or a table that does not describe the
     CHECK(p.refusals.empty());
 }
 
+TEST_CASE("imprint volumes: a planning the stop ended, or one past the step bound, is not a plan",
+          "[imprint][volumes]") {
+    Mounts m;
+    m.add("/", "overlay", "0:50").add("/home", "ext4", "8:2");
+    auto table = m.table();
+    table.entries[0].super_options = "rw,lowerdir=/l,upperdir=/u,workdir=/w";
+    const ImprintPlan stopped = plan_posix(table, Os::linux_os, [] { return true; });
+    CHECK_FALSE(stopped.ok);
+    CHECK(stopped.units.empty());
+    const ImprintPlan past = plan_posix(table, Os::linux_os, {}, 1);
+    CHECK_FALSE(past.ok);
+    CHECK_FALSE(past.inventory_complete);
+    CHECK(past.units.empty());
+    // the control: the same table on the production bound is a plan
+    const ImprintPlan p = plan_posix(table, Os::linux_os, [] { return false; });
+    REQUIRE(p.ok);
+    CHECK(mount_paths(p) == Strs{"/", "/home"});
+}
+
 // ---- Windows ----
 
 namespace {

@@ -193,12 +193,14 @@ using scan::without_volume;
 /// The units and notes of a POSIX mount table, read through the shared plan. A unit whose root is in a user directory
 /// is no unit and a refused mount there gets no note (build_plan gives a local volume mounted at /Users/jsmith/Documents
 /// a unit of its own, and pruning entries cannot stop a root): the one `walk:user_directories` note covers both.
-/// nullopt, or a table that describes no root: one note and no unit.
-[[nodiscard]] inline WalkVolumes volumes_of(const std::optional<fsr::VolumePlan>& plan, fsr::Os os) {
+/// nullopt, or a table that describes no root: one note and no unit. `cut`: the planning was stopped or passed its step
+/// bound, so the note says a bound of the walk and not an unread table.
+[[nodiscard]] inline WalkVolumes volumes_of(const std::optional<fsr::VolumePlan>& plan, fsr::Os os, bool cut = false) {
     WalkVolumes v;
     v.os = os;
     if (!plan || !plan->valid) {
-        v.notes.push_back({"walk:mounts", {cd::CoverageState::inaccessible, "read_failed"}});
+        v.notes.push_back({"walk:mounts", cut ? cd::SourceStatus{cd::CoverageState::partial, "walk_budget"}
+                                               : cd::SourceStatus{cd::CoverageState::inaccessible, "read_failed"}});
     } else {
         bool dropped = plan->volumes_dropped != 0;
         for (const fsr::Unit* tree : fsr::trees(*plan)) { // every tree of a container is a disk source of its own
@@ -243,13 +245,16 @@ using scan::without_volume;
 /// until it holds none, and the unit that holds the file reads it like any other file. A mount the plan refuses is never
 /// asked about and stays in the table: its note and its prune are what keep the walk off it.
 ///
-/// `stop` (when set) ends the planning: a stopped plan is no plan, so the one note and no unit.
+/// `stop` (when set) ends the planning, and `steps` bounds the overlay judging of the whole walk, every rebuild
+/// together: a stopped or over-budget plan is no plan, so the one note and no unit.
 [[nodiscard]] inline WalkVolumes volumes_of_table(const std::optional<yuzu::shared::MountTable>& table, fsr::Os os,
                                                   const std::function<bool(const std::string& mount_point)>& is_file_mount = {},
-                                                  const std::function<bool()>& stop = {}) {
+                                                  const std::function<bool()>& stop = {},
+                                                  std::uint64_t steps = yuzu::shared::kMaxOverlayJudgeSteps) {
     std::optional<fsr::VolumePlan> plan;
+    yuzu::shared::OverlayJudgeBudget budget{.steps_left = steps, .stop = stop};
     if (table && table->malformed == 0) {
-        plan = fsr::build_plan(*table, "/", os, stop);
+        plan = fsr::build_plan(*table, "/", os, budget);
         if (os == fsr::Os::linux_os && is_file_mount) {
             yuzu::shared::MountTable kept = *table;
             std::set<std::string> asked;
@@ -264,11 +269,11 @@ using scan::without_volume;
                         dropped = true;
                     }
                 if (dropped)
-                    plan = fsr::build_plan(kept, "/", os, stop);
+                    plan = fsr::build_plan(kept, "/", os, budget);
             }
         }
     }
-    return volumes_of(plan, os);
+    return volumes_of(plan, os, budget.cut);
 }
 
 // ---- Windows: the drives and the profile list, judged whole ----
