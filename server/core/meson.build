@@ -756,6 +756,7 @@ yuzu_server_core_lib = static_library(
     'src/outbound_request_definition.cpp', # outbound REST engine (PR 1.1b): request definition validation (pure leaf; callers: response evaluator, pack loader, request renderer, credential injector)
     'src/outbound_render.cpp', # outbound REST engine (PR 1.1c-1): request renderer and variable digest bytes (pure leaf, no caller yet)
     'src/outbound_retry_after.cpp', # outbound REST engine (PR 1.1c-1): Retry-After delta and HTTP-date reading, horizon (pure leaf, no caller yet)
+    'src/outbound_conditions.cpp', # outbound REST engine: response conditions, true, false or doubt (pure leaf)
     'src/outbound_outcome_rules.cpp', # outbound REST engine (PR 1.1c-2): response evaluator and extraction (pure leaf, no caller yet)
     'src/outbound_pack.cpp', # outbound REST engine (PR 1.2): pack format v1 parser and loader (pure; server.cpp calls it at boot)
     'src/outbound_connection.cpp', # outbound REST engine (PR 1.3): connection types and write validation (pure; caller: the connection store)
@@ -766,6 +767,8 @@ yuzu_server_core_lib = static_library(
     'src/outbound_circuit_breaker.cpp', # outbound REST engine (PR 2.2): per-connection circuit breaker (in memory, no I/O; caller: the sender)
     'src/outbound_submitter_authority.cpp', # outbound REST engine (PR 1.8): the send-time submitter check (caller: the sender wiring)
     'src/outbound_submitter_authority_reads.cpp', # outbound REST engine (PR 1.8): the production reads behind that check (caller: server.cpp)
+    'src/outbound_submit_batch.cpp', # outbound REST engine: many submits in one call, shape, runner and answer (callers: outbound_request_routes.cpp, mcp_tools_outbound.cpp)
+    'src/outbound_submit_batch_ticket.cpp', # outbound REST engine: the approval ticket of a batch (caller: mcp_server.cpp)
     'src/outbound_submit_ticket.cpp', # outbound REST engine (PR 1.8): MCP submit arguments, approval ticket subject and gate checks (callers: mcp_server.cpp, mcp_tools_outbound.cpp)
     'src/app_shell.cpp',
     'src/enrolment_render.cpp', # Groups and enrolment page: pure enrolment fragment renderers

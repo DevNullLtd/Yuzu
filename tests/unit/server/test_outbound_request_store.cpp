@@ -33,6 +33,7 @@
 #include <chrono>
 #include <cstdint>
 #include <format>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -1147,6 +1148,38 @@ TEST_CASE("request store[pg]: has_room follows the global count and byte caps",
         g.sql(bulk_insert(kMaxQueuedRequests / 5, "pending", 1, "s" + std::to_string(i)));
     CHECK(error_of(g.store->has_room("alice", 1)) == Err::QueueFull);
     CHECK(g.count() == std::to_string(kMaxQueuedRequests));
+}
+
+TEST_CASE("request store[pg]: has_room for several requests asks the three caps together",
+          "[pg][outbound_request][outbound_submit][outbound_batch]") {
+    // The submitter's own cap: room for three more.
+    Fixture f;
+    f.sql(bulk_insert(kMaxQueuedPerSubmitter - 3, "pending", 1, "alice"));
+    CHECK(f.store->has_room("alice", 3, 3).value());
+    CHECK(error_of(f.store->has_room("alice", 4, 4)) == Err::QueueFull);
+    CHECK(error_of(f.store->has_room("alice", 5, 5)) == Err::QueueFull);
+    CHECK(f.store->has_room("alice", 0, 0).value());
+    // Another submitter has all of its own room.
+    CHECK(f.store->has_room("bob", 5, 5).value());
+    // The global request cap.
+    Fixture g;
+    for (int i = 0; i < 5; ++i)
+        g.sql(bulk_insert((kMaxQueuedRequests - 3) / 5, "pending", 1, "s" + std::to_string(i)));
+    g.sql(bulk_insert((kMaxQueuedRequests - 3) % 5, "pending", 1, "rest"));
+    CHECK(g.store->has_room("alice", 3, 3).value());
+    CHECK(error_of(g.store->has_room("alice", 4, 4)) == Err::QueueFull);
+    // The byte cap counts the bytes of all of them together.
+    Fixture h;
+    h.sql(bulk_insert(1, "pending", kMaxQueuedBytes - 100, "other"));
+    CHECK(h.store->has_room("alice", 100, 5).value());
+    CHECK(error_of(h.store->has_room("alice", 101, 5)) == Err::QueueFull);
+    // A request count or a byte count past the figure the cap is stored in cannot wrap round.
+    constexpr auto kHuge = std::numeric_limits<std::int64_t>::max();
+    CHECK(error_of(h.store->has_room("alice", 1, kHuge)) == Err::QueueFull);
+    CHECK(error_of(h.store->has_room("alice", kHuge, 1)) == Err::QueueFull);
+    CHECK(error_of(f.store->has_room("alice", 1, kHuge)) == Err::QueueFull);
+    CHECK(error_of(f.store->has_room("alice", 1, -1)) == Err::BadVariables);
+    CHECK(error_of(f.store->has_room("alice", -1, 1)) == Err::BadVariables);
 }
 
 TEST_CASE("request store[pg]: a commit that fails after the insert is outcome_unknown",
