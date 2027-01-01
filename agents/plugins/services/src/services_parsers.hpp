@@ -486,8 +486,9 @@ struct LaunchdListResult {
     // structurally untrustworthy (a missing/garbled header row, or zero
     // lines at all despite a clean exit) -- governance A0 round-4, CA-1: a
     // truncated/corrupted `launchctl list` capture must never be reported as
-    // a genuine "0 services" answer. `services`/`total_seen` are always 0
-    // when this is true. The CALLER (services_plugin.cpp's do_list) must
+    // a genuine "0 services" answer. Also true for a damaged row (no label, a
+    // tab in it, or a PID that is neither "-" nor a number): the other rows
+    // stay in `services`, and a header failure leaves it empty. The CALLER (services_plugin.cpp's do_list) must
     // check this and report a degraded status, the same discipline as the
     // existing runner-failure path (forward_list_degrade).
     bool malformed{false};
@@ -538,7 +539,14 @@ inline LaunchdListResult parse_launchctl_list(std::string_view output, bool runn
     if (raw.malformed)
         return result; // caller must report a degraded status, never "0 services"
 
-    for (auto& row : raw.rows) {
+    for (std::size_t i = 0; i < raw.rows.size(); ++i) {
+        auto& row = raw.rows[i];
+        // A damaged row may be the job a caller is looking for, so the list is not complete.
+        if (row.label.empty() || row.label.find('\t') != std::string::npos ||
+            (!row.pid && !lines[i + 1].starts_with("-\t"))) {
+            result.malformed = true;
+            continue;
+        }
         // Guard the label before it is ever trusted into the pipe-delimited
         // protocol or used as a startup_type_for() join key.
         if (!is_safe_service_name(row.label))

@@ -281,6 +281,21 @@ TEST_CASE("services: parse_launchctl_list on a preamble/garbled header line repo
     CHECK(result.malformed);
 }
 
+TEST_CASE("services: parse_launchctl_list reports a damaged row as malformed",
+          "[services][macos]") {
+    // Cut after each column, a PID that is not one, and a fourth column.
+    for (const char* damaged : {"com.apple.cut\n", "123\t0\n", "123\t0\t\n", "1x\t0\tcom.a\n",
+                                "\t0\tcom.a\n", "1\t0\tcom.a\tb\n"}) {
+        CAPTURE(damaged);
+        const auto result = parse_launchctl_list(
+            std::string{"PID\tStatus\tLabel\n-\t0\tcom.apple.ok\n"} + damaged, false);
+        CHECK(result.malformed);
+        REQUIRE(result.services.size() == 1);
+        CHECK(result.services[0].label == "com.apple.ok");
+        CHECK(result.total_seen == 1);
+    }
+}
+
 // ── is_safe_service_name ─────────────────────────────────────────────────────
 
 TEST_CASE("services: is_safe_service_name accepts the documented character set",
