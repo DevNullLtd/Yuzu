@@ -443,6 +443,15 @@ inline void group_by_container(std::vector<Unit>& units) {
     return yuzu::shared::sha256_hex(buf).substr(0, 16);
 }
 
+/// Sorts the refused rows and keeps one per mount point and reason: two shares at one point are one row, a second
+/// reason there is its own.
+inline void one_row_per_point_and_reason(std::vector<Refused>& refused) {
+    const auto point_and_reason = [](const Refused& r) { return std::tie(r.mount_point, r.reason); };
+    std::ranges::sort(refused, {}, point_and_reason);
+    const auto repeated = std::ranges::unique(refused, {}, point_and_reason);
+    refused.erase(repeated.begin(), repeated.end());
+}
+
 } // namespace detail
 
 /// Covers the trees only: mount point, label, root field and fstype of each, in order. A tree that is not walked adds
@@ -982,11 +991,7 @@ firmlink_probe_for(std::string_view root, const yuzu::shared::MountTable& table)
         }
         plan.units.push_back(std::move(u));
     }
-    // one row per mount point and reason: two shares at one point are one row, a second reason there is its own
-    const auto point_and_reason = [](const Refused& r) { return std::tie(r.mount_point, r.reason); };
-    std::ranges::sort(refused, {}, point_and_reason);
-    const auto repeated = std::ranges::unique(refused, {}, point_and_reason);
-    refused.erase(repeated.begin(), repeated.end());
+    detail::one_row_per_point_and_reason(refused);
 
     // The cap: units first, then refused rows; whatever does not fit is counted.
     if (plan.units.size() > kMaxVolumes) {

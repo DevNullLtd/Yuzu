@@ -556,6 +556,16 @@ TEST_CASE("file_search volumes: with no verified pair the data tree leaves out t
     CHECK(full_tree.respelled.empty());
 }
 
+// On the row rule itself: no mount table found gives one point two reasons.
+TEST_CASE("file_search volumes: two reasons at one mount point both keep their row", "[file_search][file_search_volumes]") {
+    std::vector<fsr::Refused> rows{{"/mnt", "nfs4", fsr::Reason::network_mount},
+                                   {"/mnt", "tmpfs", fsr::Reason::fstype_not_allowed},
+                                   {"/mnt", "cifs", fsr::Reason::network_mount}};
+    fsr::detail::one_row_per_point_and_reason(rows);
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0].reason != rows[1].reason);
+}
+
 TEST_CASE("file_search volumes: a root typed in another case answers only for the mounts the type rules admit",
           "[file_search][file_search_volumes]") {
     Mounts m = boot_container();
