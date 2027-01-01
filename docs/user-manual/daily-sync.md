@@ -802,7 +802,7 @@ this is the agent's side.
   (`systemd-journald`, say) or an alias of that unit, with or without `.service`: on Debian and
   Ubuntu the SSH server's unit is `ssh.service`, and `sshd` reads its state while that unit is
   enabled. A name ending in another unit type suffix (`.socket`, `.timer` and so on) is that unit
-  and is never completed with `.service`. systemd holds the alias only for an enabled unit, so list
+  and is never completed with `.service`, so it reads `not_found`. systemd holds the alias only for an enabled unit, so list
   `ssh` where the server is started by `ssh.socket`. The plugin asks `systemctl show` for the names
   of each watched unit. A name `systemctl` cannot be asked about (a space or `$`, a template such as
   `getty@`, a leading `@`) is compared with the listed unit names only. macOS: the exact launchd
