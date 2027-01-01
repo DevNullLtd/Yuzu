@@ -1458,7 +1458,7 @@ TEST_CASE("outbound pack import[pg]: a custom role that holds OutboundPack:Write
     CHECK(fx.h.audit_log[0].result == "denied");
     CHECK(fx.h.audit_log[0].detail == std::string{kRbacAdminGateDeniedAuditReason});
 
-    fx.h.make_caller_admin(/*rbac_on=*/true);
+    REQUIRE(fx.h.rbac->assign_role({"user", fx.h.session_user, "Administrator"}).has_value());
     fx.h.audit_log.clear();
     CHECK(fx.import_pack()->status == 201);
     CHECK(fx.imports == 1);
@@ -1477,7 +1477,8 @@ TEST_CASE("outbound pack import[pg]: with RBAC off a plain user is refused and a
     REQUIRE(fx.h.audit_log.size() == 1);
     CHECK(fx.h.audit_log[0].result == "denied");
 
-    fx.h.make_caller_admin(/*rbac_on=*/false);
+    REQUIRE(fx.h.rbac->set_local_role(fx.h.session_user, auth::Role::admin).kind ==
+            LocalRoleChangeResult::Kind::kChanged);
     fx.h.audit_log.clear();
     CHECK(fx.import_pack()->status == 201);
     CHECK(fx.imports == 1);
