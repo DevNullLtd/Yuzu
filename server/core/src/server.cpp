@@ -3861,7 +3861,8 @@ public:
                           "counter");
         metrics_.describe("yuzu_server_token_issuance_bearer_admin_ineligible_total",
                           "Bearer-token creates refused because the calling token may not carry "
-                          "SSO administrator authority and the requested token could.",
+                          "SSO administrator authority and the requested token could (with the "
+                          "authority switched off, any oidc: token with no scope or MCP tier).",
                           "counter");
         metrics_.describe("yuzu_server_token_cache_size",
                           "Distinct API tokens currently held in the validate_token cache",
