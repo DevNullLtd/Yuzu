@@ -1035,8 +1035,10 @@ TEST_CASE("file_search posix: a share's Data spelling is named only where it is 
     fs::create_directories(tmp.path);
     const std::string top = fs::canonical(tmp.path).string(); // under /private, which the Data volume holds
     const std::string data = "/System/Volumes/Data";
-    for (const bool listed : {true, false}) {
-        CAPTURE(listed);
+    // case bit 0: the directory is there; bit 1: a partly verified firmlink list, no pair of which covers the share
+    for (const int variant : {0, 1, 2, 3}) {
+        const bool listed = (variant & 1) == 0;
+        CAPTURE(listed, variant);
         const std::string name = listed ? "/share" : "/gone";
         if (listed)
             fs::create_directories(top + name + "/inner");
@@ -1044,7 +1046,10 @@ TEST_CASE("file_search posix: a share's Data spelling is named only where it is 
         m.add("/", "apfs", "1:1", "/", "/dev/disk3s1s1")
             .add(data, "apfs", "1:5", "/", "/dev/disk3s5")
             .add(top + name, "nfs4", "0:9", "/", "nas:/x");
-        const VolumePlan plan = build_plan(m.table(), data + top, Os::macos);
+        auto table = m.table();
+        if (variant >= 2)
+            table.firmlinks = std::vector<yuzu::shared::Firmlink>{{"/Users", "Users"}};
+        const VolumePlan plan = build_plan(table, data + top, Os::macos);
         REQUIRE(plan.units.size() == 1);
         const Unit& unit = plan.units[0];
         CHECK(unit.answered.empty());

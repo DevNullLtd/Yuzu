@@ -768,7 +768,10 @@ TEST_CASE("file_search volumes: a refused mount that only the twin rule keeps fr
         .add("/Volumes/a/EFI", "apfs", "9:6", "/", "/dev/disk6s1");
     // on a volume that ignores case /Volumes/A/efi is the msdos mount, so it is refused as on a whole-disk search
     const Rows efi{{"/Volumes/A/EFI", fsr::Reason::fstype_not_allowed}};
-    for (const std::string root : {"/Volumes/A/efi", "/Volumes/A/efi/", "/Volumes/A/efi/sub"}) {
+    const std::string data = "/System/Volumes/Data"; // the same three, and each spelled through the Data volume
+    for (const std::string& root : {std::string{"/Volumes/A/efi"}, std::string{"/Volumes/A/efi/"},
+                                    std::string{"/Volumes/A/efi/sub"}, data + "/Volumes/A/efi",
+                                    data + "/Volumes/A/efi/", data + "/Volumes/A/efi/sub"}) {
         for (const auto& table : tables_of(m, root, Os::macos)) {
             CAPTURE(root);
             const VolumePlan p = build_plan(table, root, Os::macos);
@@ -800,7 +803,17 @@ TEST_CASE("file_search volumes: of two refused spellings of one length the row n
         CHECK(row(data + "/mnt/x") == Rows{{"/mnt/x", fsr::Reason::fstype_not_allowed}});
         CHECK(row(data + "/mnt/X/sub") == Rows{{"/mnt/X", fsr::Reason::fstype_not_allowed}});
         CHECK(row("/Volumes/T/efi") == Rows{{"/Volumes/T/EFI", fsr::Reason::fstype_not_allowed}});
+        CHECK(row(data + "/mnt/X/") == Rows{{"/mnt/X", fsr::Reason::fstype_not_allowed}});
+        CHECK(row("/Volumes/T/efi/") == Rows{{"/Volumes/T/EFI", fsr::Reason::fstype_not_allowed}});
     }
+#if defined(__APPLE__)
+    // a decomposed root is neither listed spelling byte for byte: the first in byte order is named
+    Mounts m = boot_container();
+    m.add("/mnt/\xC3\xA9", "exfat", "9:8", "/", "/dev/disk8s1").add("/mnt/\xC3\x89", "exfat", "9:9", "/", "/dev/disk9s1");
+    const std::string nfd = data + "/mnt/e\xCC\x81";
+    CHECK(rows_of(build_plan(m.table(), nfd, Os::macos)) ==
+          Rows{{"/mnt/\xC3\x89", fsr::Reason::fstype_not_allowed}});
+#endif
 }
 
 #if defined(__APPLE__)
