@@ -631,6 +631,21 @@ ResultSetStore::matching_parent_members(const std::string& id, const std::string
                 PQerrorMessage(conn));
             return false;
         }
+        // Bytewise verification can scan the entire membership table. Cap each statement
+        // in this snapshot at 30 s, retaining tighter session limits. PostgreSQL treats
+        // zero as unlimited and LEAST ignores NULL. Local scope ends on commit or rollback.
+        const auto bound = pg::exec_params(
+            conn,
+            "SELECT pg_catalog.set_config('statement_timeout', LEAST(NULLIF(EXTRACT(EPOCH FROM "
+            "pg_catalog.current_setting('statement_timeout')::interval) * 1000, 0), "
+            "30000)::integer::text, true)",
+            std::vector<std::string>{});
+        if (bound.status() != PGRES_TUPLES_OK || PQntuples(bound.get()) != 1 ||
+            PQgetisnull(bound.get(), 0, 0)) {
+            spdlog::error("ResultSetStore: could not bound parent intersection statements: {}",
+                          PQerrorMessage(conn));
+            return false;
+        }
         // Check the same database and B-tree schema that will produce these durable members.
         // A separate lease could check another host after failover.
         const auto facts = pg::read_collation_facts(conn, "result_set_store");
