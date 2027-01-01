@@ -184,7 +184,7 @@ struct CoverageEnvelope {
     std::string load_unchecked;
 
     void add_gap(Gap g) {
-        if (gaps.size() < kMaxGaps)
+        if (gap_list_takes(gaps, kMaxGaps, g.cause))
             gaps.push_back(std::move(g));
         else
             ++gaps_dropped;

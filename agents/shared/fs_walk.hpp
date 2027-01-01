@@ -562,7 +562,7 @@ struct OrderedResult {
     Stop stop{Stop::complete}; // complete, budget_time, budget_entries or section_rows only
     yuzu::shared::file_search::Position position; // the last completed point
     std::vector<OrderedGap> gaps;
-    std::size_t gaps_dropped{0}; // gaps past kMaxOrderedGaps, counted not kept
+    std::size_t gaps_dropped{0}; // gaps the list did not take (gap_list_takes), counted not kept
     std::vector<SkippedLink> links;  // skipped links and special entries, only when asked (at most kMaxOrderedLinks)
     std::size_t links_dropped{0};    // those past kMaxOrderedLinks, counted not kept
     WalkStats stats;
@@ -699,7 +699,7 @@ private:
     }
 
     void add_gap(std::string path, Cause c) {
-        if (out_.gaps.size() < kMaxOrderedGaps)
+        if (yuzu::shared::file_search::gap_list_takes(out_.gaps, kMaxOrderedGaps, c))
             out_.gaps.push_back({std::move(path), c});
         else
             ++out_.gaps_dropped;
@@ -1130,8 +1130,8 @@ private:
  * is non-zero and differs from the root listing's non-zero dev is an other_device gap and none of its
  * entries is visited. A
  * directory deeper than limits.max_depth (capped at file_search::kMaxPositionDepth, the deepest a
- * Position can name) is a depth gap; its entry is still visited. Gaps are capped at kMaxOrderedGaps,
- * further ones counted in gaps_dropped.
+ * Position can name) is a depth gap; its entry is still visited. Gaps are capped at kMaxOrderedGaps
+ * (the first of each cause is kept past it), further ones counted in gaps_dropped.
  *
  * BUDGETS. fs.now() >= deadline is checked before every listing AND before every entry's visit (one
  * clock read per entry: a visitor may be slow and a 50,000-entry flat listing must not carry a slice

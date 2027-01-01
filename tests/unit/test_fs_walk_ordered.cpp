@@ -1326,6 +1326,23 @@ TEST_CASE("walk_ordered: gaps past kMaxOrderedGaps are counted and no file is ev
     CHECK(r.fs.total_opens == 0);
 }
 
+TEST_CASE("walk_ordered: past kMaxOrderedGaps the first gap of each cause is still kept",
+          "[fs_walk][walk_ordered][file_search]") {
+    Rig r;
+    std::vector<DirEntry> es;
+    for (std::size_t i = 0; i < kMaxOrderedGaps + 5; ++i)
+        es.push_back(M("m" + std::to_string(i)));
+    es.push_back(D("zz"));
+    r.dir("/r", std::move(es));
+
+    const auto res = slice(r, {}, {});
+
+    REQUIRE(res.gaps.size() == kMaxOrderedGaps + 1);
+    CHECK(res.gaps.back().path == "/r/zz");
+    CHECK(res.gaps.back().cause == Cause::dir_unreadable);
+    CHECK(res.gaps_dropped == 5);
+}
+
 // ---- listing cause, the second row cap, and faults on the resume path ----
 
 TEST_CASE("walk_ordered: a refused listing reports its cause, any other failure stays dir_unreadable",

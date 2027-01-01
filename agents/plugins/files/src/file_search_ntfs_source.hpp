@@ -255,7 +255,7 @@ private:
     }
 
     void add_gap(std::string path, fsr::GapCause cause) {
-        if (out_.walk.gaps.size() < fsw::kMaxOrderedGaps)
+        if (fsr::gap_list_takes(out_.walk.gaps, fsw::kMaxOrderedGaps, cause))
             out_.walk.gaps.push_back({std::move(path), cause});
         else
             ++out_.walk.gaps_dropped;

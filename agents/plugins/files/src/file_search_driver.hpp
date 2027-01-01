@@ -373,10 +373,10 @@ enum class VersionVerdict {
 }
 
 /// The ONE gap rule, for the worker's own list and the pool thread's envelope alike: a gap whose path fits
-/// is kept up to fsr::kMaxGaps; any other is counted in `dropped`, never emitted.
+/// is kept as fsr::gap_list_takes says; any other is counted in `dropped`, never emitted.
 inline void add_bounded_gap(std::vector<fsr::Gap>& gaps, std::size_t& dropped, std::string path,
                             fsr::GapCause cause) {
-    if (!gap_path_fits(path) || gaps.size() >= fsr::kMaxGaps)
+    if (!gap_path_fits(path) || !fsr::gap_list_takes(gaps, fsr::kMaxGaps, cause))
         ++dropped;
     else
         gaps.push_back({std::move(path), cause});
