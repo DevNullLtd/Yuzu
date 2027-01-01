@@ -54353,8 +54353,11 @@ TEST_CASE("MCP create_result_set_from_inventory_query: a failed continuation lea
     using Fault = yuzu::test::ParentReadFault;
     const auto fault =
         GENERATE(Fault::Continuation, Fault::StaleOrdering, Fault::CatalogPermission,
-                 Fault::SilentOmission, Fault::Vanished);
-    if (fault == Fault::Vanished)
+                 Fault::SilentOmission, Fault::Vanished, Fault::MissingPayload);
+    CAPTURE(fault);
+    if (fault == Fault::MissingPayload)
+        yuzu::test::lose_inventory_payload(store.dsn());
+    else if (fault == Fault::Vanished)
         yuzu::test::hide_parent_in_paging_snapshot(store.dsn());
     else if (fault == Fault::CatalogPermission)
         yuzu::test::deny_parent_catalog_read(store.dsn(), store.pool());
@@ -54368,7 +54371,7 @@ TEST_CASE("MCP create_result_set_from_inventory_query: a failed continuation lea
     McpTestServer ts;
     ts.result_set_store_for_test = store.get();
     ts.inventory_store_for_test = &inventory;
-    if (fault == Fault::CatalogPermission)
+    if (fault == Fault::CatalogPermission || fault == Fault::MissingPayload)
         ts.audit_throw_action_result_ = "result_set.create|failure";
     ts.start();
     auto request = nlohmann::json::parse(
@@ -54383,6 +54386,10 @@ TEST_CASE("MCP create_result_set_from_inventory_query: a failed continuation lea
         const auto denials = mcp_audit_details(ts, "result_set.access|denied");
         REQUIRE(denials.size() == 1);
         CHECK(denials.front().starts_with("not found or not owned correlation_id="));
+    } else if (fault == Fault::MissingPayload) {
+        CHECK(body["error"]["message"] == "inventory store degraded");
+        CHECK(body["error"]["data"]["retry_after_ms"] == 5000);
+        CHECK(body["error"]["data"].at("audit_persisted") == false);
     } else if (fault == Fault::CatalogPermission) {
         CHECK(body["error"]["message"] == "RESULT_SET_CATALOG_PERMISSION_DENIED");
         const auto& detail = body["error"]["data"];

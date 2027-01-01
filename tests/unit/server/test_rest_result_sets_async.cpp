@@ -4565,8 +4565,11 @@ TEST_CASE("from-inventory-query: a failed continuation does not create a partial
     using Fault = yuzu::test::ParentReadFault;
     const auto fault =
         GENERATE(Fault::Continuation, Fault::StaleOrdering, Fault::CatalogPermission,
-                 Fault::SilentOmission, Fault::Vanished);
-    if (fault == Fault::Vanished)
+                 Fault::SilentOmission, Fault::Vanished, Fault::MissingPayload);
+    CAPTURE(fault);
+    if (fault == Fault::MissingPayload)
+        yuzu::test::lose_inventory_payload(db.dsn());
+    else if (fault == Fault::Vanished)
         yuzu::test::hide_parent_in_paging_snapshot(db.dsn());
     else if (fault == Fault::CatalogPermission)
         yuzu::test::deny_parent_catalog_read(db.dsn(), pool);
@@ -4577,7 +4580,7 @@ TEST_CASE("from-inventory-query: a failed continuation does not create a partial
     else
         yuzu::test::fail_on_second_result_page(db.dsn());
 
-    if (fault == Fault::CatalogPermission)
+    if (fault == Fault::CatalogPermission || fault == Fault::MissingPayload)
         h.throw_on_audit_action = "result_set.create";
     int status = 0;
     auto request = nlohmann::json::parse(
@@ -4591,6 +4594,10 @@ TEST_CASE("from-inventory-query: a failed continuation does not create a partial
         CHECK(h.audits.back().action == "result_set.access");
         CHECK(h.audits.back().result == "denied");
         CHECK(h.audits.back().detail == "not found or not owned");
+    } else if (fault == Fault::MissingPayload) {
+        CHECK(body["error"]["message"] == "inventory store degraded");
+        CHECK(body["error"]["retry_after_ms"] == 5000);
+        CHECK(h.last_sec_audit_failed == "true");
     } else if (fault == Fault::CatalogPermission) {
         CHECK(body["error"]["message"] == "RESULT_SET_CATALOG_PERMISSION_DENIED");
         const auto& detail = body["error"];

@@ -106,7 +106,27 @@ inline void check_child_insert_rollback(const std::string& dsn, const std::strin
     CHECK(std::string_view{PQgetvalue(rows.get(), 0, 1)} == "t");
 }
 
-enum class ParentReadFault { Continuation, StaleOrdering, CatalogPermission, SilentOmission, Vanished };
+enum class ParentReadFault {
+    Continuation, StaleOrdering, CatalogPermission, SilentOmission, Vanished, MissingPayload
+};
+
+/// In this disposable database a single device changes its key between the
+/// inventory key scan and payload join. All other candidates still match.
+inline void lose_inventory_payload(const std::string& dsn) {
+    yuzu::server::pg::PgConn conn{PQconnectdb(dsn.c_str())};
+    REQUIRE(PQstatus(conn.get()) == CONNECTION_OK);
+    yuzu::server::pg::PgResult result{PQexec(conn.get(), R"sql(
+        ALTER TABLE inventory_store.inventory_data RENAME TO source_data;
+        CREATE SEQUENCE inventory_store.key_version;
+        CREATE VIEW inventory_store.inventory_data AS
+        SELECT CASE WHEN agent_id = 'device-999'
+                    THEN agent_id || '-' || nextval('inventory_store.key_version')
+                    ELSE agent_id END AS agent_id, plugin, data_json, collected_at
+          FROM inventory_store.source_data
+    )sql")};
+    INFO(PQresultErrorMessage(result.get()));
+    REQUIRE(result.ok());
+}
 
 /// The initial request lookup sees the parent. The read-only paging snapshot sees
 /// an absent header, just as it would after a deletion between the two operations.

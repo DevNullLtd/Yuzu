@@ -20937,12 +20937,13 @@ McpServer::HandlerFn McpServer::build_handler(
                     iq, inventory_read::effective_agent_set(gate.scope, std::string()), nullptr,
                     &read_info);
                 if (!records_raw) {
-                    (void)audit_fn(req, "result_set.create", "failure", "ResultSet", "",
-                                   "reason=store_degraded source_kind=inventory_query");
+                    const bool audit_ok = yuzu::server::detail::try_persist_audit(
+                        audit_fn, req, "result_set.create", "failure", "ResultSet", "",
+                        "reason=store_degraded source_kind=inventory_query");
                     res.set_content(
                         a4_error(kInternalError, "inventory store degraded",
                                  "retry once the server reports ready",
-                                 /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs),
+                                 /*retry_after_ms=*/mcp::kMcpStoreFaultRetryMs, {}, audit_ok),
                         "application/json");
                     return;
                 }
