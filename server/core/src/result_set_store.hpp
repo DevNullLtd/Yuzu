@@ -374,9 +374,10 @@ public:
                     const authz::VisibleSet& visible = std::nullopt);
     /// Intersect an already authorized, materialized parent with scoped inventory candidates.
     /// The caller separates matched members from evidence used only for completeness.
-    /// The transaction checks the database collation before paging. OrderingUnavailable
-    /// reports a refused ordering check. A catalog permission error returns CatalogPermissionDenied;
-    /// other catalog errors or a failed page return DbError. Each failure discards the entire result.
+    /// One read-only snapshot covers the collation check, indexed pages and an independent
+    /// bytewise check of the exact intersection for nonempty candidate sets. OrderingUnavailable
+    /// reports a refused ordering check, invalid ID or coverage disagreement. A catalog permission
+    /// error returns CatalogPermissionDenied. Other SQL errors return DbError. No partial results.
     std::expected<std::vector<std::string>, ResultSetError>
     matching_parent_members(const std::string& id, std::unordered_set<std::string> candidates);
 

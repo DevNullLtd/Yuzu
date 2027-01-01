@@ -1417,6 +1417,25 @@ TEST_CASE("ResultSetStore: inventory parent intersection spans keyset pages",
         REQUIRE_FALSE(intersection);
         CHECK(intersection.error() == ResultSetError::OrderingUnavailable);
     }
+    SECTION("a false empty page is independently checked") {
+        exec_sql(db.dsn(), R"sql(
+            ALTER TABLE result_set_store.result_set_members RENAME TO source_members;
+            CREATE VIEW result_set_store.result_set_members AS
+            SELECT * FROM result_set_store.source_members
+            WHERE position('ORDER BY device_id' in current_query()) = 0
+        )sql");
+        const auto intersection = store.matching_parent_members(parent->id, {"device-0000"});
+        REQUIRE_FALSE(intersection);
+        CHECK(intersection.error() == ResultSetError::OrderingUnavailable);
+    }
+    SECTION("an empty candidate filter and a genuine miss both succeed") {
+        for (const auto& filter : {std::unordered_set<std::string>{},
+                                   std::unordered_set<std::string>{"outside-parent"}}) {
+            const auto intersection = store.matching_parent_members(parent->id, filter);
+            REQUIRE(intersection);
+            CHECK(intersection->empty());
+        }
+    }
     SECTION("a different candidate at the same cardinality is not a valid intersection") {
         exec_sql(db.dsn(), R"sql(
             ALTER TABLE result_set_store.result_set_members RENAME TO source_members;

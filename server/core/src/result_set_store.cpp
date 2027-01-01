@@ -21,10 +21,10 @@
 #include <cerrno>
 #include <cstdlib>
 #include <format>
-#include <iterator>
 #include <limits>
 #include <random>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 
 namespace yuzu::server {
@@ -639,6 +639,22 @@ ResultSetStore::matching_parent_members(const std::string& id,
             failure = ResultSetError::OrderingUnavailable;
             return false;
         }
+        const auto inconsistent = [&failure]() {
+            spdlog::warn("ResultSetStore: parent intersection refused: inconsistent membership coverage");
+            failure = ResultSetError::OrderingUnavailable;
+            return false;
+        };
+        // pg::to_text_array drops embedded NULs. Reject them before either read so
+        // the two queries cannot agree on a different set of candidate IDs.
+        for (const auto& candidate : *filter) {
+            if (candidate.empty() || candidate.contains('\0'))
+                return inconsistent();
+        }
+
+        // Views refer only to the immutable filter, which outlives both reads. No
+        // duplicate page can keep the loop running past the candidate population.
+        std::unordered_set<std::string_view> indexed;
+        indexed.reserve(filter->size());
         std::string cursor;
         do {
             // Even with zero matches, verify the membership table is readable (#4306).
@@ -646,10 +662,41 @@ ResultSetStore::matching_parent_members(const std::string& id,
                                           /*check_existence=*/false);
             if (!page)
                 return false;
-            matches.insert(matches.end(), std::make_move_iterator(page->device_ids.begin()),
-                           std::make_move_iterator(page->device_ids.end()));
+            for (auto& device : page->device_ids) {
+                const auto it = filter->find(device);
+                if (it == filter->end() || !indexed.insert(*it).second)
+                    return inconsistent();
+                matches.push_back(std::move(device));
+            }
             cursor = std::move(page->next_cursor);
         } while (!cursor.empty());
+        if (filter->empty())
+            return true;
+
+        // Equal catalogue versions cannot rule out a stale locale index. Prove
+        // the exact intersection once in this snapshot, independently of both
+        // locale-ordered keys. Joining the bounded candidates permits a hash join
+        // without an array search per member. One surplus row proves a mismatch.
+        const std::vector<std::string_view> ids(filter->begin(), filter->end());
+        const auto verified = pg::exec_params(
+            conn,
+            "SELECT m.device_id FROM result_set_store.result_set_members AS m "
+            "JOIN pg_catalog.unnest($2::text[]) AS candidate(id) "
+            "ON m.device_id COLLATE pg_catalog.\"C\" = candidate.id "
+            "WHERE m.result_set_id COLLATE pg_catalog.\"C\" = $1 LIMIT $3::bigint",
+            std::vector<std::string>{id, pg::to_text_array(ids), std::to_string(matches.size() + 1)});
+        if (verified.status() != PGRES_TUPLES_OK) {
+            spdlog::error("ResultSetStore: parent membership verification failed: {}",
+                          PQerrorMessage(conn));
+            return false;
+        }
+        for (int i = 0; i < PQntuples(verified.get()); ++i) {
+            if (PQgetisnull(verified.get(), i, 0) ||
+                indexed.erase(PQgetvalue(verified.get(), i, 0)) != 1)
+                return inconsistent();
+        }
+        if (!indexed.empty())
+            return inconsistent();
         return true;
     });
     if (!ok)
