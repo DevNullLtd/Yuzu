@@ -245,7 +245,9 @@ ProtectionSection watched_service_rows(ServiceListOs os, std::string_view text,
                 ++dropped;
             continue;
         }
-        if (os == ServiceListOs::launchd && t[1] == "__truncated__")
+        // The plugin's cap row ends in "-"; a job's row ends in automatic, disabled or unknown, so
+        // a job of that label is a job.
+        if (os == ServiceListOs::launchd && t.size() == 5 && t[1] == "__truncated__" && t[4] == "-")
             return status_only("constrained", "agent:truncated");
         // A unit description may hold '|', so its row may be wider. A Windows row is five columns
         // as written; the test stays tolerant, reading the state from the column before the last.

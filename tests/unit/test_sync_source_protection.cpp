@@ -816,6 +816,16 @@ TEST_CASE("protection services: a name with a unit type suffix is never complete
           Rows{{"a.socket", "not_found"}, {"b.service", "not_found"}, {"php8.2-fpm", "running"}});
 }
 
+TEST_CASE("protection services: a job labelled like the cap row is a job",
+          "[sync][protection][services]") {
+    const std::vector<std::string> watched = {"__truncated__", "sshd"};
+    const auto s = watched_service_rows(ServiceListOs::launchd,
+                                        "svc|__truncated__|-|0|unknown\nsvc|sshd|1|0|automatic\n",
+                                        watched);
+    CHECK(s.level == "ok");
+    CHECK(s.rows == Rows{{"__truncated__", "stopped"}, {"sshd", "running"}});
+}
+
 TEST_CASE("protection services: an answer that cannot be trusted carries no rows",
           "[sync][protection][services]") {
     const auto read = [](ServiceListOs os, const std::string& text) {

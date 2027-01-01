@@ -102,7 +102,7 @@ enum class ServiceListOs { windows, systemd, launchd };
 ///   systemd  `svc|<unit>|<sub state>|<description>`: the unit is the watched name, or the watched
 ///            name plus `.service`, or the unit an `alias|<name>|<unit>` row gives for either
 ///   launchd  `svc|<label>|<pid or ->|<last exit>|<startup>`: a pid means running
-/// The launchd `svc|__truncated__|..` sentinel gives `constrained|agent:truncated`; a `svc` row, or a
+/// The launchd `svc|__truncated__|-|<total>|-` sentinel gives `constrained|agent:truncated`; a `svc` row, or a
 /// systemd `alias` row, of the wrong width gives `unavailable|agent:rows_dropped=<n>`; a list with
 /// no `svc` row gives `unavailable|agent:empty_list`: a list of no services is not read as every
 /// watched service missing. None of those carries rows. An empty `watched` is `ok` with no rows.
