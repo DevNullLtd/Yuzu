@@ -408,8 +408,8 @@ TEST_CASE("mcp file search job: a selector is resolved first, then takes the id 
         CHECK(rig.calls == Calls{"caller_unfiltered", "fleet_admin", "resolve", "precheck",
                                  "pending_count_for", "mint"});
         REQUIRE(rig.rows.size() == 2);
-        CHECK(rig.rows[0].detail == "step=approval_mint targets=2");
-        CHECK(rig.rows[1].detail.ends_with(" targets=2"));
+        CHECK(rig.rows[0].detail == "step=approval_mint targets=2 scope=__all__ arm=broadcast");
+        CHECK(rig.rows[1].detail.ends_with(" targets=2 scope=__all__ arm=broadcast"));
     }
     SECTION("a refusal of the selector is permission denied and one row naming it") {
         rig.fleet_admin_answer = false;
@@ -419,7 +419,7 @@ TEST_CASE("mcp file search job: a selector is resolved first, then takes the id 
         CHECK(out->code == mcp::kPermissionDenied);
         CHECK(out->reason == "fleet_wide_required");
         CHECK(out->retry_after_ms == -1);
-        CHECK(rig.calls == Calls{"caller_unfiltered", "fleet_admin"});
+        CHECK(rig.calls == Calls{"caller_unfiltered", "fleet_admin", "caller_unfiltered"});
         REQUIRE(rig.rows.size() == 1);
         CHECK(rig.rows[0].result == "denied");
         CHECK(rig.rows[0].detail == "reason=fleet_wide_required scope=__all__ arm=broadcast");
