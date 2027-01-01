@@ -284,6 +284,10 @@ struct Boundary {
     /// The directory holding imprint.db in every spelling the store is reached by, in the walk's spelling:
     /// the baseline never indexes the store's own directory.
     std::vector<std::string> store_dirs;
+    /// Rows one slice walks, and names one write holds or removes. 0 means kSliceEntries and
+    /// kPurgeBatchRows; only a test sets them, so that a few files fill a slice or a batch.
+    std::size_t slice_entries{0};
+    int64_t purge_batch_rows{0};
 };
 
 // ---- what a hash answer means ----
