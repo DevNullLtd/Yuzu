@@ -198,14 +198,14 @@ administrator, so it must not let the server be pointed at internal addresses.
     unclear. A request that only reads is a failed read under both versions and is tried again. Under TLS 1.2
     our certificate (not the key) can be read on the network path; `min_version` `"1.3"` hides it.
 
-    *Known risks.* The vendor credential is not asked for again
-    when the certificate or the key name changes, because they decide what the connection shows to the vendor
-    and not who receives the credential. A connection with scheme `none` has no credential, so the certificate
-    is its only authentication: a principal who can write connections can create, move or copy such a connection
-    without entering a secret. The key file is a plain PEM file protected by its owner and mode; it is
-    not a Postgres column and carries no envelope, because ADR-0010 covers a secret that the database stores and
-    this key never enters the database. Deleting a connection leaves the key file on disk, and a removed key may
-    remain in a backup of the CA folder.
+    *Known risks.* The vendor credential is not asked for again when the certificate or the key name changes,
+    because they decide what the connection shows to the vendor and not who receives the credential. A
+    connection with scheme `none` has no credential, so the certificate is its only authentication: a
+    principal who can write connections can create such a connection, copy it or change its host without
+    entering a secret. The key file is a plain PEM file protected by its owner and mode; it is not a Postgres
+    column and carries no envelope, because ADR-0010 covers a secret that the database stores and this key
+    never enters the database. Deleting a connection leaves the key file on disk, and a removed key may remain
+    in a backup of the CA folder.
 
 ## Consequences
 
