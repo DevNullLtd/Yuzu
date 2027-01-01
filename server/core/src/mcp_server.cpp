@@ -51,6 +51,7 @@
 #include "engine_principal_store.hpp"   // EnginePrincipalStore (fwd-declared only in mcp_server.hpp)
 #include "openapi_spec_access.hpp"      // openapi_spec_json() (discover_routes tool)
 #include "outbound_url_policy.hpp"       // url_audit_detail: audit rows never carry a destination URL in full
+#include "outbound_submit_batch_ticket.hpp" // submit_outbound_request_batch: the same for a batch
 #include "outbound_submit_ticket.hpp" // submit_outbound_request: the approval gate's own checks and ticket subject
 #include "guardian_baseline_ops.hpp" // baseline_id_is_wellformed: the one 12-hex check
 #include "guardian_order_json.hpp"       // UP-14: the shared JSON of a device's ordering block (REST twin)
@@ -2465,8 +2466,9 @@ static const ToolDef kTools[] = {
      "verdicts still waiting in the agent's send queue for the same rule and verdict kind, "
      "coalesce, so on an agent that honours the flag N calls can produce fewer than N bursts "
      "but never zero. With full_sync=false the agent merges the pushed rules and does not retry a "
-     "still-unresolved rule the push omits (it holds its policy generation instead); only a full "
-     "push or a push naming the rule does, and this tool does not bump the policy generation, so "
+     "still-unresolved rule the push omits (policy generation held); except self-retried "
+     "congestion expiry, only a full push or a push naming the rule does, and this tool does "
+     "not bump the policy generation, so "
      "a delta at the generation an agent already holds is not followed by an automatic full "
      "push. After a database restore, raise the policy generation first "
      "(raise_guardian_policy_generation), then send a full_sync push with emit_verdicts, never a "
@@ -2507,7 +2509,7 @@ static const ToolDef kTools[] = {
      " Ticketed at the supervised tier.",
      R"j({"type":"object","properties":{)j"
      R"j("approval_id":{"type":"string","maxLength":128,"description":"SUPERVISED tier: the approval ticket id from a prior approval_required (-32006) response, supplied after an admin approves it. Re-send exactly the same other arguments as the call that minted it."},"scope":{"type":"string","maxLength":2048,"default":"","description":"Scope DSL expression selecting target agents; empty = fleet-wide"},)j"
-     R"j("full_sync":{"type":"boolean","default":false,"description":"Force a full re-sync of the enabled rule set to in-scope agents. When false the push is a merge that does not retry a still-unresolved rule it omits"},)j"
+     R"j("full_sync":{"type":"boolean","default":false,"description":"Force a full re-sync of the enabled rule set to in-scope agents. When false the push is a merge that does not retry a still-unresolved rule it omits, though the agent retries a congestion expiry itself"},)j"
      R"j("emit_verdicts":{"type":"boolean","default":false,"description":"true asks each receiving agent for a fresh verdict from every healthy rule the push would otherwise leave untouched, so a server census row lost with the server's state is written again. Effective only on agents that run the Spark detection path, which no released agent does today; other agents ignore it. There it also restarts the retry policy of enforced Registry and Service rules, so one that had given up may write again. Costs about one event per healthy rule per agent; send once, never in a loop, never retry blindly. The server does not pace the burst; send about 1,000 agents per push (an estimate; scope by tag) and watch the ingest signals in the Guaranteed State manual, section Cost and pacing. Verify with get_guardian_rule_status. A non-boolean value is refused with -32602. With an empty or absent scope it is refused with -32602 unless acknowledge_fleet_wide is true"},)j"
      R"j("acknowledge_fleet_wide":{"type":"boolean","default":false,"description":"Must be true to send emit_verdicts true with an empty or absent scope, which asks every agent in the fleet for a verdict burst. Ignored otherwise. A non-boolean value is refused with -32602"},)j"
      R"j("acknowledge_empty_rule_set":{"type":"boolean","default":false,"description":"Must be true to send a full_sync push when no enabled rule with a structured spec is a member of a deployed Baseline, which converges every agent in scope to zero guards. The causes are: no rule row, no deployed Baseline, an empty or malformed snapshot, no member rule, every member disabled, every enabled member one the push drops (a rule_id outside the allowed characters or length, or a definition nested too deeply), or every enabled member without a structured spec, with an unrecognised spark or assertion type, or with a spark and assertion that do not fit (sent, but an agent arms nothing). The denied audit row counts rules, effective_rules and members; members above 0 with effective_rules 0 means the deployed rules arm nothing. Ignored otherwise. A non-boolean value is refused with -32602"})j"
@@ -11541,10 +11543,12 @@ McpServer::HandlerFn McpServer::build_handler(
                     "application/json");
             };
 
-            // submit_outbound_request only: what is left of the requested lifetime when its
+            // The two outbound submit tools only: what is left of the requested lifetime when the
             // approval is used, worked out by the approval gate below BEFORE the ticket is consumed
             // and handed to the handler in the context. Empty for every other call.
             std::optional<std::chrono::seconds> submit_remaining_ttl;
+            const bool is_outbound_submit = tool_name == "submit_outbound_request" ||
+                                            tool_name == "submit_outbound_request_batch";
 
             // deploy_guardian_baseline / delete_guardian_baseline only: what the Baseline lifecycle
             // gate (mcp_baseline_lifecycle_gate.hpp) settled, handed to the handler in the context.
@@ -11954,15 +11958,16 @@ McpServer::HandlerFn McpServer::build_handler(
                         }
                         canon = *operator_subject;
                     }
-                    if (tool_name == "submit_outbound_request") {
+                    // submit_outbound_request_batch: the same order, over every item of the batch
+                    // (outbound_submit_batch_ticket.hpp). A batch whose items are all stored
+                    // already is answered with them and needs no ticket.
+                    if (is_outbound_submit) {
                         namespace ob = yuzu::server::outbound;
                         if (!perm_fn(req, res, "OutboundRequest", "Execute"))
                             return;
                         const std::string submit_cid =
                             yuzu::server::detail::ensure_correlation_id(res);
-                        const auto gate = ob::evaluate_submit_gate(
-                            args, session->username, tool_deps_.outbound_request_ports);
-                        if (const auto* refusal = std::get_if<ob::GateRefusal>(&gate)) {
+                        const auto refuse_gate = [&](const ob::GateRefusal* refusal) {
                             const bool audit_ok = mcp_audit(
                                 refusal->caller_fault ? "denied" : "failure",
                                 "reason=" + refusal->reason + " correlation_id=" + submit_cid);
@@ -11975,24 +11980,53 @@ McpServer::HandlerFn McpServer::build_handler(
                                                      refusal->retry_after_ms, submit_cid, audit_ok,
                                                      refusal->reason),
                                             "application/json");
-                            return;
+                        };
+                        if (tool_name == "submit_outbound_request_batch") {
+                            const auto gate = ob::evaluate_batch_gate(
+                                args, session->username, tool_deps_.outbound_request_ports);
+                            if (const auto* refusal = std::get_if<ob::GateRefusal>(&gate)) {
+                                refuse_gate(refusal);
+                                return;
+                            }
+                            if (const auto* existing = std::get_if<ob::BatchGateExisting>(&gate)) {
+                                auto view = ob::batch_view(existing->outcome);
+                                if (!mcp_audit(
+                                        "success",
+                                        "items=" +
+                                            std::to_string(existing->outcome.entries.size()) +
+                                            " existing=all correlation_id=" + submit_cid))
+                                    view["audit_persisted"] = false;
+                                res.set_content(
+                                    success_response(
+                                        id, tool_result(view.dump(), ob::kMcpBatchOutputSchema)),
+                                    "application/json");
+                                return;
+                            }
+                            canon = std::get<ob::GateProceed>(gate).subject;
+                        } else {
+                            const auto gate = ob::evaluate_submit_gate(
+                                args, session->username, tool_deps_.outbound_request_ports);
+                            if (const auto* refusal = std::get_if<ob::GateRefusal>(&gate)) {
+                                refuse_gate(refusal);
+                                return;
+                            }
+                            if (const auto* existing = std::get_if<ob::GateExisting>(&gate)) {
+                                nlohmann::json existing_body{
+                                    {"request_id", existing->request_id},
+                                    {"state", std::string{ob::state_name(existing->state)}},
+                                    {"existing", true}};
+                                if (!mcp_audit("success",
+                                               "request_id=" + existing->request_id +
+                                                   " existing=true correlation_id=" + submit_cid))
+                                    existing_body["audit_persisted"] = false;
+                                res.set_content(
+                                    success_response(id, tool_result(existing_body.dump(),
+                                                                     ob::kMcpSubmitOutputSchema)),
+                                    "application/json");
+                                return;
+                            }
+                            canon = std::get<ob::GateProceed>(gate).subject;
                         }
-                        if (const auto* existing = std::get_if<ob::GateExisting>(&gate)) {
-                            nlohmann::json existing_body{
-                                {"request_id", existing->request_id},
-                                {"state", std::string{ob::state_name(existing->state)}},
-                                {"existing", true}};
-                            if (!mcp_audit("success",
-                                           "request_id=" + existing->request_id +
-                                               " existing=true correlation_id=" + submit_cid))
-                                existing_body["audit_persisted"] = false;
-                            res.set_content(
-                                success_response(id, tool_result(existing_body.dump(),
-                                                                 ob::kMcpSubmitOutputSchema)),
-                                "application/json");
-                            return;
-                        }
-                        canon = std::get<ob::GateProceed>(gate).subject;
                     }
                     // #2437: the two bounds the CLOSED subset cannot express
                     // (params key count, params key length) get checked HERE
@@ -12776,7 +12810,7 @@ McpServer::HandlerFn McpServer::build_handler(
                     // replay_outbound_request and preview_outbound_request name theirs too: the
                     // approval covers this one action on this request, with these arguments.
                     const std::string mint_remediation =
-                        tool_name == "submit_outbound_request"
+                        is_outbound_submit
                             ? std::string{yuzu::server::outbound::kApproverRemediation}
                         : tool_name == "deploy_guardian_baseline"
                             ? std::string{yuzu::server::outbound::kBaselineDeployApproverRemediation}
@@ -13062,16 +13096,16 @@ McpServer::HandlerFn McpServer::build_handler(
                             "application/json");
                         return;
                     }
-                    // submit_outbound_request: the same tool and principal, an unspent ticket, but
-                    // a different subject: the arguments (the payload, the caller key or the
+                    // The two outbound submit tools: the same tool and principal, an unspent
+                    // ticket, but a different subject: the arguments (the payload, the caller key or the
                     // lifetime) changed after the approval was requested. Told apart from an
                     // ordinary mismatch for the principal who requested the ticket only, while it
                     // is unspent, as for the effect move above. The ticket is not consumed.
-                    if (tool_name == "submit_outbound_request" && appr &&
-                        appr->definition_id == definition_id &&
+                    if (is_outbound_submit && appr && appr->definition_id == definition_id &&
                         appr->submitted_by == session->username && appr->consumed_at == 0 &&
                         (appr->status == "pending" || appr->status == "approved") &&
-                        yuzu::server::outbound::is_submit_subject(appr->scope_expression) &&
+                        (yuzu::server::outbound::is_submit_subject(appr->scope_expression) ||
+                         yuzu::server::outbound::is_batch_subject(appr->scope_expression)) &&
                         appr->scope_expression != canon) {
                         const std::string changed_cid =
                             yuzu::server::detail::ensure_correlation_id(res);
@@ -13140,17 +13174,30 @@ McpServer::HandlerFn McpServer::build_handler(
                             "application/json");
                         return;
                     }
-                    // submit_outbound_request: the lifetime is counted from the creation of the
-                    // approval, so an approval older than the lifetime asked for is refused HERE,
+                    // The two outbound submit tools: the lifetime is counted from the creation of
+                    // the approval, so an approval older than the lifetime asked for is refused HERE,
                     // before the ticket is consumed, from the creation time of the approval read
                     // above (not a second read after the consume). The lifetime that remains is
                     // handed to the handler. An already-spent ticket is left to the uniform
                     // replay refusal at the consume.
-                    if (tool_name == "submit_outbound_request" && appr->consumed_at == 0) {
+                    if (is_outbound_submit && appr->consumed_at == 0) {
                         namespace ob = yuzu::server::outbound;
                         const std::string ttl_cid =
                             yuzu::server::detail::ensure_correlation_id(res);
-                        const auto parsed = ob::parse_submit_arguments(args);
+                        const auto parsed =
+                            [&]() -> std::expected<std::chrono::seconds, ob::ArgumentFault> {
+                            if (tool_name == "submit_outbound_request_batch") {
+                                const auto batch = ob::parse_batch(args, ob::kMcpBatchLimits);
+                                if (!batch)
+                                    return std::unexpected(ob::ArgumentFault{
+                                        batch.error().reason, batch.error().message});
+                                return batch->ttl.value_or(ob::kMcpMaxTtl);
+                            }
+                            const auto one = ob::parse_submit_arguments(args);
+                            if (!one)
+                                return std::unexpected(one.error());
+                            return ob::requested_ttl(*one);
+                        }();
                         if (!parsed) {
                             // The gate accepted these arguments a moment ago: failing here is a
                             // fault, and nothing is consumed.
@@ -13172,7 +13219,7 @@ McpServer::HandlerFn McpServer::build_handler(
                                                std::chrono::system_clock::now().time_since_epoch())
                                                .count();
                         const auto left =
-                            ob::remaining_ttl(ob::requested_ttl(*parsed),
+                            ob::remaining_ttl(*parsed,
                                               std::chrono::seconds{now_s - appr->submitted_at});
                         if (!left) {
                             const bool audit_ok = mcp_audit(

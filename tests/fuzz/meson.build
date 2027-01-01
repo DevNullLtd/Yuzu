@@ -169,6 +169,22 @@ fuzz_targets = {
     'deps': [nlohmann_dep],
     'inc': [include_directories('../../sdk/include')],
   },
+  # The outbound REST engine's pack parser and response evaluator. Two of its headers call OpenSSL's SHA-256; the
+  # stand-in headers of openssl_stub take its place here and in the container build. secure_zero.hpp is an SDK header.
+  # Mirror the sources and both -I paths in .clusterfuzzlite/build.sh.
+  'fuzz_outbound_response': {
+    'sources': files(
+      'fuzz_outbound_response.cpp',
+      '../../server/core/src/outbound_pack.cpp',
+      '../../server/core/src/outbound_request_definition.cpp',
+      '../../server/core/src/outbound_conditions.cpp',
+      '../../server/core/src/outbound_outcome_rules.cpp',
+      '../../server/core/src/outbound_strict_json.cpp',
+      '../../server/core/src/outbound_retry_after.cpp',
+    ),
+    'deps': [nlohmann_dep],
+    'inc': [include_directories('openssl_stub', '../../sdk/include', '../../common/include')],
+  },
   # The whole OpenPGP keyring read (parse_key_file and decode_object): certificates_ssh_openpgp.hpp and what it
   # includes. libcrypto for the fingerprint digest.
   'fuzz_cert_openpgp': {

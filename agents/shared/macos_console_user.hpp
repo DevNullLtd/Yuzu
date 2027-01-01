@@ -1,60 +1,11 @@
 #pragma once
 
-// macos_console_user.hpp -- pure helpers for reaching the current macOS
-// console (GUI) user's per-user session from a root/LaunchDaemon-context
-// process, plus the certificates plugin's store->keychain mapping.
+// macos_console_user.hpp -- shared macOS helpers: the keychain paths the certificates plugin reads and deletes
+// from (the system and root stores, and an account's login keychain under its home directory), the console
+// user's login name (console_user(), used by the users plugin) and the verdict of a certificate delete.
 //
-// Background: the agent's macOS process has no login keychain of its own --
-// today it runs as root (no `UserName` key in com.yuzu.agent.plist; see
-// docs/agent-privilege-model.md's TL;DR), and the target least-privilege
-// `_yuzu` account (tracked as future hardening, #1455) would not have one
-// either. `security` invoked directly therefore only ever sees the SYSTEM
-// keychains, never the interactively-logged-in user's login keychain --
-// that requires running the read INSIDE that user's per-user launchd/Aqua
-// session: `[sudo -n -- ]launchctl asuser <uid> sudo -n -u <user> -- security ...`
-// (see build_login_keychain_read_argv()'s own comment for exactly when
-// the outer sudo applies).
-//
-// Every function here is pure (string parsing/validation/formatting only --
-// no subprocess calls, no platform APIs), so the unit test
-// (tests/unit/test_certificates_macos.cpp) exercises the exact logic the
-// certificates plugin runs against fixture strings, without needing a real
-// console session, `security`, or even to run on macOS at all -- same
-// header-for-testability pattern as
-// agents/plugins/installed_apps/src/installed_apps_inventory.hpp. The
-// certificates_plugin.cpp .cpp file keeps the bounded-runner calls (stat/
-// launchctl/sudo/security, all routed through
-// yuzu::agent::run_bounded_subprocess -- see run_bounded_checked()) and the
-// console-user RESOLUTION (whose device-owner half does need a subprocess;
-// its uid/home half is a bounded passwd lookup since #3406, no longer the
-// `id -u` spawn this line used to list); this header only ever sees strings
-// it's handed.
-//
-// Deliberately framework-free: no SystemConfiguration
-// (SCDynamicStoreCopyConsoleUser), so a CLT-only box still compiles this
-// (matches the batch's no-new-framework convention).
-//
-// Injection guard: every value that ends up in the pre-split argv vector
-// run_bounded_subprocess execs directly (no shell anywhere since #3406
-// argv-ized this leg) -- console username, uid, home directory -- MUST pass
-// is_valid_username / is_valid_uid / is_valid_home_dir here BEFORE use.
-// With no shell there is no shell-metacharacter surface, but the allowlists
-// are kept as ARGUMENT-injection defence (an option-shaped username like
-// "-G" must never be read as a flag by sudo) and as defence in depth
-// should a future caller regress the transport. build_login_keychain_
-// read_argv() re-validates defensively and returns an empty vector on
-// failure, so a missed guard upstream can never manufacture an executable
-// command from unsafe input; the caller must treat an empty return as "do
-// not run this."
-//
-// Owned solely by A-1.11 (mac-parity batch): the users (1.13) and
-// interaction (1.22) plugins were already in flight when this header was
-// authored and were deliberately NOT wired to it, so there is no
-// cross-package collision today. A future package MAY reuse the
-// console-user resolution helpers (parse_console_user_output /
-// is_no_console_user / is_valid_username / is_valid_uid) for its own
-// per-user-session needs; the keychain path mapping below is
-// certificates-plugin-specific and not intended for reuse as-is.
+// Everything but console_user() is pure (string validation and formatting, no subprocess, no platform API), so
+// tests/unit/test_certificates_macos.cpp exercises it on every host.
 
 #include <cstdlib>
 #include <format>
@@ -63,9 +14,6 @@
 #include <string_view>
 #include <memory>
 #include <type_traits>
-#include <vector>
-
-#include <sudo_argv.hpp> // yuzu::shared::sudo_wrap -- THE canonical sudo argv form
 
 // SystemConfiguration is pulled in ONLY for console_user() below, and ONLY when the
 // consuming plugin's meson defines YUZU_HAVE_SYSTEMCONFIGURATION (users plugin does; the
@@ -77,109 +25,6 @@
 #endif
 
 namespace yuzu::macos {
-
-// ── Console user: parse + validate ──────────────────────────────────────────
-
-// A resolved, VALIDATED console user. Constructing one outside
-// resolve_console_user()-style call sites (which validate before
-// populating this) is the caller's responsibility -- this struct itself
-// does not re-check its fields.
-struct ConsoleUser {
-    std::string username;
-    std::string uid;
-    // The account's home directory, from the SAME passwd lookup that produced
-    // `uid` (#3406). EMPTY means the lookup succeeded but returned a pw_dir
-    // that is not a usable absolute path -- the console user is still validly
-    // identified (username + uid are good), only the login-keychain leg is
-    // unavailable, and the caller must emit an honest sentinel for that leg
-    // rather than guessing a path. Never treat empty as "use the default".
-    std::string home_dir;
-};
-
-namespace detail {
-
-inline bool is_ascii_space(char c) {
-    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
-}
-
-} // namespace detail
-
-// Trim leading/trailing whitespace from the raw `stat -f%Su /dev/console`
-// stdout. Defensive against both a trailing newline (the common case) and
-// any incidental leading/trailing blanks -- independent of whatever
-// trimming the caller's subprocess helper already does, so this is
-// meaningfully testable against a RAW fixture string.
-inline std::string parse_console_user_output(std::string_view raw_stat_output) {
-    size_t begin = 0;
-    size_t end = raw_stat_output.size();
-    while (begin < end && detail::is_ascii_space(raw_stat_output[begin]))
-        ++begin;
-    while (end > begin && detail::is_ascii_space(raw_stat_output[end - 1]))
-        --end;
-    return std::string(raw_stat_output.substr(begin, end - begin));
-}
-
-// True when the parsed console-user string means "no interactive console
-// session" (login window / headless / stat failure). `stat -f%Su
-// /dev/console` reports the owner "root" for the login-window / no-session
-// case (root is never a real interactively-logged-in console user on a
-// supported endpoint) -- an empty string (e.g. `/dev/console` missing, or
-// the subprocess itself failing) is treated the same way, honestly, rather
-// than risking a later validation step silently accepting it.
-inline bool is_no_console_user(std::string_view username) {
-    return username.empty() || username == "root";
-}
-
-// Injection guard for the console username: a safe-identifier
-// allowlist, NOT a full macOS-username-spec validator (macOS usernames
-// technically allow a broader POSIX set) -- narrower is safer here. The
-// value lands in a pre-split argv element (`sudo -u <username> ...`)
-// execed directly with no shell (#3406), so the load-bearing half today is
-// the leading-'-' argument-injection check below; the metacharacter
-// allowlist is kept because every character outside it is otherwise
-// unnecessary for any username this mechanism needs to support, and it
-// stays defence in depth should a future caller regress the transport.
-inline bool is_valid_username(std::string_view username) {
-    if (username.empty())
-        return false;
-    // The first character may not be '-' (or '.'): a leading '-' would let
-    // an option-like username (e.g. "--help", "-G") be misread as a flag by
-    // `id -u <username>` rather than looked up as an account name -- this is
-    // argument injection, distinct from (and in addition to) the
-    // shell-metacharacter allowlist below. Real macOS account names always
-    // start with a letter/digit/underscore in practice.
-    const char first = username.front();
-    const bool first_ok = (first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z') ||
-                          (first >= '0' && first <= '9') || first == '_';
-    if (!first_ok)
-        return false;
-    for (char c : username) {
-        const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-                        (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
-        if (!ok)
-            return false;
-    }
-    return true;
-}
-
-// Injection guard for the console user's uid: numeric-only, non-empty.
-// (uid 0 would mean the console user is root, which is_no_console_user()
-// already excludes upstream via the username check -- this function is
-// purely a SYNTACTIC guard, not a semantic one.) Since #3406 the uid is a
-// decimal format of getpwnam_r's pw_uid rather than the output of an
-// `/usr/bin/id -u <username>` subprocess, so it is digits by construction
-// and this guard is defensive; it is kept deliberately, because it is the
-// shared gate every value entering the argv must pass and a future change
-// to how the uid is sourced must not silently bypass it.
-inline bool is_valid_uid(std::string_view uid) {
-    if (uid.empty())
-        return false;
-    for (char c : uid) {
-        if (c < '0' || c > '9')
-            return false;
-    }
-    return true;
-}
 
 // ── Store -> keychain mapping ────────────────────────────────────────────────
 
@@ -213,165 +58,21 @@ inline std::string root_keychain_path() {
     return kRootKeychainPath;
 }
 
-// Guard for a caller-resolved home directory: absolute and non-empty.
-// There is no shell anywhere downstream (the value lands in one pre-split
-// argv element execed directly), so this is not a metacharacter allowlist
-// -- it rejects only values that could never be a real macOS home
-// directory (empty / relative), which would otherwise make `security`
-// resolve a path against the daemon's own cwd.
+// Guard for a caller-resolved home directory: absolute and non-empty. It rejects only values that could never
+// be a macOS home directory, which would make a relative keychain path resolve against the process's own cwd.
 inline bool is_valid_home_dir(std::string_view home_dir) {
     return !home_dir.empty() && home_dir.front() == '/';
 }
 
-// The console user's login keychain path, built from that user's HOME
-// DIRECTORY as resolved by the caller (getpwnam_r -- see the certificates
-// plugin's resolve_login_home()). That is the SAME directory-services
-// lookup a POSIX shell performs for `~username` tilde expansion, so a
-// relocated/mobile/network-home account resolves to the identical path the
-// previous mechanism produced. (Historical note, #3406: this used to
-// return a literal `~<username>/...` string and rely on an outer
-// `/bin/sh -c` hop to expand it -- tilde expansion was the ONE feature the
-// shell was retained for, and resolving the home in-process is what let
-// the whole read become a pre-split rung-2 argv.) `home_dir` MUST already
-// be validated (is_valid_home_dir) before reaching here, same as every
-// other value this header places into an argv element.
-//
-// Returns std::nullopt -- never a string -- when `home_dir` fails
-// is_valid_home_dir, so this FAILS CLOSED like every other guard in this
-// header rather than handing back a path built from a rejected value. The
-// optional return is also deliberate API hygiene: #3406 changed this
-// function's PARAMETER MEANING (it took a USERNAME before, and built a
-// `~username/...` string for a shell to expand) without changing its
-// arity or its string_view type, so a stale caller still passing a
-// username would otherwise have compiled silently and produced the
-// RELATIVE path "alice/Library/Keychains/login.keychain-db" -- resolved
-// against the daemon's own cwd, exactly the failure is_valid_home_dir
-// exists to prevent. Returning an optional breaks any such caller at
-// compile time instead.
+// An account's login keychain path under its home directory, as the password database gives it. Returns
+// std::nullopt, never a path built from a rejected value, when `home_dir` fails is_valid_home_dir.
 inline std::optional<std::string> login_keychain_path(std::string_view home_dir) {
     if (!is_valid_home_dir(home_dir))
         return std::nullopt;
     return std::format("{}/Library/Keychains/login.keychain-db", home_dir);
 }
 
-// ── Command construction ─────────────────────────────────────────────────────
-
-// Build the `[sudo -n -- ]launchctl asuser <uid> sudo -n -u <username> -- security
-// find-certificate -a -p <login keychain>` invocation that reads the console
-// user's login keychain from inside their per-user launchd/Aqua session
-// (see the file banner) -- as a PRE-SPLIT argv vector for
-// yuzu::agent::run_bounded_subprocess, no shell anywhere (#3406, rung 2
-// under ADR-3002). This replaces the former single-string `/bin/sh -c`
-// form (rung 3, Decision-7 governed-shell exception), whose shell did
-// exactly two jobs, both now performed without it: `~username` tilde
-// expansion (the caller resolves the home via getpwnam_r and passes
-// `home_dir`) and a `2>/dev/null` redirect (the runner's default,
-// merge_stderr=false, already sends child stderr to /dev/null).
-// Defensively re-validates every interpolated value even though callers
-// are expected to have already validated them (uid/username via a
-// successful resolve_console_user(), home_dir at resolution) -- returns an
-// EMPTY vector on failure so a missed guard upstream can never produce an
-// executable command; the caller must treat an empty return as "do not run
-// this" (never fall back to running it anyway, never treat it as an
-// empty-but-safe command).
-//
-// `--` END-OF-OPTIONS TERMINATOR on both sudo invocations, per ADR-3002
-// Decision 8's canonical privileged-argv form. History worth keeping, because
-// the reasoning was corrected twice (#3406 adversarial review): this site
-// originally OMITTED `--` on the theory that inserting an argument the dormant
-// #1455 sudoers grant does not name might silently stop that grant matching.
-// That theory is WRONG, on two independently verified grounds:
-//   * For the OUTER sudo, `--` is sudo's OWN option and is consumed during its
-//     option parsing -- `man sudo`: "The -- is used to delimit the end of the
-//     sudo options." What sudoers matches is the COMMAND after it, so the
-//     grant string never sees the terminator at all.
-//   * For the INNER sudo, `--` DOES sit inside the command string the outer
-//     grant is matched against -- but sudoers wildcards are fnmatch-based and
-//     `man sudoers` is explicit that `*` "Matches any set of zero or more
-//     characters (including white space)", so `-u *` absorbs `<user> --`
-//     regardless. (The grant text below is nonetheless written with the
-//     terminators spelled out, so matching does not RELY on that subtlety.)
-// Verified empirically on this host: `sudo -n -- <cmd>` and
-// `sudo -n -u <user> -- <cmd>` both parse and reach the credential check
-// exactly as the bare forms do.
-//
-// Note what `--` does and does not buy here, so a later reader does not
-// over-credit it: the only values it protects are the COMMAND NAMES that
-// follow it (`/bin/launchctl`, `/usr/bin/security`), and both are
-// compile-time literals. Every caller-derived value on this line sits in an
-// option-ARGUMENT slot (`asuser <uid>`, `-u <username>`, `-p <path>`) that a
-// terminator cannot guard. Those are guarded instead by ADR-3002 Decision 6's
-// named alternative, which this header satisfies independently: is_valid_uid
-// (digits only), is_valid_username (rejects a leading '-'), and
-// is_valid_home_dir (forces a leading '/'). So `--` is defence in depth and
-// canonical-form conformance, NOT the control that closes option injection.
-//
-// `caller_is_root` mirrors the idiom in sudo_argv.hpp
-// (geteuid() == 0 -> no sudo round-trip needed) --
-// passed in rather than queried here via geteuid() so this function stays a
-// PURE argv builder the unit test can exercise with a literal true/false
-// fixture, matching every other function in this header (the .cpp does the
-// actual geteuid() call -- see the certificates plugin's caller_is_root()).
-// `launchctl asuser` itself requires root privileges (`man launchctl`), so
-// a caller that ISN'T already root (the target `_yuzu` least-privilege
-// account, future hardening #1455 -- NOT yet applied on macOS: per
-// docs/agent-privilege-model.md's TL;DR the shipped LaunchDaemon still runs
-// as root today, so caller_is_root() is true in production right now and
-// this branch is dormant until #1455 lands) MUST escalate through its own
-// outer `sudo -n` first -- without it, the sudoers grant this needs
-// (`_yuzu ALL=(root) NOPASSWD: /bin/launchctl asuser * /usr/bin/sudo -n -u *
-// -- /usr/bin/security find-certificate -a -p *` -- handed to
-// F-pf-provisioning as this package's provisioning note, to add when #1455
-// narrows the macOS agent off root; not required for this package's
-// acceptance criteria today) could never be exercised, because the command
-// that's supposed to use it would never invoke sudo at all. The
-// INNER `sudo -n -u <username>` is unconditional regardless of
-// caller_is_root: `launchctl asuser` moves the launchd BOOTSTRAP CONTEXT
-// into the target user's session but does not itself change the running
-// UID, so dropping to that specific user is always a separate step. `-n`
-// on both sudo calls is critical: non-interactive mode fails fast with a
-// clear error if a grant is missing, rather than blocking the daemon on a
-// password prompt it can never answer (as sudo_argv.hpp's form does).
-//
-// Absolute paths throughout (/bin/launchctl, /usr/bin/sudo,
-// /usr/bin/security -- not the bare `security` the pre-existing
-// System/root reads elsewhere in the plugin use) -- this is new code, so
-// it matches the PATH-injection-hardened convention
-// docs/agent-privilege-model.md documents for sudoers entries ("required
-// to prevent PATH-injection attacks") and mirrors that doc's own
-// illustrative grant exactly, which simplifies writing the eventual
-// sudoers rule if/when #1455 narrows the macOS agent off root (see the
-// exact grant text in the comment above, on the `caller_is_root` paragraph).
-inline std::vector<std::string> build_login_keychain_read_argv(std::string_view uid,
-                                                               std::string_view username,
-                                                               std::string_view home_dir,
-                                                               bool caller_is_root) {
-    if (!is_valid_uid(uid) || !is_valid_username(username))
-        return {};
-    auto keychain = login_keychain_path(home_dir); // re-validates home_dir, fails closed
-    if (!keychain)
-        return {};
-    // The OUTER hop goes through yuzu::shared::sudo_wrap -- THE single builder
-    // for every sudo-governed rung-2 site in the tree (quarantine, services,
-    // network_actions), whose exact form is pinned by its own unit test and
-    // matched by the sudoers grants install-agent-user.sh writes. Hand-rolling
-    // a second copy here would be the drift class CLAUDE.md warns about: a
-    // later change to the canonical form would update sudo_argv.hpp and its
-    // pinning test while this site silently fell out of grant-match.
-    // The INNER `sudo -n -u <user> --` is NOT sudo_wrap's shape (it targets a
-    // non-root user and is unconditional), so it stays explicit.
-    std::vector<std::string> inner{"/bin/launchctl", "asuser",     std::string(uid),
-                                   "/usr/bin/sudo",  "-n",         "-u",
-                                   std::string(username), "--",    "/usr/bin/security",
-                                   "find-certificate", "-a",       "-p",
-                                   *keychain};
-    return yuzu::shared::sudo_wrap(std::move(inner), caller_is_root);
-}
-
-
-// --- Merged from the users-plugin console-user helper (C-1.13) at integration ---
-// SCDynamicStore-based accessor used by the users plugin; A-1.11's certificates path
-// uses the pure stat-based resolution above instead. Distinct, non-overlapping symbols.
+// ── Console user (users plugin) ──────────────────────────────────────────────
 // Returns the login name of the user currently at the console (the GUI/
 // Aqua session), or std::nullopt if there isn't one -- nobody logged in,
 // sitting at the loginwindow, or (defensively) reported as "root". Never

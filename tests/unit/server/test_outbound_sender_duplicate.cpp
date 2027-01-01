@@ -11,6 +11,7 @@
 #include "outbound_credential_injection.hpp"
 #include "outbound_pack.hpp"
 #include "outbound_render.hpp"
+#include "outbound_request_support.hpp"
 
 #include "../test_log_capture.hpp"
 
@@ -421,7 +422,8 @@ struct Rig {
     std::unique_ptr<OutboundSender> sender;
 
     /// `interval`: the pacer's least time between two sends to one connection.
-    explicit Rig(bool oauth = false, std::chrono::milliseconds interval = 0ms) {
+    explicit Rig(bool oauth = false, std::chrono::milliseconds interval = 0ms,
+                 const ClientIdentitySource* identities = nullptr) {
         backend.log = &log;
         transport.log = &log;
         backend.oauth = oauth;
@@ -479,6 +481,7 @@ struct Rig {
                         interval,
                         1,
                         circuit};
+        deps.client_identities = identities;
         sender = std::make_unique<OutboundSender>(std::move(deps));
         sender->seed_metrics();
     }
@@ -1895,9 +1898,10 @@ TEST_CASE("duplicate look: only a duplicate is an error line",
     CHECK(capture.text().find("found more than one record") == std::string::npos);
 }
 
-TEST_CASE("duplicate look: a wait longer than the whole limit is cut to it, and the looks behind go "
-          "on",
-          "[outbound_sender][outbound_duplicate]") {
+TEST_CASE(
+    "duplicate look: a wait longer than the whole limit is cut to it, and the looks behind go "
+    "on",
+    "[outbound_sender][outbound_duplicate]") {
     // The token endpoint asks for eight days. The first look plants that hold on connection 7, the
     // second meets it in the pacer, and the third is on another connection.
     Rig rig(true);
@@ -1917,4 +1921,71 @@ TEST_CASE("duplicate look: a wait longer than the whole limit is cut to it, and 
     CHECK(finished(rig, 2) == DuplicateResult::Clear);
     CHECK(rig.transport.sends == 1);
     CHECK(rig.backend.writes.empty());
+}
+
+TEST_CASE("duplicate look: the connection's TLS settings are on the read of a look",
+          "[outbound_sender][outbound_duplicate][outbound_tls]") {
+    TlsSettings settings;
+    settings.spki_pins = {std::string(43, 'A') + "=",
+                          "jEi7U4li8aavfAlW4ksvcCxZ7lywns1Vmmm6oKtjtHo="};
+    settings.min_version = TlsFloor::Tls13;
+    SECTION("with settings") {
+        Rig rig;
+        rig.backend.conn->spec.tls = settings;
+        rig.vendor[key_of(kId, 1)] = 1;
+        rig.set_looks({rig.look_of(1)});
+        rig.tick();
+        REQUIRE(rig.transport.sends == 1);
+        REQUIRE(rig.transport.seen.size() == 1);
+        CHECK(rig.transport.seen[0].method == "GET");
+        CHECK(rig.transport.seen[0].tls == std::optional<TlsSettings>{settings});
+    }
+    SECTION("with none") {
+        Rig rig;
+        rig.vendor[key_of(kId, 1)] = 1;
+        rig.set_looks({rig.look_of(1)});
+        rig.tick();
+        REQUIRE(rig.transport.seen.size() == 1);
+        CHECK_FALSE(rig.transport.seen[0].tls.has_value());
+    }
+}
+
+TEST_CASE("duplicate look: the read carries the identity of a connection that names a client "
+          "certificate, and a key that cannot be read defers the look",
+          "[outbound_sender][outbound_duplicate][outbound_client_key]") {
+    YUZU_NEEDS_CLIENT_KEY_FILES();
+    yuzu::test::ClientIdentityFixture ids;
+    yuzu::test::CountingIdentitySource source{ids.source()};
+    Rig rig{false, 0ms, &source};
+    rig.backend.conn->spec.tls = ids.settings();
+    rig.vendor[key_of(kId, 1)] = 1;
+
+    SECTION("a good key") {
+        rig.set_looks({rig.look_of(1)});
+        rig.tick();
+        REQUIRE(rig.transport.seen.size() == 1);
+        CHECK(rig.transport.seen[0].method == "GET");
+        CHECK(rig.transport.seen[0].client_identity != nullptr);
+        CHECK(rig.transport.seen[0].tls == std::optional<TlsSettings>{ids.settings()});
+        CHECK(source.loads() == 1);
+        CHECK(finished(rig, rig.backend.steps.size() - 1) == DuplicateResult::Clear);
+    }
+    SECTION("a missing key") {
+        ids.remove_key();
+        rig.set_looks({rig.look_of(1)});
+        rig.tick();
+        CHECK(source.loads() == 1);
+        CHECK(rig.transport.sends == 0);
+        REQUIRE(rig.backend.steps.size() == 1);
+        CHECK(rig.step(0).kind == DuplicateStep::Kind::Defer);
+        check_request_series_untouched(rig);
+    }
+    SECTION("an expired certificate") {
+        ids.expire();
+        rig.set_looks({rig.look_of(1)});
+        rig.tick();
+        CHECK(rig.transport.sends == 0);
+        REQUIRE(rig.backend.steps.size() == 1);
+        CHECK(rig.step(0).kind == DuplicateStep::Kind::Defer);
+    }
 }

@@ -140,8 +140,8 @@ MUTANTS = [
         ("        return std::unexpected(ConnectionError::NextUnusable);\n    }\n\n    TrialResult out;",
          "        return std::unexpected(ConnectionError::StoreUnavailable);\n    }\n\n    TrialResult out;")]),
     ("31-lock-held-over-the-call", [
-        ("const TokenCall call = call_token_endpoint(",
-         "const TokenCall call = (std::lock_guard<std::mutex>{mu_}, call_token_endpoint)(")]),
+        ("const TokenCall call =\n        call_token_endpoint(",
+         "const TokenCall call =\n        (std::lock_guard<std::mutex>{mu_}, call_token_endpoint)(")]),
     ("32-policy-seam-ignored", [
         ("cfg_.policy.has_value() ? *cfg_.policy : next->connection.destination_policy()",
          "next->connection.destination_policy()")]),
@@ -150,7 +150,7 @@ MUTANTS = [
     ("34-deadline-doubled", [
         ("(kTokenFetchDeadline);", "(kTokenFetchDeadline) * 2;")]),
     ("35-scheme-fixed", [
-        ("cfg_.url_scheme, policy, next->credential", "\"https\", policy, next->credential")]),
+        ("cfg_.url_scheme, policy,\n", "\"https\", policy,\n")]),
     # -- the result
     ("36-token-not-ok", [
         ("call.token.has_value() ? std::string_view{\"ok\"} : fixed_failure_result(call.kind)",
@@ -201,6 +201,50 @@ MUTANTS = [
     ("48-retry-hint-lower-bound-zero", [
         ("std::chrono::ceil<std::chrono::milliseconds>(left), std::chrono::milliseconds{1},",
          "std::chrono::ceil<std::chrono::milliseconds>(left), std::chrono::milliseconds{0},")]),
+    # -- the TLS trust settings of the connection
+    # Killed by "T-TRIAL request: the TLS settings follow the token address table, as a send does".
+    ("49-trial-sends-the-connections-settings-whole", [
+        ("token_endpoint_tls(next->connection.spec), next->credential",
+         "next->connection.spec.tls, next->credential")]),
+    ("50-trial-sends-no-settings", [
+        ("token_endpoint_tls(next->connection.spec), next->credential",
+         "std::nullopt, next->credential")]),
+    # -- our client certificate on the token call. Each comment names the test case that kills the
+    # mutant (test_outbound_credential_trial.cpp, "T-TRIAL client key: ...").
+    # The key is read after the minute is recorded as used. Killed by "a key that cannot be read ends
+    # the test with its own error, contacts nobody and leaves the minute unused" (the test made at
+    # once, once fixed, is refused as too soon).
+    ("51-trial-key-read-after-the-minute-is-used", [
+        ("    const auto identity = load_token_identity(cfg_.client_identities, next->connection.spec);\n    if (!identity) {\n        if (identity.error() == ClientIdentityFault::CertificateExpired) {\n            log_finished(id, connection_error_name(ConnectionError::ClientCertificateExpired));\n            return std::unexpected(ConnectionError::ClientCertificateExpired);\n        }\n        log_finished(id, connection_error_name(ConnectionError::ClientKeyUnavailable));\n        return std::unexpected(ConnectionError::ClientKeyUnavailable);\n    }\n", ""),
+        ("        it->second.called_at = started;\n    }\n",
+         "        it->second.called_at = started;\n    }\n    const auto identity = load_token_identity(cfg_.client_identities, next->connection.spec);\n    if (!identity) {\n        if (identity.error() == ClientIdentityFault::CertificateExpired) {\n            log_finished(id, connection_error_name(ConnectionError::ClientCertificateExpired));\n            return std::unexpected(ConnectionError::ClientCertificateExpired);\n        }\n        log_finished(id, connection_error_name(ConnectionError::ClientKeyUnavailable));\n        return std::unexpected(ConnectionError::ClientKeyUnavailable);\n    }\n")]),
+    # A key fault does not end the test. Killed by the same case.
+    ("52-trial-key-fault-ignored", [
+        ("    if (!identity) {\n        if (identity.error()", "    if (false) {\n        if (identity.error()"),
+        ("                            *identity);", "                            identity ? *identity : ClientIdentityPtr{});")]),
+    # An out-of-date certificate is reported as an unusable key. Killed by the same case, row "the
+    # certificate is out of date".
+    ("53-trial-expired-certificate-read-as-an-unavailable-key", [
+        ("        if (identity.error() == ClientIdentityFault::CertificateExpired) {",
+         "        if (false) {")]),
+    # With no key source the call is made with no identity on it, though the settings name a
+    # certificate. Killed by "with no source a test whose
+    # call names a certificate is not made".
+    ("54-trial-no-source-calls-without-the-certificate", [
+        ("    const auto identity = load_token_identity(cfg_.client_identities, next->connection.spec);\n",
+         "    const auto identity = cfg_.client_identities == nullptr\n"
+         "                              ? std::expected<ClientIdentityPtr, ClientIdentityFault>{ClientIdentityPtr{}}\n"
+         "                              : load_token_identity(cfg_.client_identities, next->connection.spec);\n")]),
+    # The identity is read and not put on the call. Killed by "the call to the connection's own
+    # endpoint carries the identity, and a call to any other endpoint reads no key".
+    ("55-trial-identity-not-put-on-the-call", [
+        ("next->credential, deadline,\n                            *identity);",
+         "next->credential, deadline);")]),
+    # The key is read for the connection's own settings, whatever the token endpoint is. Killed by
+    # the same case, row "another host".
+    ("56-trial-key-read-for-the-connections-own-settings", [
+        ("load_token_identity(cfg_.client_identities, next->connection.spec);",
+         "load_client_identity(cfg_.client_identities, next->connection.spec.tls);")]),
 ]
 
 def hashes():
