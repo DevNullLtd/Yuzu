@@ -268,7 +268,8 @@ bool write_unlisted_rows(yuzu::CommandContext& ctx, std::string_view resolve,
         if (!scm)
             break;
         yuzu::win::ScHandle svc;
-        svc.reset(OpenServiceW(scm.get(), to_wide(name).c_str(), SERVICE_QUERY_STATUS));
+        const auto wide = to_wide(name); // freed after GetLastError, not before it
+        svc.reset(OpenServiceW(scm.get(), wide.c_str(), SERVICE_QUERY_STATUS));
         const DWORD open_error = svc ? ERROR_SUCCESS : GetLastError();
         SERVICE_STATUS_PROCESS status{};
         DWORD needed = 0;
