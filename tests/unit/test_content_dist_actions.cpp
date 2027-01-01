@@ -478,10 +478,12 @@ TEST_CASE("content_dist plugin: stage refuses metadata, unspecified, multicast a
                                              {{"agent.allow_loopback_destinations", "true"}});
     REQUIRE(plugin->descriptor->init(ctx.get()) == 0);
     const std::string zeros(64, '0');
-    for (const char* url : {"http://169.254.169.254/latest/meta-data/", "http://0.0.0.0/x",
-                            "http://224.0.0.1/x", "http://240.0.0.1/x", "http://168.63.129.16/x",
-                            "http://100.100.100.200/x", "http://[::ffff:169.254.169.254]/x",
-                            "http://[fe80::1]/x"}) {
+    for (const char* url :
+         {"http://169.254.169.254/latest/meta-data/", "http://0.0.0.0/x", "http://224.0.0.1/x",
+          "http://240.0.0.1/x", "http://168.63.129.16/x", "http://100.100.100.200/x",
+          "http://[::ffff:169.254.169.254]/x", "http://[fe80::1]/x", "http://192.0.0.192/x",
+          "http://[::ffff:192.0.0.192]/x", "http://[fd00:ec2::1]/x", "http://[fd20:ce::254]/x",
+          "http://[fd00:c1::a9fe:a9fe]/x"}) {
         INFO(url);
         std::vector<YuzuParam> params{{"url", url}, {"filename", "dest-md.bin"},
                                       {"sha256", zeros.c_str()}};
