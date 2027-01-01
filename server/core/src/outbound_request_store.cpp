@@ -2642,12 +2642,13 @@ OutboundRequestStore::find_by_key(const Sha256Digest& namespace_key,
 }
 
 OutboundRequestStore::Result<bool> OutboundRequestStore::has_room(std::string_view submitter,
-                                                                  std::int32_t body_bytes) const {
+                                                                  std::int64_t body_bytes,
+                                                                  std::int64_t requests) const {
     if (!open_) {
         count_degrade(metrics_, kReasonStoreNotOpen);
         return std::unexpected(Error::Unavailable);
     }
-    if (body_bytes < 0)
+    if (body_bytes < 0 || requests < 0)
         return std::unexpected(Error::BadVariables);
     auto lease = pool_.try_acquire_for(kReadTimeout);
     if (!lease) {
@@ -2666,8 +2667,10 @@ OutboundRequestStore::Result<bool> OutboundRequestStore::has_room(std::string_vi
         count_degrade(metrics_, kReasonQueryError);
         return std::unexpected(Error::DbError);
     }
-    if (*queued >= kMaxQueuedRequests || *bytes + body_bytes > kMaxQueuedBytes ||
-        *mine >= kMaxQueuedPerSubmitter)
+    // Each figure is compared with what is left under its cap, so a large `requests` or
+    // `body_bytes` cannot wrap round.
+    if (requests > kMaxQueuedRequests - *queued || body_bytes > kMaxQueuedBytes - *bytes ||
+        requests > kMaxQueuedPerSubmitter - *mine)
         return std::unexpected(Error::QueueFull);
     return true;
 }

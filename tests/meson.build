@@ -2238,7 +2238,10 @@ if build_server
       'unit/server/fake_vendor/fake_vendor.cpp', # #9380: loopback fake vendor fixture (raw sockets + OpenSSL server) for the outbound transport tests
       'unit/server/fake_vendor/test_fake_vendor.cpp', # #9380: [fake_vendor] fixture self-tests (no PG)
       'unit/server/test_outbound_transport.cpp', # #9380: outbound transport over the fake vendor, [outbound_transport] (no PG)
+      'unit/server/test_outbound_tunnel.cpp', # outbound REST engine: the proxy CONNECT exchange over a socketpair, [outbound_tunnel] (no PG)
+      'unit/server/test_outbound_proxy.cpp', # outbound REST engine: the proxy setting, its credential header and the sign-in address rule, [outbound_proxy] (pure, no PG)
       'unit/server/test_outbound_tls.cpp', # outbound REST engine: TLS trust settings, [outbound_tls] (pure, no PG)
+      'unit/server/test_outbound_client_identity.cpp', # outbound REST engine: client certificate and key file identity, [outbound_client_identity] (temp files, no PG)
       'unit/server/test_outbound_transport_partb.cpp', # #9380: outbound transport Part B (N-run timing and fault runs), hidden tag [outbound_transport_partb][.] (no PG)
       'unit/server/test_outbound_token.cpp', # outbound REST engine (PR 3.1): OAuth2 client credentials token source over the fake vendor (no PG)
       'unit/server/test_outbound_credential_trial.cpp', # outbound REST engine: the test of a staged OAuth credential over the fake vendor (no PG)
@@ -2462,6 +2465,7 @@ if build_server
       'unit/server/test_outbound_definition_validate.cpp', # outbound REST engine (PR 1.1b): request definition model and load-time validation (pure, no PG)
       'unit/server/test_outbound_render.cpp', # outbound REST engine (PR 1.1c-1): request renderer, digest bytes, sweeps (pure, no PG)
       'unit/server/test_outbound_retry_after.cpp', # outbound REST engine (PR 1.1c-1): Retry-After delta and HTTP-date forms, horizon (pure, no PG)
+      'unit/server/test_outbound_conditions.cpp', # outbound REST engine: response conditions, true, false or doubt (pure, no PG)
       'unit/server/test_outbound_outcome_rules.cpp', # outbound REST engine (PR 1.1c-2): response rules, unmatched tables, A3 (pure, no PG)
       'unit/server/test_outbound_extraction.cpp', # outbound REST engine (PR 1.1c-2): value and header extraction (pure, no PG)
       'unit/server/test_outbound_pack.cpp', # outbound REST engine (PR 1.2): pack format v1, caps, evidence, boot-load refusal (pure, no PG)
@@ -2501,6 +2505,8 @@ if build_server
       'unit/server/test_outbound_panel_render.cpp', # outbound REST engine (PR 2.7): the panel renderer (pure, no PG)
       'unit/server/test_outbound_panel_routes.cpp', # outbound REST engine (PR 2.7): the panel fragment, script route and script pins (TestRouteSink, no PG)
       'unit/server/test_mcp_tools_outbound.cpp', # outbound REST engine (PR 1.4): list/get_outbound_connection MCP tools
+      'unit/server/test_outbound_submit_batch.cpp', # outbound REST engine: batch shape and runner over fakes; repeat, order and caps on PG
+      'unit/server/test_outbound_submit_batch_ticket.cpp', # outbound REST engine: batch ticket subject and gate checks (pure, no PG)
       'unit/server/test_outbound_submit_ticket.cpp', # outbound REST engine (PR 1.8): MCP submit arguments, ticket subject, gate checks (pure, no PG)
       'unit/server/test_oidc_egress_policy.cpp', # #5692: pure address-class policy for OIDC fetches
       'unit/server/test_oidc_egress.cpp', # #5692: the policy applied to real fetches (pin, refusal, cross-host)

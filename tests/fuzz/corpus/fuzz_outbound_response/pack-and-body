@@ -1,0 +1,3 @@
+{"pack_format":1,"registry_version":7,"name":"p","version":1,"definitions":[{"id":"a","effect":"mutation","method":"post","rules":[{"status_lo":200,"status_hi":200,"pointer":"/ok","literal":true,"outcome":"delivered","when":[{"count":{"list":"/l","field":"/s","equals":1},"op":"gt","value":0},{"pointer":"/s","op":"ne","value":null}]}],"extraction":[{"name":"r","source":"first_element","list":"/l","field":"/s","equals":1,"pointer":"/id"}],"guarantee":{"class":"none"}}]}
+%%
+{"ok":true,"s":"x","l":[{"s":1,"id":"r1"}]}

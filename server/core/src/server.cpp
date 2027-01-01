@@ -370,6 +370,7 @@
 #include "delivery_pool_metrics.hpp"
 #include "webhook_store.hpp"
 #include "offload_target_store.hpp"
+#include "outbound_client_identity.hpp" // the client key source of the outbound connections
 #include "outbound_connection_routes.hpp" // /api/v1/outbound/connections (PR 1.4)
 #include "outbound_connection_store.hpp"
 #include "outbound_credential_trial.hpp" // the test of a staged OAuth credential
@@ -381,6 +382,7 @@
 #include "outbound_request_visibility.hpp" // the one read-scope resolver (REST and MCP)
 #include "outbound_resolution_routes.hpp" // /api/v1/outbound/requests/{id}/cancel, /resolve (PR 1.9)
 #include "outbound_resolution_service.hpp" // operator cancel, resolve, replay and preview
+#include "outbound_submit_batch.hpp" // many submits in one call (REST and MCP)
 #include "outbound_submitter_authority.hpp" // PR 1.8: the sender's OutboundRequest:Execute check
 #include "outbound_submitter_authority_reads.hpp" // the production reads behind that check
 #include "outbound_audit_reconciler.hpp" // PR 1.7: the audit_owed reconciler
@@ -3858,7 +3860,8 @@ public:
                           "counter");
         metrics_.describe("yuzu_server_token_issuance_bearer_admin_ineligible_total",
                           "Bearer-token creates refused because the calling token may not carry "
-                          "SSO administrator authority and the requested token could.",
+                          "SSO administrator authority and the requested token could (with the "
+                          "authority switched off, any oidc: token with no scope or MCP tier).",
                           "counter");
         metrics_.describe("yuzu_server_token_cache_size",
                           "Distinct API tokens currently held in the validate_token cache",
@@ -9759,6 +9762,12 @@ public:
         // (migrates `outbound_connection_store` and registers connection.credential and
         // connection.next_credential), then SecretCodec::init().
         if (pg_pool_ && !startup_failed_) {
+            // The client keys live in a folder of their own inside the CA folder, so a connection
+            // can name none of the CA or encryption keys beside it. One source serves the routes,
+            // the sender and the credential test.
+            outbound_client_identities_ = std::make_unique<outbound::FileClientIdentitySource>(
+                (cfg_.ca_dir.empty() ? auth::default_cert_dir() : cfg_.ca_dir) /
+                std::string{outbound::kClientKeyFolder});
             outbound_secret_codec_ = std::make_unique<pg::SecretCodec>(*auth_key_provider_);
             outbound_connection_store_ = std::make_unique<outbound::OutboundConnectionStore>(
                 *pg_pool_, *outbound_secret_codec_, *outbound_catalogue_);
@@ -9850,7 +9859,8 @@ public:
                                 .stopping =
                                     [this] {
                                         return stop_requested_.load(std::memory_order_acquire);
-                                    }});
+                                    },
+                                .client_identities = outbound_client_identities_.get()});
                     }
                 }
             }
@@ -10000,6 +10010,7 @@ public:
                     {},
                     {},
                     &metrics_};
+                sender_deps.client_identities = outbound_client_identities_.get();
                 // Keep a handle on the sender's own breaker for the health read; no second
                 // breaker is made.
                 outbound_circuit_ = sender_deps.circuit;
@@ -24509,7 +24520,31 @@ private:
                 .store = outbound_connection_store_.get(),
                 .catalogue = outbound_catalogue_.get(),
                 .health_fn = outbound_health_fn,
-                .trial = outbound_credential_trial_.get()});
+                .trial = outbound_credential_trial_.get(),
+                .client_identities = outbound_client_identities_.get()});
+
+        // The batch runner over the enqueue service, for the REST route and the MCP tool. The service
+        // is read once per call; stop() resets it only after the web server has stopped.
+        const OutboundRequestRoutes::BatchFn outbound_batch_fn =
+            [this](const outbound::BatchArguments& batch, std::chrono::seconds ttl,
+                   const outbound::BatchCaller& caller) {
+                outbound::BatchPorts ports;
+                if (auto* service = outbound_enqueue_service_.get()) {
+                    ports.submit = [service](const outbound::SubmitRequest& request) {
+                        return service->submit(request);
+                    };
+                    ports.audit = [service](const outbound::SubmitAuditRow& row) {
+                        return service->write_batch_row(row);
+                    };
+                    ports.now = [] { return std::chrono::steady_clock::now(); };
+                    // stop() waits a bounded time for the web workers, so a batch ends after the
+                    // item in hand.
+                    ports.stopping = [this] {
+                        return stop_requested_.load(std::memory_order_acquire);
+                    };
+                }
+                return outbound::run_batch(batch, ttl, caller, ports);
+            };
 
         // OutboundRequestRoutes - /api/v1/outbound/requests (PR 1.8): submit, list and read one.
         // perm_fn gates the OutboundRequest securable (Execute to submit, Read to read the
@@ -24535,6 +24570,7 @@ private:
                         return std::unexpected(outbound::RequestError::Unavailable);
                     return outbound_enqueue_service_->submit(request);
                 },
+                .batch_fn = outbound_batch_fn,
                 .get_fn = [this](std::string_view id, const outbound::RequestReadScope& scope)
                     -> std::expected<outbound::RequestRecord, outbound::RequestError> {
                     if (!outbound_request_store_)
@@ -28074,6 +28110,17 @@ private:
                     return std::unexpected(outbound::RequestError::Unavailable);
                 return outbound_enqueue_service_->submit(request);
             };
+            tool_deps.outbound_request_ports.submit_batch = outbound_batch_fn;
+            tool_deps.outbound_request_ports.stopping = [this] {
+                return stop_requested_.load(std::memory_order_acquire);
+            };
+            tool_deps.outbound_request_ports.batch_room =
+                [this](std::string_view submitter, std::int64_t body_bytes, std::int64_t requests)
+                -> std::expected<bool, outbound::RequestError> {
+                if (!outbound_enqueue_service_)
+                    return std::unexpected(outbound::RequestError::Unavailable);
+                return outbound_enqueue_service_->room_for(submitter, body_bytes, requests);
+            };
             tool_deps.outbound_request_ports.list =
                 [this](const outbound::RequestReadScope& scope, const outbound::ListFilter& filter,
                        const std::optional<outbound::ListCursor>& after, std::size_t limit)
@@ -29916,6 +29963,9 @@ private:
     // store first, then the codec it borrows, then the catalogue it reads.
     std::unique_ptr<const outbound::DefinitionCatalogue> outbound_catalogue_;
     std::unique_ptr<outbound::OutboundPackStore> outbound_pack_store_; // borrows the pool only
+    // The client key source. Declared before everything that borrows it (the credential test, the
+    // sender and the connection routes), so it is destroyed after all of them.
+    std::unique_ptr<outbound::FileClientIdentitySource> outbound_client_identities_;
     std::unique_ptr<pg::SecretCodec> outbound_secret_codec_;
     std::unique_ptr<outbound::OutboundConnectionStore> outbound_connection_store_;
     // The test of a staged credential: borrows the connection store, owns its transport.

@@ -391,14 +391,14 @@ constexpr std::string_view kRevocationSources[] = {
 constexpr std::string_view kOutboundConnections[] = {
     "list_outbound_connections", "get_outbound_connection", "list_outbound_connection_health"};
 
-// Outbound requests: submit one, list them, read one (PR 1.8); cancel one, or settle one whose send
-// outcome is unknown (PR 1.9); preview the next send of one and send a dead one again. Submit,
-// cancel, resolve, replay and the preview are approval-gated at the supervised tier (the preview
-// is a read of what the next send would be, but it holds OutboundRequest:Write).
+// Outbound requests: submit one or a batch, list them, read one; cancel one, or settle one whose
+// send outcome is unknown (PR 1.9); preview the next send of one and send a dead one again. Both
+// submits, cancel, resolve, replay and the preview are approval-gated at the supervised tier (the
+// preview is a read of what the next send would be, but it holds OutboundRequest:Write).
 constexpr std::string_view kOutboundRequests[] = {
-    "submit_outbound_request", "list_outbound_requests",   "get_outbound_request",
-    "cancel_outbound_request", "resolve_outbound_request", "preview_outbound_request",
-    "replay_outbound_request"};
+    "submit_outbound_request",  "submit_outbound_request_batch", "list_outbound_requests",
+    "get_outbound_request",     "cancel_outbound_request",       "resolve_outbound_request",
+    "preview_outbound_request", "replay_outbound_request"};
 
 constexpr std::array<ToolFamily, 45> kFamilies{{
     {"Fleet & agents", "connected agents, their OS/arch/version, and details", kFleet},

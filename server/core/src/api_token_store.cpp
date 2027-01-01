@@ -880,9 +880,7 @@ void ApiTokenStore::set_issuance_gate(IssuanceGateFn fn) {
 }
 
 void ApiTokenStore::set_sso_admin_token_policy(TokenAdminPolicy policy) {
-    // With the authority off, create and rotate keep the default rule, so that no token made
-    // while it is off could carry the authority once it is switched back on at that limit.
-    sso_admin_token_policy_ = policy.off() ? TokenAdminPolicy{} : policy;
+    sso_admin_token_policy_ = policy;
     sso_admin_token_policy_wired_ = true;
 }
 
@@ -1066,11 +1064,13 @@ ApiTokenStore::create_token_impl(const IssuanceCaller& caller, const std::string
         if (caller_row &&
             token_admin_eligibility(principal_kind, principal_id, scope_service, mcp_tier, now,
                                     expires_at,
-                                    sso_admin_token_policy_) == TokenAdminEligibility::kEligible &&
+                                    target_class_policy(sso_admin_token_policy_)) ==
+                TokenAdminEligibility::kEligible &&
             (token_admin_eligibility(caller_row->principal_kind, caller_row->principal_id,
                                      caller_row->scope_service, caller_row->mcp_tier,
                                      caller_row->lifetime_origin(), caller_row->expires_at,
-                                     sso_admin_token_policy_) != TokenAdminEligibility::kEligible ||
+                                     sso_admin_token_policy_) !=
+                 TokenAdminEligibility::kEligible ||
              expires_after(expires_at, caller_row->expires_at))) {
             issuance_bearer_admin_ineligible_.fetch_add(1, std::memory_order_relaxed);
             error_msg = kIssuanceBearerIneligibleMsg;
@@ -2614,7 +2614,7 @@ ApiTokenStore::rotate_token_impl(const IssuanceCaller& caller,
                 token_admin_eligibility(predecessor.principal_kind, predecessor.principal_id,
                                         predecessor.scope_service, predecessor.mcp_tier,
                                         predecessor.lifetime_origin(), successor_expires,
-                                        sso_admin_token_policy_) !=
+                                        target_class_policy(sso_admin_token_policy_)) !=
                     TokenAdminEligibility::kEligible)
                 return false;
             issuance_bearer_lifetime_refused_.fetch_add(1, std::memory_order_relaxed);

@@ -4,8 +4,8 @@
 // (outbound_connection_routes.cpp). MCP has no tool that creates, changes, pauses or deletes a
 // connection, and none takes or returns a credential. The reply is connection_projection
 // (outbound_connection_admin.hpp): no path prefix, header name or has_credential, and for TLS only
-// a summary (a custom CA is set or not, the number of pins, the version floor), never a certificate
-// or a pin. The third read,
+// a summary (a custom CA is set or not, the number of pins, the version floor, a client certificate
+// is set or not and when it ends), never a certificate, a key name or a pin. The third read,
 // list_outbound_connection_health, is the twin of GET /api/v1/outbound/connections/health: it
 // answers the same health_json (outbound_connection_health.hpp) as the REST route, and needs
 // OutboundConnection:Read and OutboundRequestAll:Read because its counts cover every submitter's
@@ -27,6 +27,14 @@
 // after the consume (the queue filled, the caller key was taken by a concurrent request, the
 // connection was paused, the audit store failed) does: the caller retries with the same caller_key,
 // which answers the stored request if one was made.
+//
+// Batch submit: submit_outbound_request_batch queues 1 to 25 items in one call, each through the
+// enqueue service as an ordinary request. It is approval-gated like the single submit, with one
+// ticket for the whole batch: the gate calls evaluate_batch_gate (outbound_submit_batch_ticket.hpp)
+// before it mints or consumes a ticket. The handler runs only behind that gate and refuses a call
+// that carries no remaining lifetime; it repeats the tier, permission and principal checks and
+// runs the batch (run_batch, outbound_submit_batch.hpp) with the lifetime that remains of the
+// approval. An error that stops the first item answers as the single submit does with that error.
 //
 // Operator actions (PR 1.9): cancel_outbound_request and resolve_outbound_request, twins of POST
 // /api/v1/outbound/requests/{id}/cancel and .../resolve (outbound_resolution_routes.cpp). Both are
@@ -78,6 +86,8 @@
 #include "outbound_connection_health.hpp" // health_json
 #include "outbound_request_routes.hpp"    // request_item_view, request_view
 #include "outbound_resolution_routes.hpp" // parse_cancel_body, parse_resolve_body, resolution_refusal_of
+#include "outbound_submit_batch.hpp"      // parse_batch, batch_view, BatchCaller
+#include "outbound_submit_batch_ticket.hpp" // kMcpBatchOutputSchema
 #include "outbound_submit_common.hpp"     // is_federated_principal, submit_refusal_of
 #include "outbound_submit_ticket.hpp"     // parse_submit_arguments, OutboundRequestPorts
 
@@ -92,11 +102,11 @@ constexpr const char* kGetInputSchema =
     R"j({"type":"object","properties":{"id":{"type":"integer","minimum":1,"description":"The connection id, from list_outbound_connections"}},"required":["id"],"additionalProperties":false})j";
 
 constexpr const char* kListOutputSchema =
-    R"j({"type":"object","properties":{"connections":{"type":"array","items":{"type":"object","properties":{"id":{"type":"integer"},"slug":{"type":"string"},"paused":{"type":"boolean"},"auth_scheme":{"type":"string","enum":["none","basic","bearer_static","api_key_header","oauth2_client_credentials"]},"origin":{"type":"string","description":"https, host and port; no path or query"},"quota_group":{"type":"string","description":"Connections with the same non-empty group share one request budget and one throttle pause; empty means this connection alone"},"tls":{"type":["object","null"],"description":"null: the operating system's trust store, any key and TLS 1.2 and up. Otherwise the TLS trust settings of the connection; the certificate text and the pins are not returned","properties":{"custom_ca":{"type":"boolean","description":"True when a CA bundle replaces the operating system's trust store for this connection"},"spki_pins":{"type":"integer","minimum":0,"description":"How many key pins are set; the server certificate must match one of them. 0: any key"},"min_version":{"type":"string","enum":["1.2","1.3"],"description":"The lowest TLS version the connection speaks"}},"required":["custom_ca","spki_pins","min_version"],"additionalProperties":false},"allowed_definitions":{"type":"array","items":{"type":"object","properties":{"pack":{"type":"string"},"definition_id":{"type":"string"}},"required":["pack","definition_id"],"additionalProperties":false}}},"required":["id","slug","paused","auth_scheme","origin","quota_group","tls","allowed_definitions"],"additionalProperties":false}},"total":{"type":"integer"},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit row for this read failed to persist"}},"required":["connections","total"],"additionalProperties":false})j";
+    R"j({"type":"object","properties":{"connections":{"type":"array","items":{"type":"object","properties":{"id":{"type":"integer"},"slug":{"type":"string"},"paused":{"type":"boolean"},"auth_scheme":{"type":"string","enum":["none","basic","bearer_static","api_key_header","oauth2_client_credentials"]},"origin":{"type":"string","description":"https, host and port; no path or query"},"quota_group":{"type":"string","description":"Connections with the same non-empty group share one request budget and one throttle pause; empty means this connection alone"},"tls":{"type":["object","null"],"description":"null: the operating system's trust store, any key and TLS 1.2 and up. Otherwise the TLS trust settings of the connection; the certificate text, the key name and the pins are not returned","properties":{"custom_ca":{"type":"boolean","description":"True when a CA bundle replaces the operating system's trust store for this connection"},"spki_pins":{"type":"integer","minimum":0,"description":"How many key pins are set; the server certificate must match one of them. 0: any key"},"min_version":{"type":"string","enum":["1.2","1.3"],"description":"The lowest TLS version the connection speaks"},"client_certificate":{"type":"boolean","description":"True when the connection has a client certificate set; the vendor receives it only when it asks for one and accepts its key and signature type"},"client_certificate_not_after":{"type":["integer","null"],"description":"Seconds since the epoch when the client certificate ends; null when there is none"}},"required":["custom_ca","spki_pins","min_version","client_certificate","client_certificate_not_after"],"additionalProperties":false},"allowed_definitions":{"type":"array","items":{"type":"object","properties":{"pack":{"type":"string"},"definition_id":{"type":"string"}},"required":["pack","definition_id"],"additionalProperties":false}}},"required":["id","slug","paused","auth_scheme","origin","quota_group","tls","allowed_definitions"],"additionalProperties":false}},"total":{"type":"integer"},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit row for this read failed to persist"}},"required":["connections","total"],"additionalProperties":false})j";
 constexpr const char* kHealthOutputSchema =
     R"j({"type":"object","properties":{"connections":{"type":"array","items":{"type":"object","properties":{"id":{"type":"integer"},"slug":{"type":"string"},"origin":{"type":"string","description":"https, host and port; no path or query"},"auth_scheme":{"type":"string","enum":["none","basic","bearer_static","api_key_header","oauth2_client_credentials"],"description":"The scheme's name only; no credential or header value is returned"},"paused":{"type":"boolean"},"quota_group":{"type":"string"},"queue":{"type":"object","properties":{"pending":{"type":"integer"},"sending":{"type":"integer"},"retry_wait":{"type":"integer"},"needs_resolution":{"type":"integer","description":"Requests held for an operator: a send whose outcome is unknown"},"total":{"type":"integer"}},"required":["pending","sending","retry_wait","needs_resolution","total"]},"circuit":{"type":"object","properties":{"state":{"type":"string","enum":["closed","open","half_open","unavailable"],"description":"unavailable: this replica is not the leader, so it does not hold the circuit state"},"failures":{"type":"integer"},"retry_in_seconds":{"type":"integer"}},"required":["state"]},"health":{"type":"string","enum":["ok","paused","circuit_open","circuit_half_open","needs_resolution","unknown"],"description":"The first of paused, an open circuit, a half-open circuit and held requests that applies, else ok; unknown when the circuit state is unavailable and nothing earlier applies"}},"required":["id","slug","origin","auth_scheme","paused","quota_group","queue","circuit","health"]}},"total":{"type":"integer"},"circuit_known":{"type":"boolean","description":"False when this replica is not the leader and so holds no circuit state"},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit row for this read failed to persist"}},"required":["connections","total","circuit_known"],"additionalProperties":false})j";
 constexpr const char* kGetOutputSchema =
-    R"j({"type":"object","properties":{"id":{"type":"integer"},"slug":{"type":"string"},"paused":{"type":"boolean"},"auth_scheme":{"type":"string","enum":["none","basic","bearer_static","api_key_header","oauth2_client_credentials"]},"origin":{"type":"string","description":"https, host and port; no path or query"},"quota_group":{"type":"string","description":"Connections with the same non-empty group share one request budget and one throttle pause; empty means this connection alone"},"tls":{"type":["object","null"],"description":"null: the operating system's trust store, any key and TLS 1.2 and up. Otherwise the TLS trust settings of the connection; the certificate text and the pins are not returned","properties":{"custom_ca":{"type":"boolean","description":"True when a CA bundle replaces the operating system's trust store for this connection"},"spki_pins":{"type":"integer","minimum":0,"description":"How many key pins are set; the server certificate must match one of them. 0: any key"},"min_version":{"type":"string","enum":["1.2","1.3"],"description":"The lowest TLS version the connection speaks"}},"required":["custom_ca","spki_pins","min_version"],"additionalProperties":false},"allowed_definitions":{"type":"array","items":{"type":"object","properties":{"pack":{"type":"string"},"definition_id":{"type":"string"}},"required":["pack","definition_id"],"additionalProperties":false}},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit row for this read failed to persist"}},"required":["id","slug","paused","auth_scheme","origin","quota_group","tls","allowed_definitions"],"additionalProperties":false})j";
+    R"j({"type":"object","properties":{"id":{"type":"integer"},"slug":{"type":"string"},"paused":{"type":"boolean"},"auth_scheme":{"type":"string","enum":["none","basic","bearer_static","api_key_header","oauth2_client_credentials"]},"origin":{"type":"string","description":"https, host and port; no path or query"},"quota_group":{"type":"string","description":"Connections with the same non-empty group share one request budget and one throttle pause; empty means this connection alone"},"tls":{"type":["object","null"],"description":"null: the operating system's trust store, any key and TLS 1.2 and up. Otherwise the TLS trust settings of the connection; the certificate text, the key name and the pins are not returned","properties":{"custom_ca":{"type":"boolean","description":"True when a CA bundle replaces the operating system's trust store for this connection"},"spki_pins":{"type":"integer","minimum":0,"description":"How many key pins are set; the server certificate must match one of them. 0: any key"},"min_version":{"type":"string","enum":["1.2","1.3"],"description":"The lowest TLS version the connection speaks"},"client_certificate":{"type":"boolean","description":"True when the connection has a client certificate set; the vendor receives it only when it asks for one and accepts its key and signature type"},"client_certificate_not_after":{"type":["integer","null"],"description":"Seconds since the epoch when the client certificate ends; null when there is none"}},"required":["custom_ca","spki_pins","min_version","client_certificate","client_certificate_not_after"],"additionalProperties":false},"allowed_definitions":{"type":"array","items":{"type":"object","properties":{"pack":{"type":"string"},"definition_id":{"type":"string"}},"required":["pack","definition_id"],"additionalProperties":false}},"audit_persisted":{"type":"boolean","description":"Present (false) only when the audit row for this read failed to persist"}},"required":["id","slug","paused","auth_scheme","origin","quota_group","tls","allowed_definitions"],"additionalProperties":false})j";
 
 /// The handler's own tier check. False = the call is answered.
 bool tier_admitted(const ToolCallContext& ctx, const char* securable, const char* operation) {
@@ -252,6 +262,9 @@ constexpr const char* kRequestSecurable = "OutboundRequest";
 constexpr const char* kSubmitInputSchema =
     R"j({"type":"object","properties":{"connection_id":{"type":"integer","minimum":1,"description":"The connection to send through, from list_outbound_connections. It must allow the pack and definition below and must not be paused"},"pack":{"type":"string","minLength":1,"maxLength":128,"description":"The name of the installed request pack, as listed in the connection's allowed_definitions"},"definition_id":{"type":"string","minLength":1,"maxLength":128,"description":"The request definition in that pack, as listed in the connection's allowed_definitions"},"variables":{"type":"object","additionalProperties":{"type":"string","maxLength":4096},"description":"The definition's variables by name. Every value is a string, whatever the variable's type (numbers and booleans as text). At most 32 variables, each at most 4096 bytes. Values reach the vendor and are never shown in an approval, a list or a get"},"caller_key":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9._:-]{1,128}$","description":"Required. Your own key for this request (letters, digits and . _ : -, at most 128): the same key with the same payload answers the stored request instead of queuing another, and the same key with a different payload is refused as key_conflict. Reuse the key to retry; a fresh key queues a second request"},"ordering_key":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9._:-]{1,128}$","description":"Optional. Orders this request after the earlier ones that carry the same ordering_key from the same submitter on the same connection: Yuzu does not start sending it until every earlier one has ended (delivered, cancelled, expired or abandoned). A request that ends dead holds the key until an operator cancels it, or replays it and it then ends; one that waits in needs_resolution holds it until an operator resolves it, or until the sender's check of an unclear class C send finds the record and marks it delivered. So later requests of the key wait, and they can expire while they wait. Order is the order requests are queued, which for this tool is when the approval is used. It does not promise the order in which the vendor receives or applies requests while an earlier attempt may still be in flight, and requests of different submitters or connections are not ordered against each other. The key is part of the payload the caller_key is bound to, and of the approval"},"ttl_seconds":{"type":"integer","minimum":1,"maximum":86400,"description":"How long the request may wait to be sent, counted from the creation of the approval, at most 86400 (24 hours); a larger value is refused, not reduced. Default 86400. What is left of it when the approval is used becomes the request's lifetime"},"approval_id":{"type":"string","minLength":1,"maxLength":128,"description":"Approval ticket id from a prior kApprovalRequired response; supply it after a second administrator has approved, with exactly the same other arguments"}},"required":["connection_id","pack","definition_id","variables","caller_key"],"additionalProperties":false})j";
 
+constexpr const char* kSubmitBatchInputSchema =
+    R"j({"type":"object","properties":{"items":{"type":"array","minItems":1,"maxItems":25,"description":"The requests to queue, 1 to 25, in the order they are queued","items":{"type":"object","properties":{"connection_id":{"type":"integer","minimum":1,"description":"The connection to send through, from list_outbound_connections. It must allow the pack and definition and must not be paused"},"pack":{"type":"string","minLength":1,"maxLength":128,"description":"The installed request pack, as listed in the connection's allowed_definitions"},"definition_id":{"type":"string","minLength":1,"maxLength":128,"description":"The request definition in that pack"},"variables":{"type":"object","additionalProperties":{"type":"string","maxLength":4096},"description":"The definition's variables by name. Every value is a string. At most 32 variables, each at most 4096 bytes. Values reach the vendor and are never shown in an approval, a list or a get"},"caller_key":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9._:-]{1,128}$","description":"Required. Your key for this item (letters, digits and . _ : -, at most 128), different for every item of the same connection and definition. The same key with the same payload answers the stored request; with another payload it is refused as key_conflict"},"ordering_key":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9._:-]{1,128}$","description":"Optional. Orders this item as the ordering_key of submit_outbound_request does. An item is not attempted when an earlier item of the same connection and ordering_key was not queued"}},"required":["connection_id","pack","definition_id","variables","caller_key"],"additionalProperties":false}},"ttl_seconds":{"type":"integer","minimum":1,"maximum":86400,"description":"How long every request may wait to be sent, counted from the creation of the approval, at most 86400 (24 hours); a larger value is refused, not reduced. Default 86400. What is left of it when the approval is used is the lifetime of every item"},"approval_id":{"type":"string","minLength":1,"maxLength":128,"description":"Approval ticket id from a prior approval_required response; supply it after a second administrator has approved, with exactly the same other arguments"}},"required":["items"],"additionalProperties":false})j";
+
 constexpr const char* kListRequestsInputSchema =
     R"j({"type":"object","properties":{"state":{"type":"string","enum":["pending","sending","retry_wait","needs_resolution","delivered","dead","cancelled","expired","abandoned"],"description":"Only requests in this state"},"connection_id":{"type":"integer","minimum":1,"description":"Only requests of this connection, from list_outbound_connections"},"limit":{"type":"integer","minimum":1,"maximum":100,"description":"Most requests to return, newest first. Default 50"},"cursor":{"type":"string","minLength":1,"maxLength":128,"description":"The next_cursor of the previous page; omit for the first page"}},"additionalProperties":false})j";
 constexpr const char* kGetRequestInputSchema =
@@ -265,16 +278,18 @@ constexpr const char* kGetRequestOutputSchema =
 /// A refused submit or read of the enqueue service or the request store, answered. A caller fault
 /// (and a request id nothing has) is invalid params with no hint; everything else is an internal
 /// error that carries the fixed wait of the refusal, when waiting helps.
-void refuse_request(const ToolCallContext& ctx, outbound::RequestError error) {
+/// `rows_stored` is false when an audit row the call wrote itself was not stored.
+void refuse_request(const ToolCallContext& ctx, outbound::RequestError error,
+                    bool rows_stored = true) {
     const outbound::SubmitRefusal refusal = outbound::submit_refusal_of(error);
     const std::string reason{refusal.reason};
     if (refusal.caller_fault) {
-        const bool audit_ok = ctx.audit("denied", "reason=" + reason);
+        const bool audit_ok = ctx.audit("denied", "reason=" + reason) && rows_stored;
         answer(ctx, ctx.a4_error(kInvalidParams, refusal.message, refusal.remediation, -1, {},
                                  audit_ok)); // retry-hint-exempt: caller fault or unknown id
         return;
     }
-    const bool audit_ok = ctx.audit("failure", "reason=" + reason);
+    const bool audit_ok = ctx.audit("failure", "reason=" + reason) && rows_stored;
     // A refusal waiting cannot cure (a lost commit) carries no hint: the caller must first find out
     // whether the request exists, by repeating the call with the same caller key.
     const std::int64_t retry_ms = refusal.retry_after_seconds > 0
@@ -373,6 +388,73 @@ void handle_submit_outbound_request(const ToolCallContext& ctx) {
     succeed(ctx, std::move(body), outbound::kMcpSubmitOutputSchema,
             "request_id=" + accepted->request_id +
                 " existing=" + (accepted->existing ? "true" : "false"));
+}
+
+/// A call that carries no remaining lifetime did not come through the approval gate, which is the
+/// only caller that sets one: the handler does not run it.
+void refuse_ungated(const ToolCallContext& ctx) {
+    const bool audit_ok = ctx.audit("denied", "reason=approval_required");
+    answer(ctx, ctx.a4_error(kPermissionDenied, "this tool runs only after its approval is used",
+                             "call without approval_id to request an approval, then call again "
+                             "with the approval_id once a second administrator has approved it",
+                             -1, {},
+                             audit_ok)); // retry-hint-exempt: the call must come through the gate
+}
+
+void handle_submit_outbound_request_batch(const ToolCallContext& ctx) {
+    const ToolDeps* deps = ctx.deps;
+    if (deps == nullptr || !deps->outbound_request_ports.submit_batch || !deps->session_fn) {
+        answer_unwired(ctx, "service unavailable", "dependency unwired; failing closed", {},
+                       "submit_outbound_request_batch: ToolDeps or its closure unwired - "
+                       "misconfigured call site; failing closed");
+        return;
+    }
+    const auto& ports = deps->outbound_request_ports;
+    // The approval gate in mcp_server.cpp has already admitted this call, and consumed its ticket.
+    // The checks below are the handler's own, so a call that reaches it by another path is held to
+    // them too.
+    if (!admitted(ctx, kRequestSecurable, "Execute"))
+        return;
+    const auto session = deps->session_fn(ctx.req);
+    if (!session) {
+        refuse_session(ctx);
+        return;
+    }
+    if (outbound::is_federated_principal(session->username)) {
+        refuse_federated(ctx);
+        return;
+    }
+    if (!ctx.submit_remaining_ttl) {
+        refuse_ungated(ctx);
+        return;
+    }
+    const auto batch = outbound::parse_batch(ctx.args, outbound::kMcpBatchLimits);
+    if (!batch) {
+        refuse_arguments(ctx, outbound::batch_fault_text(batch.error()));
+        return;
+    }
+
+    outbound::BatchCaller caller;
+    caller.principal = session->username;
+    caller.correlation_id = ctx.res.get_header_value("X-Correlation-Id");
+    caller.token_id = session->api_token_id.substr(0, outbound::kMaxTokenIdBytes);
+    caller.surface = outbound::SubmitSurface::Mcp;
+    if (ports.attribution)
+        caller.attribution = ports.attribution(ctx.req);
+    const auto outcome = ports.submit_batch(*batch, *ctx.submit_remaining_ttl, caller);
+    if (outcome.call_error) {
+        refuse_request(ctx, *outcome.call_error, outcome.audit_persisted);
+        return;
+    }
+    // The detail holds counts only: never a variable, a key or the approval id.
+    using outbound::BatchResult;
+    succeed(ctx, outbound::batch_view(outcome), outbound::kMcpBatchOutputSchema,
+            "items=" + std::to_string(outcome.entries.size()) +
+                " queued=" + std::to_string(outcome.count(BatchResult::Queued)) +
+                " existing=" + std::to_string(outcome.count(BatchResult::Existing)) +
+                " refused=" + std::to_string(outcome.count(BatchResult::Refused)) +
+                " not_attempted=" + std::to_string(outcome.count(BatchResult::NotAttempted)) +
+                " unknown=" + std::to_string(outcome.count(BatchResult::Unknown)));
 }
 
 /// The slug of `connection_id`, from `ports` (memoised for one answer); empty when unknown.
@@ -842,18 +924,19 @@ constexpr ToolRecord kToolRecords[] = {
     {"list_outbound_connections",
      "List the outbound connections: each one's id, slug, paused flag, authentication scheme, "
      "origin (https, host and port), quota group, a summary of its TLS settings (whether a custom "
-     "CA is set, how many key pins, the lowest TLS version) and the request definitions it "
-     "allows. Read-only. No credential, path prefix, header name, token endpoint, certificate or "
-     "pin is returned. "
+     "CA is set, how many key pins, the lowest TLS version, whether a client certificate is set "
+     "and when it ends) and the request definitions it allows. Read-only. No credential, path "
+     "prefix, header name, token endpoint, certificate, key name or pin is returned. "
      "Connections are created and changed over REST only. Requires OutboundConnection:Read.",
      kListInputSchema, kListOutputSchema, "OutboundConnection", "Read", ServiceScopeClass::denied,
      ToolEffect::ReadOnly, true, "List outbound connections", &handle_list_outbound_connections},
     {"get_outbound_connection",
      "One outbound connection by its id (from list_outbound_connections): slug, paused flag, "
      "authentication scheme, origin (https, host and port), quota group, a summary of its TLS "
-     "settings (whether a custom CA is set, how many key pins, the lowest TLS version) and the "
-     "request definitions it allows. Read-only. No credential, path prefix, header name, token "
-     "endpoint, certificate or pin is returned, and no MCP tool creates or changes a connection. "
+     "settings (whether a custom CA is set, how many key pins, the lowest TLS version, whether a "
+     "client certificate is set and when it ends) and the request definitions it allows. "
+     "Read-only. No credential, path prefix, header name, token endpoint, certificate, key name "
+     "or pin is returned, and no MCP tool creates or changes a connection. "
      "An unknown id is refused as invalid params. Requires OutboundConnection:Read.",
      kGetInputSchema, kGetOutputSchema, "OutboundConnection", "Read", ServiceScopeClass::denied,
      ToolEffect::ReadOnly, true, "Get outbound connection", &handle_get_outbound_connection},
@@ -922,6 +1005,42 @@ constexpr ToolRecord kToolRecords[] = {
      kSubmitInputSchema, outbound::kMcpSubmitOutputSchema, "OutboundRequest", "Execute",
      ServiceScopeClass::denied, ToolEffect::Destructive, false, "Submit outbound request",
      &handle_submit_outbound_request},
+    {"submit_outbound_request_batch",
+     "Queue 1 to 25 items, each an outbound request, in one call: a call to an external service "
+     "through a connection and a request definition of an installed pack, as "
+     "submit_outbound_request queues one (find connection_id, pack and definition_id with "
+     "list_outbound_connections; every item needs a caller_key). Items are independent and the "
+     "call is not one transaction: they are queued in list order, each as an ordinary request, and "
+     "a queued item stays queued whatever happens to a later one. One approval covers the whole "
+     "batch. At the supervised tier the first call returns approval_required with an approval_id; "
+     "a second administrator with MFA approves it (the approver needs OutboundRequest:Execute); "
+     "then call again with the same arguments plus approval_id. The approver sees the item count, "
+     "the lifetime and, for each item, the connection id, pack, definition id, whether it has an "
+     "ordering_key, each variable's name and length and a digest; never a value or a key. A change "
+     "to any item, key, the order or ttl_seconds needs a new approval. The approval text is at "
+     "most 16 KiB: a longer one is refused before an approval is made, so send fewer items. "
+     "Before an approval is made or used every item is checked and the queue is asked for room "
+     "for all the new items; one item that would be refused refuses the whole call and is named "
+     "(invalid params, no retry hint; queue_full names an item only when there is no room for that "
+     "item alone, and carries retry_after_ms 30000, "
+     "a store fault or a stopping server 5000). The answer holds one result for each item, in "
+     "order: queued; existing (this caller_key and payload were queued before); refused (that "
+     "item's own fault, with reason, message and remediation, and the next item is tried); "
+     "not_attempted (a server fault or the limit of 15 seconds stopped the batch, the server was "
+     "stopping, or an earlier item of the same connection and ordering_key was not queued; "
+     "retry_after_ms when waiting helps); or unknown (outcome_unknown: it may or may not be "
+     "queued). Sending the same batch again, with the same caller keys, does not queue a stored "
+     "item twice: it answers existing, and the rest are tried. An existing item may have ended "
+     "unsent, so read its state. not_attempted means only that this call did not queue the item. "
+     "It needs a new approval, because an approval is spent once "
+     "the batch starts, even when it stops part way. A call whose items are all stored answers "
+     "with those requests and needs none. A paused connection refuses even a stored item, so the "
+     "whole repeat is refused until it runs again. Success means queued, not delivered: poll "
+     "get_outbound_request. Not idempotent. Local administrator accounts only; operator and "
+     "readonly tokens and service-scoped tokens are refused. Requires OutboundRequest:Execute.",
+     kSubmitBatchInputSchema, outbound::kMcpBatchOutputSchema, "OutboundRequest", "Execute",
+     ServiceScopeClass::denied, ToolEffect::Destructive, false, "Submit outbound request batch",
+     &handle_submit_outbound_request_batch},
     {"list_outbound_requests",
      "List outbound requests, newest first, optionally by state or connection_id: each one's id, "
      "connection, pack, definition, state, outcome and its reason, attempt count and times in "

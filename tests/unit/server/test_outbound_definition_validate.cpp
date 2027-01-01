@@ -25,6 +25,8 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <variant>
 #include <vector>
 
 using namespace yuzu::server::outbound;
@@ -1462,6 +1464,236 @@ TEST_CASE("T-SHP extraction: no credential-bearing response header and no root p
     CHECK(code_with(pointer_spec("/", true)) == std::nullopt);
     CHECK(code_with(pointer_spec("/id", true)) == std::nullopt);
     CHECK(code_with(pointer_spec("/id", false)) == std::nullopt);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Response conditions (registry version 7)
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+
+Condition on(std::string_view pointer, ConditionOp op, std::vector<RuleLiteral> values) {
+    Condition c;
+    c.pointer = ptr(pointer);
+    c.op = op;
+    c.values = std::move(values);
+    return c;
+}
+Condition count_of_failed(ConditionOp op, std::vector<RuleLiteral> values) {
+    Condition c;
+    c.count = ElementMatch{ptr("/items"), ptr("/state"), "failed"s};
+    c.op = op;
+    c.values = std::move(values);
+    return c;
+}
+RuleLiteral num(std::int64_t n) {
+    return n;
+}
+const RuleLiteral kNull = std::monostate{};
+
+/// The fault of a mutation whose one rule has `when`.
+std::optional<Code> code_when(std::vector<Condition> when,
+                              RuleOutcome outcome = RuleOutcome::Delivered) {
+    auto d = mutation_d();
+    d.rules = {OutcomeRule{200, 200, std::nullopt, std::nullopt, outcome, std::move(when)}};
+    return code_of(d);
+}
+
+ExtractionSpec first_spec(std::string name) {
+    ExtractionSpec e;
+    e.name = std::move(name);
+    e.source = ExtractionSource::FirstElement;
+    e.pointer = ptr("/id");
+    e.first = ElementMatch{ptr("/items"), ptr("/state"), "new"s};
+    return e;
+}
+
+} // namespace
+
+TEST_CASE("condition: each operator takes its own literals", "[outbound_definition]") {
+    using Op = ConditionOp;
+    const std::optional<Code> ok;
+    const std::optional<Code> bad = Code::ConditionFault;
+    for (const auto op : {Op::Equal, Op::NotEqual}) {
+        INFO(name(op));
+        for (const auto& v :
+             {RuleLiteral{"x"s}, RuleLiteral{""s}, num(-1), RuleLiteral{true}, kNull})
+            CHECK(code_when({on("/s", op, {v})}) == ok);
+        CHECK(code_when({on("/s", op, {})}) == bad);
+        CHECK(code_when({on("/s", op, {num(1), num(2)})}) == bad);
+        CHECK(code_when({count_of_failed(op, {num(0)})}) == ok);
+        for (const auto& v : {RuleLiteral{"0"s}, RuleLiteral{false}, kNull})
+            CHECK(code_when({count_of_failed(op, {v})}) == bad);
+    }
+    for (const auto op : {Op::Less, Op::LessOrEqual, Op::Greater, Op::GreaterOrEqual}) {
+        INFO(name(op));
+        CHECK(code_when({on("/n", op, {num(5)})}) == ok);
+        CHECK(code_when({count_of_failed(op, {num(5)})}) == ok);
+        CHECK(code_when({on("/n", op, {})}) == bad);
+        CHECK(code_when({on("/n", op, {num(5), num(6)})}) == bad);
+        for (const auto& v : {RuleLiteral{"5"s}, RuleLiteral{true}, kNull})
+            CHECK(code_when({on("/n", op, {v})}) == bad);
+    }
+    CHECK(code_when({on("/s", Op::InSet, {"a"s})}) == ok);
+    CHECK(code_when({on("/s", Op::InSet, {"a"s, "b"s})}) == ok);
+    CHECK(code_when({on("/s", Op::InSet, {num(1), num(2)})}) == ok);
+    CHECK(code_when({on("/s", Op::InSet, {true})}) == ok);
+    CHECK(code_when({on("/s", Op::InSet, {})}) == bad);
+    CHECK(code_when({on("/s", Op::InSet, {"a"s, num(1)})}) == bad);
+    CHECK(code_when({on("/s", Op::InSet, {"a"s, kNull})}) == bad);
+    CHECK(code_when({on("/s", Op::InSet, {kNull})}) == bad);
+    CHECK(code_when({count_of_failed(Op::InSet, {num(0), num(1)})}) == bad);
+    CHECK(code_when({on("/s", Op::InSet, std::vector<RuleLiteral>(32, num(1)))}) == ok);
+    CHECK(code_when({on("/s", Op::InSet, std::vector<RuleLiteral>(33, num(1)))}) == bad);
+    for (const auto op : {Op::kCount, static_cast<Op>(200)})
+        CHECK(code_when({on("/s", op, {num(1)})}) == bad);
+}
+
+TEST_CASE("condition: one subject, sound pointers and clean literals", "[outbound_definition]") {
+    using Op = ConditionOp;
+    const std::optional<Code> bad = Code::ConditionFault;
+    auto both = on("/s", Op::Equal, {num(1)});
+    both.count = ElementMatch{ptr("/items"), ptr("/state"), "x"s};
+    CHECK(code_when({both}) == bad);
+    auto neither = on("/s", Op::Equal, {num(1)});
+    neither.pointer.reset();
+    CHECK(code_when({neither}) == bad);
+
+    // The two halves of a pointer built by hand disagree.
+    auto forged = on("/s", Op::Equal, {num(1)});
+    forged.pointer->text = "/t";
+    CHECK(code_when({forged}) == bad);
+    const auto with_match = [](auto edit) {
+        auto c = count_of_failed(Op::Equal, {num(0)});
+        edit(*c.count);
+        return code_when({c});
+    };
+    CHECK(with_match([](ElementMatch& m) { m.list = ptr(""); }) == std::nullopt);
+    CHECK(with_match([](ElementMatch& m) { m.field = ptr(""); }) == bad);
+    CHECK(with_match([](ElementMatch& m) { m.list.text = "/other"; }) == bad);
+    CHECK(with_match([](ElementMatch& m) { m.field.text = "/other"; }) == bad);
+    CHECK(with_match([](ElementMatch& m) { m.equals = kNull; }) == std::nullopt);
+    CHECK(with_match([](ElementMatch& m) { m.equals = "a\nb"s; }) == bad);
+
+    const std::string longest(kMaxConstantBytes, 'a');
+    CHECK(code_when({on("/s", Op::Equal, {longest})}) == std::nullopt);
+    CHECK(code_when({on("/s", Op::Equal, {longest + "a"})}) == bad);
+    CHECK(code_when({on("/s", Op::Equal, {"a\x01"s})}) == bad);
+    CHECK(code_when({on("/s", Op::InSet, {"a"s, "b\x7f"s})}) == bad);
+}
+
+TEST_CASE("condition: four to a rule, ten lists to a definition, and the fault's place",
+          "[outbound_definition]") {
+    using Op = ConditionOp;
+    const auto one = on("/s", Op::Equal, {num(1)});
+    const auto list = count_of_failed(Op::Equal, {num(0)});
+    CHECK(code_when(std::vector(4, one)) == std::nullopt);
+    CHECK(code_when(std::vector(5, one)) == Code::ConditionFault);
+
+    auto d = mutation_d();
+    const auto rule = [](std::vector<Condition> when) {
+        return OutcomeRule{
+            200, 200, std::nullopt, std::nullopt, RuleOutcome::Delivered, std::move(when)};
+    };
+    d.rules = {rule(std::vector(5, one))};
+    CHECK(where_of(d) == "rules[0].when");
+    auto wrong = one;
+    wrong.values.clear();
+    d.rules = {rule({one}), rule({one, wrong})};
+    CHECK(where_of(d) == "rules[1].when[1]");
+
+    // Rules and extractions share the count of lists.
+    STATIC_REQUIRE(kMaxConditionListsPerDefinition == 10);
+    d.rules = {rule(std::vector(4, list)), rule(std::vector(4, list)), rule({list, one, one})};
+    CHECK(code_of(d) == std::nullopt);
+    d.extraction = {first_spec("a")};
+    CHECK(code_of(d) == std::nullopt);
+    d.extraction.push_back(first_spec("b"));
+    CHECK(code_of(d) == Code::ConditionFault);
+    CHECK(where_of(d) == "extraction");
+    d.extraction.clear();
+    d.rules[2].when = std::vector(3, list);
+    CHECK(where_of(d) == "rules");
+    CHECK(definition_fault_name(Code::ConditionFault) == "condition_fault");
+}
+
+TEST_CASE("condition: a success read as rejected needs a condition that names a value",
+          "[outbound_definition]") {
+    using Op = ConditionOp;
+    constexpr auto kRejected = RuleOutcome::Rejected;
+    CHECK(code_when({on("/s", Op::Equal, {"failed"s})}, kRejected) == std::nullopt);
+    CHECK(code_when({on("/s", Op::InSet, {"failed"s, "void"s})}, kRejected) == std::nullopt);
+    // The null literal is a value, as it is for the rule's own pointer and literal.
+    CHECK(code_when({on("/s", Op::Equal, {kNull})}, kRejected) == std::nullopt);
+    const std::optional<Code> bad = Code::RejectedOn2xxNeedsPointer;
+    CHECK(code_when({}, kRejected) == bad);
+    CHECK(code_when({on("/s", Op::NotEqual, {"ok"s})}, kRejected) == bad);
+    CHECK(code_when({on("/n", Op::Greater, {num(0)})}, kRejected) == bad);
+    CHECK(code_when({count_of_failed(Op::Equal, {num(0)})}, kRejected) == bad);
+    // Beside one that does, or beside the rule's own pointer, any other condition may stand.
+    CHECK(code_when({on("/n", Op::Greater, {num(0)}), on("/s", Op::Equal, {"failed"s})},
+                    kRejected) == std::nullopt);
+    auto d = mutation_d();
+    d.rules = {OutcomeRule{
+        200, 200, ptr("/error"), std::nullopt, kRejected, {on("/s", Op::NotEqual, {"ok"s})}}};
+    CHECK(code_of(d) == std::nullopt);
+    // A condition does not lift what a status forbids.
+    d.rules = {OutcomeRule{
+        500, 500, std::nullopt, std::nullopt, kRejected, {on("/s", Op::Equal, {"failed"s})}}};
+    CHECK(code_of(d) == Code::RuleOnAmbiguousOnlyStatus);
+}
+
+TEST_CASE("condition: a success may be called ambiguous only under a condition",
+          "[outbound_definition]") {
+    using Op = ConditionOp;
+    constexpr auto kAmbiguous = RuleOutcome::Ambiguous;
+    const std::optional<Code> bad = Code::RuleOutcomeNotAllowed;
+    CHECK(code_when({count_of_failed(Op::Greater, {num(0)})}, kAmbiguous) == std::nullopt);
+    CHECK(code_when({on("/s", Op::NotEqual, {"ok"s})}, kAmbiguous) == std::nullopt);
+    CHECK(code_when({}, kAmbiguous) == bad);
+    // The rule's own pointer is not a condition.
+    auto d = mutation_d();
+    d.rules = {OutcomeRule{200, 200, ptr("/error"), std::nullopt, kAmbiguous}};
+    CHECK(code_of(d) == bad);
+    // The other outcomes are refused on a 2xx with a condition too, and a read has no ambiguous
+    // answer.
+    for (const auto o :
+         {RuleOutcome::EffectAssumed, RuleOutcome::AuthFailed, RuleOutcome::Throttled}) {
+        INFO(name(o));
+        CHECK(code_when({on("/s", Op::Equal, {"x"s})}, o).has_value());
+    }
+    auto r = read_plain();
+    r.rules = {OutcomeRule{
+        200, 200, std::nullopt, std::nullopt, kAmbiguous, {on("/s", Op::Equal, {"x"s})}}};
+    CHECK(code_of(r) == bad);
+}
+
+TEST_CASE("T-SHP extraction: a first element needs its list, field and pointer, and no header",
+          "[outbound_definition]") {
+    const auto code_with = [](auto edit) {
+        auto d = mutation_d();
+        d.extraction = {first_spec("got")};
+        edit(d.extraction[0]);
+        return code_of(d);
+    };
+    const std::optional<Code> bad = Code::ExtractionFault;
+    CHECK(code_with([](ExtractionSpec&) {}) == std::nullopt);
+    CHECK(code_with([](ExtractionSpec& e) { e.is_reference = true; }) == std::nullopt);
+    CHECK(code_with([](ExtractionSpec& e) { e.first.reset(); }) == bad);
+    CHECK(code_with([](ExtractionSpec& e) { e.pointer.reset(); }) == bad);
+    CHECK(code_with([](ExtractionSpec& e) { e.pointer = ptr(""); }) == bad);
+    CHECK(code_with([](ExtractionSpec& e) { e.pointer->text = "/other"; }) == bad);
+    CHECK(code_with([](ExtractionSpec& e) { e.header = "Location"; }) == bad);
+    CHECK(code_with([](ExtractionSpec& e) { e.first->field = ptr(""); }) == bad);
+    CHECK(code_with([](ExtractionSpec& e) { e.first->list = ptr(""); }) == std::nullopt);
+    CHECK(code_with([](ExtractionSpec& e) { e.first->equals = "a\nb"s; }) == bad);
+    // The other two sources take no list.
+    CHECK(code_with([](ExtractionSpec& e) { e.source = ExtractionSource::JsonPointer; }) == bad);
+    CHECK(code_with([](ExtractionSpec& e) {
+              e.source = ExtractionSource::ResponseHeader;
+              e.pointer.reset();
+              e.header = "Location";
+          }) == bad);
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -275,8 +275,9 @@ public:
     /// residual is documented in docs/auth-architecture.md "Token issuance hardening").
     ///
     /// A bearer may not launder its class: if the new token would be eligible to carry
-    /// administrator authority (`token_admin_eligibility` under the configured policy) and the
-    /// caller's own row is not, the create is refused with `kIssuanceBearerIneligibleMsg`. This
+    /// administrator authority (`token_admin_eligibility` under `target_class_policy`) and the
+    /// caller's own row is not (under the configured policy, so with the authority off no caller
+    /// is), the create is refused with `kIssuanceBearerIneligibleMsg`. This
     /// judges the two tokens' own fields only, never a role grant or the identity provider's
     /// group. Interactive callers are not subject to it. Rotation needs no class check (the
     /// successor keeps the predecessor's class and lineage); the bearer expiry rule still
@@ -1456,6 +1457,7 @@ private:
     // (set_issuance_gate) and read-only thereafter. Null = admit (see set_issuance_gate).
     IssuanceGateFn issuance_gate_;
     // Same discipline as `issuance_gate_`: written once before serving, read-only thereafter.
+    // Holds the configured value, off included: judge a target through `target_class_policy`.
     TokenAdminPolicy sso_admin_token_policy_{};
     bool sso_admin_token_policy_wired_{false};
     mutable std::atomic<uint64_t> issuance_bearer_admin_ineligible_{0};
